@@ -49,6 +49,14 @@ updates with health-check rollback are a separate, later mechanism
 | dns | `/etc/resolv.conf` | WARN if no nameserver |
 | default-route | `/proc/net/route` | WARN if no IPv4 default |
 | time-sync | `timedatectl` | WARN if NTP unsynchronized |
+| var-disk | `df -P /var` | WARN ≥85% full, FAIL ≥95% full |
+| memory-available | `MemAvailable` / `MemTotal` in `/proc/meminfo` | WARN <10% available, FAIL <5% available |
+| swap-usage | `SwapTotal` and `SwapFree` in `/proc/meminfo` | WARN >50% used, PASS if no swap is configured |
+| load-per-cpu | 1-minute load in `/proc/loadavg` divided by Rust's `available_parallelism()` | WARN >1.5×, FAIL >3× |
+| pending-reboot | `/run/reboot-required` and existing `bootc status` output when bootc is installed | WARN if the marker exists or a bootc deployment is staged |
+
+These five checks report WARN with a reason if required data is unavailable.
+On hosts without bootc, the pending reboot check uses the marker alone.
 
 `--json` on `status`/`doctor` emits one JSON object (hand-rolled
 escaping; no serde dependency) for Cockpit/agent consumption later.

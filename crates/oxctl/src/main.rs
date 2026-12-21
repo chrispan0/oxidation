@@ -318,15 +318,143 @@ fn secure_boot_state() -> &'static str {
     "unknown"
 }
 
-pub fn parse_df_root(text: &str) -> Option<u32> {
-    // df -P / : header + one line, Use% is field 5 (e.g. "74%").
+fn parse_df_usage(text: &str) -> Option<u32> {
+    // df -P for a single path: header + one line, Use% is field 5.
     text.lines()
         .nth(1)?
         .split_whitespace()
         .nth(4)?
-        .trim_end_matches('%')
+        .strip_suffix('%')?
         .parse()
         .ok()
+}
+
+fn disk_level(percent: u32) -> Level {
+    match percent {
+        95.. => Level::Fail,
+        85.. => Level::Warn,
+        _ => Level::Pass,
+    }
+}
+
+fn memory_available(mem: &BTreeMap<String, u64>) -> (Level, String) {
+    let (Some(&total), Some(&available)) = (mem.get("MemTotal"), mem.get("MemAvailable")) else {
+        return (
+            Level::Warn,
+            "missing or invalid MemTotal or MemAvailable".into(),
+        );
+    };
+    if total == 0 || available > total {
+        return (Level::Warn, "inconsistent MemTotal and MemAvailable".into());
+    }
+    let scaled = u128::from(available) * 100;
+    let total = u128::from(total);
+    let level = if scaled < total * 5 {
+        Level::Fail
+    } else if scaled < total * 10 {
+        Level::Warn
+    } else {
+        Level::Pass
+    };
+    (
+        level,
+        format!("{:.2}% memory available", scaled as f64 / total as f64),
+    )
+}
+
+fn swap_usage(mem: &BTreeMap<String, u64>) -> (Level, String) {
+    let Some(&total) = mem.get("SwapTotal") else {
+        return (Level::Warn, "missing or invalid SwapTotal".into());
+    };
+    if total == 0 {
+        return (Level::Pass, "no swap configured".into());
+    }
+    let Some(used) = mem
+        .get("SwapFree")
+        .and_then(|&free| total.checked_sub(free))
+    else {
+        return (Level::Warn, "missing or invalid SwapFree".into());
+    };
+    let level = if used > total / 2 {
+        Level::Warn
+    } else {
+        Level::Pass
+    };
+    (
+        level,
+        format!("{:.2}% swap used", used as f64 * 100.0 / total as f64),
+    )
+}
+
+fn parse_load1(text: &str) -> Option<f64> {
+    let load: f64 = text.split_whitespace().next()?.parse().ok()?;
+    (load.is_finite() && load >= 0.0).then_some(load)
+}
+
+fn load_per_cpu(load: f64, cpus: std::num::NonZeroUsize) -> (Level, String) {
+    let ratio = load / cpus.get() as f64;
+    let level = if ratio > 3.0 {
+        Level::Fail
+    } else if ratio > 1.5 {
+        Level::Warn
+    } else {
+        Level::Pass
+    };
+    (
+        level,
+        format!("{ratio:.2}x load per CPU (1 min, {cpus} available CPUs)"),
+    )
+}
+
+fn parse_staged_bootc(text: &str) -> Option<bool> {
+    let mut booted = false;
+    let mut staged = None;
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches(['●', '•', '*', ' ', '\t']);
+        let Some((label, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        let has_image = !value.is_empty()
+            && !value.eq_ignore_ascii_case("none")
+            && !value.eq_ignore_ascii_case("n/a");
+        match label.trim().to_ascii_lowercase().as_str() {
+            "staged image" => staged = Some(has_image),
+            "booted image" | "current booted image" => booted = has_image,
+            _ => {}
+        }
+    }
+    staged.or(booted.then_some(false))
+}
+
+fn pending_reboot(bootc_present: bool, bootc: Option<&(bool, String)>) -> (Level, String) {
+    let marker = "/run/reboot-required";
+    match std::fs::metadata(marker) {
+        Ok(_) => return (Level::Warn, format!("{marker} exists")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return (Level::Warn, format!("could not check {marker}: {err}")),
+    }
+
+    if !bootc_present {
+        return (Level::Pass, format!("{marker} absent; bootc not installed"));
+    }
+    let Some((true, output)) = bootc else {
+        return (
+            Level::Warn,
+            "could not check staged deployment: bootc status failed".into(),
+        );
+    };
+    match parse_staged_bootc(output) {
+        Some(true) => (Level::Warn, "bootc deployment staged for reboot".into()),
+        Some(false) => (
+            Level::Pass,
+            "reboot marker absent and no staged bootc deployment".into(),
+        ),
+        None => (
+            Level::Warn,
+            "could not determine staged deployment from bootc status".into(),
+        ),
+    }
 }
 
 pub(crate) fn doctor_checks() -> Vec<Check> {
@@ -374,8 +502,10 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         ),
     }
 
-    if which("bootc").is_some() {
-        match bootc_status() {
+    let bootc_present = which("bootc").is_some();
+    let bootc = if bootc_present { bootc_status() } else { None };
+    if bootc_present {
+        match &bootc {
             Some((true, _)) => push("bootc", Level::Pass, "bootc status ok".into()),
             Some((false, t)) => push(
                 "bootc",
@@ -503,10 +633,8 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
     }
 
     match probe("df", &["-P", "/"]) {
-        Some((true, t)) => match parse_df_root(&t) {
-            Some(p) if p >= 95 => push("root-disk", Level::Fail, format!("/ is {p}% full")),
-            Some(p) if p >= 85 => push("root-disk", Level::Warn, format!("/ is {p}% full")),
-            Some(p) => push("root-disk", Level::Pass, format!("/ is {p}% full")),
+        Some((true, t)) => match parse_df_usage(&t) {
+            Some(p) => push("root-disk", disk_level(p), format!("/ is {p}% full")),
             None => push(
                 "root-disk",
                 Level::Unknown,
@@ -558,6 +686,51 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
             "timedatectl unavailable".into(),
         ),
     }
+    let (level, detail) = match probe("df", &["-P", "/var"]) {
+        Some((true, output)) => match parse_df_usage(&output) {
+            Some(percent) => (disk_level(percent), format!("/var is {percent}% full")),
+            None => (Level::Warn, "could not parse df output for /var".into()),
+        },
+        Some((false, output)) => (Level::Warn, format!("df -P /var failed: {output}")),
+        None => (Level::Warn, "could not run df -P /var".into()),
+    };
+    push("var-disk", level, detail);
+
+    match std::fs::read_to_string("/proc/meminfo") {
+        Ok(text) => {
+            let mem = parse_meminfo(&text);
+            let (level, detail) = memory_available(&mem);
+            push("memory-available", level, detail);
+            let (level, detail) = swap_usage(&mem);
+            push("swap-usage", level, detail);
+        }
+        Err(err) => {
+            let detail = format!("could not read /proc/meminfo: {err}");
+            push("memory-available", Level::Warn, detail.clone());
+            push("swap-usage", Level::Warn, detail);
+        }
+    }
+
+    let (level, detail) = match std::fs::read_to_string("/proc/loadavg") {
+        Ok(text) => match parse_load1(&text) {
+            Some(load) => match std::thread::available_parallelism() {
+                Ok(cpus) => load_per_cpu(load, cpus),
+                Err(err) => (
+                    Level::Warn,
+                    format!("could not determine available CPUs: {err}"),
+                ),
+            },
+            None => (
+                Level::Warn,
+                "could not parse 1-minute load from /proc/loadavg".into(),
+            ),
+        },
+        Err(err) => (Level::Warn, format!("could not read /proc/loadavg: {err}")),
+    };
+    push("load-per-cpu", level, detail);
+
+    let (level, detail) = pending_reboot(bootc_present, bootc.as_ref());
+    push("pending-reboot", level, detail);
     c
 }
 
@@ -964,8 +1137,87 @@ mod tests {
     fn df_parse() {
         let t = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
                  /dev/vda3 100 74 26 74% /\n";
-        assert_eq!(parse_df_root(t), Some(74));
-        assert_eq!(parse_df_root("garbage"), None);
+        assert_eq!(parse_df_usage(t), Some(74));
+        assert_eq!(parse_df_usage("garbage"), None);
+        assert_eq!(parse_df_usage(&t.replace("74%", "74")), None);
+        for (percent, expected) in [
+            (84, Level::Pass),
+            (85, Level::Warn),
+            (94, Level::Warn),
+            (95, Level::Fail),
+        ] {
+            assert_eq!(disk_level(percent), expected);
+        }
+    }
+
+    #[test]
+    fn memory_available_thresholds_and_invalid_data() {
+        for (available, expected) in [
+            (100, Level::Pass),
+            (99, Level::Warn),
+            (50, Level::Warn),
+            (49, Level::Fail),
+            (0, Level::Fail),
+            (1001, Level::Warn),
+        ] {
+            let mem = parse_meminfo(&format!("MemTotal: 1000 kB\nMemAvailable: {available} kB"));
+            assert_eq!(memory_available(&mem).0, expected);
+        }
+        for text in [
+            "MemTotal: 0\nMemAvailable: 0",
+            "MemTotal: 100\nMemAvailable: invalid",
+        ] {
+            assert_eq!(memory_available(&parse_meminfo(text)).0, Level::Warn);
+        }
+    }
+
+    #[test]
+    fn swap_threshold_and_no_swap() {
+        for (free, expected) in [(51, Level::Pass), (50, Level::Pass), (49, Level::Warn)] {
+            let mem = parse_meminfo(&format!("SwapTotal: 100 kB\nSwapFree: {free} kB"));
+            assert_eq!(swap_usage(&mem).0, expected);
+        }
+        assert_eq!(
+            swap_usage(&parse_meminfo("SwapTotal: 0 kB\nSwapFree: 0 kB")),
+            (Level::Pass, "no swap configured".into())
+        );
+        for text in ["", "SwapTotal: 100", "SwapTotal: 100\nSwapFree: 101"] {
+            assert_eq!(swap_usage(&parse_meminfo(text)).0, Level::Warn);
+        }
+    }
+
+    #[test]
+    fn load_parser_and_cpu_thresholds() {
+        let cpus = std::num::NonZeroUsize::new(2).unwrap();
+        for (load, expected) in [
+            ("3.00", Level::Pass),
+            ("3.01", Level::Warn),
+            ("6.00", Level::Warn),
+            ("6.01", Level::Fail),
+        ] {
+            let load = parse_load1(&format!("{load} 0.85 0.50 1/123 456")).unwrap();
+            assert_eq!(load_per_cpu(load, cpus).0, expected);
+        }
+        for text in ["", "invalid", "NaN", "inf", "-0.01"] {
+            assert_eq!(parse_load1(text), None);
+        }
+    }
+
+    #[test]
+    fn staged_bootc_status_parses_deployment_and_placeholders() {
+        let booted = "● Booted image: example/os:current";
+        assert_eq!(
+            parse_staged_bootc(&format!("  * Staged image: example/os:next\n{booted}")),
+            Some(true)
+        );
+        assert_eq!(parse_staged_bootc(booted), Some(false));
+        for placeholder in ["", "none", "N/A"] {
+            assert_eq!(
+                parse_staged_bootc(&format!("Staged image: {placeholder}\n{booted}")),
+                Some(false)
+            );
+        }
+        assert_eq!(parse_staged_bootc("Warning: staged image unknown"), None);
     }
 
     #[test]
