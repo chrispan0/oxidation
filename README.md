@@ -50,8 +50,8 @@ what exists, not what is planned as if it shipped.
 | VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |
 | systemd / Rust init | systemd is PID 1; `oxidation-init` is a supervisor prototype (process groups, opt-in setsid sessions, socket activation, orphan reaping) |
 | Installer | Dry-run only; GUI/TUI/answer-file front ends, live-session GUI prototype gated on `oxidation.live=1`; destructive install unimplemented |
-| First boot | Wizard stages files under a root directory; never executes commands or creates users |
-| Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default, opt-in authenticated mutations for allowlisted units |
+| First boot | Wizard stages files under a root directory (hostname, timezone, locale, keymap, firewall plan); `--status [--json]` is read-only; never executes commands or creates users |
+| Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default (status, services, logs, deployments, storage, network panels), opt-in authenticated mutations for allowlisted units |
 | ARM64 | Native CI builds; no ARM64 release image published |
 | Secure Boot | Disposable-key signed UKI test only; no production keys, nothing production-signed |
 | Telemetry | Opt-in design only; disabled, no endpoint, nothing collected |
