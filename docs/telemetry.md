@@ -1,0 +1,149 @@
+# Telemetry (opt-in only, disabled by default)
+
+Oxidation telemetry exists to answer a few aggregate questions — which
+versions and architectures are in use, whether updates succeed, and roughly
+what class of hardware people run — so releases can be prioritized. It is
+**off by default, has no default endpoint, and is not enabled in the image
+or by any timer.** Nothing is collected, queued, or sent until an operator
+explicitly opts in with an endpoint they chose. This crate
+(`crates/oxidation-telemetry`) is a std-only prototype of that design; it is
+not wired into `Containerfile`, `rootfs/`, the installer, or first-boot.
+
+## Principles
+
+1. **Disabled by default, forever.** Fresh installs and upgrades ship with
+   no config file, which means disabled. Enabling requires the explicit
+   `opt-in` command (or a future installer/first-boot checkbox that is
+   unchecked by default and shows the exact payload first).
+2. **No default endpoint.** Opt-in requires `--endpoint`. Homelab and
+   enterprise operators point it at their own receiver; there is no
+   phone-home destination baked in.
+3. **Allowlist, not blocklist.** The payload has exactly six fields (below).
+   Client and server both reject anything else — unknown fields are an
+   error, never silently dropped or stored.
+4. **Anonymous, rotating install id.** A random 128-bit id, generated from
+   the OS RNG, not derived from hostname, MAC, machine-id, serial, or any
+   account. It rotates every 30 days by default, so successive ids are
+   unlinkable. Deleting or rotating it breaks linkage to past records.
+5. **Preview and dry-run first.** `preview` prints the exact JSON bytes;
+   `send` is a dry-run unless `--apply` is given. Neither touches the
+   network, and preview before opt-in creates no state file.
+6. **Opt-out and delete are first-class.** `opt-out` disables and clears
+   the id; `--send-delete` (or `delete --apply`) asks the server to erase
+   records for the current id. Deletion is never sent automatically.
+7. **Enterprise lock-off.** Config `policy=disabled` refuses opt-in
+   entirely, for managed fleets. Config management can also pre-seed an
+   internal endpoint with `enabled=true` only where the organization's own
+   consent policy allows it — that is the operator's explicit act, not a
+   default.
+
+## Payload schema (v1)
+
+Exactly these fields, nothing else:
+
+```json
+{"schema":1,"install_id":"0123456789abcdef0123456789abcdef","os_version":"10.0","arch":"x86_64","update_success":true,"hardware_class":"vm-medium"}
+```
+
+| Field | Values | Why |
+|---|---|---|
+| `schema` | `1` | Versioning |
+| `install_id` | 32 lowercase hex, rotates ≤30 days | Count installs / dedupe, unlinkable across rotations |
+| `os_version` | e.g. `10.0` | Version adoption, EOL planning |
+| `arch` | `x86_64`, `aarch64`, `arm`, `riscv64`, `ppc64le`, `s390x` | Build/target priorities |
+| `update_success` | `true`, `false`, `"unknown"` | Catch broken updates early |
+| `hardware_class` | `unknown`, `vm-small/medium/large`, `bare-small/medium/large`, `sbc`, `laptop`, `server` | Coarse sizing; exact CPU/RAM would fingerprint a host |
+
+Never sent: hostname, IP address, username, machine-id, MAC/serial,
+installed packages, file paths, command history, timestamps (the server
+records only the receipt *day*, for retention), or free-form strings.
+Payloads are capped at 1024 bytes; the server parser accepts only a flat
+object with string/bool/int values — no nesting, arrays, escapes, or
+duplicate keys.
+
+## Client
+
+```sh
+oxidation-telemetry status                 # disabled, no endpoint
+oxidation-telemetry preview                # exact JSON, sends nothing
+oxidation-telemetry opt-in --endpoint https://telemetry.example.org
+oxidation-telemetry send                   # dry-run (default)
+oxidation-telemetry send --apply           # actually send
+oxidation-telemetry rotate                 # new install id now
+oxidation-telemetry delete --apply         # erase server records, rotate id
+oxidation-telemetry opt-out --send-delete  # disable + erase + clear id
+```
+
+Config (`/etc/oxidation/telemetry.conf`, strict `key=value`, unknown keys
+fail closed) and state (`/var/lib/oxidation/telemetry.state`, mode 0600,
+local-only rotation day) paths are overridable with `--config`/`--state`.
+Example config after opt-in:
+
+```ini
+enabled=true
+endpoint=https://telemetry.example.org
+policy=opt-in
+rotation_days=30
+```
+
+Managed lock-off is just `policy=disabled`.
+
+**Transport honesty:** this std-only prototype has no TLS stack. It accepts
+HTTPS endpoints in config (the production shape) but refuses to send to
+them rather than downgrade to plaintext; plain HTTP is allowed only to
+loopback for testing against the example receiver. Production needs a TLS
+transport before any real endpoint is used. There is no timer/systemd unit
+in this prototype, and none should be added without a separate review —
+sending is manual (`send --apply`) until then.
+
+## Server ingest spec
+
+Example receiver: `oxidation-telemetry-receiver` (std-only, same crate).
+It is a reference/example, not a hardened public service.
+
+- `POST /v1/telemetry` — strict allowlist validation as above.
+  `202` accepted, `400` invalid (including any non-allowlisted field),
+  `413` over 1024 bytes, `429` rate-limited.
+- `POST /v1/delete` — `{"schema":1,"action":"delete","install_id":"…"}`;
+  possession of the anonymous id is the credential. Returns count deleted.
+- `GET /healthz` — `200`.
+- **No IP logging or storage.** The receiver never reads, logs, or stores
+  the peer address, and stores only receipt day + payload. A production
+  deployment must keep that property end-to-end: TLS-terminating proxy
+  access logs, load balancer logs, and error traces must not record source
+  IPs or raw payloads, or the anonymity design is void.
+- **Rate limiting without IPs:** per-install-id cap (default 4/day) plus a
+  global cap (default 100k/day). Tradeoff: an attacker can mint ids, so
+  the global cap and aggregate-only analysis are the backstop; do not
+  "fix" this by retaining IPs.
+- **Retention:** raw records purge automatically after 90 days by default
+  (`--retention-days`). Backups of the store must expire on the same
+  schedule. Publish only aggregates (e.g. counts by version/arch/day);
+  small cells should be suppressed before publication.
+- **Store format** (example): one line per record, `<receipt_day> <json>`.
+  Corrupt store files make the receiver refuse to start rather than guess.
+
+```sh
+oxidation-telemetry-receiver --listen 127.0.0.1:8797 \
+  --store /var/lib/oxidation-telemetry/records.log \
+  --retention-days 90 --per-id-per-day 4
+```
+
+## Threat notes
+
+- A network observer sees that a host contacted the endpoint (timing/size),
+  even with TLS. Rotation limits long-term linkage; it does not hide the
+  connection itself. Operators who care should self-host or stay opted out.
+- The install id is a bearer credential for deletion; it lives in a 0600
+  state file and is never printed by `status` workflows beyond the local
+  operator's own terminal.
+- Aggregates can still leak in tiny populations (one `s390x` install).
+  Suppress small cells; prefer weekly rollups over daily for publication.
+
+## Verification
+
+`cargo test -p oxidation-telemetry` proves, among other things: disabled
+sends nothing (counting transport), dry-run sends nothing, missing config
+is disabled, preview creates no state, server rejects
+hostname/ip/user/machine_id and other non-allowlisted fields, id rotation,
+opt-out/delete, rate limits, and retention purge.
