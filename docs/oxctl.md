@@ -247,3 +247,10 @@ On a mutable dev host oxpkg still refuses by default; passing
 `--allow-mutable-host` delegates to `dnf install|remove|upgrade`
 (dnf itself enforces root). That flag exists for development only and
 must never be needed on an Oxidation host.
+
+## Shell completions
+
+`oxctl completions <fish|bash|zsh>` prints a completion script for all
+subcommands and flags to stdout, generated from the same command table as
+the usage text. Redirect it to your shell's completion directory; oxctl
+itself writes no files.
