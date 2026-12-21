@@ -1,4 +1,6 @@
-use super::{key_identity, valid_username, Config, FIREWALL_PLAN, SERVICE, STAMP, TIMER};
+use super::{
+    key_identity, valid_username, Config, FIREWALL_PLAN, LOCALE_CONF, SERVICE, STAMP, TIMER,
+};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -14,10 +16,11 @@ pub(super) fn apply(root: &Path, config: &Config) -> Result<Vec<String>, String>
     }
     let authorized_keys = format!("home/{}/.ssh/authorized_keys", config.username);
     let summary = format!(
-        "hostname = {:?}\ntimezone = {:?}\nusername = {:?}\nssh_key_count = {}\n\
+        "hostname = {:?}\ntimezone = {:?}\nlocale = {:?}\nusername = {:?}\nssh_key_count = {}\n\
          firewall_services = {:?}\nauto_updates = {}\n",
         config.hostname,
         config.timezone,
+        config.locale,
         config.username,
         config.keys.len(),
         config.services,
@@ -27,6 +30,11 @@ pub(super) fn apply(root: &Path, config: &Config) -> Result<Vec<String>, String>
         (
             "etc/hostname".into(),
             format!("{}\n", config.hostname),
+            0o644,
+        ),
+        (
+            LOCALE_CONF.into(),
+            format!("LANG={}\n", config.locale),
             0o644,
         ),
         ("etc/oxidation/firstboot.toml".into(), summary, 0o644),

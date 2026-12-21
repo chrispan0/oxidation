@@ -58,6 +58,35 @@ fn rejects_invalid_configuration() {
 }
 
 #[test]
+fn locale_defaults_and_validates_cli_values() {
+    assert_eq!(options(&[]).unwrap().config.locale, "en_US.UTF-8");
+    for locale in ["en_US.UTF-8", "fr_CA.UTF-8", "C.UTF-8", "POSIX"] {
+        assert_eq!(
+            options(&["--locale", locale]).unwrap().config.locale,
+            locale
+        );
+    }
+    for locale in [
+        "en.UTF-8",
+        "EN_us.UTF-8",
+        "eng_US.UTF-8",
+        "en_US.utf8",
+        "én_US.UTF-8",
+        "en_US.UTF-8\nLANG=C.UTF-8",
+        "en_US.UTF-8\t",
+        "en_US.UTF-8;id",
+        "$(id)",
+    ] {
+        assert_eq!(
+            options(&["--locale", locale]).err().as_deref(),
+            Some(format!("--locale: {LOCALE_HINT}").as_str()),
+            "{locale:?}"
+        );
+    }
+    assert!(options(&["--locale"]).is_err());
+}
+
+#[test]
 fn rejects_invalid_flag_combinations() {
     for (args, error) in [
         (&["--unknown"][..], "unknown flag --unknown"),
@@ -78,6 +107,8 @@ fn plan_lists_commands_and_counts_unique_keys() {
         "node-01",
         "--timezone",
         "America/Toronto",
+        "--locale",
+        "fr_CA.UTF-8",
         "--ssh-key",
         KEY,
         "--ssh-key",
@@ -93,6 +124,7 @@ fn plan_lists_commands_and_counts_unique_keys() {
     for line in [
         "hostnamectl set-hostname node-01",
         "timedatectl set-timezone America/Toronto",
+        "Write /etc/locale.conf with LANG=fr_CA.UTF-8",
         "useradd -m -G wheel -p '!' admin",
         "firewall-cmd --permanent --add-service=ssh",
         "sshd -t && systemctl reload sshd",
@@ -108,9 +140,16 @@ fn plan_lists_commands_and_counts_unique_keys() {
 #[test]
 fn apply_stages_files_and_repairs_ssh_permissions() {
     let root = TestRoot::new();
-    let config = options(&["--hostname", "node-01", "--ssh-key", KEY])
-        .unwrap()
-        .config;
+    let config = options(&[
+        "--hostname",
+        "node-01",
+        "--locale",
+        "fr_CA.UTF-8",
+        "--ssh-key",
+        KEY,
+    ])
+    .unwrap()
+    .config;
     let path = root.0.join(AUTHORIZED_KEYS);
     let ssh_dir = path.parent().unwrap();
     fs::create_dir_all(ssh_dir).unwrap();
@@ -124,6 +163,11 @@ fn apply_stages_files_and_repairs_ssh_permissions() {
 
     let written = staging::apply(&root.0, &config).unwrap();
     assert_eq!(root.read("etc/hostname"), "node-01\n");
+    assert_eq!(root.read("etc/locale.conf"), "LANG=fr_CA.UTF-8\n");
+    assert!(written.iter().any(|path| path == "etc/locale.conf"));
+    assert!(root
+        .read("etc/oxidation/firstboot.toml")
+        .contains("locale = \"fr_CA.UTF-8\"\n"));
     assert_eq!(root.read(AUTHORIZED_KEYS), format!("{KEY}\n"));
     assert_eq!(
         root.read("etc/ssh/sshd_config.d/60-oxidation-firstboot.conf"),
@@ -201,17 +245,22 @@ fn no_auto_updates_omits_timer_and_service() {
 #[test]
 fn interactive_accepts_scripted_input_and_retries_invalid_values() {
     let mut config = Config::default();
-    let input =
-        format!("bad host\nnode-02\nAmerica/Toronto\noperator\n{KEY}\n{KEY}\n\nssh, ssh\nno\ny\n");
+    let input = format!(
+        "bad host\nnode-02\nAmerica/Toronto\nfr_CA.UTF-8\t\nfr_CA.UTF-8\noperator\n{KEY}\n{KEY}\n\nssh, ssh\nno\ny\n"
+    );
     let mut output = Vec::new();
     assert!(interactive(&mut config, input.as_bytes(), &mut output, "dry-run").unwrap());
     assert_eq!(config.hostname, "node-02");
     assert_eq!(config.timezone, "America/Toronto");
+    assert_eq!(config.locale, "fr_CA.UTF-8");
     assert_eq!(config.username, "operator");
     assert_eq!(config.keys.len(), 1);
     assert_eq!(config.services, ["ssh"]);
     assert!(!config.auto_updates);
-    assert!(String::from_utf8(output).unwrap().contains(HOST_HINT));
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains(HOST_HINT));
+    assert!(output.contains(LOCALE_HINT));
+    assert!(output.contains("\n  locale: fr_CA.UTF-8\n"));
 }
 
 #[cfg(unix)]
@@ -256,9 +305,9 @@ fn root_arg(root: &TestRoot) -> &str {
     root.0.to_str().unwrap()
 }
 
-// Accepts the default hostname, timezone and user, then continues with `tail`.
+// Accepts the default hostname, timezone, locale and user, then continues with `tail`.
 fn answers(tail: &str) -> String {
-    format!("\n\n\n{tail}")
+    format!("\n\n\n\n{tail}")
 }
 
 #[test]
@@ -287,7 +336,25 @@ fn status_reports_not_staged_then_staged_without_secrets() {
     let (staged, text) = status_report(&root.0).unwrap();
     assert!(staged);
     assert!(text.contains("hostname = \"n1\"") && text.contains("ssh_key_count = 1"));
+    assert!(text.contains("\n  locale = \"en_US.UTF-8\"\n"));
     assert!(!text.contains("AAAA"));
+}
+
+#[test]
+fn status_reports_legacy_summary_without_locale() {
+    let root = TestRoot::new();
+    let summary = root.0.join("etc/oxidation/firstboot.toml");
+    let stamp = root.0.join(STAMP);
+    fs::create_dir_all(summary.parent().unwrap()).unwrap();
+    fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+    fs::write(&summary, "hostname = \"legacy\"\ntimezone = \"UTC\"\n").unwrap();
+    fs::write(stamp, "configuration staged\n").unwrap();
+
+    assert_eq!(run_args(&["--status", "--root", root_arg(&root)]), Ok(0));
+    let (staged, text) = status_report(&root.0).unwrap();
+    assert!(staged);
+    assert!(text.contains("\n  hostname = \"legacy\"\n"));
+    assert!(!text.contains("\n  locale ="));
 }
 
 #[test]
@@ -339,6 +406,8 @@ fn interactive_confirm_accepts_yes_and_aborts_otherwise() {
         assert_eq!(proceed, expected, "{reply:?}");
         let out = String::from_utf8(out).unwrap();
         assert!(out.contains("Proceed? [y/N]") && out.contains("mode: apply, root /x"));
+        assert!(out.contains("Locale [en_US.UTF-8]"));
+        assert!(out.contains("\n  locale: en_US.UTF-8\n"));
         assert!(out.contains("auto-updates: on"));
         assert!(out.contains("firewall services: ssh,cockpit"));
     }
@@ -353,7 +422,9 @@ fn interactive_ssh_loop_adds_two_keys_and_cli_keys_skip_it() {
     assert_eq!(config.keys.len(), 2);
     assert!(String::from_utf8(out).unwrap().contains(KEY_HINT));
 
-    let mut config = options(&["--ssh-key", KEY]).unwrap().config;
+    let mut config = options(&["--ssh-key", KEY, "--locale", "C.UTF-8"])
+        .unwrap()
+        .config;
     // No key prompt: the next lines are firewall, updates and confirm.
     let input = answers("\n\ny\n");
     let mut out = Vec::new();
@@ -361,6 +432,8 @@ fn interactive_ssh_loop_adds_two_keys_and_cli_keys_skip_it() {
     assert_eq!(config.keys.len(), 1);
     let out = String::from_utf8(out).unwrap();
     assert!(!out.contains("Add SSH public key") && out.contains("from command line"));
+    assert!(out.contains("Locale [C.UTF-8]"));
+    assert!(out.contains("\n  locale: C.UTF-8\n"));
 }
 
 #[test]
