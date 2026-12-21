@@ -3,11 +3,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oxidation_backup::{
-    apply_restore, apply_snapshot, default_destination, plan_restore, plan_snapshot,
-    verify_snapshot, Error, RestoreAction, Totals, DEFAULT_DEST_PARENT, DEFAULT_SOURCES,
+    apply_prune, apply_restore, apply_snapshot, default_destination, plan_prune, plan_restore,
+    plan_snapshot, scan_snapshots, verify_snapshot, Error, RestoreAction, Totals,
+    DEFAULT_DEST_PARENT, DEFAULT_SOURCES,
 };
 
-const GENERAL: &str = "Usage: oxidation-backup <snapshot|verify|restore|list-sources> [options]";
+const GENERAL: &str =
+    "Usage: oxidation-backup <snapshot|verify|restore|list-sources|list|prune> [options]";
+const LIST_SNAPSHOTS: &str = "Usage: oxidation-backup list --dest DIR\nLists snapshot-<unix_secs> directories containing a manifest, oldest first.";
+const PRUNE: &str = "Usage: oxidation-backup prune --dest DIR --keep N [--apply]\nN must be at least 1. Defaults to a dry-run; --apply deletes the oldest snapshots beyond N.";
 const SNAPSHOT: &str = "Usage: oxidation-backup snapshot [--source PATH]... [--dest DIR] [--apply]\nDefaults to a dry-run of /etc and /var/lib.";
 const VERIFY: &str = "Usage: oxidation-backup verify --snapshot DIR";
 const RESTORE: &str = "Usage: oxidation-backup restore --snapshot DIR [--target-root DIR] [--force]\n       oxidation-backup restore --snapshot DIR --target-root DIR --apply [--force]\nDefaults to a dry-run under /.";
@@ -22,6 +26,14 @@ enum Command {
         apply: bool,
     },
     Verify(PathBuf),
+    Snapshots {
+        dest: PathBuf,
+    },
+    Prune {
+        dest: PathBuf,
+        keep: usize,
+        apply: bool,
+    },
     Restore {
         snapshot: PathBuf,
         target: PathBuf,
@@ -47,6 +59,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
         Some("verify") => VERIFY,
         Some("restore") => RESTORE,
         Some("list-sources") => LIST,
+        Some("list") => LIST_SNAPSHOTS,
+        Some("prune") => PRUNE,
         Some("--help" | "-h") if args.next().is_none() => return Ok(Command::Help(GENERAL)),
         _ => return Err((format!("unexpected argument {subcommand:?}"), GENERAL)),
     };
@@ -56,20 +70,31 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
     let mut target = None;
     let mut apply = false;
     let mut force = false;
+    let mut keep = None;
     let mut help = false;
     while let Some(arg) = args.next() {
         let mut path = |flag| path_arg(flag, &mut args).map_err(|error| (error, usage));
         match (subcommand.to_str(), arg.to_str()) {
             (_, Some("--help" | "-h")) => help = true,
             (Some("snapshot"), Some("--source")) => sources.push(path("--source")?),
-            (Some("snapshot"), Some("--dest")) if dest.is_none() => dest = Some(path("--dest")?),
+            (Some("snapshot" | "list" | "prune"), Some("--dest")) if dest.is_none() => {
+                dest = Some(path("--dest")?);
+            }
+            (Some("prune"), Some("--keep")) if keep.is_none() => {
+                keep = Some(
+                    path("--keep")?
+                        .to_str()
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .ok_or_else(|| ("--keep requires a whole number".to_owned(), usage))?,
+                );
+            }
             (Some("verify" | "restore"), Some("--snapshot")) if snapshot.is_none() => {
                 snapshot = Some(path("--snapshot")?);
             }
             (Some("restore"), Some("--target-root")) if target.is_none() => {
                 target = Some(path("--target-root")?);
             }
-            (Some("snapshot" | "restore"), Some("--apply")) => apply = true,
+            (Some("snapshot" | "restore" | "prune"), Some("--apply")) => apply = true,
             (Some("restore"), Some("--force")) => force = true,
             _ => return Err((format!("unexpected or repeated argument {arg:?}"), usage)),
         }
@@ -91,6 +116,17 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
             })
         }
         Some("verify") => Ok(Command::Verify(require_snapshot()?)),
+        Some("list") => Ok(Command::Snapshots {
+            dest: dest.ok_or_else(|| ("--dest is required".to_owned(), usage))?,
+        }),
+        Some("prune") => {
+            let dest = dest.ok_or_else(|| ("--dest is required".to_owned(), usage))?;
+            match keep {
+                Some(keep) if keep >= 1 => Ok(Command::Prune { dest, keep, apply }),
+                Some(_) => Err(("--keep must be at least 1".into(), usage)),
+                None => Err(("--keep is required".into(), usage)),
+            }
+        }
         Some("restore") if apply && target.is_none() => {
             Err(("--target-root is required with --apply".into(), usage))
         }
@@ -150,6 +186,71 @@ fn run(command: Command) -> oxidation_backup::Result<()> {
                     println!("  … {} more entries", plan.entries().len() - PREVIEW);
                 }
                 println!("Repeat with --apply to write the snapshot.");
+            }
+        }
+        Command::Snapshots { dest } => {
+            let scan = scan_snapshots(&dest)?;
+            for note in &scan.skipped {
+                eprintln!("skipped {note}");
+            }
+            if scan.snapshots.is_empty() {
+                println!("No snapshots found in {}", dest.display());
+            }
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs());
+            for snapshot in &scan.snapshots {
+                let age = now.saturating_sub(snapshot.created);
+                println!(
+                    "{}  created {}  age {}d {}h",
+                    snapshot.name,
+                    snapshot.created,
+                    age / 86_400,
+                    age % 86_400 / 3_600
+                );
+            }
+        }
+        Command::Prune { dest, keep, apply } => {
+            let plan = plan_prune(&dest, keep)?;
+            for note in &plan.skipped {
+                println!("skipped {note}");
+            }
+            if plan.remove.is_empty() {
+                println!(
+                    "Nothing to do: {} snapshot(s) found, keeping {keep}",
+                    plan.keep.len()
+                );
+                return Ok(());
+            }
+            println!(
+                "Prune {} for {}",
+                if apply { "apply" } else { "dry-run" },
+                dest.display()
+            );
+            for snapshot in &plan.remove {
+                println!("  remove {}", snapshot.name);
+            }
+            for snapshot in &plan.keep {
+                println!("  keep   {}", snapshot.name);
+            }
+            if !apply {
+                println!("Repeat with --apply to delete the snapshots marked remove.");
+                return Ok(());
+            }
+            let mut failed = 0;
+            for (name, result) in apply_prune(&plan) {
+                match result {
+                    Ok(()) => println!("removed {name}"),
+                    Err(error) => {
+                        failed += 1;
+                        eprintln!("failed to remove {name}: {error}");
+                    }
+                }
+            }
+            if failed > 0 {
+                return Err(Error::Invalid(format!(
+                    "{failed} snapshot(s) could not be removed"
+                )));
             }
         }
         Command::Verify(snapshot) => {
@@ -224,6 +325,30 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn prune_rejects_keep_zero_and_missing_keep() {
+        let zero = ["prune", "--dest", "d", "--keep", "0"].map(OsString::from);
+        assert!(matches!(
+            parse(zero),
+            Err((message, PRUNE)) if message == "--keep must be at least 1"
+        ));
+        let missing = ["prune", "--dest", "d"].map(OsString::from);
+        assert!(matches!(parse(missing), Err((_, PRUNE))));
+    }
+
+    #[test]
+    fn prune_defaults_to_dry_run() {
+        let args = ["prune", "--dest", "d", "--keep", "2"].map(OsString::from);
+        assert!(matches!(
+            parse(args),
+            Ok(Command::Prune {
+                keep: 2,
+                apply: false,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn restore_apply_requires_explicit_target_root() {

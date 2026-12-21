@@ -425,3 +425,164 @@ fn force_keeps_nonempty_directories() {
         .contains("nonempty directory"));
     assert_eq!(fs::read(unrelated).unwrap(), b"keep");
 }
+
+fn fake_snapshot(dest: &Path, secs: u64) -> PathBuf {
+    let path = dest.join(format!("snapshot-{secs}"));
+    fs::create_dir_all(path.join("data")).unwrap();
+    fs::write(path.join(MANIFEST_NAME), "OXB\t1\n").unwrap();
+    fs::write(path.join("data/file"), "x").unwrap();
+    path
+}
+
+fn names(snapshots: &[SnapshotInfo]) -> Vec<&str> {
+    snapshots.iter().map(|s| s.name.as_str()).collect()
+}
+
+#[test]
+fn list_is_oldest_first_and_empty_is_ok() {
+    let t = Temp::new();
+    assert!(scan_snapshots(&t.0).unwrap().snapshots.is_empty());
+    // Numeric, not lexicographic: snapshot-9 is older than snapshot-10.
+    for secs in [10, 9, 300] {
+        fake_snapshot(&t.0, secs);
+    }
+    let scan = scan_snapshots(&t.0).unwrap();
+    assert_eq!(
+        names(&scan.snapshots),
+        ["snapshot-9", "snapshot-10", "snapshot-300"]
+    );
+    assert_eq!(scan.snapshots[0].created, 9);
+}
+
+#[test]
+fn list_finds_real_snapshot_layout() {
+    let f = Fixture::new();
+    fs::create_dir_all(&f.target).unwrap();
+    let real = f.target.join("snapshot-1700000000");
+    apply_snapshot(&plan_snapshot(&[&f.source], &real).unwrap()).unwrap();
+    assert_eq!(
+        names(&scan_snapshots(&f.target).unwrap().snapshots),
+        ["snapshot-1700000000"]
+    );
+}
+
+#[test]
+fn prune_dry_run_deletes_nothing_and_apply_keeps_newest() {
+    let t = Temp::new();
+    let paths: Vec<_> = (1..=5).map(|secs| fake_snapshot(&t.0, secs)).collect();
+    let plan = plan_prune(&t.0, 2).unwrap();
+    assert_eq!(
+        names(&plan.remove),
+        ["snapshot-1", "snapshot-2", "snapshot-3"]
+    );
+    assert_eq!(names(&plan.keep), ["snapshot-4", "snapshot-5"]);
+    assert!(paths.iter().all(|path| path.exists()));
+
+    assert!(apply_prune(&plan).iter().all(|(_, result)| result.is_ok()));
+    let exists: Vec<_> = paths.iter().map(|path| path.exists()).collect();
+    assert_eq!(exists, [false, false, false, true, true]);
+}
+
+#[test]
+fn prune_with_count_at_or_below_keep_removes_nothing() {
+    let t = Temp::new();
+    fake_snapshot(&t.0, 1);
+    fake_snapshot(&t.0, 2);
+    assert!(plan_prune(&t.0, 2).unwrap().remove.is_empty());
+    assert!(plan_prune(&t.0, 9).unwrap().remove.is_empty());
+}
+
+#[test]
+fn prune_rejects_keep_zero() {
+    let t = Temp::new();
+    let path = fake_snapshot(&t.0, 1);
+    assert!(matches!(plan_prune(&t.0, 0), Err(Error::Invalid(_))));
+    assert!(path.exists());
+}
+
+#[test]
+fn prune_skips_symlink_candidates_and_never_follows_them() {
+    let t = Temp::new();
+    let outside = t.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join(MANIFEST_NAME), "OXB\t1\n").unwrap();
+    let dest = t.0.join("backups");
+    fs::create_dir(&dest).unwrap();
+    symlink(&outside, dest.join("snapshot-1")).unwrap();
+    fake_snapshot(&dest, 2);
+    fake_snapshot(&dest, 3);
+    let plan = plan_prune(&dest, 1).unwrap();
+    assert_eq!(names(&plan.remove), ["snapshot-2"]);
+    assert!(plan.skipped.iter().any(|note| note.contains("symlink")));
+    apply_prune(&plan);
+    assert!(fs::symlink_metadata(dest.join("snapshot-1")).is_ok());
+    assert!(outside.join(MANIFEST_NAME).exists());
+}
+
+#[test]
+fn prune_refuses_to_delete_a_candidate_swapped_for_a_symlink() {
+    let t = Temp::new();
+    let outside = t.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join(MANIFEST_NAME), "OXB\t1\n").unwrap();
+    let dest = t.0.join("backups");
+    fs::create_dir(&dest).unwrap();
+    let old = fake_snapshot(&dest, 1);
+    fake_snapshot(&dest, 2);
+    let plan = plan_prune(&dest, 1).unwrap();
+    fs::remove_dir_all(&old).unwrap();
+    symlink(&outside, &old).unwrap();
+    let results = apply_prune(&plan);
+    assert!(results[0].1.is_err());
+    assert!(outside.join(MANIFEST_NAME).exists());
+}
+
+#[test]
+fn prune_leaves_non_snapshots_alone() {
+    let t = Temp::new();
+    let unrelated = [
+        "photos",
+        "snapshot-",
+        "snapshot-abc",
+        "snapshot-1.partial-42",
+        "snapshot-1-old",
+        "Snapshot-1",
+    ];
+    for name in unrelated {
+        fs::create_dir(t.0.join(name)).unwrap();
+        fs::write(t.0.join(name).join(MANIFEST_NAME), "OXB\t1\n").unwrap();
+    }
+    fs::write(t.0.join("snapshot-7"), "plain file").unwrap();
+    // Name matches but no manifest marker: not a candidate.
+    fs::create_dir(t.0.join("snapshot-8")).unwrap();
+    fake_snapshot(&t.0, 1);
+    fake_snapshot(&t.0, 2);
+    let plan = plan_prune(&t.0, 1).unwrap();
+    assert_eq!(names(&plan.remove), ["snapshot-1"]);
+    assert_eq!(plan.skipped.len(), 2);
+    apply_prune(&plan);
+    for name in unrelated
+        .iter()
+        .chain(&["snapshot-7", "snapshot-8", "snapshot-2"])
+    {
+        assert!(t.0.join(name).exists(), "{name} was removed");
+    }
+}
+
+#[test]
+fn list_and_prune_refuse_system_destinations() {
+    for dest in ["/", "/etc", "/var", "/usr", "/home"] {
+        let path = Path::new(dest);
+        if !path.exists() {
+            continue;
+        }
+        assert!(
+            matches!(scan_snapshots(path), Err(Error::Invalid(_))),
+            "{dest}"
+        );
+        assert!(
+            matches!(plan_prune(path, 1), Err(Error::Invalid(_))),
+            "{dest}"
+        );
+    }
+}

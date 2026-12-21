@@ -733,6 +733,142 @@ pub fn verify_snapshot(snapshot_dir: impl AsRef<Path>) -> Result<VerifyReport> {
     verify_entries(&snapshot, &read_manifest(&snapshot)?)
 }
 
+/// Directories refused as a list/prune destination. Exact match after
+/// canonicalization, so subdirectories such as the default backup parent work.
+const PROTECTED_DESTS: &[&str] = &[
+    "/",
+    "/etc",
+    "/var",
+    "/var/lib",
+    "/usr",
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/lib",
+    "/home",
+    "/root",
+    "/boot",
+    "/bin",
+    "/sbin",
+    "/lib",
+];
+
+/// A snapshot directory found under a backup destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SnapshotInfo {
+    pub name: String,
+    pub path: PathBuf,
+    /// Unix seconds parsed from the `snapshot-<unix_secs>` name.
+    pub created: u64,
+}
+
+/// Snapshots oldest-first, plus notes about name matches that were not candidates.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub snapshots: Vec<SnapshotInfo>,
+    pub skipped: Vec<String>,
+}
+
+/// Retention split of a scan: `remove` is the excess oldest, `keep` the newest N.
+#[derive(Debug)]
+pub struct PrunePlan {
+    pub keep: Vec<SnapshotInfo>,
+    pub remove: Vec<SnapshotInfo>,
+    pub skipped: Vec<String>,
+}
+
+fn snapshot_secs(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("snapshot-")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn has_manifest(snapshot: &Path) -> Result<bool> {
+    Ok(metadata(&snapshot.join(MANIFEST_NAME))?.is_some_and(|meta| meta.is_file()))
+}
+
+/// List `snapshot-<unix_secs>` directories that contain a manifest, oldest first.
+/// Symlinks are reported in `skipped` and never followed. Other names are ignored.
+pub fn scan_snapshots(dest: impl AsRef<Path>) -> Result<Scan> {
+    let dest = fs::canonicalize(dest)?;
+    if PROTECTED_DESTS.iter().any(|path| dest == Path::new(path)) {
+        return Err(invalid(format!(
+            "refusing system directory as backup destination: {}",
+            dest.display()
+        )));
+    }
+    require_kind(&dest, Kind::Dir)?;
+    let mut scan = Scan::default();
+    for item in fs::read_dir(&dest)? {
+        let item = item?;
+        let file_name = item.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(created) = snapshot_secs(name) else {
+            continue;
+        };
+        let path = item.path();
+        let meta = required_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            scan.skipped
+                .push(format!("{name}: is a symlink, not followed"));
+        } else if !meta.is_dir() {
+            scan.skipped.push(format!("{name}: not a directory"));
+        } else if !has_manifest(&path)? {
+            scan.skipped.push(format!("{name}: no {MANIFEST_NAME}"));
+        } else {
+            scan.snapshots.push(SnapshotInfo {
+                name: name.to_owned(),
+                path,
+                created,
+            });
+        }
+    }
+    scan.snapshots
+        .sort_by(|a, b| (a.created, &a.name).cmp(&(b.created, &b.name)));
+    Ok(scan)
+}
+
+/// Choose the oldest snapshots beyond `keep`. `keep` must be at least 1, so the
+/// newest snapshot is never selected. Deletes nothing.
+pub fn plan_prune(dest: impl AsRef<Path>, keep: usize) -> Result<PrunePlan> {
+    if keep == 0 {
+        return Err(invalid("--keep must be at least 1"));
+    }
+    let Scan {
+        mut snapshots,
+        skipped,
+    } = scan_snapshots(dest)?;
+    let kept = snapshots.split_off(snapshots.len().saturating_sub(keep));
+    Ok(PrunePlan {
+        keep: kept,
+        remove: snapshots,
+        skipped,
+    })
+}
+
+fn remove_snapshot(path: &Path) -> Result<()> {
+    // Re-check at delete time: a symlink or marker-less directory is never removed.
+    if !required_metadata(path)?.is_dir() || !has_manifest(path)? {
+        return Err(invalid(format!(
+            "no longer a snapshot directory, not removed: {}",
+            path.display()
+        )));
+    }
+    fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+/// Delete each snapshot in `plan.remove`, continuing past failures.
+pub fn apply_prune(plan: &PrunePlan) -> Vec<(String, Result<()>)> {
+    plan.remove
+        .iter()
+        .map(|snapshot| (snapshot.name.clone(), remove_snapshot(&snapshot.path)))
+        .collect()
+}
+
 /// Relationship between a snapshot entry and the planned target path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RestoreAction {
