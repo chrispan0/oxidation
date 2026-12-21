@@ -65,7 +65,7 @@ It does not prove an EL10-source rebuild, bootability, module signing,
 or Secure Boot. Those need the EL10 tree, the Alma base config, a VM
 boot test, and keys that do not exist yet.
 
-## Dispatching the prototype (prepared, not yet run)
+## Dispatching the prototype
 
 Validate locally first — no download, build, or keys involved:
 
@@ -124,11 +124,10 @@ longer cancels manual dispatches, and the config-audit step now
 sets `pipefail` so `| tee` cannot mask an audit failure (both
 Claude-review findings, wave 10). `--strict` fails on warnings. The audit refuses
 `--dispatch/--build/--sign/--publish`; it proves workflow shape
-only, not that the prototype passes, and nothing has been
-dispatched.
+only, not that the prototype passes.
 
-Dispatch itself is Chris's call and has **not** been run by an
-agent. When Chris dispatches, the first run is exactly:
+Dispatch itself is Chris's call; agents do not dispatch. The first
+run (above) used exactly:
 
 ```sh
 gh workflow run kernel.yml -f prototype=true -f full_build=false

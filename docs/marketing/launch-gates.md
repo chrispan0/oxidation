@@ -2,7 +2,8 @@
 
 Chris's rule: teaser prep now, popularity push only once usable, wait
 to release until everything is ready. These gates say what "ready"
-means in public.
+means in public. The exact technical blockers behind Gate B are
+tracked in [../release-gates.md](../release-gates.md).
 
 ## Gate A, before any teaser post goes out
 
