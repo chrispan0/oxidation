@@ -58,7 +58,12 @@ happened yet. See [phase2-build-report.md](phase2-build-report.md).
 
 Current state: the installer is dry-run only. The live-session GUI is a
 prototype gated on `oxidation.live=1`; destructive install is
-unimplemented. See [installer.md](installer.md) and
+unimplemented. `scripts/build-iso.sh --dry-run --live-gui` now renders
+the ISO wiring (kernel append plus a non-destructive guard Kickstart)
+and `scripts/iso-readiness-check.sh` verifies it, but real `--live-gui`
+builds are refused until an ISO boot test proves the append targets the
+ISO boot and the GUI unit/binary exist there, so the first checkbox
+stays open. See [installer.md](installer.md) and
 [installer-live.md](installer-live.md).
 
 ### 3. Signed GHCR release

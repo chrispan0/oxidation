@@ -24,6 +24,10 @@ install path is unimplemented.
 For ISO builds, `bootc-image-builder` selects the installation image and
 adds the image-source directive. ISO boot testing remains pending because
 the rootful Podman build was blocked on the sudo password.
+`scripts/build-iso.sh --dry-run --live-gui` previews the live GUI ISO
+wiring (kernel append plus a non-destructive guard Kickstart); real
+`--live-gui` builds are refused until an ISO boot test proves the append
+scope. See the [live GUI guide](../docs/installer-live.md).
 
 See the [installer guide](../docs/installer.md) for answer files, Kickstart
 requirements, and ISO commands. The [first-boot guide](../docs/first-boot.md)

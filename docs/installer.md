@@ -229,7 +229,16 @@ The answer-file Secure Boot setting is not enforced by the Kickstart.
 ```sh
 scripts/build-iso.sh --dry-run
 scripts/build-iso.sh --dry-run --kickstart /tmp/oxidation.ks --output-dir /tmp/oxidation-iso localhost/oxidation:dev
+scripts/build-iso.sh --dry-run --live-gui localhost/oxidation:dev
 ```
+
+`--live-gui` previews the live GUI ISO wiring (kernel append
+`oxidation.live=1 systemd.wants=oxidation-installer-gui.service` plus a
+non-destructive guard Kickstart with no `clearpart`/`autopart`). It is
+dry-run only and mutually exclusive with `--kickstart`; real builds are
+refused until an ISO boot test proves the append targets the ISO boot
+rather than the installed system. See the
+[live GUI guide](installer-live.md#preview-the-iso-live-gui-wiring-dry-run-only).
 
 Dry-run prints the shell-escaped Podman invocation and the TOML
 configuration without invoking Podman or writing files. It uses the

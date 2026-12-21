@@ -58,16 +58,46 @@ for a real installation.
 
 The ISO has yet to be boot-tested. A real ISO build remains blocked in
 this development environment because it requires rootful Podman and sudo
-access. Today's build script produces an Anaconda installer ISO. The
-live-session GUI boot path described above requires a separate live
-environment.
+access. Today's build script produces an Anaconda installer ISO.
+
+## Preview the ISO live-GUI wiring (dry run only)
+
+```sh
+scripts/build-iso.sh --dry-run --live-gui localhost/oxidation:dev
+```
+
+`--live-gui` renders the bootc-image-builder config that would wire the
+GUI into the ISO boot without a hand-set kernel flag:
+`[customizations.kernel] append = "oxidation.live=1
+systemd.wants=oxidation-installer-gui.service"`, plus a non-destructive
+guard Kickstart (locked root, SELinux enforcing, and deliberately no
+`clearpart`, `autopart`, partitioning, or `ostreecontainer` directive,
+so this mode can never be the destructive install path). It is mutually
+exclusive with `--kickstart`, and it fails closed if
+`scripts/live-gui-check.sh` finds the unit/preset/listener wiring has
+drifted. The default ISO dry-run renders no `oxidation.live` argument,
+so the GUI is never enabled by accident.
+
+A real `--live-gui` build is refused, on purpose. Two things are
+unverified until an actual ISO boot test: whether the builder's kernel
+append lands on the ISO boot or on the installed system (the latter
+would start the dry-run GUI on every boot of an installed machine), and
+whether `oxidation-installer-gui.service` and the installer binary
+exist in the ISO boot environment at all, since the Anaconda
+environment is not the payload root filesystem. Lifting the refusal
+needs that boot test as evidence, in its own change. Until then the
+live-session path above still requires a separate live environment,
+and no ISO is claimed to boot into the GUI.
 
 ## Check ISO readiness without building
 
 `scripts/iso-readiness-check.sh` is a dry check (no sudo, network, or
 Podman): installer GUI/Kickstart assets present, the Containerfile
 copies them to the paths the Rust build embeds, the live GUI unit
-wiring passes `scripts/live-gui-check.sh`, and `build-iso.sh --dry-run`
-renders an Anaconda ISO command with and without a rendered Kickstart.
-Passing it does not prove the ISO boots; that still needs a rootful
-build and a boot test.
+wiring passes `scripts/live-gui-check.sh`, `build-iso.sh --dry-run`
+renders an Anaconda ISO command with and without a rendered Kickstart
+and without enabling the live GUI, and the `--live-gui` dry-run config
+TOML-parses with the exact kernel append and no destructive Kickstart
+directive while real, combined, and repeated `--live-gui` invocations
+are refused. Passing it does not prove the ISO boots; that still needs
+a rootful build and a boot test.
