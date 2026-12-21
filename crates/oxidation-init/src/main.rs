@@ -16,6 +16,7 @@ use oxidation_init::{
     socket_activation::{listener_from_activation, listener_from_stdin},
     spec::{self, ServiceSpec},
     supervisor::Supervisor,
+    timer::parse_timer,
     unit::parse_unit,
 };
 use std::{
@@ -39,6 +40,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some("--check-units") => {
             if let Err(error) = check_units(&args[1..]) {
                 eprintln!("oxidation-init: {error}");
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
+        Some("--check-timers") => {
+            if !check_timers(&args[1..]) {
                 std::process::exit(2);
             }
             return Ok(());
@@ -265,7 +272,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if check || (paths.is_empty() && input.is_empty()) {
         println!("oxidation-init supervisor prototype: ordering, restart/backoff, cgroups, notify/watchdog, socket activation, control socket with SCM_RIGHTS fd passing, structured journal output");
         println!(
-            "Systemd remains PID 1. Set OX_INIT_SERVICES=\"name:/path args;...\" or use --unit-file PATH (repeatable) to run services. Use --check-units PATH... to validate units. OX_INIT_CONTROL_SOCKET=<path> enables the control socket (--control-ping/--control-status/--control-request-fd/--control-pass-file are clients)."
+            "Systemd remains PID 1. Set OX_INIT_SERVICES=\"name:/path args;...\" or use --unit-file PATH (repeatable) to run services. Use --check-units PATH... to validate service units or --check-timers PATH... to validate timer units. OX_INIT_CONTROL_SOCKET=<path> enables the control socket (--control-ping/--control-status/--control-request-fd/--control-pass-file are clients)."
         );
         return Ok(());
     }
@@ -325,11 +332,7 @@ fn load_units<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<Vec<Servic
     let mut services = Vec::new();
     let mut names = HashSet::new();
     for path in paths {
-        let name = Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| format!("{path:?}: expected a unit filename"))?;
-        let text = fs::read_to_string(path).map_err(|error| format!("{path:?}: {error}"))?;
+        let (name, text) = read_unit(path).map_err(|error| format!("{path:?}: {error}"))?;
         let outcome = parse_unit(name, &text).map_err(|error| format!("{path:?}: {error}"))?;
         if !names.insert(outcome.spec.name.clone()) {
             return Err(format!(
@@ -343,6 +346,15 @@ fn load_units<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<Vec<Servic
         services.push(outcome.spec);
     }
     Ok(services)
+}
+
+fn read_unit(path: &str) -> Result<(&str, String), String> {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("expected a unit filename")?;
+    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    Ok((name, text))
 }
 
 fn check_units(paths: &[String]) -> Result<(), String> {
@@ -359,4 +371,27 @@ fn check_units(paths: &[String]) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn check_timers(paths: &[String]) -> bool {
+    if paths.is_empty() {
+        eprintln!("oxidation-init: --check-timers needs at least one path");
+        return false;
+    }
+    let mut valid = true;
+    for path in paths {
+        match read_unit(path).and_then(|(name, text)| parse_timer(name, &text)) {
+            Ok(outcome) => {
+                for warning in outcome.warnings {
+                    eprintln!("oxidation-init: {path:?}: warning: {warning}");
+                }
+                println!("{path:?}: OK");
+            }
+            Err(error) => {
+                eprintln!("oxidation-init: {path:?}: {error}");
+                valid = false;
+            }
+        }
+    }
+    valid
 }

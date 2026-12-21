@@ -144,6 +144,59 @@ fn check_units_validates_and_reports_without_launching() {
 }
 
 #[test]
+fn check_timers_reports_each_path_without_launching() {
+    let temp = TempDir::new();
+    let invalid = temp.0.join("invalid.timer");
+    let missing = temp.0.join("missing.timer");
+    let valid = temp.0.join("backup.timer");
+    fs::write(&invalid, "[Timer]\nOnCalendar=25:00\n").unwrap();
+    fs::write(
+        &valid,
+        "[Timer]\nOnBootSec=3min\nUnit=backup.service\nAccuracySec=1s\n",
+    )
+    .unwrap();
+
+    let command = || {
+        let mut command = Command::new(BIN);
+        command
+            .arg("--check-timers")
+            .env("OX_INIT_SERVICES", "invalid:");
+        command
+    };
+    let output = command().arg(&valid).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{valid:?}: OK\n")
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("ignored [Timer] directive AccuracySec")
+    );
+
+    let output = command()
+        .args([&invalid, &missing, &valid])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{valid:?}: OK\n")
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(&format!(
+        "{invalid:?}: invalid:2: invalid OnCalendar=\"25:00\""
+    )));
+    assert!(stderr.contains(&format!("oxidation-init: {missing:?}:")));
+
+    let output = command().output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--check-timers needs at least one path")
+    );
+}
+
+#[test]
 fn unit_files_override_environment_and_keep_other_services() {
     let temp = TempDir::new();
     let worker = temp.0.join("worker.service");

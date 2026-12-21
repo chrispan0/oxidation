@@ -23,7 +23,7 @@ listenfd safe APIs.
 | Orphaned-grandchild reaping via waitpid(-1) | Reaps adopted descendants as PID 1 | Prototype. Child-subreaper via rustix prctl before spawn (PID 1 adopts by default); adopted zombies found via `/proc`, tracked direct children excluded, each reaped with targeted `waitpid(pid)` (never any-child, so `Child::try_wait` accounting cannot be stolen). Reap on SIGCHLD + periodic scan. | `orphaned_grandchild_is_adopted_and_reaped`, `orphans` tests |
 | Unit file parsing | Unit files, drop-ins, and generators | Partial. Explicitly loaded service files support a subset of dependency, start, restart, and watchdog directives. Drop-ins, generators, and unit discovery remain missing. | `parses_service_unit_subset`, `check_units_validates_and_reports_without_launching`, `unit_files_override_environment_and_keep_other_services` |
 | D-Bus and control interface | Manager D-Bus API and systemctl | Partial. No D-Bus or systemctl; a Unix control socket (`OX_INIT_CONTROL_SOCKET`, mode 0600, same-uid peer-credential gate) serves `PING`/`STATUS`/`REGISTER`/`REQUESTFD`/`PASSFD` from the supervisor tick, with SCM_RIGHTS fd passing to running processes. No polkit, no per-service isolation beyond the REGISTER child-PID check. | `control` tests, `cli_control_socket_wiring_and_clients` |
-| Timers | Timer units and calendar schedules | Missing. Watchdog and retry deadlines are internal to the supervisor. | `supervisor` |
+| Timers | Timer units and calendar schedules | Validation only. The CLI checks a subset of timer unit directives. Scheduling, activation, and persistent catch-up remain unimplemented. | `parses_timer_unit_subset`, `check_timers_reports_each_path_without_launching` |
 | Mount and automount | Mount and automount units | Missing. | No implementation |
 | SELinux context transitions | SELinux-aware execution and unit configuration | Missing. | No implementation |
 | User sessions and logind | User managers and session/seat tracking | Missing. | No implementation |
@@ -74,6 +74,22 @@ and exits 0 on success or 2 on error.
   same session setup as the env attribute.
 - `[Unit] Description` and `[Install] WantedBy` are ignored. Other
   unrecognized directives are ignored with a warning on stderr.
+
+Use `oxidation-init --check-timers PATH...` to validate timer files. It prints
+an OK line for each valid file and diagnostics on stderr, continuing through all
+paths. It exits 0 if every file passes or 2 if any file fails or no paths are
+given. Unknown directives produce warnings.
+
+- `[Timer]` requires at least one `OnCalendar`, `OnBootSec`, or
+  `OnUnitActiveSec` directive. Time spans accept a single nonnegative whole
+  number with `us`, `ms`, `s`, `min`, `h`, `d`, or `w` immediately after it.
+  Bare numbers mean seconds.
+- `OnCalendar` accepts `hourly`, `daily`, `weekly`, and `monthly`. It also
+  accepts comma-separated weekday names or abbreviations, a 24-hour
+  `HH:MM[:SS]` clock time, or both. Clock times may follow a wildcard date,
+  as in `Mon,Fri *-*-* 07:30`.
+- The parser also reads `[Timer] Persistent` and `Unit`, `[Unit] Description`,
+  and `[Install] WantedBy`. Referenced units are unchecked.
 
 Use `--check` for the feature summary. `OX_INIT_RUNTIME_DIR` enables per-service
 notify sockets. Use dedicated directories and socket paths owned by the supervisor

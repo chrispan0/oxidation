@@ -17,33 +17,7 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
     }
     let mut spec = ServiceSpec::new(name);
     let mut warnings = Vec::new();
-    let mut section = "";
-    for (index, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
-        }
-        let error = |message: &str| format!("{name}:{}: {message}", index + 1);
-        if line.ends_with('\\') {
-            return Err(error("line continuations are unsupported"));
-        }
-        if let Some(header) = line.strip_prefix('[') {
-            section = header
-                .strip_suffix(']')
-                .filter(|header| !header.is_empty() && !header.contains(['[', ']']))
-                .ok_or_else(|| error("invalid section header"))?;
-            continue;
-        }
-        if section.is_empty() {
-            return Err(error("directive outside a section"));
-        }
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| error("expected key=value"))?;
-        let (key, value) = (key.trim(), value.trim());
-        if key.is_empty() {
-            return Err(error("empty directive name"));
-        }
+    parse_directives(name, text, |line, section, key, value| {
         match (section, key) {
             ("Unit", "After" | "Requires" | "Wants") => {
                 let dependencies = match key {
@@ -64,38 +38,79 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
             }
             ("Service", "ExecStart") => {
                 if !spec.argv.is_empty() {
-                    return Err(error("multiple ExecStart directives are unsupported"));
+                    return Err("multiple ExecStart directives are unsupported".into());
                 }
-                spec.argv = parse_exec_start(value).map_err(|message| error(&message))?;
+                spec.argv = parse_exec_start(value)?;
             }
             ("Service", "Restart") => {
                 spec.restart = match value {
                     "no" => RestartPolicy::No,
                     "on-failure" => RestartPolicy::OnFailure,
                     "always" => RestartPolicy::Always,
-                    _ => return Err(error(&format!("unsupported Restart={value}"))),
+                    _ => return Err(format!("unsupported Restart={value}")),
                 };
             }
             ("Service", "WatchdogSec") => {
-                let duration = parse_watchdog(value)
-                    .ok_or_else(|| error(&format!("invalid WatchdogSec={value}")))?;
+                let duration =
+                    parse_watchdog(value).ok_or_else(|| format!("invalid WatchdogSec={value}"))?;
                 spec.watchdog = (!duration.is_zero()).then_some(duration);
             }
             ("Service", "X-OxidationSession") => {
                 spec.session = value
                     .parse()
-                    .map_err(|_| error(&format!("invalid X-OxidationSession={value}")))?;
+                    .map_err(|_| format!("invalid X-OxidationSession={value}"))?;
             }
             ("Service", "Type") if matches!(value, "simple" | "notify") => {}
-            ("Service", "Type") => return Err(error(&format!("unsupported Type={value}"))),
+            ("Service", "Type") => return Err(format!("unsupported Type={value}")),
             ("Unit", "Description") | ("Install", "WantedBy") => {}
-            _ => warnings.push(error(&format!("ignored [{section}] directive {key}"))),
+            _ => warnings.push(format!(
+                "{name}:{line}: ignored [{section}] directive {key}"
+            )),
         }
-    }
+        Ok(())
+    })?;
     if spec.argv.is_empty() {
         return Err(format!("{name}: missing [Service] ExecStart"));
     }
     Ok(ParseOutcome { spec, warnings })
+}
+
+pub(crate) fn parse_directives(
+    name: &str,
+    text: &str,
+    mut parse: impl FnMut(usize, &str, &str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut section = "";
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let line_number = index + 1;
+        let error = |message: &str| format!("{name}:{line_number}: {message}");
+        if line.ends_with('\\') {
+            return Err(error("line continuations are unsupported"));
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            section = header
+                .strip_suffix(']')
+                .filter(|header| !header.is_empty() && !header.contains(['[', ']']))
+                .ok_or_else(|| error("invalid section header"))?;
+            continue;
+        }
+        if section.is_empty() {
+            return Err(error("directive outside a section"));
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| error("expected key=value"))?;
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() {
+            return Err(error("empty directive name"));
+        }
+        parse(line_number, section, key, value).map_err(|message| error(&message))?;
+    }
+    Ok(())
 }
 
 fn parse_exec_start(value: &str) -> Result<Vec<String>, String> {
