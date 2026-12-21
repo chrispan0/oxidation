@@ -101,6 +101,41 @@ fn meminfo(info: &str, key: &str) -> Option<u64> {
         .and_then(|kib| kib.checked_mul(1024))
 }
 
+struct LoadAvg {
+    one: Option<f64>,
+    five: Option<f64>,
+    fifteen: Option<f64>,
+    running: Option<u64>,
+    total: Option<u64>,
+}
+
+fn loadavg(input: &str) -> LoadAvg {
+    fn average(field: Option<&str>) -> Option<f64> {
+        field?
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    }
+
+    let mut fields = input.split_whitespace();
+    let one = fields.next().and_then(|value| value.parse().ok());
+    let five = average(fields.next());
+    let fifteen = average(fields.next());
+    let (running, total) = fields
+        .next()
+        .and_then(|counts| counts.split_once('/'))
+        .map_or((None, None), |(running, total)| {
+            (running.parse().ok(), total.parse().ok())
+        });
+    LoadAvg {
+        one,
+        five,
+        fifteen,
+        running,
+        total,
+    }
+}
+
 fn update_config_path() -> PathBuf {
     std::env::var_os("OX_UPDATE_CONFIG")
         .map(PathBuf::from)
@@ -138,11 +173,7 @@ fn metrics() -> String {
         .next()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.0);
-    let load: f64 = read("/proc/loadavg")
-        .split_whitespace()
-        .next()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0);
+    let load = loadavg(&read("/proc/loadavg"));
     let selinux = if read("/sys/fs/selinux/enforce").trim() == "1" {
         1
     } else {
@@ -174,7 +205,7 @@ fn metrics() -> String {
         "oxidation_load1",
         "One-minute system load average.",
         "",
-        load,
+        load.one.unwrap_or(0.0),
     );
     gauge(
         &mut output,
@@ -232,7 +263,58 @@ fn metrics() -> String {
         &label("version", VERSION),
         1,
     );
+    proc_gauges(&mut output, &load, &memory);
     output
+}
+
+fn proc_gauges(output: &mut String, load: &LoadAvg, memory: &str) {
+    optional_gauge(
+        output,
+        "oxidation_load5",
+        "Five-minute system load average.",
+        load.five,
+    );
+    optional_gauge(
+        output,
+        "oxidation_load15",
+        "Fifteen-minute system load average.",
+        load.fifteen,
+    );
+    optional_gauge(
+        output,
+        "oxidation_swap_total_bytes",
+        "Total swap space in bytes.",
+        meminfo(memory, "SwapTotal:"),
+    );
+    optional_gauge(
+        output,
+        "oxidation_swap_free_bytes",
+        "Unused swap space in bytes.",
+        meminfo(memory, "SwapFree:"),
+    );
+    optional_gauge(
+        output,
+        "oxidation_processes_running",
+        "Number of currently runnable kernel scheduling entities (processes and threads).",
+        load.running,
+    );
+    optional_gauge(
+        output,
+        "oxidation_processes_total",
+        "Total number of kernel scheduling entities (processes and threads).",
+        load.total,
+    );
+}
+
+fn optional_gauge(
+    output: &mut String,
+    name: &str,
+    help: &str,
+    value: Option<impl std::fmt::Display>,
+) {
+    if let Some(value) = value {
+        gauge(output, name, help, "", value);
+    }
 }
 
 fn label(key: &str, value: &str) -> String {
@@ -539,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn every_metric_has_help_and_type() {
+    fn required_metrics_have_help_and_type() {
         let output = metrics();
         let mut lines = output.lines();
         for name in [
@@ -567,7 +649,94 @@ mod tests {
                 assert_eq!(value, "1");
             }
         }
+    }
+
+    #[test]
+    fn parses_load_averages_and_process_counts_independently() {
+        let load = loadavg("0.25 0.50\t1.25 2/123 456\n");
+        assert_eq!(load.one, Some(0.25));
+        assert_eq!(load.five, Some(0.5));
+        assert_eq!(load.fifteen, Some(1.25));
+        assert_eq!(load.running, Some(2));
+        assert_eq!(load.total, Some(123));
+
+        let load = loadavg("bad NaN 0.0 bad/123 456");
+        assert_eq!(load.one, None);
+        assert_eq!(load.five, None);
+        assert_eq!(load.fifteen, Some(0.0));
+        assert_eq!(load.running, None);
+        assert_eq!(load.total, Some(123));
+
+        let load = loadavg("0.25 0.50 inf 0/");
+        assert_eq!(load.five, Some(0.5));
+        assert_eq!(load.fifteen, None);
+        assert_eq!(load.running, Some(0));
+        assert_eq!(load.total, None);
+    }
+
+    #[test]
+    fn parses_swap_values_as_bytes() {
+        let memory = "MemTotal: 100 kB\nSwapCached: 10 kB\nSwapTotal: 2048 kB\nSwapFree: 0 kB\n";
+        assert_eq!(meminfo(memory, "SwapTotal:"), Some(2_097_152));
+        assert_eq!(meminfo(memory, "SwapFree:"), Some(0));
+        assert_eq!(meminfo("SwapTotal: bad kB", "SwapTotal:"), None);
+        assert_eq!(
+            meminfo("SwapTotal: 18446744073709551615 kB", "SwapTotal:"),
+            None
+        );
+        assert_eq!(meminfo("SwapCached: 10 kB", "SwapFree:"), None);
+    }
+
+    #[test]
+    fn optional_proc_gauges_have_help_and_type() {
+        let mut output = String::new();
+        let load = loadavg("0.25 0.5 0.75 2/123 456");
+        proc_gauges(&mut output, &load, "SwapTotal: 4 kB\nSwapFree: 0 kB\n");
+        let mut lines = output.lines();
+        for (name, value) in [
+            ("oxidation_load5", "0.5"),
+            ("oxidation_load15", "0.75"),
+            ("oxidation_swap_total_bytes", "4096"),
+            ("oxidation_swap_free_bytes", "0"),
+            ("oxidation_processes_running", "2"),
+            ("oxidation_processes_total", "123"),
+        ] {
+            assert!(lines
+                .next()
+                .unwrap()
+                .starts_with(&format!("# HELP {name} ")));
+            assert_eq!(lines.next().unwrap(), format!("# TYPE {name} gauge"));
+            assert_eq!(lines.next().unwrap(), format!("{name} {value}"));
+        }
         assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn optional_proc_gauges_omit_missing_or_invalid_fields() {
+        let mut output = String::new();
+        proc_gauges(&mut output, &loadavg(""), "");
+        assert!(output.is_empty());
+
+        proc_gauges(
+            &mut output,
+            &loadavg("0.25 bad 0.75 2/bad"),
+            "SwapTotal: bad kB\nSwapFree: 0 kB\n",
+        );
+        let names: Vec<_> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "oxidation_load15 gauge",
+                "oxidation_swap_free_bytes gauge",
+                "oxidation_processes_running gauge",
+            ]
+        );
+        assert!(!output.contains("oxidation_load5"));
+        assert!(!output.contains("oxidation_swap_total_bytes"));
+        assert!(!output.contains("oxidation_processes_total"));
     }
 
     #[test]
