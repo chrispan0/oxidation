@@ -24,20 +24,27 @@
 # Usage:
 #   scripts/rechunk-image.sh [--dry-run] [--source REF] [--output REF]
 #                            [--max-layers N]
-#   scripts/rechunk-image.sh --apply [--source REF] [--output REF]
+#   scripts/rechunk-image.sh --apply [--in-image] [--source REF]
+#                            [--output REF]
 #
 # Defaults: --source localhost/oxidation:dev
 #           --output localhost/oxidation:rechunked --max-layers 128
 #
 # --apply needs rpm-ostree on the host (the tool that owns
-# build-chunked-oci). Without it the script exits 3 and says so; it
-# does not fall back to an untested in-image privileged route.
+# build-chunked-oci); without it the script exits 3 and says so.
+# --apply --in-image instead uses the rpm-ostree shipped inside the
+# source image itself (measured rootless 2026-12-21, docs/image-size.md):
+# the source is exported to an isolated containers-storage under the
+# cache dir, rechunked there by a --privileged rootless container
+# running the source image, and the result is imported back into host
+# storage. Host storage is never mounted into the tool container.
 set -euo pipefail
 
 SOURCE="localhost/oxidation:dev"
 OUTPUT="localhost/oxidation:rechunked"
 MAX_LAYERS="128"
 APPLY=0
+IN_IMAGE=0
 
 # Test hooks: tests/rechunk-image.sh points these at stubs (or "none").
 PODMAN="${OXIDATION_RECHUNK_PODMAN:-podman}"
@@ -56,6 +63,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) APPLY=0; shift ;;
     --apply) APPLY=1; shift ;;
+    --in-image) IN_IMAGE=1; shift ;;
     --source)
       [ $# -ge 2 ] || die "--source needs a value"
       SOURCE="$2"; shift 2 ;;
@@ -175,7 +183,9 @@ echo "Rechunk publish prep (no publish step in this script)"
 echo "  source:     $SOURCE"
 echo "  output:     $OUTPUT (local containers storage only)"
 echo "  max-layers: $MAX_LAYERS"
-if [ "$APPLY" -eq 1 ]; then
+if [ "$APPLY" -eq 1 ] && [ "$IN_IMAGE" -eq 1 ]; then
+  echo "  mode:       apply --in-image (local rechunk only, rpm-ostree from source image)"
+elif [ "$APPLY" -eq 1 ]; then
   echo "  mode:       apply (local rechunk only)"
 else
   echo "  mode:       dry-run (default; nothing will be changed)"
@@ -189,23 +199,28 @@ printf '  %q' "${CMD[@]}"
 echo
 echo
 cat <<'ESTIMATE'
-Savings estimate (estimate, not measured; see docs/image-size.md):
-  full image:  dead copies under later layers (base initramfs, base
-               rpmdb ~43 MB, base SELinux store ~16 MB) disappear, so
-               roughly 90-150 MB uncompressed (about 5-8% of the
-               1.92 GB image); less on the wire after compression.
+Measured 2026-12-21 on localhost/oxidation:w5-size (amd64, the 1.92 GB
+image in docs/image-size.md), --max-layers 128, in-image route:
+  full image:  1,919,210,912 -> 1,799,692,876 bytes uncompressed
+               (-119.5 MB, -6.2%); oci-dir compressed
+               1,103,962,312 -> 989,221,489 bytes (-114.7 MB, -10.4%).
+               Layers 71 -> 129; largest layer 335 MB -> 211 MB
+               (unpackaged content + initramfs). rpm -qa identical
+               (521 packages), bootc container lint 14 checks passed.
   updates:     the real win. Unchanged package chunks keep their
                digest and are skipped, so a config/Rust-only change
                drops from a ~25-335 MB layer re-download to the
                changed chunks only, and a kernel bump to roughly the
                kernel+initramfs chunks. First rechunked publish is
-               still a full download for existing deployments.
+               still a full download for existing deployments, and no
+               update-delta has been measured yet.
 ESTIMATE
 
 if [ "$APPLY" -eq 0 ]; then
   echo
   echo "Dry run only: nothing rechunked, pushed, signed, or attested."
-  echo "Next: re-run with --apply on a host with rpm-ostree, verify the"
+  echo "Next: re-run with --apply (host rpm-ostree) or --apply"
+  echo "--in-image (rpm-ostree from the source image), verify the"
   echo "output (lint, smoke, rpm -qa diff), then wire it into"
   echo "publish.yml before SBOM/signing so attestations bind to the"
   echo "rechunked digest. That wiring is a separate, deliberate change."
@@ -217,17 +232,62 @@ fi
 label="$(bootc_label "$SOURCE")"
 [ "$label" = "1" ] ||
   die "source $SOURCE lacks containers.bootc=1 (got: ${label:-<missing>}); refusing to rechunk a non-bootc image"
-have "$RPM_OSTREE" || {
-  echo "error: rpm-ostree not found on this host; cannot rechunk." >&2
-  echo "Install rpm-ostree (Fedora/EL: dnf install rpm-ostree), or run" >&2
-  echo "the dry-run plan in CI. The in-image privileged route is not" >&2
-  echo "implemented here because it is unverified for this image." >&2
-  exit 3
+# In-image route: export the source to an isolated containers-storage
+# under the cache dir, run the source image's own rpm-ostree against
+# that storage (mounted at its real absolute path, because libpod
+# records the static dir), then import the result back. The tool
+# container is --privileged rootless; host storage is never mounted.
+in_image_rechunk() {
+  local cache work
+  cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+  mkdir -p "$cache"
+  work="$(mktemp -d "$cache/oxidation-rechunk.XXXXXX")"
+  # Overlay diff dirs are owned by mapped subuids; plain rm cannot
+  # always remove them, podman unshare can.
+  # Expand now: $work is a local and may be out of scope at EXIT.
+  # shellcheck disable=SC2064
+  trap "\"$PODMAN\" unshare rm -rf \"$work\" 2>/dev/null || rm -rf \"$work\"" EXIT
+  echo "Exporting $SOURCE to isolated storage under $work ..."
+  "$PODMAN" save --format oci-dir -o "$work/source-oci" "$SOURCE" >/dev/null
+  "$PODMAN" --root "$work/storage" --runroot "$work/runroot" \
+    pull "oci:$work/source-oci:$SOURCE" >/dev/null
+  cat > "$work/storage.conf" <<CONF
+[storage]
+driver = "overlay"
+graphroot = "$work/storage"
+runroot = "/tmp/oxidation-rechunk-runroot"
+CONF
+  echo "Rechunking with rpm-ostree from inside $SOURCE (--privileged rootless container)..."
+  "$PODMAN" run --rm --privileged \
+    -e "CONTAINERS_STORAGE_CONF=$work/storage.conf" \
+    -v "$work:$work:Z" \
+    "$SOURCE" \
+    rpm-ostree compose build-chunked-oci \
+      --bootc --format-version=2 "--max-layers=$MAX_LAYERS" \
+      "--from=$SOURCE" "--output=containers-storage:$OUTPUT" \
+      --label containers.bootc=1 --label oxidation.rechunked=1
+  "$PODMAN" --root "$work/storage" --runroot "$work/runroot" \
+    save --format oci-dir -o "$work/out-oci" "$OUTPUT" >/dev/null
+  "$PODMAN" pull "oci:$work/out-oci:$OUTPUT" >/dev/null
+  trap - EXIT
+  "$PODMAN" unshare rm -rf "$work" 2>/dev/null || rm -rf "$work"
 }
 
-echo
-echo "Rechunking locally..."
-"${CMD[@]}"
+if [ "$IN_IMAGE" -eq 1 ]; then
+  echo
+  in_image_rechunk
+else
+  have "$RPM_OSTREE" || {
+    echo "error: rpm-ostree not found on this host; cannot rechunk." >&2
+    echo "Install rpm-ostree (Fedora/EL: dnf install rpm-ostree), or" >&2
+    echo "re-run with --apply --in-image to use the rpm-ostree shipped" >&2
+    echo "inside the source image (local only, rootless)." >&2
+    exit 3
+  }
+  echo
+  echo "Rechunking locally..."
+  "${CMD[@]}"
+fi
 
 echo
 echo "Verifying rechunked output (still local, still unpublished):"

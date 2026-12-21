@@ -81,7 +81,7 @@ the old selinux-policy-devel transaction).
   is 106 MB of the base). This only becomes an image-size lever if
   the published image is rechunked/squashed (see below).
 
-## Rechunked publish prep (landed as dry-run tooling, not yet published)
+## Rechunked publish prep (measured locally, not yet published)
 
 `scripts/rechunk-image.sh` is the publish-prep step for a rechunked
 OCI image. It is deliberately not a publish path:
@@ -89,7 +89,7 @@ OCI image. It is deliberately not a publish path:
 - **Dry run by default.** It audits the local image layers
   (`podman image inspect` size/arch/`containers.bootc` label/layer
   count, plus the largest `podman history` layers), prints the exact
-  planned command, and prints the savings estimate below. It changes
+  planned command, and prints the measured numbers below. It changes
   nothing.
 - **`--apply` is local only.** Source and output must be
   `localhost/...` tag refs (defaults `localhost/oxidation:dev` ->
@@ -101,39 +101,66 @@ OCI image. It is deliberately not a publish path:
   --format-version=2`, which rebuilds layers from the final
   filesystem grouped by RPM package, so unchanged packages keep
   byte-identical layer digests across releases and bootc clients skip
-  them. `--apply` needs `rpm-ostree` on the host and exits 3 with a
-  plain blocker when it is missing; an in-image privileged route is
-  not implemented because it is unverified for this image.
+  them. Plain `--apply` needs `rpm-ostree` on the host and exits 3
+  with a plain blocker when it is missing.
+- **`--apply --in-image`** uses the `rpm-ostree` shipped inside the
+  source image (2026.3 in the measured image), so no host install is
+  needed: the source is exported to an isolated containers-storage
+  under the cache dir, rechunked there by a `--privileged` rootless
+  container running the source image, and imported back into host
+  storage. Host storage is never mounted into the tool container.
 - **After a local rechunk** the script re-audits the output, checks
   `containers.bootc=1`, and runs `bootc container lint` plus the
   `oxctl status` smoke in the rechunked image.
 
-Estimated savings (estimate, not measured; no rechunked Oxidation
-image has been built or published yet):
+### Measured 2026-12-21 (laptop, rootless, in-image route)
 
-| Case | Today | Rechunked (est.) |
-|---|---|---|
-| Full image, uncompressed | 1.92 GB | ~1.77-1.83 GB (dead base initramfs/rpmdb ~43 MB/SELinux store ~16 MB copies disappear; ~90-150 MB, 5-8%) |
-| Config/Rust-only update | ~25-335 MB layer re-download | changed chunks only, likely single-digit to tens of MB |
-| Kernel bump | base/dnf layers, up to ~1.9 GB | roughly kernel+initramfs chunks, ~100-200 MB |
-| First rechunked publish | n/a | full download for existing deployments (no shared layer digests with the plain build) |
+Source `localhost/oxidation:w5-size` (amd64, the 1.92 GB image
+above; it predates the wave 7 web UI, so it has no
+`oxidation-web` binary), `--max-layers 128`, rechunk wall time
+~110 s for the `build-chunked-oci` step. Nothing was pushed or
+signed; the output exists only in local storage as
+`localhost/oxidation:rechunked-w9`.
 
-Wire savings will be smaller than uncompressed savings (the initramfs
-is already compressed; the rpmdb compresses well). The update-delta
-win is the reason to do this, not the full-image trim.
+| Metric | Source | Rechunked | Delta |
+|---|---|---|---|
+| Image size, uncompressed (inspect) | 1,919,210,912 B | 1,799,692,876 B | -119,518,036 B (-119.5 MB, -6.2%) |
+| oci-dir total, gzip layers | 1,103,962,312 B | 989,221,489 B | -114,740,823 B (-114.7 MB, -10.4%) |
+| Layers | 71 | 129 | +58 |
+| Largest layer | 335 MB (dnf) | 211 MB (unpackaged + initramfs) | -124 MB |
+| Median layer | - | 7.7 MB | - |
+
+Content identity, all measured on the rechunked output: `rpm -qa`
+identical to the source (521 packages, diff empty),
+`ostree.final-diffid` unchanged, labels preserved plus
+`oxidation.rechunked=1`, SELinux `oxidation` module present in the
+policy store, initramfs 96,119,386 B, `bootc container lint` 14
+checks passed (1 skipped), `oxctl status` OK. The saving lands
+inside the old estimate (90-150 MB uncompressed); the compressed
+saving is larger than expected because dead copies of the rpmdb and
+SELinux store do not compress to nothing.
+
+Not measured yet: any update delta. The update win (unchanged
+package chunks skipped; config/Rust-only changes drop from a
+~25-335 MB layer re-download to changed chunks, kernel bumps to
+roughly kernel+initramfs chunks) is still the design claim of
+build-chunked-oci, not an Oxidation measurement. First rechunked
+publish is still a full download for existing deployments (no shared
+layer digests with the plain build).
 
 Blockers before `publish.yml` may ship a rechunked image, in order:
 
-1. Run `--apply` on a host with `rpm-ostree` (or in CI) and record
-   the measured size/layer audit here, replacing the estimate.
-2. Prove content identity: `rpm -qa` diff empty between plain and
-   rechunked images, overlay configs and SELinux module intact,
-   `bootc container lint` passing in the rechunked image.
+1. ~~Run `--apply` and record the measured audit~~ Done 2026-12-21
+   via `--in-image` (above), on the w5 image. Re-measure on the
+   current `main` image before publishing; layer count 129 at
+   `--max-layers 128` (cap plus the reserved layer) is acceptable
+   for podman 5+, tune only if a client proves otherwise.
+2. ~~Prove content identity~~ Done for the w5 image (above). Repeat
+   `rpm -qa` diff + lint on the exact publish candidate.
 3. Wire rechunking into `publish.yml` **before** SBOM generation, so
    the SBOM, cosign signature, and provenance attestation all bind to
    the rechunked digest, never the plain build. Keep the existing
    dry-run/publish gating exactly as it is.
 4. Test `bootc upgrade` from a non-rechunked deployment to the
    rechunked image (and rollback), plus the arm64 image, before any
-   `v*` tag. Tune `--max-layers` from the measured layer audit
-   rather than guessing.
+   `v*` tag. This also produces the first real update-delta number.

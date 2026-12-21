@@ -31,6 +31,8 @@ JSON
 JSON
     ;;
   "run"*) echo "stub run ok: $*" ;;
+  *" save "*|*" pull "*|"save "*|"pull "*) echo "stub transfer ok: $*" ;;
+  "unshare "*) echo "stub unshare ok: $*" ;;
   *) echo "unexpected stub podman call: $*" >&2; exit 1 ;;
 esac
 STUB
@@ -62,7 +64,7 @@ out="$(scripts/rechunk-image.sh)"
 case "$out" in *"mode:       dry-run"*) echo "ok   default dry-run" ;; *) fail "default not dry-run" ;; esac
 case "$out" in *"audit: size_bytes=1919205280"*) echo "ok   layer audit" ;; *) fail "audit missing" ;; esac
 case "$out" in *"build-chunked-oci"*"--format-version=2"*) echo "ok   planned command" ;; *) fail "plan missing" ;; esac
-case "$out" in *"estimate, not measured"*) echo "ok   honest estimate" ;; *) fail "estimate missing" ;; esac
+case "$out" in *"Measured 2026-12-21"*"1,799,692,876"*) echo "ok   measured numbers" ;; *) fail "measured numbers missing" ;; esac
 if grep -q '^rpm-ostree ' "$log"; then fail "dry run invoked rpm-ostree"; fi
 echo "ok   dry run changed nothing"
 
@@ -112,5 +114,19 @@ OXIDATION_RECHUNK_RPM_OSTREE=none scripts/rechunk-image.sh --apply \
 [ "$rc" -eq 3 ] || fail "missing rpm-ostree exit $rc, want 3"
 grep -q 'rpm-ostree not found' "$tmp/out" || fail "blocker message missing"
 echo "ok   missing rpm-ostree blocker"
+
+# 6. --apply --in-image with stubs: isolated storage, privileged
+# rootless tool container, import back; still nothing published.
+: > "$log"
+out="$(XDG_CACHE_HOME="$tmp/cache" scripts/rechunk-image.sh --apply --in-image)"
+case "$out" in *"Rechunked image ready locally"*) echo "ok   in-image apply completes" ;; *) fail "in-image output: $out" ;; esac
+grep -q 'podman run --rm --privileged' "$log" || fail "in-image run shape: $(cat "$log")"
+grep -q 'rpm-ostree compose build-chunked-oci --bootc --format-version=2 --max-layers=128 --from=localhost/oxidation:dev --output=containers-storage:localhost/oxidation:rechunked' "$log" ||
+  fail "in-image rechunk shape: $(cat "$log")"
+echo "ok   in-image rechunk is local containers-storage only"
+if grep -Eq 'push|login|cosign|skopeo' "$log"; then
+  fail "in-image apply touched a registry/signing tool: $(cat "$log")"
+fi
+echo "ok   in-image apply never publishes"
 
 echo "rechunk-image: all checks passed"
