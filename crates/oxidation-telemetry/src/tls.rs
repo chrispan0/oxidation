@@ -1,22 +1,14 @@
-//! TLS transport design + client stub for opt-in telemetry.
+//! TLS endpoint validation, pinning policy, and the opt-in HTTPS transport.
 //!
-//! Status: design/stub only. This module performs **no network I/O**.
-//! `TlsTransport::post` validates the endpoint and policy, then fails
-//! closed with an explicit "not wired yet" error rather than ever
-//! falling back to plaintext. Nothing here is referenced by the image,
-//! installer, first-boot, or any timer; telemetry stays disabled by
-//! default with no default endpoint (see `docs/telemetry.md`).
-//!
-//! Production wiring (separate review) is expected to fill in the
-//! handshake behind this same API with rustls: TLS 1.2 floor (1.3
-//! preferred), SNI + hostname verification against system roots,
-//! ALPN `http/1.1`, no client certificates, no redirects, no retries,
-//! 5s connect/read/write timeouts, 4 KiB response cap, and SPKI
-//! pinning via [`PinVerifier`] when pins are configured.
+//! Enable the `rustls` Cargo feature to send HTTPS requests. Builds without
+//! the feature reject HTTPS sends explicitly.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::{Error, Result, Transport};
+use crate::{Error, Result, Transport, MAX_PAYLOAD_BYTES};
+
+#[cfg(feature = "rustls")]
+mod client;
 
 pub const DEFAULT_HTTPS_PORT: u16 = 443;
 pub const MAX_ENDPOINT_BYTES: usize = 512;
@@ -326,7 +318,7 @@ impl PinSet {
 }
 
 /// Pure pin-check logic, separated from any TLS stack so it is unit
-/// testable now and reusable as the rustls verifier hook later.
+/// testable and reusable by the rustls verifier.
 /// Chain building and hostname verification happen before this is
 /// consulted; a pin match never rescues an invalid chain.
 #[derive(Debug, Clone, Default)]
@@ -353,7 +345,7 @@ impl PinVerifier {
     }
 }
 
-// ---------------------------------------------------------------- policy/stub
+// ---------------------------------------------------------------- policy and transport
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MinTlsVersion {
@@ -398,33 +390,57 @@ pub fn select_transport(endpoint: &str) -> Result<TransportKind> {
     Ok(TransportKind::LoopbackHttp)
 }
 
-/// TLS client stub. Validates endpoint + policy exactly as the real
-/// transport will, then refuses: the handshake is not wired yet, and
-/// refusing beats any plaintext fallback. Opt-in/disabled gating
-/// stays in `send_payload`/`send_delete`, which run before this.
+/// HTTPS transport. Construction performs no I/O. Without the `rustls`
+/// feature, validated requests fail closed.
 #[derive(Debug, Clone, Default)]
 pub struct TlsTransport {
     policy: TlsPolicy,
+    #[cfg(feature = "rustls")]
+    roots: Option<rustls::RootCertStore>,
 }
 
 impl TlsTransport {
     pub fn new(policy: TlsPolicy) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            #[cfg(feature = "rustls")]
+            roots: None,
+        }
+    }
+
+    /// Use the supplied trust roots in place of the native root store.
+    #[cfg(feature = "rustls")]
+    pub fn with_roots(policy: TlsPolicy, roots: rustls::RootCertStore) -> Self {
+        Self {
+            policy,
+            roots: Some(roots),
+        }
     }
 }
 
 impl Transport for TlsTransport {
-    fn post(&self, endpoint: &str, path: &str, _body: &str) -> Result<u16> {
-        let parsed = TlsEndpoint::parse(endpoint)?;
+    fn post(&self, endpoint: &str, path: &str, body: &str) -> Result<u16> {
+        let endpoint = TlsEndpoint::parse(endpoint)?;
         self.policy.validate_for_send()?;
         if !matches!(path, "/v1/telemetry" | "/v1/delete") {
             return invalid("unknown telemetry api path");
         }
-        let _request_path = parsed.request_path(path);
-        invalid(
-            "tls transport is a design stub and is not wired yet; \
-             refusing plaintext fallback",
-        )
+        if body.len() > MAX_PAYLOAD_BYTES {
+            return invalid(format!(
+                "telemetry request body exceeds {MAX_PAYLOAD_BYTES} bytes"
+            ));
+        }
+
+        #[cfg(feature = "rustls")]
+        {
+            client::post(&endpoint, path, body, &self.policy, self.roots.as_ref())
+        }
+
+        #[cfg(not(feature = "rustls"))]
+        {
+            let _ = endpoint;
+            invalid("tls transport is not wired in this build; enable the rustls feature")
+        }
     }
 }
 
@@ -526,6 +542,7 @@ mod tests {
         assert!(two.check_rotation_safety(false).is_ok());
     }
 
+    #[cfg(not(feature = "rustls"))]
     #[test]
     fn stub_validates_then_refuses_without_network() {
         let t = TlsTransport::default();

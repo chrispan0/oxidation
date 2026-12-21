@@ -1,10 +1,11 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use oxidation_telemetry::tls::{select_transport, PinSet, TlsPolicy, TlsTransport, TransportKind};
 use oxidation_telemetry::{
     clear_state, delete_payload_json, detect_arch, detect_os_version, ensure_state, send_delete,
-    send_payload, today, Config, HttpTransport, Payload, SendOutcome, State, UpdateSuccess,
-    DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, PREVIEW_INSTALL_ID,
+    send_payload, today, Config, HttpTransport, Payload, SendOutcome, State, Transport,
+    UpdateSuccess, DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, PREVIEW_INSTALL_ID,
 };
 
 const USAGE: &str = "\
@@ -94,6 +95,22 @@ fn build_payload(args: &Args, install_id: &str) -> Result<Payload, String> {
     .map_err(|e| e.to_string())
 }
 
+// Dispatch only after the library send gates have accepted the request.
+struct ConfiguredTransport<'a>(&'a PinSet);
+
+impl Transport for ConfiguredTransport<'_> {
+    fn post(&self, endpoint: &str, path: &str, body: &str) -> oxidation_telemetry::Result<u16> {
+        match select_transport(endpoint)? {
+            TransportKind::Tls => TlsTransport::new(TlsPolicy {
+                pins: (*self.0).clone(),
+                allow_single_pin: false,
+            })
+            .post(endpoint, path, body),
+            TransportKind::LoopbackHttp => HttpTransport.post(endpoint, path, body),
+        }
+    }
+}
+
 fn run(args: &Args) -> Result<(), String> {
     let mut cfg = Config::load(&args.config).map_err(|e| e.to_string())?;
     match args.command.as_str() {
@@ -159,8 +176,13 @@ fn run(args: &Args) -> Result<(), String> {
             let state = State::load(&args.state).map_err(|e| e.to_string())?;
             if args.send_delete {
                 if let (Some(state), Some(_)) = (&state, &cfg.endpoint) {
-                    match send_delete(&cfg, &state.install_id, false, &HttpTransport)
-                        .map_err(|e| e.to_string())?
+                    match send_delete(
+                        &cfg,
+                        &state.install_id,
+                        false,
+                        &ConfiguredTransport(&cfg.tls_pins),
+                    )
+                    .map_err(|e| e.to_string())?
                     {
                         SendOutcome::Sent(code) => println!("deletion sent (HTTP {code})"),
                         SendOutcome::DryRun => unreachable!(),
@@ -202,7 +224,9 @@ fn run(args: &Args) -> Result<(), String> {
                 .map_err(|e| e.to_string())?
                 .ok_or("telemetry is disabled (opt-in required); nothing sent")?;
             let payload = build_payload(args, &state.install_id)?;
-            match send_payload(&cfg, &payload, false, &HttpTransport).map_err(|e| e.to_string())? {
+            match send_payload(&cfg, &payload, false, &ConfiguredTransport(&cfg.tls_pins))
+                .map_err(|e| e.to_string())?
+            {
                 SendOutcome::Sent(code) => println!("sent (HTTP {code}): {}", payload.to_json()),
                 SendOutcome::DryRun => unreachable!(),
             }
@@ -219,8 +243,13 @@ fn run(args: &Args) -> Result<(), String> {
                 println!("dry-run: nothing was sent. Use --apply to send deletion.");
                 return Ok(());
             }
-            match send_delete(&cfg, &state.install_id, false, &HttpTransport)
-                .map_err(|e| e.to_string())?
+            match send_delete(
+                &cfg,
+                &state.install_id,
+                false,
+                &ConfiguredTransport(&cfg.tls_pins),
+            )
+            .map_err(|e| e.to_string())?
             {
                 SendOutcome::Sent(code) => println!("deletion sent (HTTP {code})"),
                 SendOutcome::DryRun => unreachable!(),

@@ -94,7 +94,7 @@ pub struct Config {
     pub policy_locked_off: bool,
     pub rotation_days: u64,
     /// Optional SPKI pins for the https endpoint (empty = system roots +
-    /// hostname verification only, once the TLS handshake is wired).
+    /// hostname verification only).
     pub tls_pins: tls::PinSet,
 }
 
@@ -217,8 +217,7 @@ fn parse_bool(key: &str, value: &str) -> Result<bool> {
 /// HTTPS anywhere; plain HTTP only to loopback (local receiver testing).
 /// HTTPS endpoints must satisfy the strict `tls::TlsEndpoint` grammar, so
 /// config/opt-in can never hold an endpoint the TLS transport would refuse.
-/// The handshake itself is not wired yet (see `tls`): HTTPS sends fail
-/// explicitly in the transport instead of ever falling back to plaintext.
+/// HTTPS sends require the optional `rustls` feature.
 pub fn validate_endpoint(endpoint: &str) -> Result<&str> {
     if endpoint.len() > 512 || endpoint.chars().any(|c| c.is_whitespace() || c == '@') {
         return invalid("endpoint is malformed");
@@ -704,16 +703,13 @@ pub fn send_delete(
     )?))
 }
 
-/// Std-only HTTP transport. Loopback HTTP only; HTTPS endpoints are accepted
-/// in config (production shape) but this prototype refuses to send without
-/// TLS rather than downgrading. Production needs a TLS transport.
+/// Plain HTTP transport for loopback endpoints. Use [`tls::TlsTransport`]
+/// for HTTPS endpoints.
 pub struct HttpTransport;
 impl Transport for HttpTransport {
     fn post(&self, endpoint: &str, path: &str, body: &str) -> Result<u16> {
         let Some(rest) = endpoint.strip_prefix("http://") else {
-            return invalid(
-                "https transport is not in the std-only prototype; refusing plaintext fallback",
-            );
+            return invalid("HttpTransport requires an http:// endpoint");
         };
         let authority = rest.split('/').next().unwrap_or("");
         let mut stream = TcpStream::connect(authority)?;
