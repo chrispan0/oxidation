@@ -19,6 +19,8 @@ oxidation-installer --answer-file FILE --dry-run  # validate + print plan
 oxidation-installer --answer-file FILE --validate-only
 oxidation-installer --answer-file FILE --safety-check   # destructive-install gate, read-only
 oxidation-installer --answer-file FILE --exec-plan      # validated execution plan, dry run only
+oxidation-installer --answer-file FILE --disposable-check     # disposable-image gate, read-only
+oxidation-installer --answer-file FILE --disposable-rehearsal # GPT write inside image file only
 oxidation-installer --dry-run                     # labelled EXAMPLE plan
 oxidation-installer --interactive [--output FILE] # prompts, then plan
 oxidation-installer --tui

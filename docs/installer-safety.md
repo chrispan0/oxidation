@@ -203,3 +203,59 @@ tested:
   in a state the documented rollback plan actually covers.
 - Tests on disposable VM disks for every refusal path, not just the
   happy path, before any real-hardware use.
+
+## Disposable-image rehearsal (wave 11)
+
+`--disposable-check` and `--disposable-rehearsal` exercise the gate
+and the partition step against a disposable VM image file, never a
+disk. The answer file names the image and keeps `disk.device` as the
+in-VM device name (plan data only; it is never opened on the host):
+
+```toml
+[disk]
+device = "/dev/vda"
+wipe = true
+disposable_image = "/home/you/vm/oxidation.img"  # .qcow2, .img, or .raw
+serial = "DISP-0123456789abcdef"   # from --disposable-check output
+size_bytes = 12884901888           # exact virtual size
+
+[safety]
+wipe_phrase = "WIPE DISPOSABLE /home/you/vm/oxidation.img SERIAL DISP-0123456789abcdef"
+# plus the usual backup_verified / backup_location / backup_sha256 /
+# backup_size_bytes / backup_verified_at / backup_restore_tested /
+# rollback_plan evidence
+```
+
+Hard refusals, all fail-closed: a block or loop device as the image,
+any path resolving under `/dev`, `/proc`, or `/sys`, a symlink, a
+non-regular file, a hardlinked file (another name could matter), a
+file owned by another uid, an image that is mounted or attached to a
+loop device, a qcow2 container mislabelled `.img`/`.raw` (or a raw
+file labelled `.qcow2`), a loop/ram `disk.device`, a tag-pinned
+image ref, and a backup that aliases the target. The serial is
+derived from the canonical path, dev/inode, file/virtual sizes, and
+mtime/ctime, so replacing the file or its contents in place changes
+the serial and the wipe phrase stops matching; a rehearsal write
+re-pins too, deliberately. Backup evidence is the same as the real-disk gate: fresh,
+restore-tested, and a local backup is hashed, not attested.
+
+`--disposable-check` is read-only and prints the serial, virtual
+size, and exact wipe phrase to pin. `--disposable-rehearsal`
+opens the image, re-probes mounts/loop/holders with the handle held,
+and re-checks dev/inode/size/link count on the opened handle. A
+residual race remains: std-only Rust has no flock/O_NOFOLLOW, so a
+mount or loop attach in the final instant before the write cannot be
+fully excluded; the handle identity check bounds the write to the
+gated file regardless. For a raw/`.img` image it then
+writes a real protective MBR and primary/backup GPT inside the file
+(backup GPT first, synced, then primary, so an interruption leaves
+one complete copy; stale partition-head and reserve signatures are
+zeroed around the copies) and
+re-reads it to verify signatures, header/entry CRCs, and partition
+LBAs against the plan. For `.qcow2` every step is simulated --
+writing a raw GPT would corrupt the container -- and the container
+SHA-256 is proven unchanged. Filesystem, install, and bootloader
+steps are always simulated: no command is executed and no block
+device is opened in either mode. This rehearses the gate and
+partitioning only; it is not a destructive install and does not
+make one safe on real hardware.
