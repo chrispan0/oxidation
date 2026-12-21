@@ -381,6 +381,7 @@ enum Route {
     Health,
     Ready,
     Metrics,
+    Version,
     NotFound,
     MethodNotAllowed,
     BadRequest,
@@ -402,6 +403,7 @@ fn route(line: &str) -> (Route, bool) {
         "/healthz" => Route::Health,
         "/readyz" => Route::Ready,
         "/metrics" => Route::Metrics,
+        "/version" if !head => Route::Version,
         _ => Route::NotFound,
     };
     (route, head)
@@ -455,6 +457,10 @@ fn respond(mut output: impl Write, route: Route, head: bool) -> io::Result<()> {
         Route::Health => ("200 OK", health()),
         Route::Ready => readiness(failed_units()),
         Route::Metrics => ("200 OK", metrics()),
+        Route::Version => (
+            "200 OK",
+            format!(r#"{{"name":"oxidation-agent","version":"{VERSION}"}}"#),
+        ),
         Route::NotFound => ("404 Not Found", r#"{"error":"not_found"}"#.into()),
         Route::MethodNotAllowed => (
             "405 Method Not Allowed",
@@ -503,7 +509,7 @@ fn main() {
         Ok(Mode::Help) => {
             println!(
                 "Usage: oxidation-agent [--once | --reboot-check | --help | --version]\n\n\
-                 Serve /healthz, /readyz, and /metrics on 127.0.0.1:9109 (OX_AGENT_ADDR overrides).\n\
+                 Serve /healthz, /readyz, /metrics, and /version on 127.0.0.1:9109 (OX_AGENT_ADDR overrides).\n\
                  --once          Print metrics and health, then exit.\n\
                  --reboot-check  Print the staged-reboot decision, then exit.\n\
                  -h, --help      Print help.\n\
@@ -537,7 +543,7 @@ fn main() {
     let addr = std::env::var("OX_AGENT_ADDR").unwrap_or_else(|_| "127.0.0.1:9109".into());
     let listener = TcpListener::bind(&addr).expect("bind agent");
     spawn_reboot_reporter();
-    eprintln!("oxidation-agent listening on {addr} (/healthz /readyz /metrics)");
+    eprintln!("oxidation-agent listening on {addr} (/healthz /readyz /metrics /version)");
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             let _ = serve(stream);
@@ -579,6 +585,11 @@ mod tests {
             ("GET /healthz HTTP/1.1\r", (Route::Health, false)),
             ("GET /readyz HTTP/1.0", (Route::Ready, false)),
             ("HEAD /metrics?probe=1 HTTP/1.1", (Route::Metrics, true)),
+            ("GET /version HTTP/1.1", (Route::Version, false)),
+            ("GET /version?probe=1 HTTP/1.0", (Route::Version, false)),
+            ("GET /version-extra HTTP/1.1", (Route::NotFound, false)),
+            ("HEAD /version HTTP/1.1", (Route::NotFound, true)),
+            ("POST /version HTTP/1.1", (Route::MethodNotAllowed, false)),
             ("HEAD /nope HTTP/1.1", (Route::NotFound, true)),
             ("GET /nope?/metrics HTTP/1.1", (Route::NotFound, false)),
             ("GET /metrics-extra HTTP/1.1", (Route::NotFound, false)),
@@ -587,6 +598,29 @@ mod tests {
         ] {
             assert_eq!(route(line), expected, "{line:?}");
         }
+    }
+
+    #[test]
+    fn sends_version_as_json() {
+        let mut output = Vec::new();
+        respond(&mut output, Route::Version, false).unwrap();
+        let response = String::from_utf8(output).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(
+            headers,
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close",
+                body.len()
+            )
+        );
+        assert_eq!(
+            body,
+            concat!(
+                r#"{"name":"oxidation-agent","version":""#,
+                env!("CARGO_PKG_VERSION"),
+                r#""}"#
+            )
+        );
     }
 
     #[test]

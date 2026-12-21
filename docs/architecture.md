@@ -7,7 +7,13 @@ Images: qcow2 primary VPS, raw, ISO (Anaconda/bootc), later AMI/VHD/GCE/VMDK via
 Init decision open: systemd PID1 recommended MVP; oxidation-init is research stub.
 Package decision open: RPM-native (dnf/bootc) recommended; oxpkg wraps, not reimplements solver.
 
-## Agent metrics
+## Agent endpoints and metrics
+
+- `/healthz` reports agent health.
+- `/readyz` reports readiness based on systemd failed units.
+- `/metrics` exposes Prometheus metrics.
+- `GET /version` returns `application/json` with the agent name
+  (`oxidation-agent`) and its crate version in the `version` field.
 
 `/metrics` and `oxidation-agent --once` report these gauges when the corresponding
 fields are available and parse successfully.
