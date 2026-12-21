@@ -26,3 +26,9 @@ fields are available and parse successfully.
 | `oxidation_swap_free_bytes` | Unused swap space in bytes, converted from `SwapFree` in `/proc/meminfo`. |
 | `oxidation_processes_running` | Runnable kernel scheduling entities (processes and threads) from `/proc/loadavg`. |
 | `oxidation_processes_total` | Total kernel scheduling entities (processes and threads) from `/proc/loadavg`. |
+
+The Grafana dashboard charts the 1-, 5-, and 15-minute load averages, swap usage
+percentage, and runnable and total process and thread counts. The Prometheus
+rules warn when configured swap stays above 80% used for 10 minutes or when
+the raw 15-minute load average stays above 4 for 15 minutes. Tune the load
+threshold to the host core count and workload.

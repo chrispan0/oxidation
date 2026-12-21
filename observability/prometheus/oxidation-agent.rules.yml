@@ -66,9 +66,20 @@ groups:
           summary: "Memory available below 5% on {{ $labels.instance }}"
           description: "MemAvailable has stayed under 5% of MemTotal for 5m (now {{ $value | humanizePercentage }}). OOM risk; find the largest consumers."
 
-      # The agent emits no CPU-count metric, so an absolute load threshold
-      # is only meaningful per host. 4.0 suits a small VPS; raise it to
-      # roughly the core count (or higher) on bigger machines.
+      - alert: OxidationSwapUsageHigh
+        expr: |
+          (1 - oxidation_swap_free_bytes{job="oxidation-agent"}
+            / (oxidation_swap_total_bytes{job="oxidation-agent"} > 0)) > 0.80
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Swap usage above 80% on {{ $labels.instance }}"
+          description: "More than 80% of configured swap has been in use for 10m (now {{ $value | humanizePercentage }})."
+
+      # Both load alerts use a raw threshold of 4. Tune it to the host core
+      # count and workload since the agent emits no CPU-count metric.
       - alert: OxidationLoadHigh
         expr: oxidation_load1{job="oxidation-agent"} > 4
         for: 15m
@@ -78,6 +89,16 @@ groups:
         annotations:
           summary: "1-minute load above 4 for 15m on {{ $labels.instance }}"
           description: "oxidation_load1 is {{ $value }}. There is no CPU-count metric, so confirm this threshold matches the host core count before treating it as saturation."
+
+      - alert: OxidationLoad15High
+        expr: oxidation_load15{job="oxidation-agent"} > 4
+        for: 15m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "15-minute load above 4 for 15m on {{ $labels.instance }}"
+          description: "The raw 15-minute load average is {{ $value }}. Interpret it against the host core count and workload."
 
       - alert: OxidationStagedRebootUnhealthy
         expr: oxidation_staged_reboot_decision{job="oxidation-agent", state="unhealthy"} == 1
