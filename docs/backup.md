@@ -123,3 +123,9 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 ```
+
+`oxidation-backup list --dest DIR --json` and
+`oxidation-backup verify --snapshot DIR --json` emit one JSON object
+(snapshot list with skipped notes; verify result with totals and
+mismatches). Exit codes match the text forms: verify is 0 when valid,
+1 when mismatches exist.
