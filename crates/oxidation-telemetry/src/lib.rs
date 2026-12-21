@@ -93,6 +93,9 @@ pub struct Config {
     /// Enterprise/homelab policy: when true, opt-in is refused entirely.
     pub policy_locked_off: bool,
     pub rotation_days: u64,
+    /// Optional SPKI pins for the https endpoint (empty = system roots +
+    /// hostname verification only, once the TLS handshake is wired).
+    pub tls_pins: tls::PinSet,
 }
 
 impl Default for Config {
@@ -102,6 +105,7 @@ impl Default for Config {
             endpoint: None,
             policy_locked_off: false,
             rotation_days: DEFAULT_ROTATION_DAYS,
+            tls_pins: tls::PinSet::default(),
         }
     }
 }
@@ -150,6 +154,7 @@ impl Config {
                         .filter(|d| (1..=365).contains(d))
                         .ok_or_else(|| Error::Invalid("rotation_days must be 1..=365".into()))?
                 }
+                "tls_pins" => cfg.tls_pins = tls::PinSet::parse_config_value(value)?,
                 // Strict: unknown keys fail closed rather than being ignored.
                 other => return invalid(format!("unknown config key {other:?}")),
             }
@@ -166,7 +171,7 @@ impl Config {
     pub fn to_text(&self) -> String {
         format!(
             "# Oxidation telemetry. Disabled unless enabled=true after explicit opt-in.\n\
-             enabled={}\nendpoint={}\npolicy={}\nrotation_days={}\n",
+             enabled={}\nendpoint={}\npolicy={}\nrotation_days={}\ntls_pins={}\n",
             self.enabled,
             self.endpoint.as_deref().unwrap_or(""),
             if self.policy_locked_off {
@@ -174,7 +179,8 @@ impl Config {
             } else {
                 "opt-in"
             },
-            self.rotation_days
+            self.rotation_days,
+            self.tls_pins.to_config_value()
         )
     }
 
@@ -195,6 +201,8 @@ impl Config {
     pub fn opt_out(&mut self) {
         self.enabled = false;
         self.endpoint = None;
+        // Pins are tied to the endpoint they were configured for.
+        self.tls_pins = tls::PinSet::default();
     }
 }
 
@@ -207,16 +215,16 @@ fn parse_bool(key: &str, value: &str) -> Result<bool> {
 }
 
 /// HTTPS anywhere; plain HTTP only to loopback (local receiver testing).
-/// The std-only prototype has no TLS stack, so HTTPS sends fail explicitly
-/// in the transport instead of ever falling back to plaintext.
+/// HTTPS endpoints must satisfy the strict `tls::TlsEndpoint` grammar, so
+/// config/opt-in can never hold an endpoint the TLS transport would refuse.
+/// The handshake itself is not wired yet (see `tls`): HTTPS sends fail
+/// explicitly in the transport instead of ever falling back to plaintext.
 pub fn validate_endpoint(endpoint: &str) -> Result<&str> {
     if endpoint.len() > 512 || endpoint.chars().any(|c| c.is_whitespace() || c == '@') {
         return invalid("endpoint is malformed");
     }
-    if let Some(rest) = endpoint.strip_prefix("https://") {
-        if rest.is_empty() || rest.starts_with('/') {
-            return invalid("endpoint host is empty");
-        }
+    if endpoint.starts_with("https://") {
+        tls::TlsEndpoint::parse(endpoint)?;
         return Ok(endpoint);
     }
     if let Some(rest) = endpoint.strip_prefix("http://") {

@@ -270,3 +270,28 @@ fn hardware_class_is_coarse() {
         .is_ok());
     }
 }
+
+#[test]
+fn tls_pins_config_roundtrips_and_https_validation_is_strict() {
+    let pin_a = "a".repeat(64);
+    let pin_b = "b".repeat(64);
+    let cfg = Config::parse(&format!(
+        "enabled=true\nendpoint=https://telemetry.example.org\ntls_pins={pin_a},{pin_b}\n"
+    ))
+    .unwrap();
+    assert_eq!(cfg.tls_pins.len(), 2);
+    let roundtrip = Config::parse(&cfg.to_text()).unwrap();
+    assert_eq!(roundtrip.tls_pins, cfg.tls_pins);
+    // Duplicate / malformed pins fail closed; unknown keys still rejected.
+    assert!(Config::parse(&format!("tls_pins={pin_a},{pin_a}\n")).is_err());
+    assert!(Config::parse("tls_pins=not-hex\n").is_err());
+    // Opt-out clears endpoint-tied pins.
+    let mut cfg = cfg;
+    cfg.opt_out();
+    assert!(cfg.tls_pins.is_empty() && cfg.endpoint.is_none() && !cfg.enabled);
+    // https validation now uses the strict TLS grammar.
+    assert!(validate_endpoint("https://telemetry.example.org").is_ok());
+    assert!(validate_endpoint("https://bad_host.example.org").is_err());
+    assert!(validate_endpoint("https://telemetry.example.org/?q=1").is_err());
+    assert!(validate_endpoint("http://127.0.0.1:8797").is_ok());
+}

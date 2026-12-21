@@ -113,6 +113,7 @@ fn run(args: &Args) -> Result<(), String> {
                 }
             );
             println!("rotation_days: {}", cfg.rotation_days);
+            println!("tls_pins: {} configured", cfg.tls_pins.len());
             println!(
                 "install_id: {}",
                 state
