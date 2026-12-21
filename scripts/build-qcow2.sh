@@ -14,6 +14,8 @@
 # the explicit override. BOOTC_IMAGE_BUILDER_IMAGE overrides the
 # builder image (pin it by digest for release builds; the default
 # :latest is unpinned and says so).
+# Set OX_QCOW2_SSH_PUBKEY_FILE to a throwaway OpenSSH public key for
+# an SSH login test as oxidation. Keyed images are test artifacts.
 set -euo pipefail
 
 IMAGE="localhost/oxidation:dev"
@@ -23,12 +25,16 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --allow-stale) ALLOW_STALE=1 ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; s/^# \{0,1\}//; p; }' "$0"; exit 0 ;;
     -*) echo "ERROR: unknown argument: $arg" >&2; exit 2 ;;
     *) IMAGE="$arg" ;;
   esac
 done
 BUILDER="${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder:latest}"
+key_file="${OX_QCOW2_SSH_PUBKEY_FILE:-}"
+if [[ -n "$key_file" && "$key_file" != /* ]]; then
+  key_file="$PWD/$key_file"
+fi
 cd "$(dirname "$0")/.."
 
 if [[ $DRY_RUN -eq 0 && $EUID -ne 0 ]]; then
@@ -36,6 +42,36 @@ if [[ $DRY_RUN -eq 0 && $EUID -ne 0 ]]; then
   echo "Refresh first: scripts/build-image.sh && podman save localhost/oxidation:dev | sudo podman load" >&2
   echo "Or check the guards without root: scripts/build-qcow2.sh --dry-run" >&2
   exit 2
+fi
+
+ssh_key=""
+ssh_key_fingerprint=""
+if [[ -n "$key_file" ]]; then
+  if [[ ! -f "$key_file" || ! -r "$key_file" ]]; then
+    echo "ERROR: OX_QCOW2_SSH_PUBKEY_FILE must name a readable public key file" >&2
+    exit 2
+  fi
+  # Read through EOF, preserving newlines. A successful read found a NUL.
+  if IFS= read -r -d '' key_line < "$key_file"; then
+    echo "ERROR: public key file contains a NUL byte" >&2
+    exit 2
+  fi
+  key_line=${key_line%$'\n'}
+  key_pattern='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:blank:]]+([A-Za-z0-9+/]+={0,2})([[:blank:]].*)?$'
+  if [[ "$key_line" == *$'\n'* || "$key_line" == *$'\r'* || ! "$key_line" =~ $key_pattern ]]; then
+    echo "ERROR: expected one OpenSSH public key line with a supported key type" >&2
+    exit 2
+  fi
+  # Only embed the type and blob. Comments are unnecessary for login.
+  ssh_key="${BASH_REMATCH[1]} ${BASH_REMATCH[3]}"
+  command -v ssh-keygen >/dev/null || { echo "ERROR: ssh-keygen not found" >&2; exit 2; }
+  if ! key_info=$(ssh-keygen -l -E sha256 -f - <<< "$ssh_key" 2>/dev/null); then
+    echo "ERROR: invalid OpenSSH public key" >&2
+    exit 2
+  fi
+  read -r _ ssh_key_fingerprint _ <<< "$key_info"
+  echo "SSH key fingerprint: $ssh_key_fingerprint"
+  echo "WARN: qcow2 with an embedded SSH key is a test artifact. Do not publish it." >&2
 fi
 
 free_kb=$(df -Pk . | awk 'NR==2 {print $4}')
@@ -93,8 +129,10 @@ cat > output/config.toml <<'TOML'
 [[customizations.user]]
 name = "oxidation"
 groups = ["wheel"]
-# Set a password or SSH key before real use; key-only is the intended default.
 TOML
+if [[ -n "$ssh_key" ]]; then
+  printf 'key = "%s"\n' "$ssh_key" >> output/config.toml
+fi
 tty_args=()
 [[ -t 0 && -t 1 ]] && tty_args=(-it)
 podman run --rm "${tty_args[@]}" --privileged --pull=newer \
@@ -118,6 +156,14 @@ fi
   echo "builder=$BUILDER"
   echo "git_rev=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
   echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if [[ -n "$ssh_key" ]]; then
+    echo "ssh_key_embedded=yes"
+    echo "ssh_key_fingerprint=$ssh_key_fingerprint"
+    echo "artifact_warning=Embedded SSH key. Test artifact only. Do not publish."
+  else
+    echo "ssh_key_embedded=no"
+    echo "ssh_key_fingerprint="
+  fi
   echo "boot_tested=no"
 } > output/qcow2/manifest.txt
 echo "Wrote output/qcow2/disk.qcow2.sha256 and manifest.txt (boot_tested=no until QEMU boot + SSH + bootc status pass)"
