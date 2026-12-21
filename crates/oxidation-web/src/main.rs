@@ -66,6 +66,7 @@ ROUTES:
   GET  /api/services/UNIT       properties for one .service unit
   GET  /api/logs                recent journal entries
   GET  /api/update              bootc deployment status
+  GET  /api/deployments         on-demand bootc image references
   GET  /api/update/check        cached registry check (stages nothing)
   GET  /api/mutations           mutation policy state and allowlist
   POST /api/login               with the token: sets the login cookie

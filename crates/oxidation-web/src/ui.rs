@@ -194,6 +194,29 @@ mod tests {
     }
 
     #[test]
+    fn deployments_panel_is_on_demand_and_uses_text_content() {
+        let html = page();
+        for needle in [
+            r#"id="load-deployments">Load deployments"#,
+            r#"id="deployment-images" hidden"#,
+            r#"id="deployment-booted""#,
+            r#"id="deployment-staged""#,
+            r#"id="deployment-rollback""#,
+        ] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+        let script = include_str!("index.js");
+        let (_, after_click) = script
+            .split_once(r#"byId("load-deployments").addEventListener("click""#)
+            .expect("deployment click handler");
+        let handler = after_click.split_once("\n});").unwrap().0;
+        assert!(handler.contains(r#"get("/api/deployments")"#));
+        assert!(handler.contains(r#"byId("deployment-" + slot).textContent"#));
+        assert_eq!(script.matches("/api/deployments").count(), 1);
+        assert!(!handler.contains("innerHTML"));
+    }
+
+    #[test]
     fn polish_adds_no_external_urls_or_gradients() {
         let html = page();
         assert!(!html.contains("gradient"));

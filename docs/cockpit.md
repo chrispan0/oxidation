@@ -57,7 +57,7 @@ Host details, health checks, service counts, and local update status render
 with JavaScript disabled. JavaScript adds host refresh, a filterable service
 table, unit details, journal controls, and an explicit update check.
 
-Client-side polish, all read-only and using only the existing endpoints:
+### Read-only dashboard controls
 
 - A unit search box filters the loaded service rows by unit name or
   description (case-insensitive, no extra fetch) on top of the state filter,
@@ -68,6 +68,9 @@ Client-side polish, all read-only and using only the existing endpoints:
   health, and services every 30 seconds, pauses while the tab is hidden, and
   skips a refresh if one is still in flight. Logs and update checks are never
   auto-refreshed.
+- The **Deployments** panel loads booted, staged, and rollback image references
+  through `GET /api/deployments` when you click **Load deployments**. The probe
+  has a three-second timeout and runs outside the auto-refresh cycle.
 
 ```sh
 cargo run -p oxidation-web                 # 127.0.0.1:9091

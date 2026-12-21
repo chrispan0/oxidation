@@ -136,6 +136,19 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 <pre id="update-output" tabindex="0" aria-label="Update check output" hidden></pre>
 </div>
 </section>
+<section class="panel wide" aria-labelledby="deployments-title">
+<h2 id="deployments-title">Deployments</h2>
+<p>Deployment status loads on demand and may take a few seconds.</p>
+<div data-enhance hidden>
+<button type="button" id="load-deployments">Load deployments</button>
+<p id="deployments-note" role="status"></p>
+<dl id="deployment-images" hidden>
+<dt>Booted</dt><dd id="deployment-booted"></dd>
+<dt>Staged</dt><dd id="deployment-staged"></dd>
+<dt>Rollback</dt><dd id="deployment-rollback"></dd>
+</dl>
+</div>
+</section>
 </div>
 <footer>
 <p>@@mutations@@ Token auth applies when configured; TLS is terminated by a reverse proxy.</p>
@@ -146,6 +159,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 <a href="/api/services/oxidation-web.service">Service detail API</a>
 <a href="/api/logs">Logs API</a>
 <a href="/api/update">Update status API</a>
+<a href="/api/deployments">Deployments API</a>
 <a href="/api/update/check">Update check API (contacts registry when needed)</a>
 <a href="/api/mutations">Mutation policy API</a>
 <a href="/healthz">Liveness</a>

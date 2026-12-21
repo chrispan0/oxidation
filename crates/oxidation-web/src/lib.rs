@@ -2,6 +2,7 @@
 //! with opt-in authenticated mutations (see `mutations`).
 
 pub mod auth;
+mod deployments;
 mod http;
 pub mod mutations;
 mod probes;
@@ -9,6 +10,7 @@ mod runner;
 mod ui;
 
 pub use auth::Token;
+pub use deployments::{parse_deployments, Deployments};
 pub use http::{route, serve, serve_with, Response, ServeConfig};
 pub use probes::*;
 pub use ui::render_index;
