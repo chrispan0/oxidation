@@ -80,17 +80,22 @@ fn failed_units() -> Option<usize> {
     })
 }
 
-fn disk_used_percent(output: &str) -> Option<f64> {
-    let (fields, mount) = output.lines().nth(1)?.rsplit_once(char::is_whitespace)?;
-    if mount != "/" {
-        return None;
-    }
-    fields
-        .split_whitespace()
-        .next_back()?
-        .strip_suffix('%')?
-        .parse()
-        .ok()
+fn disk_used_percent(output: &str, mountpoint: &str) -> Option<f64> {
+    // df -P prints one line per filesystem; the mountpoint is the last field.
+    // Only an exact mountpoint match counts, so /var on the root filesystem
+    // (reported as /) does not fake a separate /var metric.
+    output.lines().skip(1).find_map(|line| {
+        let (fields, mount) = line.rsplit_once(char::is_whitespace)?;
+        if mount != mountpoint {
+            return None;
+        }
+        fields
+            .split_whitespace()
+            .next_back()?
+            .strip_suffix('%')?
+            .parse()
+            .ok()
+    })
 }
 
 fn meminfo(info: &str, key: &str) -> Option<u64> {
@@ -188,9 +193,8 @@ fn metrics() -> String {
         }
         _ => f64::NAN,
     };
-    let disk_used = cmd("df", &["-P", "/"])
-        .and_then(|output| disk_used_percent(&output))
-        .unwrap_or(f64::NAN);
+    let df = cmd("df", &["-P", "/", "/var", "/boot"]).unwrap_or_default();
+    let disk_used = disk_used_percent(&df, "/").unwrap_or(f64::NAN);
     let failed = failed_units().map_or_else(|| "NaN".to_owned(), |count| count.to_string());
     let mut output = String::new();
     gauge(
@@ -262,6 +266,18 @@ fn metrics() -> String {
         "Agent build version.",
         &label("version", VERSION),
         1,
+    );
+    optional_gauge(
+        &mut output,
+        "oxidation_disk_var_used_percent",
+        "/var filesystem capacity used as reported by df; absent when /var is not a separate mount.",
+        disk_used_percent(&df, "/var"),
+    );
+    optional_gauge(
+        &mut output,
+        "oxidation_disk_boot_used_percent",
+        "/boot filesystem capacity used as reported by df; absent when /boot is not a separate mount.",
+        disk_used_percent(&df, "/boot"),
     );
     proc_gauges(&mut output, &load, &memory);
     output
@@ -686,6 +702,19 @@ mod tests {
     }
 
     #[test]
+    fn disk_percent_requires_exact_mountpoint_match() {
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n                  /dev/vda 100 30 70 30% /\n                  /dev/vdb 100 55 45 55% /var\n";
+        assert_eq!(disk_used_percent(df, "/"), Some(30.0));
+        assert_eq!(disk_used_percent(df, "/var"), Some(55.0));
+        assert_eq!(disk_used_percent(df, "/boot"), None);
+        assert_eq!(disk_used_percent("", "/"), None);
+        assert_eq!(
+            disk_used_percent("junk\n/dev/vda x y z nope /\n", "/"),
+            None
+        );
+    }
+
+    #[test]
     fn parses_load_averages_and_process_counts_independently() {
         let load = loadavg("0.25 0.50\t1.25 2/123 456\n");
         assert_eq!(load.one, Some(0.25));
@@ -782,14 +811,14 @@ mod tests {
     fn parses_root_filesystem_usage() {
         let header = "Filesystem 1024-blocks Used Available Capacity Mounted on";
         assert_eq!(
-            disk_used_percent(&format!("{header}\n/dev/root volume 100 30 70 30% /")),
+            disk_used_percent(&format!("{header}\n/dev/root volume 100 30 70 30% /"), "/"),
             Some(30.0)
         );
         assert_eq!(
-            disk_used_percent(&format!("{header}\n/dev/root 100 30 70 30% /mnt")),
+            disk_used_percent(&format!("{header}\n/dev/root 100 30 70 30% /mnt"), "/"),
             None
         );
-        assert_eq!(disk_used_percent(header), None);
+        assert_eq!(disk_used_percent(header, "/"), None);
     }
 
     #[test]
