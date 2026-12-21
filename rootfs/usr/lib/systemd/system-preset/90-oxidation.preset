@@ -15,3 +15,6 @@ enable qemu-guest-agent.service
 enable podman.socket
 # Unauthenticated status page: opt-in only, loopback bind.
 disable oxidation-web.service
+# Staged-reboot window timer: opt-in only, and inert unless
+# auto_reboot=true in /etc/oxidation/update.conf (default false).
+disable oxidation-reboot-window.timer

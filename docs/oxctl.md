@@ -63,6 +63,7 @@ reimplement dnf's solver (docs/decisions.md: RPM-native, oxpkg wraps).
 oxpkg status                    host tools, booted/staged/rollback images
 oxpkg update [--dry-run|--apply] [--reboot] [--force]
 oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
+oxpkg reboot-window [--config PATH] [--dry-run|--apply]
 oxpkg search <term> [--refresh] dnf search
 oxpkg info <pkg> [--refresh]    rpm -qi if installed, else dnf info
 oxpkg list [pattern]            installed packages (rpm -qa), sorted
@@ -107,6 +108,45 @@ previews that request. Test hooks `OXPKG_BOOTC_BIN` and
 unprivileged preview/status only; a root process ignores them and
 resolves `bootc`/`systemctl` from `PATH`, so an inherited environment
 cannot select the binary a privileged apply/reboot executes.
+
+### Staged-reboot window (opt-in auto-reboot)
+
+A staged deployment boots on the next reboot, whenever that happens.
+`oxpkg reboot-window` evaluates whether *now* is an acceptable moment
+to reboot into it, using the shared policy in `crates/oxidation-update`.
+Preview is the default; it prints one decision: `disabled`, `defer`
+(with the reason and when the window next opens), `no staged
+deployment`, `unhealthy`, or `would reboot now`.
+
+**Auto-reboot is off by default and takes two explicit opt-ins:**
+`auto_reboot=true` in `/etc/oxidation/update.conf` (shipped with
+`auto_reboot=false`; a missing file means the same) and enabling
+`oxidation-reboot-window.timer` (shipped disabled in the preset; it
+runs `oxpkg reboot-window --apply` as root every 15 minutes). Even
+then a reboot happens only when all of these hold, and every probe
+failure defers instead of rebooting:
+
+- a deployment is actually staged (`bootc status`),
+- local time is inside the window (`window_start`/`window_end`,
+  default 02:00-04:00; may wrap midnight, e.g. 23:00-01:00, and
+  `window_days` are the weekdays the window *starts* on),
+- no operator deferral is active (`defer_until_file` holding a
+  unix-seconds timestamp; deferrals beyond `max_defer_hours`,
+  default 168, are ignored as typos),
+- the health gate passes (`require_healthy=true` by default: no
+  failed systemd units; absent `systemctl` fails closed).
+
+Config parsing is strict: unknown keys and bad values are errors, so a
+typo fails closed. Local time comes from `date` (std has no timezone
+API), so the window follows `/etc/localtime` including DST.
+
+`oxidation-agent` evaluates the same policy and reports it — the
+`staged_reboot` field in `/healthz`, the
+`oxidation_staged_reboot_decision` metric,
+`oxidation-agent --reboot-check`, and a journal line when the decision
+changes (`OX_AGENT_REBOOT_CHECK_SECS`, default 60, 0 disables) — but
+never reboots: its unit is `DynamicUser` + `NoNewPrivileges`, and
+actuation stays with the root timer/`oxpkg --apply` path above.
 
 ### install/remove/upgrade refusal
 
