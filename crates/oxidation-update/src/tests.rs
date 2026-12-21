@@ -1,0 +1,315 @@
+use super::*;
+use std::cell::Cell;
+
+fn reading(weekday: Weekday, hour: u16, minute: u16) -> ClockReading {
+    ClockReading {
+        weekday,
+        minute_of_day: hour * 60 + minute,
+        unix_secs: 1_700_000_000,
+    }
+}
+
+struct FakeProbe(Result<Option<String>, String>);
+impl StagedProbe for FakeProbe {
+    fn staged(&self) -> Result<Option<String>, String> {
+        self.0.clone()
+    }
+}
+
+struct FakeHealth(Result<(), String>);
+impl HealthGate for FakeHealth {
+    fn check(&self) -> Result<(), String> {
+        self.0.clone()
+    }
+}
+
+#[derive(Default)]
+struct FakeRebooter {
+    calls: Cell<u32>,
+}
+impl Rebooter for FakeRebooter {
+    fn reboot(&self) -> Result<(), String> {
+        self.calls.set(self.calls.get() + 1);
+        Ok(())
+    }
+}
+
+fn opted_in() -> Config {
+    Config::parse("auto_reboot=true\n").unwrap()
+}
+
+fn staged() -> FakeProbe {
+    FakeProbe(Ok(Some("example/os:v2".into())))
+}
+
+fn healthy() -> FakeHealth {
+    FakeHealth(Ok(()))
+}
+
+#[test]
+fn default_config_never_auto_reboots() {
+    let config = Config::default();
+    assert!(!config.auto_reboot);
+    // Even staged + in-window + healthy: disabled, and nothing probed
+    // (a failing probe must not change the answer).
+    let decision = evaluate(
+        &config,
+        &FakeClock(reading(Weekday::Tue, 3, 0)),
+        &FakeProbe(Err("bootc exploded".into())),
+        &FakeHealth(Err("sick".into())),
+        None,
+    );
+    assert_eq!(decision, Decision::Disabled);
+    let rebooter = FakeRebooter::default();
+    assert!(act(&decision, true, &rebooter).is_ok());
+    assert_eq!(
+        rebooter.calls.get(),
+        0,
+        "apply must not reboot when disabled"
+    );
+}
+
+#[test]
+fn missing_config_file_is_disabled_default() {
+    let config = Config::load(Path::new("/nonexistent/oxidation/update.conf")).unwrap();
+    assert_eq!(config, Config::default());
+}
+
+#[test]
+fn config_parse_full_and_strict() {
+    let config = Config::parse(
+        "# comment\nauto_reboot = yes\nwindow_start=23:30\nwindow_end=01:15\n\
+         window_days=fri,sat\ndefer_until_file=/run/oxidation/defer-until\n\
+         max_defer_hours=48\nrequire_healthy=false\n",
+    )
+    .unwrap();
+    assert!(config.auto_reboot);
+    assert_eq!(config.window.start_minute, 23 * 60 + 30);
+    assert_eq!(config.window.end_minute, 75);
+    assert!(config.window.days[Weekday::Fri.index()]);
+    assert!(!config.window.days[Weekday::Mon.index()]);
+    assert_eq!(
+        config.defer_until_file.as_deref(),
+        Some(Path::new("/run/oxidation/defer-until"))
+    );
+    assert_eq!(config.max_defer_hours, 48);
+    assert!(!config.require_healthy);
+
+    for bad in [
+        "auto_rebot=true\n",                      // typo'd key
+        "auto_reboot=maybe\n",                    // bad bool
+        "window_start=25:00\n",                   // hour range
+        "window_start=2am\n",                     // not HH:MM
+        "window_days=funday\n",                   // bad day
+        "window_start=02:00\nwindow_end=02:00\n", // empty window
+        "max_defer_hours=-1\n",                   // bad number
+        "just some words\n",                      // no =
+    ] {
+        assert!(Config::parse(bad).is_err(), "should reject {bad:?}");
+    }
+}
+
+#[test]
+fn window_same_day_boundaries() {
+    let window = RebootWindow::default(); // 02:00-04:00 daily
+    assert!(!window.contains(&reading(Weekday::Mon, 1, 59)));
+    assert!(
+        window.contains(&reading(Weekday::Mon, 2, 0)),
+        "start inclusive"
+    );
+    assert!(window.contains(&reading(Weekday::Mon, 3, 59)));
+    assert!(
+        !window.contains(&reading(Weekday::Mon, 4, 0)),
+        "end exclusive"
+    );
+    assert_eq!(window.minutes_until_open(&reading(Weekday::Mon, 1, 30)), 30);
+    assert_eq!(window.minutes_until_open(&reading(Weekday::Mon, 3, 0)), 0);
+    assert_eq!(
+        window.minutes_until_open(&reading(Weekday::Mon, 4, 0)),
+        22 * 60,
+        "next opening is tomorrow 02:00"
+    );
+}
+
+#[test]
+fn window_wraps_midnight_and_days_are_start_days() {
+    let config =
+        Config::parse("auto_reboot=true\nwindow_start=23:00\nwindow_end=01:00\nwindow_days=fri\n")
+            .unwrap();
+    let window = &config.window;
+    assert!(window.contains(&reading(Weekday::Fri, 23, 30)));
+    assert!(
+        window.contains(&reading(Weekday::Sat, 0, 30)),
+        "fri window spills into sat"
+    );
+    assert!(
+        !window.contains(&reading(Weekday::Sat, 23, 30)),
+        "sat is not a start day"
+    );
+    assert!(
+        !window.contains(&reading(Weekday::Fri, 0, 30)),
+        "thu is not a start day"
+    );
+    assert!(
+        !window.contains(&reading(Weekday::Sat, 1, 0)),
+        "end exclusive"
+    );
+    // Sunday noon -> Friday 23:00 is 5d11h away.
+    assert_eq!(
+        window.minutes_until_open(&reading(Weekday::Sun, 12, 0)),
+        5 * 1440 + 11 * 60
+    );
+}
+
+#[test]
+fn evaluate_reboots_only_when_everything_lines_up() {
+    let decision = evaluate(
+        &opted_in(),
+        &FakeClock(reading(Weekday::Wed, 3, 0)),
+        &staged(),
+        &healthy(),
+        None,
+    );
+    assert_eq!(
+        decision,
+        Decision::Reboot {
+            staged: "example/os:v2".into()
+        }
+    );
+    // Preview never reboots; apply does, exactly once.
+    let rebooter = FakeRebooter::default();
+    let preview = act(&decision, false, &rebooter).unwrap();
+    assert!(preview.contains("would reboot"), "{preview}");
+    assert_eq!(rebooter.calls.get(), 0);
+    act(&decision, true, &rebooter).unwrap();
+    assert_eq!(rebooter.calls.get(), 1);
+}
+
+#[test]
+fn evaluate_defers_outside_window_with_next_opening() {
+    let decision = evaluate(
+        &opted_in(),
+        &FakeClock(reading(Weekday::Wed, 12, 0)),
+        &staged(),
+        &healthy(),
+        None,
+    );
+    match decision {
+        Decision::Defer { reason } => {
+            assert!(reason.contains("outside reboot window"), "{reason}");
+            assert!(reason.contains("opens in 840 min"), "{reason}");
+        }
+        other => panic!("expected defer, got {other:?}"),
+    }
+}
+
+#[test]
+fn evaluate_no_staged_and_probe_failure() {
+    let clock = FakeClock(reading(Weekday::Wed, 3, 0));
+    assert_eq!(
+        evaluate(&opted_in(), &clock, &FakeProbe(Ok(None)), &healthy(), None),
+        Decision::NoStagedDeployment
+    );
+    // bootc failure fails closed: defer, never reboot.
+    match evaluate(
+        &opted_in(),
+        &clock,
+        &FakeProbe(Err("bootc status failed".into())),
+        &healthy(),
+        None,
+    ) {
+        Decision::Defer { reason } => assert!(reason.contains("failing closed"), "{reason}"),
+        other => panic!("expected defer, got {other:?}"),
+    }
+}
+
+struct BrokenClock;
+impl Clock for BrokenClock {
+    fn now(&self) -> Result<ClockReading, String> {
+        Err("date missing".into())
+    }
+}
+
+#[test]
+fn evaluate_clock_failure_fails_closed() {
+    match evaluate(&opted_in(), &BrokenClock, &staged(), &healthy(), None) {
+        Decision::Defer { reason } => assert!(reason.contains("clock unavailable"), "{reason}"),
+        other => panic!("expected defer, got {other:?}"),
+    }
+}
+
+#[test]
+fn health_gate_withholds_reboot() {
+    let decision = evaluate(
+        &opted_in(),
+        &FakeClock(reading(Weekday::Wed, 3, 0)),
+        &staged(),
+        &FakeHealth(Err("systemd reports failed units:\nexample.service".into())),
+        None,
+    );
+    assert!(matches!(decision, Decision::Unhealthy { .. }));
+    let rebooter = FakeRebooter::default();
+    assert!(act(&decision, true, &rebooter).is_err());
+    assert_eq!(rebooter.calls.get(), 0);
+
+    // Operator may explicitly waive the gate in config.
+    let config = Config::parse("auto_reboot=true\nrequire_healthy=false\n").unwrap();
+    let decision = evaluate(
+        &config,
+        &FakeClock(reading(Weekday::Wed, 3, 0)),
+        &staged(),
+        &FakeHealth(Err("sick".into())),
+        None,
+    );
+    assert!(matches!(decision, Decision::Reboot { .. }));
+}
+
+#[test]
+fn operator_deferral_and_cap() {
+    let clock = FakeClock(reading(Weekday::Wed, 3, 0));
+    let now = clock.0.unix_secs;
+    // In-window but deferred for an hour: defer.
+    match evaluate(&opted_in(), &clock, &staged(), &healthy(), Some(now + 3600)) {
+        Decision::Defer { reason } => assert!(reason.contains("operator deferral"), "{reason}"),
+        other => panic!("expected defer, got {other:?}"),
+    }
+    // Expired deferral: reboot.
+    assert!(matches!(
+        evaluate(&opted_in(), &clock, &staged(), &healthy(), Some(now - 1)),
+        Decision::Reboot { .. }
+    ));
+    // Absurd far-future deferral (past the 7-day cap): ignored, so a
+    // typo cannot defer forever.
+    assert!(matches!(
+        evaluate(
+            &opted_in(),
+            &clock,
+            &staged(),
+            &healthy(),
+            Some(now + 365 * 24 * 3600)
+        ),
+        Decision::Reboot { .. }
+    ));
+}
+
+#[test]
+fn staged_image_parsing() {
+    assert_eq!(
+        parse_staged_image("● Booted image: example/os:v1\n  Staged image: example/os:v2\n"),
+        Some("example/os:v2".into())
+    );
+    assert_eq!(parse_staged_image("  Staged image: none\n"), None);
+    assert_eq!(parse_staged_image("  Booted image: example/os:v1\n"), None);
+    assert_eq!(parse_staged_image(""), None);
+}
+
+#[test]
+fn date_output_parsing() {
+    let parsed = parse_date_output("3 02 05 1700000000\n").unwrap();
+    assert_eq!(parsed.weekday, Weekday::Wed);
+    assert_eq!(parsed.minute_of_day, 125);
+    assert_eq!(parsed.unix_secs, 1_700_000_000);
+    for bad in ["", "8 02 05 1", "3 24 05 1", "3 02 60 1", "x y z w"] {
+        assert!(parse_date_output(bad).is_err(), "should reject {bad:?}");
+    }
+}

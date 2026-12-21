@@ -601,6 +601,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidation-update"
+version = "0.1.0"
+
+[[package]]
 name = "oxidation-web"
 version = "0.1.0"
 
