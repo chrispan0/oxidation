@@ -874,9 +874,25 @@ fn handle_mutation(
     }
 }
 
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// Decide the response for one parsed request. Split from the socket
 /// code so auth behaviour is unit-testable without a listener.
 fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (Response, bool) {
+    dispatch_at(head, probes, config, now_unix())
+}
+
+fn dispatch_at(
+    head: &RequestHead,
+    probes: &dyn Probes,
+    config: &ServeConfig,
+    now_unix: u64,
+) -> (Response, bool) {
     let path = head.target.split('?').next().unwrap_or("");
     let mutation = if head.method == "POST" {
         mutation_route(path)
@@ -928,7 +944,27 @@ fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (R
     if path == "/healthz" && matches!(head.method.as_str(), "GET" | "HEAD") {
         return (route(&head.method, &head.target, probes), false);
     }
-    let Some(kind) = auth::authorized_kind(token, &head.headers) else {
+    // Login mints a session and therefore requires the token itself
+    // as a bearer credential. A session cookie the browser also
+    // sends (stale, expired, or from a rotated token) is ignored
+    // here so it cannot lock the operator out of signing in again;
+    // a cookie alone can never mint or extend a session.
+    if head.method == "POST" && path == "/api/login" {
+        if !auth::bearer_authorized(token, &head.headers) {
+            return (unauthorized(false), true);
+        }
+        if !head.body.is_empty() {
+            return (Response::error(400, "login/logout take no body"), false);
+        }
+        return (
+            Response {
+                set_cookie: Some(auth::login_cookie(token, config.cookie_secure, now_unix)),
+                ..Response::json(200, r#"{"ok":true}"#.into())
+            },
+            false,
+        );
+    }
+    let Some(kind) = auth::authorized_kind_at(token, &head.headers, now_unix) else {
         // Unauthenticated mutation attempts are audit-logged too
         // (action/unit only, never credentials); the auth-failure
         // delay bounds the rate.
@@ -945,20 +981,17 @@ fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (R
         let browser = head.method == "GET" && matches!(path, "/" | "/index.html");
         return (unauthorized(browser), true);
     };
-    // Login/logout require the token first, so they cannot be driven
-    // cross-site without the secret. Bodies are not accepted.
-    if head.method == "POST" && matches!(path, "/api/login" | "/api/logout") {
+    // Logout requires a valid credential first (bearer or session),
+    // so it cannot be driven cross-site. Bodies are not accepted.
+    // It clears the browser cookie; a copied session value stays
+    // valid until its signed expiry (at most 24h) or token rotation.
+    if head.method == "POST" && path == "/api/logout" {
         if !head.body.is_empty() {
             return (Response::error(400, "login/logout take no body"), false);
         }
-        let cookie = if path == "/api/login" {
-            auth::login_cookie(token, config.cookie_secure)
-        } else {
-            auth::logout_cookie(config.cookie_secure)
-        };
         return (
             Response {
-                set_cookie: Some(cookie),
+                set_cookie: Some(auth::logout_cookie(config.cookie_secure)),
                 ..Response::json(200, r#"{"ok":true}"#.into())
             },
             false,
@@ -1607,6 +1640,44 @@ mod tests {
         assert_eq!(response.code, 401);
         assert!(failed);
         assert!(response.set_cookie.is_none());
+        // The cookie carries a signed session, never the token, and
+        // the server enforces its expiry: replaying it after the
+        // TTL is a 401 even though the client kept the cookie.
+        assert!(!pair.contains("0123456789abcdef0123456789abcdef"));
+        let later = now_unix() + auth::SESSION_TTL_SECS + 1;
+        let (response, failed) = dispatch_at(
+            &head("GET", "/api/status", &[("Cookie", &pair)]),
+            &probes,
+            &config,
+            later,
+        );
+        assert_eq!(response.code, 401);
+        assert!(failed);
+        // A session cookie alone cannot mint a fresh session.
+        let (response, _) = dispatch(
+            &head("POST", "/api/login", &[("Cookie", &pair)]),
+            &probes,
+            &config,
+        );
+        assert_eq!(response.code, 401);
+        assert!(response.set_cookie.is_none());
+        // Re-login with the token succeeds even while the browser
+        // still sends a stale cookie from before a token rotation.
+        let stale = format!("{}=v1.1.{}", auth::COOKIE_NAME, "0".repeat(64));
+        let (response, _) = dispatch(
+            &head(
+                "POST",
+                "/api/login",
+                &[
+                    ("Authorization", "Bearer 0123456789abcdef0123456789abcdef"),
+                    ("Cookie", &stale),
+                ],
+            ),
+            &probes,
+            &config,
+        );
+        assert_eq!(response.code, 200);
+        assert!(response.set_cookie.is_some());
     }
 
     #[test]
@@ -1741,8 +1812,9 @@ mod tests {
         // Cookie auth without Origin is refused (ambient credential).
         let mut head = mutation_head(execute, &[]);
         head.headers.retain(|(name, _)| name != "Authorization");
+        let session = Token::new(TOKEN).unwrap().session_value(now_unix());
         head.headers
-            .push(("Cookie".into(), format!("{}={TOKEN}", auth::COOKIE_NAME)));
+            .push(("Cookie".into(), format!("{}={session}", auth::COOKIE_NAME)));
         assert_eq!(dispatch(&head, &probes, &config).0.code, 403);
         // Non-allowlisted unit.
         let mut head = mutation_head(r#"{"dry_run":true}"#, &[]);
