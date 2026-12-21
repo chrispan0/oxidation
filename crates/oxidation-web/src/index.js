@@ -271,6 +271,27 @@ async function loadLogs() {
   }
 }
 
+byId("load-deployments").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  const note = byId("deployments-note");
+  const images = byId("deployment-images");
+  button.disabled = true;
+  images.hidden = true;
+  note.textContent = "Loading deployments…";
+  try {
+    const data = await get("/api/deployments");
+    for (const slot of ["booted", "staged", "rollback"]) {
+      byId("deployment-" + slot).textContent = data[slot] ?? "None";
+    }
+    images.hidden = false;
+    note.textContent = "Deployments loaded.";
+  } catch (error) {
+    note.textContent = "Unavailable — " + error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 byId("update-check").addEventListener("click", async () => {
   const button = byId("update-check");
   const note = byId("update-note");

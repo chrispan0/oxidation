@@ -277,6 +277,17 @@ pub fn route(method: &str, target: &str, probes: &dyn Probes) -> Response {
             format!(r#"{{{result},"note":{}}}"#, quote(JOURNAL_NOTE))
         }
         "/api/update" => update_json(probes.update()),
+        "/api/deployments" => {
+            let fields = probe(probes.deployments(), |s| {
+                format!(
+                    r#""bootc_booted":true,"booted":{},"staged":{},"rollback":{}"#,
+                    quote(&s.booted),
+                    optional_string(s.staged.as_deref()),
+                    optional_string(s.rollback.as_deref()),
+                )
+            });
+            format!("{{{fields}}}")
+        }
         "/api/update/check" if method == "HEAD" => {
             return Response::json(
                 200,
@@ -1054,13 +1065,14 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Status;
+    use crate::{Deployments, Status};
     use std::cell::Cell;
 
     #[derive(Default)]
     struct Fake {
         offline: bool,
         checks: Cell<usize>,
+        deployment_reads: Cell<usize>,
     }
 
     impl Probes for Fake {
@@ -1116,6 +1128,18 @@ mod tests {
                     )))
                 },
             }
+        }
+
+        fn deployments(&self) -> Probe<Deployments> {
+            self.deployment_reads.set(self.deployment_reads.get() + 1);
+            if self.offline {
+                return Err("<bootc unavailable>".into());
+            }
+            Ok(Deployments {
+                booted: "<image>\"".into(),
+                staged: Some("quay.io/ox/os:next".into()),
+                rollback: None,
+            })
         }
 
         fn update_check(&self) -> UpdateCheck {
@@ -1243,6 +1267,7 @@ mod tests {
         assert!(html.body.contains("&lt;image&gt;"));
         assert!(html.body.contains(">FAIL<"));
         assert_eq!(route("GET", "/healthz", &probes).body, "ok\n");
+        assert_eq!(probes.deployment_reads.get(), 0);
         assert_eq!(probes.checks.get(), 0);
         assert_eq!(route("HEAD", "/api/update/check", &probes).code, 200);
         assert_eq!(probes.checks.get(), 0);
@@ -1251,6 +1276,19 @@ mod tests {
             .body
             .contains(r#""checked_at_unix":400,"cached":false,"update_available":null"#));
         assert_eq!(probes.checks.get(), 1);
+    }
+
+    #[test]
+    fn deployments_route_returns_image_refs_and_booted_flag() {
+        let probes = Fake::default();
+        let response = route("GET", "/api/deployments", &probes);
+        assert_eq!(response.code, 200);
+        assert_eq!(response.content_type, "application/json");
+        assert_eq!(
+            response.body,
+            r#"{"available":true,"bootc_booted":true,"booted":"<image>\"","staged":"quay.io/ox/os:next","rollback":null}"#
+        );
+        assert_eq!(probes.deployment_reads.get(), 1);
     }
 
     #[test]
@@ -1265,6 +1303,7 @@ mod tests {
             "/api/logs",
             "/api/update",
             "/api/update/check",
+            "/api/deployments",
         ] {
             let response = route("GET", target, &probes);
             assert_eq!(response.code, 200);
@@ -1314,6 +1353,7 @@ mod tests {
             "/api/logs",
             "/api/update",
             "/api/update/check",
+            "/api/deployments",
             "/healthz",
             "/unknown",
         ] {
@@ -1351,7 +1391,13 @@ mod tests {
             token: Some(token),
             ..ServeConfig::default()
         };
-        for target in ["/api/status", "/api/logs", "/api/services", "/unknown"] {
+        for target in [
+            "/api/status",
+            "/api/logs",
+            "/api/services",
+            "/api/deployments",
+            "/unknown",
+        ] {
             let (response, failed) = dispatch(&head("GET", target, &[]), &probes, &config);
             assert_eq!(response.code, 401, "{target}");
             assert!(response.challenge);
@@ -1368,8 +1414,12 @@ mod tests {
         let (response, failed) = dispatch(&head("GET", "/healthz", &[]), &probes, &config);
         assert_eq!((response.code, failed), (200, false));
         let auth = [("Authorization", "Bearer 0123456789abcdef0123456789abcdef")];
-        let (response, _) = dispatch(&head("GET", "/api/status", &auth), &probes, &config);
-        assert_eq!(response.code, 200);
+        assert_eq!(probes.deployment_reads.get(), 0);
+        for target in ["/api/status", "/api/deployments"] {
+            let (response, _) = dispatch(&head("GET", target, &auth), &probes, &config);
+            assert_eq!(response.code, 200);
+        }
+        assert_eq!(probes.deployment_reads.get(), 1);
         let (response, _) = dispatch(&head("POST", "/api/status", &auth), &probes, &config);
         assert_eq!(response.code, 405);
         // Wrong token: 401, and the token value never appears in output.

@@ -1,5 +1,5 @@
 use crate::runner::run;
-use crate::{collect_status, read_trim, Status};
+use crate::{collect_status, parse_deployments, read_trim, Deployments, Status};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -10,6 +10,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const LOG_CAP: usize = 256 * 1024;
 const SERVICE_CAP: usize = 500;
 const SUMMARY_CAP: usize = 16 * 1024;
+const BOOTC_STATUS_UNAVAILABLE: &str =
+    "bootc is absent from PATH. Image-mode status is unavailable on this host.";
 const PROPERTIES: &str = "--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,MainPID,ExecMainStatus,ActiveEnterTimestamp,FragmentPath";
 pub(crate) const JOURNAL_NOTE: &str =
     "Journal access depends on the server process user and groups.";
@@ -98,6 +100,9 @@ pub trait Probes {
     fn service_detail(&self, unit: &str) -> Probe<BTreeMap<String, String>>;
     fn logs(&self, options: &LogOptions) -> Probe<Lines>;
     fn update(&self) -> Update;
+    fn deployments(&self) -> Probe<Deployments> {
+        Err("Deployment status is unavailable.".into())
+    }
     fn update_check(&self) -> UpdateCheck;
     fn health_inputs(&self) -> HealthInputs;
 }
@@ -231,13 +236,25 @@ impl Probes for SystemProbes {
                 ))
             })
         } else {
-            Err("bootc is absent from PATH. Image-mode status is unavailable on this host.".into())
+            Err(BOOTC_STATUS_UNAVAILABLE.into())
         };
         Update {
             bootc_present: present,
             ostree_booted: Path::new("/run/ostree-booted").exists(),
             status,
         }
+    }
+
+    fn deployments(&self) -> Probe<Deployments> {
+        if !bootc_present() {
+            return Err(BOOTC_STATUS_UNAVAILABLE.into());
+        }
+        let output = run("bootc", &["status", "--json"], PROBE_TIMEOUT, SUMMARY_CAP)?;
+        if output.truncated {
+            return Err("bootc status JSON exceeded 16 KiB".into());
+        }
+        let text = std::str::from_utf8(&output.bytes).map_err(|_| "bootc status is not UTF-8")?;
+        parse_deployments(text)
     }
 
     fn update_check(&self) -> UpdateCheck {
