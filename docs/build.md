@@ -4,6 +4,24 @@
    Base AlmaLinux 10 bootc pinned by digest, Rust crates built in builder stage.
 2. Disk: `sudo scripts/build-qcow2.sh` -> `output/qcow2/disk.qcow2` via bootc-image-builder.
    Needs rootful podman, privileged builder, roughly 15 GB free.
+
+   Run it from the repo root, with a current image in rootful storage.
+   The relative `scripts/...` path only resolves inside the checkout:
+   on 2026-12-21 the `podman save | sudo podman load` half succeeded
+   from `~`, then `sudo scripts/build-qcow2.sh` failed immediately
+   (no `~/scripts`), so no qcow2 was built. Exact sequence:
+
+   ```sh
+   cd ~/Oxidation
+   scripts/build-image.sh   # refresh localhost/oxidation:dev from main
+   podman save localhost/oxidation:dev | sudo podman load
+   sudo scripts/build-qcow2.sh
+   ls -lh output/qcow2/disk.qcow2
+   scripts/boot-test.sh --check
+   ```
+
+   Do not skip the rebuild: a stale `:dev` tag converts fine and
+   silently boot-tests an old image.
 3. Boot test: `scripts/boot-test.sh`, SSH forwarded to localhost:2222, Cockpit :9090.
 4. VPS: upload qcow2/raw to provider custom image, cloud-init injects user/keys.
    Later: AMI/VHD/GCE/VMDK from same signed digest, cosign + SBOM in CI.
