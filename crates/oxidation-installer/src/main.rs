@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 mod gui;
+mod safety;
 mod tui;
 
 // ---------------------------------------------------------------- model
@@ -37,6 +38,13 @@ pub struct Answers {
     pub dns: Vec<String>,
     pub selinux: String, // enforcing | permissive
     pub secure_boot: bool,
+    // Destructive-install safety pins (see safety.rs / docs/installer-safety.md).
+    pub disk_serial: Option<String>,
+    pub disk_size_bytes: Option<u64>,
+    pub wipe_phrase: Option<String>,
+    pub backup_verified: bool,
+    pub backup_location: Option<String>,
+    pub rollback_plan: Option<String>,
 }
 
 impl Default for Answers {
@@ -59,6 +67,12 @@ impl Default for Answers {
             dns: Vec::new(),
             selinux: "enforcing".into(),
             secure_boot: true,
+            disk_serial: None,
+            disk_size_bytes: None,
+            wipe_phrase: None,
+            backup_verified: false,
+            backup_location: None,
+            rollback_plan: None,
         }
     }
 }
@@ -77,6 +91,16 @@ device = "/dev/vda"
 wipe = true
 efi_size_mib = 512
 boot_size_mib = 1024
+# Safety pins for a destructive install (see docs/installer-safety.md).
+# Both must match the probed disk exactly or the safety check refuses.
+# serial = "WD-12345678"        # from --check / the drive label
+# size_bytes = 68719476736      # exact size in bytes
+#
+# [safety]
+# wipe_phrase = "WIPE /dev/vda SERIAL WD-12345678"
+# backup_verified = true
+# backup_location = "/mnt/backup/vda.img"   # must not be on the target disk
+# rollback_plan = "boot rescue USB and restore the disk image"
 
 [image]
 ref = "ghcr.io/chrispan0/oxidation:0.1.0"
@@ -122,7 +146,7 @@ fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
             section = line[1..line.len() - 1].trim().to_string();
             if !matches!(
                 section.as_str(),
-                "system" | "disk" | "image" | "user" | "network"
+                "system" | "disk" | "image" | "user" | "network" | "safety"
             ) {
                 return Err(format!("line {line_no}: unknown section [{section}]"));
             }
@@ -260,6 +284,23 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
     get_str("disk.device", &mut a.disk, &mut errs);
     get_str("image.ref", &mut a.image, &mut errs);
     get_str("user.name", &mut a.username, &mut errs);
+    for (k, dst) in [
+        ("disk.serial", &mut a.disk_serial),
+        ("safety.wipe_phrase", &mut a.wipe_phrase),
+        ("safety.backup_location", &mut a.backup_location),
+        ("safety.rollback_plan", &mut a.rollback_plan),
+    ] {
+        match map.get(k) {
+            Some(Value::Str(v)) => *dst = Some(v.clone()),
+            Some(_) => errs.push(format!("{k}: expected a quoted string")),
+            None => {}
+        }
+    }
+    match map.get("disk.size_bytes") {
+        Some(Value::Int(n)) if *n > 0 => a.disk_size_bytes = Some(*n as u64),
+        Some(_) => errs.push("disk.size_bytes: expected a positive integer (bytes)".into()),
+        None => {}
+    }
     if let Some(v) = map.get("user.password_hash") {
         match v {
             Value::Str(s) => a.password_hash = Some(s.clone()),
@@ -286,6 +327,7 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
     get_bool("disk.wipe", &mut a.wipe, &mut errs);
     get_bool("network.dhcp", &mut a.dhcp, &mut errs);
     get_bool("system.secure_boot", &mut a.secure_boot, &mut errs);
+    get_bool("safety.backup_verified", &mut a.backup_verified, &mut errs);
     for (k, dst) in [
         ("disk.efi_size_mib", &mut a.efi_size_mib),
         ("disk.boot_size_mib", &mut a.boot_size_mib),
@@ -324,6 +366,12 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
         "network.address",
         "network.gateway",
         "network.dns",
+        "disk.serial",
+        "disk.size_bytes",
+        "safety.wipe_phrase",
+        "safety.backup_verified",
+        "safety.backup_location",
+        "safety.rollback_plan",
     ];
     for k in map.keys() {
         if !KNOWN.contains(&k.as_str()) && !k.ends_with(".password") {
@@ -449,6 +497,35 @@ pub(crate) fn validate_disk(a: &Answers, e: &mut Vec<String>) {
     if !(512..=8192).contains(&a.boot_size_mib) {
         e.push("disk.boot_size_mib: expected 512..=8192".into());
     }
+    if let Some(serial) = &a.disk_serial {
+        if !safety::valid_serial(serial) {
+            e.push(format!(
+                "disk.serial {serial:?}: expected 4..=64 chars of [A-Za-z0-9._-]"
+            ));
+        }
+    }
+    if let Some(size) = a.disk_size_bytes {
+        let minimum = (safety::GPT_HEAD_MIB
+            + a.efi_size_mib
+            + a.boot_size_mib
+            + safety::MIN_ROOT_MIB
+            + safety::GPT_TAIL_MIB)
+            * safety::MIB;
+        if size < minimum {
+            e.push(format!(
+                "disk.size_bytes {size}: below the {minimum} bytes the partition                  plan needs (GPT + EFI + /boot + {} MiB root minimum)",
+                safety::MIN_ROOT_MIB
+            ));
+        }
+    }
+    // Static phrase check: when the serial is pinned, the phrase must
+    // already match it; the safety check re-binds it to the probed disk.
+    if let (Some(phrase), Some(serial)) = (&a.wipe_phrase, &a.disk_serial) {
+        let expected = safety::expected_wipe_phrase(&a.disk, serial);
+        if phrase.trim() != expected {
+            e.push(format!("safety.wipe_phrase: must be exactly {expected:?}"));
+        }
+    }
 }
 
 pub(crate) fn validate_image(a: &Answers, e: &mut Vec<String>) {
@@ -546,6 +623,20 @@ fn warnings(a: &Answers) -> Vec<String> {
     if !a.image.contains("@sha256:") {
         w.push("image.ref pinned by tag only; a digest pin is reproducible".into());
     }
+    if a.wipe && a.disk_serial.is_none() {
+        w.push(
+            "disk.serial not pinned: a destructive install will refuse (see --safety-check)".into(),
+        );
+    }
+    if a.wipe && a.disk_size_bytes.is_none() {
+        w.push(
+            "disk.size_bytes not pinned: a destructive install will refuse (see --safety-check)"
+                .into(),
+        );
+    }
+    if a.wipe && a.wipe_phrase.is_none() {
+        w.push("safety.wipe_phrase missing: wipe = true alone never authorises a wipe".into());
+    }
     if a.password_hash.is_some() && a.ssh_authorized_keys.is_empty() {
         w.push("password-only login; SSH keys are preferred".into());
     }
@@ -591,6 +682,11 @@ pub(crate) fn plan(a: &Answers) -> String {
          5. Enable: sshd, firewalld, cockpit.socket, cloud-init; SELinux relabel on first boot\n\
          6. Reboot into the installed deployment; keep the live media for rescue\n\
          \n\
+         Destructive-install safety gate (run --safety-check; all must pass):\n\
+         \x20  disk identity pinned: serial={} size_bytes={}\n\
+         \x20  wipe phrase: {}  backup verified: {}  rollback plan: {}\n\
+         \x20  system/live-media/mounted/swap disks are refused outright\n\
+         \n\
          Updates afterwards are atomic: `oxctl update-check`, then `bootc upgrade`\n\
          (rollback: `oxctl rollback-list`). Packages are added to the image, not\n\
          installed onto the immutable root - see `oxpkg install` guidance.\n",
@@ -621,6 +717,21 @@ pub(crate) fn plan(a: &Answers) -> String {
             "none"
         },
         net,
+        a.disk_serial.as_deref().unwrap_or("NOT PINNED"),
+        a.disk_size_bytes
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "NOT PINNED".into()),
+        if a.wipe_phrase.is_some() {
+            "set"
+        } else {
+            "MISSING"
+        },
+        a.backup_verified,
+        if a.rollback_plan.is_some() {
+            "set"
+        } else {
+            "MISSING"
+        },
     )
 }
 
@@ -646,6 +757,33 @@ fn to_answer_file(a: &Answers) -> String {
     );
     if let Some(h) = &a.password_hash {
         s += &format!("password_hash = {:?}\n", h);
+    }
+    if a.disk_serial.is_some() || a.disk_size_bytes.is_some() {
+        // Re-open [disk] so the pins round-trip; duplicate sections are
+        // accepted by the parser, duplicate keys are not.
+        s += "\n[disk]\n";
+        if let Some(serial) = &a.disk_serial {
+            s += &format!("serial = {:?}\n", serial);
+        }
+        if let Some(size) = a.disk_size_bytes {
+            s += &format!("size_bytes = {size}\n");
+        }
+    }
+    if a.wipe_phrase.is_some()
+        || a.backup_verified
+        || a.backup_location.is_some()
+        || a.rollback_plan.is_some()
+    {
+        s += &format!("\n[safety]\nbackup_verified = {}\n", a.backup_verified);
+        if let Some(v) = &a.wipe_phrase {
+            s += &format!("wipe_phrase = {:?}\n", v);
+        }
+        if let Some(v) = &a.backup_location {
+            s += &format!("backup_location = {:?}\n", v);
+        }
+        if let Some(v) = &a.rollback_plan {
+            s += &format!("rollback_plan = {:?}\n", v);
+        }
     }
     s += &format!("\n[network]\ndhcp = {}\n", a.dhcp);
     if let Some(v) = &a.address {
@@ -709,8 +847,12 @@ fn disks() -> Vec<String> {
         let gib = sectors as f64 * 512.0 / 1_073_741_824.0;
         let model = read_trim(&format!("/sys/block/{n}/device/model")).unwrap_or_default();
         let removable = read_trim(&format!("/sys/block/{n}/removable")).unwrap_or_default();
+        let serial = read_trim(&format!("/sys/block/{n}/device/serial"))
+            .or_else(|| read_trim(&format!("/sys/block/{n}/wwid")))
+            .unwrap_or_default();
         out.push(format!(
-            "/dev/{n}  {gib:.1} GiB{}{}",
+            "/dev/{n}  {gib:.1} GiB  {} bytes{}{}{}",
+            sectors * 512,
             if model.is_empty() {
                 String::new()
             } else {
@@ -720,6 +862,11 @@ fn disks() -> Vec<String> {
                 "  (removable)"
             } else {
                 ""
+            },
+            if serial.is_empty() {
+                String::new()
+            } else {
+                format!("  serial {serial}")
             }
         ));
     }
@@ -985,7 +1132,14 @@ fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
         keys.push(format!("sshkey --username={} \"{key}\"", a.username));
     }
 
-    let mut output = include_str!("../../../installer/oxidation.ks.in").to_string();
+    // Kickstart clearpart is destructive: stamp the gate requirement
+    // into every rendered file so it travels with the artifact.
+    let mut output = format!(
+        "# SAFETY GATE: run `oxidation-installer --answer-file <answers> --safety-check`\n\
+         # against this disk ({}) before use; clearpart erases it. See docs/installer-safety.md.\n",
+        a.disk
+    );
+    output += include_str!("../../../installer/oxidation.ks.in");
     for (name, value) in [
         ("IMAGE", a.image.as_str()),
         ("HOSTNAME", &a.hostname),
@@ -1044,6 +1198,49 @@ fn kickstart(args: &[String]) -> (String, u8) {
     }
 }
 
+/// Read-only destructive-install gate: probe the answer file's disk
+/// and evaluate every guard in safety.rs. Exit 0 only when all pass;
+/// even then nothing is executed (destructive install unimplemented).
+fn safety_check(args: &[String]) -> (String, u8) {
+    let path = args
+        .iter()
+        .position(|a| a == "--answer-file")
+        .and_then(|i| args.get(i + 1))
+        .filter(|p| !p.starts_with("--"));
+    let Some(path) = path else {
+        return (
+            "usage: oxidation-installer --answer-file FILE --safety-check".into(),
+            2,
+        );
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return (format!("error: cannot read {path}: {e}"), 1),
+    };
+    let answers = match parse_answer_file(&text)
+        .and_then(|map| answers_from(&map).map_err(|errs| errs.join("\n  - ")))
+    {
+        Ok(a) => a,
+        Err(e) => {
+            return (
+                format!("error: {path} is not a valid answer file:\n  - {e}"),
+                2,
+            )
+        }
+    };
+    match safety::probe_disk(&answers.disk) {
+        Ok(identity) => {
+            let report = safety::evaluate(&answers, &identity);
+            let code = if report.ready() { 0 } else { 2 };
+            (report.render(&answers, &identity).trim_end().into(), code)
+        }
+        Err(e) => (
+            format!("safety check FAILED - a destructive install would be refused:\n  - {e}"),
+            2,
+        ),
+    }
+}
+
 const USAGE: &str = "\
 oxidation-installer - answer-file driven, dry-run-first
 
@@ -1052,6 +1249,7 @@ USAGE:
   oxidation-installer --kickstart [--answer-file FILE]
   oxidation-installer --print-example
   oxidation-installer --answer-file FILE [--dry-run | --validate-only]
+  oxidation-installer --answer-file FILE --safety-check
   oxidation-installer --interactive [--output FILE]
   oxidation-installer --tui
   oxidation-installer --tui-frame [disk|network|user|ssh|update|review]
@@ -1086,6 +1284,9 @@ fn run(args: &[String]) -> (String, u8) {
     }
     if has("--check") {
         return (check(), 0);
+    }
+    if has("--safety-check") {
+        return safety_check(args);
     }
     if has("--print-example") {
         return (EXAMPLE.into(), 0);
@@ -1360,5 +1561,58 @@ mod tests {
         assert!(a.wipe && a.dhcp);
         assert!(validate(&a).is_empty(), "{:?}", validate(&a));
         let _ = &mut input;
+    }
+    #[test]
+    fn safety_pins_parse_validate_and_round_trip() {
+        let text = format!(
+            "{EXAMPLE}\n[disk]\nserial = \"WD-12345678\"\nsize_bytes = 68719476736\n\
+             [safety]\nwipe_phrase = \"WIPE /dev/vda SERIAL WD-12345678\"\n\
+             backup_verified = true\nbackup_location = \"/mnt/backup/vda.img\"\n\
+             rollback_plan = \"boot rescue USB and restore the image\"\n"
+        );
+        let a = answers_from(&parse_answer_file(&text).unwrap()).unwrap();
+        assert_eq!(a.disk_serial.as_deref(), Some("WD-12345678"));
+        assert_eq!(a.disk_size_bytes, Some(68_719_476_736));
+        assert!(a.backup_verified);
+        let b = answers_from(&parse_answer_file(&to_answer_file(&a)).unwrap()).unwrap();
+        assert_eq!(a, b);
+        // A phrase bound to a different serial fails static validation.
+        let bad = text.replace("SERIAL WD-12345678", "SERIAL WD-87654321");
+        let errs = answers_from(&parse_answer_file(&bad).unwrap()).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("wipe_phrase")), "{errs:?}");
+        // Undersized pinned disk and malformed serial are rejected.
+        let bad = text.replace("68719476736", "1073741824");
+        assert!(answers_from(&parse_answer_file(&bad).unwrap()).is_err());
+        let bad = text.replace("WD-12345678\"\nsize_bytes", "bad serial!\"\nsize_bytes");
+        assert!(answers_from(&parse_answer_file(&bad).unwrap()).is_err());
+    }
+
+    #[test]
+    fn safety_check_cli_requires_answer_file_and_refuses_absent_disk() {
+        let (msg, code) = run(&["--safety-check".into()]);
+        assert_eq!(code, 2);
+        assert!(msg.contains("usage:"));
+        // Example answers target /dev/vda; whether or not it exists here,
+        // the unpinned example must never pass the gate.
+        let dir = std::env::temp_dir();
+        let path = dir.join("oxidation-installer-safety-test.toml");
+        std::fs::write(&path, EXAMPLE).unwrap();
+        let (msg, code) = run(&[
+            "--answer-file".into(),
+            path.to_string_lossy().into_owned(),
+            "--safety-check".into(),
+        ]);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(code, 2, "{msg}");
+        assert!(msg.contains("FAILED"), "{msg}");
+    }
+
+    #[test]
+    fn plan_shows_safety_gate_state() {
+        let a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
+        let p = plan(&a);
+        assert!(p.contains("safety gate"), "{p}");
+        assert!(p.contains("serial=NOT PINNED"), "{p}");
+        assert!(p.contains("wipe phrase: MISSING"), "{p}");
     }
 }
