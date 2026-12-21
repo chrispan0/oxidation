@@ -93,9 +93,10 @@ unless marked "today".
   attestation. Until then, hosts rely on the base distro's Secure Boot
   chain where the firmware supports it.
 - Boot-test verification of the shipped sshd/firewall/sysctl policy on
-  a real image (config is in the image today; `sshd -T` on a booted
-  Oxidation host is the remaining proof), plus a setuid baseline
-  captured from a built image (see below).
+  a booted host (config is in the image and `sshd -T` was verified
+  inside a built image 2026-12-21; first-boot behaviour — host-key
+  generation, cloud-init, firewalld applying the zone — still needs a
+  booted VM).
 - Reproducible builds: pinned digests, `SOURCE_DATE_EPOCH`, and a
   verification rebuild in CI.
 
@@ -132,20 +133,21 @@ podman run --rm -v "$PWD/scripts:/scripts:ro" --security-opt label=disable local
   bash /scripts/setuid-inventory.sh /
 ```
 
-Measured 2026-12-20 against the then-current `localhost/oxidation:dev`
-image (19 entries): `chage`, `chfn`, `chsh`, `fusermount3`, `gpasswd`,
+Measured 2026-12-20/21 against a locally built image and committed as
+`scripts/setuid-baseline.txt` (21 entries; re-capture it in the same
+commit whenever the package list changes): `chage`, `chfn`, `chsh`, `fusermount3`, `gpasswd`,
 `mount`, `newgrp`, `passwd`, `pkexec`, `su`, `sudo` (4111), `umount`,
 `write` (setgid tty), `polkit-agent-helper-1`, `utempter` (setgid
 utmp), `grub2-set-bootflag`, `mount.nfs`, `pam_timestamp_check`, and
-`unix_chkpwd`, all root-owned. Newer images additionally ship
-Oxidation's self-built `sudo-rs`/`su-rs` at 4755 (docs/rust-tools.md;
-`/usr/bin/sudo` stays the EL10 original until SELinux/PAM promotion
-gates pass). `/sysroot` OSTree objects are pruned by the script: they
+`unix_chkpwd`, plus Oxidation's self-built `sudo-rs`/`su-rs` at 4755
+(docs/rust-tools.md; `/usr/bin/sudo` stays the EL10 original until
+SELinux/PAM promotion gates pass), all root-owned. `/sysroot` OSTree objects are pruned by the script: they
 duplicate the deployed set under per-build hash paths.
-That duplicate setuid surface is a known, tracked risk: the baseline
-check exists so it cannot grow silently. No baseline file is committed
-yet because none has been captured from a built image; do not invent
-one from a workstation scan.
+That duplicate setuid surface is a known, tracked risk: check a built
+image against the committed baseline
+(`bash /scripts/setuid-inventory.sh --baseline /scripts/setuid-baseline.txt /`
+with the scripts directory mounted) so it cannot grow silently. Never
+re-capture the baseline from a workstation scan.
 
 ## Secrets hygiene
 
