@@ -1,10 +1,759 @@
-fn main(){let a:Vec<String>=std::env::args().skip(1).collect();
- match a.first().map(|s|s.as_str()){
-  Some("status")=>{let h=std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-   let u=std::fs::read_to_string("/proc/uptime").unwrap_or_default();
-   println!("host={} uptime={}",h.trim(),u.split_whitespace().next().unwrap_or("?"));}
-  Some("update")=>println!("oxctl update: staged atomic update stub (bootc upgrade + health-check rollback)"),
-  Some("rollback")=>println!("oxctl rollback: bootc rollback stub"),
-  Some("doctor")=>println!("oxctl doctor: SELinux enforcing? SecureBoot/TPM? failed units? AVCs? (stub checks)"),
-  Some("metrics")=>println!("oxctl metrics: observability stub (prometheus/node-exporter style)"),
-  _=>println!("oxctl <status|service|log|update|rollback|doctor|metrics|net|disk|user>")}}
+//! oxctl: Oxidation admin CLI.
+//!
+//! Std-only. Read-only probes by default (status/doctor/update-check/
+//! rollback-list read /proc, /sys and, when present, bootc/systemctl).
+//! The only mutating paths are `update --apply` and `rollback --apply`,
+//! which require root + bootc and say exactly what they run. On a
+//! non-bootc host (dev laptop, container) every probe reports that
+//! plainly instead of faking an atomic-update state.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+// ------------------------------------------------------------- utilities
+
+fn read_trim(p: &str) -> Option<String> {
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+}
+
+fn which(prog: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(prog);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Run a probe with a hard timeout; a hung systemctl/bootc must not hang
+/// oxctl. Returns (success, combined stdout+stderr trimmed).
+fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some((false, format!("{prog} timed out after {timeout:?}")));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&err);
+    }
+    Some((out.status.success(), text.trim().to_string()))
+}
+
+fn probe(prog: &str, args: &[&str]) -> Option<(bool, String)> {
+    which(prog)?;
+    run_probe(prog, args, Duration::from_secs(10))
+}
+
+pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            m.insert(k.trim().to_string(), v.to_string());
+        }
+    }
+    m
+}
+
+fn os_release() -> BTreeMap<String, String> {
+    for p in ["/etc/os-release", "/usr/lib/os-release"] {
+        if let Ok(t) = std::fs::read_to_string(p) {
+            return parse_os_release(&t);
+        }
+    }
+    BTreeMap::new()
+}
+
+pub fn parse_meminfo(text: &str) -> BTreeMap<String, u64> {
+    let mut m = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, rest)) = line.split_once(':') {
+            if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                m.insert(k.trim().to_string(), n);
+            }
+        }
+    }
+    m
+}
+
+pub fn fmt_uptime(secs: u64) -> String {
+    let (d, h, m) = (secs / 86400, (secs % 86400) / 3600, (secs % 3600) / 60);
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// Is /usr (or /) mounted read-only? The immutable-rootfs signal.
+pub fn mount_readonly(mounts: &str, target: &str) -> Option<bool> {
+    // Longest matching mountpoint wins (e.g. /usr over /).
+    let mut best: Option<(usize, bool)> = None;
+    for line in mounts.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let mp = f[1].replace("\\040", " ");
+        if target == mp || target.starts_with(&format!("{}/", mp.trim_end_matches('/'))) {
+            let ro = f[3].split(',').any(|o| o == "ro");
+            if best.is_none_or(|(len, _)| mp.len() >= len) {
+                best = Some((mp.len(), ro));
+            }
+        }
+    }
+    best.map(|(_, ro)| ro)
+}
+
+fn is_ostree_booted() -> bool {
+    Path::new("/run/ostree-booted").exists()
+}
+
+fn bootc_status() -> Option<(bool, String)> {
+    probe("bootc", &["status"])
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn euid_root() -> bool {
+    // /proc/self/status Uid: real effective saved fs
+    read_trim("/proc/self/status")
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2).map(str::to_string))
+        })
+        .is_some_and(|u| u == "0")
+}
+
+// ---------------------------------------------------------------- status
+
+struct Status {
+    hostname: String,
+    os: String,
+    os_id: String,
+    kernel: String,
+    arch: String,
+    uptime_secs: u64,
+    load: String,
+    mem_total_kib: u64,
+    mem_avail_kib: u64,
+    usr_readonly: Option<bool>,
+    ostree_booted: bool,
+    bootc_present: bool,
+    bootc_summary: Option<String>,
+}
+
+fn collect_status() -> Status {
+    let osr = os_release();
+    let mem = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let bootc = bootc_status();
+    Status {
+        hostname: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "?".into()),
+        os: osr.get("PRETTY_NAME").cloned().unwrap_or_else(|| "unknown".into()),
+        os_id: osr.get("ID").cloned().unwrap_or_else(|| "unknown".into()),
+        kernel: read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "?".into()),
+        arch: std::env::consts::ARCH.to_string(),
+        uptime_secs: read_trim("/proc/uptime")
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .unwrap_or(0.0) as u64,
+        load: read_trim("/proc/loadavg")
+            .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|| "?".into()),
+        mem_total_kib: *mem.get("MemTotal").unwrap_or(&0),
+        mem_avail_kib: *mem.get("MemAvailable").unwrap_or(&0),
+        usr_readonly: mount_readonly(&mounts, "/usr"),
+        ostree_booted: is_ostree_booted(),
+        bootc_present: which("bootc").is_some(),
+        bootc_summary: bootc.map(|(ok, text)| {
+            if ok {
+                // First non-empty lines only; full output is `bootc status`.
+                text.lines().filter(|l| !l.trim().is_empty()).take(6).collect::<Vec<_>>().join("\n")
+            } else {
+                format!("bootc status failed: {}", text.lines().next().unwrap_or(""))
+            }
+        }),
+    }
+}
+
+fn status(json: bool) -> (String, u8) {
+    let s = collect_status();
+    if json {
+        return (
+            format!(
+                "{{\"hostname\":\"{}\",\"os\":\"{}\",\"os_id\":\"{}\",\"kernel\":\"{}\",\"arch\":\"{}\",\"uptime_secs\":{},\"load\":\"{}\",\"mem_total_kib\":{},\"mem_available_kib\":{},\"usr_readonly\":{},\"ostree_booted\":{},\"bootc_present\":{}}}",
+                json_escape(&s.hostname), json_escape(&s.os), json_escape(&s.os_id),
+                json_escape(&s.kernel), s.arch, s.uptime_secs, json_escape(&s.load),
+                s.mem_total_kib, s.mem_avail_kib,
+                s.usr_readonly.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+                s.ostree_booted, s.bootc_present
+            ),
+            0,
+        );
+    }
+    let mut out = format!(
+        "host:      {}\nos:        {} (ID={})\nkernel:    {} ({})\nuptime:    {}  load: {}\nmemory:    {:.1} GiB available / {:.1} GiB total\n/usr:      {}\nostree:    {}\nbootc:     {}",
+        s.hostname, s.os, s.os_id, s.kernel, s.arch,
+        fmt_uptime(s.uptime_secs), s.load,
+        s.mem_avail_kib as f64 / 1_048_576.0, s.mem_total_kib as f64 / 1_048_576.0,
+        match s.usr_readonly { Some(true) => "read-only (immutable)", Some(false) => "read-write", None => "unknown" },
+        if s.ostree_booted { "booted deployment" } else { "not an OSTree-booted system" },
+        if s.bootc_present { "present" } else { "not found (not an image-mode host?)" },
+    );
+    if let Some(b) = &s.bootc_summary {
+        out += &format!("\nbootc status:\n{}", indent(b));
+    }
+    (out, 0)
+}
+
+fn indent(s: &str) -> String {
+    s.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
+}
+
+// ---------------------------------------------------------------- doctor
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+enum Level {
+    Pass,
+    Warn,
+    Fail,
+    Unknown,
+}
+impl Level {
+    fn tag(self) -> &'static str {
+        match self {
+            Level::Pass => "PASS",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+            Level::Unknown => "????",
+        }
+    }
+}
+
+struct Check {
+    name: &'static str,
+    level: Level,
+    detail: String,
+}
+
+fn secure_boot_state() -> &'static str {
+    let Ok(rd) = std::fs::read_dir("/sys/firmware/efi/efivars") else {
+        return "unknown";
+    };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with("SecureBoot-") {
+            return match std::fs::read(e.path()) {
+                Ok(b) if b.len() >= 5 => if b[4] == 1 { "enabled" } else { "disabled" },
+                _ => "unknown",
+            };
+        }
+    }
+    "unknown"
+}
+
+pub fn parse_df_root(text: &str) -> Option<u32> {
+    // df -P / : header + one line, Use% is field 5 (e.g. "74%").
+    text.lines().nth(1)?.split_whitespace().nth(4)?.trim_end_matches('%').parse().ok()
+}
+
+fn doctor_checks() -> Vec<Check> {
+    let mut c: Vec<Check> = Vec::new();
+    let mut push = |name, level, detail: String| c.push(Check { name, level, detail });
+
+    let osr = os_release();
+    let id = osr.get("ID").cloned().unwrap_or_default();
+    push(
+        "os-release",
+        if id == "oxidation" { Level::Pass } else { Level::Warn },
+        format!("ID={} PRETTY_NAME={:?}", if id.is_empty() { "?" } else { &id },
+            osr.get("PRETTY_NAME").map(String::as_str).unwrap_or("?")),
+    );
+
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    match mount_readonly(&mounts, "/usr") {
+        Some(true) => push("immutable /usr", Level::Pass, "/usr mounted read-only".into()),
+        Some(false) => push("immutable /usr", Level::Warn,
+            "/usr is read-write (dev host or mutable install; image-mode expects ro)".into()),
+        None => push("immutable /usr", Level::Unknown, "no /usr mount found".into()),
+    }
+
+    if which("bootc").is_some() {
+        match bootc_status() {
+            Some((true, _)) => push("bootc", Level::Pass, "bootc status ok".into()),
+            Some((false, t)) => push("bootc", Level::Fail,
+                format!("bootc status failed: {}", t.lines().next().unwrap_or(""))),
+            None => push("bootc", Level::Unknown, "bootc present but probe failed".into()),
+        }
+    } else {
+        push("bootc", Level::Warn,
+            "bootc not found: atomic update/rollback unavailable on this host".into());
+    }
+    push("ostree-booted",
+        if is_ostree_booted() { Level::Pass } else { Level::Warn },
+        if is_ostree_booted() { "/run/ostree-booted present".into() }
+        else { "not booted from an OSTree deployment".into() });
+
+    // SELinux: live enforce flag beats config file.
+    match read_trim("/sys/fs/selinux/enforce") {
+        Some(v) if v == "1" => push("selinux", Level::Pass, "enforcing".into()),
+        Some(v) if v == "0" => push("selinux", Level::Warn, "permissive (Oxidation default: enforcing)".into()),
+        _ => {
+            let cfg = read_trim("/etc/selinux/config").unwrap_or_default();
+            let mode = cfg.lines().find(|l| l.starts_with("SELINUX="))
+                .map(|l| l.trim_start_matches("SELINUX=").to_string());
+            match mode.as_deref() {
+                Some("enforcing") => push("selinux", Level::Warn,
+                    "config says enforcing but no live /sys/fs/selinux (container?)".into()),
+                Some(m) => push("selinux", Level::Warn, format!("config SELINUX={m}, not live")),
+                None => push("selinux", Level::Unknown, "no SELinux state found".into()),
+            }
+        }
+    }
+
+    push("secure-boot",
+        match secure_boot_state() {
+            "enabled" => Level::Pass,
+            "disabled" => Level::Warn,
+            _ => Level::Unknown,
+        },
+        format!("Secure Boot {}", secure_boot_state()));
+    let tpm = ["/dev/tpmrm0", "/dev/tpm0"].iter().any(|p| Path::new(p).exists());
+    push("tpm", if tpm { Level::Pass } else { Level::Warn },
+        if tpm { "TPM device present".into() } else { "no /dev/tpm* found".into() });
+
+    match probe("systemctl", &["--failed", "--no-legend", "--plain"]) {
+        Some((_, t)) if t.trim().is_empty() => {
+            push("failed-units", Level::Pass, "no failed systemd units".into())
+        }
+        Some((_, t)) => push("failed-units", Level::Fail,
+            format!("{} failed unit(s): {}", t.lines().count(),
+                t.lines().next().unwrap_or("").trim())),
+        None => push("failed-units", Level::Unknown, "systemctl not available".into()),
+    }
+    for unit in ["sshd", "firewalld"] {
+        match probe("systemctl", &["is-active", unit]) {
+            Some((true, _)) => push(if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Pass, format!("{unit} active")),
+            Some((false, t)) => push(if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Warn, format!("{unit} {}", t.lines().next().unwrap_or("not active"))),
+            None => push(if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Unknown, "systemctl not available".into()),
+        }
+    }
+
+    match probe("df", &["-P", "/"]) {
+        Some((true, t)) => match parse_df_root(&t) {
+            Some(p) if p >= 95 => push("root-disk", Level::Fail, format!("/ is {p}% full")),
+            Some(p) if p >= 85 => push("root-disk", Level::Warn, format!("/ is {p}% full")),
+            Some(p) => push("root-disk", Level::Pass, format!("/ is {p}% full")),
+            None => push("root-disk", Level::Unknown, "could not parse df output".into()),
+        },
+        _ => push("root-disk", Level::Unknown, "df not available".into()),
+    }
+
+    let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let dns = resolv.lines().filter(|l| l.trim_start().starts_with("nameserver")).count();
+    push("dns", if dns > 0 { Level::Pass } else { Level::Warn },
+        format!("{dns} nameserver(s) in /etc/resolv.conf"));
+
+    // Default route: /proc/net/route destination 00000000.
+    let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let has_default = routes.lines().skip(1).any(|l| {
+        l.split_whitespace().nth(1).is_some_and(|d| d == "00000000")
+    });
+    push("default-route", if has_default { Level::Pass } else { Level::Warn },
+        if has_default { "IPv4 default route present".into() }
+        else { "no IPv4 default route in /proc/net/route".into() });
+
+    match probe("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]) {
+        Some((true, t)) if t.trim() == "yes" => {
+            push("time-sync", Level::Pass, "NTP synchronized".into())
+        }
+        Some((true, _)) => push("time-sync", Level::Warn, "NTP not synchronized".into()),
+        _ => push("time-sync", Level::Unknown, "timedatectl unavailable".into()),
+    }
+    c
+}
+
+fn doctor(json: bool) -> (String, u8) {
+    let checks = doctor_checks();
+    let fails = checks.iter().filter(|c| c.level == Level::Fail).count();
+    let warns = checks.iter().filter(|c| c.level == Level::Warn).count();
+    if json {
+        let items: Vec<String> = checks
+            .iter()
+            .map(|c| format!(
+                "{{\"check\":\"{}\",\"level\":\"{}\",\"detail\":\"{}\"}}",
+                c.name, c.level.tag(), json_escape(&c.detail)
+            ))
+            .collect();
+        return (format!("{{\"fails\":{fails},\"warns\":{warns},\"checks\":[{}]}}", items.join(",")), u8::from(fails > 0));
+    }
+    let mut out = String::from("oxctl doctor\n");
+    for c in &checks {
+        out += &format!("[{}] {:<14} {}\n", c.level.tag(), c.name, c.detail);
+    }
+    out += &format!("summary: {fails} fail, {warns} warn, {} pass",
+        checks.iter().filter(|c| c.level == Level::Pass).count());
+    (out, u8::from(fails > 0))
+}
+
+// ------------------------------------------------- update / rollback
+
+fn update_check() -> (String, u8) {
+    if which("bootc").is_none() {
+        return (
+            "update-check: bootc not found on this host, so there is no staged\n\
+             atomic update to check. On an Oxidation (image-mode) host this runs\n\
+             `bootc upgrade --check` against the booted image's registry.\n\
+             (oxpkg search/info still work read-only via dnf/rpm.)"
+                .into(),
+            1,
+        );
+    }
+    match run_probe("bootc", &["upgrade", "--check"], Duration::from_secs(120)) {
+        Some((true, t)) => (format!("update-check (bootc upgrade --check):\n{}", if t.is_empty() { "  no update available".into() } else { indent(&t) }), 0),
+        Some((false, t)) => (format!("update-check failed (bootc upgrade --check):\n{}", indent(&t)), 1),
+        None => ("update-check: could not run bootc".into(), 1),
+    }
+}
+
+fn update_apply() -> (String, u8) {
+    if which("bootc").is_none() {
+        return ("update --apply: bootc not found; nothing to apply on this host".into(), 1);
+    }
+    if !euid_root() {
+        return ("update --apply: needs root (re-run with sudo); staged update not started".into(), 1);
+    }
+    println!("running: bootc upgrade   (stages the new deployment; reboot to apply)");
+    match run_probe("bootc", &["upgrade"], Duration::from_secs(1800)) {
+        Some((true, t)) => (format!("{}\nstaged. Reboot to apply; `oxctl rollback-list` shows the fallback.", indent(&t)), 0),
+        Some((false, t)) => (format!("bootc upgrade failed:\n{}", indent(&t)), 1),
+        None => ("could not run bootc upgrade".into(), 1),
+    }
+}
+
+/// Extract image refs from `bootc status` text (booted/staged/rollback).
+pub fn bootc_image_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("booted image") || low.contains("staged image")
+                || low.contains("rollback image") || low.starts_with("image:")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn rollback_list() -> (String, u8) {
+    if which("bootc").is_some() {
+        return match bootc_status() {
+            Some((true, t)) => {
+                let lines = bootc_image_lines(&t);
+                if lines.is_empty() {
+                    (format!("rollback-list (bootc status):\n{}", indent(&t)), 0)
+                } else {
+                    (format!("deployments (bootc status):\n{}\nrollback with: sudo oxctl rollback --apply", indent(&lines.join("\n"))), 0)
+                }
+            }
+            Some((false, t)) => (format!("rollback-list: bootc status failed:\n{}", indent(&t)), 1),
+            None => ("rollback-list: could not run bootc".into(), 1),
+        };
+    }
+    if which("ostree").is_some() {
+        return match probe("ostree", &["admin", "status"]) {
+            Some((true, t)) => (format!("deployments (ostree admin status):\n{}", indent(&t)), 0),
+            Some((false, t)) => (format!("rollback-list: ostree admin status failed:\n{}", indent(&t)), 1),
+            None => ("rollback-list: could not run ostree".into(), 1),
+        };
+    }
+    (
+        "rollback-list: neither bootc nor ostree found on this host; there are\n\
+         no atomic deployments to roll back to here."
+            .into(),
+        1,
+    )
+}
+
+fn rollback_apply() -> (String, u8) {
+    if which("bootc").is_none() {
+        return ("rollback --apply: bootc not found on this host".into(), 1);
+    }
+    if !euid_root() {
+        return ("rollback --apply: needs root (re-run with sudo)".into(), 1);
+    }
+    println!("running: bootc rollback   (previous deployment becomes the boot default)");
+    match run_probe("bootc", &["rollback"], Duration::from_secs(300)) {
+        Some((true, t)) => (format!("{}\nreboot to boot the rolled-back deployment.", indent(&t)), 0),
+        Some((false, t)) => (format!("bootc rollback failed:\n{}", indent(&t)), 1),
+        None => ("could not run bootc rollback".into(), 1),
+    }
+}
+
+// ------------------------------------------------------- other read-only
+
+fn metrics() -> (String, u8) {
+    let s = collect_status();
+    let cpu = read_trim("/proc/stat").unwrap_or_default();
+    let cpu_line = cpu.lines().next().unwrap_or("").to_string();
+    (
+        format!(
+            "# oxctl metrics (text exposition, node-exporter style names)\n\
+             oxidation_uptime_seconds {}\n\
+             oxidation_load1 {}\n\
+             oxidation_memory_total_bytes {}\n\
+             oxidation_memory_available_bytes {}\n\
+             # {cpu_line}",
+            s.uptime_secs,
+            s.load.split_whitespace().next().unwrap_or("0"),
+            s.mem_total_kib * 1024,
+            s.mem_avail_kib * 1024,
+        ),
+        0,
+    )
+}
+
+fn disk() -> (String, u8) {
+    let mut out = String::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/block") {
+        let mut names: Vec<String> = rd.flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with("loop") && !n.starts_with("ram") && !n.starts_with("zram"))
+            .collect();
+        names.sort();
+        for n in names {
+            let sectors: u64 = read_trim(&format!("/sys/block/{n}/size"))
+                .and_then(|v| v.parse().ok()).unwrap_or(0);
+            out += &format!("/dev/{n}  {:.1} GiB\n", sectors as f64 * 512.0 / 1_073_741_824.0);
+        }
+    }
+    if let Some((true, t)) = probe("df", &["-hP", "/", "/var", "/boot"]) {
+        out += &format!("\n{t}");
+    }
+    (out.trim_end().into(), 0)
+}
+
+fn net() -> (String, u8) {
+    let mut out = String::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+        let mut names: Vec<String> = rd.flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        for n in names {
+            let state = read_trim(&format!("/sys/class/net/{n}/operstate")).unwrap_or_default();
+            let mac = read_trim(&format!("/sys/class/net/{n}/address")).unwrap_or_default();
+            out += &format!("{n:<12} {state:<8} {mac}\n");
+        }
+    }
+    let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let has_default = routes.lines().skip(1)
+        .any(|l| l.split_whitespace().nth(1).is_some_and(|d| d == "00000000"));
+    out += &format!("default route: {}", if has_default { "present" } else { "none (IPv4)" });
+    (out, 0)
+}
+
+fn users() -> (String, u8) {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let mut out = String::new();
+    for line in passwd.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 7 {
+            if let Ok(uid) = f[2].parse::<u32>() {
+                if uid == 0 || (1000..60000).contains(&uid) {
+                    out += &format!("{:<16} uid={:<6} home={} shell={}\n", f[0], uid, f[5], f[6]);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out = "no human users found in /etc/passwd".into();
+    }
+    (out.trim_end().into(), 0)
+}
+
+fn service(args: &[String]) -> (String, u8) {
+    let Some(unit) = args.first() else {
+        return ("usage: oxctl service <unit>".into(), 2);
+    };
+    if unit.starts_with('-') {
+        return ("usage: oxctl service <unit>".into(), 2);
+    }
+    match probe("systemctl", &["status", unit, "--no-pager", "-n", "20"]) {
+        Some((ok, t)) => (t, u8::from(!ok)),
+        None => ("systemctl not available on this host".into(), 1),
+    }
+}
+
+fn log(args: &[String]) -> (String, u8) {
+    let unit = args.first().filter(|u| !u.starts_with('-'));
+    let mut a = vec!["--no-pager", "-n", "50"];
+    if let Some(u) = unit {
+        a.push("-u");
+        a.push(u.as_str());
+    }
+    match probe("journalctl", &a) {
+        Some((ok, t)) => (t, u8::from(!ok)),
+        None => ("journalctl not available on this host".into(), 1),
+    }
+}
+
+// ------------------------------------------------------------------ main
+
+const USAGE: &str = "\
+oxctl - Oxidation admin CLI (read-only unless --apply)
+
+USAGE:
+  oxctl status [--json]        host/OS/kernel/uptime/memory/bootc summary
+  oxctl doctor [--json]        health checks; exit 1 if any FAIL
+  oxctl update-check           bootc upgrade --check (image-mode hosts)
+  oxctl update [--apply]       check, or stage the update (root + bootc)
+  oxctl rollback-list          booted/staged/rollback deployments
+  oxctl rollback [--apply]     list, or roll back (root + bootc)
+  oxctl service <unit>         systemctl status
+  oxctl log [unit]             journalctl, last 50 lines
+  oxctl metrics                text metrics from /proc
+  oxctl disk | net | user      block devices / interfaces / human users
+See docs/oxctl.md.";
+
+fn run(args: &[String]) -> (String, u8) {
+    let json = args.iter().any(|a| a == "--json");
+    let apply = args.iter().any(|a| a == "--apply");
+    let rest: Vec<String> = args.iter().skip(1)
+        .filter(|a| !matches!(a.as_str(), "--json" | "--apply"))
+        .cloned().collect();
+    match args.first().map(String::as_str) {
+        Some("status") => status(json),
+        Some("doctor") => doctor(json),
+        Some("update-check") => update_check(),
+        Some("update") => if apply { update_apply() } else { update_check() },
+        Some("rollback-list") => rollback_list(),
+        Some("rollback") => if apply { rollback_apply() } else { rollback_list() },
+        Some("service") => service(&rest),
+        Some("log") => log(&rest),
+        Some("metrics") => metrics(),
+        Some("disk") => disk(),
+        Some("net") => net(),
+        Some("user") => users(),
+        Some("--help" | "-h" | "help") | None => (USAGE.into(), 0),
+        Some(other) => (format!("oxctl: unknown command {other:?}\n\n{USAGE}"), 2),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (out, code) = run(&args);
+    if code == 0 {
+        println!("{out}");
+    } else {
+        eprintln!("{out}");
+    }
+    ExitCode::from(code)
+}
+
+// ----------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_release_and_meminfo_parse() {
+        let m = parse_os_release("NAME=\"Oxidation OS\"\nID=oxidation\n# comment\nBADLINE\n");
+        assert_eq!(m["ID"], "oxidation");
+        assert_eq!(m["NAME"], "Oxidation OS");
+        let mem = parse_meminfo("MemTotal:       16384 kB\nMemAvailable:    8192 kB\n");
+        assert_eq!(mem["MemTotal"], 16384);
+    }
+
+    #[test]
+    fn uptime_format() {
+        assert_eq!(fmt_uptime(90), "1m");
+        assert_eq!(fmt_uptime(3661), "1h 1m");
+        assert_eq!(fmt_uptime(90061), "1d 1h 1m");
+    }
+
+    #[test]
+    fn mount_readonly_longest_match_wins() {
+        let mounts = "/dev/vda3 / xfs rw,relatime 0 0\n\
+                      /dev/vda3 /usr xfs ro,relatime 0 0\n\
+                      tmpfs /run tmpfs rw,nosuid 0 0\n";
+        assert_eq!(mount_readonly(mounts, "/usr"), Some(true));
+        assert_eq!(mount_readonly(mounts, "/etc"), Some(false));
+        assert_eq!(mount_readonly("", "/usr"), None);
+    }
+
+    #[test]
+    fn df_parse() {
+        let t = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/vda3 100 74 26 74% /\n";
+        assert_eq!(parse_df_root(t), Some(74));
+        assert_eq!(parse_df_root("garbage"), None);
+    }
+
+    #[test]
+    fn bootc_lines_extracted() {
+        let t = "● Booted image: ghcr.io/x/y:1\n  Staged image: ghcr.io/x/y:2\n  Rollback image: ghcr.io/x/y:0\nrandom\n";
+        let lines = bootc_image_lines(t);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("ghcr.io/x/y:1"));
+    }
+
+    #[test]
+    fn json_escapes() {
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn status_and_doctor_run_on_this_host() {
+        // Smoke: real probes must not panic and must produce output.
+        let (out, code) = status(false);
+        assert_eq!(code, 0);
+        assert!(out.contains("host:"), "{out}");
+        let (out, _) = doctor(true);
+        assert!(out.starts_with("{\"fails\":"), "{out}");
+    }
+}
