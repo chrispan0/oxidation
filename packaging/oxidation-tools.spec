@@ -1,30 +1,5 @@
-# Oxidation admin tools: oxctl + oxpkg.
-#
-# One source package, two binary subpackages, plus an "oxidation-tools"
-# metapackage that pulls in both. Both crates are std-only Rust with no
-# crates.io dependencies (oxpkg path-depends on the also-std-only
-# oxidation-update crate), so the build is fully offline and no
-# vendoring tarball is needed. Caveat: the workspace Cargo.lock also
-# pins the optional russh tree for crates/oxidation-ssh, and cargo
-# resolves the whole workspace even for -p oxctl, so a plain
-# --offline --locked build fails in a clean chroot (verified locally:
-# "no matching package named russh found"). %%prep therefore prunes
-# the workspace to the three crates actually built and drops the
-# lockfile; with zero external deps the regenerated lock is trivial.
-# If an external dependency is ever added to these crates, this
-# stops being true: vendor
-# it (cargo vendor) and add the vendor tree as Source1 before relying
-# on COPR/mock builds, which have no network.
-#
-# Target: AlmaLinux 10 / RHEL-compatible (the Oxidation base) and
-# Fedora via COPR. See docs/packaging.md for build/COPR procedure and
-# for what is and is not verified.
-#
-# FIXME(license): the repo declares "MIT OR Apache-2.0" in Cargo.toml
-# but ships no LICENSE file yet, so there is no %%license line below.
-# rpmlint will (correctly) warn until LICENSE-MIT/LICENSE-APACHE land
-# at the repo root; add "%%license LICENSE-MIT LICENSE-APACHE" to each
-# %%files section then. Do not fake a license file in packaging/.
+# Cargo.toml declares MIT OR Apache-2.0. Upstream ships no license text,
+# so the file lists omit %%license entries.
 
 # The workspace release profile sets strip=true, so there is no usable
 # debuginfo to split out; asking rpmbuild for a -debuginfo package
@@ -37,17 +12,14 @@ Release:        1%{?dist}
 Summary:        Oxidation OS admin tools (oxctl and oxpkg)
 License:        MIT OR Apache-2.0
 URL:            https://github.com/chrispan0/oxidation
-# Requires a v%%{version} tag on GitHub. Until that tag exists, build
-# from a local git-archive tarball instead (docs/packaging.md).
-Source0:        %{url}/archive/refs/tags/v%{version}/oxidation-%{version}.tar.gz
+# See docs/packaging.md for snapshot builds before the release tag exists.
+Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/oxidation-%{version}.tar.gz
 
-# Fedora: cargo pulls in rust. EL10: verify the provider in your
-# chroot (dnf provides '*/cargo'); RHEL-family rust may come from a
-# rust-toolset module/stream rather than a plain cargo package, in
-# which case adjust here or enable the stream in the COPR chroot.
-# gcc is the linker driver rustc shells out to.
+# Confirm cargo and rust are available in the target EL10 repositories.
+# RHEL 10 documents rust-toolset as the toolchain installation package.
 BuildRequires:  cargo
 BuildRequires:  gcc
+BuildRequires:  rust
 
 # Metapackage: installing oxidation-tools gets both tools.
 Requires:       oxctl = %{version}-%{release}
@@ -87,17 +59,14 @@ does not reimplement dnf's solver.
 
 %prep
 %autosetup -n oxidation-%{version}
-# Prune the workspace to the crates this package builds (see header:
-# the full workspace lockfile drags in oxidation-ssh optional russh
-# tree, which breaks offline chroot builds).
-sed -i "s|^members=.*|members=[\"crates/oxctl\",\"crates/oxpkg\",\"crates/oxidation-update\"]|" Cargo.toml
-grep -q "crates/oxidation-update" Cargo.toml
-rm -f Cargo.lock
+# Cargo resolves every workspace member, even when -p limits compilation.
+# Keep the two CLI crates and the local path dependency of oxpkg.
+sed -i -E '/^[[:space:]]*members[[:space:]]*=/c\members = ["crates/oxctl", "crates/oxpkg", "crates/oxidation-update"]' Cargo.toml
 
 %build
 export CARGO_HOME="$PWD/.cargo-home"
-export CARGO_NET_OFFLINE=true
-cargo build --release --offline -p oxctl -p oxpkg
+cargo generate-lockfile --offline
+cargo build --release --offline --locked -p oxctl -p oxpkg
 
 %install
 install -D -m 0755 target/release/oxctl %{buildroot}%{_bindir}/oxctl
@@ -105,11 +74,10 @@ install -D -m 0755 target/release/oxpkg %{buildroot}%{_bindir}/oxpkg
 
 %check
 export CARGO_HOME="$PWD/.cargo-home"
-export CARGO_NET_OFFLINE=true
-cargo test --release --offline -p oxctl -p oxpkg
+cargo test --release --offline --locked -p oxctl -p oxpkg
 
 %files
-%doc README.md packaging/README.md
+%doc README.md docs/packaging.md
 
 %files -n oxctl
 %{_bindir}/oxctl
