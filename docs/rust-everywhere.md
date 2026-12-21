@@ -17,7 +17,7 @@ GNU coreutils/sudo remain as fallback until parity tests pass (SELinux contexts,
 scriptlets, POSIX edge cases). Default PATH prefers Rust tools.
 
 ## Layer 3 — system services (roadmap)
-- SSH: evaluate russh-based server; OpenSSH stays until auth/SELinux/audit parity.
+- SSH: [russh evaluation](ssh-russh-evaluation.md) and [`crates/oxidation-ssh`](../crates/oxidation-ssh) (prototype, not shipped). OpenSSH remains the shipped sshd.
 - Firewall: Rust agent over nftables netlink; firewalld stays as compat API.
 - Updates: oxidation-agent wraps bootc with health-check auto-rollback.
 - Cockpit: Rust backend plugin first, full Rust admin UI alpha.
