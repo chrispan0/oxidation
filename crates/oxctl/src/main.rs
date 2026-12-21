@@ -12,6 +12,8 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+mod tui;
+
 // ------------------------------------------------------------- utilities
 
 fn read_trim(p: &str) -> Option<String> {
@@ -20,7 +22,7 @@ fn read_trim(p: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-fn which(prog: &str) -> Option<String> {
+pub(crate) fn which(prog: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let cand = dir.join(prog);
@@ -33,7 +35,7 @@ fn which(prog: &str) -> Option<String> {
 
 /// Run a probe with a hard timeout; a hung systemctl/bootc must not hang
 /// oxctl. Returns (success, combined stdout+stderr trimmed).
-fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
     let mut child = Command::new(prog)
         .args(args)
         .stdout(Stdio::piped())
@@ -172,23 +174,23 @@ fn euid_root() -> bool {
 
 // ---------------------------------------------------------------- status
 
-struct Status {
-    hostname: String,
-    os: String,
-    os_id: String,
-    kernel: String,
-    arch: String,
-    uptime_secs: u64,
-    load: String,
-    mem_total_kib: u64,
-    mem_avail_kib: u64,
-    usr_readonly: Option<bool>,
-    ostree_booted: bool,
-    bootc_present: bool,
-    bootc_summary: Option<String>,
+pub(crate) struct Status {
+    pub(crate) hostname: String,
+    pub(crate) os: String,
+    pub(crate) os_id: String,
+    pub(crate) kernel: String,
+    pub(crate) arch: String,
+    pub(crate) uptime_secs: u64,
+    pub(crate) load: String,
+    pub(crate) mem_total_kib: u64,
+    pub(crate) mem_avail_kib: u64,
+    pub(crate) usr_readonly: Option<bool>,
+    pub(crate) ostree_booted: bool,
+    pub(crate) bootc_present: bool,
+    pub(crate) bootc_summary: Option<String>,
 }
 
-fn collect_status() -> Status {
+pub(crate) fn collect_status() -> Status {
     let osr = os_release();
     let mem = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
@@ -272,14 +274,14 @@ fn indent(s: &str) -> String {
 // ---------------------------------------------------------------- doctor
 
 #[derive(PartialEq, Clone, Copy, Debug)]
-enum Level {
+pub(crate) enum Level {
     Pass,
     Warn,
     Fail,
     Unknown,
 }
 impl Level {
-    fn tag(self) -> &'static str {
+    pub(crate) fn tag(self) -> &'static str {
         match self {
             Level::Pass => "PASS",
             Level::Warn => "WARN",
@@ -289,10 +291,10 @@ impl Level {
     }
 }
 
-struct Check {
-    name: &'static str,
-    level: Level,
-    detail: String,
+pub(crate) struct Check {
+    pub(crate) name: &'static str,
+    pub(crate) level: Level,
+    pub(crate) detail: String,
 }
 
 fn secure_boot_state() -> &'static str {
@@ -327,7 +329,7 @@ pub fn parse_df_root(text: &str) -> Option<u32> {
         .ok()
 }
 
-fn doctor_checks() -> Vec<Check> {
+pub(crate) fn doctor_checks() -> Vec<Check> {
     let mut c: Vec<Check> = Vec::new();
     let mut push = |name, level, detail: String| {
         c.push(Check {
@@ -856,11 +858,13 @@ fn log(args: &[String]) -> (String, u8) {
 
 const USAGE: &str = "\
 oxctl - Oxidation admin CLI (read-only unless --apply)
-oxctl <status|doctor|update-check|update|rollback-list|rollback|service|log|metrics|disk|net|user>
+oxctl <status|doctor|tui|update-check|update|rollback-list|rollback|service|log|metrics|disk|net|user>
 
 USAGE:
   oxctl status [--json]        host/OS/kernel/uptime/memory/bootc summary
   oxctl doctor [--json]        health checks; exit 1 if any FAIL
+  oxctl tui [--once]           read-only dashboard (status/services/
+                               update/health; q quit, r refresh)
   oxctl update-check           bootc upgrade --check (image-mode hosts)
   oxctl update [--apply]       check, or stage the update (root + bootc)
   oxctl rollback-list          booted/staged/rollback deployments
@@ -912,6 +916,9 @@ fn run(args: &[String]) -> (String, u8) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("tui") {
+        return tui::main(&args[1..]);
+    }
     let (out, code) = run(&args);
     if code == 0 {
         println!("{out}");
