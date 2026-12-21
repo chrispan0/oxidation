@@ -41,20 +41,36 @@ HELP
 
 usage_error() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 note() { printf '%s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
 
 kernel='' initrd='' cmdline='' cmdline_file='' os_release=''
 stub=/usr/lib/systemd/boot/efi/linuxx64.efi.stub
 output=output/oxidation.efi
 sign=false execute=false key='' cert=''
+declare -A seen=()
+
+record_option() {
+  [[ ! ${seen[$1]+set} ]] || usage_error "duplicate option: $1"
+  seen[$1]=1
+}
 
 while (( $# )); do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    --dry-run) execute=false; shift ;;
-    --execute) execute=true; shift ;;
-    --sign) sign=true; shift ;;
+    --dry-run|--execute|--sign)
+      record_option "$1"
+      case "$1" in
+        --execute) execute=true ;;
+        --sign) sign=true ;;
+      esac
+      shift
+      ;;
     --kernel|--initrd|--cmdline|--cmdline-file|--os-release|--stub|--output|--key|--cert)
+      record_option "$1"
       [[ -n "${2:-}" ]] || usage_error "$1 needs a value"
+      case "$2" in
+        --*) usage_error "$1 value looks like an option: $2" ;;
+      esac
       case "$1" in
         --kernel) kernel=$2 ;;
         --initrd) initrd=$2 ;;
@@ -72,6 +88,8 @@ while (( $# )); do
   esac
 done
 
+[[ ! ${seen[--execute]+set} || ! ${seen[--dry-run]+set} ]] \
+  || usage_error "--execute and --dry-run are mutually exclusive"
 [[ -z "$cmdline" || -z "$cmdline_file" ]] \
   || usage_error "--cmdline and --cmdline-file are mutually exclusive"
 
@@ -83,6 +101,23 @@ if [[ -n "$key" || -n "$cert" ]] && ! $sign; then
   usage_error "--key/--cert given without --sign; refusing to touch key material"
 fi
 
+secret_assignment='(^|[^[:alnum:]])(password|passwd|secret|token)='
+# ukify also interprets an @path supplied through --cmdline as a file.
+if [[ "$cmdline" == @?* ]]; then
+  cmdline_file=${cmdline#@}
+  cmdline=''
+elif [[ ${cmdline,,} =~ $secret_assignment ]]; then
+  usage_error "kernel command line contains a secret assignment and is world-readable in the UKI"
+fi
+
+[[ ! -d "$output" ]] || usage_error "output is a directory: $output"
+for f in "$kernel" "$initrd" "$stub" "$cmdline_file" "$os_release" "$key" "$cert"; do
+  [[ -n "$f" ]] || continue
+  if [[ "$output" == "$f" || "$output" -ef "$f" ]]; then
+    usage_error "output aliases an input file: $f"
+  fi
+done
+
 # Locate ukify under either name; absence is fatal only for --execute.
 ukify=
 for candidate in systemd-ukify ukify; do
@@ -93,6 +128,21 @@ command -v sbsign >/dev/null 2>&1 && sbsign_bin=sbsign
 
 # In execute mode every input must exist before we run anything.
 if $execute; then
+  output_path=$(realpath -ms -- "$output") || usage_error "cannot resolve output path: $output"
+  output_target=$(realpath -m -- "$output") || usage_error "cannot resolve output path: $output"
+  for path in "$output" "$output_path" "$output_target"; do
+    case "${path,,}" in
+      /boot/efi|/boot/efi/*|/efi|/efi/*) usage_error "output is an ESP path: $output" ;;
+    esac
+  done
+  if command -v findmnt >/dev/null 2>&1; then
+    output_dir=$(dirname -- "$output")
+    fstype=$(findmnt -no FSTYPE --target "$output_dir" 2>/dev/null || true)
+    [[ "$fstype" != "vfat" ]] \
+      || usage_error "output is on a vfat filesystem (mounted ESP?): $output"
+  fi
+  [[ ! -e "$output" ]] \
+    || usage_error "output already exists (refusing to overwrite/stale-check): $output"
   [[ -n "$kernel" ]] || usage_error "--execute requires --kernel FILE"
   [[ -n "$initrd" ]] || usage_error "--execute requires --initrd FILE"
   for f in "$kernel" "$initrd" "$stub" ${cmdline_file:+"$cmdline_file"} \
@@ -104,12 +154,33 @@ if $execute; then
   if $sign; then
     [[ -f "$key" && -r "$key" ]] || usage_error "cannot read signing key: $key"
     [[ -f "$cert" && -r "$cert" ]] || usage_error "cannot read certificate: $cert"
-    # Refuse keys inside the repo tree: they must never be committable.
-    repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
-    key_abs=$(cd -- "$(dirname -- "$key")" && pwd)/$(basename -- "$key")
-    case "$key_abs" in
-      "$repo"/*) usage_error "signing key is inside the repo ($key_abs); move it out — keys are never committed" ;;
+    [[ ! "$key" -ef "$cert" ]] || usage_error "signing key and certificate alias each other"
+    # Check both the supplied path and its target for keys in the repo.
+    repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+    key_path=$(realpath -ms -- "$key") || usage_error "cannot resolve signing key path: $key"
+    key_target=$(realpath -e -- "$key") || usage_error "cannot resolve signing key path: $key"
+    for path in "$key_path" "$key_target"; do
+      case "$path" in
+        "$repo"/*) usage_error "signing key is inside the repo ($path); move it out — keys are never committed" ;;
+      esac
+    done
+    key_mode=$(stat -Lc '%a' -- "$key") || usage_error "cannot check signing key permissions: $key"
+    if (( 8#$key_mode & 044 )); then
+      warn "signing key is readable by group or others: $key"
+    fi
+  fi
+  if [[ -n "$cmdline_file" ]]; then
+    cmdline_check_path=$cmdline_file
+    [[ "$cmdline_check_path" != - ]] || cmdline_check_path=./-
+    match_status=0
+    LC_ALL=C grep -aiE -- "$secret_assignment" "$cmdline_check_path" >/dev/null || match_status=$?
+    case "$match_status" in
+      0) usage_error "kernel command line file contains a secret assignment and is world-readable in the UKI" ;;
+      1) ;;
+      *) usage_error "cannot check kernel command line file: $cmdline_file" ;;
     esac
+  elif [[ -z "$cmdline" ]]; then
+    warn "no kernel command line supplied; the UKI will use the stub default or have no embedded command line"
   fi
 fi
 

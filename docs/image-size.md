@@ -160,7 +160,20 @@ Blockers before `publish.yml` may ship a rechunked image, in order:
 3. Wire rechunking into `publish.yml` **before** SBOM generation, so
    the SBOM, cosign signature, and provenance attestation all bind to
    the rechunked digest, never the plain build. Keep the existing
-   dry-run/publish gating exactly as it is.
+   dry-run/publish gating exactly as it is. Wave 10 dry-run step
+   done: opt-in `rechunk_dry_run` dispatch input (default off, tag
+   pushes never set it) runs `scripts/rechunk-publish-check.sh`
+   (static gating/order audit; state WIRED-DRY-RUN) plus
+   `rechunk-image.sh --dry-run` after build+lint and before SBOM.
+   It does not rechunk or retag, so SBOM/signature/provenance still
+   bind to the plain build. The `--apply` wiring (rechunk locally,
+   point `LOCAL_IMAGE` at the rechunked ref before SBOM, gate it so
+   a plain dry run SBOMs what it claims) is still open, as is
+   re-measuring on the current `main` image (step 1). The checker
+   also warns that publish actions are tag-pinned, not SHA-pinned,
+   in a privileged (id-token/packages/attestations) job; pinning
+   them and deciding on an environment approval for tag publishes
+   are pre-release blockers, separate from rechunk.
 4. Test `bootc upgrade` from a non-rechunked deployment to the
    rechunked image (and rollback), plus the arm64 image, before any
    `v*` tag. This also produces the first real update-delta number.

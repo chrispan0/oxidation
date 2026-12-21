@@ -19,6 +19,8 @@ name: Kernel (Rust prototype)
       - scripts/kernel-config-audit.sh
       - scripts/kernel-artifacts.sh
       - scripts/kernel-dispatch-check.sh
+      - scripts/kernel-ci-readiness.sh
+      - tests/kernel-ci-readiness.sh
       - tests/kernel-pipeline.sh
       - docs/kernel.md
       - .github/workflows/kernel.yml
@@ -29,6 +31,8 @@ name: Kernel (Rust prototype)
       - scripts/kernel-config-audit.sh
       - scripts/kernel-artifacts.sh
       - scripts/kernel-dispatch-check.sh
+      - scripts/kernel-ci-readiness.sh
+      - tests/kernel-ci-readiness.sh
       - tests/kernel-pipeline.sh
       - docs/kernel.md
       - .github/workflows/kernel.yml
@@ -52,7 +56,9 @@ permissions:
 
 concurrency:
   group: kernel-${{ github.ref }}
-  cancel-in-progress: true
+  # Manual prototype runs are never cancelled by a push/PR on the
+  # same ref; cheap push/PR syntax runs still cancel superseded ones.
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   guard:
@@ -105,6 +111,10 @@ jobs:
           series=$(sed -n 's/^OXIDATION_KERNEL_SERIES=//p' kernel/pin.env)
           scripts/kernel-dispatch-check.sh --prototype \
             --kernel-version "$series.4"
+      - name: Kernel CI readiness audit (static, no dispatch)
+        run: |
+          scripts/kernel-ci-readiness.sh
+          tests/kernel-ci-readiness.sh
       - name: ShellCheck kernel scripts and tests
         run: |
           command -v shellcheck >/dev/null || {
@@ -115,12 +125,16 @@ jobs:
             scripts/kernel-config-audit.sh \
             scripts/kernel-artifacts.sh \
             scripts/kernel-dispatch-check.sh \
-            tests/kernel-pipeline.sh
+            scripts/kernel-ci-readiness.sh \
+            tests/kernel-pipeline.sh \
+            tests/kernel-ci-readiness.sh
           bash -n scripts/kernel-rust-check.sh \
             scripts/kernel-config-audit.sh \
             scripts/kernel-artifacts.sh \
             scripts/kernel-dispatch-check.sh \
-            tests/kernel-pipeline.sh
+            scripts/kernel-ci-readiness.sh \
+            tests/kernel-pipeline.sh \
+            tests/kernel-ci-readiness.sh
 
   prototype:
     name: Pinned Rust toolchain + fragment merge + module prototype (manual)
@@ -224,6 +238,7 @@ jobs:
         env:
           KERNEL_VERSION: ${{ steps.pin.outputs.version }}
         run: |
+          set -o pipefail
           cd "linux-$KERNEL_VERSION"
           make LLVM=1 rustavailable
           make LLVM=1 defconfig
