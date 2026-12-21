@@ -1,0 +1,427 @@
+use super::*;
+use sha256::Sha256;
+
+struct Temp(PathBuf);
+
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "oxidation-backup-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Self(fs::canonicalize(path).unwrap()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn sha(input: &[u8]) -> String {
+    to_hex(&hash_reader(input).unwrap())
+}
+
+#[test]
+fn sha256_empty() {
+    assert_eq!(
+        sha(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}
+
+#[test]
+fn sha256_abc() {
+    assert_eq!(
+        sha(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn sha256_padding_uses_two_blocks() {
+    assert_eq!(
+        sha(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[test]
+fn sha256_million_a() {
+    assert_eq!(
+        sha(&vec![b'a'; 1_000_000]),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+#[test]
+fn sha256_chunk_boundaries() {
+    let input = (0..=255).cycle().take(1025).collect::<Vec<u8>>();
+    let expected = hash_reader(input.as_slice()).unwrap();
+    for size in [1, 7, 55, 56, 63, 64, 65, 128] {
+        let mut hasher = Sha256::new();
+        for chunk in input.chunks(size) {
+            hasher.update(chunk);
+            hasher.update(&[]);
+        }
+        assert_eq!(hasher.finalize(), expected);
+    }
+}
+
+struct Fixture {
+    temp: Temp,
+    source: PathBuf,
+    snapshot: PathBuf,
+    target: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = Temp::new();
+        let source = temp.0.join("etc");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("hostname"), "oxidation\n").unwrap();
+        Self {
+            source,
+            snapshot: temp.0.join("backups/snap"),
+            target: temp.0.join("restore"),
+            temp,
+        }
+    }
+
+    fn snapshot(&self) {
+        let plan = plan_snapshot(&[&self.source], &self.snapshot).unwrap();
+        apply_snapshot(&plan).unwrap();
+    }
+
+    fn data_file(&self) -> PathBuf {
+        self.snapshot
+            .join("data")
+            .join(relative(&self.source))
+            .join("hostname")
+    }
+
+    fn restored_source(&self) -> PathBuf {
+        self.target.join(relative(&self.source))
+    }
+}
+
+fn relative(path: &Path) -> &Path {
+    path.strip_prefix("/").unwrap()
+}
+
+#[test]
+fn snapshot_verify_restore_round_trip() {
+    let f = Fixture::new();
+    fs::set_permissions(&f.source, fs::Permissions::from_mode(0o751)).unwrap();
+    fs::set_permissions(f.source.join("hostname"), fs::Permissions::from_mode(0o640)).unwrap();
+    symlink("hostname", f.source.join("link")).unwrap();
+    symlink("../missing\ttarget", f.source.join("dangling")).unwrap();
+    f.snapshot();
+    assert!(verify_snapshot(&f.snapshot).unwrap().is_valid());
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    assert!(!f.target.exists());
+    assert_eq!(apply_restore(&plan, false).unwrap().created, 4);
+    let restored = f.restored_source();
+    assert_eq!(fs::read(restored.join("hostname")).unwrap(), b"oxidation\n");
+    assert_eq!(
+        fs::metadata(restored.join("hostname")).unwrap().mode() & 0o7777,
+        0o640
+    );
+    assert_eq!(fs::metadata(&restored).unwrap().mode() & 0o7777, 0o751);
+    assert_eq!(
+        fs::read_link(restored.join("link")).unwrap(),
+        Path::new("hostname")
+    );
+    assert_eq!(
+        fs::read_link(restored.join("dangling")).unwrap(),
+        Path::new("../missing\ttarget")
+    );
+}
+
+#[test]
+fn snapshot_plan_is_read_only_and_rejects_duplicates() {
+    let f = Fixture::new();
+    let plan = plan_snapshot(&[&f.source], &f.snapshot).unwrap();
+    assert_eq!(plan.totals().files, 1);
+    assert!(!f.snapshot.parent().unwrap().exists());
+    assert!(plan_snapshot(&[&f.source, &f.source], &f.snapshot).is_err());
+    assert!(plan_snapshot(&[f.source.join("../etc")], &f.snapshot).is_err());
+}
+
+#[test]
+fn snapshot_plan_rejects_missing_source_root() {
+    let f = Fixture::new();
+    let missing = f.source.join("missing");
+    assert!(matches!(
+        plan_snapshot(&[missing], &f.snapshot),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound
+    ));
+}
+
+#[test]
+fn snapshot_apply_skips_vanished_file() {
+    let f = Fixture::new();
+    let vanished = f.source.join("vanished");
+    fs::write(&vanished, "gone before apply").unwrap();
+    let plan = plan_snapshot(&[f.source.as_path(), Path::new("/dev/null")], &f.snapshot).unwrap();
+    assert_eq!(plan.totals().files, 2);
+    fs::remove_file(&vanished).unwrap();
+
+    let report = apply_snapshot(&plan).unwrap();
+    assert_eq!(report.skipped, plan.skipped() + 1);
+    assert_eq!(report.totals.files, 1);
+    assert!(verify_snapshot(&f.snapshot).unwrap().is_valid());
+    assert!(!read_manifest(&f.snapshot)
+        .unwrap()
+        .contains_key(relative(&vanished)));
+}
+
+#[test]
+fn tampering_refuses_plan_and_stale_apply() {
+    let f = Fixture::new();
+    f.snapshot();
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    fs::write(f.data_file(), "tampering\n").unwrap();
+    let report = verify_snapshot(&f.snapshot).unwrap();
+    assert_eq!(report.mismatches.len(), 1);
+    assert!(report.mismatches[0].contains("SHA-256"));
+    assert!(matches!(
+        plan_restore(&f.snapshot, &f.target),
+        Err(Error::VerificationFailed(_))
+    ));
+    assert!(matches!(
+        apply_restore(&plan, true),
+        Err(Error::VerificationFailed(_))
+    ));
+    assert!(!f.target.exists());
+}
+
+#[test]
+fn manifest_rejects_traversal_and_unknown_version() {
+    let f = Fixture::new();
+    f.snapshot();
+    let manifest = f.snapshot.join(MANIFEST_NAME);
+    for path in ["../evil", "/evil", "etc/../evil", "etc/\\x2e\\x2e/evil"] {
+        fs::write(
+            &manifest,
+            format!("OXB\t1\ncreated\t0\nsources\t/etc\ndir\t0755\t0\t-\t0\t0\t{path}\n"),
+        )
+        .unwrap();
+        assert!(plan_restore(&f.snapshot, &f.target)
+            .unwrap_err()
+            .to_string()
+            .contains("unsafe manifest path"));
+    }
+    fs::write(manifest, "OXB\t2\n").unwrap();
+    assert!(verify_snapshot(&f.snapshot)
+        .unwrap_err()
+        .to_string()
+        .contains("unsupported format version"));
+}
+
+#[test]
+fn nested_destination_and_partial_excluded() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.snapshot.parent().unwrap()).unwrap();
+    let alias = f.temp.0.join("alias");
+    symlink(&f.temp.0, &alias).unwrap();
+    let partial = partial_path(&f.snapshot);
+    fs::create_dir(&partial).unwrap();
+    fs::write(partial.join("old"), "incomplete").unwrap();
+    let plan = plan_snapshot(&[&f.temp.0], alias.join("backups/snap")).unwrap();
+    assert_eq!(plan.dest(), f.snapshot);
+    assert!(!plan
+        .entries()
+        .any(|entry| entry.path.starts_with(relative(&partial))));
+    assert!(apply_snapshot(&plan).is_err());
+    assert!(partial.join("old").exists());
+    fs::remove_dir_all(partial).unwrap();
+    apply_snapshot(&plan).unwrap();
+    assert!(verify_snapshot(&f.snapshot).unwrap().is_valid());
+    assert!(apply_snapshot(&plan).is_err());
+}
+
+#[test]
+fn default_backup_parent_is_excluded_only_from_strict_ancestors() {
+    let backups = Path::new("/var/lib/oxidation/backups");
+    for source in ["/", "/var/lib", "/var/lib/oxidation"] {
+        assert_eq!(
+            default_backup_exclusion(Path::new(source), backups),
+            Some(backups)
+        );
+    }
+    for source in [
+        "/etc",
+        "/var/lib/oxid",
+        "/var/lib/oxidation/backups",
+        "/var/lib/oxidation/backups/snapshot-1",
+    ] {
+        assert_eq!(default_backup_exclusion(Path::new(source), backups), None);
+    }
+}
+
+#[test]
+fn differing_file_requires_force_and_identical_is_skipped() {
+    let f = Fixture::new();
+    f.snapshot();
+    let restored = f.restored_source();
+    fs::create_dir_all(&restored).unwrap();
+    let file = restored.join("hostname");
+    fs::write(&file, "different").unwrap();
+    let unrelated = restored.join("unrelated");
+    fs::write(&unrelated, "keep").unwrap();
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    assert!(plan.entries().iter().any(|item| item.requires_force));
+    assert!(apply_restore(&plan, false).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"different");
+    apply_restore(&plan, true).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"oxidation\n");
+    assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+    let inode = fs::metadata(&file).unwrap().ino();
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    assert_eq!(apply_restore(&plan, false).unwrap().identical, 2);
+    assert_eq!(fs::metadata(file).unwrap().ino(), inode);
+}
+
+#[test]
+fn odd_filenames_round_trip() {
+    let f = Fixture::new();
+    let filename = OsString::from_vec(b"space tab\tnew\ncr\rback\\slash-\xff".to_vec());
+    fs::write(f.source.join(&filename), "odd").unwrap();
+    f.snapshot();
+    let manifest = fs::read_to_string(f.snapshot.join(MANIFEST_NAME)).unwrap();
+    assert!(manifest.contains("space tab\\tnew\\ncr\\rback\\\\slash-\\xff"));
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    apply_restore(&plan, false).unwrap();
+    assert_eq!(
+        fs::read(f.restored_source().join(&filename)).unwrap(),
+        b"odd"
+    );
+}
+
+#[test]
+fn special_file_is_skipped() {
+    let f = Fixture::new();
+    // /dev/null exercises special-file handling without creating a device or socket.
+    let plan = plan_snapshot(&[f.source.as_path(), Path::new("/dev/null")], &f.snapshot).unwrap();
+    assert_eq!(plan.skipped(), 1);
+    assert_eq!(plan.entries().len(), 2);
+    apply_snapshot(&plan).unwrap();
+    assert!(verify_snapshot(&f.snapshot).unwrap().is_valid());
+}
+
+#[test]
+fn verify_reports_extra_missing_and_wrong_symlink_target() {
+    let f = Fixture::new();
+    symlink("hostname", f.source.join("link")).unwrap();
+    f.snapshot();
+    let file = f.data_file();
+    let dir = file.parent().unwrap();
+    fs::remove_file(&file).unwrap();
+    fs::write(dir.join("extra"), "extra").unwrap();
+    fs::remove_file(dir.join("link")).unwrap();
+    symlink("elsewhere", dir.join("link")).unwrap();
+    let report = verify_snapshot(&f.snapshot).unwrap();
+    assert_eq!(report.mismatches.len(), 3);
+    for message in ["extra entry", "missing entry", "symlink target mismatch"] {
+        assert!(report
+            .mismatches
+            .iter()
+            .any(|mismatch| mismatch.contains(message)));
+    }
+}
+
+#[test]
+fn verify_reports_size_mismatches_when_manifest_bytes_overflow() {
+    let f = Fixture::new();
+    f.snapshot();
+    let first = f.data_file();
+    let second = first.with_file_name("second");
+    fs::write(&second, "").unwrap();
+    let mut manifest = String::from("OXB\t1\ncreated\t0\nsources\t/etc\n");
+    for file in [&first, &second] {
+        let path = escape(file.strip_prefix(f.snapshot.join("data")).unwrap());
+        let digest = sha(&fs::read(file).unwrap());
+        manifest.push_str(&format!(
+            "file\t0600\t{}\t{digest}\t0\t0\t{path}\n",
+            u64::MAX - 1
+        ));
+    }
+    fs::write(f.snapshot.join(MANIFEST_NAME), manifest).unwrap();
+    let report = verify_snapshot(&f.snapshot).unwrap();
+    assert_eq!(report.totals.bytes, u64::MAX);
+    assert_eq!(report.mismatches.len(), 2);
+    assert!(report
+        .mismatches
+        .iter()
+        .all(|message| message.contains("size mismatch")));
+}
+
+#[test]
+fn verify_and_plan_restore_accept_symlink_to_snapshot() {
+    let f = Fixture::new();
+    f.snapshot();
+    let latest = f.snapshot.with_file_name("latest");
+    symlink("snap", &latest).unwrap();
+    assert!(verify_snapshot(&latest).unwrap().is_valid());
+    let plan = plan_restore(&latest, &f.target).unwrap();
+    assert_eq!(plan.snapshot, f.snapshot);
+}
+
+#[test]
+fn verify_and_plan_restore_reject_symlinked_manifest() {
+    let f = Fixture::new();
+    f.snapshot();
+    let manifest = f.snapshot.join(MANIFEST_NAME);
+    let original = f.snapshot.join("original");
+    fs::rename(&manifest, &original).unwrap();
+    symlink(&original, &manifest).unwrap();
+    assert!(matches!(
+        verify_snapshot(&f.snapshot),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        plan_restore(&f.snapshot, &f.target),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn forced_directory_replacement_does_not_follow_target_symlink() {
+    let f = Fixture::new();
+    f.snapshot();
+    let restored = f.restored_source();
+    fs::create_dir_all(restored.parent().unwrap()).unwrap();
+    symlink(&f.source, &restored).unwrap();
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    assert!(apply_restore(&plan, false).is_err());
+    assert_eq!(apply_restore(&plan, true).unwrap().created, 1);
+    assert!(fs::symlink_metadata(&restored).unwrap().is_dir());
+    assert_eq!(fs::read(restored.join("hostname")).unwrap(), b"oxidation\n");
+    assert_eq!(fs::read(f.source.join("hostname")).unwrap(), b"oxidation\n");
+}
+
+#[test]
+fn force_keeps_nonempty_directories() {
+    let f = Fixture::new();
+    f.snapshot();
+    let unrelated = f.restored_source().join("hostname/unrelated");
+    fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+    fs::write(&unrelated, "keep").unwrap();
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    assert!(apply_restore(&plan, true)
+        .unwrap_err()
+        .to_string()
+        .contains("nonempty directory"));
+    assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+}

@@ -1,0 +1,1006 @@
+//! Unix backup prototype using a text manifest and an ordinary directory tree.
+//!
+//! Planning and verification are read-only. SHA-256 detects payload corruption.
+//! The manifest is unauthenticated. Use trusted snapshots and keep source,
+//! snapshot and target trees stable and under trusted control during operations.
+//! Path checks reject traversal and avoid following entries that are symlinks,
+//! but filesystem operations are not hardened against concurrent path changes.
+//! Snapshot publication uses a sibling rename without full crash durability.
+//! Restore is not transactional. Ownership is recorded but never set, and
+//! hard links, timestamps, xattrs, ACLs and security labels are not preserved.
+
+pub mod sha256;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::fmt;
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufWriter, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+use sha256::{copy_and_hash, hash_reader, to_hex};
+
+/// Source paths used by the CLI when no sources are specified.
+pub const DEFAULT_SOURCES: &[&str] = &["/etc", "/var/lib"];
+/// Directory for timestamped snapshots by default.
+pub const DEFAULT_DEST_PARENT: &str = "/var/lib/oxidation/backups";
+/// Manifest filename at the root of a snapshot.
+pub const MANIFEST_NAME: &str = "MANIFEST.oxb";
+
+/// Filesystem, validation, and integrity failures.
+#[derive(Debug)]
+pub enum Error {
+    Io(io::Error),
+    Invalid(String),
+    VerificationFailed(Vec<String>),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => error.fmt(f),
+            Self::Invalid(message) => f.write_str(message),
+            Self::VerificationFailed(mismatches) => {
+                write!(f, "snapshot verification failed")?;
+                for mismatch in mismatches {
+                    write!(f, "\n  {mismatch}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Result of a backup operation.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Filesystem entry types represented by a manifest.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::File => "file",
+            Self::Dir => "dir",
+            Self::Symlink => "symlink",
+        })
+    }
+}
+
+/// Metadata for a path relative to the snapshot data or restore root.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub mode: u32,
+    pub size: u64,
+    pub sha256: Option<String>,
+    pub uid: u32,
+    pub gid: u32,
+    pub path: PathBuf,
+    pub target: Option<PathBuf>,
+}
+
+/// Counts of supported entries, with bytes summed over regular files.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Totals {
+    pub files: usize,
+    pub dirs: usize,
+    pub symlinks: usize,
+    pub bytes: u64,
+}
+
+impl Totals {
+    fn from_entries<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Self {
+        let mut totals = Self::default();
+        for entry in entries {
+            match entry.kind {
+                Kind::File => {
+                    totals.files = totals.files.saturating_add(1);
+                    totals.bytes = totals.bytes.saturating_add(entry.size);
+                }
+                Kind::Dir => totals.dirs = totals.dirs.saturating_add(1),
+                Kind::Symlink => totals.symlinks = totals.symlinks.saturating_add(1),
+            }
+        }
+        totals
+    }
+}
+
+/// Read-only source inventory and resolved destination for a snapshot.
+#[derive(Debug)]
+pub struct SnapshotPlan {
+    dest: PathBuf,
+    sources: Vec<PathBuf>,
+    entries: BTreeMap<PathBuf, (Entry, PathBuf)>,
+    skipped: usize,
+}
+
+impl SnapshotPlan {
+    pub fn dest(&self) -> &Path {
+        &self.dest
+    }
+
+    /// Entries in path order. File hashes are computed during apply.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
+        self.entries.values().map(|(entry, _)| entry)
+    }
+
+    pub fn totals(&self) -> Totals {
+        Totals::from_entries(self.entries())
+    }
+
+    pub fn skipped(&self) -> usize {
+        self.skipped
+    }
+}
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Invalid(message.into())
+}
+
+fn unix_secs() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|error| invalid(format!("system clock precedes the Unix epoch: {error}")))
+}
+
+/// Return the default destination for the current Unix second.
+pub fn default_destination() -> Result<PathBuf> {
+    Ok(Path::new(DEFAULT_DEST_PARENT).join(format!("snapshot-{}", unix_secs()?)))
+}
+
+fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn kind(metadata: &Metadata) -> Option<Kind> {
+    let file_type = metadata.file_type();
+    if file_type.is_file() {
+        Some(Kind::File)
+    } else if file_type.is_dir() {
+        Some(Kind::Dir)
+    } else if file_type.is_symlink() {
+        Some(Kind::Symlink)
+    } else {
+        None
+    }
+}
+
+fn required_metadata(path: &Path) -> Result<Metadata> {
+    fs::symlink_metadata(path).map_err(|error| {
+        io::Error::new(error.kind(), format!("{}: {error}", path.display())).into()
+    })
+}
+
+fn require_kind(path: &Path, expected: Kind) -> Result<()> {
+    if kind(&required_metadata(path)?) != Some(expected) {
+        return Err(invalid(format!(
+            "expected {expected} at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn skip_vanished<T>(result: Result<T>, skipped: &mut usize) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            *skipped = skipped.saturating_add(1);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn absolute(path: &Path) -> Result<PathBuf> {
+    Ok(std::path::absolute(path)?)
+}
+
+// Resolve the existing prefix even when the last directories do not exist yet.
+fn prospective(path: &Path) -> Result<PathBuf> {
+    let mut prefix = path;
+    let mut suffix = Vec::new();
+    while metadata(prefix)?.is_none() {
+        let name = prefix
+            .file_name()
+            .ok_or_else(|| invalid(format!("cannot resolve {}", path.display())))?;
+        suffix.push(name);
+        prefix = parent(prefix)?;
+    }
+    Ok(fs::canonicalize(prefix)?.join(suffix.into_iter().rev().collect::<PathBuf>()))
+}
+
+fn parent(path: &Path) -> Result<&Path> {
+    path.parent()
+        .ok_or_else(|| invalid(format!("expected a parent for {}", path.display())))
+}
+
+fn sync_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        let _ = File::open(parent).and_then(|directory| directory.sync_all());
+    }
+}
+
+fn partial_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(format!(".partial-{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+fn reject_existing_dest(dest: &Path) -> Result<()> {
+    if metadata(dest)?.is_some() {
+        return Err(invalid(format!(
+            "destination already exists: {}",
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+fn default_backup_exclusion<'a>(source: &Path, backup_parent: &'a Path) -> Option<&'a Path> {
+    (backup_parent != source && backup_parent.starts_with(source)).then_some(backup_parent)
+}
+
+/// Inspect sources without creating the destination or reading file contents.
+/// Relative sources retain their relative layout. A source of `/` or `.`
+/// contributes its descendants directly under the snapshot data directory.
+pub fn plan_snapshot(sources: &[impl AsRef<Path>], dest: impl AsRef<Path>) -> Result<SnapshotPlan> {
+    if sources.is_empty() {
+        return Err(invalid("at least one source is required"));
+    }
+    let dest = absolute(dest.as_ref())?;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| invalid("destination must name a directory"))?;
+    let dest = prospective(parent(&dest)?)?.join(name);
+    reject_existing_dest(&dest)?;
+    let partial = partial_path(&dest);
+    let default_parent = Path::new(DEFAULT_DEST_PARENT);
+    // Resolve ancestor aliases while preserving a possible symlink at the backup path itself.
+    let default_parent = prospective(parent(default_parent)?)
+        .map(|path| path.join("backups"))
+        .unwrap_or_else(|_| default_parent.to_owned());
+    let mut plan = SnapshotPlan {
+        dest,
+        sources: Vec::new(),
+        entries: BTreeMap::new(),
+        skipped: 0,
+    };
+    for source in sources {
+        let source = source.as_ref();
+        if source.as_os_str().is_empty() || source.components().any(|c| c == Component::ParentDir) {
+            return Err(invalid(format!("invalid source path: {:?}", source)));
+        }
+        let relative: PathBuf = source
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        let absolute = absolute(source)?;
+        let root = if let Some(name) = absolute.file_name() {
+            fs::canonicalize(parent(&absolute)?)?.join(name)
+        } else {
+            fs::canonicalize(&absolute)?
+        };
+        plan.sources.push(source.to_owned());
+        let meta = required_metadata(&root)?;
+        if root.starts_with(&plan.dest) || root.starts_with(&partial) {
+            continue;
+        }
+        let mut excluded = vec![plan.dest.clone(), partial.clone()];
+        excluded.extend(default_backup_exclusion(&root, &default_parent).map(Path::to_owned));
+        collect_source(&root, &relative, meta, &excluded, &mut plan)?;
+    }
+    Ok(plan)
+}
+
+fn collect_source(
+    path: &Path,
+    relative: &Path,
+    meta: Metadata,
+    excluded: &[PathBuf],
+    plan: &mut SnapshotPlan,
+) -> Result<()> {
+    let Some(kind) = kind(&meta) else {
+        plan.skipped = plan.skipped.saturating_add(1);
+        return Ok(());
+    };
+    let children = if kind == Kind::Dir {
+        Some(fs::read_dir(path)?)
+    } else {
+        None
+    };
+    if !relative.as_os_str().is_empty() {
+        let entry = Entry {
+            kind,
+            mode: meta.mode() & 0o7777,
+            size: if kind == Kind::File { meta.len() } else { 0 },
+            sha256: None,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            path: relative.to_owned(),
+            target: if kind == Kind::Symlink {
+                Some(fs::read_link(path)?)
+            } else {
+                None
+            },
+        };
+        if plan
+            .entries
+            .insert(relative.to_owned(), (entry, path.to_owned()))
+            .is_some()
+        {
+            return Err(invalid(format!(
+                "duplicate destination path: {:?}",
+                relative
+            )));
+        }
+    }
+    if let Some(children) = children {
+        for child in children {
+            let result = (|| {
+                let child = child?;
+                let path = child.path();
+                if excluded.iter().any(|excluded| path.starts_with(excluded)) {
+                    return Ok(());
+                }
+                collect_source(
+                    &path,
+                    &relative.join(child.file_name()),
+                    required_metadata(&path)?,
+                    excluded,
+                    plan,
+                )
+            })();
+            skip_vanished(result, &mut plan.skipped)?;
+        }
+    }
+    Ok(())
+}
+
+/// Counts of entries published and entries skipped across planning and apply.
+#[derive(Debug)]
+pub struct SnapshotReport {
+    pub totals: Totals,
+    pub skipped: usize,
+}
+
+/// Publish a snapshot via a private sibling staging directory.
+pub fn apply_snapshot(plan: &SnapshotPlan) -> Result<SnapshotReport> {
+    reject_existing_dest(&plan.dest)?;
+    let partial = partial_path(&plan.dest);
+    fs::create_dir_all(parent(&plan.dest)?)?;
+    fs::DirBuilder::new().mode(0o700).create(&partial)?;
+    let result = (|| {
+        let data = partial.join("data");
+        fs::create_dir(&data)?;
+        let mut entries = Vec::with_capacity(plan.entries.len());
+        let mut skipped = plan.skipped;
+        for (planned, source) in plan.entries.values() {
+            if skip_vanished(require_kind(source, planned.kind), &mut skipped)?.is_none() {
+                continue;
+            }
+            let mut entry = planned.clone();
+            let input = match entry.kind {
+                Kind::Dir => None,
+                Kind::Symlink => {
+                    let Some(target) =
+                        skip_vanished(fs::read_link(source).map_err(Error::from), &mut skipped)?
+                    else {
+                        continue;
+                    };
+                    entry.target = Some(target);
+                    None
+                }
+                Kind::File => {
+                    let Some(input) =
+                        skip_vanished(File::open(source).map_err(Error::from), &mut skipped)?
+                    else {
+                        continue;
+                    };
+                    Some(input)
+                }
+            };
+            let output = data.join(&entry.path);
+            fs::create_dir_all(parent(&output)?)?;
+            if let Some(input) = input {
+                let file = File::create_new(&output)?;
+                let (size, digest) = copy_and_hash(input, &file)?;
+                file.set_permissions(fs::Permissions::from_mode(entry.mode))?;
+                file.sync_all()?;
+                entry.size = size;
+                entry.sha256 = Some(to_hex(&digest));
+            } else if let Some(target) = &entry.target {
+                symlink(target, &output)?;
+            } else {
+                fs::create_dir(&output)?;
+            }
+            entries.push(entry);
+        }
+        for entry in entries.iter().rev().filter(|entry| entry.kind == Kind::Dir) {
+            fs::set_permissions(
+                data.join(&entry.path),
+                fs::Permissions::from_mode(entry.mode),
+            )?;
+        }
+        write_manifest(&partial.join(MANIFEST_NAME), &plan.sources, &entries)?;
+        reject_existing_dest(&plan.dest)?;
+        fs::rename(&partial, &plan.dest)?;
+        sync_parent(&plan.dest);
+        Ok(SnapshotReport {
+            totals: Totals::from_entries(&entries),
+            skipped,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&partial);
+    }
+    result
+}
+
+fn escape(path: &Path) -> String {
+    let mut encoded = String::new();
+    for &byte in path.as_os_str().as_bytes() {
+        match byte {
+            b'\\' => encoded.push_str("\\\\"),
+            b'\t' => encoded.push_str("\\t"),
+            b'\n' => encoded.push_str("\\n"),
+            b'\r' => encoded.push_str("\\r"),
+            b' '..=b'~' => encoded.push(char::from(byte)),
+            _ => {
+                use fmt::Write as _;
+                let _ = write!(encoded, "\\x{byte:02x}");
+            }
+        }
+    }
+    encoded
+}
+
+fn unescape(field: &str) -> Option<PathBuf> {
+    let mut decoded = Vec::new();
+    let mut bytes = field.bytes();
+    while let Some(byte) = bytes.next() {
+        decoded.push(match byte {
+            b'\\' => match bytes.next()? {
+                b'\\' => b'\\',
+                b't' => b'\t',
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b'x' => {
+                    let high = char::from(bytes.next()?).to_digit(16)?;
+                    let low = char::from(bytes.next()?).to_digit(16)?;
+                    (high * 16 + low) as u8
+                }
+                _ => return None,
+            },
+            b'\r' => return None,
+            _ => byte,
+        });
+    }
+    if decoded.is_empty() || decoded.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(decoded)))
+}
+
+fn write_manifest(path: &Path, sources: &[PathBuf], entries: &[Entry]) -> Result<()> {
+    let mut out = BufWriter::new(File::create_new(path)?);
+    writeln!(out, "OXB\t1\ncreated\t{}", unix_secs()?)?;
+    write!(out, "sources")?;
+    for source in sources {
+        write!(out, "\t{}", escape(source))?;
+    }
+    writeln!(out)?;
+    for entry in entries {
+        write!(
+            out,
+            "{}\t{:04o}\t{}\t{}\t{}\t{}\t{}",
+            entry.kind,
+            entry.mode,
+            entry.size,
+            entry.sha256.as_deref().unwrap_or("-"),
+            entry.uid,
+            entry.gid,
+            escape(&entry.path)
+        )?;
+        if let Some(target) = &entry.target {
+            write!(out, "\t{}", escape(target))?;
+        }
+        writeln!(out)?;
+    }
+    out.flush()?;
+    let _ = out.get_ref().sync_all();
+    Ok(())
+}
+
+fn read_manifest(snapshot: &Path) -> Result<BTreeMap<PathBuf, Entry>> {
+    require_kind(snapshot, Kind::Dir)?;
+    let path = snapshot.join(MANIFEST_NAME);
+    require_kind(&path, Kind::File)?;
+    let content = fs::read_to_string(path)?;
+    let mut lines = content.split_terminator('\n');
+    if lines.next() != Some("OXB\t1") {
+        return Err(invalid(
+            "invalid manifest header or unsupported format version",
+        ));
+    }
+    lines
+        .next()
+        .and_then(|line| line.strip_prefix("created\t"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| invalid("invalid manifest creation time"))?;
+    let sources = lines
+        .next()
+        .and_then(|line| line.strip_prefix("sources\t"))
+        .ok_or_else(|| invalid("missing manifest sources"))?;
+    if sources.split('\t').any(|field| unescape(field).is_none()) {
+        return Err(invalid("invalid manifest source field"));
+    }
+    let mut entries = BTreeMap::new();
+    for (index, line) in lines.enumerate() {
+        let entry = parse_entry(line, index + 4)?;
+        let path = entry.path.clone();
+        if entries.insert(path.clone(), entry).is_some() {
+            return Err(invalid(format!("duplicate manifest path: {:?}", path)));
+        }
+    }
+    for path in entries.keys() {
+        for ancestor in path.ancestors().skip(1) {
+            if entries
+                .get(ancestor)
+                .is_some_and(|entry| entry.kind != Kind::Dir)
+            {
+                return Err(invalid(format!(
+                    "non-directory manifest ancestor: {:?}",
+                    ancestor
+                )));
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_entry(line: &str, line_number: usize) -> Result<Entry> {
+    let malformed = || invalid(format!("malformed manifest entry on line {line_number}"));
+    let fields: Vec<_> = line.split('\t').collect();
+    let [kind_field, mode, size, hash, uid, gid, path, rest @ ..] = fields.as_slice() else {
+        return Err(malformed());
+    };
+    let mode = u32::from_str_radix(mode, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o7777)
+        .ok_or_else(malformed)?;
+    let size = size.parse().map_err(|_| malformed())?;
+    let uid = uid.parse().map_err(|_| malformed())?;
+    let gid = gid.parse().map_err(|_| malformed())?;
+    let (kind, sha256, target) = match (*kind_field, *hash, rest) {
+        ("file", hash, [])
+            if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            (Kind::File, Some(hash.to_ascii_lowercase()), None)
+        }
+        ("dir", "-", []) if size == 0 => (Kind::Dir, None, None),
+        ("symlink", "-", [target]) if size == 0 => (
+            Kind::Symlink,
+            None,
+            Some(unescape(target).ok_or_else(malformed)?),
+        ),
+        _ => return Err(malformed()),
+    };
+    let path = unescape(path).ok_or_else(malformed)?;
+    if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(invalid(format!(
+            "unsafe manifest path on line {line_number}: {:?}",
+            path
+        )));
+    }
+    let path = path.components().collect();
+    Ok(Entry {
+        kind,
+        mode,
+        size,
+        sha256,
+        uid,
+        gid,
+        path,
+        target,
+    })
+}
+
+/// Payload verification results. An empty mismatch list means success.
+#[derive(Debug)]
+pub struct VerifyReport {
+    pub totals: Totals,
+    pub mismatches: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn is_valid(&self) -> bool {
+        self.mismatches.is_empty()
+    }
+}
+
+fn inventory(root: &Path, relative: &Path, actual: &mut BTreeMap<PathBuf, Metadata>) -> Result<()> {
+    for child in fs::read_dir(root.join(relative))? {
+        let child = child?;
+        let path = relative.join(child.file_name());
+        let meta = required_metadata(&child.path())?;
+        if meta.is_dir() {
+            inventory(root, &path, actual)?;
+        }
+        actual.insert(path, meta);
+    }
+    Ok(())
+}
+
+fn verify_entries(snapshot: &Path, entries: &BTreeMap<PathBuf, Entry>) -> Result<VerifyReport> {
+    let mut report = VerifyReport {
+        totals: Totals::from_entries(entries.values()),
+        mismatches: Vec::new(),
+    };
+    let data = snapshot.join("data");
+    if !metadata(&data)?.is_some_and(|meta| meta.is_dir()) {
+        report
+            .mismatches
+            .push("missing data directory or wrong kind at data/".into());
+        return Ok(report);
+    }
+    let mut actual = BTreeMap::new();
+    inventory(&data, Path::new(""), &mut actual)?;
+    let mut parents = BTreeSet::new();
+    for entry in entries.values() {
+        parents.extend(entry.path.ancestors().skip(1));
+        let Some(meta) = actual.remove(&entry.path) else {
+            report
+                .mismatches
+                .push(format!("missing entry: {:?}", entry.path));
+            continue;
+        };
+        if kind(&meta) != Some(entry.kind) {
+            report
+                .mismatches
+                .push(format!("wrong kind: {:?}", entry.path));
+            continue;
+        }
+        let path = data.join(&entry.path);
+        match entry.kind {
+            Kind::File => {
+                if meta.len() != entry.size {
+                    report
+                        .mismatches
+                        .push(format!("size mismatch: {:?}", entry.path));
+                }
+                let digest = to_hex(&hash_reader(File::open(path)?)?);
+                if entry.sha256.as_deref() != Some(digest.as_str()) {
+                    report
+                        .mismatches
+                        .push(format!("SHA-256 mismatch: {:?}", entry.path));
+                }
+            }
+            Kind::Symlink => {
+                if entry.target.as_deref() != Some(fs::read_link(path)?.as_path()) {
+                    report
+                        .mismatches
+                        .push(format!("symlink target mismatch: {:?}", entry.path));
+                }
+            }
+            Kind::Dir => {}
+        }
+    }
+    for (path, meta) in actual {
+        if !(meta.is_dir() && parents.contains(path.as_path())) {
+            report.mismatches.push(format!("extra entry: {:?}", path));
+        }
+    }
+    Ok(report)
+}
+
+/// Read the manifest and verify the payload tree without making changes.
+pub fn verify_snapshot(snapshot_dir: impl AsRef<Path>) -> Result<VerifyReport> {
+    let snapshot = fs::canonicalize(snapshot_dir)?;
+    verify_entries(&snapshot, &read_manifest(&snapshot)?)
+}
+
+/// Relationship between a snapshot entry and the planned target path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RestoreAction {
+    Create,
+    OverwriteIdentical,
+    OverwriteDiffers,
+}
+
+impl fmt::Display for RestoreAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Create => "create",
+            Self::OverwriteIdentical => "overwrite-identical",
+            Self::OverwriteDiffers => "overwrite-differs",
+        })
+    }
+}
+
+/// A manifest entry together with its planned action.
+#[derive(Debug)]
+pub struct RestoreEntry {
+    pub entry: Entry,
+    pub action: RestoreAction,
+    /// Whether applying this entry needs explicit permission to replace a path.
+    pub requires_force: bool,
+}
+
+/// A read-only restore preview for a verified snapshot.
+#[derive(Debug)]
+pub struct RestorePlan {
+    snapshot: PathBuf,
+    target_root: PathBuf,
+    entries: Vec<RestoreEntry>,
+}
+
+impl RestorePlan {
+    pub fn target_root(&self) -> &Path {
+        &self.target_root
+    }
+
+    pub fn entries(&self) -> &[RestoreEntry] {
+        &self.entries
+    }
+
+    pub fn totals(&self) -> Totals {
+        Totals::from_entries(self.entries.iter().map(|item| &item.entry))
+    }
+}
+
+fn check_target_root(root: &Path) -> Result<()> {
+    for ancestor in root.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if metadata(ancestor)?.is_some_and(|meta| !meta.is_dir()) {
+            return Err(invalid(format!(
+                "restore root passes through a non-directory: {:?}",
+                ancestor
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify the snapshot first, then classify what a restore would change.
+pub fn plan_restore(
+    snapshot_dir: impl AsRef<Path>,
+    target_root: impl AsRef<Path>,
+) -> Result<RestorePlan> {
+    let snapshot = fs::canonicalize(snapshot_dir)?;
+    let entries = read_manifest(&snapshot)?;
+    let report = verify_entries(&snapshot, &entries)?;
+    if !report.is_valid() {
+        return Err(Error::VerificationFailed(report.mismatches));
+    }
+    let target_root = absolute(target_root.as_ref())?;
+    check_target_root(&target_root)?;
+    let target_root = prospective(&target_root)?;
+    let mut plan = RestorePlan {
+        snapshot,
+        target_root,
+        entries: Vec::new(),
+    };
+    // Descendants of a directory that will be created or replaced are absent
+    // in the planned tree, even if the old path is a symlink to a directory.
+    let mut new_dirs = BTreeSet::new();
+    let mut checked_parents = BTreeSet::new();
+    for entry in entries.into_values() {
+        let path = plan.target_root.join(&entry.path);
+        if path.starts_with(&plan.snapshot) {
+            return Err(invalid(format!(
+                "restore path overlaps the snapshot: {:?}",
+                path
+            )));
+        }
+        let below_new_dir = entry.path.ancestors().skip(1).any(|p| new_dirs.contains(p));
+        let existing = if below_new_dir {
+            None
+        } else {
+            for ancestor in entry
+                .path
+                .ancestors()
+                .skip(1)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
+                if checked_parents.insert(ancestor.to_owned()) {
+                    let destination = plan.target_root.join(ancestor);
+                    if metadata(&destination)?.is_some_and(|meta| !meta.is_dir()) {
+                        return Err(invalid(format!(
+                            "non-directory restore ancestor: {:?}",
+                            destination
+                        )));
+                    }
+                }
+            }
+            metadata(&path)?
+        };
+        let (action, requires_force) = classify(&entry, &path, existing.as_ref())?;
+        if entry.kind == Kind::Dir && existing.as_ref().is_none_or(|meta| !meta.is_dir()) {
+            new_dirs.insert(entry.path.clone());
+        }
+        plan.entries.push(RestoreEntry {
+            entry,
+            action,
+            requires_force,
+        });
+    }
+    Ok(plan)
+}
+
+fn classify(
+    entry: &Entry,
+    path: &Path,
+    existing: Option<&Metadata>,
+) -> Result<(RestoreAction, bool)> {
+    let Some(meta) = existing else {
+        return Ok((RestoreAction::Create, false));
+    };
+    if kind(meta) != Some(entry.kind) {
+        return Ok((RestoreAction::OverwriteDiffers, true));
+    }
+    let mode_matches = meta.mode() & 0o7777 == entry.mode;
+    let identical = match entry.kind {
+        Kind::Dir => mode_matches,
+        Kind::File => {
+            mode_matches
+                && meta.len() == entry.size
+                && entry.sha256.as_deref()
+                    == Some(to_hex(&hash_reader(File::open(path)?)?).as_str())
+        }
+        Kind::Symlink => entry.target.as_deref() == Some(fs::read_link(path)?.as_path()),
+    };
+    if identical {
+        Ok((RestoreAction::OverwriteIdentical, false))
+    } else {
+        Ok((RestoreAction::OverwriteDiffers, entry.kind != Kind::Dir))
+    }
+}
+
+/// Counts of entries processed by a successful restore.
+#[derive(Debug, Default)]
+pub struct RestoreReport {
+    pub created: usize,
+    pub overwritten: usize,
+    pub identical: usize,
+}
+
+fn restore_file(source: &Path, output: &Path, entry: &Entry) -> Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let temp = parent(output)?.join(format!(
+        ".oxb-restore-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)?;
+    let result = (|| {
+        let (size, hash) = copy_and_hash(File::open(source)?, &file)?;
+        if size != entry.size || entry.sha256.as_deref() != Some(to_hex(&hash).as_str()) {
+            return Err(invalid(format!(
+                "snapshot file changed during restore: {:?}",
+                entry.path
+            )));
+        }
+        file.set_permissions(fs::Permissions::from_mode(entry.mode))?;
+        file.sync_all()?;
+        fs::rename(&temp, output)?;
+        sync_parent(output);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+/// Re-verify and reclassify before writing. Force permits conflicting entries
+/// to be replaced, but only an empty directory can be replaced by another kind.
+pub fn apply_restore(plan: &RestorePlan, force: bool) -> Result<RestoreReport> {
+    let plan = plan_restore(&plan.snapshot, &plan.target_root)?;
+    for item in &plan.entries {
+        let output = plan.target_root.join(&item.entry.path);
+        if item.requires_force && !force {
+            return Err(invalid(format!(
+                "restore conflict at {:?}; use --force to replace it",
+                output
+            )));
+        }
+        if item.requires_force
+            && item.entry.kind != Kind::Dir
+            && metadata(&output)?.is_some_and(|meta| meta.is_dir())
+            && fs::read_dir(&output)?.next().transpose()?.is_some()
+        {
+            return Err(invalid(format!(
+                "cannot replace nonempty directory: {:?}",
+                output
+            )));
+        }
+    }
+    let mut report = RestoreReport::default();
+    let mut dir_modes = Vec::new();
+    for item in plan.entries {
+        match item.action {
+            RestoreAction::Create => report.created += 1,
+            RestoreAction::OverwriteDiffers => report.overwritten += 1,
+            RestoreAction::OverwriteIdentical => {
+                report.identical += 1;
+                continue;
+            }
+        }
+        let entry = item.entry;
+        let output = plan.target_root.join(&entry.path);
+        fs::create_dir_all(parent(&output)?)?;
+        let existing = metadata(&output)?;
+        if let Some(meta) = &existing {
+            if meta.is_dir() && entry.kind != Kind::Dir {
+                fs::remove_dir(&output)?;
+            } else if entry.kind == Kind::Symlink || entry.kind == Kind::Dir && !meta.is_dir() {
+                fs::remove_file(&output)?;
+            }
+        }
+        match entry.kind {
+            Kind::Dir => {
+                if !existing.is_some_and(|meta| meta.is_dir()) {
+                    fs::DirBuilder::new().mode(0o700).create(&output)?;
+                }
+                dir_modes.push((output, entry.mode));
+            }
+            Kind::File => restore_file(
+                &plan.snapshot.join("data").join(&entry.path),
+                &output,
+                &entry,
+            )?,
+            Kind::Symlink => {
+                let target = entry
+                    .target
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing symlink target"))?;
+                symlink(target, output)?;
+            }
+        }
+    }
+    for (path, mode) in dir_modes.into_iter().rev() {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests;

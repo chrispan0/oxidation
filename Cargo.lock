@@ -585,6 +585,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxidation-backup"
+version = "0.1.0"
+
+[[package]]
 name = "oxidation-firstboot"
 version = "0.1.0"
 
