@@ -66,6 +66,7 @@ jobs:
           tests/rechunk-image.sh
           tests/rechunk-publish-check.sh
           tests/publish-gate-check.sh
+          tests/qcow2-guards.sh
           tests/kernel-ci-readiness.sh
           tests/build-uki.sh
           tests/web-proxy-config.sh
