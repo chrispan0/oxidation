@@ -13,6 +13,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
+mod disposable;
 mod exec_plan;
 mod gui;
 mod safety;
@@ -50,6 +51,10 @@ pub struct Answers {
     pub backup_verified_at: Option<u64>,
     pub backup_restore_tested: bool,
     pub rollback_plan: Option<String>,
+    /// Disposable VM image (.qcow2/.img/.raw) for --disposable-check /
+    /// --disposable-rehearsal; the only target rehearsal may write, and
+    /// only inside the file. See disposable.rs.
+    pub disposable_image: Option<String>,
 }
 
 impl Default for Answers {
@@ -82,6 +87,7 @@ impl Default for Answers {
             backup_verified_at: None,
             backup_restore_tested: false,
             rollback_plan: None,
+            disposable_image: None,
         }
     }
 }
@@ -109,6 +115,7 @@ boot_size_mib = 1024
 # wipe_phrase = "WIPE /dev/vda SERIAL WD-12345678"
 # backup_verified = true
 # backup_location = "/mnt/backup/vda.img"   # must not be on the target disk
+# disposable_image = "/home/you/vm/oxidation.img"  # rehearsal only: writes stay in this file
 # rollback_plan = "boot rescue USB and restore the disk image"
 # For --exec-plan, also record measured backup evidence:
 # backup_sha256 = "REPLACE_WITH_64_HEX_DIGITS"
@@ -300,6 +307,7 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
     get_str("user.name", &mut a.username, &mut errs);
     for (k, dst) in [
         ("disk.serial", &mut a.disk_serial),
+        ("disk.disposable_image", &mut a.disposable_image),
         ("safety.wipe_phrase", &mut a.wipe_phrase),
         ("safety.backup_location", &mut a.backup_location),
         ("safety.backup_sha256", &mut a.backup_sha256),
@@ -399,6 +407,7 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
         "network.dns",
         "disk.serial",
         "disk.size_bytes",
+        "disk.disposable_image",
         "safety.wipe_phrase",
         "safety.backup_verified",
         "safety.backup_location",
@@ -553,12 +562,37 @@ pub(crate) fn validate_disk(a: &Answers, e: &mut Vec<String>) {
             ));
         }
     }
+    if let Some(image) = &a.disposable_image {
+        let path = Path::new(image.trim());
+        let extension_ok = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["qcow2", "img", "raw"]
+                    .iter()
+                    .any(|known| ext.eq_ignore_ascii_case(known))
+            });
+        if !path.is_absolute()
+            || image.contains(char::is_whitespace)
+            || image.contains("..")
+            || !extension_ok
+        {
+            e.push(format!(
+                "disk.disposable_image {image:?}: expected an absolute path to a \
+                 .qcow2, .img, or .raw file"
+            ));
+        }
+    }
     // Static phrase check: when the serial is pinned, the phrase must
     // already match it; the safety check re-binds it to the probed disk.
-    if let (Some(phrase), Some(serial)) = (&a.wipe_phrase, &a.disk_serial) {
-        let expected = safety::expected_wipe_phrase(&a.disk, serial);
-        if phrase.trim() != expected {
-            e.push(format!("safety.wipe_phrase: must be exactly {expected:?}"));
+    // A disposable image binds its phrase to the canonical file path and
+    // file identity instead, which only the disposable gate can compute.
+    if a.disposable_image.is_none() {
+        if let (Some(phrase), Some(serial)) = (&a.wipe_phrase, &a.disk_serial) {
+            let expected = safety::expected_wipe_phrase(&a.disk, serial);
+            if phrase.trim() != expected {
+                e.push(format!("safety.wipe_phrase: must be exactly {expected:?}"));
+            }
         }
     }
 }
@@ -798,7 +832,7 @@ fn to_answer_file(a: &Answers) -> String {
     if let Some(h) = &a.password_hash {
         s += &format!("password_hash = {:?}\n", h);
     }
-    if a.disk_serial.is_some() || a.disk_size_bytes.is_some() {
+    if a.disk_serial.is_some() || a.disk_size_bytes.is_some() || a.disposable_image.is_some() {
         // Re-open [disk] so the pins round-trip; duplicate sections are
         // accepted by the parser, duplicate keys are not.
         s += "\n[disk]\n";
@@ -807,6 +841,9 @@ fn to_answer_file(a: &Answers) -> String {
         }
         if let Some(size) = a.disk_size_bytes {
             s += &format!("size_bytes = {size}\n");
+        }
+        if let Some(image) = &a.disposable_image {
+            s += &format!("disposable_image = {image:?}\n");
         }
     }
     if a.wipe_phrase.is_some()
@@ -1412,6 +1449,69 @@ fn execution_plan(args: &[String]) -> (String, u8) {
     }
 }
 
+/// Disposable-image gate / rehearsal: the only mode that writes, and
+/// only inside a regular .qcow2/.img/.raw file (see disposable.rs).
+/// --disposable-check is read-only and prints the serial + wipe phrase
+/// to pin; --disposable-rehearsal additionally writes a real GPT into
+/// a raw image and simulates every other step. No block device is
+/// opened in either mode.
+fn disposable_mode(args: &[String], rehearse: bool) -> (String, u8) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mode = if rehearse {
+        "--disposable-rehearsal"
+    } else {
+        "--disposable-check"
+    };
+    let Some(path) = answer_file_for(args, mode) else {
+        return (
+            format!("usage: oxidation-installer --answer-file FILE {mode}"),
+            2,
+        );
+    };
+    let answers = match std::fs::read_to_string(path)
+        .map_err(|error| vec![format!("cannot read {path}: {error}")])
+        .and_then(|text| parse_answer_file(&text).map_err(|error| vec![error]))
+        .and_then(|map| answers_from(&map))
+    {
+        Ok(answers) => answers,
+        Err(errors) => {
+            return (
+                format!(
+                    "error: {path} is not a valid answer file:\n  - {}",
+                    errors.join("\n  - ")
+                ),
+                2,
+            )
+        }
+    };
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(now) => now.as_secs(),
+        Err(_) => return ("error: system time precedes the Unix epoch".into(), 1),
+    };
+    if rehearse {
+        match disposable::execute_rehearsal(&answers, now) {
+            Ok(log) => (log.trim_end().into(), 0),
+            Err(blockers) => (
+                format!(
+                    "disposable rehearsal refused:\n  - {}",
+                    blockers.join("\n  - ")
+                ),
+                2,
+            ),
+        }
+    } else {
+        let report = disposable::evaluate(&answers, &disposable::probe_system_state(), now);
+        let code = if report.ready() { 0 } else { 2 };
+        (
+            disposable::render_check(&answers, &report)
+                .trim_end()
+                .into(),
+            code,
+        )
+    }
+}
+
 const USAGE: &str = "\
 oxidation-installer - answer-file driven, dry-run-first
 
@@ -1422,6 +1522,8 @@ USAGE:
   oxidation-installer --answer-file FILE [--dry-run | --validate-only]
   oxidation-installer --answer-file FILE --safety-check
   oxidation-installer --answer-file FILE --exec-plan
+  oxidation-installer --answer-file FILE --disposable-check
+  oxidation-installer --answer-file FILE --disposable-rehearsal
   oxidation-installer --interactive [--output FILE]
   oxidation-installer --tui
   oxidation-installer --tui-frame [disk|network|user|ssh|update|review]
@@ -1436,6 +1538,12 @@ fn run(args: &[String]) -> (String, u8) {
     let has = |f: &str| args.iter().any(|a| a == f);
     if has("--exec-plan") {
         return execution_plan(args);
+    }
+    if has("--disposable-rehearsal") {
+        return disposable_mode(args, true);
+    }
+    if has("--disposable-check") {
+        return disposable_mode(args, false);
     }
     let opt = |f: &str| {
         args.iter()
