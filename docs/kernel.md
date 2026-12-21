@@ -19,6 +19,7 @@ release kernel.
 | `scripts/kernel-rust-check.sh` | Cheap syntax gate; with `KDIR` set, `rustavailable` + out-of-tree module build |
 | `scripts/kernel-artifacts.sh` | Deterministic artifact names, `SHA256SUMS` + manifest (unsigned, see below) |
 | `scripts/kernel-dispatch-check.sh` | Dry-run dispatch validation: inputs vs pin, toolchain pairing, artifact/manifest preview; no network/build/keys |
+| `scripts/kernel-ci-readiness.sh` | Static CI readiness audit of `kernel.yml` + pin before a manual dispatch; no dispatch/build/sign |
 | `tests/kernel-pipeline.sh` | Fake-fixture tests for the above; no kernel download or build |
 | `.github/workflows/kernel.yml` | Syntax/fragment gate on push; manual prototype build |
 
@@ -102,6 +103,24 @@ Local prep verified: defaults, `--prototype`,
 `--prototype --full-build`, and an in-series override all pass;
 out-of-series, 4-segment, path-injection, duplicate-key, and
 signing-claim pins all fail (`tests/kernel-pipeline.sh`, 30 checks).
+
+Wave 10 CI readiness audit (2026-12-21):
+`scripts/kernel-ci-readiness.sh` statically audits the workflow and
+pin (permissions/secrets, dispatch gating, guard dependency,
+validator wiring, checkout credentials, timeouts, pinned
+rustc/bindgen, checksum step, artifact retention) and runs in the
+syntax job plus `tests/kernel-ci-readiness.sh` mutated-fixture
+tests. Current verdict: **READY-WITH-WARNINGS** (26 pass, 4 warn,
+0 fail) for a manual prototype dispatch. The warnings are blockers
+for any release/signed claim, not for the prototype experiment:
+actions are tag-pinned not SHA-pinned, `sha256sums.asc` is
+checksum-checked but not GPG-signature-verified, apt build deps are
+unpinned (LLVM can drift with the runner image), and concurrency
+`cancel-in-progress: true` can cancel a running prototype if
+re-dispatched. `--strict` fails on warnings. The audit refuses
+`--dispatch/--build/--sign/--publish`; it proves workflow shape
+only, not that the prototype passes, and nothing has been
+dispatched.
 
 Dispatch itself is Chris's call and has **not** been run by an
 agent. When Chris dispatches, the first run is exactly:
