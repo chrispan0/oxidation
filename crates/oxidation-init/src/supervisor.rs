@@ -116,26 +116,36 @@ impl Service {
             .argv
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
-        // With an activation socket and a launcher, spawn the launcher
-        // (fd 3 mapped); it stamps LISTEN_PID and execs the service,
-        // preserving PID and fd. Without a launcher, legacy fd 0.
-        let use_launcher = self.spec.socket.is_some() && launcher.is_some();
-        let mut command = if use_launcher {
-            let mut command = Command::new(launcher.unwrap());
-            command.arg("--activation-launch").arg("--").arg(program);
-            command.args(arguments);
-            command
-        } else {
-            let mut command = Command::new(program);
-            command.args(arguments);
-            command
-        };
+        if self.spec.session && launcher.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session=true requires an exec launcher",
+            ));
+        }
+        let activation = self.spec.socket.is_some();
+        let mut command =
+            if let Some(launcher) = launcher.filter(|_| activation || self.spec.session) {
+                let mut command = Command::new(launcher);
+                if activation {
+                    command.arg("--activation-launch");
+                    if self.spec.session {
+                        command.arg("--setsid");
+                    }
+                } else {
+                    command.arg("--session-launch");
+                }
+                command.arg("--").arg(program);
+                command
+            } else {
+                Command::new(program)
+            };
+        command.args(arguments);
         if let Some(path) = &self.spec.socket {
             if self.listener.is_none() {
                 self.listener = Some(bind_listener(path)?);
             }
             if let Some(listener) = &self.listener {
-                if use_launcher {
+                if launcher.is_some() {
                     configure_child_fd3_named(
                         &mut command,
                         listener.try_clone()?,
@@ -147,10 +157,11 @@ impl Service {
             }
         }
 
-        // Each service leads its own process group (pgid == pid, also
-        // across the activation launcher's exec), so forwarding, stop,
-        // and watchdog signals reach descendants that stay in the group.
-        command.process_group(0);
+        // setsid creates the service's process group and requires that
+        // the launcher is not already a group leader.
+        if !self.spec.session {
+            command.process_group(0);
+        }
         let notify = if let Some(directory) = runtime_dir {
             fs::create_dir_all(directory)?;
             let path = directory.join(format!("{}.notify.sock", self.spec.name));
@@ -490,9 +501,9 @@ impl Supervisor {
         events
     }
 
-    /// Set the exec launcher used for fd>=3 socket activation (the
-    /// oxidation-init binary itself). Without one, activation falls
-    /// back to the legacy stdin (fd 0) prototype.
+    /// Set the exec launcher (the oxidation-init binary itself) for
+    /// session isolation and fd>=3 socket activation. Without one,
+    /// activation uses stdin (fd 0) and session isolation fails to spawn.
     pub fn set_launcher(&mut self, launcher: PathBuf) {
         self.launcher = Some(launcher);
     }
@@ -595,7 +606,7 @@ impl Supervisor {
                 }
                 // Leader reaped; descendants that ignored the stop
                 // signal may still hold the group. Kill the remainder
-                // so stop means the whole group, not just the leader.
+                // by the child's PID, never by an inherited group ID.
                 if process_group_exists(pid) {
                     if !escalated {
                         events.push(SupervisorEvent::StopEscalated {
@@ -925,5 +936,26 @@ fn spawn(
             service.schedule_restart(now);
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_service_requires_launcher() {
+        let mut supervisor = Supervisor::new(
+            crate::spec::parse("worker[session=true]:/bin/true").unwrap(),
+            CgroupManager::default(),
+            JournalSink::Stderr,
+            None,
+        )
+        .unwrap();
+        let service = &mut supervisor.services[0];
+        let error = service.spawn(None, None, Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "session=true requires an exec launcher");
+        assert!(service.child.is_none());
     }
 }

@@ -8,8 +8,8 @@
 //! gates pass; this is the supervisor-side implementation those gates
 //! test.
 //!
-//! Services spawn as process-group leaders (`CommandExt::process_group`,
-//! safe std API) and supervisor signals target the whole group, so
+//! Services lead their process group via `CommandExt::process_group` or
+//! the session launcher's `setsid`. Supervisor signals target the group, so
 //! descendants that stay in the group get TERM/KILL with their leader.
 //! Descendants that create their own group/session escape group
 //! signalling; cgroup membership is the authoritative containment and
@@ -226,6 +226,14 @@ pub fn process_group_of(pid: u32) -> Option<u32> {
     u32::try_from(pgid.as_raw_pid()).ok()
 }
 
+/// Session ID of `pid`, from field 6 of `/proc/<pid>/stat`.
+pub fn session_id_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, mut fields) = crate::orphans::split_stat(&stat)?;
+    // The fields after comm start with state, ppid, and pgrp.
+    fields.nth(3)?.parse().ok()
+}
+
 /// Whether any process remains in group `pgid` (`kill(-pgid, 0)` via
 /// rustix). Guarded groups (ours, 0, 1) report `false`: the supervisor
 /// never treats its own group as a service group. Note the inherent
@@ -312,6 +320,9 @@ pub fn signal_child_group(
     signal: Signal,
 ) -> io::Result<()> {
     if let Some(pgid) = process_group_of(child.id()) {
+        // Before setsid the launcher inherits our group. The guard
+        // rejects that snapshot even if setsid completes before we
+        // send, so this branch can only fall back to the child's PID.
         if check_group_target(pgid).is_ok() {
             match sender.send_group(pgid, signal) {
                 Ok(()) => return Ok(()),

@@ -20,7 +20,10 @@ use std::{
     env,
     error::Error,
     io::{Read, Write},
-    os::{fd::AsFd, unix::net::UnixListener},
+    os::{
+        fd::AsFd,
+        unix::{net::UnixListener, process::CommandExt},
+    },
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -79,29 +82,41 @@ fn main() -> Result<(), Box<dyn Error>> {
             thread::sleep(Duration::from_millis(milliseconds));
             return Ok(());
         }
-        Some("--activation-launch") => {
-            // Stamp LISTEN_PID with our PID, then exec the service:
-            // PID and fd 3 survive exec, so the service sees the exact
-            // systemd activation contract. Never returns on success.
-            use std::os::unix::process::CommandExt;
-            let rest: Vec<_> = args.iter().skip(1).collect();
-            let rest: Vec<_> = match rest.first().map(|arg| arg.as_str()) {
-                Some("--") => rest[1..].to_vec(),
-                _ => rest,
-            };
+        Some(mode @ ("--activation-launch" | "--session-launch")) => {
+            let activation = mode == "--activation-launch";
+            let mut rest = &args[1..];
+            let activation_session = activation
+                && rest.first().is_some_and(|arg| arg == "--setsid")
+                && rest.get(1).is_some_and(|arg| arg == "--");
+            if activation_session {
+                rest = &rest[1..];
+            }
+            if rest.first().is_some_and(|arg| arg == "--") {
+                rest = &rest[1..];
+            } else if !activation {
+                return Err("--session-launch needs -- PROGRAM [ARGS...]".into());
+            }
             let (program, arguments) = rest
                 .split_first()
-                .ok_or("--activation-launch needs a program")?;
-            let error = std::process::Command::new(program)
-                .args(arguments)
-                .env("LISTEN_PID", std::process::id().to_string())
-                .exec();
-            return Err(Box::new(error));
+                .ok_or_else(|| format!("{mode} needs a program"))?;
+            if !activation || activation_session {
+                rustix::process::setsid()
+                    .map_err(|error| format!("{mode}: setsid failed: {error}"))?;
+            }
+            let mut command = std::process::Command::new(program);
+            command.args(arguments);
+            if activation {
+                // The launcher keeps its PID and fd 3 across exec.
+                command.env("LISTEN_PID", std::process::id().to_string());
+            }
+            return Err(command.exec().into());
         }
         Some("--socket-child") => {
-            // Strict contract check when LISTEN_PID is present (the
-            // launcher path): it must name this process, fd must be 3.
-            if env::var_os("LISTEN_PID").is_some() {
+            // Launcher tests require LISTEN_PID to name this process
+            // and the activation descriptor to start at fd 3.
+            if args.get(1).is_some_and(|arg| arg == "--require-listen-pid")
+                || env::var_os("LISTEN_PID").is_some()
+            {
                 let env_map: std::collections::HashMap<String, String> = env::vars().collect();
                 let activation =
                     oxidation_init::activation::parse_activation(&env_map, std::process::id())?

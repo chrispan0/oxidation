@@ -30,14 +30,10 @@ pub struct ProcStat {
 }
 
 pub fn parse_stat(contents: &str) -> Option<ProcStat> {
-    let open = contents.find('(')?;
-    let close = contents.rfind(')')?;
-    if close <= open {
-        return None;
-    }
-    let pid: u32 = contents[..open].trim().parse().ok()?;
-    let comm = contents[open + 1..close].to_owned();
-    let mut fields = contents[close + 1..].split_whitespace();
+    let (prefix, mut fields) = split_stat(contents)?;
+    let (pid, comm) = prefix.split_once('(')?;
+    let pid: u32 = pid.trim().parse().ok()?;
+    let comm = comm.to_owned();
     let state = fields.next()?.chars().next()?;
     let ppid: u32 = fields.next()?.parse().ok()?;
     Some(ProcStat {
@@ -46,6 +42,12 @@ pub fn parse_stat(contents: &str) -> Option<ProcStat> {
         state,
         ppid,
     })
+}
+
+/// Split off the fields after comm, which may itself contain parentheses.
+pub(crate) fn split_stat(contents: &str) -> Option<(&str, std::str::SplitWhitespace<'_>)> {
+    let (prefix, fields) = contents.rsplit_once(')')?;
+    Some((prefix, fields.split_whitespace()))
 }
 
 impl ProcStat {
