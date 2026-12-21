@@ -18,3 +18,5 @@ disable oxidation-web.service
 # Staged-reboot window timer: opt-in only, and inert unless
 # auto_reboot=true in /etc/oxidation/update.conf (default false).
 disable oxidation-reboot-window.timer
+# Live kernel command line only. Never enable on installed systems.
+disable oxidation-installer-gui.service

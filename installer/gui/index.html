@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
 <title>Oxidation OS installer</title>
 <style>
   :root {
@@ -89,6 +90,8 @@
   dl { display: grid; grid-template-columns: minmax(7rem, 1fr) 2fr; gap: .5rem 1rem; }
   dt { font-weight: 600; }
   dd { margin: 0; overflow-wrap: anywhere; }
+  .review-actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1rem; }
+  #validation-result { white-space: pre-wrap; overflow-wrap: anywhere; }
   @media (min-width: 44rem) {
     .layout { grid-template-columns: 10rem minmax(0, 1fr); }
     ol { flex-direction: column; }
@@ -155,6 +158,11 @@
         <p class="warning">Warning: A real install would erase the selected disk.</p>
         <dl id="summary"></dl>
         <p id="prototype-note">Prototype - install disabled (dry run only)</p>
+        <div class="review-actions">
+          <button id="validate-server" type="button">Validate on server (dry run)</button>
+          <button id="download" type="button" disabled>Download answer file</button>
+        </div>
+        <pre id="validation-result" role="status"></pre>
       </section>
       <p id="error" role="alert"></p>
       <div class="actions">
@@ -173,6 +181,67 @@
   const steps = [...document.querySelectorAll('nav li')];
   const keys = () => value('keys').split(/\r?\n/).map(key => key.trim()).filter(Boolean);
   let current = 0;
+  let validationRequest;
+  let answerFile = '';
+  const answerFileDelimiter = '\n--- oxidation-answers.toml ---\n';
+
+  function resetValidation() {
+    validationRequest?.abort();
+    validationRequest = undefined;
+    answerFile = '';
+    get('validate-server').disabled = false;
+    get('download').disabled = true;
+    get('validation-result').textContent = '';
+  }
+
+  get('validate-server').addEventListener('click', async () => {
+    resetValidation();
+    const request = new AbortController();
+    validationRequest = request;
+    get('validate-server').disabled = true;
+    get('validation-result').textContent = 'Validating…';
+
+    const body = new URLSearchParams();
+    for (const id of ['disk', 'efi', 'boot', 'dns', 'hostname', 'timezone', 'locale', 'username', 'keys', 'hash', 'image']) {
+      body.set(id, value(id));
+    }
+    body.set('wipe', checked('wipe'));
+    body.set('dhcp', checked('dhcp'));
+    if (!checked('dhcp')) {
+      body.set('address', value('address'));
+      body.set('gateway', value('gateway'));
+    }
+    try {
+      const response = await fetch('/api/validate', { method: 'POST', body, signal: request.signal });
+      const result = await response.text();
+      if (validationRequest !== request) return;
+      get('validation-result').textContent = result;
+      if (response.ok) {
+        const offset = result.lastIndexOf(answerFileDelimiter);
+        if (offset < 0) throw new Error('Missing answer file');
+        answerFile = result.slice(offset + answerFileDelimiter.length);
+        get('download').disabled = false;
+      }
+    } catch {
+      if (validationRequest === request) {
+        get('validation-result').textContent = 'Could not validate on the installer server.';
+      }
+    } finally {
+      if (validationRequest === request) {
+        validationRequest = undefined;
+        get('validate-server').disabled = false;
+      }
+    }
+  });
+
+  get('download').addEventListener('click', () => {
+    const url = URL.createObjectURL(new Blob([answerFile], { type: 'text/plain;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'oxidation-answers.toml';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  });
 
   function ipVersion(ip) {
     if (ip.split('.').length === 4 && ip.split('.').every(part =>
@@ -270,6 +339,7 @@
   }
 
   function show(index) {
+    resetValidation();
     current = index;
     panels.forEach((panel, i) => { panel.hidden = i !== current; });
     steps.forEach((step, i) => {
