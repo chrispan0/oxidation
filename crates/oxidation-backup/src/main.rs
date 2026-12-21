@@ -10,10 +10,10 @@ use oxidation_backup::{
 
 const GENERAL: &str =
     "Usage: oxidation-backup <snapshot|verify|diff|restore|list-sources|list|prune> [options]";
-const LIST_SNAPSHOTS: &str = "Usage: oxidation-backup list --dest DIR\nLists snapshot-<unix_secs> directories containing a manifest, oldest first.";
+const LIST_SNAPSHOTS: &str = "Usage: oxidation-backup list --dest DIR [--json]\nLists snapshot-<unix_secs> directories containing a manifest, oldest first.";
 const PRUNE: &str = "Usage: oxidation-backup prune --dest DIR --keep N [--apply]\nN must be at least 1. Defaults to a dry-run; --apply deletes the oldest snapshots beyond N.";
 const SNAPSHOT: &str = "Usage: oxidation-backup snapshot [--source PATH]... [--dest DIR] [--apply]\nDefaults to a dry-run of /etc and /var/lib.";
-const VERIFY: &str = "Usage: oxidation-backup verify --snapshot DIR";
+const VERIFY: &str = "Usage: oxidation-backup verify --snapshot DIR [--json]";
 const DIFF: &str = "Usage: oxidation-backup diff --from SNAPSHOT --to SNAPSHOT";
 const RESTORE: &str = "Usage: oxidation-backup restore --snapshot DIR [--target-root DIR] [--force]\n       oxidation-backup restore --snapshot DIR --target-root DIR --apply [--force]\nDefaults to a dry-run under /.";
 const LIST: &str = "Usage: oxidation-backup list-sources";
@@ -26,13 +26,17 @@ enum Command {
         dest: Option<PathBuf>,
         apply: bool,
     },
-    Verify(PathBuf),
+    Verify {
+        snapshot: PathBuf,
+        json: bool,
+    },
     Diff {
         from: PathBuf,
         to: PathBuf,
     },
     Snapshots {
         dest: PathBuf,
+        json: bool,
     },
     Prune {
         dest: PathBuf,
@@ -77,6 +81,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
     let mut to = None;
     let mut target = None;
     let mut apply = false;
+    let mut json = false;
     let mut force = false;
     let mut keep = None;
     let mut help = false;
@@ -109,6 +114,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
                 target = Some(path("--target-root")?);
             }
             (Some("snapshot" | "restore" | "prune"), Some("--apply")) => apply = true,
+            (Some("list" | "verify"), Some("--json")) if !json => json = true,
             (Some("restore"), Some("--force")) => force = true,
             _ => return Err((format!("unexpected or repeated argument {arg:?}"), usage)),
         }
@@ -129,13 +135,17 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
                 apply,
             })
         }
-        Some("verify") => Ok(Command::Verify(require_snapshot()?)),
+        Some("verify") => Ok(Command::Verify {
+            snapshot: require_snapshot()?,
+            json,
+        }),
         Some("diff") => Ok(Command::Diff {
             from: from.ok_or_else(|| ("--from is required".into(), usage))?,
             to: to.ok_or_else(|| ("--to is required".into(), usage))?,
         }),
         Some("list") => Ok(Command::Snapshots {
             dest: dest.ok_or_else(|| ("--dest is required".to_owned(), usage))?,
+            json,
         }),
         Some("prune") => {
             let dest = dest.ok_or_else(|| ("--dest is required".to_owned(), usage))?;
@@ -156,6 +166,23 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
         }),
         _ => Err(("expected a subcommand".into(), GENERAL)),
     }
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn print_totals(totals: Totals) {
@@ -206,8 +233,31 @@ fn run(command: Command) -> oxidation_backup::Result<ExitCode> {
                 println!("Repeat with --apply to write the snapshot.");
             }
         }
-        Command::Snapshots { dest } => {
+        Command::Snapshots { dest, json } => {
             let scan = scan_snapshots(&dest)?;
+            if json {
+                let items: Vec<String> = scan
+                    .snapshots
+                    .iter()
+                    .map(|snapshot| {
+                        format!(
+                            "{{\"name\":{},\"path\":{},\"created\":{}}}",
+                            json_escape(&snapshot.name),
+                            json_escape(&snapshot.path.display().to_string()),
+                            snapshot.created
+                        )
+                    })
+                    .collect();
+                let skipped: Vec<String> =
+                    scan.skipped.iter().map(|note| json_escape(note)).collect();
+                println!(
+                    "{{\"dest\":{},\"snapshots\":[{}],\"skipped\":[{}]}}",
+                    json_escape(&dest.display().to_string()),
+                    items.join(","),
+                    skipped.join(",")
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             for note in &scan.skipped {
                 eprintln!("skipped {note}");
             }
@@ -271,8 +321,27 @@ fn run(command: Command) -> oxidation_backup::Result<ExitCode> {
                 )));
             }
         }
-        Command::Verify(snapshot) => {
+        Command::Verify { snapshot, json } => {
             let report = verify_snapshot(&snapshot)?;
+            if json {
+                let mismatches: Vec<String> =
+                    report.mismatches.iter().map(|m| json_escape(m)).collect();
+                println!(
+                    "{{\"snapshot\":{},\"ok\":{},\"files\":{},\"directories\":{},\"symlinks\":{},\"bytes\":{},\"mismatches\":[{}]}}",
+                    json_escape(&snapshot.display().to_string()),
+                    report.is_valid(),
+                    report.totals.files,
+                    report.totals.dirs,
+                    report.totals.symlinks,
+                    report.totals.bytes,
+                    mismatches.join(",")
+                );
+                return Ok(if report.is_valid() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                });
+            }
             print_totals(report.totals);
             if !report.is_valid() {
                 return Err(Error::VerificationFailed(report.mismatches));
@@ -444,5 +513,23 @@ mod tests {
             parse(args),
             Ok(Command::Restore { target, apply: false, .. }) if target == Path::new("/")
         ));
+    }
+
+    #[test]
+    fn json_flag_only_for_list_and_verify() {
+        let args = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(matches!(
+            parse(args(&["list", "--dest", "/tmp/x", "--json"])),
+            Ok(Command::Snapshots { json: true, .. })
+        ));
+        assert!(matches!(
+            parse(args(&["verify", "--snapshot", "/tmp/x", "--json"])),
+            Ok(Command::Verify { json: true, .. })
+        ));
+        assert!(parse(args(&[
+            "prune", "--dest", "/tmp/x", "--keep", "1", "--json"
+        ]))
+        .is_err());
+        assert_eq!(json_escape("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
     }
 }
