@@ -1,8 +1,11 @@
 //! Container/supervisor prototypes for oxidation-init. Systemd remains PID 1
-//! in the shipped image. Signal handling and forwarding are not implemented:
-//! std has no signal API. A libc or signal-hook integration and the policy on
-//! allowing unsafe code require a separate decision.
+//! in the shipped image.  covers forwarding to direct children and
+//! graceful stop,  detects adopted zombies, and  parses
+//! the LISTEN_PID/LISTEN_FDNAMES contract; catching signals delivered to the
+//! supervisor itself, reaping adopted orphans, and fd>=3 placement still
+//! need a libc/unsafe decision (std has no signal API).
 
+pub mod activation;
 pub mod cgroup;
 pub mod journal;
 pub mod notify;
