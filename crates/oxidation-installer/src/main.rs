@@ -1599,7 +1599,7 @@ USAGE:
   oxidation-installer --check
   oxidation-installer --kickstart [--answer-file FILE]
   oxidation-installer --print-example
-  oxidation-installer --answer-file FILE [--dry-run | --validate-only]
+  oxidation-installer --answer-file FILE [--dry-run | --validate-only [--json]]
   oxidation-installer --answer-file FILE --safety-check
   oxidation-installer --answer-file FILE --exec-plan
   oxidation-installer --answer-file FILE --disposable-check
@@ -1614,6 +1614,77 @@ USAGE:
 A real (destructive) install is not implemented yet: --dry-run prints the
 exact plan and every other path refuses to touch a disk. See docs/installer.md.";
 
+fn json_escape(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_string_array(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|v| json_escape(v)).collect();
+    format!("[{}]", items.join(","))
+}
+
+/// `--answer-file FILE --validate-only --json`: one JSON object, no secrets
+/// (password hashes, SSH keys, and safety pins are never included).
+fn validate_json(path: &str) -> (String, u8) {
+    let report = |valid: bool, errors: Vec<String>, warnings: Vec<String>, summary: String| {
+        (
+            format!(
+                "{{\"valid\":{valid},\"answer_file\":{},\"errors\":{},\"warnings\":{},\"summary\":{summary}}}",
+                json_escape(path),
+                json_string_array(&errors),
+                json_string_array(&warnings),
+            ),
+            if valid { 0 } else { 2 },
+        )
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            return (
+                format!(
+                    "{{\"valid\":false,\"answer_file\":{},\"errors\":[{}],\"warnings\":[],\"summary\":null}}",
+                    json_escape(path),
+                    json_escape(&format!("cannot read {path}: {error}")),
+                ),
+                1,
+            )
+        }
+    };
+    let answers = match parse_answer_file(&text)
+        .map_err(|e| vec![e])
+        .and_then(|map| answers_from(&map))
+    {
+        Ok(answers) => answers,
+        Err(errors) => return report(false, errors, Vec::new(), "null".into()),
+    };
+    let errors = validate(&answers);
+    let summary = format!(
+        "{{\"hostname\":{},\"timezone\":{},\"locale\":{},\"disk\":{},\"image\":{},\"network_mode\":{},\"selinux\":{},\"secure_boot\":{}}}",
+        json_escape(&answers.hostname),
+        json_escape(&answers.timezone),
+        json_escape(&answers.locale),
+        json_escape(&answers.disk),
+        json_escape(&answers.image),
+        json_escape(if answers.dhcp { "dhcp" } else { "static" }),
+        json_escape(&answers.selinux),
+        answers.secure_boot,
+    );
+    report(errors.is_empty(), errors, warnings(&answers), summary)
+}
+
 fn run(args: &[String]) -> (String, u8) {
     let has = |f: &str| args.iter().any(|a| a == f);
     let output_requested = matches!(args, [mode, flag, path]
@@ -1621,6 +1692,23 @@ fn run(args: &[String]) -> (String, u8) {
             && flag == "--output" && !path.is_empty() && !path.starts_with('-'));
     if has("--output") && !output_requested {
         return (USAGE.into(), 2);
+    }
+    if has("--json") {
+        // Only --answer-file FILE --validate-only --json, in any order.
+        let rest: Vec<&String> = args.iter().filter(|a| *a != "--json").collect();
+        let path = match rest.as_slice() {
+            [a, b, c] if a.as_str() == "--answer-file" && c.as_str() == "--validate-only" => {
+                Some(b.as_str())
+            }
+            [a, b, c] if a.as_str() == "--validate-only" && b.as_str() == "--answer-file" => {
+                Some(c.as_str())
+            }
+            _ => None,
+        };
+        return match path.filter(|path| !path.starts_with('-')) {
+            Some(path) => validate_json(path),
+            None => (USAGE.into(), 2),
+        };
     }
     if has("--exec-plan") {
         return execution_plan(args);
@@ -2169,5 +2257,37 @@ mod tests {
         assert!(p.contains("safety gate"), "{p}");
         assert!(p.contains("serial=NOT PINNED"), "{p}");
         assert!(p.contains("wipe phrase: MISSING"), "{p}");
+    }
+
+    #[test]
+    fn validate_only_json_reports_valid_invalid_and_no_secrets() {
+        let dir = std::env::temp_dir().join(format!("ox-inst-json-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.toml");
+        std::fs::write(&good, EXAMPLE).unwrap();
+        let (out, code) = run(&[
+            "--answer-file".into(),
+            good.display().to_string(),
+            "--validate-only".into(),
+            "--json".into(),
+        ]);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("\"valid\":true"), "{out}");
+        assert!(out.contains("\"network_mode\":\"dhcp\""), "{out}");
+        assert!(!out.contains("ssh-ed25519"), "keys must not leak: {out}");
+        assert!(!out.to_lowercase().contains("password"), "{out}");
+        let bad = dir.join("bad.toml");
+        std::fs::write(&bad, "[system]\nhostname = \"bad host!\"\n").unwrap();
+        let (out, code) = run(&[
+            "--validate-only".into(),
+            "--answer-file".into(),
+            bad.display().to_string(),
+            "--json".into(),
+        ]);
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("\"valid\":false"), "{out}");
+        let (_, code) = run(&["--json".into()]);
+        assert_eq!(code, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
