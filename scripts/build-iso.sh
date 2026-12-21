@@ -4,17 +4,26 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: scripts/build-iso.sh [--dry-run] [--kickstart FILE] [--output-dir DIR] [IMAGE]
+Usage: scripts/build-iso.sh [--dry-run] [--live-gui] [--kickstart FILE] [--output-dir DIR] [IMAGE]
 Default image: localhost/oxidation:dev
 Real builds require rootful Podman, a locally stored image, and >=20 GB free.
 Dry-run prints the Podman command and config without invoking Podman or writing files.
 Default output: output/bootiso/install.iso (output-arm64/ for arm64 images).
 Dry-run uses the host architecture for the default output directory.
+--live-gui renders the live installer GUI wiring (kernel append
+oxidation.live=1 + systemd.wants=oxidation-installer-gui.service and a
+non-destructive Kickstart with no clearpart/autopart). It is dry-run
+only and mutually exclusive with --kickstart: whether the builder's
+kernel append lands on the ISO boot or the installed system, and
+whether the GUI unit/binary exist in the ISO boot environment, are
+unverified until a real ISO boot test, so a real --live-gui build is
+refused rather than risk enabling the GUI on an installed system.
 HELP
 }
 
 usage_error() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 dry_run=false
+live_gui=false
 image=
 kickstart=
 outdir=
@@ -24,6 +33,9 @@ while (( $# )); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --dry-run) dry_run=true; shift ;;
+    --live-gui)
+      [[ "$live_gui" == false ]] || usage_error "--live-gui may only be given once"
+      live_gui=true; shift ;;
     --kickstart|--output-dir)
       [[ -n "${2:-}" && "$2" != -* ]] || usage_error "$1 needs a path"
       if [[ "$1" == --kickstart ]]; then
@@ -45,7 +57,47 @@ while (( $# )); do
 done
 image=${image:-localhost/oxidation:dev}
 
-if [[ -n "$kickstart" ]]; then
+if [[ "$live_gui" == true ]]; then
+  [[ -z "$kickstart" ]] || usage_error "--live-gui and --kickstart are mutually exclusive: --live-gui renders its own non-destructive Kickstart"
+  if [[ "$dry_run" != true ]]; then
+    echo "ERROR: --live-gui is dry-run only until an ISO boot test proves the kernel append targets the ISO boot (not the installed system) and the GUI unit/binary are present in the ISO boot environment. Re-run with --dry-run to inspect the rendered config." >&2
+    exit 2
+  fi
+  # Fail closed if the unit/preset/listener wiring drifts from the
+  # kernel arguments rendered below.
+  "$repo/scripts/live-gui-check.sh" >/dev/null || {
+    echo "ERROR: live GUI wiring check failed; run scripts/live-gui-check.sh for details" >&2
+    exit 2
+  }
+fi
+
+if [[ "$live_gui" == true ]]; then
+  # Dry-run only (enforced above). No [[customizations.user]] here:
+  # user + installer.kickstart is an unsupported combination, and the
+  # live GUI needs no login credential. The Kickstart deliberately has
+  # no clearpart, autopart, partitioning, or ostreecontainer directive
+  # (the builder supplies the image source), so this mode can never be
+  # the destructive install path; that stays the reviewed --kickstart
+  # flow. rootpw is locked and no password ships.
+  config=$(cat <<'TOML'
+[customizations.kernel]
+append = "oxidation.live=1 systemd.wants=oxidation-installer-gui.service"
+
+[customizations.installer.kickstart]
+contents = """
+# Oxidation OS live installer GUI (dry run only).
+# Non-destructive guard Kickstart: no clearpart, no autopart, no
+# partitioning. A real install uses a reviewed answer-file Kickstart
+# via --kickstart, never this file.
+text
+eula --agreed
+rootpw --lock
+selinux --enforcing
+firewall --enabled --service=ssh
+"""
+TOML
+  )
+elif [[ -n "$kickstart" ]]; then
   [[ -f "$kickstart" && -r "$kickstart" ]] || usage_error "cannot read Kickstart file: $kickstart"
   command -v python3 >/dev/null || usage_error "python3 is required to encode Kickstart in TOML"
   config=$(python3 - "$kickstart" "$dry_run" <<'PY'
