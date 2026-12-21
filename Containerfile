@@ -9,6 +9,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY installer/oxidation.ks.in ./installer/oxidation.ks.in
+COPY installer/gui/index.html ./installer/gui/index.html
 RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxctl /out/usr/bin/oxctl && \
     install -Dm0755 target/release/oxpkg /out/usr/bin/oxpkg && \
