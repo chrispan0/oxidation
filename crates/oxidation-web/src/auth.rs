@@ -147,22 +147,31 @@ pub fn generate() -> std::io::Result<String> {
 /// Extract every credential a request presents: bearer header,
 /// `X-Oxidation-Token` header, and the login cookie. Names are
 /// matched case-insensitively; header values must already be trimmed.
-fn presented(headers: &[(String, String)]) -> Vec<&str> {
+/// How a request authenticated. Cookie credentials are ambient
+/// (the browser attaches them), so mutations additionally require
+/// CSRF defences for them; bearer credentials are explicit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialKind {
+    Bearer,
+    Cookie,
+}
+
+fn presented(headers: &[(String, String)]) -> Vec<(CredentialKind, &str)> {
     let mut out = Vec::new();
     for (name, value) in headers {
         if name.eq_ignore_ascii_case("authorization") {
             if let Some((scheme, credential)) = value.split_once(char::is_whitespace) {
                 if scheme.eq_ignore_ascii_case("bearer") {
-                    out.push(credential.trim());
+                    out.push((CredentialKind::Bearer, credential.trim()));
                 }
             }
         } else if name.eq_ignore_ascii_case("x-oxidation-token") {
-            out.push(value.trim());
+            out.push((CredentialKind::Bearer, value.trim()));
         } else if name.eq_ignore_ascii_case("cookie") {
             for pair in value.split(';') {
                 if let Some((key, credential)) = pair.trim().split_once('=') {
                     if key.trim() == COOKIE_NAME {
-                        out.push(credential.trim());
+                        out.push((CredentialKind::Cookie, credential.trim()));
                     }
                 }
             }
@@ -176,8 +185,17 @@ fn presented(headers: &[(String, String)]) -> Vec<&str> {
 /// ambiguity about which credential a proxy forwarded is a classic
 /// smuggling vector, and legitimate clients send exactly one.
 pub fn authorized(token: &Token, headers: &[(String, String)]) -> bool {
+    authorized_kind(token, headers).is_some()
+}
+
+/// Like [`authorized`], but reports how the request authenticated.
+pub fn authorized_kind(token: &Token, headers: &[(String, String)]) -> Option<CredentialKind> {
     let candidates = presented(headers);
-    candidates.len() == 1 && token.matches(candidates[0])
+    if candidates.len() == 1 && token.matches(candidates[0].1) {
+        Some(candidates[0].0)
+    } else {
+        None
+    }
 }
 
 /// `Set-Cookie` value issued by `/api/login`. `secure` adds the
