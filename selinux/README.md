@@ -1,25 +1,38 @@
-# SELinux policy skeleton
+# SELinux policy module
 
 Oxidation ships SELinux **enforcing** with the EL10 targeted policy
 (`rootfs/etc/selinux/config`). This directory adds a dedicated confined
 domain for `oxidation-agent` so a compromised daemon does not run
-unconfined. It is a skeleton: conservative grants only, not yet wired
-into the image build, and not yet compiled or boot-tested.
+unconfined, plus a labelled exec type for the `oxctl` operator CLI.
+The Containerfile compiles it (`make -C selinux` with
+`selinux-policy-devel` in the build) and installs it with
+`semodule -i oxidation.pp`, so the module ships in the image store
+under `/etc/selinux/targeted/active`. Compile- and install-verified
+against the AlmaLinux 10 bootc base; not yet boot-tested enforcing
+with the agent running (see Testing).
 
 ## Files
 
 - `oxidation.te` - type enforcement: `oxidation_agent_t` domain,
-  `oxidation_agent_exec_t`, plus `oxidation_conf_t`,
-  `oxidation_var_lib_t`, `oxidation_log_t`. Network, D-Bus/systemd
-  control, and bootc administration are deliberately not granted yet.
+  `oxidation_agent_exec_t`, `oxidation_agent_port_t` (TCP 9109,
+  bind/listen only), `oxctl_exec_t`, plus `oxidation_conf_t`,
+  `oxidation_var_lib_t`, `oxidation_log_t`. Grants track the code:
+  `/proc` + SELinux-enforce reads, and in-domain exec of the read-only
+  `systemctl --failed` / `bootc status` probes with system-bus chat.
+  Outbound network, D-Bus/systemd control, and bootc administration
+  are deliberately not granted.
 - `oxidation.fc` - file contexts for `/usr/libexec/oxidation-agent`,
-  `/etc/oxidation`, `/var/lib/oxidation`, `/var/log/oxidation`.
+  `/usr/bin/oxctl`, `/etc/oxidation`, `/var/lib/oxidation`,
+  `/var/log/oxidation`.
 - `oxidation.if` - interfaces for other modules (`oxidation_agent_domtrans`,
-  `oxidation_read_state`, `oxidation_read_logs`).
+  `oxidation_agent_connect`, `oxidation_read_state`, `oxidation_read_logs`,
+  `oxctl_exec`).
 - `Makefile` - builds `oxidation.pp` via the refpolicy devel Makefile.
 
 `oxctl` intentionally has no domain: it is an operator CLI and runs with
-the admin user's privileges, gaining nothing from policy.
+the admin user's privileges, gaining nothing from policy. It is labelled
+`oxctl_exec_t` so policy can name it, and `unconfined_t`/`sysadm_t`/
+`staff_t` may exec it in their own domain (`execute_no_trans`).
 
 ## Building
 
@@ -30,14 +43,17 @@ with instructions instead of a cryptic error:
 make -C selinux            # -> selinux/oxidation.pp
 ```
 
-## Integrating into the image (future change, not done here)
+## Integrating into the image (done in the Containerfile)
 
-In the Containerfile build stage: install `selinux-policy-devel`, build
-the package, then in the final image `semodule -i oxidation.pp` and
-`restorecon` the paths in `oxidation.fc` (or rely on the file-contexts
-database plus a relabel on first boot). Verify with
-`sesearch -A -s oxidation_agent_t` and `matchpathcon /usr/libexec/oxidation-agent`
-inside the image before calling it shipped.
+The Containerfile copies `selinux/` in, installs `selinux-policy-devel`
+(build-only, removed again in the same layer), runs `make`, and
+`semodule -i oxidation.pp`. File labels come from the module's file
+contexts database; `matchpathcon /usr/libexec/oxidation-agent
+/usr/bin/oxctl` inside the built image must show
+`oxidation_agent_exec_t` / `oxctl_exec_t`. Note the agent unit also
+sets `DynamicUser=yes`, so systemd may need a `StateDirectory=` (and
+matching label handling) before `/var/lib/oxidation` is real state;
+today the daemon keeps no files.
 
 ## Testing and expanding policy
 
