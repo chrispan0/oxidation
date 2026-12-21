@@ -117,7 +117,10 @@ fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
                 return Err(format!("line {line_no}: malformed section header"));
             }
             section = line[1..line.len() - 1].trim().to_string();
-            if !matches!(section.as_str(), "system" | "disk" | "image" | "user" | "network") {
+            if !matches!(
+                section.as_str(),
+                "system" | "disk" | "image" | "user" | "network"
+            ) {
                 return Err(format!("line {line_no}: unknown section [{section}]"));
             }
             continue;
@@ -301,10 +304,22 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
         }
     }
     const KNOWN: &[&str] = &[
-        "system.hostname", "system.timezone", "system.locale", "system.selinux",
-        "system.secure_boot", "disk.device", "disk.wipe", "disk.efi_size_mib",
-        "disk.boot_size_mib", "image.ref", "user.name", "user.ssh_authorized_keys",
-        "user.password_hash", "network.dhcp", "network.address", "network.gateway",
+        "system.hostname",
+        "system.timezone",
+        "system.locale",
+        "system.selinux",
+        "system.secure_boot",
+        "disk.device",
+        "disk.wipe",
+        "disk.efi_size_mib",
+        "disk.boot_size_mib",
+        "image.ref",
+        "user.name",
+        "user.ssh_authorized_keys",
+        "user.password_hash",
+        "network.dhcp",
+        "network.address",
+        "network.gateway",
         "network.dns",
     ];
     for k in map.keys() {
@@ -335,15 +350,24 @@ pub fn valid_hostname(h: &str) -> bool {
 pub fn valid_username(u: &str) -> bool {
     !u.is_empty()
         && u.len() <= 32
-        && u.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && u.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+        && u.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && u.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
         && u != "root"
 }
 
 pub fn valid_cidr(s: &str) -> bool {
-    let Some((ip, prefix)) = s.split_once('/') else { return false };
-    let Ok(addr) = ip.parse::<IpAddr>() else { return false };
-    let Ok(p) = prefix.parse::<u32>() else { return false };
+    let Some((ip, prefix)) = s.split_once('/') else {
+        return false;
+    };
+    let Ok(addr) = ip.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(p) = prefix.parse::<u32>() else {
+        return false;
+    };
     p <= if addr.is_ipv4() { 32 } else { 128 }
 }
 
@@ -352,7 +376,9 @@ fn is_partition_name(disk: &str) -> bool {
     let base = disk.trim_start_matches("/dev/");
     if let Some((_, tail)) = base.rsplit_once('p') {
         if (base.starts_with("nvme") || base.starts_with("mmcblk"))
-            && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            && !tail.is_empty()
+            && tail.chars().all(|c| c.is_ascii_digit())
+        {
             return true;
         }
     }
@@ -365,22 +391,37 @@ fn is_partition_name(disk: &str) -> bool {
 fn validate(a: &Answers) -> Vec<String> {
     let mut e = Vec::new();
     if !valid_hostname(&a.hostname) {
-        e.push(format!("system.hostname {:?}: not a valid hostname", a.hostname));
+        e.push(format!(
+            "system.hostname {:?}: not a valid hostname",
+            a.hostname
+        ));
     }
     if a.timezone != "UTC" && !a.timezone.contains('/') {
-        e.push(format!("system.timezone {:?}: expected UTC or Area/City", a.timezone));
+        e.push(format!(
+            "system.timezone {:?}: expected UTC or Area/City",
+            a.timezone
+        ));
     }
     if a.locale.is_empty() || a.locale.contains(char::is_whitespace) {
-        e.push(format!("system.locale {:?}: expected e.g. en_US.UTF-8", a.locale));
+        e.push(format!(
+            "system.locale {:?}: expected e.g. en_US.UTF-8",
+            a.locale
+        ));
     }
     if !matches!(a.selinux.as_str(), "enforcing" | "permissive") {
-        e.push("system.selinux: expected \"enforcing\" or \"permissive\" (disabled is not offered)".into());
+        e.push(
+            "system.selinux: expected \"enforcing\" or \"permissive\" (disabled is not offered)"
+                .into(),
+        );
     }
     if a.disk.is_empty() {
         e.push("disk.device: required (e.g. \"/dev/vda\")".into());
     } else if !a.disk.starts_with("/dev/") || a.disk.contains("..") || is_partition_name(&a.disk) {
         // Whole-disk devices only (/dev/vda, /dev/nvme0n1, /dev/mmcblk0).
-        e.push(format!("disk.device {:?}: expected a whole-disk device like /dev/vda or /dev/nvme0n1", a.disk));
+        e.push(format!(
+            "disk.device {:?}: expected a whole-disk device like /dev/vda or /dev/nvme0n1",
+            a.disk
+        ));
     }
     if !(128..=4096).contains(&a.efi_size_mib) {
         e.push("disk.efi_size_mib: expected 128..=4096".into());
@@ -393,28 +434,45 @@ fn validate(a: &Answers) -> Vec<String> {
     } else if a.image.contains(char::is_whitespace)
         || !(a.image.contains(':') || a.image.contains("@sha256:"))
     {
-        e.push(format!("image.ref {:?}: pin a tag or @sha256: digest", a.image));
+        e.push(format!(
+            "image.ref {:?}: pin a tag or @sha256: digest",
+            a.image
+        ));
     }
     if !valid_username(&a.username) {
-        e.push(format!("user.name {:?}: lowercase login name, not root", a.username));
+        e.push(format!(
+            "user.name {:?}: lowercase login name, not root",
+            a.username
+        ));
     }
     if a.ssh_authorized_keys.is_empty() && a.password_hash.is_none() {
-        e.push("user: provide ssh_authorized_keys and/or password_hash, or the install has no login".into());
+        e.push(
+            "user: provide ssh_authorized_keys and/or password_hash, or the install has no login"
+                .into(),
+        );
     }
     for k in &a.ssh_authorized_keys {
         let kind = k.split_whitespace().next().unwrap_or("");
         if !matches!(
             kind,
-            "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384"
-                | "ecdsa-sha2-nistp521" | "sk-ssh-ed25519@openssh.com"
+            "ssh-ed25519"
+                | "ssh-rsa"
+                | "ecdsa-sha2-nistp256"
+                | "ecdsa-sha2-nistp384"
+                | "ecdsa-sha2-nistp521"
+                | "sk-ssh-ed25519@openssh.com"
         ) || k.split_whitespace().count() < 2
         {
-            e.push(format!("user.ssh_authorized_keys: unrecognised key {kind:?} ..."));
+            e.push(format!(
+                "user.ssh_authorized_keys: unrecognised key {kind:?} ..."
+            ));
         }
     }
     if let Some(h) = &a.password_hash {
         if !h.starts_with('$') {
-            e.push("user.password_hash: expected a crypt hash starting with $ (e.g. $6$...)".into());
+            e.push(
+                "user.password_hash: expected a crypt hash starting with $ (e.g. $6$...)".into(),
+            );
         }
     }
     if a.dhcp {
@@ -424,9 +482,9 @@ fn validate(a: &Answers) -> Vec<String> {
     } else {
         match &a.address {
             None => e.push("network.address: required when dhcp = false (CIDR)".into()),
-            Some(c) if !valid_cidr(c) => {
-                e.push(format!("network.address {c:?}: expected CIDR like 192.0.2.10/24"))
-            }
+            Some(c) if !valid_cidr(c) => e.push(format!(
+                "network.address {c:?}: expected CIDR like 192.0.2.10/24"
+            )),
             _ => {}
         }
         if let Some(g) = &a.gateway {
@@ -505,7 +563,11 @@ fn plan(a: &Answers) -> String {
          Updates afterwards are atomic: `oxctl update-check`, then `bootc upgrade`\n\
          (rollback: `oxctl rollback-list`). Packages are added to the image, not\n\
          installed onto the immutable root - see `oxpkg install` guidance.\n",
-        if a.secure_boot { "required" } else { "not required" },
+        if a.secure_boot {
+            "required"
+        } else {
+            "not required"
+        },
         a.disk,
         a.disk,
         a.wipe,
@@ -522,7 +584,11 @@ fn plan(a: &Answers) -> String {
         a.selinux,
         a.username,
         a.ssh_authorized_keys.len(),
-        if a.password_hash.is_some() { "set (redacted)" } else { "none" },
+        if a.password_hash.is_some() {
+            "set (redacted)"
+        } else {
+            "none"
+        },
         net,
     )
 }
@@ -534,7 +600,12 @@ fn to_answer_file(a: &Answers) -> String {
         .map(|k| format!("{:?}", k))
         .collect::<Vec<_>>()
         .join(", ");
-    let dns = a.dns.iter().map(|d| format!("{:?}", d)).collect::<Vec<_>>().join(", ");
+    let dns = a
+        .dns
+        .iter()
+        .map(|d| format!("{:?}", d))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut s = format!(
         "[system]\nhostname = {:?}\ntimezone = {:?}\nlocale = {:?}\nselinux = {:?}\nsecure_boot = {}\n\n\
          [disk]\ndevice = {:?}\nwipe = {}\nefi_size_mib = {}\nboot_size_mib = {}\n\n\
@@ -561,17 +632,27 @@ fn to_answer_file(a: &Answers) -> String {
 // --------------------------------------------------------------- probes
 
 fn read_trim(p: &str) -> Option<String> {
-    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 /// SecureBoot efivar: 4 attribute bytes + 1 value byte.
 fn secure_boot_state() -> &'static str {
     let dir = "/sys/firmware/efi/efivars";
-    let Ok(rd) = std::fs::read_dir(dir) else { return "unknown (no efivars)" };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return "unknown (no efivars)";
+    };
     for e in rd.flatten() {
         if e.file_name().to_string_lossy().starts_with("SecureBoot-") {
             return match std::fs::read(e.path()) {
-                Ok(b) if b.len() >= 5 => if b[4] == 1 { "enabled" } else { "disabled" },
+                Ok(b) if b.len() >= 5 => {
+                    if b[4] == 1 {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                }
                 _ => "unknown (unreadable)",
             };
         }
@@ -581,7 +662,9 @@ fn secure_boot_state() -> &'static str {
 
 fn disks() -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir("/sys/block") else { return out };
+    let Ok(rd) = std::fs::read_dir("/sys/block") else {
+        return out;
+    };
     let mut names: Vec<String> = rd
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -597,8 +680,16 @@ fn disks() -> Vec<String> {
         let removable = read_trim(&format!("/sys/block/{n}/removable")).unwrap_or_default();
         out.push(format!(
             "/dev/{n}  {gib:.1} GiB{}{}",
-            if model.is_empty() { String::new() } else { format!("  {model}") },
-            if removable == "1" { "  (removable)" } else { "" }
+            if model.is_empty() {
+                String::new()
+            } else {
+                format!("  {model}")
+            },
+            if removable == "1" {
+                "  (removable)"
+            } else {
+                ""
+            }
         ));
     }
     out
@@ -606,12 +697,14 @@ fn disks() -> Vec<String> {
 
 fn check() -> String {
     let uefi = Path::new("/sys/firmware/efi").exists();
-    let tpm = ["/dev/tpmrm0", "/dev/tpm0"].iter().any(|p| Path::new(p).exists());
+    let tpm = ["/dev/tpmrm0", "/dev/tpm0"]
+        .iter()
+        .any(|p| Path::new(p).exists());
     let mem_kib: u64 = read_trim("/proc/meminfo")
         .and_then(|s| {
-            s.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| {
-                l.split_whitespace().nth(1).and_then(|v| v.parse().ok())
-            })
+            s.lines()
+                .find(|l| l.starts_with("MemTotal:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
         })
         .unwrap_or(0);
     // EL10 x86-64-v3 note: check the flags that define v3.
@@ -629,11 +722,19 @@ fn check() -> String {
          x86-64-v3:   {} (EL10 baseline; only meaningful on x86_64)\n\
          disks:\n",
         std::env::consts::ARCH,
-        if uefi { "yes" } else { "no (legacy BIOS or container)" },
+        if uefi {
+            "yes"
+        } else {
+            "no (legacy BIOS or container)"
+        },
         secure_boot_state(),
         if tpm { "present" } else { "not found" },
         mem_kib as f64 / 1_048_576.0,
-        if v3 { "flags present" } else { "flags missing/unknown" },
+        if v3 {
+            "flags present"
+        } else {
+            "flags missing/unknown"
+        },
     );
     let ds = disks();
     if ds.is_empty() {
@@ -648,7 +749,12 @@ fn check() -> String {
 // ----------------------------------------------------------- interactive
 
 /// None on EOF, so prompt_until can stop instead of looping forever.
-fn prompt<R: BufRead, W: Write>(input: &mut R, out: &mut W, label: &str, default: &str) -> Option<String> {
+fn prompt<R: BufRead, W: Write>(
+    input: &mut R,
+    out: &mut W,
+    label: &str,
+    default: &str,
+) -> Option<String> {
     loop {
         if default.is_empty() {
             let _ = write!(out, "{label}: ");
@@ -686,31 +792,117 @@ fn prompt_until<R: BufRead, W: Write>(
 
 fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
     let mut a = Answers::default();
-    let _ = writeln!(out, "Oxidation OS installer (interactive; dry-run plan at the end)\n{}", check());
-    a.hostname = prompt_until(input, out, "Hostname", &a.hostname.clone(), valid_hostname, "letters/digits/hyphens/dots");
-    a.timezone = prompt_until(input, out, "Timezone", &a.timezone.clone(), |v| v == "UTC" || v.contains('/'), "UTC or Area/City");
-    let disk_default = disks().first().map(|d| d.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
-    a.disk = prompt_until(input, out, "Target disk (WILL BE WIPED in a real run)", &disk_default, |v| v.starts_with("/dev/"), "/dev/vda style whole-disk device");
-    a.wipe = prompt_until(input, out, "Wipe target disk? (yes/no)", "no", |v| matches!(v, "yes" | "no"), "yes or no") == "yes";
-    a.image = prompt_until(input, out, "Image ref (tag or @sha256: digest)", "", |v| !v.is_empty() && (v.contains(':') || v.contains("@sha256:")), "e.g. ghcr.io/chrispan0/oxidation:0.1.0");
-    a.username = prompt_until(input, out, "Admin username", &a.username.clone(), valid_username, "lowercase, not root");
-    let key = prompt(input, out, "SSH public key (blank to skip; then a password hash is required)", "").unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "Oxidation OS installer (interactive; dry-run plan at the end)\n{}",
+        check()
+    );
+    a.hostname = prompt_until(
+        input,
+        out,
+        "Hostname",
+        &a.hostname.clone(),
+        valid_hostname,
+        "letters/digits/hyphens/dots",
+    );
+    a.timezone = prompt_until(
+        input,
+        out,
+        "Timezone",
+        &a.timezone.clone(),
+        |v| v == "UTC" || v.contains('/'),
+        "UTC or Area/City",
+    );
+    let disk_default = disks()
+        .first()
+        .map(|d| d.split_whitespace().next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    a.disk = prompt_until(
+        input,
+        out,
+        "Target disk (WILL BE WIPED in a real run)",
+        &disk_default,
+        |v| v.starts_with("/dev/"),
+        "/dev/vda style whole-disk device",
+    );
+    a.wipe = prompt_until(
+        input,
+        out,
+        "Wipe target disk? (yes/no)",
+        "no",
+        |v| matches!(v, "yes" | "no"),
+        "yes or no",
+    ) == "yes";
+    a.image = prompt_until(
+        input,
+        out,
+        "Image ref (tag or @sha256: digest)",
+        "",
+        |v| !v.is_empty() && (v.contains(':') || v.contains("@sha256:")),
+        "e.g. ghcr.io/chrispan0/oxidation:0.1.0",
+    );
+    a.username = prompt_until(
+        input,
+        out,
+        "Admin username",
+        &a.username.clone(),
+        valid_username,
+        "lowercase, not root",
+    );
+    let key = prompt(
+        input,
+        out,
+        "SSH public key (blank to skip; then a password hash is required)",
+        "",
+    )
+    .unwrap_or_default();
     if !key.is_empty() {
         a.ssh_authorized_keys.push(key);
     }
     if a.ssh_authorized_keys.is_empty() {
-        let h = prompt_until(input, out, "Password hash ($6$...)", "", |v| v.starts_with('$'), "crypt hash, never plaintext");
+        let h = prompt_until(
+            input,
+            out,
+            "Password hash ($6$...)",
+            "",
+            |v| v.starts_with('$'),
+            "crypt hash, never plaintext",
+        );
         a.password_hash = Some(h);
     }
-    a.dhcp = prompt_until(input, out, "Network via DHCP? (yes/no)", "yes", |v| matches!(v, "yes" | "no"), "yes or no") == "yes";
+    a.dhcp = prompt_until(
+        input,
+        out,
+        "Network via DHCP? (yes/no)",
+        "yes",
+        |v| matches!(v, "yes" | "no"),
+        "yes or no",
+    ) == "yes";
     if !a.dhcp {
-        a.address = Some(prompt_until(input, out, "Address CIDR", "", valid_cidr, "192.0.2.10/24"));
+        a.address = Some(prompt_until(
+            input,
+            out,
+            "Address CIDR",
+            "",
+            valid_cidr,
+            "192.0.2.10/24",
+        ));
         let gw = prompt(input, out, "Gateway (blank for none)", "").unwrap_or_default();
         if !gw.is_empty() {
             a.gateway = Some(gw);
         }
-        let dns = prompt(input, out, "DNS servers, comma-separated (blank for none)", "").unwrap_or_default();
-        a.dns = dns.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let dns = prompt(
+            input,
+            out,
+            "DNS servers, comma-separated (blank for none)",
+            "",
+        )
+        .unwrap_or_default();
+        a.dns = dns
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
     }
     a
 }
@@ -734,7 +926,10 @@ exact plan and every other path refuses to touch a disk. See docs/installer.md."
 fn run(args: &[String]) -> (String, u8) {
     let has = |f: &str| args.iter().any(|a| a == f);
     let opt = |f: &str| {
-        args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned()
+        args.iter()
+            .position(|a| a == f)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
     };
     if has("--help") || has("-h") {
         return (USAGE.into(), 0);
@@ -899,7 +1094,9 @@ mod tests {
         assert!(validate(&a).iter().any(|e| e.contains("pick one")));
         a.dhcp = false;
         a.address = None;
-        assert!(validate(&a).iter().any(|e| e.contains("required when dhcp")));
+        assert!(validate(&a)
+            .iter()
+            .any(|e| e.contains("required when dhcp")));
         a.address = Some("192.0.2.10/24".into());
         assert!(validate(&a).is_empty(), "{:?}", validate(&a));
     }
@@ -931,7 +1128,8 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         // EOF partway: remaining prompts take defaults (image/key prompts
         // loop on invalid empty default... so feed a full script instead)
-        let script = "myhost\nUTC\n/dev/vda\nyes\nghcr.io/x/y:1\nadmin\nssh-ed25519 AAAA a@b\nyes\n";
+        let script =
+            "myhost\nUTC\n/dev/vda\nyes\nghcr.io/x/y:1\nadmin\nssh-ed25519 AAAA a@b\nyes\n";
         let mut input2: &[u8] = script.as_bytes();
         let a = interactive(&mut input2, &mut out);
         assert_eq!(a.hostname, "myhost");

@@ -24,8 +24,8 @@ not trust; use the Cockpit plugin (cockpit/oxidation/) there instead.
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut addr = std::env::var("OXIDATION_WEB_ADDR")
-        .unwrap_or_else(|_| "127.0.0.1:9091".to_string());
+    let mut addr =
+        std::env::var("OXIDATION_WEB_ADDR").unwrap_or_else(|_| "127.0.0.1:9091".to_string());
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {

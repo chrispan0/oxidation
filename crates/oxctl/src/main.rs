@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 // ------------------------------------------------------------- utilities
 
 fn read_trim(p: &str) -> Option<String> {
-    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 fn which(prog: &str) -> Option<String> {
@@ -193,12 +195,19 @@ fn collect_status() -> Status {
     let bootc = bootc_status();
     Status {
         hostname: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "?".into()),
-        os: osr.get("PRETTY_NAME").cloned().unwrap_or_else(|| "unknown".into()),
+        os: osr
+            .get("PRETTY_NAME")
+            .cloned()
+            .unwrap_or_else(|| "unknown".into()),
         os_id: osr.get("ID").cloned().unwrap_or_else(|| "unknown".into()),
         kernel: read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "?".into()),
         arch: std::env::consts::ARCH.to_string(),
         uptime_secs: read_trim("/proc/uptime")
-            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .and_then(|s| {
+                s.split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
             .unwrap_or(0.0) as u64,
         load: read_trim("/proc/loadavg")
             .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
@@ -211,7 +220,11 @@ fn collect_status() -> Status {
         bootc_summary: bootc.map(|(ok, text)| {
             if ok {
                 // First non-empty lines only; full output is `bootc status`.
-                text.lines().filter(|l| !l.trim().is_empty()).take(6).collect::<Vec<_>>().join("\n")
+                text.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join("\n")
             } else {
                 format!("bootc status failed: {}", text.lines().next().unwrap_or(""))
             }
@@ -250,7 +263,10 @@ fn status(json: bool) -> (String, u8) {
 }
 
 fn indent(s: &str) -> String {
-    s.lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n")
+    s.lines()
+        .map(|l| format!("  {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 // ---------------------------------------------------------------- doctor
@@ -286,7 +302,13 @@ fn secure_boot_state() -> &'static str {
     for e in rd.flatten() {
         if e.file_name().to_string_lossy().starts_with("SecureBoot-") {
             return match std::fs::read(e.path()) {
-                Ok(b) if b.len() >= 5 => if b[4] == 1 { "enabled" } else { "disabled" },
+                Ok(b) if b.len() >= 5 => {
+                    if b[4] == 1 {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                }
                 _ => "unknown",
             };
         }
@@ -296,91 +318,185 @@ fn secure_boot_state() -> &'static str {
 
 pub fn parse_df_root(text: &str) -> Option<u32> {
     // df -P / : header + one line, Use% is field 5 (e.g. "74%").
-    text.lines().nth(1)?.split_whitespace().nth(4)?.trim_end_matches('%').parse().ok()
+    text.lines()
+        .nth(1)?
+        .split_whitespace()
+        .nth(4)?
+        .trim_end_matches('%')
+        .parse()
+        .ok()
 }
 
 fn doctor_checks() -> Vec<Check> {
     let mut c: Vec<Check> = Vec::new();
-    let mut push = |name, level, detail: String| c.push(Check { name, level, detail });
+    let mut push = |name, level, detail: String| {
+        c.push(Check {
+            name,
+            level,
+            detail,
+        })
+    };
 
     let osr = os_release();
     let id = osr.get("ID").cloned().unwrap_or_default();
     push(
         "os-release",
-        if id == "oxidation" { Level::Pass } else { Level::Warn },
-        format!("ID={} PRETTY_NAME={:?}", if id.is_empty() { "?" } else { &id },
-            osr.get("PRETTY_NAME").map(String::as_str).unwrap_or("?")),
+        if id == "oxidation" {
+            Level::Pass
+        } else {
+            Level::Warn
+        },
+        format!(
+            "ID={} PRETTY_NAME={:?}",
+            if id.is_empty() { "?" } else { &id },
+            osr.get("PRETTY_NAME").map(String::as_str).unwrap_or("?")
+        ),
     );
 
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
     match mount_readonly(&mounts, "/usr") {
-        Some(true) => push("immutable /usr", Level::Pass, "/usr mounted read-only".into()),
-        Some(false) => push("immutable /usr", Level::Warn,
-            "/usr is read-write (dev host or mutable install; image-mode expects ro)".into()),
-        None => push("immutable /usr", Level::Unknown, "no /usr mount found".into()),
+        Some(true) => push(
+            "immutable /usr",
+            Level::Pass,
+            "/usr mounted read-only".into(),
+        ),
+        Some(false) => push(
+            "immutable /usr",
+            Level::Warn,
+            "/usr is read-write (dev host or mutable install; image-mode expects ro)".into(),
+        ),
+        None => push(
+            "immutable /usr",
+            Level::Unknown,
+            "no /usr mount found".into(),
+        ),
     }
 
     if which("bootc").is_some() {
         match bootc_status() {
             Some((true, _)) => push("bootc", Level::Pass, "bootc status ok".into()),
-            Some((false, t)) => push("bootc", Level::Fail,
-                format!("bootc status failed: {}", t.lines().next().unwrap_or(""))),
-            None => push("bootc", Level::Unknown, "bootc present but probe failed".into()),
+            Some((false, t)) => push(
+                "bootc",
+                Level::Fail,
+                format!("bootc status failed: {}", t.lines().next().unwrap_or("")),
+            ),
+            None => push(
+                "bootc",
+                Level::Unknown,
+                "bootc present but probe failed".into(),
+            ),
         }
     } else {
-        push("bootc", Level::Warn,
-            "bootc not found: atomic update/rollback unavailable on this host".into());
+        push(
+            "bootc",
+            Level::Warn,
+            "bootc not found: atomic update/rollback unavailable on this host".into(),
+        );
     }
-    push("ostree-booted",
-        if is_ostree_booted() { Level::Pass } else { Level::Warn },
-        if is_ostree_booted() { "/run/ostree-booted present".into() }
-        else { "not booted from an OSTree deployment".into() });
+    push(
+        "ostree-booted",
+        if is_ostree_booted() {
+            Level::Pass
+        } else {
+            Level::Warn
+        },
+        if is_ostree_booted() {
+            "/run/ostree-booted present".into()
+        } else {
+            "not booted from an OSTree deployment".into()
+        },
+    );
 
     // SELinux: live enforce flag beats config file.
     match read_trim("/sys/fs/selinux/enforce") {
         Some(v) if v == "1" => push("selinux", Level::Pass, "enforcing".into()),
-        Some(v) if v == "0" => push("selinux", Level::Warn, "permissive (Oxidation default: enforcing)".into()),
+        Some(v) if v == "0" => push(
+            "selinux",
+            Level::Warn,
+            "permissive (Oxidation default: enforcing)".into(),
+        ),
         _ => {
             let cfg = read_trim("/etc/selinux/config").unwrap_or_default();
-            let mode = cfg.lines().find(|l| l.starts_with("SELINUX="))
+            let mode = cfg
+                .lines()
+                .find(|l| l.starts_with("SELINUX="))
                 .map(|l| l.trim_start_matches("SELINUX=").to_string());
             match mode.as_deref() {
-                Some("enforcing") => push("selinux", Level::Warn,
-                    "config says enforcing but no live /sys/fs/selinux (container?)".into()),
-                Some(m) => push("selinux", Level::Warn, format!("config SELINUX={m}, not live")),
+                Some("enforcing") => push(
+                    "selinux",
+                    Level::Warn,
+                    "config says enforcing but no live /sys/fs/selinux (container?)".into(),
+                ),
+                Some(m) => push(
+                    "selinux",
+                    Level::Warn,
+                    format!("config SELINUX={m}, not live"),
+                ),
                 None => push("selinux", Level::Unknown, "no SELinux state found".into()),
             }
         }
     }
 
-    push("secure-boot",
+    push(
+        "secure-boot",
         match secure_boot_state() {
             "enabled" => Level::Pass,
             "disabled" => Level::Warn,
             _ => Level::Unknown,
         },
-        format!("Secure Boot {}", secure_boot_state()));
-    let tpm = ["/dev/tpmrm0", "/dev/tpm0"].iter().any(|p| Path::new(p).exists());
-    push("tpm", if tpm { Level::Pass } else { Level::Warn },
-        if tpm { "TPM device present".into() } else { "no /dev/tpm* found".into() });
+        format!("Secure Boot {}", secure_boot_state()),
+    );
+    let tpm = ["/dev/tpmrm0", "/dev/tpm0"]
+        .iter()
+        .any(|p| Path::new(p).exists());
+    push(
+        "tpm",
+        if tpm { Level::Pass } else { Level::Warn },
+        if tpm {
+            "TPM device present".into()
+        } else {
+            "no /dev/tpm* found".into()
+        },
+    );
 
     match probe("systemctl", &["--failed", "--no-legend", "--plain"]) {
-        Some((_, t)) if t.trim().is_empty() => {
-            push("failed-units", Level::Pass, "no failed systemd units".into())
-        }
-        Some((_, t)) => push("failed-units", Level::Fail,
-            format!("{} failed unit(s): {}", t.lines().count(),
-                t.lines().next().unwrap_or("").trim())),
-        None => push("failed-units", Level::Unknown, "systemctl not available".into()),
+        Some((_, t)) if t.trim().is_empty() => push(
+            "failed-units",
+            Level::Pass,
+            "no failed systemd units".into(),
+        ),
+        Some((_, t)) => push(
+            "failed-units",
+            Level::Fail,
+            format!(
+                "{} failed unit(s): {}",
+                t.lines().count(),
+                t.lines().next().unwrap_or("").trim()
+            ),
+        ),
+        None => push(
+            "failed-units",
+            Level::Unknown,
+            "systemctl not available".into(),
+        ),
     }
     for unit in ["sshd", "firewalld"] {
         match probe("systemctl", &["is-active", unit]) {
-            Some((true, _)) => push(if unit == "sshd" { "sshd" } else { "firewalld" },
-                Level::Pass, format!("{unit} active")),
-            Some((false, t)) => push(if unit == "sshd" { "sshd" } else { "firewalld" },
-                Level::Warn, format!("{unit} {}", t.lines().next().unwrap_or("not active"))),
-            None => push(if unit == "sshd" { "sshd" } else { "firewalld" },
-                Level::Unknown, "systemctl not available".into()),
+            Some((true, _)) => push(
+                if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Pass,
+                format!("{unit} active"),
+            ),
+            Some((false, t)) => push(
+                if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Warn,
+                format!("{unit} {}", t.lines().next().unwrap_or("not active")),
+            ),
+            None => push(
+                if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Unknown,
+                "systemctl not available".into(),
+            ),
         }
     }
 
@@ -389,31 +505,56 @@ fn doctor_checks() -> Vec<Check> {
             Some(p) if p >= 95 => push("root-disk", Level::Fail, format!("/ is {p}% full")),
             Some(p) if p >= 85 => push("root-disk", Level::Warn, format!("/ is {p}% full")),
             Some(p) => push("root-disk", Level::Pass, format!("/ is {p}% full")),
-            None => push("root-disk", Level::Unknown, "could not parse df output".into()),
+            None => push(
+                "root-disk",
+                Level::Unknown,
+                "could not parse df output".into(),
+            ),
         },
         _ => push("root-disk", Level::Unknown, "df not available".into()),
     }
 
     let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let dns = resolv.lines().filter(|l| l.trim_start().starts_with("nameserver")).count();
-    push("dns", if dns > 0 { Level::Pass } else { Level::Warn },
-        format!("{dns} nameserver(s) in /etc/resolv.conf"));
+    let dns = resolv
+        .lines()
+        .filter(|l| l.trim_start().starts_with("nameserver"))
+        .count();
+    push(
+        "dns",
+        if dns > 0 { Level::Pass } else { Level::Warn },
+        format!("{dns} nameserver(s) in /etc/resolv.conf"),
+    );
 
     // Default route: /proc/net/route destination 00000000.
     let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let has_default = routes.lines().skip(1).any(|l| {
-        l.split_whitespace().nth(1).is_some_and(|d| d == "00000000")
-    });
-    push("default-route", if has_default { Level::Pass } else { Level::Warn },
-        if has_default { "IPv4 default route present".into() }
-        else { "no IPv4 default route in /proc/net/route".into() });
+    let has_default = routes
+        .lines()
+        .skip(1)
+        .any(|l| l.split_whitespace().nth(1).is_some_and(|d| d == "00000000"));
+    push(
+        "default-route",
+        if has_default {
+            Level::Pass
+        } else {
+            Level::Warn
+        },
+        if has_default {
+            "IPv4 default route present".into()
+        } else {
+            "no IPv4 default route in /proc/net/route".into()
+        },
+    );
 
     match probe("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]) {
         Some((true, t)) if t.trim() == "yes" => {
             push("time-sync", Level::Pass, "NTP synchronized".into())
         }
         Some((true, _)) => push("time-sync", Level::Warn, "NTP not synchronized".into()),
-        _ => push("time-sync", Level::Unknown, "timedatectl unavailable".into()),
+        _ => push(
+            "time-sync",
+            Level::Unknown,
+            "timedatectl unavailable".into(),
+        ),
     }
     c
 }
@@ -425,19 +566,31 @@ fn doctor(json: bool) -> (String, u8) {
     if json {
         let items: Vec<String> = checks
             .iter()
-            .map(|c| format!(
-                "{{\"check\":\"{}\",\"level\":\"{}\",\"detail\":\"{}\"}}",
-                c.name, c.level.tag(), json_escape(&c.detail)
-            ))
+            .map(|c| {
+                format!(
+                    "{{\"check\":\"{}\",\"level\":\"{}\",\"detail\":\"{}\"}}",
+                    c.name,
+                    c.level.tag(),
+                    json_escape(&c.detail)
+                )
+            })
             .collect();
-        return (format!("{{\"fails\":{fails},\"warns\":{warns},\"checks\":[{}]}}", items.join(",")), u8::from(fails > 0));
+        return (
+            format!(
+                "{{\"fails\":{fails},\"warns\":{warns},\"checks\":[{}]}}",
+                items.join(",")
+            ),
+            u8::from(fails > 0),
+        );
     }
     let mut out = String::from("oxctl doctor\n");
     for c in &checks {
         out += &format!("[{}] {:<14} {}\n", c.level.tag(), c.name, c.detail);
     }
-    out += &format!("summary: {fails} fail, {warns} warn, {} pass",
-        checks.iter().filter(|c| c.level == Level::Pass).count());
+    out += &format!(
+        "summary: {fails} fail, {warns} warn, {} pass",
+        checks.iter().filter(|c| c.level == Level::Pass).count()
+    );
     (out, u8::from(fails > 0))
 }
 
@@ -455,22 +608,50 @@ fn update_check() -> (String, u8) {
         );
     }
     match run_probe("bootc", &["upgrade", "--check"], Duration::from_secs(120)) {
-        Some((true, t)) => (format!("update-check (bootc upgrade --check):\n{}", if t.is_empty() { "  no update available".into() } else { indent(&t) }), 0),
-        Some((false, t)) => (format!("update-check failed (bootc upgrade --check):\n{}", indent(&t)), 1),
+        Some((true, t)) => (
+            format!(
+                "update-check (bootc upgrade --check):\n{}",
+                if t.is_empty() {
+                    "  no update available".into()
+                } else {
+                    indent(&t)
+                }
+            ),
+            0,
+        ),
+        Some((false, t)) => (
+            format!(
+                "update-check failed (bootc upgrade --check):\n{}",
+                indent(&t)
+            ),
+            1,
+        ),
         None => ("update-check: could not run bootc".into(), 1),
     }
 }
 
 fn update_apply() -> (String, u8) {
     if which("bootc").is_none() {
-        return ("update --apply: bootc not found; nothing to apply on this host".into(), 1);
+        return (
+            "update --apply: bootc not found; nothing to apply on this host".into(),
+            1,
+        );
     }
     if !euid_root() {
-        return ("update --apply: needs root (re-run with sudo); staged update not started".into(), 1);
+        return (
+            "update --apply: needs root (re-run with sudo); staged update not started".into(),
+            1,
+        );
     }
     println!("running: bootc upgrade   (stages the new deployment; reboot to apply)");
     match run_probe("bootc", &["upgrade"], Duration::from_secs(1800)) {
-        Some((true, t)) => (format!("{}\nstaged. Reboot to apply; `oxctl rollback-list` shows the fallback.", indent(&t)), 0),
+        Some((true, t)) => (
+            format!(
+                "{}\nstaged. Reboot to apply; `oxctl rollback-list` shows the fallback.",
+                indent(&t)
+            ),
+            0,
+        ),
         Some((false, t)) => (format!("bootc upgrade failed:\n{}", indent(&t)), 1),
         None => ("could not run bootc upgrade".into(), 1),
     }
@@ -482,8 +663,10 @@ pub fn bootc_image_lines(text: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|l| {
             let low = l.to_ascii_lowercase();
-            low.contains("booted image") || low.contains("staged image")
-                || low.contains("rollback image") || low.starts_with("image:")
+            low.contains("booted image")
+                || low.contains("staged image")
+                || low.contains("rollback image")
+                || low.starts_with("image:")
         })
         .map(str::to_string)
         .collect()
@@ -500,14 +683,23 @@ fn rollback_list() -> (String, u8) {
                     (format!("deployments (bootc status):\n{}\nrollback with: sudo oxctl rollback --apply", indent(&lines.join("\n"))), 0)
                 }
             }
-            Some((false, t)) => (format!("rollback-list: bootc status failed:\n{}", indent(&t)), 1),
+            Some((false, t)) => (
+                format!("rollback-list: bootc status failed:\n{}", indent(&t)),
+                1,
+            ),
             None => ("rollback-list: could not run bootc".into(), 1),
         };
     }
     if which("ostree").is_some() {
         return match probe("ostree", &["admin", "status"]) {
-            Some((true, t)) => (format!("deployments (ostree admin status):\n{}", indent(&t)), 0),
-            Some((false, t)) => (format!("rollback-list: ostree admin status failed:\n{}", indent(&t)), 1),
+            Some((true, t)) => (
+                format!("deployments (ostree admin status):\n{}", indent(&t)),
+                0,
+            ),
+            Some((false, t)) => (
+                format!("rollback-list: ostree admin status failed:\n{}", indent(&t)),
+                1,
+            ),
             None => ("rollback-list: could not run ostree".into(), 1),
         };
     }
@@ -528,7 +720,10 @@ fn rollback_apply() -> (String, u8) {
     }
     println!("running: bootc rollback   (previous deployment becomes the boot default)");
     match run_probe("bootc", &["rollback"], Duration::from_secs(300)) {
-        Some((true, t)) => (format!("{}\nreboot to boot the rolled-back deployment.", indent(&t)), 0),
+        Some((true, t)) => (
+            format!("{}\nreboot to boot the rolled-back deployment.", indent(&t)),
+            0,
+        ),
         Some((false, t)) => (format!("bootc rollback failed:\n{}", indent(&t)), 1),
         None => ("could not run bootc rollback".into(), 1),
     }
@@ -560,15 +755,20 @@ fn metrics() -> (String, u8) {
 fn disk() -> (String, u8) {
     let mut out = String::new();
     if let Ok(rd) = std::fs::read_dir("/sys/block") {
-        let mut names: Vec<String> = rd.flatten()
+        let mut names: Vec<String> = rd
+            .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| !n.starts_with("loop") && !n.starts_with("ram") && !n.starts_with("zram"))
             .collect();
         names.sort();
         for n in names {
             let sectors: u64 = read_trim(&format!("/sys/block/{n}/size"))
-                .and_then(|v| v.parse().ok()).unwrap_or(0);
-            out += &format!("/dev/{n}  {:.1} GiB\n", sectors as f64 * 512.0 / 1_073_741_824.0);
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            out += &format!(
+                "/dev/{n}  {:.1} GiB\n",
+                sectors as f64 * 512.0 / 1_073_741_824.0
+            );
         }
     }
     if let Some((true, t)) = probe("df", &["-hP", "/", "/var", "/boot"]) {
@@ -580,8 +780,10 @@ fn disk() -> (String, u8) {
 fn net() -> (String, u8) {
     let mut out = String::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
-        let mut names: Vec<String> = rd.flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
         names.sort();
         for n in names {
             let state = read_trim(&format!("/sys/class/net/{n}/operstate")).unwrap_or_default();
@@ -590,9 +792,18 @@ fn net() -> (String, u8) {
         }
     }
     let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let has_default = routes.lines().skip(1)
+    let has_default = routes
+        .lines()
+        .skip(1)
         .any(|l| l.split_whitespace().nth(1).is_some_and(|d| d == "00000000"));
-    out += &format!("default route: {}", if has_default { "present" } else { "none (IPv4)" });
+    out += &format!(
+        "default route: {}",
+        if has_default {
+            "present"
+        } else {
+            "none (IPv4)"
+        }
+    );
     (out, 0)
 }
 
@@ -663,16 +874,31 @@ See docs/oxctl.md.";
 fn run(args: &[String]) -> (String, u8) {
     let json = args.iter().any(|a| a == "--json");
     let apply = args.iter().any(|a| a == "--apply");
-    let rest: Vec<String> = args.iter().skip(1)
+    let rest: Vec<String> = args
+        .iter()
+        .skip(1)
         .filter(|a| !matches!(a.as_str(), "--json" | "--apply"))
-        .cloned().collect();
+        .cloned()
+        .collect();
     match args.first().map(String::as_str) {
         Some("status") => status(json),
         Some("doctor") => doctor(json),
         Some("update-check") => update_check(),
-        Some("update") => if apply { update_apply() } else { update_check() },
+        Some("update") => {
+            if apply {
+                update_apply()
+            } else {
+                update_check()
+            }
+        }
         Some("rollback-list") => rollback_list(),
-        Some("rollback") => if apply { rollback_apply() } else { rollback_list() },
+        Some("rollback") => {
+            if apply {
+                rollback_apply()
+            } else {
+                rollback_list()
+            }
+        }
         Some("service") => service(&rest),
         Some("log") => log(&rest),
         Some("metrics") => metrics(),

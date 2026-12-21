@@ -65,12 +65,18 @@ impl Host {
 pub fn valid_package_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':' | '~'))
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':' | '~'))
 }
 
 /// The refusal text: why, and the three supported paths instead.
 pub fn immutable_guidance(verb: &str, pkgs: &[String], host: &Host) -> String {
-    let list = if pkgs.is_empty() { "<package>".to_string() } else { pkgs.join(" ") };
+    let list = if pkgs.is_empty() {
+        "<package>".to_string()
+    } else {
+        pkgs.join(" ")
+    };
     let mut s = format!(
         "oxpkg {verb}: refused - this host has an immutable rootfs{}\n\
          Packages are part of the signed OS image, not installed onto a\n\
@@ -86,7 +92,11 @@ pub fn immutable_guidance(verb: &str, pkgs: &[String], host: &Host) -> String {
          2. User-space app: flatpak install <app>   (if flatpak is present)\n\
          3. Dev tools / mutable sandbox: toolbox or distrobox container,\n\
          \x20  or podman run -it <image> - none of these touch the host /usr.\n",
-        if host.ostree_booted { " (OSTree-booted deployment)" } else { " (/usr read-only)" }
+        if host.ostree_booted {
+            " (OSTree-booted deployment)"
+        } else {
+            " (/usr read-only)"
+        }
     );
     if host.rpm_ostree_present {
         s += "\nNote: rpm-ostree is present; `rpm-ostree install` layering exists\n\
@@ -112,7 +122,11 @@ fn capture(prog: &str, args: &[&str]) -> Option<(bool, String)> {
     if which(prog).is_none() {
         return None;
     }
-    let out = Command::new(prog).args(args).stderr(Stdio::piped()).output().ok()?;
+    let out = Command::new(prog)
+        .args(args)
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.trim().is_empty() {
@@ -154,9 +168,12 @@ See docs/oxctl.md (oxpkg section).";
 fn run(args: &[String]) -> (String, u8) {
     let refresh = args.iter().any(|a| a == "--refresh");
     let allow_mutable = args.iter().any(|a| a == "--allow-mutable-host");
-    let rest: Vec<String> = args.iter().skip(1)
+    let rest: Vec<String> = args
+        .iter()
+        .skip(1)
         .filter(|a| !matches!(a.as_str(), "--refresh" | "--allow-mutable-host"))
-        .cloned().collect();
+        .cloned()
+        .collect();
     let host = Host::probe();
     // dnf read-only: --cacheonly never writes/refreshes metadata unless
     // the user explicitly asked with --refresh.
@@ -324,7 +341,12 @@ mod tests {
     use super::*;
 
     fn host(ostree: bool, ro: Option<bool>) -> Host {
-        Host { ostree_booted: ostree, usr_readonly: ro, bootc_present: ostree, rpm_ostree_present: false }
+        Host {
+            ostree_booted: ostree,
+            usr_readonly: ro,
+            bootc_present: ostree,
+            rpm_ostree_present: false,
+        }
     }
 
     #[test]

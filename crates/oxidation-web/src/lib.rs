@@ -264,7 +264,11 @@ pub struct Response {
 
 impl Response {
     fn new(code: u16, content_type: &'static str, body: String) -> Self {
-        Self { code, content_type, body }
+        Self {
+            code,
+            content_type,
+            body,
+        }
     }
     fn reason(&self) -> &'static str {
         match self.code {
@@ -309,7 +313,11 @@ fn handle(stream: TcpStream) {
     let mut parts = line.split_whitespace();
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
     let resp = route(method, target, &collect_status());
-    let body: &[u8] = if method == "HEAD" { b"" } else { resp.body.as_bytes() };
+    let body: &[u8] = if method == "HEAD" {
+        b""
+    } else {
+        resp.body.as_bytes()
+    };
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
@@ -331,7 +339,9 @@ fn handle(stream: TcpStream) {
 /// status probes are a few /proc reads, so no pool is warranted yet.
 pub fn serve(addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    eprintln!("oxidation-web listening on http://{addr}/ (read-only, no auth; loopback/proxy only)");
+    eprintln!(
+        "oxidation-web listening on http://{addr}/ (read-only, no auth; loopback/proxy only)"
+    );
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
