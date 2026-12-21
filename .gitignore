@@ -11,3 +11,6 @@ output/
 id_rsa*
 id_ed25519*
 !*.pub
+*.p12
+*.pfx
+signing-keys/

@@ -1,0 +1,108 @@
+name: Secure Boot tooling (manual, dry-run)
+
+# Manual-only guardrails for the phase-2 Secure Boot design in
+# docs/secure-boot.md. This workflow NEVER signs anything and uses NO
+# secrets: it shellchecks the scripts, exercises their dry-run/help
+# paths, and fails if private key material is tracked in git.
+#
+# Real signing is deliberately not wired here. It waits on the
+# HSM/PKCS#11 decision in docs/secure-boot.md; any future signing job
+# must be environment-gated with required reviewers and must not be
+# triggerable by pull requests or tags alone.
+
+"on":
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (only mode supported: no signing, no secrets)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: secure-boot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Shellcheck + dry-run + no tracked keys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Refuse non-dry-run until signing is designed
+        env:
+          DRY_INPUT: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_INPUT" != "true" ]; then
+            echo "::error::dry_run=false is not supported: no signing key or HSM is configured (see docs/secure-boot.md). Nothing was signed."
+            exit 1
+          fi
+          echo "Dry run confirmed: no signing, no secrets, no ESP/MOK changes."
+
+      - name: No private key material tracked in git
+        run: |
+          tracked="$(git ls-files)"
+          bad="$(printf '%s\n' "$tracked" | grep -E '\.(key|pem|p12|pfx)$|(^|/)signing-keys/' || true)"
+          if [ -n "$bad" ]; then
+            echo "::error::Private key material appears to be tracked in git:"
+            printf '%s\n' "$bad"
+            exit 1
+          fi
+          # Content sniff for PEM private-key headers in tracked files,
+          # excluding this workflow and the docs that mention the pattern.
+          hits="$(git grep -l -E 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY' -- \
+            ':!.github/workflows/secure-boot.yml' ':!docs/secure-boot.md' || true)"
+          if [ -n "$hits" ]; then
+            echo "::error::Tracked files contain a PEM private-key header:"
+            printf '%s\n' "$hits"
+            exit 1
+          fi
+          echo "No tracked key material found."
+
+      - name: Shellcheck secure-boot scripts
+        run: |
+          command -v shellcheck >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          }
+          shellcheck scripts/build-uki.sh scripts/verify-secure-boot.sh
+
+      - name: Exercise dry-run and help paths (writes nothing)
+        run: |
+          scripts/build-uki.sh --help >/dev/null
+          scripts/build-uki.sh
+          scripts/build-uki.sh --kernel vmlinuz --initrd initramfs.img \
+            --cmdline "root=UUID=example ro" --dry-run
+          # Signing flags in dry-run must not read key contents; the
+          # paths below do not exist and must not be opened.
+          scripts/build-uki.sh --sign \
+            --key /nonexistent/oxidation-sb.key \
+            --cert /nonexistent/oxidation-sb.crt --dry-run
+          scripts/verify-secure-boot.sh --help >/dev/null
+          # Host-state check on a CI runner: may SKIP, must not crash.
+          scripts/verify-secure-boot.sh || true
+          # Guard rails: these must fail with usage errors.
+          if scripts/build-uki.sh --sign --dry-run; then
+            echo "::error::--sign without --key/--cert unexpectedly succeeded"
+            exit 1
+          fi
+          if scripts/build-uki.sh --key /tmp/x.key --dry-run; then
+            echo "::error::--key without --sign unexpectedly succeeded"
+            exit 1
+          fi
+          echo "Dry-run paths OK; nothing built or signed."
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Secure Boot tooling check (dry run)"
+            echo ""
+            echo "- Signed: nothing. No secrets used, no key exists yet."
+            echo "- Checked: shellcheck, build-uki/verify dry-run paths, no tracked key material."
+            echo "- Design and blockers: \`docs/secure-boot.md\`"
+          } >> "$GITHUB_STEP_SUMMARY"
