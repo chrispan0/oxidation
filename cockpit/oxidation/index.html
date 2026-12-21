@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxidation</title>
+<link rel="stylesheet" href="oxidation.css">
+<script src="../base1/cockpit.js"></script>
+</head>
+<body>
+<main>
+  <h1>Oxidation <span class="os">OS</span></h1>
+  <p class="sub">Host status and health, from <code>oxctl</code>. Read-only:
+  updates and rollbacks stay on the CLI (<code>oxctl update --apply</code>)
+  until this plugin grows a reviewed, privileged path.</p>
+
+  <section class="panel" aria-labelledby="status-h">
+    <h2 id="status-h">Status</h2>
+    <dl id="status"><div class="row"><dt>State</dt><dd>Loading…</dd></div></dl>
+  </section>
+
+  <section class="panel" aria-labelledby="doctor-h">
+    <h2 id="doctor-h">Doctor</h2>
+    <p id="doctor-summary" role="status">Loading…</p>
+    <ul id="doctor" class="checks"></ul>
+  </section>
+
+  <p>
+    <button id="refresh" type="button">Refresh</button>
+    <span id="note" role="status"></span>
+  </p>
+  <p id="fallback" class="sub" hidden>
+    Cockpit bridge not found, so <code>oxctl</code> cannot be spawned from
+    here. Open this page through Cockpit (port 9090), or use the standalone
+    <code>oxidation-web</code> server and its <code>/api/status</code> JSON.
+  </p>
+</main>
+<script src="oxidation.js"></script>
+</body>
+</html>
