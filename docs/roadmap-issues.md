@@ -6,12 +6,18 @@ acceptance criteria that close it, and the evidence to attach. Nothing here
 is done until its criteria are met with evidence; a script existing is not
 acceptance. No dates are promised.
 
-Status baseline (2026-12-20): the bootc image builds and passes
+Status baseline (2026-12-21): the bootc image builds and passes
 `bootc container lint`; the qcow2/QEMU boot path is unverified (qcow2
 building needs rootful podman via sudo); no image has been published or
 signed; the kernel, glibc, systemd, and OpenSSH are upstream C components,
 with Rust in the Oxidation management layer, tools, and services. See
-[rust-everywhere.md](rust-everywhere.md).
+[rust-everywhere.md](rust-everywhere.md). A plain-ext4 VM runs in
+virt-manager (permissive SELinux, not bootc) for tool verification;
+the AVC sweep script for P1-4 exists (`tests/avc-sweep.sh`) with a
+permissive baseline recorded in [testing.md](testing.md). Blockers
+that need a maintainer decision or credential: rootful-podman sudo
+for qcow2/ISO, GHCR publish dispatch, production Secure Boot keys,
+and a telemetry endpoint (opt-in design only, nothing collected).
 
 Suggested labels are proposals until they exist in the repo; adjust when
 filing.
@@ -110,9 +116,10 @@ Acceptance criteria:
       denials found.
 - [ ] Each denial is either fixed in policy (own signed commit, policy
       version bumped) or filed as a tracked issue with the raw AVC.
-- [ ] A repeatable check script or documented procedure lands in
+- [x] A repeatable check script or documented procedure lands in
       `tests/` or [testing.md](testing.md) so this becomes a gate, not a
-      one-off.
+      one-off. (`tests/avc-sweep.sh`, 2026-12-21; enforcing-mode run on
+      a bootc boot still owed, so P1-4 as a whole stays open.)
 - [ ] No `setenforce 0`, permissive domain, or broad `allow` added to make
       denials disappear without justification in the commit body.
 
