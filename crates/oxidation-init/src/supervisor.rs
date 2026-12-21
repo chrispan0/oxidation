@@ -7,7 +7,9 @@ use crate::{
     notify::{NotifyEvent, NotifyServer, NotifyState},
     order::start_order,
     orphans::{scan_adopted_zombies, OrphanEvent, OrphanRegistry},
-    signals::{signal_child, KillCommandSender, Signal, StopAction, StopPhase, StopPolicy},
+    signals::{
+        forwarded_signal, signal_child, RustixSender, Signal, StopAction, StopPhase, StopPolicy,
+    },
     socket_activation::{bind_listener, configure_child, unlink_stale_socket},
     spec::ServiceSpec,
 };
@@ -169,7 +171,7 @@ pub struct Supervisor {
     runtime_dir: Option<PathBuf>,
     started: bool,
     stop_policy: StopPolicy,
-    sender: KillCommandSender,
+    sender: RustixSender,
     orphans: OrphanRegistry,
     ticks: u64,
 }
@@ -233,7 +235,7 @@ impl Supervisor {
             runtime_dir,
             started: false,
             stop_policy: StopPolicy::default(),
-            sender: KillCommandSender::default(),
+            sender: RustixSender,
             orphans: OrphanRegistry::new(),
             ticks: 0,
         })
@@ -363,18 +365,45 @@ impl Supervisor {
         }
     }
 
+    /// Forward a signal caught by the supervisor to every running direct
+    /// child, per `signals::forwarded_signal` (SIGKILL/SIGCHLD never
+    /// forward). Termination signals are the caller's cue to then run
+    /// `stop_all`; forwarding alone does not change restart policy.
+    pub fn forward_signal(&mut self, received: Signal) -> Vec<SupervisorEvent> {
+        let mut events = Vec::new();
+        let Some(signal) = forwarded_signal(received) else {
+            return events;
+        };
+        for service in &mut self.services {
+            if let Some(child) = &mut service.child {
+                match signal_child(child, &self.sender, signal) {
+                    Ok(()) => events.push(SupervisorEvent::SignalForwarded {
+                        name: service.spec.name.clone(),
+                        signal,
+                    }),
+                    Err(error) => service.log(
+                        &self.journal,
+                        4,
+                        &format!("forward {signal:?} failed: {error}"),
+                    ),
+                }
+            }
+        }
+        events
+    }
+
     /// Override the graceful-stop policy (default SIGTERM, 10 s, SIGKILL).
     pub fn set_stop_policy(&mut self, policy: StopPolicy) {
         self.stop_policy = policy;
     }
 
     /// Graceful stop, reverse order: send the stop signal (SIGTERM by
-    /// default, via the external `kill` command; see `signals`), poll
+    /// default, via rustix `kill(2)`; see `signals`), poll
     /// through the grace period, then escalate to SIGKILL. A failed signal
     /// send (e.g. no `kill` command) escalates immediately rather than
-    /// waiting out the grace period. Catching signals delivered to the
-    /// supervisor itself is still unimplemented (needs `sigaction(2)`);
-    /// systemd remains PID 1 in the shipped image.
+    /// waiting out the grace period. Signals delivered to the supervisor
+    /// itself are caught via `signals::SignalCatcher` and forwarded with
+    /// `forward_signal`; systemd remains PID 1 in the shipped image.
     pub fn stop_all(&mut self) -> Vec<SupervisorEvent> {
         self.started = false;
         let mut events = Vec::new();

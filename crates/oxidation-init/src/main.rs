@@ -1,11 +1,17 @@
 //! Command-line wiring for the oxidation-init supervisor prototype.
-//! Systemd remains PID 1 in the shipped image. Graceful stop forwards SIGTERM
-//! to direct children; catching signals delivered to the supervisor itself
-//! is unimplemented (std has no signal API; libc/unsafe decision pending).
+//! Systemd remains PID 1 in the shipped image. Signals delivered to the
+//! supervisor are caught via signal-hook (safe API, no unsafe in this
+//! crate): termination signals graceful-stop children and exit, others
+//! forward. `--signal-child` is a parity-test mode proving the catcher.
 
 use oxidation_init::{
-    cgroup::CgroupManager, journal::JournalSink, notify::send_notify,
-    socket_activation::listener_from_stdin, spec, supervisor::Supervisor,
+    cgroup::CgroupManager,
+    journal::JournalSink,
+    notify::send_notify,
+    signals::{Signal, SignalCatcher},
+    socket_activation::listener_from_stdin,
+    spec,
+    supervisor::Supervisor,
 };
 use std::{
     env,
@@ -20,6 +26,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--exit-child") => return Ok(()),
+        Some("--signal-child") => {
+            // Parity-test mode: prove SignalCatcher observes SIGTERM.
+            let mut catcher = SignalCatcher::new()?;
+            println!("ready");
+            std::io::stdout().flush()?;
+            loop {
+                for signal in catcher.poll() {
+                    if signal == Signal::Term {
+                        println!("got SIGTERM");
+                        std::process::exit(42);
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         Some("--sleep-child") => {
             let milliseconds = args
                 .get(1)
@@ -67,10 +88,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("oxidation-init: journal setup failed, using stderr: {error}");
         JournalSink::Stderr
     });
+    // Register handlers before spawning so no termination signal can
+    // arrive with the default disposition once children exist.
+    let mut catcher = SignalCatcher::new()?;
     let mut supervisor = Supervisor::new(spec::parse(&input)?, cgroup, journal, runtime)?;
     supervisor.spawn_all();
     loop {
-        thread::sleep(Duration::from_millis(100));
+        for signal in catcher.poll() {
+            if signal.is_termination() {
+                supervisor.stop_all();
+                return Ok(());
+            }
+            supervisor.forward_signal(signal);
+        }
         supervisor.tick(Instant::now());
+        thread::sleep(Duration::from_millis(100));
     }
 }

@@ -1,17 +1,17 @@
 use oxidation_init::{
     cgroup::CgroupManager,
     journal::JournalSink,
-    signals::Signal,
+    signals::{RustixSender, Signal, SignalSender},
     socket_activation::{bind_listener, configure_child},
     spec,
     supervisor::{Supervisor, SupervisorEvent},
 };
 use std::{
     fs,
-    io::Read,
+    io::{BufRead, BufReader, Read},
     os::unix::net::UnixStream,
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
@@ -290,4 +290,42 @@ fn supervisor_wires_activation_socket() {
     );
     supervisor.stop_all();
     assert!(!path.exists());
+}
+
+#[test]
+fn supervisor_catches_sigterm_delivered_to_itself() {
+    // Subprocess so registering a SIGTERM handler cannot disturb other
+    // tests in this process. Proves signal-hook catching + rustix sending.
+    let mut child = Command::new(BIN)
+        .arg("--signal-child")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    RustixSender.send(child.id(), Signal::Term).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(42));
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains("got SIGTERM"), "{rest}");
+}
+
+#[test]
+fn forward_signal_reaches_running_child_and_never_forwards_kill() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(&format!("worker:{BIN} --sleep-child 5000"), &temp, false);
+    supervisor.spawn_all();
+    assert!(supervisor.forward_signal(Signal::Kill).is_empty());
+    assert!(supervisor.forward_signal(Signal::Child).is_empty());
+    assert_eq!(
+        supervisor.forward_signal(Signal::Usr1),
+        [SupervisorEvent::SignalForwarded {
+            name: "worker".into(),
+            signal: Signal::Usr1
+        }]
+    );
+    supervisor.stop_all();
 }
