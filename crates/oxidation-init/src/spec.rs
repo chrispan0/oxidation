@@ -10,6 +10,26 @@ pub enum RestartPolicy {
     Always,
 }
 
+/// Default base restart delay, matching systemd's `RestartSec=` default.
+pub const DEFAULT_RESTART_DELAY: Duration = Duration::from_millis(100);
+/// Longest accepted base restart delay. A larger value is almost certainly a
+/// unit mistake (for example seconds written as milliseconds), and systemd
+/// would otherwise keep the service down for that long between attempts.
+pub const MAX_RESTART_DELAY: Duration = Duration::from_secs(60 * 60);
+
+/// Validate a configured base restart delay: nonzero and at most
+/// [`MAX_RESTART_DELAY`]. Zero is rejected (unlike systemd) because the
+/// prototype has no start-rate limit window to stop a tight respawn loop;
+/// the 100-attempt cap alone would burn through every retry immediately.
+pub fn validate_restart_delay(delay: Duration) -> Result<Duration, String> {
+    if delay.is_zero() || delay > MAX_RESTART_DELAY {
+        return Err(format!(
+            "restart delay {delay:?} must be nonzero and at most {MAX_RESTART_DELAY:?}"
+        ));
+    }
+    Ok(delay)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSpec {
     pub name: String,
@@ -19,6 +39,8 @@ pub struct ServiceSpec {
     pub wants: Vec<String>,
     pub session: bool,
     pub restart: RestartPolicy,
+    /// Base delay before the first restart; doubles per attempt (see supervisor).
+    pub restart_delay: Duration,
     pub watchdog: Option<Duration>,
     pub socket: Option<PathBuf>,
     /// `LISTEN_FDNAMES` name for the activation socket (`fdname=`).
@@ -35,6 +57,7 @@ impl ServiceSpec {
             wants: Vec::new(),
             session: false,
             restart: RestartPolicy::default(),
+            restart_delay: DEFAULT_RESTART_DELAY,
             watchdog: None,
             socket: None,
             socket_name: None,
@@ -110,6 +133,17 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
                             })?;
                     service.watchdog = Some(Duration::from_millis(milliseconds));
                 }
+                "restart_ms" => {
+                    let milliseconds = value.parse::<u64>().map_err(|_| {
+                        format!("service {name:?} has invalid restart_ms {value:?}")
+                    })?;
+                    service.restart_delay = validate_restart_delay(Duration::from_millis(
+                        milliseconds,
+                    ))
+                    .map_err(|error| {
+                        format!("service {name:?} has invalid restart_ms {value:?}: {error}")
+                    })?;
+                }
                 "socket" if !value.is_empty() => service.socket = Some(value.into()),
                 "socket" => return Err(format!("service {name:?} has an empty socket path")),
                 "fdname" => {
@@ -161,6 +195,17 @@ mod tests {
     }
 
     #[test]
+    fn restart_ms_sets_base_delay_within_bounds() {
+        assert_eq!(
+            parse("x:cmd").unwrap()[0].restart_delay,
+            DEFAULT_RESTART_DELAY
+        );
+        let services = parse("x[restart_ms=250]:cmd;y[restart_ms=3600000]:cmd").unwrap();
+        assert_eq!(services[0].restart_delay, Duration::from_millis(250));
+        assert_eq!(services[1].restart_delay, MAX_RESTART_DELAY);
+    }
+
+    #[test]
     fn session_is_opt_in_and_requires_a_boolean() {
         let services =
             parse("default:cmd;isolated[session=true]:cmd;shared[session=false]:cmd").unwrap();
@@ -181,6 +226,9 @@ mod tests {
             (":cmd", "name is empty"),
             ("x[watchdog_ms=-1]:cmd", "invalid watchdog_ms"),
             ("x[watchdog_ms=0]:cmd", "invalid watchdog_ms"),
+            ("x[restart_ms=0]:cmd", "invalid restart_ms"),
+            ("x[restart_ms=3600001]:cmd", "invalid restart_ms"),
+            ("x[restart_ms=-5]:cmd", "invalid restart_ms"),
             ("x[fdname=http]:cmd", "fdname without a socket"),
             ("x[socket=/tmp/x.sock,fdname=]:cmd", "invalid fdname"),
         ] {

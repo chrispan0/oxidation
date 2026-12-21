@@ -1,6 +1,6 @@
 //! Explicitly loaded systemd service unit subset.
 
-use crate::spec::{RestartPolicy, ServiceSpec};
+use crate::spec::{validate_restart_delay, RestartPolicy, ServiceSpec};
 use std::{mem, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +49,12 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
                     "always" => RestartPolicy::Always,
                     _ => return Err(format!("unsupported Restart={value}")),
                 };
+            }
+            ("Service", "RestartSec") => {
+                let duration =
+                    parse_watchdog(value).ok_or_else(|| format!("invalid RestartSec={value}"))?;
+                spec.restart_delay = validate_restart_delay(duration)
+                    .map_err(|error| format!("invalid RestartSec={value}: {error}"))?;
             }
             ("Service", "WatchdogSec") => {
                 let duration =
@@ -195,6 +201,7 @@ Wants=metrics.service worker.socket
 Type=notify
 ExecStart=/bin/worker --label "two words" "" key="two words"
 Restart=always
+RestartSec=250ms
 WatchdogSec=2min
 X-OxidationSession=true
 Environment=DEMO=1
@@ -214,6 +221,7 @@ WantedBy=multi-user.target
         assert_eq!(service.requires, ["prep"]);
         assert_eq!(service.wants, ["metrics"]);
         assert_eq!(service.restart, RestartPolicy::Always);
+        assert_eq!(service.restart_delay, Duration::from_millis(250));
         assert_eq!(service.watchdog, Some(Duration::from_secs(120)));
         assert!(service.session);
         assert_eq!(outcome.warnings.len(), 1);
@@ -241,6 +249,26 @@ WantedBy=multi-user.target
             let error =
                 parse_unit("worker", &format!("[Service]\nExecStart=cmd \"{ch}\"")).unwrap_err();
             assert!(error.contains("shell metacharacter"), "{error}");
+        }
+    }
+
+    #[test]
+    fn restart_sec_is_validated() {
+        for (input, millis) in [("2", 2000), ("2s", 2000), ("50ms", 50), ("1min", 60_000)] {
+            let text = format!("[Service]\nExecStart=cmd\nRestartSec={input}");
+            let spec = parse_unit("worker", &text).unwrap().spec;
+            assert_eq!(spec.restart_delay, Duration::from_millis(millis), "{input}");
+        }
+        // Zero (tight respawn loop, no rate-limit window yet) and over-cap
+        // values are rejected instead of silently honoured.
+        for input in ["0", "0s", "61min", "-1s", "5h"] {
+            let text = format!("[Service]\nExecStart=cmd\nRestartSec={input}");
+            assert!(
+                parse_unit("worker", &text)
+                    .unwrap_err()
+                    .contains("invalid RestartSec"),
+                "{input}"
+            );
         }
     }
 

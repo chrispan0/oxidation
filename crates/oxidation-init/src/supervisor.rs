@@ -31,6 +31,20 @@ use std::{
 };
 
 const MAX_RESTARTS: u32 = 100;
+/// Exponential backoff cap for the default 100 ms base delay.
+const MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Delay before restart attempt `restarts` (0-based): the configured base
+/// (`RestartSec=` / `restart_ms=`) doubling per attempt, capped at
+/// `max(MAX_BACKOFF, base)` so an explicitly long base delay is honoured
+/// rather than silently shortened to 5 s. With the default 100 ms base this
+/// is the previous 100 ms, 200 ms, ..., 5 s sequence.
+fn restart_backoff(base: Duration, restarts: u32) -> Duration {
+    let cap = MAX_BACKOFF.max(base);
+    base.checked_mul(1_u32 << restarts.min(6))
+        .unwrap_or(cap)
+        .min(cap)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SupervisorEvent {
@@ -184,8 +198,8 @@ impl Service {
 
     fn schedule_restart(&mut self, now: Instant) {
         if self.spec.restart != RestartPolicy::No && self.restarts < MAX_RESTARTS {
-            let delay_ms = (100_u64 << self.restarts.min(6)).min(5_000);
-            self.next_restart = now.checked_add(Duration::from_millis(delay_ms));
+            let delay = restart_backoff(self.spec.restart_delay, self.restarts);
+            self.next_restart = now.checked_add(delay);
         }
     }
 
@@ -944,6 +958,39 @@ fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_backoff_doubles_from_base_and_caps() {
+        let ms = Duration::from_millis;
+        // Default base: unchanged historical sequence.
+        assert_eq!(restart_backoff(ms(100), 0), ms(100));
+        assert_eq!(restart_backoff(ms(100), 1), ms(200));
+        assert_eq!(restart_backoff(ms(100), 5), ms(3200));
+        assert_eq!(restart_backoff(ms(100), 6), Duration::from_secs(5));
+        assert_eq!(restart_backoff(ms(100), 99), Duration::from_secs(5));
+        // Configured base doubles, then caps at 5 s.
+        assert_eq!(
+            restart_backoff(Duration::from_secs(2), 0),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            restart_backoff(Duration::from_secs(2), 1),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            restart_backoff(Duration::from_secs(2), 2),
+            Duration::from_secs(5)
+        );
+        // A base above the cap is honoured, not shortened.
+        assert_eq!(
+            restart_backoff(Duration::from_secs(30), 0),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            restart_backoff(Duration::from_secs(30), 3),
+            Duration::from_secs(30)
+        );
+    }
 
     #[test]
     fn session_service_requires_launcher() {
