@@ -41,17 +41,20 @@ what exists, not what is planned as if it shipped.
   RPM-compatible wrapper around the image model, not a new package format
   (decided 2026-12-21, see [docs/decisions.md](docs/decisions.md)).
 
-## Current state (2026-12-20)
+## Current state (2026-12-21)
 
 | Piece | State |
 |---|---|
-| bootc image (`scripts/build-image.sh`) | Builds, about 1.8 GB, linted in CI (see benchmarks for both lint results) |
-| qcow2 disk image | Blocked: needs rootful podman (sudo), not yet run |
-| QEMU boot test | Not yet run; script exists (`scripts/boot-test.sh`) |
-| `oxctl` / `oxpkg` / agent / installer / web | Small and mostly read-only; installer is dry-run only |
-| Signed release, auto-rollback, ARM64 | Publish workflow exists (GHCR/cosign/SBOM); no signed release claimed; rest roadmap |
-| Plymouth splash | Theme wired into the image (`rhgb quiet`); never seen booting |
-| Wallpaper, favicons | Brand assets in `brand/` |
+| bootc image (`scripts/build-image.sh`) | Builds, about 1.9 GB, `bootc container lint` clean in CI; **not published** to GHCR, no signed release |
+| qcow2 / ISO disk images | Dry-runs work; real builds blocked on rootful Podman (sudo), not yet boot-tested |
+| VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |
+| systemd / Rust init | systemd is PID 1; `oxidation-init` is a supervisor prototype (process groups, opt-in setsid sessions, socket activation, orphan reaping) |
+| Installer | Dry-run only; GUI/TUI/answer-file front ends, live-session GUI prototype gated on `oxidation.live=1`; destructive install unimplemented |
+| First boot | Wizard stages files under a root directory; never executes commands or creates users |
+| Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default, opt-in authenticated mutations for allowlisted units |
+| ARM64 | Native CI builds; no ARM64 release image published |
+| Secure Boot | Disposable-key signed UKI test only; no production keys, nothing production-signed |
+| Telemetry | Opt-in design only; disabled, no endpoint, nothing collected |
 
 Detail: [docs/phase2-build-report.md](docs/phase2-build-report.md) and
 [docs/roadmap.md](docs/roadmap.md). Roadmap items are goals, not promises,
@@ -80,6 +83,8 @@ See [docs/build.md](docs/build.md) and
   [Decisions](docs/decisions.md)
 - [Brand kit](brand/BRAND.md) · [Brand exports](brand/README.md) ·
   [Static site source](docs/site/index.html)
+- [Installer](docs/installer.md) · [Live installer GUI](docs/installer-live.md) ·
+  [First boot](docs/first-boot.md) · [Init parity](docs/init-parity.md)
 - [Roadmap issues](docs/roadmap-issues.md) — prioritised, issue-ready work
   with acceptance criteria
 
