@@ -1838,6 +1838,40 @@ mod tests {
     }
 
     #[test]
+    fn disposable_cli_requires_answer_file_and_refuses_device_image() {
+        for mode in ["--disposable-check", "--disposable-rehearsal"] {
+            for args in [
+                vec![mode],
+                vec!["--answer-file", mode],
+                vec!["--answer-file", "answers.toml", mode, "--unknown"],
+                vec![mode, "--dry-run"],
+            ] {
+                let args: Vec<String> = args.into_iter().map(String::from).collect();
+                let (message, code) = run(&args);
+                assert_eq!(code, 2, "{args:?}");
+                assert!(message.contains("usage:"), "{message}");
+            }
+        }
+        // A device named as the disposable image never validates.
+        let text = format!("{EXAMPLE}\n[disk]\ndisposable_image = \"/dev/loop0\"\n");
+        let errors = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("disposable_image")),
+            "{errors:?}"
+        );
+        // The disposable pin round-trips through the answer file.
+        let text =
+            format!("{EXAMPLE}\n[disk]\ndisposable_image = \"/home/you/vm/oxidation.img\"\n");
+        let a = answers_from(&parse_answer_file(&text).unwrap()).unwrap();
+        assert_eq!(
+            a.disposable_image.as_deref(),
+            Some("/home/you/vm/oxidation.img")
+        );
+        let b = answers_from(&parse_answer_file(&to_answer_file(&a)).unwrap()).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
     fn answer_file_round_trips() {
         let a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
         let b = answers_from(&parse_answer_file(&to_answer_file(&a)).unwrap()).unwrap();
