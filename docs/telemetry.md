@@ -65,6 +65,7 @@ duplicate keys.
 
 ```sh
 oxidation-telemetry status                 # disabled, no endpoint
+oxidation-telemetry status --json          # machine-readable status
 oxidation-telemetry preview                # exact JSON, sends nothing
 oxidation-telemetry opt-in --endpoint https://telemetry.example.org
 oxidation-telemetry send                   # dry-run (default)
@@ -77,6 +78,14 @@ oxidation-telemetry opt-out --send-delete  # disable + erase + clear id
 Config (`/etc/oxidation/telemetry.conf`, strict `key=value`, unknown keys
 fail closed) and state (`/var/lib/oxidation/telemetry.state`, mode 0600,
 local-only rotation day) paths are overridable with `--config`/`--state`.
+
+`status --json` prints one JSON object. The booleans `enabled` and
+`endpoint_configured` report whether telemetry is enabled and whether an
+endpoint is configured. `config_path` and `state_path` report the paths in use,
+and `schema` is the telemetry payload schema version. JSON status omits the
+configured endpoint URL and install ID. Both status modes send nothing and
+create no state.
+
 Example config after opt-in:
 
 ```ini
@@ -113,7 +122,7 @@ Optional `tls_pins=<hex>,<hex>` entries are SHA-256 hashes of the leaf
 certificate's SPKI, checked after chain and hostname verification. An empty
 pin list uses chain and hostname verification alone. The CLI refuses to
 send with a single pin and accepts up to four distinct pins. Keep a backup
-pin for key rotation. `status` shows the configured pin count.
+pin for key rotation. Text status shows the configured pin count.
 
 The client sends one POST and treats every non-2xx status as an error.
 It follows no redirects and retries no requests. It uses a five-second
@@ -160,9 +169,8 @@ oxidation-telemetry-receiver --listen 127.0.0.1:8797 \
 - A network observer sees that a host contacted the endpoint (timing/size),
   even with TLS. Rotation limits long-term linkage; it does not hide the
   connection itself. Operators who care should self-host or stay opted out.
-- The install id is a bearer credential for deletion; it lives in a 0600
-  state file and is never printed by `status` workflows beyond the local
-  operator's own terminal.
+- The install id is a bearer credential for deletion. It lives in a 0600
+  state file. Text status displays it when state is present.
 - Aggregates can still leak in tiny populations (one `s390x` install).
   Suppress small cells; prefer weekly rollups over daily for publication.
 

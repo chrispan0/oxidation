@@ -5,13 +5,13 @@ use oxidation_telemetry::tls::{select_transport, PinSet, TlsPolicy, TlsTransport
 use oxidation_telemetry::{
     clear_state, delete_payload_json, detect_arch, detect_os_version, ensure_state, send_delete,
     send_payload, today, Config, HttpTransport, Payload, SendOutcome, State, Transport,
-    UpdateSuccess, DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, PREVIEW_INSTALL_ID,
+    UpdateSuccess, DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, PREVIEW_INSTALL_ID, SCHEMA,
 };
 
 const USAGE: &str = "\
 Usage: oxidation-telemetry <status|preview|opt-in|opt-out|rotate|send|delete> [options]
 Telemetry is disabled by default. There is no default endpoint and no timer.
-  status                          show config/state (never sends)
+  status [--json]                 show config/state (never sends)
   preview                         print the exact payload JSON (never sends, creates no state)
   opt-in --endpoint URL           explicitly enable with your endpoint (https, or http loopback)
   opt-out [--send-delete]         disable, clear install id; --send-delete also sends deletion
@@ -25,6 +25,7 @@ struct Args {
     command: String,
     config: PathBuf,
     state: PathBuf,
+    json: bool,
     endpoint: Option<String>,
     apply: bool,
     send_delete: bool,
@@ -34,8 +35,7 @@ struct Args {
     hardware_class: String,
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut it = std::env::args().skip(1);
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let command = it.next().ok_or_else(|| USAGE.to_owned())?;
     if matches!(command.as_str(), "--help" | "-h" | "help") {
         return Err(USAGE.to_owned());
@@ -50,6 +50,7 @@ fn parse_args() -> Result<Args, String> {
         command,
         config: PathBuf::from(DEFAULT_CONFIG_PATH),
         state: PathBuf::from(DEFAULT_STATE_PATH),
+        json: false,
         endpoint: None,
         apply: false,
         send_delete: false,
@@ -78,10 +79,38 @@ fn parse_args() -> Result<Args, String> {
             "--apply" => args.apply = true,
             "--send-delete" => args.send_delete = true,
             "--dry-run" => args.apply = false,
+            "--json" if args.command == "status" => args.json = true,
             other => return Err(format!("unknown option {other:?}\n{USAGE}")),
         }
     }
     Ok(args)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn status_json(cfg: &Config, args: &Args) -> String {
+    format!(
+        "{{\"enabled\":{},\"endpoint_configured\":{},\"config_path\":\"{}\",\
+         \"state_path\":\"{}\",\"schema\":{SCHEMA}}}",
+        cfg.enabled,
+        cfg.endpoint.is_some(),
+        json_escape(&args.config.to_string_lossy()),
+        json_escape(&args.state.to_string_lossy())
+    )
 }
 
 fn build_payload(args: &Args, install_id: &str) -> Result<Payload, String> {
@@ -114,6 +143,7 @@ impl Transport for ConfiguredTransport<'_> {
 fn run(args: &Args) -> Result<(), String> {
     let mut cfg = Config::load(&args.config).map_err(|e| e.to_string())?;
     match args.command.as_str() {
+        "status" if args.json => println!("{}", status_json(&cfg, args)),
         "status" => {
             let state = State::load(&args.state).map_err(|e| e.to_string())?;
             println!("enabled: {}", cfg.enabled);
@@ -266,11 +296,54 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match parse_args().and_then(|args| run(&args)) {
+    match parse_args(std::env::args().skip(1)).and_then(|args| run(&args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_is_a_status_only_option() {
+        assert!(
+            !parse_args(["status"].map(str::to_owned).into_iter())
+                .unwrap()
+                .json
+        );
+        assert!(
+            parse_args(["status", "--json"].map(str::to_owned).into_iter())
+                .unwrap()
+                .json
+        );
+        assert!(matches!(
+            parse_args(["preview", "--json"].map(str::to_owned).into_iter()),
+            Err(err) if err.starts_with("unknown option \"--json\"")
+        ));
+    }
+
+    #[test]
+    fn status_json_escapes_paths() {
+        let args = parse_args(
+            [
+                "status",
+                "--config",
+                "cfg\"\\\n\r\t\u{001f}",
+                "--state",
+                "état",
+            ]
+            .map(str::to_owned)
+            .into_iter(),
+        )
+        .unwrap();
+        assert_eq!(
+            status_json(&Config::default(), &args),
+            r#"{"enabled":false,"endpoint_configured":false,"config_path":"cfg\"\\\n\r\t\u001f","state_path":"état","schema":1}"#
+        );
     }
 }
