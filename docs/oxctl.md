@@ -62,6 +62,14 @@ On hosts without bootc, the pending reboot check uses the marker alone.
 
 `--json` on `status`/`doctor` emits one JSON object (hand-rolled
 escaping; no serde dependency) for Cockpit/agent consumption later.
+Doctor JSON keeps `fails`/`warns`/`checks` and adds `passes`,
+`unknowns`, and a `facts` object: `os_id` (os-release `ID`),
+`selinux_mode` (`enforcing`/`permissive`/`disabled`),
+`failed_units` (count from `systemctl --failed`), `bootc_present`,
+and `root_disk_free_bytes`/`root_disk_total_bytes`/
+`root_disk_used_percent` for `/` (from `df -P -k /`). Facts are
+read-only, need no sudo, and degrade to `null` when a probe is
+unavailable instead of failing the command.
 
 ### metrics
 
