@@ -1,0 +1,64 @@
+## <summary>Oxidation OS agent policy (skeleton)</summary>
+## <desc>
+## <p>
+## Dedicated confined domain for oxidation-agent, the Oxidation health /
+## update / metrics daemon. Skeleton: grants only what a stub daemon needs
+## (own state, logs, config, journal). Expand from real AVCs with
+## audit2allow review, never by copying broad allow rules. Not yet wired
+## into the image build; see selinux/README.md.
+## </p>
+## </desc>
+
+policy_module(oxidation, 0.1.0)
+
+########################################
+#
+# Declarations
+#
+
+type oxidation_agent_t;
+type oxidation_agent_exec_t;
+init_daemon_domain(oxidation_agent_t, oxidation_agent_exec_t)
+
+type oxidation_conf_t;
+files_config_file(oxidation_conf_t)
+
+type oxidation_var_lib_t;
+files_type(oxidation_var_lib_t)
+
+type oxidation_log_t;
+logging_log_file(oxidation_log_t)
+
+########################################
+#
+# oxidation_agent_t local policy
+#
+
+# Own persistent state: /var/lib/oxidation
+manage_dirs_pattern(oxidation_agent_t, oxidation_var_lib_t, oxidation_var_lib_t)
+manage_files_pattern(oxidation_agent_t, oxidation_var_lib_t, oxidation_var_lib_t)
+files_var_lib_filetrans(oxidation_agent_t, oxidation_var_lib_t, dir, "oxidation")
+
+# Own logs: /var/log/oxidation (journald remains the primary log path)
+manage_dirs_pattern(oxidation_agent_t, oxidation_log_t, oxidation_log_t)
+manage_files_pattern(oxidation_agent_t, oxidation_log_t, oxidation_log_t)
+logging_log_filetrans(oxidation_agent_t, oxidation_log_t, dir, "oxidation")
+
+# Read-only config: /etc/oxidation
+read_files_pattern(oxidation_agent_t, oxidation_conf_t, oxidation_conf_t)
+read_lnk_files_pattern(oxidation_agent_t, oxidation_conf_t, oxidation_conf_t)
+
+# Journal and system status (health checks read, they do not administer)
+logging_send_syslog_msg(oxidation_agent_t)
+kernel_read_system_state(oxidation_agent_t)
+kernel_read_network_state(oxidation_agent_t)
+dev_read_urand(oxidation_agent_t)
+miscfiles_read_localization(oxidation_agent_t)
+
+# Deliberately NOT granted yet (add per-feature with AVC evidence):
+# - network sockets / name resolution (metrics export, update checks)
+# - dbus / systemd control (staged reboot, service health)
+# - bootc/ostree administration (update staging, rollback)
+# - any capability, ptrace, or unconfined transition
+# oxctl is an operator CLI and intentionally runs in the admin user
+# domain; it gets no dedicated domain and no extra privilege from policy.

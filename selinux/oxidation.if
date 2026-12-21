@@ -1,0 +1,48 @@
+## <summary>Oxidation OS agent policy interfaces</summary>
+
+########################################
+## <summary>
+## Execute oxidation-agent in its confined domain.
+## </summary>
+## <param name="domain">
+## <summary>Domain allowed to transition.</summary>
+## </param>
+#
+interface(`oxidation_agent_domtrans',`
+	gen_require(`
+		type oxidation_agent_t, oxidation_agent_exec_t;
+	')
+	domtrans_pattern($1, oxidation_agent_exec_t, oxidation_agent_t)
+')
+
+########################################
+## <summary>
+## Read Oxidation agent state files.
+## </summary>
+## <param name="domain">
+## <summary>Domain allowed access.</summary>
+## </param>
+#
+interface(`oxidation_read_state',`
+	gen_require(`
+		type oxidation_var_lib_t;
+	')
+	read_files_pattern($1, oxidation_var_lib_t, oxidation_var_lib_t)
+	read_lnk_files_pattern($1, oxidation_var_lib_t, oxidation_var_lib_t)
+')
+
+########################################
+## <summary>
+## Read Oxidation agent log files.
+## </summary>
+## <param name="domain">
+## <summary>Domain allowed access.</summary>
+## </param>
+#
+interface(`oxidation_read_logs',`
+	gen_require(`
+		type oxidation_log_t;
+	')
+	read_files_pattern($1, oxidation_log_t, oxidation_log_t)
+	read_lnk_files_pattern($1, oxidation_log_t, oxidation_log_t)
+')
