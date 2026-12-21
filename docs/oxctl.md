@@ -22,7 +22,9 @@ oxctl rollback [--apply]   list, or bootc rollback (root + bootc)
 oxctl service <unit>       systemctl status (20 log lines)
 oxctl log [unit]           journalctl, last 50 lines
 oxctl metrics [--json]     metrics from /proc (text by default)
-oxctl disk | net | user    block devices + df / interfaces / human users
+oxctl disk [--json]        block devices and filesystem usage
+oxctl net [--json]         interfaces and IPv4 default route
+oxctl user [--json]        human users from /etc/passwd
 ```
 
 `--apply` is the only mutating path. It refuses without root and
@@ -75,6 +77,23 @@ and units as the default text output.
 
 Every key has a numeric value or `null` when the metric is unavailable.
 The CPU line from `/proc/stat` appears as a comment in the text output.
+
+### disk, net, and user
+
+Each command defaults to text and emits one JSON object with `--json`.
+Extra arguments produce a usage error with exit code 2.
+
+- `disk` lists block devices from `/sys/block` in `devices`, excluding names
+  that start with `loop`, `ram`, or `zram`. Each entry has `path` and a numeric
+  `size_gib` rounded to one decimal place. An unreadable or invalid size
+  appears as zero. `df` contains the text from a successful
+  `df -hP / /var /boot` probe, or `null` if the probe is unavailable or fails.
+- `net` lists `interfaces` from `/sys/class/net` with `name`, `state`, and
+  `mac` strings. Missing state or address values appear as empty strings.
+  `has_default_route` is `true` when `/proc/net/route` lists an IPv4 default
+  route and `false` otherwise.
+- `user` lists `users` from `/etc/passwd` with `name`, numeric `uid`, `home`,
+  and `shell`. It includes UID 0 and UIDs 1000 through 59999.
 
 ### tui dashboard
 
