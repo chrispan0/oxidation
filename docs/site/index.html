@@ -104,8 +104,8 @@
           <li>Rust tooling written for Oxidation: <code>oxctl</code>
               read-only probes with <code>--json</code> (update/rollback
               mutate only with <code>--apply</code>), read-only
-              <code>oxpkg</code>, an agent serving <code>/healthz</code>
-              and <code>/metrics</code> on localhost, a dry-run-only
+              <code>oxpkg</code>, an agent serving <code>/healthz</code>,
+              <code>/readyz</code>, and <code>/metrics</code> on localhost, a dry-run-only
               installer, and a read-only status web UI.</li>
           <li>Rust userspace in the image: uutils-coreutils, fish, ripgrep,
               fd, bat, helix and friends, plus self-built sudo-rs,
@@ -142,7 +142,7 @@
       <pre><code>$ oxctl status
 image:      AlmaLinux 10 bootc base + Oxidation Rust layer
 deployment: staged image, rollback to previous deployment
-agent:      /healthz and /metrics on localhost
+agent:      /healthz, /readyz, and /metrics on localhost
 release:    none yet, wait for a release</code></pre>
     </figure>
   </section>

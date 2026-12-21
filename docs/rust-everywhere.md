@@ -6,7 +6,7 @@ Reality: nobody rewrites the Linux kernel in a session, and a from-scratch kerne
 Oxidation therefore maximizes Rust in layers, in this order:
 
 ## Layer 1 — our services (Rust, shipping)
-oxctl, oxpkg, oxidation-agent (health/metrics HTTP :9109), oxidation-installer,
+oxctl, oxpkg, oxidation-agent (liveness, readiness, and metrics on HTTP port 9109), oxidation-installer,
 oxidation-init (PID 1 supervisor, container-proven, host parity pending).
 
 ## Layer 2 — packaged Rust userspace (shipping where EL10/EPEL provides it)
