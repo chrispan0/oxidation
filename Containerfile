@@ -51,27 +51,33 @@ LABEL org.opencontainers.image.title="Oxidation OS" \
       org.opencontainers.image.version="0.1.0-dev" \
       containers.bootc=1
 
-# Server packages: admin UI, provisioning, firewall, containers, guest agent
-RUN dnf install -y epel-release && dnf install -y --setopt=install_weak_deps=False \
+# Server packages, rootfs overlay, Plymouth splash and SELinux module in
+# ONE layer (docs/image-size.md). Every extra dnf/semodule layer recopies
+# the whole rpmdb.sqlite (~43 MB) and SELinux policy store (~16 MB) into
+# the image even though only the final copy is ever used, so package
+# install, overlay, policy compile and the initramfs rebuild must stay in
+# a single RUN. The overlay is copied in after dnf so Oxidation configs
+# (cloud-init, firewalld, sshd, plymouth, selinux) win over package files,
+# exactly as the old COPY-after-install order did. selinux-policy-devel is
+# build-only and removed again in the same layer, so the shipped image
+# carries just the compiled module. dnf-plugins-core and
+# selinux-policy-targeted-extra are named explicitly: they used to arrive
+# as side effects of the old split transactions (epel-release weak deps /
+# selinux-policy-devel) and must not silently drop out of the image.
+COPY --from=builder /out/ /
+COPY rootfs/ /tmp/oxidation-rootfs/
+COPY selinux/ /tmp/oxidation-selinux/
+RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
+    dnf install -y --setopt=install_weak_deps=False \
       uutils-coreutils fish ripgrep fd-find bat duf git-delta helix lsd atuin \
       cockpit cockpit-podman cockpit-selinux \
       cloud-init firewalld openssh-server \
       podman qemu-guest-agent \
-      selinux-policy-targeted policycoreutils \
+      selinux-policy-targeted selinux-policy-extra policycoreutils \
+      dnf-plugins-core \
       NetworkManager \
-    && dnf clean all \
-    && rm -rf /var/cache/* /var/log/* /tmp/*
-
-# Oxidation Rust userspace + rootfs overlay (branding, SELinux, firewall, cloud-init)
-COPY --from=builder /out/ /
-COPY rootfs/ /
-
-# Plymouth boot splash + SELinux policy module (docs/boot-splash.md, selinux/).
-# Theme files arrive via rootfs/ above; selinux-policy-devel is build-only
-# and removed again so the shipped image carries just the compiled module.
-COPY selinux/ /tmp/oxidation-selinux/
-RUN dnf install -y --setopt=install_weak_deps=False \
       plymouth plymouth-plugin-script policycoreutils-python-utils selinux-policy-devel \
+    && cp -a /tmp/oxidation-rootfs/. / \
     && plymouth-set-default-theme oxidation \
     && make -C /tmp/oxidation-selinux \
     && semodule -i /tmp/oxidation-selinux/oxidation.pp \
@@ -82,7 +88,9 @@ RUN dnf install -y --setopt=install_weak_deps=False \
     && dracut --force --no-hostonly --reproducible "/usr/lib/modules/${kver}/initramfs.img" "${kver}" \
     && dnf remove -y selinux-policy-devel \
     && dnf clean all \
-    && rm -rf /tmp/oxidation-selinux /var/cache/* /var/log/* /var/lib/selinux /var/lib/plymouth /var/spool/plymouth
+    && rm -rf /tmp/oxidation-rootfs /tmp/oxidation-selinux \
+              /var/cache/* /var/log/* /var/lib/dnf /var/lib/selinux \
+              /var/lib/plymouth /var/spool/plymouth
 
 # Identity: keep Alma repos/compat, present as Oxidation
 RUN sed -i \
