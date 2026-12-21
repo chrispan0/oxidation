@@ -19,6 +19,9 @@ oxidation-installer --answer-file FILE --dry-run  # validate + print plan
 oxidation-installer --answer-file FILE --validate-only
 oxidation-installer --dry-run                     # labelled EXAMPLE plan
 oxidation-installer --interactive [--output FILE] # prompts, then plan
+oxidation-installer --tui
+oxidation-installer --tui-frame [STEP]
+oxidation-installer --gui [--port N]
 oxidation-installer                               # interactive on a TTY
 ```
 
@@ -104,6 +107,47 @@ re-prompt with a hint; EOF takes defaults and lets final validation
 report what is missing rather than hanging. `--output FILE` writes the
 answers back out as an answer file (round-trips through the parser),
 so the same settings can be saved and reviewed as an answer file.
+
+## Terminal wizard
+
+Run `oxidation-installer --tui` and enter one command per line. It starts
+with the installer defaults and requires you to select a disk and
+explicitly acknowledge the wipe before advancing.
+
+| Step | Fields |
+| --- | --- |
+| Disk | `disk`, `wipe`, `efi_size_mib`, `boot_size_mib` |
+| Network | `dhcp`, `address` (CIDR), `gateway`, `dns` (comma-separated IPs) |
+| User | `hostname`, `timezone`, `locale`, `username` |
+| SSH | `ssh_key` (appends one public key), `password_hash` |
+| Update | `image` (an OCI reference with a tag or digest) |
+| Review | Review the plan and enter `confirm` |
+
+Use `field=value` on the current step and `n` or `next` to validate and
+advance. Boolean fields accept `yes`, `no`, `true`, or `false`. An empty
+value clears `address`, `gateway`, `dns`, all SSH keys via `ssh_key=`,
+or the password hash via `password_hash=`. Use `b` or `back` to return
+to an earlier step. Password hashes are redacted in frames and the plan.
+
+Review confirmation validates the full configuration, prints the dry-run
+plan, and exits with code `0`. Use `q` or `quit` to abort. End of input
+also aborts, and both exit with code `1`. Neither path performs an install.
+
+Run `oxidation-installer --tui-frame [STEP]` to print a single frame using
+the built-in example. Omit `STEP` for Disk or supply `disk`, `network`,
+`user`, `ssh`, `update`, or `review`. An unknown step exits with code `2`.
+
+## Browser GUI prototype
+
+Run `oxidation-installer --gui` and open
+`http://127.0.0.1:7878/`. Use `--gui --port N` to choose a port from
+1 through 65535. The server listens on IPv4 localhost only. Stop it with
+Ctrl-C.
+
+Use Back and Next to move through the same six steps and fields as the
+terminal wizard. Enter one public key per line on the SSH step. Review
+summarizes your local browser inputs and redacts the password hash. The
+Install button is disabled, and the prototype is dry-run only.
 
 ## Kickstart
 
