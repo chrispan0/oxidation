@@ -100,6 +100,8 @@ jobs:
           scripts/kernel-dispatch-check.sh
           scripts/kernel-dispatch-check.sh --prototype
           scripts/kernel-dispatch-check.sh --prototype --full-build
+          scripts/kernel-dispatch-check.sh --prototype \
+            --kernel-version 6.12.4
       - name: ShellCheck kernel scripts and tests
         run: |
           command -v shellcheck >/dev/null || {
@@ -133,6 +135,21 @@ jobs:
         with:
           persist-credentials: false
 
+      # Defense in depth: guard already ran this, but the job that
+      # downloads/builds re-validates with the exact dispatch inputs
+      # instead of trusting a weaker inline check. No dispatch happens
+      # here; this only runs after Chris manually dispatches.
+      - name: Re-validate dispatch inputs (same validator as guard)
+        env:
+          INPUT_PROTOTYPE: ${{ inputs.prototype }}
+        run: |
+          args=()
+          [ "$INPUT_PROTOTYPE" = "true" ] && args+=(--prototype)
+          [ "$INPUT_FULL_BUILD" = "true" ] && args+=(--full-build)
+          [ -n "$INPUT_KERNEL_VERSION" ] && \
+            args+=(--kernel-version "$INPUT_KERNEL_VERSION")
+          scripts/kernel-dispatch-check.sh "${args[@]}"
+
       - name: Resolve and validate pin + inputs
         id: pin
         run: |
@@ -142,14 +159,20 @@ jobs:
           if [ -n "$INPUT_KERNEL_VERSION" ]; then
             version="$INPUT_KERNEL_VERSION"
           fi
-          # Strict shape only: digits and dots, no path/URL injection.
+          # Strict X.Y[.Z] regex (globs let 6.12.3.4 through) and the
+          # override must stay in the pinned series: rustc/bindgen are
+          # pinned per series. Validator above is authoritative; this
+          # keeps the URL/path construction safe even if it is edited.
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::invalid kernel_version: $version"; exit 1
+          fi
           case "$version" in
-            [0-9]*.[0-9]*|[0-9]*.[0-9]*.[0-9]*) ;;
-            *) echo "::error::invalid kernel_version: $version"; exit 1 ;;
+            "$OXIDATION_KERNEL_SERIES"|"$OXIDATION_KERNEL_SERIES".*) ;;
+            *) echo "::error::kernel_version $version outside pinned series $OXIDATION_KERNEL_SERIES"; exit 1 ;;
           esac
-          case "$version" in
-            *[!0-9.]*) echo "::error::invalid kernel_version: $version"; exit 1 ;;
-          esac
+          if [ "$OXIDATION_KERNEL_SIGNING" != "disabled" ]; then
+            echo "::error::signing is not disabled but no key exists"; exit 1
+          fi
           {
             echo "version=$version"
             echo "tarball_base=$OXIDATION_KERNEL_TARBALL_BASE"
