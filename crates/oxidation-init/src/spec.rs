@@ -1,0 +1,136 @@
+//! Service configuration. Arguments use the original whitespace splitting.
+
+use std::{collections::HashSet, path::PathBuf, time::Duration};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub after: Vec<String>,
+    pub requires: Vec<String>,
+    pub wants: Vec<String>,
+    pub watchdog: Option<Duration>,
+    pub socket: Option<PathBuf>,
+}
+
+pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
+    let mut names = HashSet::new();
+    let mut services = Vec::new();
+    for entry in input
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (header, command) = entry.split_once(':').unwrap_or(("svc", entry));
+        let (name, attributes) = match header.split_once('[') {
+            Some((name, attributes)) => (
+                name.trim(),
+                attributes
+                    .trim()
+                    .strip_suffix(']')
+                    .ok_or_else(|| format!("service {name:?} has an unclosed attribute list"))?,
+            ),
+            None => (header.trim(), ""),
+        };
+        if name.is_empty() {
+            return Err("service name is empty".into());
+        }
+        if !names.insert(name) {
+            return Err(format!("duplicate service name {name:?}"));
+        }
+        let mut service = ServiceSpec {
+            name: name.into(),
+            argv: command.split_whitespace().map(str::to_owned).collect(),
+            after: Vec::new(),
+            requires: Vec::new(),
+            wants: Vec::new(),
+            watchdog: None,
+            socket: None,
+        };
+        if service.argv.is_empty() {
+            return Err(format!("service {name:?} has empty argv"));
+        }
+        for attribute in attributes
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            let (key, value) = attribute
+                .split_once('=')
+                .ok_or_else(|| format!("service {name:?} attribute {attribute:?} needs a value"))?;
+            let value = value.trim();
+            let dependencies = || {
+                value
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            };
+            match key.trim() {
+                "after" => service.after.extend(dependencies()),
+                "requires" => service.requires.extend(dependencies()),
+                "wants" => service.wants.extend(dependencies()),
+                "watchdog_ms" => {
+                    let milliseconds =
+                        value
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|ms| *ms > 0)
+                            .ok_or_else(|| {
+                                format!("service {name:?} has invalid watchdog_ms {value:?}")
+                            })?;
+                    service.watchdog = Some(Duration::from_millis(milliseconds));
+                }
+                "socket" if !value.is_empty() => service.socket = Some(value.into()),
+                "socket" => return Err(format!("service {name:?} has an empty socket path")),
+                key => return Err(format!("service {name:?} has unknown attribute {key:?}")),
+            }
+        }
+        services.push(service);
+    }
+    Ok(services)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_compatibility() {
+        let services = parse("one:/bin/echo hello; two:/bin/true;").unwrap();
+        assert_eq!(services[0].name, "one");
+        assert_eq!(services[0].argv, ["/bin/echo", "hello"]);
+        assert_eq!(services[1].name, "two");
+        assert_eq!(parse("/bin/true").unwrap()[0].name, "svc");
+    }
+
+    #[test]
+    fn extended_attributes() {
+        let services =
+            parse("x[after=a+b,requires=a,wants=b,watchdog_ms=5000,socket=/tmp/x.sock]:cmd")
+                .unwrap();
+        let service = &services[0];
+        assert_eq!(service.after, ["a", "b"]);
+        assert_eq!(service.requires, ["a"]);
+        assert_eq!(service.wants, ["b"]);
+        assert_eq!(service.watchdog, Some(Duration::from_secs(5)));
+        assert_eq!(
+            service.socket.as_deref(),
+            Some(std::path::Path::new("/tmp/x.sock"))
+        );
+    }
+
+    #[test]
+    fn invalid_specs() {
+        for (input, error) in [
+            ("x[unknown=y]:cmd", "unknown attribute"),
+            ("x:cmd;x:cmd", "duplicate service"),
+            ("x:", "empty argv"),
+            (":cmd", "name is empty"),
+            ("x[watchdog_ms=-1]:cmd", "invalid watchdog_ms"),
+            ("x[watchdog_ms=0]:cmd", "invalid watchdog_ms"),
+        ] {
+            assert!(parse(input).unwrap_err().contains(error), "{input}");
+        }
+    }
+}

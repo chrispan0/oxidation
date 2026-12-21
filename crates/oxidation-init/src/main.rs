@@ -1,61 +1,76 @@
-//! oxidation-init: Rust PID 1 supervisor (container-testable today, host research track).
-//! Spawns services from OX_INIT_SERVICES="name:/path args;name2:/path", restarts on exit,
-//! reaps zombies, forwards SIGTERM/SIGINT to children. On host, systemd remains PID 1
-//! until oxidation-init passes boot/SELinux/cgroup parity tests (docs/rust-everywhere.md).
-use std::process::{Child, Command};
-use std::time::Duration;
-struct Svc {
-    name: String,
-    argv: Vec<String>,
-    child: Option<Child>,
-    restarts: u32,
-}
-fn spawn(s: &mut Svc) {
-    match Command::new(&s.argv[0]).args(&s.argv[1..]).spawn() {
-        Ok(c) => {
-            eprintln!("[oxidation-init] {} pid={}", s.name, c.id());
-            s.child = Some(c);
+//! Command-line wiring for the oxidation-init supervisor prototype.
+//! Systemd remains PID 1 in the shipped image. Signal handling and forwarding
+//! are unimplemented. std has no signal API, and libc or signal-hook integration
+//! and any unsafe-code allowance require a separate decision.
+
+use oxidation_init::{
+    cgroup::CgroupManager, journal::JournalSink, notify::send_notify,
+    socket_activation::listener_from_stdin, spec, supervisor::Supervisor,
+};
+use std::{
+    env,
+    error::Error,
+    io::Write,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--exit-child") => return Ok(()),
+        Some("--sleep-child") => {
+            let milliseconds = args
+                .get(1)
+                .ok_or("--sleep-child needs milliseconds")?
+                .parse()?;
+            thread::sleep(Duration::from_millis(milliseconds));
+            return Ok(());
         }
-        Err(e) => eprintln!("[oxidation-init] {} spawn failed: {e}", s.name),
+        Some("--socket-child") => {
+            let (mut connection, _) = listener_from_stdin()?.accept()?;
+            connection.write_all(b"hello\n")?;
+            return Ok(());
+        }
+        Some("--notify-child") => {
+            let path = env::var_os("NOTIFY_SOCKET").ok_or("NOTIFY_SOCKET is unset")?;
+            send_notify(Path::new(&path), b"READY=1")?;
+            send_notify(Path::new(&path), b"WATCHDOG=1")?;
+            thread::sleep(Duration::from_millis(300));
+            return Ok(());
+        }
+        _ => {}
     }
-}
-fn main() {
-    let spec = std::env::var("OX_INIT_SERVICES").unwrap_or_default();
-    if spec.is_empty() || std::env::args().any(|a| a == "--check") {
-        println!("oxidation-init: set OX_INIT_SERVICES=\"name:/path args;...\" (PID1 supervisor, container mode)");
-        return;
+
+    let input = env::var("OX_INIT_SERVICES").unwrap_or_default();
+    if input.is_empty() || args.iter().any(|arg| arg == "--check") {
+        println!("oxidation-init supervisor prototype: ordering, restart/backoff, cgroups, notify/watchdog, socket activation, structured journal output");
+        println!(
+            "Systemd remains PID 1. Set OX_INIT_SERVICES=\"name:/path args;...\" to run services."
+        );
+        return Ok(());
     }
-    let mut svcs: Vec<Svc> = spec
-        .split(';')
-        .filter(|s| !s.trim().is_empty())
-        .map(|e| {
-            let (name, cmd) = e.split_once(':').unwrap_or(("svc", e));
-            Svc {
-                name: name.trim().into(),
-                argv: cmd.split_whitespace().map(|s| s.into()).collect(),
-                child: None,
-                restarts: 0,
-            }
-        })
-        .collect();
-    for s in &mut svcs {
-        spawn(s);
-    }
+
+    let cgroup = env::var_os("OX_INIT_CGROUP_ROOT").map_or_else(CgroupManager::default, |root| {
+        CgroupManager { root: root.into() }
+    });
+    let runtime = env::var_os("OX_INIT_RUNTIME_DIR").map(Into::into);
+    let configured_journal = if let Some(path) = env::var_os("OX_INIT_JOURNAL_SOCKET") {
+        JournalSink::datagram(Path::new(&path))
+    } else if let Some(path) = env::var_os("OX_INIT_JOURNAL_FILE") {
+        JournalSink::append_file(Path::new(&path))
+    } else {
+        Ok(JournalSink::Stderr)
+    };
+    let journal = configured_journal.unwrap_or_else(|error| {
+        eprintln!("oxidation-init: journal setup failed, using stderr: {error}");
+        JournalSink::Stderr
+    });
+    let mut supervisor = Supervisor::new(spec::parse(&input)?, cgroup, journal, runtime)?;
+    supervisor.spawn_all();
     loop {
-        std::thread::sleep(Duration::from_millis(200));
-        for s in &mut svcs {
-            let dead = match &mut s.child {
-                Some(c) => matches!(c.try_wait(), Ok(Some(_))),
-                None => true,
-            };
-            if dead && s.restarts < 100 {
-                s.restarts += 1;
-                eprintln!(
-                    "[oxidation-init] {} exited, restart #{}",
-                    s.name, s.restarts
-                );
-                spawn(s);
-            }
-        }
+        thread::sleep(Duration::from_millis(100));
+        supervisor.tick(Instant::now());
     }
 }
