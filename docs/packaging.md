@@ -1,169 +1,131 @@
-# Packaging: RPM spec and COPR
+# RPM packaging
 
-Status, honestly: the spec in `packaging/oxidation-tools.spec` parses
-(`rpmspec`) and its source RPM and binary RPMs build locally on
-Fedora with `rpmbuild` (see "Local build" below; that run is the
-proof, not this sentence). **No COPR project exists yet, nothing is
-published, and no EL10 (AlmaLinux/RHEL-compatible) build has been
-run.** Every COPR and EL10 step below is marked UNTESTED until
-someone actually does it and updates this file. This is separate
-from the bootc image: inside Oxidation itself the tools ship in the
-image (`Containerfile`); the RPMs are for running `oxctl`/`oxpkg` on
-a conventional Fedora/EL host and for a future package-based install
-path.
+The [RPM spec](../packaging/oxidation-tools.spec) builds one source package,
+`oxidation-tools`, at version `0.1.0`. The `oxctl` and `oxpkg` subpackages
+each install their binary under `%{_bindir}`. The `oxidation-tools`
+metapackage installs both at the same version and release.
 
-## What the spec builds
+Both CLI crates use Rust edition 2021. `oxpkg` uses the in-tree
+`oxidation-update` crate, and the three crates have no registry
+dependencies. Cargo resolves the full workspace even when `-p` selects
+specific packages, so the spec narrows workspace membership in RPM's
+extracted build tree and regenerates its lockfile offline. The build and
+tests use that lockfile and an isolated Cargo home. If these crates gain
+registry dependencies, update the spec to use pinned, vendored sources.
 
-One source package, `oxidation-tools` 0.1.0, three binary packages:
+Cargo declares `MIT OR Apache-2.0`. The source tree contains no license
+text, so the packages omit `%license` entries. Add those entries once
+upstream includes the applicable license files in the source archive.
 
-| Package | Contents |
-| --- | --- |
-| `oxidation-tools` | Metapackage: requires the other two, carries docs |
-| `oxctl` | `%{_bindir}/oxctl` + `docs/oxctl.md` |
-| `oxpkg` | `%{_bindir}/oxpkg`, `Recommends: rpm` (it shells out to rpm/dnf) |
+## Local build
 
-Facts the spec relies on, all checkable in the repo:
+Install `rpm-build`, `cargo`, `rust`, `gcc`, and `git` on the build host.
+Use the distribution's Cargo and Rust compiler. The spec declares
+`BuildRequires: cargo` and `BuildRequires: rust` on both Fedora and EL10.
+Red Hat documents `rust-toolset` as an installable package on RHEL 10.
+**UNTESTED on EL10.** Check which packages the enabled target repositories
+offer with `dnf repoquery cargo rust rust-toolset` before changing the
+spec's dependency names. [Red Hat Rust Toolset documentation](https://docs.redhat.com/en/documentation/red_hat_developer_tools/1/pdf/using_rust_1.88.0_toolset/Red_Hat_Developer_Tools-1-Using_Rust_1.88.0_Toolset-en-US.pdf#page=9)
 
-- `crates/oxctl` and `crates/oxpkg` are both version 0.1.0, edition
-  2021, license `MIT OR Apache-2.0`, std-only, **zero crates.io
-  dependencies** (`oxpkg` path-depends on the also-std-only
-  `crates/oxidation-update`). No vendoring, no network — a hard
-  requirement for mock/COPR chroots. One wrinkle, found by actually
-  building: the workspace `Cargo.lock` also pins the optional
-  `russh` tree for `crates/oxidation-ssh`, and cargo resolves the
-  whole workspace even for `-p oxctl`, so plain
-  `cargo build --offline --locked` fails in a clean environment
-  with `no matching package named russh found`. The spec `%prep`
-  therefore prunes workspace `members` to
-  oxctl/oxpkg/oxidation-update and drops the lockfile (regenerated
-  trivially, since there are no external deps). Adding the first
-  external dependency to these crates breaks the no-vendor story:
-  run `cargo vendor`, add the vendor tree as `Source1`, and point
-  `.cargo/config.toml` at it in `%prep` before expecting a chroot
-  build to pass.
-- The workspace release profile strips binaries, so the spec sets
-  `%global debug_package %{nil}` instead of producing empty
-  `-debuginfo` packages.
-- **No `LICENSE` file exists in the repo yet**, so the spec has no
-  `%license` line and rpmlint will warn. Fix at the repo root
-  (`LICENSE-MIT`, `LICENSE-APACHE`), then add
-  `%license LICENSE-MIT LICENSE-APACHE` to each `%files` section.
-  Do not drop a license text into `packaging/` to silence the
-  warning; that would misstate where the grant lives.
-- `Source0` is the GitHub tag archive
-  `.../archive/refs/tags/v0.1.0/oxidation-0.1.0.tar.gz`. It only
-  resolves once a signed `v0.1.0` tag is pushed (the same tag the
-  publish workflow in `docs/supply-chain.md` keys off). Until then,
-  use the local-tarball build below.
-
-## Local build (verified path)
-
-Needs `rpm-build`, `cargo`, `gcc` on the build host. From a clean
-checkout:
+From the checkout root, build from a local Git snapshot. `git archive`
+includes files tracked at the selected revision. The spec comes from the
+working tree.
 
 ```sh
-# Source tarball with the prefix %autosetup expects:
-git archive --prefix=oxidation-0.1.0/ -o /tmp/oxidation-0.1.0.tar.gz HEAD
+topdir=$(mktemp -d /tmp/oxidation-rpm.XXXXXX)
+spec="$PWD/packaging/oxidation-tools.spec"
+mkdir -p "$topdir/SOURCES" "$topdir/tmp"
+git archive --format=tar.gz --prefix=oxidation-0.1.0/ \
+  --output="$topdir/SOURCES/oxidation-0.1.0.tar.gz" HEAD
 
-mkdir -p /tmp/oxrpm/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-cp /tmp/oxidation-0.1.0.tar.gz /tmp/oxrpm/SOURCES/
-cp packaging/oxidation-tools.spec /tmp/oxrpm/SPECS/
+rpmspec -q --srpm "$spec"
+rpmbuild --define "_topdir $topdir" --define "_tmppath $topdir/tmp" -bs "$spec"
+rpmbuild --define "_topdir $topdir" --define "_tmppath $topdir/tmp" -bb "$spec"
 
-# Source RPM only (fast spec/tarball sanity check):
-rpmbuild --define "_topdir /tmp/oxrpm" -bs /tmp/oxrpm/SPECS/oxidation-tools.spec
-
-# Full build: %build + %check (cargo test) + binary RPMs:
-rpmbuild --define "_topdir /tmp/oxrpm" -ba /tmp/oxrpm/SPECS/oxidation-tools.spec
-
-rpm -qlp /tmp/oxrpm/RPMS/*/oxctl-*.rpm
-rpm -qlp /tmp/oxrpm/RPMS/*/oxpkg-*.rpm
+rpm -qlp "$topdir"/RPMS/*/oxctl-*.rpm
+rpm -qlp "$topdir"/RPMS/*/oxpkg-*.rpm
 ```
 
-Once the `v0.1.0` tag exists, `spectool -g -R
-packaging/oxidation-tools.spec` (from `rpmdevtools`) fetches
-`Source0` instead of the `git archive` step. UNTESTED: no tag yet.
+`-bs` writes the source RPM to `$topdir/SRPMS`. `-bb` compiles, runs
+`%check`, and writes the binary RPMs under `$topdir/RPMS`.
 
-Smoke-test the built binaries without installing:
+**UNTESTED with the GitHub release archive.** Once the
+[`v0.1.0` tag archive](https://github.com/chrispan0/oxidation/archive/refs/tags/v0.1.0.tar.gz)
+is accessible, use the following in place of `git archive`, then run the
+same build commands.
 
 ```sh
-mkdir -p /tmp/oxroot && cd /tmp/oxroot
-rpm2cpio /tmp/oxrpm/RPMS/*/oxctl-*.rpm | cpio -idmv
-./usr/bin/oxctl --help   # or: status
+curl -fL https://github.com/chrispan0/oxidation/archive/refs/tags/v0.1.0.tar.gz \
+  -o "$topdir/SOURCES/oxidation-0.1.0.tar.gz"
 ```
 
-## rpmlint and mock (UNTESTED here)
+## rpmlint and Mock
 
-Neither `rpmlint` nor `mock` was installed on the machine this was
-written on, so neither has been run against this spec. Expected
-rpmlint findings on first run: missing `%license` file (known, see
-above) and possibly `no-manual-page-for-binary` for both tools
-(there are no man pages yet; `docs/oxctl.md` is the closest thing).
-Fix or explicitly waive each finding; do not bulk-disable checks.
+**UNTESTED.** Neither `rpmlint` nor `mock` was installed on the verification
+host. On a host with both tools installed and Mock access configured, lint
+the spec and artifacts and rebuild the SRPM in clean chroots. Check the
+available configs in `/etc/mock` and use the Fedora release and architecture
+you intend to target.
 
 ```sh
-sudo dnf install rpmlint mock        # UNTESTED
-rpmlint packaging/oxidation-tools.spec /tmp/oxrpm/SRPMS/*.src.rpm
-mock -r fedora-42-x86_64 /tmp/oxrpm/SRPMS/oxidation-tools-*.src.rpm
-mock -r alma+epel-10-x86_64 /tmp/oxrpm/SRPMS/oxidation-tools-*.src.rpm
+rpmlint "$spec" "$topdir"/SRPMS/*.src.rpm "$topdir"/RPMS/*/*.rpm
+mock -r alma+epel-10-x86_64 --rebuild "$topdir"/SRPMS/*.src.rpm
+mock -r fedora-45-x86_64 --rebuild "$topdir"/SRPMS/*.src.rpm
 ```
 
-Chroot names drift between mock releases; list what your mock
-actually ships (`ls /etc/mock/`) instead of trusting the names
-above. The EL10 chroot is the one that matters and the one most
-likely to bite: RHEL-family Rust has historically come via a
-`rust-toolset` module/stream, so `BuildRequires: cargo` may not
-resolve there as-is. Check with `dnf provides '*/cargo'` inside the
-chroot and adjust the spec (or enable the stream in the chroot
-config) based on evidence, then record the result here.
+## Fedora COPR
 
-## COPR (UNTESTED: no project exists)
+**UNTESTED.** This draft was prepared without creating a COPR project or
+publishing RPMs.
 
-COPR is Fedora's public build service; it builds SRPMs in mock
-chroots and hosts a signed dnf repo. It can target Fedora and
-EPEL chroots, which is how an EL10 build would be published without
-running our own koji. Nothing below has been done yet.
+1. Sign in to Fedora COPR with a Fedora Account and create a project named
+   `oxidation`. Select `epel-10-x86_64` for EL10 and a supported Fedora
+   chroot such as `fedora-45-x86_64`. Keep builder internet access disabled
+   for the binary build. [COPR user guide](https://docs.copr.fedorainfracloud.org/user_documentation.html)
+2. In **Builds**, choose **New Build** and submit one of these sources.
 
-1. Create the project at <https://copr.fedorainfracloud.org/>
-   (needs a Fedora account): name e.g. `oxidation`, enable the
-   chroots we care about — current Fedora plus `epel-10-x86_64`
-   (and `epel-10-aarch64` if we want ARM64 parity with the image).
-   Leave "enable internet during build" **off**; the offline cargo
-   build is a feature, and a build that needs the network is a bug
-   to fix in the spec, not a toggle to flip.
-2. Add the package. Two routes:
-   - **Upload SRPM** (simplest first build): build the `.src.rpm`
-     locally as above, upload it, COPR rebuilds it per chroot.
-   - **SCM** (the durable route): point COPR at
-     `https://github.com/chrispan0/oxidation`, spec path
-     `packaging/oxidation-tools.spec`, and let it build from a
-     commit/tag. This needs `Source0` to resolve, i.e. the
-     `v0.1.0` tag pushed first, or a `.copr/Makefile` `srpm`
-     target that runs `git archive` itself. The Makefile route is
-     probably the right end state; it is also unwritten and
-     UNTESTED.
-3. Watch the first build per chroot. The expected failure, if any,
-   is `cargo` not resolving in `epel-10` (see mock notes above).
-   Fix in the spec, bump `Release`, rebuild; do not paper over it
-   with a COPR-side hack that a local mock build cannot reproduce.
-4. Once green, users enable it with
-   `sudo dnf copr enable <owner>/oxidation` then
-   `sudo dnf install oxidation-tools` (or just `oxctl`/`oxpkg`).
-   COPR signs packages with its own per-project key and dnf
-   verifies it on enable; that is COPR's signature, not ours, and
-   it does not replace the cosign/SBOM story for the bootc image in
-   `docs/supply-chain.md`. Do not claim otherwise in release notes.
-5. Update this file with the real project URL, enabled chroots,
-   and build results, and delete the UNTESTED markers that no
-   longer apply.
+   - **Upload SRPM.** Upload the `oxidation-tools-*.src.rpm` produced by
+     `rpmbuild -bs`. The SRPM includes the source archive.
+   - **SCM.** Choose Git, use
+     `https://github.com/chrispan0/oxidation.git` as the clone URL, set
+     the committish to a branch or commit containing the spec, and use
+     `packaging/oxidation-tools.spec` relative to the repository root.
+     Select **make srpm** after the repository has a `.copr/Makefile`
+     with an `srpm` target. That target must fetch the matching `Source0`
+     archive during source preparation, run `rpmbuild -bs`, and place
+     the SRPM in COPR's `$(outdir)`. The upload route is available with
+     this draft. [COPR SCM build methods](https://docs.copr.fedorainfracloud.org/user_documentation.html#scm)
+3. Select the target chroots, submit the build, and check the source
+   preparation and binary build logs for each target. Verify that both
+   CLI RPMs appear in the successful chroot results.
+4. On a matching client, enable the project after it has a successful
+   build. Use the project's actual COPR account name in place of `OWNER`.
+   If the client cannot detect the chroot, use the project page's repo
+   setup instructions for that target. [DNF COPR command](https://dnf-plugins-core.readthedocs.io/en/latest/copr.html) · [DNF5 COPR command](https://dnf5.readthedocs.io/en/stable/dnf5_plugins/copr.8.html)
+
+   ```sh
+   sudo dnf copr enable OWNER/oxidation
+   sudo dnf install oxctl oxpkg
+   ```
 
 ## Version bumps
 
-1. Bump `version` in `crates/oxctl/Cargo.toml` and
-   `crates/oxpkg/Cargo.toml` together (the spec assumes they match;
-   if they ever diverge, split the spec).
-2. Set `Version:` in the spec to match, reset `Release:` to `1`,
-   add a `%changelog` entry (`rpmdev-bumpspec` does the mechanics).
-3. Tag `v<version>` (signed) so `Source0` resolves; rebuild the
-   SRPM; upload or let COPR SCM pick up the tag.
-4. A spec-only fix at the same upstream version bumps `Release:`
-   (`1` -> `2`) and adds a changelog entry instead.
+1. Update both CLI crate versions together and refresh the workspace
+   `Cargo.lock` for the source release.
+2. Set the spec's `Version` to match, reset `Release` to `1%{?dist}`,
+   and add a dated changelog entry. Update the local build example.
+3. Publish the matching `v<version>` tag so that `Source0` resolves.
+   Build the SRPM from that archive for release and rebuild on each target.
+4. For a packaging-only change against the same source archive, keep
+   `Version`, increment `Release` while retaining `%{?dist}`, and add
+   a changelog entry.
+
+## Signing
+
+**UNTESTED.** For RPMs distributed directly, sign the final artifacts with
+`rpmsign --addsign` using the configured release key. Distribute the
+public key and its fingerprint through a trusted channel, then verify
+with `rpmkeys --checksig`. COPR signs hosted RPMs with its project key.
+Confirm the expected key fingerprint when DNF prompts for trust and
+keep package signature checking enabled. Verify any signed Git tag
+separately when preparing the source archive. [RPM signing manual](https://rpm.org/docs/6.0.x/man/rpmsign.1) · [COPR documentation](https://docs.copr.fedorainfracloud.org/)

@@ -1,9 +1,7 @@
 # Cargo.toml declares MIT OR Apache-2.0. Upstream ships no license text,
 # so the file lists omit %%license entries.
 
-# The workspace release profile sets strip=true, so there is no usable
-# debuginfo to split out; asking rpmbuild for a -debuginfo package
-# would fail or produce an empty one.
+# The upstream release profile strips binaries. Skip debuginfo subpackages.
 %global debug_package %{nil}
 
 Name:           oxidation-tools
@@ -26,36 +24,22 @@ Requires:       oxctl = %{version}-%{release}
 Requires:       oxpkg = %{version}-%{release}
 
 %description
-Metapackage for the Oxidation OS admin tools. Installs oxctl (system
-status, update/rollback, doctor) and oxpkg (read-only RPM/dnf window
-for an immutable, image-mode rootfs). The tools themselves live in
-the oxctl and oxpkg subpackages; this package only carries docs.
+Installs both Oxidation OS command-line tools, oxctl and oxpkg.
 
 %package -n oxctl
 Summary:        Oxidation admin CLI: status, update, rollback, doctor
 
 %description -n oxctl
-oxctl is the Oxidation OS admin CLI. Read-only probes by default
-(status, doctor, update check, rollback list read /proc, /sys and,
-when present, bootc/systemctl). The only mutating paths are
-"update --apply" and "rollback --apply", which require root and
-bootc and print exactly what they run. On a non-bootc host every
-probe reports that plainly instead of faking an atomic-update state.
-bootc and systemd are probed at runtime if present; neither is a
-hard dependency, so oxctl also runs on a plain Fedora/EL host.
+oxctl reports system status, runs diagnostics, and manages update and
+rollback operations on supported Oxidation OS hosts.
 
 %package -n oxpkg
 Summary:        RPM-compatible package CLI for an immutable rootfs
-# oxpkg shells out to rpm/dnf for its read-only queries. Weak dep:
-# oxpkg still runs (and explains itself) on a host without them.
 Recommends:     rpm
 
 %description -n oxpkg
-oxpkg is a read-only window onto rpm/dnf (search, info, list, query,
-provides, requires, verify) for Oxidation's image-mode (bootc/OSTree)
-rootfs, plus an honest refusal for install/remove/upgrade on
-immutable hosts that spells out the image-rebuild path instead. It
-does not reimplement dnf's solver.
+oxpkg wraps RPM and DNF for package queries on Oxidation OS and provides
+image rebuild guidance for package changes on immutable hosts.
 
 %prep
 %autosetup -n oxidation-%{version}
