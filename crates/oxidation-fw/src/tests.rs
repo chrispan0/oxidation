@@ -231,6 +231,75 @@ fn silent_firewall_cmd_failure_reports_exit_status() {
 }
 
 #[test]
+fn check_reports_drift_and_risky_openings_in_both_configurations() {
+    let runtime = b"edge (active)\n  services: telnet ssh\n  ports: 443/tcp\n";
+    let permanent = b"edge\n  services: ssh\n  ports: 443/tcp 69/udp\n";
+    let runner = FakeRunner::with_replies([reply(0, runtime, b""), reply(0, permanent, b"")]);
+    let result = cli(&runner, &["check", "--zone", "edge"]);
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap(),
+        "Zone: edge\nServices:\n  only-runtime (1): telnet\n  only-permanent (0):\n  in-both (1): ssh\n\
+         Ports:\n  only-runtime (0):\n  only-permanent (1): 69/udp\n  in-both (1): 443/tcp\n\
+         Risky openings (runtime, 1):\n  service telnet\nRisky openings (permanent, 1):\n  port 69/udp\n"
+    );
+    assert!(result.stderr.is_empty());
+    assert_eq!(
+        *runner.calls.borrow(),
+        [
+            vec!["--zone=edge", "--list-all"],
+            vec!["--permanent", "--zone=edge", "--list-all"],
+        ]
+    );
+}
+
+#[test]
+fn check_resolves_default_once_and_risks_do_not_change_exit_code() {
+    let listing = b"public\n  services: ftp\n  ports:\n  rich rules:\n";
+    let runner = FakeRunner::with_replies([
+        reply(0, b"public\n", b""),
+        reply(0, listing, b""),
+        reply(0, listing, b""),
+    ]);
+    let result = cli(&runner, &["check"]);
+    assert_eq!(result.exit_code, 0);
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("service ftp"));
+    assert_eq!(
+        *runner.calls.borrow(),
+        [
+            vec!["--get-default-zone"],
+            vec!["--zone=public", "--list-all"],
+            vec!["--permanent", "--zone=public", "--list-all"],
+        ]
+    );
+}
+
+#[test]
+fn check_failed_query_or_incomplete_listing_returns_error_without_report() {
+    for (permanent, detail) in [
+        (reply(13, b"", b""), "exited with code 13"),
+        (reply(36, b"DBUS_ERROR\n", b""), "DBUS_ERROR"),
+        (
+            reply(0, b"public\n  services:\n", b""),
+            "missing ports field",
+        ),
+    ] {
+        let runner = FakeRunner::with_replies([
+            reply(0, b"public\n  services:\n  ports:\n", b""),
+            permanent,
+        ]);
+        let result = cli(&runner, &["check", "--zone=public"]);
+        assert_eq!(result.exit_code, 2);
+        assert!(result.stdout.is_empty());
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.starts_with("error: permanent zone public:"));
+        assert!(stderr.contains(detail));
+    }
+}
+
+#[test]
 fn invalid_service_names_never_reach_runner() {
     let runner = FakeRunner::default();
     let too_long = "a".repeat(65);
@@ -348,6 +417,12 @@ fn malformed_usage_never_calls_runner() {
         &["list", "--apply"],
         &["status", "--apply"],
         &["status", "--permanent"],
+        &["check", "--apply"],
+        &["check", "--permanent"],
+        &["check", "--zone"],
+        &["check", "--zone", "--list-all"],
+        &["check", "--zone=public", "--zone=other"],
+        &["check", "public"],
         &["list", "--unknown"],
         &["list", "--zone"],
         &["list", "public"],

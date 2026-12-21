@@ -11,6 +11,7 @@ uses the host's `firewall-cmd` and inherits firewalld's authorization rules.
 |---|---|
 | `oxidation-fw status [--zone <zone>]` | Show daemon state, the default zone, and active zones. With `--zone`, show that zone's details instead of the active zones. |
 | `oxidation-fw list [--zone <zone>] [--permanent]` | Print the zone's `--list-all` output verbatim. |
+| `oxidation-fw check [--zone <zone>]` | Compare runtime and permanent services and ports and flag risky openings. |
 | `oxidation-fw add-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]` | Preview or add a port or port range. |
 | `oxidation-fw remove-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]` | Preview or remove a port or port range. |
 | `oxidation-fw add-service <service> [--zone <zone>] [--permanent] [--apply]` | Preview or add a named service. |
@@ -22,6 +23,29 @@ uses the host's `firewall-cmd` and inherits firewalld's authorization rules.
 zone uses firewalld's default zone. `status` and `list` are read-only and
 reject `--apply`. `status` stops at the first failed query and preserves
 the output from the queries it ran.
+
+## Check for configuration drift
+
+Run `oxidation-fw check --zone public` to compare the two configurations
+for the `public` zone. With no `--zone`, the command resolves the default
+zone once and uses it for both queries. The command is read-only and
+accepts only the `--zone` option.
+
+For services and ports, the report lists entries and counts under
+`only-runtime`, `only-permanent`, and `in-both`. Port ranges are compared
+as listed entries. The report also flags `telnet`, `ftp`, and `tftp`
+services, port entries covering 21, 23, or 69, and permitting rich rules
+with a non-inverted `0.0.0.0` or `0.0.0.0/0` source or destination.
+Risk flags come from the two zone listings and do not affect the exit code.
+
+| Code | Meaning for `check` |
+|---|---|
+| 0 | The listed services and ports match. |
+| 1 | The listed services or ports differ. |
+| 2 | Invalid usage, unavailable or failed `firewall-cmd`, or unreadable listing output. |
+
+Tests can set `OX_FW_FIREWALL_CMD` to a substitute executable path.
+The wrapper passes arguments directly to that executable.
 
 ## Runtime and permanent changes
 
@@ -53,7 +77,7 @@ are normalized away. Protocols are `tcp`, `udp`, `sctp`, and `dccp`,
 accepted case-insensitively and passed in lowercase. Validation
 diagnostics escape control characters in rejected values.
 
-## Exit codes
+## Exit codes for other commands
 
 | Code | Meaning |
 |---|---|
