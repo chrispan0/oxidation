@@ -57,11 +57,10 @@ Exact blockers, in order:
 3. No GitHub Environment with required reviewers gates the publish
    job yet, so a tag push publishes without a second human check.
    Configuring that environment is a repo-settings decision.
-4. Actions are tag-pinned (`actions/checkout@v4`,
-   `sigstore/cosign-installer@v3`, `anchore/sbom-action/download-syft@v0`,
-   `actions/attest-build-provenance@v2`), not commit-SHA-pinned.
-   Acceptable for a dry run, a blocker for calling the supply chain
-   hardened.
+4. Actions are commit-SHA-pinned with the resolved tag/branch kept as
+   a comment, and `tests/action-pins.sh` (wired into CI) refuses a
+   tag/branch pin creeping back. Pins still need deliberate bumps;
+   Dependabot/Renovate for Actions is not configured yet.
 5. Host-side enforcement is not done: no `bootc` signature policy
    makes an installed host accept only images signed by this
    workflow, so verification is manual (`docs/supply-chain.md`).
