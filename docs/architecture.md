@@ -6,3 +6,17 @@ Approved 14: atomic updates/rollback; signed packages/images+SBOM (cosign/Syft S
 Images: qcow2 primary VPS, raw, ISO (Anaconda/bootc), later AMI/VHD/GCE/VMDK via bootc-image-builder from same signed digest.
 Init decision open: systemd PID1 recommended MVP; oxidation-init is research stub.
 Package decision open: RPM-native (dnf/bootc) recommended; oxpkg wraps, not reimplements solver.
+
+## Agent metrics
+
+`/metrics` and `oxidation-agent --once` report these gauges when the corresponding
+fields are available and parse successfully.
+
+| Metric | Source and meaning |
+| --- | --- |
+| `oxidation_load5` | Five-minute system load average from `/proc/loadavg`. |
+| `oxidation_load15` | Fifteen-minute system load average from `/proc/loadavg`. |
+| `oxidation_swap_total_bytes` | Total swap space in bytes, converted from `SwapTotal` in `/proc/meminfo`. |
+| `oxidation_swap_free_bytes` | Unused swap space in bytes, converted from `SwapFree` in `/proc/meminfo`. |
+| `oxidation_processes_running` | Runnable kernel scheduling entities (processes and threads) from `/proc/loadavg`. |
+| `oxidation_processes_total` | Total kernel scheduling entities (processes and threads) from `/proc/loadavg`. |
