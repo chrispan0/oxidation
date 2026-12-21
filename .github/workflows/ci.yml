@@ -58,3 +58,4 @@ jobs:
         run: |
           bash -n scripts/*.sh tests/*.sh
           tests/boot-test-check.sh
+          tests/security-config.sh

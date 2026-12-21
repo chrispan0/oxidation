@@ -28,13 +28,50 @@ unless marked "today".
   commit with a boot-test result.
 - SELinux enforcing with the targeted policy
   (`rootfs/etc/selinux/config`: `SELINUX=enforcing`). Do not ship
-  permissive or disabled. Oxidation-specific policy skeleton lives in
-  `selinux/` and is not yet wired into the image build.
+  permissive or disabled. The Oxidation policy module in `selinux/` is
+  compiled and installed by the image build.
+- Key-only SSH shipped in the image
+  (`rootfs/etc/ssh/sshd_config.d/01-oxidation.conf`, first-obtained
+  value wins): no root login, no password or keyboard-interactive
+  auth, `AuthenticationMethods publickey`, `MaxAuthTries 3`, no X11 or
+  agent forwarding. Provision keys via cloud-init, kickstart, or the
+  first-boot helper. A password-only install can still use the console
+  or Cockpit, but not SSH, until a key is added. Verify the effective
+  policy on a booted host with `sshd -T` and a fresh key login before
+  relying on it remotely.
+- cloud-init defaults (`rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg`):
+  `disable_root`, `ssh_pwauth: false`, locked default user in `wheel`
+  with passwordless sudo (the injected key is root-equivalent; protect
+  it), host keys deleted and regenerated per instance. Trim
+  `datasource_list` per deployment so only the metadata source you use
+  can provision the host.
+- Per-instance identity is purged at image build: SSH host keys,
+  `/etc/machine-id` (emptied), and the systemd random seed are removed
+  in `Containerfile`, so clones generate fresh identities on first
+  boot (sshd-keygen / cloud-init / systemd). Updates keep the deployed
+  identity; only fresh installs regenerate.
 - firewalld default zone `public` allows only `ssh` and `cockpit`
-  services (`rootfs/etc/firewalld/zones/public.xml`).
-- Services enabled: `sshd`, `firewalld`, `cockpit.socket`, cloud-init,
-  `qemu-guest-agent`, `podman.socket`. Anything added to that list needs
-  a justification in the commit that adds it.
+  services, with no intra-zone forwarding
+  (`rootfs/etc/firewalld/zones/public.xml`). Cockpit is an admin UI
+  exposed on that zone by default: on untrusted networks remove it
+  (`firewall-cmd --permanent --zone=public --remove-service=cockpit`)
+  or move it to a trusted/VPN zone, and keep SSH key-only.
+- Kernel/network sysctl baseline
+  (`rootfs/usr/lib/sysctl.d/50-oxidation.conf`): kptr/dmesg restrict,
+  unprivileged BPF off, `ptrace_scope=1`, protected links/fifos, no
+  ICMP redirects or source routing. Forwarding and rp_filter are
+  deliberately untouched; Podman/cloud routing and firewalld own that.
+- `oxidation-agent` runs sandboxed (`DynamicUser`, `ProtectSystem=
+  strict`, no capabilities, loopback-only via `IPAddressAllow`).
+  `oxidation-web` (unauthenticated status page) ships disabled by
+  preset, loopback-only and sandboxed; enabling it is opt-in behind an
+  SSH tunnel or authenticating proxy.
+- Services enabled: `oxidation-agent`, `sshd`, `firewalld`,
+  `cockpit.socket`, cloud-init (all stages), `qemu-guest-agent`, and
+  the rootful `podman.socket` (root-owned, socket-activated; Cockpit's
+  Podman page uses it — disable it if you do not run root containers).
+  Preset (`90-oxidation.preset`) and the Containerfile enable list are
+  kept in sync. Anything added needs a justification in its commit.
 - No baked-in credentials: the qcow2 build config creates an `oxidation`
   user with no password or key; provisioning (cloud-init/Ignition or
   first-boot wizard) must inject the operator's SSH key. Images with a
@@ -55,9 +92,10 @@ unless marked "today".
 - Secure Boot with Oxidation's own key and UKI, TPM measured boot and
   attestation. Until then, hosts rely on the base distro's Secure Boot
   chain where the firmware supports it.
-- Hardened sshd drop-in shipped in the image (key-only auth, no root
-  password login) verified by a boot test, rather than relying on
-  provisioning to set it.
+- Boot-test verification of the shipped sshd/firewall/sysctl policy on
+  a real image (config is in the image today; `sshd -T` on a booted
+  Oxidation host is the remaining proof), plus a setuid baseline
+  captured from a built image (see below).
 - Reproducible builds: pinned digests, `SOURCE_DATE_EPOCH`, and a
   verification rebuild in CI.
 
@@ -82,14 +120,50 @@ updates; CVE process (`docs/cve-process.md`) and rebuild cadence against
 base CVEs; dedicated SELinux domain for `oxidation-agent` (`selinux/`)
 against daemon compromise.
 
+## Setuid inventory
+
+`scripts/setuid-inventory.sh [root]` lists every setuid/setgid file
+(mode, owner, group, path); `--write-baseline FILE` records one and
+`--baseline FILE` fails if a new or changed entry appears. Run it
+against a built image, for example:
+
+```sh
+podman run --rm -v "$PWD/scripts:/scripts:ro" --security-opt label=disable localhost/oxidation:dev \
+  bash /scripts/setuid-inventory.sh /
+```
+
+Measured 2026-12-20 against the then-current `localhost/oxidation:dev`
+image (19 entries): `chage`, `chfn`, `chsh`, `fusermount3`, `gpasswd`,
+`mount`, `newgrp`, `passwd`, `pkexec`, `su`, `sudo` (4111), `umount`,
+`write` (setgid tty), `polkit-agent-helper-1`, `utempter` (setgid
+utmp), `grub2-set-bootflag`, `mount.nfs`, `pam_timestamp_check`, and
+`unix_chkpwd`, all root-owned. Newer images additionally ship
+Oxidation's self-built `sudo-rs`/`su-rs` at 4755 (docs/rust-tools.md;
+`/usr/bin/sudo` stays the EL10 original until SELinux/PAM promotion
+gates pass). `/sysroot` OSTree objects are pruned by the script: they
+duplicate the deployed set under per-build hash paths.
+That duplicate setuid surface is a known, tracked risk: the baseline
+check exists so it cannot grow silently. No baseline file is committed
+yet because none has been captured from a built image; do not invent
+one from a workstation scan.
+
+## Secrets hygiene
+
+`tests/security-config.sh` (CI) scans the tree for private-key and
+common token patterns and fails on matches, reporting paths only. The
+scan is a tripwire, not a guarantee: it does not cover git history.
+`.gitignore` blocks `.env*`, `*.pem`, `*.key`, and SSH private-key
+names from being added casually.
+
 ## Operator guidance
 
 - Keep SELinux enforcing; if something breaks, capture AVCs
   (`ausearch -m avc -ts recent`) and file an issue instead of disabling it.
 - Expose Cockpit only on trusted networks or behind a VPN; it is an admin
   interface, not a public web app.
-- Provision SSH keys via cloud-init/Ignition; disable password auth once
-  key login is verified.
+- Provision SSH keys via cloud-init/Ignition/first-boot; password SSH
+  auth is already disabled in the image, so add a key before first
+  remote login, and confirm `sshd -T` shows the key-only policy.
 - Stage updates, reboot in a maintenance window, and keep the previous
   deployment until the new one passes your checks (`bootc rollback`).
 - Report vulnerabilities per `SECURITY.md`, never in a public issue with
