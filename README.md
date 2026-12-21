@@ -8,8 +8,8 @@ RHEL-compatible server Linux in staging.
 **Status: staging / pre-alpha. Not for production.** The bootc container
 image builds and passes `bootc container lint`; a bootable qcow2 and a QEMU
 boot test are still blocked (see [docs/phase2-build-report.md](docs/phase2-build-report.md)).
-Most Oxidation tools are stubs today. This README says what exists, not what
-is planned as if it shipped.
+The Oxidation tools are small and mostly read-only today. This README says
+what exists, not what is planned as if it shipped.
 
 ## What Oxidation is
 
@@ -20,10 +20,11 @@ is planned as if it shipped.
 - Upstream Linux kernel, glibc, systemd (PID 1), SELinux in enforcing mode,
   firewalld, NetworkManager, Cockpit, cloud-init, and podman from the
   EL10-family base.
-- Rust userspace tooling written for Oxidation: `oxctl`, `oxpkg`,
-  `oxidation-agent`, `oxidation-installer`. Today these are small stubs
-  (for example `oxctl status` prints host and uptime; `oxctl update` and
-  `oxctl rollback` print what they will wrap, they do not run it yet).
+- Rust userspace tooling written for Oxidation: `oxctl` (read-only probes
+  plus `--json`; `update`/`rollback` mutate only with `--apply`, untested
+  on a booted host), read-only `oxpkg`, `oxidation-agent` (`/healthz`,
+  `/metrics` on localhost), a dry-run-only `oxidation-installer`, and a
+  read-only `oxidation-web` status UI.
 
 ## What Oxidation is not
 
@@ -41,12 +42,13 @@ is planned as if it shipped.
 
 | Piece | State |
 |---|---|
-| bootc image (`scripts/build-image.sh`) | Builds, 1.67 GB, `bootc container lint` clean |
+| bootc image (`scripts/build-image.sh`) | Builds, about 1.8 GB, linted in CI (see benchmarks for both lint results) |
 | qcow2 disk image | Blocked: needs rootful podman (sudo), not yet run |
 | QEMU boot test | Not yet run; script exists (`scripts/boot-test.sh`) |
-| `oxctl` / `oxpkg` / agent / installer | Stubs; `oxctl status` is the only working command |
-| Signed images, SBOM, auto-rollback, ARM64 | Roadmap, not implemented |
-| Plymouth splash, wallpaper, favicons | Brand assets in `brand/`; not yet wired into the image |
+| `oxctl` / `oxpkg` / agent / installer / web | Small and mostly read-only; installer is dry-run only |
+| Signed release, auto-rollback, ARM64 | Publish workflow exists (GHCR/cosign/SBOM); no signed release claimed; rest roadmap |
+| Plymouth splash | Theme wired into the image (`rhgb quiet`); never seen booting |
+| Wallpaper, favicons | Brand assets in `brand/` |
 
 Detail: [docs/phase2-build-report.md](docs/phase2-build-report.md) and
 [docs/roadmap.md](docs/roadmap.md). Roadmap items are goals, not promises,
@@ -67,6 +69,7 @@ See [docs/build.md](docs/build.md) and
 ## Docs
 
 - [Getting started](docs/getting-started.md) — build, and what to expect
+- [v0.1 release notes (draft)](docs/release-notes-v0.1.md) — real features and blockers
 - [FAQ](docs/faq.md) — the honest answers, including the kernel question
 - [Architecture](docs/architecture.md) · [Base image](docs/base-image.md) ·
   [Build](docs/build.md) · [Roadmap](docs/roadmap.md) ·

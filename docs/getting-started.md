@@ -23,9 +23,10 @@ cargo test --workspace
 ./target/debug/oxctl status
 ```
 
-`oxctl status` prints hostname and uptime. The other subcommands
-(`update`, `rollback`, `doctor`, `metrics`) are stubs that print their
-intended behaviour; they change nothing on the host.
+`oxctl` subcommands (`status`, `doctor`, `update-check`, `rollback-list`,
+`service`, `log`, `metrics`, `disk`, `net`, `user`) are read-only probes,
+with `--json` output. Only `update --apply` and `rollback --apply` mutate,
+and only with root plus bootc on a booted host, where they are untested.
 
 ## Build the image
 
@@ -64,11 +65,14 @@ Treat the first successful boot as a milestone to record in
 - An immutable `/usr`: you do not `dnf install` into a running system.
   Changes go into a new image; `bootc upgrade` / `bootc rollback` move
   between deployments. Wrapping that in `oxctl` is roadmap work.
-- No desktop, no Plymouth splash wired in yet (theme assets are in
-  `brand/plymouth/`), no signed-image verification yet.
+- No desktop. The Plymouth `oxidation` theme is wired in but has never
+  been seen during a boot. A publish workflow (GHCR, cosign, SBOM) exists,
+  but no signed release is claimed or verified yet.
 
 ## Next steps
 
-- [FAQ](faq.md) for scope questions, [architecture.md](architecture.md)
+- [v0.1 release notes (draft)](release-notes-v0.1.md) for the current
+  feature/blocker list, [FAQ](faq.md) for scope questions,
+  [architecture.md](architecture.md)
   for the design, [roadmap.md](roadmap.md) for what is planned and in
   what order.

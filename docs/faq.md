@@ -35,10 +35,13 @@ RPM-native is still an open decision ([decisions.md](decisions.md)).
 
 ## Is it ready for production?
 
-No. As of 2026-12-20 the container image builds and lints clean, but no
-qcow2 has been produced and no boot test has passed yet, because the disk
-build needs rootful podman. Most Oxidation tools are stubs. There are no
-releases, no signed images, and no update channel yet.
+No. As of 2026-12-20 the container image builds and is linted in CI, but
+no qcow2 has been produced and no boot test has passed yet, because the
+disk build needs rootful podman. The Oxidation tools are small and mostly
+read-only, and the installer is dry-run only. There is no release and no
+update channel yet; a publish workflow (GHCR, cosign, SBOM) exists, but no
+signed release is claimed. See
+[release-notes-v0.1.md](release-notes-v0.1.md).
 
 ## How fast does it boot?
 
