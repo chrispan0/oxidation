@@ -14,6 +14,7 @@ oxctl status [--json]      host, OS (os-release), kernel, uptime, load,
                            memory, /usr read-only?, OSTree-booted?,
                            bootc summary when present
 oxctl doctor [--json]      health checks (below); exit 1 on any FAIL
+oxctl tui [--once]         read-only dashboard (below)
 oxctl update-check         bootc upgrade --check
 oxctl update [--apply]     check, or stage the update (root + bootc)
 oxctl rollback-list        booted/staged/rollback deployments
@@ -51,6 +52,36 @@ updates with health-check rollback are a separate, later mechanism
 
 `--json` on `status`/`doctor` emits one JSON object (hand-rolled
 escaping; no serde dependency) for Cockpit/agent consumption later.
+
+### tui dashboard
+
+`oxctl tui` draws four panels from the same probes as `status` and
+`doctor`: **status** (host/OS/kernel/uptime/memory/immutable /usr),
+**services** (failed units first, running-service count, sshd /
+firewalld / NetworkManager / cockpit.socket state), **update**
+(booted/staged/rollback images from `bootc status`, or a plain
+"bootc not found" on a dev host), and **health** (doctor summary with
+FAIL/WARN lines before passes, so truncation never hides a problem).
+Keys: `q` (or Esc/Ctrl-C) quits, `r` refreshes the snapshot and
+re-reads the terminal size after a resize. Wide terminals (>=96
+columns) get a 2x2 grid, narrow ones stack the panels.
+
+It is std-only like the rest of oxctl: no ratatui/crossterm/libc.
+Raw mode goes through the platform `stty` (`stty -g` is saved and
+restored verbatim on exit, including on unwind), drawing is ANSI
+alternate-screen with the flat turquoise brand accent (`NO_COLOR`
+disables colour). Probe output is stripped of control characters
+before rendering, so a hostile unit name cannot inject escape
+sequences. The dashboard never mutates anything and never runs the
+network update check itself; the update panel points at
+`oxctl update-check` / `sudo oxctl update --apply`.
+
+`oxctl tui --once` prints one plain frame and exits. The same
+fallback happens automatically when stdin/stdout is not a terminal,
+`TERM=dumb`, or `stty` is unavailable, so the dashboard stays
+scriptable. Rendering is a pure function of (snapshot, width,
+height) with unit tests for layout invariants at wide/narrow sizes,
+truncation, sanitising, and keys.
 
 ## oxpkg (crates/oxpkg)
 
