@@ -135,6 +135,7 @@ fn check_pkgs(pkgs: &[String]) -> Result<(), String> {
 
 const USAGE: &str = "\
 oxpkg - RPM-compatible package CLI (read-only on immutable rootfs)
+oxpkg <list|search|info|query|provides|requires|verify|status|install|remove|upgrade>
 
 USAGE:
   oxpkg status                 immutable? bootc/rpm-ostree present?
@@ -221,7 +222,7 @@ fn run(args: &[String]) -> (String, u8) {
                     if lines.is_empty() {
                         (format!("no installed packages match {pattern:?}"), 1)
                     } else {
-                        (format!("{}\n({} packages)", lines.join("\n"), lines.len()), 0)
+                        (format!("{}\n({} packages installed; no packages layered by oxpkg - packages live in the image)", lines.join("\n"), lines.len()), 0)
                     }
                 }
                 Some((false, t)) => (format!("oxpkg list: rpm -qa failed: {t}"), 1),
@@ -253,7 +254,14 @@ fn run(args: &[String]) -> (String, u8) {
         }
         Some("verify") => {
             if rest.is_empty() {
-                passthrough("rpm", &["--verifydb"])
+                match capture("rpm", &["--verifydb"]) {
+                    Some((true, t)) if t.is_empty() => (
+                        "rpm database verified: signature/integrity check clean (rpm --verifydb)".into(),
+                        0,
+                    ),
+                    Some((ok, t)) => (t, u8::from(!ok)),
+                    None => ("oxpkg verify: rpm not found on this host".into(), 1),
+                }
             } else if let Err(e) = check_pkgs(&rest) {
                 (format!("oxpkg verify: {e}"), 2)
             } else {

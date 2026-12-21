@@ -20,6 +20,7 @@ oxidation-installer --check                       # hardware probes
 oxidation-installer --print-example               # answer-file template
 oxidation-installer --answer-file FILE --dry-run  # validate + print plan
 oxidation-installer --answer-file FILE --validate-only
+oxidation-installer --dry-run                     # labelled EXAMPLE plan
 oxidation-installer --interactive [--output FILE] # prompts, then plan
 oxidation-installer                               # interactive on a TTY
 ```

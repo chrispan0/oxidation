@@ -620,7 +620,7 @@ fn check() -> String {
         .iter()
         .all(|f| cpuinfo.split_whitespace().any(|w| w == *f));
     let mut s = format!(
-        "Oxidation installer hardware check\n\
+        "Oxidation installer check (hardware probes)\n\
          arch:        {}\n\
          UEFI:        {}\n\
          Secure Boot: {}\n\
@@ -725,7 +725,7 @@ USAGE:
   oxidation-installer --print-example
   oxidation-installer --answer-file FILE [--dry-run | --validate-only]
   oxidation-installer --interactive [--output FILE]
-  oxidation-installer --dry-run            (plan from defaults; still needs a disk/image)
+  oxidation-installer --dry-run            (labelled EXAMPLE plan; use --answer-file for a real one)
   oxidation-installer                      (interactive on a TTY, else this help)
 
 A real (destructive) install is not implemented yet: --dry-run prints the
@@ -777,17 +777,20 @@ fn run(args: &[String]) -> (String, u8) {
             }
         }
     } else if has("--dry-run") {
-        // Defaults alone are intentionally invalid (no disk/image): say so.
-        let a = Answers::default();
-        let errs = validate(&a);
-        let mut s = String::from(
-            "error: --dry-run needs --answer-file (or --interactive); defaults alone are incomplete:\n",
-        );
-        for e in errs {
-            s += &format!("  - {e}\n");
+        // No answer file: show the plan for the built-in EXAMPLE answers,
+        // loudly labelled - a demo of the plan shape, never a real target.
+        match parse_answer_file(EXAMPLE).and_then(|m| answers_from(&m).map_err(|e| e.join("; "))) {
+            Ok(a) => {
+                return (
+                    format!(
+                        "warning: no --answer-file given; showing the EXAMPLE plan                          (disk/image are placeholders, nothing is touched).\n{}",
+                        plan(&a)
+                    ),
+                    0,
+                )
+            }
+            Err(e) => return (format!("error: built-in example is invalid: {e}"), 1),
         }
-        s += "Run --print-example for a template.";
-        return (s, 2);
     } else if std::io::stdin().is_terminal() {
         let stdin = std::io::stdin();
         let mut lock = stdin.lock();

@@ -235,7 +235,7 @@ fn status(json: bool) -> (String, u8) {
         );
     }
     let mut out = format!(
-        "host:      {}\nos:        {} (ID={})\nkernel:    {} ({})\nuptime:    {}  load: {}\nmemory:    {:.1} GiB available / {:.1} GiB total\n/usr:      {}\nostree:    {}\nbootc:     {}",
+        "host=      {}\nos:        {} (ID={})\nkernel:    {} ({})\nuptime:    {}  load: {}\nmemory:    {:.1} GiB available / {:.1} GiB total\n/usr:      {}\nostree:    {}\nbootc:     {}",
         s.hostname, s.os, s.os_id, s.kernel, s.arch,
         fmt_uptime(s.uptime_secs), s.load,
         s.mem_avail_kib as f64 / 1_048_576.0, s.mem_total_kib as f64 / 1_048_576.0,
@@ -645,6 +645,7 @@ fn log(args: &[String]) -> (String, u8) {
 
 const USAGE: &str = "\
 oxctl - Oxidation admin CLI (read-only unless --apply)
+oxctl <status|doctor|update-check|update|rollback-list|rollback|service|log|metrics|disk|net|user>
 
 USAGE:
   oxctl status [--json]        host/OS/kernel/uptime/memory/bootc summary
@@ -752,7 +753,7 @@ mod tests {
         // Smoke: real probes must not panic and must produce output.
         let (out, code) = status(false);
         assert_eq!(code, 0);
-        assert!(out.contains("host:"), "{out}");
+        assert!(out.contains("host="), "{out}");
         let (out, _) = doctor(true);
         assert!(out.starts_with("{\"fails\":"), "{out}");
     }
