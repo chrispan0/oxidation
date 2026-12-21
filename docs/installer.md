@@ -5,19 +5,16 @@ and dry-run-first. It is std-only Rust: a small TOML-ish parser for the
 subset below, validation, hardware probes from `/sys` + `/proc`, an
 interactive prompt flow, and a printed install plan.
 
-**It does not install yet.** No path partitions, formats, or writes to a
-disk. `--dry-run` prints exactly what a real run would do; that honesty
-is deliberate until the bootc install path is exercised end to end in a
-VM (see roadmap: qcow2/raw/ISO via bootc-image-builder, Anaconda/bootc
-ISO). When the destructive path lands it must require an explicit flag
-plus the validated answer file, and re-check that the target disk is
-not the live root.
+**Destructive installation is still unimplemented in `oxidation-installer`.**
+Its dry-run describes the proposed bootc install flow. The separate
+Kickstart output can instruct Anaconda to erase and install to a disk.
 
 ## Usage
 
 ```
 oxidation-installer --check                       # hardware probes
 oxidation-installer --print-example               # answer-file template
+oxidation-installer --kickstart [--answer-file FILE]
 oxidation-installer --answer-file FILE --dry-run  # validate + print plan
 oxidation-installer --answer-file FILE --validate-only
 oxidation-installer --dry-run                     # labelled EXAMPLE plan
@@ -71,7 +68,7 @@ Validation rules worth knowing:
 
 - A plaintext `password` key anywhere is rejected. Use SSH keys
   (preferred) and/or `password_hash`; at least one login method is
-  required, so an install can never lock itself out.
+  required by the answer-file validator.
 - SSH keys must start with a recognised key type
   (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-*`, `sk-ssh-ed25519@openssh.com`).
 - Static networking requires a CIDR `address`; `address`/`gateway`
@@ -106,4 +103,54 @@ or password hash, and DHCP vs static networking. Invalid answers
 re-prompt with a hint; EOF takes defaults and lets final validation
 report what is missing rather than hanging. `--output FILE` writes the
 answers back out as an answer file (round-trips through the parser),
-so an interactive session becomes a reproducible unattended install.
+so the same settings can be saved and reviewed as an answer file.
+
+## Kickstart
+
+Render a standalone Anaconda Kickstart from a validated answer file:
+
+```sh
+cargo run -p oxidation-installer -- --print-example > /tmp/oxidation-answers.toml
+# Edit the answer file with your real SSH public key, target disk, and image.
+cargo run -p oxidation-installer -- --kickstart --answer-file /tmp/oxidation-answers.toml > /tmp/oxidation.ks
+```
+
+Running `--kickstart` alone emits a labeled example with an unusable
+sample SSH key. Replace all placeholders before installing, including
+the sample key and any `@@…@@` markers if adapting the raw template in
+`installer/oxidation.ks.in`. Verify the disk, image, and public key
+against the target. **Anaconda's `clearpart` erases the selected disk.**
+
+The renderer requires `disk.wipe = true`, DHCP without DNS overrides,
+enforcing SELinux, and at least one SSH public key. It emits a UEFI/GPT
+layout and locks both the root and admin passwords. The answer-file
+password hash is omitted, and the Kickstart ships with no known password.
+The answer-file Secure Boot setting is not enforced by the Kickstart.
+
+## ISO build and dry-run
+
+```sh
+scripts/build-iso.sh --dry-run
+scripts/build-iso.sh --dry-run --kickstart /tmp/oxidation.ks --output-dir /tmp/oxidation-iso localhost/oxidation:dev
+```
+
+Dry-run prints the shell-escaped Podman invocation and the TOML
+configuration without invoking Podman or writing files. It uses the
+host architecture to choose the default output directory. Kickstart
+embedding uses Python 3 from the host.
+
+For a real build, run the script from a root shell with the intended
+image already in rootful Podman storage and at least 20 GiB free on the
+output filesystem. Use the same arguments without `--dry-run`. The ISO
+is written at `<output-dir>/bootiso/install.iso`, with `output/` for
+x86_64 and `output-arm64/` for aarch64 when unspecified.
+
+For a rendered Oxidation Kickstart, the script removes its standalone
+`ostreecontainer` directive. Handwritten Kickstarts must omit it. The
+positional image passed to the script determines what the ISO installs.
+The default build configuration supplies no login credential. See the
+[bootc-image-builder Kickstart documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/using_image_mode_for_rhel_to_build_deploy_and_manage_operating_systems/creating-bootc-compatible-base-disk-images-by-using-bootc-image-builder).
+
+The ISO has yet to be boot-tested. The rootful Podman build is blocked
+on the sudo password in the development environment. See
+[First boot](first-boot.md) for the independent staging tool.

@@ -1,2 +1,25 @@
 # Installer
-Anaconda/kickstart MVP, Rust TUI frontend + TOML answer file alpha, first-boot wizard.
+
+[oxidation.ks.in](oxidation.ks.in) is the template embedded in
+`oxidation-installer`. Render it from a reviewed answer file, or pass
+`--kickstart` alone to inspect the example.
+
+```sh
+cargo run -p oxidation-installer -- --kickstart --answer-file /tmp/oxidation-answers.toml > /tmp/oxidation.ks
+scripts/build-iso.sh --dry-run --kickstart /tmp/oxidation.ks
+```
+
+Replace all placeholders and supply a real admin SSH public key.
+The root and admin passwords are locked, and the Kickstart contains
+no known password. **Anaconda's `clearpart` erases the selected disk.**
+The Rust installer renders configuration and plans. Its destructive
+install path is unimplemented.
+
+For ISO builds, `bootc-image-builder` selects the installation image and
+adds the image-source directive. ISO boot testing remains pending because
+the rootful Podman build was blocked on the sudo password.
+
+See the [installer guide](../docs/installer.md) for answer files, Kickstart
+requirements, and ISO commands. The [first-boot guide](../docs/first-boot.md)
+covers `oxidation-firstboot`. Its `--apply` mode stages files under
+`--root` and prints commands for review without executing them.
