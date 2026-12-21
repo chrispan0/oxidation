@@ -1,0 +1,96 @@
+# Security architecture and hardening baseline
+
+Status: pre-alpha. This document separates what the image does today from
+what is planned, so nothing below should be read as a shipped guarantee
+unless marked "today".
+
+## Principles
+
+1. Immutable, atomic system: bootc/OSTree image, read-only `/usr`, staged
+   updates with rollback to the previous deployment. A bad update should
+   be an inconvenience, not a reinstall.
+2. Upstream-first: kernel, glibc, systemd, SELinux, firewalld,
+   NetworkManager, and OpenSSH come from the EL10 base. Oxidation does not
+   fork security-critical components; it configures them and adds Rust
+   userspace tooling on top.
+3. Least privilege by default: SELinux enforcing, firewall closed except
+   SSH and Cockpit, key-only SSH as the intended default, no default
+   passwords in shipped images.
+4. Verifiable supply chain: pinned base digest today; signed images,
+   SBOM, and provenance as release blockers (planned, see below).
+5. Honest status: stubs are labelled stubs (`oxctl update`, agent health
+   checks). Security features are not claimed before they are tested.
+
+## Today (in the image)
+
+- Base image pinned by digest in `Containerfile`
+  (`docs/base-image.md`); bumping the digest is a deliberate, signed
+  commit with a boot-test result.
+- SELinux enforcing with the targeted policy
+  (`rootfs/etc/selinux/config`: `SELINUX=enforcing`). Do not ship
+  permissive or disabled. Oxidation-specific policy skeleton lives in
+  `selinux/` and is not yet wired into the image build.
+- firewalld default zone `public` allows only `ssh` and `cockpit`
+  services (`rootfs/etc/firewalld/zones/public.xml`).
+- Services enabled: `sshd`, `firewalld`, `cockpit.socket`, cloud-init,
+  `qemu-guest-agent`, `podman.socket`. Anything added to that list needs
+  a justification in the commit that adds it.
+- No baked-in credentials: the qcow2 build config creates an `oxidation`
+  user with no password or key; provisioning (cloud-init/Ignition or
+  first-boot wizard) must inject the operator's SSH key. Images with a
+  known password must never be published.
+- Build hygiene: `bootc container lint` fails the build on warnings;
+  dnf/cloud state is cleared from `/var` so no build-host state ships.
+- Signed git commits (SSH signing) for changes to this repo.
+
+## Planned (release blockers, not yet implemented)
+
+- Image signing with cosign and verification on update (`bootc` signature
+  policy), so a host only stages updates signed by the Oxidation key.
+- SBOM per image (Syft, SPDX) and SLSA-style provenance from CI, attached
+  to the signed digest, not to a mutable tag.
+- Automatic security updates: staged reboot with health check and
+  automatic rollback on failure. Until the health check is real, updates
+  are operator-initiated.
+- Secure Boot with Oxidation's own key and UKI, TPM measured boot and
+  attestation. Until then, hosts rely on the base distro's Secure Boot
+  chain where the firmware supports it.
+- Hardened sshd drop-in shipped in the image (key-only auth, no root
+  password login) verified by a boot test, rather than relying on
+  provisioning to set it.
+- Reproducible builds: pinned digests, `SOURCE_DATE_EPOCH`, and a
+  verification rebuild in CI.
+
+## Threat model (summary)
+
+Assets: operator SSH keys and credentials on the host, data in `/var` and
+containers, integrity of the running system image, update channel.
+
+In scope threats: network attacker against exposed SSH/Cockpit; malicious
+or compromised update image; vulnerable base package (CVE in EL10
+userland); a compromised Oxidation daemon (`oxidation-agent`) trying to
+escalate; supply-chain tampering between build and host.
+
+Out of scope for v1: physical attacker with disk access (use LUKS and
+firmware passwords; measured boot is planned, not present), malicious
+root operator, kernel zero-days beyond upstream response, FIPS or RHEL
+certification claims (explicit non-goals).
+
+Mitigations map: firewall + key-only SSH + SELinux enforcing against the
+network attacker; signed images + pinned digests + rollback against bad
+updates; CVE process (`docs/cve-process.md`) and rebuild cadence against
+base CVEs; dedicated SELinux domain for `oxidation-agent` (`selinux/`)
+against daemon compromise.
+
+## Operator guidance
+
+- Keep SELinux enforcing; if something breaks, capture AVCs
+  (`ausearch -m avc -ts recent`) and file an issue instead of disabling it.
+- Expose Cockpit only on trusted networks or behind a VPN; it is an admin
+  interface, not a public web app.
+- Provision SSH keys via cloud-init/Ignition; disable password auth once
+  key login is verified.
+- Stage updates, reboot in a maintenance window, and keep the previous
+  deployment until the new one passes your checks (`bootc rollback`).
+- Report vulnerabilities per `SECURITY.md`, never in a public issue with
+  exploit details.
