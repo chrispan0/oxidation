@@ -24,8 +24,9 @@ every provider step as untested against Oxidation until a boot is recorded.
 
 - [Hetzner Cloud](vps-hetzner.md) — no image-import endpoint; rescue system
   plus `dd` of a raw image, then snapshot.
-- [DigitalOcean](vps-digitalocean.md) — Custom Images accept qcow2/raw, with
-  a cloud-init datasource ordering requirement Oxidation does not meet yet.
+- [DigitalOcean](vps-digitalocean.md) — Custom Images accept qcow2/raw;
+  the image meets DigitalOcean's cloud-init datasource ordering
+  requirement, provider boot still unverified.
 - [Vultr](vps-vultr.md) — custom ISO upload or snapshot; no qcow2 import.
 
 ## Common shape, whichever provider
@@ -68,18 +69,17 @@ every provider step as untested against Oxidation until a boot is recorded.
   your own window. Only set `auto_reboot=true` plus the reboot-window timer
   if you deliberately want unattended reboots. See [first-boot.md](first-boot.md).
 
-## Known cloud-init gap
+## Cloud-init datasources
 
 The shipped datasource list is
-`[ NoCloud, ConfigDrive, OpenStack, Ec2, GCE, Azure, None ]`
-(`rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg`). It does **not** include
-the `DigitalOcean`, `Hetzner`, or `Vultr` datasources, and DigitalOcean
-explicitly warns that listing `NoCloud` before `ConfigDrive` breaks Droplets
-from custom images. So provider user-data/SSH-key injection may not be
-picked up at all on these three providers until a per-provider variant trims
-and reorders `datasource_list`. That fix is image work, not something a
-user-data file can do for itself. Plan for console/rescue access on first
-boot, and do not report a provider as "working" until key injection is seen
+`[ ConfigDrive, DigitalOcean, Hetzner, Vultr, OpenStack, Ec2, GCE, Azure, NoCloud, None ]`
+(`rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg`). It includes the
+`DigitalOcean`, `Hetzner`, and `Vultr` datasources, and `ConfigDrive`
+precedes `NoCloud` as DigitalOcean requires for Droplets from custom
+images. Trim the list per deployment to the one metadata source you
+use. Provider user-data/SSH-key injection is still unverified on all
+three providers: plan for console/rescue access on first boot, and do
+not report a provider as "working" until key injection is seen
 working there.
 
 ## First-boot verification checklist

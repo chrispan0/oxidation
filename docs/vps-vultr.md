@@ -56,10 +56,10 @@ Do not rename a qcow2 to `.iso`; it will not boot.
 
 ## Caveats specific to Vultr
 
-- **Cloud-init datasource:** the shipped `datasource_list` has no `Vultr`
-  entry (see the known gap in [vps.md](vps.md#known-cloud-init-gap)), so
-  Vultr user data and key injection may be ignored until a Vultr variant
-  fixes that. Plan on console access for first boot; never fix a lockout
+- **Cloud-init datasource:** the shipped `datasource_list` includes
+  `Vultr` (see [vps.md](vps.md#cloud-init-datasources)), so Vultr user
+  data and key injection should be recognised; this is unverified on
+  Vultr, so plan on console access for first boot. Never fix a lockout
   by enabling password SSH in a rebuilt image without recording why.
 - The ISO route depends on the installer actually installing to disk;
   `oxidation-installer` destructive installation is still unimplemented

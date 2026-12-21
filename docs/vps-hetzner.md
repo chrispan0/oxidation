@@ -57,13 +57,12 @@ community tutorial: <https://community.hetzner.com/tutorials/deploy-img-to-cloud
 
 ## Caveats specific to Hetzner
 
-- **Cloud-init datasource:** the shipped `datasource_list` has no `Hetzner`
-  entry (see the known gap in [vps.md](vps.md#known-cloud-init-gap)), so
-  user-data and key injection from Hetzner metadata may be ignored. Until a
-  Hetzner variant fixes that, bake your key in via the image/first-boot
-  tooling or expect to use rescue/console to add it.
-  [`examples/cloud-init.yaml`](../examples/cloud-init.yaml) is still the
-  shape to use once the datasource is recognised.
+- **Cloud-init datasource:** the shipped `datasource_list` includes
+  `Hetzner` (see [vps.md](vps.md#cloud-init-datasources)), so user-data
+  and key injection from Hetzner metadata should be recognised; this is
+  unverified on Hetzner, so keep rescue/console access for first boot.
+  [`examples/cloud-init.yaml`](../examples/cloud-init.yaml) is the shape
+  to use.
 - **Firmware:** newer Hetzner server types boot UEFI by default; the image
   needs an EFI system partition that the firmware finds. Unverified until
   first boot — if the console drops to a UEFI shell, that is the first

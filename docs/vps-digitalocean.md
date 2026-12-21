@@ -11,24 +11,21 @@ DigitalOcean Custom Images accept uploaded qcow2 and raw (`.img`) images
 requiring cloud-init and sshd configured to run on boot. Official docs:
 <https://docs.digitalocean.com/products/custom-images/how-to/upload/>
 
-## Blocker to fix in the image first
+## Cloud-init datasource order
 
 DigitalOcean requires that the image's cloud-init configuration does **not**
-list `NoCloud` before `ConfigDrive`; their example order is
-`[ ConfigDrive, OpenNebula, DigitalOcean, Azure, AltCloud, OVF, MAAS, GCE,
-OpenStack, CloudSigma, SmartOS, None, NoCloud ]`, and they warn Droplets
-"will not function properly" otherwise. Oxidation currently ships
-`[ NoCloud, ConfigDrive, OpenStack, Ec2, GCE, Azure, None ]` with no
-`DigitalOcean` datasource at all
-(`rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg`). **As shipped, expect
-key/user-data injection to fail on DigitalOcean.** A DigitalOcean variant
-must reorder/trim `datasource_list` (and run `cloud-init clean` before
-imaging) before this guide can work. That is image work outside this guide;
-do not work around it by enabling password SSH — the image is key-only on
-purpose, and DigitalOcean likewise requires an SSH key for Droplets from
-custom images (password auth disabled, no panel root-password reset).
+list `NoCloud` before `ConfigDrive`, and warns Droplets "will not
+function properly" otherwise. Oxidation ships
+`[ ConfigDrive, DigitalOcean, Hetzner, Vultr, OpenStack, Ec2, GCE, Azure, NoCloud, None ]`
+(`rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg`), which meets that
+requirement and includes the `DigitalOcean` datasource. Run
+`cloud-init clean` before imaging so first boot re-detects. Key/user-data
+injection on DigitalOcean is still unverified; do not work around a
+failure by enabling password SSH — the image is key-only on purpose,
+and DigitalOcean likewise requires an SSH key for Droplets from custom
+images (password auth disabled, no panel root-password reset).
 
-## Steps (once the qcow2 boots and the datasource is fixed)
+## Steps (once the qcow2 boots)
 
 1. Build the qcow2 and checksum it:
 
@@ -66,9 +63,9 @@ custom images (password auth disabled, no panel root-password reset).
 
 - No marketplace listing exists or is planned in this guide; Custom Images
   are private to your account.
-- If first boot has no key and no user data applied, assume the datasource
-  gap above before debugging anything else; use the Droplet console/rescue
-  or rebuild rather than weakening sshd.
+- If first boot has no key and no user data applied, check which
+  datasource cloud-init selected before debugging anything else; use the
+  Droplet console/rescue or rebuild rather than weakening sshd.
 - Updates stay staged and opt-in: `bootc upgrade --check`, stage, reboot
   manually in your window. DigitalOcean snapshots/backups are the
   provider-level rollback; `bootc rollback` is the in-OS one. Neither has

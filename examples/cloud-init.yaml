@@ -2,9 +2,9 @@
 # Oxidation VPS user-data example. Paste as provider user data
 # (Hetzner / DigitalOcean / Vultr) or a NoCloud seed.
 # Replace the placeholder SSH key and hostname before use.
-# NOTE: the shipped image's datasource_list does not yet include the
-# DigitalOcean/Hetzner/Vultr datasources (see docs/vps.md), so provider
-# user data may be ignored until a per-provider image variant fixes that.
+# The shipped image's datasource_list includes the DigitalOcean,
+# Hetzner, and Vultr datasources (see docs/vps.md); provider boot is
+# still unverified, so keep console/rescue access for first boot.
 hostname: oxidation-01
 fqdn: oxidation-01.example.com
 manage_etc_hosts: true
