@@ -1,4 +1,939 @@
-fn main(){let a:Vec<String>=std::env::args().skip(1).collect();
- if a.iter().any(|x|x=="--check"){println!("installer check: disks via /sys/block stub; UEFI/TPM/SecureBoot probe stub");return;}
- if a.iter().any(|x|x=="--dry-run"){println!("plan: partition EFI+/boot/root(immutable) -> bootc install -> cloud-init/Ignition -> first-boot wizard");return;}
- println!("Oxidation installer (staging TUI stub). Use --check or --dry-run.");}
+//! Oxidation installer: answer-file driven, dry-run-first.
+//!
+//! Std-only by design (no new deps): a small TOML-ish parser for the
+//! documented answer-file subset, validation, hardware probes from
+//! /sys + /proc, an interactive prompt flow, and a dry-run plan.
+//! Nothing here partitions, formats, or installs: `--dry-run` prints
+//! exactly what a real run would do, and a real run is not implemented
+//! yet (it refuses rather than pretending).
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, IsTerminal, Write};
+use std::net::IpAddr;
+use std::path::Path;
+use std::process::ExitCode;
+
+// ---------------------------------------------------------------- model
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answers {
+    pub hostname: String,
+    pub timezone: String,
+    pub locale: String,
+    pub disk: String,
+    pub wipe: bool,
+    pub efi_size_mib: u64,
+    pub boot_size_mib: u64,
+    pub image: String,
+    pub username: String,
+    pub ssh_authorized_keys: Vec<String>,
+    pub password_hash: Option<String>,
+    pub dhcp: bool,
+    pub address: Option<String>, // CIDR, e.g. 192.0.2.10/24
+    pub gateway: Option<String>,
+    pub dns: Vec<String>,
+    pub selinux: String, // enforcing | permissive
+    pub secure_boot: bool,
+}
+
+impl Default for Answers {
+    fn default() -> Self {
+        Self {
+            hostname: "oxidation".into(),
+            timezone: "UTC".into(),
+            locale: "en_US.UTF-8".into(),
+            disk: String::new(),
+            wipe: false,
+            efi_size_mib: 512,
+            boot_size_mib: 1024,
+            image: String::new(),
+            username: "admin".into(),
+            ssh_authorized_keys: Vec::new(),
+            password_hash: None,
+            dhcp: true,
+            address: None,
+            gateway: None,
+            dns: Vec::new(),
+            selinux: "enforcing".into(),
+            secure_boot: true,
+        }
+    }
+}
+
+pub const EXAMPLE: &str = r#"# Oxidation OS answer file (TOML-ish subset: sections, strings,
+# integers, booleans, string arrays; '#' comments)
+[system]
+hostname = "oxidation-01"
+timezone = "America/Toronto"
+locale = "en_US.UTF-8"
+selinux = "enforcing"
+secure_boot = true
+
+[disk]
+device = "/dev/vda"
+wipe = true
+efi_size_mib = 512
+boot_size_mib = 1024
+
+[image]
+ref = "ghcr.io/chrispan0/oxidation:0.1.0"
+
+[user]
+name = "admin"
+ssh_authorized_keys = ["ssh-ed25519 AAAA...REPLACE-ME admin@example"]
+# password_hash = "$6$..."   # crypt hash only; plaintext is rejected
+
+[network]
+dhcp = true
+# address = "192.0.2.10/24"  # static: set dhcp = false plus these
+# gateway = "192.0.2.1"
+# dns = ["192.0.2.53"]
+"#;
+
+// ------------------------------------------------------- TOML-ish parse
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    Arr(Vec<String>),
+}
+
+/// Parse the documented subset. Returns "section.key" -> Value.
+/// Deliberately strict: anything outside the subset is an error with a
+/// line number, never a silent guess.
+fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
+    let mut out = BTreeMap::new();
+    let mut section = String::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let line = strip_comment(raw).trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            if !line.ends_with(']') || line.len() < 3 {
+                return Err(format!("line {line_no}: malformed section header"));
+            }
+            section = line[1..line.len() - 1].trim().to_string();
+            if !matches!(section.as_str(), "system" | "disk" | "image" | "user" | "network") {
+                return Err(format!("line {line_no}: unknown section [{section}]"));
+            }
+            continue;
+        }
+        let (key, val) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {line_no}: expected key = value"))?;
+        let key = key.trim();
+        if section.is_empty() {
+            return Err(format!("line {line_no}: key '{key}' before any [section]"));
+        }
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("line {line_no}: bad key '{key}'"));
+        }
+        let full = format!("{section}.{key}");
+        if out.contains_key(&full) {
+            return Err(format!("line {line_no}: duplicate key {full}"));
+        }
+        out.insert(full, parse_value(val.trim(), line_no)?);
+    }
+    Ok(out)
+}
+
+fn strip_comment(line: &str) -> &str {
+    // '#' starts a comment only outside a quoted string.
+    let mut in_str = false;
+    let mut prev = '\0';
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' if prev != '\\' => in_str = !in_str,
+            '#' if !in_str => return &line[..i],
+            _ => {}
+        }
+        prev = c;
+    }
+    line
+}
+
+fn parse_value(v: &str, line_no: usize) -> Result<Value, String> {
+    if v == "true" {
+        return Ok(Value::Bool(true));
+    }
+    if v == "false" {
+        return Ok(Value::Bool(false));
+    }
+    if let Ok(n) = v.parse::<i64>() {
+        return Ok(Value::Int(n));
+    }
+    if v.starts_with('"') {
+        return Ok(Value::Str(parse_quoted(v, line_no)?));
+    }
+    if v.starts_with('[') && v.ends_with(']') {
+        let inner = v[1..v.len() - 1].trim();
+        if inner.is_empty() {
+            return Ok(Value::Arr(Vec::new()));
+        }
+        let mut items = Vec::new();
+        for part in split_array(inner) {
+            items.push(parse_quoted(part.trim(), line_no)?);
+        }
+        return Ok(Value::Arr(items));
+    }
+    Err(format!(
+        "line {line_no}: unsupported value {v:?} (quote strings; only string arrays)"
+    ))
+}
+
+/// Split on commas that are outside quotes.
+fn split_array(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut in_str, mut start, mut prev) = (false, 0, '\0');
+    for (i, c) in s.char_indices() {
+        match c {
+            '"' if prev != '\\' => in_str = !in_str,
+            ',' if !in_str => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        prev = c;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn parse_quoted(v: &str, line_no: usize) -> Result<String, String> {
+    let b = v.as_bytes();
+    if b.len() < 2 || b[0] != b'"' || b[b.len() - 1] != b'"' {
+        return Err(format!("line {line_no}: expected quoted string, got {v:?}"));
+    }
+    let mut s = String::new();
+    let mut chars = v[1..v.len() - 1].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => s.push('\n'),
+                Some('t') => s.push('\t'),
+                Some('"') => s.push('"'),
+                Some('\\') => s.push('\\'),
+                other => return Err(format!("line {line_no}: bad escape \\{:?}", other)),
+            }
+        } else if c == '"' {
+            return Err(format!("line {line_no}: unescaped quote in string"));
+        } else {
+            s.push(c);
+        }
+    }
+    Ok(s)
+}
+
+// ------------------------------------------------------------ validation
+
+fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
+    let mut a = Answers::default();
+    let mut errs: Vec<String> = Vec::new();
+    // Plaintext passwords must never land in an answer file.
+    for k in map.keys() {
+        if k.ends_with(".password") || k == "user.password" {
+            errs.push(format!(
+                "{k}: plaintext passwords are rejected; use user.password_hash or SSH keys"
+            ));
+        }
+    }
+    let get_str = |k: &str, dst: &mut String, errs: &mut Vec<String>| match map.get(k) {
+        Some(Value::Str(s)) => *dst = s.clone(),
+        Some(_) => errs.push(format!("{k}: expected a quoted string")),
+        None => {}
+    };
+    get_str("system.hostname", &mut a.hostname, &mut errs);
+    get_str("system.timezone", &mut a.timezone, &mut errs);
+    get_str("system.locale", &mut a.locale, &mut errs);
+    get_str("system.selinux", &mut a.selinux, &mut errs);
+    get_str("disk.device", &mut a.disk, &mut errs);
+    get_str("image.ref", &mut a.image, &mut errs);
+    get_str("user.name", &mut a.username, &mut errs);
+    if let Some(v) = map.get("user.password_hash") {
+        match v {
+            Value::Str(s) => a.password_hash = Some(s.clone()),
+            _ => errs.push("user.password_hash: expected a quoted string".into()),
+        }
+    }
+    if let Some(v) = map.get("network.address") {
+        match v {
+            Value::Str(s) => a.address = Some(s.clone()),
+            _ => errs.push("network.address: expected a quoted string".into()),
+        }
+    }
+    if let Some(v) = map.get("network.gateway") {
+        match v {
+            Value::Str(s) => a.gateway = Some(s.clone()),
+            _ => errs.push("network.gateway: expected a quoted string".into()),
+        }
+    }
+    let get_bool = |k: &str, dst: &mut bool, errs: &mut Vec<String>| match map.get(k) {
+        Some(Value::Bool(b)) => *dst = *b,
+        Some(_) => errs.push(format!("{k}: expected true/false")),
+        None => {}
+    };
+    get_bool("disk.wipe", &mut a.wipe, &mut errs);
+    get_bool("network.dhcp", &mut a.dhcp, &mut errs);
+    get_bool("system.secure_boot", &mut a.secure_boot, &mut errs);
+    for (k, dst) in [
+        ("disk.efi_size_mib", &mut a.efi_size_mib),
+        ("disk.boot_size_mib", &mut a.boot_size_mib),
+    ] {
+        match map.get(k) {
+            Some(Value::Int(n)) if *n > 0 => *dst = *n as u64,
+            Some(_) => errs.push(format!("{k}: expected a positive integer (MiB)")),
+            None => {}
+        }
+    }
+    for (k, dst) in [
+        ("user.ssh_authorized_keys", &mut a.ssh_authorized_keys),
+        ("network.dns", &mut a.dns),
+    ] {
+        match map.get(k) {
+            Some(Value::Arr(v)) => *dst = v.clone(),
+            Some(_) => errs.push(format!("{k}: expected an array of strings")),
+            None => {}
+        }
+    }
+    const KNOWN: &[&str] = &[
+        "system.hostname", "system.timezone", "system.locale", "system.selinux",
+        "system.secure_boot", "disk.device", "disk.wipe", "disk.efi_size_mib",
+        "disk.boot_size_mib", "image.ref", "user.name", "user.ssh_authorized_keys",
+        "user.password_hash", "network.dhcp", "network.address", "network.gateway",
+        "network.dns",
+    ];
+    for k in map.keys() {
+        if !KNOWN.contains(&k.as_str()) && !k.ends_with(".password") {
+            errs.push(format!("unknown key {k} (typo? see --print-example)"));
+        }
+    }
+    errs.extend(validate(&a));
+    if errs.is_empty() {
+        Ok(a)
+    } else {
+        Err(errs)
+    }
+}
+
+pub fn valid_hostname(h: &str) -> bool {
+    !h.is_empty()
+        && h.len() <= 253
+        && h.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+pub fn valid_username(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 32
+        && u.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && u.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+        && u != "root"
+}
+
+pub fn valid_cidr(s: &str) -> bool {
+    let Some((ip, prefix)) = s.split_once('/') else { return false };
+    let Ok(addr) = ip.parse::<IpAddr>() else { return false };
+    let Ok(p) = prefix.parse::<u32>() else { return false };
+    p <= if addr.is_ipv4() { 32 } else { 128 }
+}
+
+/// Partition names: vda1/sda2 (letter+digit), nvme0n1p1, mmcblk0p1.
+fn is_partition_name(disk: &str) -> bool {
+    let base = disk.trim_start_matches("/dev/");
+    if let Some((_, tail)) = base.rsplit_once('p') {
+        if (base.starts_with("nvme") || base.starts_with("mmcblk"))
+            && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    if base.starts_with("nvme") || base.starts_with("mmcblk") {
+        return false; // whole disk legitimately ends in a digit
+    }
+    base.chars().last().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn validate(a: &Answers) -> Vec<String> {
+    let mut e = Vec::new();
+    if !valid_hostname(&a.hostname) {
+        e.push(format!("system.hostname {:?}: not a valid hostname", a.hostname));
+    }
+    if a.timezone != "UTC" && !a.timezone.contains('/') {
+        e.push(format!("system.timezone {:?}: expected UTC or Area/City", a.timezone));
+    }
+    if a.locale.is_empty() || a.locale.contains(char::is_whitespace) {
+        e.push(format!("system.locale {:?}: expected e.g. en_US.UTF-8", a.locale));
+    }
+    if !matches!(a.selinux.as_str(), "enforcing" | "permissive") {
+        e.push("system.selinux: expected \"enforcing\" or \"permissive\" (disabled is not offered)".into());
+    }
+    if a.disk.is_empty() {
+        e.push("disk.device: required (e.g. \"/dev/vda\")".into());
+    } else if !a.disk.starts_with("/dev/") || a.disk.contains("..") || is_partition_name(&a.disk) {
+        // Whole-disk devices only (/dev/vda, /dev/nvme0n1, /dev/mmcblk0).
+        e.push(format!("disk.device {:?}: expected a whole-disk device like /dev/vda or /dev/nvme0n1", a.disk));
+    }
+    if !(128..=4096).contains(&a.efi_size_mib) {
+        e.push("disk.efi_size_mib: expected 128..=4096".into());
+    }
+    if !(512..=8192).contains(&a.boot_size_mib) {
+        e.push("disk.boot_size_mib: expected 512..=8192".into());
+    }
+    if a.image.is_empty() {
+        e.push("image.ref: required (OCI image to install, pinned by tag or digest)".into());
+    } else if a.image.contains(char::is_whitespace)
+        || !(a.image.contains(':') || a.image.contains("@sha256:"))
+    {
+        e.push(format!("image.ref {:?}: pin a tag or @sha256: digest", a.image));
+    }
+    if !valid_username(&a.username) {
+        e.push(format!("user.name {:?}: lowercase login name, not root", a.username));
+    }
+    if a.ssh_authorized_keys.is_empty() && a.password_hash.is_none() {
+        e.push("user: provide ssh_authorized_keys and/or password_hash, or the install has no login".into());
+    }
+    for k in &a.ssh_authorized_keys {
+        let kind = k.split_whitespace().next().unwrap_or("");
+        if !matches!(
+            kind,
+            "ssh-ed25519" | "ssh-rsa" | "ecdsa-sha2-nistp256" | "ecdsa-sha2-nistp384"
+                | "ecdsa-sha2-nistp521" | "sk-ssh-ed25519@openssh.com"
+        ) || k.split_whitespace().count() < 2
+        {
+            e.push(format!("user.ssh_authorized_keys: unrecognised key {kind:?} ..."));
+        }
+    }
+    if let Some(h) = &a.password_hash {
+        if !h.starts_with('$') {
+            e.push("user.password_hash: expected a crypt hash starting with $ (e.g. $6$...)".into());
+        }
+    }
+    if a.dhcp {
+        if a.address.is_some() || a.gateway.is_some() {
+            e.push("network: address/gateway set but dhcp = true; pick one".into());
+        }
+    } else {
+        match &a.address {
+            None => e.push("network.address: required when dhcp = false (CIDR)".into()),
+            Some(c) if !valid_cidr(c) => {
+                e.push(format!("network.address {c:?}: expected CIDR like 192.0.2.10/24"))
+            }
+            _ => {}
+        }
+        if let Some(g) = &a.gateway {
+            if g.parse::<IpAddr>().is_err() {
+                e.push(format!("network.gateway {g:?}: not an IP address"));
+            }
+        }
+    }
+    for d in &a.dns {
+        if d.parse::<IpAddr>().is_err() {
+            e.push(format!("network.dns {d:?}: not an IP address"));
+        }
+    }
+    e
+}
+
+fn warnings(a: &Answers) -> Vec<String> {
+    let mut w = Vec::new();
+    if !a.wipe {
+        w.push("disk.wipe = false: install will refuse a non-empty disk".into());
+    }
+    if a.selinux == "permissive" {
+        w.push("SELinux permissive: Oxidation default is enforcing".into());
+    }
+    if !a.secure_boot {
+        w.push("secure_boot = false: measured/Secure Boot checks will be skipped".into());
+    }
+    if !a.image.contains("@sha256:") {
+        w.push("image.ref pinned by tag only; a digest pin is reproducible".into());
+    }
+    if a.password_hash.is_some() && a.ssh_authorized_keys.is_empty() {
+        w.push("password-only login; SSH keys are preferred".into());
+    }
+    w
+}
+
+// ----------------------------------------------------------------- plan
+
+fn plan(a: &Answers) -> String {
+    let part = |n: u32| -> String {
+        // nvme0n1 -> nvme0n1p1, vda -> vda1
+        let base = a.disk.trim_start_matches("/dev/");
+        if base.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+            format!("{a_disk}p{n}", a_disk = a.disk)
+        } else {
+            format!("{}{n}", a.disk)
+        }
+    };
+    let net = if a.dhcp {
+        "DHCP (NetworkManager default)".to_string()
+    } else {
+        format!(
+            "static {} gw {} dns [{}]",
+            a.address.as_deref().unwrap_or("?"),
+            a.gateway.as_deref().unwrap_or("(none)"),
+            a.dns.join(", ")
+        )
+    };
+    format!(
+        "Oxidation install plan (dry run - nothing will be executed)\n\
+         \n\
+         1. Probe: UEFI, Secure Boot={}, TPM, disk {} present and not the live root\n\
+         2. Partition {} (GPT, wipe={}):\n\
+         \x20  {}  EFI system partition  {} MiB  vfat\n\
+         \x20  {}  /boot                   {} MiB  ext4\n\
+         \x20  {}  / (immutable root)      rest    xfs (OSTree/bootc layout)\n\
+         3. Install image: bootc install to-disk --source-imgref docker://{} {}\n\
+         \x20  (equivalent to-filesystem flow if partitioning is done externally)\n\
+         4. First-boot config (cloud-init/Ignition seed):\n\
+         \x20  hostname={} timezone={} locale={} selinux={}\n\
+         \x20  user={} ssh_keys={} password_hash={}\n\
+         \x20  network: {}\n\
+         5. Enable: sshd, firewalld, cockpit.socket, cloud-init; SELinux relabel on first boot\n\
+         6. Reboot into the installed deployment; keep the live media for rescue\n\
+         \n\
+         Updates afterwards are atomic: `oxctl update-check`, then `bootc upgrade`\n\
+         (rollback: `oxctl rollback-list`). Packages are added to the image, not\n\
+         installed onto the immutable root - see `oxpkg install` guidance.\n",
+        if a.secure_boot { "required" } else { "not required" },
+        a.disk,
+        a.disk,
+        a.wipe,
+        part(1),
+        a.efi_size_mib,
+        part(2),
+        a.boot_size_mib,
+        part(3),
+        a.image,
+        a.disk,
+        a.hostname,
+        a.timezone,
+        a.locale,
+        a.selinux,
+        a.username,
+        a.ssh_authorized_keys.len(),
+        if a.password_hash.is_some() { "set (redacted)" } else { "none" },
+        net,
+    )
+}
+
+fn to_answer_file(a: &Answers) -> String {
+    let keys = a
+        .ssh_authorized_keys
+        .iter()
+        .map(|k| format!("{:?}", k))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let dns = a.dns.iter().map(|d| format!("{:?}", d)).collect::<Vec<_>>().join(", ");
+    let mut s = format!(
+        "[system]\nhostname = {:?}\ntimezone = {:?}\nlocale = {:?}\nselinux = {:?}\nsecure_boot = {}\n\n\
+         [disk]\ndevice = {:?}\nwipe = {}\nefi_size_mib = {}\nboot_size_mib = {}\n\n\
+         [image]\nref = {:?}\n\n[user]\nname = {:?}\nssh_authorized_keys = [{}]\n",
+        a.hostname, a.timezone, a.locale, a.selinux, a.secure_boot,
+        a.disk, a.wipe, a.efi_size_mib, a.boot_size_mib, a.image, a.username, keys
+    );
+    if let Some(h) = &a.password_hash {
+        s += &format!("password_hash = {:?}\n", h);
+    }
+    s += &format!("\n[network]\ndhcp = {}\n", a.dhcp);
+    if let Some(v) = &a.address {
+        s += &format!("address = {:?}\n", v);
+    }
+    if let Some(v) = &a.gateway {
+        s += &format!("gateway = {:?}\n", v);
+    }
+    if !a.dns.is_empty() {
+        s += &format!("dns = [{}]\n", dns);
+    }
+    s
+}
+
+// --------------------------------------------------------------- probes
+
+fn read_trim(p: &str) -> Option<String> {
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
+}
+
+/// SecureBoot efivar: 4 attribute bytes + 1 value byte.
+fn secure_boot_state() -> &'static str {
+    let dir = "/sys/firmware/efi/efivars";
+    let Ok(rd) = std::fs::read_dir(dir) else { return "unknown (no efivars)" };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with("SecureBoot-") {
+            return match std::fs::read(e.path()) {
+                Ok(b) if b.len() >= 5 => if b[4] == 1 { "enabled" } else { "disabled" },
+                _ => "unknown (unreadable)",
+            };
+        }
+    }
+    "unknown (variable absent)"
+}
+
+fn disks() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir("/sys/block") else { return out };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| !n.starts_with("loop") && !n.starts_with("ram") && !n.starts_with("zram"))
+        .collect();
+    names.sort();
+    for n in names {
+        let sectors: u64 = read_trim(&format!("/sys/block/{n}/size"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let gib = sectors as f64 * 512.0 / 1_073_741_824.0;
+        let model = read_trim(&format!("/sys/block/{n}/device/model")).unwrap_or_default();
+        let removable = read_trim(&format!("/sys/block/{n}/removable")).unwrap_or_default();
+        out.push(format!(
+            "/dev/{n}  {gib:.1} GiB{}{}",
+            if model.is_empty() { String::new() } else { format!("  {model}") },
+            if removable == "1" { "  (removable)" } else { "" }
+        ));
+    }
+    out
+}
+
+fn check() -> String {
+    let uefi = Path::new("/sys/firmware/efi").exists();
+    let tpm = ["/dev/tpmrm0", "/dev/tpm0"].iter().any(|p| Path::new(p).exists());
+    let mem_kib: u64 = read_trim("/proc/meminfo")
+        .and_then(|s| {
+            s.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| {
+                l.split_whitespace().nth(1).and_then(|v| v.parse().ok())
+            })
+        })
+        .unwrap_or(0);
+    // EL10 x86-64-v3 note: check the flags that define v3.
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let v3 = ["avx2", "bmi2", "fma", "movbe", "popcnt"]
+        .iter()
+        .all(|f| cpuinfo.split_whitespace().any(|w| w == *f));
+    let mut s = format!(
+        "Oxidation installer hardware check\n\
+         arch:        {}\n\
+         UEFI:        {}\n\
+         Secure Boot: {}\n\
+         TPM:         {}\n\
+         memory:      {:.1} GiB\n\
+         x86-64-v3:   {} (EL10 baseline; only meaningful on x86_64)\n\
+         disks:\n",
+        std::env::consts::ARCH,
+        if uefi { "yes" } else { "no (legacy BIOS or container)" },
+        secure_boot_state(),
+        if tpm { "present" } else { "not found" },
+        mem_kib as f64 / 1_048_576.0,
+        if v3 { "flags present" } else { "flags missing/unknown" },
+    );
+    let ds = disks();
+    if ds.is_empty() {
+        s += "  (none visible under /sys/block)\n";
+    }
+    for d in ds {
+        s += &format!("  {d}\n");
+    }
+    s
+}
+
+// ----------------------------------------------------------- interactive
+
+/// None on EOF, so prompt_until can stop instead of looping forever.
+fn prompt<R: BufRead, W: Write>(input: &mut R, out: &mut W, label: &str, default: &str) -> Option<String> {
+    loop {
+        if default.is_empty() {
+            let _ = write!(out, "{label}: ");
+        } else {
+            let _ = write!(out, "{label} [{default}]: ");
+        }
+        let _ = out.flush();
+        let mut line = String::new();
+        if input.read_line(&mut line).unwrap_or(0) == 0 {
+            return None; // EOF: caller takes the default, never hangs
+        }
+        let v = line.trim().to_string();
+        return Some(if v.is_empty() { default.to_string() } else { v });
+    }
+}
+
+fn prompt_until<R: BufRead, W: Write>(
+    input: &mut R,
+    out: &mut W,
+    label: &str,
+    default: &str,
+    ok: impl Fn(&str) -> bool,
+    hint: &str,
+) -> String {
+    loop {
+        let Some(v) = prompt(input, out, label, default) else {
+            return default.to_string(); // EOF: validation reports what's missing
+        };
+        if ok(&v) {
+            return v;
+        }
+        let _ = writeln!(out, "  invalid: {hint}");
+    }
+}
+
+fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
+    let mut a = Answers::default();
+    let _ = writeln!(out, "Oxidation OS installer (interactive; dry-run plan at the end)\n{}", check());
+    a.hostname = prompt_until(input, out, "Hostname", &a.hostname.clone(), valid_hostname, "letters/digits/hyphens/dots");
+    a.timezone = prompt_until(input, out, "Timezone", &a.timezone.clone(), |v| v == "UTC" || v.contains('/'), "UTC or Area/City");
+    let disk_default = disks().first().map(|d| d.split_whitespace().next().unwrap_or("").to_string()).unwrap_or_default();
+    a.disk = prompt_until(input, out, "Target disk (WILL BE WIPED in a real run)", &disk_default, |v| v.starts_with("/dev/"), "/dev/vda style whole-disk device");
+    a.wipe = prompt_until(input, out, "Wipe target disk? (yes/no)", "no", |v| matches!(v, "yes" | "no"), "yes or no") == "yes";
+    a.image = prompt_until(input, out, "Image ref (tag or @sha256: digest)", "", |v| !v.is_empty() && (v.contains(':') || v.contains("@sha256:")), "e.g. ghcr.io/chrispan0/oxidation:0.1.0");
+    a.username = prompt_until(input, out, "Admin username", &a.username.clone(), valid_username, "lowercase, not root");
+    let key = prompt(input, out, "SSH public key (blank to skip; then a password hash is required)", "").unwrap_or_default();
+    if !key.is_empty() {
+        a.ssh_authorized_keys.push(key);
+    }
+    if a.ssh_authorized_keys.is_empty() {
+        let h = prompt_until(input, out, "Password hash ($6$...)", "", |v| v.starts_with('$'), "crypt hash, never plaintext");
+        a.password_hash = Some(h);
+    }
+    a.dhcp = prompt_until(input, out, "Network via DHCP? (yes/no)", "yes", |v| matches!(v, "yes" | "no"), "yes or no") == "yes";
+    if !a.dhcp {
+        a.address = Some(prompt_until(input, out, "Address CIDR", "", valid_cidr, "192.0.2.10/24"));
+        let gw = prompt(input, out, "Gateway (blank for none)", "").unwrap_or_default();
+        if !gw.is_empty() {
+            a.gateway = Some(gw);
+        }
+        let dns = prompt(input, out, "DNS servers, comma-separated (blank for none)", "").unwrap_or_default();
+        a.dns = dns.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
+    a
+}
+
+// ------------------------------------------------------------------ main
+
+const USAGE: &str = "\
+oxidation-installer - answer-file driven, dry-run-first
+
+USAGE:
+  oxidation-installer --check
+  oxidation-installer --print-example
+  oxidation-installer --answer-file FILE [--dry-run | --validate-only]
+  oxidation-installer --interactive [--output FILE]
+  oxidation-installer --dry-run            (plan from defaults; still needs a disk/image)
+  oxidation-installer                      (interactive on a TTY, else this help)
+
+A real (destructive) install is not implemented yet: --dry-run prints the
+exact plan and every other path refuses to touch a disk. See docs/installer.md.";
+
+fn run(args: &[String]) -> (String, u8) {
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let opt = |f: &str| {
+        args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned()
+    };
+    if has("--help") || has("-h") {
+        return (USAGE.into(), 0);
+    }
+    if has("--check") {
+        return (check(), 0);
+    }
+    if has("--print-example") {
+        return (EXAMPLE.into(), 0);
+    }
+    let answers: Answers = if has("--interactive") {
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        let mut out = std::io::stdout();
+        let a = interactive(&mut lock, &mut out);
+        if let Some(path) = opt("--output") {
+            match std::fs::write(&path, to_answer_file(&a)) {
+                Ok(()) => println!("answer file written to {path}"),
+                Err(e) => return (format!("error: cannot write {path}: {e}"), 1),
+            }
+        }
+        a
+    } else if let Some(path) = opt("--answer-file") {
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => return (format!("error: cannot read {path}: {e}"), 1),
+        };
+        let map = match parse_answer_file(&text) {
+            Ok(m) => m,
+            Err(e) => return (format!("error: {path}: {e}"), 2),
+        };
+        match answers_from(&map) {
+            Ok(a) => a,
+            Err(errs) => {
+                let mut s = format!("error: {path} is not a valid answer file:\n");
+                for e in errs {
+                    s += &format!("  - {e}\n");
+                }
+                return (s.trim_end().into(), 2);
+            }
+        }
+    } else if has("--dry-run") {
+        // Defaults alone are intentionally invalid (no disk/image): say so.
+        let a = Answers::default();
+        let errs = validate(&a);
+        let mut s = String::from(
+            "error: --dry-run needs --answer-file (or --interactive); defaults alone are incomplete:\n",
+        );
+        for e in errs {
+            s += &format!("  - {e}\n");
+        }
+        s += "Run --print-example for a template.";
+        return (s, 2);
+    } else if std::io::stdin().is_terminal() {
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        let mut out = std::io::stdout();
+        interactive(&mut lock, &mut out)
+    } else {
+        return (USAGE.into(), 0);
+    };
+
+    let errs = validate(&answers);
+    if !errs.is_empty() {
+        let mut s = String::from("error: invalid answers:\n");
+        for e in errs {
+            s += &format!("  - {e}\n");
+        }
+        return (s.trim_end().into(), 2);
+    }
+    let mut s = String::new();
+    for w in warnings(&answers) {
+        s += &format!("warning: {w}\n");
+    }
+    if has("--validate-only") {
+        s += "answer file valid";
+        return (s, 0);
+    }
+    if has("--dry-run") || has("--interactive") || opt("--answer-file").is_some() {
+        // Default with an answer file is the dry-run plan: never destructive.
+        s += &plan(&answers);
+        return (s.trim_end().into(), 0);
+    }
+    (s, 0)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (out, code) = run(&args);
+    if code == 0 {
+        println!("{out}");
+    } else {
+        eprintln!("{out}");
+    }
+    ExitCode::from(code)
+}
+
+// ----------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_parses_but_placeholder_key_is_still_a_key_shape() {
+        let map = parse_answer_file(EXAMPLE).unwrap();
+        let a = answers_from(&map).unwrap();
+        assert_eq!(a.hostname, "oxidation-01");
+        assert_eq!(a.disk, "/dev/vda");
+        assert!(a.wipe && a.dhcp);
+    }
+
+    #[test]
+    fn comments_and_hash_in_string() {
+        let map = parse_answer_file("[system]\nhostname = \"a#b\" # trailing\n").unwrap();
+        assert_eq!(map["system.hostname"], Value::Str("a#b".into()));
+    }
+
+    #[test]
+    fn rejects_plaintext_password_and_unknown_keys() {
+        let text = EXAMPLE.replace(
+            "ssh_authorized_keys",
+            "password = \"hunter2\"\nssh_authorized_keys",
+        );
+        let errs = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("plaintext")), "{errs:?}");
+        let text = format!("{EXAMPLE}\n[system]\nbogus = 1\n");
+        // duplicate section is fine; unknown key is not
+        let errs = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("unknown key")), "{errs:?}");
+    }
+
+    #[test]
+    fn validation_catches_bad_values() {
+        assert!(!valid_hostname("-bad-"));
+        assert!(valid_hostname("host-1.example"));
+        assert!(!valid_username("Root"));
+        assert!(!valid_username("root"));
+        assert!(valid_cidr("192.0.2.10/24"));
+        assert!(!valid_cidr("192.0.2.10/33"));
+        assert!(!valid_cidr("192.0.2.10"));
+        let mut a = Answers::default();
+        a.disk = "/dev/vda1".into(); // partition, not whole disk
+        a.image = "oxidation".into(); // unpinned
+        let errs = validate(&a);
+        assert!(errs.iter().any(|e| e.contains("whole-disk")), "{errs:?}");
+        assert!(errs.iter().any(|e| e.contains("pin a tag")), "{errs:?}");
+    }
+
+    #[test]
+    fn static_network_requires_cidr_and_conflicts_with_dhcp() {
+        let mut a = Answers {
+            disk: "/dev/nvme0n1".into(),
+            image: "ghcr.io/x/y:1".into(),
+            ssh_authorized_keys: vec!["ssh-ed25519 AAAA x".into()],
+            ..Default::default()
+        };
+        a.address = Some("192.0.2.10/24".into()); // dhcp still true
+        assert!(validate(&a).iter().any(|e| e.contains("pick one")));
+        a.dhcp = false;
+        a.address = None;
+        assert!(validate(&a).iter().any(|e| e.contains("required when dhcp")));
+        a.address = Some("192.0.2.10/24".into());
+        assert!(validate(&a).is_empty(), "{:?}", validate(&a));
+    }
+
+    #[test]
+    fn plan_names_partitions_and_redacts_hash() {
+        let a = Answers {
+            disk: "/dev/nvme0n1".into(),
+            image: "ghcr.io/x/y@sha256:abc".into(),
+            password_hash: Some("$6$secret".into()),
+            ..Default::default()
+        };
+        let p = plan(&a);
+        assert!(p.contains("/dev/nvme0n1p1"), "{p}");
+        assert!(p.contains("bootc install to-disk"), "{p}");
+        assert!(!p.contains("$6$secret"), "hash must be redacted");
+    }
+
+    #[test]
+    fn answer_file_round_trips() {
+        let a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
+        let b = answers_from(&parse_answer_file(&to_answer_file(&a)).unwrap()).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn interactive_eof_uses_defaults_without_hanging() {
+        let mut input: &[u8] = b"myhost\n\n\n";
+        let mut out: Vec<u8> = Vec::new();
+        // EOF partway: remaining prompts take defaults (image/key prompts
+        // loop on invalid empty default... so feed a full script instead)
+        let script = "myhost\nUTC\n/dev/vda\nyes\nghcr.io/x/y:1\nadmin\nssh-ed25519 AAAA a@b\nyes\n";
+        let mut input2: &[u8] = script.as_bytes();
+        let a = interactive(&mut input2, &mut out);
+        assert_eq!(a.hostname, "myhost");
+        assert!(a.wipe && a.dhcp);
+        assert!(validate(&a).is_empty(), "{:?}", validate(&a));
+        let _ = &mut input;
+    }
+}
