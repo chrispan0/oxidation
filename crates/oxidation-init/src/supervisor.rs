@@ -18,7 +18,7 @@ use crate::{
     spec::{RestartPolicy, ServiceSpec},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs, io,
     os::{
         fd::AsFd,
@@ -59,6 +59,9 @@ pub enum SupervisorEvent {
     Restarted {
         name: String,
         count: u32,
+    },
+    StartLimitHit {
+        name: String,
     },
     WatchdogExpired {
         name: String,
@@ -118,6 +121,7 @@ struct Service {
     state: NotifyState,
     restarts: u32,
     next_restart: Option<Instant>,
+    start_attempts: VecDeque<Instant>,
     stop_phase: StopPhase,
     /// This supervisor successfully placed a spawn of this service in
     /// `oxidation.slice/<name>.service`, so cgroup kill/populated
@@ -286,6 +290,12 @@ impl Supervisor {
         let order = start_order(&specs)?;
         let mut socket_paths = HashSet::new();
         for spec in &specs {
+            if spec.start_limit_burst == 0 {
+                return Err(format!(
+                    "service {:?} has zero start_limit_burst",
+                    spec.name
+                ));
+            }
             if runtime_dir.is_some() && !valid_service_name(&spec.name) {
                 return Err(format!(
                     "invalid service name {:?} for notify socket",
@@ -321,6 +331,7 @@ impl Supervisor {
                 state: NotifyState::default(),
                 restarts: 0,
                 next_restart: None,
+                start_attempts: VecDeque::new(),
                 stop_phase: StopPhase::Running,
                 cgroup_placed: false,
             })
@@ -351,19 +362,14 @@ impl Supervisor {
                 continue;
             }
             service.restarts = 0;
-            if let Some(pid) = spawn(
+            events.extend(spawn(
                 service,
                 &self.cgroup,
                 &self.journal,
                 self.runtime_dir.as_deref(),
                 self.launcher.as_deref(),
                 Instant::now(),
-            ) {
-                events.push(SupervisorEvent::Spawned {
-                    name: service.spec.name.clone(),
-                    pid,
-                });
-            }
+            ));
         }
         events
     }
@@ -464,23 +470,14 @@ impl Supervisor {
             if service.child.is_none()
                 && service.next_restart.is_some_and(|deadline| now >= deadline)
             {
-                service.next_restart = None;
-                service.restarts += 1;
-                if spawn(
+                events.extend(spawn(
                     service,
                     &self.cgroup,
                     &self.journal,
                     self.runtime_dir.as_deref(),
                     self.launcher.as_deref(),
                     now,
-                )
-                .is_some()
-                {
-                    events.push(SupervisorEvent::Restarted {
-                        name: service.spec.name.clone(),
-                        count: service.restarts,
-                    });
-                }
+                ));
             }
         }
         // A dead service's fd inbox must not receive descriptors meant
@@ -1064,7 +1061,33 @@ fn spawn(
     runtime_dir: Option<&Path>,
     launcher: Option<&Path>,
     now: Instant,
-) -> Option<u32> {
+) -> Option<SupervisorEvent> {
+    let restarting = service.next_restart.take().is_some();
+    let interval = service.spec.start_limit_interval;
+    let burst = service.spec.start_limit_burst;
+    if !interval.is_zero() {
+        while service
+            .start_attempts
+            .front()
+            .is_some_and(|&attempt| now.saturating_duration_since(attempt) >= interval)
+        {
+            service.start_attempts.pop_front();
+        }
+        if service.start_attempts.len() >= burst as usize {
+            service.log(
+                journal,
+                3,
+                &format!("start limit hit (burst={burst}, interval={interval:?})"),
+            );
+            return Some(SupervisorEvent::StartLimitHit {
+                name: service.spec.name.clone(),
+            });
+        }
+        service.start_attempts.push_back(now);
+    }
+    if restarting {
+        service.restarts += 1;
+    }
     match service.spawn(runtime_dir, launcher, now) {
         Ok(pid) => {
             match cgroup.place(&service.spec.name, pid) {
@@ -1085,7 +1108,15 @@ fn spawn(
                 6,
                 &format!("spawned pid={pid} restart={}", service.restarts),
             );
-            Some(pid)
+            let name = service.spec.name.clone();
+            Some(if restarting {
+                SupervisorEvent::Restarted {
+                    name,
+                    count: service.restarts,
+                }
+            } else {
+                SupervisorEvent::Spawned { name, pid }
+            })
         }
         Err(error) => {
             service.log(journal, 3, &format!("spawn failed: {error}"));

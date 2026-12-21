@@ -365,9 +365,10 @@ fn check_units(paths: &[String]) -> Result<(), String> {
     for index in start_order(&services)? {
         let service = &services[index];
         println!(
-            "{}: argv={:?} after={:?} requires={:?} wants={:?} restart={:?} restart_delay={:?} watchdog={:?} session={}",
+            "{}: argv={:?} after={:?} requires={:?} wants={:?} restart={:?} restart_delay={:?} start_limit_burst={} start_limit_interval={:?} watchdog={:?} session={}",
             service.name, service.argv, service.after, service.requires, service.wants,
-            service.restart, service.restart_delay, service.watchdog, service.session
+            service.restart, service.restart_delay, service.start_limit_burst,
+            service.start_limit_interval, service.watchdog, service.session
         );
     }
     Ok(())

@@ -9,7 +9,7 @@ listenfd safe APIs.
 
 | Feature | systemd | oxidation-init status | Evidence |
 | --- | --- | --- | --- |
-| Service spawn, restart, and backoff | Unit restart policies, delays, and start rate limits | Prototype. Service units support `no`, `on-failure`, and `always`. `RestartSec=` (unit files) / `restart_ms=` (env spec) sets the base restart delay, default 100 ms like systemd, validated nonzero and at most 1 h (zero is rejected, unlike systemd, because there is no start-rate-limit window yet). Eligible retries double that base per attempt, capped at max(5 s, base), and at 100 attempts. No `StartLimitBurst`/`StartLimitIntervalSec` window. | `reaps_and_restarts_exited_child_after_backoff`, `unit_restart_policy_controls_clean_and_failed_exits`, `restart_backoff_doubles_from_base_and_caps`, `restart_sec_is_validated`, `restart_ms_sets_base_delay_within_bounds` |
+| Service spawn, restart, and backoff | Unit restart policies, delays, and start rate limits | Prototype. Supports `no`, `on-failure`, and `always`. `RestartSec=` / `restart_ms=` defaults to 100 ms and doubles per retry, capped at max(5 s, base) and 100 attempts. `StartLimitBurst=` and `StartLimitIntervalSec=` default to 5 attempts per 10 s. The supervisor uses a sliding window and cancels automatic retries when it hits the limit. | `reaps_and_restarts_exited_child_after_backoff`, `start_limit_counts_initial_spawn_and_stops_automatic_restarts`, `start_limit_uses_a_sliding_window_for_failed_spawns`, `zero_start_limit_interval_allows_retries_past_burst` |
 | Dependency ordering | Unit ordering and dependency semantics | Partial. Stable startup ordering and reverse shutdown. Requires checks declarations. Startup proceeds after a dependency's spawn attempt, independent of readiness or success. | `dependency_chain_and_reverse_stop_order`, `starts_and_stops_in_dependency_order` |
 | Cgroup v2 placement | System and service cgroup hierarchy | Prototype. Best-effort placement after spawn in an accessible v2 hierarchy. Successful placement is remembered per service; only then may the supervisor kill or inspect that cgroup, so a cgroup it never placed into is never signalled. | `supervisor_places_pid_in_mock_cgroup`, `stop_escalation_never_kills_a_cgroup_it_did_not_place_into` |
 | Cgroup kill (`KillMode=control-group` escalation) | SIGKILL to every process in the unit cgroup | Prototype. Stop escalation, watchdog expiry, and leftover-descendant cleanup write `1` to `cgroup.kill` (kernel >= 5.14), reaching descendants that left the process group via `setsid`; kernels without `cgroup.kill` fall back to SIGKILLing the `cgroup.procs` snapshot via rustix (PID 0/1 and the supervisor refused, ESRCH ignored). Leftover detection reads `cgroup.events` `populated`, falling back to non-empty `cgroup.procs`; unknown state is never treated as empty. Graceful stop signal still targets the process group only, and real-kernel enforcement is unverified (mock cgroup roots in tests). | `kill_writes_cgroup_kill_and_reads_populated`, `kill_falls_back_to_signalling_cgroup_procs`, `kill_refuses_guarded_pids_and_never_creates_the_cgroup`, `stop_escalation_writes_cgroup_kill_for_placed_service` |
@@ -58,6 +58,17 @@ and exits 0 on success or 2 on error.
 - `[Unit]` accepts whitespace-separated `After`, `Requires`, and `Wants`.
   It strips `.service` from dependency names and silently skips other
   unit types, including targets.
+- `[Unit] StartLimitBurst` accepts a positive unsigned 32-bit count.
+  `[Unit] StartLimitIntervalSec` accepts whole seconds or whole values
+  with `s`, `ms`, or `min` suffixes. The equivalent env attributes are
+  `start_limit_burst` and `start_limit_interval_ms`. Both formats
+  default to 5 attempts in a 10 s window. The initial spawn and failed
+  spawn attempts count. At the limit, the supervisor skips the spawn,
+  emits `StartLimitHit`, logs the service and limit to the journal, and
+  cancels automatic retries for that service. An explicit later start
+  can proceed once enough attempts have aged out of the window. A
+  zero interval disables the window. Restart delay and the retry cap
+  still apply.
 - `[Service]` requires one nonempty `ExecStart`. It splits argv on
   whitespace outside simple double quotes. Shell metacharacters
   `; | & $`, backticks, and `%` specifiers are rejected even inside

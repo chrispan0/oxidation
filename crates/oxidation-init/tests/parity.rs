@@ -284,6 +284,73 @@ fn child_accepts_activation_socket_on_fd3() {
 }
 
 #[test]
+fn start_limit_counts_initial_spawn_and_stops_automatic_restarts() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor("worker[start_limit_burst=1]:/bin/true", &temp, false);
+    assert!(matches!(
+        supervisor.spawn_all().as_slice(),
+        [SupervisorEvent::Spawned { name, .. }] if name == "worker"
+    ));
+    let exited = poll_until(
+        &mut supervisor,
+        Instant::now(),
+        |event| matches!(event, SupervisorEvent::Exited { name, .. } if name == "worker"),
+    );
+    assert_eq!(
+        supervisor.tick(exited + Duration::from_millis(100)),
+        [SupervisorEvent::StartLimitHit {
+            name: "worker".into()
+        }]
+    );
+    assert!(supervisor.tick(exited + Duration::from_secs(11)).is_empty());
+    assert_eq!(supervisor.restart_count("worker"), Some(0));
+    let journal = fs::read_to_string(temp.0.join("journal")).unwrap();
+    assert!(journal.contains("MESSAGE=start limit hit (burst=1, interval=10s)\nPRIORITY=3\nSYSLOG_IDENTIFIER=oxidation-init\nOX_UNIT=worker\n"));
+}
+
+#[test]
+fn start_limit_uses_a_sliding_window_for_failed_spawns() {
+    let temp = TempDir::new();
+    let input = format!(
+        "worker[restart_ms=1,start_limit_burst=2,start_limit_interval_ms=10000]:{}",
+        temp.0.join("missing").display()
+    );
+    let mut supervisor = supervisor(&input, &temp, false);
+    assert!(supervisor.spawn_all().is_empty());
+    let now = Instant::now();
+    for offset in [5, 11] {
+        assert!(supervisor
+            .tick(now + Duration::from_secs(offset))
+            .is_empty());
+    }
+    assert_eq!(
+        supervisor.tick(now + Duration::from_secs(14)),
+        [SupervisorEvent::StartLimitHit {
+            name: "worker".into()
+        }]
+    );
+    assert_eq!(supervisor.restart_count("worker"), Some(2));
+}
+
+#[test]
+fn zero_start_limit_interval_allows_retries_past_burst() {
+    let temp = TempDir::new();
+    let input = format!(
+        "worker[restart_ms=1,start_limit_burst=1,start_limit_interval_ms=0]:{}",
+        temp.0.join("missing").display()
+    );
+    let mut supervisor = supervisor(&input, &temp, false);
+    assert!(supervisor.spawn_all().is_empty());
+    let now = Instant::now();
+    for offset in [5, 10, 15] {
+        assert!(supervisor
+            .tick(now + Duration::from_millis(offset))
+            .is_empty());
+    }
+    assert_eq!(supervisor.restart_count("worker"), Some(3));
+}
+
+#[test]
 fn reaps_and_restarts_exited_child_after_backoff() {
     let temp = TempDir::new();
     let mut supervisor = supervisor(&format!("worker:{BIN} --exit-child"), &temp, false);
