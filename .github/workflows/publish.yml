@@ -55,6 +55,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Resolve publish vs dry-run
         id: mode
@@ -68,7 +70,7 @@ jobs:
           if [ "$EVENT" = "push" ]; then
             publish=true
             reason="tag push $GITHUB_REF"
-          elif [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY_INPUT" != "true" ]; then
+          elif [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY_INPUT" = "false" ]; then
             publish=true
             reason="workflow_dispatch with dry_run=false"
           fi
@@ -160,9 +162,10 @@ jobs:
         if: steps.mode.outputs.publish == 'true'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
         run: |
           printf '%s' "$GHCR_TOKEN" | \
-            podman login ghcr.io -u "${{ github.actor }}" --password-stdin
+            podman login ghcr.io -u "$GHCR_ACTOR" --password-stdin
 
       - name: Push image tags to GHCR
         if: steps.mode.outputs.publish == 'true'
@@ -171,11 +174,16 @@ jobs:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           digest=""
+          first_digest=""
           # Word splitting of $TAGS is intended: space-separated tag list.
           for tag in $TAGS; do
             podman tag "$LOCAL_IMAGE" "$IMAGE:$tag"
             podman push --digestfile digest.txt "$IMAGE:$tag"
             digest="$(cat digest.txt)"
+            if [ -n "$first_digest" ] && [ "$digest" != "$first_digest" ]; then
+              echo "::error::Tag $tag pushed $digest, expected $first_digest"; exit 1
+            fi
+            first_digest="$digest"
             echo "Pushed $IMAGE:$tag -> $digest"
           done
           case "$digest" in
@@ -212,8 +220,10 @@ jobs:
         if: steps.mode.outputs.publish == 'true'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
         run: |
-          identity="https://github.com/${{ github.repository }}/.github/workflows/publish.yml@${{ github.ref }}"
+          identity="https://github.com/$REPO/.github/workflows/publish.yml@$REF"
           echo "Verifying $IMAGE@$DIGEST as $identity"
           cosign verify \
             --certificate-identity "$identity" \
