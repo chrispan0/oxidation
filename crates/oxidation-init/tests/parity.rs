@@ -80,6 +80,14 @@ fn poll_until(
     }
 }
 
+fn wait_for_file(path: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn check_does_not_launch_services() {
     let output = Command::new(BIN)
@@ -473,6 +481,101 @@ fn supervisor_places_pid_in_mock_cgroup() {
     assert_eq!(fs::read_to_string(procs).unwrap(), format!("{pid}\n"));
     let journal = fs::read_to_string(temp.0.join("journal")).unwrap();
     assert!(journal.contains(&format!("MESSAGE=placed pid={pid}")));
+}
+
+#[test]
+fn stop_escalation_writes_cgroup_kill_for_placed_service() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("cgroup.controllers"), "cpu memory").unwrap();
+    let service_dir = temp.0.join("oxidation.slice/worker.service");
+    fs::create_dir_all(&service_dir).unwrap();
+    fs::write(service_dir.join("cgroup.kill"), "").unwrap();
+    fs::write(service_dir.join("cgroup.events"), "populated 1\n").unwrap();
+    let script = temp.0.join("ignore-term.sh");
+    let ready = temp.0.join("ready");
+    fs::write(
+        &script,
+        format!("trap '' TERM\n: > {}\nsleep 30\n", ready.display()),
+    )
+    .unwrap();
+    let mut supervisor = supervisor(
+        &format!("worker:/bin/sh {}", script.display()),
+        &temp,
+        false,
+    );
+    supervisor.set_stop_policy(StopPolicy {
+        signal: Signal::Term,
+        grace: Duration::from_millis(200),
+    });
+    supervisor.spawn_all();
+    assert!(supervisor.child_pid("worker").is_some());
+    wait_for_file(&ready);
+    let events = supervisor.stop_all();
+    assert!(
+        events.iter().any(
+            |event| matches!(event, SupervisorEvent::StopEscalated { name } if name == "worker")
+        ),
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(
+            |event| matches!(event, SupervisorEvent::CgroupKilled { name } if name == "worker")
+        ),
+        "{events:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(service_dir.join("cgroup.kill")).unwrap(),
+        "1\n"
+    );
+    assert!(!supervisor.is_running("worker"));
+}
+
+#[test]
+fn stop_escalation_never_kills_a_cgroup_it_did_not_place_into() {
+    // No cgroup.controllers marker: placement is skipped, so the
+    // pre-existing service cgroup may belong to someone else and
+    // escalation must rely on process-group kill alone.
+    let temp = TempDir::new();
+    let service_dir = temp.0.join("oxidation.slice/worker.service");
+    fs::create_dir_all(&service_dir).unwrap();
+    fs::write(service_dir.join("cgroup.kill"), "").unwrap();
+    fs::write(service_dir.join("cgroup.events"), "populated 1\n").unwrap();
+    let script = temp.0.join("ignore-term.sh");
+    let ready = temp.0.join("ready");
+    fs::write(
+        &script,
+        format!("trap '' TERM\n: > {}\nsleep 30\n", ready.display()),
+    )
+    .unwrap();
+    let mut supervisor = supervisor(
+        &format!("worker:/bin/sh {}", script.display()),
+        &temp,
+        false,
+    );
+    supervisor.set_stop_policy(StopPolicy {
+        signal: Signal::Term,
+        grace: Duration::from_millis(200),
+    });
+    supervisor.spawn_all();
+    wait_for_file(&ready);
+    let events = supervisor.stop_all();
+    assert!(
+        events.iter().any(
+            |event| matches!(event, SupervisorEvent::StopEscalated { name } if name == "worker")
+        ),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SupervisorEvent::CgroupKilled { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(service_dir.join("cgroup.kill")).unwrap(),
+        ""
+    );
+    assert!(!supervisor.is_running("worker"));
 }
 
 #[test]

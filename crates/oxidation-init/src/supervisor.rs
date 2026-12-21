@@ -2,7 +2,7 @@
 //! Events are returned from each operation and are never buffered internally.
 
 use crate::{
-    cgroup::{valid_service_name, CgroupManager, CgroupOutcome},
+    cgroup::{valid_service_name, CgroupKillOutcome, CgroupKillVia, CgroupManager, CgroupOutcome},
     control::{ControlCommand, ControlServer},
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
@@ -78,6 +78,13 @@ pub enum SupervisorEvent {
     StopEscalated {
         name: String,
     },
+    /// SIGKILL delivered through the service cgroup (`cgroup.kill`, or
+    /// the `cgroup.procs` fallback), reaching descendants that left
+    /// the process group. Only emitted when this supervisor placed
+    /// the service in that cgroup and the kill actually signalled.
+    CgroupKilled {
+        name: String,
+    },
     Stopped {
         name: String,
     },
@@ -112,6 +119,12 @@ struct Service {
     restarts: u32,
     next_restart: Option<Instant>,
     stop_phase: StopPhase,
+    /// This supervisor successfully placed a spawn of this service in
+    /// `oxidation.slice/<name>.service`, so cgroup kill/populated
+    /// checks target a cgroup we own. Sticky across restarts: the
+    /// path is per-service, and descendants of an earlier incarnation
+    /// are still this service's to clean up.
+    cgroup_placed: bool,
 }
 
 impl Service {
@@ -309,6 +322,7 @@ impl Supervisor {
                 restarts: 0,
                 next_restart: None,
                 stop_phase: StopPhase::Running,
+                cgroup_placed: false,
             })
             .collect();
         Ok(Self {
@@ -388,12 +402,48 @@ impl Supervisor {
                             .watchdog
                             .is_some_and(|timeout| service.state.watchdog_expired(now, timeout))
                         {
+                            // Cgroup kill first: it reaches
+                            // descendants that escaped the group and
+                            // would otherwise survive into the
+                            // restart. Group kill remains the
+                            // fallback when placement never happened.
+                            let cgroup_killed = kill_service_cgroup(
+                                &service.spec.name,
+                                service.cgroup_placed,
+                                &self.cgroup,
+                                &self.journal,
+                            );
+                            let cgroup_killed = match cgroup_killed {
+                                Some(event) => {
+                                    events.push(event);
+                                    true
+                                }
+                                None => false,
+                            };
                             match signal_child_group(child, &self.sender, Signal::Kill) {
                                 Ok(()) => {
                                     service.notify = None;
                                     service.state = NotifyState::default();
                                     service.schedule_restart(now);
                                     service.log(&self.journal, 4, "watchdog expired");
+                                    events.push(SupervisorEvent::WatchdogExpired {
+                                        name: service.spec.name.clone(),
+                                    });
+                                }
+                                Err(error) if cgroup_killed => {
+                                    // The cgroup kill already SIGKILLed
+                                    // the leader; the group error is
+                                    // most likely ESRCH racing the reap.
+                                    service.notify = None;
+                                    service.state = NotifyState::default();
+                                    service.schedule_restart(now);
+                                    service.log(
+                                        &self.journal,
+                                        4,
+                                        &format!(
+                                            "watchdog expired; group kill after cgroup kill: {error}"
+                                        ),
+                                    );
                                     events.push(SupervisorEvent::WatchdogExpired {
                                         name: service.spec.name.clone(),
                                     });
@@ -532,8 +582,9 @@ impl Supervisor {
     /// Graceful stop, reverse order: send the stop signal (SIGTERM by
     /// default, to the service's process group via rustix; see
     /// `signals`), poll through the grace period, then escalate to
-    /// SIGKILL for the group, including members left after the leader
-    /// exits. A failed signal
+    /// SIGKILL for the group and, when placement succeeded, the whole
+    /// service cgroup via `cgroup.kill`, including members left after
+    /// the leader exits and descendants that escaped the group. A failed signal
     /// send (e.g. no `kill` command) escalates immediately rather than
     /// waiting out the grace period. Signals delivered to the supervisor
     /// itself are caught via `signals::SignalCatcher` and forwarded with
@@ -556,6 +607,7 @@ impl Supervisor {
             if let Some(child) = &mut service.child {
                 let pid = child.id();
                 let mut escalated = false;
+                let mut cgroup_killed = false;
                 let alive = matches!(child.try_wait(), Ok(None) | Err(_));
                 if alive {
                     let (phase, action) =
@@ -575,9 +627,19 @@ impl Supervisor {
                                     &format!("stop signal failed, escalating: {error}"),
                                 );
                                 service.stop_phase = StopPhase::Escalated;
+                                escalated = true;
                                 events.push(SupervisorEvent::StopEscalated {
                                     name: service.spec.name.clone(),
                                 });
+                                if let Some(event) = kill_service_cgroup(
+                                    &service.spec.name,
+                                    service.cgroup_placed,
+                                    &self.cgroup,
+                                    &self.journal,
+                                ) {
+                                    cgroup_killed = true;
+                                    events.push(event);
+                                }
                                 let _ = child.kill();
                             }
                         }
@@ -594,6 +656,15 @@ impl Supervisor {
                                     events.push(SupervisorEvent::StopEscalated {
                                         name: service.spec.name.clone(),
                                     });
+                                    if let Some(event) = kill_service_cgroup(
+                                        &service.spec.name,
+                                        service.cgroup_placed,
+                                        &self.cgroup,
+                                        &self.journal,
+                                    ) {
+                                        cgroup_killed = true;
+                                        events.push(event);
+                                    }
                                     if let Err(error) =
                                         signal_child_group(child, &self.sender, Signal::Kill)
                                     {
@@ -621,20 +692,38 @@ impl Supervisor {
                     }
                 }
                 // Leader reaped; descendants that ignored the stop
-                // signal may still hold the group. Kill the remainder
-                // by the child's PID, never by an inherited group ID.
-                if process_group_exists(pid) {
+                // signal may still hold the group, and descendants
+                // that left the group (setsid) are only visible via
+                // the cgroup. Kill the remainder both ways: cgroup
+                // first (authoritative), then the group by the
+                // child's PID, never by an inherited group ID.
+                let group_remains = process_group_exists(pid);
+                let cgroup_remains = service.cgroup_placed
+                    && self.cgroup.populated(&service.spec.name) == Some(true);
+                if group_remains || cgroup_remains {
                     if !escalated {
                         events.push(SupervisorEvent::StopEscalated {
                             name: service.spec.name.clone(),
                         });
                     }
-                    if let Err(error) = signal_process_group(pid, Signal::Kill) {
-                        service.log(
+                    if !cgroup_killed {
+                        if let Some(event) = kill_service_cgroup(
+                            &service.spec.name,
+                            service.cgroup_placed,
+                            &self.cgroup,
                             &self.journal,
-                            4,
-                            &format!("process-group cleanup kill failed: {error}"),
-                        );
+                        ) {
+                            events.push(event);
+                        }
+                    }
+                    if group_remains {
+                        if let Err(error) = signal_process_group(pid, Signal::Kill) {
+                            service.log(
+                                &self.journal,
+                                4,
+                                &format!("process-group cleanup kill failed: {error}"),
+                            );
+                        }
                     }
                 }
                 service.stop_phase = StopPhase::Stopped;
@@ -920,6 +1009,54 @@ impl Drop for Supervisor {
     }
 }
 
+/// SIGKILL the service's whole cgroup, but only when this supervisor
+/// placed the service there (`cgroup_placed`): a cgroup we never
+/// placed into may hold another supervisor's processes. Returns the
+/// event to emit when the kill actually signalled something; a
+/// process-list snapshot with no signallable PID is not an event.
+/// Takes name/placed rather than `&Service` so callers holding
+/// `&mut service.child` can still call it (disjoint field borrows).
+fn kill_service_cgroup(
+    name: &str,
+    cgroup_placed: bool,
+    cgroup: &CgroupManager,
+    journal: &JournalSink,
+) -> Option<SupervisorEvent> {
+    if !cgroup_placed {
+        return None;
+    }
+    let log = |message: &str| {
+        let _ = journal.log(4, "oxidation-init", Some(name), message);
+    };
+    match cgroup.kill(name) {
+        CgroupKillOutcome::Killed {
+            path,
+            via: CgroupKillVia::KillFile,
+        } => {
+            log(&format!("cgroup.kill written for {}", path.display()));
+            Some(SupervisorEvent::CgroupKilled {
+                name: name.to_owned(),
+            })
+        }
+        CgroupKillOutcome::Killed {
+            via: CgroupKillVia::ProcessList { signalled },
+            ..
+        } if signalled > 0 => {
+            log(&format!(
+                "cgroup.procs fallback SIGKILLed {signalled} pid(s)"
+            ));
+            Some(SupervisorEvent::CgroupKilled {
+                name: name.to_owned(),
+            })
+        }
+        CgroupKillOutcome::Killed { .. } => None,
+        CgroupKillOutcome::Unavailable { reason } => {
+            log(&format!("cgroup kill unavailable: {reason}"));
+            None
+        }
+    }
+}
+
 fn spawn(
     service: &mut Service,
     cgroup: &CgroupManager,
@@ -931,11 +1068,14 @@ fn spawn(
     match service.spawn(runtime_dir, launcher, now) {
         Ok(pid) => {
             match cgroup.place(&service.spec.name, pid) {
-                CgroupOutcome::Placed { path } => service.log(
-                    journal,
-                    6,
-                    &format!("placed pid={pid} in {}", path.display()),
-                ),
+                CgroupOutcome::Placed { path } => {
+                    service.cgroup_placed = true;
+                    service.log(
+                        journal,
+                        6,
+                        &format!("placed pid={pid} in {}", path.display()),
+                    )
+                }
                 CgroupOutcome::Skipped { reason } => {
                     service.log(journal, 5, &format!("cgroup placement skipped: {reason}"))
                 }
