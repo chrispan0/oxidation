@@ -28,6 +28,10 @@ name: Publish image (GHCR, cosign, SBOM)
         description: "Dry run: build + SBOM only, no push or signing"
         type: boolean
         default: true
+      rechunk_dry_run:
+        description: "Also audit rechunk publish prep (dry-run only; published image unchanged)"
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
 
@@ -136,6 +140,20 @@ jobs:
           podman run --rm "$LOCAL_IMAGE" /usr/bin/oxctl status
           podman run --rm "$LOCAL_IMAGE" /usr/bin/oxpkg list
           podman run --rm "$LOCAL_IMAGE" cat /usr/lib/os-release
+
+      # Wave 10 rechunk integration dry-run (opt-in dispatch input,
+      # default off; tag pushes never set it): audits the built image
+      # and the publish ordering only. It does not rechunk, retag, or
+      # change LOCAL_IMAGE, so the SBOM/signature/provenance below
+      # still bind to the plain build. Apply wiring is a separate
+      # change; see scripts/rechunk-publish-check.sh plan output.
+      - name: Rechunk publish prep audit (dry-run only)
+        if: github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run
+        run: |
+          scripts/rechunk-publish-check.sh
+          scripts/rechunk-image.sh --dry-run \
+            --source "$LOCAL_IMAGE" \
+            --output localhost/oxidation:rechunked
 
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@v0

@@ -1,0 +1,76 @@
+#!/bin/bash
+# Tests for scripts/rechunk-publish-check.sh: real publish.yml must be
+# WIRED-DRY-RUN with gating/order intact; mutated fixtures that break
+# publish gating or step order must FAIL. Static only: no push, sign,
+# login, dispatch, or rechunk.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+out="$(scripts/rechunk-publish-check.sh)" || fail "real publish check failed: $out"
+case "$out" in *"integration state: WIRED-DRY-RUN"*)
+  echo "ok   real state WIRED-DRY-RUN (published image unchanged)" ;;
+  *) fail "real state not WIRED-DRY-RUN: $out" ;; esac
+case "$out" in *"0 fail"*) echo "ok   real publish gating/order intact" ;;
+  *) fail "real publish check has FAILs: $out" ;; esac
+
+if scripts/rechunk-publish-check.sh --require-wired >"$tmp/out" 2>&1; then
+  fail "--require-wired passed while only dry-run wired"
+fi
+echo "ok   --require-wired fails until apply wiring lands"
+
+for flag in --apply --push --publish --sign --dispatch; do
+  if scripts/rechunk-publish-check.sh "$flag" >"$tmp/out" 2>&1; then
+    fail "$flag not refused"
+  fi
+done
+echo "ok   apply/push/publish/sign/dispatch refused"
+
+mutate() { # mutate <name> <python-mutation>
+  local name="$1" mutation="$2"
+  cp .github/workflows/publish.yml "$tmp/fixture.yml"
+  FIXTURE="$tmp/fixture.yml" python3 -c "$mutation"
+  if scripts/rechunk-publish-check.sh --workflow "$tmp/fixture.yml" \
+       >"$tmp/out" 2>&1; then
+    fail "$name: mutated workflow still passed"
+  fi
+  grep -q '^FAIL ' "$tmp/out" \
+    || fail "$name: failed without a FAIL line: $(cat "$tmp/out")"
+  echo "ok   $name"
+}
+
+mutate "dry_run default false fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+s = s.replace("default: true", "default: false", 1); p.write_text(s)'
+mutate "fork/PR forced-dry removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+s = s.replace("forced dry: fork or pull_request", "dry"); p.write_text(s)'
+mutate "rechunk step moved after SBOM fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); lines = p.read_text().splitlines(True)
+step = [l for l in lines if ("rechunk-publish-check.sh" in l or "rechunk-image.sh" in l)
+        and not l.lstrip().startswith("#")]
+lines = [l for l in lines if l not in step]
+idx = next(i for i, l in enumerate(lines) if "scripts/sbom.sh" in l)
+lines[idx + 1:idx + 1] = step
+p.write_text("".join(lines))'
+mutate "ungated rechunk --apply fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+s = s.replace("scripts/rechunk-image.sh --dry-run",
+              "scripts/rechunk-image.sh --apply", 1)
+s = s.replace("if: github.event_name == \x27workflow_dispatch\x27 && inputs.rechunk_dry_run\n", "")
+p.write_text(s)'
+# shellcheck disable=SC2016 # literal $IMAGE in fixture mutation
+mutate "sign-by-tag instead of digest fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+s = s.replace("cosign sign --yes \"$IMAGE@$DIGEST\"",
+              "cosign sign --yes \"$IMAGE:latest\"", 1); p.write_text(s)'
+
+echo "rechunk-publish-check: all checks passed"

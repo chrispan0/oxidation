@@ -64,5 +64,7 @@ jobs:
           tests/boot-test-check.sh
           tests/security-config.sh
           tests/rechunk-image.sh
+          tests/rechunk-publish-check.sh
+          tests/kernel-ci-readiness.sh
           tests/web-proxy-config.sh
           tests/secure-boot-qemu-test-check.sh
