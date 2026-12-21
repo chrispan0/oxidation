@@ -1,0 +1,276 @@
+use oxidation_init::{
+    cgroup::CgroupManager,
+    journal::JournalSink,
+    socket_activation::{bind_listener, configure_child},
+    spec,
+    supervisor::{Supervisor, SupervisorEvent},
+};
+use std::{
+    fs,
+    io::Read,
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_oxidation-init");
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "ox-init-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn supervisor(input: &str, temp: &TempDir, runtime_dir: bool) -> Supervisor {
+    Supervisor::new(
+        spec::parse(input).unwrap(),
+        CgroupManager {
+            root: temp.0.clone(),
+        },
+        JournalSink::append_file(&temp.0.join("journal")).unwrap(),
+        runtime_dir.then(|| temp.0.join("run")),
+    )
+    .unwrap()
+}
+
+fn poll_until(
+    supervisor: &mut Supervisor,
+    mut now: Instant,
+    condition: impl Fn(&SupervisorEvent) -> bool,
+) -> Instant {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if supervisor.tick(now).iter().any(&condition) {
+            return now;
+        }
+        assert!(Instant::now() < deadline, "expected supervisor event");
+        thread::sleep(Duration::from_millis(5));
+        now += Duration::from_millis(5);
+    }
+}
+
+#[test]
+fn check_does_not_launch_services() {
+    let output = Command::new(BIN)
+        .arg("--check")
+        .env("OX_INIT_SERVICES", "invalid:")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("Systemd remains PID 1"));
+}
+
+#[test]
+fn child_accepts_activation_socket_on_stdin() {
+    let temp = TempDir::new();
+    let path = temp.0.join("activation.sock");
+    drop(bind_listener(&path).unwrap()); // Leave a stale socket for bind to replace.
+    let listener = bind_listener(&path).unwrap();
+    let mut command = Command::new(BIN);
+    command.arg("--socket-child");
+    configure_child(&mut command, listener);
+    let mut child = command.spawn().unwrap();
+    let exchange = (|| {
+        let mut client = UnixStream::connect(path)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reply = String::new();
+        client.read_to_string(&mut reply)?;
+        Ok::<_, std::io::Error>(reply)
+    })();
+    if exchange.is_err() {
+        let _ = child.kill();
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(exchange.unwrap(), "hello\n");
+}
+
+#[test]
+fn reaps_and_restarts_exited_child_after_backoff() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(&format!("worker:{BIN} --exit-child"), &temp, false);
+    supervisor.spawn_all();
+    assert!(supervisor.is_running("worker"));
+    let exit = poll_until(
+        &mut supervisor,
+        Instant::now(),
+        |event| matches!(event, SupervisorEvent::Exited { status, .. } if status.success()),
+    );
+    assert!(!supervisor.is_running("worker"));
+    assert!(supervisor.tick(exit + Duration::from_millis(99)).is_empty());
+    assert_eq!(supervisor.restart_count("worker"), Some(0));
+    assert_eq!(
+        supervisor.tick(exit + Duration::from_millis(100)),
+        [SupervisorEvent::Restarted {
+            name: "worker".into(),
+            count: 1
+        }]
+    );
+    let last_pid = supervisor.child_pid("worker").unwrap();
+    assert_eq!(supervisor.restart_count("worker"), Some(1));
+    assert_eq!(
+        supervisor.stop_all(),
+        [SupervisorEvent::Stopped {
+            name: "worker".into()
+        }]
+    );
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/proc/self").exists() {
+        assert!(!std::path::Path::new("/proc")
+            .join(last_pid.to_string())
+            .exists());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = last_pid;
+}
+
+#[test]
+fn starts_and_stops_in_dependency_order() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!("b[after=a]:{BIN} --sleep-child 5000;a:{BIN} --sleep-child 5000"),
+        &temp,
+        false,
+    );
+    let start = supervisor.spawn_all();
+    assert!(matches!(&start[..], [
+        SupervisorEvent::Spawned { name: a, .. },
+        SupervisorEvent::Spawned { name: b, .. },
+    ] if a == "a" && b == "b"));
+    assert_eq!(
+        supervisor.stop_all(),
+        [
+            SupervisorEvent::Stopped { name: "b".into() },
+            SupervisorEvent::Stopped { name: "a".into() },
+        ]
+    );
+    assert!(supervisor
+        .tick(Instant::now() + Duration::from_secs(10))
+        .is_empty());
+}
+
+#[test]
+fn watchdog_kills_and_restarts_silent_child() {
+    assert_silent_watchdog(true);
+}
+
+#[test]
+fn watchdog_also_works_without_notify_socket() {
+    assert_silent_watchdog(false);
+}
+
+fn assert_silent_watchdog(runtime_dir: bool) {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!("worker[watchdog_ms=150]:{BIN} --sleep-child 5000"),
+        &temp,
+        runtime_dir,
+    );
+    let before_spawn = Instant::now();
+    assert!(
+        matches!(
+            supervisor.spawn_all().as_slice(),
+            [SupervisorEvent::Spawned { .. }]
+        ),
+        "child spawn failed: {}",
+        fs::read_to_string(temp.0.join("journal")).unwrap()
+    );
+    assert!(supervisor
+        .tick(before_spawn + Duration::from_millis(149))
+        .is_empty());
+    let expired = Instant::now() + Duration::from_millis(150);
+    assert_eq!(
+        supervisor.tick(expired),
+        [SupervisorEvent::WatchdogExpired {
+            name: "worker".into()
+        }]
+    );
+    poll_until(&mut supervisor, expired, |event| {
+        matches!(event, SupervisorEvent::Restarted { count: 1, .. })
+    });
+}
+
+#[test]
+fn supervisor_receives_ready_and_watchdog() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(&format!("worker:{BIN} --notify-child"), &temp, true);
+    assert!(
+        matches!(
+            supervisor.spawn_all().as_slice(),
+            [SupervisorEvent::Spawned { .. }]
+        ),
+        "child spawn failed: {}",
+        fs::read_to_string(temp.0.join("journal")).unwrap()
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (mut ready, mut watchdog) = (false, false);
+    while !ready || !watchdog {
+        for event in supervisor.tick(Instant::now()) {
+            ready |= matches!(&event, SupervisorEvent::NotifyReady { name } if name == "worker");
+            watchdog |=
+                matches!(&event, SupervisorEvent::NotifyWatchdog { name } if name == "worker");
+        }
+        assert!(Instant::now() < deadline, "expected READY and WATCHDOG");
+        if !ready || !watchdog {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn supervisor_places_pid_in_mock_cgroup() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("cgroup.controllers"), "cpu memory").unwrap();
+    let mut supervisor = supervisor(&format!("worker:{BIN} --sleep-child 5000"), &temp, false);
+    supervisor.spawn_all();
+    let pid = supervisor.child_pid("worker").unwrap();
+    let procs = temp.0.join("oxidation.slice/worker.service/cgroup.procs");
+    assert_eq!(fs::read_to_string(procs).unwrap(), format!("{pid}\n"));
+    let journal = fs::read_to_string(temp.0.join("journal")).unwrap();
+    assert!(journal.contains(&format!("MESSAGE=placed pid={pid}")));
+}
+
+#[test]
+fn supervisor_wires_activation_socket() {
+    let temp = TempDir::new();
+    let path = temp.0.join("worker.sock");
+    let mut supervisor = supervisor(
+        &format!("worker[socket={}]:{BIN} --socket-child", path.display()),
+        &temp,
+        false,
+    );
+    supervisor.spawn_all();
+    let mut client = UnixStream::connect(&path).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    assert_eq!(reply, "hello\n");
+    poll_until(
+        &mut supervisor,
+        Instant::now(),
+        |event| matches!(event, SupervisorEvent::Exited { status, .. } if status.success()),
+    );
+    supervisor.stop_all();
+    assert!(!path.exists());
+}
