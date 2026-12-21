@@ -154,14 +154,17 @@ pub fn build_partition_plan(
     disk_size_bytes: u64,
 ) -> Result<Vec<PartitionPlanEntry>, Vec<String>> {
     let disk_mib = disk_size_bytes / MIB;
-    let fixed = GPT_HEAD_MIB + efi_mib + boot_mib + GPT_TAIL_MIB;
-    if disk_mib <= fixed {
+    let fixed = u128::from(GPT_HEAD_MIB)
+        + u128::from(efi_mib)
+        + u128::from(boot_mib)
+        + u128::from(GPT_TAIL_MIB);
+    if u128::from(disk_mib) <= fixed {
         return Err(vec![format!(
             "disk is {disk_mib} MiB; GPT + EFI ({efi_mib}) + /boot ({boot_mib}) \
              alone need {fixed} MiB"
         )]);
     }
-    let root_mib = disk_mib - fixed;
+    let root_mib = disk_mib - fixed as u64;
     let plan = vec![
         PartitionPlanEntry {
             role: "efi",
@@ -389,11 +392,24 @@ pub fn evaluate(a: &Answers, id: &DiskIdentity) -> SafetyReport {
         Some(loc) if loc.trim().is_empty() => {
             block("safety.backup_location is empty".into());
         }
-        Some(loc) if is_on_disk(loc, &id.device) || under_target_mount(loc, id) => block(format!(
-            "safety.backup_location {loc:?} is on the target disk {}; \
+        Some(loc)
+            if {
+                // file:// URIs name local paths; check them as paths so
+                // file:///dev/<target> cannot bypass the on-disk refusal.
+                let path = loc
+                    .trim()
+                    .strip_prefix("file://localhost")
+                    .or_else(|| loc.trim().strip_prefix("file://"))
+                    .unwrap_or(loc.trim());
+                is_on_disk(path, &id.device) || under_target_mount(path, id)
+            } =>
+        {
+            block(format!(
+                "safety.backup_location {loc:?} is on the target disk {}; \
              a backup the wipe would erase is not a backup",
-            id.device
-        )),
+                id.device
+            ))
+        }
         Some(loc) if !loc.starts_with('/') && !loc.contains("://") => block(format!(
             "safety.backup_location {loc:?}: expected an absolute path or a URI"
         )),
@@ -430,11 +446,14 @@ fn is_on_disk(location: &str, device: &str) -> bool {
     if loc == device {
         return true;
     }
-    loc.starts_with(device)
-        && loc[device.len()..]
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == 'p')
-        && loc.len() > device.len()
+    // /dev/vda, /dev/vda1, /dev/nvme0n1p2, and paths under any of
+    // those (/dev/vda1/backup.img) are all on the target disk.
+    let Some(rest) = loc.strip_prefix(device) else {
+        return false;
+    };
+    let partition = rest.split('/').next().unwrap_or_default();
+    rest.starts_with('/')
+        || (!partition.is_empty() && partition.chars().all(|c| c.is_ascii_digit() || c == 'p'))
 }
 
 /// True when a backup path sits under a mountpoint backed by the
@@ -824,5 +843,19 @@ mod tests {
         let bad = evaluate(&a, &id).render(&a, &id);
         assert!(bad.contains("FAILED"));
         assert!(bad.contains("WIPE /dev/vda SERIAL WD-12345678"));
+    }
+
+    #[test]
+    fn file_uri_backup_on_target_refuses() {
+        let mut a = good_answers();
+        a.backup_location = Some("file:///dev/vda1/backup.img".into());
+        let r = evaluate(&a, &good_identity());
+        assert!(
+            r.blockers.iter().any(|b| b.contains("on the target disk")),
+            "{:?}",
+            r.blockers
+        );
+        a.backup_location = Some("file:///mnt/backup/vda.img".into());
+        assert!(evaluate(&a, &good_identity()).ready());
     }
 }

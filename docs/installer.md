@@ -18,6 +18,7 @@ oxidation-installer --kickstart [--answer-file FILE]
 oxidation-installer --answer-file FILE --dry-run  # validate + print plan
 oxidation-installer --answer-file FILE --validate-only
 oxidation-installer --answer-file FILE --safety-check   # destructive-install gate, read-only
+oxidation-installer --answer-file FILE --exec-plan      # validated execution plan, dry run only
 oxidation-installer --dry-run                     # labelled EXAMPLE plan
 oxidation-installer --interactive [--output FILE] # prompts, then plan
 oxidation-installer --tui
@@ -121,6 +122,11 @@ sizes for pinning, and the dry-run plan shows the gate state.
 Full design and threat model: [installer-safety.md](installer-safety.md).
 Run the gate before using a rendered Kickstart, whose `clearpart`
 does erase the selected disk.
+
+Use `--exec-plan` to review the proposed arguments and gates after the disk
+safety, backup evidence, and preflight checks pass. See the
+[execution-plan dry run](installer-safety.md#execution-plan-dry-run) for the
+required evidence and checks.
 
 ## Interactive mode
 
