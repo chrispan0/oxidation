@@ -72,7 +72,8 @@ See [docs/build.md](docs/build.md) and
 - [v0.1 release notes (draft)](docs/release-notes-v0.1.md) — real features and blockers
 - [FAQ](docs/faq.md) — the honest answers, including the kernel question
 - [Architecture](docs/architecture.md) · [Base image](docs/base-image.md) ·
-  [Build](docs/build.md) · [Roadmap](docs/roadmap.md) ·
+  [Build](docs/build.md) · [Image size](docs/image-size.md) ·
+  [Roadmap](docs/roadmap.md) ·
   [Decisions](docs/decisions.md)
 - [Brand kit](brand/BRAND.md) · [Brand exports](brand/README.md) ·
   [Static site source](docs/site/index.html)
