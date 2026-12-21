@@ -907,11 +907,118 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
 
 // ------------------------------------------------------------------ main
 
+fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
+    if !a.wipe || !a.dhcp || a.selinux != "enforcing" || !a.dns.is_empty() {
+        return Err("Kickstart requires disk.wipe = true, DHCP without DNS overrides, and enforcing SELinux".into());
+    }
+    if a.ssh_authorized_keys.is_empty() {
+        return Err("Kickstart requires an SSH key because passwords are locked".into());
+    }
+
+    let disk = a.disk.strip_prefix("/dev/").unwrap_or("");
+    let token = |value: &str, punctuation: &str| {
+        !value.is_empty()
+            && value.as_bytes()[0].is_ascii_alphanumeric()
+            && !value.contains("@@")
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || punctuation.contains(c))
+    };
+    if !token(disk, "_-")
+        || is_partition_name(disk)
+        || !token(&a.image, "/._-:@")
+        || !token(&a.timezone, "/_+-")
+        || !token(&a.locale, "._-@")
+        || !valid_hostname(&a.hostname)
+        || !valid_username(&a.username)
+    {
+        return Err(
+            "unsafe Kickstart value in disk, image, timezone, locale, hostname, or username".into(),
+        );
+    }
+    let mut keys = Vec::new();
+    for key in &a.ssh_authorized_keys {
+        let blob = key.split_ascii_whitespace().nth(1).unwrap_or_default();
+        let unpadded = blob.trim_end_matches('=');
+        let blob_shape = !unpadded.is_empty()
+            && blob.len() - unpadded.len() <= 2
+            && unpadded
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'));
+        if !(blob_shape || example && blob == "AAAA...REPLACE-ME") {
+            return Err("Kickstart requires an OpenSSH public key with base64 key data".into());
+        }
+        if key.contains(['"', '\\']) || key.contains("@@") || key.chars().any(char::is_control) {
+            return Err("unsafe characters in Kickstart SSH key".into());
+        }
+        keys.push(format!("sshkey --username={} \"{key}\"", a.username));
+    }
+
+    let mut output = include_str!("../../../installer/oxidation.ks.in").to_string();
+    for (name, value) in [
+        ("IMAGE", a.image.as_str()),
+        ("HOSTNAME", &a.hostname),
+        ("TIMEZONE", &a.timezone),
+        ("LOCALE", &a.locale),
+        ("DISK", disk),
+        ("USERNAME", &a.username),
+        ("EFI_SIZE", &a.efi_size_mib.to_string()),
+        ("BOOT_SIZE", &a.boot_size_mib.to_string()),
+        ("SSH_KEYS", &keys.join("\n")),
+    ] {
+        output = output.replace(&format!("@@{name}@@"), value);
+    }
+    Ok(output)
+}
+
+fn kickstart(args: &[String]) -> (String, u8) {
+    let (text, example) = match args {
+        [flag] if flag == "--kickstart" => (EXAMPLE.to_string(), true),
+        [first, second, third] => {
+            let path = match (first.as_str(), second.as_str(), third.as_str()) {
+                ("--kickstart", "--answer-file", path) | ("--answer-file", path, "--kickstart")
+                    if !path.starts_with("--") =>
+                {
+                    path
+                }
+                _ => {
+                    return (
+                        "usage: oxidation-installer --kickstart [--answer-file FILE]".into(),
+                        2,
+                    )
+                }
+            };
+            match std::fs::read_to_string(path) {
+                Ok(text) => (text, false),
+                Err(e) => return (format!("error: cannot read {path}: {e}"), 1),
+            }
+        }
+        _ => {
+            return (
+                "usage: oxidation-installer --kickstart [--answer-file FILE]".into(),
+                2,
+            )
+        }
+    };
+    let result = parse_answer_file(&text)
+        .and_then(|map| answers_from(&map).map_err(|errors| errors.join("\n")))
+        .and_then(|answers| render_kickstart(&answers, example));
+    match result {
+        Ok(output) if example => (
+            format!("# WARNING: EXAMPLE ONLY. Replace the sample SSH key and verify disk and image.\n{output}"),
+            0,
+        ),
+        Ok(output) => (output, 0),
+        Err(error) => (format!("error: {error}"), 2),
+    }
+}
+
 const USAGE: &str = "\
 oxidation-installer - answer-file driven, dry-run-first
 
 USAGE:
   oxidation-installer --check
+  oxidation-installer --kickstart [--answer-file FILE]
   oxidation-installer --print-example
   oxidation-installer --answer-file FILE [--dry-run | --validate-only]
   oxidation-installer --interactive [--output FILE]
@@ -931,6 +1038,9 @@ fn run(args: &[String]) -> (String, u8) {
     };
     if has("--help") || has("-h") {
         return (USAGE.into(), 0);
+    }
+    if has("--kickstart") {
+        return kickstart(args);
     }
     if has("--check") {
         return (check(), 0);
@@ -1033,6 +1143,49 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kickstart_renders_with_locked_passwords_and_all_keys() {
+        let mut a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
+        assert!(render_kickstart(&a, false).is_err());
+        a.ssh_authorized_keys[0] = "ssh-ed25519 AAAA primary".into();
+        a.password_hash = Some("$6$secret".into());
+        a.ssh_authorized_keys.push("ssh-rsa AAAA second".into());
+        let rendered = render_kickstart(&a, false).unwrap();
+        assert!(rendered.contains("clearpart --all --initlabel --disklabel=gpt --drives=vda"));
+        assert!(rendered.contains("rootpw --lock"));
+        assert!(rendered.contains("user --name=admin --groups=wheel --lock"));
+        assert!(rendered.contains("ostreecontainer --url=ghcr.io/chrispan0/oxidation:0.1.0"));
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| line.starts_with("sshkey "))
+                .count(),
+            2
+        );
+        assert!(!rendered.contains("@@"));
+        assert!(!rendered.contains("$6$secret"));
+        assert!(kickstart(&["--kickstart".into()])
+            .0
+            .starts_with("# WARNING: EXAMPLE ONLY"));
+    }
+
+    #[test]
+    fn kickstart_rejects_injection_and_unsafe_install_settings() {
+        let mut a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
+        a.ssh_authorized_keys.push("ssh-rsa AAAA\n%post".into());
+        assert!(render_kickstart(&a, true).is_err());
+        a.ssh_authorized_keys.pop();
+        a.disk = "/dev/vda --all".into();
+        assert!(render_kickstart(&a, true).is_err());
+        a.disk = "/dev/vda".into();
+        a.wipe = false;
+        assert!(render_kickstart(&a, true).is_err());
+        a.wipe = true;
+        a.password_hash = Some("$6$secret".into());
+        a.ssh_authorized_keys.clear();
+        assert!(render_kickstart(&a, true).is_err());
+    }
 
     #[test]
     fn example_parses_but_placeholder_key_is_still_a_key_shape() {

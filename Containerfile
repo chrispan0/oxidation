@@ -8,11 +8,13 @@ RUN dnf install -y --setopt=install_weak_deps=False cargo rust gcc && dnf clean 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY installer/oxidation.ks.in ./installer/oxidation.ks.in
 RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxctl /out/usr/bin/oxctl && \
     install -Dm0755 target/release/oxpkg /out/usr/bin/oxpkg && \
     install -Dm0755 target/release/oxidation-agent /out/usr/libexec/oxidation-agent && \
     install -Dm0755 target/release/oxidation-installer /out/usr/libexec/oxidation-installer && \
+    install -Dm0755 target/release/oxidation-firstboot /out/usr/libexec/oxidation-firstboot && \
     install -Dm0755 target/release/oxidation-init /out/usr/libexec/oxidation-init
 
 # Self-built Rust tools missing from EL10/EPEL (see docs/rust-tools.md).
