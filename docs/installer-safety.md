@@ -153,18 +153,25 @@ In addition to the existing `[safety]` fields, the execution plan requires
 `backup_size_bytes` (a positive byte count), `backup_verified_at` (Unix
 seconds within the last 30 days, with up to 300 seconds of future clock
 skew), and `backup_restore_tested = true`. These fields record the operator's
-evidence. The dry run reads neither the backup contents nor the URI. An
-absolute backup file path yields a proposed checksum command and GPT
-capture beside the image. A backup URI yields gates for out-of-band checks
-and capture. Preflight checks UEFI, Secure Boot when requested, the required
+evidence. For a local backup file (absolute path or `file://` URI) the
+evidence is verified, not attested: the installer streams the file
+read-only and requires the exact recorded size and SHA-256, a canonical
+path off `/dev`, and no pre-existing GPT capture file beside it. Other
+URIs remain operator-attested behind out-of-band gates. An absolute
+backup file path yields a proposed checksum command and an
+identity-bound GPT capture beside the image; the capture is
+create-exclusive so a retry cannot overwrite the original GPT. Preflight checks UEFI, Secure Boot when requested, the required
 executables on PATH, and an image reference pinned to a SHA-256 digest.
 
 The validator allowlists programs and pins each program's argument shape
 (so a read-only tool cannot be turned destructive by flags, and `mkfs`
 can only target a planned partition), rejects control characters, shell
 metacharacters and `..` components in argument tokens, and confines any
-embedded `/dev/` path to the probed target and its first three partitions. Each destructive step has a
-re-probe gate immediately before it. A future executor would need to compare
+embedded `/dev/` path to the probed target and its first three partitions.
+Destructiveness is derived from the arguments, not trusted from a step
+flag, and the point of no return must be the first filesystem format.
+Rollback steps carry a machine-readable failure condition, never just
+prose. Each destructive step has a re-probe gate immediately before it. A future executor would need to compare
 the disk and its usage against the expected state for that step, accounting
 for the partition changes and mounts introduced by the plan. It would also
 need device locking to address changes between the check and the write.
