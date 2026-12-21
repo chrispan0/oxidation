@@ -1,10 +1,23 @@
-# Oxidation kernel config fragment (apply on EL10 kernel source, see kernel/README.md)
+# Oxidation kernel config fragment.
+# Apply on a full EL10 (6.12-series) kernel source tree, NOT on the stock
+# AlmaLinux kernel: the shipped kernel is built without CONFIG_RUST, so no
+# fragment can add Rust support to it after the fact. See kernel/README.md.
+# Merge with scripts/kconfig/merge_config.sh, then `make LLVM=1 olddefconfig`
+# and verify every line below survived (olddefconfig silently drops options
+# whose dependencies are unmet).
 CONFIG_RUST=y
-CONFIG_RUST_DEBUG_ASSERTIONS=n
-CONFIG_RUST_OVERFLOW_CHECKS=n
+# CONFIG_RUST_DEBUG_ASSERTIONS is not set
+# CONFIG_RUST_OVERFLOW_CHECKS is not set
+# CONFIG_SAMPLE_RUST_MINIMAL depends on SAMPLES_RUST, which depends on
+# SAMPLES and RUST; all three must be present or the sample is dropped.
 CONFIG_SAMPLES=y
+CONFIG_SAMPLES_RUST=y
 CONFIG_SAMPLE_RUST_MINIMAL=m
-# Hardening/perf baseline
+# Stock AlmaLinux 10 config has CONFIG_MODVERSIONS=y. CONFIG_RUST requires
+# MODVERSIONS off or GENDWARFKSYMS on; keep MODVERSIONS and enable this
+# (needs pahole/dwarves at build time and DEBUG_INFO in the base config).
+CONFIG_GENDWARFKSYMS=y
+# Hardening baseline, matching the verified stock AlmaLinux 10.3 config.
 CONFIG_SECURITY_SELINUX=y
-CONFIG_SECURITY_SELINUX_DEVELOP=n
-CONFIG_LSM="lockdown,capability,landlock,yama,selinux,bpf"
+# CONFIG_SECURITY_SELINUX_DEVELOP is not set
+CONFIG_LSM="lockdown,yama,integrity,selinux,bpf,landlock"

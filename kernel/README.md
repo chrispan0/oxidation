@@ -1,5 +1,108 @@
-# Oxidation kernel track
-EL10 kernel + Rust subsystem. Build: install kernel-devel matching target,
-`make LLVM=1 rustavailable` to check rustc/bindgen, apply config.fragment,
-build modules with `make LLVM=1 M=kernel/oxidation-hello modules`.
-Full kernel rebuild is CI-only (disk/time); laptop does syntax/module checks.
+# Oxidation kernel track: Rust module prototype
+
+Status: **research + skeleton + CI prototype. No Rust kernel module has
+been built or loaded yet, and none can be against the stock AlmaLinux 10
+kernel.** Oxidation currently ships AlmaLinux's kernel unchanged; this
+track documents what a custom kernel build would require.
+
+## Verified blocker: stock AlmaLinux 10 kernel has no Rust support
+
+Checked 2026-12-21 inside the locally built `localhost/oxidation:dev`
+image, `/usr/lib/modules/6.12.0-264.28.1.el10_3.x86_64/config`:
+
+- No `CONFIG_RUST` line at all; `CONFIG_RUSTC_VERSION=0`,
+  `CONFIG_RUSTC_LLVM_VERSION=0`, `CONFIG_CLANG_VERSION=0`.
+- Built with GCC: `CONFIG_CC_VERSION_TEXT="gcc (GCC) 14.4.1 ... (Red Hat
+  14.4.1-5)"`.
+- `CONFIG_MODVERSIONS=y` with no `CONFIG_GENDWARFKSYMS`.
+- `CONFIG_MODULE_SIG=y`, `CONFIG_MODULE_SIG_ALL=y` (SHA512): even a
+  successfully built out-of-tree module would be refused at load time
+  unless signed with a key the kernel trusts.
+- `CONFIG_SAMPLES=y` but no Rust samples; no `kernel-devel` in the image.
+
+An out-of-tree Rust module needs a kernel tree built with
+`CONFIG_RUST=y`: the `kernel` crate's `.rmeta` artifacts, generated
+bindings, and Kbuild Rust rules come from that build, and the module
+must be compiled with the same rustc version as the kernel. Installing
+`kernel-devel` for the stock kernel therefore does not help. The only
+route is rebuilding the EL10 kernel (or an upstream 6.12 tree) with
+`config.fragment` applied, which also means owning kernel updates,
+signing, and Secure Boot enrollment for that kernel. That is a product
+decision, not a CI tweak, and it has not been made.
+
+## Toolchain for the 6.12 series
+
+Per the upstream Rust quick-start
+(https://docs.kernel.org/rust/quick-start.html) and
+`scripts/min-tool-version.sh` in the 6.12 tree:
+
+- rustc **1.78.0** (the minimum; the kernel uses unstable rustc
+  features, so a much newer rustc may or may not work - pin the exact
+  version with rustup rather than using a rolling distro toolset).
+- `rust-src` component for that exact rustc (the build cross-compiles
+  `core`).
+- bindgen **0.65.1**: `cargo install --locked --version 0.65.1 bindgen-cli`.
+- libclang + a full LLVM/Clang toolchain; build with `make LLVM=1`
+  (GCC + Rust is the less-supported path, and the stock kernel is
+  GCC-built, so this is another reason a rebuild diverges from Alma).
+- `make LLVM=1 rustavailable` in the kernel tree is the authoritative
+  check; it explains exactly which requirement is unmet.
+
+AlmaLinux 10's own Rust is a rolling AppStream toolset (1.84.1 at
+RHEL 10.0 per Red Hat's adopting guide,
+https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/plan-compilers_and_development_tools,
+and far newer since), and its CRB `bindgen-cli` is likewise newer than
+0.65.1. Neither is pinned to what 6.12 expects, so the prototype uses
+rustup + a pinned `bindgen-cli` instead of distro packages.
+
+## Config fragment
+
+`config.fragment` is applied to a full kernel source tree:
+
+```sh
+scripts/kconfig/merge_config.sh -m .config /path/to/config.fragment
+make LLVM=1 olddefconfig
+grep -E '^CONFIG_(RUST|SAMPLES_RUST|SAMPLE_RUST_MINIMAL|GENDWARFKSYMS)=' .config
+```
+
+The grep matters: `olddefconfig` silently drops options with unmet
+dependencies. Known traps, all handled in the fragment:
+
+- `CONFIG_SAMPLE_RUST_MINIMAL` needs `CONFIG_SAMPLES_RUST`, which needs
+  `CONFIG_SAMPLES` and `CONFIG_RUST`.
+- `CONFIG_RUST` conflicts with `CONFIG_MODVERSIONS=y` (stock Alma)
+  unless `CONFIG_GENDWARFKSYMS=y`; that in turn needs `pahole`
+  (dwarves) and `DEBUG_INFO` in the base config - verify it survived
+  `olddefconfig` on the real EL10 config, which is not yet done.
+- The `CONFIG_LSM` line matches the verified stock order
+  (`lockdown,yama,integrity,selinux,bpf,landlock`); an earlier draft
+  dropped `integrity` and reordered the list.
+
+## What CI does (`.github/workflows/kernel.yml`)
+
+- On pushes/PRs touching `kernel/**`: cheap syntax gate only -
+  `scripts/kernel-rust-check.sh` validates the fragment, the Kbuild
+  file, and `rustfmt` formatting of the module. No kernel download.
+- Manual `workflow_dispatch` with `prototype=true`: downloads the
+  upstream `linux-6.12.tar.xz` from kernel.org (~140 MB, SHA256
+  verified against the published `sha256sums.asc`), installs the
+  pinned toolchain above, runs `rustavailable`, applies the fragment
+  to `defconfig`, and attempts `modules_prepare` plus an out-of-tree
+  build of `oxidation-hello`. With `full_build=true` it builds the
+  whole kernel first (the only way the `kernel` crate artifacts the
+  module links against exist) and then requires the module build to
+  pass. The prototype job has not been run yet; treat its first run
+  as the experiment, not as a gate.
+
+Note the prototype uses upstream 6.12 + `defconfig`, not the EL10
+kernel source + Alma config. It proves the toolchain and module shape;
+it does not prove an EL10 rebuild, module signing, or bootability.
+
+## Local check
+
+```sh
+scripts/kernel-rust-check.sh            # syntax/fragment gate
+KDIR=/path/to/built/kernel-tree scripts/kernel-rust-check.sh
+                                        # also rustavailable + module build;
+                                        # exits 3 if KDIR lacks CONFIG_RUST=y
+```
