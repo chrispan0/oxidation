@@ -2,39 +2,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-use super::{parse_port_number, validate_name, CliOutput, Runner};
-
-struct Listing<'a> {
-    services: BTreeSet<&'a str>,
-    ports: BTreeSet<&'a str>,
-    rich_rules: Vec<&'a str>,
-}
-
-fn parse_listing(output: &str) -> Result<Listing<'_>, String> {
-    let mut services = None;
-    let mut ports = None;
-    let mut rich_rules = Vec::new();
-    let mut in_rich_rules = false;
-    for line in output.lines().map(str::trim) {
-        if in_rich_rules && line.starts_with("rule ") {
-            rich_rules.push(line);
-            continue;
-        }
-        if let Some((field, value)) = line.split_once(':') {
-            in_rich_rules = field == "rich rules";
-            match field {
-                "services" => services = Some(value.split_whitespace().collect()),
-                "ports" => ports = Some(value.split_whitespace().collect()),
-                _ => {}
-            }
-        }
-    }
-    Ok(Listing {
-        services: services.ok_or("missing services field in --list-all output")?,
-        ports: ports.ok_or("missing ports field in --list-all output")?,
-        rich_rules,
-    })
-}
+use super::listing::{parse_listing, query, resolve_zone, Listing};
+use super::{parse_port_number, CliOutput, Runner};
 
 struct Diff<'a> {
     only_runtime: Vec<&'a str>,
@@ -127,38 +96,12 @@ fn risks(listing: &Listing<'_>) -> Vec<String> {
     risks
 }
 
-fn query(runner: &impl Runner, args: &[String], warnings: &mut Vec<u8>) -> Result<String, String> {
-    let output = runner.run(args)?;
-    if !output.success {
-        let status = match output.code {
-            Some(code) => format!("exited with code {code}"),
-            None => "terminated without an exit code".to_owned(),
-        };
-        let mut error = format!("firewall-cmd {status}");
-        for bytes in [&output.stderr, &output.stdout] {
-            let text = String::from_utf8_lossy(bytes);
-            if !text.trim().is_empty() {
-                write!(error, ": {}", text.trim()).unwrap();
-            }
-        }
-        return Err(error);
-    }
-    warnings.extend(output.stderr);
-    String::from_utf8(output.stdout)
-        .map_err(|err| format!("firewall-cmd returned invalid UTF-8: {err}"))
-}
-
 fn report(
     zone: Option<String>,
     runner: &impl Runner,
     warnings: &mut Vec<u8>,
 ) -> Result<(String, bool), String> {
-    let zone = match zone {
-        Some(zone) => zone,
-        None => query(runner, &["--get-default-zone".into()], warnings)
-            .and_then(|output| validate_name("zone", output.trim()))
-            .map_err(|err| format!("default zone: {err}"))?,
-    };
+    let zone = resolve_zone(zone, runner, warnings)?;
     let zone_arg = format!("--zone={zone}");
     let runtime = query(runner, &[zone_arg.clone(), "--list-all".into()], warnings)
         .map_err(|err| format!("runtime zone {zone}: {err}"))?;
