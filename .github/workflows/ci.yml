@@ -25,20 +25,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      # fmt/clippy are advisory for now: the stub crates predate the gate
-      # and are not rustfmt/clippy clean yet. Drop continue-on-error (and
-      # this note) after a one-time `cargo fmt --all` + clippy cleanup in
-      # crates/. Build, test, and smoke below are hard gates.
-      - name: cargo fmt --check (advisory)
-        continue-on-error: true
-        run: |
-          cargo fmt --all -- --check || \
-            echo "::warning::cargo fmt --check failed (advisory until crates are formatted)"
-      - name: cargo clippy (advisory)
-        continue-on-error: true
-        run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings || \
-            echo "::warning::cargo clippy -D warnings failed (advisory until crates are cleaned up)"
+      # Strict gates: crates are rustfmt/clippy clean; fmt or clippy
+      # regressions fail CI (workspace lints also deny unsafe_code and
+      # clippy::all locally).
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo build
         run: cargo build --workspace --locked
       - name: cargo test
