@@ -81,13 +81,59 @@ the old selinux-policy-devel transaction).
   is 106 MB of the base). This only becomes an image-size lever if
   the published image is rechunked/squashed (see below).
 
-## Next lever if size matters more
+## Rechunked publish prep (landed as dry-run tooling, not yet published)
 
-Publish a rechunked OCI image (`rpm-ostree compose build-chunked-oci`
-or `bootc container rechunk` in the publish workflow). Rechunking
-rebuilds layers from the final filesystem, so dead copies (base
-initramfs, old rpmdb/policy store) disappear and layer boundaries
-follow packages, which also improves bootc update deltas. It changes
-the publish pipeline and needs its own test pass (signing, SBOM,
-update from a non-rechunked deployment), so it was not folded into
-this trim.
+`scripts/rechunk-image.sh` is the publish-prep step for a rechunked
+OCI image. It is deliberately not a publish path:
+
+- **Dry run by default.** It audits the local image layers
+  (`podman image inspect` size/arch/`containers.bootc` label/layer
+  count, plus the largest `podman history` layers), prints the exact
+  planned command, and prints the savings estimate below. It changes
+  nothing.
+- **`--apply` is local only.** Source and output must be
+  `localhost/...` tag refs (defaults `localhost/oxidation:dev` ->
+  `localhost/oxidation:rechunked`, `--max-layers 128`); registry and
+  digest refs, `--push`/`--publish`/`--sign` flags, and publish
+  environment variables are refused. The script contains no registry
+  push, signing, or attestation step at all.
+- **Tool:** `rpm-ostree compose build-chunked-oci --bootc
+  --format-version=2`, which rebuilds layers from the final
+  filesystem grouped by RPM package, so unchanged packages keep
+  byte-identical layer digests across releases and bootc clients skip
+  them. `--apply` needs `rpm-ostree` on the host and exits 3 with a
+  plain blocker when it is missing; an in-image privileged route is
+  not implemented because it is unverified for this image.
+- **After a local rechunk** the script re-audits the output, checks
+  `containers.bootc=1`, and runs `bootc container lint` plus the
+  `oxctl status` smoke in the rechunked image.
+
+Estimated savings (estimate, not measured; no rechunked Oxidation
+image has been built or published yet):
+
+| Case | Today | Rechunked (est.) |
+|---|---|---|
+| Full image, uncompressed | 1.92 GB | ~1.77-1.83 GB (dead base initramfs/rpmdb ~43 MB/SELinux store ~16 MB copies disappear; ~90-150 MB, 5-8%) |
+| Config/Rust-only update | ~25-335 MB layer re-download | changed chunks only, likely single-digit to tens of MB |
+| Kernel bump | base/dnf layers, up to ~1.9 GB | roughly kernel+initramfs chunks, ~100-200 MB |
+| First rechunked publish | n/a | full download for existing deployments (no shared layer digests with the plain build) |
+
+Wire savings will be smaller than uncompressed savings (the initramfs
+is already compressed; the rpmdb compresses well). The update-delta
+win is the reason to do this, not the full-image trim.
+
+Blockers before `publish.yml` may ship a rechunked image, in order:
+
+1. Run `--apply` on a host with `rpm-ostree` (or in CI) and record
+   the measured size/layer audit here, replacing the estimate.
+2. Prove content identity: `rpm -qa` diff empty between plain and
+   rechunked images, overlay configs and SELinux module intact,
+   `bootc container lint` passing in the rechunked image.
+3. Wire rechunking into `publish.yml` **before** SBOM generation, so
+   the SBOM, cosign signature, and provenance attestation all bind to
+   the rechunked digest, never the plain build. Keep the existing
+   dry-run/publish gating exactly as it is.
+4. Test `bootc upgrade` from a non-rechunked deployment to the
+   rechunked image (and rollback), plus the arm64 image, before any
+   `v*` tag. Tune `--max-layers` from the measured layer audit
+   rather than guessing.
