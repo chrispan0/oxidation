@@ -86,6 +86,9 @@ OXIDATION_WEB_ADDR=127.0.0.1:8080 oxidation-web
 | `GET /api/services/<unit>` | Fixed systemd properties for a single service, including state, PID, and fragment path. |
 | `GET /api/logs` | Journal lines with a truncation flag, capped at 256 KiB of source text. `lines` defaults to 100 and integers are clamped to 1–500. Optional `unit` selects one service. Optional `priority` accepts 0–7 or `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info`, or `debug`. |
 | `GET /api/update` | bootc presence, OSTree boot marker, booted/staged/rollback images when reported, and bounded `bootc status` output. |
+| `GET /api/deployments` | On-demand booted/staged/rollback image references (`bootc_booted` plus refs; `available: false` off image-mode hosts). |
+| `GET /api/storage` | On-demand mounts from `/proc/mounts` (pseudo-filesystems filtered) with `df -hP` size/used/avail/use-percent when a row matches, else `null` usage fields. |
+| `GET /api/net` | On-demand interfaces with operstate, MAC, MTU, speed, loopback flag, and rx/tx byte/packet counters when readable, else `null` fields. |
 | `GET /api/update/check` | Explicit `bootc upgrade --check`. The check may contact a registry and stages nothing. It times out after 60 seconds. A process-wide cache shares successful and failed results for 60 seconds, with `checked_at_unix`, `cached`, and a nullable `update_available`. |
 | `GET /api/health` | Failed-unit, available-memory, load-per-CPU, and bootc checks, with raw memory/load figures. The overall level is the worst known result. Memory warns below 15% and fails below 5%. Load warns above 1× CPU count and fails above 2×. |
 | `GET /healthz` | HTTP liveness, returning `ok`. |
@@ -114,7 +117,9 @@ host on a development machine or container.
 The dashboard supports bearer-token authentication
 (`--token-file`, `$OXIDATION_WEB_TOKEN_FILE`, `$OXIDATION_WEB_TOKEN`,
 or the systemd credential `oxidation-web-token`); browsers sign in
-through a login page that sets an HttpOnly cookie, and `/healthz`
+through a login page that sets an HttpOnly, `SameSite=Strict`
+session cookie (signed, server-enforced 24-hour expiry, never the
+token itself), and `/healthz`
 stays open. Without a token the server refuses non-loopback binds.
 It does not terminate TLS: keep it on loopback and use SSH
 forwarding (`ssh -L 9091:127.0.0.1:9091 <host>`) or a TLS reverse

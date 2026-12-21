@@ -45,15 +45,28 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9091/api/status
 ```
 
 Browsers get a login page at `/` (401, no host data). It POSTs the
-typed token to `/api/login` as a bearer header — never in a URL, so
-it stays out of history and proxy logs — and the server sets an
-HttpOnly, `SameSite=Strict`, 24-hour cookie carrying the same
-secret. `POST /api/logout` (also token-gated) clears it. Login/logout are POSTs; the only other POSTs are the opt-in
-mutation routes, disabled by default and separately gated
-([web-ui-mutations.md](web-ui-mutations.md)). The dashboard is
-read-only until an operator enables them. A request
-presenting more than one credential (for example both a header and
-the cookie) is rejected as ambiguous.
+typed token to `/api/login` as a bearer credential, never in a URL,
+so it stays out of history and proxy logs, and the server sets an
+HttpOnly, `SameSite=Strict` session cookie:
+`v1.<expiry-unix>.<HMAC-SHA256>`, keyed by the token, expiring
+24 hours after login. The cookie never carries the token itself,
+and the server enforces the signed expiry even if a client keeps
+the cookie past `Max-Age`, so a leaked cookie is a credential for
+at most 24 hours, not a permanent bearer token. Only the token
+mints a session: a session cookie alone cannot log in or extend
+itself. Re-login ignores any stale cookie the browser also sends,
+so rotating the token cannot lock the operator out of signing in
+again. `POST /api/logout` (credential-gated) clears the browser
+cookie; sessions are stateless, so a copied session value remains
+valid until its expiry or a token rotation. Rotate the token to
+revoke immediately. Login/logout are POSTs; the only other POSTs
+are the opt-in mutation routes, disabled by default and separately
+gated ([web-ui-mutations.md](web-ui-mutations.md)). The dashboard
+is read-only until an operator enables them. Outside login, a
+request presenting more than one credential (for example both a
+header and the cookie) is rejected as ambiguous. Cookies issued
+by older versions carried the raw token and are no longer
+accepted; sign in again to get a session cookie.
 
 Without a token the server **refuses non-loopback binds** instead of
 warning. The escape hatch `--allow-unauthenticated-nonloopback`
@@ -64,8 +77,8 @@ it prints a loud warning and should not be used on a LAN.
 Token auth is a single shared secret, not per-user accounts: anyone
 with the token sees host, service, journal, update, and storage data.
 Rotate by replacing the file/credential and restarting the service;
-existing cookies stop working immediately because the cookie carries
-the old secret. Per-user auth, if ever needed, belongs in the proxy
+existing session cookies stop working immediately because their
+HMAC key is the old token. Per-user auth, if ever needed, belongs in the proxy
 (OIDC/basic auth) or a future design, not in this crate.
 
 The Storage panel loads on demand from the read-only `GET /api/storage`

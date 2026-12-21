@@ -55,7 +55,8 @@ MUTATIONS (disabled by default; see docs/web-ui-mutations.md):
 
   With a token, clients send Authorization: Bearer <token> (or
   X-Oxidation-Token); browsers get a login page that sets an HttpOnly
-  cookie. /healthz stays open. Without a token, non-loopback binds
+  session cookie with a server-enforced 24-hour expiry. /healthz
+  stays open. Without a token, non-loopback binds
   are refused. The token is never logged.
 
 ROUTES:
@@ -68,9 +69,11 @@ ROUTES:
   GET  /api/update              bootc deployment status
   GET  /api/deployments         on-demand bootc image references
   GET  /api/storage             on-demand mounts and available disk usage
+  GET  /api/net                 on-demand interfaces and counters
   GET  /api/update/check        cached registry check (stages nothing)
   GET  /api/mutations           mutation policy state and allowlist
-  POST /api/login               with the token: sets the login cookie
+  POST /api/login               with the token as bearer: sets a signed
+                                24-hour session cookie (never the token)
   POST /api/logout              with the token: clears the login cookie
   POST /api/services/UNIT/ACTION
                                 ACTION=start|stop|restart; mutations
