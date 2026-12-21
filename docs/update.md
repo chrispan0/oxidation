@@ -9,7 +9,7 @@ Staged-reboot window policy, shared by `oxidation-agent` (reports) and
 The `oxidation-update` binary is read-only. It never reboots: `status`
 calls `evaluate` and does not call `act`.
 
-    oxidation-update check-config [--config PATH]
+    oxidation-update check-config [--config PATH] [--json]
     oxidation-update status [--config PATH] [--json]
     oxidation-update --help | --version
 
@@ -21,11 +21,16 @@ Parses and validates the file (strict: unknown keys and bad values are
 errors) and prints the effective settings: `auto_reboot`, `window`,
 `defer_until_file`, `max_defer_hours`, `require_healthy`.
 
+With `--json`, stdout contains one JSON object with those settings plus
+`config` (the path), `config_source` (`file` or `missing (defaults)`),
+and `valid` (always `true` on success). The window uses the same
+description as the text output. An unset `defer_until_file` is `null`.
+
 * Valid: exit 0.
-* Invalid or unreadable: reason on stderr, exit 2.
-* Missing file: exit 0, reported as `[missing (defaults)]` with
-  `auto_reboot: false`. This matches `Config::load`, which treats only
-  "not found" as defaults; any other read error is exit 2.
+* Invalid or unreadable: reason on stderr, empty stdout, exit 2 in either format.
+* Missing file: exit 0, reported as `missing (defaults)` with
+  `auto_reboot` set to false. This matches `Config::load`, which treats only
+  "not found" as defaults.
 
 ### status
 
