@@ -53,7 +53,45 @@ tags, provenance referrer), never inside the image index.
   unless the repo is `chrispan0/oxidation` and the event is a tag push
   or an explicit `dry_run=false` dispatch.
 
-## Credentials and permissions
+## Dry-run dispatch readiness (checked 2026-12-21)
+
+Verified locally, workflow not dispatched by an agent (dispatch is a
+human/parent action in the Actions UI):
+
+- `dry_run` is a boolean dispatch input defaulting to `true`.
+  The mode step publishes only on a `v*` tag push or a dispatch whose
+  `dry_run` value is exactly the string `false` (the unchecked
+  checkbox). Simulated against the verbatim mode-step shell:
+  `true`, `False`, `FALSE`, empty, and `0` all stay dry; a fork repo
+  or a pull-request event forces dry even with `false`.
+- All six registry/signing steps (GHCR login, push, cosign sign,
+  SBOM attest, provenance, verify) are gated on
+  `steps.mode.outputs.publish == 'true'`.
+- The builder-stage `include_str!` gap that would have failed the
+  workflow build is fixed (`af55eb4` copies
+  `installer/gui/index.html`). Audited every `include_str!` /
+  `include_bytes!` in the workspace: the only paths outside `crates/`
+  are that file and `installer/oxidation.ks.in`, and both are now
+  `COPY`ed in the `Containerfile`; everything else is under `crates/`
+  and covered by `COPY crates`.
+- The same build the workflow runs was proven locally on
+  2026-12-21 from `main` `917c330`: rootless
+  `podman build -t localhost/oxidation:dev` succeeded,
+  `containers.bootc=1`, `bootc container lint` 14 checks passed,
+  `oxctl status` / `oxpkg list` / os-release smokes green. That
+  fresh `:dev` is also the image staged for the qcow2 rerun in
+  `docs/build.md`.
+- `scripts/sbom.sh` and the optional rechunk dry-run scripts exist
+  and are executable; `rechunk_dry_run` defaults to `false` and only
+  audits, never retags the publish image.
+
+To dispatch the dry run: Actions -> "Publish image (GHCR, cosign,
+SBOM)" -> Run workflow on `main`, leave `dry_run` checked. Expected
+result: green run, summary headed "Dry run (nothing pushed or
+signed)", SBOM artifact `oxidation-sbom-<sha>` uploaded, no GHCR
+package created. Anything else means stop and read the mode-step log
+line (`Mode: publish=...`) before re-running.
+
 
 No stored secrets. The job requests exactly:
 
