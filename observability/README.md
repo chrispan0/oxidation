@@ -1,10 +1,17 @@
 # Observability: Prometheus + Grafana for oxidation-agent
 
-`oxidation-agent` serves Prometheus text-format metrics at
-`GET http://127.0.0.1:9109/metrics` (bind override: `OX_AGENT_ADDR`) and
-JSON health at `/healthz`. This directory ships a scrape config, alert
-rules, and a Grafana dashboard for exactly the metrics the agent emits
-today. Nothing here invents a metric the agent does not produce.
+`oxidation-agent` serves HTTP on `127.0.0.1:9109` by default.
+`OX_AGENT_ADDR` overrides the bind address.
+
+| Endpoint | Response |
+|---|---|
+| `/healthz` | JSON liveness and host details. Returns HTTP 200 even when systemd is unreachable or units have failed. The legacy `failed_units` field falls back to zero when the probe fails. |
+| `/readyz` | JSON readiness. Returns HTTP 200 with `{"ready":true}` when systemd responds and there are zero failed units. Returns HTTP 503 with `ready: false` and reason `systemctl_unavailable` or `failed_units` otherwise. The latter includes the failed-unit count. |
+| `/metrics` | Prometheus text format 0.0.4 with HELP and TYPE metadata for each gauge. |
+
+All endpoints accept GET and HEAD. HEAD sends only headers. Other
+methods receive HTTP 405 with `Allow: GET, HEAD`, and unknown paths
+receive HTTP 404 for GET or HEAD.
 
 ## Files
 
@@ -21,8 +28,12 @@ oxidation_uptime_seconds 123456.7
 oxidation_load1 0.42
 oxidation_memory_total_bytes 17179869184
 oxidation_memory_available_bytes 8589934592
+oxidation_memory_used_percent 50
+oxidation_disk_root_used_percent 35
+oxidation_failed_units 0
 oxidation_selinux_enforcing 1
 oxidation_staged_reboot_decision{state="disabled"} 1
+oxidation_agent_build_info{version="0.1.0"} 1
 ```
 
 | Metric | Meaning |
@@ -31,13 +42,13 @@ oxidation_staged_reboot_decision{state="disabled"} 1
 | `oxidation_load1` | 1-minute load average (`/proc/loadavg`). No CPU-count metric exists; read against the host core count. |
 | `oxidation_memory_total_bytes` | `MemTotal` from `/proc/meminfo`, in bytes. |
 | `oxidation_memory_available_bytes` | `MemAvailable` from `/proc/meminfo`, in bytes: usable without swapping, not free memory. |
+| `oxidation_memory_used_percent` | Percentage of total memory in use, derived from `MemTotal` and `MemAvailable`. Reports `NaN` if either reading is unavailable. |
+| `oxidation_disk_root_used_percent` | Root filesystem capacity used from `df -P /`. Reports `NaN` if the probe fails or times out. |
+| `oxidation_failed_units` | Count of failed systemd units. Reports `NaN` if systemd cannot be queried. |
 | `oxidation_selinux_enforcing` | `1` when `/sys/fs/selinux/enforce` reads `1`, else `0`. |
 | `oxidation_staged_reboot_decision{state}` | Always `1`; the `state` label is one of `reboot`, `defer`, `disabled`, `no-staged`, `unhealthy`. The agent reports the decision only; it never reboots. |
+| `oxidation_agent_build_info{version}` | Value `1` with the agent's Cargo package version as a label. |
 | `up{job="oxidation-agent"}` | Prometheus synthetic scrape-health series. |
-
-Not emitted yet, so not charted or alerted on: CPU count/utilisation,
-disk, network, failed-unit count (that is in `/healthz` JSON only),
-temperatures. Add panels only when the agent grows the metric.
 
 ## Prometheus
 

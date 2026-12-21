@@ -34,7 +34,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "Metrics from `oxidation-agent` on `:9109/metrics` (Prometheus text format). Only metrics the agent actually emits are charted: uptime, 1-minute load, memory total/available, SELinux enforcing, and the staged-reboot decision. There is no CPU-count, disk, network, or per-unit metric yet, so load is shown raw and must be read against the host's core count."
+        "content": "The dashboard charts uptime, raw 1-minute load, total and available memory, SELinux enforcement, and the staged-reboot decision from `oxidation-agent` on `:9109/metrics`. Read the raw load against the host's core count."
       }
     },
     {
