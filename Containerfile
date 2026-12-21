@@ -38,6 +38,24 @@ RUN dnf install -y epel-release && dnf install -y --setopt=install_weak_deps=Fal
 COPY --from=builder /out/ /
 COPY rootfs/ /
 
+# Plymouth boot splash + SELinux policy module (docs/boot-splash.md, selinux/).
+# Theme files arrive via rootfs/ above; selinux-policy-devel is build-only
+# and removed again so the shipped image carries just the compiled module.
+COPY selinux/ /tmp/oxidation-selinux/
+RUN dnf install -y --setopt=install_weak_deps=False \
+      plymouth plymouth-plugin-script policycoreutils-python-utils selinux-policy-devel \
+    && plymouth-set-default-theme oxidation \
+    && make -C /tmp/oxidation-selinux \
+    && semodule -i /tmp/oxidation-selinux/oxidation.pp \
+    && semanage port -a -t oxidation_agent_port_t -p tcp 9109 \
+    && mkdir -p /usr/lib/bootc/kargs.d \
+    && printf 'kargs = ["rhgb", "quiet"]\n' > /usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml \
+    && kver="$(basename /usr/lib/modules/*)" \
+    && dracut --force --no-hostonly --reproducible "/usr/lib/modules/${kver}/initramfs.img" "${kver}" \
+    && dnf remove -y selinux-policy-devel \
+    && dnf clean all \
+    && rm -rf /tmp/oxidation-selinux /var/cache/* /var/log/* /var/lib/selinux /var/lib/plymouth /var/spool/plymouth
+
 # Identity: keep Alma repos/compat, present as Oxidation
 RUN sed -i \
       -e 's/^NAME=.*/NAME="Oxidation OS"/' \
