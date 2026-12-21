@@ -8,7 +8,8 @@ use crate::{
     order::start_order,
     orphans::{reap_adopted_zombies, scan_adopted_zombies, OrphanEvent, OrphanRegistry},
     signals::{
-        forwarded_signal, signal_child, RustixSender, Signal, StopAction, StopPhase, StopPolicy,
+        forwarded_signal, process_group_exists, signal_child_group, signal_process_group,
+        RustixSender, Signal, StopAction, StopPhase, StopPolicy,
     },
     socket_activation::{bind_listener, configure_child, configure_child_fd3, unlink_stale_socket},
     spec::ServiceSpec,
@@ -16,7 +17,7 @@ use crate::{
 use std::{
     collections::HashSet,
     fs, io,
-    os::unix::net::UnixListener,
+    os::unix::{net::UnixListener, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     thread,
@@ -120,6 +121,10 @@ impl Service {
             }
         }
 
+        // Each service leads its own process group (pgid == pid, also
+        // across the activation launcher's exec), so forwarding, stop,
+        // and watchdog signals reach descendants that stay in the group.
+        command.process_group(0);
         let notify = if let Some(directory) = runtime_dir {
             fs::create_dir_all(directory)?;
             let path = directory.join(format!("{}.notify.sock", self.spec.name));
@@ -323,7 +328,7 @@ impl Supervisor {
                             .watchdog
                             .is_some_and(|timeout| service.state.watchdog_expired(now, timeout))
                         {
-                            match child.kill() {
+                            match signal_child_group(child, &self.sender, Signal::Kill) {
                                 Ok(()) => {
                                     service.notify = None;
                                     service.state = NotifyState::default();
@@ -417,8 +422,9 @@ impl Supervisor {
         events
     }
 
-    /// Forward a signal caught by the supervisor to every running direct
-    /// child, per `signals::forwarded_signal` (SIGKILL/SIGCHLD never
+    /// Forward a signal caught by the supervisor to every running
+    /// service's process group, per `signals::forwarded_signal`
+    /// (SIGKILL/SIGCHLD never
     /// forward). Termination signals are the caller's cue to then run
     /// `stop_all`; forwarding alone does not change restart policy.
     pub fn forward_signal(&mut self, received: Signal) -> Vec<SupervisorEvent> {
@@ -428,7 +434,7 @@ impl Supervisor {
         };
         for service in &mut self.services {
             if let Some(child) = &mut service.child {
-                match signal_child(child, &self.sender, signal) {
+                match signal_child_group(child, &self.sender, signal) {
                     Ok(()) => events.push(SupervisorEvent::SignalForwarded {
                         name: service.spec.name.clone(),
                         signal,
@@ -457,8 +463,10 @@ impl Supervisor {
     }
 
     /// Graceful stop, reverse order: send the stop signal (SIGTERM by
-    /// default, via rustix `kill(2)`; see `signals`), poll
-    /// through the grace period, then escalate to SIGKILL. A failed signal
+    /// default, to the service's process group via rustix; see
+    /// `signals`), poll through the grace period, then escalate to
+    /// SIGKILL for the group, including members left after the leader
+    /// exits. A failed signal
     /// send (e.g. no `kill` command) escalates immediately rather than
     /// waiting out the grace period. Signals delivered to the supervisor
     /// itself are caught via `signals::SignalCatcher` and forwarded with
@@ -469,13 +477,15 @@ impl Supervisor {
         for service in self.services.iter_mut().rev() {
             service.next_restart = None;
             if let Some(child) = &mut service.child {
+                let pid = child.id();
+                let mut escalated = false;
                 let alive = matches!(child.try_wait(), Ok(None) | Err(_));
                 if alive {
                     let (phase, action) =
                         service.stop_phase.begin(self.stop_policy, Instant::now());
                     service.stop_phase = phase;
                     if let StopAction::SendSignal(signal) = action {
-                        match signal_child(child, &self.sender, signal) {
+                        match signal_child_group(child, &self.sender, signal) {
                             Ok(()) => events.push(SupervisorEvent::SignalForwarded {
                                 name: service.spec.name.clone(),
                                 signal,
@@ -503,10 +513,13 @@ impl Supervisor {
                                 let (phase, action) = service.stop_phase.tick(Instant::now(), true);
                                 service.stop_phase = phase;
                                 if action == StopAction::SendKill {
+                                    escalated = true;
                                     events.push(SupervisorEvent::StopEscalated {
                                         name: service.spec.name.clone(),
                                     });
-                                    if let Err(error) = child.kill() {
+                                    if let Err(error) =
+                                        signal_child_group(child, &self.sender, Signal::Kill)
+                                    {
                                         let _ = self.journal.log(
                                             4,
                                             "oxidation-init",
@@ -528,6 +541,23 @@ impl Supervisor {
                                 break;
                             }
                         }
+                    }
+                }
+                // Leader reaped; descendants that ignored the stop
+                // signal may still hold the group. Kill the remainder
+                // so stop means the whole group, not just the leader.
+                if process_group_exists(pid) {
+                    if !escalated {
+                        events.push(SupervisorEvent::StopEscalated {
+                            name: service.spec.name.clone(),
+                        });
+                    }
+                    if let Err(error) = signal_process_group(pid, Signal::Kill) {
+                        service.log(
+                            &self.journal,
+                            4,
+                            &format!("process-group cleanup kill failed: {error}"),
+                        );
                     }
                 }
                 service.stop_phase = StopPhase::Stopped;

@@ -2,14 +2,19 @@
 //!
 //! No `unsafe` in this crate (workspace `unsafe_code = "deny"`, no
 //! exceptions): catching uses `signal-hook`'s iterator API (self-pipe
-//! internally) and sending uses `rustix::process::kill_process`. The
-//! external-`kill`-command sender remains as a fallback. Systemd remains
-//! PID 1 in the shipped image until parity gates pass; this is the
-//! supervisor-side implementation those gates test.
+//! internally) and sending uses `rustix::process::kill_process` /
+//! `kill_process_group`. The external-`kill`-command sender remains as
+//! a fallback. Systemd remains PID 1 in the shipped image until parity
+//! gates pass; this is the supervisor-side implementation those gates
+//! test.
 //!
-//! Known gaps: no process-group targeting (children are not put in their
-//! own groups yet), and SIGCHLD is a coalesced wakeup hint only - reaping
-//! still polls, so a lost/coalesced SIGCHLD cannot lose an exit.
+//! Services spawn as process-group leaders (`CommandExt::process_group`,
+//! safe std API) and supervisor signals target the whole group, so
+//! descendants that stay in the group get TERM/KILL with their leader.
+//! Descendants that create their own group/session escape group
+//! signalling; cgroup membership is the authoritative containment and
+//! remains the parity gate. SIGCHLD is a coalesced wakeup hint only -
+//! reaping still polls, so a lost/coalesced SIGCHLD cannot lose an exit.
 
 use std::{
     io,
@@ -93,9 +98,11 @@ pub const fn forwarded_signal(received: Signal) -> Option<Signal> {
     }
 }
 
-/// Sends one signal to one direct-child PID.
+/// Sends one signal to one direct-child PID, or to a process group.
 pub trait SignalSender {
     fn send(&self, pid: u32, signal: Signal) -> io::Result<()>;
+    /// Sends `signal` to every process in group `pgid`.
+    fn send_group(&self, pgid: u32, signal: Signal) -> io::Result<()>;
 }
 
 /// Guard shared by every sender: refuse PID 0 (process group broadcast),
@@ -108,6 +115,28 @@ fn check_target(pid: u32) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Guard shared by every group sender: refuse group 0/1, our own PID
+/// (we would be signalling our own group as its leader), and our own
+/// process group however it is named. A service group is always led by
+/// the tracked child, never by the supervisor.
+fn check_group_target(pgid: u32) -> io::Result<()> {
+    let own_pgid = u32::try_from(rustix::process::getpgrp().as_raw_pid()).unwrap_or(0);
+    if pgid <= 1 || pgid == std::process::id() || pgid == own_pgid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal process group {pgid}"),
+        ));
+    }
+    Ok(())
+}
+
+fn rustix_pid(pid: u32) -> io::Result<rustix::process::Pid> {
+    i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"))
 }
 
 /// Std-only sender backed by the external `kill` command. SIGKILL still goes
@@ -126,12 +155,11 @@ impl Default for KillCommandSender {
     }
 }
 
-impl SignalSender for KillCommandSender {
-    fn send(&self, pid: u32, signal: Signal) -> io::Result<()> {
-        check_target(pid)?;
+impl KillCommandSender {
+    fn run_kill(&self, target: &str, signal: Signal) -> io::Result<()> {
         let status = Command::new(&self.program)
             .arg(format!("-{}", signal.number()))
-            .arg(pid.to_string())
+            .arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -140,10 +168,22 @@ impl SignalSender for KillCommandSender {
             Ok(())
         } else {
             Err(io::Error::other(format!(
-                "kill -{} {pid} exited with {status}",
+                "kill -{} {target} exited with {status}",
                 signal.number()
             )))
         }
+    }
+}
+
+impl SignalSender for KillCommandSender {
+    fn send(&self, pid: u32, signal: Signal) -> io::Result<()> {
+        check_target(pid)?;
+        self.run_kill(&pid.to_string(), signal)
+    }
+
+    fn send_group(&self, pgid: u32, signal: Signal) -> io::Result<()> {
+        check_group_target(pgid)?;
+        self.run_kill(&format!("-{pgid}"), signal)
     }
 }
 
@@ -169,12 +209,43 @@ pub struct RustixSender;
 impl SignalSender for RustixSender {
     fn send(&self, pid: u32, signal: Signal) -> io::Result<()> {
         check_target(pid)?;
-        let pid = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"))?;
-        rustix::process::kill_process(pid, signal.to_rustix()).map_err(io::Error::from)
+        rustix::process::kill_process(rustix_pid(pid)?, signal.to_rustix()).map_err(io::Error::from)
     }
+
+    fn send_group(&self, pgid: u32, signal: Signal) -> io::Result<()> {
+        check_group_target(pgid)?;
+        rustix::process::kill_process_group(rustix_pid(pgid)?, signal.to_rustix())
+            .map_err(io::Error::from)
+    }
+}
+
+/// Process group of `pid`, via rustix `getpgid`. `None` when the process
+/// is already gone or the id is out of range.
+pub fn process_group_of(pid: u32) -> Option<u32> {
+    let pgid = rustix::process::getpgid(Some(rustix_pid(pid).ok()?)).ok()?;
+    u32::try_from(pgid.as_raw_pid()).ok()
+}
+
+/// Whether any process remains in group `pgid` (`kill(-pgid, 0)` via
+/// rustix). Guarded groups (ours, 0, 1) report `false`: the supervisor
+/// never treats its own group as a service group. Note the inherent
+/// race: a group that empties and whose id is reused between this probe
+/// and a following signal could be mis-targeted; while members remain
+/// the id cannot be reused, and cgroup containment is the long-term fix.
+pub fn process_group_exists(pgid: u32) -> bool {
+    if check_group_target(pgid).is_err() {
+        return false;
+    }
+    match rustix_pid(pgid) {
+        Ok(pid) => rustix::process::test_kill_process_group(pid).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Sends `signal` to process group `pgid` via rustix, with the shared
+/// group guard. Used to clean up group members after the leader exited.
+pub fn signal_process_group(pgid: u32, signal: Signal) -> io::Result<()> {
+    RustixSender.send_group(pgid, signal)
 }
 
 /// Catches signals delivered to the supervisor itself via signal-hook's
@@ -225,6 +296,33 @@ pub fn signal_child(
         return child.kill();
     }
     sender.send(child.id(), signal)
+}
+
+/// Sends `signal` to the child's whole process group when the child
+/// leads (or belongs to) a group other than the supervisor's own, so
+/// descendants that stayed in the group are signalled with their
+/// leader. Falls back to direct-child signalling when the child shares
+/// the supervisor's group (not spawned as a group leader) or the group
+/// is already gone (`ESRCH`); other group errors are reported, not
+/// masked by a direct retry. SIGKILL to a group is still SIGKILL: the
+/// grace policy lives in the caller, exactly as for [`signal_child`].
+pub fn signal_child_group(
+    child: &mut Child,
+    sender: &dyn SignalSender,
+    signal: Signal,
+) -> io::Result<()> {
+    if let Some(pgid) = process_group_of(child.id()) {
+        if check_group_target(pgid).is_ok() {
+            match sender.send_group(pgid, signal) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.raw_os_error() == Some(3) => {
+                    // ESRCH: group emptied between getpgid and kill.
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    signal_child(child, sender, signal)
 }
 
 /// Graceful-stop policy: send `signal`, wait `grace`, then SIGKILL.
@@ -395,5 +493,57 @@ mod tests {
         signal_child(&mut child, &RustixSender, Signal::Term).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(43));
         assert!(RustixSender.send(1, Signal::Term).is_err());
+    }
+    #[test]
+    fn group_sender_refuses_own_group_and_init() {
+        let own_pgid = u32::try_from(rustix::process::getpgrp().as_raw_pid()).unwrap();
+        assert!(RustixSender.send_group(0, Signal::Term).is_err());
+        assert!(RustixSender.send_group(1, Signal::Term).is_err());
+        assert!(RustixSender.send_group(own_pgid, Signal::Term).is_err());
+        assert!(!process_group_exists(own_pgid));
+        assert!(!process_group_exists(1));
+    }
+
+    #[test]
+    fn group_sigterm_reaches_grandchild() {
+        use std::os::unix::process::CommandExt;
+        let dir = crate::test_support::TempDir::new();
+        let hit = dir.0.join("hit");
+        let script = format!(
+            "(trap 'echo hit > {}; exit 0' TERM; while true; do sleep 1; done) & wait",
+            hit.display()
+        );
+        let mut child = ProcCommand::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(process_group_of(child.id()), Some(child.id()));
+        std::thread::sleep(Duration::from_millis(300));
+        signal_child_group(&mut child, &RustixSender, Signal::Term).unwrap();
+        let _ = child.wait();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !hit.exists() {
+            assert!(Instant::now() < deadline, "grandchild never got SIGTERM");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn group_signal_falls_back_to_direct_child_in_own_group() {
+        // Not spawned as a group leader: shares our group, so group
+        // signalling must refuse and direct signalling must deliver.
+        let mut child = ProcCommand::new("/bin/sh")
+            .arg("-c")
+            .arg("trap 'exit 44' TERM; while true; do sleep 1; done")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        signal_child_group(&mut child, &RustixSender, Signal::Term).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(44));
     }
 }

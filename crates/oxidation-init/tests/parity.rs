@@ -1,7 +1,7 @@
 use oxidation_init::{
     cgroup::CgroupManager,
     journal::JournalSink,
-    signals::{RustixSender, Signal, SignalSender},
+    signals::{RustixSender, Signal, SignalSender, StopPolicy},
     socket_activation::{bind_listener, configure_child, configure_child_fd3},
     spec,
     supervisor::{Supervisor, SupervisorEvent},
@@ -367,4 +367,54 @@ fn child_accepts_legacy_activation_socket_on_stdin() {
     client.read_to_string(&mut reply).unwrap();
     assert!(child.wait().unwrap().success());
     assert_eq!(reply, "hello\n");
+}
+
+#[test]
+fn stop_kills_group_members_left_after_leader_exits() {
+    // Grandchild ignores SIGTERM and outlives the leader; stop_all must
+    // escalate against the remaining process group, not just the leader.
+    let temp = TempDir::new();
+    let pidfile = temp.0.join("grandchild.pid");
+    let script = temp.0.join("service.sh");
+    fs::write(
+        &script,
+        format!(
+            "(trap '' TERM; sleep 30) & echo $! > {}; wait\n",
+            pidfile.display()
+        ),
+    )
+    .unwrap();
+    let mut supervisor = supervisor(
+        &format!("worker:/bin/sh {}", script.display()),
+        &temp,
+        false,
+    );
+    supervisor.set_stop_policy(StopPolicy {
+        signal: Signal::Term,
+        grace: Duration::from_millis(200),
+    });
+    supervisor.spawn_all();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let grandchild: u32 = loop {
+        if let Ok(text) = fs::read_to_string(&pidfile) {
+            if let Ok(pid) = text.trim().parse() {
+                break pid;
+            }
+        }
+        assert!(Instant::now() < deadline, "grandchild never started");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(PathBuf::from(format!("/proc/{grandchild}")).exists());
+    let events = supervisor.stop_all();
+    assert!(
+        events.iter().any(
+            |event| matches!(event, SupervisorEvent::StopEscalated { name } if name == "worker")
+        ),
+        "{events:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while PathBuf::from(format!("/proc/{grandchild}")).exists() {
+        assert!(Instant::now() < deadline, "grandchild survived stop_all");
+        thread::sleep(Duration::from_millis(10));
+    }
 }
