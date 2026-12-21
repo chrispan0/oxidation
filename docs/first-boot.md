@@ -47,7 +47,61 @@ Existing key restrictions and comments are preserved. Staged files use
 the staging process's ownership and the target directory's creation
 rules. Review ownership and SELinux labels before using the files on a
 target system. A staging failure can leave earlier files written.
-Re-running with the same settings does not append duplicate keys.
+
+### Restaging requires `--force`
+
+If `var/lib/oxidation/firstboot.done` already exists under `--root`,
+`--apply` exits with status 2 and a message naming `--force`, and writes
+nothing. Pass `--force` to stage again. With `--force`, keys still
+deduplicate by key type and data, so re-running with the same keys does
+not append duplicates. `--force` without `--apply` is a usage error. The
+check runs before any interactive prompt. The first apply under a root is
+unchanged.
+
+## Check staging status
+
+```sh
+cargo run -p oxidation-firstboot -- --status --root "$stage_root"
+```
+
+`--status` is read-only. It reports whether the stamp file exists under
+`--root` and, if `etc/oxidation/firstboot.toml` exists, prints only its
+non-secret fields: hostname, timezone, user, SSH key count (never key
+material), firewall services and auto-updates. `--root` is required.
+`--status` conflicts with `--apply`, `--dry-run`, `--interactive` and
+`--force`. It does not need `--allow-system-root`: `--root /` is
+accepted because nothing is written. It does not verify that the staged
+files match the summary or that any commands were run.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Stamp present (staged) |
+| 3 | Stamp absent (not staged) |
+| 2 | Usage error, including an unusable `--root` |
+| 1 | I/O error while reading |
+
+## Interactive mode
+
+`--interactive` prompts for hostname, timezone and admin user (current
+values are the defaults), then:
+
+- SSH keys: prompts repeatedly for a public key. A blank line ends the
+  loop and an invalid key is re-prompted. If `--ssh-key` was given on the
+  command line, the loop is skipped and the summary says so.
+- Firewall services: a comma-separated list with the current default
+  shown. A blank answer keeps the default and an invalid entry
+  re-prompts.
+- Update checks: yes or no.
+
+It then prints a summary (hostname, timezone, user, SSH key count,
+firewall services, auto-updates, and mode: dry-run, or apply with the
+root) and asks `Proceed? [y/N]`. Only `y` or `yes` (any case) continues.
+Anything else, including end of input, exits with status 1 and prints or
+stages nothing further. Prompts go to stderr. Non-interactive runs never
+ask for confirmation.
+
+Everything above still only stages files. The tool never executes the
+printed commands, creates users, or changes the live system.
 
 `--no-auto-updates` omits writing the timer and service. If a previous
 run staged or enabled them, review the printed disable command and
