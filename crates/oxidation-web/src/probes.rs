@@ -1,6 +1,7 @@
+use crate::net::collect_interfaces;
 use crate::runner::run;
 use crate::storage::{parse_df, parse_mounts};
-use crate::{collect_status, parse_deployments, read_trim, Deployments, Mount, Status};
+use crate::{collect_status, parse_deployments, read_trim, Deployments, Interface, Mount, Status};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -106,6 +107,9 @@ pub trait Probes {
     }
     fn storage(&self) -> Probe<Vec<Mount>> {
         Err("Storage status is unavailable.".into())
+    }
+    fn net(&self) -> Probe<Vec<Interface>> {
+        Err("Network status is unavailable.".into())
     }
     fn update_check(&self) -> UpdateCheck;
     fn health_inputs(&self) -> HealthInputs;
@@ -278,6 +282,10 @@ impl Probes for SystemProbes {
             }
         }
         Ok(mounts)
+    }
+
+    fn net(&self) -> Probe<Vec<Interface>> {
+        collect_interfaces()
     }
 
     fn update_check(&self) -> UpdateCheck {

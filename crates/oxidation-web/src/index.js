@@ -318,6 +318,33 @@ byId("load-storage").addEventListener("click", async event => {
   }
 });
 
+byId("load-network").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  const note = byId("network-note");
+  const region = byId("network-region");
+  const rows = byId("network-rows");
+  button.disabled = true;
+  region.hidden = true;
+  rows.replaceChildren();
+  note.textContent = "Loading network…";
+  try {
+    const data = await get("/api/net");
+    for (const iface of data.interfaces) {
+      const row = rows.insertRow();
+      const name = iface.loopback ? iface.name + " (loopback)" : iface.name;
+      for (const value of [name, iface.operstate, iface.mac_address, iface.mtu, iface.speed_mbps, iface.rx_bytes, iface.tx_bytes]) {
+        row.insertCell().textContent = value ?? "—";
+      }
+    }
+    region.hidden = !data.interfaces.length;
+    note.textContent = data.interfaces.length ? "Network loaded." : "No interfaces found.";
+  } catch (error) {
+    note.textContent = "Unavailable — " + error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 byId("update-check").addEventListener("click", async () => {
   const button = byId("update-check");
   const note = byId("update-note");
