@@ -7,7 +7,7 @@ mod staging;
 
 const HELP: &str =
     "Usage: oxidation-firstboot [--dry-run | --apply --root DIR [--force] [--allow-system-root]]
-                           | --status --root DIR
+                           | --status --root DIR [--json]
                            [--interactive] [--hostname NAME] [--timezone ZONE] [--locale LOCALE]
                            [--keymap KEYMAP]
                            [--user NAME] [--ssh-key KEY]... [--firewall-service NAME]...
@@ -16,6 +16,7 @@ const HELP: &str =
 Default: print a plan. --apply stages files under DIR without running commands.
 --apply refuses to restage when the stamp file exists unless --force is given.
 --status is read-only: exit 0 if staged, 3 if not staged, 2 usage error, 1 I/O error.
+--status --json prints the same allowlisted fields as one JSON object.
 Locale defaults to en_US.UTF-8.
 --keymap stages a console keymap in etc/vconsole.conf.
 Firewall services default to ssh,cockpit. Repeated --firewall-service replaces that list.
@@ -167,6 +168,7 @@ struct Options {
     root: Option<PathBuf>,
     allow_system_root: bool,
     status: bool,
+    json: bool,
     force: bool,
 }
 
@@ -193,6 +195,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--interactive" => options.interactive = true,
             "--allow-system-root" => options.allow_system_root = true,
             "--status" => options.status = true,
+            "--json" => options.json = true,
             "--force" => options.force = true,
             "--root" => options.root = Some(value()?.into()),
             "--hostname" => options.config.hostname = checked(valid_hostname, HOST_HINT)?,
@@ -223,6 +226,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         if options.allow_system_root {
             return Err("--allow-system-root requires --apply".into());
         }
+    }
+    if options.json && !options.status {
+        return Err("--json requires --status".into());
     }
     if options.force && !options.apply {
         return Err("--force requires --apply".into());
@@ -509,6 +515,96 @@ fn status_report(root: &Path) -> io::Result<(bool, String)> {
     Ok((staged, text))
 }
 
+fn json_escape(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Convert one summary TOML value (string, integer, boolean, or string array,
+/// as written by staging) to JSON. Anything else becomes null.
+fn summary_value_json(value: &str) -> String {
+    let value = value.trim();
+    if value == "true" || value == "false" || value.parse::<i64>().is_ok() {
+        return value.to_owned();
+    }
+    if let Some(items) = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        let items: Vec<String> = items
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(summary_value_json)
+            .collect();
+        return format!("[{}]", items.join(","));
+    }
+    if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        // Undo the escapes Rust's Debug formatting can produce in the summary.
+        let mut plain = String::new();
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => plain.push('\n'),
+                    Some('r') => plain.push('\r'),
+                    Some('t') => plain.push('\t'),
+                    Some(other) => plain.push(other),
+                    None => plain.push('\\'),
+                }
+            } else {
+                plain.push(ch);
+            }
+        }
+        return json_escape(&plain);
+    }
+    "null".to_owned()
+}
+
+/// JSON form of status_report: same allowlisted keys, null when absent.
+fn status_json(root: &Path) -> io::Result<(bool, String)> {
+    const SHOWN: [&str; 8] = [
+        "hostname",
+        "timezone",
+        "locale",
+        "keymap",
+        "username",
+        "ssh_key_count",
+        "firewall_services",
+        "auto_updates",
+    ];
+    let staged = stamp_exists(root)?;
+    let mut fields: Vec<String> = vec![
+        format!("\"staged\":{staged}"),
+        format!("\"root\":{}", json_escape(&root.display().to_string())),
+        format!("\"stamp_present\":{staged}"),
+    ];
+    let summary = match std::fs::read_to_string(root.join("etc/oxidation/firstboot.toml")) {
+        Ok(summary) => summary,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    for key in SHOWN {
+        let value = summary
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim() == key)
+            .map(|(_, value)| summary_value_json(value))
+            .unwrap_or_else(|| "null".to_owned());
+        fields.push(format!("\"{key}\":{value}"));
+    }
+    Ok((staged, format!("{{{}}}\n", fields.join(","))))
+}
+
 fn run(args: Vec<String>) -> Result<u8, (String, u8)> {
     if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
         println!("{HELP}");
@@ -524,8 +620,12 @@ fn run(args: Vec<String>) -> Result<u8, (String, u8)> {
         .map_err(|error| (error, 2))?;
     if options.status {
         let root = root.expect("parse requires --root with --status");
-        let (staged, text) =
-            status_report(&root).map_err(|error| (format!("status: {error}"), 1))?;
+        let (staged, text) = if options.json {
+            status_json(&root)
+        } else {
+            status_report(&root)
+        }
+        .map_err(|error| (format!("status: {error}"), 1))?;
         print!("{text}");
         return Ok(if staged { 0 } else { 3 });
     }
