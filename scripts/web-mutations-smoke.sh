@@ -11,8 +11,9 @@ web_bin="${OXIDATION_WEB_BIN:-$repo/target/debug/oxidation-web}"
 web_port="${WEB_PORT:-19092}"
 [[ -f "$web_bin" && -x "$web_bin" ]] ||
   fail "oxidation-web binary missing or not executable at $web_bin (build it or set OXIDATION_WEB_BIN)"
-[[ "$web_port" =~ ^[1-9][0-9]{0,4}$ ]] && (( web_port <= 65535 )) ||
+if ! [[ "$web_port" =~ ^[1-9][0-9]{0,4}$ ]] || (( web_port > 65535 )); then
   fail "WEB_PORT must be a decimal port from 1 to 65535"
+fi
 command -v curl >/dev/null || fail "curl is required"
 
 umask 077

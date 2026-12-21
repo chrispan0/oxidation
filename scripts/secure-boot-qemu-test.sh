@@ -195,7 +195,7 @@ for _re_label in success failure; do
     if [ "$_re_label" = success ]; then _re="$success_regex"; else _re="$failure_regex"; fi
     [ -n "$_re" ] || die_guard "--$_re_label-regex must not be empty"
     _re_rc=0
-    printf '' | grep -Eiq -- "$_re" || _re_rc=$?
+    grep -Eiq -- "$_re" </dev/null || _re_rc=$?
     [ "$_re_rc" -le 1 ] || die_guard "--$_re_label-regex is not a valid grep -E regex: $_re"
 done
 
@@ -421,7 +421,7 @@ fi
 # in dry-run we name the path it would use.
 tmp_esp=""
 # Invoked via the EXIT trap below, not called directly.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 cleanup() {
     if [ -n "$tmp_esp" ] && [ -d "$tmp_esp" ]; then rm -rf "$tmp_esp"; fi
 }
