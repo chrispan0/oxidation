@@ -3,6 +3,9 @@
 
 use std::{error::Error, fmt};
 
+mod sshd_config;
+pub use sshd_config::{audit_sshd_config, render_sshd_config, AuditFinding};
+
 pub const BANNER: &str = "Oxidation OS SSH evaluation prototype";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
