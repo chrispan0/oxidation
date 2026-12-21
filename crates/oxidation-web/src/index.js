@@ -292,6 +292,32 @@ byId("load-deployments").addEventListener("click", async event => {
   }
 });
 
+byId("load-storage").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  const note = byId("storage-note");
+  const region = byId("storage-region");
+  const rows = byId("storage-rows");
+  button.disabled = true;
+  region.hidden = true;
+  rows.replaceChildren();
+  note.textContent = "Loading storage…";
+  try {
+    const data = await get("/api/storage");
+    for (const mount of data.mounts) {
+      const row = rows.insertRow();
+      for (const key of ["mountpoint", "source", "filesystem", "size", "used", "avail", "use_percent"]) {
+        row.insertCell().textContent = mount[key] ?? "—";
+      }
+    }
+    region.hidden = !data.mounts.length;
+    note.textContent = data.mounts.length ? "Storage loaded." : "No mounts found.";
+  } catch (error) {
+    note.textContent = "Unavailable — " + error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 byId("update-check").addEventListener("click", async () => {
   const button = byId("update-check");
   const note = byId("update-note");

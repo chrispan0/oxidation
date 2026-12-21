@@ -149,6 +149,16 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 </dl>
 </div>
 </section>
+<section class="panel wide" aria-labelledby="storage-title">
+<h2 id="storage-title">Storage</h2>
+<div data-enhance hidden>
+<div class="controls"><button type="button" id="load-storage">Load storage</button>
+<span id="storage-note" role="status"></span></div>
+<div id="storage-region" class="table-wrap" tabindex="0" role="region" hidden aria-label="Mounted filesystems">
+<table><thead><tr><th scope="col">Mountpoint</th><th scope="col">Source</th><th scope="col">Filesystem</th><th scope="col">Size</th><th scope="col">Used</th><th scope="col">Available</th><th scope="col">Use %</th></tr></thead><tbody id="storage-rows"></tbody></table>
+</div>
+</div>
+</section>
 </div>
 <footer>
 <p>@@mutations@@ Token auth applies when configured; TLS is terminated by a reverse proxy.</p>
@@ -160,6 +170,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 <a href="/api/logs">Logs API</a>
 <a href="/api/update">Update status API</a>
 <a href="/api/deployments">Deployments API</a>
+<a href="/api/storage">Storage API</a>
 <a href="/api/update/check">Update check API (contacts registry when needed)</a>
 <a href="/api/mutations">Mutation policy API</a>
 <a href="/healthz">Liveness</a>
