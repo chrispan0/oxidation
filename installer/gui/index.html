@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxidation OS installer</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --charcoal: #0E1514;
+    --bone: #F4E9DC;
+    --rust: #C75124;
+    --verdigris: #2E8B7A;
+    --line: #46534e;
+    --surface: #18211e;
+    font: 100%/1.5 system-ui, sans-serif;
+    background: var(--charcoal);
+    color: var(--bone);
+    accent-color: var(--verdigris);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  .shell { max-width: 68rem; margin: auto; padding: clamp(1rem, 5vw, 4rem); }
+  header {
+    border-bottom: 1px solid var(--line);
+    padding-bottom: 1rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .5rem 1rem;
+  }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(1.4rem, 4vw, 2rem); }
+  h2 { font-size: 1.5rem; margin-bottom: 1.25rem; }
+  header span {
+    border: 1px solid var(--verdigris);
+    padding: .25rem .625rem;
+    font: 700 .75rem/1.5 ui-monospace, monospace;
+    letter-spacing: .08em;
+  }
+  .layout { display: grid; gap: 1.25rem; margin-top: 1.5rem; }
+  ol { display: flex; flex-wrap: wrap; list-style: none; margin: 0; padding: 0; gap: .25rem; }
+  li { padding: .375rem .625rem; border-inline-start: .25rem solid transparent; }
+  li[aria-current="step"] {
+    border-color: var(--verdigris);
+    background: var(--surface);
+    font-weight: 700;
+  }
+  main { min-width: 0; border: 1px solid var(--line); padding: clamp(1rem, 4vw, 2rem); }
+  .fields { display: grid; gap: 1rem; }
+  .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: 1rem; }
+  label { display: block; font-weight: 600; }
+  input:not([type="checkbox"]), textarea {
+    display: block;
+    width: 100%;
+    margin-top: .375rem;
+    padding: .625rem .75rem;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: inherit;
+    font: inherit;
+  }
+  textarea { resize: vertical; }
+  :focus-visible { outline: 3px solid var(--verdigris); outline-offset: 3px; }
+  .warning { border-inline-start: .25rem solid var(--rust); padding-inline-start: .75rem; }
+  #error:empty { margin: 0; }
+  #error { margin-top: 1rem; font-weight: 600; }
+  .actions {
+    margin-top: 1.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+  button {
+    padding: .5rem 1rem;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    color: var(--bone);
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  #next { background: var(--verdigris); border-color: var(--verdigris); color: #000; }
+  button:disabled { opacity: .65; cursor: default; }
+  dl { display: grid; grid-template-columns: minmax(7rem, 1fr) 2fr; gap: .5rem 1rem; }
+  dt { font-weight: 600; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  @media (min-width: 44rem) {
+    .layout { grid-template-columns: 10rem minmax(0, 1fr); }
+    ol { flex-direction: column; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header><h1>Oxidation OS installer</h1><span>DRY RUN</span></header>
+  <div class="layout">
+    <nav aria-label="Installer steps">
+      <ol>
+        <li aria-current="step">Disk</li><li>Network</li><li>User</li><li>SSH</li><li>Update</li><li>Review</li>
+      </ol>
+    </nav>
+    <main>
+      <section aria-labelledby="disk-title">
+        <h2 tabindex="-1" id="disk-title">Disk</h2>
+        <div class="fields">
+          <label>Whole-disk device <input id="disk" placeholder="/dev/vda" spellcheck="false"></label>
+          <div class="pair">
+            <label>EFI size (MiB) <input id="efi" type="number" min="128" max="4096" value="512"></label>
+            <label>Boot size (MiB) <input id="boot" type="number" min="512" max="8192" value="1024"></label>
+          </div>
+          <div class="warning">
+            <label><input id="wipe" type="checkbox" aria-describedby="wipe-warning"> Acknowledge disk wipe</label>
+            <p id="wipe-warning">Warning: A real install would erase the selected disk.</p>
+          </div>
+        </div>
+      </section>
+      <section aria-labelledby="network-title" hidden>
+        <h2 tabindex="-1" id="network-title">Network</h2>
+        <div class="fields">
+          <label><input id="dhcp" type="checkbox" checked> Use DHCP</label>
+          <div id="static-fields" class="fields" hidden>
+            <label>Static address (CIDR) <input id="address" placeholder="192.0.2.10/24" spellcheck="false"></label>
+            <label>Gateway (optional) <input id="gateway" placeholder="192.0.2.1" spellcheck="false"></label>
+          </div>
+          <label>DNS servers (optional, comma-separated) <input id="dns" placeholder="192.0.2.53" spellcheck="false"></label>
+        </div>
+      </section>
+      <section aria-labelledby="user-title" hidden>
+        <h2 tabindex="-1" id="user-title">User</h2>
+        <div class="fields">
+          <label>Hostname <input id="hostname" value="oxidation" spellcheck="false"></label>
+          <label>Timezone <input id="timezone" value="UTC" spellcheck="false"></label>
+          <label>Locale <input id="locale" value="en_US.UTF-8" spellcheck="false"></label>
+          <label>Admin username <input id="username" value="admin" autocomplete="off" spellcheck="false"></label>
+        </div>
+      </section>
+      <section aria-labelledby="ssh-title" hidden>
+        <h2 tabindex="-1" id="ssh-title">SSH</h2>
+        <div class="fields">
+          <label>SSH public keys (one per line) <textarea id="keys" rows="4" spellcheck="false"></textarea></label>
+          <label>Password hash (optional with SSH keys) <input id="hash" type="password" autocomplete="off" placeholder="$6$..." spellcheck="false"></label>
+        </div>
+      </section>
+      <section aria-labelledby="update-title" hidden>
+        <h2 tabindex="-1" id="update-title">Update</h2>
+        <label>OCI image reference <input id="image" placeholder="registry.example/oxidation:1.0" spellcheck="false"></label>
+      </section>
+      <section aria-labelledby="review-title" hidden>
+        <h2 tabindex="-1" id="review-title">Review</h2>
+        <p class="warning">Warning: A real install would erase the selected disk.</p>
+        <dl id="summary"></dl>
+        <p id="prototype-note">Prototype - install disabled (dry run only)</p>
+      </section>
+      <p id="error" role="alert"></p>
+      <div class="actions">
+        <button id="back" type="button" disabled>Back</button>
+        <button id="next" type="button">Next</button>
+        <button id="install" type="button" aria-describedby="prototype-note" hidden disabled>Install</button>
+      </div>
+    </main>
+  </div>
+</div>
+<script>
+  const get = id => document.getElementById(id);
+  const value = id => get(id).value.trim();
+  const checked = id => get(id).checked;
+  const panels = [...document.querySelectorAll('main section')];
+  const steps = [...document.querySelectorAll('nav li')];
+  const keys = () => value('keys').split(/\r?\n/).map(key => key.trim()).filter(Boolean);
+  let current = 0;
+
+  function ipVersion(ip) {
+    if (ip.split('.').length === 4 && ip.split('.').every(part =>
+      /^(0|[1-9][0-9]{0,2})$/.test(part) && Number(part) <= 255)) return 4;
+    if (ip.includes(':') && /^[a-f0-9:.]+$/i.test(ip)) {
+      try {
+        new URL('http://[' + ip + ']/');
+        return 6;
+      } catch {
+        return 0;
+      }
+    }
+    return 0;
+  }
+
+  function validCidr(cidr) {
+    const [ip, bits, extra] = cidr.split('/');
+    const version = ipVersion(ip);
+    return extra === undefined && version && /^\+?\d+$/.test(bits) &&
+      Number(bits) <= (version === 4 ? 32 : 128);
+  }
+
+  function validDisk(disk) {
+    if (!/^\/dev\/[a-z0-9_.-]+$/i.test(disk) || (disk.endsWith('/.') || disk.includes('..'))) return false;
+    const name = disk.slice(5);
+    return /^(nvme|mmcblk)/.test(name) ? !/p\d+$/.test(name) : !/\d$/.test(name);
+  }
+
+  function hasPin(image) {
+    if (!image || /\s/.test(image)) return false;
+    if (image.includes('@')) return /^[^@]+@sha256:[a-fA-F0-9]+$/.test(image);
+    return /^[^:]+:[^:]+$/.test(image.split('/').pop());
+  }
+
+  const validate = [
+    () => {
+      if (!validDisk(value('disk'))) return 'Enter a whole-disk device such as /dev/vda.';
+      for (const [id, label] of [['efi', 'EFI size'], ['boot', 'Boot size']]) {
+        const field = get(id);
+        if (!field.value || !field.validity.valid) return label + ' must be an integer from ' + field.min + ' to ' + field.max + ' MiB.';
+      }
+      if (!checked('wipe')) return 'Acknowledge the disk wipe to continue.';
+    },
+    () => {
+      if (!checked('dhcp')) {
+        if (!validCidr(value('address'))) return 'Enter a static address in CIDR notation, such as 192.0.2.10/24.';
+        if (value('gateway') && !ipVersion(value('gateway'))) return 'Enter an IP address for the gateway.';
+      }
+      if (value('dns').split(',').map(ip => ip.trim()).filter(Boolean).some(ip => !ipVersion(ip))) {
+        return 'Enter IP addresses for DNS servers.';
+      }
+    },
+    () => {
+      const hostname = value('hostname');
+      if (hostname.length > 253 || !hostname.split('.').every(label =>
+        /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) return 'Enter a valid hostname.';
+      if (value('timezone') !== 'UTC' && !value('timezone').includes('/')) return 'Enter UTC or an Area/City timezone.';
+      if (!/^\S+$/.test(value('locale'))) return 'Enter a locale such as en_US.UTF-8.';
+      if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(value('username')) || value('username') === 'root') {
+        return 'Enter a lowercase admin username other than root.';
+      }
+    },
+    () => {
+      const hash = value('hash');
+      const publicKeys = keys();
+      if (!publicKeys.length && !hash) return 'Enter at least one SSH public key or a password hash.';
+      if (publicKeys.some(key => !/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com)\s+\S/.test(key))) {
+        return 'Each SSH public key must have a recognized key type and key data.';
+      }
+      if (hash && !hash.startsWith('$')) return 'Enter a crypt password hash starting with $.';
+    },
+    () => hasPin(value('image')) ? '' : 'Pin the image with a tag or @sha256: digest and remove whitespace.'
+  ];
+
+  function review() {
+    const summary = get('summary');
+    summary.replaceChildren();
+    const dhcp = checked('dhcp');
+    for (const [label, answer] of [
+      ['Disk', value('disk')], ['Wipe', 'Acknowledged'],
+      ['EFI size', value('efi') + ' MiB'], ['Boot size', value('boot') + ' MiB'],
+      ['Network', dhcp ? 'DHCP' : 'Static'], ['Static address', dhcp ? '' : value('address')],
+      ['Gateway', dhcp ? '' : value('gateway')], ['DNS servers', value('dns')],
+      ['Hostname', value('hostname')], ['Timezone', value('timezone')],
+      ['Locale', value('locale')], ['Admin username', value('username')],
+      ['SSH public keys', String(keys().length)],
+      ['Password hash', value('hash') ? 'Set (redacted)' : 'None'], ['Image', value('image')]
+    ]) {
+      const term = document.createElement('dt');
+      const detail = document.createElement('dd');
+      term.textContent = label;
+      detail.textContent = answer || 'None';
+      summary.append(term, detail);
+    }
+  }
+
+  function show(index) {
+    current = index;
+    panels.forEach((panel, i) => { panel.hidden = i !== current; });
+    steps.forEach((step, i) => {
+      if (i === current) step.setAttribute('aria-current', 'step');
+      else step.removeAttribute('aria-current');
+    });
+    const reviewing = current === panels.length - 1;
+    get('back').disabled = current === 0;
+    get('next').hidden = reviewing;
+    get('install').hidden = !reviewing;
+    get('error').textContent = '';
+    if (reviewing) review();
+    panels[current].querySelector('h2').focus();
+  }
+
+  get('dhcp').addEventListener('change', () => { get('static-fields').hidden = checked('dhcp'); });
+  get('back').addEventListener('click', () => show(current - 1));
+  get('next').addEventListener('click', () => {
+    const error = validate[current]();
+    if (error) get('error').textContent = error;
+    else show(current + 1);
+  });
+</script>
+</body>
+</html>
