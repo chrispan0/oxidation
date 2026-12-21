@@ -282,5 +282,8 @@ reviewers, never triggered by pull requests or tags alone.
 - HSM choice and who holds the key (single maintainer today — bus factor
   is a real risk for a db/MOK key; document succession before shipping).
 - QEMU/OVMF test with Secure Boot enabled (edk2 `OVMF_CODE.secboot.fd`
-  + enrolled test MOK) in CI; none exists yet, so the chain above is
-  untested end-to-end.
+  + enrolled test MOK): the harness now exists
+  (`scripts/secure-boot-qemu-test.sh`, guide
+  `docs/secure-boot-qemu-test.md`, guard tests in CI), but a real
+  signed-shim/UKI boot under it has not been recorded yet, so the
+  chain above is still untested end-to-end.
