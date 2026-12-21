@@ -1,67 +1,79 @@
 # Oxidation OS — Brand Kit
 
-Version 0.1 · 2026-12-20 · Staging
+Version 0.2 · 2026-12-20 · Staging
 
 Oxidation is a Rust-first server Linux distribution: RHEL-compatible, atomic,
 SELinux enforcing, fast to boot. The brand should feel like well-kept industrial
 metal — oxidized copper, machined edges, honest materials — not neon gamer
 chrome and not corporate blue.
 
+## Two-tone rule
+
+**Flat two-tone only. No gradients anywhere** — not in the logo, installer,
+Cockpit plugin, docs, wallpaper, boot splash, social, or merch.
+
+- The mark is exactly two colours: **Rust `#C75124`** ring + **Verdigris
+  `#2E8B7A`** diamond, on **Charcoal `#0E1514`** (or reversed on Bone).
+- No gradient fills, gradient text, glows, drop shadows, bevels, or
+  photographic textures in brand assets.
+- Why: two flat colours reproduce identically at favicon size, in one-colour
+  print, embroidery, etching, stickers, and terminal. Marketing stays simple
+  and recognizable.
+- Tints/shades are not new brand colours. For UI hierarchy use Bone/Charcoal
+  at reduced opacity for muted text and borders; never introduce a third hue.
+
 ## Logo
 
 | File | Use |
 |---|---|
-| `brand/logo.svg` | Primary mark. Hand-authored vector, geometric **O**. Use everywhere it can render. |
-| `brand/logo.webp` | Generated raster concept art. Reference / social / hero imagery only; do not ship as the product mark until redrawn as vector. |
+| `brand/logo.svg` | Primary mark. Hand-authored flat vector, geometric **O**. Use everywhere it can render. |
+| `brand/logo.webp` | Generated raster version of the simple two-tone mark. Social / hero / reference imagery. |
 
 ### The mark
 
-- A geometric **O** ring with a deliberate break at upper right: the
-  update/rollback gap. The system is a closed loop you can always step back
-  through.
-- Gradient runs **rust orange → verdigris teal**: iron oxide becoming copper
-  patina. Oxidation as protection, not decay — the layer that forms is the
-  layer that guards what's underneath, like SELinux and atomic images.
-- Three rivet nodes on the ring: **stable / staged / rollback** states.
-- A diamond core with a dark centre: the Rust core of the userspace.
+- A geometric **O** ring in flat Rust with a deliberate break at upper right:
+  the update/rollback gap. The system is a closed loop you can always step
+  back through.
+- A flat Verdigris diamond core: the Rust core of the userspace, patina as
+  protection — the layer that forms is the layer that guards what's
+  underneath, like SELinux and atomic images.
+- Nothing else. No rivets, no inner shadow, no gradient.
 
 ### Clear space and minimum size
 
-- Clear space on all sides: height of the diamond core (about 19% of mark width).
-- Minimum size: 16 px digital (favicon), 6 mm print. Below 32 px, use the
-  simplified favicon variant (ring + core only, no rivets, no inner shadow).
+- Clear space on all sides: height of the diamond core (about 25% of mark width).
+- Minimum size: 16 px digital (favicon), 6 mm print. The mark is already
+  simple enough to use unchanged at favicon size.
 - Wordmark lockup: mark left, "Oxidation" in the display face, "OS" in
   Verdigris, baseline aligned to the bottom of the ring. Horizontal lockup is
   default; stacked lockup for square avatars and boot splash.
+- Mono variants: all-Bone on Charcoal, or all-Charcoal on Bone, for
+  single-colour print, etching, and embroidery.
 
 ### Don'ts
 
-- Don't recolour the gradient to a single hue, stretch, rotate, add drop
-  shadows, outlines, or bevels.
-- Don't place the full-colour mark on Rust, Copper, or Verdigris backgrounds —
-  use the Bone or Charcoal mono variant (to be exported from the SVG).
+- Don't add gradients, shadows, outlines, bevels, or a third colour.
+- Don't recolour Rust or Verdigris, stretch, or rotate the mark.
+- Don't place the two-tone mark on Rust or Verdigris backgrounds — use the
+  Bone or Charcoal mono variant.
 - Don't set the wordmark in a substitute font or letterspace it by hand.
-- Don't use `logo.webp` in the installer, boot splash, or docs header.
 
 ## Colour palette
 
+Four colours total. That is the whole palette.
+
 | Name | Hex | Role |
 |---|---|---|
-| Charcoal | `#0E1514` | Primary background, terminal, boot splash |
-| Slate | `#1B2422` | Panels, cards on Charcoal |
+| Charcoal | `#0E1514` | Primary background, terminal, boot splash, text on light |
 | Bone | `#F4E9DC` | Primary text on dark, light background |
-| Rust | `#C75124` | Primary accent, destructive/warning-adjacent actions |
-| Ember | `#E07A3A` | Hover states, highlights, charts series 1 |
-| Oxide Brown | `#7A2E14` | Gradient anchor, pressed states |
-| Verdigris | `#2E8B7A` | Secondary accent, success, links on dark |
-| Patina | `#57C7B2` | Focus rings, active states, charts series 2 |
-| Deep Patina | `#1D5C50` | Gradient anchor, success text on light |
-| Ash | `#8A9490` | Muted text, borders on dark |
+| Rust | `#C75124` | Logo ring, primary accent, destructive/warning-adjacent actions |
+| Verdigris | `#2E8B7A` | Logo diamond, secondary accent, success, links, focus |
 
-Contrast notes: Bone on Charcoal and Patina on Charcoal pass WCAG AA for body
-text. Rust on Charcoal is large-text/UI only. Verdigris on Bone is large-text
-only; use Deep Patina for body links on light. Never encode status by colour
-alone — pair with icon and label (SELinux denials, update states).
+Contrast notes: Bone on Charcoal passes WCAG AA for body text. Rust and
+Verdigris on Charcoal are large-text/UI only. On Bone, use Charcoal for body
+text and Verdigris/Rust for large text and UI accents only. Never encode
+status by colour alone — pair with icon and label (SELinux denials, update
+states). Muted text and borders: Bone or Charcoal at reduced opacity, flat.
 
 ## Typography
 
@@ -95,34 +107,36 @@ Headings Space Grotesk 600, letter-spacing -0.01em. Mono 13–14 in UI.
 
 - **Installer:** Charcoal background, mark centred above the wizard card,
   Bone text, Verdigris primary button, Rust only for destructive confirms.
-- **Cockpit plugin / web UI:** Slate panels on Charcoal, Patina focus rings,
-  Ash borders. Respect `prefers-color-scheme`; light theme is Bone background,
-  Charcoal text, Deep Patina links.
+  Flat colours only.
+- **Cockpit plugin / web UI:** Charcoal panels, Bone text, Verdigris focus
+  rings. Respect `prefers-color-scheme`; light theme is Bone background,
+  Charcoal text. No gradients in either theme.
 - **Docs:** Bone background default, Space Grotesk headings, code blocks
   Charcoal with Bone mono text.
 - **Social / avatars:** stacked lockup on Charcoal, mark at 62% of canvas.
-- **Merch/print:** mono Bone or Charcoal mark preferred; full gradient only
-  on Charcoal or Bone stock.
+- **Merch/print:** two-tone mark as-is, or mono Bone/Charcoal. Two screens
+  maximum for screen printing — that is the point of the two-tone rule.
 
 ## Wallpaper spec
 
 - Master: 5120×2880 PNG + SVG source in `brand/wallpaper/`, sRGB.
 - Exports: 3840×2160, 2560×1440, 1920×1080, 3440×1440 (ultrawide),
   2732×2048 (tablet), 1170×2532 (phone, mark upper-third).
-- Composition: Charcoal field, subtle brushed-metal/patina texture at ≤8%
-  opacity, mark lower-right at 18% of width, no text. Safe zone: keep mark
-  clear of dock/taskbar edges by 4% of canvas.
+- Composition: flat Charcoal field, mark lower-right at 18% of width, no
+  text, no texture, no gradient. Safe zone: keep mark clear of dock/taskbar
+  edges by 4% of canvas.
 - Ship as `oxidation-wallpaper` package, set as default in the first-boot
   wizard, never forced after.
 
 ## Boot splash spec
 
-- Plymouth theme `oxidation`: Charcoal `#0E1514` background, centred mark
-  (SVG rendered to PNG at build time, 256×256 @1x and 512×512 @2x),
+- Plymouth theme `oxidation`: flat Charcoal `#0E1514` background, centred
+  mark (SVG rendered to PNG at build time, 256×256 @1x and 512×512 @2x),
   wordmark below in Space Grotesk.
-- Progress: thin Verdigris bar under the wordmark, no spinner. Boot messages
-  in JetBrains Mono 13, Ash, bottom-left, only when `quiet` is removed.
-- LUKS prompt: Bone text, Patina focus ring, Rust only on failed attempt.
+- Progress: thin flat Verdigris bar under the wordmark, no spinner. Boot
+  messages in JetBrains Mono 13, Bone at reduced opacity, bottom-left, only
+  when `quiet` is removed.
+- LUKS prompt: Bone text, Verdigris focus ring, Rust only on failed attempt.
 - Must render identically on UEFI framebuffer at 1024×768 minimum; test in
   QEMU at 800×600, 1920×1080, and HiDPI scale 2.
 - Fallback: if Plymouth fails, plain Charcoal with Bone mono text — never a
@@ -131,12 +145,13 @@ Headings Space Grotesk 600, letter-spacing -0.01em. Mono 13–14 in UI.
 ## Favicon and icon sizes plan
 
 Generate from `brand/logo.svg` at build time (resvg or inkscape in CI),
-committed exports only for the sizes below:
+committed exports only for the sizes below. Same flat mark at every size —
+no simplified variant needed.
 
 | Size | File | Use |
 |---|---|---|
-| 16×16 | `favicon-16.png` | Browser tab (simplified variant) |
-| 32×32 | `favicon-32.png` | Browser tab retina (simplified variant) |
+| 16×16 | `favicon-16.png` | Browser tab |
+| 32×32 | `favicon-32.png` | Browser tab retina |
 | 48×48 | `favicon-48.png` | Windows shortcut, docs |
 | 180×180 | `apple-touch-icon.png` | iOS home screen, Charcoal background, 20% padding |
 | 192×192 | `icon-192.png` | PWA / Cockpit plugin |
@@ -145,15 +160,13 @@ committed exports only for the sizes below:
 | multi | `favicon.ico` | 16+32+48 bundle for legacy |
 | vector | `favicon.svg` | Modern browsers, `prefers-color-scheme` aware |
 
-Simplified variant (≤32 px): ring and diamond core only, gradient flattened
-to Rust→Verdigris two-stop, rivets and inner shadow removed, stroke weights
-increased 1.5×. Also export mono Bone and mono Charcoal SVGs for print,
-etching, and single-colour contexts.
+Also export mono Bone and mono Charcoal SVGs for print, etching, and
+single-colour contexts.
 
 ## Asset checklist (next steps)
 
 - [ ] Mono Bone / mono Charcoal SVG variants
-- [ ] Simplified favicon SVG + generated PNG/ICO set in CI
+- [ ] Generated PNG/ICO favicon set in CI
 - [ ] Wordmark lockups (horizontal, stacked) as SVG
 - [ ] Wallpaper masters and exports
 - [ ] Plymouth theme package

@@ -1,52 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">Oxidation OS</title>
-  <desc id="desc">Geometric letter O formed from an oxidized copper ring, transitioning from rust orange to verdigris teal, with a machined break at upper right.</desc>
-  <defs>
-    <linearGradient id="oxide" x1="72" y1="440" x2="440" y2="72" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#7A2E14"/>
-      <stop offset="0.28" stop-color="#C75124"/>
-      <stop offset="0.52" stop-color="#E07A3A"/>
-      <stop offset="0.72" stop-color="#2E8B7A"/>
-      <stop offset="1" stop-color="#57C7B2"/>
-    </linearGradient>
-    <linearGradient id="oxideDark" x1="96" y1="416" x2="416" y2="96" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#4A1D0D"/>
-      <stop offset="0.55" stop-color="#8A3A1B"/>
-      <stop offset="1" stop-color="#1D5C50"/>
-    </linearGradient>
-  </defs>
+  <desc id="desc">Flat two-tone geometric letter O: a rust orange ring with a machined break at upper right and a verdigris diamond core, on charcoal. No gradients.</desc>
 
-  <!-- Outer machined ring: a geometric O with a deliberate break (the update/rollback gap) -->
-  <path fill="url(#oxide)" fill-rule="evenodd" d="
-    M256 48
-    A208 208 0 1 0 464 256
-    L384 256
-    A128 128 0 1 1 256 128
-    A128 128 0 0 1 366.4 182.2
-    L423 125.6
-    A208 208 0 0 0 256 48
+  <!-- Charcoal field -->
+  <rect width="512" height="512" fill="#0E1514"/>
+
+  <!-- Rust ring: geometric O with update/rollback break at upper right -->
+  <path fill="#C75124" fill-rule="evenodd" d="
+    M256 64
+    A192 192 0 1 0 448 256
+    L368 256
+    A112 112 0 1 1 256 144
+    A112 112 0 0 1 352.6 193.4
+    L408.2 137.8
+    A192 192 0 0 0 256 64
     Z"/>
 
-  <!-- Inner shadow ring for depth at large sizes; harmless at favicon sizes -->
-  <path fill="url(#oxideDark)" opacity="0.55" fill-rule="evenodd" d="
-    M256 128
-    A128 128 0 1 0 384 256
-    L352 256
-    A96 96 0 1 1 256 160
-    A96 96 0 0 1 338.7 201.4
-    L366.4 182.2
-    A128 128 0 0 0 256 128
-    Z"/>
-
-  <!-- Oxidation nodes: three rivets marking stable / staged / rollback states -->
-  <circle cx="256" cy="88" r="17" fill="#0E1514"/>
-  <circle cx="256" cy="88" r="9" fill="#57C7B2"/>
-  <circle cx="110.5" cy="340" r="17" fill="#0E1514"/>
-  <circle cx="110.5" cy="340" r="9" fill="#E07A3A"/>
-  <circle cx="401.5" cy="340" r="17" fill="#0E1514"/>
-  <circle cx="401.5" cy="340" r="9" fill="#C75124"/>
-
-  <!-- Core spark: the Rust kernel of the mark -->
-  <path fill="#F4E9DC" d="M256 208 L286 256 L256 304 L226 256 Z"/>
-  <circle cx="256" cy="256" r="13" fill="#0E1514"/>
+  <!-- Verdigris diamond core -->
+  <path fill="#2E8B7A" d="M256 192 L320 256 L256 320 L192 256 Z"/>
 </svg>
