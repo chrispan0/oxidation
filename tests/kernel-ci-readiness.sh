@@ -18,8 +18,8 @@ case "$out" in *"0 fail"*) echo "ok   real workflow zero FAIL" ;;
   *) fail "real workflow has FAILs: $out" ;; esac
 case "$out" in *"not GPG-signature-verified"*) echo "ok   tarball signature gap warned" ;;
   *) fail "tarball signature gap not warned" ;; esac
-case "$out" in *"not pinned by commit SHA"*) echo "ok   unpinned actions warned" ;;
-  *) fail "unpinned actions not warned" ;; esac
+case "$out" in *"all actions pinned by commit SHA"*) echo "ok   actions SHA-pinned" ;;
+  *) fail "actions not SHA-pinned" ;; esac
 
 # 2. --strict fails while warnings exist.
 if scripts/kernel-ci-readiness.sh --strict >"$tmp/out" 2>&1; then
