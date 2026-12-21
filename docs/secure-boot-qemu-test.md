@@ -1,18 +1,16 @@
 # Secure Boot QEMU/OVMF boot test
 
-Status: **test harness only.** `scripts/secure-boot-qemu-test.sh` boots
-a disk, ESP directory, UKI, or shim under OVMF Secure Boot firmware
-settings and watches the serial log. It signs nothing, enrolls
-nothing, and holds no keys — no Oxidation Secure Boot key exists yet
-(`docs/secure-boot.md`). Until a real `--run` against a real
-shim/UKI/disk is recorded, the Secure Boot chain remains **untested
-end-to-end**; this document describes how to run that test honestly,
-not a result.
-
-This closes the tooling half of the `docs/secure-boot.md` open item
-"QEMU/OVMF test with Secure Boot enabled … none exists yet". The
-evidence half — an actual boot log — still has to be produced on a
-host with the firmware and an artifact to boot.
+Status: **test harness, plus a recorded disposable-key end-to-end
+run.** `scripts/secure-boot-qemu-test.sh` boots a disk, ESP directory,
+UKI, or shim under OVMF Secure Boot firmware settings and watches the
+serial log. It signs nothing, enrolls nothing, and holds no keys — no
+Oxidation production Secure Boot key exists yet
+(`docs/secure-boot.md`). The signing/enrollment half lives in
+`scripts/secure-boot-signed-uki-test.sh`, which generates a throwaway
+key, enrolls its cert only into a VARS copy, and drives this harness
+through six pass/fail cases; the 2026-12-21 run (all six PASS) is
+recorded in `docs/secure-boot.md` and summarized below. That proves
+chain mechanics with a disposable key, not a shipped signed artifact.
 
 ## What it does
 
@@ -119,7 +117,14 @@ here).
   before concluding anything.
 - `--secure-boot off` is a negative control (same artifact, no
   enforcement) to prove the harness can tell the difference. It
-  proves nothing about Secure Boot by itself.
+  proves nothing about Secure Boot by itself. **Measured caveat
+  (2026-12-21):** `--secure-boot off` alone does not disable
+  enforcement — with a stock VARS copy (`SecureBootEnable` on, PK
+  enrolled) the unsigned UKI was still `Access Denied`. The control
+  only boots with a VARS copy whose `SecureBootEnable` is false
+  (`virt-fw-vars --set-false SecureBootEnable`), confirmed in-guest by
+  SecureBoot efivar `… 0`. Treat "SB off" as a firmware-state claim
+  to verify in-guest, not a harness flag.
 - CI (`.github/workflows/secure-boot-qemu.yml`) runs shellcheck,
   the guard/fake-QEMU suite (`tests/secure-boot-qemu-test-check.sh`),
   and dry-run plans only. **No real guest boots in CI**, and a green
@@ -144,7 +149,8 @@ stand-in, `--memory 1024 --cpus 1 --timeout 25 --run`:
   enumerated as a bootable filesystem by BDS, or that Secure Boot
   rejected the fake binary specifically (an invalid PE and an
   untrusted PE look similar from the serial log). A real signed
-  shim/UKI run, plus the negative control, is still owed.
+  shim/UKI run, plus the negative control, was still owed at that
+  point (done later the same day; see "Recorded real run" below).
 
 Wave 9 guard hardening (2026-12-21): every written file (per-run
 VARS copy, serial log, QEMU stderr log) is refused if it aliases a
@@ -175,8 +181,28 @@ laptop (`fedora`, Fedora 45, `edk2-ovmf-20261117-3.fc45`,
 - Still harness-only: no real shim/UKI booted, vvfat ESP not shown
   bootable by BDS, Secure Boot rejection of the fake binary not
   isolated from "invalid PE / no bootable device". A real signed
-  shim/UKI run plus the `--secure-boot off` negative control is
-  still owed, and needs a key that does not exist yet.
+  shim/UKI run plus the `--secure-boot off` negative control was
+  still owed at that point (done later the same day with a disposable
+  key; see "Recorded real run" below).
+
+## Recorded real run (disposable key, 2026-12-21)
+
+`scripts/secure-boot-signed-uki-test.sh --run` (Fedora laptop,
+`edk2-ovmf-20261117-3.fc45`, QEMU 11.1.3, KVM; tools extracted from
+downloaded RPMs, not installed — full provenance, hashes, and limits
+in `docs/secure-boot.md`): signed UKI + disposable cert enrolled as
+PK/KEK/db in a VARS copy booted with in-guest SecureBoot efivar `1`;
+unsigned UKI under the same VARS and signed UKI under stock VARS were
+both `Access Denied -- rejected probably by Secure Boot`; unsigned
+UKI booted only under the SB-off VARS control (efivar `0`);
+Microsoft-signed shim + Fedora GRUB reached `GRUB version 2.12` under
+stock VARS; shim rejected the disposable-signed UKI as `grubx64.efi`
+with `Verification failed: (0x1A) Security Violation`. The vvfat ESP
+is therefore shown bootable by BDS, and Secure Boot rejection is now
+isolated from "invalid PE / no bootable device" — the two gaps the
+harness-only smokes below could not close. Still not proven: MOK
+enrollment (QEMU or hardware), a production key, or an Oxidation
+image booting.
 
 ## Recording a real result
 

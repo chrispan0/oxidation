@@ -1,9 +1,14 @@
 # Secure Boot, UKI signing, and TPM measured boot
 
-Status: **design + tooling only. Nothing in this document is shipped or
-signed yet.** No Oxidation Secure Boot key exists, no UKI is built by the
-image or CI today, and no host should be described as booting an
-Oxidation-signed artifact. This document records the intended chain, the
+Status: **design + tooling, plus one recorded disposable-key test.
+No production artifact is shipped or signed yet.** No Oxidation
+Secure Boot (production) key exists, no UKI is built by the image or CI
+today, and no host should be described as booting an Oxidation-signed
+artifact. What has been proven (2026-12-21, below) is the chain
+mechanics with a throwaway key enrolled only into a throwaway OVMF VARS
+copy: a signed UKI boots under Secure Boot, unsigned/unknown-signed
+artifacts are rejected, and shim rejects a disposable signer when its
+MOK list is empty (the positive MOK-enrolled case is still untested). This document records the intended chain, the
 key-handling rules that must be in place before the first real signature,
 and the guarded scripts (`scripts/build-uki.sh`,
 `scripts/verify-secure-boot.sh`, `.github/workflows/secure-boot.yml`) that
@@ -126,6 +131,50 @@ Rules that apply before any real key exists:
    db/MOK cert still verifies existing signatures on most firmware
    (Secure Boot does not check expiry the way TLS does), but do not rely
    on that — rotate before expiry.
+
+### Key custody decision (approved path)
+
+The approved path remains **shim first, Oxidation's own keys later**
+(decision at the top of this document), with custody split by phase:
+
+- **Phase 1:** no Oxidation key custody at all. Trust is the upstream
+  EL shim/GRUB/kernel chain under stock firmware `db`. Nothing to
+  generate, store, or lose — and correspondingly, phase 1 ships no
+  Oxidation-signed UKI, kernel, or module; needing one is exactly the
+  phase-2 trigger.
+- **Phase 2:** the Oxidation UKI key is enrolled per-machine via **MOK**
+  (user-visible, revocable with `mokutil --delete`, no firmware-vendor
+  involvement). Direct firmware `db` enrollment is only for fleets we
+  physically control, where PK/KEK custody is also ours. We do not
+  submit our own shim to Microsoft's UEFI signing service in v1.
+  Case f of the recorded test below shows why enrollment is not
+  optional: with an empty MOK list, shim refused a disposable-signed
+  binary (`Verification failed: (0x1A) Security Violation`). It does
+  not show the positive case — the same binary booting once its key
+  is in MOK — and MOK enrollment itself (QEMU or hardware, including
+  the interactive MokManager flow) is still untested.
+- **Production key custody** (before the first real signature, rules
+  1–6 above): generated offline, RSA-3072, private key only on a
+  PKCS#11 hardware token/HSM or encrypted offline media in two physical
+  locations, passphrase held separately, fingerprint published in this
+  document in the same commit that adds the public cert (repo commits
+  are SSH-signed; verify the signature on that commit),
+  revocation/rescue path rehearsed, expiry calendared, succession
+  documented (single maintainer = bus-factor risk). Until every item
+  is in place, there is no production key — test keys are not a
+  shortcut around this list.
+- **Disposable test keys** are the one exception, under strict rules
+  (`scripts/secure-boot-signed-uki-test.sh` enforces them): generated
+  fresh per run in a private temp directory outside the repo, CN
+  marked `DO NOT TRUST`, enrolled only into a copy of the OVMF VARS
+  template (never the template, never real firmware, never a MOK list
+  on a real machine), private key deleted on exit (shred, best
+  effort — unreliable on CoW/SSD storage, which is why the key must
+  only ever be trusted by a throwaway VARS copy) even when artifacts
+  are kept, never committed, never reused across runs, and never
+  described as an Oxidation key. A disposable cert fingerprint in a
+  test log identifies that run only; it must never be enrolled anywhere
+  real.
 
 ## Building and signing a UKI
 
@@ -271,6 +320,54 @@ you unsolicited.
   Re-enable in firmware setup; no re-enrollment needed if db/MOK are
   unchanged.
 
+## Recorded disposable-key test (2026-12-21, wave 11)
+
+`scripts/secure-boot-signed-uki-test.sh --run` on the Fedora laptop
+(`fedora`, Fedora 45, `edk2-ovmf-20261117-3.fc45`,
+`qemu-system-x86-11.1.3-1.fc45`, `/dev/kvm`, KVM accel), firmware
+`/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd` (SHA-256 `f02bffe5…`) +
+per-run copies of `OVMF_VARS.secboot.fd` (`63c76c84…`, template
+unchanged). Signing/enrollment tools were **not installed**: Fedora
+RPMs (`sbsigntools-0.9.5`, `systemd-ukify-262.2`,
+`systemd-boot-unsigned-262.2` stub, `python3-virt-firmware-26.12` +
+`virt-sb-certs`, `busybox-1.38.0` static, `shim-x64-16.1-7`,
+`grub2-efi-x64-2.12-84`) were fetched with `dnf download`, verified
+with `rpm --checksig` (digests/signatures OK for all eight), and
+extracted under `/tmp`; the script takes them via `OX_UKIFY`/`OX_SBVERIFY`/
+`OX_SBSIGN`/`OX_VIRT_FW_VARS`/`--stub`/`--busybox` overrides. Kernel:
+host `/boot/vmlinuz-7.3.7-300.fc45.x86_64` with a tiny busybox initrd
+that prints the SecureBoot efivar and a marker, then powers off.
+Disposable cert fingerprint (that run only, key deleted after):
+`CF:CF:BF:69:…:50:A1`; signed UKI SHA-256 `dc0b2e30…`.
+
+Enrollment note that cost a first attempt: `virt-fw-vars
+--enroll-cert` sets only PK/KEK. A disposable-only `db` needs
+`--microsoft-kek none --microsoft-db none --no-microsoft -d db
+--add-db <guid> test.der` as well; without it the stock Microsoft db
+entries remain and case c would not be a clean negative.
+
+| Case | Setup | Result |
+|---|---|---|
+| a | signed UKI, disposable cert in PK/KEK/db of VARS copy, SB on | **boots**; in-guest `SecureBoot efivar bytes: 6 0 0 0 1`, marker reached |
+| b | unsigned UKI, same enrolled VARS, SB on | **rejected**: `BdsDxe: failed to load …: Access Denied -- rejected probably by Secure Boot` |
+| c | signed UKI, stock VARS template copy, SB on | **rejected**: same `Access Denied` (signer not in stock db) |
+| d | unsigned UKI, SB-off VARS copy (`SecureBootEnable` false) + harness `--secure-boot off` | **boots**; in-guest efivar `6 0 0 0 0` (negative control) |
+| e | Microsoft-signed shim (`Microsoft Corporation UEFI CA 2011`) + Fedora GRUB (`fedora-signer-20250530`), stock VARS, SB on | **boots to `GRUB version 2.12`** prompt |
+| f | shim + disposable-signed UKI as `grubx64.efi`, stock VARS, SB on | **rejected by shim**: `Verification failed: (0x1A) Security Violation` |
+
+Also verified before booting: `sbverify --cert` passes the signed UKI
+and fails both the unsigned UKI and a one-byte-tampered copy. All six
+cases PASS, script exit 0; guard/dry-run suite
+`tests/secure-boot-signed-uki-test-check.sh` 33/33.
+
+Honest limits: this proves chain mechanics on this host/firmware with
+a disposable key enrolled into PK/KEK/db of a VARS copy. It does
+**not** prove a production Oxidation key, MOK enrollment (untested in
+QEMU or on hardware, including the interactive MokManager flow), EL10
+tooling inside the bootc image, TPM/PCR policy, or boot on any
+physical machine. The initrd/kernel are test fixtures, not an
+Oxidation image.
+
 ## CI
 
 `.github/workflows/secure-boot.yml` is **manual-only**
@@ -291,9 +388,10 @@ reviewers, never triggered by pull requests or tags alone.
   pointing at per-deployment UKIs.
 - HSM choice and who holds the key (single maintainer today — bus factor
   is a real risk for a db/MOK key; document succession before shipping).
-- QEMU/OVMF test with Secure Boot enabled (edk2 `OVMF_CODE.secboot.fd`
-  + enrolled test MOK): the harness now exists
-  (`scripts/secure-boot-qemu-test.sh`, guide
-  `docs/secure-boot-qemu-test.md`, guard tests in CI), but a real
-  signed-shim/UKI boot under it has not been recorded yet, so the
-  chain above is still untested end-to-end.
+- QEMU/OVMF test with Secure Boot enabled: the disposable-key,
+  db-enrolled variant is done (recorded test above, wave 11). Still
+  owed: an enrolled-test-MOK variant (positive shim case), the same
+  chain with a real Oxidation key via MOK on real hardware, and EL10
+  package-name confirmation inside the bootc image (Fedora names are
+  verified: `sbsigntools`, `systemd-ukify`, `systemd-boot-unsigned`,
+  `python3-virt-firmware` + `virt-sb-certs`, `mokutil`).
