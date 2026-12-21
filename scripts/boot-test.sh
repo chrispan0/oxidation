@@ -116,7 +116,7 @@ while kill -0 "$qpid" 2>/dev/null; do
     exit 0
   fi
   if command -v ssh-keyscan >/dev/null 2>&1 &&
-     ssh-keyscan -T 2 -p "$ssh_port" 127.0.0.1 2>/dev/null | grep -q .; then
+     ssh-keyscan -T 2 -p "$ssh_port" 127.0.0.1 >/dev/null 2>&1; then
     echo "boot check passed: SSH banner on localhost:$ssh_port"
     exit 0
   fi

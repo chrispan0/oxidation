@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-scripts/boot-test.sh --help | grep -q -- "--check"
+grep -q -- "--check" <<<"$(scripts/boot-test.sh --help)"
 echo "ok   boot-test --help"
 
 set +e

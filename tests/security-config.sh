@@ -54,7 +54,7 @@ need Containerfile "/etc/machine-id" "image: machine-id reset at build"
 need scripts/boot-test.sh "hostfwd=tcp:127.0.0.1:" "boot-test: forwards loopback"
 
 # No baked-in host keys or private keys anywhere in the overlay/tree.
-if find rootfs -name 'ssh_host_*' | grep -q .; then
+if [ -n "$(find rootfs -name 'ssh_host_*' -print -quit)" ]; then
   echo "FAIL rootfs contains SSH host key files" >&2; fail=1
 else echo "ok   rootfs: no SSH host keys"; fi
 # Secrets scan: report matching paths only, never values.
