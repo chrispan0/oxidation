@@ -15,6 +15,31 @@ RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxidation-installer /out/usr/libexec/oxidation-installer && \
     install -Dm0755 target/release/oxidation-init /out/usr/libexec/oxidation-init
 
+# Self-built Rust tools missing from EL10/EPEL (see docs/rust-tools.md).
+# Versions pinned; --locked uses each crate's published Cargo.lock.
+# sudo-rs ships ONLY as sudo-rs/su-rs/visudo-rs: /usr/bin/sudo stays the
+# EL10 original until SELinux label/transition + PAM are tested enforcing.
+ARG SUDO_RS_VERSION=0.2.16
+ARG STARSHIP_VERSION=1.28.1
+ARG ZOXIDE_VERSION=0.11.0
+ARG BOTTOM_VERSION=0.15.0
+RUN dnf install -y --setopt=install_weak_deps=False pam-devel && dnf clean all && \
+    export CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/rust-tools-target && \
+    cargo install --locked --root /tmp/rust-tools --version "${SUDO_RS_VERSION}" sudo-rs --features pam-login && \
+    cargo install --locked --root /tmp/rust-tools --version "${STARSHIP_VERSION}" starship && \
+    cargo install --locked --root /tmp/rust-tools --version "${ZOXIDE_VERSION}" zoxide && \
+    cargo install --locked --root /tmp/rust-tools --version "${BOTTOM_VERSION}" bottom && \
+    strip /tmp/rust-tools/bin/sudo /tmp/rust-tools/bin/su /tmp/rust-tools/bin/visudo \
+          /tmp/rust-tools/bin/starship /tmp/rust-tools/bin/zoxide /tmp/rust-tools/bin/btm && \
+    install -Dm4755 /tmp/rust-tools/bin/sudo /out/usr/bin/sudo-rs && \
+    install -Dm4755 /tmp/rust-tools/bin/su /out/usr/bin/su-rs && \
+    install -Dm0755 /tmp/rust-tools/bin/visudo /out/usr/bin/visudo-rs && \
+    install -Dm0755 /tmp/rust-tools/bin/starship /out/usr/bin/starship && \
+    install -Dm0755 /tmp/rust-tools/bin/zoxide /out/usr/bin/zoxide && \
+    install -Dm0755 /tmp/rust-tools/bin/btm /out/usr/bin/btm && \
+    du -sh /out/usr/bin/sudo-rs /out/usr/bin/su-rs /out/usr/bin/visudo-rs \
+           /out/usr/bin/starship /out/usr/bin/zoxide /out/usr/bin/btm
+
 # --- Oxidation OS image ---
 FROM ${BASE_IMAGE}
 LABEL org.opencontainers.image.title="Oxidation OS" \
