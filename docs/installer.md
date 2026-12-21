@@ -17,6 +17,7 @@ oxidation-installer --print-example               # answer-file template
 oxidation-installer --kickstart [--answer-file FILE]
 oxidation-installer --answer-file FILE --dry-run  # validate + print plan
 oxidation-installer --answer-file FILE --validate-only
+oxidation-installer --answer-file FILE --safety-check   # destructive-install gate, read-only
 oxidation-installer --dry-run                     # labelled EXAMPLE plan
 oxidation-installer --interactive [--output FILE] # prompts, then plan
 oxidation-installer --tui
@@ -51,6 +52,14 @@ device = "/dev/vda"              # whole disk only: /dev/vda, /dev/nvme0n1,
 wipe = true
 efi_size_mib = 512               # 128..=4096
 boot_size_mib = 1024             # 512..=8192
+# serial = "WD-12345678"         # safety pin: exact probed serial
+# size_bytes = 68719476736       # safety pin: exact size in bytes
+
+# [safety]                       # destructive-install gate, see below
+# wipe_phrase = "WIPE /dev/vda SERIAL WD-12345678"
+# backup_verified = true
+# backup_location = "/mnt/backup/vda.img"  # not on the target disk
+# rollback_plan = "boot rescue USB and restore the disk image"
 
 [image]
 ref = "ghcr.io/chrispan0/oxidation:0.1.0"   # tag or @sha256: digest pin
@@ -97,6 +106,21 @@ the first-boot seed (cloud-init/Ignition: hostname, timezone, locale,
 SELinux mode, admin user with key count — password hash redacted,
 network), services to enable, and the update/rollback story afterwards
 (`oxctl update-check`, `bootc upgrade`, `oxctl rollback-list`).
+
+## Destructive-install safety check
+
+`--safety-check` evaluates, read-only, the gate a future destructive
+install must pass: pinned disk serial + exact size matching the
+probed disk, refusal of system/live-media/mounted/swap disks, the
+exact `WIPE <device> SERIAL <serial>` phrase, a verified off-disk
+backup location and rollback plan, and partition-plan validation
+(GPT reserves, alignment, minimum sizes, fits the disk). Exit `0`
+only when every guard passes, `2` with the blocker list otherwise;
+passing still executes nothing. `--check` prints serials and byte
+sizes for pinning, and the dry-run plan shows the gate state.
+Full design and threat model: [installer-safety.md](installer-safety.md).
+Run the gate before using a rendered Kickstart, whose `clearpart`
+does erase the selected disk.
 
 ## Interactive mode
 
