@@ -1219,13 +1219,18 @@ fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
     }
 
     // Kickstart clearpart is destructive: stamp the gate requirement
-    // into every rendered file so it travels with the artifact.
+    // into every rendered file. Keep the template marker first so
+    // build-iso.sh can recognize the generated Kickstart.
+    let (marker, template) = include_str!("../../../installer/oxidation.ks.in")
+        .split_once('\n')
+        .expect("Kickstart template has a marker line");
     let mut output = format!(
-        "# SAFETY GATE: run `oxidation-installer --answer-file <answers> --safety-check`\n\
-         # against this disk ({}) before use; clearpart erases it. See docs/installer-safety.md.\n",
+        "{marker}\n\
+         # SAFETY GATE: run `oxidation-installer --answer-file <answers> --safety-check`\n\
+         # against this disk ({}) before use; clearpart erases it. See docs/installer-safety.md.\n\
+         {template}",
         a.disk
     );
-    output += include_str!("../../../installer/oxidation.ks.in");
     for (name, value) in [
         ("IMAGE", a.image.as_str()),
         ("HOSTNAME", &a.hostname),
@@ -1721,6 +1726,7 @@ mod tests {
         a.password_hash = Some("$6$secret".into());
         a.ssh_authorized_keys.push("ssh-rsa AAAA second".into());
         let rendered = render_kickstart(&a, false).unwrap();
+        assert!(rendered.starts_with("# Oxidation OS Anaconda Kickstart template."));
         assert!(rendered.contains("clearpart --all --initlabel --disklabel=gpt --drives=vda"));
         assert!(rendered.contains("rootpw --lock"));
         assert!(rendered.contains("user --name=admin --groups=wheel --lock"));
