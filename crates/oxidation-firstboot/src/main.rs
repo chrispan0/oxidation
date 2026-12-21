@@ -9,6 +9,7 @@ const HELP: &str =
     "Usage: oxidation-firstboot [--dry-run | --apply --root DIR [--force] [--allow-system-root]]
                            | --status --root DIR
                            [--interactive] [--hostname NAME] [--timezone ZONE] [--locale LOCALE]
+                           [--keymap KEYMAP]
                            [--user NAME] [--ssh-key KEY]... [--firewall-service NAME]...
                            [--no-auto-updates] [--help]
 
@@ -16,6 +17,7 @@ Default: print a plan. --apply stages files under DIR without running commands.
 --apply refuses to restage when the stamp file exists unless --force is given.
 --status is read-only: exit 0 if staged, 3 if not staged, 2 usage error, 1 I/O error.
 Locale defaults to en_US.UTF-8.
+--keymap stages a console keymap in etc/vconsole.conf.
 Firewall services default to ssh,cockpit. Repeated --firewall-service replaces that list.
 The update timer checks for bootc upgrades. --no-auto-updates omits the timer from staging.";
 
@@ -44,11 +46,13 @@ ExecStart=/usr/bin/bootc upgrade --check
 const STAMP: &str = "var/lib/oxidation/firstboot.done";
 const FIREWALL_PLAN: &str = "etc/firewalld/oxidation-firstboot.plan";
 const LOCALE_CONF: &str = "etc/locale.conf";
+const VCONSOLE_CONF: &str = "etc/vconsole.conf";
 
 struct Config {
     hostname: String,
     timezone: String,
     locale: String,
+    keymap: Option<String>,
     username: String,
     keys: BTreeMap<(String, String), String>,
     services: Vec<String>,
@@ -61,6 +65,7 @@ impl Default for Config {
             hostname: "oxidation".into(),
             timezone: "UTC".into(),
             locale: "en_US.UTF-8".into(),
+            keymap: None,
             username: "admin".into(),
             keys: BTreeMap::new(),
             services: vec!["ssh".into(), "cockpit".into()],
@@ -94,6 +99,10 @@ fn valid_username(value: &str) -> bool {
         && value.len() <= 32
         && value != "root"
         && matches!(value.as_bytes()[0], b'a'..=b'z' | b'_')
+}
+
+fn valid_keymap(value: &str) -> bool {
+    valid_name(value) && value.len() <= 32 && value.as_bytes()[0].is_ascii_alphanumeric()
 }
 
 fn valid_timezone(value: &str) -> bool {
@@ -145,6 +154,7 @@ fn valid_key(value: &str) -> bool {
 const HOST_HINT: &str = "expected a valid RFC hostname";
 const ZONE_HINT: &str = "expected UTC or an Area/City timezone";
 const LOCALE_HINT: &str = "expected ll_CC.UTF-8, C.UTF-8 or POSIX";
+const KEYMAP_HINT: &str = "expected 1-32 characters using a-z, 0-9, underscore or hyphen, starting with a letter or digit";
 const USER_HINT: &str = "expected a lowercase login name other than root";
 const KEY_HINT: &str = "expected a supported OpenSSH public key on one line";
 const SERVICE_HINT: &str = "expected a firewall service using only a-z, 0-9, underscore or hyphen";
@@ -188,6 +198,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--hostname" => options.config.hostname = checked(valid_hostname, HOST_HINT)?,
             "--timezone" => options.config.timezone = checked(valid_timezone, ZONE_HINT)?,
             "--locale" => options.config.locale = checked(valid_locale, LOCALE_HINT)?,
+            "--keymap" => options.config.keymap = Some(checked(valid_keymap, KEYMAP_HINT)?),
             "--user" => options.config.username = checked(valid_username, USER_HINT)?,
             "--ssh-key" => {
                 options.config.add_key(&checked(valid_key, KEY_HINT)?);
@@ -417,12 +428,16 @@ impl Config {
 
     fn plan(&self) -> String {
         let mut plan = format!(
-            "First-boot plan\n{}\n\
-             Write /{LOCALE_CONF} with LANG={}\n\
-             Install {} SSH public key(s) in /home/{}/.ssh/authorized_keys (.ssh 0700, file 0600)\n\
-             /etc/ssh/sshd_config.d/60-oxidation-firstboot.conf\n{}",
+            "First-boot plan\n{}\nWrite /{LOCALE_CONF} with LANG={}\n",
             self.system_commands(),
-            self.locale,
+            self.locale
+        );
+        if let Some(keymap) = &self.keymap {
+            plan += &format!("Write /{VCONSOLE_CONF} with KEYMAP={keymap}\n");
+        }
+        plan += &format!(
+            "Install {} SSH public key(s) in /home/{}/.ssh/authorized_keys (.ssh 0700, file 0600)\n\
+             /etc/ssh/sshd_config.d/60-oxidation-firstboot.conf\n{}",
             self.keys.len(),
             self.username,
             self.sshd()
@@ -459,10 +474,11 @@ fn stamp_exists(root: &Path) -> io::Result<bool> {
 
 /// Read-only report: (staged, text). Only allowlisted non-secret keys are echoed.
 fn status_report(root: &Path) -> io::Result<(bool, String)> {
-    const SHOWN: [&str; 7] = [
+    const SHOWN: [&str; 8] = [
         "hostname",
         "timezone",
         "locale",
+        "keymap",
         "username",
         "ssh_key_count",
         "firewall_services",

@@ -87,6 +87,54 @@ fn locale_defaults_and_validates_cli_values() {
 }
 
 #[test]
+fn keymap_validates_cli_values() {
+    assert!(options(&[]).unwrap().config.keymap.is_none());
+    for keymap in ["us", "de-latin1", "uk", "1", "a_b", &"a".repeat(32)] {
+        assert_eq!(
+            options(&["--keymap", keymap])
+                .unwrap()
+                .config
+                .keymap
+                .as_deref(),
+            Some(keymap)
+        );
+    }
+    for keymap in [
+        "_us",
+        "-us",
+        "US",
+        "dé",
+        "us intl",
+        "us/intl",
+        "us\nKEYMAP=uk",
+        "us;id",
+        &"a".repeat(33),
+    ] {
+        assert_eq!(
+            run_args(&["--keymap", keymap]),
+            Err((format!("--keymap: {KEYMAP_HINT}"), 2)),
+            "{keymap:?}"
+        );
+    }
+    for args in [
+        &["--keymap"][..],
+        &["--keymap", ""],
+        &["--keymap", "--dry-run"],
+    ] {
+        assert_eq!(run_args(args), Err(("--keymap requires a value".into(), 2)));
+    }
+}
+
+#[test]
+fn plan_lists_keymap_only_when_requested() {
+    let config = options(&["--keymap", "de-latin1"]).unwrap().config;
+    assert!(config
+        .plan()
+        .contains("\nWrite /etc/vconsole.conf with KEYMAP=de-latin1\n"));
+    assert!(!Config::default().plan().contains("vconsole.conf"));
+}
+
+#[test]
 fn rejects_invalid_flag_combinations() {
     for (args, error) in [
         (&["--unknown"][..], "unknown flag --unknown"),
@@ -337,7 +385,22 @@ fn status_reports_not_staged_then_staged_without_secrets() {
     assert!(staged);
     assert!(text.contains("hostname = \"n1\"") && text.contains("ssh_key_count = 1"));
     assert!(text.contains("\n  locale = \"en_US.UTF-8\"\n"));
+    assert!(!text.contains("\n  keymap ="));
+    assert!(!root.0.join("etc/vconsole.conf").exists());
     assert!(!text.contains("AAAA"));
+}
+
+#[test]
+fn apply_stages_keymap_and_status_reports_it() {
+    let root = TestRoot::new();
+    let config = options(&["--keymap", "uk"]).unwrap().config;
+    let written = staging::apply(&root.0, &config).unwrap();
+    assert!(written.iter().any(|path| path == "etc/vconsole.conf"));
+    assert_eq!(root.read("etc/vconsole.conf"), "KEYMAP=uk\n");
+    assert_eq!(run_args(&["--status", "--root", root_arg(&root)]), Ok(0));
+    let (staged, text) = status_report(&root.0).unwrap();
+    assert!(staged);
+    assert!(text.contains("\n  keymap = \"uk\"\n"));
 }
 
 #[test]
@@ -355,6 +418,7 @@ fn status_reports_legacy_summary_without_locale() {
     assert!(staged);
     assert!(text.contains("\n  hostname = \"legacy\"\n"));
     assert!(!text.contains("\n  locale ="));
+    assert!(!text.contains("\n  keymap ="));
 }
 
 #[test]
