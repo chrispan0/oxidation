@@ -9,7 +9,11 @@
 //! process over a Unix socket (rustix SCM_RIGHTS), and `control` is
 //! the supervisor control socket that wires that transfer into a
 //! running supervisor (REGISTER/PASSFD/REQUESTFD, peer-credential
-//! checked). Remaining gaps are documented per module (process-group targeting, cgroup/SELinux/boot).
+//! checked), and `cgroup` places services in cgroup v2 and SIGKILLs
+//! the whole service cgroup on stop/watchdog escalation
+//! (`cgroup.kill`, `cgroup.procs` fallback), reaching descendants
+//! that escaped the process group. Remaining gaps are documented per
+//! module (cgroup delegation/real-kernel enforcement, SELinux/boot).
 
 pub mod activation;
 pub mod cgroup;

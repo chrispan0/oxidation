@@ -12,8 +12,9 @@
 //! the session launcher's `setsid`. Supervisor signals target the group, so
 //! descendants that stay in the group get TERM/KILL with their leader.
 //! Descendants that create their own group/session escape group
-//! signalling; cgroup membership is the authoritative containment and
-//! remains the parity gate. SIGCHLD is a coalesced wakeup hint only -
+//! signalling; the supervisor's SIGKILL escalation therefore also goes
+//! through the service cgroup (`cgroup.kill`, see `cgroup`) when
+//! placement succeeded, since cgroup membership survives `setsid`. SIGCHLD is a coalesced wakeup hint only -
 //! reaping still polls, so a lost/coalesced SIGCHLD cannot lose an exit.
 
 use std::{
