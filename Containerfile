@@ -47,5 +47,5 @@ RUN sed -i \
     && systemctl set-default multi-user.target
 
 # bootc/ostree hygiene: no mutable state baked into /var or /home
-RUN rm -rf /var/cache/* /var/log/* /tmp/* /run/* 2>/dev/null; \
-    bootc container lint || true
+RUN rm -rf /var/cache/* /var/log/* /var/lib/dnf /var/lib/cloud /tmp/* /run/* 2>/dev/null; \
+    bootc container lint
