@@ -34,8 +34,22 @@ check "oxctl usage"        "oxctl <status"          "$bin_dir/oxctl"
 check "oxctl status"       "host="                  "$bin_dir/oxctl" status
 check "oxctl status uptime" "uptime"                "$bin_dir/oxctl" status
 check "oxpkg usage"        "oxpkg <list"            "$bin_dir/oxpkg"
-check "oxpkg list"         "no packages"            "$bin_dir/oxpkg" list
-check "oxpkg verify"       "signature"              "$bin_dir/oxpkg" verify
+if command -v rpm >/dev/null; then
+  check "oxpkg list"       "no packages"            "$bin_dir/oxpkg" list
+  check "oxpkg verify"     "signature"              "$bin_dir/oxpkg" verify
+else
+  for subcommand in list verify; do
+    out="$("$bin_dir/oxpkg" "$subcommand" 2>&1)" || true
+    case "$out" in
+      *"rpm not found"*) echo "ok   oxpkg $subcommand (reports missing rpm)" ;;
+      *)
+        echo "FAIL oxpkg $subcommand: expected output to contain: rpm not found" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+        ;;
+    esac
+  done
+fi
 check "agent --once"       "agent" "$bin_dir/oxidation-agent" --once
 check "init --check"       "oxidation-init:"       "$bin_dir/oxidation-init" --check
 check "installer --check"  "installer check"        "$bin_dir/oxidation-installer" --check
