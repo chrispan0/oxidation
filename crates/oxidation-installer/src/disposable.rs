@@ -48,8 +48,20 @@ pub struct SystemState {
     pub mounts: Vec<(String, String)>,
     /// Backing-file paths of attached loop devices.
     pub loop_backings: Vec<String>,
+    /// Bind-mount roots from /proc/self/mountinfo: the path within its
+    /// filesystem a mount is rooted at, which exposes a bind-mounted
+    /// file under an alias the mounts table alone does not name.
+    pub bind_roots: Vec<String>,
+    /// Other processes holding the image open (e.g. a running VM),
+    /// as "pid N" strings. Same-user processes only; other users'
+    /// fd tables are not readable without privileges.
+    pub open_holders: Vec<String>,
     /// Effective uid of this process, when it can be determined.
     pub uid: Option<u32>,
+    /// False when any probe source was unreadable. The gate fails
+    /// closed on an incomplete snapshot instead of assuming the
+    /// image is unmounted and unattached.
+    pub probe_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -88,20 +100,38 @@ fn unescape_mount(field: &str) -> String {
         .replace("\\134", "\\")
 }
 
-/// Read-only host probe: /proc/mounts, loop backing files, own uid.
+/// Read-only host probe: /proc/mounts, mountinfo bind roots, loop
+/// backing files, processes holding files open, own uid. Any source
+/// that cannot be read marks the snapshot incomplete and the gate
+/// refuses; probes never fail open.
 pub fn probe_system_state() -> SystemState {
-    let mounts = std::fs::read_to_string("/proc/mounts")
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    let source = fields.next()?;
-                    let mountpoint = fields.next()?;
-                    Some((unescape_mount(source), unescape_mount(mountpoint)))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut complete = true;
+    let mounts = match std::fs::read_to_string("/proc/mounts") {
+        Ok(text) => text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let source = fields.next()?;
+                let mountpoint = fields.next()?;
+                Some((unescape_mount(source), unescape_mount(mountpoint)))
+            })
+            .collect(),
+        Err(_) => {
+            complete = false;
+            Vec::new()
+        }
+    };
+    let bind_roots = match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(text) => text
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(3))
+            .map(unescape_mount)
+            .collect(),
+        Err(_) => {
+            complete = false;
+            Vec::new()
+        }
+    };
     let mut loop_backings = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/sys/block") {
         for entry in entries.flatten() {
@@ -118,6 +148,35 @@ pub fn probe_system_state() -> SystemState {
                 }
             }
         }
+    } else {
+        complete = false;
+    }
+    // Processes holding any file open, resolved later against the
+    // target path. Own pid is excluded: rehearsal holds the image
+    // handle open across its final re-probe.
+    let mut open_holders = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.is_empty()
+                || !name.bytes().all(|b| b.is_ascii_digit())
+                || name.parse::<u32>().ok() == Some(std::process::id())
+            {
+                continue;
+            }
+            if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
+                for fd in fds.flatten() {
+                    if let Ok(target) = std::fs::read_link(fd.path()) {
+                        let target = target.to_string_lossy();
+                        let target = target.trim_end_matches(" (deleted)");
+                        open_holders.push(format!("pid {name}: {target}"));
+                    }
+                }
+            }
+        }
+    } else {
+        complete = false;
     }
     let uid = std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -130,7 +189,10 @@ pub fn probe_system_state() -> SystemState {
     SystemState {
         mounts,
         loop_backings,
+        bind_roots,
+        open_holders,
         uid,
+        probe_complete: complete && uid.is_some(),
     }
 }
 
@@ -304,12 +366,35 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
         Some(_) => {}
         None => block("cannot determine own uid; refusing (fail closed)".into()),
     }
+    if !sys.probe_complete {
+        block(
+            "host probe incomplete (mounts, mountinfo, loop devices, or              process table unreadable); refusing rather than assuming              the image is unmounted and unattached"
+                .into(),
+        );
+    }
     let canonical_str = canonical.to_string_lossy().into_owned();
     for (source, mountpoint) in &sys.mounts {
         if *source == canonical_str || *mountpoint == canonical_str {
             block(format!(
                 "{} is mounted ({source} on {mountpoint}); unmount it \
                  before rehearsal, refusing",
+                canonical.display()
+            ));
+        }
+    }
+    if sys.bind_roots.iter().any(|root| root == &canonical_str) {
+        block(format!(
+            "{} is bind-mounted under another name; unmount it before              rehearsal, refusing",
+            canonical.display()
+        ));
+    }
+    for holder in &sys.open_holders {
+        if holder
+            .split_once(": ")
+            .is_some_and(|(_, path)| path == canonical_str)
+        {
+            block(format!(
+                "{} is held open by another process ({holder}); stop                  the VM or process using it before rehearsal, refusing",
                 canonical.display()
             ));
         }
@@ -395,13 +480,21 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
     }
     let had_gpt = header[510..512] == [0x55, 0xaa] && header[446 + 4] == 0xee;
 
+    // mtime/ctime are in the seed so replacing the image contents in
+    // place (same path, inode, and size) changes the serial and the
+    // old wipe phrase stops matching; a rehearsal write itself also
+    // re-pins, which is deliberate.
     let serial = format!(
         "DISP-{}",
         &sha256_hex(
             format!(
-                "{canonical_str}|{}|{}|{file_size}|{virtual_size}",
+                "{canonical_str}|{}|{}|{file_size}|{virtual_size}|{}.{}|{}.{}",
                 metadata.dev(),
-                metadata.ino()
+                metadata.ino(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec()
             )
             .as_bytes()
         )[..16]
@@ -463,11 +556,18 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
             block("safety.backup_location is empty".into())
         }
         Some(location) => {
-            let local = location
-                .trim()
-                .strip_prefix("file://localhost")
-                .or_else(|| location.trim().strip_prefix("file://"))
-                .unwrap_or(location.trim());
+            // Scheme matching is case-insensitive: FILE:///path is a
+            // local backup and gets local verification, never the
+            // remote-attestation path.
+            let trimmed = location.trim();
+            let lowered = trimmed.to_ascii_lowercase();
+            let local = if lowered.starts_with("file://localhost/") {
+                &trimmed["file://localhost".len()..]
+            } else if lowered.starts_with("file://") {
+                &trimmed["file://".len()..]
+            } else {
+                trimmed
+            };
             if Path::new(local).is_absolute() {
                 match std::fs::canonicalize(local) {
                     Ok(real) if real.starts_with("/dev") => block(format!(
@@ -480,19 +580,76 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
                             .into(),
                     ),
                     Ok(real) => {
-                        if let Ok(backup_meta) = std::fs::metadata(&real) {
-                            if backup_meta.dev() == metadata.dev()
-                                && backup_meta.ino() == metadata.ino()
-                            {
-                                block(
-                                    "safety.backup_location aliases the \
-                                     disposable target (same inode)"
-                                        .into(),
-                                );
+                        // Alias check and hashing share one opened
+                        // handle, so the file hashed is the file whose
+                        // identity was checked.
+                        match File::open(&real) {
+                            Ok(mut backup_file) => match backup_file.metadata() {
+                                Ok(backup_meta)
+                                    if backup_meta.dev() == metadata.dev()
+                                        && backup_meta.ino() == metadata.ino() =>
+                                {
+                                    block(
+                                        "safety.backup_location aliases the \
+                                             disposable target (same inode)"
+                                            .into(),
+                                    );
+                                }
+                                Ok(backup_meta) if !backup_meta.is_file() => block(format!(
+                                    "backup {} is not a regular file",
+                                    real.display()
+                                )),
+                                Ok(backup_meta) => {
+                                    if evidence.size_bytes != Some(backup_meta.len()) {
+                                        block(format!(
+                                            "backup {} is {} bytes, evidence \
+                                                 records {:?}",
+                                            real.display(),
+                                            backup_meta.len(),
+                                            evidence.size_bytes
+                                        ));
+                                    }
+                                    let mut hasher = Sha256::new();
+                                    let mut chunk = [0u8; 64 * 1024];
+                                    let mut read_error = None;
+                                    loop {
+                                        match backup_file.read(&mut chunk) {
+                                            Ok(0) => break,
+                                            Ok(n) => hasher.update(&chunk[..n]),
+                                            Err(error) => {
+                                                read_error = Some(error);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    match read_error {
+                                        Some(error) => block(format!(
+                                            "backup {} read failed: {error}",
+                                            real.display()
+                                        )),
+                                        None => {
+                                            let digest = hasher.finalize_hex();
+                                            if !evidence.sha256.as_deref().is_some_and(|expected| {
+                                                expected.eq_ignore_ascii_case(&digest)
+                                            }) {
+                                                block(format!(
+                                                    "backup {} SHA-256 {digest} \
+                                                         does not match the recorded \
+                                                         evidence",
+                                                    real.display()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(error) => block(format!(
+                                    "backup {} cannot be stat'ed: {error}",
+                                    real.display()
+                                )),
+                            },
+                            Err(error) => {
+                                block(format!("backup {} cannot be read: {error}", real.display()))
                             }
-                        }
-                        for blocker in exec_plan::verify_local_backup(&real, &evidence) {
-                            block(blocker);
                         }
                     }
                     Err(error) => block(format!("backup {local} cannot be resolved: {error}")),
@@ -715,7 +872,13 @@ pub fn verify_gpt(file: &mut File, target: &DisposableTarget) -> Vec<String> {
     let mut problems = Vec::new();
     let total_sectors = target.virtual_size / SECTOR;
     let entries_bytes = (GPT_ENTRIES * GPT_ENTRY_BYTES) as usize;
-    let mut check_header = |file: &mut File, lba: u64, label: &str| -> Option<Vec<u8>> {
+    let entries_sectors = u64::from(GPT_ENTRIES * GPT_ENTRY_BYTES) / SECTOR;
+    let mut check_header = |file: &mut File,
+                            lba: u64,
+                            expected_backup: u64,
+                            expected_entries: u64,
+                            label: &str|
+     -> Option<Vec<u8>> {
         let mut header = [0u8; SECTOR as usize];
         if let Err(error) = read_at(file, lba * SECTOR, &mut header) {
             problems.push(format!("{label} GPT header: {error}"));
@@ -731,7 +894,28 @@ pub fn verify_gpt(file: &mut File, target: &DisposableTarget) -> Vec<String> {
         if crc32(&zeroed[..92]) != stored_crc {
             problems.push(format!("{label} GPT header: CRC mismatch"));
         }
+        let current_lba = u64::from_le_bytes(header[24..32].try_into().unwrap());
+        let backup_lba = u64::from_le_bytes(header[32..40].try_into().unwrap());
+        let first_usable = u64::from_le_bytes(header[40..48].try_into().unwrap());
+        let last_usable = u64::from_le_bytes(header[48..56].try_into().unwrap());
+        if current_lba != lba
+            || backup_lba != expected_backup
+            || first_usable != entries_sectors + 2
+            || last_usable != total_sectors - entries_sectors - 2
+        {
+            problems.push(format!(
+                "{label} GPT header: LBA pointers current={current_lba} \
+                 backup={backup_lba} usable={first_usable}..={last_usable} \
+                 do not match the plan"
+            ));
+        }
         let entries_lba = u64::from_le_bytes(header[72..80].try_into().unwrap());
+        if entries_lba != expected_entries {
+            problems.push(format!(
+                "{label} GPT header: entries at LBA {entries_lba}, \
+                 expected {expected_entries}"
+            ));
+        }
         let stored_entries_crc = u32::from_le_bytes(header[88..92].try_into().unwrap());
         let mut entries = vec![0u8; entries_bytes];
         if let Err(error) = read_at(file, entries_lba * SECTOR, &mut entries) {
@@ -743,8 +927,19 @@ pub fn verify_gpt(file: &mut File, target: &DisposableTarget) -> Vec<String> {
         }
         Some(entries)
     };
-    let primary = check_header(file, 1, "primary");
-    let _backup = check_header(file, total_sectors - 1, "backup");
+    let primary = check_header(file, 1, total_sectors - 1, 2, "primary");
+    let backup = check_header(
+        file,
+        total_sectors - 1,
+        1,
+        total_sectors - 1 - entries_sectors,
+        "backup",
+    );
+    if let (Some(primary_entries), Some(backup_entries)) = (&primary, &backup) {
+        if primary_entries != backup_entries {
+            problems.push("backup GPT entries diverge from primary entries".into());
+        }
+    }
     let mut mbr = [0u8; SECTOR as usize];
     match read_at(file, 0, &mut mbr) {
         Ok(()) => {
@@ -797,6 +992,24 @@ pub fn execute_rehearsal(a: &Answers, now_unix: u64) -> Result<String, Vec<Strin
         return Err(report.blockers);
     }
     let target = report.target.expect("ready report has a target");
+    // Open the raw image before the final re-probe and hold the
+    // handle across it, so the mount/loop/holder snapshot is taken
+    // after backup hashing, as late as possible before the write.
+    let mut raw_file = match target.kind {
+        ImageKind::Raw => Some(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&target.canonical)
+                .map_err(|error| {
+                    vec![format!(
+                        "{} cannot be opened for writing: {error}",
+                        target.canonical.display()
+                    )]
+                })?,
+        ),
+        ImageKind::Qcow2 => None,
+    };
     // Re-probe immediately before writing: a mount, loop attach, or
     // file swap since the gate must refuse, not proceed.
     let reprobe = evaluate(a, &probe_system_state(), now_unix);
@@ -826,7 +1039,7 @@ pub fn execute_rehearsal(a: &Answers, now_unix: u64) -> Result<String, Vec<Strin
         a.disk
     );
     log += "[gate]      EXECUTED  wipe phrase, identity pins, backup evidence, \
-            mount/loop/symlink/hardlink/owner refusals all passed\n";
+            mount/bind/loop/holder/symlink/hardlink/owner refusals all passed\n";
 
     match target.kind {
         ImageKind::Qcow2 => {
@@ -849,16 +1062,7 @@ pub fn execute_rehearsal(a: &Answers, now_unix: u64) -> Result<String, Vec<Strin
             log += &format!("[verify]    EXECUTED  qcow2 container SHA-256 unchanged ({before})\n");
         }
         ImageKind::Raw => {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&target.canonical)
-                .map_err(|error| {
-                    vec![format!(
-                        "{} cannot be opened for writing: {error}",
-                        target.canonical.display()
-                    )]
-                })?;
+            let mut file = raw_file.take().expect("raw image handle opened");
             // The opened handle must be the exact file the gate saw.
             let opened = file
                 .metadata()
@@ -878,20 +1082,18 @@ pub fn execute_rehearsal(a: &Answers, now_unix: u64) -> Result<String, Vec<Strin
             let entries_crc = crc32(&entries);
             let zeros = vec![0u8; safety::MIB as usize];
             let write = |file: &mut File| -> Result<(), String> {
-                // Clear stale signatures: head/tail reserves and the
-                // first MiB of each planned partition (old fs magic).
-                write_at(file, 0, &zeros)?;
-                write_at(file, target.virtual_size - safety::MIB, &zeros)?;
+                let sync = |file: &mut File| {
+                    file.sync_all()
+                        .map_err(|error| format!("sync of image file failed: {error}"))
+                };
+                // Clear stale filesystem magic at each planned
+                // partition head first; this touches neither GPT copy.
                 for part in &target.partition_plan {
                     write_at(file, part.start_mib * safety::MIB, &zeros)?;
                 }
-                write_at(file, 0, &protective_mbr(&target))?;
-                write_at(
-                    file,
-                    SECTOR,
-                    &gpt_header(&target, 1, total_sectors - 1, 2, entries_crc),
-                )?;
-                write_at(file, 2 * SECTOR, &entries)?;
+                // Backup GPT first, synced, then primary: an
+                // interruption leaves at least one complete GPT copy
+                // (the old primary, then the new backup) usable.
                 write_at(file, (total_sectors - 33) * SECTOR, &entries)?;
                 write_at(
                     file,
@@ -904,8 +1106,23 @@ pub fn execute_rehearsal(a: &Answers, now_unix: u64) -> Result<String, Vec<Strin
                         entries_crc,
                     ),
                 )?;
-                file.sync_all()
-                    .map_err(|error| format!("sync of image file failed: {error}"))
+                sync(file)?;
+                write_at(file, 2 * SECTOR, &entries)?;
+                write_at(
+                    file,
+                    SECTOR,
+                    &gpt_header(&target, 1, total_sectors - 1, 2, entries_crc),
+                )?;
+                write_at(file, 0, &protective_mbr(&target))?;
+                sync(file)?;
+                // Finally clear the reserve space around both GPTs
+                // (stale signatures) without touching either copy.
+                let head_reserve = safety::MIB - 34 * SECTOR;
+                write_at(file, 34 * SECTOR, &zeros[..head_reserve as usize])?;
+                let tail_start = target.virtual_size - safety::MIB;
+                let tail_reserve = (total_sectors - 33) * SECTOR - tail_start;
+                write_at(file, tail_start, &zeros[..tail_reserve as usize])?;
+                sync(file)
             };
             write(&mut file).map_err(|error| vec![error])?;
             log += &format!(
@@ -1003,7 +1220,10 @@ mod tests {
         SystemState {
             mounts: vec![("/dev/sda2".into(), "/".into())],
             loop_backings: vec![],
+            bind_roots: vec!["/".into()],
+            open_holders: vec![],
             uid: Some(std::fs::metadata(image).unwrap().uid()),
+            probe_complete: true,
         }
     }
 
@@ -1119,6 +1339,37 @@ mod tests {
         );
 
         let mut sys = sys_for(&image);
+        sys.bind_roots.push(image.to_string_lossy().into_owned());
+        let report = evaluate(&a, &sys, NOW);
+        assert!(
+            report.blockers.iter().any(|b| b.contains("bind-mounted")),
+            "{:?}",
+            report.blockers
+        );
+
+        let mut sys = sys_for(&image);
+        sys.open_holders
+            .push(format!("pid 4242: {}", image.to_string_lossy()));
+        let report = evaluate(&a, &sys, NOW);
+        assert!(
+            report.blockers.iter().any(|b| b.contains("held open")),
+            "{:?}",
+            report.blockers
+        );
+
+        let mut sys = sys_for(&image);
+        sys.probe_complete = false;
+        let report = evaluate(&a, &sys, NOW);
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.contains("probe incomplete")),
+            "{:?}",
+            report.blockers
+        );
+
+        let mut sys = sys_for(&image);
         sys.uid = Some(sys.uid.unwrap() + 1);
         let report = evaluate(&a, &sys, NOW);
         assert!(
@@ -1170,6 +1421,20 @@ mod tests {
         let mut alias = a.clone();
         alias.backup_location = Some(image.to_string_lossy().into_owned());
         let report = evaluate(&alias, &sys, NOW);
+        assert!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.contains("target itself") || b.contains("aliases")),
+            "{:?}",
+            report.blockers
+        );
+
+        // A FILE: URI backup is local: aliasing the target refuses
+        // instead of falling through to remote attestation.
+        let mut file_uri_alias = a.clone();
+        file_uri_alias.backup_location = Some(format!("FILE://{}", image.to_string_lossy()));
+        let report = evaluate(&file_uri_alias, &sys, NOW);
         assert!(
             report
                 .blockers
