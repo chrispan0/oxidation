@@ -100,8 +100,11 @@ jobs:
           scripts/kernel-dispatch-check.sh
           scripts/kernel-dispatch-check.sh --prototype
           scripts/kernel-dispatch-check.sh --prototype --full-build
+          # In-series override smoke test, derived from the pin so a
+          # valid series bump does not break this gate.
+          series=$(sed -n 's/^OXIDATION_KERNEL_SERIES=//p' kernel/pin.env)
           scripts/kernel-dispatch-check.sh --prototype \
-            --kernel-version 6.12.4
+            --kernel-version "$series.4"
       - name: ShellCheck kernel scripts and tests
         run: |
           command -v shellcheck >/dev/null || {
