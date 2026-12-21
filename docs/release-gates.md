@@ -87,7 +87,7 @@ Exact blockers, in order:
 4. Actions are commit-SHA-pinned with the resolved tag/branch kept as
    a comment, and `tests/action-pins.sh` (wired into CI) refuses a
    tag/branch pin creeping back. Pins still need deliberate bumps;
-   Dependabot/Renovate for Actions is not configured yet.
+   Dependabot proposes weekly grouped bump PRs for review; no auto-merge.
 5. Host-side enforcement is not done: no `bootc` signature policy
    makes an installed host accept only images signed by this
    workflow, so verification is manual (`docs/supply-chain.md`).
@@ -136,7 +136,7 @@ Exact blockers:
 1. `full_build=true` run not yet proven, so no built `.ko` exists;
    without a full build the module step is expected to fail.
 2. `sha256sums.asc` is checksum-checked but not GPG-signature-verified
-   in CI; apt build deps and actions are unpinned (LLVM can drift).
+   in CI; apt build deps are unpinned (LLVM can drift).
    `scripts/kernel-ci-readiness.sh --strict` fails on these warnings
    and must pass before any release-kernel claim.
 3. No EL10-source tree or Alma base config: the prototype proves
