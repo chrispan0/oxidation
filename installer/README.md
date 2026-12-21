@@ -3,6 +3,8 @@
 The [terminal wizard](../docs/installer.md#terminal-wizard) (`--tui`) and
 [localhost browser prototype](../docs/installer.md#browser-gui-prototype)
 (`--gui`) walk through a dry run. The browser Install button is disabled.
+The [live GUI prototype guide](../docs/installer-live.md) covers boot
+activation, server validation, and answer-file export.
 
 [oxidation.ks.in](oxidation.ks.in) is the template embedded in
 `oxidation-installer`. Render it from a reviewed answer file, or pass

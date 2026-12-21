@@ -178,8 +178,12 @@ Ctrl-C.
 
 Use Back and Next to move through the same six steps and fields as the
 terminal wizard. Enter one public key per line on the SSH step. Review
-summarizes your local browser inputs and redacts the password hash. The
-Install button is disabled, and the prototype is dry-run only.
+summarizes your local browser inputs and redacts the password hash. Use
+**Validate on server (dry run)** to check the answers and unlock
+**Download answer file**. The downloaded file preserves any hash you
+entered. The Install button stays disabled. See the
+[live GUI prototype guide](installer-live.md) for boot activation and
+exporting answers to Kickstart.
 
 ## Kickstart
 
