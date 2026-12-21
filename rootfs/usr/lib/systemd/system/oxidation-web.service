@@ -1,14 +1,20 @@
 [Unit]
-Description=Oxidation web dashboard (read-only, unauthenticated)
+Description=Oxidation web dashboard (read-only, token auth)
 After=network.target
 Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md
-# NOT enabled by default (see 90-oxidation.preset): the server has no
-# authentication or TLS and binds loopback. Enable only behind an SSH
-# tunnel or an authenticating reverse proxy.
+# NOT enabled by default (see 90-oxidation.preset). The server binds
+# loopback and does not terminate TLS. Configure a token credential
+# (below) and reach it via an SSH tunnel or a TLS reverse proxy; see
+# docs/web-ui-auth-tls.md.
 
 [Service]
 ExecStart=/usr/libexec/oxidation-web
 Environment=OXIDATION_WEB_ADDR=127.0.0.1:9091
+# Token auth via systemd credential (generate with
+# `oxidation-web --generate-token`, store mode 0600). Uncomment in a
+# drop-in; without a token the dashboard is loopback-only and open to
+# every local user:
+#LoadCredential=oxidation-web-token:/etc/oxidation/web-token
 Restart=on-failure
 RestartSec=5s
 DynamicUser=yes

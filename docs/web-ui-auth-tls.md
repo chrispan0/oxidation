@@ -1,0 +1,151 @@
+# Web UI authentication and TLS
+
+Status: token auth implemented in `oxidation-web` (wave 8). TLS is
+**not** terminated by `oxidation-web` itself and must not be
+hand-rolled: the crate is std-only, and a from-scratch TLS stack is
+exactly the kind of code that looks fine and fails open. TLS belongs
+to a reverse proxy in front of the loopback server, or to a future
+evaluated dependency (see "Future native TLS" below). Nothing here
+claims the dashboard is safe to expose directly to a network.
+
+## Token authentication
+
+With a token configured, every route except `GET /healthz` requires
+it. `/healthz` stays open for supervisors and reveals only `ok`.
+
+Token sources, in precedence order:
+
+1. `--token-file PATH`
+2. `$OXIDATION_WEB_TOKEN_FILE`
+3. `$OXIDATION_WEB_TOKEN` (works, but warns: environment values are
+   visible via `/proc/<pid>/environ` to the same user and root)
+4. systemd credential `oxidation-web-token` in
+   `$CREDENTIALS_DIRECTORY`
+
+Generate and install one:
+
+```sh
+oxidation-web --generate-token > /etc/oxidation/web-token
+chmod 600 /etc/oxidation/web-token
+oxidation-web --bind 127.0.0.1:9091 --token-file /etc/oxidation/web-token
+```
+
+Tokens must be 16–512 characters with no whitespace. The server
+warns if the token file is group/world accessible, never logs the
+token (including in errors and `Debug` output), and compares
+candidates in constant time over the longer input. Failed attempts
+are delayed 250 ms. A configured-but-unreadable or too-short token
+is a hard startup error, never a silent fallback to no auth.
+
+Clients:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9091/api/status
+# X-Oxidation-Token: $TOKEN is accepted as an equivalent header.
+```
+
+Browsers get a login page at `/` (401, no host data). It POSTs the
+typed token to `/api/login` as a bearer header — never in a URL, so
+it stays out of history and proxy logs — and the server sets an
+HttpOnly, `SameSite=Strict`, 24-hour cookie carrying the same
+secret. `POST /api/logout` (also token-gated) clears it. These are
+the only POSTs; the dashboard remains read-only. A request
+presenting more than one credential (for example both a header and
+the cookie) is rejected as ambiguous.
+
+Without a token the server **refuses non-loopback binds** instead of
+warning. The escape hatch `--allow-unauthenticated-nonloopback`
+exists only for deployments where an authenticating proxy is the
+sole possible client (for example a container network namespace);
+it prints a loud warning and should not be used on a LAN.
+
+Token auth is a single shared secret, not per-user accounts: anyone
+with the token sees host, service, journal, and update status.
+Rotate by replacing the file/credential and restarting the service;
+existing cookies stop working immediately because the cookie carries
+the old secret. Per-user auth, if ever needed, belongs in the proxy
+(OIDC/basic auth) or a future design, not in this crate.
+
+### systemd
+
+The packaged unit ships disabled and loopback-only. To enable it
+with a credential (preferred over a token file, since the unit uses
+`DynamicUser=yes`):
+
+```ini
+# /etc/systemd/system/oxidation-web.service.d/token.conf
+[Service]
+LoadCredential=oxidation-web-token:/etc/oxidation/web-token
+```
+
+systemd copies the credential into a private tmpfs directory only
+the service user can read; `oxidation-web` picks it up from
+`$CREDENTIALS_DIRECTORY` with no further flags.
+
+## TLS via reverse proxy (recommended deployment)
+
+Keep `oxidation-web` on `127.0.0.1:9091` with a token, terminate TLS
+in a proxy, and set `--cookie-secure` (or
+`OXIDATION_WEB_COOKIE_SECURE=1`) so the login cookie is only sent
+over HTTPS. The proxy must not strip `Authorization` or `Cookie`,
+and must not be bypassable: the loopback bind plus host firewall
+(`IPAddressAllow=localhost` in the unit) is what guarantees that.
+
+Caddy (automatic certificates):
+
+```caddyfile
+oxidation.example.com {
+	reverse_proxy 127.0.0.1:9091
+}
+```
+
+nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name oxidation.example.com;
+    ssl_certificate     /etc/letsencrypt/live/oxidation.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/oxidation.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:9091;
+        proxy_set_header Host $host;
+        # Authorization and Cookie pass through by default; do not
+        # add proxy_set_header Authorization "" or similar.
+    }
+}
+```
+
+Notes:
+
+- Do not trust `X-Forwarded-For`/`X-Forwarded-Proto` in
+  `oxidation-web`; it ignores them, deliberately. `--cookie-secure`
+  is explicit operator configuration instead of a spoofable header.
+- For a LAN-only host with no public name, use an internal CA or
+  Caddy's local CA and distribute the root to clients; a self-signed
+  cert users click through trains exactly the wrong habit.
+- SSH forwarding (`ssh -L 9091:127.0.0.1:9091 <host>`) remains a
+  fine no-proxy option; token auth still applies inside the tunnel,
+  which protects against other local users on either end.
+- mTLS at the proxy is a good second factor for fleet deployments,
+  but it complements rather than replaces the token: the token is
+  what the application itself checks if the proxy is misconfigured.
+
+## Future native TLS
+
+If `oxidation-web` ever terminates TLS itself, the bar is:
+
+- An evaluated, maintained TLS library (rustls is the obvious
+  candidate), adopted as a deliberate dependency-policy exception
+  for this crate — not a std-only hand-rolled implementation.
+- Certificate provisioning story (ACME or operator-supplied files
+  via systemd credentials), reload without dropping the listener,
+  and TLS 1.2+ only with modern cipher suites.
+- The token check stays exactly as-is inside the TLS connection;
+  TLS authenticates the server, the token authenticates the client.
+- Fuzzing/interop tests against real clients before it ships
+  enabled, and the reverse-proxy path remains supported.
+
+Until then: loopback + token + proxy (or SSH tunnel) is the
+supported remote-access story.

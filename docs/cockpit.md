@@ -82,7 +82,8 @@ at most 128 characters from `[A-Za-z0-9@._:-]`, and may contain neither
 `..` nor a leading dash or dot.
 
 The std-only server handles up to 32 concurrent connections and returns
-503 JSON at capacity. Request lines are limited to 8 KiB and sockets use
+503 JSON at capacity. Request heads (line plus headers) are limited to
+16 KiB and sockets use
 5-second timeouts. Local commands use fixed arguments, capped output,
 and a 3-second timeout. Missing, failing, or timed-out commands return
 HTTP 200 with `available: false` and an error. Host information comes
@@ -91,10 +92,16 @@ host on a development machine or container.
 
 ### Security and systemd
 
-The dashboard has no authentication or TLS. Keep it on loopback and use
-SSH forwarding (`ssh -L 9091:127.0.0.1:9091 <host>`) or an authenticating
-reverse proxy for remote access. The server warns on a non-loopback
-bind. Responses use a restrictive CSP, `no-store`, `nosniff`, and
+The dashboard supports bearer-token authentication
+(`--token-file`, `$OXIDATION_WEB_TOKEN_FILE`, `$OXIDATION_WEB_TOKEN`,
+or the systemd credential `oxidation-web-token`); browsers sign in
+through a login page that sets an HttpOnly cookie, and `/healthz`
+stays open. Without a token the server refuses non-loopback binds.
+It does not terminate TLS: keep it on loopback and use SSH
+forwarding (`ssh -L 9091:127.0.0.1:9091 <host>`) or a TLS reverse
+proxy for remote access. Full design and proxy examples:
+[web-ui-auth-tls.md](web-ui-auth-tls.md). Responses use a
+restrictive CSP, `no-store`, `nosniff`, and
 `Referrer-Policy: no-referrer`.
 
 Journal entries can contain sensitive host and application data. Visibility
