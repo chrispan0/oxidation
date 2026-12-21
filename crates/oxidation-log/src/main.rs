@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxidation_log::{
     detect_format, entry_to_json, format_entry, parse_export, parse_json_line, parse_priority,
-    parse_time_arg, Entry, Filter, Format,
+    parse_time_arg, summarize, Entry, Filter, Format, Stats,
 };
 
 const USAGE: &str = "\
@@ -25,6 +25,7 @@ Usage: oxidation-log [OPTIONS]
   --grep SUBSTRING        Match a literal (non-regex) substring in the message
   --grep-ignore-case      Make --grep case-insensitive
   -n, --lines N           Keep the last N matches (0 for all)
+  --stats                 Summarize matches (incompatible with --follow)
   -f, --follow            Follow journalctl live (ignores --lines)
   --color, --no-color     Force or disable color in text output
   -h, --help              Show this help
@@ -42,6 +43,7 @@ struct Options {
     json_output: bool,
     filter: Filter,
     lines: usize,
+    stats: bool,
     follow: bool,
     color: Option<bool>,
 }
@@ -117,6 +119,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>, now_us: i64) -> Result<A
                     .parse()
                     .map_err(|_| format!("invalid line count {count:?}"))?;
             }
+            "--stats" => options.stats = true,
             "-f" | "--follow" => options.follow = true,
             "--color" => options.color = Some(true),
             "--no-color" => options.color = Some(false),
@@ -124,6 +127,9 @@ fn parse_args(mut args: impl Iterator<Item = OsString>, now_us: i64) -> Result<A
             "--version" => return Ok(Action::Version),
             _ => return Err(format!("unknown argument {name:?}")),
         }
+    }
+    if options.follow && options.stats {
+        return Err("--stats cannot be combined with --follow".into());
     }
     if options.follow && options.file.is_some() {
         return Err("--follow cannot be combined with --file".into());
@@ -174,11 +180,14 @@ fn run(options: &Options, stdout: &io::Stdout) -> io::Result<()> {
     });
     let mut stdout = stdout.lock();
     let mut tail = VecDeque::new();
+    let mut stats = Stats::default();
     let mut accept = |entry| {
         if !options.filter.matches(&entry) {
             return Ok(());
         }
-        if options.follow || options.lines == 0 {
+        if options.stats && options.lines == 0 {
+            stats.record(entry);
+        } else if options.follow || options.lines == 0 {
             write_entry(&mut stdout, &entry, color, options.json_output)?;
             if options.follow {
                 stdout.flush()?;
@@ -203,8 +212,19 @@ fn run(options: &Options, stdout: &io::Stdout) -> io::Result<()> {
         None if options.follow || stdin.is_terminal() => read_journal(options, &mut accept)?,
         None => read_input(stdin.lock(), options.format, &mut accept)?,
     };
-    for entry in tail {
-        write_entry(&mut stdout, &entry, color, options.json_output)?;
+    if options.stats {
+        if options.lines != 0 {
+            stats = summarize(tail);
+        }
+        if options.json_output {
+            writeln!(stdout, "{}", stats.to_json())?;
+        } else {
+            stdout.write_all(stats.to_text().as_bytes())?;
+        }
+    } else {
+        for entry in tail {
+            write_entry(&mut stdout, &entry, color, options.json_output)?;
+        }
     }
     stdout.flush()?;
     if skipped != 0 {

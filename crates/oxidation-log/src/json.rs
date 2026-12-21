@@ -102,7 +102,7 @@ pub fn entry_to_json(entry: &Entry) -> String {
     json
 }
 
-fn write_string(output: &mut String, value: &str) {
+pub(crate) fn write_string(output: &mut String, value: &str) {
     output.push('"');
     for character in value.chars() {
         match character {
