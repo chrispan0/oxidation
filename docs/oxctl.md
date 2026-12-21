@@ -105,6 +105,11 @@ oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
 oxpkg reboot-window [--config PATH] [--dry-run|--apply]
 oxpkg search <term> [--refresh] dnf search
 oxpkg info <pkg> [--refresh]    rpm -qi if installed, else dnf info
+oxpkg history <pkg> [--json]    install time/size of each installed version,
+                                newest first (rpm -q --queryformat, read-only).
+                                Not installed: exit 1; rpm missing or bad
+                                name: exit 2. Unavailable tags show unknown
+                                (null in --json)
 oxpkg list [pattern]            installed packages (rpm -qa), sorted
 oxpkg query <pkg>               installed? which version (rpm -q)
 oxpkg provides|requires <pkg>   rpm --provides/--requires, dnf repoquery
