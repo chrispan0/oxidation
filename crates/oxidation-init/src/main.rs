@@ -5,7 +5,9 @@
 //! forward. `--signal-child` is a parity-test mode proving the catcher.
 
 use oxidation_init::{
+    activation::recv_fds,
     cgroup::CgroupManager,
+    control::{control_request, register_for_fds},
     journal::JournalSink,
     notify::send_notify,
     orphans::{become_child_subreaper, reap_adopted_zombies},
@@ -17,7 +19,8 @@ use oxidation_init::{
 use std::{
     env,
     error::Error,
-    io::Write,
+    io::{Read, Write},
+    os::{fd::AsFd, unix::net::UnixListener},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -125,6 +128,88 @@ fn main() -> Result<(), Box<dyn Error>> {
             connection.write_all(b"hello\n")?;
             return Ok(());
         }
+        Some("--control-ping") | Some("--control-status") => {
+            let path = args.get(1).ok_or("control mode needs a socket path")?;
+            let line = if args[0] == "--control-ping" {
+                "PING"
+            } else {
+                "STATUS"
+            };
+            let reply = control_request(Path::new(path), line, None)?;
+            print!("{}", reply.payload);
+            return Ok(());
+        }
+        Some("--control-request-fd") => {
+            // Ask the supervisor for a running service's activation
+            // listener over the control socket (SCM_RIGHTS), then
+            // accept one connection on the received descriptor.
+            let path = args
+                .get(1)
+                .ok_or("--control-request-fd needs a socket path")?;
+            let service = args.get(2).ok_or("--control-request-fd needs a service")?;
+            let mut reply =
+                control_request(Path::new(path), &format!("REQUESTFD {service}"), None)?;
+            print!("{}", reply.payload);
+            std::io::stdout().flush()?;
+            let fd = reply
+                .fds
+                .pop()
+                .ok_or("REQUESTFD reply carried no descriptor")?;
+            let listener = UnixListener::from(fd);
+            let (mut connection, _) = listener.accept()?;
+            connection.write_all(b"hello\n")?;
+            return Ok(());
+        }
+        Some("--control-pass-file") => {
+            // Pass an open file descriptor to a registered running
+            // service through the supervisor control socket.
+            let path = args
+                .get(1)
+                .ok_or("--control-pass-file needs a socket path")?;
+            let service = args.get(2).ok_or("--control-pass-file needs a service")?;
+            let fd_name = args.get(3).ok_or("--control-pass-file needs an fd name")?;
+            let file_path = args.get(4).ok_or("--control-pass-file needs a file")?;
+            let file = std::fs::File::open(file_path)?;
+            let reply = control_request(
+                Path::new(path),
+                &format!("PASSFD {service} {fd_name}"),
+                Some(file.as_fd()),
+            )?;
+            print!("{}", reply.payload);
+            return Ok(());
+        }
+        Some("--fd-receiver-child") => {
+            // Parity-test service: register this process's fd inbox
+            // with the supervisor, wait for one forwarded descriptor,
+            // then use it as a listener (accept + hello) or a file
+            // (print contents).
+            let path = args
+                .get(1)
+                .ok_or("--fd-receiver-child needs a socket path")?;
+            let service = args.get(2).ok_or("--fd-receiver-child needs a service")?;
+            let kind = args.get(3).map(String::as_str).unwrap_or("listener");
+            let inbox = register_for_fds(Path::new(path), service)?;
+            inbox.set_read_timeout(Some(Duration::from_secs(10)))?;
+            println!("registered");
+            std::io::stdout().flush()?;
+            let mut received = recv_fds(&inbox, 64, 1)?;
+            println!("got {}", String::from_utf8_lossy(&received.payload).trim());
+            std::io::stdout().flush()?;
+            let fd = received.fds.pop().ok_or("forwarded message had no fd")?;
+            match kind {
+                "file" => {
+                    let mut contents = String::new();
+                    std::fs::File::from(fd).read_to_string(&mut contents)?;
+                    println!("contents {contents}");
+                }
+                _ => {
+                    let listener = UnixListener::from(fd);
+                    let (mut connection, _) = listener.accept()?;
+                    connection.write_all(b"hello\n")?;
+                }
+            }
+            return Ok(());
+        }
         Some("--notify-child") => {
             let path = env::var_os("NOTIFY_SOCKET").ok_or("NOTIFY_SOCKET is unset")?;
             send_notify(Path::new(&path), b"READY=1")?;
@@ -137,9 +222,9 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let input = env::var("OX_INIT_SERVICES").unwrap_or_default();
     if input.is_empty() || args.iter().any(|arg| arg == "--check") {
-        println!("oxidation-init supervisor prototype: ordering, restart/backoff, cgroups, notify/watchdog, socket activation, structured journal output");
+        println!("oxidation-init supervisor prototype: ordering, restart/backoff, cgroups, notify/watchdog, socket activation, control socket with SCM_RIGHTS fd passing, structured journal output");
         println!(
-            "Systemd remains PID 1. Set OX_INIT_SERVICES=\"name:/path args;...\" to run services."
+            "Systemd remains PID 1. Set OX_INIT_SERVICES=\"name:/path args;...\" to run services. OX_INIT_CONTROL_SOCKET=<path> enables the control socket (--control-ping/--control-status/--control-request-fd/--control-pass-file are clients)."
         );
         return Ok(());
     }
@@ -168,6 +253,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut supervisor = Supervisor::new(spec::parse(&input)?, cgroup, journal, runtime)?;
     if let Ok(exe) = env::current_exe() {
         supervisor.set_launcher(exe);
+    }
+    if let Some(path) = env::var_os("OX_INIT_CONTROL_SOCKET") {
+        supervisor.enable_control_socket(Path::new(&path))?;
     }
     supervisor.spawn_all();
     loop {

@@ -5,12 +5,15 @@
 //! rustix, `orphans` adopts/reaps orphaned descendants (rustix
 //! subreaper + targeted waitpid), `socket_activation` places
 //! activation descriptors at fd 3 (command-fds + exec launcher +
-//! listenfd), and `activation` transfers descriptors to a running
-//! process over a Unix socket (rustix SCM_RIGHTS). Remaining gaps are
-//! documented per module (process-group targeting, cgroup/SELinux/boot).
+//! listenfd), `activation` transfers descriptors to a running
+//! process over a Unix socket (rustix SCM_RIGHTS), and `control` is
+//! the supervisor control socket that wires that transfer into a
+//! running supervisor (REGISTER/PASSFD/REQUESTFD, peer-credential
+//! checked). Remaining gaps are documented per module (process-group targeting, cgroup/SELinux/boot).
 
 pub mod activation;
 pub mod cgroup;
+pub mod control;
 pub mod journal;
 pub mod notify;
 pub mod order;

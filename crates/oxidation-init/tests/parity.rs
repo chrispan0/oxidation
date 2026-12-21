@@ -1,5 +1,6 @@
 use oxidation_init::{
     cgroup::CgroupManager,
+    control::{control_request, ControlReply},
     journal::JournalSink,
     signals::{RustixSender, Signal, SignalSender, StopPolicy},
     socket_activation::{
@@ -10,8 +11,11 @@ use oxidation_init::{
 };
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
-    os::unix::net::UnixStream,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::{UnixListener, UnixStream},
+    },
     path::PathBuf,
     process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
@@ -451,4 +455,238 @@ fn named_activation_fd3_carries_listen_fdnames() {
     let listener = bind_listener(&temp.0.join("bad.sock")).unwrap();
     let mut command = Command::new(BIN);
     assert!(configure_child_fd3_named(&mut command, listener, Some("a:b")).is_err());
+}
+
+/// Run one control-socket client request on a thread while ticking the
+/// supervisor (which only serves control requests from `tick`).
+fn control_call(
+    supervisor: &mut Supervisor,
+    path: PathBuf,
+    line: &str,
+    fd: Option<OwnedFd>,
+) -> (io::Result<ControlReply>, Vec<SupervisorEvent>) {
+    let line = line.to_owned();
+    let client =
+        thread::spawn(move || control_request(&path, &line, fd.as_ref().map(|fd| fd.as_fd())));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut events = Vec::new();
+    while !client.is_finished() {
+        events.extend(supervisor.tick(Instant::now()));
+        assert!(Instant::now() < deadline, "control request never answered");
+        thread::sleep(Duration::from_millis(5));
+    }
+    events.extend(supervisor.tick(Instant::now()));
+    (client.join().unwrap(), events)
+}
+
+#[test]
+fn control_socket_status_and_requestfd_to_running_process() {
+    let temp = TempDir::new();
+    let activation = temp.0.join("worker.sock");
+    let control = temp.0.join("run/control.sock");
+    let mut supervisor = supervisor(
+        &format!(
+            "worker[socket={},fdname=http]:{BIN} --sleep-child 30000",
+            activation.display()
+        ),
+        &temp,
+        false,
+    );
+    // Parent dir is created mode 0700 by enable_control_socket.
+    supervisor.enable_control_socket(&control).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(control.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+    assert_eq!(supervisor.control_socket_path(), Some(control.as_path()));
+    assert!(supervisor.enable_control_socket(&control).is_err());
+    supervisor.spawn_all();
+    let pid = supervisor.child_pid("worker").unwrap();
+
+    let (reply, _) = control_call(&mut supervisor, control.clone(), "PING", None);
+    assert_eq!(reply.unwrap().payload, "OK pong\n");
+    let (reply, _) = control_call(&mut supervisor, control.clone(), "STATUS", None);
+    let status = reply.unwrap().payload;
+    assert!(
+        status.contains(&format!("worker running pid={pid}")),
+        "{status}"
+    );
+    assert!(status.contains("fd_inbox=false"), "{status}");
+
+    // Only the service process itself may register its inbox.
+    let (reply, _) = control_call(&mut supervisor, control.clone(), "REGISTER worker", None);
+    assert!(reply.unwrap_err().to_string().contains("REGISTER"));
+    assert!(!supervisor.control_registered("worker"));
+
+    // PASSFD without a registered inbox is refused, fd not stored.
+    let file = fs::File::open("/dev/null").unwrap();
+    let (reply, _) = control_call(
+        &mut supervisor,
+        control.clone(),
+        "PASSFD worker extra",
+        Some(OwnedFd::from(file)),
+    );
+    assert!(reply
+        .unwrap_err()
+        .to_string()
+        .contains("no registered fd inbox"));
+
+    let (reply, _) = control_call(&mut supervisor, control.clone(), "REQUESTFD nope", None);
+    assert!(reply.unwrap_err().to_string().contains("unknown service"));
+
+    // REQUESTFD: this (running) test process receives a duplicate of
+    // the supervisor's activation listener and accepts on it while the
+    // service keeps sleeping with its own fd 3 copy.
+    let (reply, events) = control_call(&mut supervisor, control.clone(), "REQUESTFD worker", None);
+    let mut reply = reply.unwrap();
+    assert_eq!(reply.payload, "OK fd http service worker\n");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SupervisorEvent::ControlFdRequested { name, fd_name }
+            if name == "worker" && fd_name == "http"
+    )));
+    let listener = UnixListener::from(reply.fds.pop().unwrap());
+    let mut client = UnixStream::connect(&activation).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (mut accepted, _) = listener.accept().unwrap();
+    accepted.write_all(b"hello\n").unwrap();
+    // read_exact, not read_to_string: the accepted connection stays
+    // open in this process, so there is no EOF to wait for.
+    let mut text = [0_u8; 6];
+    client.read_exact(&mut text).unwrap();
+    assert_eq!(&text, b"hello\n");
+    assert!(supervisor.is_running("worker"));
+    supervisor.stop_all();
+    drop(supervisor);
+    assert!(!control.exists(), "control socket removed on drop");
+}
+
+#[test]
+fn control_passfd_forwards_to_registered_running_service() {
+    let temp = TempDir::new();
+    let control = temp.0.join("control.sock");
+    let passed = temp.0.join("passed.sock");
+    let mut supervisor = supervisor(
+        &format!(
+            "receiver:{BIN} --fd-receiver-child {} receiver listener",
+            control.display()
+        ),
+        &temp,
+        false,
+    );
+    supervisor.enable_control_socket(&control).unwrap();
+    supervisor.spawn_all();
+    // The receiver registers itself; peer pid must equal its child pid.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut registered = false;
+    while !supervisor.control_registered("receiver") {
+        registered |= supervisor
+            .tick(Instant::now())
+            .iter()
+            .any(|event| matches!(event, SupervisorEvent::ControlRegistered { name } if name == "receiver"));
+        assert!(Instant::now() < deadline, "receiver never registered");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(registered);
+
+    let listener = UnixListener::bind(&passed).unwrap();
+    let (reply, events) = control_call(
+        &mut supervisor,
+        control.clone(),
+        "PASSFD receiver http",
+        Some(OwnedFd::from(listener.try_clone().unwrap())),
+    );
+    assert_eq!(reply.unwrap().payload, "OK passed http to receiver\n");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SupervisorEvent::ControlFdPassed { name, fd_name }
+            if name == "receiver" && fd_name == "http"
+    )));
+    // The running receiver accepts on the descriptor it was passed.
+    let mut client = UnixStream::connect(&passed).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut text = String::new();
+    client.read_to_string(&mut text).unwrap();
+    assert_eq!(text, "hello\n");
+    poll_until(
+        &mut supervisor,
+        Instant::now(),
+        |event| matches!(event, SupervisorEvent::Exited { status, .. } if status.success()),
+    );
+    // Exit drops the inbox registration.
+    assert!(!supervisor.control_registered("receiver"));
+    supervisor.stop_all();
+}
+
+#[test]
+fn cli_control_socket_wiring_and_clients() {
+    let temp = TempDir::new();
+    let control = temp.0.join("control.sock");
+    let check = Command::new(BIN).arg("--check").output().unwrap();
+    assert!(String::from_utf8(check.stdout)
+        .unwrap()
+        .contains("OX_INIT_CONTROL_SOCKET"));
+    let mut child = Command::new(BIN)
+        .env(
+            "OX_INIT_SERVICES",
+            format!("worker:{BIN} --sleep-child 30000"),
+        )
+        .env("OX_INIT_CONTROL_SOCKET", &control)
+        .env("OX_INIT_CGROUP_ROOT", &temp.0)
+        .env("OX_INIT_JOURNAL_FILE", temp.0.join("journal"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !control.exists() {
+        assert!(Instant::now() < deadline, "control socket never appeared");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let ping = Command::new(BIN)
+        .args(["--control-ping", control.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        ping.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ping.stderr)
+    );
+    assert_eq!(String::from_utf8(ping.stdout).unwrap(), "OK pong\n");
+    let status = Command::new(BIN)
+        .args(["--control-status", control.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert!(String::from_utf8(status.stdout)
+        .unwrap()
+        .contains("worker running pid="));
+    // Worker has no activation socket, so REQUESTFD is a clean error.
+    let request = Command::new(BIN)
+        .args(["--control-request-fd", control.to_str().unwrap(), "worker"])
+        .output()
+        .unwrap();
+    assert!(!request.status.success());
+    assert!(String::from_utf8_lossy(&request.stderr).contains("no activation listener"));
+
+    RustixSender.send(child.id(), Signal::Term).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "supervisor ignored SIGTERM");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
+    assert!(!control.exists(), "control socket removed at exit");
 }

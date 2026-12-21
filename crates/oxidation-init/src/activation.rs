@@ -249,6 +249,13 @@ pub struct ReceivedFds {
     pub fds: Vec<OwnedFd>,
 }
 
+/// Payload and any close-on-exec descriptors from one receive.
+#[derive(Debug)]
+pub struct ReceivedMessage {
+    pub payload: Vec<u8>,
+    pub fds: Vec<OwnedFd>,
+}
+
 /// Receives one `SCM_RIGHTS` transfer sent by [`send_fds`], via rustix's
 /// safe `recvmsg` API. At most `max_fds` descriptors and
 /// `payload_capacity` payload bytes are accepted: kernel truncation
@@ -260,14 +267,39 @@ pub fn recv_fds(
     payload_capacity: usize,
     max_fds: usize,
 ) -> io::Result<ReceivedFds> {
+    if max_fds == 0 || max_fds > MAX_PASSED_FDS {
+        return Err(invalid(format!(
+            "fd-passing receive bound must be 1..={MAX_PASSED_FDS}, got {max_fds}"
+        )));
+    }
+    let ReceivedMessage { payload, fds } = recv_message(socket, payload_capacity, max_fds)?;
+    if fds.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected 1..={max_fds} passed fds, got 0"),
+        ));
+    }
+    Ok(ReceivedFds { payload, fds })
+}
+
+/// Receives payload with optional descriptors, under the same bounds
+/// and ancillary-data checks as [`recv_fds`]. A zero descriptor bound
+/// accepts plain payload only. Stream callers handle their own framing.
+/// Use sockets with only standard SCM_RIGHTS reception enabled. Rustix
+/// filters unknown ancillary types before exposing them to this helper.
+pub fn recv_message(
+    socket: impl AsFd,
+    payload_capacity: usize,
+    max_fds: usize,
+) -> io::Result<ReceivedMessage> {
     if payload_capacity == 0 || payload_capacity > MAX_FD_PAYLOAD {
         return Err(invalid(format!(
             "fd-passing payload capacity must be 1..={MAX_FD_PAYLOAD}, got {payload_capacity}"
         )));
     }
-    if max_fds == 0 || max_fds > MAX_PASSED_FDS {
+    if max_fds > MAX_PASSED_FDS {
         return Err(invalid(format!(
-            "fd-passing receive bound must be 1..={MAX_PASSED_FDS}, got {max_fds}"
+            "fd-passing receive bound must be 0..={MAX_PASSED_FDS}, got {max_fds}"
         )));
     }
     let mut payload = vec![0_u8; payload_capacity];
@@ -319,14 +351,14 @@ pub fn recv_fds(
             "fd-passing socket closed without a transfer",
         ));
     }
-    if fds.is_empty() || fds.len() > max_fds {
+    if fds.len() > max_fds {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("expected 1..={max_fds} passed fds, got {}", fds.len()),
+            format!("expected at most {max_fds} passed fds, got {}", fds.len()),
         ));
     }
     payload.truncate(received.bytes);
-    Ok(ReceivedFds { payload, fds })
+    Ok(ReceivedMessage { payload, fds })
 }
 
 // --- SCM_RIGHTS control-message layout (pure data codec) ---
@@ -612,6 +644,45 @@ mod tests {
         let mut buf = [0_u8; 4];
         accepted.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"ping");
+    }
+
+    #[test]
+    fn recv_message_allows_plain_payload_and_rejects_unexpected_descriptors() {
+        use rustix::net::{sendmsg, SendAncillaryBuffer, SendFlags};
+        use std::{fs::File, os::unix::net::UnixStream};
+
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let send_plain = |socket: &UnixStream| {
+            sendmsg(
+                socket,
+                &[IoSlice::new(b"PING\n")],
+                &mut SendAncillaryBuffer::default(),
+                SendFlags::empty(),
+            )
+            .unwrap();
+        };
+        send_plain(&sender);
+        let received = recv_message(&receiver, 16, 0).unwrap();
+        assert_eq!(received.payload, b"PING\n");
+        assert!(received.fds.is_empty());
+
+        let file = File::open("/dev/null").unwrap();
+        send_fds(&sender, b"FD", &[file.as_fd()]).unwrap();
+        assert_eq!(
+            recv_message(&receiver, 16, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        send_plain(&sender);
+        assert_eq!(
+            recv_fds(&receiver, 16, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(sender);
+        assert_eq!(
+            recv_message(&receiver, 16, 0).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

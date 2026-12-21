@@ -3,6 +3,7 @@
 
 use crate::{
     cgroup::{valid_service_name, CgroupManager, CgroupOutcome},
+    control::{ControlCommand, ControlServer},
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
     order::start_order,
@@ -19,7 +20,10 @@ use crate::{
 use std::{
     collections::HashSet,
     fs, io,
-    os::unix::{net::UnixListener, process::CommandExt},
+    os::{
+        fd::AsFd,
+        unix::{fs::PermissionsExt, net::UnixListener, process::CommandExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
     thread,
@@ -66,6 +70,22 @@ pub enum SupervisorEvent {
     /// Adopted orphan descendant reaped (not a tracked direct child).
     OrphanReaped {
         pid: u32,
+    },
+    /// Running service registered its control-socket fd inbox.
+    ControlRegistered {
+        name: String,
+    },
+    /// Descriptor forwarded over the control socket to a registered
+    /// running service via SCM_RIGHTS.
+    ControlFdPassed {
+        name: String,
+        fd_name: String,
+    },
+    /// Activation listener descriptor sent over the control socket to
+    /// a requesting running process via SCM_RIGHTS.
+    ControlFdRequested {
+        name: String,
+        fd_name: String,
     },
 }
 
@@ -209,6 +229,7 @@ pub struct Supervisor {
     stop_policy: StopPolicy,
     sender: RustixSender,
     launcher: Option<PathBuf>,
+    control: Option<ControlServer>,
     orphans: OrphanRegistry,
     ticks: u64,
 }
@@ -274,6 +295,7 @@ impl Supervisor {
             stop_policy: StopPolicy::default(),
             sender: RustixSender,
             launcher: std::env::var_os("OX_INIT_LAUNCHER").map(PathBuf::from),
+            control: None,
             orphans: OrphanRegistry::new(),
             ticks: 0,
         })
@@ -308,10 +330,14 @@ impl Supervisor {
     }
 
     pub fn tick(&mut self, now: Instant) -> Vec<SupervisorEvent> {
-        let mut events = Vec::new();
+        // Control requests are served even before spawn_all / after
+        // stop_all so STATUS works across the supervisor lifecycle;
+        // fd commands still require a running service (see poll_control).
+        let mut events = self.poll_control();
         if !self.started {
             return events;
         }
+        let mut exited: Vec<String> = Vec::new();
         for service in &mut self.services {
             service.poll_notify(&self.journal, now, &mut events);
             if let Some(child) = &mut service.child {
@@ -319,6 +345,7 @@ impl Supervisor {
                     Ok(Some(status)) => {
                         service.child = None;
                         service.notify = None;
+                        exited.push(service.spec.name.clone());
                         service.log(&self.journal, 6, &format!("exited: {status}"));
                         events.push(SupervisorEvent::Exited {
                             name: service.spec.name.clone(),
@@ -377,6 +404,13 @@ impl Supervisor {
                         count: service.restarts,
                     });
                 }
+            }
+        }
+        // A dead service's fd inbox must not receive descriptors meant
+        // for its next incarnation; it re-registers after restart.
+        if let Some(control) = &mut self.control {
+            for name in &exited {
+                control.unregister(name);
             }
         }
         self.ticks += 1;
@@ -479,6 +513,16 @@ impl Supervisor {
     /// `forward_signal`; systemd remains PID 1 in the shipped image.
     pub fn stop_all(&mut self) -> Vec<SupervisorEvent> {
         self.started = false;
+        if let Some(control) = &mut self.control {
+            let names: Vec<String> = self
+                .services
+                .iter()
+                .map(|service| service.spec.name.clone())
+                .collect();
+            for name in &names {
+                control.unregister(name);
+            }
+        }
         let mut events = Vec::new();
         for service in self.services.iter_mut().rev() {
             service.next_restart = None;
@@ -573,6 +617,249 @@ impl Supervisor {
                 });
             }
             service.release_sockets();
+        }
+        events
+    }
+
+    /// Bind the supervisor control socket (see `control` for the
+    /// protocol). Opt-in: the CLI enables it from
+    /// `OX_INIT_CONTROL_SOCKET`. The parent directory is created
+    /// mode 0700 when missing (every created ancestor); existing
+    /// directories are left as-is, so
+    /// operators should point this at a supervisor-owned directory.
+    /// Refuses a path already used by an activation or notify socket.
+    pub fn enable_control_socket(&mut self, path: &Path) -> io::Result<()> {
+        if self.control.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "control socket already enabled",
+            ));
+        }
+        for service in &self.services {
+            if service.spec.socket.as_deref() == Some(path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("control socket shares activation path {}", path.display()),
+                ));
+            }
+            if let Some(directory) = &self.runtime_dir {
+                if directory.join(format!("{}.notify.sock", service.spec.name)) == path {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("control socket shares notify path {}", path.display()),
+                    ));
+                }
+            }
+        }
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            // Create every missing ancestor mode 0700, not just the
+            // leaf, so a fresh nested runtime path is private all the
+            // way down. Existing directories are left untouched.
+            let mut missing: Vec<&Path> = Vec::new();
+            let mut cursor = Some(parent);
+            while let Some(directory) = cursor {
+                if directory.exists() {
+                    break;
+                }
+                missing.push(directory);
+                cursor = directory
+                    .parent()
+                    .filter(|next| !next.as_os_str().is_empty());
+            }
+            for directory in missing.into_iter().rev() {
+                fs::create_dir(directory)?;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        self.control = Some(ControlServer::bind(path)?);
+        let _ = self.journal.log(
+            6,
+            "oxidation-init",
+            None,
+            &format!("control socket listening at {}", path.display()),
+        );
+        Ok(())
+    }
+
+    pub fn control_socket_path(&self) -> Option<&Path> {
+        self.control.as_ref().map(ControlServer::path)
+    }
+
+    /// Whether the named service currently has a registered fd inbox.
+    pub fn control_registered(&self, name: &str) -> bool {
+        self.control
+            .as_ref()
+            .is_some_and(|control| control.is_registered(name))
+    }
+
+    fn running_pid(&self, name: &str) -> Option<u32> {
+        self.services
+            .iter()
+            .find(|service| service.spec.name == name)?
+            .child
+            .as_ref()
+            .map(Child::id)
+    }
+
+    /// Serve pending control-socket requests. Called from `tick`;
+    /// bounded by the transport (accepts and one recvmsg per pending
+    /// connection per poll), so a slow client cannot stall reaping.
+    fn poll_control(&mut self) -> Vec<SupervisorEvent> {
+        let Some(control) = &mut self.control else {
+            return Vec::new();
+        };
+        let requests = control.poll();
+        let mut events = Vec::new();
+        for mut request in requests {
+            match request.command.clone() {
+                ControlCommand::Ping => {
+                    let _ = request.reply_ok("pong");
+                }
+                ControlCommand::Status => {
+                    let mut status = format!("services={}", self.services.len());
+                    for service in &self.services {
+                        let state = match &service.child {
+                            Some(child) => format!("running pid={}", child.id()),
+                            None => "stopped".to_owned(),
+                        };
+                        status.push_str(&format!(
+                            "; {} {} restarts={} fd_inbox={}",
+                            service.spec.name,
+                            state,
+                            service.restarts,
+                            self.control_registered(&service.spec.name)
+                        ));
+                    }
+                    let _ = request.reply_ok(&status);
+                }
+                ControlCommand::Register { service } => {
+                    // Only the service process itself may claim its
+                    // inbox: peer credentials must name the tracked
+                    // child PID (the activation launcher exec preserves
+                    // PID, so this also holds for socket services).
+                    if self.running_pid(&service) != Some(request.peer_pid) {
+                        let _ =
+                            request.reply_err("REGISTER peer pid does not match a running service");
+                        continue;
+                    }
+                    match request.reply_ok(&format!("registered {service}")) {
+                        Ok(()) => {
+                            if let Some(control) = &mut self.control {
+                                control.register(&service, request.stream);
+                            }
+                            let _ = self.journal.log(
+                                6,
+                                "oxidation-init",
+                                Some(&service),
+                                "control fd inbox registered",
+                            );
+                            events.push(SupervisorEvent::ControlRegistered { name: service });
+                        }
+                        Err(error) => {
+                            let _ = self.journal.log(
+                                4,
+                                "oxidation-init",
+                                Some(&service),
+                                &format!("control register reply failed: {error}"),
+                            );
+                        }
+                    }
+                }
+                ControlCommand::RequestFd { service } => {
+                    let found = self
+                        .services
+                        .iter()
+                        .find(|candidate| candidate.spec.name == service);
+                    let Some(found) = found else {
+                        let _ = request.reply_err("unknown service");
+                        continue;
+                    };
+                    if found.child.is_none() {
+                        let _ = request.reply_err("service is not running");
+                        continue;
+                    }
+                    let Some(listener) = &found.listener else {
+                        let _ = request.reply_err("service has no activation listener");
+                        continue;
+                    };
+                    let fd_name = found
+                        .spec
+                        .socket_name
+                        .clone()
+                        .unwrap_or_else(|| service.clone());
+                    // The requester gets a duplicate of the supervisor's
+                    // listener description and can accept on it while
+                    // the service keeps running; the supervisor keeps
+                    // its own copy for restarts.
+                    match request.reply_ok_with_fd(
+                        &format!("fd {fd_name} service {service}"),
+                        listener.as_fd(),
+                    ) {
+                        Ok(()) => {
+                            let _ = self.journal.log(
+                                6,
+                                "oxidation-init",
+                                Some(&service),
+                                &format!(
+                                    "control sent activation fd {fd_name} to pid={}",
+                                    request.peer_pid
+                                ),
+                            );
+                            events.push(SupervisorEvent::ControlFdRequested {
+                                name: service,
+                                fd_name,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = self.journal.log(
+                                4,
+                                "oxidation-init",
+                                Some(&service),
+                                &format!("control REQUESTFD reply failed: {error}"),
+                            );
+                        }
+                    }
+                }
+                ControlCommand::PassFd { service, fd_name } => {
+                    if self.running_pid(&service).is_none() {
+                        let _ = request.reply_err("service is not running");
+                        continue;
+                    }
+                    let Some(fd) = request.fds.pop() else {
+                        let _ = request.reply_err("PASSFD carried no descriptor");
+                        continue;
+                    };
+                    let forwarded = self
+                        .control
+                        .as_mut()
+                        .expect("control socket polled this request")
+                        .forward_fd(&service, &fd_name, fd.as_fd());
+                    match forwarded {
+                        Ok(()) => {
+                            let _ = request.reply_ok(&format!("passed {fd_name} to {service}"));
+                            let _ = self.journal.log(
+                                6,
+                                "oxidation-init",
+                                Some(&service),
+                                &format!(
+                                    "control passed fd {fd_name} from pid={}",
+                                    request.peer_pid
+                                ),
+                            );
+                            events.push(SupervisorEvent::ControlFdPassed {
+                                name: service,
+                                fd_name,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = request.reply_err(&error.to_string());
+                        }
+                    }
+                }
+            }
         }
         events
     }

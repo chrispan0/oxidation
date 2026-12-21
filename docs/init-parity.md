@@ -13,7 +13,7 @@ listenfd safe APIs.
 | Dependency ordering | Unit ordering and dependency semantics | Partial. Stable startup ordering and reverse shutdown. Requires checks declarations. Startup proceeds after a dependency's spawn attempt, independent of readiness or success. | `dependency_chain_and_reverse_stop_order`, `starts_and_stops_in_dependency_order` |
 | Cgroup v2 placement | System and service cgroup hierarchy | Prototype. Best-effort placement after spawn in an accessible v2 hierarchy. | `supervisor_places_pid_in_mock_cgroup` |
 | Cgroup controller delegation and limits enforcement | Enables and delegates controllers and applies unit resource policy | Partial. The library writes requested limits to existing files. Controller enablement, delegation, and kernel enforcement are unverified. | Mock file writes in `mock_placement_and_limits` |
-| Socket activation | Activation descriptors start at fd 3 and use `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` | Prototype. Listener placed at fd 3 via command-fds with optional validated `LISTEN_FDNAMES` name (`fdname=` spec attribute; multi-descriptor placement API at fd 3..); exec launcher stamps `LISTEN_PID` and execs the service (PID/fd preserved); receiving via listenfd; strict contract checked in test child. Legacy stdin fd 0 when no launcher configured. SCM_RIGHTS transfer to a running process implemented via rustix safe `sendmsg`/`recvmsg` (bounded, close-on-exec, truncation rejected), but not yet wired into a supervisor control path. Supervisor binds one listener per service. | `child_accepts_activation_socket_on_fd3`, `named_activation_fd3_carries_listen_fdnames`, `child_accepts_legacy_activation_socket_on_stdin`, `supervisor_wires_activation_socket`, `scm_rights_transfers_usable_fds_to_running_process`, `scm_rights_rejects_truncation_and_bad_bounds` |
+| Socket activation | Activation descriptors start at fd 3 and use `LISTEN_PID`, `LISTEN_FDS`, and `LISTEN_FDNAMES` | Prototype. Listener placed at fd 3 via command-fds with optional validated `LISTEN_FDNAMES` name (`fdname=` spec attribute; multi-descriptor placement API at fd 3..); exec launcher stamps `LISTEN_PID` and execs the service (PID/fd preserved); receiving via listenfd; strict contract checked in test child. Legacy stdin fd 0 when no launcher configured. SCM_RIGHTS transfer to a running process implemented via rustix safe `sendmsg`/`recvmsg` (bounded, close-on-exec, truncation rejected) and wired into the supervisor control socket: `PASSFD` forwards a descriptor to a registered running service, `REQUESTFD` sends the activation listener to a requesting running process. Supervisor binds one listener per service. | `child_accepts_activation_socket_on_fd3`, `named_activation_fd3_carries_listen_fdnames`, `child_accepts_legacy_activation_socket_on_stdin`, `supervisor_wires_activation_socket`, `scm_rights_transfers_usable_fds_to_running_process`, `scm_rights_rejects_truncation_and_bad_bounds`, `control_passfd_forwards_to_registered_running_service`, `control_socket_status_and_requestfd_to_running_process` |
 | sd_notify READY | Receives readiness notifications with sender attribution and unit policies | Partial. Parses READY and emits an event from a per-service socket. Sender credentials and readiness gating are missing. | `supervisor_receives_ready_and_watchdog` |
 | Watchdog | Service watchdog tied to unit startup and notification policy | Prototype. A silent child can expire from spawn time. First READY or later pings can extend the deadline. Timeout triggers kill, reaping, and restart. | `state_and_watchdog_deadlines`, `watchdog_kills_and_restarts_silent_child` |
 | Journal structured logging | journald native protocol and trusted metadata | Prototype. Encodes native fields and writes to a datagram, append file, or stderr. `OX_UNIT` carries the client-supplied unit label because journald supplies trusted fields such as `_SYSTEMD_UNIT` itself. | `simple_encoding`, `multiline_encoding_and_priority_clamp`, `file_sink_appends`, `datagram_sink_delivers` |
@@ -22,7 +22,7 @@ listenfd safe APIs.
 | Direct-child zombie reaping | Reaps tracked children | Prototype. Polls `Child::try_wait` and waits for children during explicit stop. | `reaps_and_restarts_exited_child_after_backoff` |
 | Orphaned-grandchild reaping via waitpid(-1) | Reaps adopted descendants as PID 1 | Prototype. Child-subreaper via rustix prctl before spawn (PID 1 adopts by default); adopted zombies found via `/proc`, tracked direct children excluded, each reaped with targeted `waitpid(pid)` (never any-child, so `Child::try_wait` accounting cannot be stolen). Reap on SIGCHLD + periodic scan. | `orphaned_grandchild_is_adopted_and_reaped`, `orphans` tests |
 | Unit file parsing | Unit files, drop-ins, and generators | Missing. The prototype uses an environment service list. | `spec` |
-| D-Bus and control interface | Manager D-Bus API and systemctl | Missing. The library exposes an in-process supervisor. | `supervisor` |
+| D-Bus and control interface | Manager D-Bus API and systemctl | Partial. No D-Bus or systemctl; a Unix control socket (`OX_INIT_CONTROL_SOCKET`, mode 0600, same-uid peer-credential gate) serves `PING`/`STATUS`/`REGISTER`/`REQUESTFD`/`PASSFD` from the supervisor tick, with SCM_RIGHTS fd passing to running processes. No polkit, no per-service isolation beyond the REGISTER child-PID check. | `control` tests, `cli_control_socket_wiring_and_clients` |
 | Timers | Timer units and calendar schedules | Missing. Watchdog and retry deadlines are internal to the supervisor. | `supervisor` |
 | Mount and automount | Mount and automount units | Missing. | No implementation |
 | SELinux context transitions | SELinux-aware execution and unit configuration | Missing. | No implementation |
@@ -44,6 +44,31 @@ because binding replaces existing socket files at those paths.
 `OX_INIT_JOURNAL_SOCKET` for a Unix datagram sink or `OX_INIT_JOURNAL_FILE` for an
 append file. The socket setting takes precedence. The default sink is stderr.
 
+Set `OX_INIT_CONTROL_SOCKET=<path>` to enable the control socket. Its
+parent directories are created mode 0700 when missing and the socket file
+is mode 0600; point it at a supervisor-owned directory. The protocol is
+one newline-terminated request per connection (512-byte cap):
+`PING`, `STATUS`, `REGISTER <service>`, `REQUESTFD <service>`, and
+`PASSFD <service> <fdname>` (the last carries exactly one descriptor
+via SCM_RIGHTS). Replies are one `OK ...` or `ERR ...` line; a
+`REQUESTFD` reply carries a duplicate of the service's activation
+listener. A running service sends `REGISTER` to claim its fd inbox
+(the supervisor checks the peer PID against the tracked child PID);
+after that, `PASSFD` descriptors are forwarded to it as `FD <fdname>`
+messages. Inboxes are dropped when the service exits or the supervisor
+stops, and there is no store-and-forward: `PASSFD` to an unregistered
+service is an error. Only same-uid peers (or root) are accepted, via
+`SO_PEERCRED`; there is no polkit-style authorization, so any same-uid
+process can `STATUS`, `REQUESTFD`, or `PASSFD`. Clients:
+`oxidation-init --control-ping <path>`, `--control-status <path>`,
+`--control-request-fd <path> <service>` (accepts one connection on the
+received listener), and `--control-pass-file <path> <service> <fdname>
+<file>`. Service names containing spaces cannot be addressed over the
+control socket. Pending requests are capped (64, 5-second timeout),
+so a same-uid peer can briefly crowd out other control clients; a
+registered inbox is non-blocking, so a service that stops reading it
+loses its registration on the first WouldBlock forward.
+
 The supervisor returns events from `spawn_all`, `tick`, and `stop_all`.
 The CLI polls every 100 ms. Notify events use the time the supervisor polls them.
 A standalone, unarmed notify state starts its watchdog clock on first READY or
@@ -58,10 +83,16 @@ supervisor is running.
   sending (rustix `kill_process`/`kill_process_group`), process-group
   spawn (`CommandExt::process_group`), adoption/reaping (rustix
   subreaper + targeted `waitpid`), fd 3 placement with `LISTEN_FDNAMES`
-  (command-fds + exec launcher + listenfd), and SCM_RIGHTS transfer to
-  a running process (rustix `sendmsg`/`recvmsg`). Remaining gaps:
-  SCM_RIGHTS is a library API, not wired into a supervisor control
-  socket; no session setup (`setsid`) or controlling-terminal handling;
+  (command-fds + exec launcher + listenfd), SCM_RIGHTS transfer to
+  a running process (rustix `sendmsg`/`recvmsg`), and the supervisor
+  control socket wiring it in (`control`: peer-credential gate,
+  REGISTER child-PID check, PASSFD/REQUESTFD). Remaining gaps:
+  control authorization is same-uid only (no polkit/D-Bus, any same-uid
+  process can request or pass descriptors; only REGISTER is bound to
+  the service PID), one descriptor per PASSFD, no fd store-and-forward
+  for unregistered or restarting services, and a forwarded descriptor
+  shares file-status flags (e.g. `O_NONBLOCK`) with the sender's copy;
+  no session setup (`setsid`) or controlling-terminal handling;
   descendants leaving the process group escape group signalling (cgroup
   kill is authoritative); supervisor binds one activation listener per
   service despite the multi-descriptor placement API.
