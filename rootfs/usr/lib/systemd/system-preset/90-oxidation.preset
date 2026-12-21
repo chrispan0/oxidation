@@ -1,0 +1,8 @@
+enable sshd.service
+enable firewalld.service
+enable cockpit.socket
+enable cloud-init.service
+enable cloud-config.service
+enable cloud-final.service
+enable qemu-guest-agent.service
+enable podman.socket
