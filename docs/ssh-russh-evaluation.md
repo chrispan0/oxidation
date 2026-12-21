@@ -86,3 +86,12 @@ and [Red Hat backporting practice](https://access.redhat.com/security/updates/ba
 
 **Verdict** — prototype only. OpenSSH remains the shipped sshd. Re-evaluate
 replacement after the parity gates and side-by-side trial pass.
+
+## sshd_config render and audit (prototype)
+
+The evaluation crate can render an `sshd_config` snippet from its auth,
+limits, and algorithm policy, and audit existing `sshd_config` text against
+that policy (password/keyboard-interactive auth, `MaxAuthTries`,
+`PermitRootLogin`, algorithm lists), honouring first-obtained-value
+semantics. Both are pure functions: nothing is applied, no sockets are
+bound, and OpenSSH remains the shipped SSH server.
