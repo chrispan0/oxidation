@@ -137,4 +137,31 @@ expect_fail "manifest refuses non-disabled signing placeholder" \
     env OXIDATION_KERNEL_SIGNING=enabled \
     scripts/kernel-artifacts.sh manifest "$tmp/out" "$n1"
 
+# --- dispatch dry-run: inputs resolve against the pin, no network ---
+scripts/kernel-dispatch-check.sh >/dev/null
+scripts/kernel-dispatch-check.sh --prototype >/dev/null
+scripts/kernel-dispatch-check.sh --prototype --full-build \
+    --kernel-version "$OXIDATION_KERNEL_SERIES.4" >/dev/null
+ok "dispatch dry-run accepts defaults, prototype, in-series override"
+expect_fail "dispatch dry-run rejects full_build without prototype" \
+    scripts/kernel-dispatch-check.sh --full-build
+expect_fail "dispatch dry-run rejects out-of-series kernel_version" \
+    scripts/kernel-dispatch-check.sh --prototype --kernel-version 9.99
+expect_fail "dispatch dry-run rejects path injection in kernel_version" \
+    scripts/kernel-dispatch-check.sh --prototype \
+    --kernel-version '../6.12'
+# Tampered pins must fail: signing claim, toolchain/series mismatch.
+sed 's/^OXIDATION_KERNEL_SIGNING=.*/OXIDATION_KERNEL_SIGNING=enabled/' \
+    kernel/pin.env > "$tmp/signing.pin"
+expect_fail "dispatch dry-run rejects non-disabled signing pin" \
+    scripts/kernel-dispatch-check.sh --pin "$tmp/signing.pin"
+sed 's/^OXIDATION_KERNEL_VERSION=.*/OXIDATION_KERNEL_VERSION=6.15/' \
+    kernel/pin.env > "$tmp/series.pin"
+expect_fail "dispatch dry-run rejects version outside pinned series" \
+    scripts/kernel-dispatch-check.sh --pin "$tmp/series.pin"
+sed 's/^OXIDATION_KERNEL_RUSTC_VERSION=.*/OXIDATION_KERNEL_RUSTC_VERSION=latest/' \
+    kernel/pin.env > "$tmp/rustc.pin"
+expect_fail "dispatch dry-run rejects unpinned rustc" \
+    scripts/kernel-dispatch-check.sh --pin "$tmp/rustc.pin"
+
 echo "kernel pipeline fake tests passed ($pass checks)"

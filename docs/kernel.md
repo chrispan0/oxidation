@@ -18,6 +18,7 @@ release kernel.
 | `scripts/kernel-config-audit.sh` | Core (Rust/SELinux/LSM) audit; `--strict` adds the hardening gate; `--fragment` audits the delta itself |
 | `scripts/kernel-rust-check.sh` | Cheap syntax gate; with `KDIR` set, `rustavailable` + out-of-tree module build |
 | `scripts/kernel-artifacts.sh` | Deterministic artifact names, `SHA256SUMS` + manifest (unsigned, see below) |
+| `scripts/kernel-dispatch-check.sh` | Dry-run dispatch validation: inputs vs pin, toolchain pairing, artifact/manifest preview; no network/build/keys |
 | `tests/kernel-pipeline.sh` | Fake-fixture tests for the above; no kernel download or build |
 | `.github/workflows/kernel.yml` | Syntax/fragment gate on push; manual prototype build |
 
@@ -58,6 +59,38 @@ This proves toolchain and module shape against upstream + `defconfig`.
 It does not prove an EL10-source rebuild, bootability, module signing,
 or Secure Boot. Those need the EL10 tree, the Alma base config, a VM
 boot test, and keys that do not exist yet.
+
+## Dispatching the prototype (prepared, not yet run)
+
+Validate locally first — no download, build, or keys involved:
+
+```sh
+scripts/kernel-dispatch-check.sh --prototype            # recommended first run
+scripts/kernel-dispatch-check.sh --prototype --full-build
+```
+
+It resolves the inputs against `kernel/pin.env` (linux-6.12,
+rustc 1.78.0 + `rust-src`, bindgen-cli 0.65.1, `LLVM=1`, x86_64),
+previews the artifact name/manifest, and prints the exact dispatch
+command. The workflow `guard` job runs the same script, and the
+`prototype` job needs it, so CI and local validation cannot drift.
+
+Inputs: `prototype` (bool, required true), `full_build` (bool,
+requires `prototype`), `kernel_version` (blank = pin; an override
+must stay inside the pinned series, e.g. `6.12.4` — rustc/bindgen
+are pinned per series, so a series jump is a `kernel/pin.env`
+change, not a dispatch input).
+
+Recommended sequence: dispatch `prototype=true, full_build=false`
+first (proves tarball fetch/checksum, pinned toolchain install,
+`rustavailable`, fragment merge, config audit; the module step is
+expected to fail without kernel crate artifacts and is reported,
+not gated), then `full_build=true` for the actual `.ko` attempt.
+Download the artifact and check its manifest says
+`signing=disabled-unsigned`, `secure_boot=not-enrolled`,
+`module_loaded=not-tested`, and `sha256sum -c SHA256SUMS` passes.
+None of this touches the shipped stock AlmaLinux kernel, which has
+no `CONFIG_RUST` and cannot build or load Rust modules.
 
 ## Config audit policy
 
