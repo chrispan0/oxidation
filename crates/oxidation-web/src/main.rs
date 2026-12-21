@@ -67,6 +67,7 @@ ROUTES:
   GET  /api/logs                recent journal entries
   GET  /api/update              bootc deployment status
   GET  /api/deployments         on-demand bootc image references
+  GET  /api/storage             on-demand mounts and available disk usage
   GET  /api/update/check        cached registry check (stages nothing)
   GET  /api/mutations           mutation policy state and allowlist
   POST /api/login               with the token: sets the login cookie

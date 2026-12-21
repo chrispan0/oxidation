@@ -3,7 +3,7 @@ use crate::mutations::{
     parse_mutation_body, Action, Executor, MutationConfig, SystemExecutor, MAX_BODY,
 };
 use crate::probes::*;
-use crate::{json_escape, status_json, ui};
+use crate::{json_escape, status_json, ui, Mount};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -113,6 +113,23 @@ fn line_fields(lines: &Lines) -> String {
         array(lines.lines.iter().map(|line| quote(line))),
         lines.truncated
     )
+}
+
+fn storage_fields(mounts: Vec<Mount>) -> String {
+    let mounts = array(mounts.iter().map(|mount| {
+        let usage = mount.usage.as_ref();
+        format!(
+            r#"{{"source":{},"mountpoint":{},"filesystem":{},"size":{},"used":{},"avail":{},"use_percent":{}}}"#,
+            quote(&mount.source),
+            quote(&mount.mountpoint),
+            quote(&mount.filesystem),
+            optional_string(usage.map(|u| u.size.as_str())),
+            optional_string(usage.map(|u| u.used.as_str())),
+            optional_string(usage.map(|u| u.avail.as_str())),
+            optional_string(usage.map(|u| u.use_percent.as_str())),
+        )
+    }));
+    format!(r#""mounts":{mounts}"#)
 }
 
 fn update_json(update: Update) -> String {
@@ -288,6 +305,7 @@ pub fn route(method: &str, target: &str, probes: &dyn Probes) -> Response {
             });
             format!("{{{fields}}}")
         }
+        "/api/storage" => format!("{{{}}}", probe(probes.storage(), storage_fields)),
         "/api/update/check" if method == "HEAD" => {
             return Response::json(
                 200,
@@ -1065,7 +1083,7 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Deployments, Status};
+    use crate::{Deployments, MountUsage, Status};
     use std::cell::Cell;
 
     #[derive(Default)]
@@ -1073,6 +1091,7 @@ mod tests {
         offline: bool,
         checks: Cell<usize>,
         deployment_reads: Cell<usize>,
+        storage_reads: Cell<usize>,
     }
 
     impl Probes for Fake {
@@ -1140,6 +1159,32 @@ mod tests {
                 staged: Some("quay.io/ox/os:next".into()),
                 rollback: None,
             })
+        }
+
+        fn storage(&self) -> Probe<Vec<Mount>> {
+            self.storage_reads.set(self.storage_reads.get() + 1);
+            if self.offline {
+                return Err("<mounts unavailable>".into());
+            }
+            Ok(vec![
+                Mount {
+                    source: "/dev/<disk>\"".into(),
+                    mountpoint: "/mnt/with space".into(),
+                    filesystem: "btrfs".into(),
+                    usage: Some(MountUsage {
+                        size: "20G".into(),
+                        used: "4G".into(),
+                        avail: "16G".into(),
+                        use_percent: "20%".into(),
+                    }),
+                },
+                Mount {
+                    source: "overlay".into(),
+                    mountpoint: "/other".into(),
+                    filesystem: "overlay".into(),
+                    usage: None,
+                },
+            ])
         }
 
         fn update_check(&self) -> UpdateCheck {
@@ -1292,6 +1337,25 @@ mod tests {
     }
 
     #[test]
+    fn storage_route_formats_mounts_with_and_without_usage() {
+        let probes = Fake::default();
+        assert_eq!(route("GET", "/", &probes).code, 200);
+        assert_eq!(probes.storage_reads.get(), 0);
+        let response = route("GET", "/api/storage", &probes);
+        assert_eq!(response.code, 200);
+        assert_eq!(response.content_type, "application/json");
+        assert_eq!(
+            response.body,
+            concat!(
+                r#"{"available":true,"mounts":["#,
+                r#"{"source":"/dev/<disk>\"","mountpoint":"/mnt/with space","filesystem":"btrfs","size":"20G","used":"4G","avail":"16G","use_percent":"20%"},"#,
+                r#"{"source":"overlay","mountpoint":"/other","filesystem":"overlay","size":null,"used":null,"avail":null,"use_percent":null}]}"#,
+            )
+        );
+        assert_eq!(probes.storage_reads.get(), 1);
+    }
+
+    #[test]
     fn unavailable_probes_degrade_and_html_still_renders() {
         let probes = Fake {
             offline: true,
@@ -1304,6 +1368,7 @@ mod tests {
             "/api/update",
             "/api/update/check",
             "/api/deployments",
+            "/api/storage",
         ] {
             let response = route("GET", target, &probes);
             assert_eq!(response.code, 200);
@@ -1354,6 +1419,7 @@ mod tests {
             "/api/update",
             "/api/update/check",
             "/api/deployments",
+            "/api/storage",
             "/healthz",
             "/unknown",
         ] {
@@ -1396,6 +1462,7 @@ mod tests {
             "/api/logs",
             "/api/services",
             "/api/deployments",
+            "/api/storage",
             "/unknown",
         ] {
             let (response, failed) = dispatch(&head("GET", target, &[]), &probes, &config);
@@ -1415,13 +1482,18 @@ mod tests {
         assert_eq!((response.code, failed), (200, false));
         let auth = [("Authorization", "Bearer 0123456789abcdef0123456789abcdef")];
         assert_eq!(probes.deployment_reads.get(), 0);
-        for target in ["/api/status", "/api/deployments"] {
+        assert_eq!(probes.storage_reads.get(), 0);
+        for target in ["/api/status", "/api/deployments", "/api/storage"] {
             let (response, _) = dispatch(&head("GET", target, &auth), &probes, &config);
             assert_eq!(response.code, 200);
         }
         assert_eq!(probes.deployment_reads.get(), 1);
-        let (response, _) = dispatch(&head("POST", "/api/status", &auth), &probes, &config);
-        assert_eq!(response.code, 405);
+        assert_eq!(probes.storage_reads.get(), 1);
+        for target in ["/api/status", "/api/storage"] {
+            let (response, _) = dispatch(&head("POST", target, &auth), &probes, &config);
+            assert_eq!(response.code, 405);
+        }
+        assert_eq!(probes.storage_reads.get(), 1);
         // Wrong token: 401, and the token value never appears in output.
         let wrong = [("Authorization", "Bearer wrong-token-value-123456")];
         let (response, failed) = dispatch(&head("GET", "/api/status", &wrong), &probes, &config);

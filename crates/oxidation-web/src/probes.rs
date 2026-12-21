@@ -1,5 +1,6 @@
 use crate::runner::run;
-use crate::{collect_status, parse_deployments, read_trim, Deployments, Status};
+use crate::storage::{parse_df, parse_mounts};
+use crate::{collect_status, parse_deployments, read_trim, Deployments, Mount, Status};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -102,6 +103,9 @@ pub trait Probes {
     fn update(&self) -> Update;
     fn deployments(&self) -> Probe<Deployments> {
         Err("Deployment status is unavailable.".into())
+    }
+    fn storage(&self) -> Probe<Vec<Mount>> {
+        Err("Storage status is unavailable.".into())
     }
     fn update_check(&self) -> UpdateCheck;
     fn health_inputs(&self) -> HealthInputs;
@@ -255,6 +259,25 @@ impl Probes for SystemProbes {
         }
         let text = std::str::from_utf8(&output.bytes).map_err(|_| "bootc status is not UTF-8")?;
         parse_deployments(text)
+    }
+
+    fn storage(&self) -> Probe<Vec<Mount>> {
+        let mounts = std::fs::read("/proc/mounts").map_err(|e| format!("/proc/mounts: {e}"))?;
+        let mut mounts = parse_mounts(&String::from_utf8_lossy(&mounts));
+        if !mounts.is_empty() {
+            if let Ok(output) = run("df", &["-hP"], PROBE_TIMEOUT, 256 * 1024) {
+                let text = output.text();
+                let usage = parse_df(if output.truncated {
+                    complete_lines(&text)
+                } else {
+                    &text
+                });
+                for mount in &mut mounts {
+                    mount.usage = usage.get(&mount.mountpoint).cloned();
+                }
+            }
+        }
+        Ok(mounts)
     }
 
     fn update_check(&self) -> UpdateCheck {

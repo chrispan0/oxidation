@@ -7,12 +7,14 @@ mod http;
 pub mod mutations;
 mod probes;
 mod runner;
+mod storage;
 mod ui;
 
 pub use auth::Token;
 pub use deployments::{parse_deployments, Deployments};
 pub use http::{route, serve, serve_with, Response, ServeConfig};
 pub use probes::*;
+pub use storage::{Mount, MountUsage};
 pub use ui::render_index;
 
 use std::collections::BTreeMap;
