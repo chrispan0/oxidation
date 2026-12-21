@@ -7,6 +7,7 @@ pub mod cgroup;
 pub mod journal;
 pub mod notify;
 pub mod order;
+pub mod orphans;
 pub mod signals;
 pub mod socket_activation;
 pub mod spec;
