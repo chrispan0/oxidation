@@ -8,6 +8,7 @@ use oxidation_init::{
     },
     spec,
     supervisor::{Supervisor, SupervisorEvent},
+    unit::parse_unit,
 };
 use std::{
     fs,
@@ -93,6 +94,111 @@ fn check_does_not_launch_services() {
 }
 
 #[test]
+fn check_units_validates_and_reports_without_launching() {
+    let temp = TempDir::new();
+    let marker = temp.0.join("launched");
+    let unit = temp.0.join("worker.service");
+    fs::write(
+        &unit,
+        format!(
+            "[Service]\nExecStart=/bin/touch \"{}\"\nRestart=no\nUser=example\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let setup = temp.0.join("setup.service");
+    fs::write(&setup, "[Service]\nExecStart=/bin/true").unwrap();
+    let output = Command::new(BIN)
+        .arg("--check-units")
+        .args([&unit, &setup])
+        .env("OX_INIT_SERVICES", "invalid:")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("worker: argv=") && stdout.contains("restart=No"));
+    assert!(stdout.contains("setup: argv="));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ignored [Service] directive User"));
+    assert!(!marker.exists());
+
+    let other = temp.0.join("other");
+    fs::create_dir(&other).unwrap();
+    let duplicate = other.join("worker.service");
+    fs::copy(&unit, &duplicate).unwrap();
+    let missing_exec = temp.0.join("missing.service");
+    fs::write(&missing_exec, "[Service]\nType=simple").unwrap();
+    for (paths, error) in [
+        (vec![], "at least one path"),
+        (vec![&unit, &duplicate], "duplicate service name"),
+        (vec![&missing_exec], "missing [Service] ExecStart"),
+    ] {
+        let output = Command::new(BIN)
+            .arg("--check-units")
+            .args(paths)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(error));
+    }
+}
+
+#[test]
+fn unit_files_override_environment_and_keep_other_services() {
+    let temp = TempDir::new();
+    let worker = temp.0.join("worker.service");
+    let setup = temp.0.join("setup.service");
+    let worker_marker = temp.0.join("worker-ran");
+    let setup_marker = temp.0.join("setup-ran");
+    let env_marker = temp.0.join("env-ran");
+    fs::write(
+        &worker,
+        format!(
+            "[Unit]\nRequires=setup.service support.service\n[Service]\nExecStart=/bin/touch \"{}\"\nRestart=no",
+            worker_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &setup,
+        format!(
+            "[Service]\nExecStart=/bin/touch \"{}\"",
+            setup_marker.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(BIN)
+        .arg("--unit-file")
+        .arg(&worker)
+        .arg("--unit-file")
+        .arg(&setup)
+        .env(
+            "OX_INIT_SERVICES",
+            format!(
+                "worker:/bin/false;support:/bin/touch {}",
+                env_marker.display()
+            ),
+        )
+        .env("OX_INIT_CGROUP_ROOT", &temp.0)
+        .env_remove("OX_INIT_CONTROL_SOCKET")
+        .env_remove("OX_INIT_RUNTIME_DIR")
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let all_started = || worker_marker.exists() && setup_marker.exists() && env_marker.exists();
+    while !all_started() && Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            panic!("supervisor exited before starting all services");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    RustixSender.send(child.id(), Signal::Term).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(all_started());
+}
+
+#[test]
 fn child_accepts_activation_socket_on_fd3() {
     let temp = TempDir::new();
     let path = temp.0.join("activation.sock");
@@ -161,6 +267,45 @@ fn reaps_and_restarts_exited_child_after_backoff() {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = last_pid;
+}
+
+#[test]
+fn unit_restart_policy_controls_clean_and_failed_exits() {
+    let temp = TempDir::new();
+    for (restart, program, expect_restart) in [
+        ("Restart=no", "/bin/false", false),
+        ("", "/bin/true", false),
+        ("Restart=on-failure", "/bin/false", true),
+        ("Restart=always", "/bin/true", true),
+    ] {
+        let spec = parse_unit(
+            "worker",
+            &format!("[Service]\nExecStart={program}\n{restart}"),
+        )
+        .unwrap()
+        .spec;
+        let mut supervisor = Supervisor::new(
+            vec![spec],
+            CgroupManager {
+                root: temp.0.clone(),
+            },
+            JournalSink::append_file(&temp.0.join("journal")).unwrap(),
+            None,
+        )
+        .unwrap();
+        supervisor.spawn_all();
+        let exit = poll_until(&mut supervisor, Instant::now(), |event| {
+            matches!(event, SupervisorEvent::Exited { .. })
+        });
+        supervisor.tick(exit + Duration::from_millis(100));
+        let count = supervisor.restart_count("worker");
+        supervisor.stop_all();
+        assert_eq!(
+            count,
+            Some(u32::from(expect_restart)),
+            "{restart} {program}"
+        );
+    }
 }
 
 #[test]

@@ -22,6 +22,7 @@ pub mod signals;
 pub mod socket_activation;
 pub mod spec;
 pub mod supervisor;
+pub mod unit;
 
 #[cfg(test)]
 mod test_support {

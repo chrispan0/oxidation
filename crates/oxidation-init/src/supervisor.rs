@@ -15,7 +15,7 @@ use crate::{
     socket_activation::{
         bind_listener, configure_child, configure_child_fd3_named, unlink_stale_socket,
     },
-    spec::ServiceSpec,
+    spec::{RestartPolicy, ServiceSpec},
 };
 use std::{
     collections::HashSet,
@@ -183,7 +183,7 @@ impl Service {
     }
 
     fn schedule_restart(&mut self, now: Instant) {
-        if self.restarts < MAX_RESTARTS {
+        if self.spec.restart != RestartPolicy::No && self.restarts < MAX_RESTARTS {
             let delay_ms = (100_u64 << self.restarts.min(6)).min(5_000);
             self.next_restart = now.checked_add(Duration::from_millis(delay_ms));
         }
@@ -362,7 +362,9 @@ impl Supervisor {
                             name: service.spec.name.clone(),
                             status,
                         });
-                        if service.next_restart.is_none() {
+                        if service.next_restart.is_none()
+                            && (!status.success() || service.spec.restart == RestartPolicy::Always)
+                        {
                             service.schedule_restart(now);
                         }
                     }

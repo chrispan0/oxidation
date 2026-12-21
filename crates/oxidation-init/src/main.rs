@@ -10,15 +10,19 @@ use oxidation_init::{
     control::{control_request, register_for_fds},
     journal::JournalSink,
     notify::send_notify,
+    order::start_order,
     orphans::{become_child_subreaper, reap_adopted_zombies},
     signals::{Signal, SignalCatcher},
     socket_activation::{listener_from_activation, listener_from_stdin},
-    spec,
+    spec::{self, ServiceSpec},
     supervisor::Supervisor,
+    unit::parse_unit,
 };
 use std::{
+    collections::HashSet,
     env,
     error::Error,
+    fs,
     io::{Read, Write},
     os::{
         fd::AsFd,
@@ -32,6 +36,13 @@ use std::{
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        Some("--check-units") => {
+            if let Err(error) = check_units(&args[1..]) {
+                eprintln!("oxidation-init: {error}");
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
         Some("--exit-child") => return Ok(()),
         Some("--signal-child") => {
             // Parity-test mode: prove SignalCatcher observes SIGTERM.
@@ -236,13 +247,33 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let input = env::var("OX_INIT_SERVICES").unwrap_or_default();
-    if input.is_empty() || args.iter().any(|arg| arg == "--check") {
+    let mut check = false;
+    let mut paths = Vec::new();
+    let mut options = args.iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            "--check" => check = true,
+            "--unit-file" => paths.push(
+                options
+                    .next()
+                    .filter(|path| !path.starts_with("--"))
+                    .ok_or("--unit-file needs a path")?,
+            ),
+            _ => return Err(format!("unknown option {option:?}").into()),
+        }
+    }
+    if check || (paths.is_empty() && input.is_empty()) {
         println!("oxidation-init supervisor prototype: ordering, restart/backoff, cgroups, notify/watchdog, socket activation, control socket with SCM_RIGHTS fd passing, structured journal output");
         println!(
-            "Systemd remains PID 1. Set OX_INIT_SERVICES=\"name:/path args;...\" to run services. OX_INIT_CONTROL_SOCKET=<path> enables the control socket (--control-ping/--control-status/--control-request-fd/--control-pass-file are clients)."
+            "Systemd remains PID 1. Set OX_INIT_SERVICES=\"name:/path args;...\" or use --unit-file PATH (repeatable) to run services. Use --check-units PATH... to validate units. OX_INIT_CONTROL_SOCKET=<path> enables the control socket (--control-ping/--control-status/--control-request-fd/--control-pass-file are clients)."
         );
         return Ok(());
     }
+    let units = load_units(paths.into_iter().map(String::as_str))?;
+    let unit_names: HashSet<_> = units.iter().map(|unit| unit.name.as_str()).collect();
+    let mut services = spec::parse(&input)?;
+    services.retain(|service| !unit_names.contains(service.name.as_str()));
+    services.extend(units);
 
     let cgroup = env::var_os("OX_INIT_CGROUP_ROOT").map_or_else(CgroupManager::default, |root| {
         CgroupManager { root: root.into() }
@@ -265,7 +296,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Err(error) = become_child_subreaper() {
         eprintln!("oxidation-init: child-subreaper setup failed: {error}");
     }
-    let mut supervisor = Supervisor::new(spec::parse(&input)?, cgroup, journal, runtime)?;
+    let mut supervisor = Supervisor::new(services, cgroup, journal, runtime)?;
     if let Ok(exe) = env::current_exe() {
         supervisor.set_launcher(exe);
     }
@@ -288,4 +319,44 @@ fn main() -> Result<(), Box<dyn Error>> {
         supervisor.tick(Instant::now());
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn load_units<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<Vec<ServiceSpec>, String> {
+    let mut services = Vec::new();
+    let mut names = HashSet::new();
+    for path in paths {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("{path:?}: expected a unit filename"))?;
+        let text = fs::read_to_string(path).map_err(|error| format!("{path:?}: {error}"))?;
+        let outcome = parse_unit(name, &text).map_err(|error| format!("{path:?}: {error}"))?;
+        if !names.insert(outcome.spec.name.clone()) {
+            return Err(format!(
+                "{path:?}: duplicate service name {:?}",
+                outcome.spec.name
+            ));
+        }
+        for warning in outcome.warnings {
+            eprintln!("oxidation-init: {path:?}: warning: {warning}");
+        }
+        services.push(outcome.spec);
+    }
+    Ok(services)
+}
+
+fn check_units(paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("--check-units needs at least one path".into());
+    }
+    let services = load_units(paths.iter().map(String::as_str))?;
+    for index in start_order(&services)? {
+        let service = &services[index];
+        println!(
+            "{}: argv={:?} after={:?} requires={:?} wants={:?} restart={:?} watchdog={:?} session={}",
+            service.name, service.argv, service.after, service.requires, service.wants,
+            service.restart, service.watchdog, service.session
+        );
+    }
+    Ok(())
 }
