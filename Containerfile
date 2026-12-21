@@ -25,7 +25,7 @@ LABEL org.opencontainers.image.title="Oxidation OS" \
 
 # Server packages: admin UI, provisioning, firewall, containers, guest agent
 RUN dnf install -y epel-release && dnf install -y --setopt=install_weak_deps=False \
-      uutils-coreutils ripgrep fd-find bat duf git-delta helix lsd atuin \
+      uutils-coreutils fish ripgrep fd-find bat duf git-delta helix lsd atuin \
       cockpit cockpit-podman cockpit-selinux \
       cloud-init firewalld openssh-server \
       podman qemu-guest-agent \
