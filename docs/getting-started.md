@@ -49,6 +49,9 @@ podman run --rm localhost/oxidation:dev cat /usr/lib/os-release
 ## Build a disk image and boot it (not yet verified)
 
 ```sh
+cd ~/Oxidation
+scripts/build-image.sh        # refresh localhost/oxidation:dev from main
+podman save localhost/oxidation:dev | sudo podman load
 sudo scripts/build-qcow2.sh   # output/qcow2/disk.qcow2
 scripts/boot-test.sh          # QEMU, SSH forwarded to localhost:2222
 ```
