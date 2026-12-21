@@ -12,6 +12,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
+mod completions;
 mod tui;
 
 // ------------------------------------------------------------- utilities
@@ -1138,27 +1139,6 @@ fn log(args: &[String]) -> (String, u8) {
 
 // ------------------------------------------------------------------ main
 
-const USAGE: &str = "\
-oxctl - Oxidation admin CLI (read-only unless --apply)
-oxctl <status|doctor|tui|update-check|update|rollback-list|rollback|service|log|metrics|disk|net|user>
-
-USAGE:
-  oxctl status [--json]        host/OS/kernel/uptime/memory/bootc summary
-  oxctl doctor [--json]        health checks; exit 1 if any FAIL
-  oxctl tui [--once]           read-only dashboard (status/services/
-                               update/health; q quit, r refresh)
-  oxctl update-check           bootc upgrade --check (image-mode hosts)
-  oxctl update [--apply]       check, or stage the update (root + bootc)
-  oxctl rollback-list          booted/staged/rollback deployments
-  oxctl rollback [--apply]     list, or roll back (root + bootc)
-  oxctl service <unit>         systemctl status
-  oxctl log [unit]             journalctl, last 50 lines
-  oxctl metrics [--json]       metrics from /proc (text by default)
-  oxctl disk [--json]          block devices and filesystem usage
-  oxctl net [--json]           interfaces and IPv4 default route
-  oxctl user [--json]          human users from /etc/passwd
-See docs/oxctl.md.";
-
 fn run(args: &[String]) -> (String, u8) {
     let json = args.iter().any(|a| a == "--json");
     let apply = args.iter().any(|a| a == "--apply");
@@ -1196,8 +1176,15 @@ fn run(args: &[String]) -> (String, u8) {
         Some("disk") => disk(json),
         Some("net") => net(json),
         Some("user") => users(json),
-        Some("--help" | "-h" | "help") | None => (USAGE.into(), 0),
-        Some(other) => (format!("oxctl: unknown command {other:?}\n\n{USAGE}"), 2),
+        Some("completions") => completions::run(&args[1..]),
+        Some("--help" | "-h" | "help") | None => (completions::usage(), 0),
+        Some(other) => (
+            format!(
+                "oxctl: unknown command {other:?}\n\n{}",
+                completions::usage()
+            ),
+            2,
+        ),
     }
 }
 
