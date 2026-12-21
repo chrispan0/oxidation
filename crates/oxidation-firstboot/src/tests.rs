@@ -202,9 +202,9 @@ fn no_auto_updates_omits_timer_and_service() {
 fn interactive_accepts_scripted_input_and_retries_invalid_values() {
     let mut config = Config::default();
     let input =
-        format!("bad host\nnode-02\nAmerica/Toronto\noperator\n{KEY}\n{KEY}\n\nssh, ssh\nno\n");
+        format!("bad host\nnode-02\nAmerica/Toronto\noperator\n{KEY}\n{KEY}\n\nssh, ssh\nno\ny\n");
     let mut output = Vec::new();
-    interactive(&mut config, input.as_bytes(), &mut output).unwrap();
+    assert!(interactive(&mut config, input.as_bytes(), &mut output, "dry-run").unwrap());
     assert_eq!(config.hostname, "node-02");
     assert_eq!(config.timezone, "America/Toronto");
     assert_eq!(config.username, "operator");
@@ -246,4 +246,130 @@ fn apply_replaces_hard_link_without_modifying_its_target() {
     staging::apply(&root.0, &Config::default()).unwrap();
     assert_eq!(outside.read("hostname"), "outside\n");
     assert_eq!(root.read("etc/hostname"), "oxidation\n");
+}
+
+fn run_args(args: &[&str]) -> Result<u8, (String, u8)> {
+    run(args.iter().map(|arg| (*arg).into()).collect())
+}
+
+fn root_arg(root: &TestRoot) -> &str {
+    root.0.to_str().unwrap()
+}
+
+// Accepts the default hostname, timezone and user, then continues with `tail`.
+fn answers(tail: &str) -> String {
+    format!("\n\n\n{tail}")
+}
+
+#[test]
+fn status_reports_not_staged_then_staged_without_secrets() {
+    let root = TestRoot::new();
+    let dir = root_arg(&root);
+    assert_eq!(run_args(&["--status", "--root", dir]), Ok(3));
+    run_args(&[
+        "--apply",
+        "--root",
+        dir,
+        "--hostname",
+        "n1",
+        "--ssh-key",
+        KEY,
+    ])
+    .unwrap();
+    assert_eq!(run_args(&["--status", "--root", dir]), Ok(0));
+    // A tampered summary must not leak unlisted lines such as key material.
+    let summary = root.read("etc/oxidation/firstboot.toml");
+    fs::write(
+        root.0.join("etc/oxidation/firstboot.toml"),
+        format!("{summary}ssh_key = \"{KEY}\"\n"),
+    )
+    .unwrap();
+    let (staged, text) = status_report(&root.0).unwrap();
+    assert!(staged);
+    assert!(text.contains("hostname = \"n1\"") && text.contains("ssh_key_count = 1"));
+    assert!(!text.contains("AAAA"));
+}
+
+#[test]
+fn status_usage_errors() {
+    let root = TestRoot::new();
+    let dir = root_arg(&root);
+    for args in [
+        &["--status"][..],
+        &["--status", "--root", dir, "--apply"],
+        &["--status", "--root", dir, "--dry-run"],
+        &["--status", "--root", dir, "--interactive"],
+        &["--status", "--root", dir, "--force"],
+        &["--status", "--root", dir, "--allow-system-root"],
+        &["--force"],
+        &["--dry-run", "--force"],
+        &["--status", "--root", "/nonexistent-oxidation-root"],
+    ] {
+        assert_eq!(run_args(args).unwrap_err().1, 2, "{args:?}");
+    }
+}
+
+#[test]
+fn apply_refuses_restage_without_force_and_force_dedupes_keys() {
+    let root = TestRoot::new();
+    let dir = root_arg(&root);
+    let args = ["--apply", "--root", dir, "--ssh-key", KEY];
+    run_args(&args).unwrap();
+    let (message, code) = run_args(&args).unwrap_err();
+    assert_eq!(code, 2);
+    assert!(message.contains("--force"));
+    run_args(&["--apply", "--force", "--root", dir, "--ssh-key", KEY]).unwrap();
+    assert_eq!(root.read(AUTHORIZED_KEYS), format!("{KEY}\n"));
+}
+
+#[test]
+fn interactive_confirm_accepts_yes_and_aborts_otherwise() {
+    for (reply, expected) in [
+        ("yes\n", true),
+        ("Y\n", true),
+        ("n\n", false),
+        ("\n", false),
+        ("", false),
+    ] {
+        let mut config = Config::default();
+        let input = answers(&format!("\n\n\n{reply}"));
+        let mut out = Vec::new();
+        let mode = "apply, root /x";
+        let proceed = interactive(&mut config, input.as_bytes(), &mut out, mode).unwrap();
+        assert_eq!(proceed, expected, "{reply:?}");
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("Proceed? [y/N]") && out.contains("mode: apply, root /x"));
+        assert!(out.contains("auto-updates: on"));
+        assert!(out.contains("firewall services: ssh,cockpit"));
+    }
+}
+
+#[test]
+fn interactive_ssh_loop_adds_two_keys_and_cli_keys_skip_it() {
+    let mut config = Config::default();
+    let input = answers(&format!("bad key\n{KEY}\nssh-rsa BBBB two\n\n\n\ny\n"));
+    let mut out = Vec::new();
+    assert!(interactive(&mut config, input.as_bytes(), &mut out, "dry-run").unwrap());
+    assert_eq!(config.keys.len(), 2);
+    assert!(String::from_utf8(out).unwrap().contains(KEY_HINT));
+
+    let mut config = options(&["--ssh-key", KEY]).unwrap().config;
+    // No key prompt: the next lines are firewall, updates and confirm.
+    let input = answers("\n\ny\n");
+    let mut out = Vec::new();
+    assert!(interactive(&mut config, input.as_bytes(), &mut out, "dry-run").unwrap());
+    assert_eq!(config.keys.len(), 1);
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains("Add SSH public key") && out.contains("from command line"));
+}
+
+#[test]
+fn interactive_firewall_prompt_rejects_invalid_then_accepts() {
+    let mut config = Config::default();
+    let input = answers("\nhttp;x\nssh,,web\nhttp, https ,http\n\ny\n");
+    let mut out = Vec::new();
+    assert!(interactive(&mut config, input.as_bytes(), &mut out, "dry-run").unwrap());
+    assert_eq!(config.services, ["http", "https"]);
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(out.matches(SERVICE_HINT).count(), 2);
 }
