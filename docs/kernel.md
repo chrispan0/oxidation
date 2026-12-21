@@ -1,0 +1,127 @@
+# Custom kernel pipeline
+
+Status: **pipeline scaffolding only.** Oxidation ships AlmaLinux 10's
+stock kernel today. That kernel has no `CONFIG_RUST`, is GCC-built, and
+enforces module signatures, so no Rust module can build or load against
+it (verified details in `kernel/README.md`). The direction is a custom
+kernel eventually; until one boots in CI/VM tests and replaces the stock
+kernel in the image, nothing here is shipped and no module has been
+built or loaded. Do not describe artifacts from this pipeline as a
+release kernel.
+
+## Pieces
+
+| Piece | Role |
+| --- | --- |
+| `kernel/pin.env` | Single source of truth: kernel series/version, tarball base, pinned rustc/bindgen, arch, artifact prefix, signing state |
+| `kernel/config.fragment` | Config delta merged onto a full kernel tree |
+| `scripts/kernel-config-audit.sh` | Core (Rust/SELinux/LSM) audit; `--strict` adds the hardening gate; `--fragment` audits the delta itself |
+| `scripts/kernel-rust-check.sh` | Cheap syntax gate; with `KDIR` set, `rustavailable` + out-of-tree module build |
+| `scripts/kernel-artifacts.sh` | Deterministic artifact names, `SHA256SUMS` + manifest (unsigned, see below) |
+| `tests/kernel-pipeline.sh` | Fake-fixture tests for the above; no kernel download or build |
+| `.github/workflows/kernel.yml` | Syntax/fragment gate on push; manual prototype build |
+
+## Build flow (manual prototype)
+
+The prototype job is `workflow_dispatch` only, with `prototype=true`.
+It never runs on push: a kernel download plus toolchain install is too
+slow and too unproven to gate ordinary changes.
+
+1. Read `kernel/pin.env`; a `kernel_version` input may override the
+   version but is validated against a strict pattern before it reaches
+   any URL or path, and rustc/bindgen always come from the pin.
+2. Install LLVM/Clang and the pinned rustc (+ `rust-src`) and
+   `bindgen-cli`. The kernel uses unstable rustc features, so "latest
+   stable" is not a substitute for the pin.
+3. Fetch the upstream tarball from kernel.org and verify it against the
+   published `sha256sums.asc` before extracting. (The checksum file
+   itself is not signature-verified in CI yet; that is a known gap, not
+   a verified supply chain.)
+4. `make LLVM=1 rustavailable`, `defconfig`, merge
+   `kernel/config.fragment` with `scripts/kconfig/merge_config.sh`,
+   `olddefconfig`, then `scripts/kernel-config-audit.sh` on the result.
+   The audit exists because `olddefconfig` silently drops options with
+   unmet dependencies (the SAMPLES chain, `GENDWARFKSYMS` needing
+   pahole/`DEBUG_INFO`, and so on).
+5. `modules_prepare` by default; a full kernel build only with
+   `full_build=true` (which requires `prototype=true`). Without a full
+   build the `kernel` crate artifacts do not exist, so the
+   `oxidation-hello` module build is expected to fail and is reported
+   as such, not hidden.
+6. Upload artifacts named by `scripts/kernel-artifacts.sh`
+   (`oxidation-kernel-<version>-<arch>-<config-hash8>-<git-short>`):
+   merged `.config`, audit output, manifest, `SHA256SUMS`, and the
+   `.ko` if one was actually built. Retention is short (14 days);
+   these are experiment outputs, not releases.
+
+This proves toolchain and module shape against upstream + `defconfig`.
+It does not prove an EL10-source rebuild, bootability, module signing,
+or Secure Boot. Those need the EL10 tree, the Alma base config, a VM
+boot test, and keys that do not exist yet.
+
+## Config audit policy
+
+- Core, always failing: `CONFIG_RUST=y`, modules, the
+  `SAMPLES`/`SAMPLES_RUST`/`SAMPLE_RUST_MINIMAL` chain,
+  `CONFIG_SECURITY_SELINUX=y` with develop mode off, `lockdown` before
+  `selinux` in `CONFIG_LSM` (fragment: exact stock order), and
+  `CONFIG_GENDWARFKSYMS=y` whenever `CONFIG_MODVERSIONS=y`.
+- Hardening, warning by default and failing under `--strict`: module
+  signatures, lockdown/Yama/Landlock/BPF LSMs, strong stack protector,
+  strict kernel RWX, KASLR, page-table isolation, init-on-alloc,
+  hardened slab freelist, fortify source. Upstream `defconfig`
+  legitimately lacks some of these, so the prototype warns; a config
+  proposed as the shipped EL10-based kernel must pass `--strict`.
+- The fragment must never weaken the base config: the audit rejects
+  duplicates and lines disabling SELinux, module signatures, or Rust.
+
+## Bumping the pin
+
+1. Pick the new kernel version from the same series first (a series
+   jump re-opens the rustc/bindgen pairing and the EL10 divergence
+   question; treat it as a separate change).
+2. Read `Documentation/rust/quick-start.rst` and
+   `scripts/min-tool-version.sh` in the new tree; update rustc/bindgen
+   in `kernel/pin.env` to match, in the same commit as the version.
+3. Run `tests/kernel-pipeline.sh` and the fragment audit locally.
+4. Dispatch the prototype workflow manually; only merge the bump after
+   `rustavailable`, the config audit, and (for a release candidate) a
+   full build plus module build pass. Record the run outcome honestly,
+   including failures, in the commit/PR description.
+
+## Update cadence and security ownership
+
+Owning a custom kernel means owning its update stream. Minimum bar
+before it ships in the image:
+
+- Track AlmaLinux 10 kernel updates and upstream stable releases for
+  the pinned series at least weekly; security fixes get a rebuild
+  within days, not at the next convenient release.
+- Every rebuild: fragment merge, `--strict` config audit, full build,
+  module build, VM boot test, and a rollback path (previous kernel
+  kept bootable) before promotion.
+- Never ship a kernel whose config audit was skipped or whose
+  hardening warnings were waived without a written reason.
+- Kernel CVEs are triaged like image CVEs (see `docs/cve-process.md`); "Alma will patch it" stops being true the moment the
+  custom kernel ships.
+- If the cadence cannot be staffed, the correct move is staying on
+  the stock kernel, not shipping a stale custom one.
+
+## Signing
+
+`OXIDATION_KERNEL_SIGNING=disabled` in `kernel/pin.env`, and the
+manifest says `signing=disabled-unsigned`, `secure_boot=not-enrolled`,
+`module_loaded=not-tested`. `SHA256SUMS` detects corruption; it is not
+a signature and proves nothing about origin.
+
+The Secure Boot design (shim/UKI/TPM, key rules, MOK) lives in`docs/secure-boot.md`; this pipeline only records the unsigned state
+until that design is implemented with real keys. Real signing needs,
+in order: a module-signing key the custom kernel
+trusts (`CONFIG_MODULE_SIG` with an enrolled key, replacing the
+build-time autogenerated one), a Secure Boot story (shim/MOK enrollment
+or a signed unified kernel image), key storage outside CI variables
+that any workflow can read, and a revocation/rotation plan. Until
+those exist, `scripts/kernel-artifacts.sh` refuses a non-`disabled`
+signing setting rather than emitting something that looks signed, and
+no artifact from this pipeline may be presented as signed or
+Secure-Boot-ready.

@@ -2,8 +2,11 @@
 
 Status: **research + skeleton + CI prototype. No Rust kernel module has
 been built or loaded yet, and none can be against the stock AlmaLinux 10
-kernel.** Oxidation currently ships AlmaLinux's kernel unchanged; this
-track documents what a custom kernel build would require.
+kernel.** Oxidation currently ships AlmaLinux's kernel unchanged. The
+direction is a custom kernel eventually; this track is the pipeline
+scaffolding for it (pin, fragment, config audit, artifact naming,
+manual CI prototype), not a shipped kernel. Pipeline policy, update
+cadence, and signing blockers: `docs/kernel.md`.
 
 ## Verified blocker: stock AlmaLinux 10 kernel has no Rust support
 
@@ -27,10 +30,15 @@ must be compiled with the same rustc version as the kernel. Installing
 `kernel-devel` for the stock kernel therefore does not help. The only
 route is rebuilding the EL10 kernel (or an upstream 6.12 tree) with
 `config.fragment` applied, which also means owning kernel updates,
-signing, and Secure Boot enrollment for that kernel. That is a product
-decision, not a CI tweak, and it has not been made.
+signing, and Secure Boot enrollment for that kernel. That ownership
+cost is accepted in principle (custom kernel eventually) but none of
+the signing/Secure Boot pieces exist yet, so no custom kernel ships
+until they do; see `docs/kernel.md`.
 
 ## Toolchain for the 6.12 series
+
+Pinned in `kernel/pin.env` (single source of truth for CI and scripts);
+bump procedure in `docs/kernel.md`.
 
 Per the upstream Rust quick-start
 (https://docs.kernel.org/rust/quick-start.html) and
@@ -80,15 +88,23 @@ dependencies. Known traps, all handled in the fragment:
 
 ## What CI does (`.github/workflows/kernel.yml`)
 
-- On pushes/PRs touching `kernel/**`: cheap syntax gate only -
+- On pushes/PRs touching `kernel/**`: cheap gate only -
   `scripts/kernel-rust-check.sh` validates the fragment, the Kbuild
-  file, and `rustfmt` formatting of the module. No kernel download.
+  file, and `rustfmt` formatting of the module;
+  `scripts/kernel-config-audit.sh --fragment` audits the fragment
+  (core Rust/SELinux/LSM lines, no duplicates, nothing weakening the
+  base config); `tests/kernel-pipeline.sh` runs fake-fixture tests.
+  No kernel download.
 - Manual `workflow_dispatch` with `prototype=true`: downloads the
-  upstream `linux-6.12.tar.xz` from kernel.org (~140 MB, SHA256
-  verified against the published `sha256sums.asc`), installs the
-  pinned toolchain above, runs `rustavailable`, applies the fragment
-  to `defconfig`, and attempts `modules_prepare` plus an out-of-tree
-  build of `oxidation-hello`. With `full_build=true` it builds the
+  upstream tarball pinned in `kernel/pin.env` from kernel.org
+  (~140 MB, SHA256 verified against the published `sha256sums.asc`),
+  installs the pinned toolchain above, runs `rustavailable`, merges
+  the fragment into `defconfig`, audits the merged config with
+  `scripts/kernel-config-audit.sh`, and attempts `modules_prepare`
+  plus an out-of-tree build of `oxidation-hello`. Artifacts (merged
+  config, audit output, unsigned manifest + `SHA256SUMS`, `.ko` if
+  built) upload under a deterministic
+  `oxidation-kernel-<version>-<arch>-<config-hash8>-<git-short>` name. With `full_build=true` it builds the
   whole kernel first (the only way the `kernel` crate artifacts the
   module links against exist) and then requires the module build to
   pass. The prototype job has not been run yet; treat its first run
@@ -102,6 +118,8 @@ it does not prove an EL10 rebuild, module signing, or bootability.
 
 ```sh
 scripts/kernel-rust-check.sh            # syntax/fragment gate
+scripts/kernel-config-audit.sh --fragment
+tests/kernel-pipeline.sh                # fake-fixture pipeline tests
 KDIR=/path/to/built/kernel-tree scripts/kernel-rust-check.sh
                                         # also rustavailable + module build;
                                         # exits 3 if KDIR lacks CONFIG_RUST=y
