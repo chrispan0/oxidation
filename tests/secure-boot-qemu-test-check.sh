@@ -98,6 +98,28 @@ expect_exit 2 "vars-out == code refused" "$script" \
 expect_exit 2 "qcow2 OVMF refused" "$script" \
     --ovmf-code "$tmp/fw/OVMF_CODE.secboot.qcow2" --ovmf-vars-template "$vars" --uki "$tmp/oxidation.efi"
 
+# ---- output paths must not alias inputs (cp/truncate would destroy) ----
+expect_exit 2 "vars-out == shim refused" "$script" "${base[@]}" \
+    --shim "$tmp/shimx64.efi" --vars-out "$tmp/shimx64.efi"
+expect_exit 2 "log == shim refused" "$script" "${base[@]}" \
+    --shim "$tmp/shimx64.efi" --log "$tmp/shimx64.efi"
+expect_exit 2 "log == vars template refused" "$script" "${base[@]}" \
+    --uki "$tmp/oxidation.efi" --log "$vars"
+expect_exit 2 "log == vars-out refused" "$script" "${base[@]}" \
+    --uki "$tmp/oxidation.efi" --vars-out "$tmp/work/v.fd" --log "$tmp/work/v.fd"
+ln -s "$vars" "$tmp/vars-link.fd"
+expect_exit 2 "vars-out symlink to template refused" "$script" "${base[@]}" \
+    --uki "$tmp/oxidation.efi" --vars-out "$tmp/vars-link.fd"
+ln -s "$tmp/shimx64.efi" "$tmp/log-link.txt"
+expect_exit 2 "log symlink to shim refused" "$script" "${base[@]}" \
+    --shim "$tmp/shimx64.efi" --log "$tmp/log-link.txt"
+expect_exit 2 "log inside ESP source refused" "$script" "${base[@]}" \
+    --esp-dir "$tmp/esp" --log "$tmp/esp/serial.log"
+expect_exit 2 "invalid success regex refused" "$script" "${base[@]}" \
+    --uki "$tmp/oxidation.efi" --success-regex '['
+expect_exit 2 "empty failure regex refused" "$script" "${base[@]}" \
+    --uki "$tmp/oxidation.efi" --failure-regex ''
+
 # ---- dry-run: plan printed, nothing written ----
 rm -rf "$tmp/work"
 expect_exit 0 "dry-run UKI plan" "$script" "${base[@]}" --uki "$tmp/oxidation.efi"
@@ -167,6 +189,13 @@ rm -rf "$tmp/work"
 FAKE_QEMU_MARKER="" FAKE_QEMU_SLEEP=0 \
     expect_exit 1 "run early QEMU exit exits 1" "$script" "${base[@]}" \
     --qemu-bin "$tmp/fake-qemu" --disk "$tmp/disk.qcow2" --timeout 20 --run
+
+# Both markers + QEMU already exited: failure must win (not a pass).
+rm -rf "$tmp/work"
+FAKE_QEMU_MARKER="$(printf 'login:\nAccess Denied')" FAKE_QEMU_SLEEP=0 \
+    expect_exit 1 "failure marker beats success marker on early exit" \
+    "$script" "${base[@]}" --qemu-bin "$tmp/fake-qemu" \
+    --shim "$tmp/shimx64.efi" --timeout 20 --run
 
 template_sum_after="$(sha256sum "$vars" | awk '{print $1}')"
 if [ "$template_sum_before" = "$template_sum_after" ]; then
