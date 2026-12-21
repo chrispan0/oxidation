@@ -1,6 +1,6 @@
 # Oxidation OS — Brand Kit
 
-Version 0.2 · 2026-12-20 · Staging
+Version 0.3 · 2026-12-20 · Staging
 
 Oxidation is a Rust-first server Linux distribution: RHEL-compatible, atomic,
 SELinux enforcing, fast to boot. The brand should feel like well-kept industrial
@@ -12,8 +12,8 @@ chrome and not corporate blue.
 **Flat two-tone only. No gradients anywhere** — not in the logo, installer,
 Cockpit plugin, docs, wallpaper, boot splash, social, or merch.
 
-- The mark is exactly two colours: **Rust `#C75124`** ring + **Verdigris
-  `#2E8B7A`** diamond, on **Charcoal `#0E1514`** (or reversed on Bone).
+- The mark is exactly two colours: **Rust `#C75124`** hexagonal segments + one **Turquoise/Verdigris
+  `#2E8B7A`** segment, empty center, on **Charcoal `#0E1514`** (or reversed on Bone).
 - No gradient fills, gradient text, glows, drop shadows, bevels, or
   photographic textures in brand assets.
 - Why: two flat colours reproduce identically at favicon size, in one-colour
@@ -31,17 +31,15 @@ Cockpit plugin, docs, wallpaper, boot splash, social, or merch.
 
 ### The mark
 
-- A geometric **O** ring in flat Rust with a deliberate break at upper right:
-  the update/rollback gap. The system is a closed loop you can always step
-  back through.
-- A flat Verdigris diamond core: the Rust core of the userspace, patina as
-  protection — the layer that forms is the layer that guards what's
-  underneath, like SELinux and atomic images.
-- Nothing else. No rivets, no inner shadow, no gradient.
+- A geometric **O** ring of eight flat hexagonal segments in Rust: modular
+  packages/images forming one closed, atomic system.
+- Exactly one hexagon, upper right, in flat Turquoise/Verdigris: the staged
+  update / patina layer, the one segment that changes while the ring holds.
+- Empty center. No diamond, square, rivets, inner shadow, or gradient.
 
 ### Clear space and minimum size
 
-- Clear space on all sides: height of the diamond core (about 25% of mark width).
+- Clear space on all sides: width of one hexagonal segment (about 25% of mark width).
 - Minimum size: 16 px digital (favicon), 6 mm print. The mark is already
   simple enough to use unchanged at favicon size.
 - Wordmark lockup: mark left, "Oxidation" in the display face, "OS" in
@@ -67,7 +65,7 @@ Four colours total. That is the whole palette.
 | Charcoal | `#0E1514` | Primary background, terminal, boot splash, text on light |
 | Bone | `#F4E9DC` | Primary text on dark, light background |
 | Rust | `#C75124` | Logo ring, primary accent, destructive/warning-adjacent actions |
-| Verdigris | `#2E8B7A` | Logo diamond, secondary accent, success, links, focus |
+| Verdigris (Turquoise) | `#2E8B7A` | Logo turquoise segment, secondary accent, success, links, focus |
 
 Contrast notes: Bone on Charcoal passes WCAG AA for body text. Rust and
 Verdigris on Charcoal are large-text/UI only. On Bone, use Charcoal for body
