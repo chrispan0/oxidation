@@ -1,11 +1,14 @@
 name: Kernel (Rust prototype)
 
-# Cheap syntax/fragment gate on kernel/** changes. The heavy prototype
-# (download upstream 6.12, pinned rustc/bindgen, rustavailable, module
-# build attempt) is manual-only: it has not been proven yet and a full
-# kernel build is far too slow to run per push. See kernel/README.md.
+# Cheap syntax/fragment/audit gate on kernel/** changes. The heavy
+# prototype (download upstream 6.12, pinned rustc/bindgen, rustavailable,
+# fragment merge + config audit, module build attempt) is manual-only:
+# it has not been proven yet and a full kernel build is far too slow to
+# run per push. See kernel/README.md and docs/kernel.md.
 # Nothing here touches the shipped AlmaLinux kernel, which is built
 # without CONFIG_RUST and cannot build or load Rust modules.
+# Versions come from kernel/pin.env, never from workflow inputs, except
+# an explicitly validated kernel_version override.
 
 "on":
   push:
@@ -13,16 +16,24 @@ name: Kernel (Rust prototype)
     paths:
       - "kernel/**"
       - scripts/kernel-rust-check.sh
+      - scripts/kernel-config-audit.sh
+      - scripts/kernel-artifacts.sh
+      - tests/kernel-pipeline.sh
+      - docs/kernel.md
       - .github/workflows/kernel.yml
   pull_request:
     paths:
       - "kernel/**"
       - scripts/kernel-rust-check.sh
+      - scripts/kernel-config-audit.sh
+      - scripts/kernel-artifacts.sh
+      - tests/kernel-pipeline.sh
+      - docs/kernel.md
       - .github/workflows/kernel.yml
   workflow_dispatch:
     inputs:
       prototype:
-        description: "Run the 6.12 toolchain/module prototype build"
+        description: "Run the pinned-toolchain/module prototype build"
         type: boolean
         default: false
       full_build:
@@ -30,9 +41,9 @@ name: Kernel (Rust prototype)
         type: boolean
         default: false
       kernel_version:
-        description: "Upstream kernel version to fetch from kernel.org"
+        description: "Upstream kernel version override (blank = kernel/pin.env)"
         type: string
-        default: "6.12"
+        default: ""
 
 permissions:
   contents: read
@@ -42,42 +53,92 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  guard:
+    name: Validate manual-dispatch inputs
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: full_build requires prototype
+        if: inputs.full_build && !inputs.prototype
+        run: |
+          echo "::error::full_build=true requires prototype=true"
+          exit 1
+
   syntax:
-    name: Kernel fragment/module syntax gate
+    name: Kernel fragment/module syntax + audit gate
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Rust (stable, rustfmt)
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - name: Fragment, Kbuild, and rustfmt checks
         run: scripts/kernel-rust-check.sh
-      - name: ShellCheck the check script
+      - name: Config fragment audit
+        run: scripts/kernel-config-audit.sh --fragment
+      - name: Kernel pipeline fake-fixture tests
+        run: tests/kernel-pipeline.sh
+      - name: ShellCheck kernel scripts and tests
         run: |
           command -v shellcheck >/dev/null || {
             sudo apt-get update
             sudo apt-get install -y shellcheck
           }
-          shellcheck scripts/kernel-rust-check.sh
-          bash -n scripts/kernel-rust-check.sh
+          shellcheck scripts/kernel-rust-check.sh \
+            scripts/kernel-config-audit.sh \
+            scripts/kernel-artifacts.sh \
+            tests/kernel-pipeline.sh
+          bash -n scripts/kernel-rust-check.sh \
+            scripts/kernel-config-audit.sh \
+            scripts/kernel-artifacts.sh \
+            tests/kernel-pipeline.sh
 
   prototype:
-    name: Upstream 6.12 Rust toolchain + module prototype (manual)
+    name: Pinned Rust toolchain + fragment merge + module prototype (manual)
     if: github.event_name == 'workflow_dispatch' && inputs.prototype
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      # Pinned to the 6.12 series requirements (scripts/min-tool-version.sh
-      # in that tree). Newer rustc/bindgen may not work: the kernel uses
-      # unstable rustc features. Do not bump without re-reading
-      # Documentation/rust/quick-start.rst for the target tree.
-      RUSTC_VERSION: "1.78.0"
-      BINDGEN_VERSION: "0.65.1"
-      KERNEL_VERSION: ${{ inputs.kernel_version }}
+      # Inputs reach the shell only through env, and kernel_version is
+      # validated below before it touches any URL or path.
+      INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
+      INPUT_FULL_BUILD: ${{ inputs.full_build }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve and validate pin + inputs
+        id: pin
+        run: |
+          # shellcheck disable=SC1091
+          . kernel/pin.env
+          version="$OXIDATION_KERNEL_VERSION"
+          if [ -n "$INPUT_KERNEL_VERSION" ]; then
+            version="$INPUT_KERNEL_VERSION"
+          fi
+          # Strict shape only: digits and dots, no path/URL injection.
+          case "$version" in
+            [0-9]*.[0-9]*|[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::invalid kernel_version: $version"; exit 1 ;;
+          esac
+          case "$version" in
+            *[!0-9.]*) echo "::error::invalid kernel_version: $version"; exit 1 ;;
+          esac
+          {
+            echo "version=$version"
+            echo "tarball_base=$OXIDATION_KERNEL_TARBALL_BASE"
+            echo "rustc=$OXIDATION_KERNEL_RUSTC_VERSION"
+            echo "bindgen=$OXIDATION_KERNEL_BINDGEN_VERSION"
+            echo "arch=$OXIDATION_KERNEL_ARCH"
+          } >> "$GITHUB_OUTPUT"
+          echo "kernel $version, rustc $OXIDATION_KERNEL_RUSTC_VERSION," \
+            "bindgen $OXIDATION_KERNEL_BINDGEN_VERSION (kernel/pin.env)"
 
       - name: Install LLVM/Clang and kernel build dependencies
         run: |
@@ -87,6 +148,8 @@ jobs:
           clang --version
 
       - name: Install pinned rustc + rust-src via rustup
+        env:
+          RUSTC_VERSION: ${{ steps.pin.outputs.rustc }}
         run: |
           rustup toolchain install "$RUSTC_VERSION" --profile minimal
           rustup component add rust-src --toolchain "$RUSTC_VERSION"
@@ -94,66 +157,112 @@ jobs:
           rustc --version
 
       - name: Install pinned bindgen-cli
+        env:
+          BINDGEN_VERSION: ${{ steps.pin.outputs.bindgen }}
         run: |
           cargo install --locked --version "$BINDGEN_VERSION" bindgen-cli
           bindgen --version
 
       - name: Fetch upstream kernel tarball (SHA256 verified)
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+          TARBALL_BASE: ${{ steps.pin.outputs.tarball_base }}
         run: |
-          base="https://cdn.kernel.org/pub/linux/kernel/v6.x"
-          curl -fsSLO "$base/linux-$KERNEL_VERSION.tar.xz"
-          curl -fsSL "$base/sha256sums.asc" -o sha256sums.asc
+          curl -fsSLO "$TARBALL_BASE/linux-$KERNEL_VERSION.tar.xz"
+          curl -fsSL "$TARBALL_BASE/sha256sums.asc" -o sha256sums.asc
           grep " linux-$KERNEL_VERSION.tar.xz\$" sha256sums.asc | sha256sum -c -
           tar -xf "linux-$KERNEL_VERSION.tar.xz"
           ls -d "linux-$KERNEL_VERSION"
 
-      - name: rustavailable, fragment, and config verification
-        working-directory: linux-${{ inputs.kernel_version }}
+      - name: rustavailable, fragment merge, and config audit
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
         run: |
+          cd "linux-$KERNEL_VERSION"
           make LLVM=1 rustavailable
           make LLVM=1 defconfig
           scripts/kconfig/merge_config.sh -m .config \
             "$GITHUB_WORKSPACE/kernel/config.fragment"
           make LLVM=1 olddefconfig
-          # olddefconfig silently drops unmet dependencies; fail loudly.
-          for key in CONFIG_RUST=y CONFIG_SAMPLES_RUST=y \
-                     CONFIG_SAMPLE_RUST_MINIMAL=m; do
-            grep -qx "$key" .config || {
-              echo "::error::$key dropped by olddefconfig"
-              grep -E '^#? ?CONFIG_(RUST|SAMPLES|MODVERSIONS|GENDWARFKSYMS)' .config || true
-              exit 1
-            }
-          done
+          # olddefconfig silently drops unmet dependencies; the audit
+          # fails loudly on core (Rust/SELinux/LSM) drops and warns on
+          # hardening gaps that defconfig legitimately has. An
+          # EL10-based release config must pass --strict instead.
+          "$GITHUB_WORKSPACE/scripts/kernel-config-audit.sh" .config \
+            | tee "$GITHUB_WORKSPACE/config-audit.txt"
           grep -E '^CONFIG_(RUSTC_VERSION|BINDGEN_VERSION)=' .config || true
 
       - name: Full kernel build (only when requested)
         if: inputs.full_build
-        working-directory: linux-${{ inputs.kernel_version }}
-        run: make LLVM=1 -j"$(nproc)"
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+        run: make -C "linux-$KERNEL_VERSION" LLVM=1 -j"$(nproc)"
 
       - name: modules_prepare (prototype without full build)
         if: ${{ !inputs.full_build }}
-        working-directory: linux-${{ inputs.kernel_version }}
-        run: make LLVM=1 modules_prepare
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+        run: make -C "linux-$KERNEL_VERSION" LLVM=1 modules_prepare
 
       - name: Build oxidation-hello out-of-tree module
         id: module
         continue-on-error: ${{ !inputs.full_build }}
         env:
-          KDIR: ${{ github.workspace }}/linux-${{ inputs.kernel_version }}
+          KDIR: ${{ github.workspace }}/linux-${{ steps.pin.outputs.version }}
         run: scripts/kernel-rust-check.sh
+
+      - name: Collect artifacts (unsigned manifest)
+        if: always()
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+          KERNEL_ARCH: ${{ steps.pin.outputs.arch }}
+        run: |
+          mkdir -p kernel-artifacts
+          config="linux-$KERNEL_VERSION/.config"
+          if [ -f "$config" ]; then
+            cp "$config" kernel-artifacts/kernel.config
+          else
+            cp kernel/config.fragment kernel-artifacts/kernel.config
+          fi
+          [ -f config-audit.txt ] && cp config-audit.txt kernel-artifacts/
+          if [ -f kernel/oxidation-hello/oxidation_hello.ko ]; then
+            cp kernel/oxidation-hello/oxidation_hello.ko kernel-artifacts/
+          fi
+          name=$(scripts/kernel-artifacts.sh name "$KERNEL_VERSION" \
+            "$KERNEL_ARCH" kernel-artifacts/kernel.config \
+            "$(git rev-parse --short HEAD)")
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+          # Signing placeholder: manifest records disabled-unsigned.
+          # No key exists yet; see docs/kernel.md (Signing).
+          scripts/kernel-artifacts.sh manifest kernel-artifacts "$name"
+
+      - name: Upload kernel prototype artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME || 'oxidation-kernel-prototype' }}
+          path: kernel-artifacts/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Summary (honest outcome)
         if: always()
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+          RUSTC_VERSION: ${{ steps.pin.outputs.rustc }}
+          BINDGEN_VERSION: ${{ steps.pin.outputs.bindgen }}
         run: |
           {
             echo "### Kernel Rust prototype"
             echo ""
             echo "- Kernel: upstream linux-$KERNEL_VERSION (not EL10 source)"
             echo "- rustc $RUSTC_VERSION, bindgen $BINDGEN_VERSION, LLVM=1"
-            echo "- Full kernel build: ${{ inputs.full_build }}"
+            echo "- Full kernel build: $INPUT_FULL_BUILD"
             echo "- Module build step outcome: ${{ steps.module.outcome }}"
-            if [ "${{ inputs.full_build }}" != "true" ]; then
+            echo "- Artifacts: ${ARTIFACT_NAME:-unknown} (unsigned manifest)"
+            echo "- Signing: disabled; Secure Boot: not enrolled;"
+            echo "  module load: not tested"
+            if [ "$INPUT_FULL_BUILD" != "true" ]; then
               echo "- Without a full build the kernel crate artifacts do not"
               echo "  exist, so a module failure here is expected, not a gate."
             fi
