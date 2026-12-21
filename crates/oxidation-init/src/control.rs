@@ -40,7 +40,7 @@ const MAX_ACCEPTS_PER_POLL: usize = 8;
 const MAX_PENDING: usize = 64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
     Ping,
     Status,
@@ -235,6 +235,9 @@ impl ControlServer {
         self.registered.contains_key(service)
     }
 
+    /// Forward one descriptor to a registered inbox. Note the first
+    /// send after the peer has closed can succeed into the void; the
+    /// registration is dropped on the first send that does fail.
     pub fn forward_fd(
         &mut self,
         service: &str,
@@ -521,7 +524,17 @@ mod tests {
         assert_eq!(received.payload, b"FD http\n");
         assert_file_contents(received.fds.pop().unwrap());
         drop(inbox);
-        assert!(server.forward_fd("web", "http", file.as_fd()).is_err());
+        // The first send after the peer closes can still succeed into
+        // the void; a later one must fail and drop the registration.
+        let mut failed = false;
+        for _ in 0..10 {
+            if server.forward_fd("web", "http", file.as_fd()).is_err() {
+                failed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(failed, "forward to closed inbox never failed");
         assert!(!server.is_registered("web"));
     }
 
