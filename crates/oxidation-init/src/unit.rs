@@ -1,6 +1,6 @@
 //! Explicitly loaded systemd service unit subset.
 
-use crate::spec::{validate_restart_delay, RestartPolicy, ServiceSpec};
+use crate::spec::{parse_start_limit_burst, validate_restart_delay, RestartPolicy, ServiceSpec};
 use std::{mem, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +36,14 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
                         .map(str::to_owned),
                 );
             }
+            ("Unit", "StartLimitBurst") => {
+                spec.start_limit_burst = parse_start_limit_burst(value)
+                    .ok_or_else(|| format!("invalid StartLimitBurst={value}"))?;
+            }
+            ("Unit", "StartLimitIntervalSec") => {
+                spec.start_limit_interval = parse_duration(value)
+                    .ok_or_else(|| format!("invalid StartLimitIntervalSec={value}"))?;
+            }
             ("Service", "ExecStart") => {
                 if !spec.argv.is_empty() {
                     return Err("multiple ExecStart directives are unsupported".into());
@@ -52,13 +60,13 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
             }
             ("Service", "RestartSec") => {
                 let duration =
-                    parse_watchdog(value).ok_or_else(|| format!("invalid RestartSec={value}"))?;
+                    parse_duration(value).ok_or_else(|| format!("invalid RestartSec={value}"))?;
                 spec.restart_delay = validate_restart_delay(duration)
                     .map_err(|error| format!("invalid RestartSec={value}: {error}"))?;
             }
             ("Service", "WatchdogSec") => {
                 let duration =
-                    parse_watchdog(value).ok_or_else(|| format!("invalid WatchdogSec={value}"))?;
+                    parse_duration(value).ok_or_else(|| format!("invalid WatchdogSec={value}"))?;
                 spec.watchdog = (!duration.is_zero()).then_some(duration);
             }
             ("Service", "X-OxidationSession") => {
@@ -166,7 +174,7 @@ fn parse_exec_start(value: &str) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
-fn parse_watchdog(value: &str) -> Option<Duration> {
+fn parse_duration(value: &str) -> Option<Duration> {
     if let Some(milliseconds) = value.strip_suffix("ms") {
         return Some(Duration::from_millis(milliseconds.parse().ok()?));
     }
@@ -183,6 +191,35 @@ fn parse_watchdog(value: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_limit_directives_are_validated() {
+        for (value, expected) in [
+            ("0", Duration::ZERO),
+            ("10", Duration::from_secs(10)),
+            ("200ms", Duration::from_millis(200)),
+            ("1min", Duration::from_secs(60)),
+        ] {
+            let text = format!("[Unit]\nStartLimitBurst=3\nStartLimitIntervalSec={value}\n[Service]\nExecStart=cmd");
+            let outcome = parse_unit("worker", &text).unwrap();
+            assert!(outcome.warnings.is_empty());
+            assert_eq!(outcome.spec.start_limit_burst, 3);
+            assert_eq!(outcome.spec.start_limit_interval, expected);
+        }
+        for (key, value) in [
+            ("StartLimitBurst", "0"),
+            ("StartLimitBurst", "-1"),
+            ("StartLimitBurst", "4294967296"),
+            ("StartLimitIntervalSec", "-1"),
+            ("StartLimitIntervalSec", "soon"),
+            ("StartLimitIntervalSec", "18446744073709551615min"),
+        ] {
+            let text = format!("[Unit]\n{key}={value}\n[Service]\nExecStart=cmd");
+            assert!(parse_unit("worker", &text)
+                .unwrap_err()
+                .contains(&format!("worker:2: invalid {key}=")));
+        }
+    }
 
     #[test]
     fn parses_service_unit_subset() {

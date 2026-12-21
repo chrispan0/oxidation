@@ -16,11 +16,16 @@ pub const DEFAULT_RESTART_DELAY: Duration = Duration::from_millis(100);
 /// unit mistake (for example seconds written as milliseconds), and systemd
 /// would otherwise keep the service down for that long between attempts.
 pub const MAX_RESTART_DELAY: Duration = Duration::from_secs(60 * 60);
+pub const DEFAULT_START_LIMIT_BURST: u32 = 5;
+pub const DEFAULT_START_LIMIT_INTERVAL: Duration = Duration::from_secs(10);
+
+pub(crate) fn parse_start_limit_burst(value: &str) -> Option<u32> {
+    value.parse::<u32>().ok().filter(|burst| *burst > 0)
+}
 
 /// Validate a configured base restart delay: nonzero and at most
-/// [`MAX_RESTART_DELAY`]. Zero is rejected (unlike systemd) because the
-/// prototype has no start-rate limit window to stop a tight respawn loop;
-/// the 100-attempt cap alone would burn through every retry immediately.
+/// [`MAX_RESTART_DELAY`]. A positive delay also protects against tight
+/// respawn loops when the start limit is disabled.
 pub fn validate_restart_delay(delay: Duration) -> Result<Duration, String> {
     if delay.is_zero() || delay > MAX_RESTART_DELAY {
         return Err(format!(
@@ -41,6 +46,10 @@ pub struct ServiceSpec {
     pub restart: RestartPolicy,
     /// Base delay before the first restart; doubles per attempt (see supervisor).
     pub restart_delay: Duration,
+    /// Maximum spawn attempts within the start-limit interval.
+    pub start_limit_burst: u32,
+    /// Sliding window for spawn attempts. Zero disables rate limiting.
+    pub start_limit_interval: Duration,
     pub watchdog: Option<Duration>,
     pub socket: Option<PathBuf>,
     /// `LISTEN_FDNAMES` name for the activation socket (`fdname=`).
@@ -58,6 +67,8 @@ impl ServiceSpec {
             session: false,
             restart: RestartPolicy::default(),
             restart_delay: DEFAULT_RESTART_DELAY,
+            start_limit_burst: DEFAULT_START_LIMIT_BURST,
+            start_limit_interval: DEFAULT_START_LIMIT_INTERVAL,
             watchdog: None,
             socket: None,
             socket_name: None,
@@ -144,6 +155,18 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
                         format!("service {name:?} has invalid restart_ms {value:?}: {error}")
                     })?;
                 }
+                "start_limit_burst" => {
+                    service.start_limit_burst =
+                        parse_start_limit_burst(value).ok_or_else(|| {
+                            format!("service {name:?} has invalid start_limit_burst {value:?}")
+                        })?;
+                }
+                "start_limit_interval_ms" => {
+                    let milliseconds = value.parse::<u64>().map_err(|_| {
+                        format!("service {name:?} has invalid start_limit_interval_ms {value:?}")
+                    })?;
+                    service.start_limit_interval = Duration::from_millis(milliseconds);
+                }
                 "socket" if !value.is_empty() => service.socket = Some(value.into()),
                 "socket" => return Err(format!("service {name:?} has an empty socket path")),
                 "fdname" => {
@@ -173,13 +196,15 @@ mod tests {
         assert_eq!(services[0].name, "one");
         assert_eq!(services[0].argv, ["/bin/echo", "hello"]);
         assert_eq!(services[1].name, "two");
+        assert_eq!(services[0].start_limit_burst, 5);
+        assert_eq!(services[0].start_limit_interval, Duration::from_secs(10));
         assert_eq!(parse("/bin/true").unwrap()[0].name, "svc");
     }
 
     #[test]
     fn extended_attributes() {
         let services = parse(
-            "x[after=a+b,requires=a,wants=b,watchdog_ms=5000,socket=/tmp/x.sock,fdname=http]:cmd",
+            "x[after=a+b,requires=a,wants=b,watchdog_ms=5000,socket=/tmp/x.sock,fdname=http,start_limit_burst=2,start_limit_interval_ms=0]:cmd",
         )
         .unwrap();
         let service = &services[0];
@@ -192,6 +217,8 @@ mod tests {
             Some(std::path::Path::new("/tmp/x.sock"))
         );
         assert_eq!(service.socket_name.as_deref(), Some("http"));
+        assert_eq!(service.start_limit_burst, 2);
+        assert_eq!(service.start_limit_interval, Duration::ZERO);
     }
 
     #[test]
@@ -229,6 +256,20 @@ mod tests {
             ("x[restart_ms=0]:cmd", "invalid restart_ms"),
             ("x[restart_ms=3600001]:cmd", "invalid restart_ms"),
             ("x[restart_ms=-5]:cmd", "invalid restart_ms"),
+            ("x[start_limit_burst=0]:cmd", "invalid start_limit_burst"),
+            ("x[start_limit_burst=-1]:cmd", "invalid start_limit_burst"),
+            (
+                "x[start_limit_burst=4294967296]:cmd",
+                "invalid start_limit_burst",
+            ),
+            (
+                "x[start_limit_interval_ms=-1]:cmd",
+                "invalid start_limit_interval_ms",
+            ),
+            (
+                "x[start_limit_interval_ms=18446744073709551616]:cmd",
+                "invalid start_limit_interval_ms",
+            ),
             ("x[fdname=http]:cmd", "fdname without a socket"),
             ("x[socket=/tmp/x.sock,fdname=]:cmd", "invalid fdname"),
         ] {
