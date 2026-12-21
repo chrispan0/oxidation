@@ -6,20 +6,27 @@
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-oxidation-web: minimal read-only status UI + /api/status (std-only)
+oxidation-web: read-only host dashboard (std-only)
 
 USAGE:
   oxidation-web [--bind ADDR]   serve (default 127.0.0.1:9091,
                                 or $OXIDATION_WEB_ADDR)
   oxidation-web --help
 
-ROUTES:
-  GET /            two-tone status page (server-rendered, JS refresh)
-  GET /api/status  JSON: hostname/os/os_id/os_version/kernel/arch/uptime
-  GET /healthz     \"ok\"
+ROUTES (GET and HEAD):
+  /                   host dashboard
+  /api/status         host status in JSON
+  /api/health         host health checks
+  /api/services       service units and state counts
+  /api/services/UNIT  properties for one .service unit
+  /api/logs           recent journal entries
+  /api/update         bootc deployment status
+  /api/update/check   explicit GET checks the registry when needed
+  /healthz            HTTP liveness
 
-No auth and no mutation. Do not expose directly to a network you do
-not trust; use the Cockpit plugin (cockpit/oxidation/) there instead.
+The web UI is read-only. Mutations are disabled and gated to the oxctl CLI.
+This server has no authentication or TLS. Keep it bound to localhost and
+use an SSH tunnel or an authenticating reverse proxy for remote access.
 ";
 
 fn main() -> ExitCode {

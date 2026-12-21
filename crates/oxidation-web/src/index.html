@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxidation OS — @@host@@</title>
+<style>
+:root{--charcoal:#0E1514;--bone:#F4E9DC;--rust:#C75124;--verdigris:#2E8B7A;
+ --surface:var(--charcoal);--text:var(--bone);color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;background:var(--surface);color:var(--text);font:16px/1.5 Inter,system-ui,sans-serif}
+main{max-width:76rem;margin:auto;padding:clamp(1rem,4vw,3rem)}
+header{display:flex;align-items:center;gap:1rem;margin-bottom:1.5rem}
+.mark{width:3.5rem;height:3.5rem;flex:none}
+h1,h2,h3,p{margin:0 0 .75rem}
+h1{margin:0;font-size:clamp(1.75rem,4vw,2.5rem)}
+h2{font-size:1.35rem}
+h3{font-size:1.05rem}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
+.panel{min-width:0;border:1px solid color-mix(in srgb,var(--text) 25%,transparent);
+ border-top:4px solid var(--rust);padding:clamp(.85rem,2vw,1.4rem)}
+.wide{grid-column:1/-1}
+dl{margin:0}
+.row{display:flex;justify-content:space-between;gap:1rem;padding:.4rem 0;
+ border-bottom:1px solid color-mix(in srgb,var(--text) 20%,transparent)}
+dd{margin:0;text-align:right;overflow-wrap:anywhere;min-width:0}
+dd,pre,code{font-family:ui-monospace,monospace}
+.checks{padding-left:1.25rem;margin-bottom:0}
+.checks li{margin-bottom:.4rem;overflow-wrap:anywhere}
+.level{font-weight:700;border-bottom:2px solid var(--verdigris)}
+.level.warn,.level.fail{border-color:var(--rust)}
+.controls{display:flex;align-items:end;gap:.75rem;flex-wrap:wrap;margin:.75rem 0}
+label{display:grid;gap:.25rem;min-width:0}
+button,input,select{max-width:100%;font:inherit;color:inherit;background:var(--surface);
+ border:1px solid var(--text);padding:.35rem .65rem;border-radius:0}
+button{border:2px solid var(--verdigris);font-weight:650;cursor:pointer}
+button:disabled{cursor:wait;opacity:.7}
+a{color:inherit;text-decoration-color:var(--verdigris);text-underline-offset:.2em}
+:focus-visible{outline:3px solid var(--rust);outline-offset:3px}
+.table-wrap{overflow:auto;max-height:24rem}
+table{width:100%;border-collapse:collapse;text-align:left}
+td,th{text-align:left;padding:.45rem .65rem;border-bottom:1px solid color-mix(in srgb,var(--text) 25%,transparent)}
+td button{font-size:.9rem;overflow-wrap:anywhere;text-align:left}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto;margin:0}
+footer{margin-top:1.5rem;font-size:.9rem}
+footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
+[hidden]{display:none !important}
+@media (max-width:48rem){.grid{grid-template-columns:minmax(0,1fr)}}
+@media (prefers-color-scheme:light){:root{--surface:var(--bone);--text:var(--charcoal);color-scheme:light}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<svg class="mark" viewBox="0 0 512 512" role="img" aria-label="Oxidation OS mark">
+<rect width="512" height="512" fill="#0E1514"/>
+<polygon fill="#C75124" points="309.7,137.0 256.0,168.0 202.3,137.0 202.3,75.0 256.0,44.0 309.7,75.0"/>
+<polygon fill="#2E8B7A" points="415.8,180.9 362.1,211.9 308.4,180.9 308.4,118.9 362.1,87.9 415.8,118.9"/>
+<polygon fill="#C75124" points="459.7,287.0 406.0,318.0 352.3,287.0 352.3,225.0 406.0,194.0 459.7,225.0"/>
+<polygon fill="#C75124" points="415.8,393.1 362.1,424.1 308.4,393.1 308.4,331.1 362.1,300.1 415.8,331.1"/>
+<polygon fill="#C75124" points="309.7,437.0 256.0,468.0 202.3,437.0 202.3,375.0 256.0,344.0 309.7,375.0"/>
+<polygon fill="#C75124" points="203.6,393.1 149.9,424.1 96.2,393.1 96.2,331.1 149.9,300.1 203.6,331.1"/>
+<polygon fill="#C75124" points="159.7,287.0 106.0,318.0 52.3,287.0 52.3,225.0 106.0,194.0 159.7,225.0"/>
+<polygon fill="#C75124" points="203.6,180.9 149.9,211.9 96.2,180.9 96.2,118.9 149.9,87.9 203.6,118.9"/>
+</svg>
+<h1>Oxidation OS</h1>
+</header>
+<div class="grid">
+<section class="panel" aria-labelledby="host-title">
+<h2 id="host-title">Host</h2>
+<dl>@@rows@@</dl>
+<div class="controls" data-enhance hidden>
+<button id="refresh" type="button">Refresh host</button><span id="host-note" role="status"></span>
+</div>
+</section>
+<section class="panel" aria-labelledby="health-title">
+<h2 id="health-title">Health</h2>
+@@health@@
+</section>
+<section class="panel wide" aria-labelledby="services-title">
+<h2 id="services-title">Services</h2>
+<p>@@services@@</p>
+<div data-enhance hidden>
+<div class="controls">
+<label>Service state<select id="state"><option value="">All</option><option>failed</option><option>active</option><option>inactive</option></select></label>
+<span id="services-note" role="status"></span>
+</div>
+<div id="service-region" class="table-wrap" tabindex="0" role="region" hidden aria-label="Service units">
+<table id="service-table"><thead><tr><th scope="col">Unit</th><th scope="col">Load</th><th scope="col">Active</th><th scope="col">Sub</th><th scope="col">Description</th></tr></thead><tbody id="service-rows"></tbody></table>
+</div>
+<section id="detail" hidden aria-labelledby="detail-title">
+<h3 id="detail-title">Service detail</h3>
+<p id="detail-note" role="status"></p>
+<dl id="properties"></dl>
+</section>
+</div>
+</section>
+<section class="panel wide" aria-labelledby="logs-title">
+<h2 id="logs-title">Logs</h2>
+<p>@@journal@@</p>
+<noscript><p>Interactive journal controls require JavaScript.</p></noscript>
+<form id="logs-form" class="controls" data-enhance hidden>
+<label>Unit (optional)<input id="log-unit" maxlength="128" placeholder="example.service" spellcheck="false"></label>
+<label>Lines<select id="lines"><option>25</option><option>50</option><option selected>100</option><option>250</option><option>500</option></select></label>
+<label>Priority<select id="priority"><option value="">All</option><option>emerg</option><option>alert</option><option>crit</option><option>err</option><option>warning</option><option>notice</option><option>info</option><option>debug</option></select></label>
+<button type="submit">Load logs</button>
+</form>
+<p id="logs-note" role="status"></p>
+<pre id="logs" tabindex="0" aria-label="Journal output" hidden></pre>
+</section>
+<section class="panel wide" aria-labelledby="update-title">
+<h2 id="update-title">Update</h2>
+@@update@@
+<div data-enhance hidden>
+<div class="controls"><button type="button" id="update-check">Check for updates</button>
+<span id="update-note" role="status">May contact the registry without staging an update.</span></div>
+<pre id="update-output" tabindex="0" aria-label="Update check output" hidden></pre>
+</div>
+</section>
+</div>
+<footer>
+<p>@@mutations@@ This server has no authentication or TLS.</p>
+<nav aria-label="API endpoints">
+<a href="/api/status">Host API</a>
+<a href="/api/health">Health API</a>
+<a href="/api/services">Services API</a>
+<a href="/api/services/oxidation-web.service">Service detail API</a>
+<a href="/api/logs">Logs API</a>
+<a href="/api/update">Update status API</a>
+<a href="/api/update/check">Update check API (contacts registry when needed)</a>
+<a href="/healthz">Liveness</a>
+</nav>
+</footer>
+</main>
+<script>
+@@script@@
+</script>
+</body>
+</html>
