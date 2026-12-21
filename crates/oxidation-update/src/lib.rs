@@ -205,7 +205,7 @@ impl RebootWindow {
         7 * 1440
     }
 
-    fn describe(&self) -> String {
+    pub fn describe(&self) -> String {
         let days: Vec<&str> = [
             (Weekday::Mon, "mon"),
             (Weekday::Tue, "tue"),
