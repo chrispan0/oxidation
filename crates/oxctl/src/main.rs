@@ -973,8 +973,35 @@ fn metrics(json: bool) -> (String, u8) {
     )
 }
 
-fn disk() -> (String, u8) {
+fn format_disk(devices: &[(String, u64)], df: Option<&str>, json: bool) -> String {
+    let size_gib = |sectors| sectors as f64 * 512.0 / 1_073_741_824.0;
+    if json {
+        let items: Vec<String> = devices
+            .iter()
+            .map(|(name, sectors)| {
+                format!(
+                    "{{\"path\":\"/dev/{}\",\"size_gib\":{:.1}}}",
+                    json_escape(name),
+                    size_gib(*sectors),
+                )
+            })
+            .collect();
+        let df = df.map_or_else(|| "null".into(), |t| format!("\"{}\"", json_escape(t)));
+        return format!("{{\"devices\":[{}],\"df\":{df}}}", items.join(","));
+    }
+
     let mut out = String::new();
+    for (name, sectors) in devices {
+        out += &format!("/dev/{name}  {:.1} GiB\n", size_gib(*sectors));
+    }
+    if let Some(t) = df {
+        out += &format!("\n{t}");
+    }
+    out.trim_end().into()
+}
+
+fn disk(json: bool) -> (String, u8) {
+    let mut devices = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/block") {
         let mut names: Vec<String> = rd
             .flatten()
@@ -983,23 +1010,49 @@ fn disk() -> (String, u8) {
             .collect();
         names.sort();
         for n in names {
-            let sectors: u64 = read_trim(&format!("/sys/block/{n}/size"))
+            let sectors = read_trim(&format!("/sys/block/{n}/size"))
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
-            out += &format!(
-                "/dev/{n}  {:.1} GiB\n",
-                sectors as f64 * 512.0 / 1_073_741_824.0
-            );
+            devices.push((n, sectors));
         }
     }
-    if let Some((true, t)) = probe("df", &["-hP", "/", "/var", "/boot"]) {
-        out += &format!("\n{t}");
-    }
-    (out.trim_end().into(), 0)
+    let df = probe("df", &["-hP", "/", "/var", "/boot"]).and_then(|(ok, t)| ok.then_some(t));
+    (format_disk(&devices, df.as_deref(), json), 0)
 }
 
-fn net() -> (String, u8) {
+fn format_net(interfaces: &[(String, String, String)], has_default: bool, json: bool) -> String {
+    if json {
+        let items: Vec<String> = interfaces
+            .iter()
+            .map(|(name, state, mac)| {
+                format!(
+                    "{{\"name\":\"{}\",\"state\":\"{}\",\"mac\":\"{}\"}}",
+                    json_escape(name),
+                    json_escape(state),
+                    json_escape(mac),
+                )
+            })
+            .collect();
+        return format!(
+            "{{\"interfaces\":[{}],\"has_default_route\":{has_default}}}",
+            items.join(","),
+        );
+    }
+
     let mut out = String::new();
+    for (name, state, mac) in interfaces {
+        out += &format!("{name:<12} {state:<8} {mac}\n");
+    }
+    out += if has_default {
+        "default route: present"
+    } else {
+        "default route: none (IPv4)"
+    };
+    out
+}
+
+fn net(json: bool) -> (String, u8) {
+    let mut interfaces = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         let mut names: Vec<String> = rd
             .flatten()
@@ -1009,7 +1062,7 @@ fn net() -> (String, u8) {
         for n in names {
             let state = read_trim(&format!("/sys/class/net/{n}/operstate")).unwrap_or_default();
             let mac = read_trim(&format!("/sys/class/net/{n}/address")).unwrap_or_default();
-            out += &format!("{n:<12} {state:<8} {mac}\n");
+            interfaces.push((n, state, mac));
         }
     }
     let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
@@ -1017,34 +1070,44 @@ fn net() -> (String, u8) {
         .lines()
         .skip(1)
         .any(|l| l.split_whitespace().nth(1).is_some_and(|d| d == "00000000"));
-    out += &format!(
-        "default route: {}",
-        if has_default {
-            "present"
-        } else {
-            "none (IPv4)"
-        }
-    );
-    (out, 0)
+    (format_net(&interfaces, has_default, json), 0)
 }
 
-fn users() -> (String, u8) {
-    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let mut out = String::new();
-    for line in passwd.lines() {
+fn format_users(passwd: &str, json: bool) -> String {
+    let users = passwd.lines().filter_map(|line| {
         let f: Vec<&str> = line.split(':').collect();
-        if f.len() >= 7 {
-            if let Ok(uid) = f[2].parse::<u32>() {
-                if uid == 0 || (1000..60000).contains(&uid) {
-                    out += &format!("{:<16} uid={:<6} home={} shell={}\n", f[0], uid, f[5], f[6]);
-                }
-            }
-        }
+        let [name, _, uid, _, _, home, shell, ..] = f.as_slice() else {
+            return None;
+        };
+        let uid = uid.parse::<u32>().ok()?;
+        (uid == 0 || (1000..60000).contains(&uid)).then_some((*name, uid, *home, *shell))
+    });
+    if json {
+        let items: Vec<String> = users
+            .map(|(name, uid, home, shell)| {
+                format!(
+                    "{{\"name\":\"{}\",\"uid\":{uid},\"home\":\"{}\",\"shell\":\"{}\"}}",
+                    json_escape(name),
+                    json_escape(home),
+                    json_escape(shell),
+                )
+            })
+            .collect();
+        return format!("{{\"users\":[{}]}}", items.join(","));
+    }
+    let mut out = String::new();
+    for (name, uid, home, shell) in users {
+        out += &format!("{name:<16} uid={uid:<6} home={home} shell={shell}\n");
     }
     if out.is_empty() {
         out = "no human users found in /etc/passwd".into();
     }
-    (out.trim_end().into(), 0)
+    out.trim_end().into()
+}
+
+fn users(json: bool) -> (String, u8) {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    (format_users(&passwd, json), 0)
 }
 
 fn service(args: &[String]) -> (String, u8) {
@@ -1091,7 +1154,9 @@ USAGE:
   oxctl service <unit>         systemctl status
   oxctl log [unit]             journalctl, last 50 lines
   oxctl metrics [--json]       metrics from /proc (text by default)
-  oxctl disk | net | user      block devices / interfaces / human users
+  oxctl disk [--json]          block devices and filesystem usage
+  oxctl net [--json]           interfaces and IPv4 default route
+  oxctl user [--json]          human users from /etc/passwd
 See docs/oxctl.md.";
 
 fn run(args: &[String]) -> (String, u8) {
@@ -1125,9 +1190,12 @@ fn run(args: &[String]) -> (String, u8) {
         Some("service") => service(&rest),
         Some("log") => log(&rest),
         Some("metrics") => metrics(json),
-        Some("disk") => disk(),
-        Some("net") => net(),
-        Some("user") => users(),
+        Some(cmd @ ("disk" | "net" | "user")) if args.len() > 1 + usize::from(json) => {
+            (format!("usage: oxctl {cmd} [--json]"), 2)
+        }
+        Some("disk") => disk(json),
+        Some("net") => net(json),
+        Some("user") => users(json),
         Some("--help" | "-h" | "help") | None => (USAGE.into(), 0),
         Some(other) => (format!("oxctl: unknown command {other:?}\n\n{USAGE}"), 2),
     }
@@ -1294,6 +1362,86 @@ mod tests {
                 format_metrics_json(None, load, None, Some(0)),
                 r#"{"oxidation_uptime_seconds":null,"oxidation_load1":null,"oxidation_memory_total_bytes":null,"oxidation_memory_available_bytes":0}"#,
             );
+        }
+    }
+
+    #[test]
+    fn disk_formats_devices_and_df() {
+        let devices = [("vd\"a".into(), 3_145_728), ("vdb".into(), 0)];
+        let df = "Filesystem Size\n/dev/vd\"a 1.5G \\";
+        assert_eq!(
+            format_disk(&devices, Some(df), true),
+            r#"{"devices":[{"path":"/dev/vd\"a","size_gib":1.5},{"path":"/dev/vdb","size_gib":0.0}],"df":"Filesystem Size\n/dev/vd\"a 1.5G \\"}"#,
+        );
+        assert_eq!(
+            format_disk(&devices, Some(df), false),
+            format!("/dev/vd\"a  1.5 GiB\n/dev/vdb  0.0 GiB\n\n{df}"),
+        );
+        assert_eq!(format_disk(&[], None, true), r#"{"devices":[],"df":null}"#,);
+    }
+
+    #[test]
+    fn net_formats_interfaces_and_default_route() {
+        let interfaces = [("eth\\0".into(), "up".into(), "00:11:22:33:44:55".into())];
+        assert_eq!(
+            format_net(&interfaces, true, true),
+            r#"{"interfaces":[{"name":"eth\\0","state":"up","mac":"00:11:22:33:44:55"}],"has_default_route":true}"#,
+        );
+        assert_eq!(
+            format_net(&interfaces, true, false),
+            "eth\\0        up       00:11:22:33:44:55\ndefault route: present",
+        );
+        assert_eq!(
+            format_net(&[], false, true),
+            r#"{"interfaces":[],"has_default_route":false}"#,
+        );
+    }
+
+    #[test]
+    fn users_format_selected_passwd_entries() {
+        let passwd = "root:x:0:0::/root:/bin/sh\n\
+                      daemon:x:999:0::/:/bin/false\n\
+                      al\"ice:x:1000:1000::/home/al\\ice:/bin/\tsh\n\
+                      last:x:59999:0::/:/bin/sh:extra\n\
+                      nobody:x:60000:0::/:/bin/false\n\
+                      invalid:x:uid:0::/:/bin/sh\n\
+                      short:x:1001:0::/\n";
+        assert_eq!(
+            format_users(passwd, true),
+            r#"{"users":[{"name":"root","uid":0,"home":"/root","shell":"/bin/sh"},{"name":"al\"ice","uid":1000,"home":"/home/al\\ice","shell":"/bin/\tsh"},{"name":"last","uid":59999,"home":"/","shell":"/bin/sh"}]}"#,
+        );
+        assert_eq!(
+            format_users(passwd, false),
+            concat!(
+                "root             uid=0      home=/root shell=/bin/sh\n",
+                "al\"ice           uid=1000   home=/home/al\\ice shell=/bin/\tsh\n",
+                "last             uid=59999  home=/ shell=/bin/sh",
+            ),
+        );
+        assert_eq!(format_users("", true), r#"{"users":[]}"#);
+        assert_eq!(
+            format_users("", false),
+            "no human users found in /etc/passwd",
+        );
+    }
+
+    #[test]
+    fn disk_net_and_user_reject_extra_args() {
+        for cmd in ["disk", "net", "user"] {
+            for extras in [
+                &["extra"][..],
+                &["--bogus"],
+                &["--apply"],
+                &["--json", "extra"],
+                &["--json", "--json"],
+            ] {
+                let args: Vec<String> = [cmd]
+                    .into_iter()
+                    .chain(extras.iter().copied())
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(run(&args), (format!("usage: oxctl {cmd} [--json]"), 2));
+            }
         }
     }
 
