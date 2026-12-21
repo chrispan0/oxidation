@@ -906,10 +906,56 @@ fn rollback_apply() -> (String, u8) {
 
 // ------------------------------------------------------- other read-only
 
-fn metrics() -> (String, u8) {
-    let s = collect_status();
+fn format_metrics_json(
+    uptime_seconds: Option<u64>,
+    load1: Option<f64>,
+    memory_total_bytes: Option<u64>,
+    memory_available_bytes: Option<u64>,
+) -> String {
+    fn number(value: Option<impl ToString>) -> String {
+        value.map_or_else(|| "null".into(), |n| n.to_string())
+    }
+
+    format!(
+        "{{\"oxidation_uptime_seconds\":{},\"oxidation_load1\":{},\
+         \"oxidation_memory_total_bytes\":{},\"oxidation_memory_available_bytes\":{}}}",
+        number(uptime_seconds),
+        number(load1.filter(|n| n.is_finite())),
+        number(memory_total_bytes),
+        number(memory_available_bytes),
+    )
+}
+
+fn metrics(json: bool) -> (String, u8) {
+    let uptime_seconds = read_trim("/proc/uptime")
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0 && *secs < u64::MAX as f64)
+        .map(|secs| secs as u64);
+    let load = read_trim("/proc/loadavg");
+    let mem = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    let memory_total_bytes = mem.get("MemTotal").and_then(|kib| kib.checked_mul(1024));
+    let memory_available_bytes = mem
+        .get("MemAvailable")
+        .and_then(|kib| kib.checked_mul(1024));
+
+    if json {
+        return (
+            format_metrics_json(
+                uptime_seconds,
+                load.as_deref().and_then(parse_load1),
+                memory_total_bytes,
+                memory_available_bytes,
+            ),
+            0,
+        );
+    }
+
     let cpu = read_trim("/proc/stat").unwrap_or_default();
-    let cpu_line = cpu.lines().next().unwrap_or("").to_string();
+    let cpu_line = cpu.lines().next().unwrap_or("");
+    let load1 = match load.as_deref() {
+        Some(load) => load.split_whitespace().next().unwrap_or("0"),
+        None => "?",
+    };
     (
         format!(
             "# oxctl metrics (text exposition, node-exporter style names)\n\
@@ -918,10 +964,10 @@ fn metrics() -> (String, u8) {
              oxidation_memory_total_bytes {}\n\
              oxidation_memory_available_bytes {}\n\
              # {cpu_line}",
-            s.uptime_secs,
-            s.load.split_whitespace().next().unwrap_or("0"),
-            s.mem_total_kib * 1024,
-            s.mem_avail_kib * 1024,
+            uptime_seconds.unwrap_or(0),
+            load1,
+            memory_total_bytes.unwrap_or(0),
+            memory_available_bytes.unwrap_or(0),
         ),
         0,
     )
@@ -1044,7 +1090,7 @@ USAGE:
   oxctl rollback [--apply]     list, or roll back (root + bootc)
   oxctl service <unit>         systemctl status
   oxctl log [unit]             journalctl, last 50 lines
-  oxctl metrics                text metrics from /proc
+  oxctl metrics [--json]       metrics from /proc (text by default)
   oxctl disk | net | user      block devices / interfaces / human users
 See docs/oxctl.md.";
 
@@ -1078,7 +1124,7 @@ fn run(args: &[String]) -> (String, u8) {
         }
         Some("service") => service(&rest),
         Some("log") => log(&rest),
-        Some("metrics") => metrics(),
+        Some("metrics") => metrics(json),
         Some("disk") => disk(),
         Some("net") => net(),
         Some("user") => users(),
@@ -1231,6 +1277,24 @@ mod tests {
     #[test]
     fn json_escapes() {
         assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn metrics_json_emits_one_object_with_numeric_values() {
+        assert_eq!(
+            format_metrics_json(Some(120), Some(0.25), Some(16_777_216), Some(8_388_608)),
+            r#"{"oxidation_uptime_seconds":120,"oxidation_load1":0.25,"oxidation_memory_total_bytes":16777216,"oxidation_memory_available_bytes":8388608}"#,
+        );
+    }
+
+    #[test]
+    fn metrics_json_distinguishes_unavailable_values_from_zero() {
+        for load in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(
+                format_metrics_json(None, load, None, Some(0)),
+                r#"{"oxidation_uptime_seconds":null,"oxidation_load1":null,"oxidation_memory_total_bytes":null,"oxidation_memory_available_bytes":0}"#,
+            );
+        }
     }
 
     #[test]
