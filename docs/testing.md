@@ -17,6 +17,8 @@ Every push to `main`, every PR, and manual dispatch:
 | Binary smoke | `tests/smoke.sh target/debug` | Hard |
 | Shell lint | `shellcheck scripts/*.sh tests/*.sh` | Hard |
 | Boot-test args | `tests/boot-test-check.sh` | Hard |
+| Rechunk guards | `tests/rechunk-image.sh` | Hard |
+| Secure Boot QEMU guards | `tests/secure-boot-qemu-test-check.sh` | Hard |
 
 \* Advisory = `continue-on-error` with a `::warning::` annotation. The
 stub crates predate the gate and are not rustfmt/clippy clean yet, and
@@ -36,6 +38,8 @@ cargo test --workspace --locked
 tests/smoke.sh target/debug        # or target/release
 shellcheck scripts/*.sh tests/*.sh
 tests/boot-test-check.sh
+tests/rechunk-image.sh
+tests/secure-boot-qemu-test-check.sh
 ```
 
 `tests/smoke.sh` only runs safe, read-only probes (`oxctl status`,
@@ -110,6 +114,11 @@ All overrides: `OX_BOOT_DISK`, `OX_BOOT_TIMEOUT`, `OX_BOOT_LOG`,
 `OX_BOOT_SUCCESS_REGEX`, `OX_QEMU_BIN`, `OX_QEMU_MEMORY` (MiB),
 `OX_QEMU_CPUS`, `OX_SSH_PORT`, `OX_COCKPIT_PORT`, `OX_OVMF_CODE`.
 `scripts/boot-test.sh --help` is the source of truth.
+
+Secure Boot variant (secboot OVMF, SMM, per-run VARS copy, dry-run
+by default; guard tests run in CI, a real signed-shim/UKI boot is
+local evidence still owed): `scripts/secure-boot-qemu-test.sh`,
+guide in `docs/secure-boot-qemu-test.md`.
 
 ## Not yet automated
 
