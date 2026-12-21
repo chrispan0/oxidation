@@ -117,6 +117,22 @@ server {
 }
 ```
 
+Deployable examples live in `deploy/web-proxy/` (`Caddyfile.example`,
+`nginx.conf.example`), carrying the loopback/token/`--cookie-secure`
+warnings inline. `scripts/web-proxy-smoke.sh` exercises the whole
+path locally: it starts `oxidation-web` on loopback with a generated
+token and `--cookie-secure`, terminates TLS in a Caddy container
+(`tls internal`, loopback only), and asserts `/healthz` is open while
+`/api/status` is 401 without a token, 401 with a wrong token, 200
+with the bearer token, and the login cookie carries `Secure` and
+`HttpOnly`. It skips (exit 77) when the Caddy image is not present
+locally and never pulls unless `OXIDATION_PROXY_SMOKE_PULL=1`.
+Measured 2026-12-21 on the laptop: all six Caddy smoke checks passed;
+the nginx example passed `nginx -t` and the same healthz/401/bearer
+checks live behind a self-signed cert. That proves the proxy path and
+fail-closed auth locally; it does not prove a public deployment,
+certificate renewal, or firewalling on any real host.
+
 Notes:
 
 - Do not trust `X-Forwarded-For`/`X-Forwarded-Proto` in
