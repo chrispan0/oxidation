@@ -65,6 +65,7 @@ base when checked. Fedora bootc is dev/reference only.
 
 ## What is the licence?
 
-The Rust workspace declares MIT OR Apache-2.0. The base image and upstream
-packages keep their own licences. A final project licence/name/trademark
-decision is still open ([decisions.md](decisions.md)).
+Oxidation is licensed under Apache-2.0 only; the full text is in
+`LICENSE` at the repository root and the Cargo workspace declares
+`Apache-2.0`. The base image and upstream packages keep their own
+licences.

@@ -103,7 +103,7 @@ open (`nmap` from your own machine is enough).
 
 ## Licence
 
-The Rust workspace declares MIT OR Apache-2.0 (so Apache-2.0 terms are
-available); the base image and upstream packages keep their own licences,
-and a final project licence decision is still open. See [faq.md](faq.md).
+Oxidation is licensed under Apache-2.0 only (see `LICENSE` in the
+repository); the base image and upstream packages keep their own
+licences. See [faq.md](faq.md).
 Deploying on a VPS does not change any of that.

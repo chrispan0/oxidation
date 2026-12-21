@@ -13,9 +13,9 @@ extracted build tree and regenerates its lockfile offline. The build and
 tests use that lockfile and an isolated Cargo home. If these crates gain
 registry dependencies, update the spec to use pinned, vendored sources.
 
-Cargo declares `MIT OR Apache-2.0`. The source tree contains no license
-text, so the packages omit `%license` entries. Add those entries once
-upstream includes the applicable license files in the source archive.
+Cargo declares `Apache-2.0`, matching the `LICENSE` file at the
+repository root. The metapackage ships that file via a `%license`
+entry.
 
 ## Local build
 

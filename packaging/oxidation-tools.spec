@@ -1,5 +1,5 @@
-# Cargo.toml declares MIT OR Apache-2.0. Upstream ships no license text,
-# so the file lists omit %%license entries.
+# Cargo.toml declares Apache-2.0; the metapackage ships LICENSE
+# via a %%license entry.
 
 # The upstream release profile strips binaries. Skip debuginfo subpackages.
 %global debug_package %{nil}
@@ -8,7 +8,7 @@ Name:           oxidation-tools
 Version:        0.1.0
 Release:        1%{?dist}
 Summary:        Oxidation OS admin tools (oxctl and oxpkg)
-License:        MIT OR Apache-2.0
+License:        Apache-2.0
 URL:            https://github.com/chrispan0/oxidation
 # See docs/packaging.md for snapshot builds before the release tag exists.
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/oxidation-%{version}.tar.gz
@@ -61,6 +61,7 @@ export CARGO_HOME="$PWD/.cargo-home"
 cargo test --release --offline --locked -p oxctl -p oxpkg
 
 %files
+%license LICENSE
 %doc README.md docs/packaging.md
 
 %files -n oxctl
