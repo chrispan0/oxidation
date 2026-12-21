@@ -1,0 +1,864 @@
+//! Opt-in only telemetry for Oxidation OS. Disabled by default.
+//!
+//! Design invariants (see `docs/telemetry.md`):
+//! - No config file, or `enabled=false`, means nothing is collected or sent.
+//!   There is no default endpoint and no timer/image integration.
+//! - The payload schema is a strict allowlist: schema, anonymous rotating
+//!   install id, OS version, arch, update success, coarse hardware class.
+//!   No hostname, IP address, username, machine-id, serial, or timestamp.
+//! - Preview and dry-run never touch the network and never create state.
+//! - The server side validates the same allowlist, rate-limits per install
+//!   id plus globally (never by retained IP), and purges by retention.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(test)]
+mod tests;
+
+pub const SCHEMA: u32 = 1;
+pub const MAX_PAYLOAD_BYTES: usize = 1024;
+pub const DEFAULT_ROTATION_DAYS: u64 = 30;
+pub const DEFAULT_RETENTION_DAYS: u64 = 90;
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/oxidation/telemetry.conf";
+pub const DEFAULT_STATE_PATH: &str = "/var/lib/oxidation/telemetry.state";
+/// Placeholder shown by `preview` before opt-in, so preview creates no state.
+pub const PREVIEW_INSTALL_ID: &str = "00000000000000000000000000000000";
+
+pub const ALLOWED_FIELDS: [&str; 6] = [
+    "schema",
+    "install_id",
+    "os_version",
+    "arch",
+    "update_success",
+    "hardware_class",
+];
+pub const ALLOWED_ARCH: [&str; 6] = ["x86_64", "aarch64", "arm", "riscv64", "ppc64le", "s390x"];
+pub const ALLOWED_HARDWARE_CLASS: [&str; 10] = [
+    "unknown",
+    "vm-small",
+    "vm-medium",
+    "vm-large",
+    "bare-small",
+    "bare-medium",
+    "bare-large",
+    "sbc",
+    "laptop",
+    "server",
+];
+
+#[derive(Debug)]
+pub enum Error {
+    Disabled,
+    PolicyLocked,
+    Invalid(String),
+    Io(std::io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Disabled => write!(f, "telemetry is disabled (opt-in required)"),
+            Self::PolicyLocked => write!(f, "telemetry is locked off by policy"),
+            Self::Invalid(m) => write!(f, "invalid: {m}"),
+            Self::Io(e) => write!(f, "io: {e}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+fn invalid<T>(m: impl Into<String>) -> Result<T> {
+    Err(Error::Invalid(m.into()))
+}
+
+// ---------------------------------------------------------------- config
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub enabled: bool,
+    /// No default endpoint: `None` until an operator explicitly opts in.
+    pub endpoint: Option<String>,
+    /// Enterprise/homelab policy: when true, opt-in is refused entirely.
+    pub policy_locked_off: bool,
+    pub rotation_days: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            endpoint: None,
+            policy_locked_off: false,
+            rotation_days: DEFAULT_ROTATION_DAYS,
+        }
+    }
+}
+
+impl Config {
+    /// Missing file is the normal, disabled state — not an error.
+    pub fn load(path: &Path) -> Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let mut cfg = Self::default();
+        for (n, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return invalid(format!("config line {}: expected key=value", n + 1));
+            };
+            let (key, value) = (key.trim(), value.trim());
+            match key {
+                "enabled" => cfg.enabled = parse_bool(key, value)?,
+                "endpoint" => {
+                    cfg.endpoint = if value.is_empty() {
+                        None
+                    } else {
+                        Some(validate_endpoint(value)?.to_owned())
+                    }
+                }
+                "policy" => {
+                    cfg.policy_locked_off = match value {
+                        "opt-in" => false,
+                        "disabled" => true,
+                        _ => return invalid("policy must be opt-in or disabled"),
+                    }
+                }
+                "rotation_days" => {
+                    cfg.rotation_days = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|d| (1..=365).contains(d))
+                        .ok_or_else(|| Error::Invalid("rotation_days must be 1..=365".into()))?
+                }
+                // Strict: unknown keys fail closed rather than being ignored.
+                other => return invalid(format!("unknown config key {other:?}")),
+            }
+        }
+        if cfg.policy_locked_off {
+            cfg.enabled = false;
+        }
+        if cfg.enabled && cfg.endpoint.is_none() {
+            return invalid("enabled=true requires an explicit endpoint");
+        }
+        Ok(cfg)
+    }
+
+    pub fn to_text(&self) -> String {
+        format!(
+            "# Oxidation telemetry. Disabled unless enabled=true after explicit opt-in.\n\
+             enabled={}\nendpoint={}\npolicy={}\nrotation_days={}\n",
+            self.enabled,
+            self.endpoint.as_deref().unwrap_or(""),
+            if self.policy_locked_off {
+                "disabled"
+            } else {
+                "opt-in"
+            },
+            self.rotation_days
+        )
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_private(path, self.to_text().as_bytes())
+    }
+
+    /// Explicit opt-in. This is the only path that sets `enabled=true`.
+    pub fn opt_in(&mut self, endpoint: &str) -> Result<()> {
+        if self.policy_locked_off {
+            return Err(Error::PolicyLocked);
+        }
+        self.endpoint = Some(validate_endpoint(endpoint)?.to_owned());
+        self.enabled = true;
+        Ok(())
+    }
+
+    pub fn opt_out(&mut self) {
+        self.enabled = false;
+        self.endpoint = None;
+    }
+}
+
+fn parse_bool(key: &str, value: &str) -> Result<bool> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => invalid(format!("{key} must be true or false")),
+    }
+}
+
+/// HTTPS anywhere; plain HTTP only to loopback (local receiver testing).
+/// The std-only prototype has no TLS stack, so HTTPS sends fail explicitly
+/// in the transport instead of ever falling back to plaintext.
+pub fn validate_endpoint(endpoint: &str) -> Result<&str> {
+    if endpoint.len() > 512 || endpoint.chars().any(|c| c.is_whitespace() || c == '@') {
+        return invalid("endpoint is malformed");
+    }
+    if let Some(rest) = endpoint.strip_prefix("https://") {
+        if rest.is_empty() || rest.starts_with('/') {
+            return invalid("endpoint host is empty");
+        }
+        return Ok(endpoint);
+    }
+    if let Some(rest) = endpoint.strip_prefix("http://") {
+        let host = rest.split(['/', ':']).next().unwrap_or("");
+        if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+            return Ok(endpoint);
+        }
+        return invalid("plain http endpoint is only allowed on loopback");
+    }
+    invalid("endpoint must start with https:// (http:// loopback only)")
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp: PathBuf = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- state / id
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    pub install_id: String,
+    /// Local only; never sent. Day granularity is enough for rotation.
+    pub created_day: u64,
+}
+
+impl State {
+    pub fn load(path: &Path) -> Result<Option<Self>> {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut id = None;
+        let mut day = None;
+        for line in text.lines() {
+            if let Some((k, v)) = line.trim().split_once('=') {
+                match k.trim() {
+                    "install_id" => id = Some(v.trim().to_owned()),
+                    "created_day" => day = v.trim().parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+        }
+        match (id, day) {
+            (Some(install_id), Some(created_day)) if valid_install_id(&install_id) => {
+                Ok(Some(Self {
+                    install_id,
+                    created_day,
+                }))
+            }
+            _ => invalid("corrupt telemetry state"),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        write_private(
+            path,
+            format!(
+                "install_id={}\ncreated_day={}\n",
+                self.install_id, self.created_day
+            )
+            .as_bytes(),
+        )
+    }
+
+    pub fn rotation_due(&self, today: u64, rotation_days: u64) -> bool {
+        today.saturating_sub(self.created_day) >= rotation_days
+    }
+}
+
+pub fn today() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86_400)
+        .unwrap_or(0)
+}
+
+pub fn valid_install_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Random 128-bit id from the OS RNG. Not derived from any machine property,
+/// so successive ids are unlinkable.
+pub fn new_install_id() -> Result<String> {
+    let mut buf = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Return current state, creating/rotating only when enabled. When disabled
+/// this creates nothing and returns `None`.
+pub fn ensure_state(cfg: &Config, path: &Path, day: u64) -> Result<Option<State>> {
+    if !cfg.enabled || cfg.policy_locked_off {
+        return Ok(None);
+    }
+    if let Some(state) = State::load(path)? {
+        if !state.rotation_due(day, cfg.rotation_days) {
+            return Ok(Some(state));
+        }
+    }
+    let state = State {
+        install_id: new_install_id()?,
+        created_day: day,
+    };
+    state.save(path)?;
+    Ok(Some(state))
+}
+
+pub fn clear_state(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+// ---------------------------------------------------------------- payload
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSuccess {
+    Yes,
+    No,
+    Unknown,
+}
+impl UpdateSuccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yes => "true",
+            Self::No => "false",
+            Self::Unknown => "unknown",
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "true" | "yes" => Ok(Self::Yes),
+            "false" | "no" => Ok(Self::No),
+            "unknown" => Ok(Self::Unknown),
+            _ => invalid("update_success must be true, false, or unknown"),
+        }
+    }
+}
+
+/// Coarse bucket only — exact CPU/memory figures would fingerprint a host.
+pub fn classify_hardware(is_vm: Option<bool>, cpus: u32, mem_gib: u32) -> &'static str {
+    let size = if cpus <= 2 || mem_gib <= 4 {
+        "small"
+    } else if cpus <= 8 || mem_gib <= 16 {
+        "medium"
+    } else {
+        "large"
+    };
+    match (is_vm, size) {
+        (Some(true), "small") => "vm-small",
+        (Some(true), "medium") => "vm-medium",
+        (Some(true), _) => "vm-large",
+        (Some(false), "small") => "bare-small",
+        (Some(false), "medium") => "bare-medium",
+        (Some(false), _) => "bare-large",
+        (None, _) => "unknown",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Payload {
+    pub install_id: String,
+    pub os_version: String,
+    pub arch: String,
+    pub update_success: UpdateSuccess,
+    pub hardware_class: String,
+}
+
+impl Payload {
+    pub fn new(
+        install_id: &str,
+        os_version: &str,
+        arch: &str,
+        update_success: UpdateSuccess,
+        hardware_class: &str,
+    ) -> Result<Self> {
+        let p = Self {
+            install_id: install_id.to_owned(),
+            os_version: os_version.to_owned(),
+            arch: arch.to_owned(),
+            update_success,
+            hardware_class: hardware_class.to_owned(),
+        };
+        p.validate()?;
+        Ok(p)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !valid_install_id(&self.install_id) {
+            return invalid("install_id must be 32 lowercase hex chars");
+        }
+        if self.os_version.is_empty()
+            || self.os_version.len() > 32
+            || !self
+                .os_version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return invalid("os_version has an unexpected shape");
+        }
+        if !ALLOWED_ARCH.contains(&self.arch.as_str()) {
+            return invalid("arch is not in the allowlist");
+        }
+        if !ALLOWED_HARDWARE_CLASS.contains(&self.hardware_class.as_str()) {
+            return invalid("hardware_class is not in the allowlist");
+        }
+        Ok(())
+    }
+
+    /// Exact bytes that would be sent. All values are allowlist-validated,
+    /// so no JSON escaping cases can occur.
+    pub fn to_json(&self) -> String {
+        let update = match self.update_success {
+            UpdateSuccess::Unknown => "\"unknown\"".to_owned(),
+            other => other.as_str().to_owned(),
+        };
+        format!(
+            "{{\"schema\":{SCHEMA},\"install_id\":\"{}\",\"os_version\":\"{}\",\
+             \"arch\":\"{}\",\"update_success\":{update},\"hardware_class\":\"{}\"}}",
+            self.install_id, self.os_version, self.arch, self.hardware_class
+        )
+    }
+
+    /// Strict server-side parse: exact allowlist keys, no duplicates,
+    /// no unknown fields (hostname/ip/user/... are rejected, not ignored).
+    pub fn from_json(text: &str) -> Result<Self> {
+        if text.len() > MAX_PAYLOAD_BYTES {
+            return invalid("payload too large");
+        }
+        let fields = parse_flat_json_object(text)?;
+        for key in fields.keys() {
+            if !ALLOWED_FIELDS.contains(&key.as_str()) {
+                return invalid(format!("field {key:?} is not in the allowlist"));
+            }
+        }
+        if fields.len() != ALLOWED_FIELDS.len() {
+            return invalid("payload must contain exactly the allowlisted fields");
+        }
+        let schema = fields
+            .get("schema")
+            .ok_or_else(|| Error::Invalid("missing schema".into()))?;
+        if schema != &JsonValue::Number(SCHEMA as i64) {
+            return invalid("unsupported schema");
+        }
+        let get_str = |k: &str| -> Result<String> {
+            match fields.get(k) {
+                Some(JsonValue::Str(s)) => Ok(s.clone()),
+                _ => invalid(format!("{k} must be a string")),
+            }
+        };
+        let update_success = match fields.get("update_success") {
+            Some(JsonValue::Bool(true)) => UpdateSuccess::Yes,
+            Some(JsonValue::Bool(false)) => UpdateSuccess::No,
+            Some(JsonValue::Str(s)) if s == "unknown" => UpdateSuccess::Unknown,
+            _ => return invalid("update_success must be true, false, or \"unknown\""),
+        };
+        Self::new(
+            &get_str("install_id")?,
+            &get_str("os_version")?,
+            &get_str("arch")?,
+            update_success,
+            &get_str("hardware_class")?,
+        )
+    }
+}
+
+/// Deletion request: possession of the (rotating, anonymous) install id is
+/// the credential. Separate strict schema from telemetry ingest.
+pub fn delete_payload_json(install_id: &str) -> Result<String> {
+    if !valid_install_id(install_id) {
+        return invalid("install_id must be 32 lowercase hex chars");
+    }
+    Ok(format!(
+        "{{\"schema\":{SCHEMA},\"action\":\"delete\",\"install_id\":\"{install_id}\"}}"
+    ))
+}
+
+pub fn parse_delete_json(text: &str) -> Result<String> {
+    if text.len() > MAX_PAYLOAD_BYTES {
+        return invalid("payload too large");
+    }
+    let fields = parse_flat_json_object(text)?;
+    if fields.len() != 3
+        || fields.get("schema") != Some(&JsonValue::Number(SCHEMA as i64))
+        || fields.get("action") != Some(&JsonValue::Str("delete".into()))
+    {
+        return invalid("not a valid delete request");
+    }
+    match fields.get("install_id") {
+        Some(JsonValue::Str(id)) if valid_install_id(id) => Ok(id.clone()),
+        _ => invalid("install_id must be 32 lowercase hex chars"),
+    }
+}
+
+// Minimal flat-object JSON parser: string keys, string/bool/int values.
+// Nested objects, arrays, floats, null, and escapes are all rejected —
+// the allowlisted schema needs none of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonValue {
+    Str(String),
+    Bool(bool),
+    Number(i64),
+}
+
+fn parse_flat_json_object(text: &str) -> Result<HashMap<String, JsonValue>> {
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    let mut out = HashMap::new();
+    let ws = |i: &mut usize| {
+        while *i < b.len() && b[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    let expect = |i: &mut usize, c: u8| -> Result<()> {
+        ws(i);
+        if b.get(*i) == Some(&c) {
+            *i += 1;
+            Ok(())
+        } else {
+            invalid(format!("expected {:?} in JSON", c as char))
+        }
+    };
+    let string = |i: &mut usize| -> Result<String> {
+        expect(i, b'"')?;
+        let start = *i;
+        while *i < b.len() && b[*i] != b'"' {
+            // No escapes/control chars: allowlisted values never need them.
+            if b[*i] == b'\\' || b[*i] < 0x20 {
+                return invalid("escapes/control chars are not allowed");
+            }
+            *i += 1;
+        }
+        if *i >= b.len() {
+            return invalid("unterminated JSON string");
+        }
+        let s = text[start..*i].to_owned();
+        *i += 1;
+        Ok(s)
+    };
+
+    expect(&mut i, b'{')?;
+    ws(&mut i);
+    if b.get(i) == Some(&b'}') {
+        i += 1;
+        ws(&mut i);
+        if i != b.len() {
+            return invalid("trailing data after JSON object");
+        }
+        return Ok(out);
+    }
+    loop {
+        let key = string(&mut i)?;
+        expect(&mut i, b':')?;
+        ws(&mut i);
+        let value = match b.get(i) {
+            Some(b'"') => JsonValue::Str(string(&mut i)?),
+            Some(_) if text[i..].starts_with("true") => {
+                i += 4;
+                JsonValue::Bool(true)
+            }
+            Some(_) if text[i..].starts_with("false") => {
+                i += 5;
+                JsonValue::Bool(false)
+            }
+            Some(c) if c.is_ascii_digit() || *c == b'-' => {
+                let start = i;
+                if b[i] == b'-' {
+                    i += 1;
+                }
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                match text[start..i].parse::<i64>() {
+                    Ok(n) => JsonValue::Number(n),
+                    Err(_) => return invalid("bad JSON number"),
+                }
+            }
+            _ => return invalid("unsupported JSON value"),
+        };
+        if out.insert(key.clone(), value).is_some() {
+            return invalid(format!("duplicate field {key:?}"));
+        }
+        ws(&mut i);
+        match b.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => {
+                i += 1;
+                break;
+            }
+            _ => return invalid("expected , or } in JSON"),
+        }
+    }
+    ws(&mut i);
+    if i != b.len() {
+        return invalid("trailing data after JSON object");
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- sending
+
+pub trait Transport {
+    fn post(&self, endpoint: &str, path: &str, body: &str) -> Result<u16>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    Sent(u16),
+    DryRun,
+}
+
+/// The gate every send goes through. Disabled or dry-run returns without
+/// ever calling the transport — tests prove this with a counting transport.
+pub fn send_payload(
+    cfg: &Config,
+    payload: &Payload,
+    dry_run: bool,
+    transport: &dyn Transport,
+) -> Result<SendOutcome> {
+    payload.validate()?;
+    if dry_run {
+        return Ok(SendOutcome::DryRun);
+    }
+    if !cfg.enabled || cfg.policy_locked_off {
+        return Err(Error::Disabled);
+    }
+    let endpoint = cfg
+        .endpoint
+        .as_deref()
+        .ok_or_else(|| Error::Invalid("no endpoint configured".into()))?;
+    Ok(SendOutcome::Sent(transport.post(
+        endpoint,
+        "/v1/telemetry",
+        &payload.to_json(),
+    )?))
+}
+
+pub fn send_delete(
+    cfg: &Config,
+    install_id: &str,
+    dry_run: bool,
+    transport: &dyn Transport,
+) -> Result<SendOutcome> {
+    let body = delete_payload_json(install_id)?;
+    if dry_run {
+        return Ok(SendOutcome::DryRun);
+    }
+    // Deletion is allowed after opt-out using the last endpoint, but only
+    // when the caller explicitly asks; it is never sent automatically.
+    let endpoint = cfg
+        .endpoint
+        .as_deref()
+        .ok_or_else(|| Error::Invalid("no endpoint configured for delete".into()))?;
+    Ok(SendOutcome::Sent(transport.post(
+        endpoint,
+        "/v1/delete",
+        &body,
+    )?))
+}
+
+/// Std-only HTTP transport. Loopback HTTP only; HTTPS endpoints are accepted
+/// in config (production shape) but this prototype refuses to send without
+/// TLS rather than downgrading. Production needs a TLS transport.
+pub struct HttpTransport;
+impl Transport for HttpTransport {
+    fn post(&self, endpoint: &str, path: &str, body: &str) -> Result<u16> {
+        let Some(rest) = endpoint.strip_prefix("http://") else {
+            return invalid(
+                "https transport is not in the std-only prototype; refusing plaintext fallback",
+            );
+        };
+        let authority = rest.split('/').next().unwrap_or("");
+        let mut stream = TcpStream::connect(authority)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        // No User-Agent / host-identifying headers beyond HTTP Host.
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes())?;
+        let mut resp = String::new();
+        stream.take(4096).read_to_string(&mut resp)?;
+        resp.split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| Error::Invalid("malformed HTTP response".into()))
+    }
+}
+
+// ---------------------------------------------------------------- server side
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub receipt_day: u64,
+    pub payload: Payload,
+}
+
+/// In-memory/file store logic for the example receiver. Records carry only
+/// the receipt *day* (for retention), never a timestamp or source address.
+#[derive(Debug, Default)]
+pub struct Store {
+    pub records: Vec<Record>,
+    pub retention_days: u64,
+}
+
+impl Store {
+    pub fn new(retention_days: u64) -> Self {
+        Self {
+            records: Vec::new(),
+            retention_days,
+        }
+    }
+    pub fn ingest(&mut self, payload: Payload, receipt_day: u64) {
+        self.records.push(Record {
+            receipt_day,
+            payload,
+        });
+        self.purge(receipt_day);
+    }
+    /// Drop records older than the retention window. Returns count removed.
+    pub fn purge(&mut self, today: u64) -> usize {
+        let before = self.records.len();
+        let retention = self.retention_days;
+        self.records
+            .retain(|r| today.saturating_sub(r.receipt_day) < retention);
+        before - self.records.len()
+    }
+    pub fn delete(&mut self, install_id: &str) -> usize {
+        let before = self.records.len();
+        self.records.retain(|r| r.payload.install_id != install_id);
+        before - self.records.len()
+    }
+    /// One JSON line per record: receipt_day + the allowlisted payload.
+    pub fn to_lines(&self) -> String {
+        self.records
+            .iter()
+            .map(|r| format!("{} {}\n", r.receipt_day, r.payload.to_json()))
+            .collect()
+    }
+    pub fn from_lines(text: &str, retention_days: u64) -> Result<Self> {
+        let mut store = Self::new(retention_days);
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let (day, json) = line
+                .split_once(' ')
+                .ok_or_else(|| Error::Invalid("corrupt store line".into()))?;
+            let receipt_day = day
+                .parse::<u64>()
+                .map_err(|_| Error::Invalid("corrupt store day".into()))?;
+            store.records.push(Record {
+                receipt_day,
+                payload: Payload::from_json(json)?,
+            });
+        }
+        Ok(store)
+    }
+}
+
+/// Token bucket keyed by install id, plus a global bucket. Source IPs are
+/// never stored or logged; per-id limiting plus the global cap is the
+/// privacy-preserving tradeoff (documented in docs/telemetry.md).
+#[derive(Debug)]
+pub struct RateLimiter {
+    pub per_id_per_day: u32,
+    pub global_per_day: u32,
+    day: u64,
+    per_id: HashMap<String, u32>,
+    global: u32,
+}
+
+impl RateLimiter {
+    pub fn new(per_id_per_day: u32, global_per_day: u32) -> Self {
+        Self {
+            per_id_per_day,
+            global_per_day,
+            day: 0,
+            per_id: HashMap::new(),
+            global: 0,
+        }
+    }
+    pub fn allow(&mut self, install_id: &str, day: u64) -> bool {
+        if day != self.day {
+            self.day = day;
+            self.per_id.clear();
+            self.global = 0;
+        }
+        let count = self.per_id.entry(install_id.to_owned()).or_insert(0);
+        if *count >= self.per_id_per_day || self.global >= self.global_per_day {
+            return false;
+        }
+        *count += 1;
+        self.global += 1;
+        true
+    }
+}
+
+/// Detect coarse facts locally. Defaults are conservative (`unknown`)
+/// rather than probing anything identifying.
+pub fn detect_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        "arm" => "arm",
+        "riscv64" => "riscv64",
+        "powerpc64" => "ppc64le",
+        "s390x" => "s390x",
+        _ => "x86_64",
+    }
+}
+
+pub fn detect_os_version() -> String {
+    if let Ok(text) = fs::read_to_string("/etc/os-release") {
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("VERSION_ID=") {
+                let v = v.trim().trim_matches('"');
+                if !v.is_empty()
+                    && v.len() <= 32
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    return v.to_owned();
+                }
+            }
+        }
+    }
+    "unknown".to_owned()
+}
