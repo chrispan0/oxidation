@@ -23,8 +23,8 @@ now_ms() { date +%s%3N; }
 bench() {
   local label="$1" runs="$2"; shift 2
   "$@" >/dev/null 2>&1 || true
-  local times="" i start end
-  for i in $(seq 1 "$runs"); do
+  local times="" _ start end
+  for _ in $(seq 1 "$runs"); do
     start=$(now_ms); "$@" >/dev/null 2>&1; end=$(now_ms)
     times="$times $((end - start))"
   done
@@ -52,7 +52,7 @@ fi
 
 echo; echo "-- Oxidation binaries (host target/release) --"
 for b in oxctl oxpkg oxidation-agent oxidation-init oxidation-installer; do
-  [ -f "target/release/$b" ] && ls -lh "target/release/$b" | awk '{print $9, $5}'
+  [ -f "target/release/$b" ] && stat -c '%n %s' "target/release/$b" | numfmt --field=2 --to=iec
 done
 if [ -x target/release/oxctl ]; then
   if command -v hyperfine >/dev/null; then

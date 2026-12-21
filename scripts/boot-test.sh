@@ -107,8 +107,7 @@ mkdir -p "$(dirname "$log")"
 echo "Boot check: $disk, timeout ${timeout_s}s, serial log $log"
 "$qemu_bin" "${args[@]}" -display none -serial "file:$log" -monitor none &
 qpid="$!"
-cleanup() { kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true; }
-trap cleanup EXIT
+trap 'kill "$qpid" 2>/dev/null || true; wait "$qpid" 2>/dev/null || true' EXIT
 
 deadline=$((SECONDS + timeout_s))
 while kill -0 "$qpid" 2>/dev/null; do
