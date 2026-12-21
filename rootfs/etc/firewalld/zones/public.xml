@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <zone>
   <short>Public</short>
-  <description>Oxidation default zone: SSH and Cockpit only.</description>
+  <description>Oxidation default zone: SSH and Cockpit only, no intra-zone forwarding. Cockpit is an admin UI: remove its service or move it to a trusted zone on untrusted networks (docs/security.md).</description>
   <service name="ssh"/>
   <service name="cockpit"/>
-  <forward/>
 </zone>

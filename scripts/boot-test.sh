@@ -64,7 +64,7 @@ args=(
   -m "${OX_QEMU_MEMORY:-4096}"
   -smp "${OX_QEMU_CPUS:-2}"
   -drive "file=$disk,format=qcow2,if=virtio"
-  -netdev "user,id=net0,hostfwd=tcp::$ssh_port-:22,hostfwd=tcp::$cockpit_port-:9090"
+  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$ssh_port-:22,hostfwd=tcp:127.0.0.1:$cockpit_port-:9090"
   -device "virtio-net-pci,netdev=net0"
 )
 if [ -w /dev/kvm ]; then
