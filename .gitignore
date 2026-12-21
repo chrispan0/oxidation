@@ -1,0 +1,4 @@
+target/
+*.iso
+*.qcow2
+*.raw
