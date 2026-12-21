@@ -18,7 +18,7 @@ listenfd safe APIs.
 | Watchdog | Service watchdog tied to unit startup and notification policy | Prototype. A silent child can expire from spawn time. First READY or later pings can extend the deadline. Timeout triggers kill, reaping, and restart. | `state_and_watchdog_deadlines`, `watchdog_kills_and_restarts_silent_child` |
 | Journal structured logging | journald native protocol and trusted metadata | Prototype. Encodes native fields and writes to a datagram, append file, or stderr. `OX_UNIT` carries the client-supplied unit label because journald supplies trusted fields such as `_SYSTEMD_UNIT` itself. | `simple_encoding`, `multiline_encoding_and_priority_clamp`, `file_sink_appends`, `datagram_sink_delivers` |
 | Journal storage, rotation, and query | Persistent or volatile journal, retention, indexing, and journalctl | Missing. The append sink writes raw entries. | `journal` |
-| SIGTERM/SIGINT forwarding to children | Manager signal handling and unit shutdown policies | Prototype. Supervisor catches TERM/INT/QUIT/HUP/USR1/USR2/CHLD via signal-hook; services spawn as process-group leaders; termination signals graceful-stop the group (rustix `kill_process_group`, 10 s grace, SIGKILL, including members left after the leader exits) and exit; others forward to service groups. Guards refuse group 0/1 and the supervisor's own group. Descendants that leave the group escape signalling; cgroup kill remains the authoritative path. | `supervisor_catches_sigterm_delivered_to_itself`, `forward_signal_reaches_running_child_and_never_forwards_kill`, `group_sigterm_reaches_grandchild`, `stop_kills_group_members_left_after_leader_exits`, `starts_and_stops_in_dependency_order`, `signals` tests |
+| SIGTERM/SIGINT forwarding and process groups | Manager signal handling and unit shutdown policies | Prototype. Services lead their process groups. With `session=true` (default off), the required exec launcher calls `setsid` to create a new session without the supervisor's controlling terminal. Supervisor catches TERM/INT/QUIT/HUP/USR1/USR2/CHLD via signal-hook. Termination triggers graceful group stop with a 10 s grace period and SIGKILL escalation, including cleanup after the leader exits. Other forwarded signals target the service group. Guards refuse group 0/1 and the supervisor's own group. A launcher still in the supervisor's group receives signals by PID. Descendants that leave the group, including by calling `setsid`, escape group signalling. Cgroup kill is authoritative. | `supervisor_catches_sigterm_delivered_to_itself`, `forward_signal_reaches_running_child_and_never_forwards_kill`, `session_group_sigterm_reaches_grandchild`, `stop_kills_group_members_left_after_leader_exits`, `signals` tests |
 | Direct-child zombie reaping | Reaps tracked children | Prototype. Polls `Child::try_wait` and waits for children during explicit stop. | `reaps_and_restarts_exited_child_after_backoff` |
 | Orphaned-grandchild reaping via waitpid(-1) | Reaps adopted descendants as PID 1 | Prototype. Child-subreaper via rustix prctl before spawn (PID 1 adopts by default); adopted zombies found via `/proc`, tracked direct children excluded, each reaped with targeted `waitpid(pid)` (never any-child, so `Child::try_wait` accounting cannot be stolen). Reap on SIGCHLD + periodic scan. | `orphaned_grandchild_is_adopted_and_reaped`, `orphans` tests |
 | Unit file parsing | Unit files, drop-ins, and generators | Missing. The prototype uses an environment service list. | `spec` |
@@ -37,6 +37,13 @@ directories, mock cgroup roots, local Unix sockets, and child processes.
 Set `OX_INIT_SERVICES` to a semicolon-separated list. Arguments are split on
 whitespace. For example, use
 `worker[after=setup,requires=setup,watchdog_ms=5000]:/path/to/worker;setup:/path/to/setup`.
+Set the service attribute `session=true` to start in a new session detached
+from the supervisor's controlling terminal. The default is `session=false`.
+The service requires an exec launcher for this option. The CLI configures its
+own executable as the launcher when available. With socket activation, the
+same launcher sets up the session and preserves the fd 3 and `LISTEN_PID`
+contract across exec.
+
 Use `--check` for the feature summary. `OX_INIT_RUNTIME_DIR` enables per-service
 notify sockets. Use dedicated directories and socket paths owned by the supervisor
 because binding replaces existing socket files at those paths.
@@ -81,7 +88,8 @@ supervisor is running.
 - Safe-crate rule: no `unsafe` in oxidation-init, even where that leaves
   gaps. Implemented with safe APIs: signal catching (signal-hook),
   sending (rustix `kill_process`/`kill_process_group`), process-group
-  spawn (`CommandExt::process_group`), adoption/reaping (rustix
+  spawn (`CommandExt::process_group`), opt-in session setup (rustix `setsid`),
+  adoption/reaping (rustix
   subreaper + targeted `waitpid`), fd 3 placement with `LISTEN_FDNAMES`
   (command-fds + exec launcher + listenfd), SCM_RIGHTS transfer to
   a running process (rustix `sendmsg`/`recvmsg`), and the supervisor
@@ -92,9 +100,8 @@ supervisor is running.
   the service PID), one descriptor per PASSFD, no fd store-and-forward
   for unregistered or restarting services, and a forwarded descriptor
   shares file-status flags (e.g. `O_NONBLOCK`) with the sender's copy;
-  no session setup (`setsid`) or controlling-terminal handling;
-  descendants leaving the process group escape group signalling (cgroup
-  kill is authoritative); supervisor binds one activation listener per
+  descendants leaving the process group, including through `setsid`, escape
+  group signalling (cgroup kill is authoritative); supervisor binds one activation listener per
   service despite the multi-descriptor placement API.
 - Cgroup controller delegation, enabling controllers through
   `cgroup.subtree_control`, placement before child execution, and real-kernel

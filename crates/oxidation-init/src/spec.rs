@@ -9,6 +9,7 @@ pub struct ServiceSpec {
     pub after: Vec<String>,
     pub requires: Vec<String>,
     pub wants: Vec<String>,
+    pub session: bool,
     pub watchdog: Option<Duration>,
     pub socket: Option<PathBuf>,
     /// `LISTEN_FDNAMES` name for the activation socket (`fdname=`).
@@ -46,6 +47,7 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
             after: Vec::new(),
             requires: Vec::new(),
             wants: Vec::new(),
+            session: false,
             watchdog: None,
             socket: None,
             socket_name: None,
@@ -73,6 +75,11 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
                 "after" => service.after.extend(dependencies()),
                 "requires" => service.requires.extend(dependencies()),
                 "wants" => service.wants.extend(dependencies()),
+                "session" => {
+                    service.session = value
+                        .parse()
+                        .map_err(|_| format!("service {name:?} has invalid session {value:?}"))?;
+                }
                 "watchdog_ms" => {
                     let milliseconds =
                         value
@@ -132,6 +139,18 @@ mod tests {
             Some(std::path::Path::new("/tmp/x.sock"))
         );
         assert_eq!(service.socket_name.as_deref(), Some("http"));
+    }
+
+    #[test]
+    fn session_is_opt_in_and_requires_a_boolean() {
+        let services =
+            parse("default:cmd;isolated[session=true]:cmd;shared[session=false]:cmd").unwrap();
+        assert!(!services[0].session);
+        assert!(services[1].session);
+        assert!(!services[2].session);
+        assert!(parse("broken[session=yes]:cmd")
+            .unwrap_err()
+            .contains("service \"broken\" has invalid session \"yes\""));
     }
 
     #[test]

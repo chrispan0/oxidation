@@ -2,7 +2,7 @@ use oxidation_init::{
     cgroup::CgroupManager,
     control::{control_request, ControlReply},
     journal::JournalSink,
-    signals::{RustixSender, Signal, SignalSender, StopPolicy},
+    signals::{process_group_of, session_id_of, RustixSender, Signal, SignalSender, StopPolicy},
     socket_activation::{
         bind_listener, configure_child, configure_child_fd3, configure_child_fd3_named,
     },
@@ -14,7 +14,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::net::{UnixListener, UnixStream},
+        unix::{
+            net::{UnixListener, UnixStream},
+            process::CommandExt,
+        },
     },
     path::PathBuf,
     process::{Command, Stdio},
@@ -276,17 +279,39 @@ fn supervisor_places_pid_in_mock_cgroup() {
 
 #[test]
 fn supervisor_wires_activation_socket() {
+    check_supervisor_activation(false);
+}
+
+#[test]
+fn supervisor_wires_activation_socket_in_new_session() {
+    check_supervisor_activation(true);
+}
+
+fn check_supervisor_activation(session: bool) {
     let temp = TempDir::new();
     let path = temp.0.join("worker.sock");
     let mut supervisor = supervisor(
         &format!(
-            "worker[socket={},fdname=http]:{BIN} --socket-child",
+            "worker[socket={},fdname=http,session={session}]:{BIN} --socket-child --require-listen-pid",
             path.display()
         ),
         &temp,
         false,
     );
-    supervisor.spawn_all();
+    let events = supervisor.spawn_all();
+    if session {
+        let [SupervisorEvent::Spawned { pid, .. }] = events.as_slice() else {
+            panic!("expected one child, got {events:?}");
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while session_id_of(*pid) != Some(*pid) {
+            if Instant::now() >= deadline {
+                supervisor.stop_all();
+                panic!("activated service did not enter its own session");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     let mut client = UnixStream::connect(&path).unwrap();
     client
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -301,6 +326,70 @@ fn supervisor_wires_activation_socket() {
     );
     supervisor.stop_all();
     assert!(!path.exists());
+}
+
+#[test]
+fn session_group_sigterm_reaches_grandchild() {
+    let temp = TempDir::new();
+    let script = temp.0.join("session.sh");
+    let ready = temp.0.join("ready");
+    let received = temp.0.join("received");
+    fs::write(
+        &script,
+        format!(
+            "trap ':' TERM\n(trap 'echo TERM > {}; exit 0' TERM; : > {}; sleep 10) &\nwait\nwait\n",
+            received.display(),
+            ready.display(),
+        ),
+    )
+    .unwrap();
+    let mut supervisor = supervisor(
+        &format!("worker[session=true]:/bin/sh {}", script.display()),
+        &temp,
+        false,
+    );
+    supervisor.set_stop_policy(StopPolicy {
+        signal: Signal::Term,
+        grace: Duration::from_secs(1),
+    });
+    let events = supervisor.spawn_all();
+    let [SupervisorEvent::Spawned { pid, .. }] = events.as_slice() else {
+        panic!("expected one child, got {events:?}");
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !ready.exists() {
+        if Instant::now() >= deadline {
+            supervisor.stop_all();
+            panic!("grandchild did not install its signal handler");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let sid = session_id_of(*pid);
+    let pgid = process_group_of(*pid);
+    let own_sid = session_id_of(std::process::id()).unwrap();
+    supervisor.stop_all();
+    assert_eq!(sid, Some(*pid));
+    assert_eq!(pgid, Some(*pid));
+    assert_ne!(sid, Some(own_sid));
+    assert_eq!(fs::read_to_string(received).unwrap(), "TERM\n");
+}
+
+#[test]
+fn launcher_does_not_exec_when_setsid_fails() {
+    for launcher in [
+        &["--session-launch", "--"][..],
+        &["--activation-launch", "--setsid", "--"][..],
+    ] {
+        let output = Command::new(BIN)
+            .args(launcher)
+            .args(["/bin/echo", "unexpected exec"])
+            .process_group(0)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("setsid failed"));
+    }
 }
 
 #[test]
