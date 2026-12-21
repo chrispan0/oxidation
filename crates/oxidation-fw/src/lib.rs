@@ -2,10 +2,13 @@ use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::process::Command;
 
+mod check;
+
 const USAGE: &str = "\
 Usage:
   oxidation-fw status [--zone <zone>]
   oxidation-fw list [--zone <zone>] [--permanent]
+  oxidation-fw check [--zone <zone>]
   oxidation-fw add-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]
   oxidation-fw remove-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]
   oxidation-fw add-service <service> [--zone <zone>] [--permanent] [--apply]
@@ -27,6 +30,7 @@ enum Operation {
     Version,
     Status,
     List,
+    Check,
     Change { option: &'static str, value: String },
 }
 
@@ -54,11 +58,18 @@ pub struct SystemRunner;
 
 impl Runner for SystemRunner {
     fn run(&self, args: &[String]) -> Result<RunOutput, String> {
-        let output = Command::new("firewall-cmd")
+        let override_path = std::env::var_os("OX_FW_FIREWALL_CMD");
+        let program = override_path.as_deref().unwrap_or("firewall-cmd".as_ref());
+        let output = Command::new(program)
             .args(args)
             .output()
             .map_err(|err| match err.kind() {
-                ErrorKind::NotFound => "firewall-cmd not found in PATH".to_owned(),
+                ErrorKind::NotFound => match override_path {
+                    Some(path) => {
+                        format!("firewall-cmd not found at {path:?} (OX_FW_FIREWALL_CMD)")
+                    }
+                    None => "firewall-cmd not found in PATH".to_owned(),
+                },
                 _ => format!("could not run firewall-cmd: {err}"),
             })?;
         Ok(RunOutput {
@@ -142,6 +153,7 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
         "--version" => Operation::Version,
         "status" => Operation::Status,
         "list" => Operation::List,
+        "check" => Operation::Check,
         "add-port" | "remove-port" => {
             let spec = args.next().ok_or("missing port specification")?;
             Operation::Change {
@@ -180,7 +192,10 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
             "--zone"
                 if matches!(
                     action.operation,
-                    Operation::Status | Operation::List | Operation::Change { .. }
+                    Operation::Status
+                        | Operation::List
+                        | Operation::Check
+                        | Operation::Change { .. }
                 ) =>
             {
                 if action.zone.is_some() {
@@ -263,7 +278,7 @@ pub fn execute(action: Action, runner: &impl Runner) -> CliOutput {
     if action.permanent {
         args.push("--permanent".to_owned());
     }
-    if let Some(zone) = action.zone {
+    if let Some(zone) = &action.zone {
         args.push(format!("--zone={zone}"));
     }
 
@@ -291,6 +306,7 @@ pub fn execute(action: Action, runner: &impl Runner) -> CliOutput {
             args.push("--list-all".to_owned());
             capture(runner, &args, &mut result);
         }
+        Operation::Check => return check::run(action.zone, runner),
         Operation::Change { option, value } => {
             args.push(format!("{option}={value}"));
             if action.apply {
