@@ -5,17 +5,20 @@
 
 ```sh
 cargo run -p oxidation-firstboot -- --dry-run \
-  --hostname oxidation-01 --timezone America/Toronto --user admin \
+  --hostname oxidation-01 --timezone America/Toronto --locale fr_CA.UTF-8 --user admin \
   --ssh-key "$(cat /path/to/admin.pub)" \
   --firewall-service ssh --firewall-service cockpit
 ```
 
-The defaults are hostname `oxidation`, timezone `UTC`, user `admin`,
+The defaults are hostname `oxidation`, timezone `UTC`, locale `en_US.UTF-8`, user `admin`,
 firewall services `ssh` and `cockpit`, and daily bootc update checks.
 Repeat `--ssh-key` for multiple public keys. Public keys and timezone
 names receive syntax checks. Supply keys and a timezone that are valid
-for the target system. Providing any `--firewall-service` replaces the
-default list.
+for the target system. `--locale` accepts `ll_CC.UTF-8` with a lowercase
+two-letter language and uppercase two-letter country code, or `C.UTF-8`
+or `POSIX`. Use a locale supported by the target system. The plan shows
+the `LANG` value to be staged. Providing any `--firewall-service`
+replaces the default list.
 
 ## Stage files under a root directory
 
@@ -35,6 +38,7 @@ and keep other writers out during staging.
 | Staged path | Purpose |
 | --- | --- |
 | `etc/hostname` | Target hostname |
+| `etc/locale.conf` | System locale as `LANG=<locale>` |
 | `etc/oxidation/firstboot.toml` | Configuration summary |
 | `home/<user>/.ssh/authorized_keys` | Existing entries plus new keys, deduplicated by key type and data |
 | `etc/ssh/sshd_config.d/60-oxidation-firstboot.conf` | Disables root SSH login and disables SSH password authentication when keys are supplied |
@@ -66,8 +70,10 @@ cargo run -p oxidation-firstboot -- --status --root "$stage_root"
 
 `--status` is read-only. It reports whether the stamp file exists under
 `--root` and, if `etc/oxidation/firstboot.toml` exists, prints only its
-non-secret fields: hostname, timezone, user, SSH key count (never key
-material), firewall services and auto-updates. `--root` is required.
+non-secret fields: hostname, timezone, locale when present, user, SSH key
+count (never key material), firewall services and auto-updates.
+Older summaries without a locale field still report staging status.
+`--root` is required.
 `--status` conflicts with `--apply`, `--dry-run`, `--interactive` and
 `--force`. It does not need `--allow-system-root`: `--root /` is
 accepted because nothing is written. It does not verify that the staged
@@ -82,8 +88,8 @@ files match the summary or that any commands were run.
 
 ## Interactive mode
 
-`--interactive` prompts for hostname, timezone and admin user (current
-values are the defaults), then:
+`--interactive` prompts for hostname, timezone, locale and admin user
+(current values are the defaults), then:
 
 - SSH keys: prompts repeatedly for a public key. A blank line ends the
   loop and an invalid key is re-prompted. If `--ssh-key` was given on the
@@ -93,7 +99,7 @@ values are the defaults), then:
   re-prompts.
 - Update checks: yes or no.
 
-It then prints a summary (hostname, timezone, user, SSH key count,
+It then prints a summary (hostname, timezone, locale, user, SSH key count,
 firewall services, auto-updates, and mode: dry-run, or apply with the
 root) and asks `Proceed? [y/N]`. Only `y` or `yes` (any case) continues.
 Anything else, including end of input, exits with status 1 and prints or

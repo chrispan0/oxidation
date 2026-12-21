@@ -8,13 +8,14 @@ mod staging;
 const HELP: &str =
     "Usage: oxidation-firstboot [--dry-run | --apply --root DIR [--force] [--allow-system-root]]
                            | --status --root DIR
-                           [--interactive] [--hostname NAME] [--timezone ZONE]
+                           [--interactive] [--hostname NAME] [--timezone ZONE] [--locale LOCALE]
                            [--user NAME] [--ssh-key KEY]... [--firewall-service NAME]...
                            [--no-auto-updates] [--help]
 
 Default: print a plan. --apply stages files under DIR without running commands.
 --apply refuses to restage when the stamp file exists unless --force is given.
 --status is read-only: exit 0 if staged, 3 if not staged, 2 usage error, 1 I/O error.
+Locale defaults to en_US.UTF-8.
 Firewall services default to ssh,cockpit. Repeated --firewall-service replaces that list.
 The update timer checks for bootc upgrades. --no-auto-updates omits the timer from staging.";
 
@@ -42,10 +43,12 @@ ExecStart=/usr/bin/bootc upgrade --check
 
 const STAMP: &str = "var/lib/oxidation/firstboot.done";
 const FIREWALL_PLAN: &str = "etc/firewalld/oxidation-firstboot.plan";
+const LOCALE_CONF: &str = "etc/locale.conf";
 
 struct Config {
     hostname: String,
     timezone: String,
+    locale: String,
     username: String,
     keys: BTreeMap<(String, String), String>,
     services: Vec<String>,
@@ -57,6 +60,7 @@ impl Default for Config {
         Self {
             hostname: "oxidation".into(),
             timezone: "UTC".into(),
+            locale: "en_US.UTF-8".into(),
             username: "admin".into(),
             keys: BTreeMap::new(),
             services: vec!["ssh".into(), "cockpit".into()],
@@ -103,6 +107,16 @@ fn valid_timezone(value: &str) -> bool {
             }))
 }
 
+fn valid_locale(value: &str) -> bool {
+    matches!(value, "C.UTF-8" | "POSIX")
+        || value.strip_suffix(".UTF-8").is_some_and(|name| {
+            matches!(
+                name.as_bytes(),
+                [b'a'..=b'z', b'a'..=b'z', b'_', b'A'..=b'Z', b'A'..=b'Z']
+            )
+        })
+}
+
 fn key_identity(value: &str) -> Option<(&str, &str)> {
     let mut fields = value.split_ascii_whitespace();
     let kind = fields.next()?;
@@ -130,6 +144,7 @@ fn valid_key(value: &str) -> bool {
 
 const HOST_HINT: &str = "expected a valid RFC hostname";
 const ZONE_HINT: &str = "expected UTC or an Area/City timezone";
+const LOCALE_HINT: &str = "expected ll_CC.UTF-8, C.UTF-8 or POSIX";
 const USER_HINT: &str = "expected a lowercase login name other than root";
 const KEY_HINT: &str = "expected a supported OpenSSH public key on one line";
 const SERVICE_HINT: &str = "expected a firewall service using only a-z, 0-9, underscore or hyphen";
@@ -172,6 +187,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--root" => options.root = Some(value()?.into()),
             "--hostname" => options.config.hostname = checked(valid_hostname, HOST_HINT)?,
             "--timezone" => options.config.timezone = checked(valid_timezone, ZONE_HINT)?,
+            "--locale" => options.config.locale = checked(valid_locale, LOCALE_HINT)?,
             "--user" => options.config.username = checked(valid_username, USER_HINT)?,
             "--ssh-key" => {
                 options.config.add_key(&checked(valid_key, KEY_HINT)?);
@@ -220,6 +236,7 @@ fn prompt(
     output: &mut impl Write,
     label: &str,
     default: &str,
+    normalize: fn(&str) -> &str,
     valid: impl Fn(&str) -> bool,
     hint: &str,
 ) -> io::Result<String> {
@@ -228,7 +245,11 @@ fn prompt(
         output.flush()?;
         let mut line = String::new();
         input.read_line(&mut line)?;
-        let value = line.trim();
+        let line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(&line);
+        let value = normalize(line);
         if value.is_empty() {
             return Ok(default.into());
         }
@@ -251,6 +272,7 @@ fn interactive(
         &mut out,
         "Hostname",
         &config.hostname,
+        str::trim,
         valid_hostname,
         HOST_HINT,
     )?;
@@ -259,14 +281,25 @@ fn interactive(
         &mut out,
         "Timezone",
         &config.timezone,
+        str::trim,
         valid_timezone,
         ZONE_HINT,
+    )?;
+    config.locale = prompt(
+        &mut input,
+        &mut out,
+        "Locale",
+        &config.locale,
+        |line| line,
+        valid_locale,
+        LOCALE_HINT,
     )?;
     config.username = prompt(
         &mut input,
         &mut out,
         "Admin user",
         &config.username,
+        str::trim,
         valid_username,
         USER_HINT,
     )?;
@@ -277,6 +310,7 @@ fn interactive(
                 &mut out,
                 "Add SSH public key (Enter to finish)",
                 "",
+                str::trim,
                 valid_key,
                 KEY_HINT,
             )?;
@@ -291,6 +325,7 @@ fn interactive(
         &mut out,
         "Firewall services (comma separated)",
         &config.services.join(","),
+        str::trim,
         |value| value.split(',').all(|name| valid_name(name.trim())),
         SERVICE_HINT,
     )?;
@@ -305,6 +340,7 @@ fn interactive(
         &mut out,
         "Schedule bootc update checks (yes/no)",
         if config.auto_updates { "yes" } else { "no" },
+        str::trim,
         |value| matches!(value, "yes" | "no"),
         "expected yes or no",
     )? == "yes";
@@ -315,10 +351,11 @@ fn interactive(
     };
     writeln!(
         out,
-        "\nSummary\n  hostname: {}\n  timezone: {}\n  user: {}\n  SSH keys: {keys}\n  \
+        "\nSummary\n  hostname: {}\n  timezone: {}\n  locale: {}\n  user: {}\n  SSH keys: {keys}\n  \
          firewall services: {}\n  auto-updates: {}\n  mode: {mode}",
         config.hostname,
         config.timezone,
+        config.locale,
         config.username,
         config.services.join(","),
         if config.auto_updates { "on" } else { "off" },
@@ -381,9 +418,11 @@ impl Config {
     fn plan(&self) -> String {
         let mut plan = format!(
             "First-boot plan\n{}\n\
+             Write /{LOCALE_CONF} with LANG={}\n\
              Install {} SSH public key(s) in /home/{}/.ssh/authorized_keys (.ssh 0700, file 0600)\n\
              /etc/ssh/sshd_config.d/60-oxidation-firstboot.conf\n{}",
             self.system_commands(),
+            self.locale,
             self.keys.len(),
             self.username,
             self.sshd()
@@ -420,9 +459,10 @@ fn stamp_exists(root: &Path) -> io::Result<bool> {
 
 /// Read-only report: (staged, text). Only allowlisted non-secret keys are echoed.
 fn status_report(root: &Path) -> io::Result<(bool, String)> {
-    const SHOWN: [&str; 6] = [
+    const SHOWN: [&str; 7] = [
         "hostname",
         "timezone",
+        "locale",
         "username",
         "ssh_key_count",
         "firewall_services",
