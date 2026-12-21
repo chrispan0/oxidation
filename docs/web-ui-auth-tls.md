@@ -62,11 +62,18 @@ sole possible client (for example a container network namespace);
 it prints a loud warning and should not be used on a LAN.
 
 Token auth is a single shared secret, not per-user accounts: anyone
-with the token sees host, service, journal, and update status.
+with the token sees host, service, journal, update, and storage data.
 Rotate by replacing the file/credential and restarting the service;
 existing cookies stop working immediately because the cookie carries
 the old secret. Per-user auth, if ever needed, belongs in the proxy
 (OIDC/basic auth) or a future design, not in this crate.
+
+The Storage panel loads on demand from the read-only `GET /api/storage`
+endpoint, which uses the same token or session cookie as the other APIs.
+It lists mounts visible to the server from `/proc/mounts` after filtering
+common pseudo-filesystems. Size, used space, available space, and usage
+percentage come from matching `df -hP` rows when available. Usage fields
+without a matching row are `null` in the API.
 
 ### systemd
 
