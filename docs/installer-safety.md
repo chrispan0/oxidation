@@ -135,6 +135,47 @@ existing path that can erase a disk (via Anaconda `clearpart`); run
 `--safety-check` against the same answer file before using a
 rendered Kickstart, and treat a failed gate as a stop.
 
+## Execution-plan dry run
+
+```sh
+oxidation-installer --answer-file answers.toml --exec-plan
+```
+
+The installer runs the existing safety evaluation against a read-only disk
+probe, checks backup evidence and host preflight, then prints a validated
+execution plan. A refusal lists blockers and exits with status 2. The plan
+stores arguments as data and quotes them for display only. Destructive
+installation remains unimplemented and none of the listed commands run.
+The displayed `bootc install to-filesystem` flags are unverified against real bootc.
+
+In addition to the existing `[safety]` fields, the execution plan requires
+`backup_sha256` (64 hexadecimal digits with a nonzero digest),
+`backup_size_bytes` (a positive byte count), `backup_verified_at` (Unix
+seconds within the last 30 days, with up to 300 seconds of future clock
+skew), and `backup_restore_tested = true`. These fields record the operator's
+evidence. The dry run reads neither the backup contents nor the URI. An
+absolute backup file path yields a proposed checksum command and GPT
+capture beside the image. A backup URI yields gates for out-of-band checks
+and capture. Preflight checks UEFI, Secure Boot when requested, the required
+executables on PATH, and an image reference pinned to a SHA-256 digest.
+
+The validator allowlists programs and pins each program's argument shape
+(so a read-only tool cannot be turned destructive by flags, and `mkfs`
+can only target a planned partition), rejects control characters, shell
+metacharacters and `..` components in argument tokens, and confines any
+embedded `/dev/` path to the probed target and its first three partitions. Each destructive step has a
+re-probe gate immediately before it. A future executor would need to compare
+the disk and its usage against the expected state for that step, accounting
+for the partition changes and mounts introduced by the plan. It would also
+need device locking to address changes between the check and the write.
+
+The first filesystem format is the point of no return. Rollback steps apply
+only on failure. Before the first format, the plan calls for restoring the
+captured GPT where applicable. At or after that point, the gate calls for
+restoring the verified backup image from rescue media. The deterministic
+FNV-1a fingerprint covers the target identity and plan contents for review
+and change detection. It provides no cryptographic authentication.
+
 ## What a destructive implementation must still add
 
 Not implemented, deliberately, until each item is designed and
