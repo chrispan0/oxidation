@@ -5,6 +5,8 @@ const fields = ["hostname", "os", "os_id", "os_version", "kernel", "arch", "upti
 
 async function get(path, signal) {
   const response = await fetch(path, {headers: {Accept: "application/json"}, signal});
+  // Session cookie expired or token rotated: reload into the login page.
+  if (response.status === 401) { location.reload(); throw new Error("sign-in required"); }
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
   if (data.available === false) throw new Error(data.error);
@@ -143,6 +145,7 @@ byId("update-check").addEventListener("click", async () => {
   note.textContent = "Checking for updates…";
   try {
     const response = await fetch("/api/update/check");
+    if (response.status === 401) { location.reload(); throw new Error("sign-in required"); }
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
     const message = !data.available ? "Unavailable — " + data.error :

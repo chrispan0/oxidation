@@ -1,3 +1,4 @@
+use crate::auth::{self, Token};
 use crate::probes::*;
 use crate::{json_escape, status_json, ui};
 use std::collections::BTreeMap;
@@ -13,6 +14,9 @@ pub struct Response {
     pub content_type: &'static str,
     pub body: String,
     pub allow: Option<&'static str>,
+    /// Emit `WWW-Authenticate: Bearer` (401 responses).
+    pub challenge: bool,
+    pub set_cookie: Option<String>,
 }
 
 impl Response {
@@ -22,6 +26,8 @@ impl Response {
             content_type,
             body,
             allow: None,
+            challenge: false,
+            set_cookie: None,
         }
     }
 
@@ -37,6 +43,7 @@ impl Response {
         match self.code {
             200 => "OK",
             400 => "Bad Request",
+            401 => "Unauthorized",
             404 => "Not Found",
             405 => "Method Not Allowed",
             503 => "Service Unavailable",
@@ -301,12 +308,36 @@ pub fn route(method: &str, target: &str, probes: &dyn Probes) -> Response {
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_CAP: usize = 8192;
+/// Whole request head (line + headers) cap. Headers carry the auth
+/// token, so this stays small; oversized heads are rejected, and no
+/// header value is ever logged.
+const HEAD_CAP: usize = 16_384;
+/// Delay before answering a failed authentication, to slow guessing.
+const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(250);
 
-fn request_line(stream: &TcpStream) -> io::Result<Vec<u8>> {
+struct RequestHead {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+}
+
+/// Read and parse the request head (request line + headers) with a
+/// hard size cap and deadline. Header values are returned for auth
+/// checks only; callers must never log them.
+fn request_head(stream: &TcpStream) -> io::Result<RequestHead> {
     let deadline = Instant::now() + SOCKET_TIMEOUT;
-    let mut reader = BufReader::with_capacity(REQUEST_CAP, stream);
-    let mut line = Vec::new();
-    while line.len() < REQUEST_CAP {
+    let mut reader = BufReader::with_capacity(HEAD_CAP, stream);
+    let mut head = Vec::new();
+    loop {
+        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.windows(2).any(|w| w == b"\n\n") {
+            break;
+        }
+        if head.len() >= HEAD_CAP {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized request head",
+            ));
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
@@ -316,19 +347,48 @@ fn request_line(stream: &TcpStream) -> io::Result<Vec<u8>> {
         if chunk.is_empty() {
             break;
         }
-        let chunk = &chunk[..chunk.len().min(REQUEST_CAP - line.len())];
-        if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
-            line.extend_from_slice(&chunk[..end]);
-            return Ok(line);
-        }
-        line.extend_from_slice(chunk);
-        let consumed = chunk.len();
-        reader.consume(consumed);
+        let take = chunk.len().min(HEAD_CAP - head.len());
+        head.extend_from_slice(&chunk[..take]);
+        reader.consume(take);
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "incomplete or oversized request line",
-    ))
+    parse_head(&head)
+}
+
+fn parse_head(head: &[u8]) -> io::Result<RequestHead> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid request head");
+    let text = std::str::from_utf8(head).map_err(|_| invalid())?;
+    let mut lines = text.lines();
+    let request_line = lines.next().ok_or_else(invalid)?;
+    if request_line.len() >= REQUEST_CAP {
+        return Err(invalid());
+    }
+    let mut parts = request_line.split_ascii_whitespace();
+    let method = parts.next().ok_or_else(invalid)?.to_string();
+    let target = parts.next().ok_or_else(invalid)?.to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        // Reject obs-fold and control characters outright.
+        if line.starts_with([' ', '\t']) || line.bytes().any(|b| b.is_ascii_control()) {
+            return Err(invalid());
+        }
+        let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+        let name = name.trim();
+        if name.is_empty() || name.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(invalid());
+        }
+        headers.push((name.to_string(), value.trim().to_string()));
+        if headers.len() > 64 {
+            return Err(invalid());
+        }
+    }
+    Ok(RequestHead {
+        method,
+        target,
+        headers,
+    })
 }
 
 fn write_response(mut stream: TcpStream, response: Response, head_only: bool, timeout: Duration) {
@@ -342,12 +402,21 @@ fn write_message(mut writer: impl Write, response: &Response, head_only: bool) -
     let allow = response
         .allow
         .map_or_else(String::new, |value| format!("Allow: {value}\r\n"));
+    let challenge = if response.challenge {
+        "WWW-Authenticate: Bearer\r\n"
+    } else {
+        ""
+    };
+    let cookie = response
+        .set_cookie
+        .as_ref()
+        .map_or_else(String::new, |value| format!("Set-Cookie: {value}\r\n"));
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
          Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; \
          script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\
-         {allow}Connection: close\r\n\r\n",
+         {allow}{challenge}{cookie}Connection: close\r\n\r\n",
         response.code, response.reason(), response.content_type, response.body.len()
     );
     writer.write_all(head.as_bytes())?;
@@ -357,13 +426,79 @@ fn write_message(mut writer: impl Write, response: &Response, head_only: bool) -
     Ok(())
 }
 
-fn handle(stream: TcpStream, probes: &SystemProbes) {
-    let line = match request_line(&stream) {
-        Ok(line) => line,
+/// Server configuration beyond the bind address.
+#[derive(Clone, Default)]
+pub struct ServeConfig {
+    /// When set, every route except `GET /healthz` requires this token.
+    pub token: Option<Token>,
+    /// Permit a non-loopback bind with no token. Off by default: the
+    /// server refuses to expose an unauthenticated dashboard. Only for
+    /// deployments where an authenticating proxy is the sole client.
+    pub allow_unauthenticated_nonloopback: bool,
+    /// Add `Secure` to the login cookie (TLS reverse-proxy deployments).
+    pub cookie_secure: bool,
+}
+
+fn unauthorized(browser_page: bool) -> Response {
+    if browser_page {
+        Response {
+            challenge: true,
+            ..Response::new(401, "text/html; charset=utf-8", auth::login_page())
+        }
+    } else {
+        Response {
+            challenge: true,
+            ..Response::error(401, "authentication required")
+        }
+    }
+}
+
+/// Decide the response for one parsed request. Split from the socket
+/// code so auth behaviour is unit-testable without a listener.
+fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (Response, bool) {
+    let path = head.target.split('?').next().unwrap_or("");
+    let Some(token) = &config.token else {
+        return (route(&head.method, &head.target, probes), false);
+    };
+    // Liveness stays open so supervisors can probe without the secret;
+    // it reveals nothing but "ok".
+    if path == "/healthz" && matches!(head.method.as_str(), "GET" | "HEAD") {
+        return (route(&head.method, &head.target, probes), false);
+    }
+    if !auth::authorized(token, &head.headers) {
+        let browser = head.method == "GET" && matches!(path, "/" | "/index.html");
+        return (unauthorized(browser), true);
+    }
+    // Login/logout are the only POSTs, and both require the token
+    // first, so they cannot be driven cross-site without the secret.
+    if head.method == "POST" && path == "/api/login" {
+        return (
+            Response {
+                set_cookie: Some(auth::login_cookie(token, config.cookie_secure)),
+                ..Response::json(200, r#"{"ok":true}"#.into())
+            },
+            false,
+        );
+    }
+    if head.method == "POST" && path == "/api/logout" {
+        return (
+            Response {
+                set_cookie: Some(auth::logout_cookie(config.cookie_secure)),
+                ..Response::json(200, r#"{"ok":true}"#.into())
+            },
+            false,
+        );
+    }
+    (route(&head.method, &head.target, probes), false)
+}
+
+fn handle(stream: TcpStream, probes: &SystemProbes, config: &ServeConfig) {
+    let head = match request_head(&stream) {
+        Ok(head) => head,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             write_response(
                 stream,
-                Response::error(400, "invalid or oversized request line"),
+                Response::error(400, "invalid or oversized request"),
                 false,
                 SOCKET_TIMEOUT,
             );
@@ -371,14 +506,12 @@ fn handle(stream: TcpStream, probes: &SystemProbes) {
         }
         Err(_) => return,
     };
-    let text = std::str::from_utf8(&line).unwrap_or("");
-    let mut parts = text.split_ascii_whitespace();
-    let method = parts.next().unwrap_or("");
-    let response = match parts.next() {
-        Some(target) if line.len() < REQUEST_CAP => route(method, target, probes),
-        _ => Response::error(400, "invalid or oversized request line"),
-    };
-    write_response(stream, response, method == "HEAD", SOCKET_TIMEOUT);
+    let head_only = head.method == "HEAD";
+    let (response, auth_failed) = dispatch(&head, probes, config);
+    if auth_failed {
+        std::thread::sleep(AUTH_FAILURE_DELAY);
+    }
+    write_response(stream, response, head_only, SOCKET_TIMEOUT);
 }
 
 struct Connection(Arc<AtomicUsize>);
@@ -390,14 +523,37 @@ impl Drop for Connection {
 }
 
 pub fn serve(addr: &str) -> io::Result<()> {
+    serve_with(addr, ServeConfig::default())
+}
+
+pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
     const MAX_CONNECTIONS: usize = 32;
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
-    if !bound.ip().is_loopback() {
-        eprintln!("WARNING: oxidation-web is listening on non-loopback address {bound} with NO AUTHENTICATION OR TLS.");
+    if !bound.ip().is_loopback() && config.token.is_none() {
+        if !config.allow_unauthenticated_nonloopback {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing unauthenticated non-loopback bind {bound}: configure a token \
+                     (--token-file, OXIDATION_WEB_TOKEN_FILE, OXIDATION_WEB_TOKEN, or a \
+                     systemd credential), bind loopback, or pass \
+                     --allow-unauthenticated-nonloopback behind an authenticating proxy"
+                ),
+            ));
+        }
+        eprintln!(
+            "WARNING: oxidation-web is listening on non-loopback address {bound} with NO AUTHENTICATION (explicitly allowed)."
+        );
     }
-    eprintln!("oxidation-web listening on http://{bound}/ (read-only, no auth)");
+    let auth_state = if config.token.is_some() {
+        "token auth required"
+    } else {
+        "no auth, loopback only"
+    };
+    eprintln!("oxidation-web listening on http://{bound}/ (read-only, {auth_state})");
     let probes = Arc::new(SystemProbes::default());
+    let config = Arc::new(config);
     let connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
@@ -415,9 +571,10 @@ pub fn serve(addr: &str) -> io::Result<()> {
                 connections.fetch_add(1, Ordering::Relaxed);
                 let connection = Connection(Arc::clone(&connections));
                 let probes = Arc::clone(&probes);
+                let config = Arc::clone(&config);
                 if let Err(error) = std::thread::Builder::new().spawn(move || {
                     let _connection = connection;
-                    handle(stream, &probes);
+                    handle(stream, &probes, &config);
                 }) {
                     eprintln!("oxidation-web: connection worker failed: {error}");
                 }
@@ -705,5 +862,123 @@ mod tests {
         assert_eq!(route("GET", "/unknown", &probes).code, 404);
         assert_eq!(route("GET", "/api/services?state=bad", &probes).code, 400);
         assert_eq!(route("GET", "/api/logs?priority=8", &probes).code, 400);
+    }
+
+    fn head(method: &str, target: &str, headers: &[(&str, &str)]) -> RequestHead {
+        RequestHead {
+            method: method.into(),
+            target: target.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn dispatch_requires_token_except_healthz() {
+        let probes = Fake::default();
+        let token = Token::new("0123456789abcdef0123456789abcdef").unwrap();
+        let config = ServeConfig {
+            token: Some(token),
+            ..ServeConfig::default()
+        };
+        for target in ["/api/status", "/api/logs", "/api/services", "/unknown"] {
+            let (response, failed) = dispatch(&head("GET", target, &[]), &probes, &config);
+            assert_eq!(response.code, 401, "{target}");
+            assert!(response.challenge);
+            assert!(failed, "failed auth must be delayed");
+            assert!(!response.body.contains("<host>"), "no host data pre-auth");
+        }
+        // Browser root gets the login page, still 401, no host data.
+        let (response, _) = dispatch(&head("GET", "/", &[]), &probes, &config);
+        assert_eq!(response.code, 401);
+        assert!(response.content_type.starts_with("text/html"));
+        assert!(response.body.contains("/api/login"));
+        assert!(!response.body.contains("&lt;host&gt;"));
+        // Healthz is open; mutations still 405 once authenticated.
+        let (response, failed) = dispatch(&head("GET", "/healthz", &[]), &probes, &config);
+        assert_eq!((response.code, failed), (200, false));
+        let auth = [("Authorization", "Bearer 0123456789abcdef0123456789abcdef")];
+        let (response, _) = dispatch(&head("GET", "/api/status", &auth), &probes, &config);
+        assert_eq!(response.code, 200);
+        let (response, _) = dispatch(&head("POST", "/api/status", &auth), &probes, &config);
+        assert_eq!(response.code, 405);
+        // Wrong token: 401, and the token value never appears in output.
+        let wrong = [("Authorization", "Bearer wrong-token-value-123456")];
+        let (response, failed) = dispatch(&head("GET", "/api/status", &wrong), &probes, &config);
+        assert_eq!(response.code, 401);
+        assert!(failed);
+        assert!(!response.body.contains("wrong-token"));
+    }
+
+    #[test]
+    fn dispatch_login_logout_cookies() {
+        let probes = Fake::default();
+        let config = ServeConfig {
+            token: Some(Token::new("0123456789abcdef0123456789abcdef").unwrap()),
+            cookie_secure: true,
+            ..ServeConfig::default()
+        };
+        let auth = [("Authorization", "Bearer 0123456789abcdef0123456789abcdef")];
+        let (response, _) = dispatch(&head("POST", "/api/login", &auth), &probes, &config);
+        assert_eq!(response.code, 200);
+        let cookie = response.set_cookie.unwrap();
+        assert!(cookie.contains("HttpOnly"));
+        assert!(cookie.contains("SameSite=Strict"));
+        assert!(cookie.contains("; Secure"));
+        // The issued cookie then authenticates on its own.
+        let pair = cookie.split(';').next().unwrap().to_string();
+        let (response, _) = dispatch(
+            &head("GET", "/api/status", &[("Cookie", &pair)]),
+            &probes,
+            &config,
+        );
+        assert_eq!(response.code, 200);
+        let (response, _) = dispatch(&head("POST", "/api/logout", &auth), &probes, &config);
+        assert!(response.set_cookie.unwrap().contains("Max-Age=0"));
+        // Login without the token is just another 401.
+        let (response, failed) = dispatch(&head("POST", "/api/login", &[]), &probes, &config);
+        assert_eq!(response.code, 401);
+        assert!(failed);
+        assert!(response.set_cookie.is_none());
+    }
+
+    #[test]
+    fn dispatch_without_token_is_unchanged() {
+        let probes = Fake::default();
+        let config = ServeConfig::default();
+        let (response, failed) = dispatch(&head("GET", "/api/status", &[]), &probes, &config);
+        assert_eq!((response.code, failed), (200, false));
+    }
+
+    #[test]
+    fn parse_head_reads_headers_and_rejects_junk() {
+        let parsed = parse_head(
+            b"GET /api/status HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer abc \r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.method, "GET");
+        assert_eq!(parsed.headers.len(), 2);
+        assert_eq!(parsed.headers[1].1, "Bearer abc");
+        for junk in [
+            &b"GET / HTTP/1.1\r\n folded\r\n\r\n"[..],
+            b"GET / HTTP/1.1\r\nNoColonHere\r\n\r\n",
+            b"GET / HTTP/1.1\r\nBad Name: x\r\n\r\n",
+            b"\r\n\r\n",
+            b"",
+        ] {
+            assert!(parse_head(junk).is_err());
+        }
+    }
+
+    #[test]
+    fn unauthorized_wire_has_challenge_and_no_token() {
+        let response = unauthorized(false);
+        let mut wire = Vec::new();
+        write_message(&mut wire, &response, false).unwrap();
+        let wire = String::from_utf8(wire).unwrap();
+        assert!(wire.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(wire.contains("WWW-Authenticate: Bearer\r\n"));
     }
 }

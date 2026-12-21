@@ -1,11 +1,13 @@
 //! Read-only, dependency-free Oxidation OS dashboard.
 
+pub mod auth;
 mod http;
 mod probes;
 mod runner;
 mod ui;
 
-pub use http::{route, serve, Response};
+pub use auth::Token;
+pub use http::{route, serve, serve_with, Response, ServeConfig};
 pub use probes::*;
 pub use ui::render_index;
 
