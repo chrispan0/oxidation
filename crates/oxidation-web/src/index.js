@@ -13,9 +13,11 @@ async function get(path, signal) {
   return data;
 }
 
-byId("refresh").addEventListener("click", async () => {
+// The refresh button doubles as the in-flight guard: disabled while a request runs.
+async function refreshHost() {
   const button = byId("refresh");
   const note = byId("host-note");
+  if (button.disabled) return;
   button.disabled = true;
   note.textContent = "Refreshing…";
   try {
@@ -27,49 +29,121 @@ byId("refresh").addEventListener("click", async () => {
   } finally {
     button.disabled = false;
   }
-});
+}
+byId("refresh").addEventListener("click", refreshHost);
+
+// Rebuilds the server-rendered health panel from /api/health with textContent only.
+let healthBusy = false;
+async function refreshHealth() {
+  if (healthBusy) return;
+  healthBusy = true;
+  try {
+    const data = await get("/api/health");
+    const badge = level => {
+      const span = document.createElement("span");
+      span.className = "level " + (["pass", "warn", "fail", "unknown"].includes(level) ? level : "");
+      span.textContent = String(level).toUpperCase();
+      return span;
+    };
+    const overall = document.createElement("p");
+    overall.append("Overall ", badge(data.level));
+    const list = document.createElement("ul");
+    list.className = "checks";
+    for (const check of data.checks) {
+      const item = document.createElement("li");
+      const name = document.createElement("strong");
+      name.textContent = check.name;
+      item.append(badge(check.level), " ", name, " — " + check.detail);
+      list.append(item);
+    }
+    byId("health-body").replaceChildren(overall, list);
+    byId("health-note").textContent = "Updated " + new Date().toLocaleTimeString();
+  } catch (error) {
+    byId("health-note").textContent = "Health refresh failed — " + error.message;
+  } finally {
+    healthBusy = false;
+  }
+}
 
 function validUnit(unit) {
   return unit.length <= 128 && unit.endsWith(".service") &&
     !/[^A-Za-z0-9@._:-]/.test(unit) && !/^[.-]/.test(unit) && !unit.includes("..");
 }
 
-let serviceRequest;
-async function loadServices() {
-  serviceRequest?.abort();
-  const controller = new AbortController();
-  serviceRequest = controller;
+// Last loaded list; search filters this client-side with no extra fetch.
+let loaded = {units: [], truncated: false};
+
+// Failed-units banner. Decision: computed from the last loaded list only (the search
+// box never affects it), worded "in the loaded list" so it never claims fleet-wide
+// state: with an active/inactive state filter the list has no failed rows, so the
+// banner is hidden then. Adds "(list truncated)" when the server capped the rows.
+function updateBanner() {
+  const failed = loaded.units.filter(service => service.active === "failed");
+  const banner = byId("failed-banner");
+  banner.hidden = !failed.length;
+  if (!failed.length) { byId("failed-text").textContent = ""; return; }
+  byId("failed-text").textContent = failed.length + " failed unit(s) in the loaded list" +
+    (loaded.truncated ? " (list truncated)" : "") + ": " +
+    failed.map(service => service.unit).join(", ");
+  byId("failed-show").hidden = byId("state").value === "failed";
+}
+
+function renderServices() {
   const note = byId("services-note");
   const region = byId("service-region");
   const rows = byId("service-rows");
-  const state = byId("state").value;
-  region.hidden = true;
+  const needle = byId("search").value.trim().toLowerCase();
+  const shown = loaded.units.filter(service => !needle ||
+    service.unit.toLowerCase().includes(needle) ||
+    String(service.description).toLowerCase().includes(needle));
   rows.replaceChildren();
-  note.textContent = "Loading services…";
+  for (const service of shown) {
+    const row = rows.insertRow();
+    const cell = row.insertCell();
+    if (validUnit(service.unit)) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = service.unit;
+      button.addEventListener("click", () => selectUnit(service.unit));
+      cell.append(button);
+    } else {
+      cell.textContent = service.unit;
+    }
+    for (const key of ["load", "active", "sub", "description"]) {
+      row.insertCell().textContent = service[key];
+    }
+  }
+  region.hidden = !shown.length;
+  note.textContent = shown.length + " of " + loaded.units.length + " units" +
+    (loaded.truncated ? " (truncated)" : "");
+}
+
+let serviceRequest;
+let servicesBusy = false;
+// quiet: auto-refresh keeps the current table until new data arrives (no flicker).
+async function loadServices(quiet = false) {
+  serviceRequest?.abort();
+  const controller = new AbortController();
+  serviceRequest = controller;
+  servicesBusy = true;
+  const note = byId("services-note");
+  const state = byId("state").value;
+  if (!quiet) {
+    byId("service-region").hidden = true;
+    byId("service-rows").replaceChildren();
+    note.textContent = "Loading services…";
+  }
   try {
     const query = state ? "?" + new URLSearchParams({state}) : "";
     const data = await get("/api/services" + query, controller.signal);
     if (controller.signal.aborted) return;
-    for (const service of data.units) {
-      const row = rows.insertRow();
-      const cell = row.insertCell();
-      if (validUnit(service.unit)) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = service.unit;
-        button.addEventListener("click", () => selectUnit(service.unit));
-        cell.append(button);
-      } else {
-        cell.textContent = service.unit;
-      }
-      for (const key of ["load", "active", "sub", "description"]) {
-        row.insertCell().textContent = service[key];
-      }
-    }
-    region.hidden = !data.units.length;
-    note.textContent = data.units.length + " units shown" + (data.truncated ? " (truncated)" : "");
+    loaded = {units: data.units, truncated: !!data.truncated};
+    renderServices();
+    updateBanner();
   } catch (error) {
     if (!controller.signal.aborted) note.textContent = "Unavailable — " + error.message;
+  } finally {
+    if (serviceRequest === controller) servicesBusy = false;
   }
 }
 
@@ -229,7 +303,27 @@ byId("logs-form").addEventListener("submit", event => {
   event.preventDefault();
   loadLogs();
 });
-byId("state").addEventListener("change", loadServices);
+byId("state").addEventListener("change", () => loadServices());
+byId("search").addEventListener("input", renderServices);
+byId("failed-show").addEventListener("click", () => {
+  byId("state").value = "failed";
+  loadServices();
+});
+
+// Auto-refresh: off by default. Host, health and services only (never logs or the
+// update check). Skips a tick while the tab is hidden or a request is still in flight.
+let autoTimer;
+function autoTick() {
+  if (document.hidden) return;
+  refreshHost();
+  refreshHealth();
+  if (!servicesBusy) loadServices(true);
+}
+byId("auto-refresh").addEventListener("change", event => {
+  clearInterval(autoTimer);
+  autoTimer = undefined;
+  if (event.target.checked) autoTimer = setInterval(autoTick, 30000);
+});
 for (const element of document.querySelectorAll("[data-enhance]")) element.hidden = false;
 loadServices();
 loadMutations();

@@ -144,3 +144,62 @@ pub(crate) fn index(
     }
     html
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page() -> String {
+        let s = Status {
+            hostname: "ox".into(),
+            os: "Oxidation".into(),
+            os_id: "oxidation".into(),
+            os_version: "1".into(),
+            kernel: "6".into(),
+            arch: "x86_64".into(),
+            uptime_secs: 60,
+        };
+        render_index(&s)
+    }
+
+    #[test]
+    fn polish_controls_and_handlers_present() {
+        let html = page();
+        for needle in [
+            r#"id="search""#,
+            r#"id="failed-banner""#,
+            r#"id="failed-text" role="status""#,
+            r#"id="failed-show""#,
+            r#"id="auto-refresh" type="checkbox""#,
+            "Auto-refresh (30s)",
+            r#"id="health-body""#,
+            r#"addEventListener("input", renderServices)"#,
+            "toLowerCase().includes(needle)",
+            " of \" + loaded.units.length + \" units",
+            "setInterval(autoTick, 30000)",
+            "if (document.hidden) return;",
+            "clearInterval(autoTimer)",
+            "if (!servicesBusy) loadServices(true)",
+        ] {
+            assert!(html.contains(needle), "missing {needle}");
+        }
+        assert!(
+            !html.contains(r#"type="checkbox" checked"#),
+            "auto-refresh must default off"
+        );
+        assert!(
+            !html.contains("innerHTML"),
+            "probe data must use textContent"
+        );
+    }
+
+    #[test]
+    fn polish_adds_no_external_urls_or_gradients() {
+        let html = page();
+        assert!(!html.contains("gradient"));
+        assert!(!html.contains("animation") && !html.contains("transition"));
+        for scheme in ["http://", "https://", "//cdn", "src=\"http"] {
+            assert!(!html.contains(scheme), "external reference {scheme}");
+        }
+    }
+}

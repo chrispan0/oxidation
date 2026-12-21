@@ -44,6 +44,10 @@ td button{font-size:.9rem;overflow-wrap:anywhere;text-align:left}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:24rem;overflow:auto;margin:0}
 footer{margin-top:1.5rem;font-size:.9rem}
 footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
+.banner{display:flex;align-items:center;gap:.75rem;flex-wrap:wrap;margin:.75rem 0;
+ padding:.5rem .75rem;border:2px solid var(--rust)}
+.check{display:flex;align-items:center;gap:.5rem}
+.check input{width:auto}
 [hidden]{display:none !important}
 @media (max-width:48rem){.grid{grid-template-columns:minmax(0,1fr)}}
 @media (prefers-color-scheme:light){:root{--surface:var(--bone);--text:var(--charcoal);color-scheme:light}}
@@ -71,11 +75,13 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 <dl>@@rows@@</dl>
 <div class="controls" data-enhance hidden>
 <button id="refresh" type="button">Refresh host</button><span id="host-note" role="status"></span>
+<label class="check"><input id="auto-refresh" type="checkbox">Auto-refresh (30s)</label>
 </div>
 </section>
 <section class="panel" aria-labelledby="health-title">
 <h2 id="health-title">Health</h2>
-@@health@@
+<div id="health-body">@@health@@</div>
+<p id="health-note" role="status"></p>
 </section>
 <section class="panel wide" aria-labelledby="services-title">
 <h2 id="services-title">Services</h2>
@@ -83,7 +89,12 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 <div data-enhance hidden>
 <div class="controls">
 <label>Service state<select id="state"><option value="">All</option><option>failed</option><option>active</option><option>inactive</option></select></label>
+<label>Search units<input id="search" type="search" maxlength="128" placeholder="unit or description" spellcheck="false" autocomplete="off"></label>
 <span id="services-note" role="status"></span>
+</div>
+<div id="failed-banner" class="banner" hidden>
+<span id="failed-text" role="status"></span>
+<button id="failed-show" type="button">Show failed units</button>
 </div>
 <div id="service-region" class="table-wrap" tabindex="0" role="region" hidden aria-label="Service units">
 <table id="service-table"><thead><tr><th scope="col">Unit</th><th scope="col">Load</th><th scope="col">Active</th><th scope="col">Sub</th><th scope="col">Description</th></tr></thead><tbody id="service-rows"></tbody></table>

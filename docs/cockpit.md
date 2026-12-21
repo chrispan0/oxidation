@@ -57,6 +57,18 @@ Host details, health checks, service counts, and local update status render
 with JavaScript disabled. JavaScript adds host refresh, a filterable service
 table, unit details, journal controls, and an explicit update check.
 
+Client-side polish, all read-only and using only the existing endpoints:
+
+- A unit search box filters the loaded service rows by unit name or
+  description (case-insensitive, no extra fetch) on top of the state filter,
+  and shows "N of M units".
+- A failed-units banner lists failed units found in the currently loaded list
+  (not fleet-wide state) with a button that switches the filter to `failed`.
+- "Auto-refresh (30s)" is off by default. When enabled it refreshes host,
+  health, and services every 30 seconds, pauses while the tab is hidden, and
+  skips a refresh if one is still in flight. Logs and update checks are never
+  auto-refreshed.
+
 ```sh
 cargo run -p oxidation-web                 # 127.0.0.1:9091
 cargo run -p oxidation-web -- --bind 127.0.0.1:8080
