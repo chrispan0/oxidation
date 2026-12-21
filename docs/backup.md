@@ -17,6 +17,16 @@ cargo run -p oxidation-backup -- verify --snapshot /mnt/backup/host-a
 
 Verification returns a nonzero exit status for a malformed manifest, a payload mismatch, or an I/O failure. It checks file sizes and SHA-256 digests, entry kinds, symlink targets, and missing and extra entries under `data/`. Parent directories synthesized for individual sources, such as `data/etc` for a source of `/etc/hostname`, are allowed. For verify and restore, `--snapshot` can point to a symlink such as `latest`. The manifest itself must be a regular file.
 
+## Compare snapshots
+
+```sh
+oxidation-backup diff --from /mnt/backup/host-a --to /mnt/backup/host-b
+```
+
+`diff` reads both manifests and reports added, removed, and changed paths in path order, followed by a count of each. For changed paths it names the fields that differ, including kind, size, mode, SHA-256 hash, UID, GID, and symlink target. It ignores creation times, source lists, and record order. The comparison leaves both snapshots untouched and does not read or verify their `data/` trees.
+
+The exit status is 0 when the entries match, 1 when they differ or a manifest cannot be read or parsed, and 2 for invalid command arguments. Manifest errors are printed to standard error.
+
 ## Manifest format
 
 `MANIFEST.oxb` is a UTF-8 text file with one record per line and tab-separated fields. The first three lines are:

@@ -3,17 +3,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oxidation_backup::{
-    apply_prune, apply_restore, apply_snapshot, default_destination, plan_prune, plan_restore,
-    plan_snapshot, scan_snapshots, verify_snapshot, Error, RestoreAction, Totals,
+    apply_prune, apply_restore, apply_snapshot, default_destination, diff_snapshots, plan_prune,
+    plan_restore, plan_snapshot, scan_snapshots, verify_snapshot, Error, RestoreAction, Totals,
     DEFAULT_DEST_PARENT, DEFAULT_SOURCES,
 };
 
 const GENERAL: &str =
-    "Usage: oxidation-backup <snapshot|verify|restore|list-sources|list|prune> [options]";
+    "Usage: oxidation-backup <snapshot|verify|diff|restore|list-sources|list|prune> [options]";
 const LIST_SNAPSHOTS: &str = "Usage: oxidation-backup list --dest DIR\nLists snapshot-<unix_secs> directories containing a manifest, oldest first.";
 const PRUNE: &str = "Usage: oxidation-backup prune --dest DIR --keep N [--apply]\nN must be at least 1. Defaults to a dry-run; --apply deletes the oldest snapshots beyond N.";
 const SNAPSHOT: &str = "Usage: oxidation-backup snapshot [--source PATH]... [--dest DIR] [--apply]\nDefaults to a dry-run of /etc and /var/lib.";
 const VERIFY: &str = "Usage: oxidation-backup verify --snapshot DIR";
+const DIFF: &str = "Usage: oxidation-backup diff --from SNAPSHOT --to SNAPSHOT";
 const RESTORE: &str = "Usage: oxidation-backup restore --snapshot DIR [--target-root DIR] [--force]\n       oxidation-backup restore --snapshot DIR --target-root DIR --apply [--force]\nDefaults to a dry-run under /.";
 const LIST: &str = "Usage: oxidation-backup list-sources";
 
@@ -26,6 +27,10 @@ enum Command {
         apply: bool,
     },
     Verify(PathBuf),
+    Diff {
+        from: PathBuf,
+        to: PathBuf,
+    },
     Snapshots {
         dest: PathBuf,
     },
@@ -57,6 +62,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
     let usage = match subcommand.to_str() {
         Some("snapshot") => SNAPSHOT,
         Some("verify") => VERIFY,
+        Some("diff") => DIFF,
         Some("restore") => RESTORE,
         Some("list-sources") => LIST,
         Some("list") => LIST_SNAPSHOTS,
@@ -67,6 +73,8 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
     let mut sources = Vec::new();
     let mut dest = None;
     let mut snapshot = None;
+    let mut from = None;
+    let mut to = None;
     let mut target = None;
     let mut apply = false;
     let mut force = false;
@@ -90,6 +98,12 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
             }
             (Some("verify" | "restore"), Some("--snapshot")) if snapshot.is_none() => {
                 snapshot = Some(path("--snapshot")?);
+            }
+            (Some("diff"), Some("--from")) if from.is_none() => {
+                from = Some(path("--from")?);
+            }
+            (Some("diff"), Some("--to")) if to.is_none() => {
+                to = Some(path("--to")?);
             }
             (Some("restore"), Some("--target-root")) if target.is_none() => {
                 target = Some(path("--target-root")?);
@@ -116,6 +130,10 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
             })
         }
         Some("verify") => Ok(Command::Verify(require_snapshot()?)),
+        Some("diff") => Ok(Command::Diff {
+            from: from.ok_or_else(|| ("--from is required".into(), usage))?,
+            to: to.ok_or_else(|| ("--to is required".into(), usage))?,
+        }),
         Some("list") => Ok(Command::Snapshots {
             dest: dest.ok_or_else(|| ("--dest is required".to_owned(), usage))?,
         }),
@@ -147,7 +165,7 @@ fn print_totals(totals: Totals) {
     );
 }
 
-fn run(command: Command) -> oxidation_backup::Result<()> {
+fn run(command: Command) -> oxidation_backup::Result<ExitCode> {
     const PREVIEW: usize = 10;
     match command {
         Command::Help(usage) => println!("{usage}"),
@@ -220,7 +238,7 @@ fn run(command: Command) -> oxidation_backup::Result<()> {
                     "Nothing to do: {} snapshot(s) found, keeping {keep}",
                     plan.keep.len()
                 );
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             println!(
                 "Prune {} for {}",
@@ -235,7 +253,7 @@ fn run(command: Command) -> oxidation_backup::Result<()> {
             }
             if !apply {
                 println!("Repeat with --apply to delete the snapshots marked remove.");
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             let mut failed = 0;
             for (name, result) in apply_prune(&plan) {
@@ -260,6 +278,11 @@ fn run(command: Command) -> oxidation_backup::Result<()> {
                 return Err(Error::VerificationFailed(report.mismatches));
             }
             println!("Verified {}", snapshot.display());
+        }
+        Command::Diff { from, to } => {
+            if diff_snapshots(&from, &to, std::io::stdout().lock())? {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Command::Restore {
             snapshot,
@@ -302,13 +325,13 @@ fn run(command: Command) -> oxidation_backup::Result<()> {
             print_totals(plan.totals());
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     match parse(std::env::args_os().skip(1)) {
         Ok(command) => match run(command) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(status) => status,
             Err(error) => {
                 eprintln!("oxidation-backup: {error}");
                 ExitCode::FAILURE
@@ -325,6 +348,44 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn diff_accepts_both_paths_in_either_order_and_has_help() {
+        for args in [
+            ["diff", "--from", "old", "--to", "new"],
+            ["diff", "--to", "new", "--from", "old"],
+        ] {
+            assert!(matches!(
+                parse(args.map(OsString::from)),
+                Ok(Command::Diff { from, to })
+                    if from == Path::new("old") && to == Path::new("new")
+            ));
+        }
+        assert!(matches!(
+            parse(["diff", "--help"].map(OsString::from)),
+            Ok(Command::Help(DIFF))
+        ));
+    }
+
+    #[test]
+    fn diff_rejects_missing_repeated_and_unexpected_arguments() {
+        for args in [
+            ["diff"].as_slice(),
+            &["diff", "--from", "old"],
+            &["diff", "--to", "new"],
+            &["diff", "--from", "--to", "new"],
+            &["diff", "--from", "old", "--to"],
+            &["diff", "--from", "old", "--to", ""],
+            &["diff", "--from", "old", "--to", "new", "--from", "other"],
+            &["diff", "--from", "old", "--to", "new", "--to", "other"],
+            &["diff", "--from", "old", "--to", "new", "--apply"],
+        ] {
+            assert!(matches!(
+                parse(args.iter().map(OsString::from)),
+                Err((_, DIFF))
+            ));
+        }
+    }
 
     #[test]
     fn prune_rejects_keep_zero_and_missing_keep() {
