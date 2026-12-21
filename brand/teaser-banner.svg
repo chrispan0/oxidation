@@ -11,7 +11,7 @@
   <polygon fill="#C75124" points="199.8,343.2 159.5,366.5 119.2,343.2 119.2,296.8 159.5,273.5 199.8,296.8"/>
   <polygon fill="#C75124" points="232.7,263.7 192.4,286.9 152.2,263.7 152.2,217.2 192.4,193.9 232.7,217.2"/>
   <text x="540" y="250" font-family="Space Grotesk, Inter, sans-serif" font-size="92" font-weight="700" fill="#F4E9DC">Oxidation <tspan fill="#2E8B7A">OS</tspan></text>
-  <text x="544" y="330" font-family="Inter, sans-serif" font-size="36" fill="#F4E9DC">Rust-first server Linux.</text>
-  <text x="544" y="382" font-family="Inter, sans-serif" font-size="36" fill="#F4E9DC">Atomic. RHEL-compatible.</text>
+  <text x="544" y="330" font-family="Inter, sans-serif" font-size="36" fill="#F4E9DC">RHEL compatible.</text>
+  <text x="544" y="382" font-family="Inter, sans-serif" font-size="36" fill="#F4E9DC">Rust where I control it.</text>
   <text x="544" y="462" font-family="JetBrains Mono, monospace" font-size="24" fill="#C75124">PRE-ALPHA TEASER · NOT FOR PRODUCTION</text>
 </svg>
