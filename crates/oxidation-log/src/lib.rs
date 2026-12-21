@@ -2,10 +2,12 @@
 
 mod export;
 mod json;
+mod stats;
 mod time;
 
 pub use export::parse_export;
 pub use json::{entry_to_json, parse_json, parse_json_line};
+pub use stats::{summarize, Stats};
 pub use time::{format_timestamp_us, parse_time_arg};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

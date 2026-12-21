@@ -201,6 +201,55 @@ fn cli_filters_before_tailing_and_skips_invalid_utf8() {
         .contains("skipped 2"));
 }
 
+#[test]
+fn cli_stats_summarizes_only_the_last_matches() {
+    let output = Command::new(env!("CARGO_BIN_EXE_oxidation-log"))
+        .args([
+            "--file",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/journal.json"),
+            "--stats",
+            "--output",
+            "json",
+            "--unit",
+            "sshd",
+            "--unit",
+            "NetworkManager.service",
+            "-p",
+            "warning",
+            "--since",
+            "1709164800",
+            "--until",
+            "1709164801",
+            "--grep",
+            "e",
+            "-n",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        concat!(
+            r#"{"total":1,"priorities":{"warning":1},"top_units":[{"unit":"NetworkManager.service","count":1}],"earliest_us":1709164801000000,"latest_us":1709164801000000}"#,
+            "\n",
+        )
+    );
+}
+
+#[test]
+fn cli_stats_and_follow_are_a_usage_error() {
+    let output = Command::new(env!("CARGO_BIN_EXE_oxidation-log"))
+        .args(["--stats", "--follow"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8(output.stderr)
+        .unwrap()
+        .contains("--stats cannot be combined with --follow"));
+}
+
 /// A fake `journalctl` for PATH. It records its argv and prints `lines`,
 /// or an endless stream of `Hit` messages when `lines` is empty.
 fn fake_journalctl(name: &str, lines: &[&str]) -> (std::path::PathBuf, std::path::PathBuf) {
