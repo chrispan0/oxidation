@@ -15,16 +15,47 @@
 //!    encoded and decoded as pure data with full bounds validation.
 //!
 //! Descriptor placement at spawn is implemented in `socket_activation`
-//! with safe crates (`command-fds` + exec launcher + `listenfd`); no
-//! `unsafe` in this crate. Remaining gap: sending descriptors to an
-//! already-running process (`sendmsg(2)`/`recvmsg(2)` with ancillary
-//! data) has no safe-crate path adopted yet, so SCM_RIGHTS here is wire
-//! format only. Systemd remains PID 1 in the shipped image.
+//! with safe crates (`command-fds` + exec launcher + `listenfd`), and
+//! descriptor transfer to an already-running process is implemented
+//! below with rustix's safe `sendmsg`/`recvmsg` ancillary-data API.
+//! No `unsafe` in this crate. The pure wire-format codec remains for
+//! validation and tests. Systemd remains PID 1 in the shipped image.
 
-use std::{collections::HashMap, io};
+use std::{
+    collections::HashMap,
+    io::{self, IoSlice, IoSliceMut},
+    mem::MaybeUninit,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+};
 
 /// First activation descriptor number in the systemd convention.
 pub const LISTEN_FD_START: i32 = 3;
+
+/// Upper bound on activation descriptors accepted from the environment.
+/// Bounds allocation and fd-number arithmetic against a hostile or
+/// corrupt `LISTEN_FDS`; far above any service this supervisor spawns.
+pub const MAX_ACTIVATION_FDS: i32 = 1024;
+
+/// Longest accepted `LISTEN_FDNAMES` entry, matching systemd's
+/// file-descriptor name limit.
+pub const MAX_FD_NAME_LEN: usize = 255;
+
+/// Validates one `LISTEN_FDNAMES` entry: non-empty, at most
+/// [`MAX_FD_NAME_LEN`] bytes, no `:` separator and no control
+/// characters (names are colon-joined in the environment).
+pub fn validate_fd_name(name: &str) -> io::Result<()> {
+    if name.is_empty()
+        || name.len() > MAX_FD_NAME_LEN
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid activation fd name {name:?}"),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivationFd {
@@ -69,6 +100,12 @@ pub fn parse_activation(
     if count == 0 {
         return Ok(None);
     }
+    if count > MAX_ACTIVATION_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("LISTEN_FDS={count} exceeds limit {MAX_ACTIVATION_FDS}"),
+        ));
+    }
     let raw_pid = env.get("LISTEN_PID").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -88,16 +125,15 @@ pub fn parse_activation(
     }
     let names: Vec<Option<String>> = match env.get("LISTEN_FDNAMES") {
         Some(raw) if !raw.is_empty() => {
-            let split: Vec<Option<String>> = raw
-                .split(':')
-                .map(|name| {
-                    if name.is_empty() {
-                        None
-                    } else {
-                        Some(name.to_owned())
-                    }
-                })
-                .collect();
+            let mut split: Vec<Option<String>> = Vec::new();
+            for name in raw.split(':') {
+                if name.is_empty() {
+                    split.push(None);
+                } else {
+                    validate_fd_name(name)?;
+                    split.push(Some(name.to_owned()));
+                }
+            }
             if split.len() != count as usize {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -139,7 +175,161 @@ pub fn activation_env(child_pid: u32, names: &[Option<&str>]) -> Vec<(String, St
     env
 }
 
-// --- SCM_RIGHTS control-message layout (pure data, no transport) ---
+// --- SCM_RIGHTS transport to a running process (rustix safe API) ---
+
+/// Linux `SCM_MAX_FD`: most descriptors one `SCM_RIGHTS` message carries.
+pub const MAX_PASSED_FDS: usize = 253;
+
+/// Largest payload [`send_fds`] / [`recv_fds`] move in one message. The
+/// payload is a marker/framing byte string for the descriptor transfer,
+/// not a data channel; callers needing bulk data use the passed fd.
+pub const MAX_FD_PAYLOAD: usize = 4096;
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Sends `fds` to the process at the other end of a connected Unix
+/// socket (stream or datagram) as one `SCM_RIGHTS` ancillary message
+/// attached to `payload`, via rustix's safe `sendmsg` API. This is the
+/// running-process counterpart of spawn-time fd placement: the receiver
+/// gets new descriptors referring to the same open file descriptions.
+///
+/// `payload` must be non-empty (ancillary data rides on payload bytes)
+/// and the whole payload must be accepted in one call; a partial stream
+/// send is reported as an error rather than retried, because retrying
+/// would deliver the descriptors twice. The sender keeps its own copies
+/// of the descriptors.
+pub fn send_fds(socket: impl AsFd, payload: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<usize> {
+    if payload.is_empty() || payload.len() > MAX_FD_PAYLOAD {
+        return Err(invalid(format!(
+            "fd-passing payload must be 1..={MAX_FD_PAYLOAD} bytes, got {}",
+            payload.len()
+        )));
+    }
+    if fds.is_empty() || fds.len() > MAX_PASSED_FDS {
+        return Err(invalid(format!(
+            "SCM_RIGHTS carries 1..={MAX_PASSED_FDS} fds, got {}",
+            fds.len()
+        )));
+    }
+    let message = rustix::net::SendAncillaryMessage::ScmRights(fds);
+    // Slack for cmsghdr alignment: rustix aligns the buffer start, which
+    // can only shrink the usable space.
+    let mut space = vec![MaybeUninit::uninit(); message.size() + std::mem::size_of::<usize>()];
+    let mut control = rustix::net::SendAncillaryBuffer::new(&mut space);
+    if !control.push(message) {
+        return Err(invalid("ancillary buffer too small for SCM_RIGHTS".into()));
+    }
+    let sent = rustix::net::sendmsg(
+        socket,
+        &[IoSlice::new(payload)],
+        &mut control,
+        rustix::net::SendFlags::empty(),
+    )
+    .map_err(io::Error::from)?;
+    if sent != payload.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            format!(
+                "partial fd-passing send: {sent} of {} payload bytes",
+                payload.len()
+            ),
+        ));
+    }
+    Ok(sent)
+}
+
+/// One received descriptor transfer: the payload bytes and the owned
+/// descriptors delivered with them. Dropping the descriptors closes
+/// them; they arrive close-on-exec (`MSG_CMSG_CLOEXEC`).
+#[derive(Debug)]
+pub struct ReceivedFds {
+    pub payload: Vec<u8>,
+    pub fds: Vec<OwnedFd>,
+}
+
+/// Receives one `SCM_RIGHTS` transfer sent by [`send_fds`], via rustix's
+/// safe `recvmsg` API. At most `max_fds` descriptors and
+/// `payload_capacity` payload bytes are accepted: kernel truncation
+/// (`MSG_CTRUNC`/`MSG_TRUNC`) is an error, and any descriptors that did
+/// arrive are closed rather than leaked or silently trusted. Unexpected
+/// ancillary messages (e.g. credentials) are likewise rejected.
+pub fn recv_fds(
+    socket: impl AsFd,
+    payload_capacity: usize,
+    max_fds: usize,
+) -> io::Result<ReceivedFds> {
+    if payload_capacity == 0 || payload_capacity > MAX_FD_PAYLOAD {
+        return Err(invalid(format!(
+            "fd-passing payload capacity must be 1..={MAX_FD_PAYLOAD}, got {payload_capacity}"
+        )));
+    }
+    if max_fds == 0 || max_fds > MAX_PASSED_FDS {
+        return Err(invalid(format!(
+            "fd-passing receive bound must be 1..={MAX_PASSED_FDS}, got {max_fds}"
+        )));
+    }
+    let mut payload = vec![0_u8; payload_capacity];
+    let mut space = vec![
+        MaybeUninit::uninit();
+        rustix::net::SendAncillaryMessage::ScmRights(&[]).size()
+            + max_fds * std::mem::size_of::<i32>()
+            + std::mem::size_of::<usize>()
+    ];
+    let mut control = rustix::net::RecvAncillaryBuffer::new(&mut space);
+    let received = {
+        let mut iov = [IoSliceMut::new(&mut payload)];
+        rustix::net::recvmsg(
+            socket,
+            &mut iov,
+            &mut control,
+            rustix::net::RecvFlags::CMSG_CLOEXEC,
+        )
+        .map_err(io::Error::from)?
+    };
+    // Drain first so every delivered descriptor is owned (and closed on
+    // any rejection path below) before validating flags or counts.
+    let mut fds: Vec<OwnedFd> = Vec::new();
+    let mut unexpected = false;
+    for message in control.drain() {
+        match message {
+            rustix::net::RecvAncillaryMessage::ScmRights(iter) => fds.extend(iter),
+            _ => unexpected = true,
+        }
+    }
+    if received
+        .flags
+        .intersects(rustix::net::ReturnFlags::CTRUNC | rustix::net::ReturnFlags::TRUNC)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "fd-passing message truncated by kernel (MSG_CTRUNC/MSG_TRUNC)",
+        ));
+    }
+    if unexpected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected ancillary message alongside SCM_RIGHTS",
+        ));
+    }
+    if received.bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "fd-passing socket closed without a transfer",
+        ));
+    }
+    if fds.is_empty() || fds.len() > max_fds {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected 1..={max_fds} passed fds, got {}", fds.len()),
+        ));
+    }
+    payload.truncate(received.bytes);
+    Ok(ReceivedFds { payload, fds })
+}
+
+// --- SCM_RIGHTS control-message layout (pure data codec) ---
 
 /// `SOL_SOCKET` on Linux.
 pub const SOL_SOCKET: i32 = 1;
@@ -168,9 +358,9 @@ pub const fn cmsg_space(data_len: usize) -> usize {
 }
 
 /// Encodes one `SCM_RIGHTS` control message carrying `fds`, sized to
-/// `CMSG_SPACE`. Native byte order, as the kernel expects. This produces the
-/// exact bytes a future `sendmsg(2)` integration would attach; it does not
-/// send anything.
+/// `CMSG_SPACE`. Native byte order, as the kernel expects. Pure codec
+/// kept for validation/tests; live transport is [`send_fds`], which
+/// lets rustix build the control message from borrowed descriptors.
 pub fn encode_scm_rights(fds: &[i32]) -> io::Result<Vec<u8>> {
     if fds.is_empty() {
         return Err(io::Error::new(
@@ -198,9 +388,8 @@ pub fn encode_scm_rights(fds: &[i32]) -> io::Result<Vec<u8>> {
 
 /// Decodes and validates one `SCM_RIGHTS` control message. Rejects truncated
 /// buffers, wrong level/type, lengths that overrun the buffer, payloads that
-/// are not whole fds, and negative fds. A future `recvmsg(2)` integration
-/// feeds it the control buffer; truncated-message flags (`MSG_CTRUNC`) must
-/// be checked there before trusting this output.
+/// are not whole fds, and negative fds. Pure codec for validation/tests;
+/// live transport is [`recv_fds`], which checks `MSG_CTRUNC` itself.
 pub fn decode_scm_rights(buffer: &[u8]) -> io::Result<Vec<i32>> {
     if buffer.len() < CMSG_HEADER_LEN {
         return Err(io::Error::new(
@@ -364,5 +553,86 @@ mod tests {
 
         let truncated = &encode_scm_rights(&[3, 4]).unwrap()[..18];
         assert!(decode_scm_rights(truncated).is_err());
+    }
+    #[test]
+    fn activation_count_and_names_are_bounded() {
+        let huge = env(&[
+            ("LISTEN_PID", "100"),
+            ("LISTEN_FDS", &(MAX_ACTIVATION_FDS + 1).to_string()),
+        ]);
+        assert!(parse_activation(&huge, 100).is_err());
+        for bad_name in ["a:b", "a\nb", &"x".repeat(MAX_FD_NAME_LEN + 1)] {
+            assert!(validate_fd_name(bad_name).is_err(), "{bad_name:?}");
+        }
+        assert!(validate_fd_name("http").is_ok());
+        let bad = env(&[
+            ("LISTEN_PID", "100"),
+            ("LISTEN_FDS", "1"),
+            ("LISTEN_FDNAMES", "bad\tname"),
+        ]);
+        assert!(parse_activation(&bad, 100).is_err());
+    }
+
+    #[test]
+    fn scm_rights_transfers_usable_fds_to_running_process() {
+        use std::{
+            fs::File,
+            io::{Read, Seek, SeekFrom, Write},
+            os::unix::net::{UnixListener, UnixStream},
+        };
+        // In-process pair stands in for the two processes; the kernel
+        // path (sendmsg/recvmsg ancillary data) is identical.
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let dir = crate::test_support::TempDir::new();
+        let file_path = dir.0.join("passed.txt");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&file_path)
+            .unwrap();
+        file.write_all(b"via scm_rights").unwrap();
+        let listener_path = dir.0.join("passed.sock");
+        let listener = UnixListener::bind(&listener_path).unwrap();
+        send_fds(&sender, b"FD", &[file.as_fd(), listener.as_fd()]).unwrap();
+        let received = recv_fds(&receiver, 16, 4).unwrap();
+        assert_eq!(received.payload, b"FD");
+        assert_eq!(received.fds.len(), 2);
+        let mut fds = received.fds.into_iter();
+        let mut passed_file = File::from(fds.next().unwrap());
+        passed_file.seek(SeekFrom::Start(0)).unwrap();
+        let mut contents = String::new();
+        passed_file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "via scm_rights");
+        let passed_listener = UnixListener::from(fds.next().unwrap());
+        let mut client = UnixStream::connect(&listener_path).unwrap();
+        let (mut accepted, _) = passed_listener.accept().unwrap();
+        client.write_all(b"ping").unwrap();
+        let mut buf = [0_u8; 4];
+        accepted.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+
+    #[test]
+    fn scm_rights_rejects_truncation_and_bad_bounds() {
+        use std::{
+            fs::File,
+            os::unix::net::{UnixDatagram, UnixStream},
+        };
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let file = File::open("/dev/null").unwrap();
+        assert!(send_fds(&sender, b"", &[file.as_fd()]).is_err());
+        assert!(send_fds(&sender, b"x", &[]).is_err());
+        assert!(recv_fds(&receiver, 0, 1).is_err());
+        assert!(recv_fds(&receiver, 16, 0).is_err());
+        assert!(recv_fds(&receiver, 16, MAX_PASSED_FDS + 1).is_err());
+        // Ancillary truncation: two fds sent, room for one.
+        send_fds(&sender, b"FD", &[file.as_fd(), file.as_fd()]).unwrap();
+        assert!(recv_fds(&receiver, 16, 1).is_err());
+        // Payload truncation on a datagram socket.
+        let (dsender, dreceiver) = UnixDatagram::pair().unwrap();
+        send_fds(&dsender, b"four", &[file.as_fd()]).unwrap();
+        assert!(recv_fds(&dreceiver, 2, 1).is_err());
     }
 }
