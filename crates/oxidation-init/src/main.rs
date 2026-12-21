@@ -1,7 +1,7 @@
 //! Command-line wiring for the oxidation-init supervisor prototype.
-//! Systemd remains PID 1 in the shipped image. Signal handling and forwarding
-//! are unimplemented. std has no signal API, and libc or signal-hook integration
-//! and any unsafe-code allowance require a separate decision.
+//! Systemd remains PID 1 in the shipped image. Graceful stop forwards SIGTERM
+//! to direct children; catching signals delivered to the supervisor itself
+//! is unimplemented (std has no signal API; libc/unsafe decision pending).
 
 use oxidation_init::{
     cgroup::CgroupManager, journal::JournalSink, notify::send_notify,

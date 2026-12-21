@@ -1,6 +1,7 @@
 use oxidation_init::{
     cgroup::CgroupManager,
     journal::JournalSink,
+    signals::Signal,
     socket_activation::{bind_listener, configure_child},
     spec,
     supervisor::{Supervisor, SupervisorEvent},
@@ -127,11 +128,19 @@ fn reaps_and_restarts_exited_child_after_backoff() {
     );
     let last_pid = supervisor.child_pid("worker").unwrap();
     assert_eq!(supervisor.restart_count("worker"), Some(1));
-    assert_eq!(
-        supervisor.stop_all(),
-        [SupervisorEvent::Stopped {
-            name: "worker".into()
-        }]
+    // The restarted --exit-child may or may not have exited before stop;
+    // either it is already reaped (Stopped only) or it gets SIGTERM first.
+    let stop_events = supervisor.stop_all();
+    assert!(matches!(
+        stop_events.last(),
+        Some(SupervisorEvent::Stopped { name }) if name == "worker"
+    ));
+    assert!(
+        stop_events.len() == 1
+            || matches!(
+                &stop_events[0],
+                SupervisorEvent::SignalForwarded { name, signal: Signal::Term } if name == "worker"
+            )
     );
     #[cfg(target_os = "linux")]
     if std::path::Path::new("/proc/self").exists() {
@@ -159,7 +168,15 @@ fn starts_and_stops_in_dependency_order() {
     assert_eq!(
         supervisor.stop_all(),
         [
+            SupervisorEvent::SignalForwarded {
+                name: "b".into(),
+                signal: Signal::Term
+            },
             SupervisorEvent::Stopped { name: "b".into() },
+            SupervisorEvent::SignalForwarded {
+                name: "a".into(),
+                signal: Signal::Term
+            },
             SupervisorEvent::Stopped { name: "a".into() },
         ]
     );

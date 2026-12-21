@@ -6,6 +6,8 @@ use crate::{
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
     order::start_order,
+    orphans::{scan_adopted_zombies, OrphanEvent, OrphanRegistry},
+    signals::{signal_child, KillCommandSender, Signal, StopAction, StopPhase, StopPolicy},
     socket_activation::{bind_listener, configure_child, unlink_stale_socket},
     spec::ServiceSpec,
 };
@@ -15,6 +17,7 @@ use std::{
     os::unix::net::UnixListener,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -22,13 +25,39 @@ const MAX_RESTARTS: u32 = 100;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SupervisorEvent {
-    Spawned { name: String, pid: u32 },
-    Exited { name: String, status: ExitStatus },
-    Restarted { name: String, count: u32 },
-    WatchdogExpired { name: String },
-    NotifyReady { name: String },
-    NotifyWatchdog { name: String },
-    Stopped { name: String },
+    Spawned {
+        name: String,
+        pid: u32,
+    },
+    Exited {
+        name: String,
+        status: ExitStatus,
+    },
+    Restarted {
+        name: String,
+        count: u32,
+    },
+    WatchdogExpired {
+        name: String,
+    },
+    NotifyReady {
+        name: String,
+    },
+    NotifyWatchdog {
+        name: String,
+    },
+    /// Graceful-stop signal sent to a direct child (see `signals`).
+    SignalForwarded {
+        name: String,
+        signal: Signal,
+    },
+    /// Grace period expired; escalating to SIGKILL.
+    StopEscalated {
+        name: String,
+    },
+    Stopped {
+        name: String,
+    },
 }
 
 struct Service {
@@ -39,6 +68,7 @@ struct Service {
     state: NotifyState,
     restarts: u32,
     next_restart: Option<Instant>,
+    stop_phase: StopPhase,
 }
 
 impl Service {
@@ -79,6 +109,7 @@ impl Service {
         self.child = Some(child);
         self.notify = notify;
         self.state = NotifyState::spawned(now);
+        self.stop_phase = StopPhase::Running;
         Ok(pid)
     }
 
@@ -137,7 +168,15 @@ pub struct Supervisor {
     journal: JournalSink,
     runtime_dir: Option<PathBuf>,
     started: bool,
+    stop_policy: StopPolicy,
+    sender: KillCommandSender,
+    orphans: OrphanRegistry,
+    ticks: u64,
 }
+
+/// Adopted-zombie scans are detection-only (reaping needs `waitpid(-1)`);
+/// run one every this many ticks (~5 s at the CLI's 100 ms poll).
+const ORPHAN_SCAN_EVERY_TICKS: u64 = 50;
 
 impl Supervisor {
     pub fn new(
@@ -184,6 +223,7 @@ impl Supervisor {
                 state: NotifyState::default(),
                 restarts: 0,
                 next_restart: None,
+                stop_phase: StopPhase::Running,
             })
             .collect();
         Ok(Self {
@@ -192,6 +232,10 @@ impl Supervisor {
             journal,
             runtime_dir,
             started: false,
+            stop_policy: StopPolicy::default(),
+            sender: KillCommandSender::default(),
+            orphans: OrphanRegistry::new(),
+            ticks: 0,
         })
     }
 
@@ -293,23 +337,112 @@ impl Supervisor {
                 }
             }
         }
+        self.ticks += 1;
+        if self.ticks % ORPHAN_SCAN_EVERY_TICKS == 0 {
+            self.scan_orphans();
+        }
         events
     }
 
+    /// Detection only: journal adopted zombies once each. Actually reaping
+    /// them needs `waitpid(-1)` plus PID 1 / subreaper status (see
+    /// `orphans`); systemd remains PID 1 and reaps them in the image.
+    fn scan_orphans(&mut self) {
+        let Ok(zombies) = scan_adopted_zombies(Path::new("/proc"), std::process::id()) else {
+            return;
+        };
+        for event in self.orphans.observe(&zombies) {
+            if let OrphanEvent::AdoptedZombieSeen { pid, comm } = event {
+                let _ = self.journal.log(
+                    4,
+                    "oxidation-init",
+                    None,
+                    &format!("adopted zombie pid={pid} comm={comm} (cannot reap without waitpid)"),
+                );
+            }
+        }
+    }
+
+    /// Override the graceful-stop policy (default SIGTERM, 10 s, SIGKILL).
+    pub fn set_stop_policy(&mut self, policy: StopPolicy) {
+        self.stop_policy = policy;
+    }
+
+    /// Graceful stop, reverse order: send the stop signal (SIGTERM by
+    /// default, via the external `kill` command; see `signals`), poll
+    /// through the grace period, then escalate to SIGKILL. A failed signal
+    /// send (e.g. no `kill` command) escalates immediately rather than
+    /// waiting out the grace period. Catching signals delivered to the
+    /// supervisor itself is still unimplemented (needs `sigaction(2)`);
+    /// systemd remains PID 1 in the shipped image.
     pub fn stop_all(&mut self) -> Vec<SupervisorEvent> {
         self.started = false;
         let mut events = Vec::new();
         for service in self.services.iter_mut().rev() {
             service.next_restart = None;
             if let Some(child) = &mut service.child {
-                let result = match child.try_wait() {
-                    Ok(Some(_)) => Ok(()),
-                    Ok(None) | Err(_) => child.kill().and_then(|()| child.wait()).map(|_| ()),
-                };
-                if let Err(error) = result {
-                    service.log(&self.journal, 4, &format!("child stop failed: {error}"));
-                    continue;
+                let alive = matches!(child.try_wait(), Ok(None) | Err(_));
+                if alive {
+                    let (phase, action) =
+                        service.stop_phase.begin(self.stop_policy, Instant::now());
+                    service.stop_phase = phase;
+                    if let StopAction::SendSignal(signal) = action {
+                        match signal_child(child, &self.sender, signal) {
+                            Ok(()) => events.push(SupervisorEvent::SignalForwarded {
+                                name: service.spec.name.clone(),
+                                signal,
+                            }),
+                            Err(error) => {
+                                let _ = self.journal.log(
+                                    4,
+                                    "oxidation-init",
+                                    Some(&service.spec.name),
+                                    &format!("stop signal failed, escalating: {error}"),
+                                );
+                                service.stop_phase = StopPhase::Escalated;
+                                events.push(SupervisorEvent::StopEscalated {
+                                    name: service.spec.name.clone(),
+                                });
+                                let _ = child.kill();
+                            }
+                        }
+                    }
+                    // Bounded wait: grace period, then SIGKILL + reap.
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) => {
+                                let (phase, action) = service.stop_phase.tick(Instant::now(), true);
+                                service.stop_phase = phase;
+                                if action == StopAction::SendKill {
+                                    events.push(SupervisorEvent::StopEscalated {
+                                        name: service.spec.name.clone(),
+                                    });
+                                    if let Err(error) = child.kill() {
+                                        let _ = self.journal.log(
+                                            4,
+                                            "oxidation-init",
+                                            Some(&service.spec.name),
+                                            &format!("child kill failed: {error}"),
+                                        );
+                                    }
+                                    let _ = child.wait();
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(error) => {
+                                service.log(
+                                    &self.journal,
+                                    4,
+                                    &format!("child stop failed: {error}"),
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
+                service.stop_phase = StopPhase::Stopped;
                 service.child = None;
                 events.push(SupervisorEvent::Stopped {
                     name: service.spec.name.clone(),

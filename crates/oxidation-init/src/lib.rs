@@ -1,6 +1,6 @@
 //! Container/supervisor prototypes for oxidation-init. Systemd remains PID 1
-//! in the shipped image.  covers forwarding to direct children and
-//! graceful stop,  detects adopted zombies, and  parses
+//! in the shipped image. `signals` covers forwarding to direct children and
+//! graceful stop, `orphans` detects adopted zombies, and `activation` parses
 //! the LISTEN_PID/LISTEN_FDNAMES contract; catching signals delivered to the
 //! supervisor itself, reaping adopted orphans, and fd>=3 placement still
 //! need a libc/unsafe decision (std has no signal API).
