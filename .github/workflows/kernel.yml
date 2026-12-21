@@ -1,0 +1,160 @@
+name: Kernel (Rust prototype)
+
+# Cheap syntax/fragment gate on kernel/** changes. The heavy prototype
+# (download upstream 6.12, pinned rustc/bindgen, rustavailable, module
+# build attempt) is manual-only: it has not been proven yet and a full
+# kernel build is far too slow to run per push. See kernel/README.md.
+# Nothing here touches the shipped AlmaLinux kernel, which is built
+# without CONFIG_RUST and cannot build or load Rust modules.
+
+"on":
+  push:
+    branches: [main]
+    paths:
+      - "kernel/**"
+      - scripts/kernel-rust-check.sh
+      - .github/workflows/kernel.yml
+  pull_request:
+    paths:
+      - "kernel/**"
+      - scripts/kernel-rust-check.sh
+      - .github/workflows/kernel.yml
+  workflow_dispatch:
+    inputs:
+      prototype:
+        description: "Run the 6.12 toolchain/module prototype build"
+        type: boolean
+        default: false
+      full_build:
+        description: "Build the whole kernel before the module (slow; required for .ko)"
+        type: boolean
+        default: false
+      kernel_version:
+        description: "Upstream kernel version to fetch from kernel.org"
+        type: string
+        default: "6.12"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  syntax:
+    name: Kernel fragment/module syntax gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable, rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Fragment, Kbuild, and rustfmt checks
+        run: scripts/kernel-rust-check.sh
+      - name: ShellCheck the check script
+        run: |
+          command -v shellcheck >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          }
+          shellcheck scripts/kernel-rust-check.sh
+          bash -n scripts/kernel-rust-check.sh
+
+  prototype:
+    name: Upstream 6.12 Rust toolchain + module prototype (manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.prototype
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Pinned to the 6.12 series requirements (scripts/min-tool-version.sh
+      # in that tree). Newer rustc/bindgen may not work: the kernel uses
+      # unstable rustc features. Do not bump without re-reading
+      # Documentation/rust/quick-start.rst for the target tree.
+      RUSTC_VERSION: "1.78.0"
+      BINDGEN_VERSION: "0.65.1"
+      KERNEL_VERSION: ${{ inputs.kernel_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM/Clang and kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld libclang-dev \
+            flex bison bc libelf-dev libssl-dev dwarves xz-utils curl
+          clang --version
+
+      - name: Install pinned rustc + rust-src via rustup
+        run: |
+          rustup toolchain install "$RUSTC_VERSION" --profile minimal
+          rustup component add rust-src --toolchain "$RUSTC_VERSION"
+          rustup default "$RUSTC_VERSION"
+          rustc --version
+
+      - name: Install pinned bindgen-cli
+        run: |
+          cargo install --locked --version "$BINDGEN_VERSION" bindgen-cli
+          bindgen --version
+
+      - name: Fetch upstream kernel tarball (SHA256 verified)
+        run: |
+          base="https://cdn.kernel.org/pub/linux/kernel/v6.x"
+          curl -fsSLO "$base/linux-$KERNEL_VERSION.tar.xz"
+          curl -fsSL "$base/sha256sums.asc" -o sha256sums.asc
+          grep " linux-$KERNEL_VERSION.tar.xz\$" sha256sums.asc | sha256sum -c -
+          tar -xf "linux-$KERNEL_VERSION.tar.xz"
+          ls -d "linux-$KERNEL_VERSION"
+
+      - name: rustavailable, fragment, and config verification
+        working-directory: linux-${{ inputs.kernel_version }}
+        run: |
+          make LLVM=1 rustavailable
+          make LLVM=1 defconfig
+          scripts/kconfig/merge_config.sh -m .config \
+            "$GITHUB_WORKSPACE/kernel/config.fragment"
+          make LLVM=1 olddefconfig
+          # olddefconfig silently drops unmet dependencies; fail loudly.
+          for key in CONFIG_RUST=y CONFIG_SAMPLES_RUST=y \
+                     CONFIG_SAMPLE_RUST_MINIMAL=m; do
+            grep -qx "$key" .config || {
+              echo "::error::$key dropped by olddefconfig"
+              grep -E '^#? ?CONFIG_(RUST|SAMPLES|MODVERSIONS|GENDWARFKSYMS)' .config || true
+              exit 1
+            }
+          done
+          grep -E '^CONFIG_(RUSTC_VERSION|BINDGEN_VERSION)=' .config || true
+
+      - name: Full kernel build (only when requested)
+        if: inputs.full_build
+        working-directory: linux-${{ inputs.kernel_version }}
+        run: make LLVM=1 -j"$(nproc)"
+
+      - name: modules_prepare (prototype without full build)
+        if: ${{ !inputs.full_build }}
+        working-directory: linux-${{ inputs.kernel_version }}
+        run: make LLVM=1 modules_prepare
+
+      - name: Build oxidation-hello out-of-tree module
+        id: module
+        continue-on-error: ${{ !inputs.full_build }}
+        env:
+          KDIR: ${{ github.workspace }}/linux-${{ inputs.kernel_version }}
+        run: scripts/kernel-rust-check.sh
+
+      - name: Summary (honest outcome)
+        if: always()
+        run: |
+          {
+            echo "### Kernel Rust prototype"
+            echo ""
+            echo "- Kernel: upstream linux-$KERNEL_VERSION (not EL10 source)"
+            echo "- rustc $RUSTC_VERSION, bindgen $BINDGEN_VERSION, LLVM=1"
+            echo "- Full kernel build: ${{ inputs.full_build }}"
+            echo "- Module build step outcome: ${{ steps.module.outcome }}"
+            if [ "${{ inputs.full_build }}" != "true" ]; then
+              echo "- Without a full build the kernel crate artifacts do not"
+              echo "  exist, so a module failure here is expected, not a gate."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
