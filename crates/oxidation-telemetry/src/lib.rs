@@ -18,6 +18,8 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod tls;
+
 #[cfg(test)]
 mod tests;
 
