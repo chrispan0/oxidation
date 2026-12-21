@@ -110,14 +110,15 @@ pin (permissions/secrets, dispatch gating, guard dependency,
 validator wiring, checkout credentials, timeouts, pinned
 rustc/bindgen, checksum step, artifact retention) and runs in the
 syntax job plus `tests/kernel-ci-readiness.sh` mutated-fixture
-tests. Current verdict: **READY-WITH-WARNINGS** (26 pass, 4 warn,
+tests. Current verdict: **READY-WITH-WARNINGS** (30 pass, 3 warn,
 0 fail) for a manual prototype dispatch. The warnings are blockers
 for any release/signed claim, not for the prototype experiment:
 actions are tag-pinned not SHA-pinned, `sha256sums.asc` is
 checksum-checked but not GPG-signature-verified, apt build deps are
-unpinned (LLVM can drift with the runner image), and concurrency
-`cancel-in-progress: true` can cancel a running prototype if
-re-dispatched. `--strict` fails on warnings. The audit refuses
+unpinned (LLVM can drift with the runner image). Concurrency no
+longer cancels manual dispatches, and the config-audit step now
+sets `pipefail` so `| tee` cannot mask an audit failure (both
+Claude-review findings, wave 10). `--strict` fails on warnings. The audit refuses
 `--dispatch/--build/--sign/--publish`; it proves workflow shape
 only, not that the prototype passes, and nothing has been
 dispatched.

@@ -73,4 +73,31 @@ mutate "unpinned rustc in pin fails" \
 mutate "checksum verification removal fails" \
   's|sha256sum -c -|cat|'
 
+mutate "write-all permission fails" \
+  's|^permissions:$|permissions: write-all|'
+# shellcheck disable=SC2016 # literal GitHub expression in fixture
+mutate "inputs interpolation in run body fails" \
+  's|scripts/kernel-dispatch-check.sh --prototype$|echo ${{ inputs.kernel_version }}|'
+# Removing the validator from the guard job only must fail even though
+# syntax/prototype references remain (raw count would still pass).
+cp .github/workflows/kernel.yml "$tmp/fixture"
+python3 - "$tmp/fixture" <<'PYEOF'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1]); lines = p.read_text().splitlines(True)
+in_guard = False; out = []
+for line in lines:
+    if line == "  guard:\n": in_guard = True
+    elif in_guard and line.startswith("  syntax:"): in_guard = False
+    if in_guard and "kernel-dispatch-check.sh" in line and "paths" not in line:
+        line = line.replace("kernel-dispatch-check.sh", "true")
+    out.append(line)
+p.write_text("".join(out))
+PYEOF
+if scripts/kernel-ci-readiness.sh --workflow "$tmp/fixture" >"$tmp/out" 2>&1; then
+  fail "validator removed from guard job still passed"
+fi
+grep -q 'FAIL dispatch validator missing from guard job' "$tmp/out" \
+  || fail "guard validator failure not reported: $(cat "$tmp/out")"
+echo "ok   validator removed from guard job fails"
+
 echo "kernel-ci-readiness: all checks passed"

@@ -66,7 +66,7 @@ echo
 # --- Permissions / secrets -------------------------------------------
 has "$workflow" '^permissions:' "top-level permissions block present"
 has "$workflow" '^[[:space:]]+contents: read$' "contents: read granted"
-hasnt "$workflow" ':[[:space:]]*write([[:space:]]|$)' "no write permission anywhere"
+hasnt "$workflow" ':[[:space:]]*write([[:space:]]|$)|write-all|\{[^}]*:[[:space:]]*write' "no write permission anywhere (incl. write-all/flow style)"
 hasnt "$workflow" 'id-token|packages:|attestations:' "no OIDC/packages/attestation permission"
 hasnt "$workflow" 'secrets\.' "no secrets referenced"
 
@@ -76,19 +76,33 @@ has "$workflow" "if: github.event_name == 'workflow_dispatch' && inputs\.prototy
   "prototype job gated on dispatch + prototype=true"
 has "$workflow" '^[[:space:]]+needs: guard$' "prototype job needs the guard job"
 has "$workflow" '^[[:space:]]+prototype:' "prototype input declared"
-# The validator must run in guard AND be re-run by the prototype job.
-n_validator=$(count "$workflow" 'kernel-dispatch-check\.sh')
-if [ "$n_validator" -ge 3 ]; then
-  ok "dispatch validator wired ($n_validator references: guard, prototype re-check, syntax smoke)"
-else
-  bad "dispatch validator references = $n_validator, want >= 3 (guard + prototype re-check + syntax)"
-fi
+# The validator must run in the guard job AND be re-run by the
+# prototype job itself (a raw reference count also matches paths:
+# filters and the syntax smoke, so check each job block).
+job_block() { # job_block <job-name> : print that job's YAML block
+  awk -v job="  $1:" '
+    $0 == job { in_job = 1; print; next }
+    in_job && /^  [a-z][a-z-]*:$/ { exit }
+    in_job { print }' "$workflow"
+}
+for job in guard prototype syntax; do
+  block=$(job_block "$job")
+  if grep -q 'kernel-dispatch-check\.sh' <<<"$block"; then
+    ok "dispatch validator runs in $job job"
+  else
+    bad "dispatch validator missing from $job job"
+  fi
+done
 # Inputs must reach run: blocks only via env:, never interpolated.
-run_lines=$(grep -E '^[[:space:]]+run:' "$workflow" || true)
-if grep -q 'inputs\.' <<<"$run_lines"; then
-  bad "inputs.* interpolated directly in a run: line"
+# Every inputs.* reference must be an if:/env:/continue-on-error
+# line; one inside a run: | script body would be shell interpolation
+# of untrusted dispatch input.
+input_lines=$(grep -nE 'inputs\.' "$workflow" || true)
+bad_input_lines=$(grep -vE '^[0-9]+:[[:space:]]+(if:|continue-on-error:|[A-Z_]+: \$\{\{ inputs\.)' <<<"$input_lines" || true)
+if [ -n "$bad_input_lines" ]; then
+  bad "inputs.* outside if:/env: lines: $bad_input_lines"
 else
-  ok "no inputs.* interpolation in run: lines (env: only)"
+  ok "inputs.* only in if:/env: lines (no run-body interpolation)"
 fi
 has "$validator" 'full-build|full_build' "validator knows full_build"
 if grep -Eq 'requires.*prototype|prototype.*required|--full-build.*--prototype' "$validator"; then
@@ -111,7 +125,9 @@ if [ "$n_timeout" -ge 3 ]; then
 else
   bad "timeout-minutes count = $n_timeout, want >= 3 (guard/syntax/prototype)"
 fi
-if grep -Eq 'cancel-in-progress: true' "$workflow"; then
+if grep -Eq "cancel-in-progress:.*github.event_name != 'workflow_dispatch'" "$workflow"; then
+  ok "concurrency never cancels a manual dispatch run"
+elif grep -Eq 'cancel-in-progress: true' "$workflow"; then
   wrn "concurrency cancel-in-progress: true can cancel a running manual prototype on re-dispatch"
 else
   ok "concurrency does not cancel in-progress runs"
@@ -127,8 +143,10 @@ has "$workflow" 'rustup toolchain install' "pinned rustc installed via rustup"
 hasnt "$workflow" 'cosign|sbsign|pesign|mokutil' "no signing tooling in kernel workflow"
 
 # --- Tarball integrity ------------------------------------------------
+has "$workflow" 'set -o pipefail' "pipefail set so config audit | tee cannot mask audit failure"
 has "$workflow" 'sha256sum -c' "tarball verified against sha256sums.asc checksums"
-if grep -Eq 'gpg.*--verify|sqv|gpgv' "$workflow"; then
+gpg_lines=$(grep -E 'gpg.*--verify|sqv|gpgv' "$workflow" | grep -vE '^[[:space:]]*#' || true)
+if [ -n "$gpg_lines" ]; then
   ok "sha256sums.asc signature verified"
 else
   wrn "sha256sums.asc itself is not GPG-signature-verified (checksum only; known gap, docs/kernel.md)"

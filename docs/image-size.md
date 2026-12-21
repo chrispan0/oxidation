@@ -169,7 +169,11 @@ Blockers before `publish.yml` may ship a rechunked image, in order:
    bind to the plain build. The `--apply` wiring (rechunk locally,
    point `LOCAL_IMAGE` at the rechunked ref before SBOM, gate it so
    a plain dry run SBOMs what it claims) is still open, as is
-   re-measuring on the current `main` image (step 1).
+   re-measuring on the current `main` image (step 1). The checker
+   also warns that publish actions are tag-pinned, not SHA-pinned,
+   in a privileged (id-token/packages/attestations) job; pinning
+   them and deciding on an environment approval for tag publishes
+   are pre-release blockers, separate from rechunk.
 4. Test `bootc upgrade` from a non-rechunked deployment to the
    rechunked image (and rollback), plus the arm64 image, before any
    `v*` tag. This also produces the first real update-delta number.

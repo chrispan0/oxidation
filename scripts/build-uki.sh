@@ -68,6 +68,9 @@ while (( $# )); do
     --kernel|--initrd|--cmdline|--cmdline-file|--os-release|--stub|--output|--key|--cert)
       record_option "$1"
       [[ -n "${2:-}" ]] || usage_error "$1 needs a value"
+      case "$2" in
+        --*) usage_error "$1 value looks like an option: $2" ;;
+      esac
       case "$1" in
         --kernel) kernel=$2 ;;
         --initrd) initrd=$2 ;;
@@ -132,6 +135,14 @@ if $execute; then
       /boot/efi|/boot/efi/*|/efi|/efi/*) usage_error "output is an ESP path: $output" ;;
     esac
   done
+  if command -v findmnt >/dev/null 2>&1; then
+    output_dir=$(dirname -- "$output")
+    fstype=$(findmnt -no FSTYPE --target "$output_dir" 2>/dev/null || true)
+    [[ "$fstype" != "vfat" ]] \
+      || usage_error "output is on a vfat filesystem (mounted ESP?): $output"
+  fi
+  [[ ! -e "$output" ]] \
+    || usage_error "output already exists (refusing to overwrite/stale-check): $output"
   [[ -n "$kernel" ]] || usage_error "--execute requires --kernel FILE"
   [[ -n "$initrd" ]] || usage_error "--execute requires --initrd FILE"
   for f in "$kernel" "$initrd" "$stub" ${cmdline_file:+"$cmdline_file"} \

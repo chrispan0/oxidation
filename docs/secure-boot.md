@@ -135,7 +135,9 @@ lines are world-readable in the UKI. The builder rejects obvious secret
 assignments in inline text in both modes and checks command-line files
 only in execute mode. Execute mode warns when the command line is omitted
 or the signing key is readable by group or others. CI exercises these
-guards with fake ukify.
+guards with fake ukify. Execute mode also refuses an existing
+output file and output on a vfat filesystem (a mounted ESP under
+any path), and option values that look like flags.
 
 `scripts/build-uki.sh` wraps `systemd-ukify` (preferred; `ukify` on some
 distros) and falls back to reporting what is missing. It is dry-run by

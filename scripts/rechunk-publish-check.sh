@@ -55,8 +55,9 @@ for f in "$workflow" "$rechunk"; do
   [ -f "$f" ] || die "missing file: $f"
 done
 
-pass=0 fail=0
+pass=0 warn=0 fail=0
 ok()  { pass=$((pass + 1)); printf 'PASS %s\n' "$*"; }
+wrn() { warn=$((warn + 1)); printf 'WARN %s\n' "$*"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$*"; }
 has() { if grep -Eq "$2" "$1"; then ok "$3"; else bad "$3 (pattern not found: $2)"; fi; }
 # First line number matching regex, or empty.
@@ -87,8 +88,24 @@ fi
 has "$workflow" 'DRY_INPUT.*= "false"' "publish requires dry_run exactly false"
 has "$workflow" 'forced dry: fork or pull_request' "forks/PRs forced dry"
 has "$workflow" 'tags: \["v\*"\]' "tag publish trigger is v* only"
-has "$workflow" "if: steps\.mode\.outputs\.publish == 'true'" \
-  "push/sign steps gated on resolved publish mode"
+# Every registry/signing step must carry the publish gate, not just
+# one of them: login, push, sign, attest, provenance, verify = 6.
+n_gated=$(grep -cE "if: steps\.mode\.outputs\.publish == 'true'" "$workflow" || true)
+if [ "$n_gated" -ge 6 ]; then
+  ok "all publish steps gated on resolved mode ($n_gated gated steps)"
+else
+  bad "only $n_gated steps gated on publish mode, want >= 6 (login/push/sign/attest/provenance/verify)"
+fi
+# Tag-pinned actions run in this privileged job (id-token/packages/
+# attestations write); SHA pinning is a pre-release blocker.
+unpinned=$(grep -E '^[[:space:]]+(- )?uses:' "$workflow" \
+  | grep -Ev '@[0-9a-f]{40}([[:space:]]|$)' || true)
+if [ -n "$unpinned" ]; then
+  wrn "publish actions not pinned by commit SHA (privileged job):"
+  printf '%s\n' "$unpinned" | sed 's/^/       /'
+else
+  ok "publish actions pinned by commit SHA"
+fi
 
 # --- Step order --------------------------------------------------------
 l_build=$(line_of "$workflow" 'podman build .*Containerfile')
@@ -128,19 +145,26 @@ if [ -n "$l_rechunk" ]; then
   order "rechunk step after build" "$l_build" "$l_rechunk"
   order "rechunk step before SBOM (attestations bind to rechunked digest)" \
     "$l_rechunk" "$l_sbom"
-  apply_lines=$(grep -E 'rechunk-image\.sh[^#]*--apply' "$workflow" || true)
-  if grep -qvE '^[[:space:]]*#' <<<"$apply_lines" && [ -n "$apply_lines" ]; then
+  # Join backslash continuations so --apply on a continuation line
+  # (the shape publish.yml already uses) is still detected.
+  joined=$(awk '{ if (sub(/\\[[:space:]]*$/, "")) { printf "%s ", $0 } else { print } }' "$workflow")
+  apply_lines=$(grep -E 'rechunk-image\.sh[^#]*--apply' <<<"$joined" || true)
+  if [ -n "$apply_lines" ] && grep -qvE '^[[:space:]]*#' <<<"$apply_lines"; then
     state=WIRED-APPLY
-    # An apply step must be explicitly gated (input or publish mode),
-    # never unconditional: look for an if: within the 6 lines above it.
-    l_apply=$(grep -nE 'rechunk-image\.sh[^#]*--apply' "$workflow" \
-      | grep -vE '^[0-9]+:[[:space:]]*#' | head -n 1 | cut -d: -f1 || true)
-    start=$((l_apply > 6 ? l_apply - 6 : 1))
-    apply_window=$(sed -n "${start},${l_apply}p" "$workflow")
-    if grep -Eq '^[[:space:]]+if:' <<<"$apply_window"; then
-      ok "rechunk --apply step is gated by an if: condition"
+    # The if: gate must be in the same step as the --apply command,
+    # not a previous step's: extract the step block containing it.
+    apply_step=$(awk '
+      /^      - name:/ {
+        if (keep) { printf "%s", block; exit }
+        block = $0 ORS; next
+      }
+      { block = block $0 ORS }
+      /rechunk-image\.sh/ && /--apply/ { keep = 1 }
+      END { if (keep) printf "%s", block }' <<<"$joined")
+    if grep -Eq '^[[:space:]]+if:' <<<"$apply_step"; then
+      ok "rechunk --apply step is gated by an if: in the same step"
     else
-      bad "rechunk --apply step appears unconditional"
+      bad "rechunk --apply step has no if: gate in its own step"
     fi
   else
     state=WIRED-DRY-RUN
@@ -150,7 +174,7 @@ fi
 
 echo
 echo "integration state: $state"
-echo "checks: $pass pass, $fail fail"
+echo "checks: $pass pass, $warn warn, $fail fail"
 cat <<'PLAN'
 
 Integration plan (not executed here; each step a separate change):

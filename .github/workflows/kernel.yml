@@ -56,7 +56,9 @@ permissions:
 
 concurrency:
   group: kernel-${{ github.ref }}
-  cancel-in-progress: true
+  # Manual prototype runs are never cancelled by a push/PR on the
+  # same ref; cheap push/PR syntax runs still cancel superseded ones.
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   guard:
@@ -236,6 +238,7 @@ jobs:
         env:
           KERNEL_VERSION: ${{ steps.pin.outputs.version }}
         run: |
+          set -o pipefail
           cd "linux-$KERNEL_VERSION"
           make LLVM=1 rustavailable
           make LLVM=1 defconfig
