@@ -7,6 +7,8 @@
 //! on immutable hosts, with the image-rebuild path spelled out. It does
 //! not reimplement dnf's solver (see docs/decisions.md).
 
+mod deployment;
+
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -51,7 +53,7 @@ impl Host {
         Host {
             ostree_booted: Path::new("/run/ostree-booted").exists(),
             usr_readonly: mount_readonly(&mounts, "/usr"),
-            bootc_present: which("bootc").is_some(),
+            bootc_present: deployment::find_binary("bootc", "OXPKG_BOOTC_BIN").is_some(),
             rpm_ostree_present: which("rpm-ostree").is_some(),
         }
     }
@@ -146,11 +148,14 @@ fn check_pkgs(pkgs: &[String]) -> Result<(), String> {
 }
 
 const USAGE: &str = "\
-oxpkg - RPM-compatible package CLI (read-only on immutable rootfs)
-oxpkg <list|search|info|query|provides|requires|verify|status|install|remove|upgrade>
+oxpkg - RPM-compatible package CLI and bootc deployment manager
+oxpkg <list|search|info|query|provides|requires|verify|status|install|remove|upgrade|update|rollback>
 
 USAGE:
-  oxpkg status                 immutable? bootc/rpm-ostree present?
+  oxpkg status                     host and bootc deployment state
+  oxpkg update [--dry-run|--apply] [--reboot] [--force]
+  oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
+        deployment changes preview by default; --apply requires root
   oxpkg search <term> [--refresh]   dnf search (cache-only unless --refresh)
   oxpkg info <pkg> [--refresh]      rpm -qi if installed, else dnf info
   oxpkg list [pattern]              installed packages (rpm -qa)
@@ -178,8 +183,10 @@ fn run(args: &[String]) -> (String, u8) {
     let dnf_ro: Vec<&str> = if refresh { vec![] } else { vec!["--cacheonly"] };
 
     match args.first().map(String::as_str) {
-        Some("status") => (
-            format!(
+        Some("update") => deployment::run(deployment::Action::Update, &args[1..]),
+        Some("rollback") => deployment::run(deployment::Action::Rollback, &args[1..]),
+        Some("status") => {
+            let mut status = format!(
                 "immutable rootfs: {}\nostree-booted:    {}\n/usr read-only:   {}\nbootc:            {}\nrpm-ostree:       {}\nrpm:              {}\ndnf:              {}",
                 host.immutable(),
                 host.ostree_booted,
@@ -188,9 +195,13 @@ fn run(args: &[String]) -> (String, u8) {
                 if host.rpm_ostree_present { "present" } else { "not found" },
                 if which("rpm").is_some() { "present" } else { "not found" },
                 if which("dnf").is_some() { "present" } else { "not found" },
-            ),
-            0,
-        ),
+            );
+            if let Some(bootc) = deployment::find_binary("bootc", "OXPKG_BOOTC_BIN") {
+                status.push('\n');
+                status.push_str(&deployment::status(&bootc));
+            }
+            (status, 0)
+        }
         Some("search") => {
             let Some(term) = rest.first() else {
                 return ("usage: oxpkg search <term> [--refresh]".into(), 2);
@@ -219,7 +230,9 @@ fn run(args: &[String]) -> (String, u8) {
             a.extend(["info", pkg.as_str()]);
             let (out, code) = passthrough("dnf", &a);
             if code != 0 && !refresh {
-                eprintln!("hint: not installed and cache-only dnf info failed; retry with --refresh");
+                eprintln!(
+                    "hint: not installed and cache-only dnf info failed; retry with --refresh"
+                );
             }
             (out, code)
         }
@@ -228,10 +241,18 @@ fn run(args: &[String]) -> (String, u8) {
             if pattern.starts_with('-') {
                 return ("usage: oxpkg list [pattern]".into(), 2);
             }
-            match capture("rpm", &["-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n"]) {
+            match capture(
+                "rpm",
+                &["-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n"],
+            ) {
                 Some((true, text)) => {
-                    let mut lines: Vec<&str> = text.lines()
-                        .filter(|l| pattern.is_empty() || l.to_ascii_lowercase().contains(&pattern.to_ascii_lowercase()))
+                    let mut lines: Vec<&str> = text
+                        .lines()
+                        .filter(|l| {
+                            pattern.is_empty()
+                                || l.to_ascii_lowercase()
+                                    .contains(&pattern.to_ascii_lowercase())
+                        })
                         .collect();
                     lines.sort_unstable();
                     if lines.is_empty() {
@@ -258,7 +279,11 @@ fn run(args: &[String]) -> (String, u8) {
             if let Err(e) = check_pkgs(&rest) {
                 return (format!("oxpkg {cmd}: {e}"), 2);
             }
-            let flag = if cmd == "provides" { "--provides" } else { "--requires" };
+            let flag = if cmd == "provides" {
+                "--provides"
+            } else {
+                "--requires"
+            };
             if let Some((true, t)) = capture("rpm", &["-q", flag, &rest[0]]) {
                 return (t, 0);
             }
@@ -271,7 +296,8 @@ fn run(args: &[String]) -> (String, u8) {
             if rest.is_empty() {
                 match capture("rpm", &["--verifydb"]) {
                     Some((true, t)) if t.is_empty() => (
-                        "rpm database verified: signature/integrity check clean (rpm --verifydb)".into(),
+                        "rpm database verified: signature/integrity check clean (rpm --verifydb)"
+                            .into(),
                         0,
                     ),
                     Some((ok, t)) => (t, u8::from(!ok)),
@@ -382,6 +408,9 @@ mod tests {
 
     #[test]
     fn status_runs_on_this_host() {
+        let _guard = deployment::tests::SCRIPT_TESTS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let (out, code) = run(&["status".to_string()]);
         assert_eq!(code, 0);
         assert!(out.contains("immutable rootfs:"), "{out}");
