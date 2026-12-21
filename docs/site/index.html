@@ -3,9 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Oxidation OS — a Rust-first layer on AlmaLinux bootc</title>
-<meta name="description" content="Oxidation OS is a staging, image-mode server Linux: a Rust-first layer on an AlmaLinux 10 bootc base. Not a new kernel. Not for production yet.">
-<meta name="theme-color" content="#0E1514">
+<title>Oxidation OS: a Rust-first layer on AlmaLinux bootc</title>
+<meta name="description" content="Oxidation OS is a pre-alpha, image-mode server Linux: a Rust-first layer on an AlmaLinux 10 bootc, RHEL-compatible base. A local VM has booted; there is no public release yet.">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0E1514">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F4E9DC">
+<meta property="og:title" content="Oxidation OS">
+<meta property="og:description" content="Pre-alpha Rust-first layer on AlmaLinux 10 bootc. Local VM booted, no public release yet. Wait for a release.">
+<meta property="og:type" content="website">
 <link rel="icon" href="../../brand/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="../../brand/apple-touch-icon.png">
@@ -13,97 +17,195 @@
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<header>
-  <img src="../../brand/logo.svg" alt="Oxidation OS logo: a ring of rust hexagons with one turquoise hexagon" width="72" height="72">
-  <div>
+
+<header class="hero">
+  <!-- Hexagon ring mark, copied from brand/logo.svg (flat two-tone, empty centre). Decorative: the wordmark beside it carries the name. -->
+  <svg class="mark" viewBox="0 0 512 512" width="96" height="96" aria-hidden="true" focusable="false">
+    <polygon fill="#C75124" points="309.7,137.0 256.0,168.0 202.3,137.0 202.3,75.0 256.0,44.0 309.7,75.0"/>
+    <polygon fill="#2E8B7A" points="415.8,180.9 362.1,211.9 308.4,180.9 308.4,118.9 362.1,87.9 415.8,118.9"/>
+    <polygon fill="#C75124" points="459.7,287.0 406.0,318.0 352.3,287.0 352.3,225.0 406.0,194.0 459.7,225.0"/>
+    <polygon fill="#C75124" points="415.8,393.1 362.1,424.1 308.4,393.1 308.4,331.1 362.1,300.1 415.8,331.1"/>
+    <polygon fill="#C75124" points="309.7,437.0 256.0,468.0 202.3,437.0 202.3,375.0 256.0,344.0 309.7,375.0"/>
+    <polygon fill="#C75124" points="203.6,393.1 149.9,424.1 96.2,393.1 96.2,331.1 149.9,300.1 203.6,331.1"/>
+    <polygon fill="#C75124" points="159.7,287.0 106.0,318.0 52.3,287.0 52.3,225.0 106.0,194.0 159.7,225.0"/>
+    <polygon fill="#C75124" points="203.6,180.9 149.9,211.9 96.2,180.9 96.2,118.9 149.9,87.9 203.6,118.9"/>
+  </svg>
+  <div class="hero-text">
+    <p class="eyebrow">Pre-alpha &middot; staging &middot; no release yet</p>
     <h1>Oxidation <span class="os">OS</span></h1>
     <p class="tagline">A Rust-first layer on AlmaLinux bootc. Image-mode, RHEL-compatible, atomic.</p>
+    <p class="lede">Oxidation is not a new kernel. It is a small Rust layer
+    (<code>oxctl</code>, <code>oxpkg</code>, an agent, an installer) on an
+    AlmaLinux 10 bootc base, with the upstream Linux kernel, glibc, and
+    systemd underneath. A local VM has booted to a login prompt. There is
+    still no download, so please wait for a release.</p>
+    <p class="actions">
+      <a class="button" href="../getting-started.md">Read getting started</a>
+      <a class="button button-secondary" href="https://github.com/chrispan0/oxidation">Source on GitHub</a>
+    </p>
   </div>
 </header>
 
-<nav aria-label="Docs">
+<nav aria-label="Documentation">
   <a href="../getting-started.md">Getting started</a>
   <a href="../faq.md">FAQ</a>
   <a href="../release-notes-v0.1.md">v0.1 draft notes</a>
   <a href="../benchmarks.md">Benchmarks</a>
   <a href="../roadmap.md">Roadmap</a>
+  <a href="../../brand/BRAND.md">Brand kit</a>
 </nav>
 
 <main id="main">
-  <p class="status"><strong>Status: staging / pre-alpha. Not for production.</strong>
-  There is no release or download yet. The bootc image builds and is
-  linted in CI; a bootable disk image and a boot test are still blocked
-  on a rootful-podman build step, so nothing here has booted yet.</p>
+  <section aria-labelledby="status-heading">
+    <h2 id="status-heading">Status, plainly</h2>
+    <div class="cards">
+      <article class="card card-turquoise">
+        <h3>VM running locally</h3>
+        <p>On 2026-12-21 a local VM booted to the
+        <code>oxidation login:</code> prompt, with
+        <code>oxidation-agent</code> started and the Cockpit socket
+        listening. That is a staging boot on one machine, not a release
+        and not production evidence.</p>
+      </article>
+      <article class="card card-rust">
+        <h3>Wait for a release</h3>
+        <p>There is no public release, download, update channel, or signed
+        image yet. The publish workflow (GHCR, cosign, SBOM) exists; no
+        signed release is claimed. Do not install this on anything you
+        care about.</p>
+      </article>
+      <article class="card card-rust">
+        <h3>qcow2 build still blocked</h3>
+        <p>The official bootc-to-qcow2 disk build still needs rootful
+        podman, which means a <code>sudo</code> step. The local VM does
+        not remove that blocker from the reproducible release path.</p>
+      </article>
+    </div>
+    <p class="status"><strong>Not for production.</strong> SELinux is set to
+    enforcing in config, but the local VM boot log shows permissive-mode
+    AVCs, so enforcing behaviour on a booted host is not verified yet.
+    Boot time is unmeasured and no boot-time claim is made.</p>
+  </section>
 
-  <h2>What it is</h2>
-  <ul>
-    <li>A bootc/OSTree OCI image built on AlmaLinux 10 bootc, pinned by digest.
-        Updates are new images, applied atomically, with rollback to the
-        previous deployment.</li>
-    <li>Immutable <code>/usr</code>, three-way-merged <code>/etc</code>,
-        persistent <code>/var</code>.</li>
-    <li>Upstream Linux kernel, glibc, and systemd (PID 1) from the
-        EL10-family base, with SELinux enforcing in config, firewalld,
-        Cockpit, cloud-init, and podman enabled.</li>
-    <li>Rust tooling written for Oxidation: <code>oxctl</code> read-only
-        probes with <code>--json</code> (update/rollback mutate only with
-        <code>--apply</code>, untested on a booted host), read-only
-        <code>oxpkg</code>, an agent serving <code>/healthz</code> and
-        <code>/metrics</code> on localhost, a dry-run-only installer, and
-        a read-only status web UI.</li>
-    <li>Rust userspace in the image: uutils-coreutils, fish, ripgrep, fd,
-        bat, helix and friends, plus self-built sudo-rs, starship, zoxide,
-        and bottom. <code>sudo-rs</code> is not the default
-        <code>/usr/bin/sudo</code> yet.</li>
-  </ul>
+  <section aria-labelledby="what-heading">
+    <h2 id="what-heading">What it is, and what it is not</h2>
+    <div class="columns">
+      <div>
+        <h3>What it is</h3>
+        <ul>
+          <li>A bootc/OSTree OCI image built on AlmaLinux 10 bootc, pinned
+              by digest. Updates are new images, applied atomically, with
+              rollback to the previous deployment.</li>
+          <li>Immutable <code>/usr</code>, three-way-merged
+              <code>/etc</code>, persistent <code>/var</code>.</li>
+          <li>Upstream Linux kernel, glibc, and systemd (PID 1) from the
+              RHEL-compatible EL10-family base, with firewalld, Cockpit,
+              cloud-init, and podman enabled.</li>
+          <li>Rust tooling written for Oxidation: <code>oxctl</code>
+              read-only probes with <code>--json</code> (update/rollback
+              mutate only with <code>--apply</code>), read-only
+              <code>oxpkg</code>, an agent serving <code>/healthz</code>
+              and <code>/metrics</code> on localhost, a dry-run-only
+              installer, and a read-only status web UI.</li>
+          <li>Rust userspace in the image: uutils-coreutils, fish, ripgrep,
+              fd, bat, helix and friends, plus self-built sudo-rs,
+              starship, zoxide, and bottom. <code>sudo-rs</code> is not
+              the default <code>/usr/bin/sudo</code> yet.</li>
+        </ul>
+      </div>
+      <div>
+        <h3>What it is not</h3>
+        <ul>
+          <li>Not a new kernel, and the kernel is not rewritten in Rust.
+              It is the upstream Linux kernel from the base.</li>
+          <li>Not a RHEL rebuild, not RHEL-certified, and no FIPS or
+              support claim. RHEL-compatible describes the base userland,
+              nothing more.</li>
+          <li>Not a desktop distribution, and not a new package solver:
+              <code>oxpkg</code> refuses installs into the immutable
+              rootfs.</li>
+          <li>Not a signed release, with no measured boot time and no
+              update channel. A booted local VM is a milestone, not a
+              support promise.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
 
-  <h2>What it is not</h2>
-  <ul>
-    <li>Not a new kernel, and the kernel is not rewritten in Rust. It is the
-        upstream Linux kernel from the base.</li>
-    <li>Not a RHEL rebuild, not RHEL-certified, and no FIPS claim.</li>
-    <li>Not a desktop distribution, and not a new package solver:
-        <code>oxpkg</code> refuses installs into the immutable rootfs.</li>
-    <li>Not boot-tested, not signed as a release, and with no measured
-        boot time. The publish workflow (GHCR, cosign, SBOM) exists;
-        no signed release is claimed.</li>
-  </ul>
+  <section aria-labelledby="terminal-heading">
+    <h2 id="terminal-heading">Operator view</h2>
+    <figure class="terminal">
+      <figcaption>
+        <span class="dots" aria-hidden="true"><span class="dot dot-rust"></span><span class="dot dot-turquoise"></span><span class="dot dot-bone"></span></span>
+        Mock terminal: illustrative only, not a captured session
+      </figcaption>
+      <pre><code>$ oxctl status
+image:      AlmaLinux 10 bootc base + Oxidation Rust layer
+deployment: staged image, rollback to previous deployment
+agent:      /healthz and /metrics on localhost
+release:    none yet, wait for a release</code></pre>
+    </figure>
+  </section>
 
-  <h2>Current state (2026-12-20)</h2>
-  <table>
-    <caption class="visually-hidden">What exists today versus what is blocked</caption>
-    <thead><tr><th scope="col">Piece</th><th scope="col">State</th></tr></thead>
-    <tbody>
-      <tr><td>bootc image</td><td>Builds, about 1.8 GB, linted in CI</td></tr>
-      <tr><td>qcow2 disk image</td><td>Blocked: needs rootful podman (sudo)</td></tr>
-      <tr><td>QEMU boot test</td><td>Not yet run; script exists</td></tr>
-      <tr><td>Installer</td><td>Answer file, validation, dry-run only</td></tr>
-      <tr><td>Plymouth splash</td><td>Wired into the image, never seen booting</td></tr>
-      <tr><td>Boot time</td><td>Not measured; no claim made</td></tr>
-    </tbody>
-  </table>
+  <section aria-labelledby="state-heading">
+    <h2 id="state-heading">Current state (2026-12-21)</h2>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Current state table, scrollable">
+      <table>
+        <caption>What exists today versus what is blocked</caption>
+        <thead><tr><th scope="col">Piece</th><th scope="col">State</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">bootc image</th><td>Builds, about 1.9 GB, linted in CI</td></tr>
+          <tr><th scope="row">Local VM</th><td>Booted to login on 2026-12-21; agent and Cockpit socket up</td></tr>
+          <tr><th scope="row">qcow2 disk image</th><td>Official build blocked: needs rootful podman (<code>sudo</code>)</td></tr>
+          <tr><th scope="row">Installer</th><td>Answer file, validation, dry-run only</td></tr>
+          <tr><th scope="row">SELinux</th><td>Enforcing in config; VM log shows permissive AVCs, verification pending</td></tr>
+          <tr><th scope="row">Plymouth splash</th><td>Wired into the image; branded boot not verified</td></tr>
+          <tr><th scope="row">Boot time</th><td>Not measured; no claim made</td></tr>
+          <tr><th scope="row">Release</th><td>None. No download or update channel; wait for a release</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
 
-  <h2>Read more</h2>
-  <ul>
-    <li><a href="../getting-started.md">Getting started</a> — build it, and what to expect</li>
-    <li><a href="../release-notes-v0.1.md">v0.1 release notes (draft)</a> — real features and blockers</li>
-    <li><a href="../faq.md">FAQ</a> — the honest answers, including the kernel question</li>
-    <li><a href="../architecture.md">Architecture</a> · <a href="../base-image.md">Base image</a> ·
-        <a href="../benchmarks.md">Benchmarks</a> · <a href="../security.md">Security</a></li>
-    <li><a href="../roadmap.md">Roadmap</a> (goals, no dates) ·
-        <a href="../../brand/BRAND.md">Brand kit</a></li>
-  </ul>
+  <section aria-labelledby="licence-heading">
+    <h2 id="licence-heading">Licence and upstream</h2>
+    <p>The Rust workspace declares <strong>MIT OR Apache-2.0</strong>, so
+    Apache-2.0 is one of the declared options today. A final project
+    licence, name, and trademark decision is still open, and this page is
+    not a licence grant. The AlmaLinux base image and upstream packages
+    keep their own licences. See the <a href="../faq.md">FAQ</a> for the
+    short version.</p>
+  </section>
 
-  <h2>Build it</h2>
-  <pre><code>cargo build --workspace &amp;&amp; cargo test --workspace
+  <section aria-labelledby="read-heading">
+    <h2 id="read-heading">Read more</h2>
+    <ul>
+      <li><a href="../getting-started.md">Getting started</a>: build it, and what to expect</li>
+      <li><a href="../release-notes-v0.1.md">v0.1 release notes (draft)</a>: real features and blockers</li>
+      <li><a href="../faq.md">FAQ</a>: the honest answers, including the kernel question</li>
+      <li><a href="../architecture.md">Architecture</a> &middot;
+          <a href="../base-image.md">Base image</a> &middot;
+          <a href="../benchmarks.md">Benchmarks</a> &middot;
+          <a href="../security.md">Security</a></li>
+      <li><a href="../roadmap.md">Roadmap</a> (goals, no dates) &middot;
+          <a href="../../brand/BRAND.md">Brand kit</a> &middot;
+          <a href="https://github.com/chrispan0/oxidation">GitHub repository</a></li>
+    </ul>
+  </section>
+
+  <section aria-labelledby="build-heading">
+    <h2 id="build-heading">Build it</h2>
+    <pre><code>cargo build --workspace &amp;&amp; cargo test --workspace
 scripts/build-image.sh        # bootc OCI image
-sudo scripts/build-qcow2.sh   # disk image, rootful podman
+sudo scripts/build-qcow2.sh   # disk image, rootful podman (blocker above)
 scripts/boot-test.sh          # QEMU, SSH on localhost:2222</code></pre>
+  </section>
 </main>
 
 <footer>
-  <p>Flat two-tone brand: Rust #C75124, Turquoise #2E8B7A, Charcoal #0E1514,
-  Bone #F4E9DC. No gradients. Page updated 2026-12-20.</p>
+  <p>Flat two-tone brand: Rust <code>#C75124</code>, Turquoise
+  <code>#2E8B7A</code>, Charcoal <code>#0E1514</code>, Bone
+  <code>#F4E9DC</code>. No gradients. Page updated 2026-12-21.</p>
 </footer>
 </body>
 </html>
