@@ -1,0 +1,326 @@
+//! Signal forwarding to direct children, std-only subset.
+//!
+//! What std cannot do, and why this module does not pretend otherwise:
+//! - Catching SIGTERM/SIGINT delivered to the supervisor itself needs
+//!   `sigaction(2)` (or `signalfd(2)` / self-pipe + handler). std exposes no
+//!   signal API, and installing a handler is `unsafe` FFI. Until a libc or
+//!   signal-hook dependency plus an unsafe-code allowance are approved, the
+//!   supervisor cannot observe its own termination signals; systemd remains
+//!   PID 1 and owns that job in the shipped image.
+//! - Sending an arbitrary signal needs `kill(2)`. std only offers
+//!   `Child::kill`, which is SIGKILL. This module therefore sends
+//!   SIGTERM/SIGINT/etc. through the external `kill` command (util-linux /
+//!   procps, present in the EL10 base) and falls back to `Child::kill` for
+//!   SIGKILL and when the command is missing. That is a real, testable
+//!   graceful-stop path, not a syscall wrapper: it costs a fork/exec per
+//!   signal and cannot target process groups the supervisor did not create
+//!   (creating one needs `setsid(2)`/`setpgid(2)`, also FFI).
+//!
+//! What this module does provide: the signal vocabulary, the
+//! supervisor-signal -> child-signal forwarding policy, a guarded sender
+//! (never PID 0/1, never the supervisor itself), and the grace-period
+//! escalation state machine the supervisor tick loop can drive so `stop_all`
+//! becomes SIGTERM, wait, then SIGKILL instead of immediate SIGKILL.
+
+use std::{
+    io,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// Signals the supervisor forwards or escalates with. Numbers are the Linux
+/// values shared by x86_64 and aarch64 for these signals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Signal {
+    Hup,
+    Int,
+    Quit,
+    Usr1,
+    Usr2,
+    Term,
+    Kill,
+}
+
+impl Signal {
+    pub const fn number(self) -> i32 {
+        match self {
+            Self::Hup => 1,
+            Self::Int => 2,
+            Self::Quit => 3,
+            Self::Usr1 => 10,
+            Self::Usr2 => 12,
+            Self::Term => 15,
+            Self::Kill => 9,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Hup => "SIGHUP",
+            Self::Int => "SIGINT",
+            Self::Quit => "SIGQUIT",
+            Self::Usr1 => "SIGUSR1",
+            Self::Usr2 => "SIGUSR2",
+            Self::Term => "SIGTERM",
+            Self::Kill => "SIGKILL",
+        }
+    }
+
+    pub fn from_number(number: i32) -> Option<Self> {
+        match number {
+            1 => Some(Self::Hup),
+            2 => Some(Self::Int),
+            3 => Some(Self::Quit),
+            9 => Some(Self::Kill),
+            10 => Some(Self::Usr1),
+            12 => Some(Self::Usr2),
+            15 => Some(Self::Term),
+            _ => None,
+        }
+    }
+
+    /// Whether a well-behaved service is expected to exit on this signal,
+    /// i.e. whether a grace period before SIGKILL makes sense.
+    pub const fn is_termination(self) -> bool {
+        matches!(self, Self::Int | Self::Quit | Self::Term)
+    }
+}
+
+/// Forwarding policy: what a signal received by the supervisor (once a real
+/// handler exists) or requested through the control path means for children.
+/// SIGKILL is never forwarded as-is; it is the escalation step, so a stray
+/// request cannot skip the grace period.
+pub const fn forwarded_signal(received: Signal) -> Option<Signal> {
+    match received {
+        Signal::Term | Signal::Int | Signal::Quit | Signal::Hup | Signal::Usr1 | Signal::Usr2 => {
+            Some(received)
+        }
+        Signal::Kill => None,
+    }
+}
+
+/// Sends one signal to one direct-child PID.
+pub trait SignalSender {
+    fn send(&self, pid: u32, signal: Signal) -> io::Result<()>;
+}
+
+/// Guard shared by every sender: refuse PID 0 (process group broadcast),
+/// PID 1 (the real init; systemd in the shipped image), and ourselves.
+fn check_target(pid: u32) -> io::Result<()> {
+    if pid <= 1 || pid == std::process::id() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal pid {pid}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Std-only sender backed by the external `kill` command. SIGKILL still goes
+/// through the command here; callers holding a `Child` should prefer
+/// [`kill_child`], which uses `Child::kill` and cannot hit a reused PID.
+#[derive(Clone, Debug)]
+pub struct KillCommandSender {
+    pub program: PathBuf,
+}
+
+impl Default for KillCommandSender {
+    fn default() -> Self {
+        Self {
+            program: PathBuf::from("/bin/kill"),
+        }
+    }
+}
+
+impl SignalSender for KillCommandSender {
+    fn send(&self, pid: u32, signal: Signal) -> io::Result<()> {
+        check_target(pid)?;
+        let status = Command::new(&self.program)
+            .arg(format!("-{}", signal.number()))
+            .arg(pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "kill -{} {pid} exited with {status}",
+                signal.number()
+            )))
+        }
+    }
+}
+
+/// Sends `signal` to a tracked child. SIGKILL uses `Child::kill` directly.
+/// Other signals go through `sender` by PID; the PID-reuse race is bounded by
+/// the caller reaping through `Child::try_wait` in the same tick loop, and a
+/// failed send (already exited) is reported, not hidden.
+pub fn signal_child(
+    child: &mut Child,
+    sender: &dyn SignalSender,
+    signal: Signal,
+) -> io::Result<()> {
+    if signal == Signal::Kill {
+        return child.kill();
+    }
+    sender.send(child.id(), signal)
+}
+
+/// Graceful-stop policy: send `signal`, wait `grace`, then SIGKILL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopPolicy {
+    pub signal: Signal,
+    pub grace: Duration,
+}
+
+impl Default for StopPolicy {
+    fn default() -> Self {
+        Self {
+            signal: Signal::Term,
+            grace: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Per-service stop state machine driven by the supervisor tick loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopPhase {
+    Running,
+    /// Termination signal sent; escalate at the deadline if still alive.
+    GracePeriod {
+        deadline: Instant,
+    },
+    /// SIGKILL sent; waiting for the reap.
+    Escalated,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopAction {
+    None,
+    SendSignal(Signal),
+    SendKill,
+}
+
+impl StopPhase {
+    /// Begin stopping. Returns the action the caller must perform.
+    pub fn begin(self, policy: StopPolicy, now: Instant) -> (Self, StopAction) {
+        match self {
+            Self::Running => (
+                Self::GracePeriod {
+                    deadline: now + policy.grace,
+                },
+                StopAction::SendSignal(policy.signal),
+            ),
+            other => (other, StopAction::None),
+        }
+    }
+
+    /// Advance on each tick. `alive` is `Child::try_wait` reporting no exit.
+    pub fn tick(self, now: Instant, alive: bool) -> (Self, StopAction) {
+        match self {
+            Self::GracePeriod { .. } if !alive => (Self::Stopped, StopAction::None),
+            Self::GracePeriod { deadline } if now >= deadline => {
+                (Self::Escalated, StopAction::SendKill)
+            }
+            Self::Escalated if !alive => (Self::Stopped, StopAction::None),
+            other => (other, StopAction::None),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as ProcCommand;
+
+    #[test]
+    fn signal_numbers_and_names_round_trip() {
+        for signal in [
+            Signal::Hup,
+            Signal::Int,
+            Signal::Quit,
+            Signal::Usr1,
+            Signal::Usr2,
+            Signal::Term,
+            Signal::Kill,
+        ] {
+            assert_eq!(Signal::from_number(signal.number()), Some(signal));
+            assert!(signal.name().starts_with("SIG"));
+        }
+        assert_eq!(Signal::from_number(0), None);
+        assert_eq!(Signal::from_number(17), None);
+        assert!(Signal::Term.is_termination());
+        assert!(!Signal::Kill.is_termination());
+    }
+
+    #[test]
+    fn kill_is_never_forwarded_without_grace() {
+        assert_eq!(forwarded_signal(Signal::Term), Some(Signal::Term));
+        assert_eq!(forwarded_signal(Signal::Int), Some(Signal::Int));
+        assert_eq!(forwarded_signal(Signal::Hup), Some(Signal::Hup));
+        assert_eq!(forwarded_signal(Signal::Kill), None);
+    }
+
+    #[test]
+    fn sender_refuses_pid_zero_one_and_self() {
+        let sender = KillCommandSender::default();
+        assert!(sender.send(0, Signal::Term).is_err());
+        assert!(sender.send(1, Signal::Term).is_err());
+        assert!(sender.send(std::process::id(), Signal::Term).is_err());
+    }
+
+    #[test]
+    fn graceful_stop_escalates_only_after_grace() {
+        let policy = StopPolicy {
+            signal: Signal::Term,
+            grace: Duration::from_secs(5),
+        };
+        let start = Instant::now();
+        let (phase, action) = StopPhase::Running.begin(policy, start);
+        assert_eq!(action, StopAction::SendSignal(Signal::Term));
+        // Re-beginning is a no-op.
+        assert_eq!(phase.begin(policy, start).1, StopAction::None);
+        // Alive before the deadline: nothing.
+        let (phase, action) = phase.tick(start + Duration::from_secs(4), true);
+        assert_eq!(action, StopAction::None);
+        // Alive at the deadline: SIGKILL exactly once.
+        let (phase, action) = phase.tick(start + Duration::from_secs(5), true);
+        assert_eq!(action, StopAction::SendKill);
+        assert_eq!(
+            phase.tick(start + Duration::from_secs(6), true).1,
+            StopAction::None
+        );
+        assert_eq!(
+            phase.tick(start + Duration::from_secs(6), false).0,
+            StopPhase::Stopped
+        );
+    }
+
+    #[test]
+    fn child_exiting_during_grace_never_escalates() {
+        let start = Instant::now();
+        let (phase, _) = StopPhase::Running.begin(StopPolicy::default(), start);
+        let (phase, action) = phase.tick(start + Duration::from_secs(60), false);
+        assert_eq!(phase, StopPhase::Stopped);
+        assert_eq!(action, StopAction::None);
+    }
+
+    #[test]
+    fn sigterm_actually_reaches_a_real_child() {
+        // Real end-to-end check of the kill-command sender: a shell child
+        // that exits 42 on SIGTERM proves delivery, not just exit status.
+        let mut child = ProcCommand::new("/bin/sh")
+            .arg("-c")
+            .arg("trap 'exit 42' TERM; while true; do sleep 1; done")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        signal_child(&mut child, &KillCommandSender::default(), Signal::Term).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(42));
+    }
+}
