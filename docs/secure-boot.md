@@ -129,6 +129,14 @@ Rules that apply before any real key exists:
 
 ## Building and signing a UKI
 
+Wave 10 hardening rejects duplicate or conflicting options, output paths
+that alias inputs, and execute-mode output under ESP paths. Kernel command
+lines are world-readable in the UKI. The builder rejects obvious secret
+assignments in inline text in both modes and checks command-line files
+only in execute mode. Execute mode warns when the command line is omitted
+or the signing key is readable by group or others. CI exercises these
+guards with fake ukify.
+
 `scripts/build-uki.sh` wraps `systemd-ukify` (preferred; `ukify` on some
 distros) and falls back to reporting what is missing. It is dry-run by
 default and refuses to sign without explicit flags and existing key

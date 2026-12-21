@@ -69,7 +69,10 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y shellcheck
           }
-          shellcheck scripts/build-uki.sh scripts/verify-secure-boot.sh
+          shellcheck scripts/build-uki.sh scripts/verify-secure-boot.sh tests/build-uki.sh
+
+      - name: Test UKI build guards with fake ukify
+        run: bash tests/build-uki.sh
 
       - name: Exercise dry-run and help paths (writes nothing)
         run: |
