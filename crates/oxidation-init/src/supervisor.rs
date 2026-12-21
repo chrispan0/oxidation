@@ -10,7 +10,7 @@ use crate::{
     signals::{
         forwarded_signal, signal_child, RustixSender, Signal, StopAction, StopPhase, StopPolicy,
     },
-    socket_activation::{bind_listener, configure_child, unlink_stale_socket},
+    socket_activation::{bind_listener, configure_child, configure_child_fd3, unlink_stale_socket},
     spec::ServiceSpec,
 };
 use std::{
@@ -82,20 +82,41 @@ impl Service {
         let _ = journal.log(priority, "oxidation-init", Some(&self.spec.name), message);
     }
 
-    fn spawn(&mut self, runtime_dir: Option<&Path>, now: Instant) -> io::Result<u32> {
+    fn spawn(
+        &mut self,
+        runtime_dir: Option<&Path>,
+        launcher: Option<&Path>,
+        now: Instant,
+    ) -> io::Result<u32> {
         let (program, arguments) = self
             .spec
             .argv
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
-        let mut command = Command::new(program);
-        command.args(arguments);
+        // With an activation socket and a launcher, spawn the launcher
+        // (fd 3 mapped); it stamps LISTEN_PID and execs the service,
+        // preserving PID and fd. Without a launcher, legacy fd 0.
+        let use_launcher = self.spec.socket.is_some() && launcher.is_some();
+        let mut command = if use_launcher {
+            let mut command = Command::new(launcher.unwrap());
+            command.arg("--activation-launch").arg("--").arg(program);
+            command.args(arguments);
+            command
+        } else {
+            let mut command = Command::new(program);
+            command.args(arguments);
+            command
+        };
         if let Some(path) = &self.spec.socket {
             if self.listener.is_none() {
                 self.listener = Some(bind_listener(path)?);
             }
             if let Some(listener) = &self.listener {
-                configure_child(&mut command, listener.try_clone()?);
+                if use_launcher {
+                    configure_child_fd3(&mut command, listener.try_clone()?)?;
+                } else {
+                    configure_child(&mut command, listener.try_clone()?);
+                }
             }
         }
 
@@ -176,6 +197,7 @@ pub struct Supervisor {
     started: bool,
     stop_policy: StopPolicy,
     sender: RustixSender,
+    launcher: Option<PathBuf>,
     orphans: OrphanRegistry,
     ticks: u64,
 }
@@ -240,6 +262,7 @@ impl Supervisor {
             started: false,
             stop_policy: StopPolicy::default(),
             sender: RustixSender,
+            launcher: std::env::var_os("OX_INIT_LAUNCHER").map(PathBuf::from),
             orphans: OrphanRegistry::new(),
             ticks: 0,
         })
@@ -261,6 +284,7 @@ impl Supervisor {
                 &self.cgroup,
                 &self.journal,
                 self.runtime_dir.as_deref(),
+                self.launcher.as_deref(),
                 Instant::now(),
             ) {
                 events.push(SupervisorEvent::Spawned {
@@ -332,6 +356,7 @@ impl Supervisor {
                     &self.cgroup,
                     &self.journal,
                     self.runtime_dir.as_deref(),
+                    self.launcher.as_deref(),
                     now,
                 )
                 .is_some()
@@ -417,6 +442,13 @@ impl Supervisor {
             }
         }
         events
+    }
+
+    /// Set the exec launcher used for fd>=3 socket activation (the
+    /// oxidation-init binary itself). Without one, activation falls
+    /// back to the legacy stdin (fd 0) prototype.
+    pub fn set_launcher(&mut self, launcher: PathBuf) {
+        self.launcher = Some(launcher);
     }
 
     /// Override the graceful-stop policy (default SIGTERM, 10 s, SIGKILL).
@@ -543,9 +575,10 @@ fn spawn(
     cgroup: &CgroupManager,
     journal: &JournalSink,
     runtime_dir: Option<&Path>,
+    launcher: Option<&Path>,
     now: Instant,
 ) -> Option<u32> {
-    match service.spawn(runtime_dir, now) {
+    match service.spawn(runtime_dir, launcher, now) {
         Ok(pid) => {
             match cgroup.place(&service.spec.name, pid) {
                 CgroupOutcome::Placed { path } => service.log(

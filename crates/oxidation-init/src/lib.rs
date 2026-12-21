@@ -1,9 +1,12 @@
 //! Container/supervisor prototypes for oxidation-init. Systemd remains PID 1
-//! in the shipped image. `signals` covers forwarding to direct children and
-//! graceful stop, `orphans` detects adopted zombies, and `activation` parses
-//! the LISTEN_PID/LISTEN_FDNAMES contract; catching signals delivered to the
-//! supervisor itself, reaping adopted orphans, and fd>=3 placement still
-//! need a libc/unsafe decision (std has no signal API).
+//! in the shipped image until parity gates pass. Safe crates only, no
+//! `unsafe` anywhere in this crate (workspace deny, no exceptions):
+//! `signals` catches supervisor signals (signal-hook) and sends via
+//! rustix, `orphans` adopts/reaps orphaned descendants (rustix
+//! subreaper + targeted waitpid), and `socket_activation` places
+//! activation descriptors at fd 3 (command-fds + exec launcher +
+//! listenfd). Remaining gaps are documented per module (process-group
+//! targeting, SCM_RIGHTS to running processes, cgroup/SELinux/boot).
 
 pub mod activation;
 pub mod cgroup;
