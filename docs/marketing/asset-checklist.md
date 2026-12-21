@@ -38,7 +38,7 @@ path is how trust dies.
 Console caveat, verified 2026-12-21: the current VM console is flooded
 with SELinux AVC audit spam in permissive mode. Do not use a raw
 console screenshot for a teaser. Use Cockpit or a clean terminal shot
-of  instead, or switch to a fresh tty and verify the
+of oxctl status instead, or switch to a fresh tty and verify the
 frame before publishing.
 
 ## Demo video storyboard, 60 to 90 seconds
