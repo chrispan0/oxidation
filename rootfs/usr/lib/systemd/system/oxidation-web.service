@@ -1,5 +1,5 @@
 [Unit]
-Description=Oxidation web status page (read-only, unauthenticated)
+Description=Oxidation web dashboard (read-only, unauthenticated)
 After=network.target
 Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md
 # NOT enabled by default (see 90-oxidation.preset): the server has no
@@ -12,6 +12,8 @@ Environment=OXIDATION_WEB_ADDR=127.0.0.1:9091
 Restart=on-failure
 RestartSec=5s
 DynamicUser=yes
+# Journal access is sensitive. Operators may opt in with a service drop-in:
+# SupplementaryGroups=systemd-journal
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -32,7 +34,8 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RemoveIPC=yes
 UMask=0077
-RestrictAddressFamilies=AF_INET AF_INET6
+# systemctl and journalctl need local D-Bus and journal sockets.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 IPAddressDeny=any
 IPAddressAllow=localhost
 SystemCallArchitectures=native

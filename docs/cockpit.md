@@ -1,14 +1,14 @@
 # Cockpit plugin and web UI
 
-Two read-only web surfaces, one set of probes. Neither mutates the
-host: updates and rollbacks stay on the CLI (`oxctl update --apply`,
+Oxidation offers two read-only web surfaces. Host mutations stay on
+the CLI (`oxctl update --apply`,
 `oxctl rollback --apply`, root + bootc) until a privileged web path
 is designed and reviewed.
 
 | Surface | Where | Backend |
 |---|---|---|
 | Cockpit plugin | `cockpit/oxidation/` | `cockpit.spawn(["oxctl", "status"/"doctor", "--json"])` |
-| Standalone server | `crates/oxidation-web` | std-only Rust HTTP, `/proc` + os-release directly |
+| Standalone server | `crates/oxidation-web` | std-only Rust HTTP, host files, systemctl, journalctl, and bootc |
 
 Brand for both is flat two-tone only (brand/BRAND.md): Rust `#C75124`
 + Verdigris `#2E8B7A` on Charcoal `#0E1514`, Bone `#F4E9DC` text, no
@@ -50,9 +50,10 @@ first boot as the verification step.
 
 ## Standalone server: oxidation-web
 
-For hosts without Cockpit (dev laptop, container, rescue shell).
-Std-only Rust, no dependencies, thread per connection, request line
-capped at 8 KiB with 5 s socket timeouts.
+The standalone dashboard shows Host, Health, Services, Logs, and Update.
+Host details, health checks, service counts, and local update status render
+with JavaScript disabled. JavaScript adds host refresh, a filterable service
+table, unit details, journal controls, and an explicit update check.
 
 ```sh
 cargo run -p oxidation-web                 # 127.0.0.1:9091
@@ -60,43 +61,83 @@ cargo run -p oxidation-web -- --bind 127.0.0.1:8080
 OXIDATION_WEB_ADDR=127.0.0.1:8080 oxidation-web
 ```
 
-9091 by default because 9090 is Cockpit. Routes:
-
-| Route | Response |
+| Route | Response and parameters |
 |---|---|
-| `GET /` | Server-rendered two-tone status page; JS refresh button re-fetches `/api/status` (page works with JS off) |
-| `GET /api/status` | JSON: `hostname`, `os`, `os_id`, `os_version`, `kernel`, `arch`, `uptime_secs`, `uptime` |
-| `GET /healthz` | `ok` |
-| anything else | 404 JSON; non-GET/HEAD is 405 |
+| `GET /` | Server-rendered dashboard. `/index.html` is an alias. |
+| `GET /api/status` | Host JSON with `hostname`, `os`, `os_id`, `os_version`, `kernel`, `arch`, `uptime_secs`, and `uptime`. The overlapping fields match `oxctl status --json`. |
+| `GET /api/services` | Up to 500 units, overall state counts, and a truncation flag. Optional `state=failed\|active\|inactive` filters the rows. The counts cover all units parsed within the subprocess output cap. `counts_partial` indicates when that cap was reached. |
+| `GET /api/services/<unit>` | Fixed systemd properties for a single service, including state, PID, and fragment path. |
+| `GET /api/logs` | Journal lines with a truncation flag, capped at 256 KiB of source text. `lines` defaults to 100 and integers are clamped to 1–500. Optional `unit` selects one service. Optional `priority` accepts 0–7 or `emerg`, `alert`, `crit`, `err`, `warning`, `notice`, `info`, or `debug`. |
+| `GET /api/update` | bootc presence, OSTree boot marker, booted/staged/rollback images when reported, and bounded `bootc status` output. |
+| `GET /api/update/check` | Explicit `bootc upgrade --check`. The check may contact a registry and stages nothing. It times out after 60 seconds. A process-wide cache shares successful and failed results for 60 seconds, with `checked_at_unix`, `cached`, and a nullable `update_available`. |
+| `GET /api/health` | Failed-unit, available-memory, load-per-CPU, and bootc checks, with raw memory/load figures. The overall level is the worst known result. Memory warns below 15% and fails below 5%. Load warns above 1× CPU count and fails above 2×. |
+| `GET /healthz` | HTTP liveness, returning `ok`. |
 
-Field names match `oxctl status --json` where they overlap, so
-tooling can consume either. Probes are the same read-only sources
-oxctl uses (`/proc/sys/kernel/hostname`, `/proc/uptime`,
-`/etc/os-release` falling back to `/usr/lib/os-release`); on a
-non-Oxidation host they report that host honestly rather than faking
-an Oxidation identity.
+HEAD is supported. A HEAD request to the update-check route skips the
+registry probe. Other methods on every path return 405 JSON and
+`Allow: GET, HEAD`. Unknown routes return 404. Invalid known parameters
+return 400 and unknown query parameters are ignored. Unit names are
+percent-decoded before validation. They must end in `.service`, contain
+at most 128 characters from `[A-Za-z0-9@._:-]`, and may contain neither
+`..` nor a leading dash or dot.
 
-**Security:** the server has no authentication and no TLS. It binds
-loopback by default — keep it there, forward it over SSH
-(`ssh -L 9091:127.0.0.1:9091 <host>`), or put it behind Cockpit / a
-reverse proxy that authenticates. Responses carry `no-store`,
-`nosniff`, and a restrictive CSP; host-supplied strings are escaped
-in HTML and JSON and inserted via `textContent` in JS.
+The std-only server handles up to 32 concurrent connections and returns
+503 JSON at capacity. Request lines are limited to 8 KiB and sockets use
+5-second timeouts. Local commands use fixed arguments, capped output,
+and a 3-second timeout. Missing, failing, or timed-out commands return
+HTTP 200 with `available: false` and an error. Host information comes
+from `/proc` and os-release, so the dashboard can identify the actual
+host on a development machine or container.
+
+### Security and systemd
+
+The dashboard has no authentication or TLS. Keep it on loopback and use
+SSH forwarding (`ssh -L 9091:127.0.0.1:9091 <host>`) or an authenticating
+reverse proxy for remote access. The server warns on a non-loopback
+bind. Responses use a restrictive CSP, `no-store`, `nosniff`, and
+`Referrer-Policy: no-referrer`.
+
+Journal entries can contain sensitive host and application data. Visibility
+depends on the server process user and groups. The packaged service uses
+`DynamicUser=yes`, allows local UNIX sockets for systemd probes, and
+keeps IP networking restricted to localhost. Its sandbox and privileges
+may prevent registry or bootc access: `IPAddressDeny=any` with
+`IPAddressAllow=localhost` blocks the update check's registry
+traffic until an operator deliberately relaxes it in a drop-in.
+Journal group access is disabled
+by default. An operator who has restricted dashboard access can opt in
+with a service drop-in:
+
+```ini
+[Service]
+SupplementaryGroups=systemd-journal
+```
+
+Mutations are disabled in the web UI. Use the privileged `oxctl` CLI to
+apply updates or rollbacks. A future privileged web path requires its
+own design and review.
 
 ## Tests
 
 ```sh
+cargo fmt -p oxidation-web
+cargo clippy -p oxidation-web --all-targets -- -D warnings
 cargo test -p oxidation-web
 ```
 
-Covers os-release parsing (quoting, junk lines), uptime
-parse/format, JSON escaping and shape, the two-tone/no-gradient
-render with hostname escaping, and pure routing (200/404/405,
-query strings). Smoke test by hand:
+The suite exercises the parsers, validation, route dispatch with fake
+probes, update-check caching, and escaped server-rendered output.
+
+Smoke test by hand:
 
 ```sh
 cargo run -p oxidation-web -- --bind 127.0.0.1:19091 &
-curl -s http://127.0.0.1:19091/api/status
 curl -s http://127.0.0.1:19091/healthz
+curl -s http://127.0.0.1:19091/api/status
+curl -s http://127.0.0.1:19091/api/health
+curl -s 'http://127.0.0.1:19091/api/services?state=failed'
+curl -s 'http://127.0.0.1:19091/api/logs?lines=5'
+curl -s http://127.0.0.1:19091/api/update
+curl -s -X POST http://127.0.0.1:19091/api/update   # 405, read-only
 curl -s http://127.0.0.1:19091/ | head
 ```
