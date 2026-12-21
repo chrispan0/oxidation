@@ -34,7 +34,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "The dashboard charts uptime, raw 1-minute load, total and available memory, SELinux enforcement, and the staged-reboot decision from `oxidation-agent` on `:9109/metrics`. Read the raw load against the host's core count."
+        "content": "The dashboard charts uptime, raw 1-, 5-, and 15-minute load averages, total and available memory, swap usage, process counts, SELinux enforcement, and the staged-reboot decision from `oxidation-agent` on `:9109/metrics`. Read the raw load against the host's core count."
       }
     },
     {
@@ -531,8 +531,8 @@
     {
       "id": 9,
       "type": "timeseries",
-      "title": "Load average (1m)",
-      "description": "Raw 1-minute load. Tune any alert threshold to the host core count.",
+      "title": "Load average (1m / 5m / 15m)",
+      "description": "Raw load averages over 1, 5, and 15 minutes. Compare with the host core count.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -546,7 +546,8 @@
       "fieldConfig": {
         "defaults": {
           "color": {
-            "mode": "palette-classic"
+            "mode": "fixed",
+            "fixedColor": "#2E8B7A"
           },
           "custom": {
             "axisBorderShow": false,
@@ -595,8 +596,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "load1"
+              "id": "byRegexp",
+              "options": "/^1m /"
             },
             "properties": [
               {
@@ -604,6 +605,31 @@
                 "value": {
                   "mode": "fixed",
                   "fixedColor": "#C75124"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^15m /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#C75124"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    4
+                  ]
                 }
               }
             ]
@@ -629,8 +655,26 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "oxidation_load1{job=\"oxidation-agent\",instance=~\"$instance\"}",
-          "legendFormat": "load1",
+          "legendFormat": "1m ({{instance}})",
           "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "oxidation_load5{job=\"oxidation-agent\",instance=~\"$instance\"}",
+          "legendFormat": "5m ({{instance}})",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "oxidation_load15{job=\"oxidation-agent\",instance=~\"$instance\"}",
+          "legendFormat": "15m ({{instance}})",
+          "refId": "C"
         }
       ]
     },
@@ -1072,6 +1116,213 @@
           },
           "expr": "oxidation_selinux_enforcing{job=\"oxidation-agent\",instance=~\"$instance\"}",
           "legendFormat": "SELinux enforcing",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Swap used (%)",
+      "description": "Percentage of configured swap in use. Hosts with zero total swap have no series.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#2E8B7A"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#2E8B7A",
+                "value": null
+              }
+            ]
+          },
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "100 * (1 - oxidation_swap_free_bytes{job=\"oxidation-agent\",instance=~\"$instance\"} / (oxidation_swap_total_bytes{job=\"oxidation-agent\",instance=~\"$instance\"} > 0))",
+          "legendFormat": "swap used ({{instance}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "Process counts",
+      "description": "Runnable and total kernel scheduling entities (processes and threads) from /proc/loadavg.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 33,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#2E8B7A"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "off"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#2E8B7A",
+                "value": null
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^total /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#C75124"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "oxidation_processes_running{job=\"oxidation-agent\",instance=~\"$instance\"}",
+          "legendFormat": "runnable ({{instance}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "oxidation_processes_total{job=\"oxidation-agent\",instance=~\"$instance\"}",
+          "legendFormat": "total ({{instance}})",
           "refId": "B"
         }
       ]

@@ -18,7 +18,7 @@ receive HTTP 404 for GET or HEAD.
 | File | Use |
 |---|---|
 | `prometheus/prometheus.yml` | Minimal Prometheus config: `oxidation-agent` scrape job + rule file. Merge into an existing config or run as-is. |
-| `prometheus/oxidation-agent.rules.yml` | Recording rule + alerts (agent down/absent, SELinux not enforcing, low available memory, high load, staged-reboot unhealthy/pending). |
+| `prometheus/oxidation-agent.rules.yml` | Recording rule + alerts (agent down/absent, SELinux not enforcing, low available memory, high swap usage, high load, staged-reboot unhealthy/pending). |
 | `grafana/oxidation-agent.json` | Importable Grafana dashboard (uid `oxidation-agent`), datasource + instance variables. |
 
 ## Metrics (source: `crates/oxidation-agent/src/main.rs`)
@@ -64,10 +64,12 @@ private network, SSH tunnel, or authenticated reverse proxy. Do not
 expose `:9109` to an untrusted network as-is. For several hosts, add a
 target per host and set the `host` label per target.
 
-Alert thresholds to tune per host: `OxidationLoadHigh` fires above a
-1-minute load of 4 sustained 15m, which suits a small VPS; set it near
-the core count on larger machines. Memory alerts use available/total
-ratios (10% warning, 5% critical), so they need no per-host sizing.
+`OxidationLoadHigh` and `OxidationLoad15High` warn when the 1-minute or
+15-minute load average, respectively, stays above 4 for 15 minutes. Tune
+the raw load threshold to the host core count and workload.
+`OxidationSwapUsageHigh` warns when more than 80% of configured swap
+stays in use for 10 minutes. Hosts with zero total swap are excluded.
+Memory alerts use available/total ratios (10% warning, 5% critical).
 
 ## Grafana
 
