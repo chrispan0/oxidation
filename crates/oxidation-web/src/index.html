@@ -159,6 +159,16 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 </div>
 </div>
 </section>
+<section class="panel wide" aria-labelledby="network-title">
+<h2 id="network-title">Network</h2>
+<div data-enhance hidden>
+<div class="controls"><button type="button" id="load-network">Load network</button>
+<span id="network-note" role="status"></span></div>
+<div id="network-region" class="table-wrap" tabindex="0" role="region" hidden aria-label="Network interfaces">
+<table><thead><tr><th scope="col">Interface</th><th scope="col">State</th><th scope="col">MAC</th><th scope="col">MTU</th><th scope="col">Speed (Mb/s)</th><th scope="col">RX bytes</th><th scope="col">TX bytes</th></tr></thead><tbody id="network-rows"></tbody></table>
+</div>
+</div>
+</section>
 </div>
 <footer>
 <p>@@mutations@@ Token auth applies when configured; TLS is terminated by a reverse proxy.</p>
@@ -171,6 +181,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 <a href="/api/update">Update status API</a>
 <a href="/api/deployments">Deployments API</a>
 <a href="/api/storage">Storage API</a>
+<a href="/api/net">Network API</a>
 <a href="/api/update/check">Update check API (contacts registry when needed)</a>
 <a href="/api/mutations">Mutation policy API</a>
 <a href="/healthz">Liveness</a>

@@ -3,7 +3,7 @@ use crate::mutations::{
     parse_mutation_body, Action, Executor, MutationConfig, SystemExecutor, MAX_BODY,
 };
 use crate::probes::*;
-use crate::{json_escape, status_json, ui, Mount};
+use crate::{json_escape, status_json, ui, Interface, Mount};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -130,6 +130,29 @@ fn storage_fields(mounts: Vec<Mount>) -> String {
         )
     }));
     format!(r#""mounts":{mounts}"#)
+}
+
+fn net_fields(interfaces: Vec<Interface>) -> String {
+    let interfaces = array(interfaces.iter().map(|interface| {
+        let counters = interface.counters.as_ref();
+        format!(
+            concat!(
+                r#"{{"name":{},"operstate":{},"mac_address":{},"mtu":{},"speed_mbps":{},"loopback":{},"#,
+                r#""rx_bytes":{},"rx_packets":{},"tx_bytes":{},"tx_packets":{}}}"#,
+            ),
+            quote(&interface.name),
+            optional_string(interface.operstate.as_deref()),
+            optional_string(interface.mac_address.as_deref()),
+            number(interface.mtu),
+            number(interface.speed_mbps),
+            interface.loopback,
+            number(counters.map(|c| c.rx_bytes)),
+            number(counters.map(|c| c.rx_packets)),
+            number(counters.map(|c| c.tx_bytes)),
+            number(counters.map(|c| c.tx_packets)),
+        )
+    }));
+    format!(r#""interfaces":{interfaces}"#)
 }
 
 fn update_json(update: Update) -> String {
@@ -306,6 +329,7 @@ pub fn route(method: &str, target: &str, probes: &dyn Probes) -> Response {
             format!("{{{fields}}}")
         }
         "/api/storage" => format!("{{{}}}", probe(probes.storage(), storage_fields)),
+        "/api/net" => format!("{{{}}}", probe(probes.net(), net_fields)),
         "/api/update/check" if method == "HEAD" => {
             return Response::json(
                 200,
@@ -1083,7 +1107,7 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Deployments, MountUsage, Status};
+    use crate::{Deployments, InterfaceCounters, MountUsage, Status};
     use std::cell::Cell;
 
     #[derive(Default)]
@@ -1092,6 +1116,7 @@ mod tests {
         checks: Cell<usize>,
         deployment_reads: Cell<usize>,
         storage_reads: Cell<usize>,
+        net_reads: Cell<usize>,
     }
 
     impl Probes for Fake {
@@ -1185,6 +1210,27 @@ mod tests {
                     usage: None,
                 },
             ])
+        }
+
+        fn net(&self) -> Probe<Vec<Interface>> {
+            self.net_reads.set(self.net_reads.get() + 1);
+            if self.offline {
+                return Err("Network status is unavailable.".into());
+            }
+            Ok(vec![Interface {
+                name: "<loop>\"".into(),
+                operstate: Some("unknown".into()),
+                mac_address: Some("00:00:00:00:00:00".into()),
+                mtu: Some(65536),
+                speed_mbps: None,
+                loopback: true,
+                counters: Some(InterfaceCounters {
+                    rx_bytes: 100,
+                    rx_packets: 1,
+                    tx_bytes: 100,
+                    tx_packets: 1,
+                }),
+            }])
         }
 
         fn update_check(&self) -> UpdateCheck {
@@ -1356,6 +1402,25 @@ mod tests {
     }
 
     #[test]
+    fn net_route_formats_interface_and_counters() {
+        let probes = Fake::default();
+        let page = route("GET", "/", &probes);
+        assert!(page.body.contains(r#"<h2 id="network-title">Network</h2>"#));
+        assert_eq!(probes.net_reads.get(), 0);
+        let response = route("GET", "/api/net", &probes);
+        assert_eq!(response.code, 200);
+        assert_eq!(response.content_type, "application/json");
+        assert_eq!(
+            response.body,
+            concat!(
+                r#"{"available":true,"interfaces":[{"name":"<loop>\"","operstate":"unknown","mac_address":"00:00:00:00:00:00","#,
+                r#""mtu":65536,"speed_mbps":null,"loopback":true,"rx_bytes":100,"rx_packets":1,"tx_bytes":100,"tx_packets":1}]}"#,
+            )
+        );
+        assert_eq!(probes.net_reads.get(), 1);
+    }
+
+    #[test]
     fn unavailable_probes_degrade_and_html_still_renders() {
         let probes = Fake {
             offline: true,
@@ -1369,6 +1434,7 @@ mod tests {
             "/api/update/check",
             "/api/deployments",
             "/api/storage",
+            "/api/net",
         ] {
             let response = route("GET", target, &probes);
             assert_eq!(response.code, 200);
@@ -1420,6 +1486,7 @@ mod tests {
             "/api/update/check",
             "/api/deployments",
             "/api/storage",
+            "/api/net",
             "/healthz",
             "/unknown",
         ] {
@@ -1463,6 +1530,7 @@ mod tests {
             "/api/services",
             "/api/deployments",
             "/api/storage",
+            "/api/net",
             "/unknown",
         ] {
             let (response, failed) = dispatch(&head("GET", target, &[]), &probes, &config);
@@ -1483,17 +1551,24 @@ mod tests {
         let auth = [("Authorization", "Bearer 0123456789abcdef0123456789abcdef")];
         assert_eq!(probes.deployment_reads.get(), 0);
         assert_eq!(probes.storage_reads.get(), 0);
-        for target in ["/api/status", "/api/deployments", "/api/storage"] {
+        assert_eq!(probes.net_reads.get(), 0);
+        for target in [
+            "/api/status",
+            "/api/deployments",
+            "/api/storage",
+            "/api/net",
+        ] {
             let (response, _) = dispatch(&head("GET", target, &auth), &probes, &config);
             assert_eq!(response.code, 200);
         }
         assert_eq!(probes.deployment_reads.get(), 1);
         assert_eq!(probes.storage_reads.get(), 1);
-        for target in ["/api/status", "/api/storage"] {
+        for target in ["/api/status", "/api/storage", "/api/net"] {
             let (response, _) = dispatch(&head("POST", target, &auth), &probes, &config);
             assert_eq!(response.code, 405);
         }
         assert_eq!(probes.storage_reads.get(), 1);
+        assert_eq!(probes.net_reads.get(), 1);
         // Wrong token: 401, and the token value never appears in output.
         let wrong = [("Authorization", "Bearer wrong-token-value-123456")];
         let (response, failed) = dispatch(&head("GET", "/api/status", &wrong), &probes, &config);
