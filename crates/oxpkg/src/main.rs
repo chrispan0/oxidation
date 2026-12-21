@@ -8,6 +8,7 @@
 //! not reimplement dnf's solver (see docs/decisions.md).
 
 mod deployment;
+mod history;
 mod reboot_window;
 
 use std::path::Path;
@@ -150,7 +151,7 @@ fn check_pkgs(pkgs: &[String]) -> Result<(), String> {
 
 const USAGE: &str = "\
 oxpkg - RPM-compatible package CLI and bootc deployment manager
-oxpkg <list|search|info|query|provides|requires|verify|status|install|remove|upgrade|update|rollback|reboot-window>
+oxpkg <list|search|info|history|query|provides|requires|verify|status|install|remove|upgrade|update|rollback|reboot-window>
 
 USAGE:
   oxpkg status                     host and bootc deployment state
@@ -162,6 +163,7 @@ USAGE:
         deployment changes preview by default; --apply requires root
   oxpkg search <term> [--refresh]   dnf search (cache-only unless --refresh)
   oxpkg info <pkg> [--refresh]      rpm -qi if installed, else dnf info
+  oxpkg history <pkg> [--json]      install times of installed versions (rpm -q)
   oxpkg list [pattern]              installed packages (rpm -qa)
   oxpkg query <pkg>                 rpm -q (is it installed, which version)
   oxpkg provides <pkg>              rpm --provides / dnf repoquery fallback
@@ -178,7 +180,7 @@ fn run(args: &[String]) -> (String, u8) {
     let rest: Vec<String> = args
         .iter()
         .skip(1)
-        .filter(|a| !matches!(a.as_str(), "--refresh" | "--allow-mutable-host"))
+        .filter(|a| !matches!(a.as_str(), "--refresh" | "--allow-mutable-host" | "--json"))
         .cloned()
         .collect();
     let host = Host::probe();
@@ -241,6 +243,7 @@ fn run(args: &[String]) -> (String, u8) {
             }
             (out, code)
         }
+        Some("history") => history::run(&rest, args.iter().any(|a| a == "--json")),
         Some("list") => {
             let pattern = rest.first().map(String::as_str).unwrap_or("");
             if pattern.starts_with('-') {
