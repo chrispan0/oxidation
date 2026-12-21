@@ -66,7 +66,7 @@ else
   done
 fi
 check "agent --once"       "oxidation_load5"        "$bin_dir/oxidation-agent" --once
-check "init --check"       "oxidation-init:"       "$bin_dir/oxidation-init" --check
+check "init --check"        "oxidation-init supervisor prototype"       "$bin_dir/oxidation-init" --check
 check "installer --check"  "installer check"        "$bin_dir/oxidation-installer" --check
 check "installer --dry-run" "bootc install"         "$bin_dir/oxidation-installer" --dry-run
 
