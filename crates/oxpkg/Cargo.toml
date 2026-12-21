@@ -5,6 +5,7 @@ edition.workspace=true
 license.workspace=true
 description="RPM-compatible package CLI: read-only dnf/rpm wrapper, immutable-rootfs refusal"
 [dependencies]
+oxidation-update={path="../oxidation-update"}
 
 [lints]
 workspace = true

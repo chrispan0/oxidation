@@ -8,6 +8,7 @@
 //! not reimplement dnf's solver (see docs/decisions.md).
 
 mod deployment;
+mod reboot_window;
 
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -149,12 +150,15 @@ fn check_pkgs(pkgs: &[String]) -> Result<(), String> {
 
 const USAGE: &str = "\
 oxpkg - RPM-compatible package CLI and bootc deployment manager
-oxpkg <list|search|info|query|provides|requires|verify|status|install|remove|upgrade|update|rollback>
+oxpkg <list|search|info|query|provides|requires|verify|status|install|remove|upgrade|update|rollback|reboot-window>
 
 USAGE:
   oxpkg status                     host and bootc deployment state
   oxpkg update [--dry-run|--apply] [--reboot] [--force]
   oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
+  oxpkg reboot-window [--config PATH] [--dry-run|--apply]
+        staged-reboot window policy; preview by default, auto_reboot
+        defaults false in /etc/oxidation/update.conf
         deployment changes preview by default; --apply requires root
   oxpkg search <term> [--refresh]   dnf search (cache-only unless --refresh)
   oxpkg info <pkg> [--refresh]      rpm -qi if installed, else dnf info
@@ -185,6 +189,7 @@ fn run(args: &[String]) -> (String, u8) {
     match args.first().map(String::as_str) {
         Some("update") => deployment::run(deployment::Action::Update, &args[1..]),
         Some("rollback") => deployment::run(deployment::Action::Rollback, &args[1..]),
+        Some("reboot-window") => reboot_window::run(&args[1..]),
         Some("status") => {
             let mut status = format!(
                 "immutable rootfs: {}\nostree-booted:    {}\n/usr read-only:   {}\nbootc:            {}\nrpm-ostree:       {}\nrpm:              {}\ndnf:              {}",

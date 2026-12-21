@@ -304,7 +304,7 @@ fn apply(
     Ok(())
 }
 
-fn is_root() -> bool {
+pub(crate) fn is_root() -> bool {
     fs::read_to_string("/proc/self/status").is_ok_and(|text| {
         text.lines()
             .find_map(|line| line.strip_prefix("Uid:"))

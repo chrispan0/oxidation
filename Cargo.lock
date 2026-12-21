@@ -580,6 +580,9 @@ version = "0.1.0"
 [[package]]
 name = "oxidation-agent"
 version = "0.1.0"
+dependencies = [
+ "oxidation-update",
+]
 
 [[package]]
 name = "oxidation-firstboot"
@@ -611,6 +614,9 @@ version = "0.1.0"
 [[package]]
 name = "oxpkg"
 version = "0.1.0"
+dependencies = [
+ "oxidation-update",
+]
 
 [[package]]
 name = "pageant"
