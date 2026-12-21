@@ -76,6 +76,16 @@ See [docs/build.md](docs/build.md) and
   [Decisions](docs/decisions.md)
 - [Brand kit](brand/BRAND.md) · [Brand exports](brand/README.md) ·
   [Static site source](docs/site/index.html)
+- [Roadmap issues](docs/roadmap-issues.md) — prioritised, issue-ready work
+  with acceptance criteria
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, worktree and signed-commit
+conventions, model-offload attribution, tests, brand rules, and the
+honest-claims rule. Participation follows the
+[Code of Conduct](CODE_OF_CONDUCT.md); security reports go through
+[SECURITY.md](SECURITY.md).
 
 ## Brand
 
