@@ -92,13 +92,22 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
               /var/cache/* /var/log/* /var/lib/dnf /var/lib/selinux \
               /var/lib/plymouth /var/spool/plymouth
 
-# Identity: keep Alma repos/compat, present as Oxidation
+# Identity: EL10 repos/compat underneath, Oxidation branding on every
+# user-visible surface (os-release drives Cockpit branding selection via
+# ID=oxidation -> /usr/share/cockpit/branding/oxidation). Vendor fields
+# naming the upstream base are deleted, not rewritten.
 RUN sed -i \
       -e 's/^NAME=.*/NAME="Oxidation OS"/' \
-      -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 0.1 (AlmaLinux 10 base)"/' \
+      -e 's/^VERSION=.*/VERSION="0.1"/' \
+      -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 0.1"/' \
       -e 's/^ID=.*/ID="oxidation"/' \
       -e 's/^ID_LIKE=.*/ID_LIKE="rhel centos fedora"/' \
+      -e 's|^HOME_URL=.*|HOME_URL="https://github.com/chrispan0/oxidation"|' \
+      -e '/^LOGO=/d; /^CPE_NAME=/d; /^DOCUMENTATION_URL=/d; /^SUPPORT_URL=/d' \
+      -e '/^BUG_REPORT_URL=/d; /^VENDOR_NAME=/d; /^VENDOR_URL=/d' \
+      -e '/^ALMALINUX_/d; /^REDHAT_SUPPORT_/d' \
       /usr/lib/os-release \
+    && echo 'LOGO="oxidation"' >> /usr/lib/os-release \
     && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket \
     && systemctl set-default multi-user.target
 
