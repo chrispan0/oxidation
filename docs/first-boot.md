@@ -122,3 +122,8 @@ printed commands, creates users, or changes the live system.
 `--no-auto-updates` omits writing the timer and service. If a previous
 run staged or enabled them, review the printed disable command and
 manage the existing unit files on the target.
+
+`oxidation-firstboot --status --root DIR --json` prints the same
+allowlisted status fields as one JSON object (null when absent), with the
+same exit codes as text status. `--json` without `--status` is a usage
+error.
