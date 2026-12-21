@@ -9,10 +9,11 @@
 
 mod deployment;
 mod history;
+mod package_query;
 mod reboot_window;
 
 use std::path::Path;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, Output};
 
 fn which(prog: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
@@ -123,18 +124,26 @@ fn passthrough(prog: &str, args: &[&str]) -> (String, u8) {
 
 /// Capture output (for fallbacks / decisions).
 fn capture(prog: &str, args: &[&str]) -> Option<(bool, String)> {
+    let out = capture_output(prog, args, false)?;
+    Some((out.status.success(), output_text(&out)))
+}
+
+fn capture_output(prog: &str, args: &[&str], c_locale: bool) -> Option<Output> {
     which(prog)?;
-    let out = Command::new(prog)
-        .args(args)
-        .stderr(Stdio::piped())
-        .output()
-        .ok()?;
+    let mut command = Command::new(prog);
+    if c_locale {
+        command.env("LC_ALL", "C");
+    }
+    command.args(args).output().ok()
+}
+
+fn output_text(out: &Output) -> String {
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);
     if !err.trim().is_empty() {
         text.push_str(&err);
     }
-    Some((out.status.success(), text.trim().to_string()))
+    text.trim().to_string()
 }
 
 fn check_pkgs(pkgs: &[String]) -> Result<(), String> {
@@ -162,9 +171,9 @@ USAGE:
         defaults false in /etc/oxidation/update.conf
         deployment changes preview by default; --apply requires root
   oxpkg search <term> [--refresh]   dnf search (cache-only unless --refresh)
-  oxpkg info <pkg> [--refresh]      rpm -qi if installed, else dnf info
+  oxpkg info <pkg> [--refresh] [--json]  rpm -qi if installed, else dnf info
   oxpkg history <pkg> [--json]      install times of installed versions (rpm -q)
-  oxpkg list [pattern]              installed packages (rpm -qa)
+  oxpkg list [pattern] [--json]     installed packages (rpm -qa)
   oxpkg query <pkg>                 rpm -q (is it installed, which version)
   oxpkg provides <pkg>              rpm --provides / dnf repoquery fallback
   oxpkg requires <pkg>              rpm --requires / dnf repoquery fallback
@@ -175,6 +184,7 @@ USAGE:
 See docs/oxctl.md (oxpkg section).";
 
 fn run(args: &[String]) -> (String, u8) {
+    let json = args.iter().any(|a| a == "--json");
     let refresh = args.iter().any(|a| a == "--refresh");
     let allow_mutable = args.iter().any(|a| a == "--allow-mutable-host");
     let rest: Vec<String> = args
@@ -230,12 +240,27 @@ fn run(args: &[String]) -> (String, u8) {
             }
             let pkg = &rest[0];
             // Installed? rpm -qi is authoritative and fully offline.
-            if let Some((true, text)) = capture("rpm", &["-qi", pkg]) {
-                return (text, 0);
+            if let Some(out) = capture_output("rpm", &["-qi", pkg], json) {
+                if out.status.success() {
+                    if json {
+                        let fields =
+                            package_query::parse_info(&String::from_utf8_lossy(&out.stdout));
+                        if fields.is_empty() {
+                            return (format!("oxpkg info: no parseable rpm output for {pkg}"), 1);
+                        }
+                        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                        return (package_query::info_json(&fields), 0);
+                    }
+                    return (output_text(&out), 0);
+                }
             }
             let mut a = dnf_ro.clone();
             a.extend(["info", pkg.as_str()]);
-            let (out, code) = passthrough("dnf", &a);
+            let (out, code) = if json {
+                package_query::dnf_info_json(&a)
+            } else {
+                passthrough("dnf", &a)
+            };
             if code != 0 && !refresh {
                 eprintln!(
                     "hint: not installed and cache-only dnf info failed; retry with --refresh"
@@ -243,33 +268,25 @@ fn run(args: &[String]) -> (String, u8) {
             }
             (out, code)
         }
-        Some("history") => history::run(&rest, args.iter().any(|a| a == "--json")),
+        Some("history") => history::run(&rest, json),
         Some("list") => {
             let pattern = rest.first().map(String::as_str).unwrap_or("");
             if pattern.starts_with('-') {
-                return ("usage: oxpkg list [pattern]".into(), 2);
+                return ("usage: oxpkg list [pattern] [--json]".into(), 2);
             }
-            match capture(
+            match capture_output(
                 "rpm",
-                &["-qa", "--qf", "%{NAME} %{VERSION}-%{RELEASE}.%{ARCH}\n"],
+                &["-qa", "--qf", package_query::LIST_QUERYFORMAT],
+                false,
             ) {
-                Some((true, text)) => {
-                    let mut lines: Vec<&str> = text
-                        .lines()
-                        .filter(|l| {
-                            pattern.is_empty()
-                                || l.to_ascii_lowercase()
-                                    .contains(&pattern.to_ascii_lowercase())
-                        })
-                        .collect();
-                    lines.sort_unstable();
-                    if lines.is_empty() {
-                        (format!("no installed packages match {pattern:?}"), 1)
-                    } else {
-                        (format!("{}\n({} packages installed; no packages layered by oxpkg - packages live in the image)", lines.join("\n"), lines.len()), 0)
-                    }
+                Some(out) if out.status.success() => {
+                    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                    package_query::list_output(&String::from_utf8_lossy(&out.stdout), pattern, json)
                 }
-                Some((false, t)) => (format!("oxpkg list: rpm -qa failed: {t}"), 1),
+                Some(out) => (
+                    format!("oxpkg list: rpm -qa failed: {}", output_text(&out)),
+                    1,
+                ),
                 None => ("oxpkg list: rpm not found on this host".into(), 1),
             }
         }

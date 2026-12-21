@@ -129,3 +129,20 @@ with `rpmkeys --checksig`. COPR signs hosted RPMs with its project key.
 Confirm the expected key fingerprint when DNF prompts for trust and
 keep package signature checking enabled. Verify any signed Git tag
 separately when preparing the source archive. [RPM signing manual](https://rpm.org/docs/6.0.x/man/rpmsign.1) · [COPR documentation](https://docs.copr.fedorainfracloud.org/)
+
+## Package queries as JSON
+
+- `oxpkg list [pattern] --json` prints an array with one object per installed
+  RPM instance. Each object has `name`, `version`, `release`, and `arch` fields.
+  The pattern matches the same case-insensitive substring as in the text
+  listing. An empty result prints `[]` and exits successfully.
+- `oxpkg info <pkg> --json` prints an object from the first record returned by
+  `rpm -qi`. It includes fields RPM supplies, such as `name`, `version`,
+  `release`, `arch`, `summary`, `license`, and `description`. Field names use
+  lowercase with underscores in place of spaces, and values are strings or
+  `null` for empty or `(none)` values. The list uses the same value convention.
+- When the RPM lookup fails, `info --json` still falls back to `dnf info` in
+  cache-only mode unless `--refresh` is supplied. On success the output is an
+  object with `source` set to `"dnf"` and DNF's stdout in the `output` string.
+  On failure the command retains DNF's exit status and prints diagnostics to
+  stderr. As with `oxpkg history <pkg> --json`, errors are plain text.
