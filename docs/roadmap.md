@@ -8,6 +8,10 @@ starting point is staging/pre-alpha: the bootc image builds, the qcow2 and
 QEMU boot test are still blocked, and there is no public release yet
 (decisions #16: wait until ready).
 
+The production phases between here and beta, with current blockers,
+are tracked in [beta-readiness.md](beta-readiness.md); support
+expectations are in [SUPPORT.md](../SUPPORT.md).
+
 Audience (decisions #17): enterprise is the ideal the design aims at;
 homelab, VPS, and student users are who will actually run early releases,
 so size, docs, and defaults are judged against them first.

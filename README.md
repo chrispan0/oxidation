@@ -87,6 +87,8 @@ See [docs/build.md](docs/build.md) and
   [First boot](docs/first-boot.md) · [Init parity](docs/init-parity.md)
 - [Roadmap issues](docs/roadmap-issues.md) — prioritised, issue-ready work
   with acceptance criteria
+- [Beta readiness](docs/beta-readiness.md) — production-phase checklist
+  and current blockers · [Support](SUPPORT.md) — where questions go
 
 ## Contributing
 
