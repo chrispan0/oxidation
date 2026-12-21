@@ -89,6 +89,10 @@ See [docs/build.md](docs/build.md) and
   with acceptance criteria
 - [Beta readiness](docs/beta-readiness.md) — production-phase checklist
   and current blockers · [Support](SUPPORT.md) — where questions go
+- [Teaser copy](docs/marketing/teaser-copy.md) ·
+  [Asset checklist](docs/marketing/asset-checklist.md) ·
+  [Launch gates](docs/marketing/launch-gates.md) — advertising prep,
+  honest claims only, no launch until the gates pass
 
 ## Contributing
 
