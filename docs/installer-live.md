@@ -61,3 +61,13 @@ this development environment because it requires rootful Podman and sudo
 access. Today's build script produces an Anaconda installer ISO. The
 live-session GUI boot path described above requires a separate live
 environment.
+
+## Check ISO readiness without building
+
+`scripts/iso-readiness-check.sh` is a dry check (no sudo, network, or
+Podman): installer GUI/Kickstart assets present, the Containerfile
+copies them to the paths the Rust build embeds, the live GUI unit
+wiring passes `scripts/live-gui-check.sh`, and `build-iso.sh --dry-run`
+renders an Anaconda ISO command with and without a rendered Kickstart.
+Passing it does not prove the ISO boots; that still needs a rootful
+build and a boot test.
