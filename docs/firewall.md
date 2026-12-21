@@ -11,6 +11,7 @@ uses the host's `firewall-cmd` and inherits firewalld's authorization rules.
 |---|---|
 | `oxidation-fw status [--zone <zone>]` | Show daemon state, the default zone, and active zones. With `--zone`, show that zone's details instead of the active zones. |
 | `oxidation-fw list [--zone <zone>] [--permanent]` | Print the zone's `--list-all` output verbatim. |
+| `oxidation-fw export [--zone <zone>] [--permanent]` | Print a portable text export of the zone's services and ports. |
 | `oxidation-fw check [--zone <zone>]` | Compare runtime and permanent services and ports and flag risky openings. |
 | `oxidation-fw add-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]` | Preview or add a port or port range. |
 | `oxidation-fw remove-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]` | Preview or remove a port or port range. |
@@ -20,9 +21,34 @@ uses the host's `firewall-cmd` and inherits firewalld's authorization rules.
 | `oxidation-fw --version` | Show the wrapper version. |
 
 `--zone=<zone>` is also accepted. For `list` and mutations, omitting the
-zone uses firewalld's default zone. `status` and `list` are read-only and
+zone uses firewalld's default zone. `status`, `list`, and `export` are read-only and
 reject `--apply`. `status` stops at the first failed query and preserves
 the output from the queries it ran.
+
+## Export services and ports
+
+Run `oxidation-fw export --zone public` to read the runtime configuration
+with `firewall-cmd --list-all`. Pass `--permanent` to read the saved
+configuration. With no `--zone`, the command resolves and queries firewalld's
+default zone.
+
+```text
+# zone: public
+# scope: runtime
+service https
+service ssh
+port 443/tcp
+port 8000-8010/udp
+```
+
+The export includes the two headers, followed by service names and explicit
+port entries. Each group is sorted lexicographically and deduplicated. Port
+ranges stay as individual entries and use the same normalization as CLI
+arguments. An empty zone produces just the headers. A failed query or
+unreadable listing exits with code 1 and leaves stdout empty.
+
+The library's `parse_export` function reads this format and reports malformed
+lines by their 1-based line numbers. The CLI provides export only.
 
 ## Check for configuration drift
 

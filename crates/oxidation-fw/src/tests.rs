@@ -145,6 +145,71 @@ fn list_constructs_argv_and_preserves_output_bytes() {
 }
 
 #[test]
+fn export_uses_list_all_and_prints_sorted_unique_entries() {
+    let listing = b"edge\n  services: ssh http ssh\n  ports: 80/tcp 443/tcp 080/TCP 8000-8010/udp\n  source-ports: 53/udp\n";
+    let runner = FakeRunner::with_replies([reply(0, listing, b"warning\n")]);
+    let result = cli(&runner, &["export", "--zone", "edge", "--permanent"]);
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.stderr, b"warning\n");
+    assert_eq!(
+        result.stdout,
+        b"# zone: edge\n# scope: permanent\nservice http\nservice ssh\nport 443/tcp\nport 80/tcp\nport 8000-8010/udp\n"
+    );
+    let export = parse_export(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+    assert_eq!(export.zone, "edge");
+    assert!(export.permanent);
+    assert_eq!(
+        *runner.calls.borrow(),
+        [["--permanent", "--zone=edge", "--list-all"]]
+    );
+}
+
+#[test]
+fn export_resolves_default_zone_and_handles_empty_listings() {
+    let runner = FakeRunner::with_replies([
+        reply(0, b"public\n", b""),
+        reply(0, b"public (active)\n  services:\n  ports:\n", b""),
+    ]);
+    let result = cli(&runner, &["export"]);
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.stdout, b"# zone: public\n# scope: runtime\n");
+    let export = parse_export(std::str::from_utf8(&result.stdout).unwrap()).unwrap();
+    assert!(!export.permanent);
+    assert!(export.services.is_empty());
+    assert!(export.ports.is_empty());
+    assert_eq!(
+        *runner.calls.borrow(),
+        [
+            vec!["--get-default-zone"],
+            vec!["--zone=public", "--list-all"]
+        ]
+    );
+}
+
+#[test]
+fn export_failures_leave_stdout_empty() {
+    for (response, detail) in [
+        (reply(13, b"query failed\n", b""), "query failed"),
+        (
+            reply(0, b"public\n  services:\n", b""),
+            "missing ports field",
+        ),
+        (
+            reply(0, b"public\n  services:\n  ports: 0/tcp\n", b""),
+            "invalid port",
+        ),
+        (reply(0, b"\xff", b""), "invalid UTF-8"),
+    ] {
+        let runner = FakeRunner::with_replies([response]);
+        let result = cli(&runner, &["export", "--zone=public"]);
+        assert_eq!(result.exit_code, 1);
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr).unwrap().contains(detail));
+        assert_eq!(*runner.calls.borrow(), [["--zone=public", "--list-all"]]);
+    }
+}
+
+#[test]
 fn status_queries_state_default_zone_and_active_zones_or_named_zone() {
     for (args, expected_last) in [
         (vec!["status"], vec!["--get-active-zones"]),
@@ -415,6 +480,9 @@ fn malformed_usage_never_calls_runner() {
         &[][..],
         &["bogus"],
         &["list", "--apply"],
+        &["export", "--apply"],
+        &["export", "--zone"],
+        &["export", "--permanent", "--permanent"],
         &["status", "--apply"],
         &["status", "--permanent"],
         &["check", "--apply"],

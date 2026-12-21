@@ -3,11 +3,16 @@ use std::io::ErrorKind;
 use std::process::Command;
 
 mod check;
+mod export;
+mod listing;
+
+pub use export::{parse_export, ZoneExport};
 
 const USAGE: &str = "\
 Usage:
   oxidation-fw status [--zone <zone>]
   oxidation-fw list [--zone <zone>] [--permanent]
+  oxidation-fw export [--zone <zone>] [--permanent]
   oxidation-fw check [--zone <zone>]
   oxidation-fw add-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]
   oxidation-fw remove-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]
@@ -30,6 +35,7 @@ enum Operation {
     Version,
     Status,
     List,
+    Export,
     Check,
     Change { option: &'static str, value: String },
 }
@@ -153,6 +159,7 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
         "--version" => Operation::Version,
         "status" => Operation::Status,
         "list" => Operation::List,
+        "export" => Operation::Export,
         "check" => Operation::Check,
         "add-port" | "remove-port" => {
             let spec = args.next().ok_or("missing port specification")?;
@@ -194,6 +201,7 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
                     action.operation,
                     Operation::Status
                         | Operation::List
+                        | Operation::Export
                         | Operation::Check
                         | Operation::Change { .. }
                 ) =>
@@ -208,7 +216,10 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
             }
             "--permanent"
                 if value.is_none()
-                    && matches!(action.operation, Operation::List | Operation::Change { .. }) =>
+                    && matches!(
+                        action.operation,
+                        Operation::List | Operation::Export | Operation::Change { .. }
+                    ) =>
             {
                 if action.permanent {
                     return Err("--permanent may only be specified once".to_owned());
@@ -306,6 +317,7 @@ pub fn execute(action: Action, runner: &impl Runner) -> CliOutput {
             args.push("--list-all".to_owned());
             capture(runner, &args, &mut result);
         }
+        Operation::Export => return export::run(action.zone, action.permanent, runner),
         Operation::Check => return check::run(action.zone, runner),
         Operation::Change { option, value } => {
             args.push(format!("{option}={value}"));
