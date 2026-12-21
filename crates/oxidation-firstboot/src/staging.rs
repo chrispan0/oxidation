@@ -1,5 +1,6 @@
 use super::{
     key_identity, valid_username, Config, FIREWALL_PLAN, LOCALE_CONF, SERVICE, STAMP, TIMER,
+    VCONSOLE_CONF,
 };
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -15,7 +16,7 @@ pub(super) fn apply(root: &Path, config: &Config) -> Result<Vec<String>, String>
         return Err("unsafe staging username".into());
     }
     let authorized_keys = format!("home/{}/.ssh/authorized_keys", config.username);
-    let summary = format!(
+    let mut summary = format!(
         "hostname = {:?}\ntimezone = {:?}\nlocale = {:?}\nusername = {:?}\nssh_key_count = {}\n\
          firewall_services = {:?}\nauto_updates = {}\n",
         config.hostname,
@@ -37,6 +38,12 @@ pub(super) fn apply(root: &Path, config: &Config) -> Result<Vec<String>, String>
             format!("LANG={}\n", config.locale),
             0o644,
         ),
+    ];
+    if let Some(keymap) = &config.keymap {
+        files.push((VCONSOLE_CONF.into(), format!("KEYMAP={keymap}\n"), 0o644));
+        summary += &format!("keymap = {keymap:?}\n");
+    }
+    files.extend([
         ("etc/oxidation/firstboot.toml".into(), summary, 0o644),
         (authorized_keys.clone(), String::new(), 0o600),
         (
@@ -45,7 +52,7 @@ pub(super) fn apply(root: &Path, config: &Config) -> Result<Vec<String>, String>
             0o644,
         ),
         (FIREWALL_PLAN.into(), config.firewall(), 0o644),
-    ];
+    ]);
     if config.auto_updates {
         files.extend([
             (
