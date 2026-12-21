@@ -2,6 +2,14 @@
 
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RestartPolicy {
+    No,
+    #[default]
+    OnFailure,
+    Always,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSpec {
     pub name: String,
@@ -10,10 +18,28 @@ pub struct ServiceSpec {
     pub requires: Vec<String>,
     pub wants: Vec<String>,
     pub session: bool,
+    pub restart: RestartPolicy,
     pub watchdog: Option<Duration>,
     pub socket: Option<PathBuf>,
     /// `LISTEN_FDNAMES` name for the activation socket (`fdname=`).
     pub socket_name: Option<String>,
+}
+
+impl ServiceSpec {
+    pub(crate) fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            argv: Vec::new(),
+            after: Vec::new(),
+            requires: Vec::new(),
+            wants: Vec::new(),
+            session: false,
+            restart: RestartPolicy::default(),
+            watchdog: None,
+            socket: None,
+            socket_name: None,
+        }
+    }
 }
 
 pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
@@ -41,17 +67,10 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
         if !names.insert(name) {
             return Err(format!("duplicate service name {name:?}"));
         }
-        let mut service = ServiceSpec {
-            name: name.into(),
-            argv: command.split_whitespace().map(str::to_owned).collect(),
-            after: Vec::new(),
-            requires: Vec::new(),
-            wants: Vec::new(),
-            session: false,
-            watchdog: None,
-            socket: None,
-            socket_name: None,
-        };
+        let mut service = ServiceSpec::new(name);
+        service.argv = command.split_whitespace().map(str::to_owned).collect();
+        // The environment format has always retried even after a clean exit.
+        service.restart = RestartPolicy::Always;
         if service.argv.is_empty() {
             return Err(format!("service {name:?} has empty argv"));
         }
