@@ -42,12 +42,19 @@ tests/rechunk-image.sh
 tests/secure-boot-qemu-test-check.sh
 ```
 
-`tests/smoke.sh` only runs safe, read-only probes (`oxctl status`,
-`oxpkg list`/`verify`, `oxidation-agent --once`,
-`oxidation-init --check`, `oxidation-installer --check`/`--dry-run`)
-and checks each exits 0 with expected output. Unit tests currently
-number zero in the stub crates; add them beside the code they cover so
-`cargo test` starts meaning something.
+`tests/smoke.sh` checks host status, package probes, fish completions,
+the agent's `oxidation_load5` metric, init and installer checks, and the
+installer dry run. It parses the JSON output from `oxctl disk`, `net`,
+`user`, and `metrics` with Python 3 and reports a skip if Python 3 is
+unavailable. It accepts the expected package-probe fallback on hosts
+without RPM packages and checks for a firewall export header or the
+expected diagnostic when `firewall-cmd` or firewalld is unavailable.
+
+The smoke script also creates a small backup snapshot with `--apply`
+and checks that comparing it with itself exits 0. It checks that
+`oxidation-init --check-timers` accepts a valid timer and rejects an
+invalid one. The only files the script creates are in a temporary
+directory it removes on exit.
 
 ## 2. Bootc image (CI: `.github/workflows/image.yml`)
 
