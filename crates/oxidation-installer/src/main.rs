@@ -755,20 +755,18 @@ fn prompt<R: BufRead, W: Write>(
     label: &str,
     default: &str,
 ) -> Option<String> {
-    loop {
-        if default.is_empty() {
-            let _ = write!(out, "{label}: ");
-        } else {
-            let _ = write!(out, "{label} [{default}]: ");
-        }
-        let _ = out.flush();
-        let mut line = String::new();
-        if input.read_line(&mut line).unwrap_or(0) == 0 {
-            return None; // EOF: caller takes the default, never hangs
-        }
-        let v = line.trim().to_string();
-        return Some(if v.is_empty() { default.to_string() } else { v });
+    if default.is_empty() {
+        let _ = write!(out, "{label}: ");
+    } else {
+        let _ = write!(out, "{label} [{default}]: ");
     }
+    let _ = out.flush();
+    let mut line = String::new();
+    if input.read_line(&mut line).unwrap_or(0) == 0 {
+        return None; // EOF: caller takes the default, never hangs
+    }
+    let v = line.trim().to_string();
+    Some(if v.is_empty() { default.to_string() } else { v })
 }
 
 fn prompt_until<R: BufRead, W: Write>(
@@ -1074,9 +1072,11 @@ mod tests {
         assert!(valid_cidr("192.0.2.10/24"));
         assert!(!valid_cidr("192.0.2.10/33"));
         assert!(!valid_cidr("192.0.2.10"));
-        let mut a = Answers::default();
-        a.disk = "/dev/vda1".into(); // partition, not whole disk
-        a.image = "oxidation".into(); // unpinned
+        let a = Answers {
+            disk: "/dev/vda1".into(),  // partition, not whole disk
+            image: "oxidation".into(), // unpinned
+            ..Default::default()
+        };
         let errs = validate(&a);
         assert!(errs.iter().any(|e| e.contains("whole-disk")), "{errs:?}");
         assert!(errs.iter().any(|e| e.contains("pin a tag")), "{errs:?}");

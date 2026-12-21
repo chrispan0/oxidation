@@ -119,9 +119,7 @@ fn passthrough(prog: &str, args: &[&str]) -> (String, u8) {
 
 /// Capture output (for fallbacks / decisions).
 fn capture(prog: &str, args: &[&str]) -> Option<(bool, String)> {
-    if which(prog).is_none() {
-        return None;
-    }
+    which(prog)?;
     let out = Command::new(prog)
         .args(args)
         .stderr(Stdio::piped())
