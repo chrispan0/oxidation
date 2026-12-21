@@ -195,14 +195,14 @@ fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
 fn strip_comment(line: &str) -> &str {
     // '#' starts a comment only outside a quoted string.
     let mut in_str = false;
-    let mut prev = '\0';
+    let mut escaped = false;
     for (i, c) in line.char_indices() {
         match c {
-            '"' if prev != '\\' => in_str = !in_str,
+            '"' if !escaped => in_str = !in_str,
             '#' if !in_str => return &line[..i],
             _ => {}
         }
-        prev = c;
+        escaped = in_str && c == '\\' && !escaped;
     }
     line
 }
@@ -239,17 +239,17 @@ fn parse_value(v: &str, line_no: usize) -> Result<Value, String> {
 /// Split on commas that are outside quotes.
 fn split_array(s: &str) -> Vec<&str> {
     let mut parts = Vec::new();
-    let (mut in_str, mut start, mut prev) = (false, 0, '\0');
+    let (mut in_str, mut start, mut escaped) = (false, 0, false);
     for (i, c) in s.char_indices() {
         match c {
-            '"' if prev != '\\' => in_str = !in_str,
+            '"' if !escaped => in_str = !in_str,
             ',' if !in_str => {
                 parts.push(&s[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
-        prev = c;
+        escaped = in_str && c == '\\' && !escaped;
     }
     parts.push(&s[start..]);
     parts
@@ -810,40 +810,49 @@ pub(crate) fn plan(a: &Answers) -> String {
 }
 
 fn to_answer_file(a: &Answers) -> String {
+    let quote = |s: &str| {
+        let escaped = s
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t");
+        format!("\"{escaped}\"")
+    };
     let keys = a
         .ssh_authorized_keys
         .iter()
-        .map(|k| format!("{:?}", k))
+        .map(|k| quote(k))
         .collect::<Vec<_>>()
         .join(", ");
     let dns = a
         .dns
         .iter()
-        .map(|d| format!("{:?}", d))
+        .map(|d| quote(d))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut s = format!(
-        "[system]\nhostname = {:?}\ntimezone = {:?}\nlocale = {:?}\nselinux = {:?}\nsecure_boot = {}\n\n\
-         [disk]\ndevice = {:?}\nwipe = {}\nefi_size_mib = {}\nboot_size_mib = {}\n\n\
-         [image]\nref = {:?}\n\n[user]\nname = {:?}\nssh_authorized_keys = [{}]\n",
-        a.hostname, a.timezone, a.locale, a.selinux, a.secure_boot,
-        a.disk, a.wipe, a.efi_size_mib, a.boot_size_mib, a.image, a.username, keys
+    let mut s =
+        format!(
+        "[system]\nhostname = {}\ntimezone = {}\nlocale = {}\nselinux = {}\nsecure_boot = {}\n\n\
+         [disk]\ndevice = {}\nwipe = {}\nefi_size_mib = {}\nboot_size_mib = {}\n\n\
+         [image]\nref = {}\n\n[user]\nname = {}\nssh_authorized_keys = [{keys}]\n",
+        quote(&a.hostname), quote(&a.timezone), quote(&a.locale), quote(&a.selinux), a.secure_boot,
+        quote(&a.disk), a.wipe, a.efi_size_mib, a.boot_size_mib, quote(&a.image), quote(&a.username)
     );
     if let Some(h) = &a.password_hash {
-        s += &format!("password_hash = {:?}\n", h);
+        s += &format!("password_hash = {}\n", quote(h));
     }
     if a.disk_serial.is_some() || a.disk_size_bytes.is_some() || a.disposable_image.is_some() {
         // Re-open [disk] so the pins round-trip; duplicate sections are
         // accepted by the parser, duplicate keys are not.
         s += "\n[disk]\n";
         if let Some(serial) = &a.disk_serial {
-            s += &format!("serial = {:?}\n", serial);
+            s += &format!("serial = {}\n", quote(serial));
         }
         if let Some(size) = a.disk_size_bytes {
             s += &format!("size_bytes = {size}\n");
         }
         if let Some(image) = &a.disposable_image {
-            s += &format!("disposable_image = {image:?}\n");
+            s += &format!("disposable_image = {}\n", quote(image));
         }
     }
     if a.wipe_phrase.is_some()
@@ -857,13 +866,13 @@ fn to_answer_file(a: &Answers) -> String {
     {
         s += &format!("\n[safety]\nbackup_verified = {}\n", a.backup_verified);
         if let Some(v) = &a.wipe_phrase {
-            s += &format!("wipe_phrase = {:?}\n", v);
+            s += &format!("wipe_phrase = {}\n", quote(v));
         }
         if let Some(v) = &a.backup_location {
-            s += &format!("backup_location = {:?}\n", v);
+            s += &format!("backup_location = {}\n", quote(v));
         }
         if let Some(v) = &a.backup_sha256 {
-            s += &format!("backup_sha256 = {v:?}\n");
+            s += &format!("backup_sha256 = {}\n", quote(v));
         }
         if let Some(v) = a.backup_size_bytes {
             s += &format!("backup_size_bytes = {v}\n");
@@ -873,15 +882,15 @@ fn to_answer_file(a: &Answers) -> String {
         }
         s += &format!("backup_restore_tested = {}\n", a.backup_restore_tested);
         if let Some(v) = &a.rollback_plan {
-            s += &format!("rollback_plan = {:?}\n", v);
+            s += &format!("rollback_plan = {}\n", quote(v));
         }
     }
     s += &format!("\n[network]\ndhcp = {}\n", a.dhcp);
     if let Some(v) = &a.address {
-        s += &format!("address = {:?}\n", v);
+        s += &format!("address = {}\n", quote(v));
     }
     if let Some(v) = &a.gateway {
-        s += &format!("gateway = {:?}\n", v);
+        s += &format!("gateway = {}\n", quote(v));
     }
     if !a.dns.is_empty() {
         s += &format!("dns = [{}]\n", dns);
@@ -1530,7 +1539,7 @@ USAGE:
   oxidation-installer --answer-file FILE --disposable-check
   oxidation-installer --answer-file FILE --disposable-rehearsal
   oxidation-installer --interactive [--output FILE]
-  oxidation-installer --tui
+  oxidation-installer --tui [--output FILE]
   oxidation-installer --tui-frame [disk|network|user|ssh|update|review]
   oxidation-installer --gui [--port N]
   oxidation-installer --dry-run            (labelled EXAMPLE plan; use --answer-file for a real one)
@@ -1541,6 +1550,12 @@ exact plan and every other path refuses to touch a disk. See docs/installer.md."
 
 fn run(args: &[String]) -> (String, u8) {
     let has = |f: &str| args.iter().any(|a| a == f);
+    let output_requested = matches!(args, [mode, flag, path]
+        if matches!(mode.as_str(), "--tui" | "--interactive")
+            && flag == "--output" && !path.is_empty() && !path.starts_with('-'));
+    if has("--output") && !output_requested {
+        return (USAGE.into(), 2);
+    }
     if has("--exec-plan") {
         return execution_plan(args);
     }
@@ -1560,7 +1575,8 @@ fn run(args: &[String]) -> (String, u8) {
         return (USAGE.into(), 0);
     }
     match args.first().map(String::as_str) {
-        Some("--tui") => return (USAGE.into(), 2),
+        Some("--tui") if output_requested => return tui::run_tui(Some(Path::new(&args[2]))),
+        Some("--tui") if args.len() == 1 => return tui::run_tui(None),
         Some("--tui-frame") => return tui::preview(&args[1..]),
         Some("--gui") => return gui::run(&args[1..]),
         // Never silently ignore a wizard flag mixed with other modes.
@@ -1586,8 +1602,7 @@ fn run(args: &[String]) -> (String, u8) {
         _ => {
             answer_file_for(args, "--dry-run").is_some()
                 || answer_file_for(args, "--validate-only").is_some()
-                || matches!(args, [mode, flag, path]
-                    if mode == "--interactive" && flag == "--output" && !path.starts_with('-'))
+                || output_requested
         }
     };
     if !valid_plan_args {
@@ -1674,9 +1689,6 @@ fn run(args: &[String]) -> (String, u8) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.len() == 1 && args[0] == "--tui" {
-        return ExitCode::from(tui::run_tui());
-    }
     let (out, code) = run(&args);
     if code == 0 {
         println!("{out}");
@@ -1691,6 +1703,22 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_requires_a_wizard_mode_and_path() {
+        for args in [
+            &["--output", "answers.toml"][..],
+            &["--check", "--output", "answers.toml"],
+            &["--exec-plan", "--output", "answers.toml"],
+            &["--tui-frame", "--output", "answers.toml"],
+            &["--tui", "--output"],
+            &["--tui", "--output", "--help"],
+            &["--interactive", "--output", ""],
+        ] {
+            let args = args.iter().map(|arg| (*arg).into()).collect::<Vec<_>>();
+            assert_eq!(run(&args), (USAGE.into(), 2));
+        }
+    }
 
     #[test]
     fn tui_frame_cli_defaults_and_rejects_unknown_step() {

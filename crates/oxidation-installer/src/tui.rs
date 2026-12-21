@@ -1,9 +1,13 @@
 use crate::{
-    answers_from, parse_answer_file, plan, validate, validate_disk, validate_image,
+    answers_from, parse_answer_file, plan, to_answer_file, validate, validate_disk, validate_image,
     validate_network, validate_ssh, validate_system, validate_username, Answers, EXAMPLE,
 };
 use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
@@ -333,17 +337,57 @@ pub(crate) fn preview(args: &[String]) -> (String, u8) {
     }
 }
 
-pub(crate) fn run_tui() -> u8 {
-    let (message, code) = run_session(&mut io::stdin().lock(), &mut io::stdout().lock());
-    if code == 0 {
-        println!("{message}");
-    } else {
-        eprintln!("{message}");
-    }
-    code
+pub(crate) fn run_tui(answer_path: Option<&Path>) -> (String, u8) {
+    run_session(
+        &mut io::stdin().lock(),
+        &mut io::stdout().lock(),
+        answer_path,
+    )
 }
 
-fn run_session(input: &mut impl BufRead, output: &mut impl Write) -> (String, u8) {
+fn save_answers(path: &Path, answers: &Answers) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    for sequence in 0u64.. {
+        let temp = path.with_file_name(format!(
+            ".oxidation-answers-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        if temp == path {
+            continue;
+        }
+        let mut file = match options.open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        };
+        let result = file.write_all(to_answer_file(answers).as_bytes());
+        #[cfg(unix)]
+        let result = result.and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o600)));
+        let result = result.and_then(|()| file.sync_all());
+        drop(file);
+        // A hard link installs the complete file atomically and fails if the
+        // destination appeared since the check above.
+        let result = result.and_then(|()| fs::hard_link(&temp, path));
+        let cleanup = fs::remove_file(&temp);
+        return result.and(cleanup);
+    }
+    unreachable!()
+}
+
+fn run_session(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    answer_path: Option<&Path>,
+) -> (String, u8) {
     let mut wizard = Wizard::new(Answers::default(), Step::Disk);
     let mut line = String::new();
     while wizard.status == Status::Editing {
@@ -365,13 +409,27 @@ fn run_session(input: &mut impl BufRead, output: &mut impl Write) -> (String, u8
         }
     }
     if wizard.status == Status::Confirmed {
-        (
-            format!(
-                "{}\ndry run only - nothing was installed",
-                plan(&wizard.answers).trim_end()
-            ),
-            0,
-        )
+        let mut message = String::new();
+        if let Some(path) = answer_path {
+            if let Err(error) = save_answers(path, &wizard.answers) {
+                let (error, code) = if error.kind() == io::ErrorKind::AlreadyExists {
+                    ("file already exists".into(), 2)
+                } else {
+                    (error.to_string(), 1)
+                };
+                return (
+                    format!("error: cannot write {}: {error}", path.display()),
+                    code,
+                );
+            }
+            let _ = writeln!(message, "answer file written to {}", path.display());
+        }
+        let _ = write!(
+            message,
+            "{}\ndry run only - nothing was installed",
+            plan(&wizard.answers).trim_end()
+        );
+        (message, 0)
     } else {
         ("Installer aborted - nothing was installed".into(), 1)
     }
@@ -546,20 +604,65 @@ mod tests {
         assert!(!render_frame(&wizard).contains("$6$secret"));
     }
 
+    const REVIEW_SCRIPT: &str = concat!(
+        "disk=/dev/vda\nwipe=yes\nn\nnext\nn\n",
+        "password_hash=$6$secret\nssh_key=ssh-ed25519 AAAA first\\\n",
+        "ssh_key=ssh-rsa AAAA cafe\u{301} # backup\nn\nimage=example:1\nn\n",
+    );
+
     #[test]
-    fn session_handles_confirm_quit_and_eof() {
-        let script = "disk=/dev/vda\nwipe=yes\nn\nnext\nn\npassword_hash=$6$secret\nn\nimage=example:1\nn\nconfirm\n";
+    fn session_saves_only_after_confirm_and_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!("oxidation-tui-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("answers.toml");
+
+        for script in [REVIEW_SCRIPT.to_owned(), format!("{REVIEW_SCRIPT}q\n")] {
+            let (output, code) = run_session(&mut script.as_bytes(), &mut Vec::new(), Some(&path));
+            assert_eq!(code, 1);
+            assert!(output.contains("aborted"));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+
+        let script = format!("{REVIEW_SCRIPT}confirm\n");
         let mut frames = Vec::new();
-        let (output, code) = run_session(&mut script.as_bytes(), &mut frames);
+        let (output, code) = run_session(&mut script.as_bytes(), &mut frames, Some(&path));
         assert_eq!(code, 0);
+        assert!(output.contains(&format!("answer file written to {}", path.display())));
         assert!(output.contains("bootc install to-disk"));
         assert!(output.ends_with("dry run only - nothing was installed"));
         assert!(!output.contains("$6$secret"));
         assert!(!String::from_utf8(frames).unwrap().contains("$6$secret"));
-        for script in ["", "q\n"] {
-            let (output, code) = run_session(&mut script.as_bytes(), &mut Vec::new());
-            assert_eq!(code, 1);
-            assert!(output.contains("aborted"));
+
+        let saved = fs::read_to_string(&path).unwrap();
+        let expected = Answers {
+            disk: "/dev/vda".into(),
+            wipe: true,
+            password_hash: Some("$6$secret".into()),
+            ssh_authorized_keys: vec![
+                "ssh-ed25519 AAAA first\\".into(),
+                "ssh-rsa AAAA cafe\u{301} # backup".into(),
+            ],
+            image: "example:1".into(),
+            ..Answers::default()
+        };
+        assert_eq!(
+            answers_from(&parse_answer_file(&saved).unwrap()).unwrap(),
+            expected
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
+
+        let (output, code) = run_session(&mut script.as_bytes(), &mut Vec::new(), Some(&path));
+        assert_eq!(code, 2);
+        assert!(output.contains("file already exists"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }
