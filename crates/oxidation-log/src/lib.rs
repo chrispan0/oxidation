@@ -68,7 +68,9 @@ pub struct Filter {
     pub priority: Option<u8>,
     pub since_us: Option<i64>,
     pub until_us: Option<i64>,
+    /// Literal substring (not a regex) matched against the message.
     pub grep: Option<String>,
+    pub grep_ignore_case: bool,
 }
 
 impl Filter {
@@ -89,10 +91,16 @@ impl Filter {
             && self
                 .until_us
                 .is_none_or(|until| entry.timestamp_us.is_some_and(|ts| ts <= until))
-            && self
-                .grep
-                .as_ref()
-                .is_none_or(|needle| entry.message.contains(needle))
+            && self.grep.as_ref().is_none_or(|needle| {
+                if self.grep_ignore_case {
+                    entry
+                        .message
+                        .to_lowercase()
+                        .contains(&needle.to_lowercase())
+                } else {
+                    entry.message.contains(needle)
+                }
+            })
     }
 }
 
@@ -250,6 +258,23 @@ mod tests {
             ..Filter::default()
         };
         assert!(filter.matches(&entry));
+    }
+
+    #[test]
+    fn grep_case_modes() {
+        let entry = Entry {
+            message: "Link DOWN on eth0".into(),
+            ..Entry::default()
+        };
+        let mut filter = Filter {
+            grep: Some("link down".into()),
+            ..Filter::default()
+        };
+        assert!(!filter.matches(&entry));
+        filter.grep_ignore_case = true;
+        assert!(filter.matches(&entry));
+        filter.grep = Some("Link.*".into()); // literal, not regex
+        assert!(!filter.matches(&entry));
     }
 
     #[test]
