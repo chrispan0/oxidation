@@ -4,6 +4,10 @@ name: Bootc image
 # Nothing is pushed and no registry credentials are used; publishing a
 # signed image (cosign + SBOM) is a separate, deliberate release step.
 # Path-filtered so docs/test-only pushes do not burn a full image build.
+# Matrix builds amd64 and arm64 natively (ubuntu-24.04-arm runner):
+# cross-building arm64 on x86_64 needs qemu-user binfmt registration
+# (admin once), so CI is the no-sudo ARM64 proof. Base digest is a
+# multi-arch index (amd64, amd64_v2, arm64); see docs/base-image.md.
 
 "on":
   push:
@@ -15,6 +19,7 @@ name: Bootc image
       - "crates/**"
       - "rootfs/**"
       - scripts/build-image.sh
+      - scripts/build-arm64.sh
       - .github/workflows/image.yml
   pull_request:
     paths:
@@ -24,6 +29,7 @@ name: Bootc image
       - "crates/**"
       - "rootfs/**"
       - scripts/build-image.sh
+      - scripts/build-arm64.sh
       - .github/workflows/image.yml
   workflow_dispatch:
 
@@ -36,11 +42,20 @@ concurrency:
 
 jobs:
   bootc-image:
-    name: Podman bootc image build (no push)
-    runs-on: ubuntu-24.04
+    name: Podman bootc image build (no push, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
-      IMAGE: localhost/oxidation:ci
+      IMAGE: localhost/oxidation:ci-${{ matrix.arch }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
       - name: Disk space before build
@@ -53,13 +68,16 @@ jobs:
           }
           podman --version
       - name: Build bootc image
-        run: podman build --pull=newer -t "$IMAGE" -f Containerfile .
+        run: podman build --platform "linux/$ARCH" --pull=newer -t "$IMAGE" -f Containerfile .
       - name: Image is a bootc image
         run: |
           label="$(podman image inspect "$IMAGE" \
             --format '{{ index .Labels "containers.bootc" }}')"
           echo "containers.bootc=$label"
           [ "$label" = "1" ]
+          arch="$(podman image inspect "$IMAGE" --format '{{ .Architecture }}')"
+          echo "architecture=$arch (want $ARCH)"
+          [ "$arch" = "$ARCH" ]
       - name: bootc container lint
         run: podman run --rm "$IMAGE" bootc container lint
       - name: Smoke Oxidation userspace in image
@@ -72,7 +90,7 @@ jobs:
           {
             echo "### Bootc image built (not pushed)"
             echo ""
-            echo "- Image: \`$IMAGE\`"
+            echo "- Image: \`$IMAGE\` (linux/$ARCH, native runner)"
             echo "- Size bytes: $(podman image inspect "$IMAGE" --format '{{ .Size }}')"
             echo "- ID: $(podman image inspect "$IMAGE" --format '{{ .Id }}')"
           } >> "$GITHUB_STEP_SUMMARY"
