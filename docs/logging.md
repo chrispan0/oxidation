@@ -25,6 +25,26 @@ Text output shows the UTC timestamp, priority, unit or syslog identifier, PID
 when available, and message. Line breaks in messages are preserved.
 `--output json` emits normalized JSON lines using journal field names.
 
+## Statistics
+
+`--stats` prints a summary after applying the filters and the `--lines` limit.
+It reports the total, counts for priorities present in the matches, and up to
+10 units ordered by descending count and then by name. An entry without a unit
+uses its syslog identifier if available. Entries with neither field still
+count toward the total and priority counts.
+
+The earliest and latest timestamps use only entries that have a timestamp.
+Text shows the bounds in UTC. With `--output json`, the summary is one object
+with `total`, `priorities` (counts keyed by priority name), `top_units` (an array
+of objects with `unit` and `count`), and `earliest_us` and `latest_us` (integer
+microseconds since the Unix epoch). Both formats omit the bounds when no
+matched entry has a timestamp. Combining `--stats` with `--follow` exits with
+status 2.
+
+```sh
+oxidation-log --file journal.export --stats -p warning -n 100 --output json
+```
+
 ## Filters and time
 
 Repeat `--unit` to match any listed unit or syslog identifier exactly.
