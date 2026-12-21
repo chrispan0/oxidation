@@ -23,7 +23,7 @@ oxidation-installer --answer-file FILE --disposable-check     # disposable-image
 oxidation-installer --answer-file FILE --disposable-rehearsal # GPT write inside image file only
 oxidation-installer --dry-run                     # labelled EXAMPLE plan
 oxidation-installer --interactive [--output FILE] # prompts, then plan
-oxidation-installer --tui
+oxidation-installer --tui [--output FILE]
 oxidation-installer --tui-frame [STEP]
 oxidation-installer --gui [--port N]
 oxidation-installer                               # interactive on a TTY
@@ -162,8 +162,15 @@ or the password hash via `password_hash=`. Use `b` or `back` to return
 to an earlier step. Password hashes are redacted in frames and the plan.
 
 Review confirmation validates the full configuration, prints the dry-run
-plan, and exits with code `0`. Use `q` or `quit` to abort. End of input
-also aborts, and both exit with code `1`. Neither path performs an install.
+plan, and exits with code `0`. With `oxidation-installer --tui --output FILE`,
+successful confirmation also saves the answer file and prints its path.
+On Unix, the file is created with mode `0600` because it may contain a
+password hash. If the destination already exists, the wizard leaves it
+untouched and exits with code `2`.
+
+Use `q` or `quit` to abort. End of input also aborts. Both exit with code
+`1` and write no answer file. The wizard only performs a dry run.
+`--output` is available with `--tui` and `--interactive`.
 
 Run `oxidation-installer --tui-frame [STEP]` to print a single frame using
 the built-in example. Omit `STEP` for Disk or supply `disk`, `network`,
