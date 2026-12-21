@@ -40,15 +40,22 @@ tags, provenance referrer), never inside the image index.
   smokes, generates and uploads the SBOM, installs cosign and prints
   its version. No registry login, no push, no signing, no secrets
   used. Safe on any branch.
-- **Publish by tag (the release path):** push a `v*` tag, e.g.
-  `git tag -s v0.1.0 && git push origin v0.1.0`. Tags pushed:
+- **Publish by tag (the release path):** push a `vX.Y.Z` tag (or
+  `vX.Y.Z-<prerelease>`), e.g.
+  `git tag -s v0.1.0 && git push origin v0.1.0`. Any other `v*` tag
+  (`vfoo`, `v1`, `v1.2`) is refused by `scripts/publish-gate-check.sh`
+  before anything builds. Tags pushed:
   `v0.1.0`, `v0.1`, `latest`, `sha-<short>`. Prerelease tags
   (`v0.2.0-rc1`) get only the full version and `sha-<short>` — no
   `latest`, no minor alias.
-- **Publish by dispatch:** Run workflow with `dry_run` unchecked.
-  From `main` this pushes `main`, `latest`, `sha-<short>`; from another
-  branch, `<branch>` and `sha-<short>` (never `latest`). Prefer the
-  tag path for anything called a release.
+- **Publish by dispatch:** Run workflow with `dry_run` unchecked,
+  from `main` (pushes `main`, `latest`, `sha-<short>`) or from a
+  release tag. A publish dispatch from any other branch is refused by
+  the gate script, not silently downgraded to a dry run; dry-run
+  dispatch stays allowed from any branch. Prefer the tag path for
+  anything called a release. The gate decision and tag computation
+  live in `scripts/publish-gate-check.sh`, matrix-tested by
+  `tests/publish-gate-check.sh` in CI.
 - Forks and pull requests can never publish: the mode step forces dry
   unless the repo is `chrispan0/oxidation` and the event is a tag push
   or an explicit `dry_run=false` dispatch.

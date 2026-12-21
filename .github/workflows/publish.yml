@@ -62,61 +62,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve publish vs dry-run
+      # Decision + tags live in a tested script, not inline YAML:
+      # forks/PRs forced dry, only exact dry_run=false publishes on
+      # dispatch, publish dispatch only from main or a vX.Y.Z tag,
+      # invalid release tags refused before anything builds.
+      - name: Resolve publish vs dry-run and image tags
         id: mode
         env:
-          EVENT: ${{ github.event_name }}
-          DRY_INPUT: ${{ inputs.dry_run }}
-          REPO: ${{ github.repository }}
+          OX_EVENT: ${{ github.event_name }}
+          OX_DRY_INPUT: ${{ inputs.dry_run }}
+          OX_REPO: ${{ github.repository }}
+          OX_REF: ${{ github.ref }}
+          OX_SHA: ${{ github.sha }}
         run: |
-          publish=false
-          reason="dry run (default)"
-          if [ "$EVENT" = "push" ]; then
-            publish=true
-            reason="tag push $GITHUB_REF"
-          elif [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY_INPUT" = "false" ]; then
-            publish=true
-            reason="workflow_dispatch with dry_run=false"
-          fi
-          if [ "$REPO" != "chrispan0/oxidation" ] || [ "$EVENT" = "pull_request" ]; then
-            publish=false
-            reason="forced dry: fork or pull_request event"
-          fi
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "Mode: publish=$publish ($reason)"
-          if [ "$publish" != "true" ]; then
-            echo "::notice::Dry run: building and generating the SBOM only. Nothing will be pushed or signed."
-          fi
-
-      - name: Compute image tags
-        id: tags
-        run: |
-          short="$(printf '%s' "$GITHUB_SHA" | cut -c1-12)"
-          tags="sha-$short"
-          case "$GITHUB_REF" in
-            refs/tags/v*)
-              version="${GITHUB_REF#refs/tags/}"
-              tags="$version $tags"
-              case "$version" in
-                *-*)
-                  # Prerelease (e.g. v0.2.0-rc1): no latest, no minor alias.
-                  ;;
-                v*.*.*)
-                  minor="$(printf '%s' "$version" | cut -d. -f1,2)"
-                  tags="$tags $minor latest"
-                  ;;
-              esac
-              ;;
-            refs/heads/main)
-              tags="main latest $tags"
-              ;;
-            refs/heads/*)
-              branch="$(printf '%s' "${GITHUB_REF#refs/heads/}" | tr '/' '-' | tr -cd 'A-Za-z0-9_.-')"
-              tags="$branch $tags"
-              ;;
+          out="$(scripts/publish-gate-check.sh)"
+          printf '%s\n' "$out"
+          case "$out" in
+            *publish=true*) ;;
+            *) echo "::notice::Dry run: building and generating the SBOM only. Nothing will be pushed or signed." ;;
           esac
-          echo "tags=$tags" >> "$GITHUB_OUTPUT"
-          echo "Tags for $IMAGE: $tags"
 
       - name: Install podman if missing
         run: |
@@ -189,7 +153,7 @@ jobs:
         if: steps.mode.outputs.publish == 'true'
         id: push
         env:
-          TAGS: ${{ steps.tags.outputs.tags }}
+          TAGS: ${{ steps.mode.outputs.tags }}
         run: |
           digest=""
           first_digest=""
@@ -257,7 +221,8 @@ jobs:
         if: always()
         env:
           PUBLISH: ${{ steps.mode.outputs.publish }}
-          TAGS: ${{ steps.tags.outputs.tags }}
+          REF: ${{ github.ref }}
+          TAGS: ${{ steps.mode.outputs.tags }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           {
@@ -267,7 +232,7 @@ jobs:
               echo "- Image: \`$IMAGE@$DIGEST\`"
               echo "- Tags: \`$TAGS\`"
               echo "- Signed: cosign keyless (GitHub OIDC), SBOM attested (SPDX), provenance attested"
-              echo "- Verify: \`cosign verify --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' --certificate-oidc-issuer https://token.actions.githubusercontent.com $IMAGE@$DIGEST\`"
+              echo "- Verify: \`cosign verify --certificate-identity "https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@$REF" --certificate-oidc-issuer https://token.actions.githubusercontent.com $IMAGE@$DIGEST\`"
             else
               echo "### Dry run (nothing pushed or signed)"
               echo ""
