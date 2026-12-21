@@ -9,7 +9,7 @@ listenfd safe APIs.
 
 | Feature | systemd | oxidation-init status | Evidence |
 | --- | --- | --- | --- |
-| Service spawn, restart, and backoff | Unit restart policies, delays, and start rate limits | Prototype. Service units support `no`, `on-failure`, and `always`. Eligible retries use exponential delay from 100 ms to 5 s, capped at 100 attempts. | `reaps_and_restarts_exited_child_after_backoff`, `unit_restart_policy_controls_clean_and_failed_exits` |
+| Service spawn, restart, and backoff | Unit restart policies, delays, and start rate limits | Prototype. Service units support `no`, `on-failure`, and `always`. `RestartSec=` (unit files) / `restart_ms=` (env spec) sets the base restart delay, default 100 ms like systemd, validated nonzero and at most 1 h (zero is rejected, unlike systemd, because there is no start-rate-limit window yet). Eligible retries double that base per attempt, capped at max(5 s, base), and at 100 attempts. No `StartLimitBurst`/`StartLimitIntervalSec` window. | `reaps_and_restarts_exited_child_after_backoff`, `unit_restart_policy_controls_clean_and_failed_exits`, `restart_backoff_doubles_from_base_and_caps`, `restart_sec_is_validated`, `restart_ms_sets_base_delay_within_bounds` |
 | Dependency ordering | Unit ordering and dependency semantics | Partial. Stable startup ordering and reverse shutdown. Requires checks declarations. Startup proceeds after a dependency's spawn attempt, independent of readiness or success. | `dependency_chain_and_reverse_stop_order`, `starts_and_stops_in_dependency_order` |
 | Cgroup v2 placement | System and service cgroup hierarchy | Prototype. Best-effort placement after spawn in an accessible v2 hierarchy. | `supervisor_places_pid_in_mock_cgroup` |
 | Cgroup controller delegation and limits enforcement | Enables and delegates controllers and applies unit resource policy | Partial. The library writes requested limits to existing files. Controller enablement, delegation, and kernel enforcement are unverified. | Mock file writes in `mock_placement_and_limits` |
@@ -67,7 +67,11 @@ and exits 0 on success or 2 on error.
   runtime directory is configured.
 - `Restart` defaults to `on-failure` for unit files. `always` also retries
   clean exits and `no` disables retries. Env-defined services continue
-  to retry clean exits.
+  to retry clean exits. `RestartSec` accepts the same whole values and
+  `s`/`ms`/`min` suffixes as `WatchdogSec`; it must be nonzero and at
+  most 1 h, and is the base delay that doubles per restart attempt
+  (capped at max(5 s, base)). The env spec equivalent is
+  `restart_ms=<milliseconds>` with the same bounds.
 - `WatchdogSec` accepts whole seconds or whole values with `s`, `ms`, or
   `min` suffixes. Zero disables the watchdog.
   `X-OxidationSession=true` is a `[Service]` extension that enables the
