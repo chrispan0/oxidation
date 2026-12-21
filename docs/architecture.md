@@ -32,3 +32,7 @@ percentage, and runnable and total process and thread counts. The Prometheus
 rules warn when configured swap stays above 80% used for 10 minutes or when
 the raw 15-minute load average stays above 4 for 15 minutes. Tune the load
 threshold to the host core count and workload.
+
+Agent disk metrics: `oxidation_disk_root_used_percent`, plus
+`oxidation_disk_var_used_percent` / `oxidation_disk_boot_used_percent` when
+`/var` or `/boot` is a separate mount.
