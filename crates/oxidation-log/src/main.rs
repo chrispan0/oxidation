@@ -22,7 +22,8 @@ Usage: oxidation-log [OPTIONS]
   -p, --priority LEVEL    Keep this priority and more urgent entries
   --since TIME            Keep entries at or after TIME
   --until TIME            Keep entries at or before TIME
-  --grep SUBSTRING        Match a case-sensitive substring in the message
+  --grep SUBSTRING        Match a literal (non-regex) substring in the message
+  --grep-ignore-case      Make --grep case-insensitive
   -n, --lines N           Keep the last N matches (0 for all)
   -f, --follow            Follow journalctl live (ignores --lines)
   --color, --no-color     Force or disable color in text output
@@ -34,7 +35,7 @@ a relative offset such as -30m. With no input file, read piped stdin
 or query the last 50 journal entries when stdin is a terminal.
 ";
 
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct Options {
     file: Option<OsString>,
     format: Option<Format>,
@@ -45,6 +46,7 @@ struct Options {
     color: Option<bool>,
 }
 
+#[derive(Debug)]
 enum Action {
     Run(Options),
     Help,
@@ -52,13 +54,16 @@ enum Action {
 }
 
 fn options() -> Result<Action, String> {
-    let mut options = Options::default();
-    let mut args = env::args_os().skip(1);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or_else(
         |err| -(err.duration().as_micros() as i128),
         |time| time.as_micros() as i128,
     );
     let now_us = i64::try_from(now).map_err(|_| "current time is out of range")?;
+    parse_args(env::args_os().skip(1), now_us)
+}
+
+fn parse_args(mut args: impl Iterator<Item = OsString>, now_us: i64) -> Result<Action, String> {
+    let mut options = Options::default();
     while let Some(arg) = args.next() {
         let name = arg
             .to_str()
@@ -98,7 +103,14 @@ fn options() -> Result<Action, String> {
             "-p" | "--priority" => options.filter.priority = Some(parse_priority(&string()?)?),
             "--since" => options.filter.since_us = Some(parse_time_arg(&string()?, now_us)?),
             "--until" => options.filter.until_us = Some(parse_time_arg(&string()?, now_us)?),
-            "--grep" => options.filter.grep = Some(string()?),
+            "--grep" => {
+                let pattern = string()?;
+                if pattern.is_empty() {
+                    return Err("--grep requires a non-empty pattern".into());
+                }
+                options.filter.grep = Some(pattern);
+            }
+            "--grep-ignore-case" => options.filter.grep_ignore_case = true,
             "-n" | "--lines" => {
                 let count = string()?;
                 options.lines = count
@@ -116,7 +128,18 @@ fn options() -> Result<Action, String> {
     if options.follow && options.file.is_some() {
         return Err("--follow cannot be combined with --file".into());
     }
+    if options.filter.grep_ignore_case && options.filter.grep.is_none() {
+        return Err("--grep-ignore-case requires --grep".into());
+    }
     Ok(Action::Run(options))
+}
+
+/// A closed reader (`| head`) is a normal way to stop, not an error.
+fn finish(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
 }
 
 fn main() -> ExitCode {
@@ -133,9 +156,8 @@ fn main() -> ExitCode {
         Action::Version => writeln!(stdout.lock(), "oxidation-log {}", env!("CARGO_PKG_VERSION")),
         Action::Run(options) => run(&options, &stdout),
     };
-    match result {
+    match finish(result) {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("oxidation-log: {error}");
             ExitCode::FAILURE
@@ -306,4 +328,90 @@ fn read_journal(
         return Err(io::Error::other(format!("journalctl failed ({status})")));
     }
     Ok(skipped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW_US: i64 = 1_700_000_000_000_000;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        match parse_args(args.iter().map(OsString::from), NOW_US)? {
+            Action::Run(options) => Ok(options),
+            _ => Err("not a run action".into()),
+        }
+    }
+
+    #[test]
+    fn follow_and_grep_compose_with_filters() {
+        let options = parse(&[
+            "-f",
+            "--grep",
+            "Link down",
+            "--grep-ignore-case",
+            "--unit",
+            "sshd",
+            "-p",
+            "warning",
+            "-n",
+            "5",
+            "--since",
+            "-30m",
+        ])
+        .unwrap();
+        assert!(options.follow);
+        assert_eq!(options.filter.grep.as_deref(), Some("Link down"));
+        assert!(options.filter.grep_ignore_case);
+        assert_eq!(options.filter.units, ["sshd"]);
+        assert_eq!(options.filter.priority, Some(4));
+        assert_eq!(options.lines, 5);
+        assert_eq!(options.filter.since_us, Some(NOW_US - 30 * 60 * 1_000_000));
+    }
+
+    #[test]
+    fn grep_rejects_empty_and_orphan_ignore_case() {
+        assert!(parse(&["--grep", ""]).is_err());
+        assert!(parse(&["--grep"]).is_err());
+        assert!(parse(&["--grep-ignore-case"]).is_err());
+        assert!(parse(&["--follow", "--file", "x"]).is_err());
+    }
+
+    #[test]
+    fn time_bounds_are_validated() {
+        for good in ["2024-02-29", "2024-02-29T01:02:03Z", "-1h", "1700000000"] {
+            assert!(parse(&["--since", good]).is_ok(), "{good}");
+            assert!(parse(&["--until", good]).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            " ",
+            "\n",
+            "-30m\n",
+            "2024-02-29\0",
+            "x\x1b[0m",
+            "$(reboot)",
+            "yesterday; ls",
+        ] {
+            assert!(parse(&["--since", bad]).is_err(), "{bad:?}");
+            assert!(parse(&["--until", bad]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn broken_pipe_is_a_clean_exit() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let result = write_entry(&mut Closed, &Entry::default(), false, false);
+        assert!(result.is_err());
+        assert!(finish(result).is_ok());
+        assert!(finish(Err(io::ErrorKind::PermissionDenied.into())).is_err());
+    }
 }
