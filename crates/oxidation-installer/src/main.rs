@@ -13,6 +13,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
+mod exec_plan;
 mod gui;
 mod safety;
 mod tui;
@@ -44,6 +45,10 @@ pub struct Answers {
     pub wipe_phrase: Option<String>,
     pub backup_verified: bool,
     pub backup_location: Option<String>,
+    pub backup_sha256: Option<String>,
+    pub backup_size_bytes: Option<u64>,
+    pub backup_verified_at: Option<u64>,
+    pub backup_restore_tested: bool,
     pub rollback_plan: Option<String>,
 }
 
@@ -72,6 +77,10 @@ impl Default for Answers {
             wipe_phrase: None,
             backup_verified: false,
             backup_location: None,
+            backup_sha256: None,
+            backup_size_bytes: None,
+            backup_verified_at: None,
+            backup_restore_tested: false,
             rollback_plan: None,
         }
     }
@@ -101,6 +110,11 @@ boot_size_mib = 1024
 # backup_verified = true
 # backup_location = "/mnt/backup/vda.img"   # must not be on the target disk
 # rollback_plan = "boot rescue USB and restore the disk image"
+# For --exec-plan, also record measured backup evidence:
+# backup_sha256 = "REPLACE_WITH_64_HEX_DIGITS"
+# backup_size_bytes = 68719476736
+# backup_verified_at = 1797811200   # replace with verification time in Unix seconds
+# backup_restore_tested = true
 
 [image]
 ref = "ghcr.io/chrispan0/oxidation:0.1.0"
@@ -122,7 +136,7 @@ dhcp = true
 #[derive(Debug, Clone, PartialEq)]
 enum Value {
     Str(String),
-    Int(i64),
+    Int(i128),
     Bool(bool),
     Arr(Vec<String>),
 }
@@ -193,7 +207,7 @@ fn parse_value(v: &str, line_no: usize) -> Result<Value, String> {
     if v == "false" {
         return Ok(Value::Bool(false));
     }
-    if let Ok(n) = v.parse::<i64>() {
+    if let Ok(n) = v.parse::<i128>() {
         return Ok(Value::Int(n));
     }
     if v.starts_with('"') {
@@ -288,6 +302,7 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
         ("disk.serial", &mut a.disk_serial),
         ("safety.wipe_phrase", &mut a.wipe_phrase),
         ("safety.backup_location", &mut a.backup_location),
+        ("safety.backup_sha256", &mut a.backup_sha256),
         ("safety.rollback_plan", &mut a.rollback_plan),
     ] {
         match map.get(k) {
@@ -296,10 +311,21 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
             None => {}
         }
     }
-    match map.get("disk.size_bytes") {
-        Some(Value::Int(n)) if *n > 0 => a.disk_size_bytes = Some(*n as u64),
-        Some(_) => errs.push("disk.size_bytes: expected a positive integer (bytes)".into()),
-        None => {}
+    for (key, dst, minimum) in [
+        ("disk.size_bytes", &mut a.disk_size_bytes, 1),
+        ("safety.backup_size_bytes", &mut a.backup_size_bytes, 1),
+        ("safety.backup_verified_at", &mut a.backup_verified_at, 0),
+    ] {
+        match map.get(key) {
+            Some(Value::Int(n)) if (minimum..=i128::from(u64::MAX)).contains(n) => {
+                *dst = Some(*n as u64);
+            }
+            Some(_) => errs.push(format!(
+                "{key}: expected an integer in {minimum}..={}",
+                u64::MAX
+            )),
+            None => {}
+        }
     }
     if let Some(v) = map.get("user.password_hash") {
         match v {
@@ -328,12 +354,17 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
     get_bool("network.dhcp", &mut a.dhcp, &mut errs);
     get_bool("system.secure_boot", &mut a.secure_boot, &mut errs);
     get_bool("safety.backup_verified", &mut a.backup_verified, &mut errs);
+    get_bool(
+        "safety.backup_restore_tested",
+        &mut a.backup_restore_tested,
+        &mut errs,
+    );
     for (k, dst) in [
         ("disk.efi_size_mib", &mut a.efi_size_mib),
         ("disk.boot_size_mib", &mut a.boot_size_mib),
     ] {
         match map.get(k) {
-            Some(Value::Int(n)) if *n > 0 => *dst = *n as u64,
+            Some(Value::Int(n)) if (1..=i128::from(u64::MAX)).contains(n) => *dst = *n as u64,
             Some(_) => errs.push(format!("{k}: expected a positive integer (MiB)")),
             None => {}
         }
@@ -371,6 +402,10 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
         "safety.wipe_phrase",
         "safety.backup_verified",
         "safety.backup_location",
+        "safety.backup_sha256",
+        "safety.backup_size_bytes",
+        "safety.backup_verified_at",
+        "safety.backup_restore_tested",
         "safety.rollback_plan",
     ];
     for k in map.keys() {
@@ -505,13 +540,13 @@ pub(crate) fn validate_disk(a: &Answers, e: &mut Vec<String>) {
         }
     }
     if let Some(size) = a.disk_size_bytes {
-        let minimum = (safety::GPT_HEAD_MIB
-            + a.efi_size_mib
-            + a.boot_size_mib
-            + safety::MIN_ROOT_MIB
-            + safety::GPT_TAIL_MIB)
-            * safety::MIB;
-        if size < minimum {
+        let minimum = (u128::from(safety::GPT_HEAD_MIB)
+            + u128::from(a.efi_size_mib)
+            + u128::from(a.boot_size_mib)
+            + u128::from(safety::MIN_ROOT_MIB)
+            + u128::from(safety::GPT_TAIL_MIB))
+            * u128::from(safety::MIB);
+        if u128::from(size) < minimum {
             e.push(format!(
                 "disk.size_bytes {size}: below the {minimum} bytes the partition                  plan needs (GPT + EFI + /boot + {} MiB root minimum)",
                 safety::MIN_ROOT_MIB
@@ -645,16 +680,21 @@ fn warnings(a: &Answers) -> Vec<String> {
 
 // ----------------------------------------------------------------- plan
 
-pub(crate) fn plan(a: &Answers) -> String {
-    let part = |n: u32| -> String {
-        // nvme0n1 -> nvme0n1p1, vda -> vda1
-        let base = a.disk.trim_start_matches("/dev/");
-        if base.chars().last().is_some_and(|c| c.is_ascii_digit()) {
-            format!("{a_disk}p{n}", a_disk = a.disk)
-        } else {
-            format!("{}{n}", a.disk)
-        }
+fn partition_device(device: &str, number: u32) -> String {
+    let base = device.trim_start_matches("/dev/");
+    let separator = if base.starts_with("nvme")
+        || base.starts_with("mmcblk")
+        || base.as_bytes().last().is_some_and(u8::is_ascii_digit)
+    {
+        "p"
+    } else {
+        ""
     };
+    format!("{device}{separator}{number}")
+}
+
+pub(crate) fn plan(a: &Answers) -> String {
+    let part = |n| partition_device(&a.disk, n);
     let net = if a.dhcp {
         "DHCP (NetworkManager default)".to_string()
     } else {
@@ -772,6 +812,10 @@ fn to_answer_file(a: &Answers) -> String {
     if a.wipe_phrase.is_some()
         || a.backup_verified
         || a.backup_location.is_some()
+        || a.backup_sha256.is_some()
+        || a.backup_size_bytes.is_some()
+        || a.backup_verified_at.is_some()
+        || a.backup_restore_tested
         || a.rollback_plan.is_some()
     {
         s += &format!("\n[safety]\nbackup_verified = {}\n", a.backup_verified);
@@ -781,6 +825,16 @@ fn to_answer_file(a: &Answers) -> String {
         if let Some(v) = &a.backup_location {
             s += &format!("backup_location = {:?}\n", v);
         }
+        if let Some(v) = &a.backup_sha256 {
+            s += &format!("backup_sha256 = {v:?}\n");
+        }
+        if let Some(v) = a.backup_size_bytes {
+            s += &format!("backup_size_bytes = {v}\n");
+        }
+        if let Some(v) = a.backup_verified_at {
+            s += &format!("backup_verified_at = {v}\n");
+        }
+        s += &format!("backup_restore_tested = {}\n", a.backup_restore_tested);
         if let Some(v) = &a.rollback_plan {
             s += &format!("rollback_plan = {:?}\n", v);
         }
@@ -815,13 +869,8 @@ fn secure_boot_state() -> &'static str {
     for e in rd.flatten() {
         if e.file_name().to_string_lossy().starts_with("SecureBoot-") {
             return match std::fs::read(e.path()) {
-                Ok(b) if b.len() >= 5 => {
-                    if b[4] == 1 {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    }
-                }
+                Ok(b) if b.get(4) == Some(&1) => "enabled",
+                Ok(b) if b.get(4) == Some(&0) => "disabled",
                 _ => "unknown (unreadable)",
             };
         }
@@ -1241,6 +1290,128 @@ fn safety_check(args: &[String]) -> (String, u8) {
     }
 }
 
+fn answer_file_for<'a>(args: &'a [String], mode: &str) -> Option<&'a str> {
+    let [first, second, third] = args else {
+        return None;
+    };
+    match (first.as_str(), second.as_str(), third.as_str()) {
+        ("--answer-file", path, action) | (action, "--answer-file", path)
+            if action == mode && !path.starts_with('-') =>
+        {
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn execution_preflight(image_ref: String) -> exec_plan::PreflightInput {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = std::env::var_os("PATH");
+    // Relative or empty PATH entries resolve against the current
+    // directory; a tool planted there must not count as present.
+    let dirs: Vec<_> = path
+        .iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| dir.is_absolute())
+        .collect();
+    let tools_present = exec_plan::REQUIRED_TOOLS
+        .iter()
+        .filter(|tool| {
+            dirs.iter().any(|dir| {
+                dir.join(tool).metadata().is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                })
+            })
+        })
+        .map(|tool| (*tool).to_string())
+        .collect();
+    exec_plan::PreflightInput {
+        uefi: Path::new("/sys/firmware/efi").exists(),
+        secure_boot_enabled: match secure_boot_state() {
+            "enabled" => Some(true),
+            "disabled" => Some(false),
+            _ => None,
+        },
+        tools_present,
+        image_ref,
+    }
+}
+
+fn execution_plan(args: &[String]) -> (String, u8) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let Some(path) = answer_file_for(args, "--exec-plan") else {
+        return (
+            "usage: oxidation-installer --answer-file FILE --exec-plan".into(),
+            2,
+        );
+    };
+    let result = (|| {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| vec![format!("cannot read {path}: {error}")])?;
+        let map = parse_answer_file(&text).map_err(|error| vec![error])?;
+        let answers = answers_from(&map)?;
+        let identity = safety::probe_disk(&answers.disk).map_err(|error| vec![error])?;
+        let evidence = exec_plan::BackupEvidence {
+            sha256: answers.backup_sha256.clone(),
+            size_bytes: answers.backup_size_bytes,
+            verified_at_unix: answers.backup_verified_at,
+            restore_tested: answers.backup_restore_tested,
+        };
+        // A local backup is verified, not attested: exact size and
+        // SHA-256 streamed read-only, canonical path off /dev, and the
+        // GPT capture target must not already exist.
+        if let Some(location) = answers.backup_location.as_deref() {
+            let local = location
+                .trim()
+                .strip_prefix("file://localhost")
+                .or_else(|| location.trim().strip_prefix("file://"))
+                .unwrap_or(location.trim());
+            if Path::new(local).is_absolute() {
+                let mut blockers = exec_plan::verify_local_backup(Path::new(local), &evidence);
+                match std::fs::canonicalize(local) {
+                    Ok(real) if real.starts_with("/dev") => blockers.push(format!(
+                        "backup {local} resolves to {}, on a device",
+                        real.display()
+                    )),
+                    Ok(_) => {}
+                    Err(error) => {
+                        blockers.push(format!("backup {local} cannot be resolved: {error}"))
+                    }
+                }
+                if let Some(parent) = Path::new(local).parent() {
+                    let gpt = parent.join(exec_plan::gpt_backup_filename(
+                        identity.serial.as_deref().unwrap_or_default(),
+                        identity.size_bytes,
+                    ));
+                    if gpt.exists() {
+                        blockers.push(format!(
+                            "GPT backup {} already exists; refusing to overwrite a captured GPT (move it aside deliberately)",
+                            gpt.display()
+                        ));
+                    }
+                }
+                if !blockers.is_empty() {
+                    return Err(blockers);
+                }
+            }
+        }
+        let preflight = execution_preflight(answers.image.clone());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| vec!["system time precedes the Unix epoch".into()])?;
+        exec_plan::build_execution_plan(&answers, &identity, &evidence, &preflight, now.as_secs())
+    })();
+    match result {
+        Ok(plan) => (plan.render().trim_end().into(), 0),
+        Err(blockers) => (
+            format!("execution plan refused:\n  - {}", blockers.join("\n  - ")),
+            2,
+        ),
+    }
+}
+
 const USAGE: &str = "\
 oxidation-installer - answer-file driven, dry-run-first
 
@@ -1250,6 +1421,7 @@ USAGE:
   oxidation-installer --print-example
   oxidation-installer --answer-file FILE [--dry-run | --validate-only]
   oxidation-installer --answer-file FILE --safety-check
+  oxidation-installer --answer-file FILE --exec-plan
   oxidation-installer --interactive [--output FILE]
   oxidation-installer --tui
   oxidation-installer --tui-frame [disk|network|user|ssh|update|review]
@@ -1262,6 +1434,9 @@ exact plan and every other path refuses to touch a disk. See docs/installer.md."
 
 fn run(args: &[String]) -> (String, u8) {
     let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--exec-plan") {
+        return execution_plan(args);
+    }
     let opt = |f: &str| {
         args.iter()
             .position(|a| a == f)
@@ -1290,6 +1465,20 @@ fn run(args: &[String]) -> (String, u8) {
     }
     if has("--print-example") {
         return (EXAMPLE.into(), 0);
+    }
+    let valid_plan_args = match args {
+        [] => true,
+        [mode] => matches!(mode.as_str(), "--dry-run" | "--interactive"),
+        [flag, path] => flag == "--answer-file" && !path.starts_with('-'),
+        _ => {
+            answer_file_for(args, "--dry-run").is_some()
+                || answer_file_for(args, "--validate-only").is_some()
+                || matches!(args, [mode, flag, path]
+                    if mode == "--interactive" && flag == "--output" && !path.starts_with('-'))
+        }
+    };
+    if !valid_plan_args {
+        return (USAGE.into(), 2);
     }
     let answers: Answers = if has("--interactive") {
         let stdin = std::io::stdin();
@@ -1545,6 +1734,61 @@ mod tests {
         let a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
         let b = answers_from(&parse_answer_file(&to_answer_file(&a)).unwrap()).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn execution_evidence_round_trips_and_rejects_invalid_types() {
+        let hash = "Ab".repeat(32);
+        let text = format!(
+            "{EXAMPLE}\n[safety]\nbackup_sha256 = \"{hash}\"\nbackup_size_bytes = {}\n\
+             backup_verified_at = 0\nbackup_restore_tested = true\n",
+            u64::MAX
+        );
+        let a = answers_from(&parse_answer_file(&text).unwrap()).unwrap();
+        assert_eq!(a.backup_sha256, Some(hash));
+        assert_eq!(a.backup_size_bytes, Some(u64::MAX));
+        assert_eq!(a.backup_verified_at, Some(0));
+        assert!(a.backup_restore_tested);
+        assert_eq!(
+            answers_from(&parse_answer_file(&to_answer_file(&a)).unwrap()).unwrap(),
+            a
+        );
+        for entry in [
+            "backup_sha256 = 123",
+            "backup_size_bytes = -1",
+            "backup_size_bytes = 18446744073709551616",
+            "backup_verified_at = \"yesterday\"",
+            "backup_verified_at = -1",
+            "backup_restore_tested = 1",
+        ] {
+            let map = parse_answer_file(&format!("{EXAMPLE}\n[safety]\n{entry}\n")).unwrap();
+            assert!(answers_from(&map).is_err(), "{entry}");
+        }
+    }
+
+    #[test]
+    fn exec_plan_cli_rejects_missing_file_and_mixed_modes() {
+        for args in [
+            vec!["--exec-plan"],
+            vec!["--answer-file", "--exec-plan"],
+            vec!["--answer-file", "answers.toml", "--exec-plan", "--unknown"],
+            vec!["--exec-plan", "--answer-file", "answers.toml", "--check"],
+            vec!["--exec-plan", "--dry-run"],
+            vec!["--answer-file", "answers.toml", "--unknown"],
+        ] {
+            let args: Vec<_> = args.into_iter().map(String::from).collect();
+            let (message, code) = run(&args);
+            assert_eq!(code, 2);
+            assert!(message.to_ascii_lowercase().contains("usage"), "{message}");
+        }
+        for args in [
+            ["--answer-file", "/dev/null", "--exec-plan"],
+            ["--exec-plan", "--answer-file", "/dev/null"],
+        ] {
+            let (message, code) = run(&args.map(String::from));
+            assert_eq!(code, 2);
+            assert!(message.contains("execution plan refused"), "{message}");
+        }
     }
 
     #[test]
