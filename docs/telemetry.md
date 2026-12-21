@@ -84,17 +84,29 @@ enabled=true
 endpoint=https://telemetry.example.org
 policy=opt-in
 rotation_days=30
+tls_pins=
 ```
 
 Managed lock-off is just `policy=disabled`.
 
-**Transport honesty:** this std-only prototype has no TLS stack. It accepts
-HTTPS endpoints in config (the production shape) but refuses to send to
-them rather than downgrade to plaintext; plain HTTP is allowed only to
-loopback for testing against the example receiver. Production needs a TLS
-transport before any real endpoint is used. There is no timer/systemd unit
-in this prototype, and none should be added without a separate review —
-sending is manual (`send --apply`) until then.
+**Transport honesty:** this std-only prototype has no TLS handshake. The
+`tls` module (design + stub, no network I/O, not wired into `send`/`delete`)
+now provides strict HTTPS endpoint validation — config and opt-in reject
+endpoints the future TLS transport would refuse (userinfo, query/fragment,
+bad DNS labels, bad ports, non-punycode hosts) — and SPKI pinning policy:
+`tls_pins=<hex>,<hex>` in config (max 4 pins, SHA-256 of the leaf SPKI,
+empty = system roots + hostname verification only; a single pin is refused
+at send time unless explicitly allowed, so key rotation cannot silently
+brick opted-in clients). `status` shows the pin count. HTTPS sends still
+fail explicitly rather than downgrade to plaintext; plain HTTP is allowed
+only to loopback for testing against the example receiver. Production
+wiring (rustls, TLS 1.2 floor, SNI + hostname verification, no redirects,
+no retries) is a separate review, as are the roots decision
+(system store vs bundled) and whether pinning is ever required for a
+future first-party endpoint — there is still no default endpoint. There
+is no timer/systemd unit in this prototype, and none should be added
+without a separate review — sending is manual (`send --apply`) until then,
+and telemetry remains disabled by default with no image wiring.
 
 ## Server ingest spec
 
