@@ -73,8 +73,8 @@ ssh_authorized_keys = ["ssh-ed25519 AAAA... admin@example"]
 # password_hash = "$6$..."       # crypt hash only
 
 [network]
-dhcp = true
-# address = "192.0.2.10/24"      # static: dhcp = false plus address
+mode = "dhcp"
+# address = "192.0.2.10/24"      # for mode = "static", set address and gateway
 # gateway = "192.0.2.1"
 # dns = ["192.0.2.53"]
 ```
@@ -86,8 +86,13 @@ Validation rules worth knowing:
   required by the answer-file validator.
 - SSH keys must start with a recognised key type
   (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-*`, `sk-ssh-ed25519@openssh.com`).
-- Static networking requires a CIDR `address`; `address`/`gateway`
-  with `dhcp = true` is a conflict error. Gateway/DNS must be IPs.
+- The optional `[network]` section defaults to DHCP. DHCP forbids
+  `address`, `gateway`, and `dns`, including an empty DNS list.
+  Static mode requires an IPv4 or IPv6 CIDR `address` and a `gateway`
+  IP. Prefix lengths range from 0 to 32 for IPv4 and 0 to 128 for IPv6.
+  The optional `dns` list accepts IPv4 and IPv6 addresses.
+  Existing files can still use `dhcp = true` or `dhcp = false` in
+  place of `mode`. The same validation rules apply.
 - `image.ref` must pin a tag or digest; digest pins get no warning.
 
 ## `--check` probes
@@ -139,6 +144,7 @@ re-prompt with a hint; EOF takes defaults and lets final validation
 report what is missing rather than hanging. `--output FILE` writes the
 answers back out as an answer file (round-trips through the parser),
 so the same settings can be saved and reviewed as an answer file.
+Static settings require both an address and a gateway in each wizard.
 
 ## Terminal wizard
 
@@ -208,8 +214,12 @@ the sample key and any `@@…@@` markers if adapting the raw template in
 `installer/oxidation.ks.in`. Verify the disk, image, and public key
 against the target. **Anaconda's `clearpart` erases the selected disk.**
 
-The renderer requires `disk.wipe = true`, DHCP without DNS overrides,
-enforcing SELinux, and at least one SSH public key. It emits a UEFI/GPT
+The renderer requires `disk.wipe = true`, enforcing SELinux, and at
+least one SSH public key. It emits a DHCP or static network directive
+from the answer file. Static IPv4 uses an address and dotted netmask.
+Static IPv6 uses an address with a prefix length and disables IPv4.
+The directive includes the gateway and any configured DNS servers.
+The renderer emits a UEFI/GPT
 layout and locks both the root and admin passwords. The answer-file
 password hash is omitted, and the Kickstart ships with no known password.
 The answer-file Secure Boot setting is not enforced by the Kickstart.

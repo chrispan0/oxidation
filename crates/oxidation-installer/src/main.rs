@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -132,8 +132,8 @@ ssh_authorized_keys = ["ssh-ed25519 AAAA...REPLACE-ME admin@example"]
 # password_hash = "$6$..."   # crypt hash only; plaintext is rejected
 
 [network]
-dhcp = true
-# address = "192.0.2.10/24"  # static: set dhcp = false plus these
+mode = "dhcp"
+# address = "192.0.2.10/24"  # for mode = "static", set address and gateway
 # gateway = "192.0.2.1"
 # dns = ["192.0.2.53"]
 "#;
@@ -360,6 +360,18 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
     };
     get_bool("disk.wipe", &mut a.wipe, &mut errs);
     get_bool("network.dhcp", &mut a.dhcp, &mut errs);
+    match map.get("network.mode") {
+        Some(_) if map.contains_key("network.dhcp") => {
+            errs.push("network: use either mode or the legacy dhcp key".into());
+        }
+        Some(Value::Str(mode)) if mode == "dhcp" => a.dhcp = true,
+        Some(Value::Str(mode)) if mode == "static" => a.dhcp = false,
+        Some(_) => errs.push("network.mode: expected \"dhcp\" or \"static\"".into()),
+        None => {}
+    }
+    if a.dhcp && matches!(map.get("network.dns"), Some(Value::Arr(dns)) if dns.is_empty()) {
+        errs.push("network.dns: forbidden in DHCP mode".into());
+    }
     get_bool("system.secure_boot", &mut a.secure_boot, &mut errs);
     get_bool("safety.backup_verified", &mut a.backup_verified, &mut errs);
     get_bool(
@@ -401,6 +413,7 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
         "user.name",
         "user.ssh_authorized_keys",
         "user.password_hash",
+        "network.mode",
         "network.dhcp",
         "network.address",
         "network.gateway",
@@ -454,16 +467,14 @@ pub(crate) fn valid_username(u: &str) -> bool {
 }
 
 pub(crate) fn valid_cidr(s: &str) -> bool {
-    let Some((ip, prefix)) = s.split_once('/') else {
-        return false;
-    };
-    let Ok(addr) = ip.parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(p) = prefix.parse::<u32>() else {
-        return false;
-    };
-    p <= if addr.is_ipv4() { 32 } else { 128 }
+    parse_cidr(s).is_some()
+}
+
+fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
+    let (ip, prefix) = s.split_once('/')?;
+    let addr = ip.parse::<IpAddr>().ok()?;
+    let prefix = prefix.parse::<u8>().ok()?;
+    (prefix <= if addr.is_ipv4() { 32 } else { 128 }).then_some((addr, prefix))
 }
 
 /// Partition names: vda1/sda2 (letter+digit), nvme0n1p1, mmcblk0p1.
@@ -654,22 +665,30 @@ pub(crate) fn validate_ssh(a: &Answers, e: &mut Vec<String>) {
 
 pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
     if a.dhcp {
-        if a.address.is_some() || a.gateway.is_some() {
-            e.push("network: address/gateway set but dhcp = true; pick one".into());
-        }
-    } else {
-        match &a.address {
-            None => e.push("network.address: required when dhcp = false (CIDR)".into()),
-            Some(c) if !valid_cidr(c) => e.push(format!(
-                "network.address {c:?}: expected CIDR like 192.0.2.10/24"
-            )),
-            _ => {}
-        }
-        if let Some(g) = &a.gateway {
-            if g.parse::<IpAddr>().is_err() {
-                e.push(format!("network.gateway {g:?}: not an IP address"));
+        for (key, is_set) in [
+            ("address", a.address.is_some()),
+            ("gateway", a.gateway.is_some()),
+            ("dns", !a.dns.is_empty()),
+        ] {
+            if is_set {
+                e.push(format!("network.{key}: forbidden in DHCP mode"));
             }
         }
+        return;
+    }
+    match &a.address {
+        None => e.push("network.address: required in static mode (CIDR)".into()),
+        Some(c) if !valid_cidr(c) => e.push(format!(
+            "network.address {c:?}: expected CIDR like 192.0.2.10/24 or 2001:db8::10/64"
+        )),
+        _ => {}
+    }
+    match &a.gateway {
+        None => e.push("network.gateway: required in static mode".into()),
+        Some(g) if g.parse::<IpAddr>().is_err() => {
+            e.push(format!("network.gateway {g:?}: not an IP address"));
+        }
+        _ => {}
     }
     for d in &a.dns {
         if d.parse::<IpAddr>().is_err() {
@@ -885,7 +904,8 @@ fn to_answer_file(a: &Answers) -> String {
             s += &format!("rollback_plan = {}\n", quote(v));
         }
     }
-    s += &format!("\n[network]\ndhcp = {}\n", a.dhcp);
+    let mode = if a.dhcp { "dhcp" } else { "static" };
+    s += &format!("\n[network]\nmode = \"{mode}\"\n");
     if let Some(v) = &a.address {
         s += &format!("address = {}\n", quote(v));
     }
@@ -1158,10 +1178,14 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
             valid_cidr,
             "192.0.2.10/24",
         ));
-        let gw = prompt(input, out, "Gateway (blank for none)", "").unwrap_or_default();
-        if !gw.is_empty() {
-            a.gateway = Some(gw);
-        }
+        a.gateway = Some(prompt_until(
+            input,
+            out,
+            "Gateway IP address",
+            "",
+            |v| v.parse::<IpAddr>().is_ok(),
+            "192.0.2.1 or 2001:db8::1",
+        ));
         let dns = prompt(
             input,
             out,
@@ -1180,9 +1204,50 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
 
 // ------------------------------------------------------------------ main
 
+fn kickstart_network(a: &Answers) -> Result<String, String> {
+    let mut errors = Vec::new();
+    validate_network(a, &mut errors);
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
+    if a.dhcp {
+        return Ok("network --bootproto=dhcp".into());
+    }
+
+    let (address, prefix) = a
+        .address
+        .as_deref()
+        .and_then(parse_cidr)
+        .expect("validated static CIDR");
+    let gateway: IpAddr = a
+        .gateway
+        .as_deref()
+        .expect("validated static gateway")
+        .parse()
+        .expect("validated gateway IP");
+    let address_options = match address {
+        IpAddr::V4(ip) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            format!("--ip={ip} --netmask={}", Ipv4Addr::from(mask))
+        }
+        IpAddr::V6(ip) => format!("--ipv6={ip}/{prefix} --noipv4"),
+    };
+    let gateway_option = if gateway.is_ipv4() {
+        "--gateway"
+    } else {
+        "--ipv6gateway"
+    };
+    let mut network =
+        format!("network --bootproto=static {address_options} {gateway_option}={gateway}");
+    if !a.dns.is_empty() {
+        network += &format!(" --nameserver={}", a.dns.join(","));
+    }
+    Ok(network)
+}
+
 fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
-    if !a.wipe || !a.dhcp || a.selinux != "enforcing" || !a.dns.is_empty() {
-        return Err("Kickstart requires disk.wipe = true, DHCP without DNS overrides, and enforcing SELinux".into());
+    if !a.wipe || a.selinux != "enforcing" {
+        return Err("Kickstart requires disk.wipe = true and enforcing SELinux".into());
     }
     if a.ssh_authorized_keys.is_empty() {
         return Err("Kickstart requires an SSH key because passwords are locked".into());
@@ -1233,6 +1298,7 @@ fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
     let (marker, template) = include_str!("../../../installer/oxidation.ks.in")
         .split_once('\n')
         .expect("Kickstart template has a marker line");
+    let template = template.replacen("network --bootproto=dhcp", &kickstart_network(a)?, 1);
     let mut output = format!(
         "{marker}\n\
          # SAFETY GATE: run `oxidation-installer --answer-file <answers> --safety-check`\n\
@@ -1755,6 +1821,9 @@ mod tests {
         a.ssh_authorized_keys.push("ssh-rsa AAAA second".into());
         let rendered = render_kickstart(&a, false).unwrap();
         assert!(rendered.starts_with("# Oxidation OS Anaconda Kickstart template."));
+        assert!(rendered.contains(
+            "network --bootproto=dhcp --device=link --activate --hostname=oxidation-01\n"
+        ));
         assert!(rendered.contains("clearpart --all --initlabel --disklabel=gpt --drives=vda"));
         assert!(rendered.contains("rootpw --lock"));
         assert!(rendered.contains("user --name=admin --groups=wheel --lock"));
@@ -1838,23 +1907,89 @@ mod tests {
         assert!(errs.iter().any(|e| e.contains("pin a tag")), "{errs:?}");
     }
 
+    fn answers_with_network(section: &str) -> Result<Answers, Vec<String>> {
+        let (base, _) = EXAMPLE.split_once("[network]").unwrap();
+        answers_from(&parse_answer_file(&format!("{base}{section}")).unwrap())
+    }
+
     #[test]
-    fn static_network_requires_cidr_and_conflicts_with_dhcp() {
-        let mut a = Answers {
-            disk: "/dev/nvme0n1".into(),
-            image: "ghcr.io/x/y:1".into(),
-            ssh_authorized_keys: vec!["ssh-ed25519 AAAA x".into()],
-            ..Default::default()
-        };
-        a.address = Some("192.0.2.10/24".into()); // dhcp still true
-        assert!(validate(&a).iter().any(|e| e.contains("pick one")));
-        a.dhcp = false;
-        a.address = None;
-        assert!(validate(&a)
-            .iter()
-            .any(|e| e.contains("required when dhcp")));
-        a.address = Some("192.0.2.10/24".into());
-        assert!(validate(&a).is_empty(), "{:?}", validate(&a));
+    fn network_defaults_to_dhcp_and_accepts_legacy_key() {
+        let defaults = answers_with_network("").unwrap();
+        assert!(defaults.dhcp);
+        assert!(plan(&defaults).contains("network: DHCP"));
+        assert_eq!(
+            defaults,
+            answers_with_network("[network]\ndhcp = true").unwrap()
+        );
+    }
+
+    #[test]
+    fn network_validation_lists_invalid_fields() {
+        for (fields, expected) in [
+            ("mode = \"other\"", &["network.mode"][..]),
+            ("mode = true", &["network.mode"][..]),
+            ("mode = \"dhcp\"\ndhcp = false", &["legacy dhcp"][..]),
+            ("typo = true", &["unknown key network.typo"][..]),
+            ("mode = \"static\"", &["network.address", "network.gateway"][..]),
+            (
+                "mode = \"static\"\naddress = \"2001:db8::10/129\"\ngateway = \"bad\"\ndns = [\"bad\"]",
+                &["network.address", "network.gateway", "network.dns"][..],
+            ),
+            (
+                "mode = \"dhcp\"\naddress = \"192.0.2.10/24\"\ngateway = \"192.0.2.1\"\ndns = []",
+                &["network.address", "network.gateway", "network.dns"][..],
+            ),
+            ("dns = [\"192.0.2.53\"]", &["network.dns"][..]),
+        ] {
+            let errors = answers_with_network(&format!("[network]\n{fields}")).unwrap_err();
+            for key in expected {
+                assert!(errors.iter().any(|e| e.contains(key)), "{fields}: {errors:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn static_network_round_trips_and_renders_kickstart() {
+        for (address, gateway, dns, options) in [
+            (
+                "192.0.2.10/24",
+                "192.0.2.1",
+                "dns = [\"192.0.2.53\", \"2001:db8::53\"]",
+                "--ip=192.0.2.10 --netmask=255.255.255.0 --gateway=192.0.2.1 --nameserver=192.0.2.53,2001:db8::53",
+            ),
+            (
+                "192.0.2.10/0",
+                "192.0.2.1",
+                "",
+                "--ip=192.0.2.10 --netmask=0.0.0.0 --gateway=192.0.2.1",
+            ),
+            (
+                "2001:db8::10/128",
+                "2001:db8::1",
+                "dns = [\"2001:db8::53\"]",
+                "--ipv6=2001:db8::10/128 --noipv4 --ipv6gateway=2001:db8::1 --nameserver=2001:db8::53",
+            ),
+        ] {
+            let mut answers = answers_with_network(&format!(
+                "[network]\nmode = \"static\"\naddress = \"{address}\"\ngateway = \"{gateway}\"\n{dns}"
+            ))
+            .unwrap();
+            let summary = plan(&answers);
+            assert!(summary.contains(&format!("network: static {address} gw {gateway}")));
+            assert!(summary.contains(&format!("dns [{}]", answers.dns.join(", "))));
+            let exported = to_answer_file(&answers);
+            assert!(exported.contains("[network]\nmode = \"static\""));
+            assert_eq!(
+                answers_from(&parse_answer_file(&exported).unwrap()).unwrap(),
+                answers
+            );
+            let output = render_kickstart(&answers, true).unwrap();
+            assert!(output.contains(&format!(
+                "network --bootproto=static {options} --device=link --activate --hostname=oxidation-01\n"
+            )));
+            answers.dns.push("192.0.2.53\n%post".into());
+            assert!(render_kickstart(&answers, true).is_err());
+        }
     }
 
     #[test]
