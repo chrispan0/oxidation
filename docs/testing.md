@@ -120,9 +120,24 @@ by default; guard tests run in CI, a real signed-shim/UKI boot is
 local evidence still owed): `scripts/secure-boot-qemu-test.sh`,
 guide in `docs/secure-boot-qemu-test.md`.
 
+## SELinux AVC sweep
+
+`tests/avc-sweep.sh [--boot | --since WHEN]` is a read-only sweep for a
+booted system: it prints the SELinux mode, counts AVC denials in the
+window, and groups them by comm, permission, and target class. Exit 0
+is clean, 1 is denials found, 2 is usage or an unreadable journal. In
+permissive mode denials are logged without enforcing, so a clean
+permissive sweep is evidence toward enforcing, not an enforcing pass.
+First run (2026-12-21, plain-ext4 virt-manager VM, permissive): 41
+denials this boot, mostly systemd/fwupd/podman/cockpit against
+kernel_t contexts — that VM rootfs is not the bootc image, so this is
+a baseline of the sweep working, not an image AVC verdict. The
+enforcing-mode gate on a bootc-booted system remains open (P1-4).
+
 ## Not yet automated
 
 Planned, not implemented — do not report these as passing: QEMU boot
 in CI (needs a self-hosted/KVM runner or a much cheaper disk image),
-upgrade/rollback between two image digests, SELinux AVC gate,
-cloud-init/Ignition smoke, boot-time budget, ARM64 boot test.
+upgrade/rollback between two image digests, SELinux AVC gate in
+enforcing mode on a bootc boot, cloud-init/Ignition smoke, boot-time
+budget, ARM64 boot test.
