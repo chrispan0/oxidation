@@ -51,6 +51,7 @@ check() {
   fi
 }
 
+unset OX_QCOW2_SSH_PUBKEY_FILE
 export FAKE_EXISTS=0 FAKE_FREE_KB=100000000
 FAKE_ARCH=amd64 FAKE_CREATED="$fresh" check "x86 dry-run fresh" 0 build-qcow2.sh --dry-run
 FAKE_ARCH=arm64 FAKE_CREATED="$fresh" check "x86 wrong arch" 2 build-qcow2.sh --dry-run
@@ -64,6 +65,38 @@ export FAKE_EXISTS=0
 FAKE_FREE_KB=1048576 FAKE_ARCH=amd64 FAKE_CREATED="$fresh" check "low disk" 2 build-qcow2.sh --dry-run
 FAKE_ARCH=amd64 FAKE_CREATED="$fresh" check "unknown flag" 2 build-qcow2.sh --bogus
 FAKE_ARCH=amd64 FAKE_CREATED="$fresh" check "help" 0 build-qcow2.sh --help
+
+ssh-keygen -q -t ed25519 -N '' -C 'throwaway "comment"' -f "$tmp/test-key"
+fingerprint=$(ssh-keygen -l -E sha256 -f "$tmp/test-key.pub" | awk '{print $2}')
+read -r key_type key_blob _ < "$tmp/test-key.pub"
+export FAKE_ARCH=amd64 FAKE_CREATED="$fresh"
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/test-key.pub" check "SSH public key accepted" 0 build-qcow2.sh --dry-run
+if grep -qF "SSH key fingerprint: $fingerprint" "$tmp/out" &&
+   grep -qF 'test artifact. Do not publish' "$tmp/out" &&
+   ! grep -qF -e "$key_blob" -e 'throwaway "comment"' "$tmp/out"; then
+  pass=$((pass + 1))
+else
+  echo "FAIL dry-run key output should show only the fingerprint and artifact warning"
+  fail=$((fail + 1))
+fi
+printf '%s %s' "$key_type" "$key_blob" > "$tmp/no-newline.pub"
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/no-newline.pub" check "SSH key without final newline" 0 build-qcow2.sh --dry-run
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/missing.pub" check "missing public key" 2 build-qcow2.sh --dry-run
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/test-key" check "private key refused" 2 build-qcow2.sh --dry-run
+if grep -qF 'OPENSSH PRIVATE KEY' "$tmp/out"; then
+  echo "FAIL private key header appeared in output"
+  fail=$((fail + 1))
+fi
+cat "$tmp/test-key.pub" "$tmp/test-key.pub" > "$tmp/multiline.pub"
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/multiline.pub" check "multiple public keys refused" 2 build-qcow2.sh --dry-run
+printf '%s %s\n\n' "$key_type" "$key_blob" > "$tmp/blank-line.pub"
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/blank-line.pub" check "extra blank line refused" 2 build-qcow2.sh --dry-run
+printf 'ssh-unknown %s\n' "$key_blob" > "$tmp/unknown.pub"
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/unknown.pub" check "unrecognized key type refused" 2 build-qcow2.sh --dry-run
+printf '%s AAAA\n' "$key_type" > "$tmp/malformed.pub"
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/malformed.pub" check "malformed key blob refused" 2 build-qcow2.sh --dry-run
+printf '%s %s\0\n' "$key_type" "$key_blob" > "$tmp/nul.pub"
+OX_QCOW2_SSH_PUBKEY_FILE="$tmp/nul.pub" check "NUL byte refused" 2 build-qcow2.sh --dry-run
 
 if [ -e "$tmp/tree/output" ] || [ -e "$tmp/tree/output-arm64" ]; then
   echo "FAIL dry run wrote output directories"; fail=$((fail + 1))
