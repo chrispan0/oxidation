@@ -2,9 +2,17 @@
 #
 # One source package, two binary subpackages, plus an "oxidation-tools"
 # metapackage that pulls in both. Both crates are std-only Rust with no
-# crates.io dependencies, so the build is fully offline (--offline
-# --locked against the committed Cargo.lock); no vendoring tarball is
-# needed. If a dependency is ever added, this stops being true: vendor
+# crates.io dependencies (oxpkg path-depends on the also-std-only
+# oxidation-update crate), so the build is fully offline and no
+# vendoring tarball is needed. Caveat: the workspace Cargo.lock also
+# pins the optional russh tree for crates/oxidation-ssh, and cargo
+# resolves the whole workspace even for -p oxctl, so a plain
+# --offline --locked build fails in a clean chroot (verified locally:
+# "no matching package named russh found"). %%prep therefore prunes
+# the workspace to the three crates actually built and drops the
+# lockfile; with zero external deps the regenerated lock is trivial.
+# If an external dependency is ever added to these crates, this
+# stops being true: vendor
 # it (cargo vendor) and add the vendor tree as Source1 before relying
 # on COPR/mock builds, which have no network.
 #
@@ -79,11 +87,17 @@ does not reimplement dnf's solver.
 
 %prep
 %autosetup -n oxidation-%{version}
+# Prune the workspace to the crates this package builds (see header:
+# the full workspace lockfile drags in oxidation-ssh optional russh
+# tree, which breaks offline chroot builds).
+sed -i "s|^members=.*|members=[\"crates/oxctl\",\"crates/oxpkg\",\"crates/oxidation-update\"]|" Cargo.toml
+grep -q "crates/oxidation-update" Cargo.toml
+rm -f Cargo.lock
 
 %build
 export CARGO_HOME="$PWD/.cargo-home"
 export CARGO_NET_OFFLINE=true
-cargo build --release --offline --locked -p oxctl -p oxpkg
+cargo build --release --offline -p oxctl -p oxpkg
 
 %install
 install -D -m 0755 target/release/oxctl %{buildroot}%{_bindir}/oxctl
@@ -92,7 +106,7 @@ install -D -m 0755 target/release/oxpkg %{buildroot}%{_bindir}/oxpkg
 %check
 export CARGO_HOME="$PWD/.cargo-home"
 export CARGO_NET_OFFLINE=true
-cargo test --release --offline --locked -p oxctl -p oxpkg
+cargo test --release --offline -p oxctl -p oxpkg
 
 %files
 %doc README.md packaging/README.md

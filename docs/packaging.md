@@ -26,12 +26,21 @@ Facts the spec relies on, all checkable in the repo:
 
 - `crates/oxctl` and `crates/oxpkg` are both version 0.1.0, edition
   2021, license `MIT OR Apache-2.0`, std-only, **zero crates.io
-  dependencies**. That is why `cargo build --offline --locked`
-  works with no vendoring and no network — a hard requirement for
-  mock/COPR chroots. Adding the first external dependency breaks
-  this: run `cargo vendor`, add the vendor tree as `Source1`, and
-  point `.cargo/config.toml` at it in `%prep` before expecting a
-  chroot build to pass.
+  dependencies** (`oxpkg` path-depends on the also-std-only
+  `crates/oxidation-update`). No vendoring, no network — a hard
+  requirement for mock/COPR chroots. One wrinkle, found by actually
+  building: the workspace `Cargo.lock` also pins the optional
+  `russh` tree for `crates/oxidation-ssh`, and cargo resolves the
+  whole workspace even for `-p oxctl`, so plain
+  `cargo build --offline --locked` fails in a clean environment
+  with `no matching package named russh found`. The spec `%prep`
+  therefore prunes workspace `members` to
+  oxctl/oxpkg/oxidation-update and drops the lockfile (regenerated
+  trivially, since there are no external deps). Adding the first
+  external dependency to these crates breaks the no-vendor story:
+  run `cargo vendor`, add the vendor tree as `Source1`, and point
+  `.cargo/config.toml` at it in `%prep` before expecting a chroot
+  build to pass.
 - The workspace release profile strips binaries, so the spec sets
   `%global debug_package %{nil}` instead of producing empty
   `-debuginfo` packages.
