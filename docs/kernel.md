@@ -92,6 +92,34 @@ Download the artifact and check its manifest says
 None of this touches the shipped stock AlmaLinux kernel, which has
 no `CONFIG_RUST` and cannot build or load Rust modules.
 
+Wave 9 validator hardening (2026-12-21): strict `X.Y[.Z]` regexes
+(a glob let `6.12.3.4` through to a nonexistent tarball URL),
+series must be exactly `X.Y`, duplicate pin keys and unsafe artifact
+prefixes are refused, and the `prototype` job re-runs the same
+validator with the exact dispatch inputs before downloading
+anything (the `guard` job alone is no longer the only check).
+Local prep verified: defaults, `--prototype`,
+`--prototype --full-build`, and an in-series override all pass;
+out-of-series, 4-segment, path-injection, duplicate-key, and
+signing-claim pins all fail (`tests/kernel-pipeline.sh`, 30 checks).
+
+Dispatch itself is Chris's call and has **not** been run by an
+agent. When Chris dispatches, the first run is exactly:
+
+```sh
+gh workflow run kernel.yml -f prototype=true -f full_build=false
+```
+
+Expected: guard + syntax green; prototype proves fetch/checksum,
+pinned rustc 1.78.0/bindgen 0.65.1 install, `rustavailable`,
+fragment merge, and the config audit (hardening warnings are
+expected on upstream `defconfig`); the module step is expected to
+fail without kernel crate artifacts and is reported, not gated.
+Only after that, `full_build=true` is the real `.ko` attempt
+(slow, 120-minute job timeout). Either way the artifact is
+unsigned experiment output: no signing key, no Secure Boot
+enrollment, no module load test, shipped Alma kernel unchanged.
+
 ## Config audit policy
 
 - Core, always failing: `CONFIG_RUST=y`, modules, the

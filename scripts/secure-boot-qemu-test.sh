@@ -188,6 +188,17 @@ if [ "$cpus" -lt 1 ] || [ "$cpus" -gt 64 ]; then
 fi
 case "$disk_format" in ''|qcow2|raw) ;; *) die_guard "--disk-format must be qcow2 or raw, got '$disk_format'" ;; esac
 
+# Marker regexes must compile (and be non-empty) up front: an invalid
+# regex makes grep exit 2, which the watch loop would read as "no
+# match" and burn the whole timeout instead of refusing the bad plan.
+for _re_label in success failure; do
+    if [ "$_re_label" = success ]; then _re="$success_regex"; else _re="$failure_regex"; fi
+    [ -n "$_re" ] || die_guard "--$_re_label-regex must not be empty"
+    _re_rc=0
+    printf '' | grep -Eiq -- "$_re" || _re_rc=$?
+    [ "$_re_rc" -le 1 ] || die_guard "--$_re_label-regex is not a valid grep -E regex: $_re"
+done
+
 # Key-material refusal for every path we were handed.
 for pair in "disk:$disk" "esp-dir:$esp_dir" "uki:$uki" "shim:$shim" "grub:$grub" \
             "ovmf-code:$ovmf_code" "ovmf-vars-template:$ovmf_vars_template" "vars-out:$vars_out"; do
@@ -227,13 +238,23 @@ fi
 
 [ -n "$vars_out" ] || vars_out="$workdir/OVMF_VARS.run.fd"
 [ -n "$serial_log" ] || serial_log="$workdir/serial.log"
+# The log destinations are written/truncated, so they get the same
+# key-material refusal as inputs (a --log x.pem must not truncate it).
+refuse_key_like "log" "$serial_log"
+refuse_key_like "workdir" "$workdir/qemu-stderr.log"
 
 # The one unforgivable mistake: writing firmware variables back into the
 # shared template (or into the CODE image). Compare canonical paths.
 canon() {
     # Print an absolute, symlink-resolved path even if it does not exist.
-    local p="$1" dir base
+    # The final component matters: cp and ": > file" follow a symlink at
+    # the destination, so a vars-out/log symlink to the template or an
+    # input must compare equal to its target, not to its link name.
+    local p="$1" dir base resolved
     case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+    if resolved="$(readlink -f "$p" 2>/dev/null)" && [ -n "$resolved" ]; then
+        printf '%s\n' "$resolved"; return 0
+    fi
     dir="$(dirname "$p")"; base="$(basename "$p")"
     if [ -d "$dir" ]; then
         printf '%s/%s\n' "$(cd "$dir" && pwd -P)" "$base"
@@ -247,6 +268,43 @@ fi
 if [ -n "$ovmf_code" ] && [ "$(canon "$vars_out")" = "$(canon "$ovmf_code")" ]; then
     die_guard "--vars-out equals the OVMF CODE image ('$ovmf_code'). Refusing."
 fi
+# Every file this script writes (per-run VARS copy, serial log, QEMU
+# stderr log) must not alias a protected input: cp would overwrite the
+# shim/disk/template, and truncating the serial log would destroy the
+# input it points at. Outputs must not alias each other either.
+stderr_log="$workdir/qemu-stderr.log"
+_out_labels=(--vars-out --log qemu-stderr-log)
+_out_paths=("$vars_out" "$serial_log" "$stderr_log")
+_in_labels=(disk uki shim grub ovmf-code ovmf-vars-template)
+_in_paths=("$disk" "$uki" "$shim" "$grub" "$ovmf_code" "$ovmf_vars_template")
+for _oi in "${!_out_paths[@]}"; do
+    _out_canon="$(canon "${_out_paths[$_oi]}")"
+    for _ii in "${!_in_paths[@]}"; do
+        [ -n "${_in_paths[$_ii]}" ] || continue
+        if [ "$_out_canon" = "$(canon "${_in_paths[$_ii]}")" ] || \
+           { [ -e "${_out_paths[$_oi]}" ] && [ -e "${_in_paths[$_ii]}" ] && \
+             [ "${_out_paths[$_oi]}" -ef "${_in_paths[$_ii]}" ]; }; then
+            die_guard "${_out_labels[$_oi]} '${_out_paths[$_oi]}' aliases the ${_in_labels[$_ii]} input '${_in_paths[$_ii]}'. Refusing to overwrite/truncate an input."
+        fi
+    done
+    for _oj in "${!_out_paths[@]}"; do
+        [ "$_oj" -gt "$_oi" ] || continue
+        if [ "$_out_canon" = "$(canon "${_out_paths[$_oj]}")" ] || \
+           { [ -e "${_out_paths[$_oi]}" ] && [ -e "${_out_paths[$_oj]}" ] && \
+             [ "${_out_paths[$_oi]}" -ef "${_out_paths[$_oj]}" ]; }; then
+            die_guard "${_out_labels[$_oi]} and ${_out_labels[$_oj]} point at the same file '${_out_paths[$_oi]}'. Refusing."
+        fi
+    done
+    # Writing inside the source ESP would mutate the (supposedly
+    # read-only) input tree even though vvfat itself is read-only.
+    if [ -n "$esp_dir" ]; then
+        case "$_out_canon" in
+            "$(canon "$esp_dir")"/*)
+                die_guard "${_out_labels[$_oi]} '${_out_paths[$_oi]}' is inside the ESP source directory '$esp_dir'. Refusing to write into the input ESP." ;;
+        esac
+    fi
+done
+
 case "$(printf '%s' "$ovmf_code" | tr '[:upper:]' '[:lower:]')" in
     *.qcow2) die_guard "OVMF CODE '$ovmf_code' is qcow2; this script wires raw pflash only. Use the .fd build." ;;
 esac
@@ -429,7 +487,7 @@ print_plan() {
     note "ovmf-vars-template: $ovmf_vars_template (never mutated)"
     note "vars copy (per-run): $vars_out"
     note "serial log: $serial_log"
-    note "qemu stderr log: $workdir/qemu-stderr.log"
+    note "qemu stderr log: $stderr_log"
     note "timeout: ${timeout_s}s  success-regex: $success_regex"
     note "failure-regex: $failure_regex"
     note "signing/keys/enrollment: none. No Oxidation key exists yet; trust comes only from the VARS copy's db/MOK."
@@ -489,27 +547,29 @@ fi
 
 print_plan
 : > "$serial_log"
-: > "$workdir/qemu-stderr.log"
+: > "$stderr_log"
 
-"$qemu_bin" "${qemu_args[@]:1}" 2>>"$workdir/qemu-stderr.log" &
+"$qemu_bin" "${qemu_args[@]:1}" 2>>"$stderr_log" &
 qemu_pid=$!
 note "QEMU started (pid $qemu_pid); watching $serial_log for up to ${timeout_s}s"
 
 result=3 result_text="timeout after ${timeout_s}s with no success/failure marker"
 deadline=$(( $(date +%s) + timeout_s ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-    if grep -Eiq "$failure_regex" "$serial_log" 2>/dev/null; then
+    if grep -Eiq -- "$failure_regex" "$serial_log" 2>/dev/null; then
         result=1; result_text="failure marker matched in serial log"; break
     fi
-    if grep -Eiq "$success_regex" "$serial_log" 2>/dev/null; then
+    if grep -Eiq -- "$success_regex" "$serial_log" 2>/dev/null; then
         result=0; result_text="success marker matched in serial log"; break
     fi
     if ! kill -0 "$qemu_pid" 2>/dev/null; then
         # Final scan: markers may have landed just before exit.
-        if grep -Eiq "$success_regex" "$serial_log" 2>/dev/null; then
-            result=0; result_text="success marker matched; QEMU exited"
-        elif grep -Eiq "$failure_regex" "$serial_log" 2>/dev/null; then
+        # Failure wins over success, same precedence as the loop above:
+        # a guest that printed both must not be reported as a pass.
+        if grep -Eiq -- "$failure_regex" "$serial_log" 2>/dev/null; then
             result=1; result_text="failure marker matched; QEMU exited"
+        elif grep -Eiq -- "$success_regex" "$serial_log" 2>/dev/null; then
+            result=0; result_text="success marker matched; QEMU exited"
         else
             result=1; result_text="QEMU exited early with no success marker"
         fi
@@ -542,9 +602,9 @@ fi
 note "result: $result_text"
 note "serial log tail ($serial_log):"
 tail -n 30 "$serial_log" 2>/dev/null | sed 's/^/  | /' || true
-if [ -s "$workdir/qemu-stderr.log" ]; then
+if [ -s "$stderr_log" ]; then
     note "qemu stderr tail ($workdir/qemu-stderr.log):"
-    tail -n 20 "$workdir/qemu-stderr.log" | sed 's/^/  | /' || true
+    tail -n 20 "$stderr_log" | sed 's/^/  | /' || true
 fi
 if [ "$result" -eq 0 ]; then
     note "claim limit: marker reached under this firmware/VARS only. Confirm in-guest with: mokutil --sb-state"

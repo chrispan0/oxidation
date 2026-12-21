@@ -146,6 +146,38 @@ stand-in, `--memory 1024 --cpus 1 --timeout 25 --run`:
   untrusted PE look similar from the serial log). A real signed
   shim/UKI run, plus the negative control, is still owed.
 
+Wave 9 guard hardening (2026-12-21): every written file (per-run
+VARS copy, serial log, QEMU stderr log) is refused if it aliases a
+protected input by canonical path, final-component symlink, or
+hard link, or sits inside the source ESP; key-like log paths are
+refused; marker regexes must compile and be non-empty up front
+(an invalid regex used to burn the whole timeout); a failure
+marker beats a success marker in the final scan too
+(`tests/secure-boot-qemu-test-check.sh`, 66 checks).
+
+Second recorded smoke, same limits as above: 2026-12-21, Fedora
+laptop (`fedora`, Fedora 45, `edk2-ovmf-20261117-3.fc45`,
+`qemu-system-x86-11.1.3-1.fc45`, `/dev/kvm`, KVM accel), explicit
+`/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd` +
+`OVMF_VARS.secboot.fd`, fake MZ-prefixed shim stand-in
+(SHA-256 `67431c72…`, not a PE, not signed),
+`--memory 1024 --cpus 1 --timeout 30 --run`:
+
+- Exit 1 in seconds: serial log captured
+  `BdsDxe: failed to load Boot0002 "UEFI Misc Device" …: Not Found`
+  and `BdsDxe: No bootable option or device was found.`; the
+  failure regex matched and QEMU was stopped, no timeout burned.
+- VARS template SHA-256 `63c76c84…` identical before/after; the
+  per-run VARS copy differed (firmware wrote state into the copy).
+- Live guard checks on the same host: `--sign` and `--key` refused
+  (exit 2, "never signs or enrolls"), and `--log` pointing at the
+  shim input refused (exit 2, aliasing); shim bytes unchanged.
+- Still harness-only: no real shim/UKI booted, vvfat ESP not shown
+  bootable by BDS, Secure Boot rejection of the fake binary not
+  isolated from "invalid PE / no bootable device". A real signed
+  shim/UKI run plus the `--secure-boot off` negative control is
+  still owed, and needs a key that does not exist yet.
+
 ## Recording a real result
 
 When a real artifact exists, record in `docs/secure-boot.md`: host
