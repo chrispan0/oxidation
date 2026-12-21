@@ -1,17 +1,17 @@
 use oxidation_init::{
     cgroup::CgroupManager,
     journal::JournalSink,
-    signals::Signal,
-    socket_activation::{bind_listener, configure_child},
+    signals::{RustixSender, Signal, SignalSender},
+    socket_activation::{bind_listener, configure_child, configure_child_fd3},
     spec,
     supervisor::{Supervisor, SupervisorEvent},
 };
 use std::{
     fs,
-    io::Read,
+    io::{BufRead, BufReader, Read},
     os::unix::net::UnixStream,
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
@@ -41,7 +41,7 @@ impl Drop for TempDir {
 }
 
 fn supervisor(input: &str, temp: &TempDir, runtime_dir: bool) -> Supervisor {
-    Supervisor::new(
+    let mut supervisor = Supervisor::new(
         spec::parse(input).unwrap(),
         CgroupManager {
             root: temp.0.clone(),
@@ -49,7 +49,9 @@ fn supervisor(input: &str, temp: &TempDir, runtime_dir: bool) -> Supervisor {
         JournalSink::append_file(&temp.0.join("journal")).unwrap(),
         runtime_dir.then(|| temp.0.join("run")),
     )
-    .unwrap()
+    .unwrap();
+    supervisor.set_launcher(PathBuf::from(BIN));
+    supervisor
 }
 
 fn poll_until(
@@ -82,14 +84,14 @@ fn check_does_not_launch_services() {
 }
 
 #[test]
-fn child_accepts_activation_socket_on_stdin() {
+fn child_accepts_activation_socket_on_fd3() {
     let temp = TempDir::new();
     let path = temp.0.join("activation.sock");
     drop(bind_listener(&path).unwrap()); // Leave a stale socket for bind to replace.
     let listener = bind_listener(&path).unwrap();
     let mut command = Command::new(BIN);
     command.arg("--socket-child");
-    configure_child(&mut command, listener);
+    configure_child_fd3(&mut command, listener).unwrap();
     let mut child = command.spawn().unwrap();
     let exchange = (|| {
         let mut client = UnixStream::connect(path)?;
@@ -290,4 +292,79 @@ fn supervisor_wires_activation_socket() {
     );
     supervisor.stop_all();
     assert!(!path.exists());
+}
+
+#[test]
+fn supervisor_catches_sigterm_delivered_to_itself() {
+    // Subprocess so registering a SIGTERM handler cannot disturb other
+    // tests in this process. Proves signal-hook catching + rustix sending.
+    let mut child = Command::new(BIN)
+        .arg("--signal-child")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    RustixSender.send(child.id(), Signal::Term).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(42));
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains("got SIGTERM"), "{rest}");
+}
+
+#[test]
+fn forward_signal_reaches_running_child_and_never_forwards_kill() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(&format!("worker:{BIN} --sleep-child 5000"), &temp, false);
+    supervisor.spawn_all();
+    assert!(supervisor.forward_signal(Signal::Kill).is_empty());
+    assert!(supervisor.forward_signal(Signal::Child).is_empty());
+    assert_eq!(
+        supervisor.forward_signal(Signal::Usr1),
+        [SupervisorEvent::SignalForwarded {
+            name: "worker".into(),
+            signal: Signal::Usr1
+        }]
+    );
+    supervisor.stop_all();
+}
+
+#[test]
+fn orphaned_grandchild_is_adopted_and_reaped() {
+    // Subprocess: child-subreaper status is process-wide and must not
+    // leak into other tests. The mode spawns a shell whose background
+    // grandchild is orphaned, adopted, and must be reaped (not zombied).
+    let output = Command::new(BIN)
+        .arg("--orphan-reaper-child")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("reaped "), "{stdout}");
+}
+
+#[test]
+fn child_accepts_legacy_activation_socket_on_stdin() {
+    let temp = TempDir::new();
+    let path = temp.0.join("legacy.sock");
+    let listener = bind_listener(&path).unwrap();
+    let mut command = Command::new(BIN);
+    command.arg("--socket-child");
+    configure_child(&mut command, listener);
+    let mut child = command.spawn().unwrap();
+    let mut client = UnixStream::connect(path).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(reply, "hello\n");
 }

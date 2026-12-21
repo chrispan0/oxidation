@@ -6,9 +6,11 @@ use crate::{
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
     order::start_order,
-    orphans::{scan_adopted_zombies, OrphanEvent, OrphanRegistry},
-    signals::{signal_child, KillCommandSender, Signal, StopAction, StopPhase, StopPolicy},
-    socket_activation::{bind_listener, configure_child, unlink_stale_socket},
+    orphans::{reap_adopted_zombies, scan_adopted_zombies, OrphanEvent, OrphanRegistry},
+    signals::{
+        forwarded_signal, signal_child, RustixSender, Signal, StopAction, StopPhase, StopPolicy,
+    },
+    socket_activation::{bind_listener, configure_child, configure_child_fd3, unlink_stale_socket},
     spec::ServiceSpec,
 };
 use std::{
@@ -58,6 +60,10 @@ pub enum SupervisorEvent {
     Stopped {
         name: String,
     },
+    /// Adopted orphan descendant reaped (not a tracked direct child).
+    OrphanReaped {
+        pid: u32,
+    },
 }
 
 struct Service {
@@ -76,20 +82,41 @@ impl Service {
         let _ = journal.log(priority, "oxidation-init", Some(&self.spec.name), message);
     }
 
-    fn spawn(&mut self, runtime_dir: Option<&Path>, now: Instant) -> io::Result<u32> {
+    fn spawn(
+        &mut self,
+        runtime_dir: Option<&Path>,
+        launcher: Option<&Path>,
+        now: Instant,
+    ) -> io::Result<u32> {
         let (program, arguments) = self
             .spec
             .argv
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty argv"))?;
-        let mut command = Command::new(program);
-        command.args(arguments);
+        // With an activation socket and a launcher, spawn the launcher
+        // (fd 3 mapped); it stamps LISTEN_PID and execs the service,
+        // preserving PID and fd. Without a launcher, legacy fd 0.
+        let use_launcher = self.spec.socket.is_some() && launcher.is_some();
+        let mut command = if use_launcher {
+            let mut command = Command::new(launcher.unwrap());
+            command.arg("--activation-launch").arg("--").arg(program);
+            command.args(arguments);
+            command
+        } else {
+            let mut command = Command::new(program);
+            command.args(arguments);
+            command
+        };
         if let Some(path) = &self.spec.socket {
             if self.listener.is_none() {
                 self.listener = Some(bind_listener(path)?);
             }
             if let Some(listener) = &self.listener {
-                configure_child(&mut command, listener.try_clone()?);
+                if use_launcher {
+                    configure_child_fd3(&mut command, listener.try_clone()?)?;
+                } else {
+                    configure_child(&mut command, listener.try_clone()?);
+                }
             }
         }
 
@@ -169,12 +196,13 @@ pub struct Supervisor {
     runtime_dir: Option<PathBuf>,
     started: bool,
     stop_policy: StopPolicy,
-    sender: KillCommandSender,
+    sender: RustixSender,
+    launcher: Option<PathBuf>,
     orphans: OrphanRegistry,
     ticks: u64,
 }
 
-/// Adopted-zombie scans are detection-only (reaping needs `waitpid(-1)`);
+/// Adopted-zombie reap scans run periodically;
 /// run one every this many ticks (~5 s at the CLI's 100 ms poll).
 const ORPHAN_SCAN_EVERY_TICKS: u64 = 50;
 
@@ -233,7 +261,8 @@ impl Supervisor {
             runtime_dir,
             started: false,
             stop_policy: StopPolicy::default(),
-            sender: KillCommandSender::default(),
+            sender: RustixSender,
+            launcher: std::env::var_os("OX_INIT_LAUNCHER").map(PathBuf::from),
             orphans: OrphanRegistry::new(),
             ticks: 0,
         })
@@ -255,6 +284,7 @@ impl Supervisor {
                 &self.cgroup,
                 &self.journal,
                 self.runtime_dir.as_deref(),
+                self.launcher.as_deref(),
                 Instant::now(),
             ) {
                 events.push(SupervisorEvent::Spawned {
@@ -326,6 +356,7 @@ impl Supervisor {
                     &self.cgroup,
                     &self.journal,
                     self.runtime_dir.as_deref(),
+                    self.launcher.as_deref(),
                     now,
                 )
                 .is_some()
@@ -339,28 +370,85 @@ impl Supervisor {
         }
         self.ticks += 1;
         if self.ticks.is_multiple_of(ORPHAN_SCAN_EVERY_TICKS) {
-            self.scan_orphans();
+            events.extend(self.reap_orphans());
         }
         events
     }
 
-    /// Detection only: journal adopted zombies once each. Actually reaping
-    /// them needs `waitpid(-1)` plus PID 1 / subreaper status (see
-    /// `orphans`); systemd remains PID 1 and reaps them in the image.
-    fn scan_orphans(&mut self) {
-        let Ok(zombies) = scan_adopted_zombies(Path::new("/proc"), std::process::id()) else {
-            return;
-        };
-        for event in self.orphans.observe(&zombies) {
-            if let OrphanEvent::AdoptedZombieSeen { pid, comm } = event {
-                let _ = self.journal.log(
-                    4,
-                    "oxidation-init",
-                    None,
-                    &format!("adopted zombie pid={pid} comm={comm} (cannot reap without waitpid)"),
-                );
+    /// Reap adopted orphan zombies, excluding tracked direct children
+    /// (see `orphans` for why reaping is targeted, never any-child).
+    /// Called periodically from `tick` and by the CLI on SIGCHLD.
+    /// Requires PID 1 or child-subreaper status to see adoptees at all;
+    /// without it this is a no-op scan.
+    pub fn reap_orphans(&mut self) -> Vec<SupervisorEvent> {
+        let tracked: HashSet<u32> = self
+            .services
+            .iter()
+            .filter_map(|service| service.child.as_ref().map(Child::id))
+            .collect();
+        let proc_root = Path::new("/proc");
+        if let Ok(zombies) = scan_adopted_zombies(proc_root, std::process::id()) {
+            for event in self.orphans.observe(&zombies) {
+                if let OrphanEvent::AdoptedZombieSeen { pid, comm } = event {
+                    let _ = self.journal.log(
+                        6,
+                        "oxidation-init",
+                        None,
+                        &format!("adopted zombie pid={pid} comm={comm}"),
+                    );
+                }
             }
         }
+        let mut events = Vec::new();
+        if let Ok(reaped) = reap_adopted_zombies(proc_root, std::process::id(), &tracked) {
+            for orphan in reaped {
+                let _ = self.journal.log(
+                    6,
+                    "oxidation-init",
+                    None,
+                    &format!(
+                        "reaped orphan pid={} comm={} exit={:?} signal={:?}",
+                        orphan.pid, orphan.comm, orphan.exit_status, orphan.terminating_signal
+                    ),
+                );
+                events.push(SupervisorEvent::OrphanReaped { pid: orphan.pid });
+            }
+        }
+        events
+    }
+
+    /// Forward a signal caught by the supervisor to every running direct
+    /// child, per `signals::forwarded_signal` (SIGKILL/SIGCHLD never
+    /// forward). Termination signals are the caller's cue to then run
+    /// `stop_all`; forwarding alone does not change restart policy.
+    pub fn forward_signal(&mut self, received: Signal) -> Vec<SupervisorEvent> {
+        let mut events = Vec::new();
+        let Some(signal) = forwarded_signal(received) else {
+            return events;
+        };
+        for service in &mut self.services {
+            if let Some(child) = &mut service.child {
+                match signal_child(child, &self.sender, signal) {
+                    Ok(()) => events.push(SupervisorEvent::SignalForwarded {
+                        name: service.spec.name.clone(),
+                        signal,
+                    }),
+                    Err(error) => service.log(
+                        &self.journal,
+                        4,
+                        &format!("forward {signal:?} failed: {error}"),
+                    ),
+                }
+            }
+        }
+        events
+    }
+
+    /// Set the exec launcher used for fd>=3 socket activation (the
+    /// oxidation-init binary itself). Without one, activation falls
+    /// back to the legacy stdin (fd 0) prototype.
+    pub fn set_launcher(&mut self, launcher: PathBuf) {
+        self.launcher = Some(launcher);
     }
 
     /// Override the graceful-stop policy (default SIGTERM, 10 s, SIGKILL).
@@ -369,12 +457,12 @@ impl Supervisor {
     }
 
     /// Graceful stop, reverse order: send the stop signal (SIGTERM by
-    /// default, via the external `kill` command; see `signals`), poll
+    /// default, via rustix `kill(2)`; see `signals`), poll
     /// through the grace period, then escalate to SIGKILL. A failed signal
     /// send (e.g. no `kill` command) escalates immediately rather than
-    /// waiting out the grace period. Catching signals delivered to the
-    /// supervisor itself is still unimplemented (needs `sigaction(2)`);
-    /// systemd remains PID 1 in the shipped image.
+    /// waiting out the grace period. Signals delivered to the supervisor
+    /// itself are caught via `signals::SignalCatcher` and forwarded with
+    /// `forward_signal`; systemd remains PID 1 in the shipped image.
     pub fn stop_all(&mut self) -> Vec<SupervisorEvent> {
         self.started = false;
         let mut events = Vec::new();
@@ -487,9 +575,10 @@ fn spawn(
     cgroup: &CgroupManager,
     journal: &JournalSink,
     runtime_dir: Option<&Path>,
+    launcher: Option<&Path>,
     now: Instant,
 ) -> Option<u32> {
-    match service.spawn(runtime_dir, now) {
+    match service.spawn(runtime_dir, launcher, now) {
         Ok(pid) => {
             match cgroup.place(&service.spec.name, pid) {
                 CgroupOutcome::Placed { path } => service.log(

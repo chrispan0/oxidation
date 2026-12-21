@@ -1,26 +1,15 @@
-//! Signal forwarding to direct children, std-only subset.
+//! Signal catching and forwarding, safe crates only.
 //!
-//! What std cannot do, and why this module does not pretend otherwise:
-//! - Catching SIGTERM/SIGINT delivered to the supervisor itself needs
-//!   `sigaction(2)` (or `signalfd(2)` / self-pipe + handler). std exposes no
-//!   signal API, and installing a handler is `unsafe` FFI. Until a libc or
-//!   signal-hook dependency plus an unsafe-code allowance are approved, the
-//!   supervisor cannot observe its own termination signals; systemd remains
-//!   PID 1 and owns that job in the shipped image.
-//! - Sending an arbitrary signal needs `kill(2)`. std only offers
-//!   `Child::kill`, which is SIGKILL. This module therefore sends
-//!   SIGTERM/SIGINT/etc. through the external `kill` command (util-linux /
-//!   procps, present in the EL10 base) and falls back to `Child::kill` for
-//!   SIGKILL and when the command is missing. That is a real, testable
-//!   graceful-stop path, not a syscall wrapper: it costs a fork/exec per
-//!   signal and cannot target process groups the supervisor did not create
-//!   (creating one needs `setsid(2)`/`setpgid(2)`, also FFI).
+//! No `unsafe` in this crate (workspace `unsafe_code = "deny"`, no
+//! exceptions): catching uses `signal-hook`'s iterator API (self-pipe
+//! internally) and sending uses `rustix::process::kill_process`. The
+//! external-`kill`-command sender remains as a fallback. Systemd remains
+//! PID 1 in the shipped image until parity gates pass; this is the
+//! supervisor-side implementation those gates test.
 //!
-//! What this module does provide: the signal vocabulary, the
-//! supervisor-signal -> child-signal forwarding policy, a guarded sender
-//! (never PID 0/1, never the supervisor itself), and the grace-period
-//! escalation state machine the supervisor tick loop can drive so `stop_all`
-//! becomes SIGTERM, wait, then SIGKILL instead of immediate SIGKILL.
+//! Known gaps: no process-group targeting (children are not put in their
+//! own groups yet), and SIGCHLD is a coalesced wakeup hint only - reaping
+//! still polls, so a lost/coalesced SIGCHLD cannot lose an exit.
 
 use std::{
     io,
@@ -40,6 +29,7 @@ pub enum Signal {
     Usr2,
     Term,
     Kill,
+    Child,
 }
 
 impl Signal {
@@ -52,6 +42,7 @@ impl Signal {
             Self::Usr2 => 12,
             Self::Term => 15,
             Self::Kill => 9,
+            Self::Child => 17,
         }
     }
 
@@ -64,6 +55,7 @@ impl Signal {
             Self::Usr2 => "SIGUSR2",
             Self::Term => "SIGTERM",
             Self::Kill => "SIGKILL",
+            Self::Child => "SIGCHLD",
         }
     }
 
@@ -76,6 +68,7 @@ impl Signal {
             10 => Some(Self::Usr1),
             12 => Some(Self::Usr2),
             15 => Some(Self::Term),
+            17 => Some(Self::Child),
             _ => None,
         }
     }
@@ -96,7 +89,7 @@ pub const fn forwarded_signal(received: Signal) -> Option<Signal> {
         Signal::Term | Signal::Int | Signal::Quit | Signal::Hup | Signal::Usr1 | Signal::Usr2 => {
             Some(received)
         }
-        Signal::Kill => None,
+        Signal::Kill | Signal::Child => None,
     }
 }
 
@@ -151,6 +144,71 @@ impl SignalSender for KillCommandSender {
                 signal.number()
             )))
         }
+    }
+}
+
+impl Signal {
+    fn to_rustix(self) -> rustix::process::Signal {
+        match self {
+            Self::Hup => rustix::process::Signal::HUP,
+            Self::Int => rustix::process::Signal::INT,
+            Self::Quit => rustix::process::Signal::QUIT,
+            Self::Usr1 => rustix::process::Signal::USR1,
+            Self::Usr2 => rustix::process::Signal::USR2,
+            Self::Term => rustix::process::Signal::TERM,
+            Self::Kill => rustix::process::Signal::KILL,
+            Self::Child => rustix::process::Signal::CHILD,
+        }
+    }
+}
+
+/// Sender backed by `kill(2)` through rustix's safe API. No fork/exec.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RustixSender;
+
+impl SignalSender for RustixSender {
+    fn send(&self, pid: u32, signal: Signal) -> io::Result<()> {
+        check_target(pid)?;
+        let pid = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"))?;
+        rustix::process::kill_process(pid, signal.to_rustix()).map_err(io::Error::from)
+    }
+}
+
+/// Catches signals delivered to the supervisor itself via signal-hook's
+/// self-pipe iterator. Register before spawning children; drain with
+/// [`SignalCatcher::poll`] each tick. Registration replaces the default
+/// disposition, so a caught SIGTERM no longer kills the supervisor - the
+/// caller must act on it (forward + graceful stop) or it is swallowed.
+pub struct SignalCatcher {
+    signals: signal_hook::iterator::Signals,
+}
+
+impl SignalCatcher {
+    pub fn new() -> io::Result<Self> {
+        let numbers = [
+            Signal::Hup,
+            Signal::Int,
+            Signal::Quit,
+            Signal::Usr1,
+            Signal::Usr2,
+            Signal::Term,
+            Signal::Child,
+        ]
+        .map(Signal::number);
+        Ok(Self {
+            signals: signal_hook::iterator::Signals::new(numbers)?,
+        })
+    }
+
+    /// Non-blocking drain of signals received since the last poll.
+    pub fn poll(&mut self) -> Vec<Signal> {
+        self.signals
+            .pending()
+            .filter_map(Signal::from_number)
+            .collect()
     }
 }
 
@@ -247,12 +305,14 @@ mod tests {
             Signal::Usr2,
             Signal::Term,
             Signal::Kill,
+            Signal::Child,
         ] {
             assert_eq!(Signal::from_number(signal.number()), Some(signal));
             assert!(signal.name().starts_with("SIG"));
         }
         assert_eq!(Signal::from_number(0), None);
-        assert_eq!(Signal::from_number(17), None);
+        assert_eq!(Signal::from_number(17), Some(Signal::Child));
+        assert_eq!(Signal::from_number(99), None);
         assert!(Signal::Term.is_termination());
         assert!(!Signal::Kill.is_termination());
     }
@@ -263,6 +323,7 @@ mod tests {
         assert_eq!(forwarded_signal(Signal::Int), Some(Signal::Int));
         assert_eq!(forwarded_signal(Signal::Hup), Some(Signal::Hup));
         assert_eq!(forwarded_signal(Signal::Kill), None);
+        assert_eq!(forwarded_signal(Signal::Child), None);
     }
 
     #[test]
@@ -322,5 +383,17 @@ mod tests {
         signal_child(&mut child, &KillCommandSender::default(), Signal::Term).unwrap();
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(42));
+    }
+    #[test]
+    fn rustix_sender_delivers_sigterm_to_real_child() {
+        let mut child = ProcCommand::new("/bin/sh")
+            .arg("-c")
+            .arg("trap 'exit 43' TERM; while true; do sleep 1; done")
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        signal_child(&mut child, &RustixSender, Signal::Term).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(43));
+        assert!(RustixSender.send(1, Signal::Term).is_err());
     }
 }

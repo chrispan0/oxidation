@@ -1,23 +1,23 @@
-//! Orphaned-descendant zombie detection, std-only subset.
+//! Orphaned-descendant adoption and reaping, safe crates only.
 //!
-//! Honest boundary: actually *reaping* an adopted orphan requires
-//! `waitpid(-1, ...)` (or `waitid(P_ALL, ...)`), and becoming an adopter in
-//! the first place requires either being PID 1 or `prctl(2)` with
-//! `PR_SET_CHILD_SUBREAPER`. std exposes none of these and all are `unsafe`
-//! FFI, so under the workspace `unsafe_code = "deny"` lint this module cannot
-//! reap anyone. Systemd remains PID 1 in the shipped image and reaps adopted
-//! orphans there.
+//! No `unsafe` in this crate: becoming an adopter uses rustix
+//! `set_child_subreaper` (`prctl(PR_SET_CHILD_SUBREAPER)`; unnecessary but
+//! harmless as PID 1, which adopts by default) and reaping uses rustix
+//! `waitpid`. Systemd remains PID 1 in the shipped image until parity
+//! gates pass.
 //!
-//! What std can do is *see* the problem: an adopted zombie shows up in
-//! `/proc/<pid>/stat` with state `Z` and `ppid` equal to the supervisor (or
-//! 1). This module parses that, scans a proc root, and tracks which adopted
-//! zombies are new, still stuck, or gone, so the supervisor can log/journal
-//! them and so the future `waitpid(-1)` integration has a tested detection
-//! and accounting layer to plug into. Direct children are already reaped by
-//! the supervisor's `Child::try_wait` polling; this is only for descendants
-//! the supervisor never spawned.
+//! Reaping is deliberately targeted, never `waitpid(-1)`: adopted zombies
+//! are found via `/proc` (state `Z`, `ppid` == supervisor), tracked direct
+//! children are excluded, and each remaining PID is reaped individually.
+//! A blanket any-child wait could steal a tracked child's exit status
+//! from `Child::try_wait` and break restart accounting. Direct children
+//! stay owned by the supervisor's `Child` handles.
 
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs, io,
+    path::Path,
+};
 
 /// The fields of `/proc/<pid>/stat` this module needs. `comm` may contain
 /// spaces and parentheses, so parsing anchors on the last `)` in the line.
@@ -84,10 +84,61 @@ pub fn scan_adopted_zombies(proc_root: &Path, adopter_pid: u32) -> io::Result<Ve
     Ok(zombies)
 }
 
+/// Become the child subreaper for this process tree so orphaned
+/// descendants are adopted here instead of by PID 1. Call before spawning
+/// services. Any non-zero prctl argument enables it; rustix models that
+/// as `Some(pid)`.
+pub fn become_child_subreaper() -> io::Result<()> {
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid())).map_err(io::Error::from)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReapedOrphan {
+    pub pid: u32,
+    pub comm: String,
+    pub exit_status: Option<i32>,
+    pub terminating_signal: Option<i32>,
+}
+
+/// Reap adopted zombies (see module docs for why this is targeted).
+/// `tracked` holds direct-child PIDs owned by `Child` handles; they are
+/// never reaped here. Vanished/already-reaped PIDs are skipped, not errors.
+pub fn reap_adopted_zombies(
+    proc_root: &Path,
+    adopter_pid: u32,
+    tracked: &HashSet<u32>,
+) -> io::Result<Vec<ReapedOrphan>> {
+    let mut reaped = Vec::new();
+    for zombie in scan_adopted_zombies(proc_root, adopter_pid)? {
+        if zombie.pid <= 1 || zombie.pid == adopter_pid || tracked.contains(&zombie.pid) {
+            continue;
+        }
+        let Some(pid) = i32::try_from(zombie.pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            continue;
+        };
+        // Still running (should not happen for a zombie) or raced with
+        // another reaper: leave it for the next scan.
+        if let Ok(Some((_, status))) =
+            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG)
+        {
+            reaped.push(ReapedOrphan {
+                pid: zombie.pid,
+                comm: zombie.comm,
+                exit_status: status.exit_status(),
+                terminating_signal: status.terminating_signal(),
+            });
+        }
+    }
+    Ok(reaped)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OrphanEvent {
-    /// First sighting of an adopted zombie the supervisor cannot reap
-    /// without `waitpid(-1)`; journal this so the leak is visible.
+    /// First sighting of an adopted zombie; journal this so adoption is
+    /// visible even before the targeted reap lands.
     AdoptedZombieSeen { pid: u32, comm: String },
     /// A previously seen zombie disappeared (reaped by the real init, or
     /// the future waitpid integration landed).

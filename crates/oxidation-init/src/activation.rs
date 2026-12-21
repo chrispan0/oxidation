@@ -14,15 +14,12 @@
 //! 2. The `SCM_RIGHTS` control-message byte layout (`cmsghdr` + fd array),
 //!    encoded and decoded as pure data with full bounds validation.
 //!
-//! What std cannot do: actually moving descriptors. Placing a listener on
-//! fd 3+ in a child needs `dup2(2)` between fork and exec
-//! (`Command::pre_exec`, which is `unsafe`), clearing `FD_CLOEXEC` needs
-//! `fcntl(2)`, sending descriptors to a running process needs `sendmsg(2)`
-//! with ancillary data, receiving needs `recvmsg(2)`, and wrapping a raw
-//! descriptor number needs `BorrowedFd::borrow_raw` (`unsafe`). All are FFI
-//! under the workspace `unsafe_code = "deny"` lint, so descriptor transport
-//! still needs the libc/unsafe decision. Systemd remains PID 1 and performs
-//! real socket activation in the shipped image.
+//! Descriptor placement at spawn is implemented in `socket_activation`
+//! with safe crates (`command-fds` + exec launcher + `listenfd`); no
+//! `unsafe` in this crate. Remaining gap: sending descriptors to an
+//! already-running process (`sendmsg(2)`/`recvmsg(2)` with ancillary
+//! data) has no safe-crate path adopted yet, so SCM_RIGHTS here is wire
+//! format only. Systemd remains PID 1 in the shipped image.
 
 use std::{collections::HashMap, io};
 
@@ -122,8 +119,7 @@ pub fn parse_activation(
     Ok(Some(Activation { listen_pid, fds }))
 }
 
-/// Environment a supervisor sets when it can place descriptors at fd 3+
-/// (after the transport decision lands). Kept next to the parser so the two
+/// Environment a supervisor sets when it places descriptors at fd 3+. Kept next to the parser so the two
 /// sides of the contract cannot drift.
 pub fn activation_env(child_pid: u32, names: &[Option<&str>]) -> Vec<(String, String)> {
     let mut env = vec![
