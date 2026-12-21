@@ -1,9 +1,12 @@
-name: Secure Boot tooling (manual, dry-run)
+name: Secure Boot tooling (dry-run)
 
-# Manual-only guardrails for the phase-2 Secure Boot design in
-# docs/secure-boot.md. This workflow NEVER signs anything and uses NO
-# secrets: it shellchecks the scripts, exercises their dry-run/help
-# paths, and fails if private key material is tracked in git.
+# Guardrails for the phase-2 Secure Boot design in
+# docs/secure-boot.md. Runs on push/PR touching the Secure Boot
+# tooling (so a tracked private key or a broken guard fails before
+# merge, not whenever someone next dispatches manually) and on manual
+# dispatch. This workflow NEVER signs anything and uses NO secrets:
+# it shellchecks the scripts, exercises their dry-run/help paths, and
+# fails if private key material is tracked in git.
 #
 # Real signing is deliberately not wired here. It waits on the
 # HSM/PKCS#11 decision in docs/secure-boot.md; any future signing job
@@ -17,6 +20,24 @@ name: Secure Boot tooling (manual, dry-run)
         description: "Dry run (only mode supported: no signing, no secrets)"
         type: boolean
         default: true
+  push:
+    paths:
+      - "scripts/build-uki.sh"
+      - "scripts/verify-secure-boot.sh"
+      - "scripts/secure-boot-signed-uki-test.sh"
+      - "tests/build-uki.sh"
+      - "tests/secure-boot-signed-uki-test-check.sh"
+      - "docs/secure-boot.md"
+      - ".github/workflows/secure-boot.yml"
+  pull_request:
+    paths:
+      - "scripts/build-uki.sh"
+      - "scripts/verify-secure-boot.sh"
+      - "scripts/secure-boot-signed-uki-test.sh"
+      - "tests/build-uki.sh"
+      - "tests/secure-boot-signed-uki-test-check.sh"
+      - "docs/secure-boot.md"
+      - ".github/workflows/secure-boot.yml"
 
 permissions:
   contents: read
@@ -32,12 +53,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Refuse non-dry-run until signing is designed
         env:
+          EVENT: ${{ github.event_name }}
           DRY_INPUT: ${{ inputs.dry_run }}
         run: |
-          if [ "$DRY_INPUT" != "true" ]; then
+          if [ "$EVENT" = "workflow_dispatch" ] && [ "$DRY_INPUT" != "true" ]; then
             echo "::error::dry_run=false is not supported: no signing key or HSM is configured (see docs/secure-boot.md). Nothing was signed."
             exit 1
           fi
@@ -46,7 +70,7 @@ jobs:
       - name: No private key material tracked in git
         run: |
           tracked="$(git ls-files)"
-          bad="$(printf '%s\n' "$tracked" | grep -E '\.(key|pem|p12|pfx)$|(^|/)signing-keys/' || true)"
+          bad="$(printf '%s\n' "$tracked" | grep -E '\.(key|pem|p12|pfx)(\..*)?$|(^|/)signing-keys/|(^|/)id_(rsa|ed25519|ecdsa)$' || true)"
           if [ -n "$bad" ]; then
             echo "::error::Private key material appears to be tracked in git:"
             printf '%s\n' "$bad"
@@ -69,10 +93,15 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y shellcheck
           }
-          shellcheck scripts/build-uki.sh scripts/verify-secure-boot.sh tests/build-uki.sh
+          shellcheck scripts/build-uki.sh scripts/verify-secure-boot.sh \
+            scripts/secure-boot-signed-uki-test.sh \
+            tests/build-uki.sh tests/secure-boot-signed-uki-test-check.sh
 
       - name: Test UKI build guards with fake ukify
         run: bash tests/build-uki.sh
+
+      - name: Test signed-UKI test guards (disposable key, no boot)
+        run: bash tests/secure-boot-signed-uki-test-check.sh
 
       - name: Exercise dry-run and help paths (writes nothing)
         run: |

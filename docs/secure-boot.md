@@ -370,10 +370,12 @@ Oxidation image.
 
 ## CI
 
-`.github/workflows/secure-boot.yml` is **manual-only**
-(`workflow_dispatch`), dry-run by default, and uses **no secrets** in its
-default path: it shellchecks the scripts, runs their dry-run/help paths,
-and validates that no key material is tracked in git. Real signing in CI
+`.github/workflows/secure-boot.yml` runs on push/PR touching the
+Secure Boot tooling and on manual dispatch, dry-run only, and uses
+**no secrets**: it shellchecks the scripts, runs their dry-run/help
+paths and guard tests, and validates that no key material is tracked
+in git (previously manual-only, so that check could sit unrun while
+the tooling changed). Real signing in CI
 is intentionally not wired: it waits on the HSM/PKCS#11 decision above,
 and any future signing job must be environment-gated with required
 reviewers, never triggered by pull requests or tags alone.
