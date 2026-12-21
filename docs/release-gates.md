@@ -8,32 +8,59 @@ down; each gate closes only when its proof exists.
 
 ## qcow2 boot proof
 
-Status: **not built, not boot-tested.** Dry-run guards exist
-(`scripts/build-qcow2.sh --dry-run`, `tests/qcow2-guards.sh`); the
-real conversion needs rootful podman.
+Status: **not built, not boot-proven.** The x86_64 builder has dry-run
+and SSH key validation coverage in `tests/qcow2-guards.sh`. Conversion
+still needs rootful Podman.
 
-Exact next step (Chris, on the laptop, from `~/Oxidation`):
+On the laptop, from the directory containing this checkout, run in Bash
+and stop if any command fails:
 
-```sh
+```bash
+proof_dir=$(mktemp -d)
+ssh-keygen -q -t ed25519 -N '' -C oxidation-qcow2-proof -f "$proof_dir/id_ed25519"
 scripts/build-image.sh
+OX_QCOW2_SSH_PUBKEY_FILE="$proof_dir/id_ed25519.pub" scripts/build-qcow2.sh --dry-run
 podman save localhost/oxidation:dev | sudo podman load
-sudo scripts/build-qcow2.sh
-scripts/boot-test.sh   # QEMU, SSH on localhost:2222
+sudo env OX_QCOW2_SSH_PUBKEY_FILE="$proof_dir/id_ed25519.pub" scripts/build-qcow2.sh
+(cd output/qcow2 && sha256sum -c disk.qcow2.sha256)
+cp --reflink=auto output/qcow2/disk.qcow2 "$proof_dir/disk.qcow2"
+printf 'Run this assignment in the second terminal: proof_dir=%q\n' "$proof_dir"
+OX_SSH_PORT=2222 scripts/boot-test.sh "$proof_dir/disk.qcow2"
 ```
+
+While QEMU is running, use the printed `proof_dir` assignment in a second
+terminal. Once the guest has started, authenticate with the throwaway key
+and record the guest state:
+
+```bash
+set -o pipefail
+ssh -F /dev/null -i "$proof_dir/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes \
+  -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$proof_dir/known_hosts" \
+  -p 2222 oxidation@127.0.0.1 \
+  'id -un && sudo -n bootc status && getenforce && systemctl --failed --no-pager' \
+  2>&1 | tee "$proof_dir/guest-proof.log"
+```
+
+Review the log for login as `oxidation`, the expected bootc deployment,
+SELinux mode, and failed units. Quit QEMU with Ctrl-A then `x`. The boot
+uses a copy to preserve the builder's checksummed disk. Keep the private
+key local and dispose of it and the VM copy after the proof. The embedded
+public key makes the built image a test artifact. Keep it out of releases.
 
 The build script now refuses a wrong-arch image and an image older
 than 24h (`--allow-stale` overrides), and writes
 `output/qcow2/disk.qcow2.sha256` plus `manifest.txt` with
-`boot_tested=no`. The gate closes when the booted guest answers SSH,
-`bootc status` is sane, SELinux mode and failed units are recorded,
-and the manifest is updated from that evidence, not from the build.
+`boot_tested=no`. With the opt-in key, the manifest also records
+`ssh_key_embedded=yes`, `ssh_key_fingerprint`, and an artifact warning.
+Update the boot test status only after reviewing the authenticated guest
+evidence. The release gate still requires proof from a fresh download.
 
 Remaining gaps: `bootc-image-builder` defaults to an unpinned
 `:latest` (override with `BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest>`
-and record the digest); the generated `config.toml` creates user
-`oxidation` in `wheel` with no password or SSH key, so login on the
-booted image depends on cloud-init/key injection that the boot test
-must prove; ARM64 qcow2 has guards but no scripted AAVMF boot test.
+and record the digest). The default qcow2 build creates `oxidation` in
+`wheel` with no password or SSH key. Its login path still requires proof
+with external key provisioning. ARM64 qcow2 has guards and still needs
+a scripted AAVMF boot test.
 
 ## GHCR signed release
 
