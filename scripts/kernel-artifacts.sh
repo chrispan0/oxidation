@@ -37,8 +37,9 @@ valid_token() { # version/arch/git-short: no path or shell metacharacters
 cmd="${1:-}"
 case "$cmd" in
     name)
-        [ "$#" -ge 4 ] && [ "$#" -le 5 ] || \
+        if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
             die "usage: $0 name <version> <arch> <config> [git-short]"
+        fi
         version="$2" arch="$3" config="$4" git_short="${5:-}"
         valid_token "$version" || die "invalid version: $version"
         valid_token "$arch" || die "invalid arch: $arch"
