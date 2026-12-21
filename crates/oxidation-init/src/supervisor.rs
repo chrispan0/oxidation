@@ -338,7 +338,7 @@ impl Supervisor {
             }
         }
         self.ticks += 1;
-        if self.ticks % ORPHAN_SCAN_EVERY_TICKS == 0 {
+        if self.ticks.is_multiple_of(ORPHAN_SCAN_EVERY_TICKS) {
             self.scan_orphans();
         }
         events
