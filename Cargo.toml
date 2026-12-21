@@ -7,3 +7,9 @@ license="MIT OR Apache-2.0"
 [profile.release]
 strip=true
 lto="thin"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
