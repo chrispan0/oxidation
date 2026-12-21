@@ -1,6 +1,6 @@
 //! `oxidation-update`: read-only operator CLI for the staged-reboot policy.
 //!
-//! * `check-config [--config PATH]`: parse + validate, print effective settings.
+//! * `check-config [--config PATH] [--json]`: parse + validate, print effective settings.
 //! * `status [--config PATH] [--json]`: evaluate the decision exactly as
 //!   the agent does. It never calls `act`, so it can never reboot.
 //!
@@ -15,12 +15,12 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: oxidation-update <command> [options]\n\
 \n\
 commands:\n  \
-check-config [--config PATH]        validate config, print effective settings\n  \
-status [--config PATH] [--json]     show the current reboot decision (never reboots)\n\
+check-config [--config PATH] [--json]  validate config, print effective settings\n  \
+status [--config PATH] [--json]        show the current reboot decision (never reboots)\n\
 \n\
 options:\n  \
 --config PATH   config file (default /etc/oxidation/update.conf)\n  \
---json          machine-readable output (status only)\n  \
+--json          machine-readable output\n  \
 -h, --help      show this help\n  \
 -V, --version   show version\n";
 
@@ -28,7 +28,7 @@ options:\n  \
 enum Cmd {
     Help,
     Version,
-    CheckConfig { config: PathBuf },
+    CheckConfig { config: PathBuf, json: bool },
     Status { config: PathBuf, json: bool },
 }
 
@@ -50,14 +50,14 @@ fn parse_args(args: &[String]) -> Result<Cmd, String> {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Cmd::Help),
             "--config" => config = iter.next().ok_or("--config requires a path")?.into(),
-            "--json" if status => json = true,
+            "--json" => json = true,
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
     Ok(if status {
         Cmd::Status { config, json }
     } else {
-        Cmd::CheckConfig { config }
+        Cmd::CheckConfig { config, json }
     })
 }
 
@@ -101,6 +101,26 @@ fn summary(config: &Config) -> String {
     )
 }
 
+fn config_json(path: &Path, config: &Config) -> String {
+    let source = config_source(path);
+    let defer_until_file = config
+        .defer_until_file
+        .as_deref()
+        .map_or_else(|| "null".to_string(), |p| json_str(&p.to_string_lossy()));
+    format!(
+        "{{\"config\":{},\"config_source\":{},\"valid\":true,\
+         \"auto_reboot\":{},\"window\":{},\"defer_until_file\":{},\
+         \"max_defer_hours\":{},\"require_healthy\":{}}}\n",
+        json_str(&path.to_string_lossy()),
+        json_str(source),
+        config.auto_reboot,
+        json_str(&config.window.describe()),
+        defer_until_file,
+        config.max_defer_hours,
+        config.require_healthy,
+    )
+}
+
 /// Returns (exit code, stdout text, stderr text).
 fn run(args: &[String]) -> (u8, String, String) {
     let cmd = match parse_args(args) {
@@ -120,7 +140,8 @@ fn run(args: &[String]) -> (u8, String, String) {
             format!("oxidation-update {}\n", env!("CARGO_PKG_VERSION")),
             String::new(),
         ),
-        Cmd::CheckConfig { config } => match Config::load(&config) {
+        Cmd::CheckConfig { config, json } => match Config::load(&config) {
+            Ok(cfg) if json => (0, config_json(&config, &cfg), String::new()),
             Ok(cfg) => (
                 0,
                 format!(
@@ -198,7 +219,15 @@ mod cli_tests {
         assert_eq!(
             parse_args(&a(&["check-config"])),
             Ok(Cmd::CheckConfig {
-                config: DEFAULT_CONFIG_PATH.into()
+                config: DEFAULT_CONFIG_PATH.into(),
+                json: false
+            })
+        );
+        assert_eq!(
+            parse_args(&a(&["check-config", "--config", "/x", "--json"])),
+            Ok(Cmd::CheckConfig {
+                config: "/x".into(),
+                json: true
             })
         );
         assert_eq!(
@@ -214,7 +243,72 @@ mod cli_tests {
         assert!(parse_args(&a(&["bogus"])).is_err());
         assert!(parse_args(&a(&["status", "--nope"])).is_err());
         assert!(parse_args(&a(&["status", "--config"])).is_err());
-        assert!(parse_args(&a(&["check-config", "--json"])).is_err());
+    }
+
+    #[test]
+    fn check_config_json_renders_effective_settings() {
+        let file = tmp(
+            "json",
+            Some(concat!(
+                "auto_reboot=true\nwindow_start=01:00\nwindow_end=03:00\n",
+                "defer_until_file=/run/a\"b\\c\td\u{001f}é\n",
+                "max_defer_hours=48\nrequire_healthy=false\n",
+            )),
+        );
+        let (code, out, err) = run(&a(&[
+            "check-config",
+            "--json",
+            "--config",
+            file.to_str().unwrap(),
+        ]));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            format!(
+                "{{\"config\":{},\"config_source\":\"file\",\"valid\":true,\
+                 \"auto_reboot\":true,\"window\":\"01:00-03:00 on every day\",\
+                 \"defer_until_file\":\"/run/a\\\"b\\\\c\\td\\u001fé\",\
+                 \"max_defer_hours\":48,\"require_healthy\":false}}\n",
+                json_str(file.to_str().unwrap())
+            )
+        );
+    }
+
+    #[test]
+    fn check_config_json_renders_missing_defaults() {
+        let missing = tmp("json-missing", None);
+        let (code, out, err) = run(&a(&[
+            "check-config",
+            "--json",
+            "--config",
+            missing.to_str().unwrap(),
+        ]));
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(
+            out,
+            format!(
+                "{{\"config\":{},\"config_source\":\"missing (defaults)\",\"valid\":true,\
+                 \"auto_reboot\":false,\"window\":\"02:00-04:00 on every day\",\
+                 \"defer_until_file\":null,\"max_defer_hours\":168,\"require_healthy\":true}}\n",
+                json_str(missing.to_str().unwrap())
+            )
+        );
+    }
+
+    #[test]
+    fn check_config_json_reports_invalid_config_on_stderr() {
+        let bad = tmp("json-bad", Some("auto_rebot=true\n"));
+        let path = bad.to_str().unwrap();
+        let result = run(&a(&["check-config", "--json", "--config", path]));
+        assert_eq!(result, run(&a(&["status", "--json", "--config", path])));
+        let _ = std::fs::remove_file(&bad);
+        let (code, out, err) = result;
+        assert_eq!((code, out.as_str()), (2, ""));
+        assert_eq!(
+            err,
+            format!("invalid config: {path}: line 1: unknown key \"auto_rebot\"\n")
+        );
     }
 
     #[test]
