@@ -251,3 +251,10 @@ The default build configuration supplies no login credential. See the
 The ISO has yet to be boot-tested. The rootful Podman build is blocked
 on the sudo password in the development environment. See
 [First boot](first-boot.md) for the independent staging tool.
+
+`oxidation-installer --answer-file FILE --validate-only --json` prints
+one JSON object: `valid`, `answer_file`, `errors`, `warnings`, and a
+non-secret `summary` (hostname, timezone, locale, disk, image, network
+mode, SELinux, Secure Boot). Password hashes, SSH keys, and safety pins
+are never included. Exit 0 when valid, 2 when invalid, 1 when the file
+cannot be read. Destructive installation remains unimplemented.
