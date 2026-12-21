@@ -1,0 +1,10 @@
+# Oxidation kernel config fragment (apply on EL10 kernel source, see kernel/README.md)
+CONFIG_RUST=y
+CONFIG_RUST_DEBUG_ASSERTIONS=n
+CONFIG_RUST_OVERFLOW_CHECKS=n
+CONFIG_SAMPLES=y
+CONFIG_SAMPLE_RUST_MINIMAL=m
+# Hardening/perf baseline
+CONFIG_SECURITY_SELINUX=y
+CONFIG_SECURITY_SELINUX_DEVELOP=n
+CONFIG_LSM="lockdown,capability,landlock,yama,selinux,bpf"
