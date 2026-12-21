@@ -1,0 +1,11 @@
+[Unit]
+Description=Oxidation agent (Rust health/metrics)
+After=network.target
+[Service]
+ExecStart=/usr/libexec/oxidation-agent
+Restart=always
+DynamicUser=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+[Install]
+WantedBy=multi-user.target
