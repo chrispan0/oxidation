@@ -582,6 +582,10 @@ name = "oxidation-agent"
 version = "0.1.0"
 
 [[package]]
+name = "oxidation-firstboot"
+version = "0.1.0"
+
+[[package]]
 name = "oxidation-init"
 version = "0.1.0"
 
