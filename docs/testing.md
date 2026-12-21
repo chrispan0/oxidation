@@ -1,0 +1,119 @@
+# Testing Oxidation OS
+
+Three layers, cheapest first. CI runs layers 1-2; layer 3 is local-only
+for now (rootful podman + a multi-GB qcow2 do not belong on hosted
+runners). Nothing here claims a gate passes until it has actually run.
+
+## 1. Rust + shell (CI: `.github/workflows/ci.yml`)
+
+Every push to `main`, every PR, and manual dispatch:
+
+| Check | Command | Gate |
+|---|---|---|
+| Format | `cargo fmt --all -- --check` | Advisory* |
+| Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Advisory* |
+| Build | `cargo build --workspace --locked` | Hard |
+| Unit tests | `cargo test --workspace --locked` | Hard |
+| Binary smoke | `tests/smoke.sh target/debug` | Hard |
+| Shell lint | `shellcheck scripts/*.sh tests/*.sh` | Hard |
+| Boot-test args | `tests/boot-test-check.sh` | Hard |
+
+\* Advisory = `continue-on-error` with a `::warning::` annotation. The
+stub crates predate the gate and are not rustfmt/clippy clean yet, and
+formatting them belongs to the crates track. To make them hard gates:
+run `cargo fmt --all`, fix clippy warnings, then delete the two
+`continue-on-error` lines in `ci.yml`. Until then a green CI run does
+**not** mean fmt/clippy are clean — read the warnings.
+
+Local equivalent (needs `rustfmt`/`clippy` components and `shellcheck`
+installed; a stock Fedora cargo may not ship them):
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo test --workspace --locked
+tests/smoke.sh target/debug        # or target/release
+shellcheck scripts/*.sh tests/*.sh
+tests/boot-test-check.sh
+```
+
+`tests/smoke.sh` only runs safe, read-only probes (`oxctl status`,
+`oxpkg list`/`verify`, `oxidation-agent --once`,
+`oxidation-init --check`, `oxidation-installer --check`/`--dry-run`)
+and checks each exits 0 with expected output. Unit tests currently
+number zero in the stub crates; add them beside the code they cover so
+`cargo test` starts meaning something.
+
+## 2. Bootc image (CI: `.github/workflows/image.yml`)
+
+Path-filtered (Containerfile, `crates/`, `rootfs/`, Cargo files,
+`scripts/build-image.sh`) plus manual dispatch. The job:
+
+1. `podman build -t localhost/oxidation:ci -f Containerfile .`
+2. Asserts the `containers.bootc=1` label.
+3. `podman run --rm localhost/oxidation:ci bootc container lint`
+   (the Containerfile also lints at build time, so a lint regression
+   fails the build itself).
+4. Smokes `/usr/bin/oxctl status` and `/usr/bin/oxpkg list` inside the
+   image and prints `/usr/lib/os-release`.
+5. Writes image size/ID to the job summary.
+
+**No push, no registry login, read-only token.** Publishing is a
+separate deliberate step (signed image + SBOM, see
+`docs/architecture.md`); CI only proves the image builds and lints.
+Local equivalent: `scripts/build-image.sh`.
+
+## 3. QEMU boot test (local only)
+
+Prerequisites: a qcow2 from `sudo scripts/build-qcow2.sh`
+(rootful podman, privileged bootc-image-builder, ~15 GB free — see
+`docs/build.md`), `qemu-system-x86_64`, and ideally `/dev/kvm` access
+and OVMF firmware for UEFI boot.
+
+Interactive boot (serial console on stdio, Ctrl-A x quits QEMU;
+SSH forwarded to localhost:2222, Cockpit to localhost:9090):
+
+```sh
+scripts/boot-test.sh                      # output/qcow2/disk.qcow2
+scripts/boot-test.sh path/to/disk.qcow2
+OX_SSH_PORT=2223 OX_QEMU_MEMORY=8192 scripts/boot-test.sh
+```
+
+Headless automation — boots the VM, polls every 5 s, succeeds on the
+first of (a) a serial-log success marker or (b) a real SSH banner via
+`ssh-keyscan` on the forwarded port, then stops the VM. Exits 1 on
+timeout or early QEMU exit, printing the serial log tail:
+
+```sh
+scripts/boot-test.sh --check                          # 180 s timeout
+scripts/boot-test.sh --check --timeout 300 --log /tmp/boot.log
+OX_BOOT_SUCCESS_REGEX='login:' scripts/boot-test.sh --check
+```
+
+Caveats, honestly:
+
+- The serial marker (`login:`, `multi-user.target`, …) only appears if
+  the image enables a serial console/getty. If it does not, the check
+  relies on the SSH banner, which needs sshd enabled and first-boot
+  provisioning (cloud-init user/keys) finished. If neither fires, read
+  `output/boot-test-serial.log` — firmware/bootloader output there
+  means the VM started but userspace success was not observed.
+- Without `/dev/kvm` the script falls back to TCG emulation with a
+  warning; EL10 under TCG is slow, so raise `--timeout` a lot.
+- Without OVMF it warns and tries legacy BIOS, which a UEFI-only
+  qcow2 will not boot from. Set `OX_OVMF_CODE` to the firmware path.
+- Ports 2222/9090 must be free, or override `OX_SSH_PORT` /
+  `OX_COCKPIT_PORT`.
+
+All overrides: `OX_BOOT_DISK`, `OX_BOOT_TIMEOUT`, `OX_BOOT_LOG`,
+`OX_BOOT_SUCCESS_REGEX`, `OX_QEMU_BIN`, `OX_QEMU_MEMORY` (MiB),
+`OX_QEMU_CPUS`, `OX_SSH_PORT`, `OX_COCKPIT_PORT`, `OX_OVMF_CODE`.
+`scripts/boot-test.sh --help` is the source of truth.
+
+## Not yet automated
+
+Planned, not implemented — do not report these as passing: QEMU boot
+in CI (needs a self-hosted/KVM runner or a much cheaper disk image),
+upgrade/rollback between two image digests, SELinux AVC gate,
+cloud-init/Ignition smoke, boot-time budget, ARM64 boot test.
