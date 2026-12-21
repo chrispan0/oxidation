@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Oxidation OS — a Rust-first layer on AlmaLinux bootc</title>
+<meta name="description" content="Oxidation OS is a staging, image-mode server Linux: a Rust-first layer on an AlmaLinux 10 bootc base. Not a new kernel. Not for production yet.">
+<link rel="icon" href="../../brand/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="../../brand/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="../../brand/apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <img src="../../brand/logo.svg" alt="" width="72" height="72">
+  <div>
+    <h1>Oxidation <span class="os">OS</span></h1>
+    <p class="tagline">A Rust-first layer on AlmaLinux bootc. Image-mode, RHEL-compatible, atomic.</p>
+  </div>
+</header>
+
+<main>
+  <p class="status"><strong>Status: staging / pre-alpha. Not for production.</strong>
+  The bootc image builds and passes lint; a bootable disk image and boot test
+  are still blocked on a rootful-podman build step. Most Oxidation tools are
+  stubs today.</p>
+
+  <h2>What it is</h2>
+  <ul>
+    <li>A bootc/OSTree OCI image built on AlmaLinux 10 bootc, pinned by digest.
+        Updates are new images, applied atomically, with rollback.</li>
+    <li>Immutable <code>/usr</code>, merged <code>/etc</code>, persistent <code>/var</code>.</li>
+    <li>Upstream kernel, systemd, SELinux enforcing, firewalld, Cockpit and
+        cloud-init from the EL10-family base.</li>
+    <li>Rust tooling on top: <code>oxctl</code>, <code>oxpkg</code>, agent and
+        installer — currently stubs, with <code>oxctl status</code> working.</li>
+  </ul>
+
+  <h2>What it is not</h2>
+  <ul>
+    <li>Not a new kernel, and the kernel is not rewritten in Rust. It is the
+        upstream Linux kernel from the base.</li>
+    <li>Not a RHEL rebuild and not RHEL-certified.</li>
+    <li>Not a desktop distribution, and not a new package solver.</li>
+  </ul>
+
+  <h2>Read more</h2>
+  <ul>
+    <li><a href="../getting-started.md">Getting started</a></li>
+    <li><a href="../faq.md">FAQ</a></li>
+    <li><a href="../architecture.md">Architecture</a></li>
+    <li><a href="../roadmap.md">Roadmap</a> (goals, no dates)</li>
+    <li><a href="../../brand/BRAND.md">Brand kit</a></li>
+  </ul>
+
+  <h2>Build it</h2>
+  <pre><code>cargo build --workspace &amp;&amp; cargo test --workspace
+scripts/build-image.sh        # bootc OCI image
+sudo scripts/build-qcow2.sh   # disk image, rootful podman</code></pre>
+</main>
+
+<footer>
+  <p>Flat two-tone brand: Rust #C75124, Turquoise #2E8B7A, Charcoal #0E1514,
+  Bone #F4E9DC. No gradients.</p>
+</footer>
+</body>
+</html>

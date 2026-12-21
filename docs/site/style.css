@@ -1,0 +1,28 @@
+/* Oxidation OS site: flat two-tone, no gradients. Palette from brand/BRAND.md. */
+:root {
+  --charcoal: #0E1514;
+  --bone: #F4E9DC;
+  --rust: #C75124;
+  --turquoise: #2E8B7A;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; max-width: 44rem; padding: 2rem 1.25rem 3rem;
+  background: var(--charcoal); color: var(--bone);
+  font-family: Inter, system-ui, sans-serif; line-height: 1.55;
+}
+header { display: flex; gap: 1.25rem; align-items: center; }
+h1, h2 { font-family: "Space Grotesk", Inter, system-ui, sans-serif; letter-spacing: -0.01em; }
+h1 { margin: 0; font-size: 2.75rem; }
+h1 .os { color: var(--turquoise); }
+h2 { margin-top: 2.25rem; font-size: 1.5rem; }
+.tagline { margin: 0.25rem 0 0; }
+.status { border-left: 4px solid var(--rust); padding: 0.5rem 1rem; margin-top: 2rem; }
+a { color: var(--turquoise); }
+a:focus-visible { outline: 2px solid var(--turquoise); outline-offset: 2px; }
+code, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 0.875rem; }
+pre { border: 1px solid var(--turquoise); padding: 1rem; overflow-x: auto; }
+footer { margin-top: 3rem; font-size: 0.875rem; }
+@media (prefers-color-scheme: light) {
+  body { background: var(--bone); color: var(--charcoal); }
+}
