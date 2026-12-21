@@ -1,0 +1,400 @@
+use super::*;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct FakeRunner {
+    calls: RefCell<Vec<Vec<String>>>,
+    replies: RefCell<VecDeque<Result<RunOutput, String>>>,
+}
+
+impl FakeRunner {
+    fn with_replies(replies: impl IntoIterator<Item = Result<RunOutput, String>>) -> Self {
+        Self {
+            replies: RefCell::new(replies.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+}
+
+impl Runner for FakeRunner {
+    fn run(&self, args: &[String]) -> Result<RunOutput, String> {
+        self.calls.borrow_mut().push(args.to_vec());
+        self.replies
+            .borrow_mut()
+            .pop_front()
+            .expect("unexpected runner call")
+    }
+}
+
+fn reply(code: i32, stdout: &[u8], stderr: &[u8]) -> Result<RunOutput, String> {
+    Ok(RunOutput {
+        success: code == 0,
+        code: Some(code),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    })
+}
+
+fn cli(runner: &FakeRunner, args: &[&str]) -> CliOutput {
+    run_cli(&args.iter().map(OsString::from).collect::<Vec<_>>(), runner)
+}
+
+fn assert_usage_error(result: &CliOutput) -> &str {
+    assert_eq!(result.exit_code, 2);
+    assert!(result.stdout.is_empty());
+    let stderr = std::str::from_utf8(&result.stderr).unwrap();
+    assert!(stderr.ends_with(USAGE));
+    stderr
+}
+
+#[test]
+fn mutations_preview_without_calling_runner() {
+    let runner = FakeRunner::default();
+    for (command, value, expected) in [
+        ("add-port", "8080/tcp", "--add-port=8080/tcp"),
+        (
+            "remove-port",
+            "8000-8010/udp",
+            "--remove-port=8000-8010/udp",
+        ),
+        ("add-service", "cockpit", "--add-service=cockpit"),
+        ("remove-service", "ssh", "--remove-service=ssh"),
+    ] {
+        let result = cli(&runner, &[command, value]);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            result.stdout,
+            format!("dry-run: would run: firewall-cmd {expected}\n").as_bytes()
+        );
+        assert!(result.stderr.is_empty());
+    }
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
+fn permanent_preview_includes_manual_reload_reminder() {
+    let runner = FakeRunner::default();
+    let result = cli(
+        &runner,
+        &["add-service", "cockpit", "--zone", "public", "--permanent"],
+    );
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        result.stdout,
+        [
+            b"dry-run: would run: firewall-cmd --permanent --zone=public --add-service=cockpit\n"
+                .as_slice(),
+            RELOAD_REMINDER,
+        ]
+        .concat()
+    );
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
+fn apply_add_port_passes_a_single_option() {
+    let runner = FakeRunner::with_replies([reply(0, b"success\n", b"")]);
+    let result = cli(&runner, &["add-port", "8080/tcp", "--apply"]);
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(result.stdout, b"success\n");
+    assert_eq!(*runner.calls.borrow(), [["--add-port=8080/tcp"]]);
+}
+
+#[test]
+fn permanent_apply_uses_stable_option_order_and_reminds_without_reload() {
+    let runner = FakeRunner::with_replies([reply(0, b"success", b"")]);
+    let result = cli(
+        &runner,
+        &[
+            "add-port",
+            "8080/tcp",
+            "--zone=public",
+            "--apply",
+            "--permanent",
+        ],
+    );
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        result.stdout,
+        [b"success\n".as_slice(), RELOAD_REMINDER].concat()
+    );
+    assert_eq!(
+        *runner.calls.borrow(),
+        [["--permanent", "--zone=public", "--add-port=8080/tcp"]]
+    );
+}
+
+#[test]
+fn list_constructs_argv_and_preserves_output_bytes() {
+    for (args, expected) in [
+        (vec!["list"], vec!["--list-all"]),
+        (
+            vec!["list", "--zone", "edge-lab_2", "--permanent"],
+            vec!["--permanent", "--zone=edge-lab_2", "--list-all"],
+        ),
+    ] {
+        let runner =
+            FakeRunner::with_replies([reply(0, b"public\n  services: ssh\n\xff", b"warning\n")]);
+        let result = cli(&runner, &args);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, b"public\n  services: ssh\n\xff");
+        assert_eq!(result.stderr, b"warning\n");
+        assert_eq!(*runner.calls.borrow(), [expected]);
+    }
+}
+
+#[test]
+fn status_queries_state_default_zone_and_active_zones_or_named_zone() {
+    for (args, expected_last) in [
+        (vec!["status"], vec!["--get-active-zones"]),
+        (
+            vec!["status", "--zone=public"],
+            vec!["--zone=public", "--list-all"],
+        ),
+    ] {
+        let runner = FakeRunner::with_replies([
+            reply(0, b"running\n", b""),
+            reply(0, b"public\n", b""),
+            reply(0, b"public\n  interfaces: eth0\n", b""),
+        ]);
+        let result = cli(&runner, &args);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            result.stdout,
+            b"running\npublic\npublic\n  interfaces: eth0\n"
+        );
+        assert_eq!(
+            *runner.calls.borrow(),
+            [vec!["--state"], vec!["--get-default-zone"], expected_last]
+        );
+    }
+}
+
+#[test]
+fn status_stops_when_firewalld_is_not_running() {
+    let runner = FakeRunner::with_replies([reply(252, b"not running\n", b"")]);
+    let result = cli(&runner, &["status"]);
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(result.stdout, b"not running\n");
+    assert!(result.stderr.is_empty());
+    assert_eq!(*runner.calls.borrow(), [["--state"]]);
+}
+
+#[test]
+fn status_preserves_output_when_a_later_probe_fails() {
+    let runner = FakeRunner::with_replies([
+        reply(0, b"running\n", b""),
+        reply(36, b"", b"Error: DBUS_ERROR\n"),
+    ]);
+    let result = cli(&runner, &["status"]);
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(result.stdout, b"running\n");
+    assert_eq!(result.stderr, b"Error: DBUS_ERROR\n");
+    assert_eq!(
+        *runner.calls.borrow(),
+        [["--state"], ["--get-default-zone"]]
+    );
+}
+
+#[test]
+fn failed_apply_returns_runtime_failure_and_firewall_cmd_stderr() {
+    let runner = FakeRunner::with_replies([reply(2, b"", b"Error: access denied\n")]);
+    let result = cli(
+        &runner,
+        &["remove-service", "ssh", "--permanent", "--apply"],
+    );
+    assert_eq!(result.exit_code, 1);
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.stderr, b"Error: access denied\n");
+    assert_eq!(
+        *runner.calls.borrow(),
+        [["--permanent", "--remove-service=ssh"]]
+    );
+}
+
+#[test]
+fn missing_firewall_cmd_is_a_runtime_error() {
+    let runner = FakeRunner::with_replies([Err("firewall-cmd not found in PATH".to_owned())]);
+    let result = cli(&runner, &["list"]);
+    assert_eq!(result.exit_code, 1);
+    assert!(result.stdout.is_empty());
+    assert_eq!(result.stderr, b"error: firewall-cmd not found in PATH\n");
+}
+
+#[test]
+fn silent_firewall_cmd_failure_reports_exit_status() {
+    let runner = FakeRunner::with_replies([reply(13, b"", b"")]);
+    let result = cli(&runner, &["list"]);
+    assert_eq!(result.exit_code, 1);
+    assert_eq!(result.stderr, b"firewall-cmd exited with code 13\n");
+}
+
+#[test]
+fn invalid_service_names_never_reach_runner() {
+    let runner = FakeRunner::default();
+    let too_long = "a".repeat(65);
+    for name in [
+        "ssh;reboot",
+        "--permanent",
+        "$(reboot)",
+        "a b",
+        "ssh=cockpit",
+        "a.b",
+        "a/b",
+        "_ssh",
+        "café",
+        "",
+        &too_long,
+    ] {
+        let result = cli(&runner, &["add-service", name, "--apply"]);
+        let err = assert_usage_error(&result);
+        assert!(err.starts_with(&format!(
+            "error: invalid service \"{}\": expected",
+            name.escape_default()
+        )));
+    }
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
+fn invalid_zone_names_never_reach_runner() {
+    let runner = FakeRunner::default();
+    for zone in ["public --add-service=ssh", "-x", ""] {
+        let result = cli(&runner, &["status", "--zone", zone]);
+        let err = assert_usage_error(&result);
+        assert!(err.starts_with(&format!(
+            "error: invalid zone \"{}\": expected",
+            zone.escape_default()
+        )));
+    }
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
+fn invalid_port_specs_never_reach_runner() {
+    let runner = FakeRunner::default();
+    for spec in [
+        "0/tcp",
+        "65536/tcp",
+        "9000-8000/tcp",
+        "8080/icmp",
+        "8080",
+        "/tcp",
+        "8080/",
+        "8080/tcp/extra",
+        "80a0/tcp",
+        "+8080/tcp",
+        "-8080/tcp",
+        "8000-/tcp",
+        "8000-+8010/tcp",
+        "8000-65536/tcp",
+        "８０/tcp",
+    ] {
+        let result = cli(&runner, &["add-port", spec, "--apply"]);
+        let err = assert_usage_error(&result);
+        assert!(err.starts_with(&format!(
+            "error: invalid port specification \"{}\": expected",
+            spec.escape_default()
+        )));
+    }
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
+fn validation_escapes_control_characters_in_diagnostics() {
+    let runner = FakeRunner::default();
+    let result = cli(&runner, &["remove-service", "ssh\u{1b}\nx\ty"]);
+    let err = assert_usage_error(&result);
+    assert!(err.starts_with(r#"error: invalid service "ssh\u{1b}\nx\ty": expected"#));
+}
+
+#[test]
+fn ports_normalize_leading_zeros_and_protocol_case() {
+    let runner = FakeRunner::default();
+    for (input, expected) in [
+        ("00080/TcP", "80/tcp"),
+        ("08000-08010/UDP", "8000-8010/udp"),
+        ("1/SCTP", "1/sctp"),
+        ("65535-65535/DCCP", "65535-65535/dccp"),
+    ] {
+        let result = cli(&runner, &["add-port", input]);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            result.stdout,
+            format!("dry-run: would run: firewall-cmd --add-port={expected}\n").as_bytes()
+        );
+    }
+}
+
+#[test]
+fn accepts_names_at_length_boundaries() {
+    let runner = FakeRunner::default();
+    let zone = format!("a_{}", "b".repeat(62));
+    let result = cli(&runner, &["add-service", "1", "--zone", &zone]);
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        result.stdout,
+        format!("dry-run: would run: firewall-cmd --zone={zone} --add-service=1\n").as_bytes()
+    );
+}
+
+#[test]
+fn malformed_usage_never_calls_runner() {
+    let runner = FakeRunner::default();
+    for args in [
+        &[][..],
+        &["bogus"],
+        &["list", "--apply"],
+        &["status", "--apply"],
+        &["status", "--permanent"],
+        &["list", "--unknown"],
+        &["list", "--zone"],
+        &["list", "public"],
+        &["list", "--zone=public", "--zone=other"],
+        &["list", "--permanent", "--permanent"],
+        &["add-port"],
+        &["remove-service"],
+        &["add-service", "ssh", "cockpit"],
+        &["add-service", "ssh", "--apply=true"],
+        &["add-service", "ssh", "--apply", "--apply"],
+        &["--help", "--apply"],
+        &["--version", "list"],
+    ] {
+        assert_usage_error(&cli(&runner, args));
+    }
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_is_a_usage_error() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let runner = FakeRunner::default();
+    let args = [
+        OsString::from("add-service"),
+        OsString::from_vec(vec![0xff]),
+    ];
+    let result = run_cli(&args, &runner);
+    assert!(assert_usage_error(&result).contains("expected valid UTF-8"));
+}
+
+#[test]
+fn help_and_version_print_to_stdout() {
+    let runner = FakeRunner::default();
+    for flag in ["--help", "-h", "help"] {
+        let result = cli(&runner, &[flag]);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.stdout, USAGE.as_bytes());
+        assert!(result.stderr.is_empty());
+    }
+    let result = cli(&runner, &["--version"]);
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(
+        result.stdout,
+        format!("oxidation-fw {}\n", env!("CARGO_PKG_VERSION")).as_bytes()
+    );
+    assert!(result.stderr.is_empty());
+    assert!(runner.calls.borrow().is_empty());
+}
