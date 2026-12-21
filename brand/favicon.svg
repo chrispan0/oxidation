@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Oxidation OS</title>
+  <desc id="desc">Flat two-tone geometric letter O: a ring of eight hexagonal segments in rust orange with one turquoise segment at upper right, empty center, on charcoal. No gradients.</desc>
+  <rect width="512" height="512" fill="#0E1514"/>
+  <polygon fill="#C75124" points="309.7,137.0 256.0,168.0 202.3,137.0 202.3,75.0 256.0,44.0 309.7,75.0"/>
+  <polygon fill="#2E8B7A" points="415.8,180.9 362.1,211.9 308.4,180.9 308.4,118.9 362.1,87.9 415.8,118.9"/>
+  <polygon fill="#C75124" points="459.7,287.0 406.0,318.0 352.3,287.0 352.3,225.0 406.0,194.0 459.7,225.0"/>
+  <polygon fill="#C75124" points="415.8,393.1 362.1,424.1 308.4,393.1 308.4,331.1 362.1,300.1 415.8,331.1"/>
+  <polygon fill="#C75124" points="309.7,437.0 256.0,468.0 202.3,437.0 202.3,375.0 256.0,344.0 309.7,375.0"/>
+  <polygon fill="#C75124" points="203.6,393.1 149.9,424.1 96.2,393.1 96.2,331.1 149.9,300.1 203.6,331.1"/>
+  <polygon fill="#C75124" points="159.7,287.0 106.0,318.0 52.3,287.0 52.3,225.0 106.0,194.0 159.7,225.0"/>
+  <polygon fill="#C75124" points="203.6,180.9 149.9,211.9 96.2,180.9 96.2,118.9 149.9,87.9 203.6,118.9"/>
+</svg>
