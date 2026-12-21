@@ -1,0 +1,79 @@
+name: Bootc image
+
+# Build-only gate for the bootc OCI image: podman build + lint + smoke.
+# Nothing is pushed and no registry credentials are used; publishing a
+# signed image (cosign + SBOM) is a separate, deliberate release step.
+# Path-filtered so docs/test-only pushes do not burn a full image build.
+
+"on":
+  push:
+    branches: [main]
+    paths:
+      - Containerfile
+      - Cargo.toml
+      - Cargo.lock
+      - "crates/**"
+      - "rootfs/**"
+      - scripts/build-image.sh
+      - .github/workflows/image.yml
+  pull_request:
+    paths:
+      - Containerfile
+      - Cargo.toml
+      - Cargo.lock
+      - "crates/**"
+      - "rootfs/**"
+      - scripts/build-image.sh
+      - .github/workflows/image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bootc-image:
+    name: Podman bootc image build (no push)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: localhost/oxidation:ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Disk space before build
+        run: df -h /
+      - name: Install podman if missing
+        run: |
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y podman
+          }
+          podman --version
+      - name: Build bootc image
+        run: podman build --pull=newer -t "$IMAGE" -f Containerfile .
+      - name: Image is a bootc image
+        run: |
+          label="$(podman image inspect "$IMAGE" \
+            --format '{{ index .Labels "containers.bootc" }}')"
+          echo "containers.bootc=$label"
+          [ "$label" = "1" ]
+      - name: bootc container lint
+        run: podman run --rm "$IMAGE" bootc container lint
+      - name: Smoke Oxidation userspace in image
+        run: |
+          podman run --rm "$IMAGE" /usr/bin/oxctl status
+          podman run --rm "$IMAGE" /usr/bin/oxpkg list
+          podman run --rm "$IMAGE" cat /usr/lib/os-release
+      - name: Summary (image is not pushed)
+        run: |
+          {
+            echo "### Bootc image built (not pushed)"
+            echo ""
+            echo "- Image: \`$IMAGE\`"
+            echo "- Size bytes: $(podman image inspect "$IMAGE" --format '{{ .Size }}')"
+            echo "- ID: $(podman image inspect "$IMAGE" --format '{{ .Id }}')"
+          } >> "$GITHUB_STEP_SUMMARY"
+          df -h /
