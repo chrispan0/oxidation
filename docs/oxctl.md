@@ -21,7 +21,7 @@ oxctl rollback-list        booted/staged/rollback deployments
 oxctl rollback [--apply]   list, or bootc rollback (root + bootc)
 oxctl service <unit>       systemctl status (20 log lines)
 oxctl log [unit]           journalctl, last 50 lines
-oxctl metrics              text metrics from /proc (node-exporter names)
+oxctl metrics [--json]     metrics from /proc (text by default)
 oxctl disk | net | user    block devices + df / interfaces / human users
 ```
 
@@ -60,6 +60,21 @@ On hosts without bootc, the pending reboot check uses the marker alone.
 
 `--json` on `status`/`doctor` emits one JSON object (hand-rolled
 escaping; no serde dependency) for Cockpit/agent consumption later.
+
+### metrics
+
+`oxctl metrics --json` emits one JSON object using the same metric names
+and units as the default text output.
+
+| Key | Value |
+|---|---|
+| `oxidation_uptime_seconds` | Uptime in whole seconds |
+| `oxidation_load1` | One-minute load average |
+| `oxidation_memory_total_bytes` | Total memory in bytes |
+| `oxidation_memory_available_bytes` | Available memory in bytes |
+
+Every key has a numeric value or `null` when the metric is unavailable.
+The CPU line from `/proc/stat` appears as a comment in the text output.
 
 ### tui dashboard
 
