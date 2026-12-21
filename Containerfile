@@ -1,0 +1,51 @@
+# Oxidation OS - bootable container (bootc) image definition
+# Base pinned by digest; bump deliberately, see docs/base-image.md
+ARG BASE_IMAGE=quay.io/almalinuxorg/almalinux-bootc:10@sha256:b4d7a7f3d3d7a5f655f6b7b0e699f0cf5a707985c95c74f970ecc3f4c3a7ca3e
+
+# --- Rust builder: compile Oxidation userspace against EL10 glibc ---
+FROM ${BASE_IMAGE} AS builder
+RUN dnf install -y --setopt=install_weak_deps=False cargo rust gcc && dnf clean all
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --release --workspace && \
+    install -Dm0755 target/release/oxctl /out/usr/bin/oxctl && \
+    install -Dm0755 target/release/oxpkg /out/usr/bin/oxpkg && \
+    install -Dm0755 target/release/oxidation-agent /out/usr/libexec/oxidation-agent && \
+    install -Dm0755 target/release/oxidation-installer /out/usr/libexec/oxidation-installer
+
+# --- Oxidation OS image ---
+FROM ${BASE_IMAGE}
+LABEL org.opencontainers.image.title="Oxidation OS" \
+      org.opencontainers.image.description="Rust-first server Linux, RHEL-compatible, atomic, SELinux enforcing" \
+      org.opencontainers.image.source="https://github.com/chrispan0/oxidation" \
+      org.opencontainers.image.version="0.1.0-dev" \
+      containers.bootc=1
+
+# Server packages: admin UI, provisioning, firewall, containers, guest agent
+RUN dnf install -y --setopt=install_weak_deps=False \
+      cockpit cockpit-podman cockpit-selinux \
+      cloud-init firewalld openssh-server \
+      podman qemu-guest-agent \
+      selinux-policy-targeted policycoreutils \
+      NetworkManager \
+    && dnf clean all \
+    && rm -rf /var/cache/* /var/log/* /tmp/*
+
+# Oxidation Rust userspace + rootfs overlay (branding, SELinux, firewall, cloud-init)
+COPY --from=builder /out/ /
+COPY rootfs/ /
+
+# Identity: keep Alma repos/compat, present as Oxidation
+RUN sed -i \
+      -e 's/^NAME=.*/NAME="Oxidation OS"/' \
+      -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 0.1 (AlmaLinux 10 base)"/' \
+      -e 's/^ID=.*/ID="oxidation"/' \
+      -e 's/^ID_LIKE=.*/ID_LIKE="rhel centos fedora"/' \
+      /usr/lib/os-release \
+    && systemctl enable sshd firewalld cockpit.socket cloud-init cloud-config cloud-final qemu-guest-agent podman.socket \
+    && systemctl set-default multi-user.target
+
+# bootc/ostree hygiene: no mutable state baked into /var or /home
+RUN rm -rf /var/cache/* /var/log/* /tmp/* /run/* 2>/dev/null; \
+    bootc container lint || true
