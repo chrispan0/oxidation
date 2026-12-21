@@ -13,6 +13,9 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::process::ExitCode;
 
+mod gui;
+mod tui;
+
 // ---------------------------------------------------------------- model
 
 #[derive(Debug, Clone, PartialEq)]
@@ -335,7 +338,7 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
     }
 }
 
-pub fn valid_hostname(h: &str) -> bool {
+pub(crate) fn valid_hostname(h: &str) -> bool {
     !h.is_empty()
         && h.len() <= 253
         && h.split('.').all(|label| {
@@ -347,7 +350,7 @@ pub fn valid_hostname(h: &str) -> bool {
         })
 }
 
-pub fn valid_username(u: &str) -> bool {
+pub(crate) fn valid_username(u: &str) -> bool {
     !u.is_empty()
         && u.len() <= 32
         && u.chars()
@@ -358,7 +361,7 @@ pub fn valid_username(u: &str) -> bool {
         && u != "root"
 }
 
-pub fn valid_cidr(s: &str) -> bool {
+pub(crate) fn valid_cidr(s: &str) -> bool {
     let Some((ip, prefix)) = s.split_once('/') else {
         return false;
     };
@@ -372,7 +375,7 @@ pub fn valid_cidr(s: &str) -> bool {
 }
 
 /// Partition names: vda1/sda2 (letter+digit), nvme0n1p1, mmcblk0p1.
-fn is_partition_name(disk: &str) -> bool {
+pub(crate) fn is_partition_name(disk: &str) -> bool {
     let base = disk.trim_start_matches("/dev/");
     if let Some((_, tail)) = base.rsplit_once('p') {
         if (base.starts_with("nvme") || base.starts_with("mmcblk"))
@@ -388,8 +391,19 @@ fn is_partition_name(disk: &str) -> bool {
     base.chars().last().is_some_and(|c| c.is_ascii_digit())
 }
 
-fn validate(a: &Answers) -> Vec<String> {
-    let mut e = Vec::new();
+pub(crate) fn validate(a: &Answers) -> Vec<String> {
+    let mut errors = Vec::new();
+    validate_system(a, &mut errors);
+    validate_selinux(a, &mut errors);
+    validate_disk(a, &mut errors);
+    validate_image(a, &mut errors);
+    validate_username(a, &mut errors);
+    validate_ssh(a, &mut errors);
+    validate_network(a, &mut errors);
+    errors
+}
+
+pub(crate) fn validate_system(a: &Answers, e: &mut Vec<String>) {
     if !valid_hostname(&a.hostname) {
         e.push(format!(
             "system.hostname {:?}: not a valid hostname",
@@ -408,12 +422,18 @@ fn validate(a: &Answers) -> Vec<String> {
             a.locale
         ));
     }
+}
+
+fn validate_selinux(a: &Answers, e: &mut Vec<String>) {
     if !matches!(a.selinux.as_str(), "enforcing" | "permissive") {
         e.push(
             "system.selinux: expected \"enforcing\" or \"permissive\" (disabled is not offered)"
                 .into(),
         );
     }
+}
+
+pub(crate) fn validate_disk(a: &Answers, e: &mut Vec<String>) {
     if a.disk.is_empty() {
         e.push("disk.device: required (e.g. \"/dev/vda\")".into());
     } else if !a.disk.starts_with("/dev/") || a.disk.contains("..") || is_partition_name(&a.disk) {
@@ -429,6 +449,9 @@ fn validate(a: &Answers) -> Vec<String> {
     if !(512..=8192).contains(&a.boot_size_mib) {
         e.push("disk.boot_size_mib: expected 512..=8192".into());
     }
+}
+
+pub(crate) fn validate_image(a: &Answers, e: &mut Vec<String>) {
     if a.image.is_empty() {
         e.push("image.ref: required (OCI image to install, pinned by tag or digest)".into());
     } else if a.image.contains(char::is_whitespace)
@@ -439,12 +462,18 @@ fn validate(a: &Answers) -> Vec<String> {
             a.image
         ));
     }
+}
+
+pub(crate) fn validate_username(a: &Answers, e: &mut Vec<String>) {
     if !valid_username(&a.username) {
         e.push(format!(
             "user.name {:?}: lowercase login name, not root",
             a.username
         ));
     }
+}
+
+pub(crate) fn validate_ssh(a: &Answers, e: &mut Vec<String>) {
     if a.ssh_authorized_keys.is_empty() && a.password_hash.is_none() {
         e.push(
             "user: provide ssh_authorized_keys and/or password_hash, or the install has no login"
@@ -475,6 +504,9 @@ fn validate(a: &Answers) -> Vec<String> {
             );
         }
     }
+}
+
+pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
     if a.dhcp {
         if a.address.is_some() || a.gateway.is_some() {
             e.push("network: address/gateway set but dhcp = true; pick one".into());
@@ -498,7 +530,6 @@ fn validate(a: &Answers) -> Vec<String> {
             e.push(format!("network.dns {d:?}: not an IP address"));
         }
     }
-    e
 }
 
 fn warnings(a: &Answers) -> Vec<String> {
@@ -523,7 +554,7 @@ fn warnings(a: &Answers) -> Vec<String> {
 
 // ----------------------------------------------------------------- plan
 
-fn plan(a: &Answers) -> String {
+pub(crate) fn plan(a: &Answers) -> String {
     let part = |n: u32| -> String {
         // nvme0n1 -> nvme0n1p1, vda -> vda1
         let base = a.disk.trim_start_matches("/dev/");
@@ -1022,6 +1053,9 @@ USAGE:
   oxidation-installer --print-example
   oxidation-installer --answer-file FILE [--dry-run | --validate-only]
   oxidation-installer --interactive [--output FILE]
+  oxidation-installer --tui
+  oxidation-installer --tui-frame [disk|network|user|ssh|update|review]
+  oxidation-installer --gui [--port N]
   oxidation-installer --dry-run            (labelled EXAMPLE plan; use --answer-file for a real one)
   oxidation-installer                      (interactive on a TTY, else this help)
 
@@ -1038,6 +1072,14 @@ fn run(args: &[String]) -> (String, u8) {
     };
     if has("--help") || has("-h") {
         return (USAGE.into(), 0);
+    }
+    match args.first().map(String::as_str) {
+        Some("--tui") => return (USAGE.into(), 2),
+        Some("--tui-frame") => return tui::preview(&args[1..]),
+        Some("--gui") => return gui::run(&args[1..]),
+        // Never silently ignore a wizard flag mixed with other modes.
+        _ if has("--tui") || has("--tui-frame") || has("--gui") => return (USAGE.into(), 2),
+        _ => {}
     }
     if has("--kickstart") {
         return kickstart(args);
@@ -1129,6 +1171,9 @@ fn run(args: &[String]) -> (String, u8) {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == "--tui" {
+        return ExitCode::from(tui::run_tui());
+    }
     let (out, code) = run(&args);
     if code == 0 {
         println!("{out}");
@@ -1143,6 +1188,32 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tui_frame_cli_defaults_and_rejects_unknown_step() {
+        let (frame, code) = run(&["--tui-frame".into()]);
+        assert_eq!(code, 0);
+        assert!(frame.contains("[Disk]"));
+        assert!(frame.contains("disk=/dev/vda"));
+        let (frame, code) = run(&["--tui-frame".into(), "ssh".into()]);
+        assert_eq!(code, 0);
+        assert!(frame.contains("[SSH]"));
+        let (message, code) = run(&["--tui-frame".into(), "other".into()]);
+        assert_eq!(code, 2);
+        assert!(message.contains("usage:"));
+    }
+
+    #[test]
+    fn gui_cli_rejects_invalid_ports_and_host_override() {
+        for port in ["0", "65536", "bad", "-1"] {
+            assert_eq!(run(&["--gui".into(), "--port".into(), port.into()]).1, 2);
+        }
+        assert_eq!(run(&["--gui".into(), "--port".into()]).1, 2);
+        assert_eq!(
+            run(&["--gui".into(), "--host".into(), "0.0.0.0".into()]).1,
+            2
+        );
+    }
 
     #[test]
     fn kickstart_renders_with_locked_passwords_and_all_keys() {
