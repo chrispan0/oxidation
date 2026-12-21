@@ -164,4 +164,24 @@ sed 's/^OXIDATION_KERNEL_RUSTC_VERSION=.*/OXIDATION_KERNEL_RUSTC_VERSION=latest/
 expect_fail "dispatch dry-run rejects unpinned rustc" \
     scripts/kernel-dispatch-check.sh --pin "$tmp/rustc.pin"
 
+expect_fail "dispatch dry-run rejects 4-segment kernel_version" \
+    scripts/kernel-dispatch-check.sh --prototype --kernel-version 6.12.3.4
+expect_fail "dispatch dry-run rejects trailing-dot kernel_version" \
+    scripts/kernel-dispatch-check.sh --prototype --kernel-version 6.12.
+sed 's/^OXIDATION_KERNEL_RUSTC_VERSION=.*/OXIDATION_KERNEL_RUSTC_VERSION=1.78.0.1/' \
+    kernel/pin.env > "$tmp/rustc4.pin"
+expect_fail "dispatch dry-run rejects 4-segment rustc pin" \
+    scripts/kernel-dispatch-check.sh --pin "$tmp/rustc4.pin"
+sed 's/^OXIDATION_KERNEL_SERIES=.*/OXIDATION_KERNEL_SERIES=6.12.1/' \
+    kernel/pin.env > "$tmp/series3.pin"
+expect_fail "dispatch dry-run rejects 3-segment series pin" \
+    scripts/kernel-dispatch-check.sh --pin "$tmp/series3.pin"
+{ cat kernel/pin.env; echo 'OXIDATION_KERNEL_SIGNING=disabled'; } > "$tmp/dup.pin"
+expect_fail "dispatch dry-run rejects duplicate pin key" \
+    scripts/kernel-dispatch-check.sh --pin "$tmp/dup.pin"
+sed 's/^OXIDATION_KERNEL_ARTIFACT_PREFIX=.*/OXIDATION_KERNEL_ARTIFACT_PREFIX=..\/evil/' \
+    kernel/pin.env > "$tmp/prefix.pin"
+expect_fail "dispatch dry-run rejects unsafe artifact prefix" \
+    scripts/kernel-dispatch-check.sh --pin "$tmp/prefix.pin"
+
 echo "kernel pipeline fake tests passed ($pass checks)"

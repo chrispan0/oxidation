@@ -60,7 +60,7 @@ fi
 # --- pin.env: strict KEY=value parse, never sourced blindly here ---
 [ -f "$pin_file" ] || die "no such pin file: $pin_file"
 series="" version_pin="" tarball_base="" rustc="" bindgen="" arch=""
-prefix="" signing=""
+prefix="" signing="" seen_keys=" "
 while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
         ''|'#'*) continue ;;
@@ -71,6 +71,12 @@ while IFS= read -r line || [ -n "$line" ]; do
     esac
     key="${line%%=*}"
     value="${line#*=}"
+    # Duplicate keys would silently last-win when pin.env is sourced by
+    # the workflow/artifacts script; refuse instead of guessing.
+    case "$seen_keys" in
+        *" $key "*) fail "duplicate pin key: $key" ;;
+    esac
+    seen_keys="$seen_keys$key "
     # Values are bare tokens/URLs: no quotes, spaces, or substitution.
     case "$value" in
         ''|*[[:space:]\'\"\`\$\;]*) fail "unsafe pin value for $key" ;;
@@ -95,25 +101,19 @@ for pair in "series:$series" "version:$version_pin" \
     [ -n "${pair#*:}" ] || fail "pin file missing ${pair%%:*}"
 done
 
-is_version() { # X.Y or X.Y.Z, digits and dots only
-    case "$1" in
-        *[!0-9.]*|.*|*.|*..*) return 1 ;;
-        [0-9]*.[0-9]*|[0-9]*.[0-9]*.[0-9]*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-is_semver() { # X.Y.Z exactly (rustc/bindgen pins)
-    case "$1" in
-        *[!0-9.]*|.*|*.|*..*) return 1 ;;
-        [0-9]*.[0-9]*.[0-9]*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
+# Strict regexes, not globs: a glob like [0-9]*.[0-9]* lets "*" swallow
+# extra dot segments, so 6.12.3.4 used to pass as a kernel version and
+# would only fail late as a nonexistent tarball URL.
+is_series() { [[ $1 =~ ^[0-9]+\.[0-9]+$ ]]; }          # X.Y only
+is_version() { [[ $1 =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; } # X.Y[.Z]
+is_semver() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }  # X.Y.Z exactly
 
-is_version "$series" || fail "invalid series in pin: $series"
+is_series "$series" || fail "invalid series in pin (want X.Y): $series"
 is_version "$version_pin" || fail "invalid version in pin: $version_pin"
 is_semver "$rustc" || fail "rustc pin is not X.Y.Z: $rustc"
 is_semver "$bindgen" || fail "bindgen pin is not X.Y.Z: $bindgen"
+[[ $prefix =~ ^[a-z0-9][a-z0-9-]*$ ]] || \
+    fail "invalid artifact prefix in pin: $prefix"
 case "$arch" in
     x86_64|arm64) ;;
     *) fail "unsupported arch pin: $arch (workflow is x86_64/arm64)" ;;
