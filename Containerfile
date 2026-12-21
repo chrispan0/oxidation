@@ -10,6 +10,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY installer/oxidation.ks.in ./installer/oxidation.ks.in
 COPY installer/gui/index.html ./installer/gui/index.html
+# oxidation-ssh (russh prototype) and oxidation-telemetry (opt-in stub,
+# no endpoint) are deliberately not installed in the image.
 RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxctl /out/usr/bin/oxctl && \
     install -Dm0755 target/release/oxpkg /out/usr/bin/oxpkg && \
@@ -17,7 +19,11 @@ RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxidation-web /out/usr/libexec/oxidation-web && \
     install -Dm0755 target/release/oxidation-installer /out/usr/libexec/oxidation-installer && \
     install -Dm0755 target/release/oxidation-firstboot /out/usr/libexec/oxidation-firstboot && \
-    install -Dm0755 target/release/oxidation-init /out/usr/libexec/oxidation-init
+    install -Dm0755 target/release/oxidation-init /out/usr/libexec/oxidation-init && \
+    install -Dm0755 target/release/oxidation-backup /out/usr/libexec/oxidation-backup && \
+    install -Dm0755 target/release/oxidation-fw /out/usr/libexec/oxidation-fw && \
+    install -Dm0755 target/release/oxidation-log /out/usr/libexec/oxidation-log && \
+    install -Dm0755 target/release/oxidation-update /out/usr/libexec/oxidation-update
 
 # Self-built Rust tools missing from EL10/EPEL (see docs/rust-tools.md).
 # Versions pinned; --locked uses each crate's published Cargo.lock.
