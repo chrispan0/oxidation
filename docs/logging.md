@@ -30,13 +30,31 @@ when available, and message. Line breaks in messages are preserved.
 Repeat `--unit` to match any listed unit or syslog identifier exactly.
 `--priority` (or `-p`) accepts 0–7 or `emerg`, `alert`, `crit`, `err`,
 `warning`, `notice`, `info`, or `debug`. It keeps that priority and all
-more urgent entries. `--grep` matches a case-sensitive message substring.
+more urgent entries. `--grep PATTERN` matches a literal substring of the
+message, applied client-side. It is not a regex, so `.` and `*` match
+themselves. Matching is case-sensitive unless `--grep-ignore-case` is given
+(which requires `--grep`). An empty pattern is rejected.
 `--lines N` (or `-n N`) keeps the last N matches, with 0 keeping all.
+
+```sh
+oxidation-log --grep 'Link down' --grep-ignore-case --unit sshd -p warning -n 20
+oxidation-log -f --grep 'denied' --unit sshd --since -1h
+oxidation-log -f --output json | head -n 5   # closing the pipe exits 0
+```
+
+`--follow` composes with `--grep`, `--unit`, `--priority` and `--since`; the
+unit, priority and since filters are also passed to `journalctl` as separate
+argv entries (no shell), and `--grep` is applied to its streamed output.
+Output is flushed per entry. Ctrl-C and a closed output pipe end the command
+without a panic; a closed pipe exits 0.
 
 Time bounds are inclusive. Use Unix seconds as an integer, `YYYY-MM-DD`
 (midnight UTC), or `YYYY-MM-DDTHH:MM:SS` with an optional trailing `Z`.
 Date and time input and displayed timestamps use UTC. Relative offsets
 such as `-90s`, `-30m`, `-2h`, and `-1d` are measured from startup.
+`--since` and `--until` are validated by `oxidation-log`: empty values,
+control characters, and journalctl words such as `yesterday` are rejected.
+Only a normalized `@SECONDS` value reaches `journalctl`, as one argv entry.
 
 ## Color
 
@@ -52,5 +70,9 @@ The crate uses the Rust standard library and has no external dependencies.
 It has no support for reading binary `.journal` files directly or seeking
 by journal cursor. Export input is read into memory before parsing.
 Follow mode (`-f`) runs `journalctl` as a subprocess
-and streams its JSON output. Follow mode ignores `--lines` and requires
-`--file` to be omitted.
+and streams its JSON output, flushing after each entry. Follow mode ignores
+`--lines` and requires `--file` to be omitted. A closed output pipe (`| head`)
+ends the program with exit status 0 and stops `journalctl`. Ctrl-C ends it
+without a backtrace. Unlike `journalctl`, relative `--since` values such as
+`-30m` use the viewer's clock at startup. The journalctl-style words
+`yesterday` and `now` are not accepted.
