@@ -510,3 +510,31 @@ fn interactive_firewall_prompt_rejects_invalid_then_accepts() {
     let out = String::from_utf8(out).unwrap();
     assert_eq!(out.matches(SERVICE_HINT).count(), 2);
 }
+
+#[test]
+fn status_json_converts_summary_values_and_nulls_absent_keys() {
+    assert_eq!(summary_value_json("\"ox1\""), "\"ox1\"");
+    assert_eq!(summary_value_json("2"), "2");
+    assert_eq!(summary_value_json("true"), "true");
+    assert_eq!(
+        summary_value_json("[\"ssh\", \"cockpit\"]"),
+        "[\"ssh\",\"cockpit\"]"
+    );
+    assert_eq!(summary_value_json("[]"), "[]");
+    assert_eq!(summary_value_json("garbage"), "null");
+    let root = std::env::temp_dir().join(format!("ox-fb-json-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("etc/oxidation")).unwrap();
+    std::fs::write(
+        root.join("etc/oxidation/firstboot.toml"),
+        "hostname = \"ox1\"\nssh_key_count = 1\nauto_updates = false\n",
+    )
+    .unwrap();
+    let (staged, json) = status_json(&root).unwrap();
+    assert!(!staged);
+    assert!(json.contains("\"staged\":false"));
+    assert!(json.contains("\"hostname\":\"ox1\""));
+    assert!(json.contains("\"keymap\":null"));
+    assert!(json.contains("\"auto_updates\":false"));
+    let _ = std::fs::remove_dir_all(&root);
+}
