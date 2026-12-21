@@ -45,7 +45,7 @@ because binding replaces existing socket files at those paths.
 append file. The socket setting takes precedence. The default sink is stderr.
 
 Set `OX_INIT_CONTROL_SOCKET=<path>` to enable the control socket. Its
-parent directory is created mode 0700 when missing and the socket file
+parent directories are created mode 0700 when missing and the socket file
 is mode 0600; point it at a supervisor-owned directory. The protocol is
 one newline-terminated request per connection (512-byte cap):
 `PING`, `STATUS`, `REGISTER <service>`, `REQUESTFD <service>`, and
@@ -64,7 +64,10 @@ process can `STATUS`, `REQUESTFD`, or `PASSFD`. Clients:
 `--control-request-fd <path> <service>` (accepts one connection on the
 received listener), and `--control-pass-file <path> <service> <fdname>
 <file>`. Service names containing spaces cannot be addressed over the
-control socket.
+control socket. Pending requests are capped (64, 5-second timeout),
+so a same-uid peer can briefly crowd out other control clients; a
+registered inbox is non-blocking, so a service that stops reading it
+loses its registration on the first WouldBlock forward.
 
 The supervisor returns events from `spawn_all`, `tick`, and `stop_all`.
 The CLI polls every 100 ms. Notify events use the time the supervisor polls them.

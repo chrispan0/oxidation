@@ -624,7 +624,8 @@ impl Supervisor {
     /// Bind the supervisor control socket (see `control` for the
     /// protocol). Opt-in: the CLI enables it from
     /// `OX_INIT_CONTROL_SOCKET`. The parent directory is created
-    /// mode 0700 when missing; an existing parent is left as-is, so
+    /// mode 0700 when missing (every created ancestor); existing
+    /// directories are left as-is, so
     /// operators should point this at a supervisor-owned directory.
     /// Refuses a path already used by an activation or notify socket.
     pub fn enable_control_socket(&mut self, path: &Path) -> io::Result<()> {
@@ -654,9 +655,23 @@ impl Supervisor {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            if !parent.exists() {
-                fs::create_dir_all(parent)?;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            // Create every missing ancestor mode 0700, not just the
+            // leaf, so a fresh nested runtime path is private all the
+            // way down. Existing directories are left untouched.
+            let mut missing: Vec<&Path> = Vec::new();
+            let mut cursor = Some(parent);
+            while let Some(directory) = cursor {
+                if directory.exists() {
+                    break;
+                }
+                missing.push(directory);
+                cursor = directory
+                    .parent()
+                    .filter(|next| !next.as_os_str().is_empty());
+            }
+            for directory in missing.into_iter().rev() {
+                fs::create_dir(directory)?;
+                fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
             }
         }
         self.control = Some(ControlServer::bind(path)?);

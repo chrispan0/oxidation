@@ -494,6 +494,15 @@ fn control_socket_status_and_requestfd_to_running_process() {
     );
     // Parent dir is created mode 0700 by enable_control_socket.
     supervisor.enable_control_socket(&control).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(control.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
     assert_eq!(supervisor.control_socket_path(), Some(control.as_path()));
     assert!(supervisor.enable_control_socket(&control).is_err());
     supervisor.spawn_all();

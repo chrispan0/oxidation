@@ -235,9 +235,12 @@ impl ControlServer {
         self.registered.contains_key(service)
     }
 
-    /// Forward one descriptor to a registered inbox. Note the first
-    /// send after the peer has closed can succeed into the void; the
-    /// registration is dropped on the first send that does fail.
+    /// Forward one descriptor to a registered inbox. The inbox stream
+    /// is non-blocking, so a service that stops reading eventually
+    /// makes this fail with WouldBlock and drops its registration
+    /// rather than stalling the supervisor. Note the first send after
+    /// the peer has closed can succeed into the void; the registration
+    /// is dropped on the first send that does fail.
     pub fn forward_fd(
         &mut self,
         service: &str,
