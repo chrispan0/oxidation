@@ -1,0 +1,41 @@
+#cloud-config
+# Oxidation VPS user-data example. Paste as provider user data
+# (Hetzner / DigitalOcean / Vultr) or a NoCloud seed.
+# Replace the placeholder SSH key and hostname before use.
+# NOTE: the shipped image's datasource_list does not yet include the
+# DigitalOcean/Hetzner/Vultr datasources (see docs/vps.md), so provider
+# user data may be ignored until a per-provider image variant fixes that.
+hostname: oxidation-01
+fqdn: oxidation-01.example.com
+manage_etc_hosts: true
+timezone: UTC
+
+# Key-only access, matching the image's sshd policy. The oxidation user
+# has a locked password and NOPASSWD sudo in the image defaults, so this
+# key is root-equivalent: protect it accordingly.
+users:
+  - name: oxidation
+    groups: [wheel]
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    ssh_authorized_keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithYourRealPublicKeyMaterialHere admin@example.com"
+
+ssh_pwauth: false
+disable_root: true
+
+# Host firewall is already ssh + cockpit only in the image; this restates
+# it explicitly and is safe to re-run. Restrict cockpit (9090) further at
+# the provider firewall, or remove it and use an SSH tunnel.
+runcmd:
+  - [systemctl, enable, --now, firewalld]
+  - [firewall-cmd, --permanent, --add-service=ssh]
+  - [firewall-cmd, --permanent, --add-service=cockpit]
+  - [firewall-cmd, --reload]
+  - [systemctl, enable, --now, cockpit.socket]
+  # Staged updates stay opt-in: check only, never auto-reboot.
+  # To stage an update later: sudo bootc upgrade, then reboot manually.
+  - [sh, -c, "grep -q '^auto_reboot=' /etc/oxidation/update.conf || echo 'auto_reboot=false' >> /etc/oxidation/update.conf"]
+
+final_message: "Oxidation first boot done. Verify: cloud-init status, getenforce, firewall-cmd --list-all, bootc status."
