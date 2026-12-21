@@ -120,6 +120,105 @@ fn relative(path: &Path) -> &Path {
 }
 
 #[test]
+fn diff_reports_manifest_entries_without_a_payload() {
+    let temp = Temp::new();
+    let from = temp.0.join("from");
+    let to = temp.0.join("to");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    let from_manifest = format!(
+        "OXB\t1\ncreated\t0\nsources\t/etc\n\
+         dir\t755\t0\t-\t0\t0\tremoved\n\
+         dir\t755\t0\t-\t0\t0\tsame\n\
+         symlink\t777\t0\t-\t0\t0\tlink\ta/b\n\
+         dir\t755\t0\t-\t0\t0\tfile\\nname\n\
+         file\t644\t3\t{}\t0\t0\tcontent\n",
+        sha(b"abc")
+    );
+    let to_manifest = format!(
+        "OXB\t1\ncreated\t1\nsources\t/var\n\
+         dir\t755\t0\t-\t0\t0\tsame\n\
+         dir\t755\t0\t-\t0\t0\tadded\n\
+         file\t644\t3\t{}\t0\t0\tcontent\n\
+         file\t600\t3\t{}\t1\t2\tfile\\nname\n\
+         symlink\t777\t0\t-\t0\t0\tlink\ta/./b\n",
+        sha(b"xyz"),
+        sha(b"abc")
+    );
+    fs::write(from.join(MANIFEST_NAME), &from_manifest).unwrap();
+    fs::write(to.join(MANIFEST_NAME), &to_manifest).unwrap();
+
+    let mut output = Vec::new();
+    assert!(diff_snapshots(&from, &to, &mut output).unwrap());
+    assert_eq!(
+        String::from_utf8(output).unwrap(),
+        "added \"added\"\n\
+         changed \"content\": hash\n\
+         changed \"file\\nname\": kind, size, mode, hash, uid, gid\n\
+         changed \"link\": target\n\
+         removed \"removed\"\n\
+         1 added, 1 removed, 3 changed\n"
+    );
+    assert_eq!(fs::read_dir(&from).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&to).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_to_string(from.join(MANIFEST_NAME)).unwrap(),
+        from_manifest
+    );
+    assert_eq!(
+        fs::read_to_string(to.join(MANIFEST_NAME)).unwrap(),
+        to_manifest
+    );
+}
+
+#[test]
+fn diff_ignores_manifest_headers_and_record_order() {
+    let temp = Temp::new();
+    let from = temp.0.join("from");
+    let to = temp.0.join("to");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    let a = "dir\t755\t0\t-\t0\t0\ta\n";
+    let b = "dir\t755\t0\t-\t0\t0\tb\n";
+    fs::write(
+        from.join(MANIFEST_NAME),
+        format!("OXB\t1\ncreated\t0\nsources\t/etc\n{a}{b}"),
+    )
+    .unwrap();
+    fs::write(
+        to.join(MANIFEST_NAME),
+        format!("OXB\t1\ncreated\t1\nsources\t/var\n{b}{a}"),
+    )
+    .unwrap();
+    let mut output = Vec::new();
+    assert!(!diff_snapshots(&from, &to, &mut output).unwrap());
+    assert_eq!(output, b"0 added, 0 removed, 0 changed\n");
+}
+
+#[test]
+fn diff_rejects_missing_and_malformed_manifests_without_output() {
+    let temp = Temp::new();
+    let from = temp.0.join("from");
+    let to = temp.0.join("to");
+    fs::create_dir(&from).unwrap();
+    fs::create_dir(&to).unwrap();
+    fs::write(
+        from.join(MANIFEST_NAME),
+        "OXB\t1\ncreated\t0\nsources\t/etc\ndir\t755\t0\t-\t0\t0\tentry\n",
+    )
+    .unwrap();
+    let mut output = Vec::new();
+    assert!(diff_snapshots(&from, &to, &mut output).is_err());
+    fs::write(to.join(MANIFEST_NAME), "OXB\t2\n").unwrap();
+    assert!(matches!(
+        diff_snapshots(&from, &to, &mut output),
+        Err(Error::Invalid(_))
+    ));
+    assert!(diff_snapshots(&to, &from, &mut output).is_err());
+    assert!(output.is_empty());
+}
+
+#[test]
 fn snapshot_verify_restore_round_trip() {
     let f = Fixture::new();
     fs::set_permissions(&f.source, fs::Permissions::from_mode(0o751)).unwrap();

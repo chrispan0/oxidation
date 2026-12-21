@@ -733,6 +733,52 @@ pub fn verify_snapshot(snapshot_dir: impl AsRef<Path>) -> Result<VerifyReport> {
     verify_entries(&snapshot, &read_manifest(&snapshot)?)
 }
 
+/// Write a path-ordered comparison of two snapshot manifests. Returns true if entries differ.
+pub fn diff_snapshots(from: &Path, to: &Path, mut out: impl Write) -> Result<bool> {
+    let from = read_manifest(&fs::canonicalize(from)?)?;
+    let to = read_manifest(&fs::canonicalize(to)?)?;
+    let paths: BTreeSet<_> = from.keys().chain(to.keys()).collect();
+    let (mut added, mut removed, mut changed) = (0, 0, 0);
+    for path in paths {
+        match (from.get(path), to.get(path)) {
+            (None, Some(_)) => {
+                writeln!(out, "added {path:?}")?;
+                added += 1;
+            }
+            (Some(_), None) => {
+                writeln!(out, "removed {path:?}")?;
+                removed += 1;
+            }
+            (Some(before), Some(after)) => {
+                let fields: Vec<_> = [
+                    ("kind", before.kind != after.kind),
+                    ("size", before.size != after.size),
+                    ("mode", before.mode != after.mode),
+                    ("hash", before.sha256 != after.sha256),
+                    ("uid", before.uid != after.uid),
+                    ("gid", before.gid != after.gid),
+                    (
+                        "target",
+                        before.target.as_deref().map(Path::as_os_str)
+                            != after.target.as_deref().map(Path::as_os_str),
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(field, differs)| differs.then_some(field))
+                .collect();
+                if !fields.is_empty() {
+                    writeln!(out, "changed {path:?}: {}", fields.join(", "))?;
+                    changed += 1;
+                }
+            }
+            (None, None) => unreachable!("path came from one of the manifests"),
+        }
+    }
+    writeln!(out, "{added} added, {removed} removed, {changed} changed")?;
+    out.flush()?;
+    Ok(added + removed + changed > 0)
+}
+
 /// Directories refused as a list/prune destination. Exact match after
 /// canonicalization, so subdirectories such as the default backup parent work.
 const PROTECTED_DESTS: &[&str] = &[
