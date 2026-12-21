@@ -1,0 +1,67 @@
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, build, test, smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust (stable, rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # fmt/clippy are advisory for now: the stub crates predate the gate
+      # and are not rustfmt/clippy clean yet. Drop continue-on-error (and
+      # this note) after a one-time `cargo fmt --all` + clippy cleanup in
+      # crates/. Build, test, and smoke below are hard gates.
+      - name: cargo fmt --check (advisory)
+        continue-on-error: true
+        run: |
+          cargo fmt --all -- --check || \
+            echo "::warning::cargo fmt --check failed (advisory until crates are formatted)"
+      - name: cargo clippy (advisory)
+        continue-on-error: true
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings || \
+            echo "::warning::cargo clippy -D warnings failed (advisory until crates are cleaned up)"
+      - name: cargo build
+        run: cargo build --workspace --locked
+      - name: cargo test
+        run: cargo test --workspace --locked
+      - name: Binary smoke probes
+        run: tests/smoke.sh target/debug
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck if missing
+        run: |
+          command -v shellcheck >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          }
+          shellcheck --version
+      - name: shellcheck scripts and tests
+        run: shellcheck scripts/*.sh tests/*.sh
+      - name: bash syntax + boot-test argument checks
+        run: |
+          bash -n scripts/*.sh tests/*.sh
+          tests/boot-test-check.sh
