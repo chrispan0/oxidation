@@ -6,6 +6,7 @@
 ```sh
 cargo run -p oxidation-firstboot -- --dry-run \
   --hostname oxidation-01 --timezone America/Toronto --locale fr_CA.UTF-8 --user admin \
+  --keymap us \
   --ssh-key "$(cat /path/to/admin.pub)" \
   --firewall-service ssh --firewall-service cockpit
 ```
@@ -19,6 +20,12 @@ two-letter language and uppercase two-letter country code, or `C.UTF-8`
 or `POSIX`. Use a locale supported by the target system. The plan shows
 the `LANG` value to be staged. Providing any `--firewall-service`
 replaces the default list.
+
+Use `--keymap KEYMAP` to specify a console keymap such as `us`, `de-latin1`
+or `uk`. The value must be 1–32 characters long, start with a lowercase ASCII
+letter or digit, and contain only lowercase ASCII letters, digits, hyphens
+and underscores. The plan shows the `KEYMAP` value to be staged. Firstboot
+checks the syntax only. Choose a keymap supported by the target system.
 
 ## Stage files under a root directory
 
@@ -39,6 +46,7 @@ and keep other writers out during staging.
 | --- | --- |
 | `etc/hostname` | Target hostname |
 | `etc/locale.conf` | System locale as `LANG=<locale>` |
+| `etc/vconsole.conf` | Console keymap as `KEYMAP=<keymap>`, written only when `--keymap` is given |
 | `etc/oxidation/firstboot.toml` | Configuration summary |
 | `home/<user>/.ssh/authorized_keys` | Existing entries plus new keys, deduplicated by key type and data |
 | `etc/ssh/sshd_config.d/60-oxidation-firstboot.conf` | Disables root SSH login and disables SSH password authentication when keys are supplied |
@@ -70,9 +78,9 @@ cargo run -p oxidation-firstboot -- --status --root "$stage_root"
 
 `--status` is read-only. It reports whether the stamp file exists under
 `--root` and, if `etc/oxidation/firstboot.toml` exists, prints only its
-non-secret fields: hostname, timezone, locale when present, user, SSH key
-count (never key material), firewall services and auto-updates.
-Older summaries without a locale field still report staging status.
+non-secret fields: hostname, timezone, locale and keymap when present, user,
+SSH key count (never key material), firewall services and auto-updates.
+Older summaries without locale or keymap fields still report staging status.
 `--root` is required.
 `--status` conflicts with `--apply`, `--dry-run`, `--interactive` and
 `--force`. It does not need `--allow-system-root`: `--root /` is
@@ -98,6 +106,8 @@ files match the summary or that any commands were run.
   shown. A blank answer keeps the default and an invalid entry
   re-prompts.
 - Update checks: yes or no.
+
+Set the keymap through `--keymap` on the command line.
 
 It then prints a summary (hostname, timezone, locale, user, SSH key count,
 firewall services, auto-updates, and mode: dry-run, or apply with the
