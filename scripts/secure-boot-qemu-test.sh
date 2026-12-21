@@ -238,6 +238,10 @@ fi
 
 [ -n "$vars_out" ] || vars_out="$workdir/OVMF_VARS.run.fd"
 [ -n "$serial_log" ] || serial_log="$workdir/serial.log"
+# The log destinations are written/truncated, so they get the same
+# key-material refusal as inputs (a --log x.pem must not truncate it).
+refuse_key_like "log" "$serial_log"
+refuse_key_like "workdir" "$workdir/qemu-stderr.log"
 
 # The one unforgivable mistake: writing firmware variables back into the
 # shared template (or into the CODE image). Compare canonical paths.
@@ -277,13 +281,17 @@ for _oi in "${!_out_paths[@]}"; do
     _out_canon="$(canon "${_out_paths[$_oi]}")"
     for _ii in "${!_in_paths[@]}"; do
         [ -n "${_in_paths[$_ii]}" ] || continue
-        if [ "$_out_canon" = "$(canon "${_in_paths[$_ii]}")" ]; then
+        if [ "$_out_canon" = "$(canon "${_in_paths[$_ii]}")" ] || \
+           { [ -e "${_out_paths[$_oi]}" ] && [ -e "${_in_paths[$_ii]}" ] && \
+             [ "${_out_paths[$_oi]}" -ef "${_in_paths[$_ii]}" ]; }; then
             die_guard "${_out_labels[$_oi]} '${_out_paths[$_oi]}' aliases the ${_in_labels[$_ii]} input '${_in_paths[$_ii]}'. Refusing to overwrite/truncate an input."
         fi
     done
     for _oj in "${!_out_paths[@]}"; do
         [ "$_oj" -gt "$_oi" ] || continue
-        if [ "$_out_canon" = "$(canon "${_out_paths[$_oj]}")" ]; then
+        if [ "$_out_canon" = "$(canon "${_out_paths[$_oj]}")" ] || \
+           { [ -e "${_out_paths[$_oi]}" ] && [ -e "${_out_paths[$_oj]}" ] && \
+             [ "${_out_paths[$_oi]}" -ef "${_out_paths[$_oj]}" ]; }; then
             die_guard "${_out_labels[$_oi]} and ${_out_labels[$_oj]} point at the same file '${_out_paths[$_oi]}'. Refusing."
         fi
     done
@@ -548,19 +556,19 @@ note "QEMU started (pid $qemu_pid); watching $serial_log for up to ${timeout_s}s
 result=3 result_text="timeout after ${timeout_s}s with no success/failure marker"
 deadline=$(( $(date +%s) + timeout_s ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-    if grep -Eiq "$failure_regex" "$serial_log" 2>/dev/null; then
+    if grep -Eiq -- "$failure_regex" "$serial_log" 2>/dev/null; then
         result=1; result_text="failure marker matched in serial log"; break
     fi
-    if grep -Eiq "$success_regex" "$serial_log" 2>/dev/null; then
+    if grep -Eiq -- "$success_regex" "$serial_log" 2>/dev/null; then
         result=0; result_text="success marker matched in serial log"; break
     fi
     if ! kill -0 "$qemu_pid" 2>/dev/null; then
         # Final scan: markers may have landed just before exit.
         # Failure wins over success, same precedence as the loop above:
         # a guest that printed both must not be reported as a pass.
-        if grep -Eiq "$failure_regex" "$serial_log" 2>/dev/null; then
+        if grep -Eiq -- "$failure_regex" "$serial_log" 2>/dev/null; then
             result=1; result_text="failure marker matched; QEMU exited"
-        elif grep -Eiq "$success_regex" "$serial_log" 2>/dev/null; then
+        elif grep -Eiq -- "$success_regex" "$serial_log" 2>/dev/null; then
             result=0; result_text="success marker matched; QEMU exited"
         else
             result=1; result_text="QEMU exited early with no success marker"

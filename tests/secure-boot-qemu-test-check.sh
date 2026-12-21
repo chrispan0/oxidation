@@ -119,6 +119,13 @@ expect_exit 2 "invalid success regex refused" "$script" "${base[@]}" \
     --uki "$tmp/oxidation.efi" --success-regex '['
 expect_exit 2 "empty failure regex refused" "$script" "${base[@]}" \
     --uki "$tmp/oxidation.efi" --failure-regex ''
+ln "$vars" "$tmp/log-hardlink.txt"
+expect_exit 2 "log hard-linked to template refused" "$script" "${base[@]}" \
+    --uki "$tmp/oxidation.efi" --log "$tmp/log-hardlink.txt"
+expect_exit 2 "key-like log path refused" "$script" "${base[@]}" \
+    --uki "$tmp/oxidation.efi" --log "$tmp/serial.pem"
+expect_exit 0 "dash-leading success regex accepted as regex" "$script" \
+    "${base[@]}" --uki "$tmp/oxidation.efi" --success-regex '-login:'
 
 # ---- dry-run: plan printed, nothing written ----
 rm -rf "$tmp/work"
