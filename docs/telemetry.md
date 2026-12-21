@@ -6,8 +6,8 @@ what class of hardware people run — so releases can be prioritized. It is
 **off by default, has no default endpoint, and is not enabled in the image
 or by any timer.** Nothing is collected, queued, or sent until an operator
 explicitly opts in with an endpoint they chose. This crate
-(`crates/oxidation-telemetry`) is a std-only prototype of that design; it is
-not wired into `Containerfile`, `rootfs/`, the installer, or first-boot.
+(`crates/oxidation-telemetry`) provides the manual client and example receiver.
+There is no timer, image, installer, or first-boot integration.
 
 ## Principles
 
@@ -89,24 +89,38 @@ tls_pins=
 
 Managed lock-off is just `policy=disabled`.
 
-**Transport honesty:** this std-only prototype has no TLS handshake. The
-`tls` module (design + stub, no network I/O, not wired into `send`/`delete`)
-now provides strict HTTPS endpoint validation — config and opt-in reject
-endpoints the future TLS transport would refuse (userinfo, query/fragment,
-bad DNS labels, bad ports, non-punycode hosts) — and SPKI pinning policy:
-`tls_pins=<hex>,<hex>` in config (max 4 pins, SHA-256 of the leaf SPKI,
-empty = system roots + hostname verification only; a single pin is refused
-at send time unless explicitly allowed, so key rotation cannot silently
-brick opted-in clients). `status` shows the pin count. HTTPS sends still
-fail explicitly rather than downgrade to plaintext; plain HTTP is allowed
-only to loopback for testing against the example receiver. Production
-wiring (rustls, TLS 1.2 floor, SNI + hostname verification, no redirects,
-no retries) is a separate review, as are the roots decision
-(system store vs bundled) and whether pinning is ever required for a
-future first-party endpoint — there is still no default endpoint. There
-is no timer/systemd unit in this prototype, and none should be added
-without a separate review — sending is manual (`send --apply`) until then,
-and telemetry remains disabled by default with no image wiring.
+### Transport honesty
+
+Build the client with HTTPS support using the non-default `rustls` feature.
+
+```sh
+cargo build --locked -p oxidation-telemetry --features rustls
+```
+
+Sending telemetry still requires opting in with an explicit endpoint and
+running `send --apply`. The default build reports a not-wired error for
+HTTPS sends. Plain HTTP is available on loopback for testing the example
+receiver. Telemetry has no default endpoint, timer, or image wiring.
+
+HTTPS uses native system trust roots (including the usual
+SSL_CERT_FILE/SSL_CERT_DIR overrides the platform loader honors, so
+run it with a trusted environment). An enterprise CA works when the
+system trusts it and the receiver certificate matches the endpoint name.
+Certificate revocation (CRL/OCSP) is not checked; SPKI pins are the
+mitigation for a compromised receiver key.
+The client requires TLS 1.2 or 1.3 and offers `http/1.1` via ALPN.
+Optional `tls_pins=<hex>,<hex>` entries are SHA-256 hashes of the leaf
+certificate's SPKI, checked after chain and hostname verification. An empty
+pin list uses chain and hostname verification alone. The CLI refuses to
+send with a single pin and accepts up to four distinct pins. Keep a backup
+pin for key rotation. `status` shows the configured pin count.
+
+The client sends one POST and treats every non-2xx status as an error.
+It follows no redirects and retries no requests. It uses a five-second
+connect timeout per resolved address (at most four addresses), five-second
+socket read and write timeouts, and a 20-second overall exchange bound. The request body cap is 1024 bytes and the response read cap is
+4096 bytes. DNS resolution uses the system resolver, which has no
+client-side timeout.
 
 ## Server ingest spec
 

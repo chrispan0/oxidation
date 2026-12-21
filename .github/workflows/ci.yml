@@ -36,6 +36,10 @@ jobs:
         run: cargo build --workspace --locked
       - name: cargo test
         run: cargo test --workspace --locked
+      - name: cargo clippy (telemetry rustls)
+        run: cargo clippy -p oxidation-telemetry --all-targets --features rustls --locked -- -D warnings
+      - name: cargo test (telemetry rustls)
+        run: cargo test -p oxidation-telemetry --features rustls --locked
       - name: Binary smoke probes
         run: tests/smoke.sh target/debug
 
