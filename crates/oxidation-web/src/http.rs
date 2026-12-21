@@ -341,12 +341,17 @@ fn framing_error(message: &'static str) -> io::Error {
 /// arrived in the same read. Discarding the tail (the old behaviour)
 /// would lose mutation bodies and invite request smuggling.
 fn split_head(buffer: &[u8]) -> Option<(&[u8], &[u8])> {
-    if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some((&buffer[..pos + 4], &buffer[pos + 4..]))
-    } else if let Some(pos) = buffer.windows(2).position(|w| w == b"\n\n") {
-        Some((&buffer[..pos + 2], &buffer[pos + 2..]))
-    } else {
-        None
+    // Earliest terminator wins, so a CRLF blank line inside a JSON
+    // body cannot be mistaken for the head terminator of an
+    // LF-terminated request (or vice versa) depending on how TCP
+    // chunked the reads.
+    let crlf = buffer.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = buffer.windows(2).position(|w| w == b"\n\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if l < c => Some((&buffer[..l + 2], &buffer[l + 2..])),
+        (Some(c), _) => Some((&buffer[..c + 4], &buffer[c + 4..])),
+        (None, Some(l)) => Some((&buffer[..l + 2], &buffer[l + 2..])),
+        (None, None) => None,
     }
 }
 
@@ -551,8 +556,11 @@ fn unauthorized(browser_page: bool) -> Response {
 }
 
 /// A recognised mutation route: POST /api/update/check or
-/// POST /api/services/{unit}/{start|stop|restart}.
-fn mutation_route(path: &str) -> Option<Result<(Action, Option<String>), Response>> {
+/// POST /api/services/{unit}/{start|stop|restart}. The error arm
+/// carries the action so invalid-unit denials can be audit-logged.
+type MutationRoute = Result<(Action, Option<String>), (Action, Response)>;
+
+fn mutation_route(path: &str) -> Option<MutationRoute> {
     if path == "/api/update/check" {
         return Some(Ok((Action::UpdateCheck, None)));
     }
@@ -561,7 +569,7 @@ fn mutation_route(path: &str) -> Option<Result<(Action, Option<String>), Respons
     let action = Action::parse(action)?;
     let unit = match decode(unit, false) {
         Ok(unit) if valid_unit(&unit) => unit,
-        _ => return Some(Err(Response::error(400, "invalid service unit"))),
+        _ => return Some(Err((action, Response::error(400, "invalid service unit")))),
     };
     Some(Ok((action, Some(unit))))
 }
@@ -842,7 +850,17 @@ fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (R
                             "mutations require a configured auth token and explicit enablement",
                         )
                     }
-                    Err(response) => response,
+                    Err((action, response)) => {
+                        let _ = config.mutations.audit(
+                            "denied",
+                            action,
+                            None,
+                            true,
+                            "denied",
+                            "invalid service unit",
+                        );
+                        response
+                    }
                 },
                 false,
             );
@@ -858,6 +876,19 @@ fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (R
         return (route(&head.method, &head.target, probes), false);
     }
     let Some(kind) = auth::authorized_kind(token, &head.headers) else {
+        // Unauthenticated mutation attempts are audit-logged too
+        // (action/unit only, never credentials); the auth-failure
+        // delay bounds the rate.
+        if let Some(route) = &mutation {
+            let (action, unit) = match route {
+                Ok((action, unit)) => (*action, unit.as_deref()),
+                Err((action, _)) => (*action, None),
+            };
+            let _ =
+                config
+                    .mutations
+                    .audit("denied", action, unit, true, "denied", "unauthenticated");
+        }
         let browser = head.method == "GET" && matches!(path, "/" | "/index.html");
         return (unauthorized(browser), true);
     };
@@ -887,7 +918,17 @@ fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (R
         return (
             match route {
                 Ok((action, unit)) => handle_mutation(head, config, kind, action, unit),
-                Err(response) => response,
+                Err((action, response)) => {
+                    let _ = config.mutations.audit(
+                        "denied",
+                        action,
+                        None,
+                        true,
+                        "denied",
+                        "invalid service unit",
+                    );
+                    response
+                }
             },
             false,
         );
@@ -1323,7 +1364,7 @@ mod tests {
         assert!(response.content_type.starts_with("text/html"));
         assert!(response.body.contains("/api/login"));
         assert!(!response.body.contains("&lt;host&gt;"));
-        // Healthz is open; mutations still 405 once authenticated.
+        // Healthz is open; non-mutation POSTs still 405 once authenticated.
         let (response, failed) = dispatch(&head("GET", "/healthz", &[]), &probes, &config);
         assert_eq!((response.code, failed), (200, false));
         let auth = [("Authorization", "Bearer 0123456789abcdef0123456789abcdef")];
@@ -1638,6 +1679,11 @@ mod tests {
         assert!(head.ends_with(b"\r\n\r\n"));
         assert_eq!(rest, b"{}");
         assert!(split_head(b"GET / HTTP/1.1\r\nHost: x").is_none());
+        // LF head + CRLF blank line inside the body: earliest wins.
+        let (head, rest) =
+            split_head(b"POST /x HTTP/1.1\nContent-Length: 9\n\n{\r\n\r\n}").unwrap();
+        assert!(head.ends_with(b"\n\n"));
+        assert_eq!(rest, b"{\r\n\r\n}");
         // Strict request line.
         for junk in [
             &b"GET / HTTP/2.0\r\n\r\n"[..],

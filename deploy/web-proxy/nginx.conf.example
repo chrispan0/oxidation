@@ -21,6 +21,9 @@ server {
 
         proxy_connect_timeout 5s;
         proxy_send_timeout 30s;
-        proxy_read_timeout 30s;
+        # Update checks (GET cached / POST mutation trigger) can run
+        # up to 60s in oxidation-web; a shorter proxy timeout would
+        # report 504 while the backend completes and audit-logs it.
+        proxy_read_timeout 75s;
     }
 }

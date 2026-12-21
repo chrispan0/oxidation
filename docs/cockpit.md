@@ -1,9 +1,11 @@
 # Cockpit plugin and web UI
 
-Oxidation offers two read-only web surfaces. Host mutations stay on
-the CLI (`oxctl update --apply`,
-`oxctl rollback --apply`, root + bootc) until a privileged web path
-is designed and reviewed.
+Oxidation offers two web surfaces, read-only by default. The
+standalone server has an opt-in authenticated mutation path for
+allowlisted service start/stop/restart and update checks
+([web-ui-mutations.md](web-ui-mutations.md)); update apply and
+rollback stay on the CLI (`oxctl update --apply`,
+`oxctl rollback --apply`, root + bootc).
 
 | Surface | Where | Backend |
 |---|---|---|
@@ -74,8 +76,10 @@ OXIDATION_WEB_ADDR=127.0.0.1:8080 oxidation-web
 | `GET /healthz` | HTTP liveness, returning `ok`. |
 
 HEAD is supported. A HEAD request to the update-check route skips the
-registry probe. Other methods on every path return 405 JSON and
-`Allow: GET, HEAD`. Unknown routes return 404. Invalid known parameters
+registry probe. Other methods return 405 JSON and `Allow: GET, HEAD`, except the
+opt-in mutation POSTs (`/api/services/<unit>/<action>`,
+`POST /api/update/check`, plus `GET /api/mutations` for policy
+state), which return 403 while mutations are disabled. Unknown routes return 404. Invalid known parameters
 return 400 and unknown query parameters are ignored. Unit names are
 percent-decoded before validation. They must end in `.service`, contain
 at most 128 characters from `[A-Za-z0-9@._:-]`, and may contain neither
@@ -120,9 +124,14 @@ with a service drop-in:
 SupplementaryGroups=systemd-journal
 ```
 
-Mutations are disabled in the web UI. Use the privileged `oxctl` CLI to
-apply updates or rollbacks. A future privileged web path requires its
-own design and review.
+Mutations are disabled by default. An operator may explicitly enable
+authenticated service start/stop/restart for an exact unit allowlist
+plus an update-check trigger, with CSRF defence, dry-run previews,
+exact confirmation, and audit logging; see
+[web-ui-mutations.md](web-ui-mutations.md). Update apply/rollback and
+everything else stay with the privileged `oxctl` CLI. The packaged
+`DynamicUser=yes` unit cannot mutate until an operator grants a
+dedicated user narrow polkit rights.
 
 ## Tests
 
@@ -145,6 +154,7 @@ curl -s http://127.0.0.1:19091/api/health
 curl -s 'http://127.0.0.1:19091/api/services?state=failed'
 curl -s 'http://127.0.0.1:19091/api/logs?lines=5'
 curl -s http://127.0.0.1:19091/api/update
-curl -s -X POST http://127.0.0.1:19091/api/update   # 405, read-only
+curl -s -X POST http://127.0.0.1:19091/api/update   # 405
+curl -s http://127.0.0.1:19091/api/mutations        # enabled:false by default
 curl -s http://127.0.0.1:19091/ | head
 ```

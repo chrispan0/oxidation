@@ -1,5 +1,5 @@
 [Unit]
-Description=Oxidation web dashboard (read-only, token auth)
+Description=Oxidation web dashboard (token auth, mutations disabled by default)
 After=network.target
 Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md
 # NOT enabled by default (see 90-oxidation.preset). The server binds
@@ -20,6 +20,17 @@ RestartSec=5s
 DynamicUser=yes
 # Journal access is sensitive. Operators may opt in with a service drop-in:
 # SupplementaryGroups=systemd-journal
+# Mutations are DISABLED by default (docs/web-ui-mutations.md). To opt
+# in, use a drop-in; stage with --mutations-dry-run-only first, keep
+# the allowlist exact, and note DynamicUser=yes normally cannot
+# start/stop system units (polkit denies; that is fail-closed). Do
+# not run this unit as root to make mutations work; use a dedicated
+# user plus a narrow polkit rule for the allowlisted units/verbs.
+# Example drop-in (/etc/systemd/system/oxidation-web.service.d/mutations.conf):
+# [Service]
+# StateDirectory=oxidation-web
+# ExecStart=
+# ExecStart=/usr/libexec/oxidation-web --enable-mutations --mutations-dry-run-only --mutation-allowlist /etc/oxidation/web-mutations.allow --audit-log /var/lib/oxidation-web/audit.log
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=

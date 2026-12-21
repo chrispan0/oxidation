@@ -36,6 +36,7 @@ const OUTPUT_CAP: usize = 16 * 1024;
 const DENIED_UNITS: &[&str] = &[
     "oxidation-web.service",
     "dbus.service",
+    "dbus-helper.service",
     "dbus-broker.service",
     "systemd-journald.service",
     "systemd-logind.service",
@@ -58,7 +59,11 @@ pub fn unit_allowlistable(unit: &str) -> Result<(), String> {
              allowlist only plain canonical .service units"
         ));
     }
-    if DENIED_UNITS.contains(&unit) || unit.starts_with("systemd-") || unit.starts_with("user@") {
+    if DENIED_UNITS.contains(&unit)
+        || unit.starts_with("systemd-")
+        || unit.starts_with("dbus-")
+        || unit.starts_with("user@")
+    {
         return Err(format!("unit {unit:?} may not be mutated from the web UI"));
     }
     Ok(())
@@ -472,6 +477,17 @@ impl MutationConfig {
             return Err((409, "another mutation is already executing".into()));
         }
         let permit = ExecutePermit { gate: &self.gate };
+        // Re-check after acquiring the slot: the previous execute
+        // may have poisoned the gate while this request waited to
+        // be scheduled between the first check and the CAS.
+        if self.gate.poisoned.load(Ordering::SeqCst) {
+            return Err((
+                503,
+                "mutations are suspended: an earlier audit outcome could not \
+                 be recorded; restart oxidation-web after checking the audit log"
+                    .into(),
+            ));
+        }
         let mut last = self
             .gate
             .last_execute
@@ -565,18 +581,31 @@ pub fn check_audit_path(path: &Path) -> Result<(), String> {
 
 fn append_audit(path: &Path, line: &str) -> Result<(), String> {
     check_audit_path(path)?;
+    // Identity of the validated file, when it already exists, so a
+    // swap between validation and open is detected.
+    #[cfg(unix)]
+    let expected_identity = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    };
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        // O_NOFOLLOW (Linux): refuse to follow a symlink swapped in
+        // after validation. No libc dependency in this crate, so the
+        // stable Linux value is spelled out.
+        const O_NOFOLLOW: i32 = 0o400_000;
+        options.mode(0o600).custom_flags(O_NOFOLLOW);
     }
     let mut file = options
         .open(path)
         .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?;
-    // Re-check the opened file: it must be the regular file we
-    // validated, not something swapped in between.
+    // Re-check the opened descriptor: regular file, restrictive
+    // mode, and the same identity we validated.
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot stat audit log {}: {e}", path.display()))?;
@@ -585,6 +614,24 @@ fn append_audit(path: &Path, line: &str) -> Result<(), String> {
             "audit log {} is not a regular file",
             path.display()
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "audit log {} is group/world accessible; refusing",
+                path.display()
+            ));
+        }
+        if let Some(identity) = expected_identity {
+            if identity != (meta.dev(), meta.ino()) {
+                return Err(format!(
+                    "audit log {} changed during open; refusing",
+                    path.display()
+                ));
+            }
+        }
     }
     writeln!(file, "{line}")
         .and_then(|()| file.sync_data())
@@ -633,6 +680,7 @@ mod tests {
         for unit in [
             "oxidation-web.service",
             "dbus.service",
+            "dbus-helper.service",
             "systemd-journald.service",
             "systemd-anything.service",
             "polkit.service",

@@ -1,19 +1,22 @@
 //! oxidation-web binary: `oxidation-web [--bind ADDR] [--token-file PATH]`
 //! Default 127.0.0.1:9091 (9090 is Cockpit). Override with --bind or
-//! OXIDATION_WEB_ADDR. Read-only. With a token configured every route
-//! except /healthz requires it; without one the server refuses
-//! non-loopback binds. TLS is terminated by a reverse proxy; see
-//! docs/web-ui-auth-tls.md.
+//! OXIDATION_WEB_ADDR. Read-only by default. With a token configured
+//! every route except /healthz requires it; without one the server
+//! refuses non-loopback binds and mutations can never run. TLS is
+//! terminated by a reverse proxy; see docs/web-ui-auth-tls.md.
+//! Mutations are a separate explicit opt-in; see
+//! docs/web-ui-mutations.md.
 
+use oxidation_web::mutations::{parse_allowlist, unit_allowlistable};
 use oxidation_web::{auth, serve_with, ServeConfig};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-oxidation-web: read-only host dashboard (std-only)
+oxidation-web: host dashboard (std-only, read-only by default)
 
 USAGE:
-  oxidation-web [--bind ADDR] [--token-file PATH]
+  oxidation-web [--bind ADDR] [--token-file PATH] [MUTATION OPTIONS]
                                 serve (default 127.0.0.1:9091,
                                 or $OXIDATION_WEB_ADDR)
   oxidation-web --generate-token
@@ -33,43 +36,133 @@ AUTH:
                                 token; only behind an authenticating
                                 reverse proxy that is the sole client
 
+MUTATIONS (disabled by default; see docs/web-ui-mutations.md):
+  --enable-mutations            enable authenticated mutations
+                                (or $OXIDATION_WEB_ENABLE_MUTATIONS=1).
+                                Requires a token and an allowlist
+                                and/or --allow-update-check.
+  --mutation-allowlist PATH     file of allowlisted .service units,
+                                one per line (or
+                                $OXIDATION_WEB_MUTATION_ALLOWLIST_FILE)
+  --allow-unit UNIT             allowlist one unit (repeatable)
+  --allow-update-check          also permit POST /api/update/check
+                                (or $OXIDATION_WEB_ALLOW_UPDATE_CHECK=1)
+  --mutations-dry-run-only      previews only; refuse execution
+                                (or $OXIDATION_WEB_MUTATIONS_DRY_RUN_ONLY=1)
+  --audit-log PATH              append audit records to PATH (0600,
+                                no symlinks; always also stderr)
+                                (or $OXIDATION_WEB_AUDIT_LOG)
+
   With a token, clients send Authorization: Bearer <token> (or
   X-Oxidation-Token); browsers get a login page that sets an HttpOnly
   cookie. /healthz stays open. Without a token, non-loopback binds
   are refused. The token is never logged.
 
-ROUTES (GET and HEAD):
-  /                   host dashboard (login page when unauthenticated)
-  /api/status         host status in JSON
-  /api/health         host health checks
-  /api/services       service units and state counts
-  /api/services/UNIT  properties for one .service unit
-  /api/logs           recent journal entries
-  /api/update         bootc deployment status
-  /api/update/check   explicit GET checks the registry when needed
-  /api/login          POST with the token: sets the login cookie
-  /api/logout         POST with the token: clears the login cookie
-  /healthz            HTTP liveness (no auth)
+ROUTES:
+  GET  /                        host dashboard (login page when unauthenticated)
+  GET  /api/status              host status in JSON
+  GET  /api/health              host health checks
+  GET  /api/services            service units and state counts
+  GET  /api/services/UNIT       properties for one .service unit
+  GET  /api/logs                recent journal entries
+  GET  /api/update              bootc deployment status
+  GET  /api/update/check        cached registry check (stages nothing)
+  GET  /api/mutations           mutation policy state and allowlist
+  POST /api/login               with the token: sets the login cookie
+  POST /api/logout              with the token: clears the login cookie
+  POST /api/services/UNIT/ACTION
+                                ACTION=start|stop|restart; mutations
+                                only, dry run unless confirmed
+  POST /api/update/check        trigger a fresh registry check;
+                                mutations + --allow-update-check only
+  GET  /healthz                 HTTP liveness (no auth)
 
-The web UI is read-only. Mutations are disabled and gated to the oxctl CLI.
 This server does not terminate TLS. Keep it on loopback and put a TLS
 reverse proxy (or SSH tunnel) in front for remote access; see
 docs/web-ui-auth-tls.md.
 ";
+
+fn env_flag(name: &str) -> Result<bool, String> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8")),
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Ok(true),
+            "0" | "false" | "no" | "" => Ok(false),
+            _ => Err(format!("{name} must be 1/true/yes or 0/false/no")),
+        },
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut addr =
         std::env::var("OXIDATION_WEB_ADDR").unwrap_or_else(|_| "127.0.0.1:9091".to_string());
     let mut token_file: Option<PathBuf> = None;
-    let mut config = ServeConfig {
-        cookie_secure: std::env::var("OXIDATION_WEB_COOKIE_SECURE")
-            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes")),
-        ..ServeConfig::default()
+    let mut config = match env_flag("OXIDATION_WEB_COOKIE_SECURE") {
+        Ok(cookie_secure) => ServeConfig {
+            cookie_secure,
+            ..ServeConfig::default()
+        },
+        Err(error) => {
+            eprintln!("oxidation-web: {error}");
+            return ExitCode::from(2);
+        }
     };
+    // Mutation options from the environment first; flags add to them.
+    let mut mutation_scope_used = false;
+    for (name, slot) in [
+        (
+            "OXIDATION_WEB_ENABLE_MUTATIONS",
+            &mut config.mutations.enabled,
+        ),
+        (
+            "OXIDATION_WEB_ALLOW_UPDATE_CHECK",
+            &mut config.mutations.allow_update_check,
+        ),
+        (
+            "OXIDATION_WEB_MUTATIONS_DRY_RUN_ONLY",
+            &mut config.mutations.dry_run_only,
+        ),
+    ] {
+        match env_flag(name) {
+            Ok(value) => {
+                if value && name != "OXIDATION_WEB_ENABLE_MUTATIONS" {
+                    mutation_scope_used = true;
+                }
+                *slot = value;
+            }
+            Err(error) => {
+                eprintln!("oxidation-web: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let mut allowlist_file: Option<PathBuf> =
+        std::env::var_os("OXIDATION_WEB_MUTATION_ALLOWLIST_FILE").map(PathBuf::from);
+    if allowlist_file.is_some() {
+        mutation_scope_used = true;
+    }
+    if let Some(path) = std::env::var_os("OXIDATION_WEB_AUDIT_LOG") {
+        config.mutations.audit_path = Some(PathBuf::from(path));
+        mutation_scope_used = true;
+    }
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].clone();
+        let mut value = |flag: &str| -> Result<String, ExitCode> {
+            match args.get(i + 1) {
+                Some(v) => {
+                    i += 1;
+                    Ok(v.clone())
+                }
+                None => {
+                    eprintln!("oxidation-web: {flag} needs a value\n\n{USAGE}");
+                    Err(ExitCode::from(2))
+                }
+            }
+        };
+        match arg.as_str() {
             "--help" | "-h" | "help" => {
                 print!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -84,36 +177,77 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            "--bind" => match args.get(i + 1) {
-                Some(v) => {
-                    addr = v.clone();
-                    i += 1;
-                }
-                None => {
-                    eprintln!("oxidation-web: --bind needs an address\n\n{USAGE}");
-                    return ExitCode::from(2);
-                }
+            "--bind" => match value("--bind") {
+                Ok(v) => addr = v,
+                Err(code) => return code,
             },
-            "--token-file" => match args.get(i + 1) {
-                Some(v) => {
-                    token_file = Some(PathBuf::from(v));
-                    i += 1;
-                }
-                None => {
-                    eprintln!("oxidation-web: --token-file needs a path\n\n{USAGE}");
-                    return ExitCode::from(2);
-                }
+            "--token-file" => match value("--token-file") {
+                Ok(v) => token_file = Some(PathBuf::from(v)),
+                Err(code) => return code,
             },
             "--cookie-secure" => config.cookie_secure = true,
             "--allow-unauthenticated-nonloopback" => {
                 config.allow_unauthenticated_nonloopback = true;
             }
+            "--enable-mutations" => config.mutations.enabled = true,
+            "--allow-update-check" => {
+                config.mutations.allow_update_check = true;
+                mutation_scope_used = true;
+            }
+            "--mutations-dry-run-only" => {
+                config.mutations.dry_run_only = true;
+                mutation_scope_used = true;
+            }
+            "--mutation-allowlist" => match value("--mutation-allowlist") {
+                Ok(v) => {
+                    allowlist_file = Some(PathBuf::from(v));
+                    mutation_scope_used = true;
+                }
+                Err(code) => return code,
+            },
+            "--allow-unit" => match value("--allow-unit") {
+                Ok(unit) => {
+                    if let Err(error) = unit_allowlistable(&unit) {
+                        eprintln!("oxidation-web: --allow-unit: {error}");
+                        return ExitCode::from(2);
+                    }
+                    config.mutations.allowlist.insert(unit);
+                    mutation_scope_used = true;
+                }
+                Err(code) => return code,
+            },
+            "--audit-log" => match value("--audit-log") {
+                Ok(v) => {
+                    config.mutations.audit_path = Some(PathBuf::from(v));
+                    mutation_scope_used = true;
+                }
+                Err(code) => return code,
+            },
             other => {
                 eprintln!("oxidation-web: unknown argument {other:?}\n\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
         i += 1;
+    }
+    if mutation_scope_used && !config.mutations.enabled {
+        eprintln!(
+            "oxidation-web: mutation options require --enable-mutations \
+             (or OXIDATION_WEB_ENABLE_MUTATIONS=1); refusing to guess intent"
+        );
+        return ExitCode::from(2);
+    }
+    if let Some(path) = &allowlist_file {
+        match std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read mutation allowlist {}: {e}", path.display()))
+            .and_then(|text| parse_allowlist(&text))
+        {
+            Ok(units) => config.mutations.allowlist.extend(units),
+            Err(error) => {
+                eprintln!("oxidation-web: {error}");
+                return ExitCode::from(2);
+            }
+        }
     }
     match auth::load(token_file.as_deref(), |k| std::env::var(k).ok()) {
         Ok(loaded) => {
@@ -126,6 +260,10 @@ fn main() -> ExitCode {
             eprintln!("oxidation-web: {e}");
             return ExitCode::from(2);
         }
+    }
+    if let Err(error) = config.mutations.validate(config.token.is_some()) {
+        eprintln!("oxidation-web: {error}");
+        return ExitCode::from(2);
     }
     match serve_with(&addr, config) {
         Ok(()) => ExitCode::SUCCESS,
