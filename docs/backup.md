@@ -58,6 +58,35 @@ Path fields encode backslash, tab, newline, and carriage return using `\\`, `\t`
 
 4. Inspect the restored data and validate the services that use it. Reapply required ownership, ACLs, and SELinux labels before use. For a restore into the live root, quiesce affected services first, specify `--target-root /` explicitly, and review the plan again before applying.
 
+## Listing and retention
+
+`list` shows what a destination holds. `prune` removes the oldest snapshots beyond a count you choose. Both work on a directory of `snapshot-<unix_secs>` snapshots, the layout the default destination produces. Snapshots taken with a custom `--dest` name are only seen if the name follows that pattern.
+
+```sh
+oxidation-backup list --dest /var/lib/oxidation/backups
+oxidation-backup prune --dest /var/lib/oxidation/backups --keep 7
+oxidation-backup prune --dest /var/lib/oxidation/backups --keep 7 --apply
+```
+
+`list` prints one line per snapshot, oldest first: name, creation time in Unix seconds (taken from the directory name, not the manifest), and age. It exits 0 and prints `No snapshots found in DIR` when there are none. Size is not shown, because computing it means reading each manifest.
+
+Recommended workflow:
+
+1. Run `list`, then `verify --snapshot` on the newest snapshot. Prune counts snapshots, not their health, so do not prune toward a backup you have not verified.
+2. Run `prune` without `--apply`. It prints every snapshot marked `remove` (oldest first) and every one marked `keep`. Read this list; it is exactly what `--apply` will delete.
+3. Repeat the same command with `--apply`. Each removal is reported on its own line. A failure is reported per snapshot, the remaining snapshots are still processed, and the exit status is 1 if any removal failed.
+
+Safety rules enforced by `prune`:
+
+- `--keep N` is required and `N` must be at least 1, so the newest snapshot is never removed. Pruning is dry-run unless `--apply` is given. With N or fewer snapshots it prints "Nothing to do" and exits 0.
+- A candidate must be a real directory named `snapshot-` followed only by digits and must contain a regular `MANIFEST.oxb`. Anything else under the destination is ignored: other names, `.partial-<pid>` staging directories, plain files, and directories without a manifest.
+- Symlinks are never followed or deleted. A symlink named like a snapshot is reported as skipped. The type and marker are checked again immediately before each deletion.
+- `--dest` is canonicalized and refused if it is exactly `/`, `/etc`, `/var`, `/var/lib`, `/usr`, `/home`, `/root`, `/boot`, `/bin`, `/sbin`, `/lib`, `/usr/bin`, `/usr/sbin` or `/usr/lib`. A subdirectory such as `/var/lib/oxidation/backups` is allowed. This is a guard against typos, not a sandbox: point `--dest` at the directory that holds only your snapshots.
+
+Limits. Ordering uses the timestamp in the name, so renaming or copying snapshots can change which are considered oldest. Deletion uses `remove_dir_all` and is not atomic, so an interrupted prune can leave a partially deleted snapshot. What remains may have lost files or its manifest. A leftover without a manifest is reported as skipped by `list` and `prune`, and you must remove it by hand. Do not run `prune` while a snapshot is being written to the same destination. There is no lock.
+
+How many snapshots to keep, how often to take them, and when to run `prune` are the operator's decisions. The tool provides no schedule and no default retention count, and nothing runs `prune` automatically. Keep at least one snapshot on separate storage that `prune` is never pointed at.
+
 ## Future systemd timer
 
 A daily timer could trigger an administrator-installed oneshot service once the binary, backup destination, and service quiescing procedure are available. These example units are not installed by the prototype. An operator would also need a retention policy and a way to check the resulting snapshots.
