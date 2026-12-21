@@ -11,18 +11,32 @@ body {
   background: var(--charcoal); color: var(--bone);
   font-family: Inter, system-ui, sans-serif; line-height: 1.55;
 }
-header { display: flex; gap: 1.25rem; align-items: center; }
+.skip { position: absolute; left: -9999px; }
+.skip:focus { position: static; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+header { display: flex; gap: 1.25rem; align-items: center; flex-wrap: wrap; }
 h1, h2 { font-family: "Space Grotesk", Inter, system-ui, sans-serif; letter-spacing: -0.01em; }
-h1 { margin: 0; font-size: 2.75rem; }
+h1 { margin: 0; font-size: 2.75rem; line-height: 1.1; }
 h1 .os { color: var(--turquoise); }
-h2 { margin-top: 2.25rem; font-size: 1.5rem; }
-.tagline { margin: 0.25rem 0 0; }
+h2 { margin-top: 2.25rem; font-size: 1.5rem; border-bottom: 2px solid var(--rust); padding-bottom: 0.25rem; }
+.tagline { margin: 0.25rem 0 0; opacity: 0.85; }
+nav { display: flex; gap: 1rem; flex-wrap: wrap; margin-top: 1.5rem;
+      border-top: 1px solid var(--turquoise); border-bottom: 1px solid var(--turquoise);
+      padding: 0.5rem 0; }
 .status { border-left: 4px solid var(--rust); padding: 0.5rem 1rem; margin-top: 2rem; }
-a { color: var(--turquoise); }
+a { color: var(--bone); text-decoration-color: var(--turquoise); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+a:hover { color: var(--turquoise); }
 a:focus-visible { outline: 2px solid var(--turquoise); outline-offset: 2px; }
 code, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-size: 0.875rem; }
 pre { border: 1px solid var(--turquoise); padding: 1rem; overflow-x: auto; }
-footer { margin-top: 3rem; font-size: 0.875rem; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border: 1px solid var(--turquoise); padding: 0.4rem 0.6rem; text-align: left; }
+th { background: var(--turquoise); color: var(--charcoal); }
+footer { margin-top: 3rem; font-size: 0.875rem; opacity: 0.85; }
+@media (max-width: 32rem) { h1 { font-size: 2rem; } }
 @media (prefers-color-scheme: light) {
   body { background: var(--bone); color: var(--charcoal); }
+  a { color: var(--charcoal); }
+  a:hover { color: var(--rust); }
+  th { color: var(--bone); }
 }

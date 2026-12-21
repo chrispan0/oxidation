@@ -5,63 +5,105 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Oxidation OS — a Rust-first layer on AlmaLinux bootc</title>
 <meta name="description" content="Oxidation OS is a staging, image-mode server Linux: a Rust-first layer on an AlmaLinux 10 bootc base. Not a new kernel. Not for production yet.">
+<meta name="theme-color" content="#0E1514">
 <link rel="icon" href="../../brand/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="../../brand/favicon-32.png" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="../../brand/apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<a class="skip" href="#main">Skip to content</a>
 <header>
-  <img src="../../brand/logo.svg" alt="" width="72" height="72">
+  <img src="../../brand/logo.svg" alt="Oxidation OS logo: a ring of rust hexagons with one turquoise hexagon" width="72" height="72">
   <div>
     <h1>Oxidation <span class="os">OS</span></h1>
     <p class="tagline">A Rust-first layer on AlmaLinux bootc. Image-mode, RHEL-compatible, atomic.</p>
   </div>
 </header>
 
-<main>
+<nav aria-label="Docs">
+  <a href="../getting-started.md">Getting started</a>
+  <a href="../faq.md">FAQ</a>
+  <a href="../release-notes-v0.1.md">v0.1 draft notes</a>
+  <a href="../benchmarks.md">Benchmarks</a>
+  <a href="../roadmap.md">Roadmap</a>
+</nav>
+
+<main id="main">
   <p class="status"><strong>Status: staging / pre-alpha. Not for production.</strong>
-  The bootc image builds and passes lint; a bootable disk image and boot test
-  are still blocked on a rootful-podman build step. Most Oxidation tools are
-  stubs today.</p>
+  There is no release or download yet. The bootc image builds and is
+  linted in CI; a bootable disk image and a boot test are still blocked
+  on a rootful-podman build step, so nothing here has booted yet.</p>
 
   <h2>What it is</h2>
   <ul>
     <li>A bootc/OSTree OCI image built on AlmaLinux 10 bootc, pinned by digest.
-        Updates are new images, applied atomically, with rollback.</li>
-    <li>Immutable <code>/usr</code>, merged <code>/etc</code>, persistent <code>/var</code>.</li>
-    <li>Upstream kernel, systemd, SELinux enforcing, firewalld, Cockpit and
-        cloud-init from the EL10-family base.</li>
-    <li>Rust tooling on top: <code>oxctl</code>, <code>oxpkg</code>, agent and
-        installer — currently stubs, with <code>oxctl status</code> working.</li>
+        Updates are new images, applied atomically, with rollback to the
+        previous deployment.</li>
+    <li>Immutable <code>/usr</code>, three-way-merged <code>/etc</code>,
+        persistent <code>/var</code>.</li>
+    <li>Upstream Linux kernel, glibc, and systemd (PID 1) from the
+        EL10-family base, with SELinux enforcing in config, firewalld,
+        Cockpit, cloud-init, and podman enabled.</li>
+    <li>Rust tooling written for Oxidation: <code>oxctl</code> read-only
+        probes with <code>--json</code> (update/rollback mutate only with
+        <code>--apply</code>, untested on a booted host), read-only
+        <code>oxpkg</code>, an agent serving <code>/healthz</code> and
+        <code>/metrics</code> on localhost, a dry-run-only installer, and
+        a read-only status web UI.</li>
+    <li>Rust userspace in the image: uutils-coreutils, fish, ripgrep, fd,
+        bat, helix and friends, plus self-built sudo-rs, starship, zoxide,
+        and bottom. <code>sudo-rs</code> is not the default
+        <code>/usr/bin/sudo</code> yet.</li>
   </ul>
 
   <h2>What it is not</h2>
   <ul>
     <li>Not a new kernel, and the kernel is not rewritten in Rust. It is the
         upstream Linux kernel from the base.</li>
-    <li>Not a RHEL rebuild and not RHEL-certified.</li>
-    <li>Not a desktop distribution, and not a new package solver.</li>
+    <li>Not a RHEL rebuild, not RHEL-certified, and no FIPS claim.</li>
+    <li>Not a desktop distribution, and not a new package solver:
+        <code>oxpkg</code> refuses installs into the immutable rootfs.</li>
+    <li>Not boot-tested, not signed as a release, and with no measured
+        boot time. The publish workflow (GHCR, cosign, SBOM) exists;
+        no signed release is claimed.</li>
   </ul>
+
+  <h2>Current state (2026-12-20)</h2>
+  <table>
+    <caption class="visually-hidden">What exists today versus what is blocked</caption>
+    <thead><tr><th scope="col">Piece</th><th scope="col">State</th></tr></thead>
+    <tbody>
+      <tr><td>bootc image</td><td>Builds, about 1.8 GB, linted in CI</td></tr>
+      <tr><td>qcow2 disk image</td><td>Blocked: needs rootful podman (sudo)</td></tr>
+      <tr><td>QEMU boot test</td><td>Not yet run; script exists</td></tr>
+      <tr><td>Installer</td><td>Answer file, validation, dry-run only</td></tr>
+      <tr><td>Plymouth splash</td><td>Wired into the image, never seen booting</td></tr>
+      <tr><td>Boot time</td><td>Not measured; no claim made</td></tr>
+    </tbody>
+  </table>
 
   <h2>Read more</h2>
   <ul>
-    <li><a href="../getting-started.md">Getting started</a></li>
-    <li><a href="../faq.md">FAQ</a></li>
-    <li><a href="../architecture.md">Architecture</a></li>
-    <li><a href="../roadmap.md">Roadmap</a> (goals, no dates)</li>
-    <li><a href="../../brand/BRAND.md">Brand kit</a></li>
+    <li><a href="../getting-started.md">Getting started</a> — build it, and what to expect</li>
+    <li><a href="../release-notes-v0.1.md">v0.1 release notes (draft)</a> — real features and blockers</li>
+    <li><a href="../faq.md">FAQ</a> — the honest answers, including the kernel question</li>
+    <li><a href="../architecture.md">Architecture</a> · <a href="../base-image.md">Base image</a> ·
+        <a href="../benchmarks.md">Benchmarks</a> · <a href="../security.md">Security</a></li>
+    <li><a href="../roadmap.md">Roadmap</a> (goals, no dates) ·
+        <a href="../../brand/BRAND.md">Brand kit</a></li>
   </ul>
 
   <h2>Build it</h2>
   <pre><code>cargo build --workspace &amp;&amp; cargo test --workspace
 scripts/build-image.sh        # bootc OCI image
-sudo scripts/build-qcow2.sh   # disk image, rootful podman</code></pre>
+sudo scripts/build-qcow2.sh   # disk image, rootful podman
+scripts/boot-test.sh          # QEMU, SSH on localhost:2222</code></pre>
 </main>
 
 <footer>
   <p>Flat two-tone brand: Rust #C75124, Turquoise #2E8B7A, Charcoal #0E1514,
-  Bone #F4E9DC. No gradients.</p>
+  Bone #F4E9DC. No gradients. Page updated 2026-12-20.</p>
 </footer>
 </body>
 </html>
