@@ -8,6 +8,7 @@ use oxidation_init::{
     cgroup::CgroupManager,
     journal::JournalSink,
     notify::send_notify,
+    orphans::{become_child_subreaper, reap_adopted_zombies},
     signals::{Signal, SignalCatcher},
     socket_activation::listener_from_stdin,
     spec,
@@ -39,6 +40,32 @@ fn main() -> Result<(), Box<dyn Error>> {
                     }
                 }
                 thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Some("--orphan-reaper-child") => {
+            // Parity-test mode: adopt and reap an orphaned grandchild.
+            become_child_subreaper()?;
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 0.3 & exit 0")
+                .spawn()?;
+            child.wait()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let reaped = reap_adopted_zombies(
+                    Path::new("/proc"),
+                    std::process::id(),
+                    &std::collections::HashSet::new(),
+                )?;
+                if let Some(orphan) = reaped.first() {
+                    println!("reaped {}", orphan.pid);
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    eprintln!("orphan was not reaped");
+                    std::process::exit(1);
+                }
+                thread::sleep(Duration::from_millis(20));
             }
         }
         Some("--sleep-child") => {
@@ -91,6 +118,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Register handlers before spawning so no termination signal can
     // arrive with the default disposition once children exist.
     let mut catcher = SignalCatcher::new()?;
+    if let Err(error) = become_child_subreaper() {
+        eprintln!("oxidation-init: child-subreaper setup failed: {error}");
+    }
     let mut supervisor = Supervisor::new(spec::parse(&input)?, cgroup, journal, runtime)?;
     supervisor.spawn_all();
     loop {
@@ -99,7 +129,11 @@ fn main() -> Result<(), Box<dyn Error>> {
                 supervisor.stop_all();
                 return Ok(());
             }
-            supervisor.forward_signal(signal);
+            if signal == Signal::Child {
+                supervisor.reap_orphans();
+            } else {
+                supervisor.forward_signal(signal);
+            }
         }
         supervisor.tick(Instant::now());
         thread::sleep(Duration::from_millis(100));

@@ -6,7 +6,7 @@ use crate::{
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
     order::start_order,
-    orphans::{scan_adopted_zombies, OrphanEvent, OrphanRegistry},
+    orphans::{reap_adopted_zombies, scan_adopted_zombies, OrphanEvent, OrphanRegistry},
     signals::{
         forwarded_signal, signal_child, RustixSender, Signal, StopAction, StopPhase, StopPolicy,
     },
@@ -59,6 +59,10 @@ pub enum SupervisorEvent {
     },
     Stopped {
         name: String,
+    },
+    /// Adopted orphan descendant reaped (not a tracked direct child).
+    OrphanReaped {
+        pid: u32,
     },
 }
 
@@ -176,7 +180,7 @@ pub struct Supervisor {
     ticks: u64,
 }
 
-/// Adopted-zombie scans are detection-only (reaping needs `waitpid(-1)`);
+/// Adopted-zombie reap scans run periodically;
 /// run one every this many ticks (~5 s at the CLI's 100 ms poll).
 const ORPHAN_SCAN_EVERY_TICKS: u64 = 50;
 
@@ -341,28 +345,51 @@ impl Supervisor {
         }
         self.ticks += 1;
         if self.ticks.is_multiple_of(ORPHAN_SCAN_EVERY_TICKS) {
-            self.scan_orphans();
+            events.extend(self.reap_orphans());
         }
         events
     }
 
-    /// Detection only: journal adopted zombies once each. Actually reaping
-    /// them needs `waitpid(-1)` plus PID 1 / subreaper status (see
-    /// `orphans`); systemd remains PID 1 and reaps them in the image.
-    fn scan_orphans(&mut self) {
-        let Ok(zombies) = scan_adopted_zombies(Path::new("/proc"), std::process::id()) else {
-            return;
-        };
-        for event in self.orphans.observe(&zombies) {
-            if let OrphanEvent::AdoptedZombieSeen { pid, comm } = event {
-                let _ = self.journal.log(
-                    4,
-                    "oxidation-init",
-                    None,
-                    &format!("adopted zombie pid={pid} comm={comm} (cannot reap without waitpid)"),
-                );
+    /// Reap adopted orphan zombies, excluding tracked direct children
+    /// (see `orphans` for why reaping is targeted, never any-child).
+    /// Called periodically from `tick` and by the CLI on SIGCHLD.
+    /// Requires PID 1 or child-subreaper status to see adoptees at all;
+    /// without it this is a no-op scan.
+    pub fn reap_orphans(&mut self) -> Vec<SupervisorEvent> {
+        let tracked: HashSet<u32> = self
+            .services
+            .iter()
+            .filter_map(|service| service.child.as_ref().map(Child::id))
+            .collect();
+        let proc_root = Path::new("/proc");
+        if let Ok(zombies) = scan_adopted_zombies(proc_root, std::process::id()) {
+            for event in self.orphans.observe(&zombies) {
+                if let OrphanEvent::AdoptedZombieSeen { pid, comm } = event {
+                    let _ = self.journal.log(
+                        6,
+                        "oxidation-init",
+                        None,
+                        &format!("adopted zombie pid={pid} comm={comm}"),
+                    );
+                }
             }
         }
+        let mut events = Vec::new();
+        if let Ok(reaped) = reap_adopted_zombies(proc_root, std::process::id(), &tracked) {
+            for orphan in reaped {
+                let _ = self.journal.log(
+                    6,
+                    "oxidation-init",
+                    None,
+                    &format!(
+                        "reaped orphan pid={} comm={} exit={:?} signal={:?}",
+                        orphan.pid, orphan.comm, orphan.exit_status, orphan.terminating_signal
+                    ),
+                );
+                events.push(SupervisorEvent::OrphanReaped { pid: orphan.pid });
+            }
+        }
+        events
     }
 
     /// Forward a signal caught by the supervisor to every running direct
