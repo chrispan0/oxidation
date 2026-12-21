@@ -13,8 +13,7 @@ const SUMMARY_CAP: usize = 16 * 1024;
 const PROPERTIES: &str = "--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,MainPID,ExecMainStatus,ActiveEnterTimestamp,FragmentPath";
 pub(crate) const JOURNAL_NOTE: &str =
     "Journal access depends on the server process user and groups.";
-pub(crate) const MUTATIONS_NOTE: &str =
-    "Read-only dashboard. Mutations are disabled in the web UI and gated to the oxctl CLI.";
+pub(crate) const MUTATIONS_NOTE: &str = "Mutations are disabled by default. When the operator     enables them they require token auth, a CSRF header, an exact unit allowlist, and explicit     confirmation; see docs/web-ui-mutations.md.";
 
 pub type Probe<T> = Result<T, String>;
 

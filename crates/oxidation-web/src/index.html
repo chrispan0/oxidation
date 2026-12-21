@@ -91,6 +91,13 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 <section id="detail" hidden aria-labelledby="detail-title">
 <h3 id="detail-title">Service detail</h3>
 <p id="detail-note" role="status"></p>
+<div id="mutation-controls" class="controls" hidden>
+<span>Allowlisted mutation:</span>
+<button type="button" data-mutation="start">Start</button>
+<button type="button" data-mutation="stop">Stop</button>
+<button type="button" data-mutation="restart">Restart</button>
+<span id="mutation-note" role="status"></span>
+</div>
 <dl id="properties"></dl>
 </section>
 </div>
@@ -113,13 +120,14 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 @@update@@
 <div data-enhance hidden>
 <div class="controls"><button type="button" id="update-check">Check for updates</button>
+<button type="button" id="update-trigger" hidden>Trigger fresh check (mutation)</button>
 <span id="update-note" role="status">May contact the registry without staging an update.</span></div>
 <pre id="update-output" tabindex="0" aria-label="Update check output" hidden></pre>
 </div>
 </section>
 </div>
 <footer>
-<p>@@mutations@@ This server has no authentication or TLS.</p>
+<p>@@mutations@@ Token auth applies when configured; TLS is terminated by a reverse proxy.</p>
 <nav aria-label="API endpoints">
 <a href="/api/status">Host API</a>
 <a href="/api/health">Health API</a>
@@ -128,6 +136,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:.35rem 1rem}
 <a href="/api/logs">Logs API</a>
 <a href="/api/update">Update status API</a>
 <a href="/api/update/check">Update check API (contacts registry when needed)</a>
+<a href="/api/mutations">Mutation policy API</a>
 <a href="/healthz">Liveness</a>
 </nav>
 </footer>

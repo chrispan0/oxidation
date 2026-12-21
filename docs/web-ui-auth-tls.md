@@ -48,8 +48,10 @@ Browsers get a login page at `/` (401, no host data). It POSTs the
 typed token to `/api/login` as a bearer header — never in a URL, so
 it stays out of history and proxy logs — and the server sets an
 HttpOnly, `SameSite=Strict`, 24-hour cookie carrying the same
-secret. `POST /api/logout` (also token-gated) clears it. These are
-the only POSTs; the dashboard remains read-only. A request
+secret. `POST /api/logout` (also token-gated) clears it. Login/logout are POSTs; the only other POSTs are the opt-in
+mutation routes, disabled by default and separately gated
+([web-ui-mutations.md](web-ui-mutations.md)). The dashboard is
+read-only until an operator enables them. A request
 presenting more than one credential (for example both a header and
 the cookie) is rejected as ambiguous.
 

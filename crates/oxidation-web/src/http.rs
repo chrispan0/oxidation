@@ -1,8 +1,11 @@
-use crate::auth::{self, Token};
+use crate::auth::{self, CredentialKind, Token};
+use crate::mutations::{
+    parse_mutation_body, Action, Executor, MutationConfig, SystemExecutor, MAX_BODY,
+};
 use crate::probes::*;
 use crate::{json_escape, status_json, ui};
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -45,7 +48,14 @@ impl Response {
             400 => "Bad Request",
             401 => "Unauthorized",
             404 => "Not Found",
+            403 => "Forbidden",
             405 => "Method Not Allowed",
+            409 => "Conflict",
+            411 => "Length Required",
+            413 => "Content Too Large",
+            415 => "Unsupported Media Type",
+            429 => "Too Many Requests",
+            502 => "Bad Gateway",
             503 => "Service Unavailable",
             _ => "Error",
         }
@@ -319,24 +329,77 @@ struct RequestHead {
     method: String,
     target: String,
     headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    content_length: Option<usize>,
 }
 
-/// Read and parse the request head (request line + headers) with a
-/// hard size cap and deadline. Header values are returned for auth
+fn framing_error(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Split a buffered request into head bytes and any body bytes that
+/// arrived in the same read. Discarding the tail (the old behaviour)
+/// would lose mutation bodies and invite request smuggling.
+fn split_head(buffer: &[u8]) -> Option<(&[u8], &[u8])> {
+    // Earliest terminator wins, so a CRLF blank line inside a JSON
+    // body cannot be mistaken for the head terminator of an
+    // LF-terminated request (or vice versa) depending on how TCP
+    // chunked the reads.
+    let crlf = buffer.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = buffer.windows(2).position(|w| w == b"\n\n");
+    match (crlf, lf) {
+        (Some(c), Some(l)) if l < c => Some((&buffer[..l + 2], &buffer[l + 2..])),
+        (Some(c), _) => Some((&buffer[..c + 4], &buffer[c + 4..])),
+        (None, Some(l)) => Some((&buffer[..l + 2], &buffer[l + 2..])),
+        (None, None) => None,
+    }
+}
+
+/// Validate body framing: exactly the declared Content-Length is
+/// read. Duplicate lengths, Transfer-Encoding, and Expect are
+/// rejected outright rather than interpreted, and POST requires an
+/// explicit length (possibly 0).
+fn content_length(method: &str, headers: &[(String, String)]) -> io::Result<Option<usize>> {
+    let mut length = None;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("expect") {
+            return Err(framing_error("unsupported request framing"));
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err(framing_error("duplicate content-length"));
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(framing_error("invalid content-length"));
+            }
+            let parsed: usize = value
+                .parse()
+                .map_err(|_| framing_error("invalid content-length"))?;
+            if parsed > MAX_BODY {
+                return Err(framing_error("request body too large"));
+            }
+            length = Some(parsed);
+        }
+    }
+    if method == "POST" && length.is_none() {
+        return Err(framing_error("content-length required"));
+    }
+    Ok(length)
+}
+
+/// Read and parse one request (head + exact body) with hard size
+/// caps and a single deadline. Header values are returned for auth
 /// checks only; callers must never log them.
 fn request_head(stream: &TcpStream) -> io::Result<RequestHead> {
     let deadline = Instant::now() + SOCKET_TIMEOUT;
     let mut reader = BufReader::with_capacity(HEAD_CAP, stream);
-    let mut head = Vec::new();
-    loop {
-        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.windows(2).any(|w| w == b"\n\n") {
-            break;
+    let mut buffer = Vec::new();
+    let (head_bytes, mut body) = loop {
+        if let Some((head, rest)) = split_head(&buffer) {
+            break (head.to_vec(), rest.to_vec());
         }
-        if head.len() >= HEAD_CAP {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "oversized request head",
-            ));
+        if buffer.len() >= HEAD_CAP {
+            return Err(framing_error("oversized request head"));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -345,26 +408,56 @@ fn request_head(stream: &TcpStream) -> io::Result<RequestHead> {
         stream.set_read_timeout(Some(remaining))?;
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
-            break;
+            // EOF before a complete head is an error, not a request.
+            return Err(framing_error("incomplete request head"));
         }
-        let take = chunk.len().min(HEAD_CAP - head.len());
-        head.extend_from_slice(&chunk[..take]);
+        let take = chunk.len().min(HEAD_CAP - buffer.len());
+        buffer.extend_from_slice(&chunk[..take]);
         reader.consume(take);
+    };
+    let mut head = parse_head(&head_bytes)?;
+    let expected = head.content_length.unwrap_or(0);
+    if body.len() > expected {
+        return Err(framing_error("bytes beyond declared content-length"));
     }
-    parse_head(&head)
+    while body.len() < expected {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        let mut chunk = vec![0u8; expected - body.len()];
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            return Err(framing_error("incomplete request body"));
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    head.body = body;
+    Ok(head)
 }
 
 fn parse_head(head: &[u8]) -> io::Result<RequestHead> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid request head");
+    let invalid = || framing_error("invalid request head");
     let text = std::str::from_utf8(head).map_err(|_| invalid())?;
     let mut lines = text.lines();
     let request_line = lines.next().ok_or_else(invalid)?;
     if request_line.len() >= REQUEST_CAP {
         return Err(invalid());
     }
-    let mut parts = request_line.split_ascii_whitespace();
-    let method = parts.next().ok_or_else(invalid)?.to_string();
-    let target = parts.next().ok_or_else(invalid)?.to_string();
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    if parts.len() != 3
+        || parts[0].is_empty()
+        || !parts[0]
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b == b'-')
+        || !parts[1].starts_with('/')
+        || parts[1].bytes().any(|b| b.is_ascii_control())
+        || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1")
+    {
+        return Err(invalid());
+    }
+    let (method, target) = (parts[0].to_string(), parts[1].to_string());
     let mut headers = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -384,10 +477,13 @@ fn parse_head(head: &[u8]) -> io::Result<RequestHead> {
             return Err(invalid());
         }
     }
+    let content_length = content_length(&method, &headers)?;
     Ok(RequestHead {
         method,
         target,
         headers,
+        body: Vec::new(),
+        content_length,
     })
 }
 
@@ -437,6 +533,12 @@ pub struct ServeConfig {
     pub allow_unauthenticated_nonloopback: bool,
     /// Add `Secure` to the login cookie (TLS reverse-proxy deployments).
     pub cookie_secure: bool,
+    /// Opt-in authenticated mutations. Disabled by default; see
+    /// `crate::mutations` for the fail-closed policy.
+    pub mutations: MutationConfig,
+    /// Mutation executor override (tests). `None` runs the real
+    /// absolute-path systemctl/bootc executor.
+    pub executor: Option<Arc<dyn Executor>>,
 }
 
 fn unauthorized(browser_page: bool) -> Response {
@@ -453,11 +555,319 @@ fn unauthorized(browser_page: bool) -> Response {
     }
 }
 
+/// A recognised mutation route: POST /api/update/check or
+/// POST /api/services/{unit}/{start|stop|restart}. The error arm
+/// carries the action so invalid-unit denials can be audit-logged.
+type MutationRoute = Result<(Action, Option<String>), (Action, Response)>;
+
+fn mutation_route(path: &str) -> Option<MutationRoute> {
+    if path == "/api/update/check" {
+        return Some(Ok((Action::UpdateCheck, None)));
+    }
+    let rest = path.strip_prefix("/api/services/")?;
+    let (unit, action) = rest.rsplit_once('/')?;
+    let action = Action::parse(action)?;
+    let unit = match decode(unit, false) {
+        Ok(unit) if valid_unit(&unit) => unit,
+        _ => return Some(Err((action, Response::error(400, "invalid service unit")))),
+    };
+    Some(Ok((action, Some(unit))))
+}
+
+fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// CSRF defence for mutations, on top of token auth and the
+/// SameSite=Strict cookie: a custom header a cross-site form cannot
+/// set, a same-origin fetch check, and Origin pinned to the Host
+/// header. Cookie-authenticated requests must present Origin
+/// (browsers always do on POST); explicit bearer <redacted> may omit it.
+fn csrf_check(headers: &[(String, String)], kind: CredentialKind) -> Result<(), String> {
+    if header_values(headers, "x-oxidation-csrf") != ["1"] {
+        return Err("mutations require header X-Oxidation-CSRF: 1".into());
+    }
+    let fetch_site = header_values(headers, "sec-fetch-site");
+    if fetch_site.len() > 1 || fetch_site.first().is_some_and(|v| *v != "same-origin") {
+        return Err("cross-site mutation requests are refused".into());
+    }
+    let origins = header_values(headers, "origin");
+    let hosts = header_values(headers, "host");
+    if origins.len() > 1 || hosts.len() > 1 {
+        return Err("duplicate Origin or Host header".into());
+    }
+    match origins.first() {
+        None if kind == CredentialKind::Cookie => {
+            Err("cookie-authenticated mutations require an Origin header".into())
+        }
+        None => Ok(()),
+        Some(origin) => {
+            let host = hosts.first().copied().unwrap_or("");
+            let host_ok = !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+            if !host_ok
+                || (*origin != format!("http://{host}") && *origin != format!("https://{host}"))
+            {
+                return Err("Origin does not match Host".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn mutations_json(config: &ServeConfig) -> String {
+    let mutations = &config.mutations;
+    let effective = mutations.enabled && config.token.is_some() && mutations.validate(true).is_ok();
+    let units = if effective {
+        array(mutations.allowlist.iter().map(|u| quote(u)))
+    } else {
+        "[]".into()
+    };
+    format!(
+        r#"{{"enabled":{effective},"dry_run_only":{},"allow_update_check":{},"units":{units},"actions":["start","stop","restart"],"note":{}}}"#,
+        mutations.dry_run_only,
+        effective && mutations.allow_update_check,
+        quote(MUTATIONS_NOTE),
+    )
+}
+
+fn mutation_response(
+    code: u16,
+    action: Action,
+    unit: Option<&str>,
+    dry_run: bool,
+    executed: bool,
+    extra: &str,
+) -> Response {
+    let command = array(
+        action
+            .command_preview(unit)
+            .into_iter()
+            .map(|part| quote(&part)),
+    );
+    Response::json(
+        code,
+        format!(
+            r#"{{"ok":{},"action":{},"unit":{},"dry_run":{dry_run},"executed":{executed},"command":{command},"confirm_required":{}{extra}}}"#,
+            code == 200,
+            quote(action.label()),
+            optional_string(unit),
+            quote(&action.confirm_phrase(unit)),
+        ),
+    )
+}
+
+/// Handle one authenticated mutation request. Every denial and
+/// every execution is audit-logged; the intent record must be
+/// written before the executor runs, and a failed outcome record
+/// poisons further executes until restart.
+fn handle_mutation(
+    head: &RequestHead,
+    config: &ServeConfig,
+    kind: CredentialKind,
+    action: Action,
+    unit: Option<String>,
+) -> Response {
+    let mutations = &config.mutations;
+    let unit_ref = unit.as_deref();
+    let deny = |code: u16, error: &str| {
+        let _ = mutations.audit("denied", action, unit_ref, true, "denied", error);
+        Response::error(code, error)
+    };
+    if let Err(error) = mutations.validate(config.token.is_some()) {
+        return deny(503, &error);
+    }
+    if !mutations.enabled {
+        return deny(
+            403,
+            "mutations are disabled; enable them explicitly with an allowlist (see docs/web-ui-mutations.md)",
+        );
+    }
+    match (action, unit_ref) {
+        (Action::UpdateCheck, _) if !mutations.allow_update_check => {
+            return deny(403, "update-check mutation is not enabled");
+        }
+        (_, Some(unit)) if !mutations.unit_allowed(unit) => {
+            return deny(403, "unit is not in the mutation allowlist");
+        }
+        _ => {}
+    }
+    if let Err(error) = csrf_check(&head.headers, kind) {
+        return deny(403, &error);
+    }
+    if !head.body.is_empty() {
+        let content_types = header_values(&head.headers, "content-type");
+        let json = content_types.len() == 1
+            && matches!(
+                content_types[0].to_ascii_lowercase().as_str(),
+                "application/json" | "application/json; charset=utf-8"
+            );
+        if !json {
+            return deny(415, "mutation body must be application/json");
+        }
+    }
+    let request = match parse_mutation_body(&head.body) {
+        Ok(request) => request,
+        Err(error) => return deny(400, &error),
+    };
+    if request.dry_run {
+        if let Err(error) =
+            mutations.audit("preview", action, unit_ref, true, "dry-run", "no execution")
+        {
+            return Response::error(503, &format!("audit log unavailable: {error}"));
+        }
+        return mutation_response(200, action, unit_ref, true, false, "");
+    }
+    if mutations.dry_run_only {
+        return deny(403, "mutations are in dry-run-only mode");
+    }
+    if request.confirm.as_deref() != Some(action.confirm_phrase(unit_ref).as_str()) {
+        return deny(
+            400,
+            "execute requires confirm to exactly match the confirm_required phrase",
+        );
+    }
+    let _permit = match mutations.begin_execute() {
+        Ok(permit) => permit,
+        Err((code, error)) => return deny(code, &error),
+    };
+    if let Err(error) = mutations.audit("intent", action, unit_ref, false, "executing", "") {
+        return Response::error(
+            503,
+            &format!("audit log unavailable; refusing to execute: {error}"),
+        );
+    }
+    let executor: Arc<dyn Executor> = config
+        .executor
+        .clone()
+        .unwrap_or_else(|| Arc::new(SystemExecutor));
+    let result = match (action, unit_ref) {
+        (Action::UpdateCheck, _) => executor.update_check(),
+        (_, Some(unit)) => executor.service(action, unit),
+        _ => Err("missing unit".into()),
+    };
+    match result {
+        Ok(output) => {
+            if let Err(error) = mutations.audit("outcome", action, unit_ref, false, "ok", &output) {
+                mutations.poison();
+                return mutation_response(
+                    503,
+                    action,
+                    unit_ref,
+                    false,
+                    true,
+                    &format!(
+                        r#","error":{}"#,
+                        quote(&format!(
+                            "executed but audit outcome could not be recorded ({error}); mutations suspended until restart"
+                        ))
+                    ),
+                );
+            }
+            let lines = array(
+                output
+                    .lines()
+                    .take(80)
+                    .map(|line| quote(line.chars().take(500).collect::<String>().as_str())),
+            );
+            mutation_response(
+                200,
+                action,
+                unit_ref,
+                false,
+                true,
+                &format!(r#","output":{lines}"#),
+            )
+        }
+        Err(error) => {
+            let outcome = if error.contains("timed out") {
+                "unknown"
+            } else {
+                "failed"
+            };
+            if let Err(audit_error) =
+                mutations.audit("outcome", action, unit_ref, false, outcome, &error)
+            {
+                mutations.poison();
+                return mutation_response(
+                    503,
+                    action,
+                    unit_ref,
+                    false,
+                    true,
+                    &format!(
+                        r#","outcome":"unknown","error":{}"#,
+                        quote(&format!(
+                            "execution outcome could not be audit-logged ({audit_error}); mutations suspended until restart"
+                        ))
+                    ),
+                );
+            }
+            mutation_response(
+                502,
+                action,
+                unit_ref,
+                false,
+                true,
+                &format!(r#","outcome":{},"error":{}"#, quote(outcome), quote(&error)),
+            )
+        }
+    }
+}
+
 /// Decide the response for one parsed request. Split from the socket
 /// code so auth behaviour is unit-testable without a listener.
 fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (Response, bool) {
     let path = head.target.split('?').next().unwrap_or("");
+    let mutation = if head.method == "POST" {
+        mutation_route(path)
+    } else {
+        None
+    };
     let Some(token) = &config.token else {
+        // No token: mutations can never run. Report the disabled
+        // state honestly instead of falling through to a bare 405.
+        if let Some(route) = mutation {
+            return (
+                match route {
+                    Ok((action, unit)) => {
+                        let _ = config.mutations.audit(
+                            "denied",
+                            action,
+                            unit.as_deref(),
+                            true,
+                            "denied",
+                            "no auth token configured",
+                        );
+                        Response::error(
+                            403,
+                            "mutations require a configured auth token and explicit enablement",
+                        )
+                    }
+                    Err((action, response)) => {
+                        let _ = config.mutations.audit(
+                            "denied",
+                            action,
+                            None,
+                            true,
+                            "denied",
+                            "invalid service unit",
+                        );
+                        response
+                    }
+                },
+                false,
+            );
+        }
+        if head.method == "GET" && path == "/api/mutations" {
+            return (Response::json(200, mutations_json(config)), false);
+        }
         return (route(&head.method, &head.target, probes), false);
     };
     // Liveness stays open so supervisors can probe without the secret;
@@ -465,26 +875,60 @@ fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (R
     if path == "/healthz" && matches!(head.method.as_str(), "GET" | "HEAD") {
         return (route(&head.method, &head.target, probes), false);
     }
-    if !auth::authorized(token, &head.headers) {
+    let Some(kind) = auth::authorized_kind(token, &head.headers) else {
+        // Unauthenticated mutation attempts are audit-logged too
+        // (action/unit only, never credentials); the auth-failure
+        // delay bounds the rate.
+        if let Some(route) = &mutation {
+            let (action, unit) = match route {
+                Ok((action, unit)) => (*action, unit.as_deref()),
+                Err((action, _)) => (*action, None),
+            };
+            let _ =
+                config
+                    .mutations
+                    .audit("denied", action, unit, true, "denied", "unauthenticated");
+        }
         let browser = head.method == "GET" && matches!(path, "/" | "/index.html");
         return (unauthorized(browser), true);
-    }
-    // Login/logout are the only POSTs, and both require the token
-    // first, so they cannot be driven cross-site without the secret.
-    if head.method == "POST" && path == "/api/login" {
+    };
+    // Login/logout require the token first, so they cannot be driven
+    // cross-site without the secret. Bodies are not accepted.
+    if head.method == "POST" && matches!(path, "/api/login" | "/api/logout") {
+        if !head.body.is_empty() {
+            return (Response::error(400, "login/logout take no body"), false);
+        }
+        let cookie = if path == "/api/login" {
+            auth::login_cookie(token, config.cookie_secure)
+        } else {
+            auth::logout_cookie(config.cookie_secure)
+        };
         return (
             Response {
-                set_cookie: Some(auth::login_cookie(token, config.cookie_secure)),
+                set_cookie: Some(cookie),
                 ..Response::json(200, r#"{"ok":true}"#.into())
             },
             false,
         );
     }
-    if head.method == "POST" && path == "/api/logout" {
+    if head.method == "GET" && path == "/api/mutations" {
+        return (Response::json(200, mutations_json(config)), false);
+    }
+    if let Some(route) = mutation {
         return (
-            Response {
-                set_cookie: Some(auth::logout_cookie(config.cookie_secure)),
-                ..Response::json(200, r#"{"ok":true}"#.into())
+            match route {
+                Ok((action, unit)) => handle_mutation(head, config, kind, action, unit),
+                Err((action, response)) => {
+                    let _ = config.mutations.audit(
+                        "denied",
+                        action,
+                        None,
+                        true,
+                        "denied",
+                        "invalid service unit",
+                    );
+                    response
+                }
             },
             false,
         );
@@ -496,9 +940,17 @@ fn handle(stream: TcpStream, probes: &SystemProbes, config: &ServeConfig) {
     let head = match request_head(&stream) {
         Ok(head) => head,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            let message = error.to_string();
+            let code = if message.contains("too large") {
+                413
+            } else if message.contains("content-length required") {
+                411
+            } else {
+                400
+            };
             write_response(
                 stream,
-                Response::error(400, "invalid or oversized request"),
+                Response::error(code, "invalid or oversized request"),
                 false,
                 SOCKET_TIMEOUT,
             );
@@ -528,6 +980,10 @@ pub fn serve(addr: &str) -> io::Result<()> {
 
 pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
     const MAX_CONNECTIONS: usize = 32;
+    config
+        .mutations
+        .validate(config.token.is_some())
+        .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     if !bound.ip().is_loopback() && config.token.is_none() {
@@ -551,7 +1007,17 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
     } else {
         "no auth, loopback only"
     };
-    eprintln!("oxidation-web listening on http://{bound}/ (read-only, {auth_state})");
+    let mutation_state = if config.mutations.enabled {
+        format!(
+            "mutations ENABLED ({} allowlisted units, dry-run-only={}, update-check={})",
+            config.mutations.allowlist.len(),
+            config.mutations.dry_run_only,
+            config.mutations.allow_update_check
+        )
+    } else {
+        "read-only, mutations disabled".to_string()
+    };
+    eprintln!("oxidation-web listening on http://{bound}/ ({mutation_state}, {auth_state})");
     let probes = Arc::new(SystemProbes::default());
     let config = Arc::new(config);
     let connections = Arc::new(AtomicUsize::new(0));
@@ -872,6 +1338,8 @@ mod tests {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            body: Vec::new(),
+            content_length: Some(0),
         }
     }
 
@@ -896,7 +1364,7 @@ mod tests {
         assert!(response.content_type.starts_with("text/html"));
         assert!(response.body.contains("/api/login"));
         assert!(!response.body.contains("&lt;host&gt;"));
-        // Healthz is open; mutations still 405 once authenticated.
+        // Healthz is open; non-mutation POSTs still 405 once authenticated.
         let (response, failed) = dispatch(&head("GET", "/healthz", &[]), &probes, &config);
         assert_eq!((response.code, failed), (200, false));
         let auth = [("Authorization", "Bearer 0123456789abcdef0123456789abcdef")];
@@ -950,6 +1418,286 @@ mod tests {
         let config = ServeConfig::default();
         let (response, failed) = dispatch(&head("GET", "/api/status", &[]), &probes, &config);
         assert_eq!((response.code, failed), (200, false));
+    }
+
+    #[derive(Default)]
+    struct FakeExecutor {
+        calls: std::sync::Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    impl Executor for FakeExecutor {
+        fn service(&self, action: Action, unit: &str) -> Result<String, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{} {unit}", action.label()));
+            if self.fail {
+                Err("systemctl: exit status: 1: Access denied".into())
+            } else {
+                Ok("done".into())
+            }
+        }
+
+        fn update_check(&self) -> Result<String, String> {
+            self.calls.lock().unwrap().push("update-check".into());
+            Ok("No changes".into())
+        }
+    }
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn mutation_config(executor: Arc<FakeExecutor>) -> ServeConfig {
+        let mut mutations = MutationConfig::default();
+        mutations.enabled = true;
+        mutations.allowlist = ["example.service".to_string()].into_iter().collect();
+        ServeConfig {
+            token: Some(Token::new(TOKEN).unwrap()),
+            mutations,
+            executor: Some(executor),
+            ..ServeConfig::default()
+        }
+    }
+
+    fn mutation_head(body: &str, extra: &[(&str, &str)]) -> RequestHead {
+        let mut headers = vec![
+            ("Authorization".to_string(), format!("Bearer {TOKEN}")),
+            ("X-Oxidation-CSRF".to_string(), "1".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Host".to_string(), "127.0.0.1:9091".to_string()),
+        ];
+        headers.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        RequestHead {
+            method: "POST".into(),
+            target: "/api/services/example.service/restart".into(),
+            headers,
+            body: body.as_bytes().to_vec(),
+            content_length: Some(body.len()),
+        }
+    }
+
+    #[test]
+    fn mutations_disabled_and_unauthenticated_never_execute() {
+        let probes = Fake::default();
+        let executor = Arc::new(FakeExecutor::default());
+        // Enabled config but no credentials: 401.
+        let config = mutation_config(executor.clone());
+        let mut request = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        request.headers.retain(|(name, _)| name != "Authorization");
+        let (response, failed) = dispatch(&request, &probes, &config);
+        assert_eq!(response.code, 401);
+        assert!(failed);
+        // Authenticated but mutations disabled (default): 403.
+        let config = ServeConfig {
+            token: Some(Token::new(TOKEN).unwrap()),
+            executor: Some(executor.clone()),
+            ..ServeConfig::default()
+        };
+        let request = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        let (response, _) = dispatch(&request, &probes, &config);
+        assert_eq!(response.code, 403);
+        assert!(response.body.contains("mutations are disabled"));
+        // No token configured at all: 403 even if enabled in config.
+        let mut config = mutation_config(executor.clone());
+        config.token = None;
+        let (response, _) = dispatch(&request, &probes, &config);
+        assert_eq!(response.code, 403);
+        assert!(executor.calls.lock().unwrap().is_empty());
+        // Status endpoint reports the disabled default honestly.
+        let (response, _) = dispatch(
+            &head("GET", "/api/mutations", &[]),
+            &probes,
+            &ServeConfig::default(),
+        );
+        assert!(
+            response.body.contains(r#""enabled":false"#),
+            "{}",
+            response.body
+        );
+    }
+
+    #[test]
+    fn mutations_require_csrf_origin_allowlist_and_confirm() {
+        let probes = Fake::default();
+        let executor = Arc::new(FakeExecutor::default());
+        let config = mutation_config(executor.clone());
+        let execute = r#"{"dry_run":false,"confirm":"restart example.service"}"#;
+        // Missing CSRF header.
+        let mut head = mutation_head(execute, &[]);
+        head.headers.retain(|(name, _)| name != "X-Oxidation-CSRF");
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 403);
+        // Cross-site fetch metadata.
+        let head = mutation_head(execute, &[("Sec-Fetch-Site", "cross-site")]);
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 403);
+        // Origin pinned to Host.
+        let head = mutation_head(execute, &[("Origin", "https://evil.example")]);
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 403);
+        let head = mutation_head(execute, &[("Origin", "http://127.0.0.1:9091")]);
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 200);
+        assert_eq!(executor.calls.lock().unwrap().len(), 1);
+        // Cookie auth without Origin is refused (ambient credential).
+        let mut head = mutation_head(execute, &[]);
+        head.headers.retain(|(name, _)| name != "Authorization");
+        head.headers
+            .push(("Cookie".into(), format!("{}={TOKEN}", auth::COOKIE_NAME)));
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 403);
+        // Non-allowlisted unit.
+        let mut head = mutation_head(r#"{"dry_run":true}"#, &[]);
+        head.target = "/api/services/other.service/restart".into();
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 403);
+        // Wrong confirm phrase on a fresh config (rate gate is per config).
+        let config = mutation_config(executor.clone());
+        let head = mutation_head(r#"{"dry_run":false,"confirm":"restart"}"#, &[]);
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 400);
+        assert_eq!(
+            executor.calls.lock().unwrap().len(),
+            1,
+            "only the valid execute ran"
+        );
+    }
+
+    #[test]
+    fn mutations_dry_run_by_default_and_execute_audits() {
+        let probes = Fake::default();
+        let executor = Arc::new(FakeExecutor::default());
+        let dir = std::env::temp_dir().join(format!("oxweb-http-audit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = dir.join("audit.log");
+        let mut config = mutation_config(executor.clone());
+        config.mutations.audit_path = Some(audit.clone());
+        // Empty body and explicit dry_run are previews: no execution.
+        for body in ["", "{}", r#"{"dry_run":true}"#] {
+            let (response, _) = dispatch(&mutation_head(body, &[]), &probes, &config);
+            assert_eq!(response.code, 200, "{body}");
+            assert!(response.body.contains(r#""dry_run":true,"executed":false"#));
+            assert!(response
+                .body
+                .contains(r#""confirm_required":"restart example.service""#));
+        }
+        assert!(executor.calls.lock().unwrap().is_empty());
+        // Exact confirm executes once and audits intent + outcome.
+        let head = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        let (response, _) = dispatch(&head, &probes, &config);
+        assert_eq!(response.code, 200, "{}", response.body);
+        assert!(response.body.contains(r#""executed":true"#));
+        assert_eq!(
+            executor.calls.lock().unwrap().as_slice(),
+            ["restart example.service"]
+        );
+        let log = std::fs::read_to_string(&audit).unwrap();
+        assert!(log.contains(r#""event":"preview""#));
+        assert!(log.contains(r#""event":"intent""#));
+        assert!(log.contains(r#""event":"outcome""#));
+        assert!(!log.contains(TOKEN), "audit must never contain the token");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mutations_dry_run_only_update_check_and_executor_failure() {
+        let probes = Fake::default();
+        let executor = Arc::new(FakeExecutor::default());
+        let mut config = mutation_config(executor.clone());
+        config.mutations.dry_run_only = true;
+        let head = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 403);
+        // Update check is a separate opt-in.
+        let mut head = mutation_head(r#"{"dry_run":true}"#, &[]);
+        head.target = "/api/update/check".into();
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 403);
+        config.mutations.allow_update_check = true;
+        config.mutations.dry_run_only = false;
+        let (response, _) = dispatch(&head, &probes, &config);
+        assert_eq!(response.code, 200);
+        assert!(response
+            .body
+            .contains(r#""confirm_required":"update check""#));
+        let mut head = mutation_head(r#"{"dry_run":false,"confirm":"update check"}"#, &[]);
+        head.target = "/api/update/check".into();
+        assert_eq!(dispatch(&head, &probes, &config).0.code, 200);
+        assert_eq!(executor.calls.lock().unwrap().as_slice(), ["update-check"]);
+        // Executor failure surfaces as 502 with executed=true.
+        let failing = Arc::new(FakeExecutor {
+            fail: true,
+            ..FakeExecutor::default()
+        });
+        let config = mutation_config(failing);
+        let head = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        let (response, _) = dispatch(&head, &probes, &config);
+        assert_eq!(response.code, 502);
+        assert!(response.body.contains(r#""outcome":"failed""#));
+    }
+
+    #[test]
+    fn framing_rejects_smuggling_shapes() {
+        let headers = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            content_length("POST", &headers(&[("Content-Length", "2")])).unwrap(),
+            Some(2)
+        );
+        for (method, pairs) in [
+            ("POST", vec![]),
+            (
+                "POST",
+                vec![("Content-Length", "1"), ("Content-Length", "1")],
+            ),
+            ("POST", vec![("Transfer-Encoding", "chunked")]),
+            (
+                "POST",
+                vec![("Content-Length", "0"), ("Expect", "100-continue")],
+            ),
+            ("POST", vec![("Content-Length", "99999")]),
+            ("POST", vec![("Content-Length", "-1")]),
+            ("GET", vec![("Transfer-Encoding", "chunked")]),
+        ] {
+            assert!(
+                content_length(method, &headers(&pairs)).is_err(),
+                "{method} {pairs:?}"
+            );
+        }
+        // Body bytes in the same read as the head are preserved.
+        let (head, rest) = split_head(b"POST /x HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+        assert!(head.ends_with(b"\r\n\r\n"));
+        assert_eq!(rest, b"{}");
+        assert!(split_head(b"GET / HTTP/1.1\r\nHost: x").is_none());
+        // LF head + CRLF blank line inside the body: earliest wins.
+        let (head, rest) =
+            split_head(b"POST /x HTTP/1.1\nContent-Length: 9\n\n{\r\n\r\n}").unwrap();
+        assert!(head.ends_with(b"\n\n"));
+        assert_eq!(rest, b"{\r\n\r\n}");
+        // Strict request line.
+        for junk in [
+            &b"GET / HTTP/2.0\r\n\r\n"[..],
+            b"get / HTTP/1.1\r\n\r\n",
+            b"GET http://evil.example/ HTTP/1.1\r\n\r\n",
+            b"GET  /  HTTP/1.1\r\n\r\n",
+            b"POST /api/login HTTP/1.1\r\n\r\n",
+        ] {
+            assert!(
+                parse_head(junk).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(junk)
+            );
+        }
     }
 
     #[test]

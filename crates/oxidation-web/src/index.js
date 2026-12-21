@@ -73,8 +73,69 @@ async function loadServices() {
   }
 }
 
+let mutations = {enabled: false, units: [], allow_update_check: false, dry_run_only: false};
+let selectedUnit = "";
+async function loadMutations() {
+  try {
+    mutations = await get("/api/mutations");
+  } catch { mutations = {enabled: false, units: []}; }
+  byId("update-trigger").hidden = !(mutations.enabled && mutations.allow_update_check);
+  updateMutationControls();
+}
+function updateMutationControls() {
+  const allowed = mutations.enabled && mutations.units.includes(selectedUnit);
+  byId("mutation-controls").hidden = !allowed;
+  if (allowed) {
+    byId("mutation-note").textContent = mutations.dry_run_only ?
+      "Dry-run-only mode: previews only." : "Preview first; execution asks to confirm.";
+  }
+}
+async function postMutation(path, note) {
+  const send = async body => {
+    const response = await fetch(path, {method: "POST",
+      headers: {"Content-Type": "application/json", "X-Oxidation-CSRF": "1"},
+      body: JSON.stringify(body)});
+    if (response.status === 401) { location.reload(); throw new Error("sign-in required"); }
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+    return data;
+  };
+  const preview = await send({dry_run: true});
+  if (mutations.dry_run_only) {
+    note.textContent = "Dry run: would run " + preview.command.join(" ");
+    return;
+  }
+  if (!confirm("Execute " + preview.confirm_required + "?\n" + preview.command.join(" "))) {
+    note.textContent = "Cancelled after dry-run preview.";
+    return;
+  }
+  const result = await send({dry_run: false, confirm: preview.confirm_required});
+  note.textContent = "Executed " + result.confirm_required + " at " +
+    new Date().toLocaleTimeString();
+}
+for (const button of document.querySelectorAll("[data-mutation]")) {
+  button.addEventListener("click", async () => {
+    const note = byId("mutation-note");
+    button.disabled = true;
+    try {
+      await postMutation("/api/services/" + encodeURIComponent(selectedUnit) +
+        "/" + button.dataset.mutation, note);
+      loadServices();
+    } catch (error) {
+      note.textContent = "Mutation failed — " + error.message;
+    } finally { button.disabled = false; }
+  });
+}
+byId("update-trigger").addEventListener("click", async () => {
+  const note = byId("update-note");
+  try { await postMutation("/api/update/check", note); }
+  catch (error) { note.textContent = "Update check trigger failed — " + error.message; }
+});
+
 let detailRequest;
 async function selectUnit(unit) {
+  selectedUnit = unit;
+  updateMutationControls();
   detailRequest?.abort();
   const controller = new AbortController();
   detailRequest = controller;
@@ -171,3 +232,4 @@ byId("logs-form").addEventListener("submit", event => {
 byId("state").addEventListener("change", loadServices);
 for (const element of document.querySelectorAll("[data-enhance]")) element.hidden = false;
 loadServices();
+loadMutations();

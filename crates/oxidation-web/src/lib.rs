@@ -1,7 +1,9 @@
-//! Read-only, dependency-free Oxidation OS dashboard.
+//! Dependency-free Oxidation OS dashboard: read-only by default,
+//! with opt-in authenticated mutations (see `mutations`).
 
 pub mod auth;
 mod http;
+pub mod mutations;
 mod probes;
 mod runner;
 mod ui;

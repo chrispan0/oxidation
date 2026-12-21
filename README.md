@@ -26,7 +26,8 @@ what exists, not what is planned as if it shipped.
   plus `--json`; `update`/`rollback` mutate only with `--apply`, untested
   on a booted host), read-only `oxpkg`, `oxidation-agent` (`/healthz`,
   `/metrics` on localhost), a dry-run-only `oxidation-installer`, and a
-  read-only `oxidation-web` status UI.
+  `oxidation-web` status UI (read-only by default; opt-in
+  authenticated mutations for allowlisted units).
 
 ## What Oxidation is not
 
