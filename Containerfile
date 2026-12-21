@@ -13,6 +13,7 @@ RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxctl /out/usr/bin/oxctl && \
     install -Dm0755 target/release/oxpkg /out/usr/bin/oxpkg && \
     install -Dm0755 target/release/oxidation-agent /out/usr/libexec/oxidation-agent && \
+    install -Dm0755 target/release/oxidation-web /out/usr/libexec/oxidation-web && \
     install -Dm0755 target/release/oxidation-installer /out/usr/libexec/oxidation-installer && \
     install -Dm0755 target/release/oxidation-firstboot /out/usr/libexec/oxidation-firstboot && \
     install -Dm0755 target/release/oxidation-init /out/usr/libexec/oxidation-init
@@ -90,7 +91,7 @@ RUN sed -i \
       -e 's/^ID=.*/ID="oxidation"/' \
       -e 's/^ID_LIKE=.*/ID_LIKE="rhel centos fedora"/' \
       /usr/lib/os-release \
-    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init cloud-config cloud-final qemu-guest-agent podman.socket \
+    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket \
     && systemctl set-default multi-user.target
 
 # bootc/ostree hygiene: no mutable state baked into /var or /home.

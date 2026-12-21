@@ -1,0 +1,42 @@
+[Unit]
+Description=Oxidation web status page (read-only, unauthenticated)
+After=network.target
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md
+# NOT enabled by default (see 90-oxidation.preset): the server has no
+# authentication or TLS and binds loopback. Enable only behind an SSH
+# tunnel or an authenticating reverse proxy.
+
+[Service]
+ExecStart=/usr/libexec/oxidation-web
+Environment=OXIDATION_WEB_ADDR=127.0.0.1:9091
+Restart=on-failure
+RestartSec=5s
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
