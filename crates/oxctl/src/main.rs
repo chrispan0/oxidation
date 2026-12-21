@@ -735,27 +735,129 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
     c
 }
 
+/// Structured facts for `doctor --json`, alongside the check list.
+/// Every field degrades to `None` (JSON null) when its probe is
+/// unavailable; collecting facts never fails and never mutates.
+struct DoctorFacts {
+    os_id: Option<String>,
+    selinux_mode: Option<&'static str>,
+    failed_units: Option<usize>,
+    bootc_present: bool,
+    /// (available KiB, total KiB, used percent) for `/`.
+    root_disk: Option<(u64, u64, u32)>,
+}
+
+/// Live enforce flag wins; otherwise the configured mode. Anything
+/// unrecognised is unknown (`None`), never guessed.
+fn selinux_mode(enforce: Option<&str>, config: Option<&str>) -> Option<&'static str> {
+    match enforce.map(str::trim) {
+        Some("1") => return Some("enforcing"),
+        Some("0") => return Some("permissive"),
+        _ => {}
+    }
+    let mode = config?
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("SELINUX="))?
+        .trim();
+    match mode {
+        "enforcing" => Some("enforcing"),
+        "permissive" => Some("permissive"),
+        "disabled" => Some("disabled"),
+        _ => None,
+    }
+}
+
+/// Parse `df -P -k <path>`: header plus one line of
+/// filesystem, 1024-blocks, used, available, capacity, mount.
+fn parse_df_kib(text: &str) -> Option<(u64, u64, u32)> {
+    let f: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
+    let total: u64 = f.get(1)?.parse().ok()?;
+    let available: u64 = f.get(3)?.parse().ok()?;
+    let percent: u32 = f.get(4)?.strip_suffix('%')?.parse().ok()?;
+    (total > 0 && available <= total && percent <= 100).then_some((available, total, percent))
+}
+
+/// Count `systemctl --failed --no-legend --plain` lines; `None` when
+/// systemctl was unavailable or failed, so unknown is not read as zero.
+fn failed_units_count(probe: Option<&(bool, String)>) -> Option<usize> {
+    let (true, text) = probe? else { return None };
+    Some(text.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+fn collect_doctor_facts() -> DoctorFacts {
+    let os_id = os_release()
+        .get("ID")
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    let enforce = read_trim("/sys/fs/selinux/enforce");
+    let config = read_trim("/etc/selinux/config");
+    let failed = probe("systemctl", &["--failed", "--no-legend", "--plain"]);
+    let root_disk = match probe("df", &["-P", "-k", "/"]) {
+        Some((true, text)) => parse_df_kib(&text),
+        _ => None,
+    };
+    DoctorFacts {
+        os_id,
+        selinux_mode: selinux_mode(enforce.as_deref(), config.as_deref()),
+        failed_units: failed_units_count(failed.as_ref()),
+        bootc_present: which("bootc").is_some(),
+        root_disk,
+    }
+}
+
+fn opt_json_str(v: Option<&str>) -> String {
+    match v {
+        Some(s) => format!("\"{}\"", json_escape(s)),
+        None => "null".into(),
+    }
+}
+
+fn doctor_json(checks: &[Check], facts: &DoctorFacts) -> String {
+    let count = |level: Level| checks.iter().filter(|c| c.level == level).count();
+    let items: Vec<String> = checks
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"check\":\"{}\",\"level\":\"{}\",\"detail\":\"{}\"}}",
+                c.name,
+                c.level.tag(),
+                json_escape(&c.detail)
+            )
+        })
+        .collect();
+    let (free, total, percent) = match facts.root_disk {
+        Some((avail_kib, total_kib, percent)) => (
+            avail_kib
+                .checked_mul(1024)
+                .map_or("null".into(), |b| b.to_string()),
+            total_kib
+                .checked_mul(1024)
+                .map_or("null".into(), |b| b.to_string()),
+            percent.to_string(),
+        ),
+        None => ("null".into(), "null".into(), "null".into()),
+    };
+    format!(
+        "{{\"fails\":{},\"warns\":{},\"passes\":{},\"unknowns\":{},\"facts\":{{\"os_id\":{},\"selinux_mode\":{},\"failed_units\":{},\"bootc_present\":{},\"root_disk_free_bytes\":{free},\"root_disk_total_bytes\":{total},\"root_disk_used_percent\":{percent}}},\"checks\":[{}]}}",
+        count(Level::Fail),
+        count(Level::Warn),
+        count(Level::Pass),
+        count(Level::Unknown),
+        opt_json_str(facts.os_id.as_deref()),
+        opt_json_str(facts.selinux_mode),
+        facts.failed_units.map_or("null".into(), |n| n.to_string()),
+        facts.bootc_present,
+        items.join(",")
+    )
+}
+
 fn doctor(json: bool) -> (String, u8) {
     let checks = doctor_checks();
     let fails = checks.iter().filter(|c| c.level == Level::Fail).count();
     let warns = checks.iter().filter(|c| c.level == Level::Warn).count();
     if json {
-        let items: Vec<String> = checks
-            .iter()
-            .map(|c| {
-                format!(
-                    "{{\"check\":\"{}\",\"level\":\"{}\",\"detail\":\"{}\"}}",
-                    c.name,
-                    c.level.tag(),
-                    json_escape(&c.detail)
-                )
-            })
-            .collect();
         return (
-            format!(
-                "{{\"fails\":{fails},\"warns\":{warns},\"checks\":[{}]}}",
-                items.join(",")
-            ),
+            doctor_json(&checks, &collect_doctor_facts()),
             u8::from(fails > 0),
         );
     }
@@ -1430,6 +1532,73 @@ mod tests {
                 assert_eq!(run(&args), (format!("usage: oxctl {cmd} [--json]"), 2));
             }
         }
+    }
+
+    #[test]
+    fn doctor_fact_parsers_degrade_to_unknown() {
+        assert_eq!(selinux_mode(Some("1"), None), Some("enforcing"));
+        assert_eq!(
+            selinux_mode(Some("0"), Some("SELINUX=enforcing")),
+            Some("permissive")
+        );
+        assert_eq!(
+            selinux_mode(None, Some("# c\nSELINUX=disabled\n")),
+            Some("disabled")
+        );
+        assert_eq!(selinux_mode(Some("?"), Some("SELINUX=bogus")), None);
+        assert_eq!(selinux_mode(None, None), None);
+
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 1000 400 600 40% /\n";
+        assert_eq!(parse_df_kib(df), Some((600, 1000, 40)));
+        assert_eq!(parse_df_kib("header only\n"), None);
+        assert_eq!(parse_df_kib("h\n/dev/vda1 1000 400 1600 40% /\n"), None);
+
+        assert_eq!(failed_units_count(None), None);
+        assert_eq!(failed_units_count(Some(&(false, "dbus down".into()))), None);
+        assert_eq!(failed_units_count(Some(&(true, String::new()))), Some(0));
+        assert_eq!(
+            failed_units_count(Some(&(
+                true,
+                "a.service failed\n\nb.service failed\n".into()
+            ))),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn doctor_json_shape_with_facts_and_nulls() {
+        let checks = vec![
+            Check {
+                name: "os-release",
+                level: Level::Pass,
+                detail: "ID=oxidation".into(),
+            },
+            Check {
+                name: "selinux",
+                level: Level::Unknown,
+                detail: "none".into(),
+            },
+        ];
+        let facts = DoctorFacts {
+            os_id: Some("oxidation".into()),
+            selinux_mode: Some("enforcing"),
+            failed_units: Some(0),
+            bootc_present: true,
+            root_disk: Some((600, 1000, 40)),
+        };
+        assert_eq!(
+            doctor_json(&checks, &facts),
+            r#"{"fails":0,"warns":0,"passes":1,"unknowns":1,"facts":{"os_id":"oxidation","selinux_mode":"enforcing","failed_units":0,"bootc_present":true,"root_disk_free_bytes":614400,"root_disk_total_bytes":1024000,"root_disk_used_percent":40},"checks":[{"check":"os-release","level":"PASS","detail":"ID=oxidation"},{"check":"selinux","level":"????","detail":"none"}]}"#
+        );
+        let unknown = DoctorFacts {
+            os_id: None,
+            selinux_mode: None,
+            failed_units: None,
+            bootc_present: false,
+            root_disk: None,
+        };
+        let out = doctor_json(&[], &unknown);
+        assert!(out.contains(r#""os_id":null,"selinux_mode":null,"failed_units":null,"bootc_present":false,"root_disk_free_bytes":null"#), "{out}");
     }
 
     #[test]
