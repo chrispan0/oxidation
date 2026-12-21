@@ -233,17 +233,24 @@ file owned by another uid, an image that is mounted or attached to a
 loop device, a qcow2 container mislabelled `.img`/`.raw` (or a raw
 file labelled `.qcow2`), a loop/ram `disk.device`, a tag-pinned
 image ref, and a backup that aliases the target. The serial is
-derived from the canonical path, dev/inode, and file/virtual sizes,
-so replacing the file changes the serial and the wipe phrase stops
-matching. Backup evidence is the same as the real-disk gate: fresh,
+derived from the canonical path, dev/inode, file/virtual sizes, and
+mtime/ctime, so replacing the file or its contents in place changes
+the serial and the wipe phrase stops matching; a rehearsal write
+re-pins too, deliberately. Backup evidence is the same as the real-disk gate: fresh,
 restore-tested, and a local backup is hashed, not attested.
 
 `--disposable-check` is read-only and prints the serial, virtual
 size, and exact wipe phrase to pin. `--disposable-rehearsal`
-re-probes immediately before writing and re-checks dev/inode/size/
-link count on the opened handle. For a raw/`.img` image it then
+opens the image, re-probes mounts/loop/holders with the handle held,
+and re-checks dev/inode/size/link count on the opened handle. A
+residual race remains: std-only Rust has no flock/O_NOFOLLOW, so a
+mount or loop attach in the final instant before the write cannot be
+fully excluded; the handle identity check bounds the write to the
+gated file regardless. For a raw/`.img` image it then
 writes a real protective MBR and primary/backup GPT inside the file
-(zeroing stale head/tail and partition-head signatures first) and
+(backup GPT first, synced, then primary, so an interruption leaves
+one complete copy; stale partition-head and reserve signatures are
+zeroed around the copies) and
 re-reads it to verify signatures, header/entry CRCs, and partition
 LBAs against the plan. For `.qcow2` every step is simulated --
 writing a raw GPT would corrupt the container -- and the container
