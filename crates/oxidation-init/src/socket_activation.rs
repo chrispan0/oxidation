@@ -5,10 +5,12 @@
 //! `listenfd`, and `LISTEN_PID` correctness uses an exec launcher
 //! (`--activation-launch` in the CLI): the supervisor spawns the launcher
 //! with fd 3 mapped, the launcher stamps `LISTEN_PID` with its own PID
-//! and `exec`s the service, preserving both PID and fd 3. Without a
-//! launcher configured the supervisor falls back to the legacy fd 0
-//! (stdin) prototype. Passing descriptors to an already-running process
-//! via SCM_RIGHTS remains unimplemented (see `activation`).
+//! and `exec`s the service, preserving both PID and fd 3. Multiple
+//! descriptors can be placed at fd 3.. with `LISTEN_FDNAMES` names
+//! ([`configure_child_fds_named`]); the supervisor currently binds one
+//! named listener per service. Without a launcher configured the
+//! supervisor falls back to the legacy fd 0 (stdin) prototype. Passing
+//! descriptors to an already-running process is `activation::send_fds`.
 
 use std::{
     fs::{self, File},
@@ -33,21 +35,79 @@ pub fn bind_listener(path: &Path) -> io::Result<UnixListener> {
 /// receivers that accept an unset `LISTEN_PID` (e.g. `listenfd`), but
 /// strict `sd_listen_fds` receivers need the launcher path.
 pub fn configure_child_fd3(command: &mut Command, listener: UnixListener) -> io::Result<()> {
+    configure_child_fd3_named(command, listener, None)
+}
+
+/// [`configure_child_fd3`] with a `LISTEN_FDNAMES` name for fd 3.
+pub fn configure_child_fd3_named(
+    command: &mut Command,
+    listener: UnixListener,
+    name: Option<&str>,
+) -> io::Result<()> {
+    configure_child_fds_named(command, vec![(OwnedFd::from(listener), name)])
+}
+
+/// Place several descriptors at fd 3, 4, ... in the child with optional
+/// `LISTEN_FDNAMES` names, systemd-style. Names are validated (see
+/// `activation::validate_fd_name`); unnamed slots keep their position
+/// as empty entries when any name is present, and `LISTEN_FDNAMES` is
+/// removed entirely when none is. `LISTEN_PID` is removed here and
+/// stamped by the exec launcher, as in [`configure_child_fd3`].
+pub fn configure_child_fds_named(
+    command: &mut Command,
+    fds: Vec<(OwnedFd, Option<&str>)>,
+) -> io::Result<()> {
     use command_fds::{CommandFdExt, FdMapping};
+    if fds.is_empty() || fds.len() > crate::activation::MAX_ACTIVATION_FDS as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "activation places 1..={} fds, got {}",
+                crate::activation::MAX_ACTIVATION_FDS,
+                fds.len()
+            ),
+        ));
+    }
+    for (_, name) in &fds {
+        if let Some(name) = name {
+            crate::activation::validate_fd_name(name)?;
+        }
+    }
+    let count = fds.len();
+    let names: Vec<Option<String>> = fds
+        .iter()
+        .map(|(_, name)| name.map(str::to_owned))
+        .collect();
+    let mappings: Vec<FdMapping> = fds
+        .into_iter()
+        .enumerate()
+        .map(|(index, (parent_fd, _))| FdMapping {
+            parent_fd,
+            child_fd: crate::activation::LISTEN_FD_START + index as i32,
+        })
+        .collect();
     command
-        .fd_mappings(vec![FdMapping {
-            parent_fd: OwnedFd::from(listener),
-            child_fd: crate::activation::LISTEN_FD_START,
-        }])
+        .fd_mappings(mappings)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
     command
-        .env("LISTEN_FDS", "1")
+        .env("LISTEN_FDS", count.to_string())
         .env(
             "OX_LISTEN_FD",
             crate::activation::LISTEN_FD_START.to_string(),
         )
-        .env_remove("LISTEN_PID")
-        .env_remove("LISTEN_FDNAMES");
+        .env_remove("LISTEN_PID");
+    if names.iter().any(Option::is_some) {
+        command.env(
+            "LISTEN_FDNAMES",
+            names
+                .iter()
+                .map(|name| name.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join(":"),
+        );
+    } else {
+        command.env_remove("LISTEN_FDNAMES");
+    }
     Ok(())
 }
 
@@ -66,7 +126,8 @@ pub fn configure_child(command: &mut Command, listener: UnixListener) {
         .stdin(Stdio::from(File::from(OwnedFd::from(listener))))
         .env("LISTEN_FDS", "1")
         .env("OX_LISTEN_FD", "0")
-        .env_remove("LISTEN_PID");
+        .env_remove("LISTEN_PID")
+        .env_remove("LISTEN_FDNAMES");
 }
 
 pub fn listener_from_stdin() -> io::Result<UnixListener> {

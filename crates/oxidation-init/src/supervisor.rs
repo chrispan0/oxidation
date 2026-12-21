@@ -11,7 +11,9 @@ use crate::{
         forwarded_signal, process_group_exists, signal_child_group, signal_process_group,
         RustixSender, Signal, StopAction, StopPhase, StopPolicy,
     },
-    socket_activation::{bind_listener, configure_child, configure_child_fd3, unlink_stale_socket},
+    socket_activation::{
+        bind_listener, configure_child, configure_child_fd3_named, unlink_stale_socket,
+    },
     spec::ServiceSpec,
 };
 use std::{
@@ -114,7 +116,11 @@ impl Service {
             }
             if let Some(listener) = &self.listener {
                 if use_launcher {
-                    configure_child_fd3(&mut command, listener.try_clone()?)?;
+                    configure_child_fd3_named(
+                        &mut command,
+                        listener.try_clone()?,
+                        self.spec.socket_name.as_deref(),
+                    )?;
                 } else {
                     configure_child(&mut command, listener.try_clone()?);
                 }

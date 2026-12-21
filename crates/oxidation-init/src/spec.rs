@@ -11,6 +11,8 @@ pub struct ServiceSpec {
     pub wants: Vec<String>,
     pub watchdog: Option<Duration>,
     pub socket: Option<PathBuf>,
+    /// `LISTEN_FDNAMES` name for the activation socket (`fdname=`).
+    pub socket_name: Option<String>,
 }
 
 pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
@@ -46,6 +48,7 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
             wants: Vec::new(),
             watchdog: None,
             socket: None,
+            socket_name: None,
         };
         if service.argv.is_empty() {
             return Err(format!("service {name:?} has empty argv"));
@@ -83,8 +86,17 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
                 }
                 "socket" if !value.is_empty() => service.socket = Some(value.into()),
                 "socket" => return Err(format!("service {name:?} has an empty socket path")),
+                "fdname" => {
+                    crate::activation::validate_fd_name(value).map_err(|error| {
+                        format!("service {name:?} has invalid fdname {value:?}: {error}")
+                    })?;
+                    service.socket_name = Some(value.to_owned());
+                }
                 key => return Err(format!("service {name:?} has unknown attribute {key:?}")),
             }
+        }
+        if service.socket_name.is_some() && service.socket.is_none() {
+            return Err(format!("service {name:?} sets fdname without a socket"));
         }
         services.push(service);
     }
@@ -106,9 +118,10 @@ mod tests {
 
     #[test]
     fn extended_attributes() {
-        let services =
-            parse("x[after=a+b,requires=a,wants=b,watchdog_ms=5000,socket=/tmp/x.sock]:cmd")
-                .unwrap();
+        let services = parse(
+            "x[after=a+b,requires=a,wants=b,watchdog_ms=5000,socket=/tmp/x.sock,fdname=http]:cmd",
+        )
+        .unwrap();
         let service = &services[0];
         assert_eq!(service.after, ["a", "b"]);
         assert_eq!(service.requires, ["a"]);
@@ -118,6 +131,7 @@ mod tests {
             service.socket.as_deref(),
             Some(std::path::Path::new("/tmp/x.sock"))
         );
+        assert_eq!(service.socket_name.as_deref(), Some("http"));
     }
 
     #[test]
@@ -129,6 +143,8 @@ mod tests {
             (":cmd", "name is empty"),
             ("x[watchdog_ms=-1]:cmd", "invalid watchdog_ms"),
             ("x[watchdog_ms=0]:cmd", "invalid watchdog_ms"),
+            ("x[fdname=http]:cmd", "fdname without a socket"),
+            ("x[socket=/tmp/x.sock,fdname=]:cmd", "invalid fdname"),
         ] {
             assert!(parse(input).unwrap_err().contains(error), "{input}");
         }

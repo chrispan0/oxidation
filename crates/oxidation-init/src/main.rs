@@ -107,6 +107,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                     return Err("activation fd is not 3".into());
                 }
             }
+            if let Ok(expected) = env::var("OX_EXPECT_FDNAME") {
+                if env::var("LISTEN_FDNAMES").as_deref() != Ok(expected.as_str()) {
+                    return Err(format!(
+                        "LISTEN_FDNAMES {:?} != expected {expected:?}",
+                        env::var("LISTEN_FDNAMES")
+                    )
+                    .into());
+                }
+            }
             let listener = if env::var("OX_LISTEN_FD").as_deref() == Ok("3") {
                 listener_from_activation()?
             } else {

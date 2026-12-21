@@ -2,7 +2,9 @@ use oxidation_init::{
     cgroup::CgroupManager,
     journal::JournalSink,
     signals::{RustixSender, Signal, SignalSender, StopPolicy},
-    socket_activation::{bind_listener, configure_child, configure_child_fd3},
+    socket_activation::{
+        bind_listener, configure_child, configure_child_fd3, configure_child_fd3_named,
+    },
     spec,
     supervisor::{Supervisor, SupervisorEvent},
 };
@@ -273,7 +275,10 @@ fn supervisor_wires_activation_socket() {
     let temp = TempDir::new();
     let path = temp.0.join("worker.sock");
     let mut supervisor = supervisor(
-        &format!("worker[socket={}]:{BIN} --socket-child", path.display()),
+        &format!(
+            "worker[socket={},fdname=http]:{BIN} --socket-child",
+            path.display()
+        ),
         &temp,
         false,
     );
@@ -417,4 +422,33 @@ fn stop_kills_group_members_left_after_leader_exits() {
         assert!(Instant::now() < deadline, "grandchild survived stop_all");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn named_activation_fd3_carries_listen_fdnames() {
+    let temp = TempDir::new();
+    let path = temp.0.join("named.sock");
+    let listener = bind_listener(&path).unwrap();
+    let mut command = Command::new(BIN);
+    command
+        .arg("--socket-child")
+        .env("OX_EXPECT_FDNAME", "http");
+    configure_child_fd3_named(&mut command, listener, Some("http")).unwrap();
+    let mut child = command.spawn().unwrap();
+    let exchange = (|| {
+        let mut client = UnixStream::connect(&path)?;
+        client.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut reply = String::new();
+        client.read_to_string(&mut reply)?;
+        Ok::<_, std::io::Error>(reply)
+    })();
+    if exchange.is_err() {
+        let _ = child.kill();
+    }
+    assert!(child.wait().unwrap().success());
+    assert_eq!(exchange.unwrap(), "hello\n");
+    // Invalid names are rejected before spawn, not passed through.
+    let listener = bind_listener(&temp.0.join("bad.sock")).unwrap();
+    let mut command = Command::new(BIN);
+    assert!(configure_child_fd3_named(&mut command, listener, Some("a:b")).is_err());
 }
