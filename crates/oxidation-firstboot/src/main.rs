@@ -6,12 +6,15 @@ use std::process::ExitCode;
 mod staging;
 
 const HELP: &str =
-    "Usage: oxidation-firstboot [--dry-run | --apply --root DIR [--allow-system-root]]
+    "Usage: oxidation-firstboot [--dry-run | --apply --root DIR [--force] [--allow-system-root]]
+                           | --status --root DIR
                            [--interactive] [--hostname NAME] [--timezone ZONE]
                            [--user NAME] [--ssh-key KEY]... [--firewall-service NAME]...
                            [--no-auto-updates] [--help]
 
 Default: print a plan. --apply stages files under DIR without running commands.
+--apply refuses to restage when the stamp file exists unless --force is given.
+--status is read-only: exit 0 if staged, 3 if not staged, 2 usage error, 1 I/O error.
 Firewall services default to ssh,cockpit. Repeated --firewall-service replaces that list.
 The update timer checks for bootc upgrades. --no-auto-updates omits the timer from staging.";
 
@@ -138,6 +141,8 @@ struct Options {
     apply: bool,
     root: Option<PathBuf>,
     allow_system_root: bool,
+    status: bool,
+    force: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -162,6 +167,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--apply" => options.apply = true,
             "--interactive" => options.interactive = true,
             "--allow-system-root" => options.allow_system_root = true,
+            "--status" => options.status = true,
+            "--force" => options.force = true,
             "--root" => options.root = Some(value()?.into()),
             "--hostname" => options.config.hostname = checked(valid_hostname, HOST_HINT)?,
             "--timezone" => options.config.timezone = checked(valid_timezone, ZONE_HINT)?,
@@ -179,13 +186,27 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             _ => return Err(format!("unknown flag {arg}")),
         }
     }
+    if options.status {
+        if options.apply || dry_run || options.interactive {
+            return Err("--status conflicts with --apply, --dry-run and --interactive".into());
+        }
+        if options.root.is_none() {
+            return Err("--status requires --root DIR".into());
+        }
+        if options.allow_system_root {
+            return Err("--allow-system-root requires --apply".into());
+        }
+    }
+    if options.force && !options.apply {
+        return Err("--force requires --apply".into());
+    }
     if options.apply && dry_run {
         return Err("--apply conflicts with --dry-run".into());
     }
     if options.apply && options.root.is_none() {
         return Err("--apply requires --root DIR".into());
     }
-    if !options.apply && (options.root.is_some() || options.allow_system_root) {
+    if !options.apply && !options.status && (options.root.is_some() || options.allow_system_root) {
         return Err("--root and --allow-system-root require --apply".into());
     }
     if !services.is_empty() {
@@ -222,7 +243,9 @@ fn interactive(
     config: &mut Config,
     mut input: impl BufRead,
     mut out: impl Write,
-) -> io::Result<()> {
+    mode: &str,
+) -> io::Result<bool> {
+    let cli_keys = !config.keys.is_empty();
     config.hostname = prompt(
         &mut input,
         &mut out,
@@ -247,19 +270,21 @@ fn interactive(
         valid_username,
         USER_HINT,
     )?;
-    loop {
-        let key = prompt(
-            &mut input,
-            &mut out,
-            "Add SSH public key (Enter to finish)",
-            "",
-            valid_key,
-            KEY_HINT,
-        )?;
-        if key.is_empty() {
-            break;
+    if !cli_keys {
+        loop {
+            let key = prompt(
+                &mut input,
+                &mut out,
+                "Add SSH public key (Enter to finish)",
+                "",
+                valid_key,
+                KEY_HINT,
+            )?;
+            if key.is_empty() {
+                break;
+            }
+            config.add_key(&key);
         }
-        config.add_key(&key);
     }
     let services = prompt(
         &mut input,
@@ -283,7 +308,29 @@ fn interactive(
         |value| matches!(value, "yes" | "no"),
         "expected yes or no",
     )? == "yes";
-    Ok(())
+    let keys = if cli_keys {
+        format!("{} (from command line, prompt skipped)", config.keys.len())
+    } else {
+        config.keys.len().to_string()
+    };
+    writeln!(
+        out,
+        "\nSummary\n  hostname: {}\n  timezone: {}\n  user: {}\n  SSH keys: {keys}\n  \
+         firewall services: {}\n  auto-updates: {}\n  mode: {mode}",
+        config.hostname,
+        config.timezone,
+        config.username,
+        config.services.join(","),
+        if config.auto_updates { "on" } else { "off" },
+    )?;
+    write!(out, "Proceed? [y/N]: ")?;
+    out.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 impl Config {
@@ -363,21 +410,95 @@ fn staging_root(path: &Path, allow_system_root: bool) -> Result<PathBuf, String>
     Ok(root)
 }
 
-fn run(args: Vec<String>) -> Result<(), (String, u8)> {
+fn stamp_exists(root: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(root.join(STAMP)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read-only report: (staged, text). Only allowlisted non-secret keys are echoed.
+fn status_report(root: &Path) -> io::Result<(bool, String)> {
+    const SHOWN: [&str; 6] = [
+        "hostname",
+        "timezone",
+        "username",
+        "ssh_key_count",
+        "firewall_services",
+        "auto_updates",
+    ];
+    let staged = stamp_exists(root)?;
+    let mut text = format!(
+        "stamp /{STAMP}: {}\n",
+        if staged { "present" } else { "absent" }
+    );
+    match std::fs::read_to_string(root.join("etc/oxidation/firstboot.toml")) {
+        Ok(summary) => {
+            text += "etc/oxidation/firstboot.toml:\n";
+            for line in summary.lines() {
+                if line
+                    .split_once('=')
+                    .is_some_and(|(key, _)| SHOWN.contains(&key.trim()))
+                {
+                    text += &format!("  {line}\n");
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            text += "etc/oxidation/firstboot.toml: absent\n";
+        }
+        Err(error) => return Err(error),
+    }
+    Ok((staged, text))
+}
+
+fn run(args: Vec<String>) -> Result<u8, (String, u8)> {
     if matches!(args.as_slice(), [flag] if flag == "--help" || flag == "-h") {
         println!("{HELP}");
-        return Ok(());
+        return Ok(0);
     }
     let mut options = parse(args).map_err(|error| (error, 2))?;
+    // Status only reads, so root=/ needs no --allow-system-root.
     let root = options
         .root
         .as_deref()
-        .map(|path| staging_root(path, options.allow_system_root))
+        .map(|path| staging_root(path, options.allow_system_root || options.status))
         .transpose()
         .map_err(|error| (error, 2))?;
+    if options.status {
+        let root = root.expect("parse requires --root with --status");
+        let (staged, text) =
+            status_report(&root).map_err(|error| (format!("status: {error}"), 1))?;
+        print!("{text}");
+        return Ok(if staged { 0 } else { 3 });
+    }
+    if let (Some(root), false) = (&root, options.force) {
+        if stamp_exists(root).map_err(|error| (format!("stamp check: {error}"), 1))? {
+            return Err((
+                format!(
+                    "/{STAMP} exists under {}; use --force to restage",
+                    root.display()
+                ),
+                2,
+            ));
+        }
+    }
     if options.interactive {
-        interactive(&mut options.config, io::stdin().lock(), io::stderr().lock())
-            .map_err(|error| (format!("interactive input: {error}"), 1))?;
+        let mode = match &root {
+            Some(root) => format!("apply, root {}", root.display()),
+            None => "dry-run".into(),
+        };
+        let proceed = interactive(
+            &mut options.config,
+            io::stdin().lock(),
+            io::stderr().lock(),
+            &mode,
+        )
+        .map_err(|error| (format!("interactive input: {error}"), 1))?;
+        if !proceed {
+            return Err(("aborted; nothing staged".into(), 1));
+        }
     }
     if let Some(root) = root {
         let written = staging::apply(&root, &options.config).map_err(|error| (error, 1))?;
@@ -392,12 +513,12 @@ fn run(args: Vec<String>) -> Result<(), (String, u8)> {
     } else {
         print!("{}", options.config.plan());
     }
-    Ok(())
+    Ok(0)
 }
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err((error, code)) => {
             eprintln!("error: {error}");
             ExitCode::from(code)
