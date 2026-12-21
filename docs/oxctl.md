@@ -60,7 +60,9 @@ read-only and refuses mutation on immutable hosts. It does not
 reimplement dnf's solver (docs/decisions.md: RPM-native, oxpkg wraps).
 
 ```
-oxpkg status                    immutable? ostree-booted? bootc/rpm/dnf?
+oxpkg status                    host tools, booted/staged/rollback images
+oxpkg update [--dry-run|--apply] [--reboot] [--force]
+oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
 oxpkg search <term> [--refresh] dnf search
 oxpkg info <pkg> [--refresh]    rpm -qi if installed, else dnf info
 oxpkg list [pattern]            installed packages (rpm -qa), sorted
@@ -78,6 +80,33 @@ never refreshed or written unless `--refresh` is passed explicitly
 names are validated (no leading `-`, no shell metacharacters) before
 anything is executed, and commands are exec'd directly, never via a
 shell.
+
+### Image update and rollback
+
+`oxpkg update` previews `bootc upgrade`, and `oxpkg rollback` previews
+`bootc rollback`. `--dry-run` selects the same preview explicitly. The
+preview prints the command and reads local deployment status. Pass
+`--apply` as root on a bootc host to change the queued deployment.
+
+If a staged image is pending reboot, reboot first or use `--force` to
+supersede it. Rollback always requires an existing rollback deployment.
+`oxpkg status` shows the detected images and whether a staged image is
+pending reboot when bootc status is available.
+
+Apply checks for a booted image and failed systemd units before and
+after the bootc command. It skips the failed-unit check when `systemctl`
+is absent. If verification fails after an update and oxpkg confirms a
+new staged image, it attempts a compensating `bootc rollback` and reports
+the outcome. Bootc rollback discards the staged update and queues the
+fallback deployment. [bootc rollback manual](https://bootc.dev/bootc/man/bootc-rollback.8.html)
+
+Reboot is manual by default. `--apply --reboot` requests a reboot only
+after the operation and its health checks succeed. `--dry-run --reboot`
+previews that request. Test hooks `OXPKG_BOOTC_BIN` and
+`OXPKG_SYSTEMCTL_BIN` select alternate executable paths for
+unprivileged preview/status only; a root process ignores them and
+resolves `bootc`/`systemctl` from `PATH`, so an inherited environment
+cannot select the binary a privileged apply/reboot executes.
 
 ### install/remove/upgrade refusal
 
