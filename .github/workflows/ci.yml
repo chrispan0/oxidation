@@ -49,6 +49,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: ISO readiness checks
+        run: scripts/iso-readiness-check.sh
       - name: Install shellcheck if missing
         run: |
           command -v shellcheck >/dev/null || {
@@ -60,7 +62,7 @@ jobs:
         run: shellcheck scripts/*.sh tests/*.sh
       - name: bash syntax + boot-test argument checks
         run: |
-          bash -n scripts/*.sh tests/*.sh
+          for script in scripts/*.sh tests/*.sh; do bash -n "$script" || exit; done
           tests/boot-test-check.sh
           tests/security-config.sh
           tests/rechunk-image.sh

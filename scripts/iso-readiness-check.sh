@@ -23,7 +23,7 @@ done
 # the GUI page. The Rust build embeds it via a relative include, so
 # the destination must mirror the source path, not just any COPY.
 for asset in installer/gui/index.html installer/oxidation.ks.in; do
-    if grep -Eq "^COPY[[:space:]]+$asset[[:space:]]+\./$asset[[:space:]]*$" Containerfile; then
+    if grep -Eq "^COPY[[:space:]]+${asset}[[:space:]]+\./${asset}[[:space:]]*$" Containerfile; then
         pass "Containerfile copies $asset to ./$asset"
     else
         fail "Containerfile does not copy $asset to ./$asset"
