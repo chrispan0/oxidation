@@ -71,7 +71,7 @@ jobs:
       INPUT_FULL_BUILD: ${{ inputs.full_build }}
       INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Validate dispatch inputs against kernel/pin.env (dry-run)
@@ -88,11 +88,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Install Rust (stable, rustfmt)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - name: Fragment, Kbuild, and rustfmt checks
@@ -148,7 +148,7 @@ jobs:
       INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
       INPUT_FULL_BUILD: ${{ inputs.full_build }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
 
@@ -299,7 +299,7 @@ jobs:
 
       - name: Upload kernel prototype artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ env.ARTIFACT_NAME || 'oxidation-kernel-prototype' }}
           path: kernel-artifacts/
