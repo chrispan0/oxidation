@@ -1,4 +1,4 @@
-# Release gates: kernel, Secure Boot, GHCR + Docker Hub, qcow2
+# Release gates: kernel, Secure Boot, GHCR + Docker Hub, qcow2, ISO
 
 Audit snapshot, 2026-12-21, re-reviewed in wave24 at `6a3eeda`
 (guards and docs only; no gate below was run, dispatched, or closed by
@@ -7,6 +7,30 @@ Gate B in [marketing/launch-gates.md](marketing/launch-gates.md) and
 phases 1, 3, and 4 in [beta-readiness.md](beta-readiness.md). Nothing
 here is dispatched, published, signed, or boot-proven by writing it
 down; each gate closes only when its proof exists.
+
+## CI ISO proof
+
+After both `.github/workflows/iso-proof.yml` and the companion
+install harness (`iso-install-test.sh` in the scripts directory) merge,
+open **Actions → ISO proof → Run
+workflow** and select the branch containing both changes. Leave
+`install_test` enabled (the default) to install to a scratch VM disk and
+check the installed guest. Disable it to check ISO boot markers only.
+Enable `upload_iso` if you need the verified ISO as an Actions artifact
+(off by default).
+
+The Ubuntu 24.04 runner builds with rootful Podman and needs at least
+30 GiB free. Record the run URL, commit, SHA-256, manifest, QEMU
+acceleration, and the highest evidence level reached. Use the
+`iso-proof-evidence` artifact for checks and serial logs. A successful
+structural check verifies the ISO and its manifest. A boot marker shows
+installer media boot evidence. A successful install check adds evidence
+from the installed guest. A boot probe that times out without a marker
+is **INCONCLUSIVE**. TCG can make Anaconda slow enough to exceed the VM
+timeout.
+
+The build manifest keeps `boot_tested=no`. This dispatch does not
+publish to GHCR or establish Secure Boot or live GUI installer proof.
 
 ## qcow2 boot proof
 

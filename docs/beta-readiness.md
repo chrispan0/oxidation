@@ -47,7 +47,10 @@ signed, or boot-tested, and no checkbox below changed state.
 Current blocker: real disk-image builds need rootful Podman. The qcow2
 build still has to be rerun with `sudo` from the main checkout
 (`~/Oxidation`); dry-runs work, the real build and boot test have not
-happened yet. See [phase2-build-report.md](phase2-build-report.md).
+happened yet. The dispatch-only CI ISO workflow is in the repo and
+awaits its first run after the install harness merges. See
+[phase2-build-report.md](phase2-build-report.md) and the
+[CI ISO proof gate](release-gates.md#ci-iso-proof).
 
 ### 2. GUI installer ISO
 
@@ -148,7 +151,9 @@ at all, even where that leaves parity incomplete for longer
 ## Current blockers, in one list
 
 1. **sudo qcow2 rerun** in the main checkout (`~/Oxidation`): real
-   qcow2/ISO builds need rootful Podman; no boot-tested disk image yet.
+   qcow2 builds need rootful Podman; no boot-tested disk image yet.
+   The ISO proof has a CI route and still needs its first dispatch;
+   a rootless proof ISO install/boot passed 2026-12-22 (not BIB).
 2. **GHCR + Docker Hub publish**: workflow exists, nothing
    published; the dry-run dispatch is still pending (`gh` CLI is
    absent on the maintainer laptop) and the Docker Hub
