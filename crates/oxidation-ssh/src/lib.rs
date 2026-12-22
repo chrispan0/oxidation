@@ -101,7 +101,14 @@ impl SshPrototypeConfig {
         if !self.auth.key_only || self.auth.keyboard_interactive {
             return Err(ConfigError::NonKeyAuthEnabled);
         }
-        if self.bind_addr.rsplit(":").next() == Some("22") {
+        // Compare numerically: ":022" is port 22 to a socket parser,
+        // even though it is not the string "22".
+        let bind_port = self
+            .bind_addr
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok());
+        if bind_port == Some(22) {
             return Err(ConfigError::ReservedBindPort);
         }
         if !(1..=6).contains(&self.auth.max_auth_attempts) {
@@ -225,6 +232,18 @@ mod tests {
         config.auth = AuthPolicy::default();
         config.bind_addr = "0.0.0.0:22".into();
         assert_eq!(config.validate(), Err(ConfigError::ReservedBindPort));
+        for bind_addr in ["127.0.0.1:022", "[::1]:0022", "127.0.0.1:+22"] {
+            config.bind_addr = bind_addr.into();
+            assert_eq!(
+                config.validate(),
+                Err(ConfigError::ReservedBindPort),
+                "{bind_addr}"
+            );
+        }
+        for bind_addr in ["127.0.0.1:2222", "127.0.0.1:220", "[::1]:2222"] {
+            config.bind_addr = bind_addr.into();
+            assert_eq!(config.validate(), Ok(()), "{bind_addr}");
+        }
     }
 
     #[test]

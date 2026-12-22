@@ -108,6 +108,12 @@ fn global_values(config: &str) -> BTreeMap<String, &str> {
         }
         let end = line.find(|c: char| c.is_ascii_whitespace() || c == '=');
         let (keyword, value) = line.split_at(end.unwrap_or(line.len()));
+        // OpenSSH accepts a quoted keyword ("PasswordAuthentication" yes);
+        // normalize it away so lookup and alias handling see the directive.
+        let keyword = keyword
+            .strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or(keyword);
         let mut keyword = keyword.to_ascii_lowercase();
         match keyword.as_str() {
             "match" => break,
@@ -207,6 +213,35 @@ mod tests {
         assert!(
             audit_sshd_config(config, &AuthPolicy::default(), &AlgorithmPolicy::default())
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn audits_quoted_directive_names() {
+        let config = "\"PasswordAuthentication\" yes\n\
+                      \"ChallengeResponseAuthentication\"=yes\n\
+                      \"PermitRootLogin\" yes\n";
+        let findings =
+            audit_sshd_config(config, &AuthPolicy::default(), &AlgorithmPolicy::default());
+        let directives: Vec<_> = findings.iter().map(|f| f.directive).collect();
+        assert!(
+            directives.contains(&"PasswordAuthentication"),
+            "{findings:?}"
+        );
+        assert!(
+            directives.contains(&"KbdInteractiveAuthentication"),
+            "{findings:?}"
+        );
+        assert!(directives.contains(&"PermitRootLogin"), "{findings:?}");
+        // A quoted Match still ends the global section.
+        let config = "\"Match\" User root\nPasswordAuthentication yes\n";
+        let findings =
+            audit_sshd_config(config, &AuthPolicy::default(), &AlgorithmPolicy::default());
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.directive == "PasswordAuthentication"),
+            "{findings:?}"
         );
     }
 
