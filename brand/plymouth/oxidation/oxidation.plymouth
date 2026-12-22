@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Oxidation
+Description=Oxidation OS boot splash: flat charcoal, hexagon ring, turquoise progress bar. No gradients.
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/oxidation
+ScriptFile=/usr/share/plymouth/themes/oxidation/oxidation.script

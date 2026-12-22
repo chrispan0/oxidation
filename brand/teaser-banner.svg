@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">Oxidation OS teaser</title>
+  <desc id="desc">Flat two-tone Oxidation OS teaser banner: hexagon ring logo with one turquoise segment on charcoal, no gradients.</desc>
+  <rect width="1280" height="640" fill="#0E1514"/>
+  <polygon fill="#C75124" points="312.3,230.8 272.0,254.0 231.7,230.8 231.7,184.2 272.0,161.0 312.3,184.2"/>
+  <polygon fill="#2E8B7A" points="391.9,263.7 351.6,286.9 311.3,263.7 311.3,217.2 351.6,193.9 391.9,217.2"/>
+  <polygon fill="#C75124" points="424.8,343.2 384.5,366.5 344.2,343.2 344.2,296.8 384.5,273.5 424.8,296.8"/>
+  <polygon fill="#C75124" points="391.9,422.8 351.6,446.1 311.3,422.8 311.3,376.3 351.6,353.1 391.9,376.3"/>
+  <polygon fill="#C75124" points="312.3,455.8 272.0,479.0 231.7,455.8 231.7,409.2 272.0,386.0 312.3,409.2"/>
+  <polygon fill="#C75124" points="232.7,422.8 192.4,446.1 152.2,422.8 152.2,376.3 192.4,353.1 232.7,376.3"/>
+  <polygon fill="#C75124" points="199.8,343.2 159.5,366.5 119.2,343.2 119.2,296.8 159.5,273.5 199.8,296.8"/>
+  <polygon fill="#C75124" points="232.7,263.7 192.4,286.9 152.2,263.7 152.2,217.2 192.4,193.9 232.7,217.2"/>
+  <text x="540" y="250" font-family="Space Grotesk, Inter, sans-serif" font-size="92" font-weight="700" fill="#F4E9DC">Oxidation <tspan fill="#2E8B7A">OS</tspan></text>
+  <text x="544" y="330" font-family="Inter, sans-serif" font-size="36" fill="#F4E9DC">RHEL compatible.</text>
+  <text x="544" y="382" font-family="Inter, sans-serif" font-size="36" fill="#F4E9DC">Rust where I control it.</text>
+  <text x="544" y="462" font-family="JetBrains Mono, monospace" font-size="24" fill="#C75124">PRE-ALPHA TEASER · NOT FOR PRODUCTION</text>
+</svg>
