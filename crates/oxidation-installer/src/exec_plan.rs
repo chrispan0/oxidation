@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::rules::sha256_hex;
 use crate::safety::{self, DiskIdentity};
 use crate::{partition_device, Answers};
 
@@ -80,10 +81,6 @@ const OTHER_ALLOWED_TOOLS: &[&str] = &["mount", "umount", "sync"];
 const REPROBE: &str = "Re-probe serial/size/mounted/swap and abort on any unexpected change. Check device, partition count, running root and live media against the expected state for this step.";
 const BACKUP_VERIFY: &str = "Verify backup image";
 const TARGET: &str = "/mnt/oxidation-target";
-
-fn sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 pub fn verify_backup_evidence(ev: &BackupEvidence, now_unix: u64) -> Vec<String> {
     let mut blockers = Vec::new();
@@ -990,7 +987,7 @@ mod tests {
             ..Answers::default()
         };
         let evidence = BackupEvidence {
-            sha256: Some("Ab".repeat(32)),
+            sha256: Some("ab".repeat(32)),
             size_bytes: Some(id.size_bytes),
             verified_at_unix: Some(NOW),
             restore_tested: true,

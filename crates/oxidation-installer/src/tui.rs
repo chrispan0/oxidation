@@ -1,6 +1,6 @@
 use crate::{
-    answers_from, parse_answer_file, plan, to_answer_file, validate, validate_disk, validate_image,
-    validate_network, validate_ssh, validate_system, validate_username, Answers, EXAMPLE,
+    plan, preflight, to_answer_file, validate, validate_disk, validate_image, validate_network,
+    validate_ssh, validate_system, validate_username, Answers,
 };
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -53,14 +53,6 @@ impl Step {
         match self {
             Self::Disk => {
                 validate_disk(a, &mut errors);
-                if a.disk.strip_prefix("/dev/").is_some_and(|name| {
-                    matches!(name, "" | ".")
-                        || name
-                            .chars()
-                            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
-                }) {
-                    errors.push("disk: enter a whole-disk device such as /dev/vda".into());
-                }
                 if !a.wipe {
                     errors.push("wipe: set wipe=yes to acknowledge the disk wipe".into());
                 }
@@ -73,30 +65,17 @@ impl Step {
             Self::Ssh => validate_ssh(a, &mut errors),
             Self::Update => {
                 validate_image(a, &mut errors);
-                if errors.is_empty() && !image_has_pin(&a.image) {
-                    errors.push(
-                        "image: include a non-empty tag or @sha256: digest after the image name"
-                            .into(),
-                    );
-                }
             }
-            Self::Review => return validate(a),
+            Self::Review => {
+                let mut errors = validate(a);
+                if errors.is_empty() {
+                    errors = preflight::roundtrip(a);
+                }
+                return errors;
+            }
         }
         errors
     }
-}
-
-fn image_has_pin(image: &str) -> bool {
-    if let Some((name, digest)) = image.split_once('@') {
-        return !name.is_empty()
-            && digest.strip_prefix("sha256:").is_some_and(|hex| {
-                !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-            });
-    }
-    image.rsplit('/').next().is_some_and(|name| {
-        name.split_once(':')
-            .is_some_and(|(name, tag)| !name.is_empty() && !tag.is_empty() && !tag.contains(':'))
-    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,7 +115,7 @@ pub(crate) struct Wizard {
 }
 
 impl Wizard {
-    fn new(answers: Answers, step: Step) -> Self {
+    pub(crate) fn new(answers: Answers, step: Step) -> Self {
         Self {
             answers,
             step,
@@ -329,9 +308,7 @@ pub(crate) fn preview(args: &[String]) -> (String, u8) {
             2,
         );
     };
-    match parse_answer_file(EXAMPLE)
-        .and_then(|map| answers_from(&map).map_err(|errors| errors.join("\n")))
-    {
+    match crate::example_answers() {
         Ok(answers) => (render_frame(&Wizard::new(answers, step)), 0),
         Err(error) => (format!("error: built-in example is invalid: {error}"), 1),
     }
@@ -587,7 +564,7 @@ mod tests {
     fn frames_show_progress_and_redact_password_hash() {
         let mut wizard = Wizard::new(
             Answers {
-                password_hash: Some("$6$secret".into()),
+                password_hash: Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into()),
                 ..Answers::default()
             },
             Step::Ssh,
@@ -599,15 +576,15 @@ mod tests {
         assert!(frame.contains("[SSH]"));
         assert!(frame.contains("DRY RUN"));
         assert!(frame.contains("set (redacted)"));
-        assert!(!frame.contains("$6$secret"));
+        assert!(!frame.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
         assert!(!frame.contains('\x1b'));
         wizard.step = Step::Review;
-        assert!(!render_frame(&wizard).contains("$6$secret"));
+        assert!(!render_frame(&wizard).contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
     }
 
     const REVIEW_SCRIPT: &str = concat!(
         "disk=/dev/vda\nwipe=yes\nn\nnext\nn\n",
-        "password_hash=$6$secret\nssh_key=ssh-ed25519 AAAA first\\\n",
+        "password_hash=$6$saltsalt$abcdefghijklmnopqrstuvwxyz\nssh_key=ssh-ed25519 AAAA first\n",
         "ssh_key=ssh-rsa AAAA cafe\u{301} # backup\nn\nimage=example:1\nn\n",
     );
 
@@ -631,23 +608,25 @@ mod tests {
         assert!(output.contains(&format!("answer file written to {}", path.display())));
         assert!(output.contains("bootc install to-disk"));
         assert!(output.ends_with("dry run only - nothing was installed"));
-        assert!(!output.contains("$6$secret"));
-        assert!(!String::from_utf8(frames).unwrap().contains("$6$secret"));
+        assert!(!output.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
+        assert!(!String::from_utf8(frames)
+            .unwrap()
+            .contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
 
         let saved = fs::read_to_string(&path).unwrap();
         let expected = Answers {
             disk: "/dev/vda".into(),
             wipe: true,
-            password_hash: Some("$6$secret".into()),
+            password_hash: Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into()),
             ssh_authorized_keys: vec![
-                "ssh-ed25519 AAAA first\\".into(),
+                "ssh-ed25519 AAAA first".into(),
                 "ssh-rsa AAAA cafe\u{301} # backup".into(),
             ],
             image: "example:1".into(),
             ..Answers::default()
         };
         assert_eq!(
-            answers_from(&parse_answer_file(&saved).unwrap()).unwrap(),
+            crate::answers_from(&crate::parse_answer_file(&saved).unwrap()).unwrap(),
             expected
         );
         #[cfg(unix)]
