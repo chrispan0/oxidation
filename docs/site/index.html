@@ -75,15 +75,18 @@
         care about.</p>
       </article>
       <article class="card card-rust">
-        <h3>qcow2 build still blocked</h3>
-        <p>The official bootc-to-qcow2 disk build still needs rootful
-        podman, which means a <code>sudo</code> step. The local VM does
-        not remove that blocker from the reproducible release path.</p>
+        <h3>Proof install booted; official images blocked</h3>
+        <p>On 2026-12-22 a rootless proof ISO installed the bootc image
+        unattended in QEMU, and the installed disk booted. It is a local
+        test artifact. The official bootc-image-builder qcow2 and ISO
+        still need rootful podman (<code>sudo</code> or CI) and are not
+        boot-tested.</p>
       </article>
     </div>
     <p class="status"><strong>Not for production.</strong> SELinux is set to
-    enforcing in config, but the local VM boot log shows permissive-mode
-    AVCs, so enforcing behaviour on a booted host is not verified yet.
+    enforcing in config and reported Enforcing on the 2026-12-22 proof
+    installs; the separate local VM runs permissive. Upgrade and rollback
+    on a booted host are unproven.
     Boot time is unmeasured and no boot-time claim is made.</p>
   </section>
 
@@ -148,7 +151,7 @@ release:    none yet, wait for a release</code></pre>
   </section>
 
   <section aria-labelledby="state-heading">
-    <h2 id="state-heading">Current state (2026-12-21)</h2>
+    <h2 id="state-heading">Current state (2026-12-22)</h2>
     <div class="table-wrap" tabindex="0" role="region" aria-label="Current state table, scrollable">
       <table>
         <caption>What exists today versus what is blocked</caption>
@@ -156,9 +159,11 @@ release:    none yet, wait for a release</code></pre>
         <tbody>
           <tr><th scope="row">bootc image</th><td>Builds, about 1.9 GB, linted in CI</td></tr>
           <tr><th scope="row">Local VM</th><td>Booted to login on 2026-12-21; agent and Cockpit socket up</td></tr>
-          <tr><th scope="row">qcow2 disk image</th><td>Official build blocked: needs rootful podman (<code>sudo</code>)</td></tr>
-          <tr><th scope="row">Installer</th><td>Answer file, validation, dry-run only</td></tr>
-          <tr><th scope="row">SELinux</th><td>Enforcing in config; VM log shows permissive AVCs, verification pending</td></tr>
+          <tr><th scope="row">Rootless proof install</th><td>2026-12-22 in QEMU: unattended ISO install in 115s, then key-only SSH, systemd running, 0 failed units. A qcow2 installed the same way in 135s also booted standalone. Test artifacts, not official images</td></tr>
+          <tr><th scope="row">Official qcow2 and ISO</th><td>Not boot-tested: bootc-image-builder needs rootful podman (<code>sudo</code> or CI)</td></tr>
+          <tr><th scope="row">Upgrade and rollback</th><td>Unproven on a booted host</td></tr>
+          <tr><th scope="row">Installer</th><td>Answer file, validation, dry-run only; no ISO boots into the live GUI</td></tr>
+          <tr><th scope="row">SELinux</th><td>Enforcing on the proof installs; permissive on the separate local VM</td></tr>
           <tr><th scope="row">Plymouth splash</th><td>Wired into the image; branded boot not verified</td></tr>
           <tr><th scope="row">Boot time</th><td>Not measured; no claim made</td></tr>
           <tr><th scope="row">Release</th><td>None. No download or update channel; wait for a release</td></tr>
@@ -204,7 +209,7 @@ scripts/boot-test.sh          # QEMU, SSH on localhost:2222</code></pre>
 <footer>
   <p>Flat two-tone brand: Rust <code>#C75124</code>, Turquoise
   <code>#2E8B7A</code>, Charcoal <code>#0E1514</code>, Bone
-  <code>#F4E9DC</code>. No gradients. Page updated 2026-12-21.</p>
+  <code>#F4E9DC</code>. No gradients. Page updated 2026-12-22.</p>
 </footer>
 </body>
 </html>

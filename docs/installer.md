@@ -236,8 +236,9 @@ scripts/build-iso.sh --dry-run --live-gui localhost/oxidation:dev
 `oxidation.live=1 systemd.wants=oxidation-installer-gui.service` plus a
 non-destructive guard Kickstart with no `clearpart`/`autopart`). It is
 dry-run only and mutually exclusive with `--kickstart`; real builds are
-refused until an ISO boot test proves the append targets the ISO boot
-rather than the installed system. See the
+refused because Anaconda's `install.img` lacks the GUI, and until an ISO
+boot test shows the GUI running from the ISO rather than on the installed
+system. See the
 [live GUI guide](installer-live.md#preview-the-iso-live-gui-wiring-dry-run-only).
 
 Dry-run prints the shell-escaped Podman invocation and the TOML
@@ -257,9 +258,17 @@ positional image passed to the script determines what the ISO installs.
 The default build configuration supplies no login credential. See the
 [bootc-image-builder Kickstart documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/using_image_mode_for_rhel_to_build_deploy_and_manage_operating_systems/creating-bootc-compatible-base-disk-images-by-using-bootc-image-builder).
 
-The ISO has yet to be boot-tested. The rootful Podman build is blocked
-on the sudo password in the development environment. See
-[First boot](first-boot.md) for the independent staging tool.
+The bootc-image-builder (BIB) ISO from `scripts/build-iso.sh` has yet to
+be boot-tested; it needs rootful Podman (sudo locally or the CI ISO proof
+workflow). A separate
+[rootless proof ISO](installer-live.md#rootless-proof-iso-non-sudo-not-bootc-image-builder)
+installed unattended through Anaconda in 115s on 2026-12-22, and the
+installed disk booted with key-only SSH, systemd `running`, and SELinux
+Enforcing. That does not prove the BIB ISO or `oxidation-installer`. The
+[live GUI gate](installer-live.md#live-gui-gate-kernel-append-is-not-enough)
+failed the same day: Anaconda's `install.img` contains no Oxidation GUI.
+Upgrade and rollback are unproven. See [First boot](first-boot.md) for the
+independent staging tool.
 
 `oxidation-installer --answer-file FILE --validate-only --json` prints
 one JSON object: `valid`, `answer_file`, `errors`, `warnings`, and a

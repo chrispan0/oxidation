@@ -36,9 +36,13 @@ and require `--apply`.
 
 ## Is it ready for production?
 
-No. As of 2026-12-21 the container image builds and is linted in CI, but
-no qcow2 has been produced and no boot test has passed yet, because the
-disk build needs rootful podman. The Oxidation tools are small and mostly
+No. The container image builds and is linted in CI, and on 2026-12-22 it
+installed unattended from a rootless proof ISO and booted in QEMU with
+key-only SSH, systemd `running`, and SELinux Enforcing. A qcow2 produced
+by the same route also booted standalone. Those are local test artifacts:
+the bootc-image-builder qcow2 and ISO are still not boot-tested
+because they need rootful podman, and upgrade and rollback are unproven.
+See [beta-readiness.md](beta-readiness.md). The Oxidation tools are small and mostly
 read-only, and the installer is dry-run only. There is no release and no
 update channel yet; a publish workflow (GHCR + Docker Hub mirror, cosign,
 SBOM) exists, but no
@@ -49,7 +53,9 @@ signed release is claimed. See
 
 Unmeasured. A target of under 5 seconds to SSH on a reference VPS exists in
 the architecture notes as something to measure, not a claim. No boot-time
-number should be quoted until the QEMU/VPS boot test produces one.
+number should be quoted until a QEMU/VPS boot test measures one. The
+2026-12-22 proof runs recorded install durations (115s and 135s), not
+boot times.
 
 ## Which architectures?
 

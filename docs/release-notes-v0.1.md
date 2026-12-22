@@ -1,6 +1,6 @@
 # Oxidation OS v0.1 release notes (draft)
 
-Draft dated 2026-12-20. Staging / pre-alpha. Not for production.
+Draft dated 2026-12-20, boot evidence updated 2026-12-22. Staging / pre-alpha. Not for production.
 There is no v0.1 release or download yet, and no upgrade path: this
 draft describes what a fresh build from source contains today, so the
 eventual release notes start from measured facts instead of plans.
@@ -16,10 +16,12 @@ eventual release notes start from measured facts instead of plans.
   rebuild, not RHEL-certified, and no FIPS claim.
 - SELinux enforcing in config, with the Oxidation policy module
   (0.2.0) wired into the image; firewalld allowing SSH and Cockpit;
-  Cockpit, podman, cloud-init, and qemu-guest-agent enabled. None of
-  this has been observed on a booted system yet.
+  Cockpit, podman, cloud-init, and qemu-guest-agent enabled. SELinux
+  Enforcing, key-only SSH, and systemd `running` were observed on the
+  2026-12-22 proof installs (below); Cockpit login and cloud-init
+  provisioning were not checked.
 - Plymouth `oxidation` theme wired in (`rhgb quiet` kernel args).
-  Never yet seen during a real boot.
+  The branded splash has not been visually verified.
 
 ## Rust tooling in the image
 
@@ -66,17 +68,34 @@ eventual release notes start from measured facts instead of plans.
   case for uutils is memory safety, not speed.
 - Boot time is not measured. No boot-speed claim is made.
 
+## Boot evidence (2026-12-22, rootless proof, not BIB)
+
+- A rootless proof ISO (a remastered AlmaLinux boot ISO embedding the
+  Oxidation image) installed unattended in QEMU in 115s. The installed
+  disk booted with key-only SSH, systemd `running` with 0 failed units,
+  and SELinux Enforcing.
+- The same route installed to a qcow2 in 135s and passed the same guest
+  checks. That qcow2 then booted standalone to an SSH banner.
+- These are local test artifacts. They do not prove a
+  bootc-image-builder (BIB) ISO or qcow2, Secure Boot, the live GUI
+  installer, or upgrade and rollback. Records:
+  [beta-readiness.md](beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)
+  and [installer-live.md](installer-live.md#rootless-proof-iso-non-sudo-not-bootc-image-builder).
+
 ## Known blockers
 
-- No qcow2 disk image: bootc-image-builder needs rootful podman,
+- No BIB qcow2 disk image: bootc-image-builder needs rootful podman,
   and the build laptop's sudo needs a password, so the step cannot
   run unattended. Unblock: run the rootful build once by hand
   (see [getting-started.md](getting-started.md)).
-- No QEMU boot test has run, so boot, Plymouth, SELinux enforcing
-  on real hardware paths, Cockpit, and cloud-init first boot are
-  all unverified end to end.
+- No BIB artifact has been boot-tested. Real hardware, the Plymouth
+  splash, Cockpit login, and cloud-init first boot are unverified end
+  to end.
+- Upgrade to a new image and rollback are unproven on a booted host.
+- The live GUI installer gate failed on 2026-12-22: Anaconda's
+  `install.img` contains no Oxidation GUI, so no ISO boots into it.
 - The installer's destructive path is not implemented.
-- ARM64 and ISO build scripts exist and are unverified.
+- ARM64 disk-image and BIB ISO build scripts exist and are unverified.
 - Auto-rollback health checks, own Secure Boot key / UKI / TPM
   attestation, and staged rollouts are roadmap items
   ([roadmap.md](roadmap.md)), not features.

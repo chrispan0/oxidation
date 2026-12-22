@@ -1,9 +1,10 @@
 # Oxidation on Vultr
 
 Read [vps.md](vps.md) first: no Oxidation image exists for Vultr, and
-neither the qcow2 nor the ISO path is boot-proven (rootful-podman/sudo
-blocker on the build laptop). This is the intended route, untested against
-Oxidation.
+neither the bootc-image-builder (BIB) qcow2 nor the BIB ISO is boot-proven
+(both need rootful podman via sudo or CI). The rootless proof ISO that
+installed and booted locally on 2026-12-22 is a test artifact; do not upload
+it. This is the intended route, untested on Vultr.
 
 ## Why this route
 
@@ -14,10 +15,10 @@ link with no auth/query/redirects, at most two stored ISOs per account) and
 user data on instances. Vultr guide (PDF):
 <https://docs.vultr.com/public/doc-assets/pdfs/article/how-to-upload-and-use-custom-isos-on-vultr.pdf>
 
-So on Vultr, Oxidation arrives one of two ways, both unproven today:
+So on Vultr, Oxidation arrives one of two ways, both unproven on Vultr today:
 
 1. **Custom ISO install** — build an Oxidation ISO (`scripts/build-iso.sh`
-   exists; its output has never booted), upload it, deploy an instance from
+   exists; no BIB ISO has been boot-tested), upload it, deploy an instance from
    it, and complete installation via the Vultr console. Installing from a
    custom ISO disables the default credentials Vultr shows for the
    instance; your only login is what the installer/cloud-init set up
@@ -30,7 +31,7 @@ So on Vultr, Oxidation arrives one of two ways, both unproven today:
 There is no third route where you upload `disk.qcow2` and Vultr runs it.
 Do not rename a qcow2 to `.iso`; it will not boot.
 
-## Steps (once an ISO boots locally)
+## Steps (once a BIB ISO boots locally)
 
 1. Build the ISO, checksum it, and host it at a direct public URL Vultr can
    fetch (object storage with a public link works; the URL must end in

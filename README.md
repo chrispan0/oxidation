@@ -8,8 +8,10 @@ A Rust-first layer on an AlmaLinux 10 bootc base: an image-mode,
 RHEL-compatible server Linux in staging.
 
 **Status: staging / pre-alpha. Not for production.** The bootc container
-image builds and passes `bootc container lint`; a bootable qcow2 and a QEMU
-boot test are still blocked (see [docs/phase2-build-report.md](docs/phase2-build-report.md)).
+image builds and passes `bootc container lint`. On 2026-12-22 it installed
+and booted in QEMU from a rootless proof ISO, a local test artifact. The
+bootc-image-builder (BIB) qcow2 and ISO are still not boot-tested
+(see [docs/beta-readiness.md](docs/beta-readiness.md)).
 The Oxidation tools are small and mostly read-only today. This README says
 what exists, not what is planned as if it shipped.
 
@@ -41,15 +43,16 @@ what exists, not what is planned as if it shipped.
   RPM-compatible wrapper around the image model, not a new package format
   (decided 2026-12-21, see [docs/decisions.md](docs/decisions.md)).
 
-## Current state (2026-12-21)
+## Current state (2026-12-22)
 
 | Piece | State |
 |---|---|
 | bootc image (`scripts/build-image.sh`) | Builds, about 1.9 GB, `bootc container lint` clean in CI; **not published** to GHCR or Docker Hub, no signed release |
-| qcow2 / ISO disk images | Dry-runs work; real builds blocked on rootful Podman (sudo), not yet boot-tested |
+| BIB qcow2 / ISO disk images | Dry-runs work; real builds need rootful Podman (sudo or CI), not yet boot-tested |
+| Rootless proof install (not BIB) | 2026-12-22, QEMU: proof ISO installed unattended in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing. A second run installed to a qcow2 in 135s, which also booted standalone. Test artifacts only; upgrade/rollback unproven ([evidence](docs/beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)) |
 | VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |
 | systemd / Rust init | systemd is PID 1; `oxidation-init` is a supervisor prototype (process groups, opt-in setsid sessions, socket activation, orphan reaping) |
-| Installer | Dry-run only; GUI/TUI/answer-file front ends, live-session GUI prototype gated on `oxidation.live=1`; destructive install unimplemented |
+| Installer | Dry-run only; GUI/TUI/answer-file front ends, live-session GUI prototype gated on `oxidation.live=1` does not run from an ISO (Anaconda's `install.img` lacks it); destructive install unimplemented |
 | First boot | Wizard stages files under a root directory (hostname, timezone, locale, keymap, firewall plan); `--status [--json]` is read-only; never executes commands or creates users |
 | Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default (status, services, logs, deployments, storage, network panels), opt-in authenticated mutations for allowlisted units |
 | ARM64 | Native CI builds; no ARM64 release image published |

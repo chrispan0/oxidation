@@ -1,8 +1,10 @@
 # Oxidation on DigitalOcean
 
 Read [vps.md](vps.md) first: no Oxidation image exists for DigitalOcean,
-and the qcow2 is not yet boot-proven (rootful-podman/sudo blocker on the
-build laptop). This is the intended route, untested against Oxidation.
+and the bootc-image-builder (BIB) qcow2 used below is not yet boot-proven
+(it needs rootful podman via sudo or CI). The rootless proof qcow2 that
+booted locally on 2026-12-22 is a test artifact; do not upload it. This is
+the intended route, untested on DigitalOcean.
 
 ## Why this route
 
@@ -25,7 +27,7 @@ failure by enabling password SSH — the image is key-only on purpose,
 and DigitalOcean likewise requires an SSH key for Droplets from custom
 images (password auth disabled, no panel root-password reset).
 
-## Steps (once the qcow2 boots)
+## Steps (once the BIB qcow2 boots locally)
 
 1. Build the qcow2 and checksum it:
 

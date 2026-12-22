@@ -5,20 +5,27 @@ Status, stated plainly first, because everything below depends on it:
 - **No Oxidation provider image exists.** There is no Hetzner, DigitalOcean,
   or Vultr marketplace/catalogue image, no published qcow2/raw/ISO download,
   and no signed release to upload. Anyone offering one is not us.
-- **The bootc qcow2 is not yet boot-proven.** `scripts/build-qcow2.sh`
-  (bootc-image-builder) needs rootful podman via sudo on the build laptop;
-  that step has not been run end to end, so no Oxidation disk image has
-  booted anywhere yet, locally or on a provider. See
+- **The uploadable qcow2 is not yet boot-proven.** `scripts/build-qcow2.sh`
+  (bootc-image-builder, BIB) needs rootful podman via sudo or CI, and that
+  step has not been run end to end. See
   [getting-started.md](getting-started.md) and [build.md](build.md).
+- **A local proof has booted, on no provider.** On 2026-12-22 a rootless
+  proof ISO installed the image in QEMU, and a qcow2 installed the same way
+  booted standalone, with key-only SSH and SELinux Enforcing. These are not
+  BIB artifacts. The proof qcow2 embeds a throwaway SSH key: do not upload
+  it. Its login came from the Kickstart, so it says nothing about provider
+  cloud-init. See
+  [beta-readiness.md](beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22).
 - What does exist today: the bootc container image builds from source
   (`scripts/build-image.sh` -> `localhost/oxidation:dev`, AlmaLinux 10 bootc
   base pinned by digest), and a plain provider VM (a stock image you rent
   as a throwaway/rescue host) works as the staging point described in the
   Hetzner guide. That plain VM is not Oxidation.
 
-These guides are therefore **the intended path once the qcow2 boots**, written
+These guides are therefore **the intended path once the BIB qcow2 boots**, written
 now so the first real deployment is a checklist, not improvisation. Treat
-every provider step as untested against Oxidation until a boot is recorded.
+every provider step as untested against Oxidation until a boot on that
+provider is recorded.
 
 ## Provider guides
 

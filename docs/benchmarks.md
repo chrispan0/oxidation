@@ -3,7 +3,7 @@
 - Image build: ~61-67s cached layers
 - bootc lint: 13 passed, 1 skipped, 1 warning (/var SELinux module state from package installs)
 - oxctl status: ~3ms; agent --once / healthz: ~140-400ms (subprocess-bound, see below); binaries ~380-530KB
-- Boot time: NOT measured yet, qcow2 blocked on rootful podman (sudo password)
+- Boot time: NOT measured yet (see [below](#boot-time-still-not-measured))
 - Kernel speed: AlmaLinux-equal, no claim otherwise
 
 ## Reproducible run: scripts/bench.sh (Dec 20, 2026, 23:11 EST)
@@ -59,13 +59,18 @@ case for uutils is memory safety / Rust userspace, not speed.
 
 ### Boot time: still NOT measured
 
-No booted image exists yet; qcow2 build is blocked on rootful
-podman (sudo password). Static check only:
+The image booted in QEMU on 2026-12-22 from a rootless proof ISO install
+and a rootless proof qcow2 (not bootc-image-builder artifacts; see
+[beta-readiness.md](beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)).
+Those runs recorded unattended install durations of 115s and 135s. They
+are single runs, not benchmarks, and no boot time was measured.
+
+Earlier static check:
 `podman run --rm IMAGE systemd-analyze verify
 /usr/lib/systemd/system/oxidation-agent.service` → exit 0.
 That proves the unit parses, nothing about boot speed.
 
-Plan once a qcow2 boots (also printed by scripts/bench.sh):
+Plan (not run yet; also printed by scripts/bench.sh):
 1. qemu/KVM, same vCPU/RAM for Oxidation and an AlmaLinux 10 bootc
    baseline built the same way; 5 cold boots each, report median.
 2. In-guest `systemd-analyze time|blame|critical-chain|plot`.

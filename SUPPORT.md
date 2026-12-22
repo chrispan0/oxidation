@@ -36,8 +36,11 @@ exist yet and that is documented, not a bug:
   not shipped until the README table and a test say so.
 
 Known non-features today, so nobody has to file them to learn them: no
-published GHCR/Docker Hub release image, no signed release, no boot-tested qcow2 or
-ISO, no destructive installer, and no telemetry endpoint. systemd is
+published GHCR/Docker Hub release image, no signed release, no boot-tested
+bootc-image-builder qcow2 or ISO (a local rootless proof ISO and qcow2
+booted in QEMU on 2026-12-22; they are test artifacts and are not
+published), no tested upgrade or rollback, no live GUI installer ISO, no
+destructive `oxidation-installer`, and no telemetry endpoint. systemd is
 PID 1; the Rust init is a prototype, not the shipped init. The kernel, glibc, systemd, and
 OpenSSH are the upstream C components from the AlmaLinux 10 bootc base.
 
