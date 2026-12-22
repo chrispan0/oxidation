@@ -189,7 +189,7 @@ impl Deployments {
             "Booted image: {}\nStaged image: {}\nRollback image: {}\nStaged pending reboot: {}",
             self.booted.as_deref().unwrap_or("none"),
             self.staged.as_deref().unwrap_or("none"),
-            &match (&self.rollback, self.rollback_queued) {
+            match (&self.rollback, self.rollback_queued) {
                 (Some(image), true) => format!("{image} (queued)"),
                 (Some(image), false) => image.clone(),
                 (None, _) => "none".into(),
