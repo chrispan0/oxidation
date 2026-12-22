@@ -59,13 +59,16 @@ pub(crate) fn run(a: &Answers) -> Vec<Stage> {
             (a.disk_serial.is_none(), "disk.serial is not pinned"),
             (a.disk_size_bytes.is_none(), "disk.size_bytes is not pinned"),
             (a.wipe_phrase.is_none(), "safety.wipe_phrase is missing"),
-            (!a.backup_verified, "safety.backup_verified is not true"),
-            (a.rollback_plan.is_none(), "safety.rollback_plan is missing"),
         ] {
             if missing {
                 pins.push(format!("a destructive install would refuse: {what}"));
             }
         }
+        pins.extend(
+            crate::safety::static_backup_blockers(a)
+                .into_iter()
+                .map(|blocker| format!("a destructive install would refuse: {blocker}")),
+        );
     }
     stages.push(Stage {
         name: "destructive-install pins (static; --safety-check probes the disk)",

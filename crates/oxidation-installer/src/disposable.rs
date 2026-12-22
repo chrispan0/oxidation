@@ -18,13 +18,14 @@
 //! virtual size, verified backup evidence (a local backup is hashed,
 //! not attested, and must not alias the target), and a rollback plan.
 
-use std::fs::{File, OpenOptions};
+use std::borrow::Borrow;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::exec_plan::{self, BackupEvidence, Sha256};
-use crate::safety::{self, PartitionPlanEntry};
+use crate::safety::{self, unescape_mount, PartitionPlanEntry};
 use crate::Answers;
 
 const SECTOR: u64 = 512;
@@ -33,6 +34,22 @@ const GPT_ENTRY_BYTES: u32 = 128;
 const QCOW2_MAGIC: [u8; 4] = [0x51, 0x46, 0x49, 0xfb]; // "QFI\xfb"
 const ESP_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 const LINUX_FS_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+
+// Linux fcntl ABI values. Keep this crate dependency-free.
+const O_NONBLOCK: i32 = if cfg!(any(
+    target_arch = "mips",
+    target_arch = "mips64",
+    target_arch = "mips32r6",
+    target_arch = "mips64r6",
+)) {
+    0x80
+} else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+    0x4000
+} else {
+    0x800
+};
+
+type FileIdentity = (u64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageKind {
@@ -48,14 +65,10 @@ pub struct SystemState {
     pub mounts: Vec<(String, String)>,
     /// Backing-file paths of attached loop devices.
     pub loop_backings: Vec<String>,
-    /// Bind-mount roots from /proc/self/mountinfo: the path within its
-    /// filesystem a mount is rooted at, which exposes a bind-mounted
-    /// file under an alias the mounts table alone does not name.
-    pub bind_roots: Vec<String>,
-    /// Other processes holding the image open (e.g. a running VM),
-    /// as "pid N" strings. Same-user processes only; other users'
-    /// fd tables are not readable without privileges.
-    pub open_holders: Vec<String>,
+    /// Device/inode pairs for regular-file mountpoints.
+    mounted_files: Vec<FileIdentity>,
+    /// Regular files held open by other processes with readable fd tables.
+    open_holders: Vec<(FileIdentity, u32)>,
     /// Effective uid of this process, when it can be determined.
     pub uid: Option<u32>,
     /// False when any probe source was unreadable. The gate fails
@@ -92,15 +105,31 @@ impl GateReport {
     }
 }
 
-fn unescape_mount(field: &str) -> String {
-    field
-        .replace("\\040", " ")
-        .replace("\\011", "\t")
-        .replace("\\012", "\n")
-        .replace("\\134", "\\")
+fn mounted_files(mountinfo: &str) -> std::io::Result<Vec<FileIdentity>> {
+    let mut files = Vec::new();
+    for line in mountinfo.lines() {
+        let mut fields = line.split_whitespace().skip(3);
+        let (Some(root), Some(mountpoint)) = (fields.next(), fields.next()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing mount root or mountpoint",
+            ));
+        };
+        // The root of an entire filesystem is a directory.
+        if root == "/" {
+            continue;
+        }
+        // The mount root is relative to its filesystem. Stat the visible
+        // mountpoint to compare the file itself with the target.
+        let metadata = std::fs::metadata(unescape_mount(mountpoint))?;
+        if metadata.is_file() {
+            files.push((metadata.dev(), metadata.ino()));
+        }
+    }
+    Ok(files)
 }
 
-/// Read-only host probe: /proc/mounts, mountinfo bind roots, loop
+/// Read-only host probe: /proc/mounts, mountinfo file mounts, loop
 /// backing files, processes holding files open, own uid. Any source
 /// that cannot be read marks the snapshot incomplete and the gate
 /// refuses; probes never fail open.
@@ -121,12 +150,10 @@ pub fn probe_system_state() -> SystemState {
             Vec::new()
         }
     };
-    let bind_roots = match std::fs::read_to_string("/proc/self/mountinfo") {
-        Ok(text) => text
-            .lines()
-            .filter_map(|line| line.split_whitespace().nth(3))
-            .map(unescape_mount)
-            .collect(),
+    let mounted_files = match std::fs::read_to_string("/proc/self/mountinfo")
+        .and_then(|text| mounted_files(&text))
+    {
+        Ok(files) => files,
         Err(_) => {
             complete = false;
             Vec::new()
@@ -151,26 +178,23 @@ pub fn probe_system_state() -> SystemState {
     } else {
         complete = false;
     }
-    // Processes holding any file open, resolved later against the
-    // target path. Own pid is excluded: rehearsal holds the image
-    // handle open across its final re-probe.
+    // Own pid is excluded: rehearsal holds the image handle open across
+    // its final re-probe. Stat the fd itself so aliases retain their identity.
     let mut open_holders = Vec::new();
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.is_empty()
-                || !name.bytes().all(|b| b.is_ascii_digit())
-                || name.parse::<u32>().ok() == Some(std::process::id())
-            {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if pid == std::process::id() {
                 continue;
             }
             if let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) {
                 for fd in fds.flatten() {
-                    if let Ok(target) = std::fs::read_link(fd.path()) {
-                        let target = target.to_string_lossy();
-                        let target = target.trim_end_matches(" (deleted)");
-                        open_holders.push(format!("pid {name}: {target}"));
+                    if let Ok(metadata) = std::fs::metadata(fd.path()) {
+                        if metadata.is_file() {
+                            open_holders.push(((metadata.dev(), metadata.ino()), pid));
+                        }
                     }
                 }
             }
@@ -189,7 +213,7 @@ pub fn probe_system_state() -> SystemState {
     SystemState {
         mounts,
         loop_backings,
-        bind_roots,
+        mounted_files,
         open_holders,
         uid,
         probe_complete: complete && uid.is_some(),
@@ -230,6 +254,14 @@ fn digest_pinned(image_ref: &str) -> bool {
 /// Evaluate every disposable-rehearsal guard. Reads the target header
 /// and (for a local backup) hashes the backup; writes nothing.
 pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
+    evaluate_with_probe(a, Some(now_unix), || sys)
+}
+
+fn evaluate_with_probe<S: Borrow<SystemState>>(
+    a: &Answers,
+    backup_verification_at: Option<u64>,
+    probe: impl FnOnce() -> S,
+) -> GateReport {
     let mut blockers: Vec<String> = Vec::new();
     let mut block = |msg: String| blockers.push(msg);
 
@@ -356,60 +388,7 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
             metadata.nlink()
         ));
     }
-    match sys.uid {
-        Some(uid) if metadata.uid() != uid => block(format!(
-            "{} is owned by uid {}, not by uid {uid}; refusing to rewrite \
-             someone else's file",
-            canonical.display(),
-            metadata.uid()
-        )),
-        Some(_) => {}
-        None => block("cannot determine own uid; refusing (fail closed)".into()),
-    }
-    if !sys.probe_complete {
-        block(
-            "host probe incomplete (mounts, mountinfo, loop devices, or              process table unreadable); refusing rather than assuming              the image is unmounted and unattached"
-                .into(),
-        );
-    }
-    let canonical_str = canonical.to_string_lossy().into_owned();
-    for (source, mountpoint) in &sys.mounts {
-        if *source == canonical_str || *mountpoint == canonical_str {
-            block(format!(
-                "{} is mounted ({source} on {mountpoint}); unmount it \
-                 before rehearsal, refusing",
-                canonical.display()
-            ));
-        }
-    }
-    if sys.bind_roots.iter().any(|root| root == &canonical_str) {
-        block(format!(
-            "{} is bind-mounted under another name; unmount it before              rehearsal, refusing",
-            canonical.display()
-        ));
-    }
-    for holder in &sys.open_holders {
-        if holder
-            .split_once(": ")
-            .is_some_and(|(_, path)| path == canonical_str)
-        {
-            block(format!(
-                "{} is held open by another process ({holder}); stop                  the VM or process using it before rehearsal, refusing",
-                canonical.display()
-            ));
-        }
-    }
-    if sys
-        .loop_backings
-        .iter()
-        .any(|backing| backing == &canonical_str)
-    {
-        block(format!(
-            "{} is attached to a loop device; detach it before rehearsal, \
-             refusing",
-            canonical.display()
-        ));
-    }
+    let canonical_str = canonical.to_string_lossy();
 
     // Header: qcow2 virtual size lives in the container header; a raw
     // file's size is its virtual size. A qcow2 container mislabelled
@@ -537,6 +516,101 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
         _ => {}
     }
 
+    if let Some(now_unix) = backup_verification_at {
+        verify_backup(a, now_unix, &canonical, &metadata, &mut block);
+    }
+
+    let partition_plan =
+        match safety::build_partition_plan(a.efi_size_mib, a.boot_size_mib, virtual_size) {
+            Ok(plan) => plan,
+            Err(errors) => {
+                for error in errors {
+                    block(format!("partition plan: {error}"));
+                }
+                Vec::new()
+            }
+        };
+
+    // Local backup verification can be slow. Take the host snapshot only
+    // after it completes, so a VM opening the image during hashing is seen.
+    let snapshot = probe();
+    let sys = snapshot.borrow();
+    match sys.uid {
+        Some(uid) if metadata.uid() != uid => block(format!(
+            "{} is owned by uid {}, not by uid {uid}; refusing to rewrite \
+             someone else's file",
+            canonical.display(),
+            metadata.uid()
+        )),
+        Some(_) => {}
+        None => block("cannot determine own uid; refusing (fail closed)".into()),
+    }
+    if !sys.probe_complete {
+        block(
+            "host probe incomplete (mounts, mountinfo, loop devices, or              process table unreadable); refusing rather than assuming              the image is unmounted and unattached"
+                .into(),
+        );
+    }
+    for (source, mountpoint) in &sys.mounts {
+        if *source == canonical_str || *mountpoint == canonical_str {
+            block(format!(
+                "{} is mounted ({source} on {mountpoint}); unmount it \
+                 before rehearsal, refusing",
+                canonical.display()
+            ));
+        }
+    }
+    let identity = (metadata.dev(), metadata.ino());
+    if sys.mounted_files.contains(&identity) {
+        block(format!(
+            "{} is bind-mounted under another name; unmount it before              rehearsal, refusing",
+            canonical.display()
+        ));
+    }
+    for &(held, pid) in &sys.open_holders {
+        if held == identity {
+            block(format!(
+                "{} is held open by another process (pid {pid}); stop the VM or process using it before rehearsal, refusing",
+                canonical.display()
+            ));
+        }
+    }
+    if sys
+        .loop_backings
+        .iter()
+        .any(|backing| backing == &canonical_str)
+    {
+        block(format!(
+            "{} is attached to a loop device; detach it before rehearsal, \
+             refusing",
+            canonical.display()
+        ));
+    }
+
+    GateReport {
+        target: Some(DisposableTarget {
+            canonical,
+            kind,
+            file_size,
+            virtual_size,
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            serial,
+            expected_wipe_phrase,
+            partition_plan,
+            had_gpt,
+        }),
+        blockers,
+    }
+}
+
+fn verify_backup(
+    a: &Answers,
+    now_unix: u64,
+    canonical: &Path,
+    metadata: &Metadata,
+    block: &mut impl FnMut(String),
+) {
     // Backup evidence: verified, restore-tested, and never the target.
     if !a.backup_verified {
         block("safety.backup_verified is not true".into());
@@ -575,7 +649,11 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
                         // Alias check and hashing share one opened
                         // handle, so the file hashed is the file whose
                         // identity was checked.
-                        match File::open(&real) {
+                        match OpenOptions::new()
+                            .read(true)
+                            .custom_flags(O_NONBLOCK)
+                            .open(&real)
+                        {
                             Ok(mut backup_file) => match backup_file.metadata() {
                                 Ok(backup_meta)
                                     if backup_meta.dev() == metadata.dev()
@@ -660,33 +738,6 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
             block("safety.rollback_plan is too short to be a plan".into())
         }
         _ => {}
-    }
-
-    let partition_plan =
-        match safety::build_partition_plan(a.efi_size_mib, a.boot_size_mib, virtual_size) {
-            Ok(plan) => plan,
-            Err(errors) => {
-                for error in errors {
-                    block(format!("partition plan: {error}"));
-                }
-                Vec::new()
-            }
-        };
-
-    GateReport {
-        target: Some(DisposableTarget {
-            canonical,
-            kind,
-            file_size,
-            virtual_size,
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            serial,
-            expected_wipe_phrase,
-            partition_plan,
-            had_gpt,
-        }),
-        blockers,
     }
 }
 
@@ -979,7 +1030,15 @@ fn hash_file(path: &Path) -> Result<String, String> {
 /// proven unchanged. Identity is re-probed immediately before the
 /// write and re-checked on the opened handle.
 pub fn execute_rehearsal(a: &Answers, now_unix: u64) -> Result<String, Vec<String>> {
-    let report = evaluate(a, &probe_system_state(), now_unix);
+    execute_with_probe(a, now_unix, probe_system_state)
+}
+
+fn execute_with_probe(
+    a: &Answers,
+    now_unix: u64,
+    mut probe: impl FnMut() -> SystemState,
+) -> Result<String, Vec<String>> {
+    let report = evaluate_with_probe(a, Some(now_unix), &mut probe);
     if !report.ready() {
         return Err(report.blockers);
     }
@@ -1003,8 +1062,9 @@ pub fn execute_rehearsal(a: &Answers, now_unix: u64) -> Result<String, Vec<Strin
         ImageKind::Qcow2 => None,
     };
     // Re-probe immediately before writing: a mount, loop attach, or
-    // file swap since the gate must refuse, not proceed.
-    let reprobe = evaluate(a, &probe_system_state(), now_unix);
+    // file swap since the gate must refuse, not proceed. The backup was
+    // verified against the original image identity, which must still match.
+    let reprobe = evaluate_with_probe(a, None, probe);
     if !reprobe.ready() {
         return Err(reprobe.blockers);
     }
@@ -1212,7 +1272,7 @@ mod tests {
         SystemState {
             mounts: vec![("/dev/sda2".into(), "/".into())],
             loop_backings: vec![],
-            bind_roots: vec!["/".into()],
+            mounted_files: vec![],
             open_holders: vec![],
             uid: Some(std::fs::metadata(image).unwrap().uid()),
             probe_complete: true,
@@ -1331,8 +1391,17 @@ mod tests {
         );
 
         let mut sys = sys_for(&image);
-        sys.bind_roots.push(image.to_string_lossy().into_owned());
-        let report = evaluate(&a, &sys, NOW);
+        let alias = dir.join("alias with spaces.img");
+        std::fs::hard_link(&image, &alias).unwrap();
+        let escaped_alias = alias.to_str().unwrap().replace(' ', "\\040");
+        sys.mounted_files = mounted_files(&format!(
+            "42 24 8:2 /vm.img {escaped_alias} rw - ext4 /dev/sda2 rw"
+        ))
+        .unwrap();
+        std::fs::remove_file(alias).unwrap();
+        // Creating and removing the fixture's hard link changes ctime.
+        let report = pinned(&mut a, &sys);
+        assert_eq!(report.blockers.len(), 1, "{:?}", report.blockers);
         assert!(
             report.blockers.iter().any(|b| b.contains("bind-mounted")),
             "{:?}",
@@ -1340,8 +1409,9 @@ mod tests {
         );
 
         let mut sys = sys_for(&image);
+        let metadata = std::fs::metadata(&image).unwrap();
         sys.open_holders
-            .push(format!("pid 4242: {}", image.to_string_lossy()));
+            .push(((metadata.dev(), metadata.ino()), 4242));
         let report = evaluate(&a, &sys, NOW);
         assert!(
             report.blockers.iter().any(|b| b.contains("held open")),
@@ -1370,6 +1440,68 @@ mod tests {
             report.blockers
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fifo_backup_is_refused_without_waiting_for_a_writer() {
+        let dir = temp_dir("fifo");
+        let image = make_raw(&dir, "vm.img");
+        let (backup, evidence) = make_backup(&dir);
+        let mut a = answers(&image, &backup, &evidence);
+        let sys = sys_for(&image);
+        assert!(pinned(&mut a, &sys).ready());
+
+        let fifo = dir.join("backup.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        a.backup_location = Some(fifo.to_str().unwrap().into());
+
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(evaluate(&a, &sys, NOW));
+        });
+        let report = receive.recv_timeout(std::time::Duration::from_secs(5));
+        std::fs::remove_dir_all(dir).unwrap();
+        let report = report.expect("the FIFO open must not block");
+        assert!(report
+            .blockers
+            .iter()
+            .any(|b| b.contains("is not a regular file")));
+    }
+
+    #[test]
+    fn rehearsal_probes_after_backup_hash_and_refuses_a_new_holder() {
+        let dir = temp_dir("late-holder");
+        let image = make_raw(&dir, "vm.img");
+        let (backup, evidence) = make_backup(&dir);
+        let mut a = answers(&image, &backup, &evidence);
+        assert!(pinned(&mut a, &sys_for(&image)).ready());
+        let mut snapshots = 0;
+
+        let blockers = execute_with_probe(&a, NOW, || {
+            snapshots += 1;
+            let mut sys = sys_for(&image);
+            if snapshots == 1 {
+                // Verification must already have finished by the first probe.
+                std::fs::remove_file(&backup).unwrap();
+            } else {
+                let metadata = std::fs::metadata(&image).unwrap();
+                sys.open_holders
+                    .push(((metadata.dev(), metadata.ino()), 4242));
+            }
+            sys
+        })
+        .unwrap_err();
+        assert_eq!(snapshots, 2);
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert!(blockers[0].contains("held open"));
+        let mut header = [0; 512];
+        File::open(&image).unwrap().read_exact(&mut header).unwrap();
+        assert_eq!(header, [0; 512]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

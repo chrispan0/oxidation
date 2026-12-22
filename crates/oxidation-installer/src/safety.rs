@@ -28,6 +28,10 @@
 //! (re-probe immediately before the first write, device locking,
 //! TOCTOU handling).
 
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use crate::Answers;
 
 pub const MIB: u64 = 1024 * 1024;
@@ -424,49 +428,19 @@ pub fn evaluate(a: &Answers, id: &DiskIdentity) -> SafetyReport {
     }
 
     // 4. Backup / rollback plan.
-    if !a.backup_verified {
-        block(
-            "safety.backup_verified is not true; verify a backup of anything on \
-             the target disk before a destructive install"
-                .into(),
-        );
+    for blocker in static_backup_blockers(a) {
+        block(blocker);
     }
-    match &a.backup_location {
-        None => block(
-            "safety.backup_location is missing; record where the verified backup lives".into(),
-        ),
-        Some(loc) if loc.trim().is_empty() => {
-            block("safety.backup_location is empty".into());
-        }
-        Some(loc)
-            if {
-                // file:// URIs name local paths; check them as paths so
-                // file:///dev/<target> cannot bypass the on-disk refusal.
-                let path = local_backup_path(loc);
-                is_on_disk(path, &id.device) || under_target_mount(path, id)
-            } =>
-        {
+    if let Some(loc) = &a.backup_location {
+        // Check file:// URIs as local paths too.
+        let path = local_backup_path(loc);
+        if is_on_disk(path, &id.device) || under_target_mount(path, id) {
             block(format!(
                 "safety.backup_location {loc:?} is on the target disk {}; \
-             a backup the wipe would erase is not a backup",
+                 a backup the wipe would erase is not a backup",
                 id.device
-            ))
+            ));
         }
-        Some(loc) if !loc.starts_with('/') && !loc.contains("://") => block(format!(
-            "safety.backup_location {loc:?}: expected an absolute path or a URI"
-        )),
-        _ => {}
-    }
-    match &a.rollback_plan {
-        None => block(
-            "safety.rollback_plan is missing; record how to get back \
-             (rescue media, previous disk image, reinstall path)"
-                .into(),
-        ),
-        Some(plan) if plan.trim().len() < 10 => block(
-            "safety.rollback_plan is too short to be a plan; describe the rollback path".into(),
-        ),
-        _ => {}
     }
 
     // 5. Partition plan against the probed size.
@@ -479,6 +453,41 @@ pub fn evaluate(a: &Answers, id: &DiskIdentity) -> SafetyReport {
         }
     }
     r
+}
+
+pub(crate) fn static_backup_blockers(a: &Answers) -> Vec<String> {
+    let mut blockers = Vec::new();
+    if !a.backup_verified {
+        blockers.push(
+            "safety.backup_verified is not true; verify a backup of anything on \
+             the target disk before a destructive install"
+                .into(),
+        );
+    }
+    match &a.backup_location {
+        None => blockers.push(
+            "safety.backup_location is missing; record where the verified backup lives".into(),
+        ),
+        Some(loc) if loc.trim().is_empty() => {
+            blockers.push("safety.backup_location is empty".into());
+        }
+        Some(loc) if !loc.starts_with('/') && !loc.contains("://") => blockers.push(format!(
+            "safety.backup_location {loc:?}: expected an absolute path or a URI"
+        )),
+        _ => {}
+    }
+    match &a.rollback_plan {
+        None => blockers.push(
+            "safety.rollback_plan is missing; record how to get back \
+             (rescue media, previous disk image, reinstall path)"
+                .into(),
+        ),
+        Some(plan) if plan.trim().len() < 10 => blockers.push(
+            "safety.rollback_plan is too short to be a plan; describe the rollback path".into(),
+        ),
+        _ => {}
+    }
+    blockers
 }
 
 /// True when a backup location path names the target disk or one of
@@ -508,64 +517,98 @@ fn under_target_mount(location: &str, id: &DiskIdentity) -> bool {
     })
 }
 
-/// Parent whole-disk device for a partition device path:
-/// `/dev/sda2` -> `/dev/sda`, `/dev/nvme0n1p2` -> `/dev/nvme0n1`,
-/// `/dev/mmcblk0p1` -> `/dev/mmcblk0`. Anything unrecognised (mapper,
-/// LVM, md) is returned unchanged; `probe_disk` additionally resolves
-/// device-mapper slaves.
-pub fn parent_disk(dev: &str) -> String {
-    let Some(base) = dev.strip_prefix("/dev/") else {
-        return dev.to_string();
-    };
-    if base.starts_with("nvme") || base.starts_with("mmcblk") {
-        if let Some((head, tail)) = base.rsplit_once('p') {
-            if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
-                return format!("/dev/{head}");
-            }
-        }
-        return dev.to_string();
-    }
-    if base.contains('/') {
-        return dev.to_string();
-    }
-    let trimmed = base.trim_end_matches(|c: char| c.is_ascii_digit());
-    if trimmed.is_empty() || trimmed == base {
-        dev.to_string()
-    } else {
-        format!("/dev/{trimmed}")
-    }
+pub(crate) fn unescape_mount(field: &str) -> String {
+    field
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
 }
 
-fn read_trim(path: &str) -> Option<String> {
+fn read_trim(path: &Path) -> Option<String> {
     std::fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-/// Underlying whole disks for a mounted source, resolving one level of
-/// device-mapper (`/dev/mapper/...` -> `dm-N` -> slaves). Best effort:
-/// unresolvable sources yield just their parent-disk guess.
-fn source_disks(source: &str) -> Vec<String> {
-    let mut out = vec![parent_disk(source)];
-    if let Ok(real) = std::fs::canonicalize(source) {
-        if let Some(name) = real.file_name().and_then(|n| n.to_str()) {
-            if name.starts_with("dm-") {
-                if let Ok(rd) = std::fs::read_dir(format!("/sys/block/{name}/slaves")) {
-                    for e in rd.flatten() {
-                        let slave = format!("/dev/{}", e.file_name().to_string_lossy());
-                        out.push(parent_disk(&slave));
-                    }
-                }
-            }
+/// Walk the canonical sysfs graph. A partition depends on its whole
+/// disk, and a stacked device depends on every entry in its slaves directory.
+fn depends_on(
+    node: &Path,
+    target: &Path,
+    visiting: &mut HashSet<PathBuf>,
+    visited: &mut HashSet<PathBuf>,
+) -> std::io::Result<bool> {
+    let node = fs::canonicalize(node)?;
+    if visited.contains(&node) {
+        return Ok(false);
+    }
+    if !visiting.insert(node.clone()) {
+        return Err(std::io::Error::other(format!(
+            "cycle in block dependencies at {}",
+            node.display()
+        )));
+    }
+    let mut found = node == target;
+    if node.join("partition").try_exists()? {
+        let parent = node.parent().ok_or_else(|| {
+            std::io::Error::other(format!("no parent disk for {}", node.display()))
+        })?;
+        found |= depends_on(parent, target, visiting, visited)?;
+    } else {
+        let mut has_slaves = false;
+        for slave in fs::read_dir(node.join("slaves"))? {
+            has_slaves = true;
+            found |= depends_on(&slave?.path(), target, visiting, visited)?;
+        }
+        if !has_slaves && (node.join("dm").try_exists()? || node.join("md").try_exists()?) {
+            return Err(std::io::Error::other(format!(
+                "stacked device {} has no resolvable slaves",
+                node.display()
+            )));
         }
     }
-    out
+    visiting.remove(&node);
+    // Cache only negative results so shared dependencies still match.
+    if !found {
+        visited.insert(node);
+    }
+    Ok(found)
+}
+
+fn source_uses_disk(source: &Path, target: &Path, block_class: &Path) -> Result<bool, String> {
+    let resolve = || {
+        let device = fs::canonicalize(source)?;
+        let name = device
+            .file_name()
+            .ok_or_else(|| std::io::Error::other("block device has no name"))?;
+        depends_on(
+            &block_class.join(name),
+            target,
+            &mut HashSet::new(),
+            &mut HashSet::new(),
+        )
+    };
+    resolve().map_err(|error| {
+        format!(
+            "cannot resolve block dependencies for {}: {error}",
+            source.display()
+        )
+    })
+}
+
+fn read_usage_table(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
 }
 
 /// Read-only probe of one whole disk from sysfs/proc. Never opens the
 /// device itself, so it needs no privileges and cannot disturb it.
 pub fn probe_disk(device: &str) -> Result<DiskIdentity, String> {
+    probe_disk_at(device, Path::new("/"))
+}
+
+fn probe_disk_at(device: &str, root: &Path) -> Result<DiskIdentity, String> {
     let base = device
         .strip_prefix("/dev/")
         .filter(|b| !b.is_empty() && !b.contains('/'))
@@ -578,24 +621,24 @@ pub fn probe_disk(device: &str) -> Result<DiskIdentity, String> {
             "{device}: virtual device; a destructive install target must be a physical whole disk"
         ));
     }
-    let sys = format!("/sys/block/{base}");
-    if !std::path::Path::new(&sys).exists() {
+    let sys = root.join("sys/block").join(base);
+    if !sys.exists() {
         return Err(format!(
             "{device}: not present under /sys/block (absent, or a partition)"
         ));
     }
-    let logical_block_size: u64 = read_trim(&format!("{sys}/queue/logical_block_size"))
+    let logical_block_size: u64 = read_trim(&sys.join("queue/logical_block_size"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let sectors: u64 = read_trim(&format!("{sys}/size"))
+    let sectors: u64 = read_trim(&sys.join("size"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let serial = read_trim(&format!("{sys}/device/serial"))
-        .or_else(|| read_trim(&format!("{sys}/wwid")))
-        .or_else(|| read_trim(&format!("{sys}/device/wwid")))
+    let serial = read_trim(&sys.join("device/serial"))
+        .or_else(|| read_trim(&sys.join("wwid")))
+        .or_else(|| read_trim(&sys.join("device/wwid")))
         .filter(|s| s != "0");
-    let model = read_trim(&format!("{sys}/device/model"));
-    let removable = read_trim(&format!("{sys}/removable")).as_deref() == Some("1");
+    let model = read_trim(&sys.join("device/model"));
+    let removable = read_trim(&sys.join("removable")).as_deref() == Some("1");
     let existing_partitions = std::fs::read_dir(&sys)
         .map(|rd| {
             rd.flatten()
@@ -604,41 +647,46 @@ pub fn probe_disk(device: &str) -> Result<DiskIdentity, String> {
         })
         .unwrap_or(0);
 
+    let mounts = read_usage_table(&root.join("proc/mounts"))?;
+    let swaps = read_usage_table(&root.join("proc/swaps"))?;
+    let target = fs::canonicalize(&sys)
+        .map_err(|error| format!("cannot resolve {}: {error}", sys.display()))?;
+    let block_class = root.join("sys/class/block");
+    let source_on_target = |source: &str| {
+        let device = root.join(unescape_mount(source).trim_start_matches('/'));
+        source_uses_disk(&device, &target, &block_class)
+    };
+
     let mut hosts_running_root = false;
     let mut hosts_live_media = false;
     let mut mounted = Vec::new();
-    if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
-        for line in mounts.lines() {
-            let mut fields = line.split_whitespace();
-            let (Some(source), Some(mountpoint)) = (fields.next(), fields.next()) else {
-                continue;
-            };
-            if !source.starts_with("/dev/") {
-                continue;
-            }
-            if source_disks(source).iter().any(|d| d == device) {
-                if mountpoint == "/" {
-                    hosts_running_root = true;
-                }
-                if mountpoint == "/run/initramfs/live"
-                    || mountpoint == "/live"
-                    || mountpoint.starts_with("/run/live")
-                {
-                    hosts_live_media = true;
-                }
-                mounted.push(format!("{source} on {mountpoint}"));
-            }
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(mountpoint)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if !source.starts_with("/dev/") || !source_on_target(source)? {
+            continue;
+        }
+        if mountpoint == "/" {
+            hosts_running_root = true;
+        }
+        if mountpoint == "/run/initramfs/live"
+            || mountpoint == "/live"
+            || mountpoint.starts_with("/run/live")
+        {
+            hosts_live_media = true;
+        }
+        mounted.push(format!("{source} on {mountpoint}"));
+    }
+
+    let mut active_swap = false;
+    for line in swaps.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        if let (Some(source), Some("partition")) = (fields.next(), fields.next()) {
+            active_swap |= source_on_target(source)?;
         }
     }
-    let active_swap = std::fs::read_to_string("/proc/swaps")
-        .map(|swaps| {
-            swaps.lines().skip(1).any(|line| {
-                line.split_whitespace()
-                    .next()
-                    .is_some_and(|src| source_disks(src).iter().any(|d| d == device))
-            })
-        })
-        .unwrap_or(false);
 
     Ok(DiskIdentity {
         device: device.to_string(),
@@ -692,6 +740,92 @@ mod tests {
             active_swap: false,
             existing_partitions: 0,
         }
+    }
+
+    fn probe_fixture(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ox-safety-{tag}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn nested_block_dependencies_reach_the_partition_parent_and_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let root = probe_fixture("stack");
+        let block_class = root.join("sys/class/block");
+        let disk = root.join("devices/sda");
+        let partition = disk.join("sda2");
+        let outer = root.join("devices/dm-0");
+        let inner = root.join("devices/dm-1");
+        for dir in [
+            block_class.clone(),
+            disk.join("slaves"),
+            partition.clone(),
+            outer.join("slaves"),
+            inner.join("slaves"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(partition.join("partition"), "2").unwrap();
+        symlink(&outer, block_class.join("dm-0")).unwrap();
+        symlink(&inner, block_class.join("dm-1")).unwrap();
+        symlink(&inner, outer.join("slaves/dm-1")).unwrap();
+        symlink(&partition, inner.join("slaves/sda2")).unwrap();
+        let devices = root.join("dev");
+        fs::create_dir(&devices).unwrap();
+        fs::write(devices.join("dm-0"), "").unwrap();
+        fs::write(devices.join("dm-1"), "").unwrap();
+        let mapper_alias = devices.join("mapper-alias");
+        symlink(devices.join("dm-0"), &mapper_alias).unwrap();
+
+        fs::create_dir(root.join("sys/block")).unwrap();
+        symlink(&disk, root.join("sys/block/sda")).unwrap();
+        fs::create_dir(root.join("proc")).unwrap();
+        fs::write(
+            root.join("proc/mounts"),
+            "/dev/mapper-alias / ext4 rw 0 0\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("proc/swaps"),
+            "Filename Type Size Used Priority\n/dev/dm-1 partition 1024 0 -2\n",
+        )
+        .unwrap();
+
+        let probe = || probe_disk_at("/dev/sda", &root);
+        let identity = probe().unwrap();
+        assert!(identity.hosts_running_root);
+        assert_eq!(identity.mounted, ["/dev/mapper-alias on /"]);
+        assert!(identity.active_swap);
+
+        symlink(&outer, inner.join("slaves/dm-0")).unwrap();
+        assert!(probe().unwrap_err().contains("cycle"));
+        fs::remove_file(inner.join("slaves/dm-0")).unwrap();
+        symlink(root.join("absent"), inner.join("slaves/missing")).unwrap();
+        assert!(probe().unwrap_err().contains("cannot resolve"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn disk_probe_requires_both_mount_and_swap_tables() {
+        let root = probe_fixture("usage");
+        fs::create_dir_all(root.join("sys/block/sda")).unwrap();
+        fs::create_dir(root.join("proc")).unwrap();
+
+        let probe = || probe_disk_at("/dev/sda", &root);
+        assert!(probe().unwrap_err().contains("proc/mounts"));
+        fs::write(root.join("proc/mounts"), "tmpfs / tmpfs rw 0 0\n").unwrap();
+        assert!(probe().unwrap_err().contains("proc/swaps"));
+        fs::write(
+            root.join("proc/swaps"),
+            "Filename Type Size Used Priority\n",
+        )
+        .unwrap();
+        let identity = probe().unwrap();
+        assert!(identity.mounted.is_empty());
+        assert!(!identity.active_swap);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -848,16 +982,6 @@ mod tests {
         plan[2].size_mib += 448;
         let errs = validate_partition_plan(&plan, 64 * 1024 * MIB);
         assert!(errs.iter().any(|e| e.contains("efi")), "{errs:?}");
-    }
-
-    #[test]
-    fn parent_disk_names() {
-        assert_eq!(parent_disk("/dev/sda2"), "/dev/sda");
-        assert_eq!(parent_disk("/dev/vda"), "/dev/vda");
-        assert_eq!(parent_disk("/dev/nvme0n1p2"), "/dev/nvme0n1");
-        assert_eq!(parent_disk("/dev/nvme0n1"), "/dev/nvme0n1");
-        assert_eq!(parent_disk("/dev/mmcblk0p1"), "/dev/mmcblk0");
-        assert_eq!(parent_disk("/dev/mapper/vg-root"), "/dev/mapper/vg-root");
     }
 
     #[test]

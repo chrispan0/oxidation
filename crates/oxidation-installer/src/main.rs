@@ -1947,6 +1947,17 @@ fn validate_json(path: &str) -> (String, u8) {
 }
 
 fn run(args: &[String]) -> (String, u8) {
+    run_with_interactive(args, std::io::stdin().is_terminal(), || {
+        let stdin = std::io::stdin();
+        interactive(&mut stdin.lock(), &mut std::io::stdout())
+    })
+}
+
+fn run_with_interactive(
+    args: &[String],
+    stdin_is_terminal: bool,
+    collect_answers: impl FnOnce() -> Answers,
+) -> (String, u8) {
     let has = |f: &str| args.iter().any(|a| a == f);
     let output_requested = matches!(args, [mode, flag, path]
         if matches!(mode.as_str(), "--tui" | "--interactive")
@@ -2032,11 +2043,8 @@ fn run(args: &[String]) -> (String, u8) {
     if !valid_plan_args {
         return (USAGE.into(), 2);
     }
-    let answers: Answers = if has("--interactive") {
-        let stdin = std::io::stdin();
-        let mut lock = stdin.lock();
-        let mut out = std::io::stdout();
-        let a = interactive(&mut lock, &mut out);
+    let answers: Answers = if has("--interactive") || (args.is_empty() && stdin_is_terminal) {
+        let a = collect_answers();
         if let Some(path) = opt("--output") {
             if let Err(error) = write_answer_file(&path, &a) {
                 return error;
@@ -2077,11 +2085,6 @@ fn run(args: &[String]) -> (String, u8) {
             }
             Err(e) => return (format!("error: built-in example is invalid: {e}"), 1),
         }
-    } else if std::io::stdin().is_terminal() {
-        let stdin = std::io::stdin();
-        let mut lock = stdin.lock();
-        let mut out = std::io::stdout();
-        interactive(&mut lock, &mut out)
     } else {
         return (USAGE.into(), 0);
     };
@@ -2102,12 +2105,8 @@ fn run(args: &[String]) -> (String, u8) {
         s += "answer file valid";
         return (s, 0);
     }
-    if has("--dry-run") || has("--interactive") || opt("--answer-file").is_some() {
-        // Default with an answer file is the dry-run plan: never destructive.
-        s += &plan(&answers);
-        return (s.trim_end().into(), 0);
-    }
-    (s, 0)
+    s += &plan(&answers);
+    (s.trim_end().into(), 0)
 }
 
 fn main() -> ExitCode {
@@ -2130,6 +2129,19 @@ mod tests {
     /// EXAMPLE with a real-shaped key: the shipped placeholder never validates.
     fn real_example() -> String {
         EXAMPLE.replace("AAAA...REPLACE-ME", crate::rules::fixtures::ED25519_BLOB)
+    }
+
+    #[test]
+    fn default_tty_interaction_renders_the_plan() {
+        let answers = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
+        let expected = plan(&answers);
+        let (out, code) = run_with_interactive(&[], true, || answers);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.ends_with(expected.trim_end()), "{out}");
+        assert_eq!(
+            run_with_interactive(&[], false, || unreachable!()),
+            (USAGE.into(), 0)
+        );
     }
 
     #[test]

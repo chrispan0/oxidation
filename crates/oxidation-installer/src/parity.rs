@@ -266,6 +266,31 @@ fn placeholder_key_is_rejected_everywhere_except_the_explicit_example() {
 }
 
 #[test]
+fn preflight_requires_backup_location_and_substantive_rollback_plan() {
+    let mut a = valid();
+    a.disk_serial = Some("WD-12345678".into());
+    a.disk_size_bytes = Some(64 * 1024 * crate::safety::MIB);
+    a.wipe_phrase = Some("WIPE /dev/vda SERIAL WD-12345678".into());
+    a.backup_verified = true;
+    a.rollback_plan = Some("  restore  ".into());
+    let (report, code) = preflight::render(&preflight::run(&a));
+    assert_eq!(code, 2, "{report}");
+    assert!(
+        report.contains("safety.backup_location is missing"),
+        "{report}"
+    );
+    assert!(
+        report.contains("safety.rollback_plan is too short"),
+        "{report}"
+    );
+
+    a.backup_location = Some("/media/backup/vda.img".into());
+    a.rollback_plan = Some("restore the disk image from rescue media".into());
+    let (report, code) = preflight::render(&preflight::run(&a));
+    assert_eq!(code, 0, "{report}");
+}
+
+#[test]
 fn preflight_is_deterministic_and_skips_after_invalid_config() {
     let mut a = valid();
     a.hostname = "bad host".into();
