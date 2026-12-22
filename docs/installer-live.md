@@ -111,3 +111,41 @@ sudo. The live GUI's kernel append scope still requires separate evidence.
 `tests/iso-manifest-guards.sh` uses fake Podman and a text fixture to
 check artifact finalization. A failed checksum read, ISO size lookup,
 or build timestamp lookup keeps `BUILD-INCOMPLETE.txt` in place.
+
+## Rootless proof ISO (non-sudo, not bootc-image-builder)
+
+`bootc-image-builder` refuses rootless Podman, so the BIB ISO needs
+sudo locally or the dispatch-only CI ISO proof workflow. For local
+install/boot evidence without sudo, `scripts/build-iso-rootless-proof.sh`
+remasters a checksum-pinned AlmaLinux boot ISO with xorriso, embedding
+the Oxidation image as an OCI layout at `/container` plus an unattended
+Kickstart (`ostreecontainer --transport=oci`, key-only `oxidation`
+user, `poweroff`):
+
+```sh
+scripts/build-iso-rootless-proof.sh --ssh-pubkey-file ~/.ssh/id_ed25519.pub
+scripts/live-gui-iso-check.sh output/rootless-proof/oxidation-proof.iso
+scripts/iso-install-test.sh --key ~/.ssh/id_ed25519 \
+  output/rootless-proof/oxidation-proof.iso
+```
+
+This is a proof ISO, not a BIB ISO: no `/.treeinfo`, AlmaLinux
+Anaconda installer environment, manifest `mode=rootless-proof-not-bib`
+and `boot_tested=no`. It proves install and first boot of the embedded
+image; it does not prove the BIB ISO or Secure Boot.
+
+## Live GUI gate: kernel append is not enough
+
+`scripts/live-gui-iso-check.sh <iso>` checks both legs: the ISO boot
+entry carries `oxidation.live=1` + `systemd.wants=...`, and
+Anaconda's `/images/install.img` contains the GUI unit and
+`/usr/libexec/oxidation-installer`. On 2026-12-22 a rootless proof ISO
+built with `--live-gui-args` passed the append leg and failed the
+install.img leg: the Anaconda environment is not the payload root
+filesystem and contains no Oxidation unit or binary. A kernel append
+alone therefore cannot start the GUI in the ISO boot environment,
+whether it comes from BIB `[customizations.kernel]` or a hand-edited
+grub entry. Lifting the `--live-gui` real-build refusal needs a live
+rootfs ISO (GUI in the live squashfs) or GUI injection into
+install.img, then a boot test showing the GUI answering on loopback.
+Until then real `--live-gui` BIB builds stay refused.
