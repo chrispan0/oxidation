@@ -179,3 +179,17 @@ at all, even where that leaves parity incomplete for longer
 Until phases 1-4 land, Oxidation is not for production, and the
 README says so. Support expectations are in
 [SUPPORT.md](../SUPPORT.md).
+
+## Rootless qcow2 boot proof (2026-12-22)
+
+`scripts/build-qcow2-rootless.sh` proves qcow2 boot without sudo.
+bootc-image-builder and `bootc install` both refuse rootless Podman
+(verified 2026-12-22), so this route unattended-installs the rootless
+proof ISO onto a fresh qcow2 in QEMU, then boot-tests that qcow2
+standalone. Evidence 2026-12-22: install 135s, key-only SSH as
+oxidation, systemd PID 1 running, SELinux Enforcing, standalone boot
+check SSH banner, qemu-img check clean, disk 2,320,039,936 bytes
+sha256 394e20b0a460ca498923c6d00a0d5291aa86c91d6159be0d6e68fdda746a6437.
+Honest limit: installer-produced qcow2, mode=rootless-iso-install-not-bib;
+the BIB qcow2 artifact still needs rootful podman (sudo locally or CI).
+Throwaway SSH key embedded: test artifact, do not publish.
