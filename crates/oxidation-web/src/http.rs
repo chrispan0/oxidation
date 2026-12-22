@@ -548,14 +548,25 @@ fn parse_head(head: &[u8]) -> io::Result<RequestHead> {
     })
 }
 
-fn write_response(mut stream: TcpStream, response: Response, head_only: bool, timeout: Duration) {
+fn write_response(
+    mut stream: TcpStream,
+    response: Response,
+    head_only: bool,
+    timeout: Duration,
+    hsts: bool,
+) {
     if stream.set_write_timeout(Some(timeout)).is_err() {
         return;
     }
-    let _ = write_message(&mut stream, &response, head_only);
+    let _ = write_message(&mut stream, &response, head_only, hsts);
 }
 
-fn write_message(mut writer: impl Write, response: &Response, head_only: bool) -> io::Result<()> {
+fn write_message(
+    mut writer: impl Write,
+    response: &Response,
+    head_only: bool,
+    hsts: bool,
+) -> io::Result<()> {
     let allow = response
         .allow
         .map_or_else(String::new, |value| format!("Allow: {value}\r\n"));
@@ -568,15 +579,23 @@ fn write_message(mut writer: impl Write, response: &Response, head_only: bool) -
         .set_cookie
         .as_ref()
         .map_or_else(String::new, |value| format!("Set-Cookie: {value}\r\n"));
+    let hsts = if hsts {
+        "Strict-Transport-Security: max-age=31536000\r\n"
+    } else {
+        ""
+    };
     let retry = response
         .retry_after
         .map_or_else(String::new, |secs| format!("Retry-After: {secs}\r\n"));
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+         X-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
+         Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n\
          Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; \
          script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\
-         {allow}{challenge}{retry}{cookie}Connection: close\r\n\r\n",
+         {hsts}{allow}{challenge}{retry}{cookie}Connection: close\r\n\r\n",
         response.code, response.reason(), response.content_type, response.body.len()
     );
     writer.write_all(head.as_bytes())?;
@@ -1111,6 +1130,7 @@ fn handle(stream: TcpStream, probes: &SystemProbes, config: &ServeConfig) {
                 Response::error(code, "invalid or oversized request"),
                 false,
                 SOCKET_TIMEOUT,
+                config.cookie_secure,
             );
             return;
         }
@@ -1121,7 +1141,13 @@ fn handle(stream: TcpStream, probes: &SystemProbes, config: &ServeConfig) {
     if auth_failed {
         std::thread::sleep(AUTH_FAILURE_DELAY);
     }
-    write_response(stream, response, head_only, SOCKET_TIMEOUT);
+    write_response(
+        stream,
+        response,
+        head_only,
+        SOCKET_TIMEOUT,
+        config.cookie_secure,
+    );
 }
 
 struct Connection(Arc<AtomicUsize>);
@@ -1193,6 +1219,7 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
                         Response::error(503, "connection limit reached"),
                         false,
                         Duration::from_millis(100),
+                        config.cookie_secure,
                     );
                     continue;
                 }
@@ -1556,10 +1583,91 @@ mod tests {
     }
 
     #[test]
+    fn hardening_headers_on_every_status_and_hsts_only_when_secure() {
+        let probes = Fake::default();
+        let token = Token::new(TOKEN).unwrap();
+        let config = ServeConfig {
+            token: Some(token),
+            ..ServeConfig::default()
+        };
+        let bearer = format!("Bearer {TOKEN}");
+        let bad = [("Authorization", "Bearer wrong-token-value-123456")];
+        let mut responses = vec![
+            dispatch_at(&head("GET", "/", &[]), &probes, &config, 1).0, // 401 login page
+            dispatch_at(
+                &head("GET", "/api/status", &[("Authorization", &bearer)]),
+                &probes,
+                &config,
+                1,
+            )
+            .0, // 200
+            dispatch_at(
+                &head("POST", "/api/status", &[("Authorization", &bearer)]),
+                &probes,
+                &config,
+                1,
+            )
+            .0, // 405
+            dispatch_at(
+                &head("GET", "/nope", &[("Authorization", &bearer)]),
+                &probes,
+                &config,
+                1,
+            )
+            .0, // 404
+        ];
+        for _ in 0..crate::throttle::MAX_FAILURES {
+            dispatch_at(
+                &peer_head("GET", "/api/status", &bad, "192.0.2.50"),
+                &probes,
+                &config,
+                1,
+            );
+        }
+        responses.push(
+            dispatch_at(
+                &peer_head("GET", "/api/status", &bad, "192.0.2.50"),
+                &probes,
+                &config,
+                2,
+            )
+            .0, // 429
+        );
+        let codes: Vec<u16> = responses.iter().map(|r| r.code).collect();
+        assert_eq!(codes, [401, 200, 405, 404, 429]);
+        for response in &responses {
+            let mut wire = Vec::new();
+            write_message(&mut wire, response, false, false).unwrap();
+            let wire = String::from_utf8(wire).unwrap();
+            for header in [
+                "Cache-Control: no-store\r\n",
+                "X-Content-Type-Options: nosniff\r\n",
+                "Referrer-Policy: no-referrer\r\n",
+                "X-Frame-Options: DENY\r\n",
+                "Cross-Origin-Opener-Policy: same-origin\r\n",
+                "Cross-Origin-Resource-Policy: same-origin\r\n",
+                "Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n",
+                "frame-ancestors 'none'",
+            ] {
+                assert!(wire.contains(header), "{} missing {header:?}", response.code);
+            }
+            assert!(
+                !wire.contains("Strict-Transport-Security"),
+                "plain HTTP: no HSTS"
+            );
+            assert!(!wire.to_ascii_lowercase().contains("gradient"));
+            let mut secure = Vec::new();
+            write_message(&mut secure, response, false, true).unwrap();
+            let secure = String::from_utf8(secure).unwrap();
+            assert!(secure.contains("Strict-Transport-Security: max-age=31536000\r\n"));
+        }
+    }
+
+    #[test]
     fn response_headers_and_head_body_on_wire() {
         let probes = Fake::default();
         let mut wire = Vec::new();
-        write_message(&mut wire, &route("POST", "/missing", &probes), false).unwrap();
+        write_message(&mut wire, &route("POST", "/missing", &probes), false, false).unwrap();
         let wire = String::from_utf8(wire).unwrap();
         assert!(wire.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
         assert!(wire.contains("Allow: GET, HEAD\r\n"));
@@ -1574,7 +1682,7 @@ mod tests {
             .contains(MUTATIONS_NOTE));
 
         let mut wire = Vec::new();
-        write_message(&mut wire, &route("HEAD", "/healthz", &probes), true).unwrap();
+        write_message(&mut wire, &route("HEAD", "/healthz", &probes), true, false).unwrap();
         let wire = String::from_utf8(wire).unwrap();
         assert!(wire.contains("Content-Length: 3\r\n"));
         assert!(wire.ends_with("\r\n\r\n"));
@@ -1916,7 +2024,7 @@ mod tests {
             assert!(response.set_cookie.is_none());
             assert!(!response.body.contains(TOKEN));
             let mut wire = Vec::new();
-            write_message(&mut wire, &response, false).unwrap();
+            write_message(&mut wire, &response, false, false).unwrap();
             let wire = String::from_utf8(wire).unwrap();
             assert!(wire.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
             assert!(wire.contains("Retry-After: 299\r\n"));
@@ -2341,7 +2449,7 @@ mod tests {
     fn unauthorized_wire_has_challenge_and_no_token() {
         let response = unauthorized(false);
         let mut wire = Vec::new();
-        write_message(&mut wire, &response, false).unwrap();
+        write_message(&mut wire, &response, false, false).unwrap();
         let wire = String::from_utf8(wire).unwrap();
         assert!(wire.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
         assert!(wire.contains("WWW-Authenticate: Bearer\r\n"));
