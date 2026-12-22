@@ -313,3 +313,106 @@ fn date_output_parsing() {
         assert!(parse_date_output(bad).is_err(), "should reject {bad:?}");
     }
 }
+
+fn defer_config(path: &Path) -> Config {
+    Config::parse(&format!(
+        "auto_reboot=true\ndefer_until_file={}\n",
+        path.display()
+    ))
+    .unwrap()
+}
+
+fn defer_file(name: &str, body: Option<&str>) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("oxupd-lib-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    if let Some(body) = body {
+        std::fs::write(&path, body).unwrap();
+    }
+    path
+}
+
+#[test]
+fn deferral_file_fails_closed_unless_missing() {
+    let missing = defer_file("missing", None);
+    assert_eq!(defer_config(&missing).deferral(), Deferral::None);
+    assert_eq!(Config::default().deferral(), Deferral::None);
+
+    let good = defer_file("good", Some("1700003600\n"));
+    assert_eq!(
+        defer_config(&good).deferral(),
+        Deferral::Until(1_700_003_600)
+    );
+
+    for (name, body) in [("garbage", "tomorrow\n"), ("empty", ""), ("blank", " \n")] {
+        let path = defer_file(name, Some(body));
+        assert!(
+            matches!(defer_config(&path).deferral(), Deferral::Invalid(_)),
+            "{name}"
+        );
+        // Legacy lenient view is unchanged for existing callers.
+        assert_eq!(defer_config(&path).defer_until(), None, "{name}");
+        let _ = std::fs::remove_file(&path);
+    }
+    let _ = std::fs::remove_file(&good);
+}
+
+#[test]
+fn invalid_deferral_defers_the_reboot_and_never_reboots() {
+    let clock = FakeClock(reading(Weekday::Wed, 3, 0));
+    let decision = evaluate_deferral(
+        &opted_in(),
+        &clock,
+        &staged(),
+        &healthy(),
+        Deferral::Invalid("x is empty".into()),
+    );
+    match &decision {
+        Decision::Defer { reason } => assert!(reason.contains("failing closed"), "{reason}"),
+        other => panic!("expected defer, got {other:?}"),
+    }
+    let rebooter = FakeRebooter::default();
+    act(&decision, true, &rebooter).unwrap();
+    assert_eq!(rebooter.calls.get(), 0);
+    // Disabled still wins and nothing is probed.
+    assert_eq!(
+        evaluate_deferral(
+            &Config::default(),
+            &clock,
+            &FakeProbe(Err("boom".into())),
+            &healthy(),
+            Deferral::Invalid("x".into())
+        ),
+        Decision::Disabled
+    );
+}
+
+#[test]
+fn far_future_deferral_does_not_overflow() {
+    let clock = FakeClock(reading(Weekday::Wed, 3, 0));
+    assert!(matches!(
+        evaluate(&opted_in(), &clock, &staged(), &healthy(), Some(i64::MAX)),
+        Decision::Reboot { .. }
+    ));
+    assert!(matches!(
+        evaluate(&opted_in(), &clock, &staged(), &healthy(), Some(i64::MIN)),
+        Decision::Reboot { .. }
+    ));
+}
+
+#[test]
+fn probes_fail_closed_on_hung_or_failing_commands() {
+    let missing = BootcProbe {
+        program: PathBuf::from("/nonexistent/bootc"),
+    };
+    assert!(missing.staged().is_err());
+    let no_systemctl = SystemdHealth { program: None };
+    assert!(no_systemctl.check().is_err());
+    let failing = SystemdHealth {
+        program: Some(PathBuf::from("/bin/false")),
+    };
+    assert!(failing.check().is_err());
+    let rebooter = SystemctlRebooter {
+        program: PathBuf::from("/bin/false"),
+    };
+    assert!(rebooter.reboot().is_err());
+}
