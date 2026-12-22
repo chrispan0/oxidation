@@ -1306,7 +1306,13 @@ fn run(args: &[String]) -> (String, u8) {
         .collect();
     match args.first().map(String::as_str) {
         Some("status") => status(json),
-        Some("doctor") => doctor(json, false),
+        Some("doctor") => {
+            if apply || rest.iter().any(|a| a != "--strict") {
+                ("usage: oxctl doctor [--json] [--strict]".into(), 2)
+            } else {
+                doctor(json, !rest.is_empty())
+            }
+        }
         Some("update-check") => update_check(),
         Some("update") => {
             if apply {
@@ -1760,6 +1766,46 @@ mod tests {
     #[test]
     fn doctor_schema_version_is_pinned() {
         assert_eq!(DOCTOR_SCHEMA_VERSION, 2);
+    }
+
+    #[test]
+    fn doctor_rejects_unknown_args_and_accepts_strict() {
+        for extras in [
+            &["extra"][..],
+            &["--bogus"],
+            &["--apply"],
+            &["--strict", "x"],
+        ] {
+            let args: Vec<String> = ["doctor"]
+                .into_iter()
+                .chain(extras.iter().copied())
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                run(&args),
+                ("usage: oxctl doctor [--json] [--strict]".into(), 2)
+            );
+        }
+        for extras in [
+            &["--strict"][..],
+            &["--json", "--strict"],
+            &["--strict", "--json"],
+        ] {
+            let args: Vec<String> = ["doctor"]
+                .into_iter()
+                .chain(extras.iter().copied())
+                .map(str::to_string)
+                .collect();
+            assert_ne!(run(&args).1, 2, "{extras:?}");
+        }
+    }
+
+    #[test]
+    fn strict_flag_is_in_help_and_completions() {
+        let (help, _) = run(&["help".into()]);
+        assert!(help.contains("doctor [--json] [--strict]"), "{help}");
+        let (zsh, _) = run(&["completions".into(), "zsh".into()]);
+        assert!(zsh.contains("doctor) compadd -- --json --strict"), "{zsh}");
     }
 
     #[test]

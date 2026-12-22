@@ -13,7 +13,9 @@ of faking atomic-update state.
 oxctl status [--json]      host, OS (os-release), kernel, uptime, load,
                            memory, /usr read-only?, OSTree-booted?,
                            bootc summary when present
-oxctl doctor [--json]      health checks (below); exit 1 on any FAIL
+oxctl doctor [--json] [--strict]
+                           health checks (below); exit 1 on any FAIL,
+                           with --strict also on any WARN
 oxctl tui [--once]         read-only dashboard (below)
 oxctl update-check         bootc upgrade --check
 oxctl update [--apply]     check, or stage the update (root + bootc)
@@ -59,6 +61,15 @@ updates with health-check rollback are a separate, later mechanism
 
 These five checks report WARN with a reason if required data is unavailable.
 On hosts without bootc, the pending reboot check uses the marker alone.
+
+Doctor prints a one-line remediation hint under every non-PASS check
+and `--json` carries it as a per-check `hint` (string, or null for
+PASS). Hints are static advice text; oxctl never runs them. UNKNOWN
+checks never affect the exit code, even with `--strict`. Unknown
+`doctor` arguments exit 2 with a usage line. `doctor --json` has a
+top-level `schema_version` (currently 2; 1 was the unversioned
+shape). Adding fields does not bump it; removing, renaming or
+retyping a field does.
 
 `--json` on `status`/`doctor` emits one JSON object (hand-rolled
 escaping; no serde dependency) for Cockpit/agent consumption later.
