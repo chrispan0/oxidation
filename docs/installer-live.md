@@ -108,6 +108,52 @@ any screendump for boot evidence. The check leaves `boot_tested=no` and
 has yet to run on a real Oxidation ISO because the rootful build needs
 sudo. The live GUI's kernel append scope still requires separate evidence.
 
+## Prove an unattended install and first boot
+
+`scripts/iso-install-test.sh` closes the gap `iso-boot-test.sh` leaves.
+It needs no sudo and never touches a real disk. The ISO itself may come
+from a CI artifact or a sudo build, because bootc-image-builder refuses
+rootless Podman.
+
+```
+scripts/iso-install-test.sh --key ~/.ssh/oxidation-test --verify-manifest output/bootiso/install.iso
+scripts/iso-install-test.sh --dry-run --key ~/.ssh/oxidation-test   # print both QEMU commands only
+```
+
+Phase 1 boots the ISO (read-only CD-ROM, UEFI) against a new empty
+scratch disk and waits for QEMU to exit. Phase 2 boots only that disk
+and polls key-only SSH on `localhost:2223` (`OX_SSH_PORT`; Cockpit is
+forwarded on `OX_COCKPIT_PORT`, default 9091), so a VM on 2222 is not
+disturbed.
+
+Requirements on the ISO: the Kickstart must power off or reboot when the
+install finishes, because QEMU runs with `-no-reboot` and its exit is the
+finished signal. It must also authorize the public half of `--key` for
+`--user` (default `oxidation`). The key must be mode 600.
+
+Evidence printed on success: ISO sha256, install duration, SSH user,
+PID 1 is systemd, systemd state `running` (`--allow-degraded` also
+accepts `degraded`), `getenforce`, and the booted image from
+`bootc status --json`. Serial logs and any timeout screendump go to
+`--log-dir` (default `output/iso-install-test`).
+
+Exit codes: 0 all probes passed; 1 failure (including QEMU exiting in
+under `OX_ISO_INSTALL_MIN_SECONDS`, default 60, or SSH not working within
+`--boot-timeout`); 2 usage error; 3 inconclusive, the installer was still
+running at `--timeout` (slow TCG or a Kickstart that never powers off).
+Exit 3 proves nothing either way.
+
+The target must not exist or be an empty regular file, and may not alias
+the ISO, its checksum or the manifest. A `--target` you supply is always
+kept; otherwise the temp disk is deleted unless `--keep-target`.
+
+Limits: this proves that this ISO installs and boots on a scratch disk.
+It is not a Secure Boot test (OVMF without vars, so the installed disk
+must boot via the EFI/BOOT fallback), not a live-GUI check, and not bootc
+image-builder provenance. It never edits the manifest or `boot_tested`.
+Running it from CI is a separate dispatch-workflow track and is not
+wired by this script.
+
 `tests/iso-manifest-guards.sh` uses fake Podman and a text fixture to
 check artifact finalization. A failed checksum read, ISO size lookup,
 or build timestamp lookup keeps `BUILD-INCOMPLETE.txt` in place.
