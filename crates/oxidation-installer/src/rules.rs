@@ -42,7 +42,10 @@ pub(crate) fn valid_locale(v: &str) -> bool {
         })
 }
 
-pub(crate) fn valid_ssh_key(key: &str) -> bool {
+/// `example = true` additionally lets the shipped placeholder blob through;
+/// only the explicit example path (`--kickstart` alone, `--dry-run`,
+/// `--tui-frame`) may pass it. Every real surface passes `false`.
+pub(crate) fn valid_ssh_key(key: &str, example: bool) -> bool {
     if key.len() > MAX_SSH_KEY_LEN
         || key.chars().any(char::is_control)
         || key.contains(['"', '\\'])
@@ -56,7 +59,7 @@ pub(crate) fn valid_ssh_key(key: &str) -> bool {
     };
     let unpadded = blob.trim_end_matches('=');
     KEY_KINDS.contains(&kind)
-        && (blob == PLACEHOLDER_KEY_BLOB
+        && ((example && blob == PLACEHOLDER_KEY_BLOB)
             || (!unpadded.is_empty()
                 && blob.len() - unpadded.len() <= 2
                 && unpadded
@@ -108,13 +111,18 @@ pub(crate) fn valid_image_chars(image: &str) -> bool {
     token(image, "/._-:@")
 }
 
+/// A sha256 digest: exactly 64 lowercase hex digits (`sha256sum` output).
+pub(crate) fn sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A tag (`name:tag`; a registry port alone does not count) or sha256 digest.
 pub(crate) fn image_has_pin(image: &str) -> bool {
     if let Some((name, digest)) = image.split_once('@') {
-        return !name.is_empty()
-            && digest.strip_prefix("sha256:").is_some_and(|hex| {
-                !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
-            });
+        return !name.is_empty() && digest.strip_prefix("sha256:").is_some_and(sha256_hex);
     }
     image.rsplit('/').next().is_some_and(|name| {
         name.split_once(':')
@@ -148,6 +156,26 @@ mod tests {
         ] {
             assert!(!valid_timezone(bad), "{bad:?}");
         }
+        // Edge cases pinned against oxidation-firstboot's identical validators.
+        for ok in ["Etc/GMT+5", "A/B", "Etc/GMT-14"] {
+            assert!(valid_timezone(ok), "{ok}");
+        }
+        for bad in ["A", "utc", "UTC/", "/UTC", "Etc/+5", "a/b/", "Etc/GMT 5"] {
+            assert!(!valid_timezone(bad), "{bad:?}");
+        }
+        for bad in [
+            "c.utf-8",
+            "posix",
+            "C",
+            "C.UTF-8 ",
+            "en_US.utf8",
+            "eng_US.UTF-8",
+            "en_USA.UTF-8",
+            "en-US.UTF-8",
+            ".UTF-8",
+        ] {
+            assert!(!valid_locale(bad), "{bad:?}");
+        }
         for ok in ["en_US.UTF-8", "C.UTF-8", "POSIX"] {
             assert!(valid_locale(ok), "{ok}");
         }
@@ -164,8 +192,13 @@ mod tests {
 
     #[test]
     fn ssh_key_shape() {
-        assert!(valid_ssh_key("ssh-ed25519 AAAAC3Nza+/= admin@example"));
-        assert!(valid_ssh_key("ssh-ed25519 AAAA...REPLACE-ME admin@example"));
+        assert!(valid_ssh_key(
+            "ssh-ed25519 AAAAC3Nza+/= admin@example",
+            false
+        ));
+        let placeholder = "ssh-ed25519 AAAA...REPLACE-ME admin@example";
+        assert!(!valid_ssh_key(placeholder, false) && valid_ssh_key(placeholder, true));
+        assert!(is_placeholder_key(placeholder));
         for bad in [
             "ssh-ed25519",
             "ssh-dsa AAAA",
@@ -176,12 +209,12 @@ mod tests {
             "ssh-rsa AAAA\n%post",
             "ssh-rsa AAAA @@X@@",
         ] {
-            assert!(!valid_ssh_key(bad), "{bad:?}");
+            assert!(!valid_ssh_key(bad, false), "{bad:?}");
         }
-        assert!(!valid_ssh_key(&format!(
-            "ssh-rsa {}",
-            "A".repeat(MAX_SSH_KEY_LEN)
-        )));
+        assert!(!valid_ssh_key(
+            &format!("ssh-rsa {}", "A".repeat(MAX_SSH_KEY_LEN)),
+            false
+        ));
     }
 
     #[test]
@@ -225,9 +258,25 @@ mod tests {
         ] {
             assert!(!valid_disk_name(bad), "{bad:?}");
         }
-        assert!(image_has_pin("reg.example:5000/os:1") && image_has_pin("a/b@sha256:ab12"));
-        for bad in ["os", "reg.example:5000/os", "a:", "a@sha256:", "a:b:c"] {
-            assert!(!image_has_pin(bad), "{bad:?}");
+        assert!(
+            image_has_pin("reg.example:5000/os:1")
+                && image_has_pin(&format!("a/b@sha256:{}", "ab".repeat(32)))
+        );
+        let digest = |hex: &str| format!("a/b@sha256:{hex}");
+        for bad in [
+            "os".to_string(),
+            "reg.example:5000/os".into(),
+            "a:".into(),
+            "a@sha256:".into(),
+            "a:b:c".into(),
+            digest("ab12"),
+            digest(&"a".repeat(63)),
+            digest(&"a".repeat(65)),
+            digest(&"A".repeat(64)),
+            digest(&"g".repeat(64)),
+            format!("@sha256:{}", "a".repeat(64)),
+        ] {
+            assert!(!image_has_pin(&bad), "{bad:?}");
         }
         assert!(valid_image_chars("ghcr.io/x/y:1") && !valid_image_chars("a b:1"));
     }

@@ -26,6 +26,13 @@ Not at parity: the TUI requires `wipe=yes`, and the GUI and TUI do not expose
 SELinux, Secure Boot or the safety pins. The GUI page's client-side checks are
 hints only; the server-side validator is authoritative.
 
+The shipped example's placeholder SSH key never validates: only
+`--print-example`, `--kickstart` alone, `--dry-run` alone and `--tui-frame`
+use the example. Image digests need 64 lowercase hex digits, as does
+`safety.backup_sha256`. Unlike the other fields, SSH key rules are stricter
+than `oxidation-firstboot` (quotes, backslashes and `@@` are also refused).
+`--interactive --output` refuses to write (exit 2) when answers are invalid.
+
 Replace all placeholders and supply a real admin SSH public key.
 The root and admin passwords are locked, and the Kickstart contains
 no known password. **Anaconda's `clearpart` erases the selected disk.**

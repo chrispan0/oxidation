@@ -1,7 +1,6 @@
 use crate::{
-    answers_from, parse_answer_file, plan, preflight, to_answer_file, validate, validate_disk,
-    validate_image, validate_network, validate_ssh, validate_system, validate_username, Answers,
-    EXAMPLE,
+    plan, preflight, to_answer_file, validate, validate_disk, validate_image, validate_network,
+    validate_ssh, validate_system, validate_username, Answers,
 };
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -309,9 +308,7 @@ pub(crate) fn preview(args: &[String]) -> (String, u8) {
             2,
         );
     };
-    match parse_answer_file(EXAMPLE)
-        .and_then(|map| answers_from(&map).map_err(|errors| errors.join("\n")))
-    {
+    match crate::example_answers() {
         Ok(answers) => (render_frame(&Wizard::new(answers, step)), 0),
         Err(error) => (format!("error: built-in example is invalid: {error}"), 1),
     }
@@ -629,7 +626,7 @@ mod tests {
             ..Answers::default()
         };
         assert_eq!(
-            answers_from(&parse_answer_file(&saved).unwrap()).unwrap(),
+            crate::answers_from(&crate::parse_answer_file(&saved).unwrap()).unwrap(),
             expected
         );
         #[cfg(unix)]

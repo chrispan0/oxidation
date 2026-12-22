@@ -287,6 +287,15 @@ fn parse_quoted(v: &str, line_no: usize) -> Result<String, String> {
 // ------------------------------------------------------------ validation
 
 fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
+    answers_from_as(map, false)
+}
+
+/// The built-in EXAMPLE, the only config allowed to carry the placeholder key.
+pub(crate) fn example_answers() -> Result<Answers, String> {
+    parse_answer_file(EXAMPLE).and_then(|m| answers_from_as(&m, true).map_err(|e| e.join("; ")))
+}
+
+fn answers_from_as(map: &BTreeMap<String, Value>, example: bool) -> Result<Answers, Vec<String>> {
     let mut a = Answers::default();
     let mut errs: Vec<String> = Vec::new();
     // Plaintext passwords must never land in an answer file.
@@ -439,7 +448,7 @@ fn answers_from(map: &BTreeMap<String, Value>) -> Result<Answers, Vec<String>> {
             errs.push(format!("unknown key {k} (typo? see --print-example)"));
         }
     }
-    errs.extend(validate(&a));
+    errs.extend(validate_as(&a, example));
     if errs.is_empty() {
         Ok(a)
     } else {
@@ -499,13 +508,17 @@ pub(crate) fn is_partition_name(disk: &str) -> bool {
 }
 
 pub(crate) fn validate(a: &Answers) -> Vec<String> {
+    validate_as(a, false)
+}
+
+fn validate_as(a: &Answers, example: bool) -> Vec<String> {
     let mut errors = Vec::new();
     validate_system(a, &mut errors);
     validate_selinux(a, &mut errors);
     validate_disk(a, &mut errors);
     validate_image(a, &mut errors);
     validate_username(a, &mut errors);
-    validate_ssh(a, &mut errors);
+    validate_ssh_as(a, &mut errors, example);
     validate_network(a, &mut errors);
     validate_free_text(a, &mut errors);
     errors
@@ -514,6 +527,12 @@ pub(crate) fn validate(a: &Answers) -> Vec<String> {
 /// Free-text safety fields never carry control characters (they are echoed
 /// into plans, logs and the exported answer file).
 fn validate_free_text(a: &Answers, e: &mut Vec<String>) {
+    if a.backup_sha256
+        .as_deref()
+        .is_some_and(|h| !rules::sha256_hex(h))
+    {
+        e.push("safety.backup_sha256: expected exactly 64 lowercase hex digits".into());
+    }
     for (key, value) in [
         ("safety.wipe_phrase", &a.wipe_phrase),
         ("safety.backup_location", &a.backup_location),
@@ -659,6 +678,10 @@ pub(crate) fn validate_username(a: &Answers, e: &mut Vec<String>) {
 }
 
 pub(crate) fn validate_ssh(a: &Answers, e: &mut Vec<String>) {
+    validate_ssh_as(a, e, false);
+}
+
+fn validate_ssh_as(a: &Answers, e: &mut Vec<String>, example: bool) {
     if a.ssh_authorized_keys.is_empty() && a.password_hash.is_none() {
         e.push(
             "user: provide ssh_authorized_keys and/or password_hash, or the install has no login"
@@ -672,7 +695,12 @@ pub(crate) fn validate_ssh(a: &Answers, e: &mut Vec<String>) {
         ));
     }
     for (i, k) in a.ssh_authorized_keys.iter().enumerate() {
-        if !rules::valid_ssh_key(k) {
+        if rules::is_placeholder_key(k) && !example {
+            e.push(format!(
+                "user.ssh_authorized_keys[{i}]: the shipped example placeholder key; \
+                 replace it with your own public key"
+            ));
+        } else if !rules::valid_ssh_key(k, example) {
             e.push(format!(
                 "user.ssh_authorized_keys[{i}]: expected one OpenSSH public key line \
                  (supported type, base64 data, no quotes/backslashes/control characters)"
@@ -1114,6 +1142,24 @@ fn prompt_until<R: BufRead, W: Write>(
     }
 }
 
+/// Never persist an answer file the shared rules reject.
+fn write_answer_file(path: &str, a: &Answers) -> Result<(), (String, u8)> {
+    let errors = validate(a);
+    if !errors.is_empty() {
+        return Err((
+            format!(
+                "error: not writing {path}; answers are invalid:\n  - {}",
+                errors.join("\n  - ")
+            ),
+            2,
+        ));
+    }
+    std::fs::write(path, to_answer_file(a))
+        .map_err(|e| (format!("error: cannot write {path}: {e}"), 1))?;
+    println!("answer file written to {path}");
+    Ok(())
+}
+
 fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
     let mut a = Answers::default();
     let _ = writeln!(
@@ -1280,7 +1326,7 @@ fn kickstart_network(a: &Answers) -> Result<String, String> {
 
 fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
     // Same rules as every other surface; the checks below are defence in depth.
-    let errors = validate(a);
+    let errors = validate_as(a, example);
     if !errors.is_empty() {
         return Err(errors.join("\n"));
     }
@@ -1390,7 +1436,7 @@ fn kickstart(args: &[String]) -> (String, u8) {
         }
     };
     let result = parse_answer_file(&text)
-        .and_then(|map| answers_from(&map).map_err(|errors| errors.join("\n")))
+        .and_then(|map| answers_from_as(&map, example).map_err(|errors| errors.join("\n")))
         .and_then(|answers| render_kickstart(&answers, example));
     match result {
         Ok(output) if example => (
@@ -1815,11 +1861,9 @@ fn run(args: &[String]) -> (String, u8) {
         let mut lock = stdin.lock();
         let mut out = std::io::stdout();
         let a = interactive(&mut lock, &mut out);
-        // Never persist an answer file the shared rules reject.
-        if let Some(path) = opt("--output").filter(|_| validate(&a).is_empty()) {
-            match std::fs::write(&path, to_answer_file(&a)) {
-                Ok(()) => println!("answer file written to {path}"),
-                Err(e) => return (format!("error: cannot write {path}: {e}"), 1),
+        if let Some(path) = opt("--output") {
+            if let Err(error) = write_answer_file(&path, &a) {
+                return error;
             }
         }
         a
@@ -1845,7 +1889,7 @@ fn run(args: &[String]) -> (String, u8) {
     } else if has("--dry-run") {
         // No answer file: show the plan for the built-in EXAMPLE answers,
         // loudly labelled - a demo of the plan shape, never a real target.
-        match parse_answer_file(EXAMPLE).and_then(|m| answers_from(&m).map_err(|e| e.join("; "))) {
+        match example_answers() {
             Ok(a) => {
                 return (
                     format!(
@@ -1907,6 +1951,11 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// EXAMPLE with a real-shaped key: the shipped placeholder never validates.
+    fn real_example() -> String {
+        EXAMPLE.replace("AAAA...REPLACE-ME", "AAAAC3NzaC1lZDI1NTE5AAAAIExample")
+    }
+
     #[test]
     fn output_requires_a_wizard_mode_and_path() {
         for args in [
@@ -1951,8 +2000,10 @@ mod tests {
 
     #[test]
     fn kickstart_renders_with_locked_passwords_and_all_keys() {
-        let mut a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
-        assert!(render_kickstart(&a, false).is_err());
+        let mut a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
+        let shipped = example_answers().unwrap();
+        assert!(render_kickstart(&shipped, false).is_err());
+        assert!(render_kickstart(&shipped, true).is_ok());
         a.ssh_authorized_keys[0] = "ssh-ed25519 AAAA primary".into();
         a.password_hash = Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into());
         a.ssh_authorized_keys.push("ssh-rsa AAAA second".into());
@@ -1981,7 +2032,7 @@ mod tests {
 
     #[test]
     fn kickstart_rejects_injection_and_unsafe_install_settings() {
-        let mut a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
+        let mut a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
         a.ssh_authorized_keys.push("ssh-rsa AAAA\n%post".into());
         assert!(render_kickstart(&a, true).is_err());
         a.ssh_authorized_keys.pop();
@@ -1998,7 +2049,7 @@ mod tests {
 
     #[test]
     fn example_parses_but_placeholder_key_is_still_a_key_shape() {
-        let map = parse_answer_file(EXAMPLE).unwrap();
+        let map = parse_answer_file(&real_example()).unwrap();
         let a = answers_from(&map).unwrap();
         assert_eq!(a.hostname, "oxidation-01");
         assert_eq!(a.disk, "/dev/vda");
@@ -2013,13 +2064,14 @@ mod tests {
 
     #[test]
     fn rejects_plaintext_password_and_unknown_keys() {
-        let text = EXAMPLE.replace(
+        let text = real_example().replace(
             "ssh_authorized_keys",
             "password = \"hunter2\"\nssh_authorized_keys",
         );
         let errs = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("plaintext")), "{errs:?}");
-        let text = format!("{EXAMPLE}\n[system]\nbogus = 1\n");
+        let example = real_example();
+        let text = format!("{example}\n[system]\nbogus = 1\n");
         // duplicate section is fine; unknown key is not
         let errs = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("unknown key")), "{errs:?}");
@@ -2045,7 +2097,8 @@ mod tests {
     }
 
     fn answers_with_network(section: &str) -> Result<Answers, Vec<String>> {
-        let (base, _) = EXAMPLE.split_once("[network]").unwrap();
+        let example = real_example();
+        let (base, _) = example.split_once("[network]").unwrap();
         answers_from(&parse_answer_file(&format!("{base}{section}")).unwrap())
     }
 
@@ -2133,7 +2186,7 @@ mod tests {
     fn plan_names_partitions_and_redacts_hash() {
         let a = Answers {
             disk: "/dev/nvme0n1".into(),
-            image: "ghcr.io/x/y@sha256:abc".into(),
+            image: format!("ghcr.io/x/y@sha256:{}", "a".repeat(64)),
             password_hash: Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into()),
             ..Default::default()
         };
@@ -2162,15 +2215,17 @@ mod tests {
             }
         }
         // A device named as the disposable image never validates.
-        let text = format!("{EXAMPLE}\n[disk]\ndisposable_image = \"/dev/loop0\"\n");
+        let example = real_example();
+        let text = format!("{example}\n[disk]\ndisposable_image = \"/dev/loop0\"\n");
         let errors = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
         assert!(
             errors.iter().any(|e| e.contains("disposable_image")),
             "{errors:?}"
         );
         // The disposable pin round-trips through the answer file.
+        let example = real_example();
         let text =
-            format!("{EXAMPLE}\n[disk]\ndisposable_image = \"/home/you/vm/oxidation.img\"\n");
+            format!("{example}\n[disk]\ndisposable_image = \"/home/you/vm/oxidation.img\"\n");
         let a = answers_from(&parse_answer_file(&text).unwrap()).unwrap();
         assert_eq!(
             a.disposable_image.as_deref(),
@@ -2182,16 +2237,17 @@ mod tests {
 
     #[test]
     fn answer_file_round_trips() {
-        let a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
+        let a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
         let b = answers_from(&parse_answer_file(&to_answer_file(&a)).unwrap()).unwrap();
         assert_eq!(a, b);
     }
 
     #[test]
     fn execution_evidence_round_trips_and_rejects_invalid_types() {
-        let hash = "Ab".repeat(32);
+        let hash = "ab".repeat(32);
+        let example = real_example();
         let text = format!(
-            "{EXAMPLE}\n[safety]\nbackup_sha256 = \"{hash}\"\nbackup_size_bytes = {}\n\
+            "{example}\n[safety]\nbackup_sha256 = \"{hash}\"\nbackup_size_bytes = {}\n\
              backup_verified_at = 0\nbackup_restore_tested = true\n",
             u64::MAX
         );
@@ -2212,7 +2268,8 @@ mod tests {
             "backup_verified_at = -1",
             "backup_restore_tested = 1",
         ] {
-            let map = parse_answer_file(&format!("{EXAMPLE}\n[safety]\n{entry}\n")).unwrap();
+            let example = real_example();
+            let map = parse_answer_file(&format!("{example}\n[safety]\n{entry}\n")).unwrap();
             assert!(answers_from(&map).is_err(), "{entry}");
         }
     }
@@ -2259,8 +2316,9 @@ mod tests {
     }
     #[test]
     fn safety_pins_parse_validate_and_round_trip() {
+        let example = real_example();
         let text = format!(
-            "{EXAMPLE}\n[disk]\nserial = \"WD-12345678\"\nsize_bytes = 68719476736\n\
+            "{example}\n[disk]\nserial = \"WD-12345678\"\nsize_bytes = 68719476736\n\
              [safety]\nwipe_phrase = \"WIPE /dev/vda SERIAL WD-12345678\"\n\
              backup_verified = true\nbackup_location = \"/mnt/backup/vda.img\"\n\
              rollback_plan = \"boot rescue USB and restore the image\"\n"
@@ -2291,7 +2349,7 @@ mod tests {
         // the unpinned example must never pass the gate.
         let dir = std::env::temp_dir();
         let path = dir.join("oxidation-installer-safety-test.toml");
-        std::fs::write(&path, EXAMPLE).unwrap();
+        std::fs::write(&path, real_example()).unwrap();
         let (msg, code) = run(&[
             "--answer-file".into(),
             path.to_string_lossy().into_owned(),
@@ -2304,7 +2362,7 @@ mod tests {
 
     #[test]
     fn plan_shows_safety_gate_state() {
-        let a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
+        let a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
         let p = plan(&a);
         assert!(p.contains("safety gate"), "{p}");
         assert!(p.contains("serial=NOT PINNED"), "{p}");
@@ -2316,7 +2374,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ox-inst-json-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("good.toml");
-        std::fs::write(&good, EXAMPLE).unwrap();
+        std::fs::write(&good, real_example()).unwrap();
         let (out, code) = run(&[
             "--answer-file".into(),
             good.display().to_string(),

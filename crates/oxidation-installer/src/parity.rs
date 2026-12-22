@@ -172,6 +172,18 @@ fn invalid_inputs_are_rejected_identically_everywhere() {
             Box::new(|a| a.ssh_authorized_keys = vec!["ssh-dsa AAAA".into()]),
         ),
         (
+            "key placeholder",
+            Box::new(|a| a.ssh_authorized_keys = vec!["ssh-rsa AAAA...REPLACE-ME x".into()]),
+        ),
+        (
+            "image short digest",
+            Box::new(|a| a.image = "ghcr.io/x/y@sha256:ab12".into()),
+        ),
+        (
+            "image upper digest",
+            Box::new(|a| a.image = format!("ghcr.io/x/y@sha256:{}", "A".repeat(64))),
+        ),
+        (
             "key duplicate",
             Box::new(|a| a.ssh_authorized_keys = vec![KEY.into(), KEY.into()]),
         ),
@@ -218,13 +230,33 @@ fn invalid_inputs_are_rejected_identically_everywhere() {
 }
 
 #[test]
-fn kickstart_placeholder_key_only_in_example_and_wipe_gate_is_reported() {
+fn placeholder_key_is_rejected_everywhere_except_the_explicit_example() {
     let mut a = valid();
     a.ssh_authorized_keys = vec!["ssh-ed25519 AAAA...REPLACE-ME admin@example".into()];
-    // Accepted as configuration (the shipped example uses it) but never rendered.
-    assert!(file_accepts(&a));
-    assert!(render_kickstart(&a, false).is_err());
-    assert!(render_kickstart(&a, true).is_ok());
+    // answer file, GUI form, TUI review and plain Kickstart all refuse it.
+    assert_eq!(verdicts(&a), [false; 4]);
+    assert!(preflight_blockers(&a) > 0);
+    let errors = crate::validate(&a);
+    assert!(
+        errors.iter().any(|e| e.contains("placeholder")),
+        "{errors:?}"
+    );
+    let report = preflight::render(&preflight::run(&a));
+    assert!(report.0.contains("[BLOCKED] validate"), "{}", report.0);
+    assert!(report.0.contains("placeholder"), "{}", report.0);
+    // Only the explicit example path renders, and it keeps its warning.
+    let shipped = crate::example_answers().unwrap();
+    assert!(render_kickstart(&shipped, false).is_err());
+    assert!(render_kickstart(&shipped, true).is_ok());
+    let (text, code) = crate::run(&["--kickstart".to_string()]);
+    assert_eq!(code, 0);
+    assert!(text.starts_with("# WARNING: EXAMPLE ONLY"), "{text}");
+    // The example file itself is not a valid answer file for real use.
+    assert!(!file_accepts(&shipped));
+    assert_eq!(
+        crate::run(&["--print-example".to_string()]).0,
+        crate::EXAMPLE
+    );
     // wipe=false is a valid config that Kickstart refuses; preflight says so.
     let mut a = valid();
     a.wipe = false;
@@ -260,8 +292,17 @@ fn preflight_cli_requires_answer_file_and_reports_example_blockers() {
     let dir = std::env::temp_dir().join(format!("ox-inst-preflight-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("answers.toml");
+    // The shipped placeholder key is rejected before any stage runs.
     std::fs::write(&path, crate::EXAMPLE).unwrap();
     let args = ["--answer-file", path.to_str().unwrap(), "--preflight"].map(String::from);
+    let (rejected, code) = crate::run(&args);
+    assert_eq!(code, 2, "{rejected}");
+    assert!(rejected.contains("placeholder"), "{rejected}");
+    std::fs::write(
+        &path,
+        crate::EXAMPLE.replace("AAAA...REPLACE-ME", "AAAAC3NzaC1lZDI1NTE5AAAAIExample"),
+    )
+    .unwrap();
     let (first, code) = crate::run(&args);
     assert_eq!(code, 2, "{first}");
     assert!(
@@ -269,5 +310,55 @@ fn preflight_cli_requires_answer_file_and_reports_example_blockers() {
         "{first}"
     );
     assert_eq!(crate::run(&args).0, first);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn digest_and_backup_hash_must_be_64_lowercase_hex() {
+    let digest = |hex: &str| format!("ghcr.io/x/y@sha256:{hex}");
+    let mut a = valid();
+    a.image = digest(&"ab".repeat(32));
+    assert!(crate::validate(&a).is_empty());
+    a.backup_sha256 = Some("0f".repeat(32));
+    assert!(crate::validate(&a).is_empty());
+    for bad in [
+        "ab12",
+        &"a".repeat(63),
+        &"a".repeat(65),
+        &"A".repeat(64),
+        &"g".repeat(64),
+        "",
+    ] {
+        let mut a = valid();
+        a.image = digest(bad);
+        assert!(!crate::validate(&a).is_empty(), "image {bad:?}");
+        let mut a = valid();
+        a.backup_sha256 = Some(bad.to_string());
+        let errors = crate::validate(&a);
+        assert!(
+            errors.iter().any(|e| e.contains("backup_sha256")),
+            "{bad:?}"
+        );
+        assert_eq!(gui_status(&a), 200, "GUI form has no backup field");
+    }
+}
+
+#[test]
+fn interactive_output_is_not_written_when_answers_are_invalid() {
+    let dir = std::env::temp_dir().join(format!("ox-inst-out-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("answers.toml");
+    let path_str = path.to_str().unwrap();
+    let mut bad = valid();
+    bad.hostname = "bad host".into();
+    let (message, code) = crate::write_answer_file(path_str, &bad).unwrap_err();
+    assert_eq!(code, 2);
+    assert!(
+        message.contains("not writing") && message.contains("hostname"),
+        "{message}"
+    );
+    assert!(!path.exists());
+    crate::write_answer_file(path_str, &valid()).unwrap();
+    assert!(file_accepts(&valid()) && path.exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
