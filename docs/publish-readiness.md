@@ -150,7 +150,9 @@ says **PUBLISH INCOMPLETE**. See
 
 ## Not ready (blockers as of 2026-12-22)
 
-- [ ] Dry-run re-run on `main` is still pending.
+- [ ] Final dry run on the exact release commit, with evidence
+      recorded. A dry run succeeded on 2026-12-22
+      (maintainer-reported; run URL and commit not recorded here).
 - [ ] `ghcr-release` required reviewers are not verified.
 - [ ] Docker Hub secret and variable names are maintainer-reported, not
       checked against the list above.

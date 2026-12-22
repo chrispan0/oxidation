@@ -189,9 +189,11 @@ at all, even where that leaves parity incomplete for longer
    rootless proof ISO and qcow2 did install and boot on 2026-12-22, but
    they are test artifacts and do not close this.
 2. **GHCR + Docker Hub publish**: workflow exists, nothing
-   published; the dry-run dispatch is still pending (`gh` CLI is
-   absent on the maintainer laptop) and the `ghcr-release`
-   environment configuration is not verified.
+   published. A publish dry run succeeded on 2026-12-22
+   (maintainer-reported; its run URL and commit are not recorded
+   here), but a final dry run on the exact release commit with the
+   evidence checklist recorded is still required, and the
+   `ghcr-release` environment configuration is not verified.
 3. **Secure Boot keys**: offline signing and an encrypted 1Password
    backup are approved. The [custody ceremony](key-custody-runbook.md)
    still needs approval, rehearsal, and Chris present. No production

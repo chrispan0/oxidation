@@ -153,9 +153,12 @@ prototype.
 
 Exact blockers, in order:
 
-1. Dry-run re-run on `main` with the checklist evidence above. The
-   first attempt failed on the missing `installer/gui/index.html` COPY.
-   The current Containerfile includes it and the re-run is pending.
+1. Final dry run on the exact release commit, with the checklist
+   evidence above recorded. The first attempt failed on the missing
+   `installer/gui/index.html` COPY; a later dry run succeeded on
+   2026-12-22 (maintainer-reported, run URL and commit not recorded
+   here) and the publish job was skipped. That does not cover a
+   later release commit.
 2. Docker Hub mirror configuration check: namespace `cpan0`. The
    maintainer reports (2026-12-22) a Repo Read & Write token stored as
    `ghcr-release` environment secret(s). Confirm by name, not value,
