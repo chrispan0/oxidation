@@ -6,7 +6,8 @@
 //! Path checks reject traversal and avoid following entries that are symlinks,
 //! but filesystem operations are not hardened against concurrent path changes.
 //! Snapshot publication uses a sibling rename without full crash durability.
-//! Restore is not transactional. Ownership is recorded but never set, and
+//! Restore is not transactional. Ownership is recorded but never set (so setuid
+//! and setgid are dropped from files whose owner or group would change), and
 //! hard links, timestamps, xattrs, ACLs and security labels are not preserved.
 
 pub mod sha256;
@@ -469,7 +470,7 @@ pub fn apply_snapshot(plan: &SnapshotPlan) -> Result<SnapshotReport> {
         })
     })();
     if result.is_err() {
-        let _ = fs::remove_dir_all(&partial);
+        let _ = remove_tree(&partial);
     }
     result
 }
@@ -761,7 +762,8 @@ fn verify_entries(snapshot: &Path, entries: &BTreeMap<PathBuf, Entry>) -> Result
                 }
             }
             Kind::Symlink => {
-                if entry.target.as_deref() != Some(fs::read_link(path)?.as_path()) {
+                let actual = fs::read_link(path)?;
+                if entry.target.as_deref().map(Path::as_os_str) != Some(actual.as_os_str()) {
                     report
                         .mismatches
                         .push(format!("symlink target mismatch: {:?}", entry.path));
@@ -966,8 +968,31 @@ fn remove_snapshot(path: &Path) -> Result<()> {
             path.display()
         )));
     }
-    fs::remove_dir_all(path)?;
+    remove_tree(path)?;
     Ok(())
+}
+
+/// Snapshots keep source modes, so a read-only directory needs owner access
+/// before its entries can be unlinked. Symlinks are never followed.
+fn remove_tree(path: &Path) -> io::Result<()> {
+    fn unlock(dir: &Path) -> io::Result<()> {
+        let mode = fs::symlink_metadata(dir)?.mode() & 0o7777;
+        if mode & 0o700 != 0o700 {
+            // If this fails, the removal below reports the real obstacle.
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+        for child in fs::read_dir(dir)? {
+            let child = child?;
+            if child.file_type()?.is_dir() {
+                unlock(&child.path())?;
+            }
+        }
+        Ok(())
+    }
+    if fs::symlink_metadata(path)?.is_dir() {
+        unlock(path)?;
+    }
+    fs::remove_dir_all(path)
 }
 
 /// Delete each snapshot in `plan.remove`, continuing past failures.
@@ -1137,7 +1162,9 @@ fn classify(
                 && entry.sha256.as_deref()
                     == Some(to_hex(&hash_reader(File::open(path)?)?).as_str())
         }
-        Kind::Symlink => entry.target.as_deref() == Some(fs::read_link(path)?.as_path()),
+        Kind::Symlink => {
+            entry.target.as_deref().map(Path::as_os_str) == Some(fs::read_link(path)?.as_os_str())
+        }
     };
     if identical {
         Ok((RestoreAction::OverwriteIdentical, false))
@@ -1152,9 +1179,13 @@ pub struct RestoreReport {
     pub created: usize,
     pub overwritten: usize,
     pub identical: usize,
+    /// Files restored without a setuid/setgid bit because the recorded owner
+    /// or group is not the one the restored file ended up with.
+    pub setid_dropped: usize,
 }
 
-fn restore_file(source: &Path, output: &Path, entry: &Entry) -> Result<()> {
+/// Returns true if a setuid or setgid bit was withheld.
+fn restore_file(source: &Path, output: &Path, entry: &Entry) -> Result<bool> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let temp = parent(output)?.join(format!(
         ".oxb-restore-{}-{}",
@@ -1175,11 +1206,21 @@ fn restore_file(source: &Path, output: &Path, entry: &Entry) -> Result<()> {
                 entry.path
             )));
         }
-        file.set_permissions(fs::Permissions::from_mode(entry.mode))?;
+        // Ownership is never set, so a setid bit would grant the restoring
+        // user's (often root's) identity instead of the recorded one.
+        let meta = file.metadata()?;
+        let mut mode = entry.mode;
+        if meta.uid() != entry.uid {
+            mode &= !0o4000;
+        }
+        if meta.gid() != entry.gid {
+            mode &= !0o2000;
+        }
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.sync_all()?;
         fs::rename(&temp, output)?;
         sync_parent(output);
-        Ok(())
+        Ok(mode != entry.mode)
     })();
     if result.is_err() {
         let _ = fs::remove_file(temp);
@@ -1243,11 +1284,10 @@ pub fn apply_restore(plan: &RestorePlan, force: bool) -> Result<RestoreReport> {
                 }
                 dir_modes.push((output, entry.mode));
             }
-            Kind::File => restore_file(
-                &plan.snapshot.join("data").join(&entry.path),
-                &output,
-                &entry,
-            )?,
+            Kind::File => {
+                let source = plan.snapshot.join("data").join(&entry.path);
+                report.setid_dropped += usize::from(restore_file(&source, &output, &entry)?);
+            }
             Kind::Symlink => {
                 let target = entry
                     .target

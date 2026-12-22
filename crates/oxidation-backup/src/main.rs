@@ -386,6 +386,12 @@ fn run(command: Command) -> oxidation_backup::Result<ExitCode> {
                     "{} created, {} updated, {} identical entries skipped",
                     report.created, report.overwritten, report.identical
                 );
+                if report.setid_dropped > 0 {
+                    println!(
+                        "{} files restored without setuid/setgid: owner or group not restored",
+                        report.setid_dropped
+                    );
+                }
             } else {
                 println!("Restore dry-run under {}", plan.target_root().display());
                 let mut counts = [0; 3];

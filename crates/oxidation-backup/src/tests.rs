@@ -810,3 +810,79 @@ fn pinned_check_does_not_follow_a_symlinked_manifest() {
     assert!(verify_snapshot_pinned(&f.snapshot, Some(&digest)).is_err());
     assert!(manifest_digest(&f.snapshot).is_err());
 }
+
+#[test]
+fn restore_drops_setid_bits_when_ownership_is_not_restored() {
+    let f = Fixture::new();
+    let tool = f.source.join("hostname");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o6755)).unwrap();
+    f.snapshot();
+    let restored = f.restored_source().join("hostname");
+    let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o7777;
+
+    // Same owner and group as recorded: the bits are safe to keep.
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    assert_eq!(apply_restore(&plan, false).unwrap().setid_dropped, 0);
+    assert_eq!(mode(&restored), 0o6755);
+    fs::remove_file(&restored).unwrap();
+
+    // Record another owner and group, as a root-run restore would see.
+    let meta = fs::metadata(&tool).unwrap();
+    let manifest = f.snapshot.join(MANIFEST_NAME);
+    let text = fs::read_to_string(&manifest).unwrap();
+    let owned = format!("\t{}\t{}\t", meta.uid(), meta.gid());
+    let foreign = format!("\t{}\t{}\t", meta.uid() + 1, meta.gid() + 1);
+    fs::write(&manifest, text.replace(&owned, &foreign)).unwrap();
+
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    assert_eq!(apply_restore(&plan, false).unwrap().setid_dropped, 1);
+    assert_eq!(mode(&restored), 0o755);
+}
+
+#[test]
+fn trailing_slash_symlink_target_is_a_difference() {
+    let f = Fixture::new();
+    symlink("hostname", f.source.join("link")).unwrap();
+    f.snapshot();
+    let relink = |link: &Path, target: &str| {
+        fs::remove_file(link).unwrap();
+        symlink(target, link).unwrap();
+    };
+
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    apply_restore(&plan, false).unwrap();
+    let restored = f.restored_source().join("link");
+    relink(&restored, "hostname/");
+    let plan = plan_restore(&f.snapshot, &f.target).unwrap();
+    apply_restore(&plan, true).unwrap();
+    assert_eq!(fs::read_link(&restored).unwrap().as_os_str(), "hostname");
+
+    let stored = f.snapshot.join("data").join(relative(&f.source));
+    relink(&stored.join("link"), "hostname/");
+    let report = verify_snapshot(&f.snapshot).unwrap();
+    assert_eq!(report.mismatches.len(), 1);
+    assert!(report.mismatches[0].contains("symlink target"));
+}
+
+#[test]
+fn prune_removes_read_only_directories_without_following_symlinks() {
+    let f = Fixture::new();
+    let chmod = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let outside = f.temp.0.join("outside");
+    fs::create_dir(&outside).unwrap();
+    chmod(&outside, 0o555);
+    let locked = f.source.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("file"), "x").unwrap();
+    symlink(&outside, f.source.join("escape")).unwrap();
+    chmod(&locked, 0o555);
+    f.snapshot();
+
+    remove_snapshot(&f.snapshot).unwrap();
+    assert!(!f.snapshot.exists());
+    assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o7777, 0o555);
+    chmod(&locked, 0o755);
+    chmod(&outside, 0o755);
+}
