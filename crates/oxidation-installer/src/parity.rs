@@ -7,8 +7,8 @@ use crate::{
     answers_from, gui, parse_answer_file, preflight, render_kickstart, to_answer_file, Answers,
 };
 
-const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample admin@example";
-const HASH: &str = "$6$saltsalt$abcdefghijklmnopqrstuvwxyz0123456789";
+const KEY: &str = crate::rules::fixtures::ED25519;
+const HASH: &str = crate::rules::fixtures::HASH;
 
 fn valid() -> Answers {
     Answers {
@@ -300,7 +300,7 @@ fn preflight_cli_requires_answer_file_and_reports_example_blockers() {
     assert!(rejected.contains("placeholder"), "{rejected}");
     std::fs::write(
         &path,
-        crate::EXAMPLE.replace("AAAA...REPLACE-ME", "AAAAC3NzaC1lZDI1NTE5AAAAIExample"),
+        crate::EXAMPLE.replace("AAAA...REPLACE-ME", crate::rules::fixtures::ED25519_BLOB),
     )
     .unwrap();
     let (first, code) = crate::run(&args);

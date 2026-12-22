@@ -42,6 +42,10 @@ pub const MIN_BOOT_MIB: u64 = 512;
 pub const MAX_BOOT_MIB: u64 = 8192;
 /// Immutable root plus at least one rollback deployment must fit.
 pub const MIN_ROOT_MIB: u64 = 8192;
+/// FAT32 needs at least 65525 clusters; with 4096-byte logical sectors
+/// that is ~256 MiB, so a smaller ESP fails `mkfs.vfat -F 32` on 4Kn
+/// disks (the point of no return). 260 is the documented 4Kn minimum.
+pub const MIN_EFI_MIB_4KN: u64 = 260;
 
 /// What the hardware says about a disk, gathered read-only.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +54,8 @@ pub struct DiskIdentity {
     pub serial: Option<String>,
     pub model: Option<String>,
     pub size_bytes: u64,
+    /// `queue/logical_block_size`; 0 when unreadable (refused).
+    pub logical_block_size: u64,
     pub removable: bool,
     /// A partition of this disk is mounted at `/`.
     pub hosts_running_root: bool,
@@ -91,12 +97,13 @@ impl SafetyReport {
         let mut s = String::new();
         s += "Oxidation installer safety check (dry run - nothing will be executed)\n\n";
         s += &format!(
-            "target disk:  {}\nserial:       {}\nmodel:        {}\nsize:         {} bytes ({:.1} GiB)\nremovable:    {}\nexisting partitions: {}\n",
+            "target disk:  {}\nserial:       {}\nmodel:        {}\nsize:         {} bytes ({:.1} GiB)\nlogical block: {} bytes\nremovable:    {}\nexisting partitions: {}\n",
             id.device,
             id.serial.as_deref().unwrap_or("(unknown)"),
             id.model.as_deref().unwrap_or("(unknown)"),
             id.size_bytes,
             id.size_bytes as f64 / 1_073_741_824.0,
+            id.logical_block_size,
             id.removable,
             id.existing_partitions,
         );
@@ -136,6 +143,23 @@ impl SafetyReport {
 /// another machine, or for a disk that has since been swapped, fails.
 pub fn expected_wipe_phrase(device: &str, serial: &str) -> String {
     format!("WIPE {device} SERIAL {}", serial.trim())
+}
+
+/// Local path named by a backup location: the path itself, or a `file://`
+/// / `file://localhost` URI stripped to its path. The scheme is matched
+/// case-insensitively (RFC 3986), so `FILE:///dev/vda1` cannot dodge the
+/// on-target refusal. Other URIs come back unchanged (never absolute).
+pub fn local_backup_path(location: &str) -> &str {
+    let trimmed = location.trim();
+    for prefix in ["file://localhost", "file://"] {
+        if trimmed
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        {
+            return &trimmed[prefix.len()..];
+        }
+    }
+    trimmed
 }
 
 /// Serials as printed by firmware / sysfs: printable, no whitespace,
@@ -222,8 +246,14 @@ pub fn validate_partition_plan(plan: &[PartitionPlanEntry], disk_size_bytes: u64
                 p.role
             ));
         }
-        match p.start_mib.checked_add(p.size_mib) {
-            Some(end) if end + GPT_TAIL_MIB <= disk_mib => {}
+        // Checked end to end: release builds wrap on overflow, which would
+        // turn a huge hand-edited size into a "fits" verdict.
+        match p
+            .start_mib
+            .checked_add(p.size_mib)
+            .and_then(|end| end.checked_add(GPT_TAIL_MIB))
+        {
+            Some(end) if end <= disk_mib => {}
             _ => errors.push(format!(
                 "{} partition overruns the disk (or its backup-GPT reserve)",
                 p.role
@@ -232,7 +262,10 @@ pub fn validate_partition_plan(plan: &[PartitionPlanEntry], disk_size_bytes: u64
     }
     for pair in plan.windows(2) {
         let (a, b) = (&pair[0], &pair[1]);
-        if b.start_mib < a.start_mib + a.size_mib {
+        if a.start_mib
+            .checked_add(a.size_mib)
+            .is_none_or(|end| b.start_mib < end)
+        {
             errors.push(format!(
                 "{} partition overlaps {} partition",
                 b.role, a.role
@@ -316,6 +349,19 @@ pub fn evaluate(a: &Answers, id: &DiskIdentity) -> SafetyReport {
     if id.size_bytes == 0 {
         block(format!("{} reports zero size; refusing", id.device));
     }
+    match id.logical_block_size {
+        512 => {}
+        4096 if a.efi_size_mib < MIN_EFI_MIB_4KN => block(format!(
+            "{} has 4096-byte logical sectors: FAT32 needs an ESP of at least \
+             {MIN_EFI_MIB_4KN} MiB there, disk.efi_size_mib is {}",
+            id.device, a.efi_size_mib
+        )),
+        4096 => {}
+        other => block(format!(
+            "{} reports logical block size {other}; only 512 and 4096 bytes are supported",
+            id.device
+        )),
+    }
     if id.model.is_none() {
         r.warnings
             .push(format!("{} reports no model string", id.device));
@@ -396,11 +442,7 @@ pub fn evaluate(a: &Answers, id: &DiskIdentity) -> SafetyReport {
             if {
                 // file:// URIs name local paths; check them as paths so
                 // file:///dev/<target> cannot bypass the on-disk refusal.
-                let path = loc
-                    .trim()
-                    .strip_prefix("file://localhost")
-                    .or_else(|| loc.trim().strip_prefix("file://"))
-                    .unwrap_or(loc.trim());
+                let path = local_backup_path(loc);
                 is_on_disk(path, &id.device) || under_target_mount(path, id)
             } =>
         {
@@ -542,9 +584,9 @@ pub fn probe_disk(device: &str) -> Result<DiskIdentity, String> {
             "{device}: not present under /sys/block (absent, or a partition)"
         ));
     }
-    let logical_block: u64 = read_trim(&format!("{sys}/queue/logical_block_size"))
+    let logical_block_size: u64 = read_trim(&format!("{sys}/queue/logical_block_size"))
         .and_then(|s| s.parse().ok())
-        .unwrap_or(512);
+        .unwrap_or(0);
     let sectors: u64 = read_trim(&format!("{sys}/size"))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
@@ -602,7 +644,11 @@ pub fn probe_disk(device: &str) -> Result<DiskIdentity, String> {
         device: device.to_string(),
         serial,
         model,
-        size_bytes: sectors.saturating_mul(logical_block),
+        // sysfs `size` counts 512-byte units whatever the logical block
+        // size (the block layer's sector); multiplying by a 4096-byte
+        // logical block would claim 8x the real capacity.
+        size_bytes: sectors.saturating_mul(512),
+        logical_block_size,
         removable,
         hosts_running_root,
         hosts_live_media,
@@ -638,6 +684,7 @@ mod tests {
             serial: Some("WD-12345678".into()),
             model: Some("Virtual Disk".into()),
             size_bytes: 64 * 1024 * MIB,
+            logical_block_size: 512,
             removable: false,
             hosts_running_root: false,
             hosts_live_media: false,
