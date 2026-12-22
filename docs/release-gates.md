@@ -72,6 +72,12 @@ decision logic is tested (`scripts/publish-gate-check.sh`,
 `tests/publish-gate-check.sh`): forks/PRs forced dry, only exact
 `dry_run=false` publishes, publish dispatch only from `main` or a
 `vX.Y.Z[-prerelease]` tag, other `v*` tags refused.
+For a tag push or publish dispatch from a tag, the gate resolves the
+named tag to a commit, requires it to match the event and checkout
+commit, and requires that commit to be reachable from the checkout's
+`refs/remotes/origin/main`. If Git cannot verify any of these checks,
+the gate refuses the publish. This is a static gate verified with local
+Git fixtures. This change dispatched no workflow and published no image.
 
 Exact blockers, in order:
 
@@ -85,10 +91,10 @@ Exact blockers, in order:
    package to the repo and set visibility public by hand; the
    workflow token cannot do that step.
 3. No GitHub Environment with required reviewers gates the publish
-   job yet, so a tag push publishes without a second human check.
-   Configuring that environment is a repo-settings decision. The gate
-   also does not check that a tag points at a commit on `main`, so any
-   well-formed `vX.Y.Z` tag pushed by a writer publishes.
+   job yet, so an eligible tag push can publish without a second human
+   check. Configuring that environment is a repo-settings decision.
+   The ancestry check applies when the tagged revision runs the
+   updated gate script.
 4. Actions are commit-SHA-pinned with the resolved tag/branch kept as
    a comment, and `tests/action-pins.sh` (wired into CI, scans `.yml`,
    `.yaml`, and composite actions, requires `docker://` digests) refuses

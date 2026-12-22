@@ -12,13 +12,22 @@ wf="$PWD/.github/workflows/publish.yml"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 repo="$tmp/repo"
-g() { git -C "$repo" -c user.name=gate-test -c user.email=gate-test@invalid -c commit.gpgsign=false "$@"; }
+g() { git -C "$repo" -c user.name=gate-test -c user.email=gate-test@invalid -c commit.gpgsign=false -c tag.gpgsign=false "$@"; }
 git init -q "$repo"
 echo main > "$repo/f"; g add f; g commit -qm main
+g branch -M main
 main_sha=$(g rev-parse HEAD)
-g update-ref refs/remotes/origin/main "$main_sha"
 g checkout -q -b side; echo side > "$repo/f"; g commit -qam side
 side_sha=$(g rev-parse HEAD)
+g checkout -q main; echo newer > "$repo/f"; g commit -qam "advance main"
+main_tip=$(g rev-parse HEAD)
+g update-ref refs/remotes/origin/main "$main_tip"
+g tag v0.2.0 "$main_sha"
+g tag -a v0.2.0-rc1 -m prerelease "$main_sha"
+g tag v0.2.0-rc.1 "$main_sha"
+g tag v0.3.0 "$side_sha"
+g tag v0.4.0 "$(g rev-parse "$main_sha:f")"
+g tag v0.5.0 "$main_tip"
 g checkout -q --detach "$main_sha"
 
 pass=0 fail=0
@@ -28,15 +37,20 @@ S="sha-${main_sha:0:12}"
 # run <event> <dry> <repo> <ref> ; runs in $dir (default fixture repo),
 # prints stdout, exit code in $rc
 dir=$repo
+ghout="$tmp/github_output"
 run() {
+    : > "$ghout"
     rc=0
     out=$(cd "$dir" && OX_EVENT="$1" OX_DRY_INPUT="$2" OX_REPO="$3" OX_REF="$4" \
-        OX_SHA="$sha" "$gate" 2>/dev/null) || rc=$?
+        OX_SHA="$sha" GITHUB_OUTPUT="$ghout" "$gate" 2>/dev/null) || rc=$?
 }
 expect() { # expect <label> <want-rc> <want-publish|-> <want-tags|->
     local label="$1" want_rc="$2" want_pub="$3" want_tags="$4"
     if [ "$rc" -ne "$want_rc" ]; then
         echo "FAIL $label: rc=$rc want $want_rc"; fail=$((fail + 1)); return
+    fi
+    if [ "$want_rc" -eq 1 ] && { [ -n "$out" ] || [ -s "$ghout" ]; }; then
+        echo "FAIL $label: refused case emitted gate outputs"; fail=$((fail + 1)); return
     fi
     if [ "$want_pub" != "-" ] && ! grep -qx "publish=$want_pub" <<<"$out"; then
         echo "FAIL $label: want publish=$want_pub, got: $out"; fail=$((fail + 1)); return
@@ -59,8 +73,8 @@ run workflow_dispatch false $R refs/heads/main;        expect "dispatch publish 
 run workflow_dispatch false $R refs/tags/v0.2.0;       expect "dispatch publish tag"   0 true  "v0.2.0 $S v0.2 latest"
 run workflow_dispatch false $R refs/heads/feature/x;   expect "dispatch publish branch refused" 1 - -
 # Tag pushes.
-run push "" $R refs/tags/v0.2.0;                       expect "stable tag"             0 true  "v0.2.0 $S v0.2 latest"
-run push "" $R refs/tags/v0.2.0-rc1;                   expect "prerelease tag"         0 true  "v0.2.0-rc1 $S"
+run push "" $R refs/tags/v0.2.0;                       expect "lightweight stable tag on a main ancestor" 0 true "v0.2.0 $S v0.2 latest"
+run push "" $R refs/tags/v0.2.0-rc1;                   expect "annotated prerelease tag on a main ancestor" 0 true "v0.2.0-rc1 $S"
 run push "" $R refs/tags/v0.2.0-rc.1;                  expect "dotted prerelease"      0 true  -
 run push "" $R refs/tags/vfoo;                         expect "vfoo refused"           1 - -
 run push "" $R refs/tags/v1;                           expect "v1 refused"             1 - -
@@ -82,12 +96,19 @@ run "" false $R refs/heads/main;                       expect "empty event refus
 sha=notasha; run push "" $R refs/tags/v0.2.0;          expect "bad sha refused"        1 - -
 sha=$main_sha
 
+# Tag publishes bind the named tag to the checkout and event commit.
+run push "" $R refs/tags/v0.3.0;                       expect "off-main tag with on-main event commit refused" 1 - -
+run workflow_dispatch false $R refs/tags/v0.5.0;        expect "tag at a different on-main commit refused" 1 - -
+run push "" $R refs/tags/v0.4.0;                       expect "tag pointing to a blob refused" 1 - -
+run push "" $R refs/tags/v9.9.9;                       expect "missing release tag refused" 1 - -
+run workflow_dispatch true $R refs/tags/v9.9.9;         expect "dry dispatch needs no tag lookup" 0 false -
+
 # publish=true needs the commit on origin/main, HEAD == sha, clean tree.
 sha=$side_sha
-run push "" $R refs/tags/v0.2.0;                       expect "HEAD != OX_SHA refused" 1 - -
+run push "" $R refs/tags/v0.3.0;                       expect "HEAD != OX_SHA refused" 1 - -
 g checkout -q --detach "$side_sha"
-run push "" $R refs/tags/v0.2.0;                       expect "tag on off-main commit refused" 1 - -
-run workflow_dispatch false $R refs/tags/v0.2.0;       expect "dispatch from off-main tag refused" 1 - -
+run push "" $R refs/tags/v0.3.0;                       expect "tag on off-main commit refused" 1 - -
+run workflow_dispatch false $R refs/tags/v0.3.0;       expect "dispatch from off-main tag refused" 1 - -
 run workflow_dispatch true $R refs/heads/side;         expect "off-main dry run still allowed" 0 false -
 g checkout -q --detach "$main_sha"
 sha=0123456789abcdef0123456789abcdef01234567
@@ -98,7 +119,8 @@ run push "" $R refs/tags/v0.2.0;                       expect "dirty tracked tre
 g checkout -q -- f
 g update-ref -d refs/remotes/origin/main
 run workflow_dispatch false $R refs/heads/main;        expect "missing origin/main refused" 1 - -
-g update-ref refs/remotes/origin/main "$main_sha"
+run push "" $R refs/tags/v0.2.0;                       expect "tag publish with missing origin/main refused" 1 - -
+g update-ref refs/remotes/origin/main "$main_tip"
 run workflow_dispatch false $R refs/heads/main;        expect "fixture restored publishes" 0 true -
 # Outside any checkout: dry runs still resolve, publish refuses.
 dir=$tmp
@@ -108,7 +130,7 @@ dir=$repo
 
 # A newline in the dry_run input must not smuggle publish=true into
 # $GITHUB_OUTPUT (later duplicate keys win there).
-ghout="$tmp/github_output"; : > "$ghout"
+: > "$ghout"
 rc=0
 out=$(cd "$repo" && OX_EVENT=workflow_dispatch OX_DRY_INPUT=$'x\npublish=true' OX_REPO=$R \
     OX_REF=refs/heads/feature/x OX_SHA="$sha" GITHUB_OUTPUT="$ghout" "$gate" 2>/dev/null) || rc=$?

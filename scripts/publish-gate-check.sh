@@ -12,12 +12,11 @@
 #                 publishes on dispatch (fail-closed, wave 8)
 #   OX_REPO       github.repository
 #   OX_REF        github.ref (refs/heads/main, refs/tags/vX.Y.Z, ...)
-#   OX_SHA        github.sha (40 hex)
+#   OX_SHA        github.sha (40 hex, resolved to a commit)
 #
 # Outputs: publish=, tags=, reason= lines on stdout, appended to
-# $GITHUB_OUTPUT when set. Exit 1 = refuse (invalid release tag, or a
-# publish dispatch from a ref that may not publish); the workflow
-# fails before building anything. Exit 2 = usage.
+# $GITHUB_OUTPUT when set. Exit 1 = refuse before building anything.
+# Exit 2 = usage.
 #
 # Rules:
 # - Forks and pull requests are always dry.
@@ -30,17 +29,17 @@
 #   not walk away believing a branch build was (or was not) pushed.
 #   Dry-run dispatch stays allowed from any branch.
 # - latest moves only on main or a stable (non-prerelease) tag.
-# - publish=true additionally needs (run in the checkout): HEAD is
-#   OX_SHA, no tracked file modified, and OX_SHA is on
-#   refs/remotes/origin/main (checkout fetch-depth: 0). A release tag
-#   on an unmerged commit, or a missing main ref, refuses; it is never
-#   downgraded to dry.
+# - publish=true requires a clean tracked tree at the OX_SHA commit,
+#   reachable from refs/remotes/origin/main (checkout fetch-depth: 0).
+#   For tag publishes, OX_REF must also resolve to that same commit,
+#   for both lightweight and annotated tags. If any check fails, the
+#   gate refuses to publish.
 # - Raw input never reaches reason= (a newline in it could append a
 #   second publish= line to $GITHUB_OUTPUT).
 set -euo pipefail
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 [ $# -eq 0 ] || { echo "publish-gate-check: no arguments; inputs are OX_* env" >&2; exit 2; }
@@ -133,11 +132,18 @@ if [ "$publish" = true ]; then
     want="$(git rev-parse --verify --quiet "$sha^{commit}")" \
         || refuse "commit $sha is not in the checkout"
     [ "$head" = "$want" ] || refuse "checkout HEAD $head is not OX_SHA $want"
+    if [ -n "$version" ]; then
+        tag_object="$(git show-ref --verify --hash "$ref")" \
+            || refuse "cannot read release tag $ref in the checkout"
+        tag_commit="$(git rev-parse --verify --quiet "$tag_object^{commit}")" \
+            || refuse "release tag $ref does not resolve to a commit"
+        [ "$tag_commit" = "$want" ] || refuse "release tag $ref points to $tag_commit, expected $want"
+    fi
     git diff --quiet HEAD -- || refuse "tracked files differ from $sha; refusing to publish a dirty tree"
-    git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' >/dev/null \
-        || refuse "refs/remotes/origin/main missing; cannot prove $sha is on main (checkout needs fetch-depth: 0)"
-    git merge-base --is-ancestor "$want" refs/remotes/origin/main \
-        || refuse "commit $sha is not on main; release tags and publish dispatches must point at a commit on main"
+    main_tip="$(git show-ref --verify --hash refs/remotes/origin/main)" \
+        || refuse "cannot read refs/remotes/origin/main (checkout needs fetch-depth: 0)"
+    git merge-base --is-ancestor "$want" "$main_tip" \
+        || refuse "cannot prove commit $want is reachable from refs/remotes/origin/main"
 fi
 
 echo "publish=$publish"

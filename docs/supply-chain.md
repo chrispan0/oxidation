@@ -60,6 +60,16 @@ tags, provenance referrer), never inside the image index.
   unless the repo is `chrispan0/oxidation` and the event is a tag push
   or an explicit `dry_run=false` dispatch.
 
+The static publish gate requires a clean tracked tree at the event
+commit and verifies that the commit is reachable from the checkout's
+`refs/remotes/origin/main` using the workflow's full-history checkout.
+For both tag pushes and publish dispatches from tags, the named Git tag
+must resolve to that same commit. The check supports lightweight and
+annotated tags. If the tag or main ref is missing, the commits disagree,
+or Git cannot prove ancestry, the gate refuses the publish before the
+build. Local Git fixtures cover these checks. This change dispatched no
+workflow and published no image.
+
 ## Dry-run dispatch readiness (checked 2026-12-21)
 
 Verified locally, workflow not dispatched by an agent (dispatch is a
@@ -75,8 +85,7 @@ human/parent action in the Actions UI):
   runs only when the read-only `gate` job resolved `publish=true`
   and re-runs the gate itself before building. The `dry-run` job is
   read-only and its build phase is byte-identical to publish's
-  (enforced by `scripts/rechunk-publish-check.sh`). A publish commit
-  must also be on `main`, with a clean checkout at that commit.
+  (enforced by `scripts/rechunk-publish-check.sh`).
 - The builder-stage `include_str!` gap that would have failed the
   workflow build is fixed (`af55eb4` copies
   `installer/gui/index.html`). Audited every `include_str!` /
@@ -195,8 +204,8 @@ what is not in the build, see [reproducibility.md](reproducibility.md).
 
 ## Not yet done
 
-- No image has been published; the dry-run path is the only one
-  exercised so far, and only once it is run in Actions.
+- No image has been published. The dry-run dispatch re-run on
+  `main` is still pending following the earlier failed attempt.
 - Host-side enforcement: `bootc` signature policy so a host only
   stages updates signed by this workflow (planned in
   `docs/security.md`). Until then, verification is manual as above.
