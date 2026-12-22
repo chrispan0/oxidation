@@ -16,6 +16,8 @@ use std::process::ExitCode;
 mod disposable;
 mod exec_plan;
 mod gui;
+#[cfg(test)]
+mod parity;
 mod preflight;
 mod rules;
 mod safety;
