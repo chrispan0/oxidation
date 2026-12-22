@@ -34,6 +34,10 @@ actions=$(sed -En 's/^[[:space:]]*(- )?uses:[[:space:]]*([^[:space:]#]+).*/\2/p'
 [[ "$actions" == "$checkout"$'\n'"$upload" ]] ||
   fail 'expected the existing checkout and upload-artifact pins'
 
+# Rootful build leg, like iso-proof; no rootless save/load.
+grep -Fq "sudo podman build -t localhost/oxidation:dev" "$workflow" || fail "missing rootful build leg"
+grep -Fq -- "--rootful-image" "$workflow" || fail "missing --rootful-image"
+
 # The proof itself must stay in scripts/boot-proof.sh, not be reimplemented.
 grep -Eq '^[[:space:]]+scripts/boot-proof[.]sh[[:space:]]' "$workflow" ||
   fail 'missing boot-proof.sh invocation'

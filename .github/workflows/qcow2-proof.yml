@@ -106,7 +106,7 @@ jobs:
         run: |
           {
             echo '## CI-built qcow2 boot proof'
-            printf '\n- boot-proof.sh (build, qcow2, boot, key-only SSH): %s\n' "$PROOF"
+            printf '\n- boot-proof.sh (qcow2, boot, key-only SSH): %s\n' "$PROOF"
             printf -- '- QEMU acceleration: %s\n' "${ACCELERATION:-not selected}"
             if [[ -f output/qcow2/boot-proof.txt ]]; then
               echo '- output/qcow2/boot-proof.txt written: every leg passed.'
