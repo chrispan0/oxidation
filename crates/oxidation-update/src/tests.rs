@@ -337,7 +337,7 @@ fn deferral_file_fails_closed_unless_missing() {
     assert_eq!(defer_config(&missing).deferral(), Deferral::None);
     assert_eq!(Config::default().deferral(), Deferral::None);
 
-    let good = defer_file("good", Some("1700003600\n"));
+    let good = defer_file("good", Some(" \t1700003600\n"));
     assert_eq!(
         defer_config(&good).deferral(),
         Deferral::Until(1_700_003_600)
@@ -354,6 +354,27 @@ fn deferral_file_fails_closed_unless_missing() {
         let _ = std::fs::remove_file(&path);
     }
     let _ = std::fs::remove_file(&good);
+}
+
+#[test]
+fn malformed_deferral_with_expired_timestamp_blocks_reboot() {
+    let clock = FakeClock(reading(Weekday::Wed, 3, 0));
+    let rebooter = FakeRebooter::default();
+    for (name, body) in [
+        ("trailing-text", "1699999999 tomorrow\n"),
+        ("two-timestamps", "1699999999\n1700003600\n"),
+    ] {
+        let path = defer_file(name, Some(body));
+        let config = defer_config(&path);
+        let decision = evaluate_deferral(&config, &clock, &staged(), &healthy(), config.deferral());
+        std::fs::remove_file(path).unwrap();
+        act(&decision, true, &rebooter).unwrap();
+        assert!(
+            matches!(&decision, Decision::Defer { reason } if reason.contains("failing closed")),
+            "{name}: {decision:?}"
+        );
+        assert_eq!(rebooter.calls.get(), 0);
+    }
 }
 
 #[test]

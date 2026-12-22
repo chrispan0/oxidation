@@ -391,8 +391,9 @@ impl Config {
     }
 
     /// Fail-closed deferral read. The file is written by hand under time
-    /// pressure; if it exists but is empty, unreadable, or not a unix
-    /// timestamp, the operator *meant* to defer, so the answer is
+    /// pressure; if it exists but is empty, unreadable, or contains
+    /// anything other than one unix-seconds timestamp and surrounding
+    /// whitespace, the operator *meant* to defer, so the answer is
     /// [`Deferral::Invalid`] (which defers the reboot), never "go ahead".
     /// Only a missing file (or no configured file) means no deferral.
     pub fn deferral(&self) -> Deferral {
@@ -400,13 +401,15 @@ impl Config {
             return Deferral::None;
         };
         match std::fs::read_to_string(path) {
-            Ok(text) => match text.split_whitespace().next().map(str::parse::<i64>) {
-                Some(Ok(until)) => Deferral::Until(until),
-                Some(Err(_)) => Deferral::Invalid(format!(
-                    "{} is not a unix-seconds timestamp",
+            Ok(text) if text.trim().is_empty() => {
+                Deferral::Invalid(format!("{} is empty", path.display()))
+            }
+            Ok(text) => match text.trim().parse::<i64>() {
+                Ok(until) => Deferral::Until(until),
+                Err(_) => Deferral::Invalid(format!(
+                    "{} must contain exactly one unix-seconds timestamp",
                     path.display()
                 )),
-                None => Deferral::Invalid(format!("{} is empty", path.display())),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Deferral::None,
             Err(err) => Deferral::Invalid(format!("cannot read {}: {err}", path.display())),
