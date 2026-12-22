@@ -109,12 +109,12 @@ attestation verify` commands in [supply-chain.md](supply-chain.md).
 
 ## 3. Secure Boot / UKI (phase 4)
 
-Only the disposable-key mechanics exist. Run the guard tests and the
-QEMU test in [secure-boot-qemu-test.md](secure-boot-qemu-test.md) to
-reproduce them. **Deliberate:** production key generation needs the
-custody and revocation procedure written first
-([secure-boot.md](secure-boot.md)); do not generate keys as a runbook
-step.
+See [secure-boot-qemu-test.md](secure-boot-qemu-test.md) for the guard tests
+and disposable-key QEMU test. The [key custody runbook](key-custody-runbook.md)
+and [ceremony checklist](key-ceremony-checklist.md) document the custody
+and revocation design. Chris still needs to resolve the open decisions
+and approve the ceremony. The production ceremony has not been executed.
+Do not generate keys as a step in this beta runbook.
 
 ## 4. Reproducibility evidence
 

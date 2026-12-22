@@ -11,10 +11,9 @@ to work them in, with the commands and evidence to record, is in
 [beta-runbook.md](beta-runbook.md); what is and is not pinned for
 reproducible builds is in [reproducibility.md](reproducibility.md).
 
-Last reviewed 2026-12-21 (wave24, scripts/release-gates track) at
-`6a3eeda`, after wave23 merged. That review only tightened guards and
-docs: nothing was built, dispatched, published, signed, or boot-tested,
-and no checkbox below changed state.
+Last reviewed 2026-12-22 (Wave 28 Track D, base `0f49082`). That review
+only tightened guards and docs: nothing was built, dispatched, published,
+signed, or boot-tested, and no checkbox below changed state.
 
 ## Where things stand
 
@@ -30,8 +29,8 @@ and no checkbox below changed state.
   the EL10-family base. "Rust-first" describes the Oxidation layer; the
   kernel is not rewritten in Rust and no document should claim
   otherwise.
-- Telemetry is opt-in design only: disabled, no endpoint, nothing
-  collected.
+- Telemetry is disabled by default and opt-in only, with no default
+  endpoint. Nothing is collected until an operator explicitly opts in.
 
 ## Production phases
 
@@ -91,16 +90,19 @@ way (GitHub web UI or a machine with `gh`). See
 ### 4. Secure Boot / UKI
 
 - [ ] Shim path works so stock firmware boots Oxidation.
-- [ ] Oxidation's own signing keys exist, with key-custody and
-      revocation procedures written down before anything is signed
-      with them.
-- [ ] Signed UKI produced and boot-tested under Secure Boot in QEMU,
-      then on real hardware.
+- [ ] Oxidation's production signing keys exist under an approved
+      custody and revocation procedure.
+- [ ] UKI signed with Oxidation's production key and boot-tested under
+      Secure Boot in QEMU, then on real hardware.
 - [ ] TPM attestation story decided and documented (beta goal).
 
-Current state: disposable-key signed UKI test only. There are no
-production keys and nothing is production-signed. See
-[secure-boot.md](secure-boot.md).
+QEMU boot evidence covers the
+[disposable-key UKI test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11).
+The [key custody runbook](key-custody-runbook.md) and
+[ceremony checklist](key-ceremony-checklist.md) document the custody and
+revocation design. The approval record is blank, open decisions still
+need Chris, and the production ceremony has not been executed. No
+production signing keys exist and no UKI has been signed with one.
 
 ### 5. PID1 parity (post-v1 track, does not gate beta)
 
@@ -145,12 +147,12 @@ at all, even where that leaves parity incomplete for longer
    qcow2/ISO builds need rootful Podman; no boot-tested disk image yet.
 2. **GHCR dry-run dispatch**: workflow exists, nothing published; `gh`
    CLI is absent on the maintainer laptop.
-3. **Secure Boot keys**: no production keys, no custody/revocation
-   procedure yet; disposable-key UKI test only.
-4. **Telemetry endpoint**: none exists, by design so far; telemetry
-   stays disabled and opt-in only, and no endpoint should be stood up
-   without the schema and retention documented first
-   ([telemetry.md](telemetry.md)).
+3. **Secure Boot keys**: the
+   [custody and revocation design](key-custody-runbook.md) awaits Chris's decisions and approval. No production keys exist.
+4. **Telemetry endpoint**: no project endpoint exists by design. The
+   schema and retention are documented in [telemetry.md](telemetry.md).
+   Telemetry stays disabled by default and opt-in only, with no default
+   endpoint.
 5. **VM fidelity**: the verified VM is plain ext4, SELinux permissive,
    not bootc/OSTree, so update/rollback and enforcing-mode behaviour
    are unproven on a booted Oxidation host.
