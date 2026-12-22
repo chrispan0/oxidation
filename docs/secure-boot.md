@@ -1,36 +1,23 @@
 # Secure Boot, UKI signing, and TPM measured boot
 
-Status: **design + tooling, plus one recorded disposable-key test.
-No production artifact is shipped or signed yet.** No Oxidation
-Secure Boot (production) key exists, no UKI is built by the image or CI
-today, and no host should be described as booting an Oxidation-signed
-artifact. What has been proven (2026-12-21, below) is the chain
-mechanics with a throwaway key enrolled only into a throwaway OVMF VARS
-copy: a signed UKI boots under Secure Boot, unsigned/unknown-signed
-artifacts are rejected, and shim rejects a disposable signer when its
-MOK list is empty (the positive MOK-enrolled case is still untested). This document records the intended chain, the
-key-handling rules that must be in place before the first real signature,
-and the guarded scripts (`scripts/build-uki.sh`,
-`scripts/verify-secure-boot.sh`, `.github/workflows/secure-boot.yml`) that
-implement the mechanics in dry-run form.
+**No production Oxidation Secure Boot keys exist.** The shipped image
+uses systemd as PID 1. `oxidation-init` is a prototype. The image and CI
+do not build an Oxidation UKI, and no Oxidation-signed boot artifact
+ships. This documentation update generated no keys or secrets.
 
-Honest state, wave 25: no production key exists and none was generated
-this wave; nothing is signed; the scripts and their tests below were
-exercised with stub tools and dummy files only (no real signature was
-created or verified by them). The stock AlmaLinux kernel has no
-`CONFIG_RUST` and cannot load Rust modules; the custom kernel is a
-prototype (`docs/kernel.md`). The future custody procedure is written
-down in [key-custody-runbook.md](key-custody-runbook.md); it authorizes
-nothing, and any ceremony needs Chris's explicit approval.
+The [recorded OVMF test](#recorded-disposable-key-test-2026-12-21-wave-11)
+used disposable material and showed firmware `db` acceptance, rejection
+of unsigned or untrusted artifacts with Secure Boot enabled, and shim
+rejection with an empty MOK list. Positive MOK enrollment remains untested.
+The stock AlmaLinux kernel lacks `CONFIG_RUST`. The custom kernel is a
+prototype. See [the kernel design](kernel.md).
 
 Decision (Chris): **shim first, Oxidation's own keys later.** Phase 1
 relies on the upstream EL10 shim/GRUB/kernel chain, which already boots
 under stock firmware `db`. Phase 2 (beta, per `docs/roadmap.md`) adds an
 Oxidation-signed Unified Kernel Image (UKI), enrolled per-machine via MOK
-or, for fleets we control, via firmware `db`. We do not plan to submit a
-shim to Microsoft's UEFI signing service in v1; that is a long, audited
-process and is explicitly out of scope until there is a user base that
-needs zero-touch boot on arbitrary hardware.
+or, for fleets we control, via firmware `db`. Microsoft signing of an
+Oxidation shim is outside the v1 plan.
 
 ## The boot chain
 
@@ -92,99 +79,29 @@ UEFI firmware
 - Addon UKIs (`.addon.efi`, signed cmdline/initrd extensions) are noted
   as a possible later mechanism for per-site cmdline, not planned now.
 
-## Keys: generation, storage, HSM
+## Key custody
 
-Rules that apply before any real key exists:
+Phase 1 relies on upstream EL10 trust. For phase 2, upstream shim + MOK
+preserves stock platform ownership and requires per-machine enrollment,
+fingerprint verification and removal. Own PK/KEK/db is reserved for
+controlled fleets with validated firmware recovery and capacity to
+maintain authenticated db/dbx updates. See the [trust-anchor
+decision](key-custody-runbook.md#3-trust-anchor-decision).
 
-1. **No private key material in this repo, ever.** `.gitignore` already
-   covers `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`; this change adds
-   `*.p12`, `*.pfx`, and `signing-keys/`. Public certificates (`.crt`,
-   `.cer`, `.der`) may be committed once a real key exists — they are
-   how users verify — but only with the fingerprint recorded in this
-   document in the same signed commit.
-2. **Generate offline.** The Oxidation Secure Boot key (RSA-2048 minimum,
-   RSA-3072 preferred for a long-lived db/MOK key; SHA-256) is generated
-   on an air-gapped or at least non-CI machine, e.g.:
+Production signing requires separate custody for each key purpose,
+offline hardware-backed signing under dual control, quorum-controlled
+recovery, and a boot-tested rescue and revocation path. Production signing
+stays outside CI. Never commit private keys, encrypted backups, escrow
+shares, credentials, exports, disposable certificates, or raw ceremony
+records. Publish only approved public certificates and fingerprints
+through the reviewed ceremony process. See the [key custody
+runbook](key-custody-runbook.md) and [ceremony checklist](key-ceremony-checklist.md).
 
-   ```sh
-   # Example only — do not run this to create the production key casually.
-   openssl req -newkey rsa:3072 -nodes -keyout oxidation-sb.key \
-     -new -x509 -sha256 -days 3650 \
-     -subj "/CN=Oxidation Secure Boot/" -out oxidation-sb.crt
-   openssl x509 -in oxidation-sb.crt -outform DER -out oxidation-sb.der
-   ```
-
-   `-nodes` leaves the key unencrypted on disk; encrypt it at rest
-   (`openssl pkcs8 -topk8` with a strong passphrase, or store only inside
-   the HSM/token below) and shred plaintext copies.
-3. **Storage, in order of preference:**
-   - Hardware token / HSM with PKCS#11 (e.g. YubiKey PIV, Nitrokey HSM,
-     cloud HSM for CI signing later). `sbsign` supports `--engine pkcs11`
-     / OpenSSL PKCS#11 providers; `pesign` supports NSS databases and
-     tokens. Signing then never exposes the raw key to the build host.
-   - Encrypted offline backup (LUKS volume or age-encrypted file) in two
-     physical locations, passphrase held separately from the media.
-   - Never: a CI secret in plaintext for the production key, a laptop
-     home directory, or this repo. A *throwaway test key* in CI secrets
-     is acceptable only if it is clearly named test-only and never
-     enrolled anywhere real — the default CI workflow uses no key at all.
-4. **Separation:** the Secure Boot key is not the cosign/image key, not
-   the git SSH signing key, and not a TLS key. Compromise of one must
-   not imply the others.
-5. **Revocation plan before first use:** know how to add the cert hash to
-   `dbx` (firmware) or delete it from MOK (`mokutil --delete`), and keep
-   a signed rescue image bootable under the upstream chain so revoking
-   our key does not brick installed hosts. Key rotation = enroll new
-   cert alongside old, ship UKIs signed by new, then revoke old.
-6. **Expiry:** calendar the certificate expiry when created; an expired
-   db/MOK cert still verifies existing signatures on most firmware
-   (Secure Boot does not check expiry the way TLS does), but do not rely
-   on that — rotate before expiry.
-
-### Key custody decision (approved path)
-
-The approved path remains **shim first, Oxidation's own keys later**
-(decision at the top of this document), with custody split by phase:
-
-- **Phase 1:** no Oxidation key custody at all. Trust is the upstream
-  EL shim/GRUB/kernel chain under stock firmware `db`. Nothing to
-  generate, store, or lose — and correspondingly, phase 1 ships no
-  Oxidation-signed UKI, kernel, or module; needing one is exactly the
-  phase-2 trigger.
-- **Phase 2:** the Oxidation UKI key is enrolled per-machine via **MOK**
-  (user-visible, revocable with `mokutil --delete`, no firmware-vendor
-  involvement). Direct firmware `db` enrollment is only for fleets we
-  physically control, where PK/KEK custody is also ours. We do not
-  submit our own shim to Microsoft's UEFI signing service in v1.
-  Case f of the recorded test below shows why enrollment is not
-  optional: with an empty MOK list, shim refused a disposable-signed
-  binary (`Verification failed: (0x1A) Security Violation`). It does
-  not show the positive case — the same binary booting once its key
-  is in MOK — and MOK enrollment itself (QEMU or hardware, including
-  the interactive MokManager flow) is still untested.
-- **Production key custody** (the step-by-step future procedure is in
-  [key-custody-runbook.md](key-custody-runbook.md); it authorizes
-  nothing) (before the first real signature, rules 1–6 above): generated offline, RSA-3072, private key only on a
-  PKCS#11 hardware token/HSM or encrypted offline media in two physical
-  locations, passphrase held separately, fingerprint published in this
-  document in the same commit that adds the public cert (repo commits
-  are SSH-signed; verify the signature on that commit),
-  revocation/rescue path rehearsed, expiry calendared, succession
-  documented (single maintainer = bus-factor risk). Until every item
-  is in place, there is no production key — test keys are not a
-  shortcut around this list.
-- **Disposable test keys** are the one exception, under strict rules
-  (`scripts/secure-boot-signed-uki-test.sh` enforces them): generated
-  fresh per run in a private temp directory outside the repo, CN
-  marked `DO NOT TRUST`, enrolled only into a copy of the OVMF VARS
-  template (never the template, never real firmware, never a MOK list
-  on a real machine), private key deleted on exit (shred, best
-  effort — unreliable on CoW/SSD storage, which is why the key must
-  only ever be trusted by a throwaway VARS copy) even when artifacts
-  are kept, never committed, never reused across runs, and never
-  described as an Oxidation key. A disposable cert fingerprint in a
-  test log identifies that run only; it must never be enrolled anywhere
-  real.
+The disposable QEMU harness generates fresh test-only material outside
+the checkout and confines its trust to a per-run OVMF VARS copy. Deletion
+of temporary files is best effort on CoW and SSD storage. A future
+hardware rehearsal requires separate approval and dedicated resettable lab
+hardware.
 
 ## Building and signing a UKI
 
@@ -219,22 +136,11 @@ certificate, or that the UKI boots. Unsigned builds still print that the
 UKI is NOT bootable under Secure Boot without MOK/db trust.
 
 `scripts/build-uki.sh` wraps `systemd-ukify` (preferred; `ukify` on some
-distros) and falls back to reporting what is missing. It is dry-run by
-default and refuses to sign without explicit flags and existing key
-files. Sketch of the real invocation it guards:
-
-```sh
-systemd-ukify build \
-  --linux=vmlinuz --initrd=initramfs.img \
-  --cmdline=@cmdline.txt --os-release=@os-release \
-  --stub=/usr/lib/systemd/boot/efi/linuxx64.efi.stub \
-  --secureboot-private-key=oxidation-sb.key \
-  --secureboot-certificate=oxidation-sb.crt \
-  --output=oxidation.efi
-# or sign an unsigned UKI afterwards:
-sbsign --key oxidation-sb.key --cert oxidation-sb.crt \
-  --output oxidation.signed.efi oxidation.efi
-```
+distros) and reports missing tooling. It defaults to dry-run.
+The file-key signing path is covered by fixture tests. Production
+builds must hand off an unsigned UKI and build record to the offline
+signing station described in the runbook. Hardware integration remains
+unverified.
 
 Caveats:
 
@@ -342,8 +248,8 @@ For a user installing an Oxidation UKI on their own machine:
    `scripts/verify-secure-boot.sh --strict --cert oxidation-sb.crt <uki>`
    passes (exit 0, `PASS` line from `sbverify`).
 5. Removal: `sudo mokutil --delete oxidation-sb.der`, reboot, confirm in
-   MokManager. Deleting the MOK makes Oxidation UKIs unbootable on that
-   machine — keep an upstream-chain rescue entry first.
+   MokManager. Confirm the retired signer is rejected after reboot. Check for
+   other trust paths and verify the upstream-chain rescue entry first.
 
 Warnings: enrolling a MOK trusts that key for *any* binary it signs,
 including kernels with lockdown relaxed. Only enroll keys whose
@@ -352,23 +258,23 @@ you unsolicited.
 
 ## Recovery
 
-- **UKI won't boot / signature rejected:** firmware/shim falls back to
-  the next boot entry; keep the phase-1 GRUB entry (upstream chain) as a
-  permanent fallback entry in the ESP. From a rescue boot, check
+- **UKI won't boot / signature rejected:** select the phase-1 GRUB entry
+  (upstream chain) in the boot menu. Keep it available in the ESP and
+  verify it can boot independently of the UKI signer. From a rescue boot, check
   `mokutil --list-enrolled`, Secure Boot state, and re-verify the UKI
   with `scripts/verify-secure-boot.sh` before re-enrolling anything.
-- **Forgot MOK enrollment password:** it is one-time and only gates the
-  staged request; cancel with `mokutil --revoke-import` (or
-  `--reset` for all staged requests) from a booted system and re-import.
-  It is not a firmware password and cannot lock you out by itself.
+- **Forgot MOK enrollment password:** from a booted system, cancel the
+  pending import with `mokutil --revoke-import` and re-import with a new
+  password. `--reset` requests removal of the enrolled MOK list after
+  confirmation. [mokutil manual](https://github.com/lcp/mokutil/blob/master/man/mokutil.1)
 - **TPM/LUKS won't unlock after update:** use the recovery passphrase,
   then re-enroll the TPM slot against the new PCR values. If no recovery
   passphrase exists, the data is gone by design — which is why the
   passphrase slot is mandatory above.
-- **Key compromise:** revoke via MOK deletion / `dbx` update, rotate per
-  the key section, and ship a UKI signed by the new key plus a fallback
-  upstream-chain entry. Hosts that cannot be reached keep trusting the
-  old key until updated; say so plainly in the advisory.
+- **Key compromise:** freeze signing and release promotion, switch to
+  independent rescue, and distrust the affected signer as soon as rescue
+  is available. Track unreachable hosts until verified. Follow the
+  [compromise response](key-custody-runbook.md#12-compromise-response).
 - **Secure Boot accidentally disabled in firmware:** PCR 7 changes, TPM
   unlock fails closed, `verify-secure-boot.sh` reports disabled.
   Re-enable in firmware setup; no re-enrollment needed if db/MOK are
@@ -429,10 +335,7 @@ Secure Boot tooling and on manual dispatch, dry-run only, and uses
 **no secrets**: it shellchecks the scripts, runs their dry-run/help
 paths and guard tests, and validates that no key material is tracked
 in git (previously manual-only, so that check could sit unrun while
-the tooling changed). Real signing in CI
-is intentionally not wired: it waits on the HSM/PKCS#11 decision above,
-and any future signing job must be environment-gated with required
-reviewers, never triggered by pull requests or tags alone.
+the tooling changed). Production signing is an offline custody operation.
 
 ### QEMU harness guards (wave 25)
 
@@ -459,8 +362,8 @@ was booted for this change.
   is a real risk for a db/MOK key; document succession before shipping).
 - QEMU/OVMF test with Secure Boot enabled: the disposable-key,
   db-enrolled variant is done (recorded test above, wave 11). Still
-  owed: an enrolled-test-MOK variant (positive shim case), the same
-  chain with a real Oxidation key via MOK on real hardware, and EL10
+  owed: positive MOK and removal rehearsals in QEMU and on dedicated lab
+  hardware, then a separately approved production pilot and EL10
   package-name confirmation inside the bootc image (Fedora names are
   verified: `sbsigntools`, `systemd-ukify`, `systemd-boot-unsigned`,
   `python3-virt-firmware` + `virt-sb-certs`, `mokutil`).
