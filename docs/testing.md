@@ -25,6 +25,7 @@ Every push to `main`, every PR, and manual dispatch:
 | Telemetry TLS feature | `cargo clippy -p oxidation-telemetry --all-targets --features rustls --locked -- -D warnings` and the matching `cargo test` | Hard |
 | SBOM verifier | `tests/sbom-verify.sh` | Hard |
 | Reproducibility audit | `tests/reproducibility-check.sh` | Hard |
+| Upgrade/rollback harness, mock guest only (110 checks) | `tests/upgrade-rollback-check.sh` | Hard |
 | Docs checker | `tests/docs-check.sh` and `scripts/docs-check.sh` | Hard |
 
 CI also runs `tests/security-config.sh`, `tests/rechunk-publish-check.sh`,
@@ -53,6 +54,7 @@ tests/rechunk-image.sh
 tests/secure-boot-qemu-test-check.sh
 tests/sbom-verify.sh
 tests/reproducibility-check.sh
+tests/upgrade-rollback-check.sh
 tests/docs-check.sh
 scripts/docs-check.sh
 ```
@@ -162,6 +164,18 @@ by default; guard tests run in CI, a real signed-shim/UKI boot is
 local evidence still owed): `scripts/secure-boot-qemu-test.sh`,
 guide in `docs/secure-boot-qemu-test.md`.
 
+## Upgrade and rollback harness
+
+`scripts/upgrade-rollback-test.sh` upgrades a booted guest over SSH,
+reboots, verifies the new deployment, rolls back, reboots, and verifies the
+baseline. It checks health (systemd `running`, no failed units, SELinux
+Enforcing) on every boot. The default is a dry run. `--mock` runs the same
+logic against stub commands and is what CI exercises; it says nothing about
+a real host. `--check` is a read-only preflight and `--apply` is the real
+run. **No `--apply` run has been done on a real host.** Commands, guest
+requirements, and exit codes are in the
+[beta runbook](beta-runbook.md#8-update-and-rollback-what-exists-and-what-is-proven).
+
 ## SELinux AVC sweep
 
 `tests/avc-sweep.sh [--boot | --since WHEN]` is a read-only sweep for a
@@ -180,6 +194,7 @@ enforcing-mode gate on a bootc-booted system remains open (P1-4).
 
 Planned, not implemented — do not report these as passing: QEMU boot
 in CI (needs a self-hosted/KVM runner or a much cheaper disk image),
-upgrade/rollback between two image digests, SELinux AVC gate in
+upgrade/rollback between two image digests on a real host (the harness
+above exists, but it has only passed against its mock guest), SELinux AVC gate in
 enforcing mode on a bootc boot, cloud-init/Ignition smoke, boot-time
 budget, ARM64 boot test.

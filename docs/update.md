@@ -56,4 +56,5 @@ An absent file means there is no operator deferral.
 
 The `Containerfile` installs the binary at
 `/usr/libexec/oxidation-update` (not on `PATH`); it has not been run on
-a booted host.
+a booted host. To test an upgrade and rollback on a booted guest, use
+`scripts/upgrade-rollback-test.sh` ([testing.md](testing.md#upgrade-and-rollback-harness)).
