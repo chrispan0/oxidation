@@ -31,6 +31,9 @@ There is no timer, image, installer, or first-boot integration.
 6. **Opt-out and delete are first-class.** `opt-out` disables and clears
    the id; `--send-delete` (or `delete --apply`) asks the server to erase
    records for the current id. Deletion is never sent automatically.
+   Opt-out always completes locally: a failed deletion request, an
+   invalid config (reset to disabled, a `policy=disabled` line is kept),
+   or a corrupt state file is reported but never blocks revoking consent.
 7. **Enterprise lock-off.** Config `policy=disabled` refuses opt-in
    entirely, for managed fleets. Config management can also pre-seed an
    internal endpoint with `enabled=true` only where the organization's own
@@ -75,8 +78,8 @@ oxidation-telemetry delete --apply         # erase server records, rotate id
 oxidation-telemetry opt-out --send-delete  # disable + erase + clear id
 ```
 
-Config (`/etc/oxidation/telemetry.conf`, strict `key=value`, unknown keys
-fail closed) and state (`/var/lib/oxidation/telemetry.state`, mode 0600,
+Config (`/etc/oxidation/telemetry.conf`, strict `key=value`, unknown and
+duplicate keys fail closed) and state (`/var/lib/oxidation/telemetry.state`, mode 0600,
 local-only rotation day) paths are overridable with `--config`/`--state`.
 
 `status --json` prints one JSON object. The booleans `enabled` and
@@ -138,7 +141,8 @@ It is a reference/example, not a hardened public service.
 
 - `POST /v1/telemetry` — strict allowlist validation as above.
   `202` accepted, `400` invalid (including any non-allowlisted field),
-  `413` over 1024 bytes, `429` rate-limited.
+  `413` over 1024 bytes, `429` rate-limited, `500` if the store file could
+  not be written (never reported as accepted/deleted).
 - `POST /v1/delete` — `{"schema":1,"action":"delete","install_id":"…"}`;
   possession of the anonymous id is the credential. Returns count deleted.
 - `GET /healthz` — `200`.
@@ -152,7 +156,8 @@ It is a reference/example, not a hardened public service.
   the global cap and aggregate-only analysis are the backstop; do not
   "fix" this by retaining IPs.
 - **Retention:** raw records purge automatically after 90 days by default
-  (`--retention-days`). Backups of the store must expire on the same
+  (`--retention-days`, at least 1; future-dated records are purged too).
+  Backups of the store must expire on the same
   schedule. Publish only aggregates (e.g. counts by version/arch/day);
   small cells should be suppressed before publication.
 - **Store format** (example): one line per record, `<receipt_day> <json>`.
