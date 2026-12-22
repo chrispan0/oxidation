@@ -19,8 +19,16 @@
 //! tests drive the whole policy with fakes; no test touches a real
 //! clock, bootc, systemctl, or reboot.
 
+mod exec;
+
+pub use exec::run_bounded;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
+
+/// Wall-clock cap for every probe/gate/reboot subprocess. These are
+/// quick local queries; a child that outlives this is treated as failed
+/// (and every failure here fails closed).
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default config location on an Oxidation host. A missing file is not
 /// an error: it means the defaults, i.e. auto-reboot disabled.
@@ -102,15 +110,14 @@ pub trait Clock {
 /// Real clock. std has no local-time API and unsafe libc calls are
 /// denied workspace-wide, so shell out to `date` (coreutils, always on
 /// an EL10 host); that also gets timezone/DST right via /etc/localtime.
-/// Any failure is an error, and errors fail closed in [`evaluate`].
+/// Absolute path: a PATH-resolved `date` must not decide when a root
+/// process reboots. Any failure is an error, and errors fail closed in
+/// [`evaluate`].
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Result<ClockReading, String> {
-        let output = Command::new("date")
-            .arg("+%u %H %M %s")
-            .output()
-            .map_err(|err| format!("cannot run date: {err}"))?;
+        let output = run_bounded(Path::new("/usr/bin/date"), &["+%u %H %M %s"], PROBE_TIMEOUT)?;
         if !output.status.success() {
             return Err(format!("date failed ({})", output.status));
         }
@@ -364,13 +371,53 @@ impl Config {
         }
     }
 
-    /// Operator deferral timestamp, if configured and parseable. A
-    /// missing/garbage defer file means "no deferral", not an error:
-    /// it is written by hand under time pressure.
+    /// Operator deferral timestamp, if configured and parseable. Lenient
+    /// legacy view kept for existing callers: an unusable file reads as
+    /// "no deferral". Actuating callers must use [`Config::deferral`],
+    /// which fails closed instead.
     pub fn defer_until(&self) -> Option<i64> {
-        let path = self.defer_until_file.as_ref()?;
-        let text = std::fs::read_to_string(path).ok()?;
-        text.split_whitespace().next()?.parse().ok()
+        match self.deferral() {
+            Deferral::Until(until) => Some(until),
+            Deferral::None | Deferral::Invalid(_) => None,
+        }
+    }
+
+    /// Fail-closed deferral read. The file is written by hand under time
+    /// pressure; if it exists but is empty, unreadable, or not a unix
+    /// timestamp, the operator *meant* to defer, so the answer is
+    /// [`Deferral::Invalid`] (which defers the reboot), never "go ahead".
+    /// Only a missing file (or no configured file) means no deferral.
+    pub fn deferral(&self) -> Deferral {
+        let Some(path) = self.defer_until_file.as_ref() else {
+            return Deferral::None;
+        };
+        match std::fs::read_to_string(path) {
+            Ok(text) => match text.split_whitespace().next().map(str::parse::<i64>) {
+                Some(Ok(until)) => Deferral::Until(until),
+                Some(Err(_)) => Deferral::Invalid(format!(
+                    "{} is not a unix-seconds timestamp",
+                    path.display()
+                )),
+                None => Deferral::Invalid(format!("{} is empty", path.display())),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Deferral::None,
+            Err(err) => Deferral::Invalid(format!("cannot read {}: {err}", path.display())),
+        }
+    }
+}
+
+/// State of the operator "do not reboot before" file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Deferral {
+    None,
+    Until(i64),
+    /// A deferral file exists but cannot be trusted; defers the reboot.
+    Invalid(String),
+}
+
+impl From<Option<i64>> for Deferral {
+    fn from(value: Option<i64>) -> Self {
+        value.map_or(Self::None, Self::Until)
     }
 }
 
@@ -389,15 +436,17 @@ pub struct BootcProbe {
 
 impl StagedProbe for BootcProbe {
     fn staged(&self) -> Result<Option<String>, String> {
-        let output = Command::new(&self.program)
-            .args(["status", "--format=humanreadable"])
-            .output()
-            .map_err(|err| format!("cannot run {} status: {err}", self.program.display()))?;
+        let output = run_bounded(
+            &self.program,
+            &["status", "--format=humanreadable"],
+            PROBE_TIMEOUT,
+        )?;
         if !output.status.success() {
             return Err(format!(
-                "{} status failed ({})",
+                "{} status failed ({}): {}",
                 self.program.display(),
-                output.status
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
         Ok(parse_staged_image(&String::from_utf8_lossy(&output.stdout)))
@@ -440,10 +489,7 @@ impl HealthGate for SystemdHealth {
         let Some(program) = &self.program else {
             return Err("systemctl not found; health unverifiable".into());
         };
-        let output = Command::new(program)
-            .args(["--failed", "--no-legend"])
-            .output()
-            .map_err(|err| format!("cannot run {} --failed: {err}", program.display()))?;
+        let output = run_bounded(program, &["--failed", "--no-legend"], PROBE_TIMEOUT)?;
         if !output.status.success() {
             return Err(format!(
                 "{} --failed failed ({})",
@@ -471,10 +517,7 @@ pub struct SystemctlRebooter {
 
 impl Rebooter for SystemctlRebooter {
     fn reboot(&self) -> Result<(), String> {
-        let output = Command::new(&self.program)
-            .arg("reboot")
-            .output()
-            .map_err(|err| format!("cannot run {} reboot: {err}", self.program.display()))?;
+        let output = run_bounded(&self.program, &["reboot"], PROBE_TIMEOUT)?;
         if output.status.success() {
             Ok(())
         } else {
@@ -527,13 +570,25 @@ impl Decision {
     }
 }
 
-/// The policy. Pure given its inputs; every failure defers.
+/// The policy with the lenient legacy deferral input; prefer
+/// [`evaluate_deferral`] with [`Config::deferral`] when actuating.
 pub fn evaluate(
     config: &Config,
     clock: &dyn Clock,
     probe: &dyn StagedProbe,
     health: &dyn HealthGate,
     defer_until: Option<i64>,
+) -> Decision {
+    evaluate_deferral(config, clock, probe, health, defer_until.into())
+}
+
+/// The policy. Pure given its inputs; every failure defers.
+pub fn evaluate_deferral(
+    config: &Config,
+    clock: &dyn Clock,
+    probe: &dyn StagedProbe,
+    health: &dyn HealthGate,
+    deferral: Deferral,
 ) -> Decision {
     if !config.auto_reboot {
         return Decision::Disabled;
@@ -555,8 +610,15 @@ pub fn evaluate(
             }
         }
     };
-    if let Some(until) = defer_until {
-        let remaining = until - reading.unix_secs;
+    if let Deferral::Invalid(reason) = &deferral {
+        return Decision::Defer {
+            reason: format!(
+                "deferral file unusable ({reason}); failing closed for staged {staged}"
+            ),
+        };
+    }
+    if let Deferral::Until(until) = deferral {
+        let remaining = until.saturating_sub(reading.unix_secs);
         if remaining > 0 {
             let cap = i64::try_from(config.max_defer_hours)
                 .unwrap_or(i64::MAX)

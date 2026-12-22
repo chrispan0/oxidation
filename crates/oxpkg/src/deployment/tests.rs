@@ -5,19 +5,41 @@ use std::sync::{Mutex, MutexGuard};
 
 pub(crate) static SCRIPT_TESTS: Mutex<()> = Mutex::new(());
 
-const BOOTED: &str = "● Booted image: example/os:latest\n        Digest: sha256:old (amd64)\n";
-const ROLLBACK: &str = "  Rollback image: example/os:previous\n";
-const STAGED: &str = "  Staged image: example/os:latest\n        Digest: sha256:new (amd64)\n";
-const STATUS: &str = "bootc status --format=humanreadable";
-const HEALTH: &str = "systemctl --failed --no-legend";
+macro_rules! digest {
+    (old) => {
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    };
+    (new) => {
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    };
+    (pending) => {
+        "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    };
+}
+pub(crate) const NEW_DIGEST: &str = digest!(new);
+const PENDING_DIGEST: &str = digest!(pending);
+pub(crate) const BOOTED: &str = concat!(
+    "● Booted image: example/os:latest\n        Digest: ",
+    digest!(old),
+    " (amd64)\n"
+);
+pub(crate) const ROLLBACK: &str = "  Rollback image: example/os:previous\n";
+pub(crate) const STAGED: &str = concat!(
+    "  Staged image: example/os:latest\n        Digest: ",
+    digest!(new),
+    " (amd64)\n"
+);
+pub(crate) const STATUS: &str = "bootc status --format=humanreadable";
+pub(crate) const HEALTH: &str = "systemctl --failed --no-legend";
 
-struct FakeHost {
-    dir: PathBuf,
+pub(crate) struct FakeHost {
+    pub(crate) dir: PathBuf,
+    pub(crate) limits: Limits,
     _script_guard: MutexGuard<'static, ()>,
 }
 
 impl FakeHost {
-    fn new(before: &str, after: &str) -> Self {
+    pub(crate) fn new(before: &str, after: &str) -> Self {
         // A concurrent fork can briefly inherit a writable script descriptor,
         // causing exec to fail with ETXTBSY even after the writer closes it.
         let script_guard = SCRIPT_TESTS.lock().unwrap_or_else(|err| err.into_inner());
@@ -36,6 +58,10 @@ impl FakeHost {
         };
         let host = Self {
             dir,
+            limits: Limits {
+                query: Duration::from_secs(10),
+                mutate: Duration::from_secs(10),
+            },
             _script_guard: script_guard,
         };
         host.write("before", before);
@@ -44,16 +70,38 @@ impl FakeHost {
             "bootc",
             r#"case "$1" in
   status)
+    if [ -e status-hangs ] && [ -e mutated ]; then exec sleep 30; fi
     if [ -e status-fails ] && [ -e mutated ]; then
       printf 'status unavailable\n' >&2
       exit 1
     fi
+    if [ -e verify-fails ] && [ -e rolled-back ]; then
+      printf 'status unavailable after rollback\n' >&2
+      exit 1
+    fi
+    if [ -e status-garbage ] && [ -e mutated ]; then
+      printf '<html>not bootc output</html>\n'
+      exit 0
+    fi
     if [ -e mutated ]; then /bin/cat after; else /bin/cat before; fi
     ;;
-  upgrade) : > mutated ;;
+  upgrade)
+    if [ -e upgrade-hangs ]; then exec sleep 30; fi
+    if [ -e upgrade-stages-then-fails ]; then
+      : > mutated
+      printf 'disk error\n' >&2
+      exit 1
+    fi
+    if [ -e upgrade-fails ]; then
+      printf 'network down\n' >&2
+      exit 1
+    fi
+    : > mutated
+    ;;
   rollback)
     if [ -e rollback-fails ]; then exit 1; fi
     : > mutated
+    : > rolled-back
     ;;
   *) exit 1 ;;
 esac
@@ -63,11 +111,14 @@ esac
             "systemctl",
             r#"case "$1" in
   --failed)
+    if [ -e systemctl-hangs ] && [ -e mutated ]; then exec sleep 30; fi
     if [ -e preflight-fails ] || { [ -e post-fails ] && [ -e mutated ]; }; then
       printf 'example.service loaded failed failed\n'
     fi
     ;;
-  reboot) ;;
+  reboot)
+    if [ -e reboot-fails ]; then exit 1; fi
+    ;;
   *) exit 1 ;;
 esac
 "#,
@@ -75,7 +126,11 @@ esac
         host
     }
 
-    fn write(&self, file: &str, contents: &str) {
+    pub(crate) fn state_dir(&self) -> PathBuf {
+        self.dir.join("state")
+    }
+
+    pub(crate) fn write(&self, file: &str, contents: &str) {
         fs::write(self.dir.join(file), contents).unwrap();
     }
 
@@ -89,7 +144,7 @@ esac
         fs::set_permissions(self.dir.join(name), fs::Permissions::from_mode(0o700)).unwrap();
     }
 
-    fn commands(&self, expected: &[&str]) {
+    pub(crate) fn commands(&self, expected: &[&str]) {
         let log = fs::read_to_string(self.dir.join("log")).unwrap_or_default();
         assert_eq!(log.lines().collect::<Vec<_>>(), expected);
     }
@@ -108,13 +163,19 @@ esac
         let options =
             Options::parse(&flags.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap();
         let systemctl = systemctl.then(|| self.dir.join("systemctl"));
+        let bootc = self.dir.join("bootc");
+        let state_dir = self.state_dir();
         execute(
             action,
             options,
-            Some(&self.dir.join("bootc")),
-            systemctl.as_deref(),
-            root,
-            &self.dir.join("lock"),
+            &Ctx {
+                bootc: Some(&bootc),
+                systemctl: systemctl.as_deref(),
+                is_root: root,
+                lock_path: &self.dir.join("lock"),
+                state_dir: &state_dir,
+                limits: self.limits,
+            },
         )
     }
 }
@@ -191,7 +252,7 @@ fn preflight_health_failure_aborts_before_upgrade() {
 fn post_stage_health_failure_compensates_even_for_a_changed_digest_on_the_same_tag() {
     let before = format!(
         "{}{BOOTED}{ROLLBACK}",
-        STAGED.replace("sha256:new", "sha256:pending")
+        STAGED.replace(NEW_DIGEST, PENDING_DIGEST)
     );
     let host = FakeHost::new(&before, &format!("{STAGED}{BOOTED}{ROLLBACK}"));
     host.write("post-fails", "");
@@ -209,6 +270,7 @@ fn post_stage_health_failure_compensates_even_for_a_changed_digest_on_the_same_t
         STATUS,
         HEALTH,
         "bootc rollback",
+        STATUS,
     ]);
 }
 
@@ -218,7 +280,8 @@ fn failed_compensation_is_reported() {
     host.write("post-fails", "");
     host.write("rollback-fails", "");
     let (out, code) = host.run(Action::Update, &["--apply", "--reboot"]);
-    assert_eq!(code, 1, "{out}");
+    assert_eq!(code, EXIT_ESCALATE, "{out}");
+    assert!(out.contains("CRITICAL"), "{out}");
     assert!(out.contains("Compensating bootc rollback failed"), "{out}");
     host.commands(&[
         STATUS,
@@ -320,12 +383,12 @@ fn apply_requires_effective_root() {
 }
 
 #[test]
-fn absent_systemctl_skips_failed_unit_checks() {
+fn absent_systemctl_means_unverifiable_health_and_refuses_to_mutate() {
     let host = FakeHost::new(BOOTED, &format!("{STAGED}{BOOTED}"));
     let (out, code) = host.run_with(Action::Update, &["--apply"], true, false);
-    assert_eq!(code, 0, "{out}");
-    assert!(out.contains("Skipped failed-unit check"), "{out}");
-    host.commands(&[STATUS, "bootc upgrade", STATUS]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("health is unverifiable"), "{out}");
+    host.commands(&[STATUS]);
 }
 
 #[test]

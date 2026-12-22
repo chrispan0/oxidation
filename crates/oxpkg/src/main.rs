@@ -11,6 +11,7 @@ mod deployment;
 mod history;
 mod package_query;
 mod reboot_window;
+mod state;
 
 use std::path::Path;
 use std::process::{Command, ExitCode, Output};
@@ -170,6 +171,8 @@ USAGE:
         staged-reboot window policy; preview by default, auto_reboot
         defaults false in /etc/oxidation/update.conf
         deployment changes preview by default; --apply requires root
+        exit codes: 0 ok, 1 refused/failed, 2 usage, 3 compensating
+        rollback failed or unverified (manual intervention required)
   oxpkg search <term> [--refresh]   dnf search (cache-only unless --refresh)
   oxpkg info <pkg> [--refresh] [--json]  rpm -qi if installed, else dnf info
   oxpkg history <pkg> [--json]      install times of installed versions (rpm -q)

@@ -6,12 +6,14 @@
 //! that has not opted in twice over. Intended caller for `--apply` is
 //! oxidation-reboot-window.timer (shipped disabled) or an operator.
 
-use crate::deployment::{find_binary, is_root};
+use crate::deployment::{acquire_lock, find_binary, is_root};
+use crate::state::{self, RebootLedger, Txn};
 use oxidation_update::{
-    act, evaluate, BootcProbe, Config, Decision, SystemClock, SystemctlRebooter, SystemdHealth,
-    DEFAULT_CONFIG_PATH,
+    act, evaluate_deferral, BootcProbe, Clock, Config, Decision, Rebooter, StagedProbe,
+    SystemClock, SystemctlRebooter, SystemdHealth, DEFAULT_CONFIG_PATH,
 };
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: oxpkg reboot-window [--config PATH] [--dry-run|--apply]\n\
      Evaluates the staged-reboot window policy. Preview by default;\n\
@@ -57,7 +59,94 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
+/// Stand-in when bootc cannot be resolved: never fall back to a bare
+/// `bootc` that a root process would look up on an unvetted PATH.
+struct MissingBootc;
+
+impl StagedProbe for MissingBootc {
+    fn staged(&self) -> Result<Option<String>, String> {
+        Err("bootc not found".into())
+    }
+}
+
+/// Records the reboot request durably, then issues it. If the record
+/// cannot be written the reboot is not requested.
+struct LedgerRebooter<'a> {
+    inner: SystemctlRebooter,
+    ledger: &'a RebootLedger,
+}
+
+impl Rebooter for LedgerRebooter<'_> {
+    fn reboot(&self) -> Result<(), String> {
+        let now = state::now_unix()?;
+        self.ledger
+            .record(now)
+            .map_err(|err| format!("reboot withheld, cannot record the request durably: {err}"))?;
+        self.inner.reboot()
+    }
+}
+
+/// The config can switch on unattended reboots, so as an actuating input
+/// it must not be group/world writable, and as root must be root-owned.
+fn check_config_trust(path: &Path, root: bool) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.mode() & 0o022 != 0 => Err(format!(
+            "{} is group/world writable (mode {:o})",
+            path.display(),
+            meta.mode() & 0o7777
+        )),
+        Ok(meta) if root && meta.uid() != 0 => {
+            Err(format!("{} is not owned by root", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot stat {}: {err}", path.display())),
+    }
+}
+
+pub(crate) struct Ctx<'a> {
+    pub bootc: Option<PathBuf>,
+    pub systemctl: Option<PathBuf>,
+    pub is_root: bool,
+    pub lock_path: &'a Path,
+    pub state_dir: &'a Path,
+    pub clock: &'a dyn Clock,
+}
+
+fn refused(reason: &str) -> (String, u8) {
+    (format!("oxpkg reboot-window: refused: {reason}"), 1)
+}
+
+/// State that must be clean before an unattended reboot is issued.
+fn preconditions(ctx: &Ctx) -> Result<(), String> {
+    state::ensure_dir(ctx.state_dir)?;
+    if let Some(txn) = Txn::load(ctx.state_dir)? {
+        return Err(format!(
+            "{}; verify the deployment state, then remove {}",
+            txn.describe(),
+            Txn::path(ctx.state_dir).display()
+        ));
+    }
+    RebootLedger::new(ctx.state_dir).guard(state::now_unix()?)
+}
+
 pub fn run(args: &[String]) -> (String, u8) {
+    // Same binary-resolution rule as update/rollback: env overrides
+    // are an unprivileged test hook; root resolves from a trusted PATH.
+    run_with(
+        args,
+        &Ctx {
+            bootc: find_binary("bootc", "OXPKG_BOOTC_BIN"),
+            systemctl: find_binary("systemctl", "OXPKG_SYSTEMCTL_BIN"),
+            is_root: is_root(),
+            lock_path: Path::new("/run/oxpkg-bootc.lock"),
+            state_dir: Path::new(state::DEFAULT_STATE_DIR),
+            clock: &SystemClock,
+        },
+    )
+}
+
+pub(crate) fn run_with(args: &[String], ctx: &Ctx) -> (String, u8) {
     let options = match parse(args) {
         Ok(options) => options,
         Err(err) => return (format!("oxpkg reboot-window: {err}\n{USAGE}"), 2),
@@ -66,32 +155,61 @@ pub fn run(args: &[String]) -> (String, u8) {
         Ok(config) => config,
         Err(err) => return (format!("oxpkg reboot-window: {err}"), 1),
     };
-    // Same binary-resolution rule as update/rollback: env overrides
-    // are an unprivileged test hook; root resolves from PATH.
-    let bootc = find_binary("bootc", "OXPKG_BOOTC_BIN").unwrap_or_else(|| PathBuf::from("bootc"));
-    let systemctl = find_binary("systemctl", "OXPKG_SYSTEMCTL_BIN");
-    let decision = evaluate(
-        &config,
-        &SystemClock,
-        &BootcProbe { program: bootc },
-        &SystemdHealth {
-            program: systemctl.clone(),
-        },
-        config.defer_until(),
-    );
-    if options.apply && matches!(decision, Decision::Reboot { .. }) && !is_root() {
-        return (
-            "oxpkg reboot-window: refused: --apply reboot requires root (effective UID 0)".into(),
-            1,
-        );
+    if options.apply {
+        if let Err(err) = check_config_trust(&options.config, ctx.is_root) {
+            return refused(&err);
+        }
     }
-    let rebooter = SystemctlRebooter {
-        program: systemctl.unwrap_or_else(|| PathBuf::from("systemctl")),
+    let probe: Box<dyn StagedProbe> = match &ctx.bootc {
+        Some(program) => Box::new(BootcProbe {
+            program: program.clone(),
+        }),
+        None => Box::new(MissingBootc),
     };
-    match act(&decision, options.apply, &rebooter) {
+    let health = SystemdHealth {
+        program: ctx.systemctl.clone(),
+    };
+    // Fail-closed deferral: an unreadable/garbage defer file defers.
+    let evaluate = || evaluate_deferral(&config, ctx.clock, &*probe, &health, config.deferral());
+    let decision = evaluate();
+    let report = |result: Result<String, String>| match result {
         Ok(report) => (report, 0),
         Err(err) => (format!("oxpkg reboot-window: {err}"), 1),
+    };
+    if !(options.apply && matches!(decision, Decision::Reboot { .. })) {
+        let rebooter = SystemctlRebooter {
+            program: ctx
+                .systemctl
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("systemctl")),
+        };
+        return report(act(&decision, false, &rebooter));
     }
+    if !ctx.is_root {
+        return refused("--apply reboot requires root (effective UID 0)");
+    }
+    let Some(systemctl) = ctx.systemctl.clone() else {
+        return refused("systemctl not found");
+    };
+    // Same lock as update/rollback: never reboot under a running transaction.
+    let _lock = match acquire_lock(ctx.lock_path) {
+        Ok(lock) => lock,
+        Err(err) => return refused(&err),
+    };
+    // Re-evaluate under the lock: an update/rollback may have finished
+    // (or failed and rolled back) between the first look and now.
+    let decision = evaluate();
+    if matches!(decision, Decision::Reboot { .. }) {
+        if let Err(err) = preconditions(ctx) {
+            return refused(&err);
+        }
+    }
+    let ledger = RebootLedger::new(ctx.state_dir);
+    let rebooter = LedgerRebooter {
+        inner: SystemctlRebooter { program: systemctl },
+        ledger: &ledger,
+    };
+    report(act(&decision, true, &rebooter))
 }
 
 #[cfg(test)]

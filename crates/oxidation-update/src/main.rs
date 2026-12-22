@@ -7,7 +7,7 @@
 //! Exit codes: 0 ok, 2 usage error or invalid/unreadable config.
 
 use oxidation_update::{
-    evaluate, BootcProbe, Config, SystemClock, SystemdHealth, DEFAULT_CONFIG_PATH,
+    evaluate_deferral, BootcProbe, Config, SystemClock, SystemdHealth, DEFAULT_CONFIG_PATH,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -161,7 +161,7 @@ fn run(args: &[String]) -> (u8, String, String) {
             };
             // Same probes as oxidation-agent. `act` is deliberately not
             // imported: status is evaluate-only.
-            let decision = evaluate(
+            let decision = evaluate_deferral(
                 &cfg,
                 &SystemClock,
                 &BootcProbe {
@@ -170,7 +170,7 @@ fn run(args: &[String]) -> (u8, String, String) {
                 &SystemdHealth {
                     program: Some(PathBuf::from("systemctl")),
                 },
-                cfg.defer_until(),
+                cfg.deferral(),
             );
             let out = if json {
                 format!(
