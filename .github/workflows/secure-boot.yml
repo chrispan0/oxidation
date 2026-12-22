@@ -27,6 +27,7 @@ name: Secure Boot tooling (dry-run)
       - "scripts/secure-boot-signed-uki-test.sh"
       - "tests/build-uki.sh"
       - "tests/secure-boot-signed-uki-test-check.sh"
+      - "tests/verify-secure-boot-check.sh"
       - "docs/secure-boot.md"
       - ".github/workflows/secure-boot.yml"
   pull_request:
@@ -36,6 +37,7 @@ name: Secure Boot tooling (dry-run)
       - "scripts/secure-boot-signed-uki-test.sh"
       - "tests/build-uki.sh"
       - "tests/secure-boot-signed-uki-test-check.sh"
+      - "tests/verify-secure-boot-check.sh"
       - "docs/secure-boot.md"
       - ".github/workflows/secure-boot.yml"
 
@@ -95,13 +97,17 @@ jobs:
           }
           shellcheck scripts/build-uki.sh scripts/verify-secure-boot.sh \
             scripts/secure-boot-signed-uki-test.sh \
-            tests/build-uki.sh tests/secure-boot-signed-uki-test-check.sh
+            tests/build-uki.sh tests/secure-boot-signed-uki-test-check.sh \
+            tests/verify-secure-boot-check.sh
 
       - name: Test UKI build guards with fake ukify
         run: bash tests/build-uki.sh
 
       - name: Test signed-UKI test guards (disposable key, no boot)
         run: bash tests/secure-boot-signed-uki-test-check.sh
+
+      - name: Test verify-secure-boot failure paths (stub tools, read-only)
+        run: bash tests/verify-secure-boot-check.sh
 
       - name: Exercise dry-run and help paths (writes nothing)
         run: |
@@ -115,8 +121,9 @@ jobs:
             --key /nonexistent/oxidation-sb.key \
             --cert /nonexistent/oxidation-sb.crt --dry-run
           scripts/verify-secure-boot.sh --help >/dev/null
-          # Host-state check on a CI runner: may SKIP, must not crash.
-          scripts/verify-secure-boot.sh || true
+          # Host-state check on a CI runner: may SKIP but must exit 0;
+          # a crash or nonzero exit fails the job (no `|| true`).
+          scripts/verify-secure-boot.sh
           # Guard rails: these must fail with usage errors.
           if scripts/build-uki.sh --sign --dry-run; then
             echo "::error::--sign without --key/--cert unexpectedly succeeded"
