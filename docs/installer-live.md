@@ -99,8 +99,14 @@ renders an Anaconda ISO command with and without a rendered Kickstart
 and without enabling the live GUI, and the `--live-gui` dry-run config
 TOML-parses with the exact kernel append and no destructive Kickstart
 directive while real, combined, and repeated `--live-gui` invocations
-are refused. Passing it does not prove the ISO boots; that still needs
-a rootful build and a boot test.
+are refused.
+
+`scripts/iso-boot-test.sh --structural` checks the ISO's boot layout.
+The default `--check` mode also boots it in QEMU and looks for a serial
+marker or SSH banner. Exit 3 is inconclusive. Review the serial log and
+any screendump for boot evidence. The check leaves `boot_tested=no` and
+has yet to run on a real Oxidation ISO because the rootful build needs
+sudo. The live GUI's kernel append scope still requires separate evidence.
 
 `tests/iso-manifest-guards.sh` uses fake Podman and a text fixture to
 check artifact finalization. A failed checksum read, ISO size lookup,
