@@ -219,7 +219,8 @@ else
   leg verify "hash, size, manifest fields, built_utc fresh (<=2h, not future) for $qcow" \
     "embedded key fingerprint must equal the throwaway key; git_rev and image_id must match this run"
   leg boot-check "scripts/boot-test.sh --check --verify-manifest --max-age-hours 2 --expect-fingerprint <fp> --timeout $timeout_s $qcow --then <ssh-auth>" \
-    "drive is snapshot=on (artifact unchanged; hash re-checked afterwards); serial marker or banner only gets the VM to the next leg"
+    "drive is snapshot=on; disk and manifest checksums must still match afterwards" \
+    "serial marker or banner only gets the VM to the next leg"
   leg ssh-auth "ssh -i <throwaway key> -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o UserKnownHostsFile=<tempdir>/known_hosts oxidation@127.0.0.1 -p $ssh_port" \
     "remote: id, cat /proc/1/comm (must be systemd), bootc status --json (must report a booted image), systemctl is-system-running (must be running)"
   leg record "write output/qcow2/boot-proof.txt (git rev, image id, sha256, fingerprint, timestamps, bootc excerpt, result) ONLY if every leg passed" \
@@ -390,6 +391,7 @@ sudo env OX_QCOW2_SSH_PUBKEY_FILE="$key.pub" "$repo/scripts/build-qcow2.sh" "$IM
 cur_leg=verify
 man=output/qcow2/manifest.txt
 art_verify output/qcow2 disk.qcow2 2 "$fp" || exit 1
+manifest_before=$(sha256sum < "$man")
 [[ "$(art_field "$man" git_rev)" == "$rev" ]] || { echo "manifest git_rev '$(art_field "$man" git_rev)' != $rev" >&2; exit 1; }
 [[ "$(art_field "$man" image)" == "$IMAGE" && "$(art_field "$man" image_id)" == "$user_id" ]] || { echo "manifest image_id does not match the image this run built" >&2; exit 1; }
 [[ "$(art_field "$man" boot_tested)" == no ]] || { echo "manifest boot_tested is not 'no' before the boot test" >&2; exit 1; }
@@ -417,6 +419,8 @@ fi
 cur_leg=verify
 art_verify output/qcow2 disk.qcow2 2 "$fp" || exit 1
 [[ "$(art_field "$man" sha256)" == "$disk_sha" ]] || { echo "disk.qcow2 changed during the boot test (snapshot did not protect it)" >&2; exit 1; }
+manifest_after=$(sha256sum < "$man")
+[[ "$manifest_after" == "$manifest_before" ]] || { echo "manifest.txt changed during the boot test" >&2; exit 1; }
 
 cur_leg=record
 rec=output/qcow2/boot-proof.txt

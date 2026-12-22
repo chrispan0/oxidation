@@ -22,7 +22,7 @@ free ones: `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh`. A dirt
 | `build-image` | Builds `localhost/oxidation:dev` from the checkout with rootless Podman. Read the image build output on failure. |
 | `load-image` | Transfers the image into rootful Podman and compares image IDs. Check the load and inspect output. |
 | `build-qcow2` | Converts the current image with bootc-image-builder. A failed conversion leaves `BUILD-INCOMPLETE.txt` beside the artifacts. Check the builder output. A qcow2 with an embedded key is a test artifact. |
-| `verify` | Checks the disk, checksum, manifest, build timestamp, Git revision, image ID, and embedded public-key fingerprint. Rebuild if they disagree. After boot, the checksum must still match. |
+| `verify` | Checks the disk, checksum, manifest, build timestamp, Git revision, image ID, and embedded public-key fingerprint. Rebuild if they disagree. The disk and manifest checksums must both match their pre-boot values before the script writes a proof record. |
 | `boot-check` | Boots a snapshot and waits for a serial marker or SSH banner. Inspect `output/boot-test-serial.log` if QEMU exits early or times out. |
 | `ssh-auth` | Authenticates as `oxidation` with the throwaway key and checks systemd as PID 1, a booted image in `bootc status --json`, and systemd state `running`. `--allow-degraded` explicitly accepts and records `degraded`. Check the reported SSH or guest status error. |
 | `record` | Writes `output/qcow2/boot-proof.txt` with `result=pass`, artifact identity, timestamps and guest evidence. Check output directory permissions if the write fails. |

@@ -71,6 +71,22 @@ echo "stub build-iso ok"
 STUB
 chmod +x "$tree"/scripts/*.sh
 
+cat > "$tmp/bin/ssh-keygen" <<'FAKE'
+#!/bin/bash
+case "$1" in
+  -q)
+    [ "$#" -eq 9 ] && [ "$8" = -f ] || exit 2
+    umask 077
+    printf '%s\n' 'dummy-private-key-body' > "${9}"
+    printf '%s\n' 'ssh-ed25519 dummy-public-key' > "${9}.pub"
+    ;;
+  -l)
+    grep -qx 'ssh-ed25519 dummy-public-key' "$5" || exit 2
+    echo '256 SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA dummy (ED25519)'
+    ;;
+  *) exit 2 ;;
+esac
+FAKE
 cat > "$tmp/bin/sudo" <<'FAKE'
 #!/bin/bash
 printf '%s\n' "$*" >> "${FAKE_SUDO_LOG:?}"
@@ -103,6 +119,7 @@ exec sleep 30
 FAKE
 cat > "$tmp/bin/ssh" <<'FAKE'
 #!/bin/bash
+set -e
 printf '%s\n' "$@" > "${FAKE_SSH_ARGS:?}"
 key=""; prev=""
 for a in "$@"; do [ "$prev" != -i ] || key=$a; prev=$a; done
@@ -110,6 +127,9 @@ for a in "$@"; do [ "$prev" != -i ] || key=$a; prev=$a; done
 cp "$key" "${FAKE_SSH_KEYCOPY:?}"
 cat > "${FAKE_SSH_STDIN:?}"
 [ "${FAKE_SSH_MODE:-ok}" != noauth ] || { echo "Permission denied (publickey)." >&2; exit 255; }
+if [ "${FAKE_SSH_MODE:-ok}" = change-manifest ]; then
+  sed -i 's/^image_id=.*/image_id=sha256:changed/' output/qcow2/manifest.txt
+fi
 echo "user=oxidation"
 echo "id=uid=1000(oxidation) gid=1000(oxidation) groups=1000(oxidation),10(wheel)"
 if [ "${FAKE_SSH_MODE:-ok}" = pid1 ]; then echo "pid1=bash"; else echo "pid1=systemd"; fi
@@ -301,8 +321,8 @@ chk "ssh known_hosts is the throwaway one" grep -Eq '^UserKnownHostsFile=.*/ox-b
 chk "ssh identity was the throwaway key (not ~/.ssh)" grep -Eq '/ox-boot-proof\..*/id_ed25519$' "$tmp/ssh.args"
 chk "remote script ran id, PID 1, bootc status" grep -q 'bootc status' "$tmp/ssh.stdin"
 chk "remote script reads PID 1 and systemd state" grep -q 'proc/1/comm' "$tmp/ssh.stdin"
-keybody=$(sed -n '2p' "$tmp/ssh.key")
-chk "captured private key is a real key" grep -q 'BEGIN OPENSSH PRIVATE KEY' "$tmp/ssh.key"
+keybody=dummy-private-key-body
+chk "SSH received the dummy private key file" grep -qxF -- "$keybody" "$tmp/ssh.key"
 chk_not "private key body never printed" grep -qF -- "$keybody" "$tmp/out"
 chk_not "private key body never in the record" grep -qF -- "$keybody" "$rec"
 chk_not "private key body never given to sudo/podman" grep -qF -- "$keybody" "$tmp/sudo.log" "$tmp/podman.log"
@@ -326,6 +346,9 @@ chk "stale reason shown" grep -q 'older than 2h' "$tmp/out"
 fresh; run FAKE_HASH_BAD=1 -- --timeout 20
 fail_leg "hash mismatch" verify
 chk "hash mismatch reason shown" grep -q 'sha256 mismatch' "$tmp/out"
+fresh; run FAKE_SSH_MODE=change-manifest -- --timeout 20 --ssh-wait 5
+fail_leg "manifest changed during the SSH probe" verify
+chk "manifest change reason shown" grep -q 'manifest.txt changed during the boot test' "$tmp/out"
 fresh; run FAKE_QEMU_SILENT=1 -- --timeout 2
 fail_leg "no boot marker" boot-check
 fresh; run FAKE_SSH_MODE=noauth -- --timeout 20 --ssh-wait 1
