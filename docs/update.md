@@ -6,8 +6,8 @@ Staged-reboot window policy, shared by `oxidation-agent` (reports) and
 
 ## CLI
 
-The `oxidation-update` binary is read-only. It never reboots: `status`
-calls `evaluate` and does not call `act`.
+The `oxidation-update` binary is read-only. The `status` command reports
+the result of `evaluate_deferral`.
 
     oxidation-update check-config [--config PATH] [--json]
     oxidation-update status [--config PATH] [--json]
@@ -46,6 +46,11 @@ With `--json`:
 decision is (probe failures show up as `defer`/`unhealthy`); exit 2 only
 for an invalid config or bad usage. With `auto_reboot=false` nothing is
 probed.
+
+A configured operator deferral file must contain a single Unix-seconds
+timestamp. Leading and trailing whitespace is allowed. An empty or unreadable
+file, trailing text, or a second timestamp blocks the staged reboot.
+An absent file means there is no operator deferral.
 
 ## Packaging
 
