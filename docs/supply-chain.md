@@ -202,12 +202,36 @@ what is not in the build, see [reproducibility.md](reproducibility.md).
 - **Verify step fails after signing:** treat the release as not
   published; investigate before pointing anyone at the digest.
 
+## Host-side bootc policy
+
+The image does not install an Oxidation signature policy, and there are no
+Oxidation bootc policy keys. GHCR blocker 5 remains open. Signature verification
+is manual until host-side enforcement is configured and verified.
+
+Run `scripts/bootc-policy-check.sh [policy.json]` to check a candidate file
+offline with Python 3. With no argument it checks `/etc/containers/policy.json`.
+The guard expects a rejecting global default and a Docker-only policy with a
+signature requirement covering `ghcr.io/chrispan0/oxidation` at repository,
+namespace, or registry scope. It refuses permissive GHCR rules, including tag
+and digest overrides and the Docker default. It accepts file-backed
+`sigstoreSigned` or GPG `signedBy` requirements and checks that each absolute
+key path resolves to a regular file without world-write permission.
+
+A pass covers policy shape and key-file metadata. The guard does not validate
+key contents, check the publish workflow's keyless identity, install a policy,
+or exercise bootc. The keyless trust configuration, host integration, and a
+bootc test proving unsigned images are rejected are still needed.
+See the [containers policy format](https://github.com/containers/image/blob/main/docs/containers-policy.json.5.md)
+and [bootc verification behavior](https://bootc.dev/bootc/security.html).
+
 ## Not yet done
 
 - No image has been published. The dry-run dispatch re-run on
   `main` is still pending following the earlier failed attempt.
-- Host-side enforcement: `bootc` signature policy so a host only
-  stages updates signed by this workflow (planned in
-  `docs/security.md`). Until then, verification is manual as above.
+- Host-side enforcement: `scripts/bootc-policy-check.sh` validates a
+  candidate signature policy offline, but no policy is installed in
+  the image and no bootc policy keys exist, so a host does not yet
+  only stage updates signed by this workflow. Until host integration
+  is configured and verified, verification is manual as above.
 - Reproducible builds and a verification rebuild (also in
   `docs/security.md`).
