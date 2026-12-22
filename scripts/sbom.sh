@@ -3,7 +3,8 @@
 # Usage: scripts/sbom.sh [image] [output]
 #   image   local image ref (default: localhost/oxidation:dev)
 #   output  SBOM path (default: sbom.spdx.json)
-# Requires: podman, syft (https://github.com/anchore/syft).
+# Requires: podman, syft (https://github.com/anchore/syft), python3
+# (scripts/verify-sbom.sh validates the result; failure fails this script).
 # In CI, .github/workflows/publish.yml installs Syft and calls this.
 set -euo pipefail
 
@@ -31,15 +32,5 @@ podman save --format oci-archive -o "$tmp/image.tar" "$IMAGE"
 echo "Generating SPDX SBOM -> $OUTPUT"
 syft scan "oci-archive:$tmp/image.tar" -o "spdx-json=$OUTPUT"
 
-if command -v python3 >/dev/null; then
-  python3 - "$OUTPUT" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as fh:
-    sbom = json.load(fh)
-assert sbom.get("spdxVersion", "").startswith("SPDX-"), "not an SPDX document"
-packages = sbom.get("packages", [])
-print(f"SBOM OK: {sbom['spdxVersion']}, {len(packages)} packages")
-PY
-fi
+# Verification failure fails generation (set -e); see scripts/verify-sbom.sh.
+"$(dirname "$0")/verify-sbom.sh" "$OUTPUT"
