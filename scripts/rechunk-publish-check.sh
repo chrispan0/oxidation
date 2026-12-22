@@ -12,9 +12,16 @@
 # - dry_run input defaults true; publish only on v* tag or explicit
 #   dry_run=false; forks/PRs forced dry (enforced by the gate script
 #   scripts/publish-gate-check.sh, which publish.yml must call).
-# - Step order: build -> bootc lint/smoke -> SBOM -> GHCR login ->
-#   push -> cosign sign (by digest) -> SBOM attest -> provenance ->
-#   verify. SBOM/sign/attest must bind to the pushed digest.
+# - Job split: write scopes and every registry/signing command live
+#   only in the `publish` job, which has a job-level publish=='true'
+#   if: and re-asserts the gate; `dry-run` runs on publish=='false';
+#   the build phase is byte-identical in both. Unpinned actions FAIL.
+# - Publish job order: gate -> build -> bootc lint/smoke -> SBOM ->
+#   GHCR login -> push sha tag -> cosign sign (by digest) -> SBOM
+#   attest -> provenance -> verify -> promote mutable tags. Push uses
+#   the SBOM'd image ID; sign/attest/provenance/verify/promote use the
+#   pushed digest; provenance subject-name equals env.IMAGE; login and
+#   push use the Docker-format auth file provenance can read.
 # - If a rechunk step exists, it must sit after build+lint and BEFORE
 #   SBOM generation (so attestations bind to the rechunked digest),
 #   and any --apply rechunk must be gated so a dry run never rechunks
@@ -66,8 +73,6 @@ ok()  { pass=$((pass + 1)); printf 'PASS %s\n' "$*"; }
 wrn() { warn=$((warn + 1)); printf 'WARN %s\n' "$*"; }
 bad() { fail=$((fail + 1)); printf 'FAIL %s\n' "$*"; }
 has() { if grep -Eq "$2" "$1"; then ok "$3"; else bad "$3 (pattern not found: $2)"; fi; }
-# First line number matching regex, or empty.
-line_of() { grep -nE "$2" "$1" | head -n 1 | cut -d: -f1 || true; }
 # order <label> <earlier-line> <later-line>
 order() {
   if [ -n "$2" ] && [ -n "$3" ] && [ "$2" -lt "$3" ]; then
@@ -96,39 +101,155 @@ fi
 # it with the dry_run input, and the gate must keep its fail-closed rules.
 has "$workflow" 'scripts/publish-gate-check\.sh' "publish mode resolved by the tested gate script"
 has "$workflow" 'OX_DRY_INPUT: \$\{\{ inputs\.dry_run \}\}' "gate receives the dry_run input"
+# shellcheck disable=SC2016 # literal $dry_input in the gate source
 has "$gate" '"\$dry_input" = "false"' "gate publishes on dispatch only for exact dry_run=false"
 has "$gate" 'forced dry: not chrispan0/oxidation' "forks forced dry (gate)"
 has "$gate" 'forced dry: pull request event' "PRs forced dry (gate)"
+has "$gate" 'merge-base --is-ancestor' "gate refuses a publish commit that is not on main"
 has "$workflow" 'tags: \["v\*"\]' "tag publish trigger is v* only"
-# Every registry/signing step must carry the publish gate, not just
-# one of them: login, push, sign, attest, provenance, verify = 6.
-n_gated=$(grep -cE "if: steps\.mode\.outputs\.publish == 'true'" "$workflow" || true)
-if [ "$n_gated" -ge 6 ]; then
-  ok "all publish steps gated on resolved mode ($n_gated gated steps)"
+
+# --- Job split: only the publish job may hold write scopes -------------
+# Comment-only lines never count (comments may name commands).
+nc() { grep -vE '^[[:space:]]*#' || true; }
+# One job's lines under jobs: (two-space job keys, as publish.yml is written).
+job_block() {
+  awk -v job="  $1:" '
+    /^jobs:/ { injobs = 1; next }
+    injobs && /^[^[:space:]#]/ { injobs = 0 }
+    injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { f = ($0 == job) }
+    injobs && f' "$workflow"
+}
+# count <regex> <text>
+count() { grep -cE "$1" <<<"$2" || true; }
+all_nc=$(nc <"$workflow")
+pub=$(job_block publish | nc)
+dry=$(job_block dry-run | nc)
+
+if [ -n "$pub" ]; then ok "publish job present"; else bad "publish job missing"; fi
+if grep -Eq "^    if: needs\.gate\.outputs\.publish == 'true'$" <<<"$pub"; then
+  ok "publish job runs only when gate resolved publish=true"
 else
-  bad "only $n_gated steps gated on publish mode, want >= 6 (login/push/sign/attest/provenance/verify)"
+  bad "publish job lacks job-level if: needs.gate.outputs.publish == 'true'"
 fi
+if grep -Eq "^    if: needs\.gate\.outputs\.publish == 'false'$" <<<"$dry"; then
+  ok "dry-run job runs only when gate resolved publish=false"
+else
+  bad "dry-run job lacks job-level if: needs.gate.outputs.publish == 'false'"
+fi
+# Defense in depth: the publish job re-runs the gate and fails unless it
+# again says publish=true, so a broken job-level if: still cannot publish.
+if grep -q 'scripts/publish-gate-check\.sh' <<<"$pub" \
+   && grep -qF "if ! grep -qx 'publish=true'" <<<"$pub"; then
+  ok "publish job re-asserts the gate (fails unless publish=true)"
+else
+  bad "publish job does not re-assert the gate"
+fi
+write_re=':[[:space:]]*write([[:space:]]|$)|write-all'
+w_all=$(count "$write_re" "$all_nc")
+w_pub=$(count "$write_re" "$pub")
+if [ "$w_all" -eq "$w_pub" ]; then
+  ok "write scopes appear only in the publish job ($w_pub)"
+else
+  bad "write scopes outside the publish job ($w_all in file, $w_pub in publish)"
+fi
+for scope in packages id-token attestations; do
+  if grep -Eq "^      $scope: write([[:space:]]|$)" <<<"$pub"; then
+    ok "publish job grants $scope: write"
+  else
+    bad "publish job lacks $scope: write"
+  fi
+done
+# Every registry/signing command lives in the publish job only.
+reg_re='podman[[:space:]]+(login|push)|docker[[:space:]]+(login|push)|login-action|skopeo[[:space:]]+copy|cosign[[:space:]]+(sign|attest|verify)|attest-build-provenance|crane[[:space:]]|oras[[:space:]]+push'
+r_all=$(count "$reg_re" "$all_nc")
+r_pub=$(count "$reg_re" "$pub")
+if [ "$r_pub" -gt 0 ] && [ "$r_all" -eq "$r_pub" ]; then
+  ok "registry/signing commands only in the publish job ($r_pub)"
+else
+  bad "registry/signing commands outside the publish job ($r_all in file, $r_pub in publish)"
+fi
+# The dry run proves the publish build only if both build the same way.
+phase() { awk '/# BEGIN build phase/ {f=1} f; /# END build phase/ {f=0}' <<<"$(job_block "$1")"; }
+ph_dry=$(phase dry-run)
+ph_pub=$(phase publish)
+if [ -n "$ph_pub" ] && [ "$ph_dry" = "$ph_pub" ] \
+   && grep -q 'podman build' <<<"$ph_pub" && grep -q 'scripts/sbom\.sh' <<<"$ph_pub"; then
+  ok "build phase byte-identical in dry-run and publish jobs"
+else
+  bad "build phase differs between dry-run and publish jobs (or markers missing)"
+fi
+
+# --- Publish binding: same image, same digest, same identity ------------
+# Join backslash continuations so multi-line commands match as one.
+join() { awk '{ if (sub(/\\[[:space:]]*$/, "")) { printf "%s ", $0 } else { print } }'; }
+pub_j=$(join <<<"$pub")
+# shellcheck disable=SC2016 # literal $IMAGE/$DIGEST/$HOME in the workflow
+{
+has "$workflow" 'cosign sign --yes "\$IMAGE@\$DIGEST"' "signing binds to pushed digest, not a tag"
+if grep -Eq 'cosign attest .*"\$IMAGE@\$DIGEST"' <<<"$pub_j"; then
+  ok "SBOM attestation binds to pushed digest"
+else
+  bad "SBOM attestation not bound to \"\$IMAGE@\$DIGEST\""
+fi
+n_dig=$(count '^[[:space:]]+DIGEST:' "$pub")
+n_dig_ok=$(count '^[[:space:]]+DIGEST: \$\{\{ steps\.push\.outputs\.digest \}\}$' "$pub")
+if [ "$n_dig" -ge 4 ] && [ "$n_dig" -eq "$n_dig_ok" ]; then
+  ok "sign/attest/verify/promote all take DIGEST from the push step ($n_dig)"
+else
+  bad "DIGEST not uniformly from steps.push.outputs.digest ($n_dig_ok of $n_dig)"
+fi
+img=$(grep -E '^  IMAGE: ' "$workflow" | awk '{print $2}' || true)
+subj=$(grep -E '^[[:space:]]+subject-name:' <<<"$pub" | awk '{print $2}' || true)
+if [ -n "$img" ] && [ "$subj" = "$img" ]; then
+  ok "provenance subject-name matches env.IMAGE ($img)"
+else
+  bad "provenance subject-name '$subj' != env.IMAGE '$img'"
+fi
+has "$workflow" 'subject-digest: \$\{\{ steps\.push\.outputs\.digest \}\}' "provenance subject-digest is the pushed digest"
+n_tag=$(count 'podman tag ' "$pub")
+n_tag_ok=$(count 'podman tag "\$IMAGE_ID" ' "$pub")
+if [ "$n_tag" -ge 1 ] && [ "$n_tag" -eq "$n_tag_ok" ] \
+   && grep -q 'IMAGE_ID: \${{ steps\.sbom\.outputs\.image_id }}' <<<"$pub"; then
+  ok "pushed tags come from the SBOM'd image ID"
+else
+  bad "a pushed tag is not the SBOM step's image ID ($n_tag_ok of $n_tag)"
+fi
+# @sigstore/oci (provenance push-to-registry) reads only this file.
+auth='--authfile "\$HOME/\.docker/config\.json"'
+n_push=$(count 'podman push ' "$pub_j")
+n_push_ok=$(count "podman push $auth" "$pub_j")
+if grep -Eq "podman login ghcr\.io $auth" <<<"$pub_j" \
+   && [ "$n_push" -ge 1 ] && [ "$n_push" -eq "$n_push_ok" ]; then
+  ok "GHCR login/push use the Docker-format auth file"
+else
+  bad "GHCR login/push not on \$HOME/.docker/config.json (provenance push would lack credentials)"
+fi
+}
 # Tag-pinned actions run in this privileged job (id-token/packages/
-# attestations write); SHA pinning is a pre-release blocker.
+# attestations write); an unpinned one fails closed.
 unpinned=$(grep -E '^[[:space:]]+(- )?uses:' "$workflow" \
   | grep -Ev '@[0-9a-f]{40}([[:space:]]|$)' || true)
 if [ -n "$unpinned" ]; then
-  wrn "publish actions not pinned by commit SHA (privileged job):"
+  bad "publish actions not pinned by commit SHA:"
   printf '%s\n' "$unpinned" | sed 's/^/       /'
 else
   ok "publish actions pinned by commit SHA"
 fi
 
-# --- Step order --------------------------------------------------------
-l_build=$(line_of "$workflow" 'podman build .*Containerfile')
-l_lint=$(line_of "$workflow" 'bootc container lint')
-l_sbom=$(line_of "$workflow" 'scripts/sbom\.sh')
-l_login=$(line_of "$workflow" 'podman login ghcr\.io')
-l_push=$(line_of "$workflow" 'podman push --digestfile')
-l_sign=$(line_of "$workflow" 'cosign sign --yes')
-l_attest=$(line_of "$workflow" 'cosign attest --yes')
-l_prov=$(line_of "$workflow" 'attest-build-provenance')
-l_verify=$(line_of "$workflow" 'cosign verify')
+# --- Step order (publish job, comment lines excluded) -------------------
+line_of() { grep -nE "$1" <<<"$pub" | head -n 1 | cut -d: -f1 || true; }
+l_gate=$(line_of 'scripts/publish-gate-check\.sh')
+l_build=$(line_of 'podman build .*Containerfile')
+l_lint=$(line_of 'bootc container lint')
+l_sbom=$(line_of 'scripts/sbom\.sh')
+l_login=$(line_of 'podman login ghcr\.io')
+l_push=$(line_of 'podman push ')
+l_sign=$(line_of 'cosign sign --yes')
+l_attest=$(line_of 'cosign attest --yes')
+l_prov=$(line_of 'attest-build-provenance')
+l_verify=$(line_of 'cosign verify')
+l_promote=$(line_of 'name: Promote release tags')
+order "gate re-assert before build" "$l_gate" "$l_build"
 order "build before lint/smoke" "$l_build" "$l_lint"
 order "lint/smoke before SBOM" "$l_lint" "$l_sbom"
 order "SBOM before GHCR login" "$l_sbom" "$l_login"
@@ -137,8 +258,7 @@ order "push before cosign sign" "$l_push" "$l_sign"
 order "sign before SBOM attest" "$l_sign" "$l_attest"
 order "attest before provenance" "$l_attest" "$l_prov"
 order "provenance before verify" "$l_prov" "$l_verify"
-# shellcheck disable=SC2016 # literal $IMAGE@$DIGEST in the workflow
-has "$workflow" 'cosign sign --yes "\$IMAGE@\$DIGEST"' "signing binds to pushed digest, not a tag"
+order "verify before mutable tags move" "$l_verify" "$l_promote"
 
 # --- Rechunk script stays publish-free --------------------------------
 if grep -Eq 'podman[[:space:]]+push|podman[[:space:]]+login|skopeo[[:space:]]+copy|cosign[[:space:]]+(sign|attest)' "$rechunk"; then
@@ -149,9 +269,9 @@ fi
 has "$rechunk" 'localhost/\*' "rechunk refs restricted to localhost/..."
 
 # --- Integration state --------------------------------------------------
-# First non-comment rechunk reference (comments may name the scripts).
-l_rechunk=$(grep -nE 'rechunk-image\.sh|rechunk-publish-check\.sh' "$workflow" \
-  | grep -vE '^[0-9]+:[[:space:]]*#' | head -n 1 | cut -d: -f1 || true)
+# First rechunk reference in the publish job (the build phase is
+# identical in dry-run, enforced above).
+l_rechunk=$(line_of 'rechunk-image\.sh|rechunk-publish-check\.sh')
 state=NOT-WIRED
 if [ -n "$l_rechunk" ]; then
   order "rechunk step after build" "$l_build" "$l_rechunk"
@@ -159,7 +279,7 @@ if [ -n "$l_rechunk" ]; then
     "$l_rechunk" "$l_sbom"
   # Join backslash continuations so --apply on a continuation line
   # (the shape publish.yml already uses) is still detected.
-  joined=$(awk '{ if (sub(/\\[[:space:]]*$/, "")) { printf "%s ", $0 } else { print } }' "$workflow")
+  joined=$(join <"$workflow")
   apply_lines=$(grep -E 'rechunk-image\.sh[^#]*--apply' <<<"$joined" || true)
   if [ -n "$apply_lines" ] && grep -qvE '^[[:space:]]*#' <<<"$apply_lines"; then
     state=WIRED-APPLY

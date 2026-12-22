@@ -8,13 +8,22 @@ name: Publish image (GHCR, cosign, SBOM)
 # - workflow_dispatch defaults to dry_run=true: build + lint + smoke +
 #   SBOM + artifact upload only. No registry login, no push, no signing,
 #   and no secrets beyond the default token are used.
-# - Publishing happens only on a v* tag push, or a manual dispatch with
-#   dry_run=false, and only in chrispan0/oxidation. Forks and pull
+# - Publishing happens only on a vX.Y.Z[-pre] tag push, or a manual
+#   dispatch with dry_run=false from main or such a tag, only in
+#   chrispan0/oxidation, and only for a commit on main. Forks and pull
 #   requests are forced dry even if this file gains a PR trigger later.
-# - No stored secrets: GHCR auth is the job GITHUB_TOKEN
-#   (packages: write); cosign/provenance use GitHub OIDC
-#   (id-token: write, attestations: write), granted at job level and
-#   only exercised by the publish-gated steps below.
+# - Three jobs. `gate` (read-only) resolves the mode with the tested
+#   scripts/publish-gate-check.sh. `dry-run` (read-only) builds and
+#   SBOMs. `publish` is the only job holding packages/id-token/
+#   attestations write; it runs only when gate said publish=true and
+#   re-runs the gate itself, failing unless it again says publish=true.
+#   Its build steps are byte-identical to dry-run's, enforced by
+#   scripts/rechunk-publish-check.sh, so a green dry run exercised them.
+# - No stored secrets: GHCR auth is the publish job GITHUB_TOKEN;
+#   cosign/provenance use GitHub OIDC.
+# - Only the immutable sha-<short> tag is pushed before signing.
+#   Mutable tags (version, minor, main, latest) move only after the
+#   signature and SBOM attestation verify, and only to that digest.
 # - Podman (not buildx) builds and pushes a single manifest, matching
 #   image.yml and avoiding buildx attestation manifests in the image
 #   index, which bootc/podman clients handle poorly. Signatures and
@@ -48,24 +57,27 @@ env:
   LOCAL_IMAGE: localhost/oxidation:publish
 
 jobs:
-  publish:
-    name: Build, SBOM, and (unless dry) push + sign
+  gate:
+    name: Resolve publish vs dry-run
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 10
     permissions:
       contents: read
-      packages: write
-      id-token: write
-      attestations: write
+    outputs:
+      publish: ${{ steps.mode.outputs.publish }}
+      tags: ${{ steps.mode.outputs.tags }}
     steps:
+      # fetch-depth 0: the gate proves a publish commit is on origin/main.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # Decision + tags live in a tested script, not inline YAML:
       # forks/PRs forced dry, only exact dry_run=false publishes on
       # dispatch, publish dispatch only from main or a vX.Y.Z tag,
-      # invalid release tags refused before anything builds.
+      # invalid release tags and off-main commits refused before
+      # anything builds.
       - name: Resolve publish vs dry-run and image tags
         id: mode
         env:
@@ -77,11 +89,24 @@ jobs:
         run: |
           out="$(scripts/publish-gate-check.sh)"
           printf '%s\n' "$out"
-          case "$out" in
-            *publish=true*) ;;
-            *) echo "::notice::Dry run: building and generating the SBOM only. Nothing will be pushed or signed." ;;
-          esac
+          if ! grep -qx 'publish=true' <<<"$out"; then
+            echo "::notice::Dry run: building and generating the SBOM only. Nothing will be pushed or signed."
+          fi
 
+  dry-run:
+    name: Dry run (build, SBOM; nothing pushed or signed)
+    needs: gate
+    if: needs.gate.outputs.publish == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # BEGIN build phase: byte-identical in dry-run and publish.
       - name: Install podman if missing
         run: |
           command -v podman >/dev/null || {
@@ -122,10 +147,18 @@ jobs:
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
 
+      # image_id is the immutable ID of exactly what was scanned; the
+      # publish job pushes that ID, not the mutable local tag.
       - name: Generate SPDX SBOM
-        run: scripts/sbom.sh "$LOCAL_IMAGE" sbom.spdx.json
+        id: sbom
+        run: |
+          image_id="$(podman image inspect --format '{{ .Id }}' "$LOCAL_IMAGE")"
+          scripts/sbom.sh "$LOCAL_IMAGE" sbom.spdx.json
+          echo "SBOM generated for image ID $image_id"
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
 
       - name: Upload SBOM artifact
+        id: sbom-upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: oxidation-sbom-${{ github.sha }}
@@ -139,49 +172,182 @@ jobs:
 
       - name: Cosign version
         run: cosign version
+      # END build phase
 
+      - name: Summary (dry run)
+        if: always()
+        env:
+          TAGS: ${{ needs.gate.outputs.tags }}
+          IMAGE_ID: ${{ steps.sbom.outputs.image_id }}
+          SBOM_UPLOAD: ${{ steps.sbom-upload.outcome }}
+          SHA: ${{ github.sha }}
+          STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Dry run (nothing pushed or signed)"
+            echo ""
+            echo "- Job status: $STATUS"
+            echo "- Would push: \`$IMAGE\` with tags \`$TAGS\`"
+            echo "- Built image ID: \`${IMAGE_ID:-none}\`"
+            if [ "$SBOM_UPLOAD" = "success" ]; then
+              echo "- SBOM: uploaded as the \`oxidation-sbom-$SHA\` artifact"
+            else
+              echo "- SBOM: NOT uploaded (step outcome: ${SBOM_UPLOAD:-not run})"
+            fi
+            echo "- To publish: push a \`vX.Y.Z\` tag on a main commit, or dispatch from main with \`dry_run\` unchecked"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Build, SBOM, push, sign, attest (publish only)
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # The only job with write scopes; it never runs on a dry run.
+    permissions:
+      contents: read # checkout
+      packages: write # push ghcr.io/chrispan0/oxidation as the job GITHUB_TOKEN
+      id-token: write # GitHub OIDC for cosign keyless signing and provenance
+      attestations: write # store the build-provenance attestation
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Defense in depth: do not trust the job-level if: alone. Same
+      # inputs, same tested gate; anything but publish=true fails here,
+      # before any build, login, or token use.
+      - name: Re-assert publish gate (fails unless publish=true)
+        id: mode
+        env:
+          OX_EVENT: ${{ github.event_name }}
+          OX_DRY_INPUT: ${{ inputs.dry_run }}
+          OX_REPO: ${{ github.repository }}
+          OX_REF: ${{ github.ref }}
+          OX_SHA: ${{ github.sha }}
+        run: |
+          out="$(scripts/publish-gate-check.sh)"
+          printf '%s\n' "$out"
+          if ! grep -qx 'publish=true' <<<"$out"; then
+            echo "::error::Publish job started but the gate did not resolve publish=true. Refusing; nothing pushed or signed."
+            exit 1
+          fi
+
+      # BEGIN build phase: byte-identical in dry-run and publish.
+      - name: Install podman if missing
+        run: |
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y podman
+          }
+          podman --version
+          df -h /
+
+      - name: Build bootc image
+        run: podman build --pull=newer -t "$LOCAL_IMAGE" -f Containerfile .
+
+      - name: Image is a bootc image, lint, and smoke
+        run: |
+          label="$(podman image inspect "$LOCAL_IMAGE" \
+            --format '{{ index .Labels "containers.bootc" }}')"
+          echo "containers.bootc=$label"
+          [ "$label" = "1" ]
+          podman run --rm "$LOCAL_IMAGE" bootc container lint
+          podman run --rm "$LOCAL_IMAGE" /usr/bin/oxctl status
+          podman run --rm "$LOCAL_IMAGE" /usr/bin/oxpkg list
+          podman run --rm "$LOCAL_IMAGE" cat /usr/lib/os-release
+
+      # Wave 10 rechunk integration dry-run (opt-in dispatch input,
+      # default off; tag pushes never set it): audits the built image
+      # and the publish ordering only. It does not rechunk, retag, or
+      # change LOCAL_IMAGE, so the SBOM/signature/provenance below
+      # still bind to the plain build. Apply wiring is a separate
+      # change; see scripts/rechunk-publish-check.sh plan output.
+      - name: Rechunk publish prep audit (dry-run only)
+        if: github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run
+        run: |
+          scripts/rechunk-publish-check.sh
+          scripts/rechunk-image.sh --dry-run \
+            --source "$LOCAL_IMAGE" \
+            --output localhost/oxidation:rechunked
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+
+      # image_id is the immutable ID of exactly what was scanned; the
+      # publish job pushes that ID, not the mutable local tag.
+      - name: Generate SPDX SBOM
+        id: sbom
+        run: |
+          image_id="$(podman image inspect --format '{{ .Id }}' "$LOCAL_IMAGE")"
+          scripts/sbom.sh "$LOCAL_IMAGE" sbom.spdx.json
+          echo "SBOM generated for image ID $image_id"
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+
+      - name: Upload SBOM artifact
+        id: sbom-upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-sbom-${{ github.sha }}
+          path: sbom.spdx.json
+          if-no-files-found: error
+
+      # Installed in dry runs too (no credentials needed) so a broken
+      # pin is caught before a real release; only signing is gated.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Cosign version
+        run: cosign version
+      # END build phase
+
+      # Docker-format auth file on purpose: podman reads it as a
+      # fallback, cosign (go-containerregistry) reads it first, and
+      # attest-build-provenance push-to-registry (@sigstore/oci) reads
+      # only ~/.docker/config.json. podman's default auth.json would
+      # leave provenance without credentials.
       - name: Log in to GHCR
-        if: steps.mode.outputs.publish == 'true'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_ACTOR: ${{ github.actor }}
         run: |
+          mkdir -p "$HOME/.docker"
           printf '%s' "$GHCR_TOKEN" | \
-            podman login ghcr.io -u "$GHCR_ACTOR" --password-stdin
+            podman login ghcr.io --authfile "$HOME/.docker/config.json" \
+              -u "$GHCR_ACTOR" --password-stdin
 
-      - name: Push image tags to GHCR
-        if: steps.mode.outputs.publish == 'true'
+      # Only the immutable sha-<short> tag before signing, pushed from
+      # the SBOM'd image ID.
+      - name: Push immutable sha tag to GHCR
         id: push
         env:
           TAGS: ${{ steps.mode.outputs.tags }}
+          IMAGE_ID: ${{ steps.sbom.outputs.image_id }}
         run: |
-          digest=""
-          first_digest=""
-          # Word splitting of $TAGS is intended: space-separated tag list.
+          [[ $IMAGE_ID =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::SBOM step recorded no image ID: '$IMAGE_ID'"; exit 1; }
+          sha_tag=""
           for tag in $TAGS; do
-            podman tag "$LOCAL_IMAGE" "$IMAGE:$tag"
-            podman push --digestfile digest.txt "$IMAGE:$tag"
-            digest="$(cat digest.txt)"
-            if [ -n "$first_digest" ] && [ "$digest" != "$first_digest" ]; then
-              echo "::error::Tag $tag pushed $digest, expected $first_digest"; exit 1
-            fi
-            first_digest="$digest"
-            echo "Pushed $IMAGE:$tag -> $digest"
+            case "$tag" in sha-*) sha_tag="$tag" ;; esac
           done
-          case "$digest" in
-            sha256:*) ;;
-            *) echo "::error::Unexpected digest from podman push: $digest"; exit 1 ;;
-          esac
+          [ -n "$sha_tag" ] || { echo "::error::no sha- tag in '$TAGS'"; exit 1; }
+          rm -f digest.txt
+          podman tag "$IMAGE_ID" "$IMAGE:$sha_tag"
+          podman push --authfile "$HOME/.docker/config.json" \
+            --digestfile digest.txt "$IMAGE:$sha_tag"
+          digest="$(cat digest.txt)"
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::Unexpected digest from podman push: '$digest'"; exit 1; }
+          echo "Pushed $IMAGE:$sha_tag -> $digest (image ID $IMAGE_ID)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Cosign keyless sign (by digest)
-        if: steps.mode.outputs.publish == 'true'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: cosign sign --yes "$IMAGE@$DIGEST"
 
       - name: Cosign attest SBOM (SPDX)
-        if: steps.mode.outputs.publish == 'true'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
@@ -189,9 +355,9 @@ jobs:
             --predicate sbom.spdx.json "$IMAGE@$DIGEST"
 
       # subject-name is a literal because the env context is not
-      # available in `with:`; keep it in sync with env.IMAGE above.
+      # available in `with:`; keep it in sync with env.IMAGE above
+      # (scripts/rechunk-publish-check.sh fails if they differ).
       - name: Build provenance attestation
-        if: steps.mode.outputs.publish == 'true'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ghcr.io/chrispan0/oxidation
@@ -199,7 +365,7 @@ jobs:
           push-to-registry: true
 
       - name: Verify signature and SBOM attestation
-        if: steps.mode.outputs.publish == 'true'
+        id: verify
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           REPO: ${{ github.repository }}
@@ -217,27 +383,52 @@ jobs:
             "$IMAGE@$DIGEST" > /dev/null
           echo "Signature and SBOM attestation verified."
 
-      - name: Summary
-        if: always()
+      # Mutable tags move only now, and each must resolve to the
+      # verified digest. A mismatch fails the run.
+      - name: Promote release tags to the verified digest
+        id: promote
         env:
-          PUBLISH: ${{ steps.mode.outputs.publish }}
-          REF: ${{ github.ref }}
           TAGS: ${{ steps.mode.outputs.tags }}
+          IMAGE_ID: ${{ steps.sbom.outputs.image_id }}
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
+          for tag in $TAGS; do
+            case "$tag" in sha-*) continue ;; esac
+            rm -f digest.txt
+            podman tag "$IMAGE_ID" "$IMAGE:$tag"
+            podman push --authfile "$HOME/.docker/config.json" \
+              --digestfile digest.txt "$IMAGE:$tag"
+            got="$(cat digest.txt)"
+            if [ "$got" != "$DIGEST" ]; then
+              echo "::error::Tag $tag pushed '$got', expected verified $DIGEST"; exit 1
+            fi
+            echo "Promoted $IMAGE:$tag -> $DIGEST"
+          done
+
+      - name: Summary (publish)
+        if: always()
+        env:
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          TAGS: ${{ steps.mode.outputs.tags }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          VERIFIED: ${{ steps.verify.outcome }}
+          PROMOTED: ${{ steps.promote.outcome }}
+        run: |
+          identity="https://github.com/$REPO/.github/workflows/publish.yml@$REF"
           {
-            if [ "$PUBLISH" = "true" ]; then
+            if [ "$VERIFIED" = "success" ] && [ "$PROMOTED" = "success" ]; then
               echo "### Published and signed"
               echo ""
               echo "- Image: \`$IMAGE@$DIGEST\`"
               echo "- Tags: \`$TAGS\`"
               echo "- Signed: cosign keyless (GitHub OIDC), SBOM attested (SPDX), provenance attested"
-              echo "- Verify: \`cosign verify --certificate-identity "https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@$REF" --certificate-oidc-issuer https://token.actions.githubusercontent.com $IMAGE@$DIGEST\`"
+              echo "- Verify: \`cosign verify --certificate-identity $identity --certificate-oidc-issuer https://token.actions.githubusercontent.com $IMAGE@$DIGEST\`"
             else
-              echo "### Dry run (nothing pushed or signed)"
+              echo "### PUBLISH INCOMPLETE: do not use or announce"
               echo ""
-              echo "- Would push: \`$IMAGE\` with tags \`$TAGS\`"
-              echo "- SBOM: uploaded as the \`oxidation-sbom-${{ github.sha }}\` artifact"
-              echo "- To publish: push a \`v*\` tag, or re-run dispatch with \`dry_run=false\`"
+              echo "- Pushed digest: \`${DIGEST:-none}\` (only the sha- tag moves before verify)"
+              echo "- Verify: ${VERIFIED:-not run}; tag promotion: ${PROMOTED:-not run}"
+              echo "- See docs/supply-chain.md, Failure modes"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
