@@ -1,0 +1,195 @@
+# Web UI authentication and TLS
+
+Status: token auth implemented in `oxidation-web` (wave 8). TLS is
+**not** terminated by `oxidation-web` itself and must not be
+hand-rolled: the crate is std-only, and a from-scratch TLS stack is
+exactly the kind of code that looks fine and fails open. TLS belongs
+to a reverse proxy in front of the loopback server, or to a future
+evaluated dependency (see "Future native TLS" below). Nothing here
+claims the dashboard is safe to expose directly to a network.
+
+## Token authentication
+
+With a token configured, every route except `GET /healthz` requires
+it. `/healthz` stays open for supervisors and reveals only `ok`.
+
+Token sources, in precedence order:
+
+1. `--token-file PATH`
+2. `$OXIDATION_WEB_TOKEN_FILE`
+3. `$OXIDATION_WEB_TOKEN` (works, but warns: environment values are
+   visible via `/proc/<pid>/environ` to the same user and root)
+4. systemd credential `oxidation-web-token` in
+   `$CREDENTIALS_DIRECTORY`
+
+Generate and install one:
+
+```sh
+oxidation-web --generate-token > /etc/oxidation/web-token
+chmod 600 /etc/oxidation/web-token
+oxidation-web --bind 127.0.0.1:9091 --token-file /etc/oxidation/web-token
+```
+
+Tokens must be 16–512 characters with no whitespace. The server
+warns if the token file is group/world accessible, never logs the
+token (including in errors and `Debug` output), and compares
+candidates in constant time over the longer input. Failed attempts
+are delayed 250 ms. A configured-but-unreadable or too-short token
+is a hard startup error, never a silent fallback to no auth.
+
+Clients:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9091/api/status
+# X-Oxidation-Token: $TOKEN is accepted as an equivalent header.
+```
+
+Browsers get a login page at `/` (401, no host data). It POSTs the
+typed token to `/api/login` as a bearer credential, never in a URL,
+so it stays out of history and proxy logs, and the server sets an
+HttpOnly, `SameSite=Strict` session cookie:
+`v1.<expiry-unix>.<HMAC-SHA256>`, keyed by the token, expiring
+24 hours after login. The cookie never carries the token itself,
+and the server enforces the signed expiry even if a client keeps
+the cookie past `Max-Age`, so a leaked cookie is a credential for
+at most 24 hours, not a permanent bearer token. Only the token
+mints a session: a session cookie alone cannot log in or extend
+itself. Re-login ignores any stale cookie the browser also sends,
+so rotating the token cannot lock the operator out of signing in
+again. `POST /api/logout` (credential-gated) clears the browser
+cookie; sessions are stateless, so a copied session value remains
+valid until its expiry or a token rotation. Rotate the token to
+revoke immediately. Login/logout are POSTs; the only other POSTs
+are the opt-in mutation routes, disabled by default and separately
+gated ([web-ui-mutations.md](web-ui-mutations.md)). The dashboard
+is read-only until an operator enables them. Outside login, a
+request presenting more than one credential (for example both a
+header and the cookie) is rejected as ambiguous. Cookies issued
+by older versions carried the raw token and are no longer
+accepted; sign in again to get a session cookie.
+
+Without a token the server **refuses non-loopback binds** instead of
+warning. The escape hatch `--allow-unauthenticated-nonloopback`
+exists only for deployments where an authenticating proxy is the
+sole possible client (for example a container network namespace);
+it prints a loud warning and should not be used on a LAN.
+Without a token the server also answers only requests whose `Host`
+is `localhost`, `127.0.0.0/8`, or `[::1]` (any port; a request with
+no `Host` is allowed). This blocks DNS rebinding, where a web page
+points its own name at 127.0.0.1 to read the open dashboard. Other
+names get 403: configure a token, or with the escape hatch above the
+check is skipped because the proxy is the only client.
+
+Token auth is a single shared secret, not per-user accounts: anyone
+with the token sees host, service, journal, update, and storage data.
+Rotate by replacing the file/credential and restarting the service;
+existing session cookies stop working immediately because their
+HMAC key is the old token. Per-user auth, if ever needed, belongs in the proxy
+(OIDC/basic auth) or a future design, not in this crate.
+
+The Storage panel loads on demand from the read-only `GET /api/storage`
+endpoint, which uses the same token or session cookie as the other APIs.
+It lists mounts visible to the server from `/proc/mounts` after filtering
+common pseudo-filesystems. Size, used space, available space, and usage
+percentage come from matching `df -hP` rows when available. Usage fields
+without a matching row are `null` in the API.
+
+### systemd
+
+The packaged unit ships disabled and loopback-only. To enable it
+with a credential (preferred over a token file, since the unit uses
+`DynamicUser=yes`):
+
+```ini
+# /etc/systemd/system/oxidation-web.service.d/token.conf
+[Service]
+LoadCredential=oxidation-web-token:/etc/oxidation/web-token
+```
+
+systemd copies the credential into a private tmpfs directory only
+the service user can read; `oxidation-web` picks it up from
+`$CREDENTIALS_DIRECTORY` with no further flags.
+
+## TLS via reverse proxy (recommended deployment)
+
+Keep `oxidation-web` on `127.0.0.1:9091` with a token, terminate TLS
+in a proxy, and set `--cookie-secure` (or
+`OXIDATION_WEB_COOKIE_SECURE=1`) so the login cookie is only sent
+over HTTPS. The proxy must not strip `Authorization` or `Cookie`,
+and must not be bypassable: the loopback bind plus host firewall
+(`IPAddressAllow=localhost` in the unit) is what guarantees that.
+
+Caddy (automatic certificates):
+
+```caddyfile
+oxidation.example.com {
+	reverse_proxy 127.0.0.1:9091
+}
+```
+
+nginx:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name oxidation.example.com;
+    ssl_certificate     /etc/letsencrypt/live/oxidation.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/oxidation.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:9091;
+        proxy_set_header Host $host;
+        # Authorization and Cookie pass through by default; do not
+        # add proxy_set_header Authorization "" or similar.
+    }
+}
+```
+
+Deployable examples live in `deploy/web-proxy/` (`Caddyfile.example`,
+`nginx.conf.example`), carrying the loopback/token/`--cookie-secure`
+warnings inline. `scripts/web-proxy-smoke.sh` exercises the whole
+path locally: it starts `oxidation-web` on loopback with a generated
+token and `--cookie-secure`, terminates TLS in a Caddy container
+(`tls internal`, loopback only), and asserts `/healthz` is open while
+`/api/status` is 401 without a token, 401 with a wrong token, 200
+with the bearer token, and the login cookie carries `Secure` and
+`HttpOnly`. It skips (exit 77) when the Caddy image is not present
+locally and never pulls unless `OXIDATION_PROXY_SMOKE_PULL=1`.
+Measured 2026-12-21 on the laptop: all six Caddy smoke checks passed;
+the nginx example passed `nginx -t` and the same healthz/401/bearer
+checks live behind a self-signed cert. That proves the proxy path and
+fail-closed auth locally; it does not prove a public deployment,
+certificate renewal, or firewalling on any real host.
+
+Notes:
+
+- Do not trust `X-Forwarded-For`/`X-Forwarded-Proto` in
+  `oxidation-web`; it ignores them, deliberately. `--cookie-secure`
+  is explicit operator configuration instead of a spoofable header.
+- For a LAN-only host with no public name, use an internal CA or
+  Caddy's local CA and distribute the root to clients; a self-signed
+  cert users click through trains exactly the wrong habit.
+- SSH forwarding (`ssh -L 9091:127.0.0.1:9091 <host>`) remains a
+  fine no-proxy option; token auth still applies inside the tunnel,
+  which protects against other local users on either end.
+- mTLS at the proxy is a good second factor for fleet deployments,
+  but it complements rather than replaces the token: the token is
+  what the application itself checks if the proxy is misconfigured.
+
+## Future native TLS
+
+If `oxidation-web` ever terminates TLS itself, the bar is:
+
+- An evaluated, maintained TLS library (rustls is the obvious
+  candidate), adopted as a deliberate dependency-policy exception
+  for this crate — not a std-only hand-rolled implementation.
+- Certificate provisioning story (ACME or operator-supplied files
+  via systemd credentials), reload without dropping the listener,
+  and TLS 1.2+ only with modern cipher suites.
+- The token check stays exactly as-is inside the TLS connection;
+  TLS authenticates the server, the token authenticates the client.
+- Fuzzing/interop tests against real clients before it ships
+  enabled, and the reverse-proxy path remains supported.
+
+Until then: loopback + token + proxy (or SSH tunnel) is the
+supported remote-access story.
