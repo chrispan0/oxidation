@@ -64,8 +64,11 @@ verbatim rather than a paraphrase here. Summary of what must be recorded:
   [testing.md](testing.md)) with its serial log if it failed.
 
 ISO: `scripts/build-iso.sh --dry-run --live-gui` and
-`scripts/iso-readiness-check.sh` only render and verify wiring. A real
-ISO boot test does not exist yet ([installer-live.md](installer-live.md)).
+`scripts/iso-readiness-check.sh` render and verify wiring.
+`scripts/iso-boot-test.sh` offers a structural check and a QEMU boot
+check. A QEMU timeout without a boot marker is inconclusive (exit 3).
+The check leaves `boot_tested=no` and has yet to run on a real Oxidation
+ISO because the rootful build needs sudo. See [installer-live.md](installer-live.md).
 
 Upgrade and rollback on the booted host are not scripted. Until they are,
 phase 1 stays open even after a clean first boot.
