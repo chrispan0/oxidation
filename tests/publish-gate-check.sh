@@ -58,5 +58,24 @@ out=$(OX_EVENT=push OX_DRY_INPUT= OX_REPO=$R OX_REF=refs/tags/v0.2.0 \
     OX_SHA=notasha scripts/publish-gate-check.sh 2>/dev/null) || rc=$?
 expect "bad sha refused" 1 - -
 
+# Workflow shape: publish.yml must stay manual/tag-only with read-only
+# default token. Non-comment lines only; a branch/PR/schedule trigger or
+# a widened top-level permission would bypass the gate's intent.
+wf=.github/workflows/publish.yml
+on_block=$(awk '/^"?on"?:/ {f=1; next} f && /^[^[:space:]#]/ {f=0} f' "$wf" | grep -v '^[[:space:]]*#')
+perm_block=$(awk '/^permissions:/ {f=1; next} f && /^[^[:space:]#]/ {f=0} f' "$wf" | grep -v '^[[:space:]]*#')
+shape() { # shape <label> <command...>
+    local label="$1"; shift
+    if "$@"; then pass=$((pass + 1)); else echo "FAIL $label"; fail=$((fail + 1)); fi
+}
+shape "publish.yml has workflow_dispatch + tag push" \
+    grep -qE 'workflow_dispatch:' <<<"$on_block"
+shape "publish.yml push trigger is v* tags only" \
+    grep -qE '^[[:space:]]+tags: \["v\*"\]$' <<<"$on_block"
+shape "publish.yml has no branch/PR/schedule trigger" \
+    bash -c '! grep -qE "branches|pull_request|schedule|workflow_run|release:" <<<"$1"' _ "$on_block"
+shape "publish.yml top-level permissions are contents: read only" \
+    test "$(grep -c . <<<"$perm_block")" -eq 1 -a "$(tr -d ' ' <<<"$perm_block")" = "contents:read"
+
 echo "publish-gate-check: $pass pass, $fail fail"
 [ "$fail" -eq 0 ]

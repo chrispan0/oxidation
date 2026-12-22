@@ -1,6 +1,8 @@
 # Release gates: kernel, Secure Boot, GHCR, qcow2
 
-Audit snapshot, 2026-12-21. This is the exact-blocker list behind
+Audit snapshot, 2026-12-21, re-reviewed in wave24 at `6a3eeda`
+(guards and docs only; no gate below was run, dispatched, or closed by
+that review). This is the exact-blocker list behind
 Gate B in [marketing/launch-gates.md](marketing/launch-gates.md) and
 phases 1, 3, and 4 in [beta-readiness.md](beta-readiness.md). Nothing
 here is dispatched, published, signed, or boot-proven by writing it
@@ -47,8 +49,9 @@ uses a copy to preserve the builder's checksummed disk. Keep the private
 key local and dispose of it and the VM copy after the proof. The embedded
 public key makes the built image a test artifact. Keep it out of releases.
 
-The build script now refuses a wrong-arch image and an image older
-than 24h (`--allow-stale` overrides), and writes
+The build script now refuses a wrong-arch image, an image older than
+24h (`--allow-stale` overrides), and an image whose Created time is in
+the future (no override), and writes
 `output/qcow2/disk.qcow2.sha256` plus `manifest.txt` with
 `boot_tested=no`. With the opt-in key, the manifest also records
 `ssh_key_embedded=yes`, `ssh_key_fingerprint`, and an artifact warning.
@@ -83,16 +86,25 @@ Exact blockers, in order:
    workflow token cannot do that step.
 3. No GitHub Environment with required reviewers gates the publish
    job yet, so a tag push publishes without a second human check.
-   Configuring that environment is a repo-settings decision.
+   Configuring that environment is a repo-settings decision. The gate
+   also does not check that a tag points at a commit on `main`, so any
+   well-formed `vX.Y.Z` tag pushed by a writer publishes.
 4. Actions are commit-SHA-pinned with the resolved tag/branch kept as
-   a comment, and `tests/action-pins.sh` (wired into CI) refuses a
-   tag/branch pin creeping back. Pins still need deliberate bumps;
+   a comment, and `tests/action-pins.sh` (wired into CI, scans `.yml`,
+   `.yaml`, and composite actions, requires `docker://` digests) refuses
+   a tag/branch pin creeping back; `tests/action-pins-negative.sh`
+   proves it rejects bad pins. Pins still need deliberate bumps;
    Dependabot proposes weekly grouped bump PRs for review; no auto-merge.
 5. Host-side enforcement is not done: no `bootc` signature policy
    makes an installed host accept only images signed by this
    workflow, so verification is manual (`docs/supply-chain.md`).
 6. A signed image still needs an upgrade-and-rollback test on the
    real bootc path before it is a release, per beta-readiness phase 3.
+7. `tests/rechunk-publish-check.sh` was failing at `6a3eeda` because it
+   grepped `publish.yml` for decision strings that moved into
+   `scripts/publish-gate-check.sh`; it now checks the workflow calls the
+   gate and the gate keeps its rules. A passing run still proves only
+   static workflow shape, not a publish.
 
 ## Secure Boot / UKI
 

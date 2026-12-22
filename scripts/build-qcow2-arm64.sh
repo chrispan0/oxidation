@@ -22,7 +22,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --allow-stale) ALLOW_STALE=1 ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; s/^# \{0,1\}//; p; }' "$0"; exit 0 ;;
     -*) echo "ERROR: unknown argument: $arg" >&2; exit 2 ;;
     *) IMAGE="$arg" ;;
   esac
@@ -62,6 +62,11 @@ created_epoch=$(date -d "${created% UTC}" +%s 2>/dev/null || echo "")
 if [[ -n "$created_epoch" ]]; then
   age_h=$(( ( $(date +%s) - created_epoch ) / 3600 ))
   echo "Image age: ${age_h}h"
+  # A future Created stamp (beyond 1h clock skew) would pass the age check forever.
+  if (( created_epoch > $(date +%s) + 3600 )); then
+    echo "ERROR: image Created time ($created) is in the future; refusing (not overridable by --allow-stale)" >&2
+    exit 2
+  fi
   if [[ $age_h -gt 24 && $ALLOW_STALE -eq 0 ]]; then
     echo "ERROR: image is ${age_h}h old (>24h). Refresh it, or pass --allow-stale if you really mean to convert this one." >&2
     exit 2

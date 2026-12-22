@@ -10,7 +10,8 @@
 #
 # Invariants checked (FAIL exits 1):
 # - dry_run input defaults true; publish only on v* tag or explicit
-#   dry_run=false; forks/PRs forced dry.
+#   dry_run=false; forks/PRs forced dry (enforced by the gate script
+#   scripts/publish-gate-check.sh, which publish.yml must call).
 # - Step order: build -> bootc lint/smoke -> SBOM -> GHCR login ->
 #   push -> cosign sign (by digest) -> SBOM attest -> provenance ->
 #   verify. SBOM/sign/attest must bind to the pushed digest.
@@ -26,15 +27,18 @@
 # This script never pushes, signs, attests, logs in, or rechunks.
 #
 # Usage: scripts/rechunk-publish-check.sh [--require-wired]
-#          [--workflow FILE] [--rechunk-script FILE]
+#          [--workflow FILE] [--rechunk-script FILE] [--gate FILE]
+# --gate (default scripts/publish-gate-check.sh) exists so
+# tests/rechunk-publish-check.sh can run mutated copies of the gate.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 workflow=.github/workflows/publish.yml
 rechunk=scripts/rechunk-image.sh
+gate=scripts/publish-gate-check.sh
 require_wired=0
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; s/^# \{0,1\}//; p; }' "$0"; }
 die() { echo "error: $*" >&2; exit 2; }
 
 while [ $# -gt 0 ]; do
@@ -44,6 +48,8 @@ while [ $# -gt 0 ]; do
     --workflow=*) workflow="${1#--workflow=}"; shift ;;
     --rechunk-script) [ $# -ge 2 ] || die "--rechunk-script needs a value"; rechunk="$2"; shift 2 ;;
     --rechunk-script=*) rechunk="${1#--rechunk-script=}"; shift ;;
+    --gate) [ $# -ge 2 ] || die "--gate needs a value"; gate="$2"; shift 2 ;;
+    --gate=*) gate="${1#--gate=}"; shift ;;
     --apply|--push|--publish|--sign|--attest|--login|--dispatch)
       die "$1 refused: integration check only; publishing stays a deliberate publish.yml dispatch/tag by Chris" ;;
     -h|--help) usage; exit 0 ;;
@@ -51,7 +57,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-for f in "$workflow" "$rechunk"; do
+for f in "$workflow" "$rechunk" "$gate"; do
   [ -f "$f" ] || die "missing file: $f"
 done
 
@@ -85,8 +91,14 @@ if grep -Eq 'default: true' <<<"$dry_block"; then
 else
   bad "dry_run does not default to true"
 fi
-has "$workflow" 'DRY_INPUT.*= "false"' "publish requires dry_run exactly false"
-has "$workflow" 'forced dry: fork or pull_request' "forks/PRs forced dry"
+# The publish/dry decision lives in the tested gate script
+# (tests/publish-gate-check.sh), not inline YAML: the workflow must call
+# it with the dry_run input, and the gate must keep its fail-closed rules.
+has "$workflow" 'scripts/publish-gate-check\.sh' "publish mode resolved by the tested gate script"
+has "$workflow" 'OX_DRY_INPUT: \$\{\{ inputs\.dry_run \}\}' "gate receives the dry_run input"
+has "$gate" '"\$dry_input" = "false"' "gate publishes on dispatch only for exact dry_run=false"
+has "$gate" 'forced dry: not chrispan0/oxidation' "forks forced dry (gate)"
+has "$gate" 'forced dry: pull request event' "PRs forced dry (gate)"
 has "$workflow" 'tags: \["v\*"\]' "tag publish trigger is v* only"
 # Every registry/signing step must carry the publish gate, not just
 # one of them: login, push, sign, attest, provenance, verify = 6.

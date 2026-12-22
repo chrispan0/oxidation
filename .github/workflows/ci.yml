@@ -20,6 +20,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install Rust (stable, rustfmt + clippy)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -50,6 +52,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: ISO readiness checks
         run: scripts/iso-readiness-check.sh
       - name: Install shellcheck if missing
@@ -70,8 +74,10 @@ jobs:
           tests/rechunk-publish-check.sh
           tests/publish-gate-check.sh
           tests/action-pins.sh
+          tests/action-pins-negative.sh
           tests/qcow2-guards.sh
           tests/kernel-ci-readiness.sh
           tests/build-uki.sh
           tests/web-proxy-config.sh
           tests/secure-boot-qemu-test-check.sh
+          tests/verify-secure-boot-check.sh
