@@ -541,3 +541,61 @@ fn help_and_version_print_to_stdout() {
     assert!(result.stderr.is_empty());
     assert!(runner.calls.borrow().is_empty());
 }
+
+#[test]
+fn full_port_range_is_always_refused_even_with_override() {
+    let runner = FakeRunner::default();
+    for args in [
+        &["add-port", "1-65535/tcp", "--apply"][..],
+        &["add-port", "1-65535/udp", "--allow-wide-range", "--apply"],
+        &[
+            "add-port",
+            "0001-65535/TCP",
+            "--allow-wide-range",
+            "--apply",
+        ],
+    ] {
+        let err = assert_usage_error(&cli(&runner, args)).to_owned();
+        assert!(err.contains("refusing to open every port"), "{err}");
+    }
+    assert!(runner.calls.borrow().is_empty());
+}
+
+#[test]
+fn wide_ranges_need_explicit_override_and_boundary_is_exact() {
+    let runner = FakeRunner::with_replies([reply(0, b"success\n", b"")]);
+    // 1024 ports is allowed, 1025 is not.
+    assert_eq!(cli(&runner, &["add-port", "1000-2023/tcp"]).exit_code, 0);
+    let result = cli(&runner, &["add-port", "1000-2024/tcp", "--apply"]);
+    assert!(assert_usage_error(&result).contains("opens 1025 ports"));
+    assert!(runner.calls.borrow().is_empty());
+
+    let result = cli(
+        &runner,
+        &["add-port", "1000-2024/tcp", "--allow-wide-range", "--apply"],
+    );
+    assert_eq!(result.exit_code, 0);
+    assert_eq!(*runner.calls.borrow(), [["--add-port=1000-2024/tcp"]]);
+}
+
+#[test]
+fn wide_range_override_is_add_port_only_and_not_repeatable() {
+    let runner = FakeRunner::default();
+    for args in [
+        &["remove-port", "1000-5000/tcp", "--allow-wide-range"][..],
+        &["add-service", "ssh", "--allow-wide-range"],
+        &["list", "--allow-wide-range"],
+        &[
+            "add-port",
+            "80/tcp",
+            "--allow-wide-range",
+            "--allow-wide-range",
+        ],
+        &["add-port", "80/tcp", "--allow-wide-range=yes"],
+    ] {
+        assert_usage_error(&cli(&runner, args));
+    }
+    // Removing a wide range is not a loosening, so it stays allowed.
+    assert_eq!(cli(&runner, &["remove-port", "1000-5000/tcp"]).exit_code, 0);
+    assert!(runner.calls.borrow().is_empty());
+}
