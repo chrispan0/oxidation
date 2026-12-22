@@ -102,6 +102,11 @@ impl FakeHost {
     : > mutated
     ;;
   rollback)
+    if [ -e rollback-queues-then-fails ]; then
+      : > mutated
+      printf 'rollback failed after queueing\n' >&2
+      exit 1
+    fi
     if [ -e rollback-fails ]; then exit 1; fi
     : > mutated
     : > rolled-back
@@ -386,6 +391,69 @@ fn status_parses_deployments_and_staged_placeholders() {
             .rollback
             .is_some()
     );
+    // Boot order is state: queueing the existing rollback image is a
+    // change even though the image name is identical.
+    let available = Deployments::parse(&format!("{BOOTED}{ROLLBACK}"));
+    let queued = Deployments::parse(&format!("{BOOTED}{QUEUED_ROLLBACK}"));
+    assert_ne!(available, queued);
+    assert!(queued.rollback_queued);
+    assert!(!available.rollback_queued);
+    assert!(
+        queued.summary().contains("(queued)"),
+        "{}",
+        queued.summary()
+    );
+}
+
+#[test]
+fn failed_rollback_that_queues_the_rollback_image_is_not_unchanged_state() {
+    let host = FakeHost::new(
+        &format!("{BOOTED}{ROLLBACK}"),
+        &format!("{BOOTED}{QUEUED_ROLLBACK}"),
+    );
+    host.write("rollback-queues-then-fails", "");
+    let (out, code) = host.run(Action::Rollback, &["--apply"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(!out.contains("No deployment change was made"), "{out}");
+    assert!(out.contains("changed unexpectedly"), "{out}");
+    assert!(marker(&host).is_some(), "marker retained: {out}");
+}
+
+#[test]
+fn compensation_without_a_digest_retains_the_recovery_marker() {
+    // Staged image with no digest line: rollback removes it (verified),
+    // but nothing durable records the failure, so the marker stays.
+    let staged_no_digest = "  Staged image: example/os:latest\n";
+    let host = FakeHost::new(BOOTED, &format!("{staged_no_digest}{BOOTED}"));
+    host.write("post-fails", "");
+    let (out, code) = host.run(Action::Update, &["--apply"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("Compensating bootc rollback succeeded"),
+        "{out}"
+    );
+    assert!(out.contains("marker is retained"), "{out}");
+    assert!(marker(&host).is_some(), "recovery record kept: {out}");
+}
+
+#[test]
+fn compensation_leaving_an_unidentified_stage_is_escalated() {
+    // After rollback a staged image remains but reports no digest: that
+    // is not verified compensation, whatever the booted image says.
+    let host = FakeHost::new(BOOTED, &format!("{STAGED}{BOOTED}"));
+    host.write("post-fails", "");
+    host.write(
+        "after-rollback",
+        &format!("  Staged image: example/os:latest\n{BOOTED}"),
+    );
+    let (out, code) = host.run(Action::Update, &["--apply"]);
+    assert_eq!(code, EXIT_ESCALATE, "{out}");
+    assert!(out.contains("no verifiable digest"), "{out}");
+    assert!(
+        !out.contains("Compensating bootc rollback succeeded"),
+        "{out}"
+    );
+    assert!(marker(&host).unwrap().contains("phase=compensating"));
 }
 
 #[test]
@@ -970,6 +1038,10 @@ fn staged_images_are_not_taken_from_bootc_output_into_state_files() {
     assert_eq!(code, 1, "{out}");
     assert_eq!(quarantined(&host), "");
     assert!(out.contains("not quarantined") || out.contains("Could not quarantine"));
+    assert!(
+        marker(&host).is_some(),
+        "unquarantined failure keeps its recovery marker: {out}"
+    );
 }
 
 #[test]
@@ -989,5 +1061,13 @@ fn root_binary_resolution_ignores_relative_and_untrusted_entries() {
     let relative = std::env::join_paths([Path::new("relative-dir")]).unwrap();
     assert_eq!(resolve_in(&relative, "tool", true), None);
     assert!(trusted_for_root(Path::new("/bin/sh")));
+    // A symlink in an untrusted directory to the real root-owned binary
+    // passes a target-only check, but its directory entry can be swapped
+    // before root execs it: the supplying directory must be trusted too.
+    let link = dir.join("systemctl");
+    std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
+    assert!(!trusted_for_root(&link), "untrusted supplying directory");
+    let paths = std::env::join_paths([dir.as_path()]).unwrap();
+    assert_eq!(resolve_in(&paths, "systemctl", true), None);
     fs::remove_dir_all(&dir).unwrap();
 }

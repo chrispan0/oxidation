@@ -12,7 +12,8 @@ use oxidation_update::{
     act, check_still_in_window, evaluate_deferral, BootcProbe, Clock, Config, Decision, Rebooter,
     StagedProbe, SystemClock, SystemctlRebooter, SystemdHealth, DEFAULT_CONFIG_PATH,
 };
-use std::os::unix::fs::MetadataExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "usage: oxpkg reboot-window [--config PATH] [--dry-run|--apply]\n\
@@ -108,24 +109,77 @@ fn current_uid() -> Option<u32> {
     std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
 }
 
+/// Why a config load failed: `refused` failures are trust violations on
+/// the actuating path and are reported as refusals, the rest as errors.
+#[derive(Debug)]
+struct LoadError {
+    message: String,
+    refused: bool,
+}
+
+fn load_error(message: String) -> LoadError {
+    LoadError {
+        message,
+        refused: false,
+    }
+}
+
+/// Open the config once, validate the opened file, then read the bytes
+/// from that same handle. Loading by path and stat-ing by path afterwards
+/// is a TOCTOU (time-of-check/time-of-use) hole: an attacker who can
+/// write the containing directory could delete the file between the two,
+/// the stat would report NotFound (treated as "no config, defaults"),
+/// and the already-loaded `auto_reboot=true` would act without ever
+/// passing the ownership/permission checks. Disabled defaults are used
+/// only when the initial open itself reports the file missing.
+///
 /// The config can switch on unattended reboots, so as an actuating input
-/// it must not be group/world writable, and a root process requires it
-/// to be owned by that same (root) uid.
-fn check_config_trust(path: &Path, root: bool) -> Result<(), String> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.mode() & 0o022 != 0 => Err(format!(
+/// (`apply`) it must be a regular file, not group/world writable, and a
+/// root process requires it to be owned by that same (root) uid.
+fn load_config(path: &Path, apply: bool, root: bool) -> Result<Config, LoadError> {
+    // O_NONBLOCK so a FIFO/device path cannot wedge the open before the
+    // regular-file check; it has no effect on regular files.
+    const O_NONBLOCK: i32 = 0o4000;
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Config::default());
+        }
+        Err(err) => {
+            return Err(load_error(format!("cannot read {}: {err}", path.display())));
+        }
+    };
+    let meta = file
+        .metadata()
+        .map_err(|err| load_error(format!("cannot stat {}: {err}", path.display())))?;
+    let trust = |message: String| LoadError {
+        message,
+        refused: apply,
+    };
+    if !meta.is_file() {
+        return Err(trust(format!("{} is not a regular file", path.display())));
+    }
+    if apply && meta.mode() & 0o022 != 0 {
+        return Err(trust(format!(
             "{} is group/world writable (mode {:o})",
             path.display(),
             meta.mode() & 0o7777
-        )),
-        Ok(meta) if root && Some(meta.uid()) != current_uid() => Err(format!(
+        )));
+    }
+    if apply && root && Some(meta.uid()) != current_uid() {
+        return Err(trust(format!(
             "{} is not owned by the invoking (root) user",
             path.display()
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("cannot stat {}: {err}", path.display())),
+        )));
     }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|err| load_error(format!("cannot read {}: {err}", path.display())))?;
+    Config::parse(&text).map_err(|err| load_error(format!("{}: {err}", path.display())))
 }
 
 pub(crate) struct Ctx<'a> {
@@ -175,15 +229,11 @@ pub(crate) fn run_with(args: &[String], ctx: &Ctx) -> (String, u8) {
         Ok(options) => options,
         Err(err) => return (format!("oxpkg reboot-window: {err}\n{USAGE}"), 2),
     };
-    let config = match Config::load(&options.config) {
+    let config = match load_config(&options.config, options.apply, ctx.is_root) {
         Ok(config) => config,
-        Err(err) => return (format!("oxpkg reboot-window: {err}"), 1),
+        Err(err) if err.refused => return refused(&err.message),
+        Err(err) => return (format!("oxpkg reboot-window: {}", err.message), 1),
     };
-    if options.apply {
-        if let Err(err) = check_config_trust(&options.config, ctx.is_root) {
-            return refused(&err);
-        }
-    }
     let probe: Box<dyn StagedProbe> = match &ctx.bootc {
         Some(program) => Box::new(BootcProbe {
             program: program.clone(),
@@ -582,5 +632,43 @@ mod tests {
         no_reboot(&host);
         let (_, code) = go(&host, &["--config", &conf], true, IN_WINDOW);
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn config_is_validated_through_the_opened_handle() {
+        // Missing at open time: disabled defaults, the only NotFound case.
+        let missing = Path::new("/nonexistent/oxidation/update.conf");
+        assert!(!load_config(missing, true, true).unwrap().auto_reboot);
+        // A directory (or any non-regular file) is never a config, even
+        // though opening it succeeds.
+        let dir = std::env::temp_dir();
+        let err = load_config(&dir, true, true).unwrap_err();
+        assert!(err.refused, "apply trust failure is a refusal");
+        assert!(
+            err.message.contains("not a regular file"),
+            "{}",
+            err.message
+        );
+        // Writable config: refused for apply, readable for preview, both
+        // decided from the opened handle's metadata.
+        let path = temp_config("auto_reboot=true\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let err = load_config(&path, true, false).unwrap_err();
+        assert!(
+            err.refused && err.message.contains("writable"),
+            "{}",
+            err.message
+        );
+        assert!(load_config(&path, false, false).unwrap().auto_reboot);
+        let _ = std::fs::remove_file(&path);
+        // Symlink to a writable target: the handle follows to the target,
+        // so its permissions are what get checked.
+        let target = temp_config("auto_reboot=true\n");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let link = target.with_extension("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(load_config(&link, true, false).is_err());
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
     }
 }
