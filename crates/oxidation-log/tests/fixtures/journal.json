@@ -1,0 +1,5 @@
+{"__REALTIME_TIMESTAMP":"1709164800000000","PRIORITY":"3","_SYSTEMD_UNIT":"sshd.service","UNIT":"ignored.service","SYSLOG_IDENTIFIER":"sshd","_HOSTNAME":"oxidation","_PID":"412","MESSAGE":"Connection closed by \"operator\": caf\u00e9 \uD83D\uDD25"}
+{"__REALTIME_TIMESTAMP":"1709164801000000","PRIORITY":"4","UNIT":"NetworkManager.service","SYSLOG_IDENTIFIER":"NetworkManager","_HOSTNAME":"oxidation","_PID":"509","MESSAGE":"Link down\nRetry scheduled"}
+{"__REALTIME_TIMESTAMP":"1709164802000000","PRIORITY":"6","_SYSTEMD_UNIT":"systemd-journald.service","SYSLOG_IDENTIFIER":"systemd-journald","_HOSTNAME":"oxidation","_PID":"219","MESSAGE":[82,97,119,58,32,255,10,0,65]}
+{"__REALTIME_TIMESTAMP":"1709164803000000","PRIORITY":"7","SYSLOG_IDENTIFIER":"kernel","_HOSTNAME":"oxidation","MESSAGE":"device initialized","UNUSED":{"nested":[true,false,null,-12.5e+1,{"message":"} ],"}]}}
+{"MESSAGE":"truncated
