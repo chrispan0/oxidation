@@ -1,8 +1,10 @@
 # Boot splash (Plymouth) and SELinux policy wiring
 
 Status: wired into the Containerfile, compile/install/dracut verified
-against the AlmaLinux 10 bootc base image. **Not yet QEMU boot-tested**,
-so do not claim a branded boot until the checklist below passes.
+against the AlmaLinux 10 bootc base image. One
+[QEMU capture](#qemu-capture-2026-12-22) at 1024x768 shows the mark and
+progress bar, but **no text renders**, and it needed an extra kernel
+argument. Do not claim a branded boot until the checklist below passes.
 
 ## Plymouth theme `oxidation`
 
@@ -23,10 +25,17 @@ so do not claim a branded boot until the checklist below passes.
   (`/usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml`), and rebuilds
   the initramfs with `dracut --no-hostonly` so the theme is embedded.
   Verified: `lsinitrd` on a test rebuild lists the oxidation theme.
-- Fonts: Space Grotesk / JetBrains Mono are not in the Alma base repos,
-  so the script's font names fall back to Plymouth's default face in
-  the initramfs. Packaging the brand fonts (EPEL or vendored) is a
-  follow-up; layout does not depend on them.
+- **Known defect, no text:** the image has no Plymouth label plugin (no
+  `label*.so` in `/usr/lib64/plymouth` or the initramfs), which Plymouth
+  needs to draw text. That is the likely reason the wordmark is missing
+  from the capture below. Boot messages and the LUKS prompt use the same
+  `Image.Text` call, so expect them to be invisible too (not tested).
+  The fix belongs in the Containerfile: install the label plugin, rebuild
+  the initramfs, and capture again.
+- Fonts: Space Grotesk / JetBrains Mono are not in the Alma base repos
+  and are not packaged. Once the label plugin is present, the script's
+  font names should fall back to a default face. Packaging the brand
+  fonts (EPEL or vendored) is a follow-up.
 
 ## SELinux module `oxidation`
 
@@ -44,9 +53,46 @@ so do not claim a branded boot until the checklist below passes.
   `matchpathcon` labels `/usr/libexec/oxidation-agent` as
   `oxidation_agent_exec_t`.
 
-## Test checklist (not yet run)
+## QEMU capture (2026-12-22)
 
-- [ ] QEMU boot of the built image at 800x600, 1024x768, 1920x1080:
+Artifact: `output/qcow2-rootless/disk.qcow2`, built 2026-12-22T18:38:04Z
+from commit `c2f7209` (sha256 `394e20b0...6437`, throwaway SSH key, not
+BIB). It predates the current `main`. Headless QEMU with KVM, OVMF, a
+1024x768 VGA device, and `snapshot=on`; frames came from the monitor's
+`screendump`. The disk hash was the same before and after. The frames
+were not archived.
+
+1. **Artifact as built: no graphical splash.** The screen showed
+   Plymouth's text view of systemd messages, then the login prompt. The
+   proof Kickstart boots with `console=tty0 console=ttyS0,115200`, and
+   Plymouth drops to text when a serial console is configured.
+2. **With `plymouth.ignore-serial-consoles` added in the GRUB editor for
+   that boot only: the theme rendered.**
+   - Background is one flat colour, `#0E1413` (`#0E1514` after the
+     script's rounded floats), with no gradient or banding.
+   - The two-tone hexagon ring is centred horizontally (x 407 to 616) and
+     sits above the middle, as the script intends. The 480x4 bar is
+     centred at x 272 to 751.
+   - The bar advanced steadily from 14 to 136 of 480 pixels over 24
+     seconds. The capture ended before the boot finished, so the end of
+     the splash was not seen.
+   - The "Oxidation OS" wordmark is **missing**. See the known defect
+     above.
+
+Not covered: any other resolution, a boot without the extra argument on a
+system with no serial console, a boot without `quiet`, LUKS, and the
+fallback when Plymouth fails.
+
+## Test checklist
+
+Only the first box is backed by evidence, and only at that resolution.
+
+- [x] 1024x768 in QEMU, with `plymouth.ignore-serial-consoles`: mark
+      centred, bar advances, no gradient/banding
+- [ ] Wordmark renders (**failed** 2026-12-22, no label plugin)
+
+- [ ] QEMU boot of the built image, unmodified kernel arguments, at
+      800x600, 1024x768, 1920x1080:
       mark centred, bar advances, no gradient/banding
 - [ ] Boot without `quiet`: messages bottom-left, legible
 - [ ] LUKS prompt (if encrypted install): bullets only, re-prompt works

@@ -1,7 +1,10 @@
 # Oxidation OS Plymouth theme (script plugin). Flat two-tone, no gradients.
 # Palette: Charcoal #0E1514, Bone #F4E9DC, Rust #C75124, Turquoise #2E8B7A.
-# Status: theme assets only, not yet wired into the bootc image or tested
-# in QEMU. See ../README.md for install and test steps.
+# Wired into the bootc image by the Containerfile (plymouth +
+# plymouth-plugin-script, plymouth-set-default-theme oxidation, dracut
+# rebuild). Source of truth for the artwork is brand/plymouth/oxidation/;
+# keep this copy in sync. QEMU capture 2026-12-22: mark+bar render,
+# wordmark missing (no label plugin); see docs/boot-splash.md.
 
 # Flat charcoal background, top and bottom identical (no gradient).
 Window.SetBackgroundTopColor(0.055, 0.082, 0.078);

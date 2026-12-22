@@ -3,7 +3,8 @@
 # Wired into the bootc image by the Containerfile (plymouth +
 # plymouth-plugin-script, plymouth-set-default-theme oxidation, dracut
 # rebuild). Source of truth for the artwork is brand/plymouth/oxidation/;
-# keep this copy in sync. Not yet QEMU boot-tested; see docs/boot-splash.md.
+# keep this copy in sync. QEMU capture 2026-12-22: mark+bar render,
+# wordmark missing (no label plugin); see docs/boot-splash.md.
 
 # Flat charcoal background, top and bottom identical (no gradient).
 Window.SetBackgroundTopColor(0.055, 0.082, 0.078);
