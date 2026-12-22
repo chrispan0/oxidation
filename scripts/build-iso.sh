@@ -260,11 +260,13 @@ ls -lh -- "$iso"
 cat -- "$iso_dir/install.iso.sha256"
 # Collect required manifest values before writing it so a failed lookup
 # leaves BUILD-INCOMPLETE.txt in place.
-iso_sha256=$(awk '{print $1}' "$iso_dir/install.iso.sha256") &&
-  [[ "$iso_sha256" =~ ^[0-9a-f]{64}$ ]] ||
-  { echo "ERROR: cannot record ISO checksum" >&2; exit 1; }
-iso_size=$(stat -c %s -- "$iso") && [[ "$iso_size" =~ ^[1-9][0-9]*$ ]] ||
-  { echo "ERROR: cannot record ISO size" >&2; exit 1; }
+if ! iso_sha256=$(awk '{print $1}' "$iso_dir/install.iso.sha256") ||
+  ! [[ "$iso_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "ERROR: cannot record ISO checksum" >&2; exit 1
+fi
+if ! iso_size=$(stat -c %s -- "$iso") || ! [[ "$iso_size" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: cannot record ISO size" >&2; exit 1
+fi
 built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) ||
   { echo "ERROR: cannot record ISO timestamp" >&2; exit 1; }
 {

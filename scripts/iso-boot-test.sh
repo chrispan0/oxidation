@@ -259,7 +259,7 @@ target="$scratch/target.$target_format"
 monitor="$scratch/monitor.sock"
 qpid=""
 then_pid=""
-# shellcheck disable=SC2329 # Invoked by the EXIT trap.
+# shellcheck disable=SC2317,SC2329 # Invoked by the EXIT trap.
 cleanup() {
   local rc=$? pid
   trap - EXIT

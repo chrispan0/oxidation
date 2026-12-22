@@ -214,6 +214,7 @@ echo "Boot check: $disk (snapshot), timeout ${timeout_s}s, serial log $log"
 "$qemu_bin" "${args[@]}" "${final[@]}" &
 qpid="$!"
 then_pid=""
+# shellcheck disable=SC2317,SC2329 # Invoked by the EXIT trap.
 cleanup() {
   local rc=$?
   trap - EXIT

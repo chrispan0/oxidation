@@ -20,8 +20,11 @@ pass=0 fail=0
 stub() { mkdir -p "$tmp/$1"; printf '#!/bin/sh\n%s\n' "$3" > "$tmp/$1/$2"; chmod +x "$tmp/$1/$2"; }
 stub sbv_ok sbverify 'exit 0'
 stub sbv_bad sbverify 'exit 1'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 stub mok_en mokutil '[ "$1" = --sb-state ] && echo "SecureBoot enabled"; exit 0'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 stub mok_dis mokutil '[ "$1" = --sb-state ] && echo "SecureBoot disabled"; exit 0'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 stub mok_unk mokutil '[ "$1" = --sb-state ] && echo "something else"; exit 0'
 stub mok_fail mokutil 'echo "EFI variables are not supported" >&2; exit 1'
 stub pes_ok pesign 'echo "certificate address is 0x1"; exit 0'

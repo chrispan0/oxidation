@@ -98,8 +98,9 @@ done
 check_range() {
     local label="$1" value="$2" min="$3" max="$4"
     # Limit length before arithmetic to avoid overflow.
-    [[ $value =~ ^[0-9]{1,5}$ ]] && (( 10#$value >= min && 10#$value <= max )) ||
+    if ! [[ $value =~ ^[0-9]{1,5}$ ]] || ! (( 10#$value >= min && 10#$value <= max )); then
         die_guard "$label must be an integer in $min..$max"
+    fi
 }
 check_range --timeout "$timeout_s" 10 600
 check_range --memory "$memory_mib" 512 65536
@@ -158,7 +159,7 @@ IFS=: read -r -a path_entries <<< "${PATH}:"
 for i in "${!path_entries[@]}"; do
     case "${path_entries[$i]}" in
         /*) ;;
-        *) path_entries[$i]="$PWD/${path_entries[$i]}" ;;
+        *) path_entries[i]="$PWD/${path_entries[$i]}" ;;
     esac
 done
 PATH="$(IFS=:; printf '%s' "${path_entries[*]}")"
@@ -167,6 +168,7 @@ if [[ -n ${OX_SBSIGN:-} ]]; then
 fi
 
 missing=()
+ukify="" sbverify="" virt_fw_vars="" openssl="" qemu=""
 resolve_tool() {
     local target="$1" label="$2" resolved
     shift 2
@@ -268,6 +270,7 @@ fi
 # ---- --run from here ----
 umask 077
 work=""
+# shellcheck disable=SC2317,SC2329 # Invoked by the EXIT trap.
 cleanup() {
     local status=$? key key_cleanup_failed=0
     [[ -n $work ]] || return "$status"
@@ -382,13 +385,15 @@ boot() {
         --log "$serial_log" --success-regex "$success" --failure-regex "$failure" \
         "$@" || boot_rc=$?
 }
+# shellcheck disable=SC2317,SC2329 # Invoked indirectly via record().
 log_has() {
     [[ -f $serial_log ]] && grep -Eiq -- "$1" "$serial_log"
 }
+# shellcheck disable=SC2317,SC2329 # Invoked indirectly via record().
 guest_state() {
     local value="$1"
     [[ $boot_rc == 0 ]] && log_has "$marker" &&
-        log_has "SecureBoot efivar bytes:([[:blank:]]+[0-9]{1,3}){4}[[:blank:]]+$value[[:space:]]*$"
+        log_has "SecureBoot efivar bytes:([[:blank:]]+[0-9]{1,3}){4}[[:blank:]]+${value}[[:space:]]*$"
 }
 record() {
     local label="$1" result=FAIL
@@ -396,9 +401,11 @@ record() {
     if "$@"; then result=PASS; else failed=1; fi
     printf '%-48s %-7s %s\n' "$label" "$result" "$boot_rc" >> summary.txt
 }
+# shellcheck disable=SC2317,SC2329 # Invoked indirectly via record().
 rejected() {
     [[ $boot_rc == 1 ]] && log_has "$1" && ! log_has "$marker"
 }
+# shellcheck disable=SC2317,SC2329 # Invoked indirectly via record().
 shim_started() {
     [[ $boot_rc == 0 || $boot_rc == 3 ]] &&
         log_has 'GRUB version|BdsDxe:.*starting' && ! log_has "$shim_failure"

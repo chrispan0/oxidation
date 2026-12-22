@@ -157,12 +157,15 @@ shape "publish.yml has workflow_dispatch + tag push" \
     grep -qE 'workflow_dispatch:' <<<"$on_block"
 shape "publish.yml push trigger is v* tags only" \
     grep -qE '^[[:space:]]+tags: \["v\*"\]$' <<<"$on_block"
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 shape "publish.yml has no branch/PR/schedule trigger" \
     bash -c '! grep -qE "branches|pull_request|schedule|workflow_run|workflow_call|release:|issue|repository_dispatch" <<<"$1"' _ "$on_block"
 shape "publish.yml top-level permissions are contents: read only" \
     test "$(grep -c . <<<"$perm_block")" -eq 1 -a "$(tr -d ' ' <<<"$perm_block")" = "contents:read"
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 shape "publish.yml dry_run input is a boolean defaulting to true" \
     bash -c 'grep -A3 -E "^      dry_run:" "$1" | grep -q "type: boolean" && grep -A3 -E "^      dry_run:" "$1" | grep -q "default: true"' _ "$wf"
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 shape "publish.yml rechunk_dry_run input is a boolean defaulting to false" \
     bash -c 'grep -A3 -E "^      rechunk_dry_run:" "$1" | grep -q "type: boolean" && grep -A3 -E "^      rechunk_dry_run:" "$1" | grep -q "default: false"' _ "$wf"
 

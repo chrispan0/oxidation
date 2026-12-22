@@ -31,6 +31,7 @@ tree() {
     : >"$r/scripts/real.sh"
 }
 
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 tree clean 'See [other](docs/other.md#some-heading) and [self](#top) and `scripts/real.sh`.
 # Top
 External [x](https://example.com/nope) and [m](mailto:a@b.c).'
@@ -46,6 +47,7 @@ tree badselffrag 'See [h](#nowhere).'
 expect "missing same-file fragment" 1 'no heading for #nowhere' "$script" "$tmp/badselffrag"
 tree escape 'See [x](../outside.md).'
 expect "link escaping the checkout" 1 'escapes the checkout' "$script" "$tmp/escape"
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 tree missingscript 'Run `scripts/ghost.sh --now` first.'
 expect "missing script reference"  1 'references missing file scripts/ghost.sh' "$script" "$tmp/missingscript"
 tree missingtest 'Run tests/ghost.sh.'

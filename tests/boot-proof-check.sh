@@ -330,6 +330,7 @@ chk_not "output has no PRIVATE KEY text" grep -q 'PRIVATE KEY' "$tmp/out"
 chk "throwaway fingerprint is printed" grep -Eq 'Throwaway key fingerprint: SHA256:' "$tmp/out"
 run -- --timeout 20 --ssh-wait 5
 chk "rerun passes" test "$rc" -eq 0
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 chk "rerun moved the old record aside, never deleted" bash -c 'ls "$1"/output/qcow2/boot-proof.txt.prev-* > /dev/null' _ "$tree"
 
 # ---- qcow2 failures: each names its leg and leaves no record ----

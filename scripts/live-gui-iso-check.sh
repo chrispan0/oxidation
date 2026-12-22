@@ -14,7 +14,7 @@
 # Exit: 0 gate met, 1 gate not met (evidence readable), 2 usage,
 # 3 inconclusive (ISO parts missing/unreadable or tools absent).
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 2
 
 usage() {
   cat <<'USAGE'

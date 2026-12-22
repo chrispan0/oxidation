@@ -42,6 +42,7 @@ kickstart=$(sed -n '/<<KICKSTART$/,/^[[:space:]]*KICKSTART$/{ /KICKSTART$/d; s/^
 if grep -Eiq '(^ostreecontainer([[:space:]]|$)|--password|^%(include|ksappend|pre|post))' <<< "$kickstart"; then
   fail 'Kickstart contains a source override, password or script/include'
 fi
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 grep -Fxq 'sshkey --username=oxidation "$ssh_public_key"' <<< "$kickstart" ||
   fail 'Kickstart must use the throwaway public key'
 
@@ -68,6 +69,7 @@ grep -Eq '^[[:space:]]+scripts/iso-install-test[.]sh[[:space:]]' "$workflow" ||
 
 # iso-boot-test.sh resolves relative ISO paths from the repo root, not the
 # step cwd, so the structural check must pass an absolute ISO path.
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 grep -Fq '"$RUNNER_TEMP/iso-proof-build/bootiso/install.iso"' "$workflow" ||
   fail 'structural check must pass an absolute ISO path'
 

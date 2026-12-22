@@ -38,7 +38,7 @@ Default base: AlmaLinux-10.3-x86_64-boot.iso, SHA-256 pinned below.
 USAGE
 }
 die() { echo "ERROR: $*" >&2; exit "${2:-1}"; }
-dry=0 live_gui_args=0 image=localhost/oxidation:dev base_iso= outdir= pubkey_file=
+dry=0 live_gui_args=0 image=localhost/oxidation:dev base_iso='' outdir='' pubkey_file=''
 while (( $# )); do
   case "$1" in
     -h|--help) usage; exit 0 ;;

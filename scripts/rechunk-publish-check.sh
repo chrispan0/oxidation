@@ -300,6 +300,7 @@ fi
 # environment secrets; all three are read only in the publish job, the
 # validation step fails before building when any is missing, and no
 # namespace is hardcoded (a guessed account must never receive a push).
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 for needle in 'DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}' \
               'DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}' \
               'DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}'; do
@@ -312,6 +313,7 @@ for needle in 'DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}' \
     bad "mirror config $needle missing or outside publish job ($n_all in file, $n_pub in publish)"
   fi
 done
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 if grep -qF 'Docker Hub mirror not configured; missing:' <<<"$pub" \
    && grep -qF 'Refusing to publish GHCR-only' <<<"$pub" \
    && grep -qF 'id: mirror-config' <<<"$pub" \

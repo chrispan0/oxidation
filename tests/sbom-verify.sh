@@ -97,8 +97,11 @@ expect "missing file"             2 'file not found' "$tmp/nope.json"
 expect "too many args"            2 'usage:' a b
 
 # Default path: no arg reads ./sbom.spdx.json.
-( cd "$tmp" && cp valid.json sbom.spdx.json && "$OLDPWD/scripts/verify-sbom.sh" >/dev/null ) \
-    && pass=$((pass + 1)) || { echo "FAIL default filename"; fail=$((fail + 1)); }
+if ( cd "$tmp" && cp valid.json sbom.spdx.json && "$OLDPWD/scripts/verify-sbom.sh" >/dev/null ); then
+    pass=$((pass + 1))
+else
+    echo "FAIL default filename"; fail=$((fail + 1))
+fi
 
 echo "sbom-verify: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

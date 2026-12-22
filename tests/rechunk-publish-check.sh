@@ -47,6 +47,7 @@ import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 assert "    environment: ghcr-release\n" in s
 p.write_text(s.replace("    environment: ghcr-release\n", ""))'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 mutate "shared concurrency group fails" '
 import os, pathlib, re
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
@@ -65,6 +66,7 @@ mutate "publish gate script call removal fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("scripts/publish-gate-check.sh", "true"); p.write_text(s)'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 mutate "gate no longer fed dry_run input fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
@@ -101,6 +103,7 @@ s = s.replace("cosign sign --yes \"$IMAGE@$DIGEST\"",
 # Docker Hub mirror mutations: the mirror must stay signed, attested,
 # provenance-covered, digest-checked, and configured only from the
 # ghcr-release environment with no hardcoded namespace.
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 mutate "Docker Hub signing removal fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
@@ -116,17 +119,20 @@ import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 assert "secrets.DOCKERHUB_TOKEN" in s
 p.write_text(s.replace("secrets.DOCKERHUB_TOKEN", "secrets.MISSING_TOKEN"))'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 mutate "hardcoded Docker Hub namespace fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 old = "image=\"docker.io/$DOCKERHUB_NAMESPACE/oxidation\""
 assert old in s
 p.write_text(s.replace(old, "image=\"docker.io/guessed/oxidation\"", 1))'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 mutate "mirror digest equality check removal fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 old = "if [ \"$mirror_digest\" != \"$digest\" ]; then"
 assert old in s; p.write_text(s.replace(old, "if false; then", 1))'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 mutate "Docker Hub provenance subject removal fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()

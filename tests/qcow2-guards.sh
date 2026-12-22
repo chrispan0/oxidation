@@ -169,6 +169,7 @@ mkdir -p "$tmp/t2/scripts" "$tmp/t2/.git"
 cp scripts/build-qcow2.sh scripts/build-iso.sh scripts/artifact-lib.sh "$tmp/t2/scripts/"
 # Neutralize the root guard only in these disposable copies. PATH still
 # points at fake Podman for every invocation of either copy.
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 sed -i 's/\$EUID -ne 0/0 -ne 0/g' "$tmp/t2/scripts/"build-{qcow2,iso}.sh
 export FAKE_ARCH=amd64
 printf '#!/bin/bash\nexit 0\n' > "$tmp/bin/qemu-img"; chmod +x "$tmp/bin/qemu-img"
@@ -260,6 +261,7 @@ for spec in qcow2:disk.qcow2 iso:install.iso; do
 done
 # ISO dry-run: no root needed, nothing written.
 rm -rf "$tmp/t2/output"
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 assert "iso dry-run ok" bash -c '"$1" --dry-run > /dev/null 2>&1' _ "$tmp/t2/scripts/build-iso.sh"
 assert "iso dry-run wrote nothing" test ! -e "$tmp/t2/output"
 

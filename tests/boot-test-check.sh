@@ -167,6 +167,7 @@ chk "refusing an aliased serial log leaves disk bytes intact" grep -qx 'disk-byt
 t "fake-QEMU --check passes on serial marker" 0 "boot check passed: serial success marker" -- env FAKE_QEMU_ARGS="$tmp/args" scripts/boot-test.sh --check --verify-manifest --timeout 30 --log "$tmp/logs/serial.log" "$d"
 chk "--check drive is snapshot=on" grep -q 'snapshot=on' "$tmp/args"
 chk "artifact hash unchanged" test "$(sha256sum "$d" | awk '{print $1}')" = "$sum_before"
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 t "--then command runs with VM up and its rc is the result" 3 "--then command failed \(exit 3\)" -- env FAKE_QEMU_ARGS="$tmp/args" scripts/boot-test.sh --check --timeout 30 --log "$tmp/logs/serial.log" "$d" --then bash -c 'kill -0 "$(cat "$FAKE_QEMU_ARGS.pid")" || exit 9; exit 3'
 t "--then success propagates 0" 0 "boot check passed" -- env FAKE_QEMU_ARGS="$tmp/args" scripts/boot-test.sh --check --timeout 30 --log "$tmp/logs/serial.log" "$d" --then true
 
