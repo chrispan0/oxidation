@@ -45,8 +45,9 @@ to the right tracker. Upstream CVEs are handled per `docs/cve-process.md`.
 
 Once the first release ships, this table will list the supported release
 streams and their end-of-life dates before that release is announced.
-A [draft end-of-life policy](docs/eol-policy.md) is awaiting approval and
-is not in effect.
+The [approved end-of-life policy](docs/eol-policy.md) provides two years
+of support per stable minor stream starting with `v1.0.0`, subject to the
+AlmaLinux security support ceiling.
 
 ## Scope
 

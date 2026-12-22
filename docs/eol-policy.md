@@ -1,9 +1,8 @@
 # End-of-life and supported versions
 
-**DRAFT - awaiting Chris approval. Not in effect. No supported release of
-Oxidation OS exists.** Everything below is a proposal. The current
-position is in [SECURITY.md](../SECURITY.md) and
-[SUPPORT.md](../SUPPORT.md).
+**Approved by Chris on 2026-12-22.** This policy applies starting with
+the first public release, `v1.0.0`. No supported stream has started yet.
+[SECURITY.md](../SECURITY.md) lists supported streams and their EOL dates.
 
 ## Upstream dates this depends on
 
@@ -18,9 +17,9 @@ checked 2026-12-22:
 | Security support | until 31 May 2035 |
 | Each minor release | EOL when the next minor is released |
 
-Re-check these before approving and before each major release.
+Re-check these dates before each major release.
 
-## Terms (proposal)
+## Terms
 
 - **Major stream:** all `vX.*` releases, built on one AlmaLinux major.
 - **Minor stream:** all `vX.Y.*` releases.
@@ -28,7 +27,7 @@ Re-check these before approving and before each major release.
   service-level agreement. Reporting targets in SECURITY.md remain
   targets.
 
-## Proposed policy
+## Support policy
 
 ### Before 1.0
 
@@ -37,32 +36,36 @@ replaced without a fix for the previous one.
 
 ### From the first stable release
 
-- Only the **latest minor stream** is supported (single maintainer).
-- Security fixes ship in the latest minor stream.
-- The previous minor gets **no grace window** until the publish gate
-  supports backports (see below); after that, a 90-day window for
-  critical and high security fixes only, best effort, is proposed.
-- A major stream reaches EOL **no later than** the security EOL of its
-  AlmaLinux base (31 May 2035 for AlmaLinux 10). Oxidation may end it
-  earlier with notice. Past 31 May 2030 upstream is security-only, so
-  Oxidation can promise no more than security rebuilds after that date.
-- A digest pin to an older AlmaLinux minor does not extend its support.
-  Staying current means rebuilding on the newer minor.
-- Major stream EOL is announced **at least 6 months** ahead, in the
-  repository and in the release notes.
+- Each stable minor stream (`vX.Y.*`) receives security rebuilds and
+  advisories for **two years from its first public stable release**.
+  Patch releases do not reset the clock. A newer minor does not end
+  support for an older stream within its window.
+- A major stream reaches EOL no later than the security EOL of its
+  AlmaLinux base (31 May 2035 for AlmaLinux 10). That ceiling can shorten
+  a minor stream's window. Past 31 May 2030, AlmaLinux 10 is in
+  security-only support. A digest pin to a superseded AlmaLinux minor
+  does not extend upstream support. Supported Oxidation streams must
+  rebuild on a supported AlmaLinux minor.
+- Record each stream's EOL date in [SECURITY.md](../SECURITY.md) before
+  announcing it. Announce major stream EOL at least six months ahead
+  in the repository and release notes.
 
-**The grace window cannot be delivered with today's pipeline.** The
-publish gate refuses commits that are not reachable from `main`, so a
-patch from a release branch cannot be published. It also moves `latest`
-on every stable tag, so publishing `v1.0.1` after `v1.1.0` would point
-`latest` at the older minor. Approving a grace window means changing
-`scripts/publish-gate-check.sh` first; otherwise choose no window.
+### Pipeline readiness
+
+The two-year windows can overlap. The previous proposal's latest-minor
+restriction and 90-day grace window are superseded. The current
+`scripts/publish-gate-check.sh` requires tagged commits to be reachable
+from `origin/main`, which blocks an unmerged release-branch backport.
+Every stable tag also moves `latest`, so an older-stream patch can
+repoint it. Before opening a second supported stream, prove that a
+backport can publish to its own stream while leaving `latest` on the
+newest stream.
 
 ### What EOL means
 
 - No more security rebuilds or new images for that stream.
 - No more advisories for it. The final advisory says so.
-- Tags and digests stay pullable but **unsupported** (proposal). A
+- Tags and digests stay pullable but **unsupported**. A
   compromised or dangerous image may still be removed.
 - Installed hosts keep running and receive nothing new. A mutable tag a
   host tracks stops moving.
@@ -84,20 +87,3 @@ major streams are not promised.
 Extensions or early EOL (for example, loss of the maintainer or an
 upstream change) are decided by the key owner, published in the
 repository with the reason and new date, and never applied silently.
-
-## Decisions for Chris
-
-Approve all defaults, or amend by number.
-
-| # | Decision | Recommended default |
-|---|---|---|
-| 1 | Support before 1.0 | None; best effort |
-| 2 | Supported streams from 1.0 | Latest minor only |
-| 3 | Previous-minor grace window | **None until the publish gate supports backports**, then 90 days |
-| 4 | Major stream EOL ceiling | AlmaLinux security EOL (2035-05-31 for base 10) |
-| 5 | EOL notice for a major stream | At least 6 months |
-| 6 | Tags and images after EOL | Stay pullable, marked unsupported |
-| 7 | Cross-major upgrade promise | None until tested |
-| 8 | Who grants exceptions | Key owner, published with reason |
-
-Approval: not given.
