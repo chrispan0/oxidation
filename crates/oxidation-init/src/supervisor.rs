@@ -42,7 +42,8 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// is the previous 100 ms, 200 ms, ..., 5 s sequence.
 fn restart_backoff(base: Duration, restarts: u32) -> Duration {
     let cap = backoff_cap(base);
-    base.checked_mul(1_u32 << restarts.min(6))
+    // 2^31 overshoots the cap for any nonzero base; overflow saturates to it.
+    base.checked_mul(1_u32 << restarts.min(31))
         .unwrap_or(cap)
         .min(cap)
 }
@@ -318,6 +319,12 @@ impl Service {
             let path = directory.join(format!("{}.notify.sock", self.spec.name));
             let server = NotifyServer::bind(&path)?;
             server.set_nonblocking(true)?;
+            if self.spec.user.is_some() || self.spec.group.is_some() {
+                // Sending needs write permission on the socket inode; the
+                // sender-PID check in poll_notify still authenticates.
+                std::os::unix::fs::chown(&path, self.spec.user, self.spec.group)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o660))?;
+            }
             command.env("NOTIFY_SOCKET", path);
             Some(server)
         } else {
@@ -649,31 +656,43 @@ impl Supervisor {
                             name: service.spec.name.clone(),
                             status,
                         });
-                        if watchdog_stopping {
-                            // The initial signal may have stopped only the leader.
-                            if service.stop_phase != StopPhase::Escalated {
+                        // Descendants can outlive the leader on any exit (a
+                        // watchdog signal may also have stopped only the
+                        // leader); kill them before the identity is dropped
+                        // so a restart never runs beside the old workers.
+                        if service.stop_phase != StopPhase::Escalated {
+                            if watchdog_stopping
+                                || (service.cgroup_placed
+                                    && self.cgroup.populated(&service.spec.name) == Some(true))
+                            {
                                 events.extend(kill_service_cgroup(
                                     &service.spec.name,
                                     service.cgroup_placed,
                                     &self.cgroup,
                                     &self.journal,
                                 ));
-                                if process_group_exists(pid) {
-                                    if let Err(error) = signal_process_group(pid, Signal::Kill) {
-                                        service.log(
-                                            &self.journal,
-                                            4,
-                                            &format!("watchdog group cleanup failed: {error}"),
-                                        );
-                                    }
+                            }
+                            if process_group_exists(pid) {
+                                if let Err(error) = signal_process_group(pid, Signal::Kill) {
+                                    service.log(
+                                        &self.journal,
+                                        4,
+                                        &format!("leftover group cleanup failed: {error}"),
+                                    );
                                 }
                             }
+                        }
+                        if watchdog_stopping {
                             if !service.spec.restart_prevent_exit_status.matches(status) {
                                 service.schedule_restart(now);
                             }
-                        } else if service.next_restart.is_none()
-                            && service.spec.restarts_after(status)
-                        {
+                        } else if service.next_restart.is_some() {
+                            // A timeout kill scheduled the restart before the
+                            // exit status was known; prevention still applies.
+                            if service.spec.restart_prevent_exit_status.matches(status) {
+                                service.next_restart = None;
+                            }
+                        } else if service.spec.restarts_after(status) {
                             service.schedule_restart(now);
                         }
                     }
@@ -1058,6 +1077,17 @@ impl Supervisor {
                 events.push(SupervisorEvent::Stopped {
                     name: service.spec.name.clone(),
                 });
+            } else if service.cgroup_placed
+                && self.cgroup.populated(&service.spec.name) == Some(true)
+            {
+                // No leader left, but an owned cgroup still holds
+                // descendants (e.g. an earlier exit-time kill failed).
+                events.extend(kill_service_cgroup(
+                    &service.spec.name,
+                    service.cgroup_placed,
+                    &self.cgroup,
+                    &self.journal,
+                ));
             }
             service.release_sockets();
         }
@@ -1513,6 +1543,13 @@ mod tests {
             restart_backoff(Duration::from_secs(30), 3),
             Duration::from_secs(30)
         );
+        // A tiny base keeps doubling to the cap instead of stalling at 2^6.
+        assert_eq!(restart_backoff(ms(1), 6), ms(64));
+        assert_eq!(restart_backoff(ms(1), 12), ms(4096));
+        assert_eq!(restart_backoff(ms(1), 13), Duration::from_secs(5));
+        assert_eq!(restart_backoff(ms(1), u32::MAX), Duration::from_secs(5));
+        let max = crate::spec::MAX_RESTART_DELAY;
+        assert_eq!(restart_backoff(max, 31), max);
     }
 
     #[test]
@@ -1529,5 +1566,112 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(error.to_string(), "session=true requires an exec launcher");
         assert!(service.child.is_none());
+    }
+
+    fn wait_until_exited(supervisor: &mut Supervisor, now: impl Fn() -> Instant) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while supervisor.is_running("worker") {
+            assert!(Instant::now() < deadline, "worker never exited");
+            thread::sleep(Duration::from_millis(5));
+            supervisor.tick(now());
+        }
+    }
+
+    #[test]
+    fn restart_prevention_applies_after_a_watchdog_kill_is_reaped() {
+        for (prevent, restarts) in [("SIGKILL", false), ("", true)] {
+            let temp = crate::test_support::TempDir::new();
+            let mut specs = crate::spec::parse("worker[watchdog_ms=20]:/bin/sleep 30").unwrap();
+            specs[0]
+                .restart_prevent_exit_status
+                .extend_from(prevent)
+                .unwrap();
+            let mut supervisor = Supervisor::new(
+                specs,
+                CgroupManager {
+                    root: temp.0.clone(),
+                },
+                JournalSink::Stderr,
+                None,
+            )
+            .unwrap();
+            supervisor.spawn_all();
+            // Fixed tick time: the restart deadline (now + backoff) never
+            // arrives, so only the scheduling decision is observed.
+            let later = Instant::now() + Duration::from_millis(50);
+            let events = supervisor.tick(later);
+            assert!(
+                events.contains(&SupervisorEvent::WatchdogExpired {
+                    name: "worker".into()
+                }),
+                "{events:?}"
+            );
+            wait_until_exited(&mut supervisor, || later);
+            assert_eq!(
+                supervisor.services[0].next_restart.is_some(),
+                restarts,
+                "{prevent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_exit_kills_leftover_descendants() {
+        let temp = crate::test_support::TempDir::new();
+        let pid_file = temp.0.join("worker.pid");
+        let mut spec = ServiceSpec::new("worker");
+        spec.argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("/bin/sleep 30 & echo $! > {}", pid_file.display()),
+        ];
+        let mut supervisor = Supervisor::new(
+            vec![spec],
+            CgroupManager {
+                root: temp.0.clone(),
+            },
+            JournalSink::Stderr,
+            None,
+        )
+        .unwrap();
+        supervisor.spawn_all();
+        wait_until_exited(&mut supervisor, Instant::now);
+        let worker = fs::read_to_string(&pid_file).unwrap();
+        let stat = format!("/proc/{}/stat", worker.trim());
+        // Killed: gone, or a zombie waiting for its adoptive reaper.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(&stat).is_ok_and(|stat| !stat.contains(") Z ")) {
+            assert!(Instant::now() < deadline, "background worker survived");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn notify_socket_is_writable_by_the_service_identity() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = crate::test_support::TempDir::new();
+        let run = temp.0.join("run");
+        let mut specs = crate::spec::parse("worker:/bin/sleep 30").unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let gid = rustix::process::getgid().as_raw();
+        specs[0].user = Some(uid);
+        specs[0].group = Some(gid);
+        let mut supervisor = Supervisor::new(
+            specs,
+            CgroupManager {
+                root: temp.0.clone(),
+            },
+            JournalSink::Stderr,
+            Some(run.clone()),
+        )
+        .unwrap();
+        let service = &mut supervisor.services[0];
+        service.spawn(Some(&run), None, Instant::now()).unwrap();
+        let mut child = service.child.take().unwrap();
+        let metadata = fs::metadata(run.join("worker.notify.sock")).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(metadata.mode() & 0o777, 0o660);
+        assert_eq!((metadata.uid(), metadata.gid()), (uid, gid));
     }
 }

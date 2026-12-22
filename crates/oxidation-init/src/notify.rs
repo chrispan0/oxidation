@@ -5,7 +5,7 @@ use std::{
     fs,
     io::{self, IoSliceMut},
     mem::MaybeUninit,
-    os::unix::net::UnixDatagram,
+    os::unix::{fs::MetadataExt, net::UnixDatagram},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -135,18 +135,23 @@ pub struct NotifyDatagram {
 pub struct NotifyServer {
     socket: UnixDatagram,
     path: PathBuf,
+    /// (dev, inode) of the bound socket, so drop never removes a
+    /// replacement bound at the same path.
+    socket_identity: (u64, u64),
 }
 
 impl NotifyServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
         unlink_stale_socket(path)?;
         let socket = UnixDatagram::bind(path)?;
+        let metadata = fs::symlink_metadata(path)?;
         // Ask the kernel to attach sender credentials to every datagram so
         // the supervisor can attribute notifications to a process.
         rustix::net::sockopt::set_socket_passcred(&socket, true).map_err(io::Error::from)?;
         Ok(Self {
             socket,
             path: path.into(),
+            socket_identity: (metadata.dev(), metadata.ino()),
         })
     }
 
@@ -219,7 +224,11 @@ impl NotifyServer {
 
 impl Drop for NotifyServer {
     fn drop(&mut self) {
-        let _ = unlink_stale_socket(&self.path);
+        if let Ok(metadata) = fs::symlink_metadata(&self.path) {
+            if (metadata.dev(), metadata.ino()) == self.socket_identity {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
@@ -335,6 +344,23 @@ mod tests {
             [NotifyEvent::Ready, NotifyEvent::Status("up".into())]
         );
         assert_eq!(server.recv().unwrap(), None);
+    }
+
+    #[test]
+    fn drop_removes_only_its_own_socket() {
+        let temp = TempDir::new();
+        let path = temp.0.join("notify");
+        drop(NotifyServer::bind(&path).unwrap());
+        assert!(!path.exists());
+        // An old server dropped after its path was replaced leaves the
+        // replacement in place.
+        let old = NotifyServer::bind(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        let replacement = NotifyServer::bind(&path).unwrap();
+        drop(old);
+        assert!(path.exists());
+        drop(replacement);
+        assert!(!path.exists());
     }
 
     #[test]

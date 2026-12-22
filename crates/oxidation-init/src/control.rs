@@ -310,11 +310,9 @@ pub fn parse_control_line(line: &[u8]) -> io::Result<ControlCommand> {
 }
 
 fn parse_service(service: &str) -> io::Result<String> {
-    if service.is_empty() || service.len() > 128 {
-        return Err(invalid_data("invalid service name length"));
-    }
-    // Same rule as the supervisor's service names, so traversal-shaped or
-    // otherwise unaddressable names are refused before any lookup.
+    // Same rule (and length limit) as the supervisor's service names, so
+    // empty, traversal-shaped or unaddressable names are refused before
+    // any lookup; a maximal name still fits MAX_CONTROL_LINE.
     if !crate::cgroup::valid_service_name(service) {
         return Err(invalid_data("invalid service name"));
     }
@@ -449,6 +447,15 @@ mod tests {
         ] {
             assert_eq!(parse_control_line(line.as_bytes()).unwrap(), expected);
         }
+        // The longest name the unit parsers accept reaches every command.
+        let longest = "s".repeat(247);
+        for line in [
+            format!("REGISTER {longest}\n"),
+            format!("REQUESTFD {longest}\n"),
+            format!("PASSFD {longest} http\n"),
+        ] {
+            assert!(parse_control_line(line.as_bytes()).is_ok(), "{line:?}");
+        }
         for line in [
             "PING extra\n",
             "PING",
@@ -459,7 +466,7 @@ mod tests {
             "REGISTER café\n",
             "PASSFD web bad:name\n",
             "PASSFD web http extra\n",
-            &format!("REGISTER {}\n", "s".repeat(129)),
+            &format!("REGISTER {}\n", "s".repeat(248)),
             "REGISTER ../etc\n",
             "REQUESTFD ..\n",
             "REQUESTFD a/b\n",

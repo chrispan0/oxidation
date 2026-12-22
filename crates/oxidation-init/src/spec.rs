@@ -14,8 +14,9 @@ use std::{
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RestartPolicy {
-    No,
+    /// systemd's default when `Restart=` is absent.
     #[default]
+    No,
     OnFailure,
     Always,
 }
@@ -385,6 +386,9 @@ mod tests {
         assert_eq!(services[0].start_limit_burst, 5);
         assert_eq!(services[0].start_limit_interval, Duration::from_secs(10));
         assert_eq!(parse("/bin/true").unwrap()[0].name, "svc");
+        // The compact format keeps retrying even though the default is No.
+        assert_eq!(services[0].restart, RestartPolicy::Always);
+        assert_eq!(RestartPolicy::default(), RestartPolicy::No);
     }
 
     #[test]

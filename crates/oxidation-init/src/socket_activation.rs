@@ -136,14 +136,79 @@ pub fn listener_from_stdin() -> io::Result<UnixListener> {
     ))
 }
 
+/// Remove a socket file left by an exited owner. A socket something still
+/// listens on (another supervisor using the same path) is refused, not
+/// removed.
 pub(crate) fn unlink_stale_socket(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path),
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            // ECONNREFUSED means no socket is bound at that inode. A live
+            // stream listener accepts (or reports a full backlog without
+            // blocking), and a live datagram socket reports EPROTOTYPE;
+            // any non-refusal is treated as in use.
+            use rustix::net::{
+                connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
+            };
+            let probe = socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+                None,
+            )?;
+            match connect(&probe, &SocketAddrUnix::new(path)?).map_err(io::Error::from) {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(path)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "{} is a live socket ({})",
+                        path.display(),
+                        result
+                            .err()
+                            .map_or_else(|| "accepting".to_owned(), |error| error.to_string())
+                    ),
+                )),
+            }
+        }
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{} is not a socket", path.display()),
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn unlink_refuses_live_sockets_and_removes_stale_ones() {
+        let temp = TempDir::new();
+        let stream = temp.0.join("stream.sock");
+        let listener = bind_listener(&stream).unwrap();
+        assert_eq!(
+            bind_listener(&stream).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        // The owner exited: its leftover file is recovered.
+        drop(listener);
+        assert!(stream.exists());
+        drop(bind_listener(&stream).unwrap());
+
+        let datagram = temp.0.join("dgram.sock");
+        let socket = UnixDatagram::bind(&datagram).unwrap();
+        assert_eq!(
+            unlink_stale_socket(&datagram).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(socket);
+        unlink_stale_socket(&datagram).unwrap();
+        assert!(!datagram.exists());
     }
 }

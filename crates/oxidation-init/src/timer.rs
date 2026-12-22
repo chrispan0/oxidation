@@ -40,6 +40,13 @@ pub fn parse_timer(name: &str, text: &str) -> Result<TimerParseOutcome, String> 
                     .wanted_by
                     .extend(value.split_whitespace().map(str::to_owned));
             }
+            // systemd.timer(5): an empty assignment resets every calendar
+            // and monotonic expression set so far.
+            ("Timer", "OnCalendar" | "OnBootSec" | "OnUnitActiveSec") if value.is_empty() => {
+                timer.on_calendar.clear();
+                timer.on_boot_sec.clear();
+                timer.on_unit_active_sec.clear();
+            }
             ("Timer", "OnCalendar") => {
                 if !valid_calendar(value) {
                     return Err(invalid());
@@ -198,6 +205,24 @@ WantedBy=multi-user.target
         assert_eq!(
             outcome.warnings,
             ["backup:11: ignored [Timer] directive AccuracySec"]
+        );
+    }
+
+    #[test]
+    fn empty_schedule_assignment_resets_all_expressions() {
+        for key in ["OnCalendar", "OnBootSec", "OnUnitActiveSec"] {
+            let text = format!(
+                "[Timer]\nOnBootSec=20s\nOnUnitActiveSec=1h\nOnCalendar=weekly\n{key}=\nOnCalendar=daily"
+            );
+            let timer = parse_timer("backup.timer", &text).unwrap().timer;
+            assert_eq!(timer.on_calendar, ["daily"], "{key}");
+            assert!(timer.on_boot_sec.is_empty() && timer.on_unit_active_sec.is_empty());
+        }
+        // A reset with nothing after it still leaves no schedule.
+        assert!(
+            parse_timer("backup.timer", "[Timer]\nOnBootSec=20s\nOnCalendar=")
+                .unwrap_err()
+                .contains("missing [Timer]")
         );
     }
 

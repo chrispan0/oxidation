@@ -59,10 +59,12 @@ pub fn parse_condition(key: &str, value: &str) -> Result<Option<Condition>, Stri
     let (negate, value) = value
         .strip_prefix('!')
         .map_or((false, value), |rest| (true, rest));
+    // systemd expands % specifiers here; checking them literally could
+    // pass a negated check that should fail, so refuse them instead.
     let path = || {
         Some(PathBuf::from(value))
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| format!("{key}= needs an absolute path"))
+            .filter(|path| path.is_absolute() && !value.contains('%'))
+            .ok_or_else(|| format!("{key}= needs an absolute path without % specifiers"))
     };
     let check = match kind {
         "PathExists" => Check::PathExists(path()?),
@@ -154,6 +156,10 @@ mod tests {
             ("ConditionPathExists", "relative", "absolute path"),
             ("ConditionPathExists", "!", "absolute path"),
             ("ConditionPathIsDirectory", "|", "absolute path"),
+            ("ConditionPathExists", "/run/%n.lock", "% specifiers"),
+            ("AssertPathExists", "!/run/%n.lock", "% specifiers"),
+            ("ConditionPathIsDirectory", "|/srv/%i", "% specifiers"),
+            ("AssertPathIsDirectory", "/srv/%%", "% specifiers"),
             ("ConditionArchitecture", "vax", "unsupported"),
             ("ConditionArchitecture", "x86_64", "unsupported"),
             ("ConditionVirtualization", "vm", "unsupported condition"),

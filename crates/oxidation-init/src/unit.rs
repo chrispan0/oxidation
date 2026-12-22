@@ -204,7 +204,8 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
 /// hard dependencies. Ignoring one would start the service with more
 /// privilege or fewer guards than written, so they are errors, not warnings.
 fn refused_directive(key: &str) -> bool {
-    const PREFIXES: [&str; 17] = [
+    const PREFIXES: [&str; 18] = [
+        "SocketBind",
         "Condition",
         "Assert",
         "Exec",
@@ -488,6 +489,8 @@ WantedBy=multi-user.target
             "TasksMax=64",
             "DeviceAllow=/dev/null rw",
             "IPAddressDeny=any",
+            "SocketBindDeny=any",
+            "SocketBindAllow=tcp:80",
             "SELinuxContext=system_u:system_r:svc_t:s0",
             "UMask=0077",
             "LoadCredential=token:/etc/token",
@@ -766,6 +769,16 @@ WantedBy=multi-user.target
             .contains("requires [Service]"));
         let default = parse_unit("worker", "[Service]\nExecStart=/bin/true").unwrap();
         assert_eq!(default.spec.watchdog_signal, Signal::Kill);
+    }
+
+    #[test]
+    fn omitted_restart_defaults_to_no() {
+        let spec = parse_unit("worker", "[Service]\nExecStart=/bin/false")
+            .unwrap()
+            .spec;
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(spec.restart, RestartPolicy::No);
+        assert!(!spec.restarts_after(std::process::ExitStatus::from_raw(1 << 8)));
     }
 
     #[test]

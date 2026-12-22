@@ -262,10 +262,9 @@ fn signal_cgroup_procs(path: &std::path::Path) -> io::Result<usize> {
             Err(error) => failure = Some(io::Error::from(error)),
         }
     }
-    match failure {
-        Some(error) if signalled == 0 => Err(error),
-        _ => Ok(signalled),
-    }
+    // A partial kill is still a failure: callers must not treat the
+    // cgroup as contained while an unsignalled member survives.
+    failure.map_or(Ok(signalled), Err)
 }
 
 #[cfg(test)]
@@ -402,6 +401,33 @@ mod tests {
             panic!("expected process-list kill");
         };
         assert_eq!(signalled, 1);
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+    }
+
+    #[test]
+    fn partial_procs_kill_still_reports_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        let temp = TempDir::new();
+        let manager = CgroupManager {
+            root: temp.0.clone(),
+        };
+        fs::write(temp.0.join("cgroup.controllers"), "cpu memory").unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let path = temp.0.join("oxidation.slice/worker.service");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(
+            path.join("cgroup.procs"),
+            format!("{}\nbogus\n", child.id()),
+        )
+        .unwrap();
+        // The live member is still killed, but the failure is not hidden.
+        assert!(matches!(
+            manager.kill("worker"),
+            CgroupKillOutcome::Unavailable { reason } if reason.contains("malformed")
+        ));
         assert_eq!(child.wait().unwrap().signal(), Some(9));
     }
 

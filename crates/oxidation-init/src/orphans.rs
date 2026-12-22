@@ -73,10 +73,12 @@ pub fn scan_adopted_zombies(proc_root: &Path, adopter_pid: u32) -> io::Result<Ve
         if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        let Ok(contents) = fs::read_to_string(entry.path().join("stat")) else {
+        let Ok(contents) = fs::read(entry.path().join("stat")) else {
             continue;
         };
-        if let Some(stat) = parse_stat(&contents) {
+        // comm may hold any bytes; the numeric fields are ASCII, so a lossy
+        // decode only alters comm and the zombie is still reaped.
+        if let Some(stat) = parse_stat(&String::from_utf8_lossy(&contents)) {
             if stat.is_zombie() && stat.is_adopted_by(adopter_pid) {
                 zombies.push(stat);
             }
@@ -256,6 +258,18 @@ mod tests {
         assert_eq!(zombies.len(), 1);
         assert_eq!(zombies[0].pid, 101);
         assert_eq!(zombies[0].comm, "adopted");
+    }
+
+    #[test]
+    fn scan_keeps_zombies_with_non_utf8_comm() {
+        let proc_root = TempDir::new();
+        let dir = proc_root.0.join("104");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("stat"), b"104 (bad\xff) Z 500 104 104 0 -1 0").unwrap();
+        let zombies = scan_adopted_zombies(&proc_root.0, 500).unwrap();
+        assert_eq!(zombies.len(), 1);
+        assert_eq!(zombies[0].pid, 104);
+        assert_eq!(zombies[0].comm, "bad\u{fffd}");
     }
 
     #[test]
