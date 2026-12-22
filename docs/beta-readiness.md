@@ -47,8 +47,11 @@ signed, or boot-tested, and no checkbox below changed state.
 Current blocker: real disk-image builds need rootful Podman. The qcow2
 build still has to be rerun with `sudo` from the main checkout
 (`~/Oxidation`); dry-runs work, the real build and boot test have not
-happened yet. The dispatch-only CI ISO workflow is in the repo and
-awaits its first run after the install harness merges. See
+happened yet. The dispatch-only CI ISO workflow and install harness
+are merged and await their first CI dispatch. A rootless proof ISO
+(not BIB) installed and booted 2026-12-22: Anaconda unattended install
+115s to a scratch qcow2, then key-only SSH, systemd running, SELinux
+Enforcing, booted deployment via rpm-ostree status. See
 [phase2-build-report.md](phase2-build-report.md) and the
 [CI ISO proof gate](release-gates.md#ci-iso-proof).
 

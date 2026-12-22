@@ -56,9 +56,11 @@ Replace `localhost/oxidation:dev` with the image intended for installation.
 Anaconda's `clearpart` erases the selected disk when the Kickstart is used
 for a real installation.
 
-The ISO has yet to be boot-tested. A real ISO build remains blocked in
-this development environment because it requires rootful Podman and sudo
-access. Today's build script produces an Anaconda installer ISO.
+The BIB ISO has yet to be boot-tested. A real BIB build requires
+rootful Podman (sudo locally or the CI ISO proof workflow);
+bootc-image-builder refuses rootless Podman. A rootless proof ISO
+installed and booted 2026-12-22 (see below), which does not prove the
+BIB ISO.
 
 ## Preview the ISO live-GUI wiring (dry run only)
 
@@ -105,8 +107,8 @@ are refused.
 The default `--check` mode also boots it in QEMU and looks for a serial
 marker or SSH banner. Exit 3 is inconclusive. Review the serial log and
 any screendump for boot evidence. The check leaves `boot_tested=no` and
-has yet to run on a real Oxidation ISO because the rootful build needs
-sudo. The live GUI's kernel append scope still requires separate evidence.
+has yet to run on a real BIB ISO; it ran on the rootless proof ISO
+above via iso-install-test.sh. The live GUI's kernel append scope still requires separate evidence.
 
 ## Prove an unattended install and first boot
 
@@ -179,6 +181,15 @@ This is a proof ISO, not a BIB ISO: no `/.treeinfo`, AlmaLinux
 Anaconda installer environment, manifest `mode=rootless-proof-not-bib`
 and `boot_tested=no`. It proves install and first boot of the embedded
 image; it does not prove the BIB ISO or Secure Boot.
+
+Recorded run, 2026-12-22: proof ISO SHA-256
+`8100ff8fe0d4c96a2c33bfc874a21c631aa25d91fb6fccaa74ebecdd388c456e`
+(AlmaLinux 10.3 boot ISO base, Oxidation image
+`localhost/oxidation:wave28-bootproof`), unattended install 115s,
+installed disk booted with key-only SSH as `oxidation`, PID 1 systemd,
+systemd running, SELinux Enforcing, booted deployment
+`ostree-unverified-image:oci:/run/install/repo/container` via
+rpm-ostree status (`bootc status` is root-only).
 
 ## Live GUI gate: kernel append is not enough
 

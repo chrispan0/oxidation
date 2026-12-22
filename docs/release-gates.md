@@ -10,10 +10,9 @@ down; each gate closes only when its proof exists.
 
 ## CI ISO proof
 
-After both `.github/workflows/iso-proof.yml` and the companion
-install harness (`iso-install-test.sh` in the scripts directory) merge,
-open **Actions → ISO proof → Run
-workflow** and select the branch containing both changes. Leave
+Both `.github/workflows/iso-proof.yml` and the companion install
+harness (`scripts/iso-install-test.sh`) are merged. Open
+**Actions → ISO proof → Run workflow** and select `main`. Leave
 `install_test` enabled (the default) to install to a scratch VM disk and
 check the installed guest. Disable it to check ISO boot markers only.
 Enable `upload_iso` if you need the verified ISO as an Actions artifact
