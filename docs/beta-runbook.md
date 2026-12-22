@@ -70,8 +70,12 @@ check. A QEMU timeout without a boot marker is inconclusive (exit 3).
 The check leaves `boot_tested=no` and has yet to run on a real Oxidation
 ISO because the rootful build needs sudo. See [installer-live.md](installer-live.md).
 
-Upgrade and rollback on the booted host are not scripted. Until they are,
-phase 1 stays open even after a clean first boot.
+Upgrade and rollback: `scripts/upgrade-rollback-test.sh` scripts the
+sequence (upgrade, reboot, verify, rollback, reboot, verify) over SSH.
+It has **not completed on a real host**; only its `--mock` mode passes.
+Phase 1 stays open even after a clean first boot, until an `--apply` run
+ends in `result=pass`. How to run it is in
+[section 8](#8-update-and-rollback-what-exists-and-what-is-proven).
 
 SELinux: on the booted bootc host run `tests/avc-sweep.sh --boot` (read
 only). A clean sweep in permissive mode is evidence toward enforcing, not
@@ -151,8 +155,8 @@ base repositories moved between the two builds.
 Nothing here is a supported install. Environments used below:
 **source** (a checkout), **container** (`localhost/oxidation:dev` run
 with podman), **VM** (the maintainer's plain-ext4 virt-manager VM),
-**booted host** (a bootc/OSTree deployment, which has not been
-boot-proven).
+**booted host** (a bootc/OSTree deployment; so far only the two QEMU
+proof runs described below the table).
 
 | Path | Command | State |
 |---|---|---|
@@ -161,14 +165,34 @@ boot-proven).
 | Inspect the image without booting | `podman run --rm localhost/oxidation:dev oxctl status` | Works. |
 | Plan a first-boot config | `cargo run -p oxidation-firstboot -- --dry-run --hostname oxidation-01 --user admin` (more flags in [first-boot.md](first-boot.md)) | Prints a plan; `--apply --root DIR` stages files into a scratch directory only. |
 | Preview an install | `oxidation-installer --print-example`, then `oxidation-installer --answer-file FILE --dry-run` ([installer.md](installer.md)) | Dry run only. |
-| qcow2 and QEMU boot | `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh` | **Unverified**: never run end to end. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
+| Rootless proof qcow2 (no sudo) | `scripts/build-qcow2-rootless.sh --dry-run`, then without `--dry-run` | Installed and booted in QEMU on 2026-12-22. Test artifact, not BIB. |
+| Rootless proof ISO (no sudo) | `scripts/build-iso-rootless-proof.sh --ssh-pubkey-file KEY.pub --dry-run`, then without `--dry-run`; install and boot it with `scripts/iso-install-test.sh --key KEY ISO` | Installed and booted in QEMU on 2026-12-22. Test artifact, not BIB. |
+| BIB qcow2 and QEMU boot | `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh` | **Unverified**: needs rootful Podman; never run end to end. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
 | Plain-ext4 VM | none documented | The maintainer's VM exists (SSH and Cockpit verified, SELinux permissive, not bootc/OSTree), but no reproducible procedure for it is in the tree, so none is given here. |
 
+**What the rootless runs prove.** Two runs on 2026-12-22 installed the
+image unattended and booted the resulting OSTree deployment in QEMU:
+key-only SSH, systemd `running` with 0 failed units, SELinux Enforcing.
+The ISO install took 115s; the qcow2 install took 135s and that disk also
+booted standalone
+([evidence](beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)).
+
+**What they do not prove.**
+
+- They are installer-produced test artifacts with a throwaway SSH key,
+  not bootc-image-builder (BIB) output. The BIB qcow2 and ISO are still
+  not boot-tested and need rootful Podman or CI.
+- `bootc status` was not read: it needs root and the proof user's
+  password is locked. The deployment came from `rpm-ostree status`.
+- Upgrade and rollback have not run on any booted host.
+- No AVC comparison against the base image is recorded.
+
 **Does not exist:** a published GHCR or Docker Hub image or any signed release, a
-boot-tested qcow2 or ISO, a destructive installer (the Kickstart output
+boot-tested BIB qcow2 or ISO, a destructive installer (the Kickstart output
 can erase a disk when fed to Anaconda; `oxidation-installer` itself
-cannot), an upgrade-and-rollback test on a booted host, and any
-telemetry endpoint.
+cannot), a passed upgrade-and-rollback test on a booted host (the harness
+exists, see [section 8](#8-update-and-rollback-what-exists-and-what-is-proven)),
+and any telemetry endpoint.
 
 The default qcow2 build creates `oxidation` in `wheel` with no password
 or SSH key. Reaching a shell needs the opt-in test key described in
@@ -189,7 +213,7 @@ rather than faking state where a tool is absent.
 | Package inventory | `oxpkg list`, `oxpkg verify` (`rpm --verifydb`) | anywhere with `rpm` |
 | Failed units | `systemctl --failed --no-pager` | VM, booted host (not a plain container) |
 | Journal | `oxctl log [unit]` or `journalctl -b -p warning --no-pager` | VM, booted host |
-| SELinux mode | `getenforce` | VM, booted host. The VM is permissive; the image is meant to be enforcing, unproven. |
+| SELinux mode | `getenforce` | VM, booted host. The VM is permissive; the image was Enforcing on the 2026-12-22 rootless proof boots. |
 | Bootc state | `sudo bootc status` | booted host only |
 | AVC denials | `tests/avc-sweep.sh --boot` | VM, booted host; read-only. Permissive results are not an enforcing pass. |
 | Agent endpoints | `curl -s http://127.0.0.1:9109/healthz` | where `oxidation-agent` runs (default `127.0.0.1:9109`; `/readyz`, `/metrics`, `/version` also served) |
@@ -218,7 +242,10 @@ Oxidation wraps this two ways:
   unverifiable result makes later runs refuse until you inspect state.
   Reboot is manual unless `--reboot` is passed, and `--reboot` is
   withheld if the checks or the reboot ledger fail. Rollback without an
-  existing rollback deployment is refused, even with `--force`.
+  existing rollback deployment is refused, even with `--force`. The
+  failed-unit check also gates rollback, so `oxpkg rollback --apply`
+  refuses while the booted deployment has failed units, and `--force`
+  does not override that.
   Exit codes: 0 ok, 1 refused or failed cleanly, 2 usage, **3 the
   compensating rollback failed or could not be verified: a human must
   look**.
@@ -240,11 +267,40 @@ decision logic, deferral files). Run them with
 
 **Unproven.** None of this has run against a real booted bootc host:
 no real `bootc upgrade` or `bootc rollback`, no reboot into a new
-deployment and back, no enforcing-mode check, and no update from a
+deployment and back, no enforcing-mode check across an update, and no update from a
 published image (none exists). There is no rollback mechanism beyond
 bootc deployments plus the compensation above; there is no supported
 way to force a rollback that those commands refuse. Do not hand-edit
 `/var/lib/oxidation` files or ostree state to get past a refusal.
+
+**The test harness.** `scripts/upgrade-rollback-test.sh` is how to close
+that gap. Work through the modes in order:
+
+```sh
+scripts/upgrade-rollback-test.sh                  # dry run: print the plan
+scripts/upgrade-rollback-test.sh --mock           # stub guest, offline
+scripts/upgrade-rollback-test.sh --check \
+  --host 127.0.0.1 --port 2223 --user oxidation --identity KEY
+scripts/upgrade-rollback-test.sh --apply \
+  --host 127.0.0.1 --port 2223 --user oxidation --identity KEY \
+  --target IMAGE --i-understand-this-reboots-the-guest
+```
+
+`--check` only reads. `--apply` stages `IMAGE` with `bootc switch`, or with
+`oxpkg update --apply` under `--stage-with upgrade`, and reboots the guest
+twice. Use a disposable guest. It rolls back with `oxpkg rollback --apply`,
+or with `bootc rollback` if the upgraded deployment is unhealthy.
+
+- The guest needs a root login or passwordless sudo. The rootless proof
+  images have neither: on 2026-12-22 `--check` read the proof qcow2's
+  deployment correctly and then refused it for that reason (exit 2).
+- No image is published, so `IMAGE` must be one the guest can already
+  reach, for example with `--transport containers-storage`.
+- A host that is not loopback also needs `--allow-remote`.
+- Exit codes: 0 pass, 1 failed but on the baseline, 2 usage or refused, 3 a
+  human must look. Attach the evidence directory
+  (`output/upgrade-rollback/<UTC time>/`) to the PR. Only `result=pass` with
+  `mode=apply` in `result.txt` counts.
 
 **Stop and file a bug** (see section 10) if you see exit code 3, a
 refusal about a leftover transaction marker you did not cause, a
