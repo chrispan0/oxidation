@@ -30,10 +30,17 @@
 #   not walk away believing a branch build was (or was not) pushed.
 #   Dry-run dispatch stays allowed from any branch.
 # - latest moves only on main or a stable (non-prerelease) tag.
+# - publish=true additionally needs (run in the checkout): HEAD is
+#   OX_SHA, no tracked file modified, and OX_SHA is on
+#   refs/remotes/origin/main (checkout fetch-depth: 0). A release tag
+#   on an unmerged commit, or a missing main ref, refuses; it is never
+#   downgraded to dry.
+# - Raw input never reaches reason= (a newline in it could append a
+#   second publish= line to $GITHUB_OUTPUT).
 set -euo pipefail
 
 if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,39p' "$0" | sed 's/^# \{0,1\}//'
     exit 0
 fi
 [ $# -eq 0 ] || { echo "publish-gate-check: no arguments; inputs are OX_* env" >&2; exit 2; }
@@ -91,7 +98,8 @@ elif [ "$event" = "workflow_dispatch" ]; then
                 ;;
         esac
     else
-        reason="dry run (dry_run input is '$dry_input', not exact 'false')"
+        shown="$(printf '%s' "$dry_input" | tr -cd 'A-Za-z0-9_-' | cut -c1-16)"
+        reason="dry run (dry_run input is '$shown', not exact 'false')"
     fi
 else
     reason="forced dry: event '$event' never publishes"
@@ -114,6 +122,22 @@ else
     branch="$(printf '%s' "${ref#refs/heads/}" | tr '/' '-' | tr -cd 'A-Za-z0-9_.-')"
     [ -n "$branch" ] || refuse "ref '$ref' does not sanitize to a usable image tag"
     tags="$branch $tags"
+fi
+
+if [ "$publish" = true ]; then
+    for t in $tags; do
+        [[ $t =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]] || refuse "computed tag '$t' is not a valid OCI tag"
+    done
+    head="$(git rev-parse --verify --quiet 'HEAD^{commit}')" \
+        || refuse "cannot read HEAD; publish gate must run inside the checkout"
+    want="$(git rev-parse --verify --quiet "$sha^{commit}")" \
+        || refuse "commit $sha is not in the checkout"
+    [ "$head" = "$want" ] || refuse "checkout HEAD $head is not OX_SHA $want"
+    git diff --quiet HEAD -- || refuse "tracked files differ from $sha; refusing to publish a dirty tree"
+    git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' >/dev/null \
+        || refuse "refs/remotes/origin/main missing; cannot prove $sha is on main (checkout needs fetch-depth: 0)"
+    git merge-base --is-ancestor "$want" refs/remotes/origin/main \
+        || refuse "commit $sha is not on main; release tags and publish dispatches must point at a commit on main"
 fi
 
 echo "publish=$publish"
