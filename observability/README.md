@@ -5,11 +5,11 @@
 
 | Endpoint | Response |
 |---|---|
-| `/healthz` | JSON liveness and host details. Returns HTTP 200 even when systemd is unreachable or units have failed. The legacy `failed_units` field falls back to zero when the probe fails. |
+| `/healthz` | JSON liveness and host details. Returns HTTP 200 even when systemd is unreachable or units have failed. `failed_units` is `null` (not 0) when systemd cannot be queried. |
 | `/readyz` | JSON readiness. Returns HTTP 200 with `{"ready":true}` when systemd responds and there are zero failed units. Returns HTTP 503 with `ready: false` and reason `systemctl_unavailable` or `failed_units` otherwise. The latter includes the failed-unit count. |
-| `/metrics` | Prometheus text format 0.0.4 with HELP and TYPE metadata for each gauge. |
+| `/metrics` | Prometheus text format 0.0.4 with HELP and TYPE metadata for every metric. |
 
-All endpoints accept GET and HEAD. HEAD sends only headers. Other
+The agent serves at most 64 connections at once; extra connections are closed and counted. All endpoints accept GET and HEAD. HEAD sends only headers. Other
 methods receive HTTP 405 with `Allow: GET, HEAD`, and unknown paths
 receive HTTP 404 for GET or HEAD.
 
@@ -48,7 +48,23 @@ oxidation_agent_build_info{version="0.1.0"} 1
 | `oxidation_selinux_enforcing` | `1` when `/sys/fs/selinux/enforce` reads `1`, else `0`. |
 | `oxidation_staged_reboot_decision{state}` | Always `1`; the `state` label is one of `reboot`, `defer`, `disabled`, `no-staged`, `unhealthy`. The agent reports the decision only; it never reboots. |
 | `oxidation_agent_build_info{version}` | Value `1` with the agent's Cargo package version as a label. |
+| `oxidation_agent_process_start_time_seconds` | Unix start time of the agent process (restart detector). |
+| `oxidation_agent_scrape_duration_seconds` | Seconds spent collecting host metrics for this scrape. |
+| `oxidation_agent_http_requests_total{route}` | Counter. `route` is one of `healthz`, `readyz`, `metrics`, `version`, `not_found`, `method_not_allowed`, `bad_request`. |
+| `oxidation_agent_probe_failures_total{probe}` | Counter. `probe` is one of `systemctl`, `df`, `bootc`, `update_config`. `bootc` fails by design on non-bootc hosts. |
+| `oxidation_agent_connections_active` / `_max` | Gauges: connections being served and the cap (64). |
+| `oxidation_agent_connections_rejected_total` | Counter of connections closed because the cap was reached. |
+| `oxidation_agent_accept_errors_total` | Counter of `accept()` errors. |
+| `oxidation_agent_connection_errors_total` | Counter of connections ending in an I/O error or timeout. |
 | `up{job="oxidation-agent"}` | Prometheus synthetic scrape-health series. |
+
+Uptime, load1, memory total/available report `NaN` when their `/proc` source
+is unreadable, never a fake `0`. Optional metrics (`load5`, swap, process
+counts, `/var` and `/boot` disk) are omitted when unavailable. Label sets are
+fixed in code, so cardinality is bounded (7 routes, 4 probes).
+`OX_AGENT_REBOOT_CHECK_SECS` must be a non-negative integer or the agent exits
+with status 2. A non-loopback `OX_AGENT_ADDR` logs a startup warning because
+the endpoints are unauthenticated.
 
 ## Prometheus
 
@@ -63,6 +79,10 @@ no authentication. Scrape from the same host, or reach it over a
 private network, SSH tunnel, or authenticated reverse proxy. Do not
 expose `:9109` to an untrusted network as-is. For several hosts, add a
 target per host and set the `host` label per target.
+
+The crate's tests (`cargo test -p oxidation-agent`) fail if any alert or
+dashboard metric name is not emitted by `main.rs`, or if an emitted metric
+is neither alerted nor charted (two documented exemptions).
 
 `OxidationLoadHigh` and `OxidationLoad15High` warn when the 1-minute or
 15-minute load average, respectively, stays above 4 for 15 minutes. Tune
@@ -104,3 +124,87 @@ python3 -m json.tool observability/grafana/oxidation-agent.json > /dev/null
 promtool check config observability/prometheus/prometheus.yml
 promtool check rules observability/prometheus/oxidation-agent.rules.yml
 ```
+
+## Alert runbook
+
+Each alert's `runbook` annotation links to its heading here.
+
+### OxidationAgentDown
+
+Prometheus cannot scrape the agent. `systemctl status oxidation-agent`, `journalctl -u oxidation-agent`, confirm `OX_AGENT_ADDR` matches the scrape target.
+
+### OxidationAgentAbsent
+
+No `up` series exists for the job. Check the scrape config target list and that this rule file is loaded by the right Prometheus.
+
+### OxidationSELinuxNotEnforcing
+
+`getenforce`; review `ausearch -m avc -ts recent` before returning to enforcing with `setenforce 1`.
+
+### OxidationMemoryAvailableLow
+
+Find top consumers (`ps aux --sort=-rss`); check for leaks or an undersized host.
+
+### OxidationMemoryAvailableCritical
+
+OOM risk. Free memory or restart the leaking service now; check `journalctl -k | grep -i oom`.
+
+### OxidationSwapUsageHigh
+
+Sustained swapping. Identify swapped processes (`smem` or `/proc/*/status` VmSwap) and the memory alerts above.
+
+### OxidationLoadHigh
+
+Compare with core count (`nproc`); inspect `top`/`pidstat` for CPU or IO wait.
+
+### OxidationLoad15High
+
+Sustained load. Same checks as `OxidationLoadHigh`; also review cron/timers.
+
+### OxidationStagedRebootUnhealthy
+
+Run `oxidation-agent --reboot-check` and `systemctl --failed`; fix failed units. The agent never reboots.
+
+### OxidationStagedRebootPending
+
+Informational. A staged deployment is ready; reboot via `oxpkg reboot-window --apply` when appropriate.
+
+### OxidationFailedUnits
+
+`systemctl --failed`, then `journalctl -u <unit>`. `/readyz` is 503 until cleared.
+
+### OxidationDiskRootHigh
+
+`du -xh / --max-depth=2 | sort -h`; clear caches and old logs (`journalctl --vacuum-size`).
+
+### OxidationDiskRootCritical
+
+Same as `OxidationDiskRootHigh`, urgently; writes are about to fail.
+
+### OxidationDiskVarHigh
+
+`du -xh /var --max-depth=2 | sort -h`; check journal, container and package caches.
+
+### OxidationDiskBootHigh
+
+Remove old kernels/deployments (`bootc status`, `rpm-ostree cleanup` equivalents) so staged updates fit.
+
+### OxidationAgentProbeFailing
+
+The label names the probe. systemctl: systemd unreachable or missing; df: filesystem hang; update_config: invalid update config file (agent fails closed to `defer`).
+
+### OxidationAgentScrapeSlow
+
+A probe subprocess is slow (hung mount for `df`, busy systemd). Time `systemctl --failed` and `df -P` by hand.
+
+### OxidationAgentConnectionsSaturated
+
+Many concurrent clients. List `ss -tnp sport = :9109`; look for stuck or abusive local clients.
+
+### OxidationAgentRejectingConnections
+
+Cap reached. Find the client flooding the port; the endpoint is unauthenticated, so also confirm it is bound to loopback or a private network.
+
+### OxidationAgentRestarting
+
+`journalctl -u oxidation-agent` for the exit reason (bind failure exits 1, bad config exits 2, crash otherwise).
