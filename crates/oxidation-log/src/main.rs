@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::env;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Cursor, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -43,6 +43,9 @@ struct Options {
     json_output: bool,
     filter: Filter,
     lines: usize,
+    /// Whether `-n`/`--lines` was supplied: explicit 0 means all entries,
+    /// while an absent option defaults to the last 50 journal entries.
+    lines_explicit: bool,
     stats: bool,
     follow: bool,
     color: Option<bool>,
@@ -118,6 +121,7 @@ fn parse_args(mut args: impl Iterator<Item = OsString>, now_us: i64) -> Result<A
                 options.lines = count
                     .parse()
                     .map_err(|_| format!("invalid line count {count:?}"))?;
+                options.lines_explicit = true;
             }
             "--stats" => options.stats = true,
             "-f" | "--follow" => options.follow = true,
@@ -251,17 +255,25 @@ fn read_input(
         return read_format(input, format, accept);
     }
     let mut input = input;
-    let mut prefix = Vec::new();
+    // Leading whitespace carries no field data in either format, so
+    // discard it as it is scanned: a stream of blank lines must not
+    // grow a detection buffer without limit.
     let format = loop {
         let buffer = input.fill_buf()?;
-        if buffer.is_empty() || buffer.iter().any(|byte| !byte.is_ascii_whitespace()) {
-            break detect_format(buffer);
+        match buffer.iter().position(|byte| !byte.is_ascii_whitespace()) {
+            Some(index) => {
+                let format = detect_format(&buffer[index..]);
+                input.consume(index);
+                break format;
+            }
+            None if buffer.is_empty() => break detect_format(buffer),
+            None => {
+                let length = buffer.len();
+                input.consume(length);
+            }
         }
-        prefix.extend_from_slice(buffer);
-        let length = buffer.len();
-        input.consume(length);
     };
-    read_format(Cursor::new(prefix).chain(input), format, accept)
+    read_format(input, format, accept)
 }
 
 /// Longest JSON record accepted; longer lines are skipped without buffering them.
@@ -356,32 +368,62 @@ fn read_json(
     Ok(skipped)
 }
 
+/// journalctl arguments for the journal path.
+///
+/// The unit filter is a disjunction (unit fields or syslog identifier,
+/// bare name or `.service` form), which `-u` alone would narrow before
+/// the local filter runs, so it is expressed as `+`-separated match
+/// terms. That query is a superset of `Filter::matches`; the local
+/// filter still makes the final decision on every entry.
+fn journal_args(options: &Options) -> Vec<String> {
+    let mut args: Vec<String> = ["-o", "json", "--all"].map(String::from).into();
+    if options.follow {
+        args.extend(["-f", "--no-pager"].map(String::from));
+    } else if options.filter.grep.is_some()
+        || options.filter.until_us.is_some()
+        || (options.lines_explicit && options.lines == 0)
+    {
+        // Client-side filters (and an explicit `--lines 0`) need the
+        // full stream, not a 50-entry window.
+        args.extend(["--no-pager", "-n", "all"].map(String::from));
+    } else {
+        // Absent `--lines` defaults to the last 50; a smaller explicit
+        // count still asks for 50 upstream and tails locally, so
+        // upstream filtering cannot starve the requested count.
+        args.extend(["--no-pager", "-n"].map(String::from));
+        args.push(options.lines.max(50).to_string());
+    }
+    if let Some(priority) = options.filter.priority {
+        args.push("-p".into());
+        args.push(priority.to_string());
+    }
+    if let Some(since) = options.filter.since_us {
+        args.push("--since".into());
+        args.push(format!("@{}", since.div_euclid(1_000_000)));
+    }
+    let mut terms = Vec::new();
+    for unit in &options.filter.units {
+        for field in ["_SYSTEMD_UNIT", "UNIT", "_SYSTEMD_USER_UNIT"] {
+            terms.push(format!("{field}={unit}"));
+            terms.push(format!("{field}={unit}.service"));
+        }
+        terms.push(format!("SYSLOG_IDENTIFIER={unit}"));
+    }
+    for (index, term) in terms.into_iter().enumerate() {
+        if index > 0 {
+            args.push("+".into());
+        }
+        args.push(term);
+    }
+    args
+}
+
 fn read_journal(
     options: &Options,
     accept: &mut impl FnMut(Entry) -> io::Result<()>,
 ) -> io::Result<usize> {
     let mut command = Command::new("journalctl");
-    command.args(["-o", "json", "--all"]);
-    if options.follow {
-        command.args(["-f", "--no-pager"]);
-    } else if options.filter.grep.is_some() || options.filter.until_us.is_some() {
-        // Client-side filters need the full stream, not a 50-entry window.
-        command.args(["--no-pager", "-n", "all"]);
-    } else {
-        let lines = options.lines.max(50).to_string();
-        command.args(["--no-pager", "-n", &lines]);
-    }
-    for unit in &options.filter.units {
-        command.arg("-u").arg(unit);
-    }
-    if let Some(priority) = options.filter.priority {
-        command.arg("-p").arg(priority.to_string());
-    }
-    if let Some(since) = options.filter.since_us {
-        command
-            .arg("--since")
-            .arg(format!("@{}", since.div_euclid(1_000_000)));
-    }
+    command.args(journal_args(options));
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -406,6 +448,7 @@ fn read_journal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     const NOW_US: i64 = 1_700_000_000_000_000;
 
@@ -440,6 +483,85 @@ mod tests {
         assert_eq!(options.filter.priority, Some(4));
         assert_eq!(options.lines, 5);
         assert_eq!(options.filter.since_us, Some(NOW_US - 30 * 60 * 1_000_000));
+    }
+
+    #[test]
+    fn explicit_lines_zero_requests_all_journal_entries() {
+        let absent = parse(&[]).unwrap();
+        assert!(!absent.lines_explicit);
+        assert!(journal_args(&absent)
+            .windows(2)
+            .any(|pair| pair == ["-n", "50"]));
+        let zero = parse(&["--lines", "0"]).unwrap();
+        assert!(zero.lines_explicit);
+        assert!(journal_args(&zero)
+            .windows(2)
+            .any(|pair| pair == ["-n", "all"]));
+        let five = parse(&["-n", "5"]).unwrap();
+        assert!(journal_args(&five)
+            .windows(2)
+            .any(|pair| pair == ["-n", "50"]));
+        let hundred = parse(&["-n", "100"]).unwrap();
+        assert!(journal_args(&hundred)
+            .windows(2)
+            .any(|pair| pair == ["-n", "100"]));
+    }
+
+    #[test]
+    fn journal_unit_query_preserves_syslog_identifier_matches() {
+        let options = parse(&["--unit", "worker"]).unwrap();
+        let args = journal_args(&options);
+        assert!(!args.iter().any(|arg| arg == "-u"), "{args:?}");
+        for term in [
+            "_SYSTEMD_UNIT=worker",
+            "_SYSTEMD_UNIT=worker.service",
+            "UNIT=worker.service",
+            "_SYSTEMD_USER_UNIT=worker",
+            "SYSLOG_IDENTIFIER=worker",
+            "+",
+        ] {
+            assert!(args.iter().any(|arg| arg == term), "{term} in {args:?}");
+        }
+        // The upstream window is preserved; this is not a full scan.
+        assert!(args.windows(2).any(|pair| pair == ["-n", "50"]));
+        // An entry matching only by identifier passes the local filter.
+        let entry = Entry {
+            unit: Some("container.service".into()),
+            identifier: Some("worker".into()),
+            ..Entry::default()
+        };
+        assert!(options.filter.matches(&entry));
+    }
+
+    #[test]
+    fn auto_format_detection_discards_leading_whitespace() {
+        let collect = |bytes: Vec<u8>| {
+            let mut entries = Vec::new();
+            let skipped = read_input(
+                BufReader::with_capacity(64, Cursor::new(bytes)),
+                None,
+                &mut |entry| {
+                    entries.push(entry);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            (entries, skipped)
+        };
+        let mut json = b"\n".repeat(100_000);
+        json.extend_from_slice(b"  {\"MESSAGE\":\"hi\"}\n");
+        let (entries, skipped) = collect(json);
+        assert_eq!(skipped, 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "hi");
+
+        let (entries, skipped) = collect(b" \t\n\nMESSAGE=exported\n\n".to_vec());
+        assert_eq!(skipped, 0);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "exported");
+
+        let (entries, skipped) = collect(b" \n\t\n".repeat(10_000));
+        assert_eq!((entries.len(), skipped), (0, 0));
     }
 
     #[test]

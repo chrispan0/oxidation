@@ -316,7 +316,10 @@ fn follow_composes_filters_and_passes_argv_literally() {
     assert!(stdout.contains("Link down") && stdout.contains("link DOWN"));
     let args = std::fs::read_to_string(args).unwrap();
     let args: Vec<_> = args.lines().collect();
-    assert!(args.contains(&"-f") && args.contains(&"x;id"), "{args:?}");
+    assert!(args.contains(&"-f"), "{args:?}");
+    // Units go upstream as literal match terms, never via `-u` or a shell.
+    assert!(args.contains(&"SYSLOG_IDENTIFIER=x;id"), "{args:?}");
+    assert!(!args.contains(&"-u"), "{args:?}");
     assert!(args
         .windows(2)
         .any(|pair| pair == ["--since", "@1700000000"]));
