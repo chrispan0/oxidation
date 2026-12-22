@@ -32,6 +32,7 @@ jobs:
       OX_QEMU_CPUS: '2'
       OX_SSH_PORT: '2223'
       OX_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+      OX_OVMF_VARS_TEMPLATE: /usr/share/OVMF/OVMF_VARS_4M.fd
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -55,6 +56,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y podman qemu-system-x86 qemu-utils xorriso ovmf
           test -r "$OX_OVMF_CODE"
+          test -r "$OX_OVMF_VARS_TEMPLATE"
 
           if [[ -c /dev/kvm ]]; then
             sudo chmod a+rw /dev/kvm
@@ -148,15 +150,18 @@ jobs:
             echo 'result=INCONCLUSIVE' >> "$GITHUB_OUTPUT"
           fi
           if (( rc != 0 )); then
-            # Annotations are readable via the public API; logs and
-            # artifacts are not. Surface the failure tail there
-            # (run 51162264918 failed in 6s with no public reason).
+            # Put failure diagnostics first in the public annotations.
             for f in "$RUNNER_TEMP/iso-proof-logs/install.log" \
                      "$RUNNER_TEMP/iso-proof-logs/serial-install.log"; do
               [[ -f "$f" ]] || continue
-              echo "::error::tail of $f"
-              tail -n 30 "$f" |
-                while IFS= read -r line; do echo "::error::$line"; done
+              diagnostics=$(
+                { grep -E 'FAIL|ERROR|BOOT PROOF FAILED|preflight' "$f" || true; } | tail -n 8
+                tail -n 5 "$f"
+              )
+              echo "::error::diagnostics from $f"
+              while IFS= read -r line; do
+                printf '::error::%s\n' "${line//%/%25}"
+              done <<< "$diagnostics"
             done
             df -h . /var/lib || true
           fi

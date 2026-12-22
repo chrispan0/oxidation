@@ -29,6 +29,7 @@ jobs:
       OX_SSH_PORT: '2223'
       OX_COCKPIT_PORT: '9091'
       OX_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+      OX_OVMF_VARS_TEMPLATE: /usr/share/OVMF/OVMF_VARS_4M.fd
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -40,6 +41,14 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/qcow2-proof-logs"
           exec > >(tee "$RUNNER_TEMP/qcow2-proof-logs/runner.log") 2>&1
+          # Free space before the runner check and rootful image build.
+          # Podman, QEMU and OVMF do not use these preinstalled toolchains.
+          for toolchain in /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL; do
+            if [[ -e "$toolchain" ]]; then
+              sudo rm -rf -- "$toolchain"
+            fi
+          done
+          df -h -- "$GITHUB_WORKSPACE" /var/lib "$RUNNER_TEMP"
           for path in "$GITHUB_WORKSPACE" /var/lib "$RUNNER_TEMP"; do
             free_kib=$(df -Pk -- "$path" | awk 'NR == 2 { print $4 }')
             if (( free_kib < 30 * 1024 * 1024 )); then
@@ -51,6 +60,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y podman uidmap qemu-system-x86 qemu-utils ovmf
           test -r "$OX_OVMF_CODE"
+          test -r "$OX_OVMF_VARS_TEMPLATE"
           if [[ -c /dev/kvm ]]; then
             sudo chmod a+rw /dev/kvm
           fi
@@ -99,15 +109,21 @@ jobs:
           # check verified before the build (run 51161994654 failed in
           # 1s with exit 2, the preflight refusal code).
           sudo podman builder prune --all --force || true
-          df -h . /var/lib || true
+          # Dangling images only. Keep the tagged localhost/oxidation:dev.
+          sudo podman image prune --force || true
+          df -h -- "$GITHUB_WORKSPACE" /var/lib "$RUNNER_TEMP" || true
           rc=0
           scripts/boot-proof.sh "${args[@]}" 2>&1 |
             tee "$RUNNER_TEMP/qcow2-proof-logs/boot-proof.log" || rc=$?
           if (( rc != 0 )); then
-            # Annotations are readable via the public API; logs and
-            # artifacts are not. Surface the failure tail there.
-            tail -n 30 "$RUNNER_TEMP/qcow2-proof-logs/boot-proof.log" |
-              while IFS= read -r line; do echo "::error::$line"; done
+            # Put failure diagnostics first in the public annotations.
+            log="$RUNNER_TEMP/qcow2-proof-logs/boot-proof.log"
+            {
+              { grep -E 'FAIL|ERROR|BOOT PROOF FAILED|preflight' "$log" || true; } | tail -n 8
+              tail -n 5 "$log"
+            } | while IFS= read -r line; do
+              printf '::error::%s\n' "${line//%/%25}"
+            done
           fi
           exit "$rc"
 
