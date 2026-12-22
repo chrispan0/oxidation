@@ -1,10 +1,12 @@
 # Oxidation OS Plymouth theme (script plugin). Flat two-tone, no gradients.
 # Palette: Charcoal #0E1514, Bone #F4E9DC, Rust #C75124, Turquoise #2E8B7A.
 # Wired into the bootc image by the Containerfile (plymouth +
-# plymouth-plugin-script, plymouth-set-default-theme oxidation, dracut
-# rebuild). Source of truth for the artwork is brand/plymouth/oxidation/;
-# keep this copy in sync. QEMU capture 2026-12-22: mark+bar render,
-# wordmark missing (no label plugin); see docs/boot-splash.md.
+# plymouth-plugin-script + plymouth-plugin-label,
+# plymouth-set-default-theme oxidation, dracut rebuild with the
+# fc-match shim). Source of truth for the artwork is
+# brand/plymouth/oxidation/; keep this copy in sync. QEMU capture
+# 2026-12-22: mark, wordmark and bar render at 1024x768;
+# see docs/boot-splash.md.
 
 # Flat charcoal background, top and bottom identical (no gradient).
 Window.SetBackgroundTopColor(0.055, 0.082, 0.078);
@@ -23,8 +25,9 @@ logo.SetX(cx - logo_image.GetWidth() / 2);
 logo.SetY(cy - logo_image.GetHeight() / 2 - 40);
 logo.SetZ(1);
 
-# Wordmark below the mark, Bone text. Font falls back if Space Grotesk is
-# not in the initramfs; packaging the font is an image-build task.
+# Wordmark below the mark, Bone text. Space Grotesk is not packaged, so
+# this renders in the Noto Sans fallback face; packaging the brand font
+# is an image-build task.
 wordmark_image = Image.Text("Oxidation OS", 0.957, 0.914, 0.863, 1, "Space Grotesk 28");
 wordmark = Sprite(wordmark_image);
 wordmark.SetX(cx - wordmark_image.GetWidth() / 2);

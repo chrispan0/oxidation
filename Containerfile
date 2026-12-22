@@ -96,9 +96,14 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
     && printf 'kargs = ["rhgb", "quiet"]\n' > /usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml \
     && kver="$(basename /usr/lib/modules/*)" \
     && dracut --force --no-hostonly --reproducible "/usr/lib/modules/${kver}/initramfs.img" "${kver}" \
+    && lsinitrd "/usr/lib/modules/${kver}/initramfs.img" > /tmp/initrd.lst \
+    && { grep -q 'usr/lib64/plymouth/label-freetype.so' /tmp/initrd.lst \
+         && grep -q 'usr/share/fonts/Plymouth.ttf' /tmp/initrd.lst \
+         && grep -Eq 'usr/bin/fc-match$' /tmp/initrd.lst \
+         || { echo 'initramfs lacks Plymouth text support (label-freetype, Plymouth.ttf, fc-match shim)' >&2; exit 1; }; } \
     && dnf remove -y selinux-policy-devel \
     && dnf clean all \
-    && rm -rf /tmp/oxidation-rootfs /tmp/oxidation-selinux \
+    && rm -rf /tmp/oxidation-rootfs /tmp/oxidation-selinux /tmp/initrd.lst \
               /var/cache/* /var/log/* /var/lib/dnf /var/lib/selinux \
               /var/lib/plymouth /var/spool/plymouth
 

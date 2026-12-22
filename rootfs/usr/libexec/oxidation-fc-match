@@ -1,0 +1,16 @@
+#!/bin/sh
+# Initramfs-only stand-in for fc-match, installed as /usr/bin/fc-match by
+# the 49oxidation-plymouth dracut module. Plymouth's label-freetype plugin
+# popen()s "fc-match -f %{file}" (or "... monospace") and FT_New_Face()s
+# whatever path it prints; it only falls back to Plymouth.ttf when popen
+# itself fails, which never happens while /bin/sh exists in the initramfs.
+# Without this, splash text (wordmark, messages, LUKS prompt) is blank.
+# Print the font path with no trailing newline: the plugin passes the
+# fgets() buffer straight to FT_New_Face, newline included.
+# shortcut: one Noto Sans face for every request (populate-initrd links
+# Plymouth.ttf and Plymouth-monospace.ttf to it); extend when the brand
+# fonts are packaged.
+case "$*" in
+  *monospace*) printf %s /usr/share/fonts/Plymouth-monospace.ttf ;;
+  *) printf %s /usr/share/fonts/Plymouth.ttf ;;
+esac

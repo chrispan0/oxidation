@@ -1,13 +1,12 @@
 # Plymouth splash: Oxidation theme
 
 Spec and theme files for the boot splash described in `../BRAND.md`.
-**Status: installed in the image, partly seen in QEMU.** The bootc image
-ships this theme as its Plymouth default and embeds it in the initramfs. One
-QEMU capture at 1024x768 on 2026-12-22 shows the mark and progress bar, but
-the wordmark did not render, and the capture needed an extra kernel argument.
-Details and the known defect are in
-[`docs/boot-splash.md`](../../docs/boot-splash.md). Do not claim a branded
-boot until the checklist below passes.
+**Status: installed in the image, seen in QEMU.** The bootc image
+ships this theme as its Plymouth default and embeds it in the initramfs.
+QEMU captures at 1024x768 on 2026-12-22 show the mark, wordmark and
+progress bar, with an extra kernel argument for the serial console.
+Details are in [`docs/boot-splash.md`](../../docs/boot-splash.md). Do
+not claim a branded boot until the checklist below passes.
 
 ## Design
 
@@ -15,9 +14,8 @@ boot until the checklist below passes.
 - Centred hexagon-ring mark (`oxidation/logo-256.png`, or `logo-512.png` on
   framebuffers 1920px and wider), transparent PNG over the charcoal field.
 - "Oxidation OS" wordmark below the mark in Bone `#F4E9DC`. The script asks
-  for Space Grotesk, which is not packaged in the image. **Not rendering
-  today:** the image also lacks Plymouth's label plugin, which draws text, so
-  there is no wordmark in any face.
+  for Space Grotesk, which is not packaged in the image, so it renders in
+  the Noto Sans fallback face via Plymouth's label-freetype plugin.
 - Progress: thin flat Turquoise `#2E8B7A` bar (480x4) on a Bone-at-25%-alpha
   track. No spinner.
 - Boot messages bottom-left, Bone at reduced opacity, JetBrains Mono 13.
@@ -47,12 +45,14 @@ running system.
 - `rootfs/usr/share/plymouth/themes/oxidation/` is the copy that ships. This
   directory is the source of truth, so keep the two identical.
 - `rootfs/etc/plymouth/plymouthd.conf` sets `Theme=oxidation`.
-- The `Containerfile` installs `plymouth` and `plymouth-plugin-script`, runs
-  `plymouth-set-default-theme oxidation`, sets the `rhgb quiet` kernel
-  arguments, and rebuilds the initramfs with `dracut --no-hostonly`.
-  `lsinitrd` on a test rebuild listed the theme.
-- Not installed: the label plugin and the Space Grotesk / JetBrains Mono
-  fonts.
+- The `Containerfile` installs `plymouth`, `plymouth-plugin-script` and
+  `plymouth-plugin-label`, runs `plymouth-set-default-theme oxidation`,
+  sets the `rhgb quiet` kernel arguments, and rebuilds the initramfs
+  with `dracut --no-hostonly`. A dracut module installs an
+  initramfs-only `fc-match` shim, without which the label-freetype
+  plugin loads no font and all splash text is blank; the build fails
+  unless `lsinitrd` shows the plugin, font and shim.
+- Not installed: the Space Grotesk / JetBrains Mono fonts.
 
 ## Test checklist
 
@@ -60,7 +60,7 @@ Only the first box is backed by evidence, and only at that resolution.
 
 - [x] 1024x768 in QEMU, with `plymouth.ignore-serial-consoles` added: mark
       centred, bar advances, no gradient or banding
-- [ ] Wordmark renders (**failed** 2026-12-22, no label plugin)
+- [x] Wordmark renders (2026-12-22, direct initramfs boot, Noto Sans)
 - [ ] QEMU at 800x600, 1024x768, 1920x1080, and HiDPI scale 2, with the
       image's own kernel arguments
 - [ ] Mark centred, bar advances, no gradient or banding on the charcoal

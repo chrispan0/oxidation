@@ -1,10 +1,13 @@
 # Boot splash (Plymouth) and SELinux policy wiring
 
-The Plymouth label plugin fix landed in the Containerfile. Wordmark
-rendering remains **UNVERIFIED** until the next QEMU capture of a rebuilt
-image. An earlier [QEMU capture](#qemu-capture-2026-12-22) at 1024x768
-showed the mark and progress bar with an extra kernel argument. The
-wordmark was missing from that capture.
+The wordmark **renders** in a QEMU capture of a rebuilt image at
+1024x768 (see [capture 2](#qemu-capture-2-2026-12-22-label-plugin--fc-match-shim)).
+It took two fixes: `plymouth-plugin-label` in the Containerfile
+(`6200383`), which alone was not enough, and an initramfs-only
+`fc-match` shim, without which Plymouth's label-freetype plugin cannot
+load any font in the initramfs. An earlier
+[QEMU capture](#qemu-capture-2026-12-22) showed the mark and progress
+bar with an extra kernel argument and no wordmark.
 
 ## Plymouth theme `oxidation`
 
@@ -26,13 +29,30 @@ wordmark was missing from that capture.
   is missing/misnamed), writes bootc kargs `rhgb quiet`
   (`/usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml`), and rebuilds
   the initramfs with `dracut --no-hostonly` so the theme is embedded.
-  `lsinitrd` on an earlier test rebuild listed the oxidation theme.
-- The captured image lacked the label plugin that `Image.Text` needs to
-  draw the wordmark. Boot messages and the LUKS prompt use `Image.Text`
-  as well and still need testing.
+  The build then fails unless `lsinitrd` shows `label-freetype.so`,
+  `/usr/share/fonts/Plymouth.ttf`, and `/usr/bin/fc-match` in the
+  initramfs.
+- The label plugin alone does not render text in the initramfs.
+  Plymouth tries `label-pango.so` first (not embedded by dracut), then
+  falls back to `label-freetype.so`, which `popen()`s
+  `/usr/bin/fc-match -f %{file}` (or `... monospace` for Mono font
+  names) and `FT_New_Face()`s the printed path. It only falls back to
+  `/usr/share/fonts/Plymouth.ttf` when `popen` itself fails, which
+  never happens while `/bin/sh` is in the initramfs, so with no
+  `fc-match` binary the path is empty and every `Image.Text` call
+  (wordmark, boot messages, LUKS prompt) draws nothing. The
+  `49oxidation-plymouth` dracut module therefore installs
+  `rootfs/usr/libexec/oxidation-fc-match` as `/usr/bin/fc-match` in
+  the initramfs only; it prints the `Plymouth.ttf` /
+  `Plymouth-monospace.ttf` path with no trailing newline (the plugin
+  passes the `fgets` buffer to `FT_New_Face` verbatim). The real
+  `fc-match` in the root filesystem is untouched. Upstream fix would
+  be label-freetype falling back when `fc-match` prints nothing.
 - Fonts: Space Grotesk / JetBrains Mono are not in the Alma base repos
-  and are not packaged. Once the label plugin is present, the script's
-  font names should fall back to a default face. Packaging the brand
+  and are not packaged. `plymouth-plugin-label` pulls in Noto Sans and
+  Red Hat Text variable fonts; dracut's populate script links
+  `Plymouth.ttf` and `Plymouth-monospace.ttf` to Noto Sans, so all
+  splash text currently renders in Noto Sans. Packaging the brand
   fonts (EPEL or vendored) is a follow-up.
 
 ## SELinux module `oxidation`
@@ -81,13 +101,45 @@ Not covered: any other resolution, a boot without the extra argument on a
 system with no serial console, a boot without `quiet`, LUKS, and the
 fallback when Plymouth fails.
 
+## QEMU capture 2 (2026-12-22, label plugin + fc-match shim)
+
+Direct kernel+initramfs boot of the image's own
+`vmlinuz`/`initramfs.img` in headless QEMU (KVM, 1024x768 VGA,
+`rhgb quiet plymouth.ignore-serial-consoles`, serial console for the
+Plymouth debug log), frames from the monitor's `screendump`. This
+proves the initramfs splash; it is not an installed-disk boot with
+unmodified kernel arguments.
+
+1. **Image built at `6200383`** (label plugin, no shim;
+   `localhost/oxidation:plymouth-6200383`, image
+   `5c8aaa63d3d4`, initramfs sha256 `debfa209...cc65`): mark and bar
+   render, wordmark still **missing**, bar at y 520-523 (text height
+   0), zero Bone pixels in the y 480-620 band. Serial debug:
+   `Could not load module "/usr/lib64/plymouth/label-pango.so"`, then
+   `label-freetype ... set_font_f: Could not load font, error 1`.
+   The initramfs did contain `label-freetype.so` and
+   `Plymouth.ttf -> NotoSans[wght].ttf`; the missing piece was
+   `fc-match`, per the mechanism above.
+2. **Same image plus the fc-match shim** (rebuilt image
+   `eda85c8910e9`, initramfs sha256 `ee4b48f2...d5aa`, unmodified
+   theme script): "Oxidation OS" renders centred in Bone, 1485 Bone
+   pixels in the band, bounding box x 399-624, y 507-535, bar moved
+   down to y 571-574 and advancing, background flat `#0E1413`.
+   Serial debug: `Text 'Oxidation OS' has dimensions 232x51`, no
+   `Could not load font`. Frame `frame-021.png` sha256
+   `abfe803d...623e` (capture kept under
+   `output/plymouth-capture/direct-rebuilt-fix/` on the build host,
+   not in git).
+
 ## Test checklist
 
-Only the first box is backed by evidence, and only at that resolution.
+Only the first two boxes are backed by evidence, and only at that
+resolution, with the extra kernel argument.
 
 - [x] 1024x768 in QEMU, with `plymouth.ignore-serial-consoles`: mark
       centred, bar advances, no gradient/banding
-- [ ] Wordmark renders (**UNVERIFIED** pending the next QEMU capture)
+- [x] Wordmark renders (capture 2, direct initramfs boot, Noto Sans
+      fallback face)
 
 - [ ] QEMU boot of the built image, unmodified kernel arguments, at
       800x600, 1024x768, 1920x1080:
