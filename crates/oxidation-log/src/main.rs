@@ -264,6 +264,45 @@ fn read_input(
     read_format(Cursor::new(prefix).chain(input), format, accept)
 }
 
+/// Longest JSON record accepted; longer lines are skipped without buffering them.
+const MAX_RECORD_BYTES: usize = 1024 * 1024;
+/// Largest export stream accepted before the input is refused.
+const MAX_EXPORT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Read one line into `line`, keeping at most `max` bytes. Returns `None` at
+/// EOF, otherwise whether the line was oversized (its excess is discarded).
+fn read_line_bounded(
+    input: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    max: usize,
+) -> io::Result<Option<bool>> {
+    let mut seen = false;
+    let mut oversized = false;
+    loop {
+        let buffer = input.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(seen.then_some(oversized));
+        }
+        seen = true;
+        let (chunk, done) = match buffer.iter().position(|&byte| byte == b'\n') {
+            Some(newline) => (newline + 1, true),
+            None => (buffer.len(), false),
+        };
+        if !oversized {
+            if line.len().saturating_add(chunk) > max {
+                oversized = true;
+                line.clear();
+            } else {
+                line.extend_from_slice(&buffer[..chunk]);
+            }
+        }
+        input.consume(chunk);
+        if done {
+            return Ok(Some(oversized));
+        }
+    }
+}
+
 fn read_format(
     mut input: impl BufRead,
     format: Format,
@@ -273,7 +312,16 @@ fn read_format(
         Format::Json => read_json(input, accept),
         Format::Export => {
             let mut bytes = Vec::new();
-            input.read_to_end(&mut bytes)?;
+            input
+                .by_ref()
+                .take(MAX_EXPORT_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_EXPORT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("export input exceeds {MAX_EXPORT_BYTES} bytes"),
+                ));
+            }
             let (entries, skipped) = parse_export(&bytes);
             for entry in entries {
                 accept(entry)?;
@@ -289,7 +337,12 @@ fn read_json(
 ) -> io::Result<usize> {
     let mut skipped = 0;
     let mut line = Vec::new();
-    while input.read_until(b'\n', &mut line)? != 0 {
+    while let Some(oversized) = read_line_bounded(&mut input, &mut line, MAX_RECORD_BYTES)? {
+        if oversized {
+            skipped += 1;
+            line.clear();
+            continue;
+        }
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             line.clear();
             continue;
@@ -433,5 +486,70 @@ mod tests {
         assert!(result.is_err());
         assert!(finish(result).is_ok());
         assert!(finish(Err(io::ErrorKind::PermissionDenied.into())).is_err());
+    }
+
+    fn read_all(bytes: &[u8]) -> (Vec<Entry>, usize) {
+        let mut entries = Vec::new();
+        let skipped = read_json(Cursor::new(bytes), &mut |entry| {
+            entries.push(entry);
+            Ok(())
+        })
+        .unwrap();
+        (entries, skipped)
+    }
+
+    #[test]
+    fn oversized_json_record_is_skipped_and_neighbours_survive() {
+        let mut input = b"{\"MESSAGE\":\"before\"}\n".to_vec();
+        input.extend_from_slice(b"{\"MESSAGE\":\"");
+        input.extend(std::iter::repeat_n(b'x', MAX_RECORD_BYTES + 10));
+        input.extend_from_slice(b"\"}\n{\"MESSAGE\":\"after\"}\n");
+        let (entries, skipped) = read_all(&input);
+        assert_eq!(skipped, 1);
+        let messages: Vec<_> = entries.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(messages, ["before", "after"]);
+    }
+
+    #[test]
+    fn oversized_unterminated_final_record_is_skipped() {
+        let input = vec![b'{'; MAX_RECORD_BYTES + 1];
+        assert_eq!(read_all(&input), (Vec::new(), 1));
+    }
+
+    #[test]
+    fn bounded_reader_handles_exact_limit_blank_and_unterminated_lines() {
+        let mut line = Vec::new();
+        let mut input = Cursor::new(b"abcd\n\nxy".to_vec());
+        assert_eq!(
+            read_line_bounded(&mut input, &mut line, 5).unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"abcd\n");
+        line.clear();
+        assert_eq!(
+            read_line_bounded(&mut input, &mut line, 5).unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"\n");
+        line.clear();
+        assert_eq!(
+            read_line_bounded(&mut input, &mut line, 5).unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"xy");
+        line.clear();
+        assert_eq!(read_line_bounded(&mut input, &mut line, 5).unwrap(), None);
+        // A line one byte over the limit is flagged, not buffered.
+        let mut input = Cursor::new(b"abcdef\nok\n".to_vec());
+        assert_eq!(
+            read_line_bounded(&mut input, &mut line, 5).unwrap(),
+            Some(true)
+        );
+        assert!(line.is_empty());
+        assert_eq!(
+            read_line_bounded(&mut input, &mut line, 5).unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"ok\n");
     }
 }
