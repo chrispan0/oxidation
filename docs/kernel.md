@@ -118,8 +118,8 @@ rustc/bindgen, checksum step, artifact retention) and runs in the
 syntax job plus `tests/kernel-ci-readiness.sh` mutated-fixture
 tests. Wave 10 verdict was READY-WITH-WARNINGS with three warnings
 (including tag-pinned actions); the actions have since been
-SHA-pinned. Current verdict (wave 25 run): **READY-WITH-WARNINGS**
-(59 pass, 2 warn, 0 fail) for a manual prototype dispatch. The two
+SHA-pinned. Current verdict: **READY-WITH-WARNINGS**
+(61 pass, 2 warn, 0 fail) for a manual prototype dispatch. The two
 remaining warnings are blockers for any release/signed claim, not for
 the prototype experiment: `sha256sums.asc` is checksum-checked but not
 GPG-signature-verified, and apt build deps are unpinned (LLVM can
@@ -143,9 +143,9 @@ dispatches, downloads, builds, or signs.
    `full_build` without `prototype` (exit 1), duplicate flags, and an
    empty `--kernel-version=` or `--pin=` value (exit 2); a
    `kernel_version` outside the pinned series is still refused.
-2. `scripts/kernel-ci-readiness.sh` exits 0 with zero FAIL. It now
-   asserts, scoped to the `prototype` job and its steps with full-line
-   YAML comments stripped (a comment cannot satisfy a check):
+2. `scripts/kernel-ci-readiness.sh` exits 0 with zero FAIL. It checks
+   the dispatch inputs and relevant job and step blocks with full-line
+   YAML comments stripped.
    `prototype` and `full_build` inputs are boolean with
    `default: false`; the full kernel build step is gated exactly on
    `inputs.full_build` and runs the real `make`; `modules_prepare` is
@@ -153,13 +153,15 @@ dispatches, downloads, builds, or signs.
    once, on the module step, as `${{ !inputs.full_build }}` (so a
    module failure is tolerated only without a full build); the job
    timeout is between 60 and 360 minutes (now 120); the guard and
-   prototype jobs forward `--full-build` to the validator; the collect,
-   upload and summary steps run under `always()`; the summary still says
+   prototype validation steps append `--full-build` when
+   `INPUT_FULL_BUILD` is `true` and pass the assembled arguments to the
+   validator; the collect, upload and summary steps run under `always()`;
+   the summary still says
    signing disabled, Secure Boot not enrolled, module load not tested,
    unsigned manifest, and makes no signed or enforced claim.
    `tests/kernel-ci-readiness.sh` proves these checks fail on mutated
-   copies (default flipped to true, unconditional `continue-on-error`,
-   comment-only spoofs).
+   copies (default flipped to true, dropped `--full-build` forwarding,
+   unconditional `continue-on-error`, comment-only spoofs).
 3. `scripts/kernel-ci-readiness.sh --strict` is expected to fail today
    because of the two warnings above. Do not treat that as a regression
    and do not loosen `--strict`; a release-kernel claim needs both gaps
