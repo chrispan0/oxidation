@@ -147,7 +147,7 @@ fn validate_request(
         return Ok((422, errors.join("\n") + "\n"));
     }
     let answer_file = crate::to_answer_file(&answers);
-    if crate::parse_answer_file(&answer_file).is_err() {
+    if !crate::preflight::roundtrip(&answers).is_empty() {
         return Err((
             422,
             "Some values cannot be exported in the answer-file format\n",
@@ -162,7 +162,9 @@ fn validate_request(
     ))
 }
 
-fn gui_response(mut reader: impl BufRead) -> (u16, &'static str, std::borrow::Cow<'static, str>) {
+pub(crate) fn gui_response(
+    mut reader: impl BufRead,
+) -> (u16, &'static str, std::borrow::Cow<'static, str>) {
     const PLAIN: &str = "text/plain; charset=utf-8";
     let mut headers = (&mut reader).take(8192);
     let mut request = Vec::new();
@@ -266,7 +268,7 @@ mod tests {
         "&address=192.0.2.10%2F24&gateway=192.0.2.1&dns=192.0.2.53%2C+2001%3Adb8%3A%3A53",
         "&hostname=oxidation&timezone=America%2FToronto&locale=en_US.UTF-8&username=admin",
         "&keys=ssh-ed25519+AAAA+user%2Btag%0D%0Assh-rsa+BBBB",
-        "&hash=%246%24example-hash&image=registry.example%2Foxidation%3A1.0",
+        "&hash=%246%24saltsalt%24abcdefghijklmnopqrstuvwxyz&image=registry.example%2Foxidation%3A1.0",
     );
 
     fn post_request(body: &str) -> String {
@@ -294,7 +296,10 @@ mod tests {
             answers.ssh_authorized_keys,
             ["ssh-ed25519 AAAA user+tag", "ssh-rsa BBBB"]
         );
-        assert_eq!(answers.password_hash.as_deref(), Some("$6$example-hash"));
+        assert_eq!(
+            answers.password_hash.as_deref(),
+            Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz")
+        );
     }
 
     #[test]
@@ -332,8 +337,8 @@ mod tests {
         let (summary, toml) = body.split_once(ANSWER_FILE_DELIMITER).unwrap();
         assert!(summary.contains("dry run"));
         assert!(summary.contains("password_hash=set (redacted)"));
-        assert!(!summary.contains("$6$example-hash"));
-        assert!(toml.contains("password_hash = \"$6$example-hash\""));
+        assert!(!summary.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
+        assert!(toml.contains("password_hash = \"$6$saltsalt$abcdefghijklmnopqrstuvwxyz\""));
         let map = crate::parse_answer_file(toml).unwrap();
         assert_eq!(
             crate::answers_from(&map).unwrap(),

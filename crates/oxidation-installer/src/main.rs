@@ -16,6 +16,8 @@ use std::process::ExitCode;
 mod disposable;
 mod exec_plan;
 mod gui;
+mod preflight;
+mod rules;
 mod safety;
 mod tui;
 
@@ -503,7 +505,28 @@ pub(crate) fn validate(a: &Answers) -> Vec<String> {
     validate_username(a, &mut errors);
     validate_ssh(a, &mut errors);
     validate_network(a, &mut errors);
+    validate_free_text(a, &mut errors);
     errors
+}
+
+/// Free-text safety fields never carry control characters (they are echoed
+/// into plans, logs and the exported answer file).
+fn validate_free_text(a: &Answers, e: &mut Vec<String>) {
+    for (key, value) in [
+        ("safety.wipe_phrase", &a.wipe_phrase),
+        ("safety.backup_location", &a.backup_location),
+        ("safety.backup_sha256", &a.backup_sha256),
+        ("safety.rollback_plan", &a.rollback_plan),
+        ("disk.serial", &a.disk_serial),
+        ("disk.disposable_image", &a.disposable_image),
+    ] {
+        if value
+            .as_deref()
+            .is_some_and(|v| v.chars().any(char::is_control))
+        {
+            e.push(format!("{key}: control characters are not allowed"));
+        }
+    }
 }
 
 pub(crate) fn validate_system(a: &Answers, e: &mut Vec<String>) {
@@ -513,15 +536,15 @@ pub(crate) fn validate_system(a: &Answers, e: &mut Vec<String>) {
             a.hostname
         ));
     }
-    if a.timezone != "UTC" && !a.timezone.contains('/') {
+    if !rules::valid_timezone(&a.timezone) {
         e.push(format!(
-            "system.timezone {:?}: expected UTC or Area/City",
+            "system.timezone {:?}: expected UTC or Area/City (letters, digits, _ - +)",
             a.timezone
         ));
     }
-    if a.locale.is_empty() || a.locale.contains(char::is_whitespace) {
+    if !rules::valid_locale(&a.locale) {
         e.push(format!(
-            "system.locale {:?}: expected e.g. en_US.UTF-8",
+            "system.locale {:?}: expected ll_CC.UTF-8, C.UTF-8 or POSIX",
             a.locale
         ));
     }
@@ -539,7 +562,7 @@ fn validate_selinux(a: &Answers, e: &mut Vec<String>) {
 pub(crate) fn validate_disk(a: &Answers, e: &mut Vec<String>) {
     if a.disk.is_empty() {
         e.push("disk.device: required (e.g. \"/dev/vda\")".into());
-    } else if !a.disk.starts_with("/dev/") || a.disk.contains("..") || is_partition_name(&a.disk) {
+    } else if !rules::valid_disk_name(&a.disk) {
         // Whole-disk devices only (/dev/vda, /dev/nvme0n1, /dev/mmcblk0).
         e.push(format!(
             "disk.device {:?}: expected a whole-disk device like /dev/vda or /dev/nvme0n1",
@@ -611,9 +634,12 @@ pub(crate) fn validate_disk(a: &Answers, e: &mut Vec<String>) {
 pub(crate) fn validate_image(a: &Answers, e: &mut Vec<String>) {
     if a.image.is_empty() {
         e.push("image.ref: required (OCI image to install, pinned by tag or digest)".into());
-    } else if a.image.contains(char::is_whitespace)
-        || !(a.image.contains(':') || a.image.contains("@sha256:"))
-    {
+    } else if !rules::valid_image_chars(&a.image) {
+        e.push(format!(
+            "image.ref {:?}: only letters, digits and / . _ - : @ are allowed",
+            a.image
+        ));
+    } else if !rules::image_has_pin(&a.image) {
         e.push(format!(
             "image.ref {:?}: pin a tag or @sha256: digest",
             a.image
@@ -637,27 +663,27 @@ pub(crate) fn validate_ssh(a: &Answers, e: &mut Vec<String>) {
                 .into(),
         );
     }
-    for k in &a.ssh_authorized_keys {
-        let kind = k.split_whitespace().next().unwrap_or("");
-        if !matches!(
-            kind,
-            "ssh-ed25519"
-                | "ssh-rsa"
-                | "ecdsa-sha2-nistp256"
-                | "ecdsa-sha2-nistp384"
-                | "ecdsa-sha2-nistp521"
-                | "sk-ssh-ed25519@openssh.com"
-        ) || k.split_whitespace().count() < 2
-        {
+    if a.ssh_authorized_keys.len() > rules::MAX_SSH_KEYS {
+        e.push(format!(
+            "user.ssh_authorized_keys: at most {} keys",
+            rules::MAX_SSH_KEYS
+        ));
+    }
+    for (i, k) in a.ssh_authorized_keys.iter().enumerate() {
+        if !rules::valid_ssh_key(k) {
             e.push(format!(
-                "user.ssh_authorized_keys: unrecognised key {kind:?} ..."
+                "user.ssh_authorized_keys[{i}]: expected one OpenSSH public key line \
+                 (supported type, base64 data, no quotes/backslashes/control characters)"
             ));
+        } else if a.ssh_authorized_keys[..i].contains(k) {
+            e.push(format!("user.ssh_authorized_keys[{i}]: duplicate key"));
         }
     }
     if let Some(h) = &a.password_hash {
-        if !h.starts_with('$') {
+        if !rules::valid_password_hash(h) {
             e.push(
-                "user.password_hash: expected a crypt hash starting with $ (e.g. $6$...)".into(),
+                "user.password_hash: expected a crypt hash ($5$, $6$, $y$, $2b$ or $2y$ with salt and hash)"
+                    .into(),
             );
         }
     }
@@ -690,9 +716,14 @@ pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
         }
         _ => {}
     }
-    for d in &a.dns {
+    if a.dns.len() > rules::MAX_DNS {
+        e.push(format!("network.dns: at most {} servers", rules::MAX_DNS));
+    }
+    for (i, d) in a.dns.iter().enumerate() {
         if d.parse::<IpAddr>().is_err() {
             e.push(format!("network.dns {d:?}: not an IP address"));
+        } else if a.dns[..i].contains(d) {
+            e.push(format!("network.dns {d:?}: duplicate server"));
         }
     }
 }
@@ -1246,6 +1277,11 @@ fn kickstart_network(a: &Answers) -> Result<String, String> {
 }
 
 fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
+    // Same rules as every other surface; the checks below are defence in depth.
+    let errors = validate(a);
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
+    }
     if !a.wipe || a.selinux != "enforcing" {
         return Err("Kickstart requires disk.wipe = true and enforcing SELinux".into());
     }
@@ -1283,7 +1319,7 @@ fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
             && unpadded
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'));
-        if !(blob_shape || example && blob == "AAAA...REPLACE-ME") {
+        if !(blob_shape || example && rules::is_placeholder_key(key)) {
             return Err("Kickstart requires an OpenSSH public key with base64 key data".into());
         }
         if key.contains(['"', '\\']) || key.contains("@@") || key.chars().any(char::is_control) {
@@ -1601,6 +1637,7 @@ USAGE:
   oxidation-installer --print-example
   oxidation-installer --answer-file FILE [--dry-run | --validate-only [--json]]
   oxidation-installer --answer-file FILE --safety-check
+  oxidation-installer --answer-file FILE --preflight
   oxidation-installer --answer-file FILE --exec-plan
   oxidation-installer --answer-file FILE --disposable-check
   oxidation-installer --answer-file FILE --disposable-rehearsal
@@ -1713,6 +1750,15 @@ fn run(args: &[String]) -> (String, u8) {
     if has("--exec-plan") {
         return execution_plan(args);
     }
+    if has("--preflight") {
+        return match answer_file_for(args, "--preflight") {
+            Some(path) => preflight::from_file(path),
+            None => (
+                "usage: oxidation-installer --answer-file FILE --preflight".into(),
+                2,
+            ),
+        };
+    }
     if has("--disposable-rehearsal") {
         return disposable_mode(args, true);
     }
@@ -1767,7 +1813,8 @@ fn run(args: &[String]) -> (String, u8) {
         let mut lock = stdin.lock();
         let mut out = std::io::stdout();
         let a = interactive(&mut lock, &mut out);
-        if let Some(path) = opt("--output") {
+        // Never persist an answer file the shared rules reject.
+        if let Some(path) = opt("--output").filter(|_| validate(&a).is_empty()) {
             match std::fs::write(&path, to_answer_file(&a)) {
                 Ok(()) => println!("answer file written to {path}"),
                 Err(e) => return (format!("error: cannot write {path}: {e}"), 1),
@@ -1905,7 +1952,7 @@ mod tests {
         let mut a = answers_from(&parse_answer_file(EXAMPLE).unwrap()).unwrap();
         assert!(render_kickstart(&a, false).is_err());
         a.ssh_authorized_keys[0] = "ssh-ed25519 AAAA primary".into();
-        a.password_hash = Some("$6$secret".into());
+        a.password_hash = Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into());
         a.ssh_authorized_keys.push("ssh-rsa AAAA second".into());
         let rendered = render_kickstart(&a, false).unwrap();
         assert!(rendered.starts_with("# Oxidation OS Anaconda Kickstart template."));
@@ -1924,7 +1971,7 @@ mod tests {
             2
         );
         assert!(!rendered.contains("@@"));
-        assert!(!rendered.contains("$6$secret"));
+        assert!(!rendered.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
         assert!(kickstart(&["--kickstart".into()])
             .0
             .starts_with("# WARNING: EXAMPLE ONLY"));
@@ -1942,7 +1989,7 @@ mod tests {
         a.wipe = false;
         assert!(render_kickstart(&a, true).is_err());
         a.wipe = true;
-        a.password_hash = Some("$6$secret".into());
+        a.password_hash = Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into());
         a.ssh_authorized_keys.clear();
         assert!(render_kickstart(&a, true).is_err());
     }
@@ -2085,13 +2132,16 @@ mod tests {
         let a = Answers {
             disk: "/dev/nvme0n1".into(),
             image: "ghcr.io/x/y@sha256:abc".into(),
-            password_hash: Some("$6$secret".into()),
+            password_hash: Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into()),
             ..Default::default()
         };
         let p = plan(&a);
         assert!(p.contains("/dev/nvme0n1p1"), "{p}");
         assert!(p.contains("bootc install to-disk"), "{p}");
-        assert!(!p.contains("$6$secret"), "hash must be redacted");
+        assert!(
+            !p.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"),
+            "hash must be redacted"
+        );
     }
 
     #[test]
