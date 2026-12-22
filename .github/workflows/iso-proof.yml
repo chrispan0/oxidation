@@ -1,0 +1,216 @@
+name: ISO proof
+
+"on":
+  workflow_dispatch:
+    inputs:
+      install_test:
+        description: Install to a scratch disk and verify the installed guest
+        type: boolean
+        default: true
+      upload_iso:
+        description: Attach the verified ISO to this workflow run
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iso-proof-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  iso-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOOTC_IMAGE_BUILDER_IMAGE: quay.io/centos-bootc/bootc-image-builder@sha256:d4898a27ad6376f2fb813b3600c16813f5765388edbc73e809eb4a61b031932d
+      OX_QEMU_MEMORY: '4096'
+      OX_QEMU_CPUS: '2'
+      OX_SSH_PORT: '2223'
+      OX_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare runner
+        id: runner
+        timeout-minutes: 10
+        run: |
+          mkdir -p "$RUNNER_TEMP/iso-proof-logs"
+          exec > >(tee "$RUNNER_TEMP/iso-proof-logs/runner.log") 2>&1
+          # The build, rootful container store and VM scratch disk all need space.
+          for path in "$GITHUB_WORKSPACE" /var/lib "$RUNNER_TEMP"; do
+            free_kib=$(df -Pk -- "$path" | awk 'NR == 2 { print $4 }')
+            if (( free_kib < 30 * 1024 * 1024 )); then
+              echo "::error::Need at least 30 GiB free on the filesystem for $path (available: $free_kib KiB)"
+              exit 1
+            fi
+            echo "$path: $free_kib KiB free"
+          done
+          sudo apt-get update
+          sudo apt-get install -y podman qemu-system-x86 qemu-utils xorriso ovmf
+          test -r "$OX_OVMF_CODE"
+
+          if [[ -c /dev/kvm ]]; then
+            sudo chmod a+rw /dev/kvm
+          fi
+          # Match the harness's device check and leave launch validation to QEMU.
+          if [[ -w /dev/kvm ]]; then
+            acceleration='KVM selected (/dev/kvm writable)'
+          else
+            acceleration='TCG selected (/dev/kvm unavailable to runner)'
+          fi
+          printf '%s\n' "$acceleration"
+          printf 'acceleration=%s\n' "$acceleration" >> "$GITHUB_OUTPUT"
+
+      # Merge the companion scripts/iso-install-test.sh before dispatching
+      # with install_test enabled.
+      - name: Check install harness dependency
+        if: inputs.install_test
+        run: |
+          if [[ ! -x scripts/iso-install-test.sh ]]; then
+            echo '::error::Merge scripts/iso-install-test.sh before dispatching the install test.'
+            exit 1
+          fi
+
+      - name: Build bootc image with rootful Podman
+        timeout-minutes: 20
+        run: |
+          sudo podman build -t localhost/oxidation:dev -f Containerfile . 2>&1 |
+            tee "$RUNNER_TEMP/iso-proof-logs/image-build.log"
+
+      - name: Render unattended Kickstart
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/iso-proof-private"
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/iso-proof-private/id_ed25519"
+          ssh_public_key=$(cat "$RUNNER_TEMP/iso-proof-private/id_ed25519.pub")
+          cat > "$RUNNER_TEMP/iso-proof-private/install.ks" <<KICKSTART
+          text
+          eula --agreed
+          lang en_US.UTF-8
+          keyboard us
+          timezone UTC --utc
+          network --bootproto=dhcp --device=link --activate --hostname=oxidation-ci
+          rootpw --lock
+          user --name=oxidation --groups=wheel --lock
+          sshkey --username=oxidation "$ssh_public_key"
+          firewall --enabled --service=ssh --service=cockpit
+          selinux --enforcing
+          services --enabled=sshd,firewalld,cockpit.socket
+          ignoredisk --only-use=vda
+          clearpart --all --initlabel --disklabel=gpt --drives=vda
+          bootloader --boot-drive=vda --append="console=tty0 console=ttyS0,115200"
+          part /boot/efi --fstype=efi --size=512 --ondisk=vda
+          part /boot --fstype=ext4 --size=1024 --ondisk=vda
+          part / --fstype=xfs --size=4096 --grow --ondisk=vda
+          poweroff
+          KICKSTART
+
+      - name: Build Anaconda ISO
+        id: build
+        timeout-minutes: 30
+        run: |
+          sudo --preserve-env=BOOTC_IMAGE_BUILDER_IMAGE \
+            scripts/build-iso.sh --kickstart "$RUNNER_TEMP/iso-proof-private/install.ks" \
+            --output-dir "$RUNNER_TEMP/iso-proof-build" localhost/oxidation:dev 2>&1 |
+            tee "$RUNNER_TEMP/iso-proof-logs/iso-build.log"
+
+      - name: Verify SHA-256 and ISO structure
+        id: structural
+        run: |
+          {
+            (cd "$RUNNER_TEMP/iso-proof-build/bootiso" && sha256sum -c install.iso.sha256) &&
+            # iso-boot-test.sh resolves relative paths from the repo root.
+            scripts/iso-boot-test.sh --structural --verify-manifest \
+              "$RUNNER_TEMP/iso-proof-build/bootiso/install.iso"
+          } 2>&1 | tee "$RUNNER_TEMP/iso-proof-logs/structural.log"
+
+      - name: Install and verify the guest
+        id: install
+        if: inputs.install_test
+        timeout-minutes: 55
+        run: |
+          exec > >(tee "$RUNNER_TEMP/iso-proof-logs/install.log") 2>&1
+          rc=0
+          scripts/iso-install-test.sh --verify-manifest \
+            --key "$RUNNER_TEMP/iso-proof-private/id_ed25519" \
+            --target "$RUNNER_TEMP/iso-proof-target.qcow2" \
+            --timeout 2700 --boot-timeout 420 \
+            --log-dir "$RUNNER_TEMP/iso-proof-logs" \
+            "$RUNNER_TEMP/iso-proof-build/bootiso/install.iso" || rc=$?
+          if (( rc == 3 )); then
+            echo 'result=INCONCLUSIVE' >> "$GITHUB_OUTPUT"
+          fi
+          exit "$rc"
+
+      - name: Check ISO boot markers
+        id: boot
+        if: ${{ ! inputs.install_test }}
+        timeout-minutes: 20
+        run: |
+          exec > >(tee "$RUNNER_TEMP/iso-proof-logs/boot.log") 2>&1
+          rc=0
+          scripts/iso-boot-test.sh --check --verify-manifest --timeout 900 \
+            --log "$RUNNER_TEMP/iso-proof-logs/boot-serial.log" \
+            --screendump "$RUNNER_TEMP/iso-proof-logs/boot-screendump.ppm" \
+            "$RUNNER_TEMP/iso-proof-build/bootiso/install.iso" || rc=$?
+          if (( rc == 3 )); then
+            echo 'result=INCONCLUSIVE' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          exit "$rc"
+
+      - name: Summarize ISO evidence
+        if: always()
+        env:
+          ACCELERATION: ${{ steps.runner.outputs.acceleration }}
+          BUILD: ${{ steps.build.outcome }}
+          STRUCTURAL: ${{ steps.structural.outcome }}
+          INSTALL: ${{ steps.install.outcome }}
+          INSTALL_RESULT: ${{ steps.install.outputs.result }}
+          BOOT: ${{ steps.boot.outcome }}
+          BOOT_RESULT: ${{ steps.boot.outputs.result }}
+        run: |
+          {
+            echo '## CI-built ISO proof'
+            printf '\n- ISO build: %s\n' "$BUILD"
+            printf -- '- SHA-256, manifest and ISO structure checks: %s\n' "$STRUCTURAL"
+            printf -- '- QEMU acceleration: %s\n' "${ACCELERATION:-not selected}"
+            if [[ "$BOOT_RESULT" == INCONCLUSIVE ]]; then
+              echo '- ISO boot markers: INCONCLUSIVE (no serial or SSH marker before timeout)'
+            else
+              printf -- '- ISO boot marker check: %s\n' "$BOOT"
+            fi
+            if [[ "$INSTALL_RESULT" == INCONCLUSIVE ]]; then
+              echo '- Install check: INCONCLUSIVE (installer had not powered off before timeout)'
+            else
+              printf -- '- Install and installed-guest check: %s\n' "$INSTALL"
+            fi
+            echo '- The build manifest records boot_tested=no. Runtime evidence is in the logs.'
+            echo '- No GHCR publish. Secure Boot and live GUI remain unproven.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload ISO proof evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iso-proof-evidence
+          path: |
+            ${{ runner.temp }}/iso-proof-logs/
+            ${{ runner.temp }}/iso-proof-build/bootiso/manifest.txt
+            ${{ runner.temp }}/iso-proof-build/bootiso/install.iso.sha256
+
+      - name: Upload verified ISO
+        if: ${{ always() && inputs.upload_iso && steps.structural.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-iso
+          path: ${{ runner.temp }}/iso-proof-build/bootiso/install.iso
+          compression-level: 0
+          if-no-files-found: error
