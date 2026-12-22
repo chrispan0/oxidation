@@ -818,10 +818,11 @@ fn doctor_json(checks: &[Check], facts: &DoctorFacts) -> String {
         .iter()
         .map(|c| {
             format!(
-                "{{\"check\":\"{}\",\"level\":\"{}\",\"detail\":\"{}\"}}",
+                "{{\"check\":\"{}\",\"level\":\"{}\",\"detail\":\"{}\",\"hint\":{}}}",
                 c.name,
                 c.level.tag(),
-                json_escape(&c.detail)
+                json_escape(&c.detail),
+                opt_json_str(hint_for(c.name, c.level))
             )
         })
         .collect();
@@ -838,7 +839,7 @@ fn doctor_json(checks: &[Check], facts: &DoctorFacts) -> String {
         None => ("null".into(), "null".into(), "null".into()),
     };
     format!(
-        "{{\"fails\":{},\"warns\":{},\"passes\":{},\"unknowns\":{},\"facts\":{{\"os_id\":{},\"selinux_mode\":{},\"failed_units\":{},\"bootc_present\":{},\"root_disk_free_bytes\":{free},\"root_disk_total_bytes\":{total},\"root_disk_used_percent\":{percent}}},\"checks\":[{}]}}",
+        "{{\"schema_version\":{DOCTOR_SCHEMA_VERSION},\"fails\":{},\"warns\":{},\"passes\":{},\"unknowns\":{},\"facts\":{{\"os_id\":{},\"selinux_mode\":{},\"failed_units\":{},\"bootc_present\":{},\"root_disk_free_bytes\":{free},\"root_disk_total_bytes\":{total},\"root_disk_used_percent\":{percent}}},\"checks\":[{}]}}",
         count(Level::Fail),
         count(Level::Warn),
         count(Level::Pass),
@@ -851,25 +852,78 @@ fn doctor_json(checks: &[Check], facts: &DoctorFacts) -> String {
     )
 }
 
-fn doctor(json: bool) -> (String, u8) {
-    let checks = doctor_checks();
-    let fails = checks.iter().filter(|c| c.level == Level::Fail).count();
-    let warns = checks.iter().filter(|c| c.level == Level::Warn).count();
-    if json {
-        return (
-            doctor_json(&checks, &collect_doctor_facts()),
-            u8::from(fails > 0),
-        );
+/// JSON contract version for `doctor --json`. Bump only on a breaking
+/// change (field removed/renamed/retyped); adding fields is not breaking.
+pub(crate) const DOCTOR_SCHEMA_VERSION: u32 = 2;
+
+/// Remediation text per check name. Advice only: oxctl never runs these.
+/// Every name `doctor_checks` can emit must appear here (tested).
+const HINTS: &[(&str, &str)] = &[
+    ("os-release", "Expected ID=oxidation in /etc/os-release; on a non-Oxidation host this is informational."),
+    ("immutable /usr", "Image-mode hosts mount /usr read-only. If it is read-write, check for a manual remount or a non-image install."),
+    ("bootc", "Run `bootc status` for details; on a bootc host a failure usually means the deployment or its registry config is broken. Without bootc, atomic update/rollback is unavailable."),
+    ("ostree-booted", "Not booted from an OSTree deployment: update and rollback are unavailable. Informational on dev hosts and containers."),
+    ("selinux", "Check `getenforce`; to enforce now run `sudo setenforce 1` and set SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."),
+    ("secure-boot", "Check `mokutil --sb-state`; enable Secure Boot in firmware setup. Unknown is normal on non-UEFI hosts and VMs."),
+    ("tpm", "No TPM device node found; enable the TPM/fTPM in firmware, or ignore on hosts without one."),
+    ("failed-units", "Run `systemctl --failed`, then `journalctl -u <unit> -b` for the cause; after fixing, `sudo systemctl reset-failed`."),
+    ("sshd", "If remote access is expected: `sudo systemctl enable --now sshd`. Ignore on hosts that should not accept SSH."),
+    ("firewalld", "If a firewall is expected: `sudo systemctl enable --now firewalld`."),
+    ("root-disk", "Find what is using space with `du -xh / --max-depth=1`; `sudo journalctl --vacuum-size=200M` frees journal space."),
+    ("dns", "Add a nameserver to /etc/resolv.conf or check your resolver service (`resolvectl status`)."),
+    ("default-route", "Check link and addressing with `ip -4 route` and `ip addr`; verify DHCP or static gateway configuration."),
+    ("time-sync", "Check `timedatectl status`; enable time sync with `sudo timedatectl set-ntp true` (needs chronyd or timesyncd)."),
+    ("var-disk", "Find what is using space with `du -xh /var --max-depth=2`; `sudo journalctl --vacuum-size=200M` frees journal space."),
+    ("memory-available", "Find memory users with `ps aux --sort=-%mem | head`; consider restarting leaking services or adding RAM."),
+    ("swap-usage", "High swap use means memory pressure; check `free -h` and `ps aux --sort=-%mem | head`."),
+    ("load-per-cpu", "Find busy processes with `top` or `ps aux --sort=-%cpu | head`; sustained load above CPU count needs investigation."),
+    ("pending-reboot", "Reboot to finish applying the staged update or reboot-required change; `oxctl rollback-list` shows the fallback."),
+];
+
+/// Remediation hint for a non-passing check; `None` for PASS or an
+/// unknown check name (never invent advice).
+pub(crate) fn hint_for(name: &str, level: Level) -> Option<&'static str> {
+    if level == Level::Pass {
+        return None;
     }
+    HINTS.iter().find(|(n, _)| *n == name).map(|(_, h)| *h)
+}
+
+/// Exit code: 1 on any FAIL; with `strict`, WARN also fails. UNKNOWN
+/// never fails (an absent probe is not evidence of a fault).
+fn doctor_exit_code(checks: &[Check], strict: bool) -> u8 {
+    u8::from(
+        checks
+            .iter()
+            .any(|c| c.level == Level::Fail || (strict && c.level == Level::Warn)),
+    )
+}
+
+fn doctor_text(checks: &[Check]) -> String {
+    let count = |level: Level| checks.iter().filter(|c| c.level == level).count();
     let mut out = String::from("oxctl doctor\n");
-    for c in &checks {
+    for c in checks {
         out += &format!("[{}] {:<14} {}\n", c.level.tag(), c.name, c.detail);
+        if let Some(h) = hint_for(c.name, c.level) {
+            out += &format!("       hint: {h}\n");
+        }
     }
     out += &format!(
-        "summary: {fails} fail, {warns} warn, {} pass",
-        checks.iter().filter(|c| c.level == Level::Pass).count()
+        "summary: {} fail, {} warn, {} pass",
+        count(Level::Fail),
+        count(Level::Warn),
+        count(Level::Pass)
     );
-    (out, u8::from(fails > 0))
+    out
+}
+
+fn doctor(json: bool, strict: bool) -> (String, u8) {
+    let checks = doctor_checks();
+    let code = doctor_exit_code(&checks, strict);
+    if json {
+        return (doctor_json(&checks, &collect_doctor_facts()), code);
+    }
+    (doctor_text(&checks), code)
 }
 
 // ------------------------------------------------- update / rollback
@@ -1252,7 +1306,7 @@ fn run(args: &[String]) -> (String, u8) {
         .collect();
     match args.first().map(String::as_str) {
         Some("status") => status(json),
-        Some("doctor") => doctor(json),
+        Some("doctor") => doctor(json, false),
         Some("update-check") => update_check(),
         Some("update") => {
             if apply {
@@ -1588,7 +1642,7 @@ mod tests {
         };
         assert_eq!(
             doctor_json(&checks, &facts),
-            r#"{"fails":0,"warns":0,"passes":1,"unknowns":1,"facts":{"os_id":"oxidation","selinux_mode":"enforcing","failed_units":0,"bootc_present":true,"root_disk_free_bytes":614400,"root_disk_total_bytes":1024000,"root_disk_used_percent":40},"checks":[{"check":"os-release","level":"PASS","detail":"ID=oxidation"},{"check":"selinux","level":"????","detail":"none"}]}"#
+            r#"{"schema_version":2,"fails":0,"warns":0,"passes":1,"unknowns":1,"facts":{"os_id":"oxidation","selinux_mode":"enforcing","failed_units":0,"bootc_present":true,"root_disk_free_bytes":614400,"root_disk_total_bytes":1024000,"root_disk_used_percent":40},"checks":[{"check":"os-release","level":"PASS","detail":"ID=oxidation","hint":null},{"check":"selinux","level":"????","detail":"none","hint":"Check `getenforce`; to enforce now run `sudo setenforce 1` and set SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."}]}"#
         );
         let unknown = DoctorFacts {
             os_id: None,
@@ -1601,13 +1655,120 @@ mod tests {
         assert!(out.contains(r#""os_id":null,"selinux_mode":null,"failed_units":null,"bootc_present":false,"root_disk_free_bytes":null"#), "{out}");
     }
 
+    fn chk(name: &'static str, level: Level) -> Check {
+        Check {
+            name,
+            level,
+            detail: "d".into(),
+        }
+    }
+
+    #[test]
+    fn every_emitted_check_name_has_a_hint() {
+        // Names come from the live probe list, so a newly added check
+        // without a HINTS entry fails here.
+        for c in doctor_checks() {
+            assert!(
+                HINTS.iter().any(|(n, _)| *n == c.name),
+                "no remediation hint for check {:?}",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn hints_are_unique_nonempty_single_line() {
+        for (i, (name, hint)) in HINTS.iter().enumerate() {
+            assert!(!hint.trim().is_empty() && !hint.contains('\n'), "{name}");
+            assert!(HINTS[i + 1..].iter().all(|(n, _)| n != name), "dup {name}");
+        }
+    }
+
+    #[test]
+    fn hint_only_for_non_pass_known_checks() {
+        assert_eq!(hint_for("failed-units", Level::Pass), None);
+        assert_eq!(hint_for("no-such-check", Level::Fail), None);
+        for level in [Level::Warn, Level::Fail, Level::Unknown] {
+            assert!(hint_for("failed-units", level)
+                .unwrap()
+                .contains("systemctl --failed"));
+        }
+    }
+
+    #[test]
+    fn exit_code_fail_always_warn_only_when_strict() {
+        let pass = [chk("a", Level::Pass), chk("b", Level::Unknown)];
+        let warn = [chk("a", Level::Pass), chk("b", Level::Warn)];
+        let fail = [chk("a", Level::Warn), chk("b", Level::Fail)];
+        assert_eq!(doctor_exit_code(&pass, false), 0);
+        assert_eq!(doctor_exit_code(&pass, true), 0, "UNKNOWN never fails");
+        assert_eq!(doctor_exit_code(&warn, false), 0);
+        assert_eq!(doctor_exit_code(&warn, true), 1);
+        assert_eq!(doctor_exit_code(&fail, false), 1);
+        assert_eq!(doctor_exit_code(&[], true), 0);
+    }
+
+    #[test]
+    fn doctor_text_shows_hints_under_problems_only() {
+        let checks = [
+            chk("dns", Level::Pass),
+            chk("tpm", Level::Warn),
+            chk("failed-units", Level::Fail),
+            chk("mystery", Level::Fail),
+        ];
+        let out = doctor_text(&checks);
+        assert_eq!(out.matches("hint:").count(), 2, "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        let tpm = lines
+            .iter()
+            .position(|l| l.starts_with("[WARN] tpm"))
+            .unwrap();
+        assert!(
+            lines[tpm + 1].trim_start().starts_with("hint: No TPM"),
+            "{out}"
+        );
+        assert!(lines
+            .last()
+            .unwrap()
+            .starts_with("summary: 2 fail, 1 warn, 1 pass"));
+    }
+
+    #[test]
+    fn doctor_json_hint_is_string_or_null_and_escaped() {
+        let facts = DoctorFacts {
+            os_id: None,
+            selinux_mode: None,
+            failed_units: None,
+            bootc_present: false,
+            root_disk: None,
+        };
+        let out = doctor_json(&[chk("dns", Level::Pass), chk("tpm", Level::Warn)], &facts);
+        assert!(out.starts_with(r#"{"schema_version":2,"#), "{out}");
+        assert!(
+            out.contains(r#""check":"dns","level":"PASS","detail":"d","hint":null"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#""check":"tpm","level":"WARN","detail":"d","hint":"No TPM"#),
+            "{out}"
+        );
+        // Unknown check name: null, not invented advice.
+        let out = doctor_json(&[chk("mystery", Level::Fail)], &facts);
+        assert!(out.contains(r#""hint":null"#), "{out}");
+    }
+
+    #[test]
+    fn doctor_schema_version_is_pinned() {
+        assert_eq!(DOCTOR_SCHEMA_VERSION, 2);
+    }
+
     #[test]
     fn status_and_doctor_run_on_this_host() {
         // Smoke: real probes must not panic and must produce output.
         let (out, code) = status(false);
         assert_eq!(code, 0);
         assert!(out.contains("host="), "{out}");
-        let (out, _) = doctor(true);
-        assert!(out.starts_with("{\"fails\":"), "{out}");
+        let (out, _) = doctor(true, false);
+        assert!(out.starts_with("{\"schema_version\":2,\"fails\":"), "{out}");
     }
 }
