@@ -28,6 +28,8 @@ exist yet and that is documented, not a bug:
   is blocked).
 - [docs/beta-readiness.md](docs/beta-readiness.md) — the production-phase
   checklist and the current blockers, in one place.
+- [docs/beta-runbook.md](docs/beta-runbook.md) — how the open gates will
+  be worked through, and what evidence each one needs.
 - [docs/faq.md](docs/faq.md) — including what "Rust-first" does and does
   not mean.
 - [docs/roadmap.md](docs/roadmap.md) — goals and gates; roadmap items are

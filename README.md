@@ -89,7 +89,9 @@ See [docs/build.md](docs/build.md) and
 - [Roadmap issues](docs/roadmap-issues.md) — prioritised, issue-ready work
   with acceptance criteria
 - [Beta readiness](docs/beta-readiness.md) — production-phase checklist
-  and current blockers · [Support](SUPPORT.md) — where questions go
+  and current blockers · [Beta runbook](docs/beta-runbook.md) ·
+  [Reproducibility](docs/reproducibility.md) ·
+  [Support](SUPPORT.md) — where questions go
 - [Teaser copy](docs/marketing/teaser-copy.md) ·
   [Asset checklist](docs/marketing/asset-checklist.md) ·
   [Launch gates](docs/marketing/launch-gates.md) — advertising prep,
