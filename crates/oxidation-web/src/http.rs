@@ -7,9 +7,9 @@ use crate::throttle::{AuthThrottle, Failure, LOCKOUT_SECS};
 use crate::{json_escape, status_json, ui, Interface, Mount};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -555,10 +555,73 @@ fn write_response(
     timeout: Duration,
     hsts: bool,
 ) {
-    if stream.set_write_timeout(Some(timeout)).is_err() {
-        return;
+    let mut bytes = Vec::with_capacity(response.body.len() + 1024);
+    if write_message(&mut bytes, &response, head_only, hsts).is_ok() {
+        // Broken pipes, resets and slow readers all end here: the
+        // connection is closed either way and there is nobody to tell.
+        let _ = write_by_deadline(&mut stream, &bytes, Instant::now() + timeout);
     }
-    let _ = write_message(&mut stream, &response, head_only, hsts);
+}
+
+/// Write all of `bytes` before `deadline`. A per-call write timeout
+/// alone lets a reader that drains a few bytes per interval hold a
+/// worker (and a connection slot) indefinitely.
+fn write_by_deadline(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Standard base64 (RFC 4648, padded), for CSP hash sources.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// CSP sent on every response. The two inline scripts (dashboard and
+/// login page) are compile-time constants pinned by SHA-256, so script
+/// execution needs no 'unsafe-inline' and injected markup cannot run
+/// script. Inline styles stay allowed (style attributes and <style>).
+fn content_security_policy() -> &'static str {
+    static CSP: OnceLock<String> = OnceLock::new();
+    CSP.get_or_init(|| {
+        let hash = |script: &str| format!("'sha256-{}'", base64(&auth::sha256(script.as_bytes())));
+        format!(
+            "default-src 'self'; style-src 'unsafe-inline'; script-src {} {}; \
+             base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            hash(ui::SCRIPT),
+            hash(auth::LOGIN_SCRIPT)
+        )
+    })
 }
 
 fn write_message(
@@ -593,10 +656,13 @@ fn write_message(
          X-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\n\
          Cross-Origin-Resource-Policy: same-origin\r\n\
          Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n\
-         Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; \
-         script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\
+         Content-Security-Policy: {}\r\n\
          {hsts}{allow}{challenge}{retry}{cookie}Connection: close\r\n\r\n",
-        response.code, response.reason(), response.content_type, response.body.len()
+        response.code,
+        response.reason(),
+        response.content_type,
+        response.body.len(),
+        content_security_policy(),
     );
     writer.write_all(head.as_bytes())?;
     if !head_only {
@@ -708,6 +774,36 @@ fn csrf_check(headers: &[(String, String)], kind: CredentialKind) -> Result<(), 
     }
 }
 
+/// DNS-rebinding guard for the unauthenticated loopback mode: a hostile
+/// page can point its own name at 127.0.0.1 and then read responses as
+/// same-origin, but it cannot make a browser send a loopback Host. A
+/// request with no Host at all is not from a browser and is allowed.
+fn loopback_host(headers: &[(String, String)]) -> bool {
+    match header_values(headers, "host").as_slice() {
+        [] => true,
+        [host] => host_is_loopback(host),
+        _ => false,
+    }
+}
+
+fn host_is_loopback(host: &str) -> bool {
+    let port_ok = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        let tail_ok = tail.is_empty() || tail.strip_prefix(':').is_some_and(port_ok);
+        return tail_ok && addr.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port_ok(port) => name,
+        Some(_) => return false,
+        None => host,
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn mutations_json(config: &ServeConfig) -> String {
     let mutations = &config.mutations;
     let effective = mutations.enabled && config.token.is_some() && mutations.validate(true).is_ok();
@@ -763,12 +859,15 @@ fn handle_mutation(
 ) -> Response {
     let mutations = &config.mutations;
     let unit_ref = unit.as_deref();
+    let peer = head.peer;
     let deny = |code: u16, error: &str| {
-        let _ = mutations.audit("denied", action, unit_ref, true, "denied", error);
+        let _ = mutations.audit("denied", peer, action, unit_ref, "denied", error);
         Response::error(code, error)
     };
     if let Err(error) = mutations.validate(config.token.is_some()) {
-        return deny(503, &error);
+        // The detail can name filesystem paths: audit it, do not echo it.
+        let _ = mutations.audit("denied", peer, action, unit_ref, "denied", &error);
+        return Response::error(503, "mutation configuration is invalid; see the server log");
     }
     if !mutations.enabled {
         return deny(
@@ -805,9 +904,9 @@ fn handle_mutation(
     };
     if request.dry_run {
         if let Err(error) =
-            mutations.audit("preview", action, unit_ref, true, "dry-run", "no execution")
+            mutations.audit("preview", peer, action, unit_ref, "dry-run", "no execution")
         {
-            return Response::error(503, &format!("audit log unavailable: {error}"));
+            return audit_unavailable(&error, "audit log unavailable; see the server log");
         }
         return mutation_response(200, action, unit_ref, true, false, "");
     }
@@ -824,10 +923,10 @@ fn handle_mutation(
         Ok(permit) => permit,
         Err((code, error)) => return deny(code, &error),
     };
-    if let Err(error) = mutations.audit("intent", action, unit_ref, false, "executing", "") {
-        return Response::error(
-            503,
-            &format!("audit log unavailable; refusing to execute: {error}"),
+    if let Err(error) = mutations.audit("intent", peer, action, unit_ref, "executing", "") {
+        return audit_unavailable(
+            &error,
+            "audit log unavailable; refusing to execute (see the server log)",
         );
     }
     let executor: Arc<dyn Executor> = config
@@ -841,8 +940,9 @@ fn handle_mutation(
     };
     match result {
         Ok(output) => {
-            if let Err(error) = mutations.audit("outcome", action, unit_ref, false, "ok", &output) {
+            if let Err(error) = mutations.audit("outcome", peer, action, unit_ref, "ok", &output) {
                 mutations.poison();
+                crate::stderr_line(&format!("oxidation-web: audit write failed: {error}"));
                 return mutation_response(
                     503,
                     action,
@@ -851,9 +951,10 @@ fn handle_mutation(
                     true,
                     &format!(
                         r#","error":{}"#,
-                        quote(&format!(
-                            "executed but audit outcome could not be recorded ({error}); mutations suspended until restart"
-                        ))
+                        quote(
+                            "executed but the audit outcome could not be recorded; \
+                             mutations suspended until restart (see the server log)"
+                        )
                     ),
                 );
             }
@@ -879,9 +980,10 @@ fn handle_mutation(
                 "failed"
             };
             if let Err(audit_error) =
-                mutations.audit("outcome", action, unit_ref, false, outcome, &error)
+                mutations.audit("outcome", peer, action, unit_ref, outcome, &error)
             {
                 mutations.poison();
+                crate::stderr_line(&format!("oxidation-web: audit write failed: {audit_error}"));
                 return mutation_response(
                     503,
                     action,
@@ -890,9 +992,10 @@ fn handle_mutation(
                     true,
                     &format!(
                         r#","outcome":"unknown","error":{}"#,
-                        quote(&format!(
-                            "execution outcome could not be audit-logged ({audit_error}); mutations suspended until restart"
-                        ))
+                        quote(
+                            "execution outcome could not be audit-logged; \
+                             mutations suspended until restart (see the server log)"
+                        )
                     ),
                 );
             }
@@ -908,6 +1011,13 @@ fn handle_mutation(
     }
 }
 
+/// Audit-write failure: the detail names the audit file's path, so it
+/// goes to the server log and the client gets `client` only.
+fn audit_unavailable(error: &str, client: &str) -> Response {
+    crate::stderr_line(&format!("oxidation-web: audit write failed: {error}"));
+    Response::error(503, client)
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -919,12 +1029,14 @@ fn now_unix() -> u64 {
 /// label, never request data; the lockout trip is logged exactly once.
 fn note_bearer_failure(config: &ServeConfig, peer: IpAddr, now_unix: u64, via: &str) {
     match config.throttle.record_failure(peer, now_unix) {
-        Failure::LockedNow => config.mutations.audit_auth(
+        Failure::LockedNow => config.mutations.audit_auth_failure(
+            now_unix,
             "lockout",
             Some(peer),
             &format!("locked for {LOCKOUT_SECS}s after repeated failed bearer attempts ({via})"),
         ),
-        Failure::Counted => config.mutations.audit_auth(
+        Failure::Counted => config.mutations.audit_auth_failure(
+            now_unix,
             "bearer-fail",
             Some(peer),
             &format!("invalid bearer credential ({via})"),
@@ -951,6 +1063,16 @@ fn dispatch_at(
         None
     };
     let Some(token) = &config.token else {
+        if !config.allow_unauthenticated_nonloopback && !loopback_host(&head.headers) {
+            return (
+                Response::error(
+                    403,
+                    "without a token only loopback Host names (localhost, 127.0.0.1, [::1]) \
+                     are served; configure a token to use another name",
+                ),
+                false,
+            );
+        }
         // No token: mutations can never run. Report the disabled
         // state honestly instead of falling through to a bare 405.
         if let Some(route) = mutation {
@@ -959,6 +1081,7 @@ fn dispatch_at(
                     Ok((action, unit)) => {
                         config.mutations.audit_preauth_denied(
                             now_unix,
+                            head.peer,
                             action,
                             unit.as_deref(),
                             "no auth token configured",
@@ -971,6 +1094,7 @@ fn dispatch_at(
                     Err((action, response)) => {
                         config.mutations.audit_preauth_denied(
                             now_unix,
+                            head.peer,
                             action,
                             None,
                             "invalid service unit",
@@ -1053,9 +1177,13 @@ fn dispatch_at(
                 Ok((action, unit)) => (*action, unit.as_deref()),
                 Err((action, _)) => (*action, None),
             };
-            config
-                .mutations
-                .audit_preauth_denied(now_unix, action, unit, "unauthenticated");
+            config.mutations.audit_preauth_denied(
+                now_unix,
+                head.peer,
+                action,
+                unit,
+                "unauthenticated",
+            );
         }
         let browser = head.method == "GET" && matches!(path, "/" | "/index.html");
         return (unauthorized(browser), true);
@@ -1093,9 +1221,9 @@ fn dispatch_at(
                 Err((action, response)) => {
                     let _ = config.mutations.audit(
                         "denied",
+                        head.peer,
                         action,
                         None,
-                        true,
                         "denied",
                         "invalid service unit",
                     );
@@ -1180,6 +1308,12 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
         eprintln!(
             "WARNING: oxidation-web is listening on non-loopback address {bound} with NO AUTHENTICATION (explicitly allowed)."
         );
+    } else if !bound.ip().is_loopback() {
+        eprintln!(
+            "WARNING: oxidation-web serves plain HTTP on non-loopback address {bound}: the token \
+             and session cookies cross the network in cleartext unless a TLS proxy or tunnel \
+             is the only path to it (docs/web-ui-auth-tls.md)."
+        );
     }
     let auth_state = if config.token.is_some() {
         "token auth required"
@@ -1226,10 +1360,17 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
                     let _connection = connection;
                     handle(stream, &probes, &config);
                 }) {
-                    eprintln!("oxidation-web: connection worker failed: {error}");
+                    crate::stderr_line(&format!(
+                        "oxidation-web: connection worker failed: {error}"
+                    ));
                 }
             }
-            Err(e) => eprintln!("oxidation-web: accept failed: {e}"),
+            Err(e) => {
+                crate::stderr_line(&format!("oxidation-web: accept failed: {e}"));
+                // EMFILE/ENFILE persist until something closes: back off
+                // instead of spinning the accept loop at full CPU.
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
     Ok(())
@@ -2366,7 +2507,7 @@ mod tests {
         assert_eq!(lines.len(), 21);
         let last = lines.last().unwrap();
         assert!(
-            last.contains("+181 similar denials suppressed"),
+            last.contains("+181 pre-auth audit records suppressed"),
             "200 sent + 1 in-window - 20 written = 181: {last}"
         );
         // The suppressed count is reported once, not repeated.
@@ -2566,5 +2707,245 @@ mod tests {
         let wire = String::from_utf8(wire).unwrap();
         assert!(wire.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
         assert!(wire.contains("WWW-Authenticate: Bearer\r\n"));
+    }
+
+    #[test]
+    fn no_token_mode_refuses_non_loopback_host_names() {
+        let probes = Fake::default();
+        let config = ServeConfig::default();
+        let get = |host: &[(&str, &str)], config: &ServeConfig| {
+            dispatch_at(&head("GET", "/api/logs", host), &probes, config, 1)
+                .0
+                .code
+        };
+        // Regression: any Host was served, so a DNS-rebinding page
+        // could read the journal from the unauthenticated dashboard.
+        for evil in [
+            "evil.example",
+            "evil.example:9091",
+            "127.0.0.1.evil.example",
+            "localhost.evil.example:9091",
+            "10.0.0.5:9091",
+            "[2001:db8::1]:9091",
+            "[::1]x",
+            "127.0.0.1:",
+            "",
+        ] {
+            assert_eq!(get(&[("Host", evil)], &config), 403, "{evil:?}");
+        }
+        assert_eq!(
+            get(
+                &[("Host", "127.0.0.1:9091"), ("Host", "127.0.0.1:9091")],
+                &config
+            ),
+            403,
+            "duplicate Host is ambiguous"
+        );
+        for good in [
+            "127.0.0.1:9091",
+            "127.0.0.1",
+            "127.1.2.3:80",
+            "localhost",
+            "LOCALHOST:19091",
+            "[::1]",
+            "[::1]:9091",
+        ] {
+            assert_eq!(get(&[("Host", good)], &config), 200, "{good:?}");
+        }
+        // No Host at all is not a browser (HTTP/1.0 tooling).
+        assert_eq!(get(&[], &config), 200);
+        // An authenticating proxy that is the sole client may forward
+        // the public name; token mode never needed the guard.
+        let proxied = ServeConfig {
+            allow_unauthenticated_nonloopback: true,
+            ..ServeConfig::default()
+        };
+        assert_eq!(get(&[("Host", "dash.example")], &proxied), 200);
+        let token_mode = ServeConfig {
+            token: Some(Token::new(TOKEN).unwrap()),
+            ..ServeConfig::default()
+        };
+        let bearer = format!("Bearer {TOKEN}");
+        assert_eq!(
+            get(
+                &[("Host", "dash.example"), ("Authorization", &bearer)],
+                &token_mode
+            ),
+            200
+        );
+    }
+
+    fn inline_scripts(html: &str) -> Vec<&str> {
+        html.split("<script>")
+            .skip(1)
+            .map(|rest| rest.split_once("</script>").unwrap().0)
+            .collect()
+    }
+
+    #[test]
+    fn csp_pins_every_inline_script_by_hash_without_unsafe_inline() {
+        let csp = content_security_policy();
+        let script_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("script-src "))
+            .unwrap();
+        // Regression: script-src used to be 'unsafe-inline'.
+        assert!(!script_src.contains("unsafe-inline"), "{script_src}");
+        let probes = Fake::default();
+        let pages = [
+            route("GET", "/", &probes).body,
+            auth::login_page(),
+            crate::render_index(&Status::default()),
+        ];
+        for page in &pages {
+            let scripts = inline_scripts(page);
+            assert_eq!(scripts.len(), 1, "one inline script per page");
+            for script in scripts {
+                let hash = format!("'sha256-{}'", base64(&auth::sha256(script.as_bytes())));
+                assert!(script_src.contains(&hash), "{hash} not in {script_src}");
+            }
+        }
+        // No inline event handlers or javascript: URLs, which hashes
+        // would not cover.
+        for page in &pages {
+            let lower = page.to_ascii_lowercase();
+            assert!(!lower.contains("javascript:"));
+            for handler in [
+                " onclick=",
+                " onload=",
+                " onsubmit=",
+                " onerror=",
+                " oninput=",
+            ] {
+                assert!(!lower.contains(handler), "{handler}");
+            }
+        }
+        let mut wire = Vec::new();
+        write_message(&mut wire, &unauthorized(true), false, false).unwrap();
+        assert!(String::from_utf8(wire)
+            .unwrap()
+            .contains(&format!("Content-Security-Policy: {csp}\r\n")));
+    }
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(input.as_bytes()), expected);
+        }
+        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
+    }
+
+    #[test]
+    fn slow_reader_cannot_hold_a_worker_past_the_write_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The client drains 4 KiB every 20 ms: each individual write
+        // makes progress, so only a whole-response deadline stops it.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::SeqCst) && client.read(&mut buf).is_ok_and(|n| n > 0) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let payload = vec![b'x'; 64 * 1024 * 1024];
+        let start = Instant::now();
+        let result = write_by_deadline(&mut server, &payload, start + Duration::from_millis(300));
+        let elapsed = start.elapsed();
+        done.store(true, Ordering::SeqCst);
+        assert!(result.is_err(), "64 MiB cannot drain at ~200 KiB/s");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        drop(server);
+        reader.join().unwrap();
+
+        // A prompt reader gets every byte; a past deadline writes none.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            got
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        let past = Instant::now();
+        std::thread::sleep(Duration::from_millis(1));
+        assert_eq!(
+            write_by_deadline(&mut server, b"late", past)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        write_by_deadline(&mut server, b"hello", Instant::now() + SOCKET_TIMEOUT).unwrap();
+        drop(server);
+        assert_eq!(reader.join().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn audit_failures_do_not_leak_filesystem_paths_to_clients() {
+        let probes = Fake::default();
+        let executor = Arc::new(FakeExecutor::default());
+        // Validates (absent file is fine) but cannot be opened.
+        let mut config = mutation_config(executor.clone());
+        let secret_dir = "/nonexistent-oxweb-secret-dir";
+        config.mutations.audit_path = Some(format!("{secret_dir}/audit.log").into());
+        for body in [
+            r#"{"dry_run":true}"#,
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+        ] {
+            let (response, _) = dispatch(&mutation_head(body, &[]), &probes, &config);
+            assert_eq!(response.code, 503, "{body}");
+            assert!(response.body.contains("audit log unavailable"));
+            assert!(!response.body.contains(secret_dir), "{}", response.body);
+        }
+        assert!(
+            executor.calls.lock().unwrap().is_empty(),
+            "no audit, no execute"
+        );
+        // An invalid config (here: a symlinked audit path) is refused
+        // the same way, without echoing the path.
+        let dir = std::env::temp_dir().join(format!("oxweb-leak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("audit-link.log");
+        std::os::unix::fs::symlink("/dev/null", &link).ok();
+        config.mutations.audit_path = Some(link.clone());
+        let (response, _) = dispatch(&mutation_head("", &[]), &probes, &config);
+        assert_eq!(response.code, 503);
+        assert!(response.body.contains("configuration is invalid"));
+        assert!(!response.body.contains(&dir.display().to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mutation_audit_records_carry_the_tcp_peer() {
+        let probes = Fake::default();
+        let (dir, audit) = audit_tmp("peer");
+        let mut config = mutation_config(Arc::new(FakeExecutor::default()));
+        config.mutations.audit_path = Some(audit.clone());
+        let mut request = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[("X-Forwarded-For", "203.0.113.99")],
+        );
+        request.peer = Some("192.0.2.77".parse().unwrap());
+        assert_eq!(dispatch(&request, &probes, &config).0.code, 200);
+        let lines = audit_lines(&audit);
+        assert!(lines.len() >= 2);
+        for line in &lines {
+            assert!(line.contains(r#""peer":"192.0.2.77""#), "{line}");
+            assert!(!line.contains("203.0.113.99"), "forwarded header ignored");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

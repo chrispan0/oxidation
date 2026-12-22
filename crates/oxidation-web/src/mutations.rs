@@ -523,108 +523,153 @@ impl MutationConfig {
 
     /// Write one audit record (JSON line) to stderr and, when
     /// configured, the audit file. Never contains credentials or
-    /// request headers. Callers must treat an error before execution
-    /// as a refusal to execute.
+    /// request headers. `peer` is the TCP peer (never a forwarded
+    /// header). `dry_run` is true unless the record is an execute's
+    /// intent/outcome, i.e. it states whether anything ran. Callers
+    /// must treat an error before execution as a refusal to execute.
     pub fn audit(
         &self,
         event: &str,
+        peer: Option<IpAddr>,
         action: Action,
         unit: Option<&str>,
-        dry_run: bool,
         outcome: &str,
         detail: &str,
     ) -> Result<(), String> {
-        let sequence = self.gate.sequence.fetch_add(1, Ordering::SeqCst) + 1;
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let (sequence, ts) = self.stamp();
         let detail: String = detail.chars().take(500).collect();
+        let dry_run = !matches!(event, "intent" | "outcome");
         let line = format!(
-            "{{\"ts_unix\":{ts},\"seq\":{sequence},\"event\":\"{}\",\"action\":\"{}\",\
+            "{{\"ts_unix\":{ts},\"seq\":{sequence},\"event\":\"{}\",\"peer\":{},\"action\":\"{}\",\
              \"unit\":{},\"dry_run\":{dry_run},\"outcome\":\"{}\",\"detail\":\"{}\"}}",
             json_escape(event),
+            peer_json(peer),
             action.label(),
             unit.map_or_else(|| "null".into(), |u| format!("\"{}\"", json_escape(u))),
             json_escape(outcome),
             json_escape(&detail),
         );
-        eprintln!("oxidation-web audit {line}");
-        if let Some(path) = &self.audit_path {
-            append_audit(path, &line)?;
-        }
-        Ok(())
+        let logged = crate::stderr_line(&format!("oxidation-web audit {line}"));
+        self.persist(&line, logged)
     }
 
-    /// Audit a mutation denied before any credential was verified.
-    /// Unauthenticated clients can send these without limit, so
-    /// records are capped globally (PREAUTH_AUDIT_MAX per
-    /// PREAUTH_AUDIT_WINDOW_SECS, time injected via `now_unix`); the
-    /// first record of the next window states how many were dropped.
-    /// Never use this for authenticated denials or intent/outcome
-    /// records: those gate execution and are never capped.
-    pub fn audit_preauth_denied(
-        &self,
-        now_unix: u64,
-        action: Action,
-        unit: Option<&str>,
-        detail: &str,
-    ) {
-        let carried = {
-            let mut cap = self.gate.preauth.lock().unwrap_or_else(|e| e.into_inner());
-            let expired = cap.window_start.is_none_or(|start| {
-                now_unix < start || now_unix - start >= PREAUTH_AUDIT_WINDOW_SECS
-            });
-            let mut carried = 0;
-            if expired {
-                carried = std::mem::take(&mut cap.suppressed);
-                cap.window_start = Some(now_unix);
-                cap.written = 0;
-            }
-            if cap.written >= PREAUTH_AUDIT_MAX {
-                cap.suppressed = cap.suppressed.saturating_add(1);
-                return;
-            }
-            cap.written += 1;
-            carried
-        };
-        let detail = if carried > 0 {
-            format!("{detail} (+{carried} similar denials suppressed in the previous window)")
-        } else {
-            detail.to_string()
-        };
-        let _ = self.audit("denied", action, unit, true, "denied", &detail);
-    }
-
-    /// Best-effort audit record for an authentication event (login,
-    /// logout, failed bearer, lockout). `peer` is the socket address;
-    /// `detail` is operator-facing text and is escaped and capped.
-    /// Never takes credentials. Unlike mutation records this cannot
-    /// gate anything, so a write failure is reported to stderr only.
-    pub fn audit_auth(&self, outcome: &str, peer: Option<IpAddr>, detail: &str) {
-        let line = self.auth_line(outcome, peer, detail);
-        eprintln!("oxidation-web audit {line}");
-        if let Some(path) = &self.audit_path {
-            if let Err(error) = append_audit(path, &line) {
-                eprintln!("oxidation-web: auth audit write failed: {error}");
-            }
+    /// Durable half of [`Self::audit`]: the audit file when configured;
+    /// otherwise stderr (the journal under systemd) was the only record,
+    /// so a failed stderr write is an audit failure, not a shrug.
+    fn persist(&self, line: &str, logged_to_stderr: bool) -> Result<(), String> {
+        match &self.audit_path {
+            Some(path) => append_audit(path, line),
+            None if logged_to_stderr => Ok(()),
+            None => Err("cannot write audit record to stderr".into()),
         }
     }
 
-    fn auth_line(&self, outcome: &str, peer: Option<IpAddr>, detail: &str) -> String {
+    fn stamp(&self) -> (u64, u64) {
         let sequence = self.gate.sequence.fetch_add(1, Ordering::SeqCst) + 1;
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        (sequence, ts)
+    }
+
+    /// Admit one pre-authentication record under the process-wide cap
+    /// (PREAUTH_AUDIT_MAX per PREAUTH_AUDIT_WINDOW_SECS; one fixed-size
+    /// counter, no per-peer state). Returns how many records the
+    /// previous window dropped (reported once), or `None` to drop this
+    /// one.
+    fn preauth_admit(&self, now_unix: u64) -> Option<u64> {
+        let mut cap = self.gate.preauth.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = cap
+            .window_start
+            .is_none_or(|start| now_unix < start || now_unix - start >= PREAUTH_AUDIT_WINDOW_SECS);
+        let mut carried = 0;
+        if expired {
+            carried = std::mem::take(&mut cap.suppressed);
+            cap.window_start = Some(now_unix);
+            cap.written = 0;
+        }
+        if cap.written >= PREAUTH_AUDIT_MAX {
+            cap.suppressed = cap.suppressed.saturating_add(1);
+            return None;
+        }
+        cap.written += 1;
+        Some(carried)
+    }
+
+    /// Audit a mutation denied before any credential was verified.
+    /// Unauthenticated clients can send these without limit, so they
+    /// share the global pre-auth cap (see [`Self::preauth_admit`]).
+    /// Never use this for authenticated denials or intent/outcome
+    /// records: those gate execution and are never capped.
+    pub fn audit_preauth_denied(
+        &self,
+        now_unix: u64,
+        peer: Option<IpAddr>,
+        action: Action,
+        unit: Option<&str>,
+        detail: &str,
+    ) {
+        let Some(carried) = self.preauth_admit(now_unix) else {
+            return;
+        };
+        let detail = with_suppressed(detail, carried);
+        let _ = self.audit("denied", peer, action, unit, "denied", &detail);
+    }
+
+    /// Audit a failed authentication attempt (bad bearer, lockout).
+    /// Any client can trigger these, and every audit-file write is an
+    /// fsync, so they share the global pre-auth cap: rotating source
+    /// addresses cannot flood the log or the disk.
+    pub fn audit_auth_failure(
+        &self,
+        now_unix: u64,
+        outcome: &str,
+        peer: Option<IpAddr>,
+        detail: &str,
+    ) {
+        if let Some(carried) = self.preauth_admit(now_unix) {
+            self.audit_auth(outcome, peer, &with_suppressed(detail, carried));
+        }
+    }
+
+    /// Best-effort audit record for an authenticated event (login,
+    /// logout); failures go through [`Self::audit_auth_failure`].
+    /// `peer` is the socket address; `detail` is operator-facing text
+    /// and is escaped and capped. Never takes credentials. This cannot
+    /// gate anything, so a write failure is reported to stderr only.
+    pub fn audit_auth(&self, outcome: &str, peer: Option<IpAddr>, detail: &str) {
+        let line = self.auth_line(outcome, peer, detail);
+        crate::stderr_line(&format!("oxidation-web audit {line}"));
+        if let Some(path) = &self.audit_path {
+            if let Err(error) = append_audit(path, &line) {
+                crate::stderr_line(&format!("oxidation-web: auth audit write failed: {error}"));
+            }
+        }
+    }
+
+    fn auth_line(&self, outcome: &str, peer: Option<IpAddr>, detail: &str) -> String {
+        let (sequence, ts) = self.stamp();
         let detail: String = detail.chars().take(200).collect();
         format!(
-            "{{\"ts_unix\":{ts},\"seq\":{sequence},\"event\":\"auth\",\"outcome\":\"{}\",\
-             \"peer\":{},\"detail\":\"{}\"}}",
+            "{{\"ts_unix\":{ts},\"seq\":{sequence},\"event\":\"auth\",\"peer\":{},\
+             \"outcome\":\"{}\",\"detail\":\"{}\"}}",
+            peer_json(peer),
             json_escape(outcome),
-            peer.map_or_else(|| "null".into(), |ip| format!("\"{ip}\"")),
             json_escape(&detail),
         )
+    }
+}
+
+fn peer_json(peer: Option<IpAddr>) -> String {
+    peer.map_or_else(|| "null".into(), |ip| format!("\"{ip}\""))
+}
+
+fn with_suppressed(detail: &str, carried: u64) -> String {
+    if carried > 0 {
+        format!("{detail} (+{carried} pre-auth audit records suppressed in the previous window)")
+    } else {
+        detail.to_string()
     }
 }
 
@@ -750,6 +795,101 @@ mod tests {
         let second = config.auth_line("logout", None, "");
         assert!(second.contains(r#""peer":null"#));
         assert!(first.contains(r#""seq":1,"#) && second.contains(r#""seq":2,"#));
+    }
+
+    #[test]
+    fn mutation_records_share_auth_record_shape_and_mark_execution() {
+        let config = MutationConfig::default();
+        let peer = Some("2001:db8::1".parse().unwrap());
+        // No audit file: stderr is the only sink and works in tests.
+        config
+            .audit(
+                "intent",
+                peer,
+                Action::Stop,
+                Some("a.service"),
+                "executing",
+                "",
+            )
+            .unwrap();
+        let line = config.auth_line("login-ok", peer, "");
+        assert!(line.contains(r#""event":"auth","peer":"2001:db8::1","outcome""#));
+        // dry_run is derived: only intent/outcome records mean "ran".
+        let dir = std::env::temp_dir().join(format!("oxweb-shape-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.log");
+        let config = MutationConfig {
+            audit_path: Some(path.clone()),
+            ..MutationConfig::default()
+        };
+        for event in ["denied", "preview", "intent", "outcome"] {
+            config
+                .audit(event, None, Action::Start, Some("a.service"), "x", "")
+                .unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let flags: Vec<bool> = text
+            .lines()
+            .map(|l| l.contains(r#""dry_run":true"#))
+            .collect();
+        assert_eq!(flags, [true, true, false, false]);
+        assert!(text
+            .lines()
+            .all(|l| l.contains(r#""peer":null,"action":"start""#)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn stderr_only_audit_failure_refuses_instead_of_shrugging() {
+        let stderr_only = MutationConfig::default();
+        assert!(stderr_only.persist("{}", true).is_ok());
+        // Regression: a failed stderr write with no audit file used to
+        // be ignored, so a mutation could run with no record anywhere.
+        assert!(stderr_only.persist("{}", false).is_err());
+        // With an audit file, the file is the durable record.
+        let dir = std::env::temp_dir().join(format!("oxweb-persist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.log");
+        let with_file = MutationConfig {
+            audit_path: Some(path.clone()),
+            ..MutationConfig::default()
+        };
+        assert!(with_file.persist(r#"{"x":1}"#, false).is_ok());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"x\":1}\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auth_failures_share_the_global_preauth_cap() {
+        let dir = std::env::temp_dir().join(format!("oxweb-authcap-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.log");
+        let config = MutationConfig {
+            audit_path: Some(path.clone()),
+            ..MutationConfig::default()
+        };
+        // 500 failures from 500 distinct peers in one window.
+        for n in 0..500u32 {
+            let peer = IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + n));
+            config.audit_auth_failure(7_000, "bearer-fail", Some(peer), "invalid bearer");
+        }
+        // Pre-auth mutation denials draw from the same budget.
+        config.audit_preauth_denied(7_000, None, Action::Start, None, "unauthenticated");
+        let read = || std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read().lines().count(), PREAUTH_AUDIT_MAX as usize);
+        // Authenticated events are never capped.
+        config.audit_auth("login-ok", None, "session issued");
+        assert_eq!(read().lines().count(), PREAUTH_AUDIT_MAX as usize + 1);
+        // Next window reports the loss once: 501 sent - 20 written.
+        config.audit_auth_failure(7_000 + PREAUTH_AUDIT_WINDOW_SECS, "bearer-fail", None, "x");
+        let text = read();
+        let last = text.lines().last().unwrap();
+        assert!(
+            last.contains("+481 pre-auth audit records suppressed"),
+            "{last}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -885,9 +1025,9 @@ mod tests {
         config
             .audit(
                 "preview",
+                Some("192.0.2.8".parse().unwrap()),
                 Action::Restart,
                 Some("example.service"),
-                true,
                 "ok",
                 "test",
             )
@@ -895,6 +1035,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""action":"restart""#));
         assert!(text.contains(r#""dry_run":true"#));
+        assert!(text.contains(r#""peer":"192.0.2.8""#), "{text}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
