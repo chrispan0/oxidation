@@ -194,6 +194,7 @@ jobs:
           {
             echo "version=$version"
             echo "tarball_base=$OXIDATION_KERNEL_TARBALL_BASE"
+            echo "checksum_signer=$OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR"
             echo "rustc=$OXIDATION_KERNEL_RUSTC_VERSION"
             echo "bindgen=$OXIDATION_KERNEL_BINDGEN_VERSION"
             echo "llvm=$OXIDATION_KERNEL_LLVM_VERSION"
@@ -210,7 +211,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y "clang-$LLVM_VERSION" "llvm-$LLVM_VERSION" \
             "lld-$LLVM_VERSION" "libclang-$LLVM_VERSION-dev" \
-            flex bison bc libelf-dev libssl-dev dwarves xz-utils curl
+            flex bison bc libelf-dev libssl-dev dwarves xz-utils curl gnupg
           llvm_bin="/usr/lib/llvm-$LLVM_VERSION/bin"
           export PATH="$llvm_bin:$PATH"
           clang_major=$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')
@@ -237,14 +238,31 @@ jobs:
           cargo install --locked --version "$BINDGEN_VERSION" bindgen-cli
           bindgen --version
 
-      - name: Fetch upstream kernel tarball (SHA256 verified)
+      - name: Fetch upstream kernel tarball and verify signed checksums
         env:
           KERNEL_VERSION: ${{ steps.pin.outputs.version }}
           TARBALL_BASE: ${{ steps.pin.outputs.tarball_base }}
+          CHECKSUM_SIGNER: ${{ steps.pin.outputs.checksum_signer }}
         run: |
+          set -euo pipefail
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          chmod 700 "$GNUPGHOME"
+          curl -fsSL "$TARBALL_BASE/sha256sums.asc" -o "$GNUPGHOME/sha256sums.asc"
+          gpg --batch --auto-key-locate clear,wkd --locate-keys autosigner@kernel.org
+          # kernel.org's autosigner authenticates the mirror checksum list.
+          if ! gpg --batch --status-fd 1 --verify "$GNUPGHOME/sha256sums.asc" \
+            | awk -v expected="$CHECKSUM_SIGNER" '
+                $1 == "[GNUPG:]" && $2 == "VALIDSIG" { count++; fingerprint = $3 }
+                END { exit !(count == 1 && fingerprint == expected) }
+              '; then
+            echo "::error::Kernel checksum signature failed verification against the pinned autosigner"
+            exit 1
+          fi
+          gpg --batch --output "$GNUPGHOME/sha256sums" --decrypt "$GNUPGHOME/sha256sums.asc"
           curl -fsSLO "$TARBALL_BASE/linux-$KERNEL_VERSION.tar.xz"
-          curl -fsSL "$TARBALL_BASE/sha256sums.asc" -o sha256sums.asc
-          grep " linux-$KERNEL_VERSION.tar.xz\$" sha256sums.asc | sha256sum -c -
+          awk -v tarball="linux-$KERNEL_VERSION.tar.xz" '$2 == tarball' "$GNUPGHOME/sha256sums" | sha256sum -c -
           tar -xf "linux-$KERNEL_VERSION.tar.xz"
           ls -d "linux-$KERNEL_VERSION"
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests for scripts/kernel-ci-readiness.sh: the real workflow must be
-# READY-WITH-WARNINGS (never silently READY while known gaps exist),
+# READY with zero warnings,
 # and mutated fixtures that break a safety property must FAIL.
 # Static only: no dispatch, download, build, or signing.
 set -euo pipefail
@@ -10,22 +10,20 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-# 1. Real repo: passes, with warnings honestly reported.
+# 1. Real repo: READY with zero warnings or failures.
 out="$(scripts/kernel-ci-readiness.sh)" || fail "real workflow audit failed: $out"
-case "$out" in *"READY-WITH-WARNINGS"*) echo "ok   real workflow ready-with-warnings" ;;
-  *) fail "real workflow not ready-with-warnings: $out" ;; esac
-case "$out" in *"0 fail"*) echo "ok   real workflow zero FAIL" ;;
-  *) fail "real workflow has FAILs: $out" ;; esac
-case "$out" in *"not GPG-signature-verified"*) echo "ok   tarball signature gap warned" ;;
-  *) fail "tarball signature gap not warned" ;; esac
-case "$out" in *"all actions pinned by commit SHA"*) echo "ok   actions SHA-pinned" ;;
-  *) fail "actions not SHA-pinned" ;; esac
+grep -q '^READY for a manual prototype dispatch' <<<"$out" || fail "real workflow not READY: $out"
+grep -Eq '^readiness: [0-9]+ pass, 0 warn, 0 fail$' <<<"$out" || fail "real workflow not clean: $out"
+grep -q '^PASS all actions pinned by commit SHA$' <<<"$out" || fail "actions not SHA-pinned"
+# Regression oracle for the approved signer. A reviewed signer rotation must
+# update this expectation as well as the runtime pin.
+grep -qx 'OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR=B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1' \
+  kernel/pin.env || fail "real pin does not contain the approved checksum signer"
+echo "ok   real workflow READY with zero warnings or failures"
 
-# 2. --strict fails while warnings exist.
-if scripts/kernel-ci-readiness.sh --strict >"$tmp/out" 2>&1; then
-  fail "--strict passed despite warnings"
-fi
-echo "ok   --strict fails on warnings"
+# 2. Strict readiness also passes.
+scripts/kernel-ci-readiness.sh --strict >"$tmp/out" 2>&1 || fail "--strict failed: $(cat "$tmp/out")"
+echo "ok   --strict passes"
 
 # 3. Dispatch/build/sign flags are refused outright.
 for flag in --dispatch --build --sign --publish; do
@@ -70,8 +68,22 @@ mutate "signing claim in pin fails" \
 mutate "unpinned rustc in pin fails" \
   's|^OXIDATION_KERNEL_RUSTC_VERSION=.*$|OXIDATION_KERNEL_RUSTC_VERSION=stable|' \
   kernel/pin.env
+mutate "missing LLVM pin fails" '/^OXIDATION_KERNEL_LLVM_VERSION=/d' kernel/pin.env
 mutate "checksum verification removal fails" \
   's|sha256sum -c -|cat|'
+
+mutate "GPG verification removed fails" \
+  '/^          if ! gpg --batch --status-fd/,/^          fi$/d'
+mutate "commented WKD lookup does not satisfy verification check" \
+  's/^          gpg --batch --auto-key-locate/          # gpg --batch --auto-key-locate/'
+mutate "GPG signer comparison removed fails" \
+  's/count == 1 \&\& fingerprint == expected/count == 1/'
+mutate "raw clearsigned checksum list fails" \
+  '/sha256sum -c -/s|/sha256sums"|/sha256sums.asc"|'
+mutate "malformed GPG fingerprint pin fails" \
+  's/^OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR=.*/OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR=ABCD/' kernel/pin.env
+mutate "different well-formed GPG fingerprint pin fails" \
+  's/^OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR=B/OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR=A/' kernel/pin.env
 
 mutate "write-all permission fails" \
   's|^permissions:$|permissions: write-all|'
@@ -143,9 +155,16 @@ mutate_expect "additional unversioned LLVM package fails" \
 mutate_expect "LLVM assertion removed fails" \
   '/^          if \[ "\$clang_major"/,/^          fi$/d' \
   'LLVM version assertions'
+# shellcheck disable=SC2016 # literal shell variable in fixture
+mutate_expect "LLVM PATH publication removed fails" \
+  '/>> "\$GITHUB_PATH"$/d' \
+  'publish the pinned PATH'
 mutate_expect "disk guard removed fails" \
   '/^      - name: Check workspace space/,/^      - name: Full kernel build/{ /^      - name: Full kernel build/!d; }' \
   'workspace disk check prints free space'
+mutate_expect "disk guard ungated fails" \
+  '/^      - name: Check workspace space/,/^      - name: Full kernel build/{ /^        if: inputs.full_build$/d; }' \
+  'disk check gated exactly'
 # shellcheck disable=SC2016 # literal shell variable in fixture
 mutate_expect "lower disk threshold fails" \
   's/minimum=\$((24 \*/minimum=$((1 */' \

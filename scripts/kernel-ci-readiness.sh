@@ -9,9 +9,8 @@
 # see docs/kernel.md).
 #
 # PASS = required safety/shape property holds (failure exits 1).
-# WARN = known gap that does not block a manual prototype dispatch but
-#        must be closed before any release claim (action SHA pinning,
-#        tarball signature verification, unpinned apt packages, ...).
+# WARN = gap that does not block a manual prototype dispatch, such as
+#        action SHA pinning or concurrency regressions.
 # --strict makes WARN fail too (use before a release-kernel claim).
 #
 # Usage: scripts/kernel-ci-readiness.sh [--strict]
@@ -142,15 +141,7 @@ has "$workflow" 'cargo install --locked --version' "bindgen-cli installed --lock
 has "$workflow" 'rustup toolchain install' "pinned rustc installed via rustup"
 hasnt "$workflow" 'cosign|sbsign|pesign|mokutil' "no signing tooling in kernel workflow"
 
-# --- Tarball integrity ------------------------------------------------
 has "$workflow" 'set -o pipefail' "pipefail set so config audit | tee cannot mask audit failure"
-has "$workflow" 'sha256sum -c' "tarball verified against sha256sums.asc checksums"
-gpg_lines=$(grep -E 'gpg.*--verify|sqv|gpgv' "$workflow" | grep -vE '^[[:space:]]*#' || true)
-if [ -n "$gpg_lines" ]; then
-  ok "sha256sums.asc signature verified"
-else
-  wrn "sha256sums.asc itself is not GPG-signature-verified (checksum only; known gap, docs/kernel.md)"
-fi
 
 # --- Action pinning ---------------------------------------------------
 unpinned=$(grep -E '^[[:space:]]+(- )?uses:' "$workflow" \
@@ -221,6 +212,43 @@ need "pin resolver publishes step outputs" "$pin_step" \
   '^          \} >> "\$GITHUB_OUTPUT"$'
 need "pin resolver sources kernel/pin.env" "$pin_step" '^          \. kernel/pin\.env$'
 need "pin resolver has id pin" "$pin_step" '^        id: pin$'
+signer_key=OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR
+signer_pin=$(sed -n "s/^$signer_key=//p" "$pin")
+approved_signer=$(sed -n "s/^$signer_key=//p" kernel/pin.env)
+# The repository pin is the trust source even when auditing a fixture.
+if [[ $signer_pin =~ ^[0-9A-F]{40}$ ]] && [ "$signer_pin" = "$approved_signer" ]; then
+  ok "checksum signer fingerprint is valid and matches kernel/pin.env"
+else
+  bad "checksum signer fingerprint is malformed or differs from kernel/pin.env"
+fi
+fetch_step=$(step_block 'Fetch upstream kernel tarball and verify signed checksums' <<<"$proto")
+# shellcheck disable=SC2016 # match the literal shell variable
+need "pin step exports the kernel.org checksum signer fingerprint" "$pin_step" \
+  '^            echo "checksum_signer=\$OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR"$'
+need "fetch step receives the checksum signer pin output" "$fetch_step" \
+  '^          CHECKSUM_SIGNER: \$\{\{ steps\.pin\.outputs\.checksum_signer \}\}$'
+forbid "signed checksum verification runs on every prototype" "$fetch_step" '^        if:'
+need_run "isolated WKD lookup and pinned VALIDSIG check precede decrypt, SHA256, and extraction" "$fetch_step" <<'SHELL'
+set -euo pipefail
+GNUPGHOME=$(mktemp -d)
+export GNUPGHOME
+trap 'rm -rf -- "$GNUPGHOME"' EXIT
+chmod 700 "$GNUPGHOME"
+curl -fsSL "$TARBALL_BASE/sha256sums.asc" -o "$GNUPGHOME/sha256sums.asc"
+gpg --batch --auto-key-locate clear,wkd --locate-keys autosigner@kernel.org
+if ! gpg --batch --status-fd 1 --verify "$GNUPGHOME/sha256sums.asc" \
+  | awk -v expected="$CHECKSUM_SIGNER" '
+      $1 == "[GNUPG:]" && $2 == "VALIDSIG" { count++; fingerprint = $3 }
+      END { exit !(count == 1 && fingerprint == expected) }
+    '; then
+  echo "::error::Kernel checksum signature failed verification against the pinned autosigner"
+  exit 1
+fi
+gpg --batch --output "$GNUPGHOME/sha256sums" --decrypt "$GNUPGHOME/sha256sums.asc"
+curl -fsSLO "$TARBALL_BASE/linux-$KERNEL_VERSION.tar.xz"
+awk -v tarball="linux-$KERNEL_VERSION.tar.xz" '$2 == tarball' "$GNUPGHOME/sha256sums" | sha256sum -c -
+tar -xf "linux-$KERNEL_VERSION.tar.xz"
+SHELL
 llvm_step=$(step_block 'Install LLVM/Clang and kernel build dependencies' <<<"$proto")
 has "$pin" '^OXIDATION_KERNEL_LLVM_VERSION=18$' "LLVM pin selects Ubuntu 24.04 LLVM 18"
 # shellcheck disable=SC2016 # match the literal shell variable

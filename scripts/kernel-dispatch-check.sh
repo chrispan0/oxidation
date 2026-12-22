@@ -72,7 +72,7 @@ fi
 # --- pin.env: strict KEY=value parse, never sourced blindly here ---
 [ -f "$pin_file" ] || die "no such pin file: $pin_file"
 series="" version_pin="" tarball_base="" rustc="" bindgen="" llvm="" arch=""
-prefix="" signing="" seen_keys=" "
+prefix="" signing="" checksum_signer="" seen_keys=" "
 while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
         ''|'#'*) continue ;;
@@ -97,6 +97,7 @@ while IFS= read -r line || [ -n "$line" ]; do
         OXIDATION_KERNEL_SERIES) series="$value" ;;
         OXIDATION_KERNEL_VERSION) version_pin="$value" ;;
         OXIDATION_KERNEL_TARBALL_BASE) tarball_base="$value" ;;
+        OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR) checksum_signer="$value" ;;
         OXIDATION_KERNEL_RUSTC_VERSION) rustc="$value" ;;
         OXIDATION_KERNEL_BINDGEN_VERSION) bindgen="$value" ;;
         OXIDATION_KERNEL_LLVM_VERSION) llvm="$value" ;;
@@ -126,6 +127,7 @@ is_version "$version_pin" || fail "invalid version in pin: $version_pin"
 is_semver "$rustc" || fail "rustc pin is not X.Y.Z: $rustc"
 is_semver "$bindgen" || fail "bindgen pin is not X.Y.Z: $bindgen"
 [[ $llvm =~ ^[1-9][0-9]*$ ]] || fail "LLVM pin is not a positive major version: $llvm"
+[[ $checksum_signer =~ ^[0-9A-F]{40}$ ]] || +    fail "checksum signer pin must be a 40-character uppercase GPG fingerprint"
 [[ $prefix =~ ^[a-z0-9][a-z0-9-]*$ ]] || \
     fail "invalid artifact prefix in pin: $prefix"
 case "$arch" in
@@ -183,6 +185,7 @@ grep -qx 'module_loaded=not-tested' "$manifest" || \
 echo "kernel dispatch dry-run: OK"
 echo "  prototype=$prototype full_build=$full_build"
 echo "  kernel=linux-$version (series $series, $tarball_base/linux-$version.tar.xz)"
+echo "  kernel.org checksum signer=$checksum_signer (kernel/pin.env)"
 echo "  toolchain=rustc $rustc + rust-src, bindgen-cli $bindgen, LLVM $llvm (kernel/pin.env)"
 echo "  arch=$arch artifact=$artifact_name (name preview; real run hashes merged .config)"
 echo "  manifest=unsigned (signing=disabled-unsigned, secure_boot=not-enrolled, module_loaded=not-tested)"
