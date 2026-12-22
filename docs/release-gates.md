@@ -129,7 +129,10 @@ Exact blockers, in order:
    restrict deployment branches/tags to `main` and `v*`); if the
    environment does not exist when a publish first runs, GitHub
    auto-creates it unprotected. Dry runs never start the publish
-   job, so they never create it. The ancestry check applies when
+   job, so they never create it. Exact click-by-click setup,
+   including why Prevent self-review stays off with a single
+   reviewer, is in `docs/supply-chain.md` under "Publish gate:
+   `ghcr-release` environment reviewers". The ancestry check applies when
    the tagged revision runs the updated gate script.
 4. Actions are commit-SHA-pinned with the resolved tag/branch kept as
    a comment, and `tests/action-pins.sh` (wired into CI, scans `.yml`,

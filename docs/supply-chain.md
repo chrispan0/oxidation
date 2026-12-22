@@ -70,7 +70,7 @@ or Git cannot prove ancestry, the gate refuses the publish before the
 build. Local Git fixtures cover these checks. This change dispatched no
 workflow and published no image.
 
-## Dry-run dispatch readiness (checked 2026-12-21)
+## Dry-run dispatch readiness (checked 2026-12-22)
 
 Verified locally, workflow not dispatched by an agent (dispatch is a
 human/parent action in the Actions UI):
@@ -111,6 +111,65 @@ signed)", SBOM artifact `oxidation-sbom-<sha>` uploaded, no GHCR
 package created. Anything else means stop and read the mode-step log
 line (`Mode: publish=...`) before re-running.
 
+Re-checked 2026-12-22 on `main` `76b8c43` (local checkout clean,
+`origin/main` at the same commit): `tests/publish-gate-check.sh`
+50 pass / 0 fail, `tests/rechunk-publish-check.sh` all checks passed,
+`scripts/rechunk-publish-check.sh` 45 pass / 0 warn / 0 fail with
+`integration state: WIRED-DRY-RUN`, `tests/sbom-verify.sh` 26 passed,
+`tests/action-pins.sh` 22 actions / 0 unpinned, and all seven
+Containerfile COPY sources tracked (`Cargo.toml`, `Cargo.lock`,
+`crates/`, `installer/oxidation.ks.in`, `installer/gui/index.html`,
+`rootfs/`, `selinux/`), none excluded by `.containerignore`. The
+baseline dispatch leaves `rechunk_dry_run` unchecked. This is static
+readiness only: the runner build, smoke, and SBOM upload still need
+the dispatched run itself as evidence, and no image is published by
+a dry run.
+
+## Publish gate: `ghcr-release` environment reviewers
+
+The `publish` job declares `environment: ghcr-release`; the `gate`
+and `dry-run` jobs declare no environment, so a dry run never
+creates, waits on, or proves this gate. The environment is only a
+human gate once required reviewers are configured on it in repo
+Settings, and that configuration is not in git: it must be done by
+hand, before the first publish. If a publish runs first, GitHub
+auto-creates `ghcr-release` with no protection rules and that run
+publishes without an approval.
+
+Exact one-time setup (repo admin, signed in as the repo owner):
+
+1. Open the repository on GitHub -> **Settings** -> **Environments**
+   -> **New environment**.
+2. Name it exactly `ghcr-release` (matching `publish.yml`) ->
+   **Configure environment**. If `ghcr-release` already exists in
+   the list, open it instead and check the rules below are set; an
+   existing name alone proves nothing.
+3. Under **Environment protection rules**, tick **Required
+   reviewers**, add the maintainer account (and a second trusted
+   reviewer if one exists), then **Save protection rules**.
+4. Leave **Prevent self-review** unticked while the maintainer is
+   the only reviewer: with it ticked, the person who pushed the
+   release tag or dispatched the publish cannot approve it, and
+   with no second reviewer the publish job waits forever. Tick it
+   only once a second reviewer is added.
+5. Optionally set **Deployment branches and tags** to **Selected
+   branches and tags** and add two rules: branch `main` and tag
+   `v*`. Those are the only refs the gate script lets publish, so
+   the environment then refuses anything else even earlier. Do not
+   add a wait timer unless a deliberate delay is wanted.
+6. Save, then re-open **Settings** -> **Environments** ->
+   `ghcr-release` and confirm the required reviewers are listed.
+   That listing, not this document, is the evidence the gate is on.
+
+What approval looks like afterwards: a `vX.Y.Z` tag push (or a
+`dry_run=false` dispatch from `main`) runs the read-only `gate`
+job, then the `publish` job pauses as **Waiting** before it builds,
+logs in, or holds any write token. A required reviewer opens the
+run in the **Actions** tab, clicks **Review deployments**, ticks
+`ghcr-release`, and clicks **Approve and deploy** (or **Reject**,
+which cancels the publish job with nothing pushed). Approving is
+the deliberate publish act: check the run's ref and commit are the
+intended release first. A dry run is unaffected and never asks.
 
 No stored secrets. The job requests exactly:
 
