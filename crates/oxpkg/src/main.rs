@@ -1,0 +1,446 @@
+//! oxpkg: RPM-compatible package CLI for an immutable-rootfs OS.
+//!
+//! Std-only. Oxidation is image-mode (bootc/OSTree): packages belong in
+//! the image, not layered onto a read-only /usr at runtime. So oxpkg is
+//! a read-only window onto rpm/dnf (search/info/list/query/provides/
+//! requires/verify) plus an honest refusal for install/remove/upgrade
+//! on immutable hosts, with the image-rebuild path spelled out. It does
+//! not reimplement dnf's solver (see docs/decisions.md).
+
+mod deployment;
+mod history;
+mod package_query;
+mod reboot_window;
+mod state;
+
+use std::path::Path;
+use std::process::{Command, ExitCode, Output};
+
+fn which(prog: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(prog))
+        .find(|c| c.is_file())
+        .map(|c| c.to_string_lossy().into_owned())
+}
+
+/// /usr mounted read-only? (longest mountpoint match, as in oxctl)
+pub fn mount_readonly(mounts: &str, target: &str) -> Option<bool> {
+    let mut best: Option<(usize, bool)> = None;
+    for line in mounts.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let mp = f[1].replace("\\040", " ");
+        if target == mp || target.starts_with(&format!("{}/", mp.trim_end_matches('/'))) {
+            let ro = f[3].split(',').any(|o| o == "ro");
+            if best.is_none_or(|(len, _)| mp.len() >= len) {
+                best = Some((mp.len(), ro));
+            }
+        }
+    }
+    best.map(|(_, ro)| ro)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Host {
+    pub ostree_booted: bool,
+    pub usr_readonly: Option<bool>,
+    pub bootc_present: bool,
+    pub rpm_ostree_present: bool,
+}
+
+impl Host {
+    fn probe() -> Host {
+        let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+        Host {
+            ostree_booted: Path::new("/run/ostree-booted").exists(),
+            usr_readonly: mount_readonly(&mounts, "/usr"),
+            bootc_present: deployment::find_binary("bootc", "OXPKG_BOOTC_BIN").is_some(),
+            rpm_ostree_present: which("rpm-ostree").is_some(),
+        }
+    }
+    /// Immutable = image-mode deployment or a read-only /usr. Either one
+    /// means a runtime `dnf install` is the wrong tool.
+    pub fn immutable(&self) -> bool {
+        self.ostree_booted || self.usr_readonly == Some(true)
+    }
+}
+
+pub fn valid_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':' | '~'))
+}
+
+/// The refusal text: why, and the three supported paths instead.
+pub fn immutable_guidance(verb: &str, pkgs: &[String], host: &Host) -> String {
+    let list = if pkgs.is_empty() {
+        "<package>".to_string()
+    } else {
+        pkgs.join(" ")
+    };
+    let mut s = format!(
+        "oxpkg {verb}: refused - this host has an immutable rootfs{}\n\
+         Packages are part of the signed OS image, not installed onto a\n\
+         read-only /usr at runtime. Supported paths:\n\
+         \n\
+         1. Add it to the image (the normal path):\n\
+         \x20    # Containerfile\n\
+         \x20    RUN dnf install -y {list} && dnf clean all\n\
+         \x20  rebuild + push the image, then on this host:\n\
+         \x20    oxctl update-check && sudo oxctl update --apply   # bootc upgrade\n\
+         \x20  Rollback stays one command: sudo oxctl rollback --apply\n\
+         \n\
+         2. User-space app: flatpak install <app>   (if flatpak is present)\n\
+         3. Dev tools / mutable sandbox: toolbox or distrobox container,\n\
+         \x20  or podman run -it <image> - none of these touch the host /usr.\n",
+        if host.ostree_booted {
+            " (OSTree-booted deployment)"
+        } else {
+            " (/usr read-only)"
+        }
+    );
+    if host.rpm_ostree_present {
+        s += "\nNote: rpm-ostree is present; `rpm-ostree install` layering exists\n\
+              but is deliberately not wrapped - layered packages complicate\n\
+              upgrades/rollback. Prefer the image path above.\n";
+    }
+    s.trim_end().to_string()
+}
+
+/// Stream a read-only command's output straight through; return its code.
+fn passthrough(prog: &str, args: &[&str]) -> (String, u8) {
+    if which(prog).is_none() {
+        return (format!("oxpkg: {prog} not found on this host"), 1);
+    }
+    match Command::new(prog).args(args).status() {
+        Ok(st) => (String::new(), st.code().unwrap_or(1) as u8),
+        Err(e) => (format!("oxpkg: cannot run {prog}: {e}"), 1),
+    }
+}
+
+/// Capture output (for fallbacks / decisions).
+fn capture(prog: &str, args: &[&str]) -> Option<(bool, String)> {
+    let out = capture_output(prog, args, false)?;
+    Some((out.status.success(), output_text(&out)))
+}
+
+fn capture_output(prog: &str, args: &[&str], c_locale: bool) -> Option<Output> {
+    which(prog)?;
+    let mut command = Command::new(prog);
+    if c_locale {
+        command.env("LC_ALL", "C");
+    }
+    command.args(args).output().ok()
+}
+
+fn output_text(out: &Output) -> String {
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        text.push_str(&err);
+    }
+    text.trim().to_string()
+}
+
+fn check_pkgs(pkgs: &[String]) -> Result<(), String> {
+    if pkgs.is_empty() {
+        return Err("expected at least one package name".into());
+    }
+    for p in pkgs {
+        if !valid_package_name(p) {
+            return Err(format!("invalid package name {p:?}"));
+        }
+    }
+    Ok(())
+}
+
+const USAGE: &str = "\
+oxpkg - RPM-compatible package CLI and bootc deployment manager
+oxpkg <list|search|info|history|query|provides|requires|verify|status|install|remove|upgrade|update|rollback|reboot-window>
+
+USAGE:
+  oxpkg status                     host and bootc deployment state
+  oxpkg update [--dry-run|--apply] [--reboot] [--force]
+  oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
+  oxpkg reboot-window [--config PATH] [--dry-run|--apply]
+        staged-reboot window policy; preview by default, auto_reboot
+        defaults false in /etc/oxidation/update.conf
+        deployment changes preview by default; --apply requires root
+        exit codes: 0 ok, 1 refused/failed, 2 usage, 3 compensating
+        rollback failed or unverified (manual intervention required)
+  oxpkg search <term> [--refresh]   dnf search (cache-only unless --refresh)
+  oxpkg info <pkg> [--refresh] [--json]  rpm -qi if installed, else dnf info
+  oxpkg history <pkg> [--json]      install times of installed versions (rpm -q)
+  oxpkg list [pattern] [--json]     installed packages (rpm -qa)
+  oxpkg query <pkg>                 rpm -q (is it installed, which version)
+  oxpkg provides <pkg>              rpm --provides / dnf repoquery fallback
+  oxpkg requires <pkg>              rpm --requires / dnf repoquery fallback
+  oxpkg verify [pkg]                rpm -V <pkg>, or rpm --verifydb
+  oxpkg install|remove|upgrade <pkg>...
+        refused on immutable hosts with image-rebuild guidance;
+        on a mutable dev host requires --allow-mutable-host (+ root for dnf)
+See docs/oxctl.md (oxpkg section).";
+
+fn run(args: &[String]) -> (String, u8) {
+    let json = args.iter().any(|a| a == "--json");
+    let refresh = args.iter().any(|a| a == "--refresh");
+    let allow_mutable = args.iter().any(|a| a == "--allow-mutable-host");
+    let rest: Vec<String> = args
+        .iter()
+        .skip(1)
+        .filter(|a| !matches!(a.as_str(), "--refresh" | "--allow-mutable-host" | "--json"))
+        .cloned()
+        .collect();
+    let host = Host::probe();
+    // dnf read-only: --cacheonly never writes/refreshes metadata unless
+    // the user explicitly asked with --refresh.
+    let dnf_ro: Vec<&str> = if refresh { vec![] } else { vec!["--cacheonly"] };
+
+    match args.first().map(String::as_str) {
+        Some("update") => deployment::run(deployment::Action::Update, &args[1..]),
+        Some("rollback") => deployment::run(deployment::Action::Rollback, &args[1..]),
+        Some("reboot-window") => reboot_window::run(&args[1..]),
+        Some("status") => {
+            let mut status = format!(
+                "immutable rootfs: {}\nostree-booted:    {}\n/usr read-only:   {}\nbootc:            {}\nrpm-ostree:       {}\nrpm:              {}\ndnf:              {}",
+                host.immutable(),
+                host.ostree_booted,
+                match host.usr_readonly { Some(b) => b.to_string(), None => "unknown".into() },
+                if host.bootc_present { "present" } else { "not found" },
+                if host.rpm_ostree_present { "present" } else { "not found" },
+                if which("rpm").is_some() { "present" } else { "not found" },
+                if which("dnf").is_some() { "present" } else { "not found" },
+            );
+            if let Some(bootc) = deployment::find_binary("bootc", "OXPKG_BOOTC_BIN") {
+                status.push('\n');
+                status.push_str(&deployment::status(&bootc));
+            }
+            (status, 0)
+        }
+        Some("search") => {
+            let Some(term) = rest.first() else {
+                return ("usage: oxpkg search <term> [--refresh]".into(), 2);
+            };
+            if term.starts_with('-') {
+                return ("usage: oxpkg search <term> [--refresh]".into(), 2);
+            }
+            let mut a = dnf_ro.clone();
+            a.extend(["search", term.as_str()]);
+            let (out, code) = passthrough("dnf", &a);
+            if code != 0 && !refresh {
+                eprintln!("hint: cache-only search found nothing/failed; retry with --refresh to update metadata");
+            }
+            (out, code)
+        }
+        Some("info") => {
+            if let Err(e) = check_pkgs(&rest) {
+                return (format!("oxpkg info: {e}"), 2);
+            }
+            let pkg = &rest[0];
+            // Installed? rpm -qi is authoritative and fully offline.
+            if let Some(out) = capture_output("rpm", &["-qi", pkg], json) {
+                if out.status.success() {
+                    if json {
+                        let fields =
+                            package_query::parse_info(&String::from_utf8_lossy(&out.stdout));
+                        if fields.is_empty() {
+                            return (format!("oxpkg info: no parseable rpm output for {pkg}"), 1);
+                        }
+                        eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                        return (package_query::info_json(&fields), 0);
+                    }
+                    return (output_text(&out), 0);
+                }
+            }
+            let mut a = dnf_ro.clone();
+            a.extend(["info", pkg.as_str()]);
+            let (out, code) = if json {
+                package_query::dnf_info_json(&a)
+            } else {
+                passthrough("dnf", &a)
+            };
+            if code != 0 && !refresh {
+                eprintln!(
+                    "hint: not installed and cache-only dnf info failed; retry with --refresh"
+                );
+            }
+            (out, code)
+        }
+        Some("history") => history::run(&rest, json),
+        Some("list") => {
+            let pattern = rest.first().map(String::as_str).unwrap_or("");
+            if pattern.starts_with('-') {
+                return ("usage: oxpkg list [pattern] [--json]".into(), 2);
+            }
+            match capture_output(
+                "rpm",
+                &["-qa", "--qf", package_query::LIST_QUERYFORMAT],
+                false,
+            ) {
+                Some(out) if out.status.success() => {
+                    eprint!("{}", String::from_utf8_lossy(&out.stderr));
+                    package_query::list_output(&String::from_utf8_lossy(&out.stdout), pattern, json)
+                }
+                Some(out) => (
+                    format!("oxpkg list: rpm -qa failed: {}", output_text(&out)),
+                    1,
+                ),
+                None => ("oxpkg list: rpm not found on this host".into(), 1),
+            }
+        }
+        Some("query") => {
+            if let Err(e) = check_pkgs(&rest) {
+                return (format!("oxpkg query: {e}"), 2);
+            }
+            match capture("rpm", &["-q", &rest[0]]) {
+                Some((true, t)) => (t, 0),
+                Some((false, _)) => (format!("{} is not installed", rest[0]), 1),
+                None => ("oxpkg query: rpm not found on this host".into(), 1),
+            }
+        }
+        Some(cmd @ ("provides" | "requires")) => {
+            if let Err(e) = check_pkgs(&rest) {
+                return (format!("oxpkg {cmd}: {e}"), 2);
+            }
+            let flag = if cmd == "provides" {
+                "--provides"
+            } else {
+                "--requires"
+            };
+            if let Some((true, t)) = capture("rpm", &["-q", flag, &rest[0]]) {
+                return (t, 0);
+            }
+            // Not installed: ask the repos (cache-only unless --refresh).
+            let mut a = dnf_ro.clone();
+            a.extend(["repoquery", flag, rest[0].as_str()]);
+            passthrough("dnf", &a)
+        }
+        Some("verify") => {
+            if rest.is_empty() {
+                match capture("rpm", &["--verifydb"]) {
+                    Some((true, t)) if t.is_empty() => (
+                        "rpm database verified: signature/integrity check clean (rpm --verifydb)"
+                            .into(),
+                        0,
+                    ),
+                    Some((ok, t)) => (t, u8::from(!ok)),
+                    None => ("oxpkg verify: rpm not found on this host".into(), 1),
+                }
+            } else if let Err(e) = check_pkgs(&rest) {
+                (format!("oxpkg verify: {e}"), 2)
+            } else {
+                // rpm -V prints only discrepancies; silence + exit 0 = clean.
+                match capture("rpm", &["-V", &rest[0]]) {
+                    Some((true, t)) if t.is_empty() => {
+                        (format!("{}: verified, no discrepancies", rest[0]), 0)
+                    }
+                    Some((ok, t)) => (t, u8::from(!ok)),
+                    None => ("oxpkg verify: rpm not found on this host".into(), 1),
+                }
+            }
+        }
+        Some(verb @ ("install" | "remove" | "upgrade")) => {
+            if host.immutable() {
+                return (immutable_guidance(verb, &rest, &host), 1);
+            }
+            if !allow_mutable {
+                return (
+                    format!(
+                        "oxpkg {verb}: this host is mutable (not image-mode), but oxpkg\n\
+                         still won't mutate it by default - Oxidation packages belong\n\
+                         in the image (see `oxpkg status`). On a dev host where you\n\
+                         really mean it: oxpkg {verb} {} --allow-mutable-host\n\
+                         (delegates to dnf; needs root).",
+                        rest.join(" ")
+                    ),
+                    1,
+                );
+            }
+            if let Err(e) = check_pkgs(&rest) {
+                return (format!("oxpkg {verb}: {e}"), 2);
+            }
+            let dnf_verb = if verb == "upgrade" { "upgrade" } else { verb };
+            let mut a: Vec<&str> = vec![dnf_verb];
+            a.extend(rest.iter().map(String::as_str));
+            eprintln!("running: dnf {}", a.join(" "));
+            passthrough("dnf", &a)
+        }
+        Some("--help" | "-h" | "help") | None => (USAGE.into(), 0),
+        Some(other) => (format!("oxpkg: unknown command {other:?}\n\n{USAGE}"), 2),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (out, code) = run(&args);
+    if !out.is_empty() {
+        if code == 0 {
+            println!("{out}");
+        } else {
+            eprintln!("{out}");
+        }
+    }
+    ExitCode::from(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(ostree: bool, ro: Option<bool>) -> Host {
+        Host {
+            ostree_booted: ostree,
+            usr_readonly: ro,
+            bootc_present: ostree,
+            rpm_ostree_present: false,
+        }
+    }
+
+    #[test]
+    fn immutable_decision() {
+        assert!(host(true, Some(false)).immutable());
+        assert!(host(false, Some(true)).immutable());
+        assert!(!host(false, Some(false)).immutable());
+        assert!(!host(false, None).immutable());
+    }
+
+    #[test]
+    fn guidance_names_image_path_and_packages() {
+        let g = immutable_guidance("install", &["htop".into()], &host(true, Some(true)));
+        assert!(g.contains("refused"), "{g}");
+        assert!(g.contains("dnf install -y htop"), "{g}");
+        assert!(g.contains("bootc upgrade"), "{g}");
+        assert!(g.contains("flatpak"), "{g}");
+    }
+
+    #[test]
+    fn package_names_validated() {
+        assert!(valid_package_name("NetworkManager"));
+        assert!(valid_package_name("python3.12"));
+        assert!(!valid_package_name("--allowerasing"));
+        assert!(!valid_package_name("a;rm"));
+        assert!(!valid_package_name(""));
+    }
+
+    #[test]
+    fn mount_readonly_matches_oxctl_semantics() {
+        let mounts = "/dev/vda3 / xfs rw 0 0\n/dev/vda3 /usr xfs ro 0 0\n";
+        assert_eq!(mount_readonly(mounts, "/usr"), Some(true));
+        assert_eq!(mount_readonly(mounts, "/var"), Some(false));
+    }
+
+    #[test]
+    fn status_runs_on_this_host() {
+        let _guard = deployment::tests::SCRIPT_TESTS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (out, code) = run(&["status".to_string()]);
+        assert_eq!(code, 0);
+        assert!(out.contains("immutable rootfs:"), "{out}");
+    }
+}

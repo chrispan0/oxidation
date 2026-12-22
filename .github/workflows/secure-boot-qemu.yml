@@ -1,0 +1,99 @@
+name: Secure Boot QEMU test tooling (dry-run)
+
+# Guards for scripts/secure-boot-qemu-test.sh (wave 8, track 6).
+# This workflow NEVER boots a real guest, NEVER signs anything, and
+# uses NO secrets: it shellchecks the script and its test suite, runs
+# the fake-QEMU guard tests, and exercises dry-run plans with
+# placeholder paths. A real OVMF boot needs a host with edk2-ovmf +
+# qemu (ideally /dev/kvm) and an actual shim/UKI/disk; that stays a
+# local, deliberate --run (docs/secure-boot-qemu-test.md). No
+# Oxidation Secure Boot key exists yet, so there is nothing here that
+# could sign even if it wanted to.
+
+"on":
+  workflow_dispatch:
+  push:
+    paths:
+      - "scripts/secure-boot-qemu-test.sh"
+      - "tests/secure-boot-qemu-test-check.sh"
+      - "docs/secure-boot-qemu-test.md"
+      - ".github/workflows/secure-boot-qemu.yml"
+  pull_request:
+    paths:
+      - "scripts/secure-boot-qemu-test.sh"
+      - "tests/secure-boot-qemu-test-check.sh"
+      - "docs/secure-boot-qemu-test.md"
+      - ".github/workflows/secure-boot-qemu.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: secure-boot-qemu-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Shellcheck + guard tests + dry-run plans
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Shellcheck script and tests
+        run: |
+          command -v shellcheck >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          }
+          shellcheck scripts/secure-boot-qemu-test.sh \
+            tests/secure-boot-qemu-test-check.sh
+
+      - name: Guard and fake-QEMU tests (no real firmware)
+        run: tests/secure-boot-qemu-test-check.sh
+
+      - name: Dry-run plans write nothing
+        run: |
+          scripts/secure-boot-qemu-test.sh --help >/dev/null
+          scripts/secure-boot-qemu-test.sh \
+            --ovmf-code /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd \
+            --ovmf-vars-template /usr/share/edk2/ovmf/OVMF_VARS.secboot.fd \
+            --uki oxidation.efi
+          scripts/secure-boot-qemu-test.sh \
+            --ovmf-code /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd \
+            --ovmf-vars-template /usr/share/edk2/ovmf/OVMF_VARS.secboot.fd \
+            --shim shimx64.efi --grub grubx64.efi
+          scripts/secure-boot-qemu-test.sh \
+            --ovmf-code /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd \
+            --ovmf-vars-template /usr/share/edk2/ovmf/OVMF_VARS.secboot.fd \
+            --disk output/qcow2/disk.qcow2
+          test ! -e output/secure-boot-qemu
+          # Guard rails: these must be refused even in dry-run.
+          if scripts/secure-boot-qemu-test.sh --uki oxidation.efi --sign; then
+            echo "::error::--sign unexpectedly accepted"
+            exit 1
+          fi
+          if scripts/secure-boot-qemu-test.sh --uki oxidation.key; then
+            echo "::error::private-key input unexpectedly accepted"
+            exit 1
+          fi
+          if scripts/secure-boot-qemu-test.sh \
+              --ovmf-vars-template /tmp/OVMF_VARS.fd \
+              --vars-out /tmp/OVMF_VARS.fd --uki oxidation.efi; then
+            echo "::error::vars-out == template unexpectedly accepted"
+            exit 1
+          fi
+          echo "Dry-run plans OK; nothing written, booted, or signed."
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Secure Boot QEMU test tooling (dry run)"
+            echo ""
+            echo "- Booted: nothing. Signed: nothing. No secrets used."
+            echo "- Checked: shellcheck, guard/fake-QEMU tests, dry-run plans."
+            echo "- Real OVMF boot is a local --run; see docs/secure-boot-qemu-test.md."
+          } >> "$GITHUB_STEP_SUMMARY"

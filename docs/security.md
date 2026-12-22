@@ -1,0 +1,174 @@
+# Security architecture and hardening baseline
+
+Status: pre-alpha. This document separates what the image does today from
+what is planned, so nothing below should be read as a shipped guarantee
+unless marked "today".
+
+## Principles
+
+1. Immutable, atomic system: bootc/OSTree image, read-only `/usr`, staged
+   updates with rollback to the previous deployment. A bad update should
+   be an inconvenience, not a reinstall.
+2. Upstream-first: kernel, glibc, systemd, SELinux, firewalld,
+   NetworkManager, and OpenSSH come from the EL10 base. Oxidation does not
+   fork security-critical components; it configures them and adds Rust
+   userspace tooling on top.
+3. Least privilege by default: SELinux enforcing, firewall closed except
+   SSH and Cockpit, key-only SSH as the intended default, no default
+   passwords in shipped images.
+4. Verifiable supply chain: pinned base digest today; signed images,
+   SBOM, and provenance as release blockers (planned, see below).
+5. Honest status: stubs are labelled stubs (`oxctl update`, agent health
+   checks). Security features are not claimed before they are tested.
+
+## Today (in the image)
+
+- Base image pinned by digest in `Containerfile`
+  (`docs/base-image.md`); bumping the digest is a deliberate, signed
+  commit with a boot-test result.
+- SELinux enforcing with the targeted policy
+  (`rootfs/etc/selinux/config`: `SELINUX=enforcing`). Do not ship
+  permissive or disabled. The Oxidation policy module in `selinux/` is
+  compiled and installed by the image build.
+- Key-only SSH shipped in the image
+  (`rootfs/etc/ssh/sshd_config.d/01-oxidation.conf`, first-obtained
+  value wins): no root login, no password or keyboard-interactive
+  auth, `AuthenticationMethods publickey`, `MaxAuthTries 3`, no X11 or
+  agent forwarding. Provision keys via cloud-init, kickstart, or the
+  first-boot helper. A password-only install can still use the console
+  or Cockpit, but not SSH, until a key is added. Verify the effective
+  policy on a booted host with `sshd -T` and a fresh key login before
+  relying on it remotely.
+- cloud-init defaults (`rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg`):
+  `disable_root`, `ssh_pwauth: false`, locked default user in `wheel`
+  with passwordless sudo (the injected key is root-equivalent; protect
+  it), host keys deleted and regenerated per instance. Trim
+  `datasource_list` per deployment so only the metadata source you use
+  can provision the host.
+- Per-instance identity is purged at image build: SSH host keys,
+  `/etc/machine-id` (emptied), and the systemd random seed are removed
+  in `Containerfile`, so clones generate fresh identities on first
+  boot (sshd-keygen / cloud-init / systemd). Updates keep the deployed
+  identity; only fresh installs regenerate.
+- firewalld default zone `public` allows only `ssh` and `cockpit`
+  services, with no intra-zone forwarding
+  (`rootfs/etc/firewalld/zones/public.xml`). Cockpit is an admin UI
+  exposed on that zone by default: on untrusted networks remove it
+  (`firewall-cmd --permanent --zone=public --remove-service=cockpit`)
+  or move it to a trusted/VPN zone, and keep SSH key-only.
+- Kernel/network sysctl baseline
+  (`rootfs/usr/lib/sysctl.d/50-oxidation.conf`): kptr/dmesg restrict,
+  unprivileged BPF off, `ptrace_scope=1`, protected links/fifos, no
+  ICMP redirects or source routing. Forwarding and rp_filter are
+  deliberately untouched; Podman/cloud routing and firewalld own that.
+- `oxidation-agent` runs sandboxed (`DynamicUser`, `ProtectSystem=
+  strict`, no capabilities, loopback-only via `IPAddressAllow`).
+  `oxidation-web` (unauthenticated status page) ships disabled by
+  preset, loopback-only and sandboxed; enabling it is opt-in behind an
+  SSH tunnel or authenticating proxy.
+- Services enabled: `oxidation-agent`, `sshd`, `firewalld`,
+  `cockpit.socket`, cloud-init (all stages), `qemu-guest-agent`, and
+  the rootful `podman.socket` (root-owned, socket-activated; Cockpit's
+  Podman page uses it — disable it if you do not run root containers).
+  Preset (`90-oxidation.preset`) and the Containerfile enable list are
+  kept in sync. Anything added needs a justification in its commit.
+- No baked-in credentials: the qcow2 build config creates an `oxidation`
+  user with no password or key; provisioning (cloud-init/Ignition or
+  first-boot wizard) must inject the operator's SSH key. Images with a
+  known password must never be published.
+- Build hygiene: `bootc container lint` fails the build on warnings;
+  dnf/cloud state is cleared from `/var` so no build-host state ships.
+- Signed git commits (SSH signing) for changes to this repo.
+
+## Planned (release blockers, not yet implemented)
+
+- Image signing with cosign and verification on update (`bootc` signature
+  policy), so a host only stages updates signed by the Oxidation key.
+- SBOM per image (Syft, SPDX) and SLSA-style provenance from CI, attached
+  to the signed digest, not to a mutable tag.
+- Automatic security updates: staged reboot with health check and
+  automatic rollback on failure. Until the health check is real, updates
+  are operator-initiated.
+- Secure Boot with Oxidation's own key and UKI, TPM measured boot and
+  attestation. Until then, hosts rely on the base distro's Secure Boot
+  chain where the firmware supports it. The [recorded QEMU test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
+  booted a UKI signed with a disposable key under Secure Boot. No
+  production Oxidation signing key exists and no UKI has been signed with one.
+- Boot-test verification of the shipped sshd/firewall/sysctl policy on
+  a booted host (config is in the image and `sshd -T` was verified
+  inside a built image 2026-12-21; first-boot behaviour — host-key
+  generation, cloud-init, firewalld applying the zone — still needs a
+  booted VM).
+- Reproducible builds: pinned digests, `SOURCE_DATE_EPOCH`, and a
+  verification rebuild in CI.
+
+## Threat model (summary)
+
+Assets: operator SSH keys and credentials on the host, data in `/var` and
+containers, integrity of the running system image, update channel.
+
+In scope threats: network attacker against exposed SSH/Cockpit; malicious
+or compromised update image; vulnerable base package (CVE in EL10
+userland); a compromised Oxidation daemon (`oxidation-agent`) trying to
+escalate; supply-chain tampering between build and host.
+
+Out of scope for v1: physical attacker with disk access (use LUKS and
+firmware passwords; measured boot is planned, not present), malicious
+root operator, kernel zero-days beyond upstream response, FIPS or RHEL
+certification claims (explicit non-goals).
+
+Mitigations map: firewall + key-only SSH + SELinux enforcing against the
+network attacker; signed images + pinned digests + rollback against bad
+updates; CVE process (`docs/cve-process.md`) and rebuild cadence against
+base CVEs; dedicated SELinux domain for `oxidation-agent` (`selinux/`)
+against daemon compromise.
+
+## Setuid inventory
+
+`scripts/setuid-inventory.sh [root]` lists every setuid/setgid file
+(mode, owner, group, path); `--write-baseline FILE` records one and
+`--baseline FILE` fails if a new or changed entry appears. Run it
+against a built image, for example:
+
+```sh
+podman run --rm -v "$PWD/scripts:/scripts:ro" --security-opt label=disable localhost/oxidation:dev \
+  bash /scripts/setuid-inventory.sh /
+```
+
+Measured 2026-12-20/21 against a locally built image and committed as
+`scripts/setuid-baseline.txt` (21 entries; re-capture it in the same
+commit whenever the package list changes): `chage`, `chfn`, `chsh`, `fusermount3`, `gpasswd`,
+`mount`, `newgrp`, `passwd`, `pkexec`, `su`, `sudo` (4111), `umount`,
+`write` (setgid tty), `polkit-agent-helper-1`, `utempter` (setgid
+utmp), `grub2-set-bootflag`, `mount.nfs`, `pam_timestamp_check`, and
+`unix_chkpwd`, plus Oxidation's self-built `sudo-rs`/`su-rs` at 4755
+(docs/rust-tools.md; `/usr/bin/sudo` stays the EL10 original until
+SELinux/PAM promotion gates pass), all root-owned. `/sysroot` OSTree objects are pruned by the script: they
+duplicate the deployed set under per-build hash paths.
+That duplicate setuid surface is a known, tracked risk: check a built
+image against the committed baseline
+(`bash /scripts/setuid-inventory.sh --baseline /scripts/setuid-baseline.txt /`
+with the scripts directory mounted) so it cannot grow silently. Never
+re-capture the baseline from a workstation scan.
+
+## Secrets hygiene
+
+`tests/security-config.sh` (CI) scans the tree for private-key and
+common token patterns and fails on matches, reporting paths only. The
+scan is a tripwire, not a guarantee: it does not cover git history.
+`.gitignore` blocks `.env*`, `*.pem`, `*.key`, and SSH private-key
+names from being added casually.
+
+## Operator guidance
+
+- Keep SELinux enforcing; if something breaks, capture AVCs
+  (`ausearch -m avc -ts recent`) and file an issue instead of disabling it.
+- Expose Cockpit only on trusted networks or behind a VPN; it is an admin
+  interface, not a public web app.
+- Provision SSH keys via cloud-init/Ignition/first-boot; password SSH
+  auth is already disabled in the image, so add a key before first
+  remote login, and confirm `sshd -T` shows the key-only policy.
+- Stage updates, reboot in a maintenance window, and keep the previous
+  deployment until the new one passes your checks (`bootc rollback`).
+- Report vulnerabilities per `SECURITY.md`, never in a public issue with
+  exploit details.

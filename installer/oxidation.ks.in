@@ -1,0 +1,24 @@
+# Oxidation OS Anaconda Kickstart template. Prefer the generated form.
+# Never ship this file with unresolved placeholders or a known password.
+# Passwords are locked. The answer-file password hash is intentionally omitted.
+text
+eula --agreed
+lang @@LOCALE@@
+timezone @@TIMEZONE@@
+network --bootproto=dhcp --device=link --activate --hostname=@@HOSTNAME@@
+rootpw --lock
+user --name=@@USERNAME@@ --groups=wheel --lock
+@@SSH_KEYS@@
+firewall --enabled --service=ssh --service=cockpit
+selinux --enforcing
+services --enabled=sshd,firewalld,cockpit.socket
+ostreecontainer --url=@@IMAGE@@ --transport=registry
+
+# DESTRUCTIVE: the following directives erase and repartition the selected disk.
+# Use only after replacing every placeholder and verifying the whole UEFI disk.
+ignoredisk --only-use=@@DISK@@
+clearpart --all --initlabel --disklabel=gpt --drives=@@DISK@@
+bootloader --boot-drive=@@DISK@@
+part /boot/efi --fstype=efi --size=@@EFI_SIZE@@ --ondisk=@@DISK@@
+part /boot --fstype=ext4 --size=@@BOOT_SIZE@@ --ondisk=@@DISK@@
+part / --fstype=xfs --size=1024 --grow --ondisk=@@DISK@@
