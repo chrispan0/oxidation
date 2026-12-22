@@ -1,26 +1,14 @@
-# Key custody runbook (future procedure, not in force)
+# Key custody runbook (future procedure)
 
-Status, stated plainly:
+**No production Oxidation Secure Boot keys exist. No ceremony is approved.**
+No Oxidation-signed UKI, kernel, module, or image is shipped. The
+[recorded OVMF test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
+used disposable test material. This documentation update created no keys
+or secrets and performed no signing or enrollment.
 
-- **No production Secure Boot key exists.** No module-signing key, PCR
-  policy key, or any other Oxidation signing key exists either.
-- **No key or certificate of any kind was generated in wave 25**, not even
-  a disposable or test one. This document was written without running any
-  key-generation, enrollment, or signing command.
-- **Nothing is signed.** No UKI, kernel, module, or image produced from
-  this repository carries an Oxidation signature today.
-- **This runbook authorizes nothing.** It describes a procedure to be
-  reviewed and amended. No step below may be executed until Chris
-  approves a specific ceremony (date, participants, artifacts) in a
-  signed commit or a dated entry in the ceremony log (section 14).
-- The stock AlmaLinux kernel has no `CONFIG_RUST` and cannot load Rust
-  modules. The custom kernel is a prototype only (`docs/kernel.md`), so
-  there is currently nothing to sign with a module key.
-
-Context and the approved direction (shim first, Oxidation's own keys
-later) are in `docs/secure-boot.md`. That document's "Keys" section lists
-the rules this runbook turns into steps. If the two disagree, fix the
-disagreement before any ceremony; do not pick the more convenient one.
+Use the [ceremony checklist](key-ceremony-checklist.md) with this runbook.
+Before any ceremony, Chris must approve its date, participants,
+artifacts, trust path, and exact procedure in the restricted ceremony log.
 
 ## 1. Scope and non-goals
 
@@ -45,35 +33,35 @@ service (not planned for v1).
 | Signing-station operator | Runs routine signing after the ceremony | not assigned |
 | Reviewer | Reads the audit log on a schedule; not the operator | not assigned |
 
-Rules:
+Each ceremony and signing session requires a distinct operator and
+independent witness throughout. The witness can halt the session and
+must attest to its result. Backup access additionally requires the
+escrow quorum in section 8. Neither approval nor a risk acceptance
+substitutes for a missing witness or share. The single-maintainer
+project is currently blocked. Before the first ceremony, name a
+delegate with authority to freeze signing and coordinate recovery and
+revocation if the owner is unavailable.
 
-- No one person can both create and use the key unobserved. Ceremony
-  needs an operator and a witness; recovery needs k escrow holders.
-- Single-maintainer reality: the project has one maintainer today, so
-  the dual-control rules cannot be met. That is a blocker, not a detail
-  to waive silently. If Chris chooses to proceed without a second person,
-  that is an explicit, dated, written risk acceptance in the ceremony log.
-- Succession: name who can act if the key owner is unavailable, before
-  the first ceremony (`docs/secure-boot.md` open questions).
+## 3. Trust-anchor decision
 
-## 3. Trust-anchor decision: PK/KEK/db vs MOK vs shim
+| Route | Trust and operational cost |
+|-------|----------------------------|
+| Upstream shim (phase 1) | Stock firmware trusts the EL shim chain. Oxidation holds no boot signing key. |
+| Upstream shim + MOK (phase 2 default) | Adds trust per host through MokManager without taking ownership of firmware keys. Operators verify the fingerprint through an independent authenticated channel. Enrollment and removal require per-host confirmation and verification after reboot. |
+| Own PK/KEK/db (controlled fleets only) | PK controls platform ownership and KEK updates. PK or an authorized KEK signs updates to the allowlist `db` and denylist `dbx`. A separate UKI signer is trusted through `db`. This adds firmware-specific recovery, authenticated updates, inventory, and upstream revocation maintenance. |
 
-Decide once, record the decision and date here, and do not revisit it
-during a ceremony.
+For a controlled fleet, record which OEM and Microsoft entries are
+retained for upstream rescue, dual boot, and firmware devices. Preserve
+current revocations and prove a vendor-supported recovery route on each
+supported firmware family before rollout. Keep PK and KEK offline under
+separate custody records and reserve them for variable management. Own
+shim and Microsoft submission are outside the v1 plan. [UEFI Secure Boot
+and Driver Signing](https://uefi.org/specs/UEFI/2.11/32_Secure_Boot_and_Driver_Signing.html)
 
-| Option | What it means | Fits when | Costs |
-|--------|---------------|-----------|-------|
-| shim + MOK (current plan) | Oxidation key is enrolled per machine into MOK; Microsoft-signed shim from the upstream chain stays | General users on arbitrary hardware | Per-machine enrollment (MokManager), user must verify the fingerprint out of band; MOK trust covers anything the key signs |
-| Firmware db (own PK/KEK/db) | Oxidation controls firmware variables on machines it owns | Fleets we physically control | We also own PK and KEK custody and dbx handling; wrong enrollment can leave a machine unbootable; never for machines we do not control |
-| Own shim signed by us | A shim we build and sign, trusted via db or MOK | Only if we must control the shim | Shim build/review burden; not planned for v1 |
-| Microsoft-signed own shim | Submission to the UEFI signing service | Zero-touch boot on arbitrary hardware | Long audited process; explicitly out of scope until a user base needs it |
-
-Current decision (from `docs/secure-boot.md`): shim first; MOK for
-phase 2; firmware db only for controlled fleets. Reconfirm against the
-actual shim and firmware behavior at ceremony time. The positive MOK
-enrollment case is still untested (recorded test, case f only shows
-refusal with an empty MOK list), so do not assume it works until it has
-been tested with a disposable key in QEMU and then on one real machine.
+Record the route, target versions, and recovery owner in the approved
+ceremony record. Positive MOK enrollment remains untested. Case f in
+[Secure Boot](secure-boot.md) only shows rejection with an empty MOK
+list. Section 5 requires route-specific rehearsal evidence.
 
 ## 4. Key inventory (one purpose per key)
 
@@ -87,97 +75,79 @@ been tested with a disposable key in QEMU and then on one real machine.
 Never reuse a key across rows. A key that signs UKIs must not also sign
 modules or PCR policies.
 
-## 5. Preconditions checklist (all must be true before a ceremony)
+## 5. Preconditions
 
-- [ ] Chris has approved this specific ceremony in writing (signed commit
-      or ceremony-log entry).
-- [ ] Section 3 decision recorded; shim/MOK behavior tested with a
-      disposable key in QEMU and on hardware.
-- [ ] Hardware token(s) chosen and procured: a primary and a backup, same
-      model, tamper-evident packaging checked on opening.
-- [ ] Operator, witness, and escrow holders named and available.
-- [ ] Ceremony script written, reviewed by someone other than its author,
-      and committed with a signed commit before the day.
-- [ ] Revocation and rescue path rehearsed with test material
-      (section 11), including a bootable upstream-chain rescue entry.
-- [ ] Signing station built and checked (section 10).
-- [ ] Expiry/rotation dates chosen and calendared (section 11).
-- [ ] Audit log location and format fixed (section 14).
+Complete and record the readiness and rehearsal gates in the
+[ceremony checklist](key-ceremony-checklist.md). Stop on a missing
+approval, participant, quorum, or rehearsal result. The owner must
+approve any revised procedure before a halted ceremony can resume.
 
 ## 6. Offline ceremony
 
-Environment:
-
-- A dedicated machine that is never joined to a network and has no
-  persistent writable storage in use (boot from read-only media whose
-  hash was verified beforehand). Radios disabled or removed.
-- Two people in the room; phones and other recorders per the ceremony
-  script's rule; a written transcript kept by the witness.
-- The script lists every command to be typed. Anything not in the
-  script is not run. The operator reads each step, the witness confirms.
-
-Outline (the script, not this document, carries the exact commands):
-
-1. Verify the media and tool hashes against values recorded in advance.
-2. Initialize the token(s) (PIN and PUK set by their holders, never
-   written next to the token). Prefer generating the key inside the
-   token so it is non-exportable.
-3. If the token cannot generate a non-exportable key and a software key
-   is the only option, generate it only into encrypted, memory-backed
-   storage on the ceremony machine, wrap it for backup (section 8), load
-   it into the tokens, and destroy every plaintext copy. Record that
-   this weaker path was taken and why.
-4. Create the certificate. Record its SHA-256 fingerprint in the
-   transcript, read aloud, and compared by the witness.
-5. Create the encrypted backup and the escrow shares (section 8).
-6. Sign a harmless test object with the new key and verify it with the
-   public certificate on a separate machine.
-7. Export only the public certificate. Publish it with its fingerprint in
-   `docs/secure-boot.md` in one signed commit; verify the commit signature
-   as `docs/secure-boot.md` already requires.
-8. Both people sign the transcript; its hash goes into the audit log.
+1. Operator and witness verify the approved script revision, boot media
+   and tool hashes, device inventory, and intact seals. Use a dedicated
+   offline machine booted from verified read-only media, with radios,
+   swap, and persistent logging disabled.
+2. Follow the reviewed procedure with the witness checking every step.
+   Keep the signing key inside the approved hardware boundary. Stop and
+   quarantine material on any mismatch, unexpected output, or loss of
+   oversight. Record the event without copying secret-bearing output.
+3. Verify the certificate's SHA-256 fingerprint over its DER encoding on
+   a separate system. With the witness, verify a controlled signing
+   challenge using that certificate. Validate backup custody and
+   recoverability as described in section 8 before any enrollment.
+4. Seal and inventory all devices and media. Export the public
+   certificate and sanitized evidence only. Operator and witness sign
+   the restricted transcript. The owner approves release of the public
+   certificate and fingerprint after reviewing the evidence.
 
 ## 7. HSM / PKCS#11 specifics
 
-- Keys non-exportable; signing requests go to the token. `sbsign` can use
-  a PKCS#11 engine and `pesign` can use NSS tokens (verify the exact
-  options against the installed tool versions before relying on them;
-  EL10 package availability is still an open item in `docs/secure-boot.md`).
-- PIN entry on a signing station only, never via CI variables, scripts
-  with the PIN in argv, or environment files.
-- Rate-limit and lock behavior of the token (retry counters) is
-  documented in the script; after a lockout, recovery is via the backup
-  token, not by guessing.
-- A backup token is provisioned in the same ceremony and stored apart
-  from the primary (section 9).
+- Require a hardware token or HSM with non-exportable signing keys and
+  a tested vendor-supported backup or replication path that keeps
+  plaintext key material inside the hardware boundary.
+- Verify the exact hardware, firmware, tooling and token policy in the
+  rehearsal. Tool interoperability and EL10 package availability are
+  still open. Document PIN retry limits and lockout recovery.
+- Enter PINs through the approved local prompt or hardware interface.
+  Keep PINs and recovery credentials out of arguments, environment
+  variables, transcripts and CI.
 
 ## 8. Backup and escrow
 
-- Backup artifact: the key (if software) or the token's vendor-supported
-  backup, encrypted with a random wrap secret. The wrap secret never
-  exists on the media it protects.
-- Escrow: split the wrap secret into n shares with a k-of-n threshold
-  (for example 3 of 5; pick k and n in the ceremony script). Each share
-  goes to a different named holder, on separate physical media, in
-  separate locations. No holder gets two shares. Holders sign for
-  receipt in the audit log.
-- Encrypted backup media: two copies in two locations, never stored
-  with the shares.
-- Restore drill, at least yearly and after any holder change: k holders
-  reconstruct the wrap secret and restore a **test** backup (never the
-  production one) on the ceremony machine. Record the result.
-- Losing the key without a working backup means a new key and a full
-  rotation (section 11); say so in the advisory rather than hiding it.
+- Proposed minimum is **2-of-3 distinct escrow holders**. Record the
+  final threshold in the approval. Each holder controls one component
+  of an independent recovery quorum. Require that quorum for every
+  backup activation, including a standby token. A standby token that
+  one person can activate fails the custody gate.
+- Keep two authenticated, encrypted offline backup copies in separate
+  physical locations. Store quorum components separately from the
+  backups and from one another. Record receipts and check seals,
+  inventory and integrity without opening secret material.
+- Before initial enrollment, verify the approved production backup can
+  restore to compatible hardware under the same quorum and recover the
+  expected public fingerprint. Re-seal the recovered hardware or
+  decommission it and record the disposition. Rehearse with disposable
+  material at least annually and after any holder, hardware or procedure
+  change. A failed restore blocks enrollment and triggers review for
+  keys already deployed.
+- Loss of the primary without a working backup requires a replacement
+  key and re-enrollment via the independent rescue path.
 
 ## 9. Storage and handling
 
-- At rest: tokens and backup media in locked storage in two locations,
-  tamper-evident bags, inventory sheet checked at each access.
-- Never: the repository, a CI secret, a build host, a laptop home
-  directory, a cloud drive, email, chat, or a password manager entry
-  holding a raw private key.
-- Decommission: a retired token is wiped and, if it cannot be verified
-  wiped, physically destroyed; media likewise. Log it.
+- Seal tokens and media in separate locked locations. Log each access,
+  seal change and transfer. Retire hardware and media using the
+  approved sanitization or destruction procedure and log the result.
+- Never commit private keys, PINs, PUKs, enrollment passwords, recovery
+  credentials, escrow shares, wrapped key backups, token exports,
+  production firmware variable dumps or update payloads, disposable
+  certificates, or raw ceremony transcripts. This applies to fixtures,
+  encrypted blobs, generated files and Git history. Keep custody
+  material out of build hosts, CI, cloud drives, chat and email.
+- Public production certificates and SHA-256 fingerprints may be
+  published after ceremony sign-off. Use a verified signed commit and
+  an independent authenticated fingerprint channel for enrollment.
 
 ## 10. Signing station rules
 
@@ -185,10 +155,8 @@ Signing is a separate, routine act from the ceremony.
 
 - Dedicated machine, minimal OS, no build tools, no browser, network
   disabled except an explicitly approved transfer step.
-- **Never CI.** No signing in GitHub Actions on pull requests, tags, or
-  any workflow that other contributors can influence. Any future CI
-  signing must be environment-gated with required reviewers and use a
-  token or HSM the workflow cannot export from, per `docs/secure-boot.md`.
+- Keep production signing offline and outside CI. Any future change
+  requires a separate custody review and explicit owner approval.
 - **Never the repo checkout.** The station does not hold a writable
   clone, and the build host never holds the key or PIN.
 - **Never a raw key on the build host.** The build host produces an
@@ -204,71 +172,69 @@ Signing is a separate, routine act from the ceremony.
 
 ## 11. Rotation, expiry, revocation
 
-Rotation (planned):
+Calendar a bounded overlap window and a rotation date before the first
+enrollment. Certificate expiry alone is insufficient to remove trust.
 
-1. Run a new ceremony (sections 5 to 8) for the new key.
-2. Enroll the new certificate alongside the old one (MOK or db).
-3. Ship UKIs signed by the new key and keep an upstream-chain rescue
-   entry bootable.
-4. Only after hosts have the new trust, revoke the old key.
+1. Approve a replacement ceremony. Prove the upstream-chain rescue
+   boot and LUKS recovery on each rollout cohort before changing trust.
+2. Add the replacement certificate alongside the old one. On canaries,
+   verify the new UKI boots with Secure Boot enabled and that rescue and
+   rollback entries are usable. Roll out in cohorts and track results
+   per host. Re-sign any rollback UKI needed after retirement.
+3. At the approved cutoff, remove or revoke the old trust. Verify after
+   reboot that the retired signer is rejected, the replacement and
+   rescue boot, and TPM-bound unlock works or can be re-enrolled.
+   Keep unreachable hosts on the pending list until verified.
+4. Retire the old private key and backups after evidence retention
+   requirements are met. Retain the public fingerprint and audit record.
 
-Expiry: calendar expiry at creation and rotate well before it, at least
-12 months ahead for the first rotation drill. Many firmware stacks do not
-enforce certificate expiry the way TLS does; do not depend on that.
-
-Revocation:
-
-- MOK: `mokutil --delete` followed by confirmation in MokManager at
-  reboot. Makes artifacts signed by that key unbootable on that machine,
-  so the rescue entry must exist first.
-- Firmware db: add the certificate or binary hash to `dbx`. Check the
-  current firmware and shim guidance at the time; do not assume a
-  procedure from this document.
-- Shim generation-based revocation (SBAT) may apply to shim components.
-  Read the shim documentation current at that time before relying on it.
-- Hosts that are offline or unreachable keep trusting the old key until
-  updated. The advisory must say so.
+For MOK, stage deletion with `mokutil --delete`, confirm in MokManager,
+and verify that no other trust path still accepts the signer. For
+firmware, remove the old allowlist entry and apply a tested, authenticated
+`dbx` update when a deny entry is required. Validate the deny entry's
+format and scope on canaries and preserve existing revocations. SBAT
+revokes component generations. [mokutil manual](https://github.com/lcp/mokutil/blob/master/man/mokutil.1)
+[shim SBAT specification](https://github.com/rhboot/shim/blob/main/SBAT.md)
 
 ## 12. Compromise response
 
-Triggers: lost or stolen token, unexplained signature in the audit log,
-signing station tampering, escrow holder compromise, a suspected plaintext
-key copy.
+1. Freeze affected signing and release promotion immediately. Notify
+   the owner or delegate and record the incident time and fingerprints.
+2. Isolate affected hosts, hardware, credentials, backups and media.
+   Preserve logs, artifacts and custody records under restricted access.
+   Identify the last trusted signing event and reconcile artifact
+   hashes, affected trust paths and enrolled hosts.
+3. Switch to the verified independent rescue path and distrust the
+   affected signer on reachable hosts as soon as rescue is available.
+   Do not wait for normal rotation overlap. For a compromised KEK,
+   use the trusted PK to remove it and reconcile db/dbx with the known
+   good baseline. For a compromised PK, follow the rehearsed platform
+   recovery procedure and re-establish the full trust hierarchy.
+4. Publish an advisory through the established release or security
+   channel with affected fingerprints, actions and unresolved hosts.
+   Restore service with clean equipment and a separately approved
+   replacement ceremony. Track per-host evidence and any remaining
+   exposure before closing the incident.
 
-1. **Freeze**: stop all signing; record the time and who decided.
-2. **Preserve**: do not wipe the station or token; take notes and images
-   if feasible.
-3. **Scope**: list every artifact signed since the last trusted point
-   using the audit log; compare hashes with published ones.
-4. **Revoke and rotate**: new ceremony; ship artifacts signed by the new
-   key plus the rescue entry; revoke the old key (section 11).
-5. **Advise**: publish what was exposed, what was revoked, and which
-   hosts remain trusting the old key until updated. No minimizing.
-6. **Review**: write up the cause and amend this runbook.
-
-If an escrow share is lost but fewer than k shares are exposed, reissue
-shares in a new ceremony; if k or more may be exposed, treat the wrap
-secret as compromised and rotate the key.
+Missing or exposed escrow material triggers a freeze and inventory.
+If exposure is demonstrably below quorum and key material remains
+protected, rewrap the backup with fresh quorum components and retire
+the old recovery set. If exposure could meet quorum or plaintext could
+have escaped, treat the signing key as compromised.
 
 ## 13. Test versus production separation
 
-- Test keys are disposable and are the only key activity that exists
-  today (`docs/secure-boot.md`, recorded test). They are generated fresh
-  per run outside the repository, marked `DO NOT TRUST`, enrolled only
-  into a copy of an OVMF VARS template, and deleted afterwards.
-- Test tokens are physically distinct from production tokens and are
-  never loaded with production material or used to rehearse with
-  production PINs.
-- Test certificates are never enrolled into real firmware or a real MOK
-  list, never published as Oxidation keys, and never committed.
-- Test and production use different certificate names, different
-  fingerprints, different storage, and different logs. A test fingerprint
-  in a log identifies that run only.
+The existing QEMU harness uses disposable material in a per-run OVMF
+VARS copy. A future separately approved hardware rehearsal must use a
+dedicated, resettable lab machine outside the production fleet. Isolate
+test tokens, storage, certificates and logs from production. Confirm
+temporary trust removal and restoration of the baseline after each
+rehearsal. Keep test certificates out of Git and release channels.
 
 ## 14. Audit log
 
-Kept outside CI, append-only in practice (new entries only), with a hash
-of each period's log committed in a signed commit.
+Keep a restricted append-only log outside Git and CI. Publish only an
+approved integrity digest if independent audit anchoring is needed.
 
 Ceremony entries: date, location, operator, witness, approval reference,
 script commit, tool and media hashes, transcript hash, certificate
@@ -289,10 +255,10 @@ signatures found in released artifacts with signing entries.
 - HSM/token model and vendor.
 - Trust-anchor route confirmation (section 3) after MOK enrollment is
   tested.
-- Key algorithm and certificate lifetime (current guidance in
-  `docs/secure-boot.md`: RSA-3072 preferred, SHA-256).
+- Confirm the proposed RSA-3072 and SHA-256 signing profile against
+  target tool and platform support, and set certificate lifetime.
 - Where the audit log lives and who can append.
-- Whether any CI signing is ever acceptable; default answer is no.
+- Confirm the proposed 2-of-3 recovery quorum and name its holders.
 
 ## 16. Approval record (intentionally blank)
 
@@ -303,8 +269,9 @@ log, not into this file:
 Ceremony approval
   Approved by:        (key owner)
   Date:
-  Scope (keys):
+  Scope (key purpose, trust path, artifacts):
   Operator / witness:
   Script commit:
-  Risk acceptances:
+  Custody quorum / recovery owner:
+  Rehearsal evidence / stop conditions:
 ```
