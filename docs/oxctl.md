@@ -82,6 +82,42 @@ and `root_disk_free_bytes`/`root_disk_total_bytes`/
 read-only, need no sudo, and degrade to `null` when a probe is
 unavailable instead of failing the command.
 
+### Argument validation
+
+Every subcommand rejects unknown or repeated arguments with a usage
+line and exit code 2: `status`/`metrics`/`disk`/`net`/`user` accept only
+`--json`; `update`/`rollback` only `--apply`; `update-check` and
+`rollback-list` take none (so `--json` there is an error, not silently
+text). `service` takes exactly one unit and `log` at most one; a unit
+starting with `-` is rejected. These positional arguments are
+intentional.
+
+### JSON stability
+
+Every `--json` output is a single top-level object (never an array;
+lists such as `devices`, `interfaces`, `users` are nested under a key)
+whose first key is an integer `schema_version`. A first-versioned
+output starts at 1.
+
+| Command | `schema_version` | Why |
+|---|---|---|
+| `status` | 1 | first versioned shape |
+| `metrics` | 1 | first versioned shape |
+| `disk` | 1 | first versioned shape |
+| `net` | 1 | first versioned shape |
+| `user` | 1 | first versioned shape |
+| `doctor` | 2 | shape changed after an unversioned v1 |
+
+Policy: the version of one command bumps when a field is removed,
+renamed, retyped (including non-null becoming nullable) or changes
+meaning. Adding a field does not bump it, so consumers must ignore
+unknown keys. Key order is not guaranteed except that `schema_version`
+is emitted first. Versions are per command and independent. Before this
+change `status`, `metrics`, `disk`, `net` and `user` emitted the same
+fields without a version; consumers can treat a missing
+`schema_version` as that unversioned shape. Tests parse every output
+with a small test-only JSON parser and check version and top-level keys.
+
 ### metrics
 
 `oxctl metrics --json` emits one JSON object using the same metric names

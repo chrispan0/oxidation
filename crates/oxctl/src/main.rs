@@ -235,20 +235,29 @@ pub(crate) fn collect_status() -> Status {
     }
 }
 
+/// JSON contract versions (see docs/oxctl.md "JSON stability"). Bump only
+/// on a breaking change: field removed/renamed, type or meaning changed.
+const STATUS_SCHEMA_VERSION: u32 = 1;
+const METRICS_SCHEMA_VERSION: u32 = 1;
+const DISK_SCHEMA_VERSION: u32 = 1;
+const NET_SCHEMA_VERSION: u32 = 1;
+const USER_SCHEMA_VERSION: u32 = 1;
+
+fn status_json(s: &Status) -> String {
+    format!(
+        "{{\"schema_version\":{STATUS_SCHEMA_VERSION},\"hostname\":\"{}\",\"os\":\"{}\",\"os_id\":\"{}\",\"kernel\":\"{}\",\"arch\":\"{}\",\"uptime_secs\":{},\"load\":\"{}\",\"mem_total_kib\":{},\"mem_available_kib\":{},\"usr_readonly\":{},\"ostree_booted\":{},\"bootc_present\":{}}}",
+        json_escape(&s.hostname), json_escape(&s.os), json_escape(&s.os_id),
+        json_escape(&s.kernel), json_escape(&s.arch), s.uptime_secs, json_escape(&s.load),
+        s.mem_total_kib, s.mem_avail_kib,
+        s.usr_readonly.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+        s.ostree_booted, s.bootc_present
+    )
+}
+
 fn status(json: bool) -> (String, u8) {
     let s = collect_status();
     if json {
-        return (
-            format!(
-                "{{\"hostname\":\"{}\",\"os\":\"{}\",\"os_id\":\"{}\",\"kernel\":\"{}\",\"arch\":\"{}\",\"uptime_secs\":{},\"load\":\"{}\",\"mem_total_kib\":{},\"mem_available_kib\":{},\"usr_readonly\":{},\"ostree_booted\":{},\"bootc_present\":{}}}",
-                json_escape(&s.hostname), json_escape(&s.os), json_escape(&s.os_id),
-                json_escape(&s.kernel), s.arch, s.uptime_secs, json_escape(&s.load),
-                s.mem_total_kib, s.mem_avail_kib,
-                s.usr_readonly.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
-                s.ostree_booted, s.bootc_present
-            ),
-            0,
-        );
+        return (status_json(&s), 0);
     }
     let mut out = format!(
         "host=      {}\nos:        {} (ID={})\nkernel:    {} ({})\nuptime:    {}  load: {}\nmemory:    {:.1} GiB available / {:.1} GiB total\n/usr:      {}\nostree:    {}\nbootc:     {}",
@@ -1074,7 +1083,7 @@ fn format_metrics_json(
     }
 
     format!(
-        "{{\"oxidation_uptime_seconds\":{},\"oxidation_load1\":{},\
+        "{{\"schema_version\":{METRICS_SCHEMA_VERSION},\"oxidation_uptime_seconds\":{},\"oxidation_load1\":{},\
          \"oxidation_memory_total_bytes\":{},\"oxidation_memory_available_bytes\":{}}}",
         number(uptime_seconds),
         number(load1.filter(|n| n.is_finite())),
@@ -1144,7 +1153,10 @@ fn format_disk(devices: &[(String, u64)], df: Option<&str>, json: bool) -> Strin
             })
             .collect();
         let df = df.map_or_else(|| "null".into(), |t| format!("\"{}\"", json_escape(t)));
-        return format!("{{\"devices\":[{}],\"df\":{df}}}", items.join(","));
+        return format!(
+            "{{\"schema_version\":{DISK_SCHEMA_VERSION},\"devices\":[{}],\"df\":{df}}}",
+            items.join(","),
+        );
     }
 
     let mut out = String::new();
@@ -1191,7 +1203,7 @@ fn format_net(interfaces: &[(String, String, String)], has_default: bool, json: 
             })
             .collect();
         return format!(
-            "{{\"interfaces\":[{}],\"has_default_route\":{has_default}}}",
+            "{{\"schema_version\":{NET_SCHEMA_VERSION},\"interfaces\":[{}],\"has_default_route\":{has_default}}}",
             items.join(","),
         );
     }
@@ -1250,7 +1262,10 @@ fn format_users(passwd: &str, json: bool) -> String {
                 )
             })
             .collect();
-        return format!("{{\"users\":[{}]}}", items.join(","));
+        return format!(
+            "{{\"schema_version\":{USER_SCHEMA_VERSION},\"users\":[{}]}}",
+            items.join(","),
+        );
     }
     let mut out = String::new();
     for (name, uid, home, shell) in users {
@@ -1268,7 +1283,7 @@ fn users(json: bool) -> (String, u8) {
 }
 
 fn service(args: &[String]) -> (String, u8) {
-    let Some(unit) = args.first() else {
+    let [unit] = args else {
         return ("usage: oxctl service <unit>".into(), 2);
     };
     if unit.starts_with('-') {
@@ -1281,7 +1296,10 @@ fn service(args: &[String]) -> (String, u8) {
 }
 
 fn log(args: &[String]) -> (String, u8) {
-    let unit = args.first().filter(|u| !u.starts_with('-'));
+    if args.len() > 1 || args.first().is_some_and(|u| u.starts_with('-')) {
+        return ("usage: oxctl log [unit]".into(), 2);
+    }
+    let unit = args.first();
     let mut a = vec!["--no-pager", "-n", "50"];
     if let Some(u) = unit {
         a.push("-u");
@@ -1295,6 +1313,13 @@ fn log(args: &[String]) -> (String, u8) {
 
 // ------------------------------------------------------------------ main
 
+/// True when every arg is one of `allowed` and none repeats.
+fn flags_ok(args: &[String], allowed: &[&str]) -> bool {
+    args.iter()
+        .enumerate()
+        .all(|(i, a)| allowed.contains(&a.as_str()) && !args[..i].contains(a))
+}
+
 fn run(args: &[String]) -> (String, u8) {
     let json = args.iter().any(|a| a == "--json");
     let apply = args.iter().any(|a| a == "--apply");
@@ -1304,6 +1329,25 @@ fn run(args: &[String]) -> (String, u8) {
         .filter(|a| !matches!(a.as_str(), "--json" | "--apply"))
         .cloned()
         .collect();
+    let tail = args.get(1..).unwrap_or_default();
+    // Commands with a fixed flag set: anything else is a usage error (exit 2).
+    let flag_set: Option<(&[&str], &str)> = match args.first().map(String::as_str) {
+        Some("status") => Some((&["--json"], "usage: oxctl status [--json]")),
+        Some("metrics") => Some((&["--json"], "usage: oxctl metrics [--json]")),
+        Some("disk") => Some((&["--json"], "usage: oxctl disk [--json]")),
+        Some("net") => Some((&["--json"], "usage: oxctl net [--json]")),
+        Some("user") => Some((&["--json"], "usage: oxctl user [--json]")),
+        Some("update-check") => Some((&[], "usage: oxctl update-check")),
+        Some("rollback-list") => Some((&[], "usage: oxctl rollback-list")),
+        Some("update") => Some((&["--apply"], "usage: oxctl update [--apply]")),
+        Some("rollback") => Some((&["--apply"], "usage: oxctl rollback [--apply]")),
+        _ => None,
+    };
+    if let Some((allowed, usage)) = flag_set {
+        if !flags_ok(tail, allowed) {
+            return (usage.into(), 2);
+        }
+    }
     match args.first().map(String::as_str) {
         Some("status") => status(json),
         Some("doctor") => {
@@ -1329,12 +1373,9 @@ fn run(args: &[String]) -> (String, u8) {
                 rollback_list()
             }
         }
-        Some("service") => service(&rest),
-        Some("log") => log(&rest),
+        Some("service") => service(tail),
+        Some("log") => log(tail),
         Some("metrics") => metrics(json),
-        Some(cmd @ ("disk" | "net" | "user")) if args.len() > 1 + usize::from(json) => {
-            (format!("usage: oxctl {cmd} [--json]"), 2)
-        }
         Some("disk") => disk(json),
         Some("net") => net(json),
         Some("user") => users(json),
@@ -1500,7 +1541,7 @@ mod tests {
     fn metrics_json_emits_one_object_with_numeric_values() {
         assert_eq!(
             format_metrics_json(Some(120), Some(0.25), Some(16_777_216), Some(8_388_608)),
-            r#"{"oxidation_uptime_seconds":120,"oxidation_load1":0.25,"oxidation_memory_total_bytes":16777216,"oxidation_memory_available_bytes":8388608}"#,
+            r#"{"schema_version":1,"oxidation_uptime_seconds":120,"oxidation_load1":0.25,"oxidation_memory_total_bytes":16777216,"oxidation_memory_available_bytes":8388608}"#,
         );
     }
 
@@ -1509,7 +1550,7 @@ mod tests {
         for load in [None, Some(f64::NAN), Some(f64::INFINITY)] {
             assert_eq!(
                 format_metrics_json(None, load, None, Some(0)),
-                r#"{"oxidation_uptime_seconds":null,"oxidation_load1":null,"oxidation_memory_total_bytes":null,"oxidation_memory_available_bytes":0}"#,
+                r#"{"schema_version":1,"oxidation_uptime_seconds":null,"oxidation_load1":null,"oxidation_memory_total_bytes":null,"oxidation_memory_available_bytes":0}"#,
             );
         }
     }
@@ -1520,13 +1561,16 @@ mod tests {
         let df = "Filesystem Size\n/dev/vd\"a 1.5G \\";
         assert_eq!(
             format_disk(&devices, Some(df), true),
-            r#"{"devices":[{"path":"/dev/vd\"a","size_gib":1.5},{"path":"/dev/vdb","size_gib":0.0}],"df":"Filesystem Size\n/dev/vd\"a 1.5G \\"}"#,
+            r#"{"schema_version":1,"devices":[{"path":"/dev/vd\"a","size_gib":1.5},{"path":"/dev/vdb","size_gib":0.0}],"df":"Filesystem Size\n/dev/vd\"a 1.5G \\"}"#,
         );
         assert_eq!(
             format_disk(&devices, Some(df), false),
             format!("/dev/vd\"a  1.5 GiB\n/dev/vdb  0.0 GiB\n\n{df}"),
         );
-        assert_eq!(format_disk(&[], None, true), r#"{"devices":[],"df":null}"#,);
+        assert_eq!(
+            format_disk(&[], None, true),
+            r#"{"schema_version":1,"devices":[],"df":null}"#,
+        );
     }
 
     #[test]
@@ -1534,7 +1578,7 @@ mod tests {
         let interfaces = [("eth\\0".into(), "up".into(), "00:11:22:33:44:55".into())];
         assert_eq!(
             format_net(&interfaces, true, true),
-            r#"{"interfaces":[{"name":"eth\\0","state":"up","mac":"00:11:22:33:44:55"}],"has_default_route":true}"#,
+            r#"{"schema_version":1,"interfaces":[{"name":"eth\\0","state":"up","mac":"00:11:22:33:44:55"}],"has_default_route":true}"#,
         );
         assert_eq!(
             format_net(&interfaces, true, false),
@@ -1542,7 +1586,7 @@ mod tests {
         );
         assert_eq!(
             format_net(&[], false, true),
-            r#"{"interfaces":[],"has_default_route":false}"#,
+            r#"{"schema_version":1,"interfaces":[],"has_default_route":false}"#,
         );
     }
 
@@ -1557,7 +1601,7 @@ mod tests {
                       short:x:1001:0::/\n";
         assert_eq!(
             format_users(passwd, true),
-            r#"{"users":[{"name":"root","uid":0,"home":"/root","shell":"/bin/sh"},{"name":"al\"ice","uid":1000,"home":"/home/al\\ice","shell":"/bin/\tsh"},{"name":"last","uid":59999,"home":"/","shell":"/bin/sh"}]}"#,
+            r#"{"schema_version":1,"users":[{"name":"root","uid":0,"home":"/root","shell":"/bin/sh"},{"name":"al\"ice","uid":1000,"home":"/home/al\\ice","shell":"/bin/\tsh"},{"name":"last","uid":59999,"home":"/","shell":"/bin/sh"}]}"#,
         );
         assert_eq!(
             format_users(passwd, false),
@@ -1567,7 +1611,7 @@ mod tests {
                 "last             uid=59999  home=/ shell=/bin/sh",
             ),
         );
-        assert_eq!(format_users("", true), r#"{"users":[]}"#);
+        assert_eq!(format_users("", true), r#"{"schema_version":1,"users":[]}"#);
         assert_eq!(
             format_users("", false),
             "no human users found in /etc/passwd",
@@ -1816,5 +1860,395 @@ mod tests {
         assert!(out.contains("host="), "{out}");
         let (out, _) = doctor(true, false);
         assert!(out.starts_with("{\"schema_version\":2,\"fails\":"), "{out}");
+    }
+
+    // ---- minimal JSON parser (no deps): proves emitted text is well-formed.
+    #[derive(Debug, PartialEq)]
+    enum J {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<J>),
+        Obj(Vec<(String, J)>),
+    }
+
+    impl J {
+        fn get(&self, k: &str) -> Option<&J> {
+            match self {
+                J::Obj(v) => v.iter().find(|(n, _)| n == k).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        fn keys(&self) -> Vec<&str> {
+            match self {
+                J::Obj(v) => v.iter().map(|(k, _)| k.as_str()).collect(),
+                _ => vec![],
+            }
+        }
+    }
+
+    fn parse_json(text: &str) -> Result<J, String> {
+        struct P<'a>(&'a [u8], usize);
+        impl P<'_> {
+            fn ws(&mut self) {
+                while self.0.get(self.1).is_some_and(u8::is_ascii_whitespace) {
+                    self.1 += 1;
+                }
+            }
+            fn eat(&mut self, c: u8) -> Result<(), String> {
+                self.ws();
+                if self.0.get(self.1) == Some(&c) {
+                    self.1 += 1;
+                    Ok(())
+                } else {
+                    Err(format!("expected {:?} at {}", c as char, self.1))
+                }
+            }
+            fn lit(&mut self, w: &str, v: J) -> Result<J, String> {
+                if self.0[self.1..].starts_with(w.as_bytes()) {
+                    self.1 += w.len();
+                    Ok(v)
+                } else {
+                    Err(format!("bad literal at {}", self.1))
+                }
+            }
+            fn string(&mut self) -> Result<String, String> {
+                self.eat(b'"')?;
+                let mut out = Vec::new();
+                loop {
+                    let c = *self.0.get(self.1).ok_or("unterminated string")?;
+                    self.1 += 1;
+                    match c {
+                        b'"' => return String::from_utf8(out).map_err(|e| e.to_string()),
+                        0..=0x1f => return Err("raw control char in string".into()),
+                        b'\\' => {
+                            let e = *self.0.get(self.1).ok_or("bad escape")?;
+                            self.1 += 1;
+                            match e {
+                                b'"' | b'\\' | b'/' => out.push(e),
+                                b'n' => out.push(b'\n'),
+                                b'r' => out.push(b'\r'),
+                                b't' => out.push(b'\t'),
+                                b'b' => out.push(8),
+                                b'f' => out.push(12),
+                                b'u' => {
+                                    let h = self.0.get(self.1..self.1 + 4).ok_or("short \\u")?;
+                                    let n = u32::from_str_radix(
+                                        std::str::from_utf8(h).map_err(|e| e.to_string())?,
+                                        16,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    self.1 += 4;
+                                    let ch = char::from_u32(n).ok_or("surrogate")?;
+                                    out.extend(ch.to_string().as_bytes());
+                                }
+                                _ => return Err("bad escape".into()),
+                            }
+                        }
+                        _ => out.push(c),
+                    }
+                }
+            }
+            fn value(&mut self) -> Result<J, String> {
+                self.ws();
+                match self.0.get(self.1).copied() {
+                    Some(b'n') => self.lit("null", J::Null),
+                    Some(b't') => self.lit("true", J::Bool(true)),
+                    Some(b'f') => self.lit("false", J::Bool(false)),
+                    Some(b'"') => self.string().map(J::Str),
+                    Some(b'[') => {
+                        self.1 += 1;
+                        let mut v = Vec::new();
+                        self.ws();
+                        if self.0.get(self.1) == Some(&b']') {
+                            self.1 += 1;
+                            return Ok(J::Arr(v));
+                        }
+                        loop {
+                            v.push(self.value()?);
+                            self.ws();
+                            match self.0.get(self.1) {
+                                Some(b',') => self.1 += 1,
+                                Some(b']') => {
+                                    self.1 += 1;
+                                    return Ok(J::Arr(v));
+                                }
+                                _ => return Err(format!("bad array at {}", self.1)),
+                            }
+                        }
+                    }
+                    Some(b'{') => {
+                        self.1 += 1;
+                        let mut v: Vec<(String, J)> = Vec::new();
+                        self.ws();
+                        if self.0.get(self.1) == Some(&b'}') {
+                            self.1 += 1;
+                            return Ok(J::Obj(v));
+                        }
+                        loop {
+                            let k = self.string()?;
+                            if v.iter().any(|(n, _)| *n == k) {
+                                return Err(format!("duplicate key {k}"));
+                            }
+                            self.eat(b':')?;
+                            v.push((k, self.value()?));
+                            self.ws();
+                            match self.0.get(self.1) {
+                                Some(b',') => self.1 += 1,
+                                Some(b'}') => {
+                                    self.1 += 1;
+                                    return Ok(J::Obj(v));
+                                }
+                                _ => return Err(format!("bad object at {}", self.1)),
+                            }
+                        }
+                    }
+                    Some(b'-' | b'0'..=b'9') => {
+                        let st = self.1;
+                        while self.0.get(self.1).is_some_and(|c| {
+                            matches!(c, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                        }) {
+                            self.1 += 1;
+                        }
+                        let t =
+                            std::str::from_utf8(&self.0[st..self.1]).map_err(|e| e.to_string())?;
+                        t.parse::<f64>().map(J::Num).map_err(|e| e.to_string())
+                    }
+                    _ => Err(format!("unexpected input at {}", self.1)),
+                }
+            }
+        }
+        let mut p = P(text.as_bytes(), 0);
+        let v = p.value()?;
+        p.ws();
+        if p.1 == text.len() {
+            Ok(v)
+        } else {
+            Err("trailing data".into())
+        }
+    }
+
+    fn fixture_status() -> Status {
+        Status {
+            hostname: "ho\"st".into(),
+            os: "Oxidation \\ OS".into(),
+            os_id: "oxidation".into(),
+            kernel: "7.0".into(),
+            arch: "x86_64".into(),
+            uptime_secs: 90,
+            load: "0.1 0.2 0.3".into(),
+            mem_total_kib: 2048,
+            mem_avail_kib: 1024,
+            usr_readonly: None,
+            ostree_booted: true,
+            bootc_present: false,
+            bootc_summary: None,
+        }
+    }
+
+    fn assert_shape(out: &str, version: u32, keys: &[&str]) -> J {
+        let j = parse_json(out).unwrap_or_else(|e| panic!("invalid JSON ({e}): {out}"));
+        assert!(matches!(j, J::Obj(_)), "top level must be an object: {out}");
+        assert_eq!(j.get("schema_version"), Some(&J::Num(f64::from(version))));
+        assert_eq!(j.keys()[0], "schema_version", "version comes first");
+        let mut want: Vec<&str> = keys.to_vec();
+        want.insert(0, "schema_version");
+        assert_eq!(j.keys(), want, "{out}");
+        j
+    }
+
+    #[test]
+    fn test_parser_rejects_malformed_json() {
+        for bad in [
+            "",
+            "{",
+            "{\"a\":1,}",
+            "{\"a\":1}x",
+            "{\"a\":\"\n\"}",
+            "{\"a\":1,\"a\":2}",
+            "[1 2]",
+        ] {
+            assert!(parse_json(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(parse_json("{\"a\":[1,null,true,\"x\\u0041\"]}").is_ok());
+    }
+
+    #[test]
+    fn status_json_shape_and_values() {
+        let j = assert_shape(
+            &status_json(&fixture_status()),
+            1,
+            &[
+                "hostname",
+                "os",
+                "os_id",
+                "kernel",
+                "arch",
+                "uptime_secs",
+                "load",
+                "mem_total_kib",
+                "mem_available_kib",
+                "usr_readonly",
+                "ostree_booted",
+                "bootc_present",
+            ],
+        );
+        assert_eq!(j.get("hostname"), Some(&J::Str("ho\"st".into())));
+        assert_eq!(j.get("usr_readonly"), Some(&J::Null));
+        assert_eq!(j.get("ostree_booted"), Some(&J::Bool(true)));
+        assert_eq!(j.get("uptime_secs"), Some(&J::Num(90.0)));
+        let mut s = fixture_status();
+        s.usr_readonly = Some(true);
+        let j = parse_json(&status_json(&s)).unwrap();
+        assert_eq!(j.get("usr_readonly"), Some(&J::Bool(true)));
+    }
+
+    #[test]
+    fn metrics_json_shape_parses_with_and_without_values() {
+        let keys = [
+            "oxidation_uptime_seconds",
+            "oxidation_load1",
+            "oxidation_memory_total_bytes",
+            "oxidation_memory_available_bytes",
+        ];
+        let j = assert_shape(
+            &format_metrics_json(Some(5), Some(1.5), Some(10), Some(4)),
+            1,
+            &keys,
+        );
+        assert_eq!(j.get("oxidation_load1"), Some(&J::Num(1.5)));
+        let j = assert_shape(&format_metrics_json(None, None, None, None), 1, &keys);
+        assert_eq!(j.get("oxidation_uptime_seconds"), Some(&J::Null));
+    }
+
+    #[test]
+    fn disk_json_shape_parses_with_hostile_strings() {
+        let devices = [("vd\"a\n".into(), 2048)];
+        let j = assert_shape(
+            &format_disk(&devices, Some("a\tb\u{1}\\"), true),
+            1,
+            &["devices", "df"],
+        );
+        let Some(J::Arr(d)) = j.get("devices") else {
+            panic!("devices not array")
+        };
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].keys(), ["path", "size_gib"]);
+        assert_eq!(j.get("df"), Some(&J::Str("a\tb\u{1}\\".into())));
+        let j = assert_shape(&format_disk(&[], None, true), 1, &["devices", "df"]);
+        assert_eq!(j.get("df"), Some(&J::Null));
+    }
+
+    #[test]
+    fn net_json_shape_parses() {
+        let ifs = [("lo".into(), "unknown".into(), "00:00:00:00:00:00".into())];
+        let j = assert_shape(
+            &format_net(&ifs, false, true),
+            1,
+            &["interfaces", "has_default_route"],
+        );
+        let Some(J::Arr(a)) = j.get("interfaces") else {
+            panic!("interfaces not array")
+        };
+        assert_eq!(a[0].keys(), ["name", "state", "mac"]);
+        assert_eq!(j.get("has_default_route"), Some(&J::Bool(false)));
+    }
+
+    #[test]
+    fn user_json_shape_parses() {
+        let j = assert_shape(
+            &format_users("a\"b:x:1000:1:::/bin/sh\n", true),
+            1,
+            &["users"],
+        );
+        let Some(J::Arr(u)) = j.get("users") else {
+            panic!("users not array")
+        };
+        assert_eq!(u[0].keys(), ["name", "uid", "home", "shell"]);
+        assert_eq!(u[0].get("name"), Some(&J::Str("a\"b".into())));
+        assert_shape(&format_users("", true), 1, &["users"]);
+    }
+
+    #[test]
+    fn doctor_json_still_parses_at_version_2() {
+        let facts = DoctorFacts {
+            os_id: None,
+            selinux_mode: None,
+            failed_units: None,
+            bootc_present: false,
+            root_disk: None,
+        };
+        let j = parse_json(&doctor_json(&[], &facts)).expect("doctor json parses");
+        assert_eq!(j.get("schema_version"), Some(&J::Num(2.0)));
+    }
+
+    #[test]
+    fn json_outputs_are_all_top_level_objects_with_a_version() {
+        for out in [
+            status_json(&fixture_status()),
+            format_metrics_json(None, None, None, None),
+            format_disk(&[], None, true),
+            format_net(&[], false, true),
+            format_users("", true),
+        ] {
+            assert!(out.starts_with("{\"schema_version\":1,"), "{out}");
+        }
+    }
+
+    #[test]
+    fn status_metrics_and_update_commands_reject_bad_args() {
+        let usage = [
+            ("status", "usage: oxctl status [--json]"),
+            ("metrics", "usage: oxctl metrics [--json]"),
+            ("update-check", "usage: oxctl update-check"),
+            ("rollback-list", "usage: oxctl rollback-list"),
+            ("update", "usage: oxctl update [--apply]"),
+            ("rollback", "usage: oxctl rollback [--apply]"),
+        ];
+        for (cmd, u) in usage {
+            for extra in [&["extra"][..], &["--bogus"], &["--json", "--json"]] {
+                let a: Vec<String> = std::iter::once(cmd)
+                    .chain(extra.iter().copied())
+                    .map(Into::into)
+                    .collect();
+                assert_eq!(run(&a), (u.to_string(), 2), "{a:?}");
+            }
+        }
+        for cmd in ["update-check", "rollback-list"] {
+            assert_eq!(run(&[cmd.into(), "--apply".into()]).1, 2);
+            assert_eq!(run(&[cmd.into(), "--json".into()]).1, 2);
+        }
+        for cmd in ["update", "rollback"] {
+            assert_eq!(run(&[cmd.into(), "--json".into()]).1, 2);
+            assert_eq!(run(&[cmd.into(), "--apply".into(), "--apply".into()]).1, 2);
+        }
+        assert_eq!(run(&["status".into(), "--apply".into()]).1, 2);
+    }
+
+    #[test]
+    fn service_and_log_validate_positionals() {
+        for a in [
+            &["service"][..],
+            &["service", "a", "b"],
+            &["service", "--json"],
+            &["service", "-x"],
+        ] {
+            let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            assert_eq!(run(&a), ("usage: oxctl service <unit>".into(), 2));
+        }
+        for a in [&["log", "a", "b"][..], &["log", "--json"], &["log", "-f"]] {
+            let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            assert_eq!(run(&a), ("usage: oxctl log [unit]".into(), 2));
+        }
+    }
+
+    #[test]
+    fn flags_ok_rejects_unknown_and_duplicates() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(flags_ok(&v(&[]), &[]));
+        assert!(flags_ok(&v(&["--json"]), &["--json"]));
+        assert!(!flags_ok(&v(&["--json", "--json"]), &["--json"]));
+        assert!(!flags_ok(&v(&["--x"]), &["--json"]));
     }
 }
