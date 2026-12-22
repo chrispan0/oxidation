@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -941,7 +941,32 @@ impl Transport for HttpTransport {
                     ))
                 })
         };
-        let mut stream = TcpStream::connect(&connect)?;
+        // The API path is a crate constant; never let a stray caller
+        // inject a different path or request headers.
+        if !matches!(path, "/v1/telemetry" | "/v1/delete") {
+            return Err(Error::Invalid("unknown telemetry API path".into()));
+        }
+        // Bounded connect across resolved addresses: a plain
+        // TcpStream::connect can hang far past the exchange deadline.
+        let mut stream = None;
+        let mut last_err = None;
+        for addr in connect.to_socket_addrs()?.take(4) {
+            match TcpStream::connect_timeout(&addr, remaining(deadline)?) {
+                Ok(s) => {
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        let mut stream = match stream {
+            Some(s) => s,
+            None => {
+                return Err(Error::Io(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "no resolved addresses")
+                })))
+            }
+        };
         // No User-Agent / host-identifying headers beyond HTTP Host.
         let req = format!(
             "POST {base}{path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
