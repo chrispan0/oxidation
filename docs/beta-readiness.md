@@ -6,7 +6,10 @@ here: a box is checked only when a repeatable test or a concrete
 artifact in the repo backs it, and the [README](../README.md)
 current-state table is updated to match for anything user-visible. Roadmap
 direction lives in [roadmap.md](roadmap.md); this file tracks the
-production phases and the blockers that currently hold them.
+production phases and the blockers that currently hold them. The order
+to work them in, with the commands and evidence to record, is in
+[beta-runbook.md](beta-runbook.md); what is and is not pinned for
+reproducible builds is in [reproducibility.md](reproducibility.md).
 
 Last reviewed 2026-12-21 (wave24, scripts/release-gates track) at
 `6a3eeda`, after wave23 merged. That review only tightened guards and
@@ -132,6 +135,9 @@ at all, even where that leaves parity incomplete for longer
 - [ ] Supported-version and end-of-life policy written before the first
       release is announced (see [SECURITY.md](../SECURITY.md)).
 - [ ] Every doc re-checked for claims the artifacts do not back yet.
+      `scripts/docs-check.sh` (CI-gated) catches broken links, missing
+      script references, and unqualified overclaim phrases; it cannot
+      judge whether prose is true, so the manual re-read stays open.
 
 ## Current blockers, in one list
 

@@ -2,14 +2,22 @@
 
 Fast, no-VM checks (also run in CI, see docs/testing.md):
 
-- `cargo test --workspace --locked` — unit tests (currently none in the
-  stub crates; add them next to the code they cover).
+- `cargo test --workspace --locked` — unit tests, in each crate next to
+  the code they cover.
 - `tests/smoke.sh [bin-dir]` — runs every built binary's safe read-only
   probe (`oxctl status`, `oxpkg list`, `oxidation-agent --once`, …).
   Default bin dir is `target/debug`; use `target/release` after a
   release build.
 - `tests/boot-test-check.sh` — `scripts/boot-test.sh` argument handling
   (help, unknown flag, missing disk). Starts no VM.
+- `tests/sbom-verify.sh` — fixture tests for `scripts/verify-sbom.sh`
+  (SPDX shape checks). No podman, syft, or network.
+- `tests/reproducibility-check.sh` — fixture tests for
+  `scripts/reproducibility-check.sh` (input-pinning audit, SBOM and
+  image comparison with a stub podman). See docs/reproducibility.md.
+- `tests/docs-check.sh` — fixture tests for `scripts/docs-check.sh`
+  (broken links, missing script references, overclaim phrases); it also
+  runs the checker on the real tree.
 - `shellcheck scripts/*.sh tests/*.sh` — shell lint gate in CI.
 
 Slow, local-only checks (need a built qcow2, see docs/build.md):

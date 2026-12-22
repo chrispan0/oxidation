@@ -162,7 +162,16 @@ built image:
 ```sh
 scripts/build-image.sh localhost/oxidation:dev
 scripts/sbom.sh localhost/oxidation:dev sbom.spdx.json   # needs syft
+scripts/verify-sbom.sh sbom.spdx.json                     # offline shape check
 ```
+
+`scripts/sbom.sh` runs `scripts/verify-sbom.sh` itself, so a malformed
+SBOM fails generation and therefore the publish workflow before any
+push. The check is structural (SPDX version, document fields, unique
+SPDXIDs, relationships that resolve, package names); it does not prove
+the SBOM is complete or that it describes what runs on a host.
+`tests/sbom-verify.sh` covers it with fixtures. For what is pinned and
+what is not in the build, see [reproducibility.md](reproducibility.md).
 
 ## Failure modes
 
