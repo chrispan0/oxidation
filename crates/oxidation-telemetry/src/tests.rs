@@ -229,9 +229,10 @@ fn store_retention_and_delete() {
     other.install_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
     store.ingest(other, 100);
     assert_eq!(store.records.len(), 2);
-    assert_eq!(store.delete(&payload().install_id), 1);
+    assert_eq!(store.delete(&payload().install_id, 100), 1);
     assert_eq!(store.purge(100 + 89), 0, "inside retention");
-    assert_eq!(store.purge(100 + 90), 1, "expired at retention boundary");
+    // Record and its tombstone both expire at the retention boundary.
+    assert_eq!(store.purge(100 + 90), 2, "expired at retention boundary");
     // File roundtrip keeps only receipt day + allowlisted payload.
     let mut store = Store::new(90);
     store.ingest(payload(), 123);
@@ -360,8 +361,22 @@ fn private_files_are_0600_and_planted_tmp_symlink_is_not_followed() {
     let victim = temp_path("state-victim");
     let _ = fs::remove_file(&path);
     fs::write(&victim, "untouched").unwrap();
-    let _ = fs::remove_file(path.with_extension("tmp"));
-    symlink(&victim, path.with_extension("tmp")).unwrap();
+    // Plant the symlink at the exact temporary name the writer opens,
+    // so a regression from create_new to a symlink-following open fails.
+    let tmp = private_tmp_path(&path, 4242);
+    let _ = fs::remove_file(&tmp);
+    symlink(&victim, &tmp).unwrap();
+    assert!(
+        write_private_via_tmp(&path, &tmp, b"secret").is_err(),
+        "existing symlink at the temp name must fail safely"
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    assert!(!path.exists(), "failed write must not create the target");
+    assert!(
+        tmp.symlink_metadata().is_ok(),
+        "planted entry is left as found"
+    );
+    fs::remove_file(&tmp).unwrap();
     State {
         install_id: PREVIEW_INSTALL_ID.into(),
         created_day: 1,
@@ -482,4 +497,197 @@ fn store_purges_future_dated_records_and_limiter_ignores_flood_after_cap() {
     assert!(rl.per_id.len() <= 3, "denied ids are not remembered");
     assert!(!rl.allow(&format!("{:032x}", 99), 1));
     assert!(rl.allow(&format!("{:032x}", 99), 2), "new day resets");
+}
+
+#[test]
+fn zero_per_id_budget_retains_no_ids() {
+    let mut limiter = RateLimiter::new(0, 100_000);
+    for i in 0..100 {
+        assert!(!limiter.allow(&format!("{i:032x}"), 1));
+    }
+    assert!(
+        limiter.per_id.is_empty(),
+        "rejected ids must not be retained"
+    );
+    assert_eq!(limiter.global, 0);
+}
+
+#[test]
+fn http_endpoint_parts_default_port_and_base_path() {
+    assert_eq!(
+        http_endpoint_parts("http://localhost").unwrap(),
+        ("localhost:80".into(), "localhost".into(), "".into())
+    );
+    assert_eq!(
+        http_endpoint_parts("http://127.0.0.1").unwrap().0,
+        "127.0.0.1:80"
+    );
+    assert_eq!(http_endpoint_parts("http://[::1]").unwrap().0, "[::1]:80");
+    assert_eq!(
+        http_endpoint_parts("http://127.0.0.1:8797/ingest").unwrap(),
+        (
+            "127.0.0.1:8797".into(),
+            "127.0.0.1:8797".into(),
+            "/ingest".into()
+        )
+    );
+    assert_eq!(
+        http_endpoint_parts("http://[::1]:8797/ingest/").unwrap().2,
+        "/ingest"
+    );
+    assert!(http_endpoint_parts("http://example.org").is_err());
+    assert!(http_endpoint_parts("https://127.0.0.1").is_err());
+}
+
+#[test]
+fn http_status_must_be_2xx() {
+    assert_eq!(
+        parse_http_status(b"HTTP/1.1 202 Accepted\r\n\r\n").unwrap(),
+        202
+    );
+    for bad in [
+        &b"HTTP/1.1 500 Internal Server Error\r\n\r\n"[..],
+        &b"HTTP/1.1 429 Too Many Requests\r\n\r\n"[..],
+        &b"HTTP/1.1 302 Found\r\n\r\n"[..],
+        &b"garbage\r\n"[..],
+        &b"HTTP/1.1 202 Accepted"[..],
+    ] {
+        assert!(parse_http_status(bad).is_err(), "{bad:?}");
+    }
+    assert!(
+        parse_http_status(b"HTTP/1.1 500 Internal Server Error\r\n\r\n")
+            .unwrap_err()
+            .to_string()
+            .contains("500")
+    );
+}
+
+struct FixedStatusTransport(u16);
+impl Transport for FixedStatusTransport {
+    fn post(&self, _endpoint: &str, _path: &str, _body: &str) -> Result<u16> {
+        Ok(self.0)
+    }
+}
+
+#[test]
+fn send_helpers_reject_non_2xx_from_any_transport() {
+    let cfg = enabled_cfg();
+    assert!(send_payload(&cfg, &payload(), false, &FixedStatusTransport(500)).is_err());
+    assert!(send_delete(
+        &cfg,
+        &payload().install_id,
+        false,
+        &FixedStatusTransport(500)
+    )
+    .is_err());
+    assert_eq!(
+        send_delete(
+            &cfg,
+            &payload().install_id,
+            false,
+            &FixedStatusTransport(202)
+        )
+        .unwrap(),
+        SendOutcome::Sent(202)
+    );
+}
+
+#[test]
+fn http_transport_preserves_base_path_and_rejects_500() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    for (response, expect_ok) in [
+        ("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n", true),
+        (
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
+            false,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            socket.write_all(response.as_bytes()).unwrap();
+            String::from_utf8(req).unwrap()
+        });
+        let result = HttpTransport.post(&format!("http://{addr}/ingest"), "/v1/telemetry", "{}");
+        let request = server.join().unwrap();
+        assert!(
+            request.starts_with("POST /ingest/v1/telemetry HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert_eq!(result.is_ok(), expect_ok, "{result:?}");
+    }
+}
+
+#[test]
+fn deleted_id_cannot_be_recreated_by_late_send() {
+    let mut store = Store::new(90);
+    // Delete arrives before the in-flight send: tombstone still applies.
+    assert_eq!(store.delete(&payload().install_id, 100), 0);
+    assert!(!store.ingest(payload(), 100), "late send dropped");
+    assert!(store.records.is_empty());
+    // Other ids are unaffected.
+    let mut other = payload();
+    other.install_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+    assert!(store.ingest(other, 100));
+    // Tombstone is hashed in the file, never the raw id, and round-trips.
+    let lines = store.to_lines();
+    assert!(lines.contains("deleted 100 "), "{lines}");
+    assert!(!lines.contains(&payload().install_id), "{lines}");
+    let loaded = Store::from_lines(&lines, 90).unwrap();
+    assert!(loaded.is_tombstoned(&payload().install_id, 100));
+    // After the retention window the tombstone expires with the records.
+    let mut store = loaded;
+    store.purge(100 + 90);
+    assert!(!store.is_tombstoned(&payload().install_id, 100 + 90));
+    assert!(store.ingest(payload(), 100 + 90));
+    // Corrupt tombstone lines fail closed.
+    assert!(Store::from_lines("deleted 100 not-a-hash\n", 90).is_err());
+    assert!(Store::from_lines("deleted soon aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", 90).is_err());
+}
+
+#[test]
+fn pending_delete_roundtrip_grants_no_send_permission() {
+    let state_path = temp_path("state-pending");
+    let _ = fs::remove_file(&state_path);
+    let _ = clear_pending_delete(&state_path);
+    assert!(PendingDelete::load(&state_path).unwrap().is_none());
+    let pending = PendingDelete {
+        install_id: payload().install_id.clone(),
+        endpoint: "http://127.0.0.1:8797/ingest".into(),
+        tls_pins: tls::PinSet::default(),
+    };
+    pending.save(&state_path).unwrap();
+    assert_eq!(
+        PendingDelete::load(&state_path).unwrap(),
+        Some(pending.clone())
+    );
+    // The retry config is disabled: it can delete, never send telemetry.
+    let cfg = pending.delete_config();
+    assert!(!cfg.enabled);
+    let transport = CountingTransport::default();
+    assert!(matches!(
+        send_payload(&cfg, &payload(), false, &transport),
+        Err(Error::Disabled)
+    ));
+    assert_eq!(transport.calls.get(), 0);
+    assert_eq!(
+        send_delete(&cfg, &pending.install_id, false, &transport).unwrap(),
+        SendOutcome::Sent(202)
+    );
+    clear_pending_delete(&state_path).unwrap();
+    assert!(PendingDelete::load(&state_path).unwrap().is_none());
 }
