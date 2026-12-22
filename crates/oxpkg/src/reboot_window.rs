@@ -79,9 +79,18 @@ struct LedgerRebooter<'a> {
 impl Rebooter for LedgerRebooter<'_> {
     fn reboot(&self) -> Result<(), String> {
         let now = state::now_unix()?;
-        self.ledger
-            .record(now)
-            .map_err(|err| format!("reboot withheld, cannot record the request durably: {err}"))?;
+        // Unattended path: a corrupt ledger must refuse, never be silently
+        // reset by `record` (its reset warning has no operator to read it).
+        self.ledger.guard(now)?;
+        match self.ledger.record(now) {
+            Ok(None) => {}
+            Ok(Some(warning)) => return Err(format!("reboot withheld: {warning}")),
+            Err(err) => {
+                return Err(format!(
+                    "reboot withheld, cannot record the request durably: {err}"
+                ))
+            }
+        }
         self.inner.reboot()
     }
 }
@@ -442,6 +451,25 @@ mod tests {
         std::fs::write(host.state_dir().join("reboot-ledger"), "x\n").unwrap();
         let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
         assert_eq!(code, 1, "{out}");
+        no_reboot(&host);
+    }
+
+    #[test]
+    fn corrupt_ledger_is_never_silently_reset_on_the_reboot_path() {
+        let host = staged_host();
+        crate::state::ensure_dir(&host.state_dir()).unwrap();
+        let path = host.state_dir().join("reboot-ledger");
+        std::fs::write(&path, "x\n").unwrap();
+        let ledger = RebootLedger::new(&host.state_dir());
+        let rebooter = LedgerRebooter {
+            inner: SystemctlRebooter {
+                program: host.dir.join("systemctl"),
+            },
+            ledger: &ledger,
+        };
+        let err = rebooter.reboot().unwrap_err();
+        assert!(err.contains("corrupt"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "x\n");
         no_reboot(&host);
     }
 

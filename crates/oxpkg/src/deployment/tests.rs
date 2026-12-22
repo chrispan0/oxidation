@@ -84,7 +84,8 @@ impl FakeHost {
       printf '<html>not bootc output</html>\n'
       exit 0
     fi
-    if [ -e mutated ]; then /bin/cat after; else /bin/cat before; fi
+    if [ -e rolled-back ] && [ ! -e rollback-leaves-staged ]; then /bin/cat before
+    elif [ -e mutated ]; then /bin/cat after; else /bin/cat before; fi
     ;;
   upgrade)
     if [ -e upgrade-hangs ]; then exec sleep 30; fi
@@ -652,6 +653,22 @@ fn unverifiable_compensation_is_escalated_not_reported_as_success() {
         !out.contains("Compensating bootc rollback succeeded"),
         "{out}"
     );
+}
+
+#[test]
+fn rollback_that_leaves_the_failed_deployment_staged_is_escalated() {
+    let host = FakeHost::new(BOOTED, UPGRADED);
+    host.write("post-fails", "");
+    host.write("rollback-leaves-staged", "");
+    let (out, code) = host.run(Action::Update, &["--apply"]);
+    assert_eq!(code, EXIT_ESCALATE, "{out}");
+    assert!(out.contains("still staged after rollback"), "{out}");
+    assert!(
+        !out.contains("Compensating bootc rollback succeeded"),
+        "{out}"
+    );
+    assert!(marker(&host).unwrap().contains("phase=compensating"));
+    assert!(quarantined(&host).contains(NEW_DIGEST));
 }
 
 #[test]

@@ -61,6 +61,16 @@ fn label(program: &Path, args: &[&str]) -> String {
 /// Run `program args...` (argv only, never a shell) and capture both
 /// streams. Spawn failure, wait failure, timeout and over-large output
 /// are all `Err`; a nonzero exit is *not* (check `output.status`).
+///
+/// Known limit: on timeout only the direct child is killed. Signalling a
+/// whole process group needs `kill(2)` on a negative pid (libc/unsafe, which
+/// the workspace denies) or an external `kill` binary, and `process_group`
+/// would also detach the child from the terminal's Ctrl-C. A grandchild
+/// that outlives the kill keeps running; callers must therefore re-read
+/// state after a timeout before trusting it (deployment.rs does), and rely
+/// on bootc/ostree's own sysroot lock to serialise a straggler against the
+/// compensating rollback. Upgrade this to group-kill if unsafe is ever
+/// permitted for this crate.
 pub fn run_bounded(program: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
     let text = label(program, args);
     let mut child = Command::new(program)
