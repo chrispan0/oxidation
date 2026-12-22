@@ -1,4 +1,4 @@
-use crate::auth::{self, CredentialKind, Token};
+use crate::auth::{self, CredentialKind, SessionRevocations, Token};
 use crate::mutations::{
     parse_mutation_body, Action, Executor, MutationConfig, SystemExecutor, MAX_BODY,
 };
@@ -605,6 +605,8 @@ pub struct ServeConfig {
     pub executor: Option<Arc<dyn Executor>>,
     /// Brute-force lockout state for bearer-token guessing.
     pub throttle: Arc<AuthThrottle>,
+    /// Server-side session revocation (logout, restart).
+    pub sessions: Arc<SessionRevocations>,
 }
 
 fn unauthorized(browser_page: bool) -> Response {
@@ -1017,7 +1019,14 @@ fn dispatch_at(
             false,
         );
     }
-    let Some(kind) = auth::authorized_kind_at(token, &head.headers, now_unix) else {
+    // A correctly signed, unexpired session is still refused when it
+    // predates a logout or this process's start (see SessionRevocations).
+    let kind = auth::authorized_kind_at(token, &head.headers, now_unix).filter(|kind| {
+        *kind != CredentialKind::Cookie
+            || !auth::session_issued_at(&head.headers)
+                .is_some_and(|issued| config.sessions.is_revoked(issued))
+    });
+    let Some(kind) = kind else {
         if guessing {
             note_bearer_failure(config, peer, now_unix, "api");
         }
@@ -1039,8 +1048,8 @@ fn dispatch_at(
     };
     // Logout requires a valid credential first (bearer or session),
     // so it cannot be driven cross-site. Bodies are not accepted.
-    // It clears the browser cookie; a copied session value stays
-    // valid until its signed expiry (at most 24h) or token rotation.
+    // It clears the browser cookie and revokes every session issued
+    // up to now server-side, so a copied cookie dies with it.
     if kind == CredentialKind::Bearer {
         config.throttle.record_success(peer);
     }
@@ -1048,9 +1057,10 @@ fn dispatch_at(
         if !head.body.is_empty() {
             return (Response::error(400, "login/logout take no body"), false);
         }
+        config.sessions.revoke_through(now_unix);
         config
             .mutations
-            .audit_auth("logout", Some(peer), "cookie cleared");
+            .audit_auth("logout", Some(peer), "sessions revoked, cookie cleared");
         return (
             Response {
                 set_cookie: Some(auth::logout_cookie(config.cookie_secure)),
@@ -1166,6 +1176,10 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
         "read-only, mutations disabled".to_string()
     };
     eprintln!("oxidation-web listening on http://{bound}/ ({mutation_state}, {auth_state})");
+    // Sessions are stateless, so without this a restart would revive
+    // cookies the operator already logged out of. Sessions issued in
+    // earlier seconds are refused; users sign in again after restart.
+    config.sessions.revoke_through(now_unix().saturating_sub(1));
     let probes = Arc::new(SystemProbes::default());
     let config = Arc::new(config);
     let connections = Arc::new(AtomicUsize::new(0));
@@ -1749,6 +1763,108 @@ mod tests {
         let config = ServeConfig::default();
         let (response, failed) = dispatch(&head("GET", "/api/status", &[]), &probes, &config);
         assert_eq!((response.code, failed), (200, false));
+    }
+
+    #[test]
+    fn logout_revokes_copied_sessions_server_side() {
+        let probes = Fake::default();
+        let config = ServeConfig {
+            token: Some(Token::new(TOKEN).unwrap()),
+            ..ServeConfig::default()
+        };
+        let bearer = format!("Bearer {TOKEN}");
+        let auth = [("Authorization", bearer.as_str())];
+        let t0 = 1_800_000_000;
+        let login = |now| {
+            let (response, _) =
+                dispatch_at(&head("POST", "/api/login", &auth), &probes, &config, now);
+            assert_eq!(response.code, 200);
+            response
+                .set_cookie
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let status = |cookie: &str, now| {
+            dispatch_at(
+                &head("GET", "/api/status", &[("Cookie", cookie)]),
+                &probes,
+                &config,
+                now,
+            )
+            .0
+            .code
+        };
+        let (first, second) = (login(t0), login(t0 + 10));
+        assert_eq!(
+            (status(&first, t0 + 11), status(&second, t0 + 11)),
+            (200, 200)
+        );
+        // Logout with the *cookie itself* (the browser case).
+        let (response, _) = dispatch_at(
+            &head("POST", "/api/logout", &[("Cookie", &second)]),
+            &probes,
+            &config,
+            t0 + 20,
+        );
+        assert_eq!(response.code, 200);
+        assert!(response.set_cookie.unwrap().contains("Max-Age=0"));
+        // Both previously issued cookies are dead although their HMAC
+        // and expiry still verify; the browser page falls back to login.
+        assert_eq!(
+            (status(&first, t0 + 21), status(&second, t0 + 21)),
+            (401, 401)
+        );
+        let (response, failed) = dispatch_at(
+            &head("GET", "/", &[("Cookie", &first)]),
+            &probes,
+            &config,
+            t0 + 21,
+        );
+        assert_eq!(response.code, 401);
+        assert!(failed && response.body.contains("/api/login"));
+        // Logging in again afterwards works and is not collateral.
+        let fresh = login(t0 + 30);
+        assert_eq!(status(&fresh, t0 + 31), 200);
+        assert_eq!(status(&first, t0 + 31), 401);
+        // Bearer logout revokes too, and mutations via a revoked
+        // cookie are refused as unauthenticated.
+        dispatch_at(
+            &head("POST", "/api/logout", &auth),
+            &probes,
+            &config,
+            t0 + 40,
+        );
+        assert_eq!(status(&fresh, t0 + 41), 401);
+    }
+
+    #[test]
+    fn revoked_cookie_cannot_mutate() {
+        let probes = Fake::default();
+        let executor = Arc::new(FakeExecutor::default());
+        let config = mutation_config(executor.clone());
+        let now = 1_800_000_000;
+        let token = Token::new(TOKEN).unwrap();
+        let cookie = format!("{}={}", auth::COOKIE_NAME, token.session_value(now));
+        config.sessions.revoke_through(now + 5);
+        let mut request = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[("Origin", "http://127.0.0.1:9091"), ("Cookie", &cookie)],
+        );
+        request.headers.retain(|(name, _)| name != "Authorization");
+        let (response, _) = dispatch_at(&request, &probes, &config, now + 10);
+        assert_eq!(response.code, 401);
+        assert!(executor.calls.lock().unwrap().is_empty());
+        // The same cookie is valid when issued after the mark.
+        let fresh = Token::new(TOKEN).unwrap().session_value(now + 6);
+        request.headers.retain(|(name, _)| name != "Cookie");
+        request
+            .headers
+            .push(("Cookie".into(), format!("{}={fresh}", auth::COOKIE_NAME)));
+        let (response, _) = dispatch_at(&request, &probes, &config, now + 10);
+        assert_eq!(response.code, 200, "{}", response.body);
     }
 
     fn peer_head(method: &str, target: &str, headers: &[(&str, &str)], peer: &str) -> RequestHead {
