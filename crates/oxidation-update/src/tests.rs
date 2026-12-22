@@ -416,3 +416,38 @@ fn probes_fail_closed_on_hung_or_failing_commands() {
     };
     assert!(rebooter.reboot().is_err());
 }
+
+#[test]
+fn ambiguous_or_malformed_consent_fails_closed() {
+    for bad in [
+        "auto_reboot=true\nauto_reboot=false\n", // duplicate: no last-wins
+        "auto_reboot=false\nauto_reboot=true\n",
+        "window_start=01:00\nwindow_start=02:00\n",
+        "auto_reboot=\n",
+        "auto_reboot=truee\n",
+        "window_start=\n",
+        "window_start=+2:00\n",
+        "window_start=02:+5\n",
+        "window_start=2:5:1\n",
+        "window_start=24:00\n",
+        "window_start=02:60\n",
+        "window_start=-1:00\n",
+        "window_days=\n",
+        "window_days=mon,,tue\n",
+        "window_days=mon,funday\n",
+    ] {
+        assert!(Config::parse(bad).is_err(), "should reject {bad:?}");
+    }
+    // Midnight wrap parses and a wrapped window is not "empty".
+    let cfg = Config::parse("window_start=23:00\nwindow_end=01:00\nwindow_days=fri\n").unwrap();
+    assert!(cfg.window.contains(&reading(Weekday::Fri, 23, 30)));
+    assert!(cfg.window.contains(&reading(Weekday::Sat, 0, 30)));
+    assert!(!cfg.window.contains(&reading(Weekday::Sat, 23, 30)));
+    assert!(!cfg.auto_reboot, "window alone is not consent");
+    // Whitespace around keys/values/comments is fine.
+    assert!(
+        Config::parse(" auto_reboot = yes # on\n")
+            .unwrap()
+            .auto_reboot
+    );
+}
