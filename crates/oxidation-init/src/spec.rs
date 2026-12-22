@@ -1,6 +1,14 @@
 //! Service configuration. Arguments use the original whitespace splitting.
 
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use crate::{cgroup::valid_service_name, condition::Condition, environment::Environment};
+use signal_hook::{
+    consts::signal::{SIGHUP, SIGINT, SIGPIPE, SIGTERM},
+    low_level::signal_name,
+};
+use std::{
+    collections::HashSet, os::unix::process::ExitStatusExt, path::PathBuf, process::ExitStatus,
+    time::Duration,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RestartPolicy {
@@ -31,6 +39,67 @@ pub fn validate_start_timeout(timeout: Duration) -> Result<Duration, String> {
         ));
     }
     Ok(timeout)
+}
+
+/// Validate a stop timeout: nonzero (an unbounded stop would hang
+/// `stop_all`) and at most [`MAX_START_TIMEOUT`].
+pub fn validate_stop_timeout(timeout: Duration) -> Result<Duration, String> {
+    if timeout.is_zero() || timeout > MAX_START_TIMEOUT {
+        return Err(format!(
+            "stop timeout {timeout:?} must be nonzero and at most {MAX_START_TIMEOUT:?}"
+        ));
+    }
+    Ok(timeout)
+}
+
+/// Exit codes and termination signals named by `SuccessExitStatus=` or
+/// `RestartPreventExitStatus=`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitStatusSet {
+    pub codes: Vec<i32>,
+    pub signals: Vec<i32>,
+}
+
+impl ExitStatusSet {
+    /// Add whitespace-separated exit codes (0-255) and signal names
+    /// (`SIGTERM`). The empty value resets the set. Symbolic exit-status
+    /// names such as `TEMPFAIL` are refused, not ignored.
+    pub fn extend_from(&mut self, value: &str) -> Result<(), String> {
+        if value.is_empty() {
+            *self = Self::default();
+        }
+        for entry in value.split_whitespace() {
+            if entry.bytes().all(|byte| byte.is_ascii_digit()) {
+                let code = entry
+                    .parse::<u8>()
+                    .map_err(|_| format!("exit code {entry} is out of range"))?;
+                self.codes.push(code.into());
+            } else {
+                let signal = (1..=64)
+                    .find(|&number| entry.starts_with("SIG") && signal_name(number) == Some(entry))
+                    .ok_or_else(|| format!("unsupported exit status {entry:?}"))?;
+                self.signals.push(signal);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, status: ExitStatus) -> bool {
+        status.code().is_some_and(|code| self.codes.contains(&code))
+            || status
+                .signal()
+                .is_some_and(|signal| self.signals.contains(&signal))
+    }
+}
+
+/// Parse a numeric `User=`/`Group=` id. `(uid_t)-1` and the 16-bit `-1`
+/// are not real ids (systemd refuses them too).
+pub(crate) fn parse_id(value: &str) -> Option<u32> {
+    Some(value)
+        .filter(|value| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))?
+        .parse::<u32>()
+        .ok()
+        .filter(|id| *id != u32::MAX && *id != u32::from(u16::MAX))
 }
 
 pub(crate) fn parse_start_limit_burst(value: &str) -> Option<u32> {
@@ -74,9 +143,65 @@ pub struct ServiceSpec {
     pub socket: Option<PathBuf>,
     /// `LISTEN_FDNAMES` name for the activation socket (`fdname=`).
     pub socket_name: Option<String>,
+    /// SIGTERM-to-SIGKILL grace for this service; `None` uses the
+    /// supervisor's stop policy (default 10 s).
+    pub stop_timeout: Option<Duration>,
+    /// Exits counted as clean in addition to 0/SIGHUP/SIGINT/SIGTERM/SIGPIPE.
+    pub success_exit_status: ExitStatusSet,
+    /// Exits that never restart, whatever `restart` says.
+    pub restart_prevent_exit_status: ExitStatusSet,
+    pub environment: Environment,
+    /// `EnvironmentFile=` paths read at each spawn, in order; `true` marks
+    /// a `-` prefixed file whose absence is ignored.
+    pub environment_files: Vec<(PathBuf, bool)>,
+    /// Absolute directory and whether a missing one is ignored (`-`).
+    pub working_directory: Option<(PathBuf, bool)>,
+    /// Numeric credentials applied at spawn; never ignored.
+    pub user: Option<u32>,
+    pub group: Option<u32>,
+    pub conditions: Vec<Condition>,
 }
 
 impl ServiceSpec {
+    /// systemd's clean-exit rule for services: exit 0, SIGHUP, SIGINT,
+    /// SIGTERM, SIGPIPE, or a `SuccessExitStatus=` entry.
+    pub fn clean_exit(&self, status: ExitStatus) -> bool {
+        status.code() == Some(0)
+            || status
+                .signal()
+                .is_some_and(|signal| [SIGHUP, SIGINT, SIGTERM, SIGPIPE].contains(&signal))
+            || self.success_exit_status.matches(status)
+    }
+
+    /// Whether this main-process exit triggers an automatic restart.
+    pub fn restarts_after(&self, status: ExitStatus) -> bool {
+        !self.restart_prevent_exit_status.matches(status)
+            && match self.restart {
+                RestartPolicy::No => false,
+                RestartPolicy::OnFailure => !self.clean_exit(status),
+                RestartPolicy::Always => true,
+            }
+    }
+
+    /// `Environment=` overlaid by each `EnvironmentFile=` in order (files
+    /// win, as in systemd). Only a missing `-` file is skipped; unreadable
+    /// or malformed files fail the spawn.
+    pub fn exec_environment(&self) -> std::io::Result<Vec<(String, String)>> {
+        let mut environment = self.environment.clone();
+        for (path, optional) in &self.environment_files {
+            match crate::environment::read_environment_file(path) {
+                Ok(assignments) => {
+                    for (key, value) in assignments {
+                        environment.set(key, value);
+                    }
+                }
+                Err(error) if *optional && error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(environment.0)
+    }
+
     pub(crate) fn new(name: &str) -> Self {
         Self {
             name: name.into(),
@@ -95,6 +220,15 @@ impl ServiceSpec {
             start_timeout: DEFAULT_START_TIMEOUT,
             socket: None,
             socket_name: None,
+            stop_timeout: None,
+            success_exit_status: ExitStatusSet::default(),
+            restart_prevent_exit_status: ExitStatusSet::default(),
+            environment: Environment::default(),
+            environment_files: Vec::new(),
+            working_directory: None,
+            user: None,
+            group: None,
+            conditions: Vec::new(),
         }
     }
 }
@@ -120,6 +254,9 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
         };
         if name.is_empty() {
             return Err("service name is empty".into());
+        }
+        if !valid_service_name(name) {
+            return Err(format!("invalid service name {name:?}"));
         }
         if !names.insert(name) {
             return Err(format!("duplicate service name {name:?}"));
@@ -337,8 +474,134 @@ mod tests {
             ),
             ("x[fdname=http]:cmd", "fdname without a socket"),
             ("x[socket=/tmp/x.sock,fdname=]:cmd", "invalid fdname"),
+            ("../x:cmd", "invalid service name"),
+            ("a/b:cmd", "invalid service name"),
+            ("two words:cmd", "invalid service name"),
+            ("a..b:cmd", "invalid service name"),
         ] {
             assert!(parse(input).unwrap_err().contains(error), "{input}");
         }
+    }
+
+    fn exited(code: i32) -> ExitStatus {
+        ExitStatus::from_raw(code << 8)
+    }
+
+    fn signalled(signal: i32) -> ExitStatus {
+        ExitStatus::from_raw(signal)
+    }
+
+    #[test]
+    fn exit_status_sets_parse_codes_and_signal_names_only() {
+        let mut set = ExitStatusSet::default();
+        set.extend_from("3 255 SIGKILL").unwrap();
+        set.extend_from("SIGUSR1").unwrap();
+        assert_eq!(set.codes, [3, 255]);
+        assert_eq!(
+            set.signals,
+            [signal_hook::consts::SIGKILL, signal_hook::consts::SIGUSR1]
+        );
+        set.extend_from("").unwrap();
+        assert_eq!(set, ExitStatusSet::default());
+        for value in ["256", "-1", "+3", "TEMPFAIL", "KILL", "SIGNOPE", "sigterm"] {
+            assert!(
+                ExitStatusSet::default().extend_from(value).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn restart_decisions_follow_systemd_clean_exit_rules() {
+        let mut spec = ServiceSpec::new("x");
+        spec.restart = RestartPolicy::OnFailure;
+        // Clean: exit 0 and the four clean signals never restart on-failure.
+        for status in [
+            exited(0),
+            signalled(SIGHUP),
+            signalled(SIGINT),
+            signalled(SIGTERM),
+            signalled(SIGPIPE),
+        ] {
+            assert!(spec.clean_exit(status) && !spec.restarts_after(status));
+        }
+        for status in [
+            exited(1),
+            exited(3),
+            signalled(signal_hook::consts::SIGKILL),
+        ] {
+            assert!(spec.restarts_after(status), "{status:?}");
+        }
+        spec.success_exit_status.extend_from("3 SIGKILL").unwrap();
+        assert!(!spec.restarts_after(exited(3)));
+        assert!(!spec.restarts_after(signalled(signal_hook::consts::SIGKILL)));
+        assert!(spec.restarts_after(exited(1)));
+
+        spec.restart = RestartPolicy::Always;
+        assert!(spec.restarts_after(exited(0)) && spec.restarts_after(signalled(SIGTERM)));
+        spec.restart_prevent_exit_status
+            .extend_from("4 SIGABRT")
+            .unwrap();
+        assert!(!spec.restarts_after(exited(4)));
+        assert!(!spec.restarts_after(signalled(signal_hook::consts::SIGABRT)));
+        assert!(spec.restarts_after(exited(5)));
+
+        spec.restart = RestartPolicy::No;
+        assert!(!spec.restarts_after(exited(1)));
+    }
+
+    #[test]
+    fn numeric_ids_only() {
+        assert_eq!(parse_id("0"), Some(0));
+        assert_eq!(parse_id("1000"), Some(1000));
+        assert_eq!(parse_id("65534"), Some(65534));
+        for value in [
+            "",
+            "root",
+            "+1",
+            "-1",
+            "1 0",
+            "65535",
+            "4294967295",
+            "4294967296",
+        ] {
+            assert_eq!(parse_id(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn exec_environment_overlays_files_and_skips_only_missing_optional_ones() {
+        let temp = crate::test_support::TempDir::new();
+        let first = temp.0.join("first.env");
+        let second = temp.0.join("second.env");
+        std::fs::write(&first, "A=file\nB=first\n").unwrap();
+        std::fs::write(&second, "B=second\n").unwrap();
+        let mut spec = ServiceSpec::new("x");
+        spec.environment
+            .extend_from_directive("A=directive C=kept")
+            .unwrap();
+        spec.environment_files = vec![
+            (first, false),
+            (temp.0.join("absent.env"), true),
+            (second, false),
+        ];
+        let mut environment = spec.exec_environment().unwrap();
+        environment.sort();
+        assert_eq!(
+            environment,
+            [("A", "file"), ("B", "second"), ("C", "kept")]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        );
+        spec.environment_files
+            .push((temp.0.join("absent.env"), false));
+        assert_eq!(
+            spec.exec_environment().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        // `-` only forgives absence, not a malformed file.
+        let bad = temp.0.join("bad.env");
+        std::fs::write(&bad, "not an assignment\n").unwrap();
+        spec.environment_files = vec![(bad, true)];
+        assert!(spec.exec_environment().is_err());
     }
 }
