@@ -108,10 +108,10 @@ for this phase. See [installer.md](installer.md) and
 - [ ] Release channels (rolling dev, monthly stable, yearly LTS) start
       only when there is a release worth cutting.
 
-Current blockers: nothing is published yet, and no Docker Hub
-account/namespace/token is configured (maintainer setup in
-[supply-chain.md](supply-chain.md)); a publish without it fails
-closed before building. The first GHCR dry-run
+Current blockers: nothing is published yet. The Docker Hub
+configuration (namespace `cpan0`) is maintainer-reported and unproven,
+and environment reviewers are unverified
+([publish-readiness.md](publish-readiness.md)). The first GHCR dry-run
 dispatch failed on a missing `installer/gui/index.html` COPY; that is
 fixed in the Containerfile but the re-dispatch has not happened, so the
 workflow is still unproven end to end. The `gh` CLI is not
@@ -170,7 +170,8 @@ at all, even where that leaves parity incomplete for longer
       install and first boot rest on a real run, and that run used test
       artifacts; upgrade, rollback, and recovery are unproven.
 - [ ] Supported-version and end-of-life policy written before the first
-      release is announced (see [SECURITY.md](../SECURITY.md)).
+      release is announced (see [SECURITY.md](../SECURITY.md)). A
+      [draft](eol-policy.md) exists; it is not approved.
 - [ ] Every doc re-checked for claims the artifacts do not back yet.
       `scripts/docs-check.sh` (CI-gated) catches broken links, missing
       script references, and unqualified overclaim phrases; it cannot
@@ -185,8 +186,8 @@ at all, even where that leaves parity incomplete for longer
    they are test artifacts and do not close this.
 2. **GHCR + Docker Hub publish**: workflow exists, nothing
    published; the dry-run dispatch is still pending (`gh` CLI is
-   absent on the maintainer laptop) and the Docker Hub
-   account/token setup has not been done.
+   absent on the maintainer laptop) and the `ghcr-release`
+   environment configuration is not verified.
 3. **Secure Boot keys**: the
    [custody and revocation design](key-custody-runbook.md) awaits Chris's decisions and approval. No production keys exist.
 4. **Telemetry endpoint**: no project endpoint exists by design. The
