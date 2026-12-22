@@ -3,9 +3,10 @@ use std::process::ExitCode;
 
 use oxidation_telemetry::tls::{select_transport, PinSet, TlsPolicy, TlsTransport, TransportKind};
 use oxidation_telemetry::{
-    clear_state, delete_payload_json, detect_arch, detect_os_version, ensure_state, send_delete,
-    send_payload, today, Config, HttpTransport, Payload, SendOutcome, State, Transport,
-    UpdateSuccess, DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, PREVIEW_INSTALL_ID, SCHEMA,
+    clear_pending_delete, clear_state, delete_payload_json, detect_arch, detect_os_version,
+    ensure_state, send_delete, send_payload, today, Config, HttpTransport, Payload, PendingDelete,
+    SendOutcome, State, Transport, UpdateSuccess, DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH,
+    PREVIEW_INSTALL_ID, SCHEMA,
 };
 
 const USAGE: &str = "\
@@ -15,6 +16,7 @@ Telemetry is disabled by default. There is no default endpoint and no timer.
   preview                         print the exact payload JSON (never sends, creates no state)
   opt-in --endpoint URL           explicitly enable with your endpoint (https, or http loopback)
   opt-out [--send-delete]         disable, clear install id; --send-delete also sends deletion
+                                  (a failed deletion is kept for retry: delete --apply)
   rotate                          replace the install id now (enabled only)
   send [--apply]                  dry-run by default; --apply actually sends (enabled only)
   delete [--apply]                dry-run by default; --apply sends deletion, then rotates id
@@ -28,6 +30,7 @@ struct Args {
     json: bool,
     endpoint: Option<String>,
     apply: bool,
+    dry_run: bool,
     send_delete: bool,
     os_version: Option<String>,
     arch: Option<String>,
@@ -53,6 +56,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         json: false,
         endpoint: None,
         apply: false,
+        dry_run: false,
         send_delete: false,
         os_version: None,
         arch: None,
@@ -76,12 +80,43 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 args.update_success =
                     UpdateSuccess::parse(&value("--update-success")?).map_err(|e| e.to_string())?
             }
-            "--apply" => args.apply = true,
+            "--apply" => {
+                args.apply = true;
+                args.dry_run = false;
+            }
             "--send-delete" => args.send_delete = true,
-            "--dry-run" => args.apply = false,
+            "--dry-run" => {
+                args.dry_run = true;
+                args.apply = false;
+            }
             "--json" if args.command == "status" => args.json = true,
             other => return Err(format!("unknown option {other:?}\n{USAGE}")),
         }
+    }
+    // Never accept a flag the command would silently ignore: in
+    // particular `opt-out --dry-run --send-delete` must not perform a
+    // real deletion and clear local state. Dry-run is implemented by
+    // send/delete and is a no-op for the read-only status/preview.
+    if args.dry_run && matches!(args.command.as_str(), "opt-in" | "opt-out" | "rotate") {
+        return Err(format!(
+            "--dry-run is not supported for {}; nothing was done\n{USAGE}",
+            args.command
+        ));
+    }
+    if args.apply && !matches!(args.command.as_str(), "send" | "delete") {
+        return Err(format!(
+            "--apply is only supported for send and delete; nothing was done\n{USAGE}"
+        ));
+    }
+    if args.send_delete && args.command != "opt-out" {
+        return Err(format!(
+            "--send-delete is only supported for opt-out; nothing was done\n{USAGE}"
+        ));
+    }
+    if args.endpoint.is_some() && args.command != "opt-in" {
+        return Err(format!(
+            "--endpoint is only supported for opt-in; nothing was done\n{USAGE}"
+        ));
     }
     Ok(args)
 }
@@ -102,12 +137,13 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn status_json(cfg: &Config, args: &Args) -> String {
+fn status_json(cfg: &Config, args: &Args, pending_delete: bool) -> String {
     format!(
-        "{{\"enabled\":{},\"endpoint_configured\":{},\"config_path\":\"{}\",\
+        "{{\"enabled\":{},\"endpoint_configured\":{},\"pending_delete\":{},\"config_path\":\"{}\",\
          \"state_path\":\"{}\",\"schema\":{SCHEMA}}}",
         cfg.enabled,
         cfg.endpoint.is_some(),
+        pending_delete,
         json_escape(&args.config.to_string_lossy()),
         json_escape(&args.state.to_string_lossy())
     )
@@ -161,7 +197,12 @@ fn run(args: &Args) -> Result<(), String> {
         Err(e) => return Err(e.to_string()),
     };
     match args.command.as_str() {
-        "status" if args.json => println!("{}", status_json(&cfg, args)),
+        "status" if args.json => {
+            let pending = PendingDelete::load(&args.state)
+                .map_err(|e| e.to_string())?
+                .is_some();
+            println!("{}", status_json(&cfg, args, pending))
+        }
         "status" => {
             let state = State::load(&args.state).map_err(|e| e.to_string())?;
             println!("enabled: {}", cfg.enabled);
@@ -186,6 +227,12 @@ fn run(args: &Args) -> Result<(), String> {
                     .map(|s| s.install_id.as_str())
                     .unwrap_or("(none)")
             );
+            if PendingDelete::load(&args.state)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                println!("pending_delete: yes (retry with: oxidation-telemetry delete --apply)");
+            }
         }
         "preview" => {
             // Exact payload shape. Before opt-in the id is a placeholder and
@@ -221,30 +268,32 @@ fn run(args: &Args) -> Result<(), String> {
             println!("opt out any time: oxidation-telemetry opt-out --send-delete");
         }
         "opt-out" => {
-            // Revoke consent first-class: a failed deletion request (offline,
-            // bad endpoint, corrupt state) is reported but never blocks opt-out.
+            // Revoke local consent FIRST, before any network request: a
+            // slow or hung receiver must never leave enabled consent on
+            // disk. Snapshot what the optional deletion needs, save the
+            // disabled config and clear the install id, and only then
+            // send the deletion from the snapshot.
             let state = State::load(&args.state);
-            let mut delete_err = None;
-            if args.send_delete {
-                match (&state, &cfg.endpoint) {
-                    (Ok(Some(state)), Some(_)) => {
-                        match send_delete(
-                            &cfg,
-                            &state.install_id,
-                            false,
-                            &ConfiguredTransport(&cfg.tls_pins),
-                        ) {
-                            Ok(SendOutcome::Sent(code)) => println!("deletion sent (HTTP {code})"),
-                            Ok(SendOutcome::DryRun) => unreachable!(),
-                            Err(e) => delete_err = Some(e.to_string()),
-                        }
-                    }
-                    (Err(e), _) => delete_err = Some(e.to_string()),
-                    _ => println!("nothing to delete (no install id or endpoint)"),
-                }
+            let pending = PendingDelete::load(&args.state);
+            let snapshot: Option<PendingDelete> = match (&state, &cfg.endpoint) {
+                (Ok(Some(state)), Some(endpoint)) => Some(PendingDelete {
+                    install_id: state.install_id.clone(),
+                    endpoint: endpoint.clone(),
+                    tls_pins: cfg.tls_pins.clone(),
+                }),
+                // No live id/endpoint: a kept retry record is the snapshot.
+                _ => pending.as_ref().ok().cloned().flatten(),
+            };
+            let mut snapshot_err = None;
+            if args.send_delete && snapshot.is_none() {
+                snapshot_err = match (&state, &pending) {
+                    (Err(e), _) => Some(e.to_string()),
+                    (_, Err(e)) => Some(e.to_string()),
+                    _ => None,
+                };
             }
             cfg.opt_out();
-            // Attempt both steps; report every failure instead of stopping at the first.
+            // Attempt both local steps; report every failure.
             let mut failures = Vec::new();
             if config_unreadable {
                 failures.push("config unreadable, left unchanged".to_owned());
@@ -254,10 +303,57 @@ fn run(args: &Args) -> Result<(), String> {
             if let Err(e) = clear_state(&args.state) {
                 failures.push(format!("install id not cleared: {e}"));
             }
-            if !failures.is_empty() {
-                return Err(format!("opt-out incomplete: {}", failures.join("; ")));
+            if failures.is_empty() {
+                println!("telemetry disabled; install id cleared. Nothing will be sent.");
             }
-            println!("telemetry disabled; install id cleared. Nothing will be sent.");
+            let mut delete_err = snapshot_err;
+            if args.send_delete {
+                match &snapshot {
+                    Some(snapshot) => {
+                        let delete_cfg = snapshot.delete_config();
+                        match send_delete(
+                            &delete_cfg,
+                            &snapshot.install_id,
+                            false,
+                            &ConfiguredTransport(&snapshot.tls_pins),
+                        ) {
+                            Ok(SendOutcome::Sent(code)) => {
+                                println!("deletion sent (HTTP {code})");
+                                if let Err(e) = clear_pending_delete(&args.state) {
+                                    delete_err = Some(format!(
+                                        "deletion sent but retry record not cleared: {e}"
+                                    ));
+                                }
+                            }
+                            Ok(SendOutcome::DryRun) => unreachable!(),
+                            Err(e) => {
+                                // Keep a deletion-only retry record (no
+                                // send permission) so the deletion can
+                                // still be completed later.
+                                delete_err = Some(match snapshot.save(&args.state) {
+                                    Ok(()) => format!(
+                                        "{e}; deletion kept for retry (oxidation-telemetry delete --apply)"
+                                    ),
+                                    Err(save_err) => format!(
+                                        "{e}; retry record could not be saved: {save_err}"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    None if delete_err.is_none() => {
+                        println!("nothing to delete (no install id or endpoint)")
+                    }
+                    None => {}
+                }
+            }
+            if !failures.is_empty() {
+                let mut message = format!("opt-out incomplete: {}", failures.join("; "));
+                if let Some(e) = delete_err {
+                    message.push_str(&format!("; deletion request failed: {e}"));
+                }
+                return Err(message);
+            }
             if let Some(e) = delete_err {
                 return Err(format!("deletion request failed (opt-out completed): {e}"));
             }
@@ -298,32 +394,59 @@ fn run(args: &Args) -> Result<(), String> {
             }
         }
         "delete" => {
-            let state = State::load(&args.state)
-                .map_err(|e| e.to_string())?
-                .ok_or("no install id; nothing to delete")?;
+            // Source of the deletion credential: the live install id, or
+            // a kept retry record from a failed opt-out deletion (which
+            // grants no send permission; consent stays revoked).
+            let state = State::load(&args.state).map_err(|e| e.to_string())?;
+            let pending = PendingDelete::load(&args.state).map_err(|e| e.to_string())?;
+            let (install_id, delete_cfg) = match (&state, &cfg.endpoint, &pending) {
+                (Some(state), Some(_), _) => (state.install_id.clone(), cfg.clone()),
+                (_, _, Some(pending)) => (pending.install_id.clone(), pending.delete_config()),
+                (Some(_), None, None) => return Err("no endpoint configured for delete".into()),
+                _ => return Err("no install id; nothing to delete".into()),
+            };
             if !args.apply {
                 println!(
                     "dry-run, would send: {}",
-                    delete_payload_json(&state.install_id).map_err(|e| e.to_string())?
+                    delete_payload_json(&install_id).map_err(|e| e.to_string())?
                 );
                 println!("dry-run: nothing was sent. Use --apply to send deletion.");
                 return Ok(());
             }
+            let snapshot = PendingDelete {
+                install_id: install_id.clone(),
+                endpoint: delete_cfg.endpoint.clone().unwrap_or_default(),
+                tls_pins: delete_cfg.tls_pins.clone(),
+            };
             match send_delete(
-                &cfg,
-                &state.install_id,
+                &delete_cfg,
+                &install_id,
                 false,
-                &ConfiguredTransport(&cfg.tls_pins),
-            )
-            .map_err(|e| e.to_string())?
-            {
-                SendOutcome::Sent(code) => println!("deletion sent (HTTP {code})"),
-                SendOutcome::DryRun => unreachable!(),
+                &ConfiguredTransport(&delete_cfg.tls_pins),
+            ) {
+                Ok(SendOutcome::Sent(code)) => println!("deletion sent (HTTP {code})"),
+                Ok(SendOutcome::DryRun) => unreachable!(),
+                Err(e) => {
+                    // Preserve the retry record; do not rotate/clear the
+                    // id, which is the deletion credential.
+                    return Err(match snapshot.save(&args.state) {
+                        Ok(()) => format!(
+                            "deletion request failed: {e}; kept for retry (oxidation-telemetry delete --apply)"
+                        ),
+                        Err(save_err) => format!(
+                            "deletion request failed: {e}; retry record could not be saved: {save_err}"
+                        ),
+                    });
+                }
             }
+            clear_pending_delete(&args.state).map_err(|e| e.to_string())?;
             // Rotate so future payloads cannot be linked to deleted records.
-            clear_state(&args.state).map_err(|e| e.to_string())?;
-            if cfg.enabled {
-                let _ = ensure_state(&cfg, &args.state, today()).map_err(|e| e.to_string())?;
+            // Only when the deleted id was the live one.
+            if state.as_ref().is_some_and(|s| s.install_id == install_id) {
+                clear_state(&args.state).map_err(|e| e.to_string())?;
+                if cfg.enabled {
+                    let _ = ensure_state(&cfg, &args.state, today()).map_err(|e| e.to_string())?;
+                }
             }
         }
         _ => unreachable!(),
@@ -364,6 +487,42 @@ mod tests {
     }
 
     #[test]
+    fn dry_run_rejected_for_mutating_commands_without_it() {
+        for command in ["opt-in", "opt-out", "rotate"] {
+            let err = match parse_args([command, "--dry-run"].map(str::to_owned).into_iter()) {
+                Ok(_) => panic!("{command} --dry-run must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("--dry-run is not supported"),
+                "{command}: {err}"
+            );
+        }
+        // The dangerous combination in particular must not parse.
+        assert!(parse_args(
+            ["opt-out", "--dry-run", "--send-delete"]
+                .map(str::to_owned)
+                .into_iter()
+        )
+        .is_err());
+        for command in ["send", "delete"] {
+            let args = parse_args([command, "--dry-run"].map(str::to_owned).into_iter()).unwrap();
+            assert!(args.dry_run && !args.apply, "{command}");
+        }
+        // Last flag wins between --apply and --dry-run.
+        let args = parse_args(
+            ["send", "--apply", "--dry-run"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        assert!(args.dry_run && !args.apply);
+        // Other ignored flags are rejected too.
+        assert!(parse_args(["status", "--apply"].map(str::to_owned).into_iter()).is_err());
+        assert!(parse_args(["send", "--send-delete"].map(str::to_owned).into_iter()).is_err());
+    }
+
+    #[test]
     fn status_json_escapes_paths() {
         let args = parse_args(
             [
@@ -378,8 +537,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            status_json(&Config::default(), &args),
-            r#"{"enabled":false,"endpoint_configured":false,"config_path":"cfg\"\\\n\r\t\u001f","state_path":"état","schema":1}"#
+            status_json(&Config::default(), &args, false),
+            r#"{"enabled":false,"endpoint_configured":false,"pending_delete":false,"config_path":"cfg\"\\\n\r\t\u001f","state_path":"état","schema":1}"#
         );
     }
 }
