@@ -15,6 +15,17 @@ cargo run -p oxidation-installer -- --kickstart --answer-file /tmp/oxidation-ans
 scripts/build-iso.sh --dry-run --kickstart /tmp/oxidation.ks
 ```
 
+The answer file, `--interactive`, TUI review, GUI form and Kickstart renderer
+all go through one validation core (`validate()`, field rules in
+`rules.rs`), and parity tests feed the same values to each. Timezone, locale
+and SSH key rules mirror `oxidation-firstboot` but are duplicated, not shared
+code. `--answer-file FILE --preflight` runs validation, the answer-file round
+trip, plan and Kickstart rendering and lists blockers deterministically; it
+probes no disk and executes nothing (`--safety-check` does the disk probe).
+Not at parity: the TUI requires `wipe=yes`, and the GUI and TUI do not expose
+SELinux, Secure Boot or the safety pins. The GUI page's client-side checks are
+hints only; the server-side validator is authoritative.
+
 Replace all placeholders and supply a real admin SSH public key.
 The root and admin passwords are locked, and the Kickstart contains
 no known password. **Anaconda's `clearpart` erases the selected disk.**
