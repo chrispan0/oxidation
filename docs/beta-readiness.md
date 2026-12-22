@@ -11,16 +11,22 @@ to work them in, with the commands and evidence to record, is in
 [beta-runbook.md](beta-runbook.md); what is and is not pinned for
 reproducible builds is in [reproducibility.md](reproducibility.md).
 
-Last reviewed 2026-12-22 (Wave 28 Track D, base `0f49082`). That review
-only tightened guards and docs: nothing was built, dispatched, published,
-signed, or boot-tested, and no checkbox below changed state.
+Last reviewed 2026-12-22 (docs only, base `a944414`), against the
+rootless proof runs of the same day. Those runs installed and booted
+the image in QEMU; they are not bootc-image-builder (BIB) artifacts and
+did not cover upgrade or rollback, so no checkbox below changed state.
 
 ## Where things stand
 
 - The bootc container image builds from the AlmaLinux 10 bootc base
   (pinned by digest) and passes `bootc container lint`. It is **not
   published** to GHCR or Docker Hub and there is no signed release.
-- The running VM is a plain-ext4 rootfs in virt-manager with SSH and
+- The image has been installed and booted in QEMU as an OSTree deployment
+  by two [rootless proof runs](#rootless-qcow2-boot-proof-2026-12-22) on
+  2026-12-22: key-only SSH, systemd `running`, SELinux Enforcing. The
+  outputs are local test artifacts with a throwaway SSH key. The BIB
+  qcow2 and ISO are **not boot-tested**.
+- The virt-manager VM is a separate plain-ext4 rootfs with SSH and
   Cockpit verified. It is **not bootc/OSTree**, SELinux runs permissive
   there, and it proves nothing about atomic update or rollback.
 - systemd is PID 1. `oxidation-init` is a supervisor prototype, not the
@@ -44,16 +50,27 @@ signed, or boot-tested, and no checkbox below changed state.
 - [ ] SELinux enforcing on the booted image with no new AVC denials
       versus the base.
 
-Current blocker: real disk-image builds need rootful Podman. The qcow2
-build still has to be rerun with `sudo` from the main checkout
-(`~/Oxidation`); dry-runs work, the real build and boot test have not
-happened yet. The dispatch-only CI ISO workflow and install harness
-are merged and await their first CI dispatch. A rootless proof ISO
-(not BIB) installed and booted 2026-12-22: Anaconda unattended install
-115s to a scratch qcow2, then key-only SSH, systemd running, SELinux
-Enforcing, booted deployment via rpm-ostree status. See
-[phase2-build-report.md](phase2-build-report.md) and the
-[CI ISO proof gate](release-gates.md#ci-iso-proof).
+Proven 2026-12-22, without sudo and not with BIB: the rootless proof ISO
+installed unattended through Anaconda in 115s to a scratch disk, which
+then booted with key-only SSH, systemd `running` (0 failed units),
+SELinux Enforcing, and a booted deployment in `rpm-ostree status`. A
+second run installed to a qcow2 in 135s, which also booted standalone
+([evidence](#rootless-qcow2-boot-proof-2026-12-22)).
+
+Why every box stays open:
+
+- BIB refuses rootless Podman, so the BIB qcow2 and ISO still need a
+  rootful build (sudo locally, or CI) and a boot test. The local sudo
+  attempt is recorded as blocked in
+  [phase2-build-report.md](phase2-build-report.md). The first CI ISO
+  dispatch failed in the build step on 2026-12-22; a fix is in
+  `scripts/build-iso.sh` and the re-dispatch is pending
+  ([CI ISO proof gate](release-gates.md#ci-iso-proof)).
+- `bootc status` needs root and the proof user has a locked password, so
+  the proofs read the deployment from `rpm-ostree status` instead.
+- Upgrade and rollback have not been run on any booted host.
+- SELinux was Enforcing on the proof boots, but no AVC comparison
+  against the base is recorded.
 
 ### 2. GUI installer ISO
 
@@ -71,10 +88,15 @@ Current state: the installer is dry-run only. The live-session GUI is a
 prototype gated on `oxidation.live=1`; destructive install is
 unimplemented. `scripts/build-iso.sh --dry-run --live-gui` now renders
 the ISO wiring (kernel append plus a non-destructive guard Kickstart)
-and `scripts/iso-readiness-check.sh` verifies it, but real `--live-gui`
-builds are refused until an ISO boot test proves the append targets the
-ISO boot and the GUI unit/binary exist there, so the first checkbox
-stays open. See [installer.md](installer.md) and
+and `scripts/iso-readiness-check.sh` verifies it. The
+[live GUI gate](installer-live.md#live-gui-gate-kernel-append-is-not-enough)
+**failed** on 2026-12-22: on a rootless proof ISO the kernel append was
+present, but Anaconda's `install.img` contains neither the GUI unit nor
+the installer binary. Real `--live-gui` BIB builds stay refused until the
+GUI is in the ISO boot environment and a boot test shows it running, so
+the first checkbox stays open. The proof ISO's unattended install used
+Anaconda with a Kickstart, not `oxidation-installer`, and proves nothing
+for this phase. See [installer.md](installer.md) and
 [installer-live.md](installer-live.md).
 
 ### 3. Signed GHCR + Docker Hub release
@@ -143,7 +165,10 @@ at all, even where that leaves parity incomplete for longer
       and promises no general-support response time.
 - [x] This checklist exists and names the current blockers.
 - [ ] Install, upgrade, rollback, and recovery documented from a real
-      beta image, not from dry-runs.
+      beta image, not from dry-runs. The
+      [operator guide](operator-guide.md) covers all four, but only
+      install and first boot rest on a real run, and that run used test
+      artifacts; upgrade, rollback, and recovery are unproven.
 - [ ] Supported-version and end-of-life policy written before the first
       release is announced (see [SECURITY.md](../SECURITY.md)).
 - [ ] Every doc re-checked for claims the artifacts do not back yet.
@@ -153,10 +178,11 @@ at all, even where that leaves parity incomplete for longer
 
 ## Current blockers, in one list
 
-1. **sudo qcow2 rerun** in the main checkout (`~/Oxidation`): real
-   qcow2 builds need rootful Podman; no boot-tested disk image yet.
-   The ISO proof has a CI route and still needs its first dispatch;
-   a rootless proof ISO install/boot passed 2026-12-22 (not BIB).
+1. **BIB qcow2 and ISO boot proof**: both need rootful Podman (sudo in
+   the main checkout, or CI) and neither is boot-tested. The first CI
+   ISO dispatch failed at the build step and needs a re-dispatch. The
+   rootless proof ISO and qcow2 did install and boot on 2026-12-22, but
+   they are test artifacts and do not close this.
 2. **GHCR + Docker Hub publish**: workflow exists, nothing
    published; the dry-run dispatch is still pending (`gh` CLI is
    absent on the maintainer laptop) and the Docker Hub
@@ -167,9 +193,11 @@ at all, even where that leaves parity incomplete for longer
    schema and retention are documented in [telemetry.md](telemetry.md).
    Telemetry stays disabled by default and opt-in only, with no default
    endpoint.
-5. **VM fidelity**: the verified VM is plain ext4, SELinux permissive,
-   not bootc/OSTree, so update/rollback and enforcing-mode behaviour
-   are unproven on a booted Oxidation host.
+5. **Upgrade/rollback and VM fidelity**: the rootless proofs booted an
+   OSTree deployment with SELinux Enforcing, but upgrade and rollback
+   remain unproven on any booted host, and no enforcing-mode AVC
+   comparison is recorded. The virt-manager VM (plain ext4, permissive,
+   not bootc/OSTree) cannot supply either.
 6. **systemd still PID 1**: Rust init parity gates are not met.
 7. **Upstream C core**: kernel, glibc, systemd, and OpenSSH are still
    the upstream C components, with documented replacement paths rather
