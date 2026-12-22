@@ -17,7 +17,7 @@ use std::{
         fd::{AsFd, OwnedFd},
         unix::{
             net::{UnixListener, UnixStream},
-            process::CommandExt,
+            process::{CommandExt, ExitStatusExt},
         },
     },
     path::PathBuf,
@@ -477,6 +477,92 @@ fn watchdog_kills_and_restarts_silent_child() {
 #[test]
 fn watchdog_also_works_without_notify_socket() {
     assert_silent_watchdog(false);
+}
+
+#[test]
+fn watchdog_sends_configured_signal_and_restarts_after_reaping() {
+    let temp = TempDir::new();
+    let mut supervisor =
+        watchdog_signal_supervisor(&temp, &format!("{BIN} --sleep-child 5000"), "on-failure");
+    assert!(matches!(
+        supervisor.spawn_all().as_slice(),
+        [SupervisorEvent::Spawned { .. }]
+    ));
+    let expired = Instant::now() + Duration::from_millis(100);
+    assert!(matches!(
+        supervisor.tick(expired).as_slice(),
+        [SupervisorEvent::WatchdogExpired { .. }]
+    ));
+    let reaped = poll_until(
+        &mut supervisor,
+        expired,
+        |event| matches!(event, SupervisorEvent::Exited { status, .. } if status.signal() == Some(Signal::Term.number())),
+    );
+    poll_until(&mut supervisor, reaped, |event| {
+        matches!(event, SupervisorEvent::Restarted { count: 1, .. })
+    });
+}
+
+#[test]
+fn watchdog_escalates_when_configured_signal_is_ignored() {
+    let temp = TempDir::new();
+    fs::write(temp.0.join("cgroup.controllers"), "cpu").unwrap();
+    let service_dir = temp.0.join("oxidation.slice/worker.service");
+    fs::create_dir_all(&service_dir).unwrap();
+    let kill_file = service_dir.join("cgroup.kill");
+    fs::write(&kill_file, "").unwrap();
+    let marker = temp.0.join("trapped");
+    let script = temp.0.join("ignore-term.sh");
+    fs::write(
+        &script,
+        format!("trap '' TERM\ntouch '{}'\nexec sleep 5\n", marker.display()),
+    )
+    .unwrap();
+    let mut supervisor =
+        watchdog_signal_supervisor(&temp, &format!("/bin/sh {}", script.display()), "no");
+    assert!(matches!(
+        supervisor.spawn_all().as_slice(),
+        [SupervisorEvent::Spawned { .. }]
+    ));
+    wait_for_file(&marker);
+    let expired = Instant::now() + Duration::from_millis(100);
+    assert!(matches!(
+        supervisor.tick(expired).as_slice(),
+        [SupervisorEvent::WatchdogExpired { .. }]
+    ));
+    assert!(supervisor
+        .tick(expired + Duration::from_millis(499))
+        .is_empty());
+    assert!(supervisor.is_running("worker"));
+    assert_eq!(fs::read_to_string(&kill_file).unwrap(), "");
+    let escalation = expired + Duration::from_millis(500);
+    assert!(matches!(
+        supervisor.tick(escalation).as_slice(),
+        [SupervisorEvent::CgroupKilled { .. }]
+    ));
+    assert_eq!(fs::read_to_string(&kill_file).unwrap(), "1\n");
+    poll_until(
+        &mut supervisor,
+        escalation,
+        |event| matches!(event, SupervisorEvent::Exited { status, .. } if status.signal() == Some(Signal::Kill.number())),
+    );
+    assert!(!supervisor.is_running("worker"));
+}
+
+fn watchdog_signal_supervisor(temp: &TempDir, command: &str, restart: &str) -> Supervisor {
+    let parsed = parse_unit(
+        "worker",
+        &format!("[Service]\nExecStart={command}\nWatchdogSec=100ms\nWatchdogSignal=SIGTERM\nTimeoutStopSec=500ms\nRestart={restart}"),
+    ).unwrap();
+    Supervisor::new(
+        vec![parsed.spec],
+        CgroupManager {
+            root: temp.0.clone(),
+        },
+        JournalSink::append_file(&temp.0.join("journal")).unwrap(),
+        None,
+    )
+    .unwrap()
 }
 
 fn assert_silent_watchdog(runtime_dir: bool) {

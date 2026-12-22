@@ -3,6 +3,7 @@
 use crate::{
     cgroup::valid_service_name,
     condition::parse_condition,
+    signals::Signal,
     spec::{
         parse_id, parse_start_limit_burst, validate_restart_delay, validate_start_timeout,
         validate_stop_timeout, RestartPolicy, ServiceSpec,
@@ -94,6 +95,16 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
                     parse_duration(value).ok_or_else(|| format!("invalid WatchdogSec={value}"))?;
                 spec.watchdog = (!duration.is_zero()).then_some(duration);
             }
+            ("Service", "WatchdogSignal") => {
+                spec.watchdog_signal = match value {
+                    "SIGABRT" => Signal::Abrt,
+                    "SIGQUIT" => Signal::Quit,
+                    "SIGTERM" => Signal::Term,
+                    "SIGKILL" => Signal::Kill,
+                    _ => return Err(format!("unsupported WatchdogSignal={value}")),
+                };
+            }
+            (_, "WatchdogSignal") => return Err("WatchdogSignal requires [Service]".into()),
             ("Service", "TimeoutStartSec") => {
                 let duration = parse_duration(value)
                     .ok_or_else(|| format!("invalid TimeoutStartSec={value}"))?;
@@ -728,6 +739,33 @@ WantedBy=multi-user.target
                 "{input}"
             );
         }
+    }
+
+    #[test]
+    fn watchdog_signal_accepts_supported_names_and_rejects_other_values() {
+        for signal in [Signal::Abrt, Signal::Quit, Signal::Term, Signal::Kill] {
+            let unit = format!(
+                "[Service]\nExecStart=/bin/true\nWatchdogSignal={}",
+                signal.name()
+            );
+            let parsed = parse_unit("worker", &unit).unwrap();
+            assert_eq!(parsed.spec.watchdog_signal, signal);
+            assert!(parsed.warnings.is_empty());
+        }
+        for value in ["", "15", "SIGSTOP", "SIGCHLD", "SIGTERM SIGKILL"] {
+            let unit = format!(
+                "[Service]\nExecStart=/bin/true\nWatchdogSignal={value}\nWatchdogSignal=SIGTERM"
+            );
+            assert!(parse_unit("worker", &unit)
+                .unwrap_err()
+                .contains("WatchdogSignal"));
+        }
+        let misplaced = "[Unit]\nWatchdogSignal=SIGTERM\n[Service]\nExecStart=/bin/true";
+        assert!(parse_unit("worker", misplaced)
+            .unwrap_err()
+            .contains("requires [Service]"));
+        let default = parse_unit("worker", "[Service]\nExecStart=/bin/true").unwrap();
+        assert_eq!(default.spec.watchdog_signal, Signal::Kill);
     }
 
     #[test]

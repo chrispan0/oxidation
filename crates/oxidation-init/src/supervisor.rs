@@ -211,6 +211,7 @@ struct Service {
     up_since: Option<Instant>,
     next_restart: Option<Instant>,
     start_attempts: VecDeque<Instant>,
+    /// During tick, a non-running phase means watchdog shutdown is in progress.
     stop_phase: StopPhase,
     /// This supervisor successfully placed a spawn of this service in
     /// `oxidation.slice/<name>.service`, so cgroup kill/populated
@@ -637,6 +638,8 @@ impl Supervisor {
             if let Some(child) = &mut service.child {
                 match child.try_wait() {
                     Ok(Some(status)) => {
+                        let pid = child.id();
+                        let watchdog_stopping = service.stop_phase != StopPhase::Running;
                         service.child = None;
                         service.notify = None;
                         service.fail_start();
@@ -646,12 +649,42 @@ impl Supervisor {
                             name: service.spec.name.clone(),
                             status,
                         });
-                        if service.next_restart.is_none() && service.spec.restarts_after(status) {
+                        if watchdog_stopping {
+                            // The initial signal may have stopped only the leader.
+                            if service.stop_phase != StopPhase::Escalated {
+                                events.extend(kill_service_cgroup(
+                                    &service.spec.name,
+                                    service.cgroup_placed,
+                                    &self.cgroup,
+                                    &self.journal,
+                                ));
+                                if process_group_exists(pid) {
+                                    if let Err(error) = signal_process_group(pid, Signal::Kill) {
+                                        service.log(
+                                            &self.journal,
+                                            4,
+                                            &format!("watchdog group cleanup failed: {error}"),
+                                        );
+                                    }
+                                }
+                            }
+                            if !service.spec.restart_prevent_exit_status.matches(status) {
+                                service.schedule_restart(now);
+                            }
+                        } else if service.next_restart.is_none()
+                            && service.spec.restarts_after(status)
+                        {
                             service.schedule_restart(now);
                         }
                     }
                     Ok(None) => {
-                        let expiry = if service
+                        let (_, stop_action) = service.stop_phase.tick(now, true);
+                        let escalating = stop_action == StopAction::SendKill;
+                        let expiry = if escalating {
+                            Some(Expiry::Watchdog)
+                        } else if service.stop_phase != StopPhase::Running {
+                            None
+                        } else if service
                             .spec
                             .watchdog
                             .is_some_and(|timeout| service.state.watchdog_expired(now, timeout))
@@ -666,6 +699,36 @@ impl Supervisor {
                             None
                         };
                         if let Some(expiry) = expiry {
+                            if !escalating
+                                && matches!(expiry, Expiry::Watchdog)
+                                && service.spec.watchdog_signal != Signal::Kill
+                            {
+                                let signal = service.spec.watchdog_signal;
+                                let result = signal_child_group(child, &self.sender, signal);
+                                let grace =
+                                    service.spec.stop_timeout.unwrap_or(self.stop_policy.grace);
+                                service.stop_phase = StopPhase::GracePeriod {
+                                    deadline: result
+                                        .as_ref()
+                                        .ok()
+                                        .and_then(|_| now.checked_add(grace))
+                                        .unwrap_or(now),
+                                };
+                                service.notify = None;
+                                service.fail_start();
+                                let detail = match result {
+                                    Ok(()) => format!("watchdog expired; sent {}", signal.name()),
+                                    Err(error) => {
+                                        format!("watchdog signal failed, escalating: {error}")
+                                    }
+                                };
+                                service.log(&self.journal, 4, &detail);
+                                events.push(expiry.event(service.spec.name.clone()));
+                                if service.stop_phase.tick(now, true).1 != StopAction::SendKill {
+                                    continue;
+                                }
+                            }
+                            let escalating = service.stop_phase != StopPhase::Running;
                             // Cgroup kill first: it reaches
                             // descendants that escaped the group and
                             // would otherwise survive into the
@@ -684,11 +747,23 @@ impl Supervisor {
                                 }
                                 None => false,
                             };
+                            let child = service.child.as_mut().expect("child is still tracked");
                             let killed = signal_child_group(child, &self.sender, Signal::Kill);
                             // A group-kill error after a cgroup kill is most
                             // likely ESRCH racing the reap: the cgroup kill
                             // already SIGKILLed the leader.
-                            if killed.is_ok() || cgroup_killed {
+                            if escalating {
+                                if killed.is_ok() {
+                                    service.stop_phase = StopPhase::Escalated;
+                                    service.log(&self.journal, 4, "watchdog escalated to SIGKILL");
+                                } else if let Err(error) = killed {
+                                    service.log(
+                                        &self.journal,
+                                        4,
+                                        &format!("watchdog escalation failed: {error}"),
+                                    );
+                                }
+                            } else if killed.is_ok() || cgroup_killed {
                                 service.notify = None;
                                 service.state = NotifyState::default();
                                 if matches!(expiry, Expiry::Start) {
