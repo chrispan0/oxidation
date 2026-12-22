@@ -85,4 +85,7 @@ jobs:
           tests/sbom-verify.sh
           tests/reproducibility-check.sh
           tests/docs-check.sh
+          tests/iso-manifest-guards.sh
+          tests/host-readiness-check.sh
+          tests/bootc-policy-check.sh
           scripts/docs-check.sh
