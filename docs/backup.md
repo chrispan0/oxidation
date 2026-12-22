@@ -1,6 +1,8 @@
 # Oxidation OS backup prototype
 
-`oxidation-backup` is a std-only Unix command-line tool. It is not wired into the Oxidation OS image or systemd. Build it with `cargo build -p oxidation-backup` and use the binary at `target/debug/oxidation-backup`, or run it through Cargo as shown below.
+`/usr/libexec/oxidation-backup` is a std-only Unix command-line tool. The `Containerfile` installs it in the image at `/usr/libexec/oxidation-backup`, which is not on `PATH`. That is all the wiring there is: the image has no systemd service or timer for it, no retention policy, and nothing that quiesces services before a snapshot. Nothing runs it unless you do, and no run on a booted Oxidation host is recorded yet.
+
+The examples below use the installed path on a booted host, with `sudo` because `/etc` and `/var/lib` hold root-only files. From a source checkout, replace `sudo /usr/libexec/oxidation-backup` with `cargo run -p oxidation-backup --`, or build with `cargo build -p oxidation-backup` and use `target/debug/oxidation-backup`.
 
 A snapshot holds a manifest and a browseable `data/` tree. This layout lets operators inspect individual files with ordinary filesystem tools, verify each payload independently, and preview the target paths before restoring. Snapshot and restore need no tar program or other external commands.
 
@@ -9,10 +11,10 @@ A snapshot holds a manifest and a browseable `data/` tree. This layout lets oper
 Run the snapshot command as a dry-run first. The defaults are `/etc` and `/var/lib`, with a destination of `/var/lib/oxidation/backups/snapshot-<unix_secs>`. An explicit destination keeps the same name between preview and apply. Use a destination on separate storage when the snapshot needs to survive loss of the source disk.
 
 ```sh
-cargo run -p oxidation-backup -- list-sources
-cargo run -p oxidation-backup -- snapshot --source /etc --source /var/lib --dest /mnt/backup/host-a
-cargo run -p oxidation-backup -- snapshot --source /etc --source /var/lib --dest /mnt/backup/host-a --apply
-cargo run -p oxidation-backup -- verify --snapshot /mnt/backup/host-a
+sudo /usr/libexec/oxidation-backup list-sources
+sudo /usr/libexec/oxidation-backup snapshot --source /etc --source /var/lib --dest /mnt/backup/host-a
+sudo /usr/libexec/oxidation-backup snapshot --source /etc --source /var/lib --dest /mnt/backup/host-a --apply
+sudo /usr/libexec/oxidation-backup verify --snapshot /mnt/backup/host-a
 ```
 
 Verification returns a nonzero exit status for a malformed manifest, a payload mismatch, or an I/O failure. It checks file sizes and SHA-256 digests, entry kinds, symlink targets, and missing and extra entries under `data/`. Parent directories synthesized for individual sources, such as `data/etc` for a source of `/etc/hostname`, are allowed. For verify and restore, `--snapshot` can point to a symlink such as `latest`. The manifest itself must be a regular file.
@@ -20,7 +22,7 @@ Verification returns a nonzero exit status for a malformed manifest, a payload m
 ## Compare snapshots
 
 ```sh
-oxidation-backup diff --from /mnt/backup/host-a --to /mnt/backup/host-b
+sudo /usr/libexec/oxidation-backup diff --from /mnt/backup/host-a --to /mnt/backup/host-b
 ```
 
 `diff` reads both manifests and reports added, removed, and changed paths in path order, followed by a count of each. For changed paths it names the fields that differ, including kind, size, mode, SHA-256 hash, UID, GID, and symlink target. It ignores creation times, source lists, and record order. The comparison leaves both snapshots untouched and does not read or verify their `data/` trees.
@@ -53,17 +55,17 @@ Path fields encode backslash, tab, newline, and carriage return using `\\`, `\t`
 
 ## Restore runbook
 
-1. Select a trusted snapshot and run `oxidation-backup verify --snapshot /mnt/backup/host-a`. Resolve any reported failures before continuing.
+1. Select a trusted snapshot and run `sudo /usr/libexec/oxidation-backup verify --snapshot /mnt/backup/host-a`. Resolve any reported failures before continuing.
 2. Prepare an isolated restore root and preview the restore.
 
    ```sh
-   oxidation-backup restore --snapshot /mnt/backup/host-a --target-root /mnt/recovery
+   sudo /usr/libexec/oxidation-backup restore --snapshot /mnt/backup/host-a --target-root /mnt/recovery
    ```
 
 3. Check the target root and review the plan summary. The preview shows the first ten entries. Apply into the recovery root, using `--force` only after confirming the differing paths can be replaced.
 
    ```sh
-   oxidation-backup restore --snapshot /mnt/backup/host-a --target-root /mnt/recovery --apply
+   sudo /usr/libexec/oxidation-backup restore --snapshot /mnt/backup/host-a --target-root /mnt/recovery --apply
    ```
 
 4. Inspect the restored data and validate the services that use it. Reapply required ownership, ACLs, and SELinux labels before use. For a restore into the live root, quiesce affected services first, specify `--target-root /` explicitly, and review the plan again before applying.
@@ -73,9 +75,9 @@ Path fields encode backslash, tab, newline, and carriage return using `\\`, `\t`
 `list` shows what a destination holds. `prune` removes the oldest snapshots beyond a count you choose. Both work on a directory of `snapshot-<unix_secs>` snapshots, the layout the default destination produces. Snapshots taken with a custom `--dest` name are only seen if the name follows that pattern.
 
 ```sh
-oxidation-backup list --dest /var/lib/oxidation/backups
-oxidation-backup prune --dest /var/lib/oxidation/backups --keep 7
-oxidation-backup prune --dest /var/lib/oxidation/backups --keep 7 --apply
+sudo /usr/libexec/oxidation-backup list --dest /var/lib/oxidation/backups
+sudo /usr/libexec/oxidation-backup prune --dest /var/lib/oxidation/backups --keep 7
+sudo /usr/libexec/oxidation-backup prune --dest /var/lib/oxidation/backups --keep 7 --apply
 ```
 
 `list` prints one line per snapshot, oldest first: name, creation time in Unix seconds (taken from the directory name, not the manifest), and age. It exits 0 and prints `No snapshots found in DIR` when there are none. Size is not shown, because computing it means reading each manifest.
@@ -99,7 +101,7 @@ How many snapshots to keep, how often to take them, and when to run `prune` are 
 
 ## Future systemd timer
 
-A daily timer could trigger an administrator-installed oneshot service once the binary, backup destination, and service quiescing procedure are available. These example units are not installed by the prototype. An operator would also need a retention policy and a way to check the resulting snapshots.
+**These units are not installed.** They are an example of what an administrator could add under `/etc/systemd/system/`. The binary is already in the image; the backup destination and a procedure for quiescing services are not provided. An operator would also need a retention policy and a way to check the resulting snapshots.
 
 ```ini
 # oxidation-backup.service
@@ -108,7 +110,7 @@ Description=Create an Oxidation OS snapshot
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/oxidation-backup snapshot --apply
+ExecStart=/usr/libexec/oxidation-backup snapshot --apply
 ```
 
 ```ini
@@ -124,8 +126,8 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-`oxidation-backup list --dest DIR --json` and
-`oxidation-backup verify --snapshot DIR --json` emit one JSON object
+`/usr/libexec/oxidation-backup list --dest DIR --json` and
+`/usr/libexec/oxidation-backup verify --snapshot DIR --json` emit one JSON object
 (snapshot list with skipped notes; verify result with totals and
 mismatches). Exit codes match the text forms: verify is 0 when valid,
 1 when mismatches exist.
