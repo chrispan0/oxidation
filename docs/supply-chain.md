@@ -106,11 +106,11 @@ signing/attestation/provenance work there.
   Safe on any branch.
 - **Publish by tag (the release path):** push a `vX.Y.Z` tag (or
   `vX.Y.Z-<prerelease>`), e.g.
-  `git tag -s v0.1.0 && git push origin v0.1.0`. Any other `v*` tag
+  `git tag -s v1.0.0 && git push origin v1.0.0`. Any other `v*` tag
   (`vfoo`, `v1`, `v1.2`) is refused by `scripts/publish-gate-check.sh`
   before anything builds. Tags pushed:
-  `v0.1.0`, `v0.1`, `latest`, `sha-<short>`. Prerelease tags
-  (`v0.2.0-rc1`) get only the full version and `sha-<short>` — no
+  `v1.0.0`, `v1.0`, `latest`, `sha-<short>`. Prerelease tags
+  (`v1.1.0-rc1`) get only the full version and `sha-<short>` — no
   `latest`, no minor alias.
 - **Publish by dispatch:** Run workflow with `dry_run` unchecked,
   from `main` (pushes `main`, `latest`, `sha-<short>`) or from a

@@ -49,15 +49,9 @@ rpm -qlp "$topdir"/RPMS/*/oxpkg-*.rpm
 `-bs` writes the source RPM to `$topdir/SRPMS`. `-bb` compiles, runs
 `%check`, and writes the binary RPMs under `$topdir/RPMS`.
 
-**UNTESTED with the GitHub release archive.** Once the
-[`v0.1.0` tag archive](https://github.com/chrispan0/oxidation/archive/refs/tags/v0.1.0.tar.gz)
-is accessible, use the following in place of `git archive`, then run the
-same build commands.
-
-```sh
-curl -fL https://github.com/chrispan0/oxidation/archive/refs/tags/v0.1.0.tar.gz \
-  -o "$topdir/SOURCES/oxidation-0.1.0.tar.gz"
-```
+The archive above uses the current RPM spec version, `0.1.0`.
+The first public Oxidation OS release will be `v1.0.0`. Use the
+local `git archive` command above for the current spec.
 
 ## rpmlint and Mock
 

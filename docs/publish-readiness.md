@@ -6,6 +6,14 @@ in [supply-chain.md](supply-chain.md); gate status lives in
 person ticking it has the evidence in front of them. Writing this file
 ran, dispatched, and published nothing.
 
+## Publication decision (2026-12-22)
+
+Chris approved publishing the first public release, `v1.0.0`, to both
+GHCR and Docker Hub once the applicable pre-publish proofs in
+[release-gates.md](release-gates.md) and the checks below pass. Reviewer
+approval gates the registry push. Verify both published images and the
+bootc upgrade and rollback before announcing the release.
+
 ## Current state (2026-12-22)
 
 - **Nothing is published** to GHCR or Docker Hub, and no release exists.
@@ -72,17 +80,18 @@ and store a replacement.
       `scripts/rechunk-publish-check.sh`, and `tests/sbom-verify.sh` pass.
 - [ ] The exact commit to release is written down, is on `origin/main`,
       and is the commit the dry run covered.
-- [ ] The version tag is chosen (`vX.Y.Z` or `vX.Y.Z-<prerelease>`) and
-      does not already exist. A prerelease tag does not move `latest` or
-      the minor alias.
+- [ ] The first public release tag, `v1.0.0`, does not already exist.
+- [ ] Applicable release-candidate proofs are recorded, including local
+      bootc upgrade and rollback on a booted host. The published digest
+      gets its own upgrade and rollback verification after the push.
 
 ## First publish
 
 **The reviewer approval is the publish act.**
 
-- [ ] Push a signed tag on the recorded commit (preferred over dispatch;
-      a `dry_run=false` dispatch from `main` also moves `latest`):
-      `git tag -s vX.Y.Z <commit> && git push origin vX.Y.Z`
+- [ ] After pre-publish proofs pass, push the signed release tag on the
+      recorded commit:
+      `git tag -s v1.0.0 <commit> && git push origin v1.0.0`
 - [ ] The `publish` job shows **Waiting**. If it starts building without
       asking, cancel the run: the gate is not configured.
 - [ ] Reviewer checks ref and commit, then **Review deployments** >
@@ -147,5 +156,5 @@ says **PUBLISH INCOMPLETE**. See
       checked against the list above.
 - [ ] No upgrade and rollback test on a booted bootc host.
 - [ ] No host-side signature policy; verification is manual.
-- [ ] No approved supported-version and end-of-life policy
-      ([draft](eol-policy.md)), needed before a release is announced.
+- [ ] Add the first stream and its EOL date to [SECURITY.md](../SECURITY.md)
+      before announcing the release, per the [approved policy](eol-policy.md).

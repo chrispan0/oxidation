@@ -101,10 +101,12 @@ a scripted AAVMF boot test.
 
 First-publish checklist: [publish-readiness.md](publish-readiness.md).
 
-Status: **nothing published** to GHCR or to its Docker Hub mirror,
-and no Docker Hub account/namespace/token is configured yet (setup
-in `docs/supply-chain.md`, "Docker Hub mirror setup"). The publish
-workflow exists and its
+Chris approved publishing `v1.0.0`, the first public release, to both
+GHCR and Docker Hub on 2026-12-22, conditional on passing the applicable
+pre-publish proofs and confirming reviewer protection. **Nothing is
+published yet.** Docker Hub setup is maintainer-reported and unverified.
+
+The publish workflow exists and its
 decision logic is tested (`scripts/publish-gate-check.sh`,
 `tests/publish-gate-check.sh`): forks/PRs forced dry, only exact
 `dry_run=false` publishes, publish dispatch only from `main` or a
@@ -161,13 +163,7 @@ Exact blockers, in order:
    `DOCKERHUB_TOKEN` (secrets); no run has proven them. A publish
    without all three fails before building rather than going
    GHCR-only. Steps: `docs/supply-chain.md`, "Docker Hub mirror setup".
-3. First real publish is a deliberate `vX.Y.Z` tag or a
-   `dry_run=false` dispatch from `main`; it pushes the same digest
-   to GHCR and Docker Hub and signs/attests/verifies both.
-   Afterwards, link the GHCR package to the repo, set both the GHCR
-   package and the Docker Hub repository public by hand; the
-   workflow cannot do those steps.
-4. The publish job names the `ghcr-release` GitHub Environment
+3. The publish job names the `ghcr-release` GitHub Environment
    (wave28), but required reviewers on it are not verified; without
    them an eligible tag push publishes with no human approval.
    Before the first publish, confirm in repo
@@ -180,6 +176,13 @@ Exact blockers, in order:
    reviewer, is in `docs/supply-chain.md` under "Publish gate:
    `ghcr-release` environment reviewers". The ancestry check applies when
    the tagged revision runs the updated gate script.
+4. Record the passing release-candidate proofs, including local bootc
+   upgrade and rollback, before pushing the signed `v1.0.0` tag.
+   The approved publish pushes the same digest to GHCR and Docker Hub
+   and signs, attests, and verifies both.
+   Afterwards, link the GHCR package to the repo, set both the GHCR
+   package and the Docker Hub repository public by hand; the
+   workflow cannot do those steps.
 5. Actions are commit-SHA-pinned with the resolved tag/branch kept as
    a comment, and `tests/action-pins.sh` (wired into CI, scans `.yml`,
    `.yaml`, and composite actions, requires `docker://` digests) refuses
@@ -207,10 +210,10 @@ push/PR and manual dispatch, dry-run only, no secrets.
 
 Exact blockers:
 
-1. Production key custody decision: offline generation (RSA-3072),
-   private key only on a PKCS#11 token/HSM or encrypted offline media
-   in two places, succession documented. Until then there is no key
-   to sign with, by design.
+1. Chris approved offline Secure Boot signing and an encrypted backup
+   in 1Password. The [custody ceremony](key-custody-runbook.md#6-offline-ceremony)
+   still needs approval and rehearsal. Chris must be present for
+   production key generation and the 1Password save.
 2. Positive MOK case unproven: shim booting a UKI once its key is
    enrolled via MokManager, in QEMU and then on real hardware.
 3. EL10 package names for `systemd-ukify`, `sbsigntools`, `pesign`,
@@ -218,9 +221,8 @@ Exact blockers:
    assembly happens (in-image, CI, or bootc-image-builder) undecided.
 4. Bootloader story for per-deployment UKIs (GRUB chainload vs
    systemd-boot, A/B entries) undecided.
-5. Any future CI signing job must be environment-gated with required
-   reviewers and never triggerable by PRs or tags alone; that job
-   does not exist yet and must not be improvised.
+5. Production Secure Boot signing takes place offline under the
+   [signing station rules](key-custody-runbook.md#10-signing-station-rules).
 
 ## Custom kernel
 

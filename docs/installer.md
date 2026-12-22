@@ -65,7 +65,7 @@ boot_size_mib = 1024             # 512..=8192
 # rollback_plan = "boot rescue USB and restore the disk image"
 
 [image]
-ref = "ghcr.io/chrispan0/oxidation:0.1.0"   # tag or @sha256: digest pin
+ref = "ghcr.io/chrispan0/oxidation:v1.0.0"   # planned release tag, or use a digest pin
 
 [user]
 name = "admin"                   # lowercase login, never root

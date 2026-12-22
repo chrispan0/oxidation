@@ -105,9 +105,11 @@ and the expected result (green run, "Dry run" summary, SBOM artifact, no
 GHCR package or Docker Hub repository) and what to do on any other result. It records no
 outcome of a dispatch, so record yours.
 
-**Deliberate:** the first real publish (a `vX.Y.Z` tag or a
-`dry_run=false` dispatch from `main`) is a human decision, and a signed
-image is still not a release until it passes upgrade and rollback. After
+Publish the signed `v1.0.0` tag to GHCR and Docker Hub after the
+[pre-publish proofs](publish-readiness.md#pre-publish-checks) pass and
+the reviewer approves deployment. Announce the release after
+verification in both registries and the published-image upgrade and
+rollback test. After
 a publish, verify it as a stranger would, with the `cosign` and `gh
 attestation verify` commands in [supply-chain.md](supply-chain.md).
 
@@ -145,8 +147,9 @@ base repositories moved between the two builds.
 - Install, upgrade, rollback, and recovery steps exist only after they
   have been run on a real beta image. Write them from the guest logs in
   step 1, not from dry-runs.
-- Write the supported-version and end-of-life policy before any release
-  is announced ([SECURITY.md](../SECURITY.md)).
+- Record the first supported stream and its EOL date in
+  [SECURITY.md](../SECURITY.md) before announcing the release. See the
+  [approved end-of-life policy](eol-policy.md).
 - Re-read [SUPPORT.md](../SUPPORT.md) and the README current-state table
   against what steps 1 to 4 actually proved.
 

@@ -47,7 +47,7 @@ read-only, and the installer is dry-run only. There is no release and no
 update channel yet; a publish workflow (GHCR + Docker Hub mirror, cosign,
 SBOM) exists, but no
 signed release is claimed. See
-[release-notes-v0.1.md](release-notes-v0.1.md).
+[pre-release notes](release-notes-v0.1.md).
 
 ## How fast does it boot?
 

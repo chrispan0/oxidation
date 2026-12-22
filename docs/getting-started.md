@@ -76,7 +76,7 @@ cosign, SBOM) exists,
 
 ## Next steps
 
-- [v0.1 release notes (draft)](release-notes-v0.1.md) for the current
+- [Pre-release notes](release-notes-v0.1.md) for the current
   feature/blocker list, [FAQ](faq.md) for scope questions,
   [architecture.md](architecture.md)
   for the design, [roadmap.md](roadmap.md) for what is planned and in

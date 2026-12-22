@@ -173,9 +173,9 @@ at all, even where that leaves parity incomplete for longer
       [operator guide](operator-guide.md) covers all four, but only
       install and first boot rest on a real run, and that run used test
       artifacts; upgrade, rollback, and recovery are unproven.
-- [ ] Supported-version and end-of-life policy written before the first
-      release is announced (see [SECURITY.md](../SECURITY.md)). A
-      [draft](eol-policy.md) exists; it is not approved.
+- [x] [End-of-life policy](eol-policy.md) approved on 2026-12-22.
+- [ ] List the first supported stream and its EOL date in
+      [SECURITY.md](../SECURITY.md) before announcing the release.
 - [ ] Every doc re-checked for claims the artifacts do not back yet.
       `scripts/docs-check.sh` (CI-gated) catches broken links, missing
       script references, and unqualified overclaim phrases; it cannot
@@ -192,8 +192,10 @@ at all, even where that leaves parity incomplete for longer
    published; the dry-run dispatch is still pending (`gh` CLI is
    absent on the maintainer laptop) and the `ghcr-release`
    environment configuration is not verified.
-3. **Secure Boot keys**: the
-   [custody and revocation design](key-custody-runbook.md) awaits Chris's decisions and approval. No production keys exist.
+3. **Secure Boot keys**: offline signing and an encrypted 1Password
+   backup are approved. The [custody ceremony](key-custody-runbook.md)
+   still needs approval, rehearsal, and Chris present. No production
+   keys exist.
 4. **Telemetry endpoint**: no project endpoint exists by design. The
    schema and retention are documented in [telemetry.md](telemetry.md).
    Telemetry stays disabled by default and opt-in only, with no default

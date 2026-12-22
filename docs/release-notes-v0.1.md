@@ -1,9 +1,10 @@
-# Oxidation OS v0.1 release notes (draft)
+# Oxidation OS pre-release notes
 
 Draft dated 2026-12-20, boot evidence updated 2026-12-22. Staging / pre-alpha. Not for production.
-There is no v0.1 release or download yet, and no upgrade path: this
-draft describes what a fresh build from source contains today, so the
-eventual release notes start from measured facts instead of plans.
+The first public release will be `v1.0.0` when the
+[release gates](release-gates.md) pass. These notes record what a fresh
+build from source contains today. No release or download exists yet,
+and the upgrade path is unproven.
 
 ## What it is
 
