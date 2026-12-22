@@ -2,7 +2,8 @@
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -116,9 +117,38 @@ pub(crate) fn run(
     };
     if status.is_none() {
         let _ = child.kill();
-        let _ = child.wait();
+        reap_detached(child);
     }
     result
+}
+
+/// Cap on detached reaper threads, so a flood of timed-out children
+/// cannot grow threads without bound either.
+const MAX_REAPERS: usize = 32;
+static PENDING_REAPERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Reap a killed child off the request path. `wait()` here could
+/// block indefinitely when the child is in uninterruptible sleep
+/// (D state, e.g. `df` on a hung hard-mounted NFS share): kill is
+/// queued but not delivered until the kernel I/O finishes, and the
+/// HTTP worker (one of a fixed pool) would stay held past the
+/// timeout. A detached thread waits instead; past the cap the child
+/// is dropped unreaped (a zombie until process exit, which is
+/// cheaper than another blocked thread) rather than blocking here.
+fn reap_detached(mut child: Child) {
+    if PENDING_REAPERS.fetch_add(1, Ordering::SeqCst) >= MAX_REAPERS {
+        PENDING_REAPERS.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("oxidation-web-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+            PENDING_REAPERS.fetch_sub(1, Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        PENDING_REAPERS.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
@@ -132,6 +162,28 @@ mod tests {
         assert!(output.truncated);
         let error = run("sleep", &["10"], Duration::from_millis(50), 16).unwrap_err();
         assert!(error.contains("timed out"));
+    }
+
+    #[test]
+    fn timeout_returns_without_waiting_for_cleanup() {
+        // Regression: cleanup called child.wait() on the request
+        // path, so a child that could not die promptly (D state on
+        // hung NFS) held the HTTP worker past the timeout. The
+        // timeout error must return promptly and the detached
+        // reaper must drain once the killed child exits.
+        let start = Instant::now();
+        let error = run("sleep", &["30"], Duration::from_millis(50), 16).unwrap_err();
+        assert!(error.contains("timed out"));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timeout path blocked for {:?}",
+            start.elapsed()
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while PENDING_REAPERS.load(Ordering::SeqCst) > 0 {
+            assert!(Instant::now() < deadline, "reaper did not drain");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
