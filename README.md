@@ -79,6 +79,8 @@ See [docs/build.md](docs/build.md) and
 ## Docs
 
 - [Getting started](docs/getting-started.md) — build, and what to expect
+- [Operator guide](docs/operator-guide.md): test install, first-boot
+  checks, upgrade, rollback, recovery, and what is unproven
 - [v0.1 release notes (draft)](docs/release-notes-v0.1.md) — real features and blockers
 - [FAQ](docs/faq.md) — the honest answers, including the kernel question
 - [Architecture](docs/architecture.md) · [Base image](docs/base-image.md) ·
