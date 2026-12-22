@@ -91,8 +91,9 @@ unless marked "today".
   are operator-initiated.
 - Secure Boot with Oxidation's own key and UKI, TPM measured boot and
   attestation. Until then, hosts rely on the base distro's Secure Boot
-  chain where the firmware supports it. Design, key rules, and
-  dry-run tooling: `docs/secure-boot.md` (no key or signed UKI exists yet).
+  chain where the firmware supports it. The [recorded QEMU test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
+  booted a UKI signed with a disposable key under Secure Boot. No
+  production Oxidation signing key exists and no UKI has been signed with one.
 - Boot-test verification of the shipped sshd/firewall/sysctl policy on
   a booted host (config is in the image and `sshd -T` was verified
   inside a built image 2026-12-21; first-boot behaviour — host-key
