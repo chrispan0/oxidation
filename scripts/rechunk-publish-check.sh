@@ -16,12 +16,21 @@
 #   only in the `publish` job, which has a job-level publish=='true'
 #   if: and re-asserts the gate; `dry-run` runs on publish=='false';
 #   the build phase is byte-identical in both. Unpinned actions FAIL.
-# - Publish job order: gate -> build -> bootc lint/smoke -> SBOM ->
-#   GHCR login -> push sha tag -> cosign sign (by digest) -> SBOM
-#   attest -> provenance -> verify -> promote mutable tags. Push uses
+# - Publish job order: gate -> Docker Hub mirror config validation ->
+#   build -> bootc lint/smoke -> SBOM -> GHCR + Docker Hub login ->
+#   push sha tag to both (digests must match) -> cosign sign (by
+#   digest, both registries) -> SBOM attest (both) -> provenance
+#   (both) -> verify (both) -> promote mutable tags (both). Push uses
 #   the SBOM'd image ID; sign/attest/provenance/verify/promote use the
-#   pushed digest; provenance subject-name equals env.IMAGE; login and
-#   push use the Docker-format auth file provenance can read.
+#   pushed digest; GHCR provenance subject-name equals env.IMAGE and
+#   the Docker Hub subject is the validated mirror image; logins and
+#   pushes use the Docker-format auth file provenance can read.
+# - Docker Hub mirror config comes only from the ghcr-release
+#   environment (DOCKERHUB_NAMESPACE variable, DOCKERHUB_USERNAME /
+#   DOCKERHUB_TOKEN secrets), is validated fail-closed before the
+#   build, and no Docker Hub namespace is hardcoded in the workflow,
+#   so a publish can never silently go out GHCR-only or to a guessed
+#   account.
 # - If a rechunk step exists, it must sit after build+lint and BEFORE
 #   SBOM generation (so attestations bind to the rechunked digest),
 #   and any --apply rechunk must be gated so a dry run never rechunks
@@ -211,11 +220,21 @@ join() { awk '{ if (sub(/\\[[:space:]]*$/, "")) { printf "%s ", $0 } else { prin
 pub_j=$(join <<<"$pub")
 # shellcheck disable=SC2016 # literal $IMAGE/$DIGEST/$HOME in the workflow
 {
-has "$workflow" 'cosign sign --yes "\$IMAGE@\$DIGEST"' "signing binds to pushed digest, not a tag"
-if grep -Eq 'cosign attest .*"\$IMAGE@\$DIGEST"' <<<"$pub_j"; then
-  ok "SBOM attestation binds to pushed digest"
+has "$workflow" 'cosign sign --yes "\$IMAGE@\$DIGEST"' "GHCR signing binds to pushed digest, not a tag"
+has "$workflow" 'cosign sign --yes "\$DOCKERHUB_IMAGE@\$DIGEST"' "Docker Hub signing binds to the same pushed digest, not a tag"
+if grep -Eq 'cosign attest .*\$IMAGE@\$DIGEST' <<<"$pub_j" \
+   && grep -Eq 'cosign attest .*\$DOCKERHUB_IMAGE@\$DIGEST' <<<"$pub_j"; then
+  ok "SBOM attestation binds to pushed digest in both registries"
 else
-  bad "SBOM attestation not bound to \"\$IMAGE@\$DIGEST\""
+  bad "SBOM attestation not bound to the pushed digest in both registries"
+fi
+# Verify loops over both registries with the same identity.
+if grep -qF 'for image in "$IMAGE" "$DOCKERHUB_IMAGE"; do' <<<"$pub" \
+   && grep -Eq 'cosign verify .*\$image@\$DIGEST' <<<"$pub_j" \
+   && grep -Eq 'cosign verify-attestation .*\$image@\$DIGEST' <<<"$pub_j"; then
+  ok "verify checks signature and SBOM attestation in both registries"
+else
+  bad "verify does not cover both registries by digest"
 fi
 n_dig=$(count '^[[:space:]]+DIGEST:' "$pub")
 n_dig_ok=$(count '^[[:space:]]+DIGEST: \$\{\{ steps\.push\.outputs\.digest \}\}$' "$pub")
@@ -225,13 +244,20 @@ else
   bad "DIGEST not uniformly from steps.push.outputs.digest ($n_dig_ok of $n_dig)"
 fi
 img=$(grep -E '^  IMAGE: ' "$workflow" | awk '{print $2}' || true)
-subj=$(grep -E '^[[:space:]]+subject-name:' <<<"$pub" | awk '{print $2}' || true)
-if [ -n "$img" ] && [ "$subj" = "$img" ]; then
-  ok "provenance subject-name matches env.IMAGE ($img)"
+n_subj=$(count '^[[:space:]]+subject-name:' "$pub")
+n_subj_digest=$(count 'subject-digest: \$\{\{ steps\.push\.outputs\.digest \}\}' "$pub")
+if [ -n "$img" ] && [ "$n_subj" -eq 2 ] \
+   && grep -Eq "^[[:space:]]+subject-name: $img$" <<<"$pub" \
+   && grep -qF 'subject-name: ${{ steps.mirror-config.outputs.dockerhub_image }}' <<<"$pub"; then
+  ok "provenance subjects are env.IMAGE ($img) and the Docker Hub mirror image"
 else
-  bad "provenance subject-name '$subj' != env.IMAGE '$img'"
+  bad "provenance subjects are not GHCR env.IMAGE + Docker Hub mirror image ($n_subj subjects)"
 fi
-has "$workflow" 'subject-digest: \$\{\{ steps\.push\.outputs\.digest \}\}' "provenance subject-digest is the pushed digest"
+if [ "$n_subj_digest" -eq 2 ]; then
+  ok "both provenance subject-digests are the pushed digest"
+else
+  bad "provenance subject-digest count is $n_subj_digest, want 2 (GHCR + Docker Hub)"
+fi
 n_tag=$(count 'podman tag ' "$pub")
 n_tag_ok=$(count 'podman tag "\$IMAGE_ID" ' "$pub")
 if [ "$n_tag" -ge 1 ] && [ "$n_tag" -eq "$n_tag_ok" ] \
@@ -245,10 +271,17 @@ auth='--authfile "\$HOME/\.docker/config\.json"'
 n_push=$(count 'podman push ' "$pub_j")
 n_push_ok=$(count "podman push $auth" "$pub_j")
 if grep -Eq "podman login ghcr\.io $auth" <<<"$pub_j" \
+   && grep -Eq "podman login docker\.io $auth" <<<"$pub_j" \
    && [ "$n_push" -ge 1 ] && [ "$n_push" -eq "$n_push_ok" ]; then
-  ok "GHCR login/push use the Docker-format auth file"
+  ok "GHCR + Docker Hub login/push use the Docker-format auth file"
 else
-  bad "GHCR login/push not on \$HOME/.docker/config.json (provenance push would lack credentials)"
+  bad "GHCR/Docker Hub login/push not on \$HOME/.docker/config.json (provenance push would lack credentials)"
+fi
+# Mirror push must prove digest equality before signing/promotion.
+if grep -qF 'if [ "$mirror_digest" != "$digest" ]; then' <<<"$pub"; then
+  ok "Docker Hub push digest must equal the GHCR digest"
+else
+  bad "Docker Hub mirror digest is not checked against the GHCR digest"
 fi
 }
 # Tag-pinned actions run in this privileged job (id-token/packages/
@@ -262,24 +295,65 @@ else
   ok "publish actions pinned by commit SHA"
 fi
 
+# --- Docker Hub mirror config: environment-only, fail-closed ---------
+# Namespace is a ghcr-release environment variable, username/token are
+# environment secrets; all three are read only in the publish job, the
+# validation step fails before building when any is missing, and no
+# namespace is hardcoded (a guessed account must never receive a push).
+for needle in 'DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}' \
+              'DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}' \
+              'DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}'; do
+  esc=$(printf '%s' "$needle" | sed 's/[.[$^]/\\&/g')
+  n_all=$(count "$esc" "$all_nc")
+  n_pub=$(count "$esc" "$pub")
+  if [ "$n_pub" -ge 1 ] && [ "$n_all" -eq "$n_pub" ]; then
+    ok "mirror config $needle read only in the publish job ($n_pub)"
+  else
+    bad "mirror config $needle missing or outside publish job ($n_all in file, $n_pub in publish)"
+  fi
+done
+if grep -qF 'Docker Hub mirror not configured; missing:' <<<"$pub" \
+   && grep -qF 'Refusing to publish GHCR-only' <<<"$pub" \
+   && grep -qF 'id: mirror-config' <<<"$pub" \
+   && grep -qF 'dockerhub_image=$image' <<<"$pub"; then
+  ok "mirror config validation fails closed before a GHCR-only publish"
+else
+  bad "mirror config validation missing or not fail-closed"
+fi
+if grep -Eq 'docker\.io/[a-z0-9][a-z0-9_-]*/oxidation' <<<"$all_nc"; then
+  bad "a Docker Hub namespace is hardcoded in the workflow"
+else
+  ok "no Docker Hub namespace hardcoded in the workflow"
+fi
+n_mirror_img=$(count 'DOCKERHUB_IMAGE: \$\{\{ steps\.mirror-config\.outputs\.dockerhub_image \}\}' "$pub")
+if [ "$n_mirror_img" -ge 5 ]; then
+  ok "push/sign/attest/verify/promote/summary use the validated mirror image ($n_mirror_img)"
+else
+  bad "validated mirror image used in only $n_mirror_img steps, want >= 5"
+fi
+
 # --- Step order (publish job, comment lines excluded) -------------------
 line_of() { grep -nE "$1" <<<"$pub" | head -n 1 | cut -d: -f1 || true; }
 l_gate=$(line_of 'scripts/publish-gate-check\.sh')
+l_mirror_cfg=$(line_of 'name: Validate Docker Hub mirror configuration')
 l_build=$(line_of 'podman build .*Containerfile')
 l_lint=$(line_of 'bootc container lint')
 l_sbom=$(line_of 'scripts/sbom\.sh')
 l_login=$(line_of 'podman login ghcr\.io')
+l_login_dh=$(line_of 'podman login docker\.io')
 l_push=$(line_of 'podman push ')
 l_sign=$(line_of 'cosign sign --yes')
 l_attest=$(line_of 'cosign attest --yes')
 l_prov=$(line_of 'attest-build-provenance')
 l_verify=$(line_of 'cosign verify')
 l_promote=$(line_of 'name: Promote release tags')
-order "gate re-assert before build" "$l_gate" "$l_build"
+order "gate re-assert before mirror config validation" "$l_gate" "$l_mirror_cfg"
+order "mirror config validation before build" "$l_mirror_cfg" "$l_build"
 order "build before lint/smoke" "$l_build" "$l_lint"
 order "lint/smoke before SBOM" "$l_lint" "$l_sbom"
 order "SBOM before GHCR login" "$l_sbom" "$l_login"
-order "login before push" "$l_login" "$l_push"
+order "GHCR login before Docker Hub login" "$l_login" "$l_login_dh"
+order "Docker Hub login before push" "$l_login_dh" "$l_push"
 order "push before cosign sign" "$l_push" "$l_sign"
 order "sign before SBOM attest" "$l_sign" "$l_attest"
 order "attest before provenance" "$l_attest" "$l_prov"

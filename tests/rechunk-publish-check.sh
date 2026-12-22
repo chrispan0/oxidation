@@ -98,6 +98,47 @@ p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("cosign sign --yes \"$IMAGE@$DIGEST\"",
               "cosign sign --yes \"$IMAGE:latest\"", 1); p.write_text(s)'
 
+# Docker Hub mirror mutations: the mirror must stay signed, attested,
+# provenance-covered, digest-checked, and configured only from the
+# ghcr-release environment with no hardcoded namespace.
+mutate "Docker Hub signing removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+line = "          cosign sign --yes \"$DOCKERHUB_IMAGE@$DIGEST\"\n"
+assert line in s; p.write_text(s.replace(line, "", 1))'
+mutate "Docker Hub login removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+assert "podman login docker.io" in s
+p.write_text(s.replace("podman login docker.io", "true # docker.io", 1))'
+mutate "Docker Hub token secret removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+assert "secrets.DOCKERHUB_TOKEN" in s
+p.write_text(s.replace("secrets.DOCKERHUB_TOKEN", "secrets.MISSING_TOKEN"))'
+mutate "hardcoded Docker Hub namespace fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+old = "image=\"docker.io/$DOCKERHUB_NAMESPACE/oxidation\""
+assert old in s
+p.write_text(s.replace(old, "image=\"docker.io/guessed/oxidation\"", 1))'
+mutate "mirror digest equality check removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+old = "if [ \"$mirror_digest\" != \"$digest\" ]; then"
+assert old in s; p.write_text(s.replace(old, "if false; then", 1))'
+mutate "Docker Hub provenance subject removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+old = "subject-name: ${{ steps.mirror-config.outputs.dockerhub_image }}"
+assert old in s
+p.write_text(s.replace(old, "subject-name: ghcr.io/chrispan0/oxidation", 1))'
+mutate "mirror config validation removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+assert "Refusing to publish GHCR-only" in s
+p.write_text(s.replace("Refusing to publish GHCR-only", "publishing anyway", 1))'
+
 mutate "publish job ungated fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
