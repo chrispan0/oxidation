@@ -117,6 +117,11 @@ struct Deployments {
     staged: Option<String>,
     staged_digest: Option<String>,
     rollback: Option<String>,
+    /// The rollback deployment is queued as the next boot target, not
+    /// merely available. Part of the state identity: queueing the
+    /// existing rollback image changes what boots next even though the
+    /// image name is unchanged.
+    rollback_queued: bool,
 }
 
 impl Deployments {
@@ -144,7 +149,12 @@ impl Deployments {
                     in_staged = deployments.staged.is_some();
                     continue;
                 }
-                "rollback image" | "rollback image (queued)" | "current rollback image" => {
+                "rollback image" | "current rollback image" => {
+                    deployments.rollback = image;
+                    deployments.rollback_queued = false;
+                }
+                "rollback image (queued)" => {
+                    deployments.rollback_queued = image.is_some();
                     deployments.rollback = image;
                 }
                 "digest" if in_staged => {
@@ -179,20 +189,42 @@ impl Deployments {
             "Booted image: {}\nStaged image: {}\nRollback image: {}\nStaged pending reboot: {}",
             self.booted.as_deref().unwrap_or("none"),
             self.staged.as_deref().unwrap_or("none"),
-            self.rollback.as_deref().unwrap_or("none"),
+            &match (&self.rollback, self.rollback_queued) {
+                (Some(image), true) => format!("{image} (queued)"),
+                (Some(image), false) => image.clone(),
+                (None, _) => "none".into(),
+            },
             if self.staged.is_some() { "yes" } else { "no" },
         )
     }
 }
 
-/// Root only trusts binaries owned by root and not group/world writable.
+/// Root only trusts binaries owned by root and not group/world writable,
+/// supplied through directories that meet the same bar. Checking the
+/// target alone is not enough: in a writable directory an attacker can
+/// plant a symlink to the real root-owned binary, pass the target
+/// check, then swap the directory entry for their own binary before
+/// root execs it. Every ancestor of both the candidate path and its
+/// canonical target must be a root-owned, non-group/world-writable
+/// directory, so no entry on the way can be replaced.
 fn trusted_for_root(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|meta| meta.uid() == 0 && meta.mode() & 0o022 == 0)
+    fn trusted_meta(meta: &fs::Metadata) -> bool {
+        meta.uid() == 0 && meta.mode() & 0o022 == 0
+    }
+    fn trusted_chain(path: &Path) -> bool {
+        path.ancestors()
+            .skip(1)
+            .all(|dir| fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && trusted_meta(&meta)))
+    }
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && trusted_meta(&meta))
+        && trusted_chain(path)
+        && fs::canonicalize(path).is_ok_and(|real| trusted_chain(&real))
 }
 
 /// PATH lookup. For root, relative PATH entries (`.`, empty) are skipped
-/// and candidates must pass [`trusted_for_root`], so a writable or
-/// cwd-relative directory cannot supply the binary root will exec.
+/// and candidates must pass [`trusted_for_root`] (binary and every
+/// supplying directory), so a writable or cwd-relative directory cannot
+/// supply the binary root will exec.
 fn resolve_in(paths: &OsStr, name: &str, root: bool) -> Option<PathBuf> {
     std::env::split_paths(paths)
         .filter(|dir| !root || dir.is_absolute())
@@ -386,15 +418,24 @@ fn compensate(
     if let Err(err) = marker.store(dir) {
         notes.push(format!("Could not update transaction marker: {err}"));
     }
-    match &staged_digest {
-        Some(digest) => {
-            if let Err(err) = state::quarantine_digest(dir, digest) {
+    // The marker may only be cleared once the failure is durably
+    // recorded; otherwise the next update could stage the same digest
+    // again with no record that it already failed.
+    let quarantine_saved = match &staged_digest {
+        Some(digest) => match state::quarantine_digest(dir, digest) {
+            Ok(()) => true,
+            Err(err) => {
                 notes.push(format!("Could not quarantine failed deployment: {err}"));
+                false
             }
+        },
+        None => {
+            notes.push(
+                "No verifiable digest for the staged deployment; it is not quarantined.".into(),
+            );
+            false
         }
-        None => notes
-            .push("No verifiable digest for the staged deployment; it is not quarantined.".into()),
-    }
+    };
     let output = match run_command(bootc, &["rollback"], ctx.limits.mutate) {
         Ok(output) => output,
         Err(err) => {
@@ -406,17 +447,33 @@ fn compensate(
     };
     // Verified means: status parses, a booted image exists, and the failed
     // deployment is no longer staged (a rollback that exits 0 but leaves it
-    // queued would let the next reboot boot straight into it).
+    // queued would let the next reboot boot straight into it). A staged
+    // image whose digest is missing (or whose failed digest was never
+    // known) proves nothing: absence of identity is not verification.
     let verified = read_status(bootc, ctx.limits).and_then(|after| {
         after.require_booted()?;
-        match (&after.staged_digest, &staged_digest) {
-            (Some(now), Some(bad)) if now == bad => Err(format!(
+        match (&after.staged, &after.staged_digest, &staged_digest) {
+            (None, _, _) => Ok(()),
+            (Some(_), Some(now), Some(bad)) if now == bad => Err(format!(
                 "failed deployment {bad} is still staged after rollback"
             )),
-            _ => Ok(()),
+            (Some(_), Some(_), Some(_)) => Ok(()),
+            (Some(staged), _, _) => Err(format!(
+                "staged deployment {staged} has no verifiable digest after rollback; \
+                 cannot confirm the failed deployment was removed"
+            )),
         }
     });
     match verified {
+        Ok(()) if !quarantine_saved => format!(
+            "Compensating bootc rollback succeeded. {output}\n\
+             The failed deployment could not be quarantined, so the transaction \
+             marker is retained at {} as the recovery record; inspect with \
+             oxpkg status before the next update.",
+            Txn::path(dir).display()
+        )
+        .trim_end()
+        .into(),
         Ok(()) => match Txn::clear(dir) {
             Ok(()) => format!("Compensating bootc rollback succeeded. {output}")
                 .trim_end()
