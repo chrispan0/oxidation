@@ -241,6 +241,15 @@ fi
 ls -lh -- "$iso"
 (cd -- "$iso_dir" && sha256sum install.iso > install.iso.sha256)
 cat -- "$iso_dir/install.iso.sha256"
+# Collect required manifest values before writing it so a failed lookup
+# leaves BUILD-INCOMPLETE.txt in place.
+iso_sha256=$(awk '{print $1}' "$iso_dir/install.iso.sha256") &&
+  [[ "$iso_sha256" =~ ^[0-9a-f]{64}$ ]] ||
+  { echo "ERROR: cannot record ISO checksum" >&2; exit 1; }
+iso_size=$(stat -c %s -- "$iso") && [[ "$iso_size" =~ ^[1-9][0-9]*$ ]] ||
+  { echo "ERROR: cannot record ISO size" >&2; exit 1; }
+built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) ||
+  { echo "ERROR: cannot record ISO timestamp" >&2; exit 1; }
 {
   echo "image=$image"
   echo "image_id=$image_id"
@@ -248,10 +257,10 @@ cat -- "$iso_dir/install.iso.sha256"
   echo "image_created=$created"
   echo "builder=$builder"
   echo "git_rev=$(git -c safe.directory="$repo" -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
-  echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "built_utc=$built_utc"
   echo "format=anaconda-iso"
-  echo "sha256=$(awk '{print $1}' "$iso_dir/install.iso.sha256")"
-  echo "size_bytes=$(stat -c %s -- "$iso")"
+  echo "sha256=$iso_sha256"
+  echo "size_bytes=$iso_size"
   echo "mode=$mode"
   echo "boot_tested=no"
 } > "$iso_dir/manifest.txt"

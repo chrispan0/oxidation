@@ -101,3 +101,7 @@ TOML-parses with the exact kernel append and no destructive Kickstart
 directive while real, combined, and repeated `--live-gui` invocations
 are refused. Passing it does not prove the ISO boots; that still needs
 a rootful build and a boot test.
+
+`tests/iso-manifest-guards.sh` uses fake Podman and a text fixture to
+check artifact finalization. A failed checksum read, ISO size lookup,
+or build timestamp lookup keeps `BUILD-INCOMPLETE.txt` in place.
