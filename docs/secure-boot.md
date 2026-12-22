@@ -352,6 +352,9 @@ was booted for this change.
 
 ## Open questions / blockers
 
+Custody, trust route, and HSM choices are tracked in the
+[decision packet](key-custody-runbook.md#15-decision-packet-for-chris).
+
 - Confirm EL10 package names/availability for `systemd-ukify`,
   `sbsigntools`, `pesign`, `mokutil` inside the bootc image, and whether
   UKI assembly happens in-image, in CI, or in bootc-image-builder.

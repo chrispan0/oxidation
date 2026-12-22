@@ -249,16 +249,24 @@ access to stored media, risk acceptances.
 Review: the reviewer reads the log at least quarterly and reconciles
 signatures found in released artifacts with signing entries.
 
-## 15. Open decisions (all need Chris)
+## 15. Decision packet for Chris
 
-- Second person and escrow holders (single maintainer today).
-- HSM/token model and vendor.
-- Trust-anchor route confirmation (section 3) after MOK enrollment is
-  tested.
-- Confirm the proposed RSA-3072 and SHA-256 signing profile against
-  target tool and platform support, and set certificate lifetime.
-- Where the audit log lives and who can append.
-- Confirm the proposed 2-of-3 recovery quorum and name its holders.
+No production keys exist, no ceremony is approved, and signing stays
+offline, never in CI. Choosing an option here approves a direction only;
+a ceremony still needs the approval in section 16. Every default is a
+proposal.
+
+| # | Decision | Options | Recommended default | Blocked until decided |
+|---|----------|---------|---------------------|-----------------------|
+| 1 | Positive MOK rehearsal | Rehearse first / skip (not acceptable) | Disposable-key MOK enroll and remove in QEMU, then on a dedicated lab machine, before any ceremony | Trust route confirmation, ceremony |
+| 2 | Witness, delegate, escrow holders | Recruit two trusted people / stay solo (no ceremony) | Chris plus two others: at least one witnesses, all three hold one share each; name a delegate. **Single maintainer blocks this today** | Ceremony, quorum, signing sessions |
+| 3 | Trust route (section 3) | Upstream shim only / shim + MOK / own PK-KEK-db | Upstream shim for phase 1, shim + MOK for phase 2; own PK-KEK-db only for fleets we control | Enrollment docs, rescue rehearsal, key inventory |
+| 4 | HSM or token model | Hardware token / local network HSM / encrypted offline media | PKCS#11 token or HSM kept offline, non-exportable keys, vendor-supported backup (section 7); pick the vendor only after backup and restore are rehearsed | Ceremony script, backup drill, purchase |
+| 5 | Signing profile and certificate lifetime | RSA-2048 / RSA-3072 / RSA-4096; lifetime in years | RSA-3072 with SHA-256, confirmed on target firmware, shim and tools; 3-year certificate, rotate at 2 years | Certificate generation, rotation calendar |
+| 6 | Recovery quorum | 1-of-n (fails section 8) / 2-of-3 / 3-of-5 | 2-of-3 distinct holders | Backup format, restore drill |
+| 7 | Audit log location | Paper ledger / offline encrypted append-only storage / git or CI (not allowed) | Signed paper ledger kept sealed, plus an offline encrypted copy; operator appends, witness co-signs, reviewer reads; publish only an integrity digest | Ceremony and signing entries |
+
+Decide 1 and 2 first. They gate everything else.
 
 ## 16. Approval record (intentionally blank)
 
