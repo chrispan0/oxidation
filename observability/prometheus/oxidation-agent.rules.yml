@@ -1,0 +1,282 @@
+# Alert and recording rules for oxidation-agent (:9109/metrics).
+# Validate: promtool check rules observability/prometheus/oxidation-agent.rules.yml
+# Every expression uses only metrics the agent emits (plus Prometheus' up);
+# the agent crate's tests fail if a name here is not emitted by main.rs.
+# Each alert's runbook annotation points at observability/README.md.
+groups:
+  - name: oxidation-agent-recording
+    interval: 30s
+    rules:
+      - record: oxidation:memory_available_ratio
+        expr: |
+          oxidation_memory_available_bytes{job="oxidation-agent"}
+            / oxidation_memory_total_bytes{job="oxidation-agent"}
+      # Load normalised by usable CPUs. NaN (so no alert) when the CPU count
+      # is unavailable. See the cgroup caveat in observability/README.md.
+      - record: oxidation:load1_per_cpu
+        expr: |
+          oxidation_load1{job="oxidation-agent"}
+            / oxidation_cpu_count{job="oxidation-agent"}
+      - record: oxidation:load15_per_cpu
+        expr: |
+          oxidation_load15{job="oxidation-agent"}
+            / oxidation_cpu_count{job="oxidation-agent"}
+
+  - name: oxidation-agent-alerts
+    rules:
+      - alert: OxidationAgentDown
+        expr: up{job="oxidation-agent"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: oxidation-agent
+        annotations:
+          summary: "oxidation-agent scrape failing on {{ $labels.instance }}"
+          description: "Prometheus cannot scrape :9109/metrics. Check the oxidation-agent service and OX_AGENT_ADDR bind address."
+          runbook: "observability/README.md#oxidationagentdown"
+
+      - alert: OxidationAgentAbsent
+        expr: absent(up{job="oxidation-agent"})
+        for: 5m
+        labels:
+          severity: critical
+          component: oxidation-agent
+        annotations:
+          summary: "No oxidation-agent target is being scraped"
+          description: "The oxidation-agent job has no series at all. Check the scrape config target list, not just the agent."
+          runbook: "observability/README.md#oxidationagentabsent"
+
+      - alert: OxidationSELinuxNotEnforcing
+        expr: oxidation_selinux_enforcing{job="oxidation-agent"} == 0
+        for: 5m
+        labels:
+          severity: critical
+          component: oxidation-agent
+        annotations:
+          summary: "SELinux is not enforcing on {{ $labels.instance }}"
+          description: "oxidation_selinux_enforcing has been 0 for 5m. Oxidation ships SELinux enforcing; check getenforce and recent denials before returning it to enforcing."
+          runbook: "observability/README.md#oxidationselinuxnotenforcing"
+
+      - alert: OxidationMemoryAvailableLow
+        expr: |
+          oxidation_memory_available_bytes{job="oxidation-agent"}
+            / oxidation_memory_total_bytes{job="oxidation-agent"} < 0.10
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Memory available below 10% on {{ $labels.instance }}"
+          description: "MemAvailable has stayed under 10% of MemTotal for 10m (now {{ $value | humanizePercentage }}). Available is usable-without-swapping memory, not free memory."
+          runbook: "observability/README.md#oxidationmemoryavailablelow"
+
+      - alert: OxidationMemoryAvailableCritical
+        expr: |
+          oxidation_memory_available_bytes{job="oxidation-agent"}
+            / oxidation_memory_total_bytes{job="oxidation-agent"} < 0.05
+        for: 5m
+        labels:
+          severity: critical
+          component: oxidation-agent
+        annotations:
+          summary: "Memory available below 5% on {{ $labels.instance }}"
+          description: "MemAvailable has stayed under 5% of MemTotal for 5m (now {{ $value | humanizePercentage }}). OOM risk; find the largest consumers."
+          runbook: "observability/README.md#oxidationmemoryavailablecritical"
+
+      - alert: OxidationSwapUsageHigh
+        expr: |
+          (1 - oxidation_swap_free_bytes{job="oxidation-agent"}
+            / (oxidation_swap_total_bytes{job="oxidation-agent"} > 0)) > 0.80
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Swap usage above 80% on {{ $labels.instance }}"
+          description: "More than 80% of configured swap has been in use for 10m (now {{ $value | humanizePercentage }})."
+          runbook: "observability/README.md#oxidationswapusagehigh"
+
+      # The two raw-threshold load alerts below use a fixed 4 and stay as
+      # they were; OxidationLoadPerCpuHigh is the CPU-aware companion.
+      - alert: OxidationLoadHigh
+        expr: oxidation_load1{job="oxidation-agent"} > 4
+        for: 15m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "1-minute load above 4 for 15m on {{ $labels.instance }}"
+          description: "oxidation_load1 is {{ $value }}. The threshold is a fixed 4, not CPU-aware; see OxidationLoadPerCpuHigh for the per-CPU view."
+          runbook: "observability/README.md#oxidationloadhigh"
+
+      - alert: OxidationLoad15High
+        expr: oxidation_load15{job="oxidation-agent"} > 4
+        for: 15m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "15-minute load above 4 for 15m on {{ $labels.instance }}"
+          description: "The raw 15-minute load average is {{ $value }}. Interpret it against the host core count and workload."
+          runbook: "observability/README.md#oxidationload15high"
+
+      - alert: OxidationLoadPerCpuHigh
+        expr: oxidation:load15_per_cpu{job="oxidation-agent"} > 1
+        for: 15m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "15-minute load above 1 per CPU on {{ $labels.instance }}"
+          description: "The 15-minute load average is {{ $value }} per usable CPU. CPU count is available parallelism (affinity and cgroup quota aware) while load is host-wide, so a CPU-limited cgroup overstates this."
+          runbook: "observability/README.md#oxidationloadpercpuhigh"
+
+      - alert: OxidationStagedRebootUnhealthy
+        expr: oxidation_staged_reboot_decision{job="oxidation-agent", state="unhealthy"} == 1
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Staged-reboot health gate failing on {{ $labels.instance }}"
+          description: "The staged-reboot decision has been unhealthy for 10m. Check oxidation-agent --reboot-check and failed units; the agent reports only and never reboots by itself."
+          runbook: "observability/README.md#oxidationstagedrebootunhealthy"
+
+      - alert: OxidationStagedRebootPending
+        expr: oxidation_staged_reboot_decision{job="oxidation-agent", state="reboot"} == 1
+        for: 30m
+        labels:
+          severity: info
+          component: oxidation-agent
+        annotations:
+          summary: "Staged deployment ready to boot on {{ $labels.instance }}"
+          description: "The decision has been reboot for 30m: a staged deployment may boot now, but actuation is separate (oxpkg reboot-window --apply, timer shipped disabled)."
+          runbook: "observability/README.md#oxidationstagedrebootpending"
+
+      - alert: OxidationFailedUnits
+        expr: oxidation_failed_units{job="oxidation-agent"} > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Failed systemd units on {{ $labels.instance }}"
+          description: "{{ $value }} failed unit(s) for 10m. The agent /readyz endpoint returns 503 in the same state. Run systemctl --failed."
+          runbook: "observability/README.md#oxidationfailedunits"
+
+      - alert: OxidationDiskRootHigh
+        expr: oxidation_disk_root_used_percent{job="oxidation-agent"} > 85
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Root filesystem above 85% on {{ $labels.instance }}"
+          description: "Root filesystem is {{ $value }}% full (df -P /). Free space before it reaches 100%."
+          runbook: "observability/README.md#oxidationdiskroothigh"
+
+      - alert: OxidationDiskRootCritical
+        expr: oxidation_disk_root_used_percent{job="oxidation-agent"} > 95
+        for: 5m
+        labels:
+          severity: critical
+          component: oxidation-agent
+        annotations:
+          summary: "Root filesystem above 95% on {{ $labels.instance }}"
+          description: "Root filesystem is {{ $value }}% full (df -P /). Writes will start failing; free space now."
+          runbook: "observability/README.md#oxidationdiskrootcritical"
+
+      # Conservative on purpose: 6h of history, 24h look-ahead, only when the
+      # disk is already over 60% and the prediction holds for 1h, so sawtooth
+      # log rotation on a mostly empty disk does not page.
+      - alert: OxidationDiskRootFillingUp
+        expr: |
+          predict_linear(oxidation_disk_root_used_percent{job="oxidation-agent"}[6h], 24 * 3600) > 100
+            and oxidation_disk_root_used_percent{job="oxidation-agent"} > 60
+        for: 1h
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Root filesystem predicted full within 24h on {{ $labels.instance }}"
+          description: "Linear extrapolation of the last 6h of root usage reaches 100% within 24h (predicted {{ $value }}%). Current usage is above 60%."
+          runbook: "observability/README.md#oxidationdiskrootfillingup"
+
+      - alert: OxidationDiskVarHigh
+        expr: oxidation_disk_var_used_percent{job="oxidation-agent"} > 85
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "/var above 85% on {{ $labels.instance }}"
+          description: "/var is {{ $value }}% full. Only reported when /var is a separate mount."
+          runbook: "observability/README.md#oxidationdiskvarhigh"
+
+      - alert: OxidationDiskBootHigh
+        expr: oxidation_disk_boot_used_percent{job="oxidation-agent"} > 90
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "/boot above 90% on {{ $labels.instance }}"
+          description: "/boot is {{ $value }}% full. Staged updates may fail to install kernels. Only reported when /boot is a separate mount."
+          runbook: "observability/README.md#oxidationdiskboothigh"
+
+      - alert: OxidationAgentProbeFailing
+        expr: rate(oxidation_agent_probe_failures_total{job="oxidation-agent", probe=~"systemctl|df|update_config"}[10m]) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Agent probe {{ $labels.probe }} failing on {{ $labels.instance }}"
+          description: "The {{ $labels.probe }} probe failed at least once in every 10m window for 15m, so the matching metrics read NaN or stale and /readyz may report 503. Sparse flapping also fires. The bootc probe is excluded: it fails by design on hosts without bootc."
+          runbook: "observability/README.md#oxidationagentprobefailing"
+
+      - alert: OxidationAgentScrapeSlow
+        expr: oxidation_agent_scrape_duration_seconds{job="oxidation-agent"} > 5
+        for: 10m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Agent scrape slow on {{ $labels.instance }}"
+          description: "Collecting metrics took {{ $value }}s. Probe subprocesses time out at 2s each; a scrape_timeout of 10s is at risk."
+          runbook: "observability/README.md#oxidationagentscrapeslow"
+
+      - alert: OxidationAgentConnectionsSaturated
+        # Gauge is sampled per scrape and each scrape counts itself (idle
+        # baseline is 1), so use the 1m peak to avoid missing a busy moment.
+        expr: max_over_time(oxidation_agent_connections_active{job="oxidation-agent"}[1m]) / oxidation_agent_connections_max{job="oxidation-agent"} > 0.8
+        for: 5m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Agent connection cap above 80% on {{ $labels.instance }}"
+          description: "The agent is serving {{ $value | humanizePercentage }} of its concurrent connection cap. Look for slow or stuck clients."
+          runbook: "observability/README.md#oxidationagentconnectionssaturated"
+
+      - alert: OxidationAgentRejectingConnections
+        expr: rate(oxidation_agent_connections_rejected_total{job="oxidation-agent"}[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Agent dropping connections on {{ $labels.instance }}"
+          description: "The agent hit its connection cap and closed connections unserved. Health checks may be failing from the caller side."
+          runbook: "observability/README.md#oxidationagentrejectingconnections"
+
+      - alert: OxidationAgentRestarting
+        expr: changes(oxidation_agent_process_start_time_seconds{job="oxidation-agent"}[1h]) > 3
+        for: 0m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Agent restarting repeatedly on {{ $labels.instance }}"
+          description: "The agent process start time changed more than 3 times in 1h. Check journalctl -u oxidation-agent."
+          runbook: "observability/README.md#oxidationagentrestarting"

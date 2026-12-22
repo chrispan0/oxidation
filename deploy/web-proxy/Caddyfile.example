@@ -1,0 +1,14 @@
+# Keep oxidation-web bound to loopback (127.0.0.1:9091) with a token configured.
+# Run oxidation-web with --cookie-secure. The proxy must not strip Authorization or Cookie.
+
+# Caddy obtains and renews public certificates automatically for this hostname.
+oxidation.example.com {
+	reverse_proxy 127.0.0.1:9091
+}
+
+# For LAN use, replace the public site above with this block and install
+# Caddy's internal CA root on each client that needs to trust the site.
+# oxidation.lan {
+# 	tls internal
+# 	reverse_proxy 127.0.0.1:9091
+# }

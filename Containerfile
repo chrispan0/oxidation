@@ -1,0 +1,134 @@
+# Oxidation OS - bootable container (bootc) image definition
+# Base pinned by digest; bump deliberately, see docs/base-image.md
+ARG BASE_IMAGE=quay.io/almalinuxorg/almalinux-bootc:10@sha256:b4d7a7f3d3d7a5f655f6b7b0e699f0cf5a707985c95c74f970ecc3f4c3a7ca3e
+
+# --- Rust builder: compile Oxidation userspace against EL10 glibc ---
+FROM ${BASE_IMAGE} AS builder
+RUN dnf install -y --setopt=install_weak_deps=False cargo rust gcc && dnf clean all
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY installer/oxidation.ks.in ./installer/oxidation.ks.in
+COPY installer/gui/index.html ./installer/gui/index.html
+# oxidation-ssh (russh prototype) and oxidation-telemetry (opt-in stub,
+# no endpoint) are deliberately not installed in the image.
+RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
+    install -Dm0755 target/release/oxctl /out/usr/bin/oxctl && \
+    install -Dm0755 target/release/oxpkg /out/usr/bin/oxpkg && \
+    install -Dm0755 target/release/oxidation-agent /out/usr/libexec/oxidation-agent && \
+    install -Dm0755 target/release/oxidation-web /out/usr/libexec/oxidation-web && \
+    install -Dm0755 target/release/oxidation-installer /out/usr/libexec/oxidation-installer && \
+    install -Dm0755 target/release/oxidation-firstboot /out/usr/libexec/oxidation-firstboot && \
+    install -Dm0755 target/release/oxidation-init /out/usr/libexec/oxidation-init && \
+    install -Dm0755 target/release/oxidation-backup /out/usr/libexec/oxidation-backup && \
+    install -Dm0755 target/release/oxidation-fw /out/usr/libexec/oxidation-fw && \
+    install -Dm0755 target/release/oxidation-log /out/usr/libexec/oxidation-log && \
+    install -Dm0755 target/release/oxidation-update /out/usr/libexec/oxidation-update
+
+# Self-built Rust tools missing from EL10/EPEL (see docs/rust-tools.md).
+# Versions pinned; --locked uses each crate's published Cargo.lock.
+# sudo-rs ships ONLY as sudo-rs/su-rs/visudo-rs: /usr/bin/sudo stays the
+# EL10 original until SELinux label/transition + PAM are tested enforcing.
+ARG SUDO_RS_VERSION=0.2.16
+ARG STARSHIP_VERSION=1.28.1
+ARG ZOXIDE_VERSION=0.11.0
+ARG BOTTOM_VERSION=0.15.0
+RUN dnf install -y --setopt=install_weak_deps=False pam-devel && dnf clean all && \
+    export CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/rust-tools-target && \
+    cargo install --locked --root /tmp/rust-tools --version "${SUDO_RS_VERSION}" sudo-rs --features pam-login && \
+    cargo install --locked --root /tmp/rust-tools --version "${STARSHIP_VERSION}" starship && \
+    cargo install --locked --root /tmp/rust-tools --version "${ZOXIDE_VERSION}" zoxide && \
+    cargo install --locked --root /tmp/rust-tools --version "${BOTTOM_VERSION}" bottom && \
+    strip /tmp/rust-tools/bin/sudo /tmp/rust-tools/bin/su /tmp/rust-tools/bin/visudo \
+          /tmp/rust-tools/bin/starship /tmp/rust-tools/bin/zoxide /tmp/rust-tools/bin/btm && \
+    install -Dm4755 /tmp/rust-tools/bin/sudo /out/usr/bin/sudo-rs && \
+    install -Dm4755 /tmp/rust-tools/bin/su /out/usr/bin/su-rs && \
+    install -Dm0755 /tmp/rust-tools/bin/visudo /out/usr/bin/visudo-rs && \
+    install -Dm0755 /tmp/rust-tools/bin/starship /out/usr/bin/starship && \
+    install -Dm0755 /tmp/rust-tools/bin/zoxide /out/usr/bin/zoxide && \
+    install -Dm0755 /tmp/rust-tools/bin/btm /out/usr/bin/btm && \
+    du -sh /out/usr/bin/sudo-rs /out/usr/bin/su-rs /out/usr/bin/visudo-rs \
+           /out/usr/bin/starship /out/usr/bin/zoxide /out/usr/bin/btm
+
+# --- Oxidation OS image ---
+FROM ${BASE_IMAGE}
+LABEL org.opencontainers.image.title="Oxidation OS" \
+      org.opencontainers.image.description="Rust-first server Linux, RHEL-compatible, atomic, SELinux enforcing" \
+      org.opencontainers.image.source="https://github.com/chrispan0/oxidation" \
+      org.opencontainers.image.version="0.1.0-dev" \
+      containers.bootc=1
+
+# Server packages, rootfs overlay, Plymouth splash and SELinux module in
+# ONE layer (docs/image-size.md). Every extra dnf/semodule layer recopies
+# the whole rpmdb.sqlite (~43 MB) and SELinux policy store (~16 MB) into
+# the image even though only the final copy is ever used, so package
+# install, overlay, policy compile and the initramfs rebuild must stay in
+# a single RUN. The overlay is copied in after dnf so Oxidation configs
+# (cloud-init, firewalld, sshd, plymouth, selinux) win over package files,
+# exactly as the old COPY-after-install order did. selinux-policy-devel is
+# build-only and removed again in the same layer, so the shipped image
+# carries just the compiled module. dnf-plugins-core and
+# selinux-policy-targeted-extra are named explicitly: they used to arrive
+# as side effects of the old split transactions (epel-release weak deps /
+# selinux-policy-devel) and must not silently drop out of the image.
+COPY --from=builder /out/ /
+COPY rootfs/ /tmp/oxidation-rootfs/
+COPY selinux/ /tmp/oxidation-selinux/
+RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
+    dnf install -y --setopt=install_weak_deps=False \
+      uutils-coreutils fish ripgrep fd-find bat duf git-delta helix lsd atuin \
+      cockpit cockpit-podman cockpit-selinux \
+      cloud-init firewalld openssh-server \
+      podman qemu-guest-agent \
+      selinux-policy-targeted selinux-policy-extra policycoreutils \
+      dnf-plugins-core \
+      NetworkManager \
+      plymouth plymouth-plugin-script policycoreutils-python-utils selinux-policy-devel \
+    && cp -a /tmp/oxidation-rootfs/. / \
+    && plymouth-set-default-theme oxidation \
+    && make -C /tmp/oxidation-selinux \
+    && semodule -i /tmp/oxidation-selinux/oxidation.pp \
+    && semanage port -a -t oxidation_agent_port_t -p tcp 9109 \
+    && mkdir -p /usr/lib/bootc/kargs.d \
+    && printf 'kargs = ["rhgb", "quiet"]\n' > /usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml \
+    && kver="$(basename /usr/lib/modules/*)" \
+    && dracut --force --no-hostonly --reproducible "/usr/lib/modules/${kver}/initramfs.img" "${kver}" \
+    && dnf remove -y selinux-policy-devel \
+    && dnf clean all \
+    && rm -rf /tmp/oxidation-rootfs /tmp/oxidation-selinux \
+              /var/cache/* /var/log/* /var/lib/dnf /var/lib/selinux \
+              /var/lib/plymouth /var/spool/plymouth
+
+# Identity: EL10 repos/compat underneath, Oxidation branding on every
+# user-visible surface (os-release drives Cockpit branding selection via
+# ID=oxidation -> /usr/share/cockpit/branding/oxidation). Vendor fields
+# naming the upstream base are deleted, not rewritten.
+RUN sed -i \
+      -e 's/^NAME=.*/NAME="Oxidation OS"/' \
+      -e 's/^VERSION=.*/VERSION="0.1"/' \
+      -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 0.1"/' \
+      -e 's/^ID=.*/ID="oxidation"/' \
+      -e 's/^ID_LIKE=.*/ID_LIKE="rhel centos fedora"/' \
+      -e 's|^HOME_URL=.*|HOME_URL="https://github.com/chrispan0/oxidation"|' \
+      -e '/^LOGO=/d; /^CPE_NAME=/d; /^DOCUMENTATION_URL=/d; /^SUPPORT_URL=/d' \
+      -e '/^BUG_REPORT_URL=/d; /^VENDOR_NAME=/d; /^VENDOR_URL=/d' \
+      -e '/^ALMALINUX_/d; /^REDHAT_SUPPORT_/d' \
+      /usr/lib/os-release \
+    && echo 'LOGO="oxidation"' >> /usr/lib/os-release \
+    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket \
+    && systemctl set-default multi-user.target
+
+# bootc/ostree hygiene: no mutable state baked into /var or /home.
+# Per-instance identity must not ship in the image: purge SSH host keys
+# (regenerated by sshd-keygen.target / cloud-init on first boot), the
+# machine-id (systemd generates a fresh one; empty file = uninitialized),
+# and the systemd random seed, so clones never share an identity.
+RUN rm -rf /var/cache/* /var/log/* /var/lib/dnf /var/lib/cloud /tmp/* /run/* 2>/dev/null; \
+    rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
+          /var/lib/systemd/random-seed; \
+    : > /etc/machine-id; \
+    bootc container lint
+
+# Stamp the revision so the freshness guard can recognize cache-hit rebuilds.
+ARG OX_GIT_REV=unknown
+LABEL org.opencontainers.image.revision="$OX_GIT_REV"

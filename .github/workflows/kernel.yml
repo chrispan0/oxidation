@@ -1,0 +1,331 @@
+name: Kernel (Rust prototype)
+
+# Cheap syntax/fragment/audit gate on kernel/** changes. The heavy
+# prototype (download upstream 6.12, pinned rustc/bindgen, rustavailable,
+# fragment merge + config audit, module build attempt) is manual-only:
+# it has not been proven yet and a full kernel build is far too slow to
+# run per push. See kernel/README.md and docs/kernel.md.
+# Nothing here touches the shipped AlmaLinux kernel, which is built
+# without CONFIG_RUST and cannot build or load Rust modules.
+# Versions come from kernel/pin.env, never from workflow inputs, except
+# an explicitly validated kernel_version override.
+
+"on":
+  push:
+    branches: [main]
+    paths:
+      - "kernel/**"
+      - scripts/kernel-rust-check.sh
+      - scripts/kernel-config-audit.sh
+      - scripts/kernel-artifacts.sh
+      - scripts/kernel-dispatch-check.sh
+      - scripts/kernel-ci-readiness.sh
+      - tests/kernel-ci-readiness.sh
+      - tests/kernel-pipeline.sh
+      - docs/kernel.md
+      - .github/workflows/kernel.yml
+  pull_request:
+    paths:
+      - "kernel/**"
+      - scripts/kernel-rust-check.sh
+      - scripts/kernel-config-audit.sh
+      - scripts/kernel-artifacts.sh
+      - scripts/kernel-dispatch-check.sh
+      - scripts/kernel-ci-readiness.sh
+      - tests/kernel-ci-readiness.sh
+      - tests/kernel-pipeline.sh
+      - docs/kernel.md
+      - .github/workflows/kernel.yml
+  workflow_dispatch:
+    inputs:
+      prototype:
+        description: "Run the pinned-toolchain/module prototype build"
+        type: boolean
+        default: false
+      full_build:
+        description: "Build the whole kernel before the module (slow; required for .ko)"
+        type: boolean
+        default: false
+      kernel_version:
+        description: "Upstream kernel version override (blank = kernel/pin.env)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  # Manual prototype runs are never cancelled by a push/PR on the
+  # same ref; cheap push/PR syntax runs still cancel superseded ones.
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  guard:
+    name: Validate manual-dispatch inputs
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      INPUT_PROTOTYPE: ${{ inputs.prototype }}
+      INPUT_FULL_BUILD: ${{ inputs.full_build }}
+      INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Validate dispatch inputs against kernel/pin.env (dry-run)
+        run: |
+          args=()
+          [ "$INPUT_PROTOTYPE" = "true" ] && args+=(--prototype)
+          [ "$INPUT_FULL_BUILD" = "true" ] && args+=(--full-build)
+          [ -n "$INPUT_KERNEL_VERSION" ] && \
+            args+=(--kernel-version "$INPUT_KERNEL_VERSION")
+          scripts/kernel-dispatch-check.sh "${args[@]}"
+
+  syntax:
+    name: Kernel fragment/module syntax + audit gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust (stable, rustfmt)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt
+      - name: Fragment, Kbuild, and rustfmt checks
+        run: scripts/kernel-rust-check.sh
+      - name: Config fragment audit
+        run: scripts/kernel-config-audit.sh --fragment
+      - name: Kernel pipeline fake-fixture tests
+        run: tests/kernel-pipeline.sh
+      - name: Dispatch dry-run validation (no download/build/keys)
+        run: |
+          scripts/kernel-dispatch-check.sh
+          scripts/kernel-dispatch-check.sh --prototype
+          scripts/kernel-dispatch-check.sh --prototype --full-build
+          # In-series override smoke test, derived from the pin so a
+          # valid series bump does not break this gate.
+          series=$(sed -n 's/^OXIDATION_KERNEL_SERIES=//p' kernel/pin.env)
+          scripts/kernel-dispatch-check.sh --prototype \
+            --kernel-version "$series.4"
+      - name: Kernel CI readiness audit (static, no dispatch)
+        run: |
+          scripts/kernel-ci-readiness.sh
+          tests/kernel-ci-readiness.sh
+      - name: ShellCheck kernel scripts and tests
+        run: |
+          command -v shellcheck >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          }
+          shellcheck scripts/kernel-rust-check.sh \
+            scripts/kernel-config-audit.sh \
+            scripts/kernel-artifacts.sh \
+            scripts/kernel-dispatch-check.sh \
+            scripts/kernel-ci-readiness.sh \
+            tests/kernel-pipeline.sh \
+            tests/kernel-ci-readiness.sh
+          bash -n scripts/kernel-rust-check.sh \
+            scripts/kernel-config-audit.sh \
+            scripts/kernel-artifacts.sh \
+            scripts/kernel-dispatch-check.sh \
+            scripts/kernel-ci-readiness.sh \
+            tests/kernel-pipeline.sh \
+            tests/kernel-ci-readiness.sh
+
+  prototype:
+    name: Pinned Rust toolchain + fragment merge + module prototype (manual)
+    needs: guard
+    if: github.event_name == 'workflow_dispatch' && inputs.prototype
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # Inputs reach the shell only through env, and kernel_version is
+      # validated below before it touches any URL or path.
+      INPUT_KERNEL_VERSION: ${{ inputs.kernel_version }}
+      INPUT_FULL_BUILD: ${{ inputs.full_build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Defense in depth: guard already ran this, but the job that
+      # downloads/builds re-validates with the exact dispatch inputs
+      # instead of trusting a weaker inline check. No dispatch happens
+      # here; this only runs after Chris manually dispatches.
+      - name: Re-validate dispatch inputs (same validator as guard)
+        env:
+          INPUT_PROTOTYPE: ${{ inputs.prototype }}
+        run: |
+          args=()
+          [ "$INPUT_PROTOTYPE" = "true" ] && args+=(--prototype)
+          [ "$INPUT_FULL_BUILD" = "true" ] && args+=(--full-build)
+          [ -n "$INPUT_KERNEL_VERSION" ] && \
+            args+=(--kernel-version "$INPUT_KERNEL_VERSION")
+          scripts/kernel-dispatch-check.sh "${args[@]}"
+
+      - name: Resolve and validate pin + inputs
+        id: pin
+        run: |
+          # shellcheck disable=SC1091
+          . kernel/pin.env
+          version="$OXIDATION_KERNEL_VERSION"
+          if [ -n "$INPUT_KERNEL_VERSION" ]; then
+            version="$INPUT_KERNEL_VERSION"
+          fi
+          # Strict X.Y[.Z] regex (globs let 6.12.3.4 through) and the
+          # override must stay in the pinned series: rustc/bindgen are
+          # pinned per series. Validator above is authoritative; this
+          # keeps the URL/path construction safe even if it is edited.
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::invalid kernel_version: $version"; exit 1
+          fi
+          case "$version" in
+            "$OXIDATION_KERNEL_SERIES"|"$OXIDATION_KERNEL_SERIES".*) ;;
+            *) echo "::error::kernel_version $version outside pinned series $OXIDATION_KERNEL_SERIES"; exit 1 ;;
+          esac
+          if [ "$OXIDATION_KERNEL_SIGNING" != "disabled" ]; then
+            echo "::error::signing is not disabled but no key exists"; exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "tarball_base=$OXIDATION_KERNEL_TARBALL_BASE"
+            echo "rustc=$OXIDATION_KERNEL_RUSTC_VERSION"
+            echo "bindgen=$OXIDATION_KERNEL_BINDGEN_VERSION"
+            echo "arch=$OXIDATION_KERNEL_ARCH"
+          } >> "$GITHUB_OUTPUT"
+          echo "kernel $version, rustc $OXIDATION_KERNEL_RUSTC_VERSION," \
+            "bindgen $OXIDATION_KERNEL_BINDGEN_VERSION (kernel/pin.env)"
+
+      - name: Install LLVM/Clang and kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld libclang-dev \
+            flex bison bc libelf-dev libssl-dev dwarves xz-utils curl
+          clang --version
+
+      - name: Install pinned rustc + rust-src via rustup
+        env:
+          RUSTC_VERSION: ${{ steps.pin.outputs.rustc }}
+        run: |
+          rustup toolchain install "$RUSTC_VERSION" --profile minimal
+          rustup component add rust-src --toolchain "$RUSTC_VERSION"
+          rustup default "$RUSTC_VERSION"
+          rustc --version
+
+      - name: Install pinned bindgen-cli
+        env:
+          BINDGEN_VERSION: ${{ steps.pin.outputs.bindgen }}
+        run: |
+          cargo install --locked --version "$BINDGEN_VERSION" bindgen-cli
+          bindgen --version
+
+      - name: Fetch upstream kernel tarball (SHA256 verified)
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+          TARBALL_BASE: ${{ steps.pin.outputs.tarball_base }}
+        run: |
+          curl -fsSLO "$TARBALL_BASE/linux-$KERNEL_VERSION.tar.xz"
+          curl -fsSL "$TARBALL_BASE/sha256sums.asc" -o sha256sums.asc
+          grep " linux-$KERNEL_VERSION.tar.xz\$" sha256sums.asc | sha256sum -c -
+          tar -xf "linux-$KERNEL_VERSION.tar.xz"
+          ls -d "linux-$KERNEL_VERSION"
+
+      - name: rustavailable, fragment merge, and config audit
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+        run: |
+          set -o pipefail
+          cd "linux-$KERNEL_VERSION"
+          make LLVM=1 rustavailable
+          make LLVM=1 defconfig
+          scripts/kconfig/merge_config.sh -m .config \
+            "$GITHUB_WORKSPACE/kernel/config.fragment"
+          make LLVM=1 olddefconfig
+          # olddefconfig silently drops unmet dependencies; the audit
+          # fails loudly on core (Rust/SELinux/LSM) drops and warns on
+          # hardening gaps that defconfig legitimately has. An
+          # EL10-based release config must pass --strict instead.
+          "$GITHUB_WORKSPACE/scripts/kernel-config-audit.sh" .config \
+            | tee "$GITHUB_WORKSPACE/config-audit.txt"
+          grep -E '^CONFIG_(RUSTC_VERSION|BINDGEN_VERSION)=' .config || true
+
+      - name: Full kernel build (only when requested)
+        if: inputs.full_build
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+        run: make -C "linux-$KERNEL_VERSION" LLVM=1 -j"$(nproc)"
+
+      - name: modules_prepare (prototype without full build)
+        if: ${{ !inputs.full_build }}
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+        run: make -C "linux-$KERNEL_VERSION" LLVM=1 modules_prepare
+
+      - name: Build oxidation-hello out-of-tree module
+        id: module
+        continue-on-error: ${{ !inputs.full_build }}
+        env:
+          KDIR: ${{ github.workspace }}/linux-${{ steps.pin.outputs.version }}
+        run: scripts/kernel-rust-check.sh
+
+      - name: Collect artifacts (unsigned manifest)
+        if: always()
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+          KERNEL_ARCH: ${{ steps.pin.outputs.arch }}
+        run: |
+          mkdir -p kernel-artifacts
+          config="linux-$KERNEL_VERSION/.config"
+          if [ -f "$config" ]; then
+            cp "$config" kernel-artifacts/kernel.config
+          else
+            cp kernel/config.fragment kernel-artifacts/kernel.config
+          fi
+          [ -f config-audit.txt ] && cp config-audit.txt kernel-artifacts/
+          if [ -f kernel/oxidation-hello/oxidation_hello.ko ]; then
+            cp kernel/oxidation-hello/oxidation_hello.ko kernel-artifacts/
+          fi
+          name=$(scripts/kernel-artifacts.sh name "$KERNEL_VERSION" \
+            "$KERNEL_ARCH" kernel-artifacts/kernel.config \
+            "$(git rev-parse --short HEAD)")
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+          # Signing placeholder: manifest records disabled-unsigned.
+          # No key exists yet; see docs/kernel.md (Signing).
+          scripts/kernel-artifacts.sh manifest kernel-artifacts "$name"
+
+      - name: Upload kernel prototype artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ env.ARTIFACT_NAME || 'oxidation-kernel-prototype' }}
+          path: kernel-artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summary (honest outcome)
+        if: always()
+        env:
+          KERNEL_VERSION: ${{ steps.pin.outputs.version }}
+          RUSTC_VERSION: ${{ steps.pin.outputs.rustc }}
+          BINDGEN_VERSION: ${{ steps.pin.outputs.bindgen }}
+        run: |
+          {
+            echo "### Kernel Rust prototype"
+            echo ""
+            echo "- Kernel: upstream linux-$KERNEL_VERSION (not EL10 source)"
+            echo "- rustc $RUSTC_VERSION, bindgen $BINDGEN_VERSION, LLVM=1"
+            echo "- Full kernel build: $INPUT_FULL_BUILD"
+            echo "- Module build step outcome: ${{ steps.module.outcome }}"
+            echo "- Artifacts: ${ARTIFACT_NAME:-unknown} (unsigned manifest)"
+            echo "- Signing: disabled; Secure Boot: not enrolled;"
+            echo "  module load: not tested"
+            if [ "$INPUT_FULL_BUILD" != "true" ]; then
+              echo "- Without a full build the kernel crate artifacts do not"
+              echo "  exist, so a module failure here is expected, not a gate."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

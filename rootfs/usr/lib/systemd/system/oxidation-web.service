@@ -1,0 +1,62 @@
+[Unit]
+Description=Oxidation web dashboard (token auth, mutations disabled by default)
+After=network.target
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md
+# NOT enabled by default (see 90-oxidation.preset). The server binds
+# loopback and does not terminate TLS. Configure a token credential
+# (below) and reach it via an SSH tunnel or a TLS reverse proxy; see
+# docs/web-ui-auth-tls.md.
+
+[Service]
+ExecStart=/usr/libexec/oxidation-web
+Environment=OXIDATION_WEB_ADDR=127.0.0.1:9091
+# Token auth via systemd credential (generate with
+# `oxidation-web --generate-token`, store mode 0600). Uncomment in a
+# drop-in; without a token the dashboard is loopback-only and open to
+# every local user:
+#LoadCredential=oxidation-web-token:/etc/oxidation/web-token
+Restart=on-failure
+RestartSec=5s
+DynamicUser=yes
+# Journal access is sensitive. Operators may opt in with a service drop-in:
+# SupplementaryGroups=systemd-journal
+# Mutations are DISABLED by default (docs/web-ui-mutations.md). To opt
+# in, use a drop-in; stage with --mutations-dry-run-only first, keep
+# the allowlist exact, and note DynamicUser=yes normally cannot
+# start/stop system units (polkit denies; that is fail-closed). Do
+# not run this unit as root to make mutations work; use a dedicated
+# user plus a narrow polkit rule for the allowlisted units/verbs.
+# Example drop-in (/etc/systemd/system/oxidation-web.service.d/mutations.conf):
+# [Service]
+# StateDirectory=oxidation-web
+# ExecStart=
+# ExecStart=/usr/libexec/oxidation-web --enable-mutations --mutations-dry-run-only --mutation-allowlist /etc/oxidation/web-mutations.allow --audit-log /var/lib/oxidation-web/audit.log
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+# systemctl and journalctl need local D-Bus and journal sockets.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

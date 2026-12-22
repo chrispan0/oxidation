@@ -1,0 +1,21 @@
+[Unit]
+Description=Oxidation staged-reboot window check (opt-in)
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/oxctl.md
+After=network.target
+
+[Service]
+Type=oneshot
+# Reboots only if auto_reboot=true in /etc/oxidation/update.conf, a
+# deployment is staged, now is in the configured window, no deferral
+# is active, and the health gate passes. Otherwise a no-op report.
+ExecStart=/usr/bin/oxpkg reboot-window --apply
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native

@@ -1,0 +1,80 @@
+## <summary>Oxidation OS agent policy interfaces</summary>
+
+########################################
+## <summary>
+## Execute oxidation-agent in its confined domain.
+## </summary>
+## <param name="domain">
+## <summary>Domain allowed to transition.</summary>
+## </param>
+#
+interface(`oxidation_agent_domtrans',`
+	gen_require(`
+		type oxidation_agent_t, oxidation_agent_exec_t;
+	')
+	domtrans_pattern($1, oxidation_agent_exec_t, oxidation_agent_t)
+')
+
+########################################
+## <summary>
+## Read Oxidation agent state files.
+## </summary>
+## <param name="domain">
+## <summary>Domain allowed access.</summary>
+## </param>
+#
+interface(`oxidation_read_state',`
+	gen_require(`
+		type oxidation_var_lib_t;
+	')
+	read_files_pattern($1, oxidation_var_lib_t, oxidation_var_lib_t)
+	read_lnk_files_pattern($1, oxidation_var_lib_t, oxidation_var_lib_t)
+')
+
+########################################
+## <summary>
+## Read Oxidation agent log files.
+## </summary>
+## <param name="domain">
+## <summary>Domain allowed access.</summary>
+## </param>
+#
+interface(`oxidation_read_logs',`
+	gen_require(`
+		type oxidation_log_t;
+	')
+	read_files_pattern($1, oxidation_log_t, oxidation_log_t)
+	read_lnk_files_pattern($1, oxidation_log_t, oxidation_log_t)
+')
+
+########################################
+## <summary>
+## Connect to the oxidation-agent metrics/health port (9109).
+## </summary>
+## <param name="domain">
+## <summary>Domain allowed access.</summary>
+## </param>
+#
+interface(`oxidation_agent_connect',`
+	gen_require(`
+		type oxidation_agent_port_t;
+	')
+	allow $1 oxidation_agent_port_t:tcp_socket name_connect;
+	corenet_tcp_connect_generic_node($1)
+')
+
+########################################
+## <summary>
+## Execute oxctl in the caller's own domain (no transition,
+## no extra privilege; oxctl is an operator CLI).
+## </summary>
+## <param name="domain">
+## <summary>Domain allowed to execute oxctl.</summary>
+## </param>
+#
+interface(`oxctl_exec',`
+	gen_require(`
+		type oxctl_exec_t;
+	')
+	can_exec($1, oxctl_exec_t)
+')

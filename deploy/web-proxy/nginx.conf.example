@@ -1,0 +1,29 @@
+# Keep oxidation-web bound to loopback (127.0.0.1:9091) with a token configured.
+# Run oxidation-web with --cookie-secure. The proxy must not strip Authorization or Cookie.
+
+server {
+    listen 443 ssl;
+    server_name oxidation.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/oxidation.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/oxidation.example.com/privkey.pem;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    location / {
+        proxy_pass http://127.0.0.1:9091;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Port $server_port;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Never blank Authorization or Cookie. Both pass through by default.
+
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 30s;
+        # Update checks (GET cached / POST mutation trigger) can run
+        # up to 60s in oxidation-web; a shorter proxy timeout would
+        # report 504 while the backend completes and audit-logs it.
+        proxy_read_timeout 75s;
+    }
+}
