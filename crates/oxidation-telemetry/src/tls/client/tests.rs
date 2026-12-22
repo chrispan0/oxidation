@@ -231,3 +231,49 @@ fn round_trip(pins: impl FnOnce(&str) -> String, expect_request: bool) -> Result
     server.join().unwrap();
     result
 }
+
+#[test]
+fn deadline_stream_bounds_drip_feeding_peer() {
+    use std::io::Write as _;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        // One byte every 100 ms: each individual read succeeds well
+        // inside a 5 s per-read timeout, forever.
+        for _ in 0..50 {
+            if socket.write_all(b"x").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    let socket = TcpStream::connect(addr).unwrap();
+    let mut stream = DeadlineStream {
+        inner: socket,
+        deadline: Instant::now() + Duration::from_millis(350),
+    };
+    let started = Instant::now();
+    let mut buf = [0u8; 64];
+    let err = stream.read_exact(&mut buf).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "absolute deadline must cut the drip feed, took {:?}",
+        started.elapsed()
+    );
+    drop(stream);
+    server.join().unwrap();
+
+    // An already-spent deadline fails before touching the socket.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut stream = DeadlineStream {
+        inner: socket,
+        deadline: Instant::now() - Duration::from_secs(1),
+    };
+    assert_eq!(
+        stream.read(&mut [0u8; 1]).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+}

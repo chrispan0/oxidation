@@ -283,13 +283,20 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
+    let tmp = private_tmp_path(path, SEQ.fetch_add(1, Ordering::Relaxed));
+    write_private_via_tmp(path, &tmp, bytes)
+}
+
+/// The exact temporary name `write_private` opens for a given sequence.
+/// Split out so tests can plant a symlink at the real name (finding: a
+/// test planting some other name proves nothing about `create_new`).
+fn private_tmp_path(path: &Path, seq: u64) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(
-        ".tmp.{}.{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp: PathBuf = path.with_file_name(name);
+    name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+    path.with_file_name(name)
+}
+
+fn write_private_via_tmp(path: &Path, tmp: &Path, bytes: &[u8]) -> Result<()> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -297,15 +304,17 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
+    // If create_new fails (planted file/symlink), nothing was created by
+    // us, so nothing is removed: the planted entry is left exactly as found.
+    let mut f = opts.open(tmp)?;
     let result = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)
+        fs::rename(tmp, path)
     })();
     if let Err(e) = result {
-        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(tmp);
         return Err(Error::Io(e));
     }
     Ok(())
@@ -424,6 +433,92 @@ pub fn clear_state(path: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::Io(e)),
     }
+}
+
+/// Deletion-only retry record, kept when a remote deletion request fails
+/// after local consent has already been revoked. It preserves exactly
+/// what a retry needs (install id, endpoint, pins) and nothing that
+/// grants send permission: `send_payload` never reads it, and the config
+/// it came from is already disabled. Lives beside the state file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDelete {
+    pub install_id: String,
+    pub endpoint: String,
+    pub tls_pins: tls::PinSet,
+}
+
+pub fn pending_delete_path(state_path: &Path) -> PathBuf {
+    let mut name = state_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".pending-delete");
+    state_path.with_file_name(name)
+}
+
+impl PendingDelete {
+    pub fn save(&self, state_path: &Path) -> Result<()> {
+        if !valid_install_id(&self.install_id) {
+            return invalid("install_id must be 32 lowercase hex chars");
+        }
+        validate_endpoint(&self.endpoint)?;
+        write_private(
+            &pending_delete_path(state_path),
+            format!(
+                "install_id={}\nendpoint={}\ntls_pins={}\n",
+                self.install_id,
+                self.endpoint,
+                self.tls_pins.to_config_value()
+            )
+            .as_bytes(),
+        )
+    }
+
+    pub fn load(state_path: &Path) -> Result<Option<Self>> {
+        let text = match fs::read_to_string(pending_delete_path(state_path)) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let (mut id, mut endpoint, mut pins) = (None, None, None);
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let Some((k, v)) = line.trim().split_once('=') else {
+                return invalid("corrupt pending-delete record");
+            };
+            let slot = match k.trim() {
+                "install_id" => &mut id,
+                "endpoint" => &mut endpoint,
+                "tls_pins" => &mut pins,
+                _ => return invalid("corrupt pending-delete record"),
+            };
+            if slot.is_some() {
+                return invalid("corrupt pending-delete record");
+            }
+            *slot = Some(v.trim().to_owned());
+        }
+        match (id, endpoint) {
+            (Some(install_id), Some(endpoint)) if valid_install_id(&install_id) => {
+                validate_endpoint(&endpoint)?;
+                Ok(Some(Self {
+                    install_id,
+                    endpoint,
+                    tls_pins: tls::PinSet::parse_config_value(pins.as_deref().unwrap_or(""))?,
+                }))
+            }
+            _ => invalid("corrupt pending-delete record"),
+        }
+    }
+
+    /// A disabled config carrying only what `send_delete` needs.
+    pub fn delete_config(&self) -> Config {
+        Config {
+            enabled: false,
+            endpoint: Some(self.endpoint.clone()),
+            tls_pins: self.tls_pins.clone(),
+            ..Config::default()
+        }
+    }
+}
+
+pub fn clear_pending_delete(state_path: &Path) -> Result<()> {
+    clear_state(&pending_delete_path(state_path))
 }
 
 // ---------------------------------------------------------------- payload
@@ -737,11 +832,9 @@ pub fn send_payload(
         .endpoint
         .as_deref()
         .ok_or_else(|| Error::Invalid("no endpoint configured".into()))?;
-    Ok(SendOutcome::Sent(transport.post(
-        endpoint,
-        "/v1/telemetry",
-        &payload.to_json(),
-    )?))
+    let code = transport.post(endpoint, "/v1/telemetry", &payload.to_json())?;
+    require_success(code)?;
+    Ok(SendOutcome::Sent(code))
 }
 
 pub fn send_delete(
@@ -760,11 +853,71 @@ pub fn send_delete(
         .endpoint
         .as_deref()
         .ok_or_else(|| Error::Invalid("no endpoint configured for delete".into()))?;
-    Ok(SendOutcome::Sent(transport.post(
-        endpoint,
-        "/v1/delete",
-        &body,
-    )?))
+    let code = transport.post(endpoint, "/v1/delete", &body)?;
+    require_success(code)?;
+    Ok(SendOutcome::Sent(code))
+}
+
+/// A non-2xx receiver response is a failure, never `Sent`: otherwise a
+/// failed deletion would be reported as success and the client would
+/// discard the install id that is the deletion credential.
+fn require_success(code: u16) -> Result<()> {
+    if (200..300).contains(&code) {
+        Ok(())
+    } else {
+        invalid(format!("telemetry receiver returned HTTP {code:03}"))
+    }
+}
+
+/// Split a validated loopback HTTP endpoint into (connect address, Host
+/// authority, base path). The default port 80 is supplied when omitted
+/// (TcpStream needs one), and the base path is preserved so
+/// `http://127.0.0.1:8797/ingest` posts to `/ingest/v1/telemetry`,
+/// matching the HTTPS transport.
+fn http_endpoint_parts(endpoint: &str) -> Result<(String, String, String)> {
+    validate_endpoint(endpoint)?;
+    let rest = endpoint
+        .strip_prefix("http://")
+        .ok_or_else(|| Error::Invalid("HttpTransport requires an http:// endpoint".into()))?;
+    let (authority, base) = match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
+        None => (rest, ""),
+    };
+    let has_port = match authority.strip_prefix("[::1]") {
+        Some(tail) => tail.starts_with(':'),
+        None => authority.contains(':'),
+    };
+    let connect = if has_port {
+        authority.to_owned()
+    } else {
+        format!("{authority}:80")
+    };
+    Ok((connect, authority.to_owned(), base.to_owned()))
+}
+
+/// Strict status-line parse, same rules as the TLS transport.
+fn parse_http_status(resp: &[u8]) -> Result<u16> {
+    let line_end = resp
+        .windows(2)
+        .position(|w| w == b"\r\n")
+        .ok_or_else(|| Error::Invalid("malformed HTTP response status line".into()))?;
+    let line = &resp[..line_end];
+    let status = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| line.strip_prefix(b"HTTP/1.0 "));
+    let Some([a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', b' ', reason @ ..]) = status
+    else {
+        return invalid("malformed HTTP response status line");
+    };
+    if reason
+        .iter()
+        .any(|&byte| (byte < b' ' && byte != b'\t') || byte == 0x7f)
+    {
+        return invalid("malformed HTTP response status line");
+    }
+    let code = u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0');
+    require_success(code)?;
+    Ok(code)
 }
 
 /// Plain HTTP transport for loopback endpoints. Use [`tls::TlsTransport`]
@@ -772,26 +925,52 @@ pub fn send_delete(
 pub struct HttpTransport;
 impl Transport for HttpTransport {
     fn post(&self, endpoint: &str, path: &str, body: &str) -> Result<u16> {
-        let Some(rest) = endpoint.strip_prefix("http://") else {
-            return invalid("HttpTransport requires an http:// endpoint");
+        let (connect, authority, base) = http_endpoint_parts(endpoint)?;
+        // One absolute deadline across connect/write/read, so a
+        // drip-feeding peer cannot stall the client indefinitely.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let remaining = |deadline: std::time::Instant| {
+            deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .map(|d| d.min(Duration::from_secs(5)))
+                .ok_or_else(|| {
+                    Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HTTP telemetry exchange exceeded overall timeout",
+                    ))
+                })
         };
-        let authority = rest.split('/').next().unwrap_or("");
-        let mut stream = TcpStream::connect(authority)?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut stream = TcpStream::connect(&connect)?;
         // No User-Agent / host-identifying headers beyond HTTP Host.
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
+            "POST {base}{path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
              Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
+        stream.set_write_timeout(Some(remaining(deadline)?))?;
         stream.write_all(req.as_bytes())?;
-        let mut resp = String::new();
-        stream.take(4096).read_to_string(&mut resp)?;
-        resp.split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| Error::Invalid("malformed HTTP response".into()))
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            if resp.windows(4).any(|w| w == b"\r\n\r\n") || resp.len() >= 4096 {
+                break;
+            }
+            stream.set_read_timeout(Some(remaining(deadline)?))?;
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => resp.extend_from_slice(&buf[..n]),
+                // Linux reports an expired socket timeout as WouldBlock.
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HTTP telemetry exchange exceeded overall timeout",
+                    )))
+                }
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+        parse_http_status(&resp)
     }
 }
 
@@ -803,11 +982,44 @@ pub struct Record {
     pub payload: Payload,
 }
 
+/// A deleted install id, retained (hashed) for the retention window so a
+/// send that was authorised before the deletion cannot recreate records
+/// under the deleted id when it arrives afterwards. Only a hash of the
+/// 128-bit random id is kept, never the id itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tombstone {
+    pub deleted_day: u64,
+    pub id_hash: String,
+}
+
+/// Deterministic 128-bit hash of an install id for tombstones. The id is
+/// 128 bits of OS randomness, so a fast non-cryptographic hash still
+/// leaves preimage search infeasible; this is not a password hash.
+fn tombstone_key(install_id: &str) -> String {
+    let mut out = String::with_capacity(32);
+    for seed in [0xcbf29ce484222325u64, 0x84222325cbf29ce4u64] {
+        let mut h = seed;
+        for b in install_id.bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x00000100000001b3);
+        }
+        // SplitMix64 finaliser for avalanche.
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d049bb133111eb);
+        h ^= h >> 31;
+        out.push_str(&format!("{h:016x}"));
+    }
+    out
+}
+
 /// In-memory/file store logic for the example receiver. Records carry only
 /// the receipt *day* (for retention), never a timestamp or source address.
 #[derive(Debug, Default)]
 pub struct Store {
     pub records: Vec<Record>,
+    pub tombstones: Vec<Tombstone>,
     pub retention_days: u64,
 }
 
@@ -815,41 +1027,93 @@ impl Store {
     pub fn new(retention_days: u64) -> Self {
         Self {
             records: Vec::new(),
+            tombstones: Vec::new(),
             retention_days,
         }
     }
-    pub fn ingest(&mut self, payload: Payload, receipt_day: u64) {
+    pub fn is_tombstoned(&self, install_id: &str, today: u64) -> bool {
+        let key = tombstone_key(install_id);
+        self.tombstones.iter().any(|t| {
+            t.id_hash == key
+                && t.deleted_day <= today
+                && today - t.deleted_day < self.retention_days
+        })
+    }
+    /// Returns false when the payload's id was deleted within the
+    /// retention window: the record is dropped, never recreated.
+    pub fn ingest(&mut self, payload: Payload, receipt_day: u64) -> bool {
+        if self.is_tombstoned(&payload.install_id, receipt_day) {
+            return false;
+        }
         self.records.push(Record {
             receipt_day,
             payload,
         });
         self.purge(receipt_day);
+        true
     }
-    /// Drop records older than the retention window. Returns count removed.
+    /// Drop records and tombstones older than the retention window.
+    /// Returns total count removed (either kind changing means the
+    /// on-disk store is stale and must be persisted).
     pub fn purge(&mut self, today: u64) -> usize {
-        let before = self.records.len();
+        let before = self.records.len() + self.tombstones.len();
         let retention = self.retention_days;
         // Future-dated records (clock stepped back, or a tampered store) are
         // dropped too: retention is a privacy promise, so fail toward deleting.
         self.records
             .retain(|r| r.receipt_day <= today && today - r.receipt_day < retention);
-        before - self.records.len()
+        self.tombstones
+            .retain(|t| t.deleted_day <= today && today - t.deleted_day < retention);
+        before - self.records.len() - self.tombstones.len()
     }
-    pub fn delete(&mut self, install_id: &str) -> usize {
+    /// Delete an id's records and tombstone the id (even when it had no
+    /// records yet, so an in-flight send arriving later is dropped).
+    pub fn delete(&mut self, install_id: &str, today: u64) -> usize {
         let before = self.records.len();
         self.records.retain(|r| r.payload.install_id != install_id);
+        let key = tombstone_key(install_id);
+        if let Some(t) = self.tombstones.iter_mut().find(|t| t.id_hash == key) {
+            t.deleted_day = today;
+        } else {
+            self.tombstones.push(Tombstone {
+                deleted_day: today,
+                id_hash: key,
+            });
+        }
         before - self.records.len()
     }
-    /// One JSON line per record: receipt_day + the allowlisted payload.
+    /// One JSON line per record: receipt_day + the allowlisted payload,
+    /// plus `deleted <day> <id-hash>` tombstone lines.
     pub fn to_lines(&self) -> String {
-        self.records
+        let mut out: String = self
+            .records
             .iter()
             .map(|r| format!("{} {}\n", r.receipt_day, r.payload.to_json()))
-            .collect()
+            .collect();
+        for t in &self.tombstones {
+            out.push_str(&format!("deleted {} {}\n", t.deleted_day, t.id_hash));
+        }
+        out
     }
     pub fn from_lines(text: &str, retention_days: u64) -> Result<Self> {
         let mut store = Self::new(retention_days);
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            if let Some(rest) = line.strip_prefix("deleted ") {
+                let (day, hash) = rest
+                    .split_once(' ')
+                    .ok_or_else(|| Error::Invalid("corrupt store tombstone".into()))?;
+                let deleted_day = day
+                    .parse::<u64>()
+                    .map_err(|_| Error::Invalid("corrupt store tombstone day".into()))?;
+                if !valid_install_id(hash) {
+                    return invalid("corrupt store tombstone hash");
+                }
+                store.tombstones.push(Tombstone {
+                    deleted_day,
+                    id_hash: hash.to_owned(),
+                });
+                continue;
+            }
             let (day, json) = line
                 .split_once(' ')
                 .ok_or_else(|| Error::Invalid("corrupt store line".into()))?;
@@ -894,8 +1158,10 @@ impl RateLimiter {
             self.global = 0;
         }
         // Check before inserting: a flood of random ids must not grow the map
-        // once the global cap is hit.
-        if self.global >= self.global_per_day {
+        // once the global cap is hit. A zero per-id budget rejects every id,
+        // so it must also return before insertion or the map grows unbounded
+        // while `global` never increases.
+        if self.per_id_per_day == 0 || self.global >= self.global_per_day {
             return false;
         }
         let count = self.per_id.entry(install_id.to_owned()).or_insert(0);

@@ -65,9 +65,17 @@ pub(super) fn post(
     let mut conn = ClientConnection::new(Arc::new(config), name)
         .map_err(|err| Error::Invalid(format!("could not create TLS client: {err}")))?;
     let deadline = Instant::now() + OVERALL_TIMEOUT;
-    let mut socket = connect(endpoint, deadline)?;
+    let socket = connect(endpoint, deadline)?;
+    // Every underlying socket read/write (handshake, request, response,
+    // close_notify) goes through DeadlineStream, which re-arms the socket
+    // timeout from the remaining absolute budget before each operation.
+    // Arming once before a multi-read exchange would let a drip-feeding
+    // peer reset the clock with every byte.
+    let mut socket = DeadlineStream {
+        inner: socket,
+        deadline,
+    };
     while conn.is_handshaking() {
-        set_timeouts(&socket, deadline)?;
         conn.complete_io(&mut socket)
             .map_err(|err| io_error("TLS handshake failed", err))?;
     }
@@ -76,7 +84,6 @@ pub(super) fn post(
     let request_path = endpoint.request_path(path);
     let authority = endpoint.authority();
     let result = (|| {
-        set_timeouts(&stream.sock, deadline)?;
         write!(
             stream,
             "POST {request_path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\n\
@@ -85,12 +92,63 @@ pub(super) fn post(
         )
         .and_then(|()| stream.flush())
         .map_err(|err| io_error("could not send TLS telemetry request", err))?;
-        set_timeouts(&stream.sock, deadline)?;
         read_status(&mut stream)
     })();
     stream.conn.send_close_notify();
+    // Best-effort, but still deadline-bounded via DeadlineStream::write.
     let _ = stream.conn.write_tls(&mut stream.sock);
     result
+}
+
+/// Socket wrapper enforcing one absolute deadline on every operation.
+struct DeadlineStream {
+    inner: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn arm(&self) -> io::Result<()> {
+        set_timeouts(&self.inner, self.deadline).map_err(|err| match err {
+            Error::Io(err) => err,
+            other => io::Error::new(io::ErrorKind::TimedOut, other.to_string()),
+        })
+    }
+}
+
+impl DeadlineStream {
+    /// A blocking socket whose armed timeout fires reports WouldBlock
+    /// (EAGAIN) on Linux; normalise that to TimedOut for callers.
+    fn normalise<T>(result: io::Result<T>) -> io::Result<T> {
+        result.map_err(|err| {
+            if err.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TLS telemetry exchange exceeded overall timeout",
+                )
+            } else {
+                err
+            }
+        })
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.arm()?;
+        Self::normalise(self.inner.read(buf))
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.arm()?;
+        Self::normalise(self.inner.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.arm()?;
+        self.inner.flush()
+    }
 }
 
 fn set_timeouts(socket: &TcpStream, deadline: Instant) -> Result<()> {

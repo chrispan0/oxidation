@@ -4,9 +4,9 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oxidation_telemetry::{
     parse_delete_json, today, write_private, Payload, RateLimiter, Store, DEFAULT_RETENTION_DAYS,
@@ -86,18 +86,44 @@ fn respond(stream: &mut std::net::TcpStream, code: u16, body: &str) {
     );
 }
 
+/// Absolute per-request budget across header and body reads. A per-read
+/// timeout alone lets a client drip one byte just inside each window and
+/// stall the synchronous accept loop (health checks included) for as long
+/// as the byte cap allows; direct LAN mode has no proxy to bound this.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+const PER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn remaining_budget(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .map(|d| d.min(PER_READ_TIMEOUT))
+}
+
+/// Arm the read timeout from the remaining absolute budget.
+/// Returns false when the budget is already spent.
+fn arm_read_timeout(stream: &std::net::TcpStream, deadline: Instant) -> bool {
+    match remaining_budget(deadline) {
+        Some(timeout) => stream.set_read_timeout(Some(timeout)).is_ok(),
+        None => false,
+    }
+}
+
 fn handle(
     stream: &mut std::net::TcpStream,
     store: &mut Store,
     limiter: &mut RateLimiter,
     store_path: &Option<PathBuf>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     // Headers + capped body; anything larger is rejected, never buffered whole.
     let mut raw = Vec::new();
     let mut buf = [0u8; 2048];
     let header_end;
     loop {
+        if !arm_read_timeout(stream, deadline) {
+            return;
+        }
         match stream.read(&mut buf) {
             Ok(0) => return,
             Ok(n) => {
@@ -131,6 +157,9 @@ fn handle(
     }
     let mut body = raw[header_end..].to_vec();
     while body.len() < content_length {
+        if !arm_read_timeout(stream, deadline) {
+            return;
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&buf[..n]),
@@ -148,10 +177,21 @@ fn handle(
         None => true,
     };
 
+    if let Some(timeout) = remaining_budget(deadline) {
+        let _ = stream.set_write_timeout(Some(timeout));
+    }
     match (method, path) {
         ("GET", "/healthz") => respond(stream, 200, "{\"ok\":true}"),
         ("POST", "/v1/telemetry") => match Payload::from_json(&body) {
             Ok(payload) => {
+                // A send authorised before a deletion must not recreate
+                // records under the deleted id. Drop it without consuming
+                // rate budget; 202 so the (already opted-out) client does
+                // not retry.
+                if store.is_tombstoned(&payload.install_id, day) {
+                    respond(stream, 202, "{\"accepted\":false,\"deleted\":true}");
+                    return;
+                }
                 if !limiter.allow(&payload.install_id, day) {
                     respond(stream, 429, "{\"error\":\"rate limited\"}");
                     return;
@@ -167,7 +207,7 @@ fn handle(
         },
         ("POST", "/v1/delete") => match parse_delete_json(&body) {
             Ok(id) => {
-                let removed = store.delete(&id);
+                let removed = store.delete(&id, day);
                 if persist(store) {
                     respond(stream, 202, &format!("{{\"deleted\":{removed}}}"));
                 } else {
@@ -181,6 +221,73 @@ fn handle(
     }
 }
 
+/// Load the store at startup. Missing file = fresh empty store; any
+/// other read error (unreadable, invalid UTF-8, ...) or a corrupt store
+/// refuses startup, because starting empty would let the next accepted
+/// payload overwrite the existing records. The startup retention purge
+/// is persisted before serving, and a persistence failure also refuses
+/// startup rather than claiming retention cleanup happened.
+fn load_store(path: &Path, retention_days: u64, day: u64) -> Result<Store, String> {
+    let mut store = match std::fs::read_to_string(path) {
+        Ok(text) => Store::from_lines(&text, retention_days)
+            .map_err(|e| format!("refusing to start with corrupt store: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::new(retention_days),
+        Err(e) => {
+            return Err(format!(
+                "refusing to start: cannot read existing store {}: {e}",
+                path.display()
+            ))
+        }
+    };
+    if store.purge(day) > 0 {
+        write_private(path, store.to_lines().as_bytes()).map_err(|e| {
+            format!("refusing to start: cannot persist startup retention purge: {e}")
+        })?;
+    }
+    Ok(store)
+}
+
+/// Retention enforcement independent of traffic: records must expire on
+/// schedule even while the receiver is idle or serving only /healthz,
+/// not only when the next payload happens to be ingested.
+struct RetentionSchedule {
+    last_purged_day: u64,
+    last_attempt: Option<Instant>,
+}
+
+impl RetentionSchedule {
+    fn new(day: u64) -> Self {
+        Self {
+            last_purged_day: day,
+            last_attempt: None,
+        }
+    }
+
+    /// Purge+persist when the day has rolled over since the last purge.
+    /// A failed persist is logged and retried (throttled), never silently
+    /// treated as cleaned up.
+    fn maybe_purge(&mut self, store: &mut Store, store_path: &Option<PathBuf>, day: u64) {
+        if day == self.last_purged_day {
+            return;
+        }
+        if let Some(attempt) = self.last_attempt {
+            if attempt.elapsed() < Duration::from_secs(60) {
+                return;
+            }
+        }
+        self.last_attempt = Some(Instant::now());
+        if store.purge(day) > 0 {
+            if let Some(path) = store_path {
+                if let Err(e) = write_private(path, store.to_lines().as_bytes()) {
+                    eprintln!("retention purge could not be persisted, will retry: {e}");
+                    return;
+                }
+            }
+        }
+        self.last_purged_day = day;
+    }
+}
+
 fn main() -> ExitCode {
     let opts = match parse_opts() {
         Ok(o) => o,
@@ -189,19 +296,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut store = Store::new(opts.retention_days);
-    if let Some(path) = &opts.store {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            match Store::from_lines(&text, opts.retention_days) {
-                Ok(loaded) => store = loaded,
-                Err(e) => {
-                    eprintln!("refusing to start with corrupt store: {e}");
-                    return ExitCode::FAILURE;
-                }
+    let mut store = match &opts.store {
+        Some(path) => match load_store(path, opts.retention_days, today()) {
+            Ok(store) => store,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
             }
-        }
-        store.purge(today());
-    }
+        },
+        None => Store::new(opts.retention_days),
+    };
     let listener = match TcpListener::bind(&opts.listen) {
         Ok(l) => l,
         Err(e) => {
@@ -209,17 +313,116 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Non-blocking accept so the retention schedule runs while idle.
+    if let Err(e) = listener.set_nonblocking(true) {
+        eprintln!("listen {}: {e}", opts.listen);
+        return ExitCode::FAILURE;
+    }
     eprintln!(
         "oxidation-telemetry-receiver listening on {} (retention {}d, per-id {}/day, global {}/day; peer addresses are not logged)",
         opts.listen, opts.retention_days, opts.per_id_per_day, opts.global_per_day
     );
     let mut limiter = RateLimiter::new(opts.per_id_per_day, opts.global_per_day);
-    for stream in listener.incoming() {
-        match stream {
+    let mut retention = RetentionSchedule::new(today());
+    loop {
+        retention.maybe_purge(&mut store, &opts.store, today());
+        match listener.accept() {
             // Peer address is deliberately never read, logged, or stored.
-            Ok(mut stream) => handle(&mut stream, &mut store, &mut limiter, &opts.store),
+            Ok((mut stream, _peer)) => {
+                // Accepted sockets may inherit non-blocking mode on some
+                // platforms; handle() expects blocking reads with timeouts.
+                let _ = stream.set_nonblocking(false);
+                handle(&mut stream, &mut store, &mut limiter, &opts.store)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
             Err(_) => continue,
         }
     }
-    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidation_telemetry::{Payload, UpdateSuccess};
+
+    fn payload() -> Payload {
+        Payload::new(
+            "0123456789abcdef0123456789abcdef",
+            "10.0",
+            "x86_64",
+            UpdateSuccess::Yes,
+            "vm-medium",
+        )
+        .unwrap()
+    }
+
+    fn temp_store(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "oxidation-telemetry-receiver-test-{}-{name}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn remaining_budget_is_absolute_not_per_read() {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let first = remaining_budget(deadline).unwrap();
+        assert!(first <= Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(remaining_budget(deadline).is_none(), "spent budget rejects");
+        // A generous deadline is still capped per read.
+        assert_eq!(
+            remaining_budget(Instant::now() + REQUEST_DEADLINE).unwrap(),
+            PER_READ_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn load_store_missing_is_empty_unreadable_or_corrupt_refuses() {
+        let path = temp_store("missing");
+        let _ = std::fs::remove_file(&path);
+        assert!(load_store(&path, 90, 100).unwrap().records.is_empty());
+
+        // Invalid UTF-8: an existing store that cannot be read must not
+        // be treated as empty (the next write would destroy it).
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(load_store(&path, 90, 100).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff, 0xfe, 0x00]);
+
+        std::fs::write(&path, "not a store\n").unwrap();
+        assert!(load_store(&path, 90, 100).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn load_store_persists_startup_retention_purge() {
+        let path = temp_store("purge");
+        let mut store = Store::new(90);
+        store.ingest(payload(), 10);
+        std::fs::write(&path, store.to_lines()).unwrap();
+        let loaded = load_store(&path, 90, 10 + 90).unwrap();
+        assert!(loaded.records.is_empty());
+        // Expired record is gone from disk too, not only from memory.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn retention_schedule_purges_while_idle_and_persists() {
+        let path = temp_store("idle");
+        let mut store = Store::new(90);
+        store.ingest(payload(), 100);
+        std::fs::write(&path, store.to_lines()).unwrap();
+        let mut schedule = RetentionSchedule::new(100);
+        // Same day: nothing to do. Day rollover past retention with no
+        // ingestion at all: purge runs and is persisted.
+        schedule.maybe_purge(&mut store, &Some(path.clone()), 100);
+        assert_eq!(store.records.len(), 1);
+        schedule.maybe_purge(&mut store, &Some(path.clone()), 100 + 90);
+        assert!(store.records.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        std::fs::remove_file(&path).unwrap();
+    }
 }
