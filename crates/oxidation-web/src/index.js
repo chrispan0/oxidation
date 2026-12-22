@@ -190,7 +190,13 @@ async function postMutation(path, note) {
       body: JSON.stringify(body)});
     if (response.status === 401) { location.reload(); throw new Error("sign-in required"); }
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+    if (!response.ok) {
+      // Keep the structured body: executed/audit_recorded distinguish
+      // "ran but unrecorded" from a refusal before anything ran.
+      const error = new Error(data.error || "HTTP " + response.status);
+      error.data = data;
+      throw error;
+    }
     return data;
   };
   const preview = await send({dry_run: true});
@@ -202,7 +208,25 @@ async function postMutation(path, note) {
     note.textContent = "Cancelled after dry-run preview.";
     return;
   }
-  const result = await send({dry_run: false, confirm: preview.confirm_required});
+  let result;
+  try {
+    result = await send({dry_run: false, confirm: preview.confirm_required});
+  } catch (error) {
+    if (!error.data?.executed) throw error;
+    // It ran (or may have): refresh the service state and tell the
+    // operator to verify before retrying, instead of a generic
+    // failure that reads like nothing happened. The unrecorded case
+    // also means mutations are suspended until restart.
+    loadServices();
+    note.textContent = error.data.audit_recorded === false ?
+      "Executed " + preview.confirm_required + ", but the audit outcome could not " +
+        "be recorded; mutations are suspended until restart. Do not retry yet: " +
+        "verify the unit's current state first (service list refreshed)." :
+      "Execution of " + preview.confirm_required + " was attempted but reported " +
+        (error.data.outcome || "failure") + ": " + error.message +
+        " Verify the unit's current state before retrying (service list refreshed).";
+    return;
+  }
   note.textContent = "Executed " + result.confirm_required + " at " +
     new Date().toLocaleTimeString();
 }

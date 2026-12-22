@@ -247,6 +247,26 @@ mod tests {
     }
 
     #[test]
+    fn executed_but_unrecorded_mutation_warns_and_refreshes() {
+        // Regression: postMutation threw away the structured body, so
+        // an executed-but-unrecorded mutation showed the same generic
+        // failure as a refusal, with no state refresh and nothing
+        // telling the operator to verify before retrying.
+        let script = include_str!("index.js");
+        let (_, post) = script
+            .split_once("async function postMutation")
+            .expect("postMutation");
+        let post = post.split_once("\n}\n").unwrap().0;
+        assert!(post.contains("error.data = data;"));
+        assert!(post.contains("if (!error.data?.executed) throw error;"));
+        assert!(post.contains("error.data.audit_recorded === false"));
+        assert!(post.contains("audit outcome could not"));
+        assert!(post.contains("Do not retry yet"));
+        assert!(post.contains("verify the unit's current state first"));
+        assert!(post.contains("loadServices();"));
+    }
+
+    #[test]
     fn polish_adds_no_external_urls_or_gradients() {
         let html = page();
         assert!(!html.contains("gradient"));
