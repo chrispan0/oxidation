@@ -190,7 +190,7 @@ if (( dry_run )); then
   print_cmd "Phase 2 boot QEMU" "$qemu_bin" "${args[@]}"
   echo "Plan: create a ${target_size} GiB $target_format target ($t); install up to ${timeout_s}s until QEMU exits (min ${min_install}s);"
   echo "then boot the target alone and poll SSH as $user with $key for up to ${boot_timeout}s."
-  echo "Probes: id -un == $user, PID 1 systemd, bootc status --json booted image, getenforce, systemctl is-system-running."
+  echo "Probes: id -un == $user, PID 1 systemd, booted deployment via bootc status --json (root-only) or rpm-ostree status --json, /run/ostree-booted, getenforce, systemctl is-system-running."
   for p in "$ssh_port" "$cockpit_port"; do
     if port_busy "$p"; then warn "port $p already accepts connections; a real run would refuse"; fi
   done
@@ -318,7 +318,13 @@ remote=$(cat <<'REMOTE'
 echo "user=$(id -un)"
 echo "pid1=$(cat /proc/1/comm)"
 echo "selinux=$(getenforce 2>&1)"
-if b=$(bootc status --json 2>/dev/null) || b=$(sudo -n bootc status --json 2>&1); then echo bootc_rc=0; else echo bootc_rc=1; fi
+# bootc status is root-only and the proof user has a locked password, so
+# sudo -n cannot work; rpm-ostree status is readable unprivileged and
+# reports the booted deployment. Prefer bootc when it works.
+if b=$(bootc status --json 2>/dev/null); then echo deployment_source=bootc; echo bootc_rc=0
+elif b=$(rpm-ostree status --json 2>/dev/null); then echo deployment_source=rpm-ostree; echo bootc_rc=0
+else b=; echo deployment_source=none; echo bootc_rc=1; fi
+if [ -e /run/ostree-booted ]; then echo ostree_booted=yes; else echo ostree_booted=no; fi
 echo "state=$(timeout 90 systemctl is-system-running --wait 2>&1)"
 printf 'BOOTC_BEGIN\n%s\nBOOTC_END\n' "$b"
 exit 0
@@ -342,7 +348,8 @@ field() { sed -n "s/^$1=//p" <<< "$out" | sed -n '1p'; }
 fail() { tail -n 20 -- "$log_dir/serial-boot.log" >&2 || true; die 1 "probe failed: $*"; }
 [[ "$(field user)" == "$user" ]] || fail "logged in as '$(field user)', not $user"
 [[ "$(field pid1)" == systemd ]] || fail "PID 1 is '$(field pid1)', not systemd"
-[[ "$(field bootc_rc)" == 0 ]] || fail "'bootc status' failed in the guest (not a bootc deployment?)"
+[[ "$(field bootc_rc)" == 0 ]] || fail "neither 'bootc status' nor 'rpm-ostree status' worked in the guest (not a bootc deployment?)"
+[[ "$(field ostree_booted)" == yes ]] || fail "/run/ostree-booted missing in the guest (not an OSTree deployment boot)"
 state=$(field state)
 if [[ "$state" != running ]] && ! [[ "$state" == degraded && $allow_degraded -eq 1 ]]; then
   fail "systemd state is '$state' (need running; --allow-degraded accepts degraded)"
@@ -353,7 +360,19 @@ import json
 import sys
 
 try:
-    image = json.load(sys.stdin)["status"]["booted"]["image"]["image"]["image"]
+    data = json.load(sys.stdin)
+    try:
+        image = data["status"]["booted"]["image"]["image"]["image"]
+    except (KeyError, TypeError):
+        # rpm-ostree status --json fallback (bootc status is root-only).
+        booted = [d for d in data["deployments"] if d.get("booted")]
+        if len(booted) != 1:
+            sys.exit(1)
+        d = booted[0]
+        image = d.get("container-image-reference") or d.get("origin") or ""
+        digest = d.get("container-image-reference-digest") or d.get("checksum") or ""
+        if digest:
+            image = f"{image} ({digest})"
     if not isinstance(image, str) or not image.strip():
         sys.exit(1)
 except (KeyError, TypeError, ValueError):
@@ -371,5 +390,5 @@ echo "  ssh user:     $user (key-only, key $key)"
 echo "  pid1:         systemd"
 echo "  systemd:      $state"
 echo "  selinux:      $selinux"
-echo "  booted image: $booted_image"
+echo "  booted image: $booted_image (via $(field deployment_source))"
 echo "  logs:         $log_dir"
