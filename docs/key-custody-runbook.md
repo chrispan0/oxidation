@@ -6,6 +6,11 @@ No Oxidation-signed UKI, kernel, module, or image is shipped. The
 used disposable test material. This documentation update created no keys
 or secrets and performed no signing or enrollment.
 
+On 2026-12-22, Chris approved offline Secure Boot signing and storage
+of an encrypted signing-key backup in 1Password. **Do not generate a
+production key without Chris present for generation and for saving and
+confirming the encrypted backup in 1Password during the same ceremony.**
+
 Use the [ceremony checklist](key-ceremony-checklist.md) with this runbook.
 Before any ceremony, Chris must approve its date, participants,
 artifacts, trust path, and exact procedure in the restricted ceremony log.
@@ -77,14 +82,19 @@ modules or PCR policies.
 
 ## 5. Preconditions
 
-Complete and record the readiness and rehearsal gates in the
+Confirm Chris will be present throughout and has access to the
+approved restricted 1Password vault. Rehearse the wrapped backup
+transfer, save, retrieval, and offline restore with disposable
+material. Complete and record the readiness and rehearsal gates in the
 [ceremony checklist](key-ceremony-checklist.md). Stop on a missing
 approval, participant, quorum, or rehearsal result. The owner must
 approve any revised procedure before a halted ceremony can resume.
 
 ## 6. Offline ceremony
 
-1. Operator and witness verify the approved script revision, boot media
+1. Chris, the operator, and the witness confirm the approval and
+   vault access before any production key generation. The operator
+   and witness verify the approved script revision, boot media
    and tool hashes, device inventory, and intact seals. Use a dedicated
    offline machine booted from verified read-only media, with radios,
    swap, and persistent logging disabled.
@@ -94,10 +104,11 @@ approve any revised procedure before a halted ceremony can resume.
    oversight. Record the event without copying secret-bearing output.
 3. Verify the certificate's SHA-256 fingerprint over its DER encoding on
    a separate system. With the witness, verify a controlled signing
-   challenge using that certificate. Validate backup custody and
-   recoverability as described in section 8 before any enrollment.
-4. Seal and inventory all devices and media. Export the public
-   certificate and sanitized evidence only. Operator and witness sign
+   challenge using that certificate. With Chris present, save the
+   encrypted backup to 1Password and validate recovery as described
+   in section 8 before any enrollment.
+4. Seal and inventory all devices and media. Limit publication to the
+   approved public certificate and sanitized evidence. Operator and witness sign
    the restricted transcript. The owner approves release of the public
    certificate and fingerprint after reviewing the evidence.
 
@@ -120,17 +131,25 @@ approve any revised procedure before a halted ceremony can resume.
   of an independent recovery quorum. Require that quorum for every
   backup activation, including a standby token. A standby token that
   one person can activate fails the custody gate.
-- Keep two authenticated, encrypted offline backup copies in separate
-  physical locations. Store quorum components separately from the
-  backups and from one another. Record receipts and check seals,
-  inventory and integrity without opening secret material.
-- Before initial enrollment, verify the approved production backup can
-  restore to compatible hardware under the same quorum and recover the
-  expected public fingerprint. Re-seal the recovered hardware or
-  decommission it and record the disposition. Rehearse with disposable
-  material at least annually and after any holder, hardware or procedure
-  change. A failed restore blocks enrollment and triggers review for
-  keys already deployed.
+- Create an authenticated, encrypted backup on the offline station
+  using the approved hardware backup mechanism. Transfer only the
+  wrapped backup to the vault access device. With Chris present, save
+  it as an attachment in the approved restricted 1Password vault.
+  Confirm retrieval and compare the encrypted file's SHA-256 with the
+  offline original. Record the save and verification in the restricted
+  log. Clear staging copies of the encrypted file from the transfer
+  device according to the approved procedure.
+- Store recovery quorum components separately from the 1Password
+  backup and from one another. Keep the signing station offline and
+  access 1Password from a separate device.
+- Before initial enrollment, retrieve the encrypted 1Password backup,
+  verify its hash, and transfer it to the offline station. Restore to
+  compatible hardware under the approved quorum and verify the public
+  certificate fingerprint and a controlled signing challenge. Re-seal
+  the recovered hardware or decommission it and record the disposition.
+  Rehearse with disposable material at least annually and after any
+  holder, hardware or procedure change. A failed save or restore blocks
+  enrollment and triggers review for keys already deployed.
 - Loss of the primary without a working backup requires a replacement
   key and re-enrollment via the independent rescue path.
 
@@ -144,7 +163,10 @@ approve any revised procedure before a halted ceremony can resume.
   production firmware variable dumps or update payloads, disposable
   certificates, or raw ceremony transcripts. This applies to fixtures,
   encrypted blobs, generated files and Git history. Keep custody
-  material out of build hosts, CI, cloud drives, chat and email.
+  material out of build hosts, CI, general-purpose cloud drives, chat
+  and email. 1Password is the approved destination for the wrapped
+  backup. Never write a plaintext private key to laptop disk or other
+  general-purpose storage, including during backup transfer or restore.
 - Public production certificates and SHA-256 fingerprints may be
   published after ceremony sign-off. Use a verified signed commit and
   an independent authenticated fingerprint channel for enrollment.
@@ -153,8 +175,8 @@ approve any revised procedure before a halted ceremony can resume.
 
 Signing is a separate, routine act from the ceremony.
 
-- Dedicated machine, minimal OS, no build tools, no browser, network
-  disabled except an explicitly approved transfer step.
+- Dedicated machine, minimal OS, no build tools or browser, and
+  networking disabled. Use approved removable media for transfers.
 - Keep production signing offline and outside CI. Any future change
   requires a separate custody review and explicit owner approval.
 - **Never the repo checkout.** The station does not hold a writable
@@ -175,8 +197,11 @@ Signing is a separate, routine act from the ceremony.
 Calendar a bounded overlap window and a rotation date before the first
 enrollment. Certificate expiry alone is insufficient to remove trust.
 
-1. Approve a replacement ceremony. Prove the upstream-chain rescue
-   boot and LUKS recovery on each rollout cohort before changing trust.
+1. Approve a replacement ceremony. With Chris present, generate the
+   replacement offline, save its encrypted backup in 1Password, and
+   verify offline restore under section 8. Prove the upstream-chain
+   rescue boot and LUKS recovery on each rollout cohort before changing
+   trust.
 2. Add the replacement certificate alongside the old one. On canaries,
    verify the new UKI boots with Secure Boot enabled and that rescue and
    rollback entries are usable. Roll out in cohorts and track results
@@ -185,8 +210,10 @@ enrollment. Certificate expiry alone is insufficient to remove trust.
    reboot that the retired signer is rejected, the replacement and
    rescue boot, and TPM-bound unlock works or can be re-enrolled.
    Keep unreachable hosts on the pending list until verified.
-4. Retire the old private key and backups after evidence retention
-   requirements are met. Retain the public fingerprint and audit record.
+4. Retire the old private key and backups, including the retired
+   1Password attachment, after evidence retention requirements are
+   met. Record their disposition and retain the public fingerprint
+   and audit record.
 
 For MOK, stage deletion with `mokutil --delete`, confirm in MokManager,
 and verify that no other trust path still accepts the signer. For
@@ -251,17 +278,16 @@ signatures found in released artifacts with signing entries.
 
 ## 15. Decision packet for Chris
 
-No production keys exist, no ceremony is approved, and signing stays
-offline, never in CI. Choosing an option here approves a direction only;
-a ceremony still needs the approval in section 16. Every default is a
-proposal.
+The offline signing and encrypted 1Password backup decision is
+approved. The defaults below cover remaining choices. A production
+ceremony still needs the approval in section 16.
 
 | # | Decision | Options | Recommended default | Blocked until decided |
 |---|----------|---------|---------------------|-----------------------|
 | 1 | Positive MOK rehearsal | Rehearse first / skip (not acceptable) | Disposable-key MOK enroll and remove in QEMU, then on a dedicated lab machine, before any ceremony | Trust route confirmation, ceremony |
 | 2 | Witness, delegate, escrow holders | Recruit two trusted people / stay solo (no ceremony) | Chris plus two others: at least one witnesses, all three hold one share each; name a delegate. **Single maintainer blocks this today** | Ceremony, quorum, signing sessions |
 | 3 | Trust route (section 3) | Upstream shim only / shim + MOK / own PK-KEK-db | Upstream shim for phase 1, shim + MOK for phase 2; own PK-KEK-db only for fleets we control | Enrollment docs, rescue rehearsal, key inventory |
-| 4 | HSM or token model | Hardware token / local network HSM / encrypted offline media | PKCS#11 token or HSM kept offline, non-exportable keys, vendor-supported backup (section 7); pick the vendor only after backup and restore are rehearsed | Ceremony script, backup drill, purchase |
+| 4 | HSM or token model | Offline hardware token or HSM models | PKCS#11 token or HSM with a portable wrapped backup compatible with section 8. Pick the vendor after backup and restore are rehearsed | Ceremony script, backup drill, purchase |
 | 5 | Signing profile and certificate lifetime | RSA-2048 / RSA-3072 / RSA-4096; lifetime in years | RSA-3072 with SHA-256, confirmed on target firmware, shim and tools; 3-year certificate, rotate at 2 years | Certificate generation, rotation calendar |
 | 6 | Recovery quorum | 1-of-n (fails section 8) / 2-of-3 / 3-of-5 | 2-of-3 distinct holders | Backup format, restore drill |
 | 7 | Audit log location | Paper ledger / offline encrypted append-only storage / git or CI (not allowed) | Signed paper ledger kept sealed, plus an offline encrypted copy; operator appends, witness co-signs, reviewer reads; publish only an integrity digest | Ceremony and signing entries |

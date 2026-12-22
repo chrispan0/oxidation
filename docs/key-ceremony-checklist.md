@@ -8,6 +8,9 @@ The [key custody runbook](key-custody-runbook.md) defines the procedure.
 
 - [ ] Owner approves the purpose, trust path, date, authorized participants,
   target firmware and shim versions, and reviewed script revision.
+- [ ] Confirm Chris is present for offline production key generation and
+  the 1Password save. Stop before generation if Chris or the approved
+  restricted vault is unavailable.
 - [ ] Assign distinct operator and witness, escrow holders, and emergency
   delegate. Record the approved recovery threshold and verify availability.
 - [ ] Record hardware inventory, approved tool and media hashes, signing
@@ -22,8 +25,10 @@ The [key custody runbook](key-custody-runbook.md) defines the procedure.
   quarantine on mismatches, unexpected output or loss of oversight.
 - [ ] Witness hardware custody and verify the DER certificate SHA-256
   fingerprint and controlled signing challenge independently.
-- [ ] Verify backup recovery under quorum control and compare the restored
-  public fingerprint. Seal, inventory and record custody handoffs.
+- [ ] With Chris present, save the wrapped backup in the approved
+  1Password vault, retrieve it, and verify its hash. Restore offline
+  under quorum control and verify the public fingerprint and a signing
+  challenge. Seal, inventory and record custody handoffs.
 - [ ] Operator and witness sign the transcript. Owner reviews evidence
   before authorizing enrollment or publication of the public certificate
   and fingerprint. Review proposed Git content against the

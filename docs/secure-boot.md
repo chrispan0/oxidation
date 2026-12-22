@@ -90,8 +90,18 @@ decision](key-custody-runbook.md#3-trust-anchor-decision).
 
 Production signing requires separate custody for each key purpose,
 offline hardware-backed signing under dual control, quorum-controlled
-recovery, and a boot-tested rescue and revocation path. Production signing
-stays outside CI. Never commit private keys, encrypted backups, escrow
+recovery, and a boot-tested rescue and revocation path. Chris approved
+offline signing with an encrypted backup stored in 1Password on
+2026-12-22. **Do not generate a production key without Chris present
+for the offline generation and the 1Password save and confirmation
+during the same ceremony.** The offline station creates the wrapped
+backup. Chris saves it from a separate device with vault access.
+Restore offline under the approved quorum and verify the fingerprint
+and a signing challenge before enrollment. During rotation, repeat
+the backup and restore check for the replacement. Revoke the retired
+signer's trust after the rollout and verify rejection on reboot.
+Keep the private key out of the repository, CI, and plaintext laptop
+storage. Never commit private keys, encrypted backups, escrow
 shares, credentials, exports, disposable certificates, or raw ceremony
 records. Publish only approved public certificates and fingerprints
 through the reviewed ceremony process. See the [key custody
@@ -352,7 +362,7 @@ was booted for this change.
 
 ## Open questions / blockers
 
-Custody, trust route, and HSM choices are tracked in the
+Remaining ceremony, trust route, and HSM choices are tracked in the
 [decision packet](key-custody-runbook.md#15-decision-packet-for-chris).
 
 - Confirm EL10 package names/availability for `systemd-ukify`,
