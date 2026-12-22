@@ -71,9 +71,12 @@ human/parent action in the Actions UI):
   checkbox). Simulated against the verbatim mode-step shell:
   `true`, `False`, `FALSE`, empty, and `0` all stay dry; a fork repo
   or a pull-request event forces dry even with `false`.
-- All six registry/signing steps (GHCR login, push, cosign sign,
-  SBOM attest, provenance, verify) are gated on
-  `steps.mode.outputs.publish == 'true'`.
+- Registry/signing commands live only in the `publish` job, which
+  runs only when the read-only `gate` job resolved `publish=true`
+  and re-runs the gate itself before building. The `dry-run` job is
+  read-only and its build phase is byte-identical to publish's
+  (enforced by `scripts/rechunk-publish-check.sh`). A publish commit
+  must also be on `main`, with a clean checkout at that commit.
 - The builder-stage `include_str!` gap that would have failed the
   workflow build is fixed (`af55eb4` copies
   `installer/gui/index.html`). Audited every `include_str!` /
@@ -108,8 +111,12 @@ No stored secrets. The job requests exactly:
   the provenance attestation.
 - `attestations: write` — store the provenance attestation.
 
-The elevated scopes are granted for the whole job but only exercised
-by publish-gated steps; a dry run never logs in or signs. Optional
+The elevated scopes exist only on the `publish` job; the `gate` and
+`dry-run` jobs are `contents: read` only, so a dry run holds no
+write token and never logs in or signs. Only the immutable
+`sha-<short>` tag is pushed before signing; mutable tags
+(version/minor/`main`/`latest`) move only after signature and SBOM
+attestation verify, and only to that verified digest. Optional
 hardening later: put the publish job behind a GitHub Environment with
 required reviewers, so a tag push still needs a human approval.
 
@@ -166,8 +173,9 @@ scripts/sbom.sh localhost/oxidation:dev sbom.spdx.json   # needs syft
 
 ## Failure modes
 
-- **Push succeeds, signing fails:** an unsigned image exists under the
-  pushed tags. Do not announce or deploy it. Fix the cause and re-run
+- **Push succeeds, signing fails:** an unsigned image exists under
+  only the immutable `sha-<short>` tag; mutable tags have not moved.
+  Do not announce or deploy it. Fix the cause and re-run
   the workflow (dispatch with `dry_run=false` from the same ref, or
   re-push the tag); signing is by digest, so re-running signs the same
   content. Consumers verifying signatures are protected either way.
