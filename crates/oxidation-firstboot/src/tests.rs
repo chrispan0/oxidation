@@ -58,6 +58,38 @@ fn rejects_invalid_configuration() {
 }
 
 #[test]
+fn apply_enforces_linux_hostname_length_before_staging() {
+    let root = TestRoot::new();
+    let too_long = format!("{}.bc", "a".repeat(62));
+    let at_limit = format!("{}.b", "a".repeat(62));
+
+    assert_eq!(
+        run_args(&[
+            "--apply",
+            "--root",
+            root_arg(&root),
+            "--hostname",
+            &too_long
+        ]),
+        Err((format!("--hostname: {HOST_HINT}"), 2))
+    );
+    assert!(fs::read_dir(&root.0).unwrap().next().is_none());
+
+    assert_eq!(
+        run_args(&[
+            "--apply",
+            "--root",
+            root_arg(&root),
+            "--hostname",
+            &at_limit
+        ]),
+        Ok(0)
+    );
+    assert_eq!(root.read("etc/hostname"), format!("{at_limit}\n"));
+    assert!(stamp_exists(&root.0).unwrap());
+}
+
+#[test]
 fn locale_defaults_and_validates_cli_values() {
     assert_eq!(options(&[]).unwrap().config.locale, "en_US.UTF-8");
     for locale in ["en_US.UTF-8", "fr_CA.UTF-8", "C.UTF-8", "POSIX"] {
@@ -293,8 +325,9 @@ fn no_auto_updates_omits_timer_and_service() {
 #[test]
 fn interactive_accepts_scripted_input_and_retries_invalid_values() {
     let mut config = Config::default();
+    let too_long = format!("{}.bc", "a".repeat(62));
     let input = format!(
-        "bad host\nnode-02\nAmerica/Toronto\nfr_CA.UTF-8\t\nfr_CA.UTF-8\noperator\n{KEY}\n{KEY}\n\nssh, ssh\nno\ny\n"
+        "bad host\n{too_long}\nnode-02\nAmerica/Toronto\nfr_CA.UTF-8\t\nfr_CA.UTF-8\noperator\n{KEY}\n{KEY}\n\nssh, ssh\nno\ny\n"
     );
     let mut output = Vec::new();
     assert!(interactive(&mut config, input.as_bytes(), &mut output, "dry-run").unwrap());
