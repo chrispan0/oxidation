@@ -513,6 +513,9 @@ fn apply(
             .require_booted()
             .and_then(|()| check_units(ctx.systemctl, limits))
             .and_then(|()| match &deployments.staged_digest {
+                _ if action == Action::Rollback && deployments.staged.is_some() => {
+                    Err("An upgrade is still staged after rollback.".into())
+                }
                 Some(digest) if known_bad.contains(digest) => Err(format!(
                     "staged deployment {digest} previously failed health checks and was rolled \
                      back; not re-applying it"
