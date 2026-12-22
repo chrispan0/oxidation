@@ -3,9 +3,11 @@
 use crate::spec::ServiceSpec;
 use std::collections::{BTreeSet, HashMap};
 
-/// Return declaration indices, choosing the earliest declaration whenever
-/// multiple services are eligible to start.
-pub fn start_order(services: &[ServiceSpec]) -> Result<Vec<usize>, String> {
+/// Per-service ordering dependencies (indices into `services`): a service
+/// waits for everything in its `requires`/`after`/`wants`, plus every service
+/// whose `before` names it. Unknown names are ignored except in `requires`,
+/// which must exist.
+pub(crate) fn dependency_edges(services: &[ServiceSpec]) -> Result<Vec<BTreeSet<usize>>, String> {
     let mut by_name = HashMap::new();
     for (index, service) in services.iter().enumerate() {
         if by_name.insert(service.name.as_str(), index).is_some() {
@@ -14,7 +16,6 @@ pub fn start_order(services: &[ServiceSpec]) -> Result<Vec<usize>, String> {
     }
 
     let mut dependencies = vec![BTreeSet::new(); services.len()];
-    let mut dependents = vec![Vec::new(); services.len()];
     for (index, service) in services.iter().enumerate() {
         for required in &service.requires {
             if !by_name.contains_key(required.as_str()) {
@@ -31,10 +32,26 @@ pub fn start_order(services: &[ServiceSpec]) -> Result<Vec<usize>, String> {
             .chain(&service.wants)
         {
             if let Some(&dependency) = by_name.get(name.as_str()) {
-                if dependencies[index].insert(dependency) {
-                    dependents[dependency].push(index);
-                }
+                dependencies[index].insert(dependency);
             }
+        }
+        for name in &service.before {
+            if let Some(&dependent) = by_name.get(name.as_str()) {
+                dependencies[dependent].insert(index);
+            }
+        }
+    }
+    Ok(dependencies)
+}
+
+/// Return declaration indices, choosing the earliest declaration whenever
+/// multiple services are eligible to start.
+pub fn start_order(services: &[ServiceSpec]) -> Result<Vec<usize>, String> {
+    let mut dependencies = dependency_edges(services)?;
+    let mut dependents = vec![Vec::new(); services.len()];
+    for (index, edges) in dependencies.iter().enumerate() {
+        for &dependency in edges {
+            dependents[dependency].push(index);
         }
     }
 
@@ -96,6 +113,17 @@ mod tests {
         let services = parse("c[after=b]:cmd;b[requires=a,wants=a]:cmd;a:cmd").unwrap();
         assert_eq!(start_order(&services).unwrap(), [2, 1, 0]);
         assert_eq!(stop_order(&services).unwrap(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn before_orders_the_named_service_after_this_one() {
+        let services = parse("web:cmd;db[before=web]:cmd;cache[before=web+ghost]:cmd").unwrap();
+        assert_eq!(start_order(&services).unwrap(), [1, 2, 0]);
+        let cycle = parse("a[before=b]:cmd;b[before=a]:cmd").unwrap();
+        assert_eq!(
+            start_order(&cycle).unwrap_err(),
+            "service dependency cycle: a -> b -> a"
+        );
     }
 
     #[test]

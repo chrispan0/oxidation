@@ -18,6 +18,20 @@ pub const DEFAULT_RESTART_DELAY: Duration = Duration::from_millis(100);
 pub const MAX_RESTART_DELAY: Duration = Duration::from_secs(60 * 60);
 pub const DEFAULT_START_LIMIT_BURST: u32 = 5;
 pub const DEFAULT_START_LIMIT_INTERVAL: Duration = Duration::from_secs(10);
+/// systemd's `DefaultTimeoutStartSec=`.
+pub const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(90);
+/// Longest accepted start timeout; zero disables it.
+pub const MAX_START_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// Validate a start timeout: at most [`MAX_START_TIMEOUT`]; zero disables.
+pub fn validate_start_timeout(timeout: Duration) -> Result<Duration, String> {
+    if timeout > MAX_START_TIMEOUT {
+        return Err(format!(
+            "start timeout {timeout:?} must be at most {MAX_START_TIMEOUT:?}"
+        ));
+    }
+    Ok(timeout)
+}
 
 pub(crate) fn parse_start_limit_burst(value: &str) -> Option<u32> {
     value.parse::<u32>().ok().filter(|burst| *burst > 0)
@@ -40,6 +54,8 @@ pub struct ServiceSpec {
     pub name: String,
     pub argv: Vec<String>,
     pub after: Vec<String>,
+    /// Orders the named services after this one (reverse of `after`).
+    pub before: Vec<String>,
     pub requires: Vec<String>,
     pub wants: Vec<String>,
     pub session: bool,
@@ -51,6 +67,10 @@ pub struct ServiceSpec {
     /// Sliding window for spawn attempts. Zero disables rate limiting.
     pub start_limit_interval: Duration,
     pub watchdog: Option<Duration>,
+    /// `Type=notify`: dependents wait for READY=1 from this service.
+    pub notify: bool,
+    /// Time allowed to reach READY for a notify service; zero disables.
+    pub start_timeout: Duration,
     pub socket: Option<PathBuf>,
     /// `LISTEN_FDNAMES` name for the activation socket (`fdname=`).
     pub socket_name: Option<String>,
@@ -62,6 +82,7 @@ impl ServiceSpec {
             name: name.into(),
             argv: Vec::new(),
             after: Vec::new(),
+            before: Vec::new(),
             requires: Vec::new(),
             wants: Vec::new(),
             session: false,
@@ -70,6 +91,8 @@ impl ServiceSpec {
             start_limit_burst: DEFAULT_START_LIMIT_BURST,
             start_limit_interval: DEFAULT_START_LIMIT_INTERVAL,
             watchdog: None,
+            notify: false,
+            start_timeout: DEFAULT_START_TIMEOUT,
             socket: None,
             socket_name: None,
         }
@@ -126,6 +149,7 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
             };
             match key.trim() {
                 "after" => service.after.extend(dependencies()),
+                "before" => service.before.extend(dependencies()),
                 "requires" => service.requires.extend(dependencies()),
                 "wants" => service.wants.extend(dependencies()),
                 "session" => {
@@ -153,6 +177,26 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
                     ))
                     .map_err(|error| {
                         format!("service {name:?} has invalid restart_ms {value:?}: {error}")
+                    })?;
+                }
+                "type" => {
+                    service.notify = match value {
+                        "notify" => true,
+                        "simple" => false,
+                        _ => {
+                            return Err(format!("service {name:?} has unsupported type {value:?}"))
+                        }
+                    };
+                }
+                "start_timeout_ms" => {
+                    let milliseconds = value.parse::<u64>().map_err(|_| {
+                        format!("service {name:?} has invalid start_timeout_ms {value:?}")
+                    })?;
+                    service.start_timeout = validate_start_timeout(Duration::from_millis(
+                        milliseconds,
+                    ))
+                    .map_err(|error| {
+                        format!("service {name:?} has invalid start_timeout_ms {value:?}: {error}")
                     })?;
                 }
                 "start_limit_burst" => {
@@ -233,6 +277,21 @@ mod tests {
     }
 
     #[test]
+    fn notify_type_before_and_start_timeout_attributes() {
+        let defaults = &parse("x:cmd").unwrap()[0];
+        assert!(!defaults.notify && defaults.before.is_empty());
+        assert_eq!(defaults.start_timeout, DEFAULT_START_TIMEOUT);
+        let services =
+            parse("x[type=notify,before=a+b,start_timeout_ms=250]:cmd;y[type=simple,start_timeout_ms=0]:cmd")
+                .unwrap();
+        assert!(services[0].notify);
+        assert_eq!(services[0].before, ["a", "b"]);
+        assert_eq!(services[0].start_timeout, Duration::from_millis(250));
+        assert!(!services[1].notify);
+        assert_eq!(services[1].start_timeout, Duration::ZERO);
+    }
+
+    #[test]
     fn session_is_opt_in_and_requires_a_boolean() {
         let services =
             parse("default:cmd;isolated[session=true]:cmd;shared[session=false]:cmd").unwrap();
@@ -269,6 +328,12 @@ mod tests {
             (
                 "x[start_limit_interval_ms=18446744073709551616]:cmd",
                 "invalid start_limit_interval_ms",
+            ),
+            ("x[type=forking]:cmd", "unsupported type"),
+            ("x[start_timeout_ms=-1]:cmd", "invalid start_timeout_ms"),
+            (
+                "x[start_timeout_ms=3600001]:cmd",
+                "invalid start_timeout_ms",
             ),
             ("x[fdname=http]:cmd", "fdname without a socket"),
             ("x[socket=/tmp/x.sock,fdname=]:cmd", "invalid fdname"),

@@ -6,7 +6,7 @@ use crate::{
     control::{ControlCommand, ControlServer},
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
-    order::start_order,
+    order::{dependency_edges, start_order},
     orphans::{reap_adopted_zombies, scan_adopted_zombies, OrphanEvent, OrphanRegistry},
     signals::{
         forwarded_signal, process_group_exists, signal_child_group, signal_process_group,
@@ -63,6 +63,27 @@ pub enum SupervisorEvent {
     StartLimitHit {
         name: String,
     },
+    /// A `Type=notify` service did not send READY=1 within its start
+    /// timeout (including any `EXTEND_TIMEOUT_USEC` extension) and was killed.
+    StartTimeout {
+        name: String,
+    },
+    /// A service was not started because a `Requires=` dependency failed
+    /// (spawn failure, start-limit hit, or notify start failure).
+    DependencyFailed {
+        name: String,
+        dependency: String,
+    },
+    /// A notification datagram was dropped because the kernel-reported
+    /// sender was not the service's main process (`None`: no credentials).
+    NotifyRejected {
+        name: String,
+        sender_pid: Option<u32>,
+    },
+    /// An authenticated `EXTEND_TIMEOUT_USEC=` pushed the start deadline out.
+    NotifyExtendTimeout {
+        name: String,
+    },
     WatchdogExpired {
         name: String,
     },
@@ -113,8 +134,51 @@ pub enum SupervisorEvent {
     },
 }
 
+/// Where a service stands for the purpose of releasing its dependents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    /// Not yet started this run; waiting on dependencies.
+    Pending,
+    /// `Type=notify` spawned, READY=1 not seen yet.
+    Starting,
+    /// Spawned (simple) or READY (notify): dependents may start.
+    Satisfied,
+    /// Never became usable: spawn failed, start limit, notify start failed,
+    /// or a required dependency failed.
+    Failed,
+}
+
+enum Expiry {
+    Watchdog,
+    Start,
+}
+
+impl Expiry {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Watchdog => "watchdog expired",
+            Self::Start => "start timeout expired before READY=1",
+        }
+    }
+
+    fn event(&self, name: String) -> SupervisorEvent {
+        match self {
+            Self::Watchdog => SupervisorEvent::WatchdogExpired { name },
+            Self::Start => SupervisorEvent::StartTimeout { name },
+        }
+    }
+}
+
 struct Service {
     spec: ServiceSpec,
+    gate: Gate,
+    /// Indices (into the start-ordered service list) this service waits for.
+    deps: Vec<usize>,
+    /// Subset of `deps` named in `Requires=`: their failure fails this service.
+    required: Vec<usize>,
+    /// This incarnation is a notify service that has not sent READY=1 yet,
+    /// so the start timeout applies.
+    awaiting_ready: bool,
     child: Option<Child>,
     listener: Option<UnixListener>,
     notify: Option<NotifyServer>,
@@ -134,6 +198,16 @@ struct Service {
 impl Service {
     fn log(&self, journal: &JournalSink, priority: u8, message: &str) {
         let _ = journal.log(priority, "oxidation-init", Some(&self.spec.name), message);
+    }
+
+    /// This incarnation never reached READY (timeout or early exit).
+    fn fail_start(&mut self) {
+        if self.awaiting_ready {
+            self.awaiting_ready = false;
+            if self.gate == Gate::Starting {
+                self.gate = Gate::Failed;
+            }
+        }
     }
 
     fn spawn(
@@ -204,8 +278,17 @@ impl Service {
             command.env_remove("NOTIFY_SOCKET");
             None
         };
+        match self.spec.watchdog {
+            Some(timeout) => command.env("WATCHDOG_USEC", timeout.as_micros().to_string()),
+            None => command.env_remove("WATCHDOG_USEC"),
+        };
+        // WATCHDOG_PID stays unset: the child PID is unknown before spawn and
+        // an inherited value would name the wrong process (sd_watchdog_enabled
+        // treats an absent WATCHDOG_PID as applying to the caller).
+        command.env_remove("WATCHDOG_PID");
         let child = command.spawn()?;
         let pid = child.id();
+        self.awaiting_ready = self.spec.notify && notify.is_some();
         self.child = Some(child);
         self.notify = notify;
         self.state = NotifyState::spawned(now);
@@ -236,24 +319,54 @@ impl Service {
         events: &mut Vec<SupervisorEvent>,
     ) {
         let Some(server) = &self.notify else { return };
+        let child_pid = self.child.as_ref().map(Child::id);
         // Bound work per tick so a prolific sender cannot starve child reaping.
         for _ in 0..32 {
-            let notifications = match server.poll() {
-                Ok(notifications) if notifications.is_empty() => break,
-                Ok(notifications) => notifications,
+            let datagram = match server.recv() {
+                Ok(None) => break,
+                Ok(Some(datagram)) => datagram,
                 Err(error) => {
                     self.log(journal, 4, &format!("notify receive failed: {error}"));
                     break;
                 }
             };
-            for notification in notifications {
+            // NotifyAccess=main: only the service's own process may drive its
+            // readiness, watchdog and timeouts. The socket lives in a shared
+            // runtime directory, so the path alone proves nothing.
+            if datagram.sender_pid.is_none() || datagram.sender_pid != child_pid {
+                self.log(
+                    journal,
+                    4,
+                    &format!(
+                        "rejected notify datagram from pid {:?} (main pid {:?})",
+                        datagram.sender_pid, child_pid
+                    ),
+                );
+                events.push(SupervisorEvent::NotifyRejected {
+                    name: self.spec.name.clone(),
+                    sender_pid: datagram.sender_pid,
+                });
+                continue;
+            }
+            for notification in datagram.events {
                 match notification {
-                    NotifyEvent::Ready => events.push(SupervisorEvent::NotifyReady {
-                        name: self.spec.name.clone(),
-                    }),
+                    NotifyEvent::Ready => {
+                        self.awaiting_ready = false;
+                        if self.gate == Gate::Starting {
+                            self.gate = Gate::Satisfied;
+                        }
+                        events.push(SupervisorEvent::NotifyReady {
+                            name: self.spec.name.clone(),
+                        });
+                    }
                     NotifyEvent::Watchdog => events.push(SupervisorEvent::NotifyWatchdog {
                         name: self.spec.name.clone(),
                     }),
+                    NotifyEvent::ExtendTimeout(_) if self.awaiting_ready => {
+                        events.push(SupervisorEvent::NotifyExtendTimeout {
+                            name: self.spec.name.clone(),
+                        })
+                    }
                     _ => {}
                 }
                 self.state.apply(notification, now);
@@ -320,20 +433,53 @@ impl Supervisor {
             }
         }
 
-        let mut specs: Vec<_> = specs.into_iter().map(Some).collect();
+        // Type=notify readiness is only learnable through the notify socket;
+        // without it dependents would wait out the start timeout every time.
+        if runtime_dir.is_none() {
+            if let Some(spec) = specs.iter().find(|spec| spec.notify) {
+                return Err(format!(
+                    "service {:?} is Type=notify and needs a runtime directory for its notify socket",
+                    spec.name
+                ));
+            }
+        }
+
+        let edges = dependency_edges(&specs)?;
+        let mut position = vec![0; specs.len()];
+        for (new, &original) in order.iter().enumerate() {
+            position[original] = new;
+        }
+        let by_name: std::collections::HashMap<_, _> = specs
+            .iter()
+            .enumerate()
+            .map(|(index, spec)| (spec.name.clone(), index))
+            .collect();
+        let mut staged: Vec<_> = specs.into_iter().map(Some).collect();
         let services = order
             .into_iter()
-            .map(|index| Service {
-                spec: specs[index].take().unwrap(),
-                child: None,
-                listener: None,
-                notify: None,
-                state: NotifyState::default(),
-                restarts: 0,
-                next_restart: None,
-                start_attempts: VecDeque::new(),
-                stop_phase: StopPhase::Running,
-                cgroup_placed: false,
+            .map(|index| {
+                let spec = staged[index].take().unwrap();
+                Service {
+                    deps: edges[index].iter().map(|&dep| position[dep]).collect(),
+                    required: spec
+                        .requires
+                        .iter()
+                        .filter_map(|name| by_name.get(name))
+                        .map(|&dep| position[dep])
+                        .collect(),
+                    spec,
+                    gate: Gate::Pending,
+                    awaiting_ready: false,
+                    child: None,
+                    listener: None,
+                    notify: None,
+                    state: NotifyState::default(),
+                    restarts: 0,
+                    next_restart: None,
+                    start_attempts: VecDeque::new(),
+                    stop_phase: StopPhase::Running,
+                    cgroup_placed: false,
+                }
             })
             .collect();
         Ok(Self {
@@ -356,20 +502,63 @@ impl Supervisor {
             return Vec::new();
         }
         self.started = true;
-        let mut events = Vec::new();
         for service in &mut self.services {
-            if service.child.is_some() {
+            service.restarts = 0;
+            service.gate = Gate::Pending;
+        }
+        self.resolve_pending(Instant::now())
+    }
+
+    /// Start every pending service whose dependencies have settled, in
+    /// start order. A dependency settles when it was spawned (simple),
+    /// reached READY=1 (notify), or failed. A failed `Requires=` dependency
+    /// fails the dependent without starting it; failed `After=`/`Wants=`
+    /// dependencies only stop gating it. Dependencies precede dependents in
+    /// `services`, so one pass releases whole chains.
+    fn resolve_pending(&mut self, now: Instant) -> Vec<SupervisorEvent> {
+        let mut events = Vec::new();
+        for index in 0..self.services.len() {
+            let service = &self.services[index];
+            if service.gate != Gate::Pending || service.child.is_some() {
                 continue;
             }
-            service.restarts = 0;
+            let unsettled =
+                |&dep: &usize| matches!(self.services[dep].gate, Gate::Pending | Gate::Starting);
+            if service.deps.iter().any(unsettled) {
+                continue;
+            }
+            let failed_dependency = service
+                .required
+                .iter()
+                .find(|&&dep| self.services[dep].gate == Gate::Failed)
+                .map(|&dep| self.services[dep].spec.name.clone());
+            let service = &mut self.services[index];
+            if let Some(dependency) = failed_dependency {
+                service.gate = Gate::Failed;
+                service.log(
+                    &self.journal,
+                    3,
+                    &format!("not started: required service {dependency} failed"),
+                );
+                events.push(SupervisorEvent::DependencyFailed {
+                    name: service.spec.name.clone(),
+                    dependency,
+                });
+                continue;
+            }
             events.extend(spawn(
                 service,
                 &self.cgroup,
                 &self.journal,
                 self.runtime_dir.as_deref(),
                 self.launcher.as_deref(),
-                Instant::now(),
+                now,
             ));
+            service.gate = match (service.child.is_some(), service.awaiting_ready) {
+                (false, _) => Gate::Failed,
+                (true, true) => Gate::Starting,
+                (true, false) => Gate::Satisfied,
+            };
         }
         events
     }
@@ -390,6 +579,7 @@ impl Supervisor {
                     Ok(Some(status)) => {
                         service.child = None;
                         service.notify = None;
+                        service.fail_start();
                         exited.push(service.spec.name.clone());
                         service.log(&self.journal, 6, &format!("exited: {status}"));
                         events.push(SupervisorEvent::Exited {
@@ -403,11 +593,21 @@ impl Supervisor {
                         }
                     }
                     Ok(None) => {
-                        if service
+                        let expiry = if service
                             .spec
                             .watchdog
                             .is_some_and(|timeout| service.state.watchdog_expired(now, timeout))
                         {
+                            Some(Expiry::Watchdog)
+                        } else if service.awaiting_ready
+                            && !service.spec.start_timeout.is_zero()
+                            && service.state.start_expired(now, service.spec.start_timeout)
+                        {
+                            Some(Expiry::Start)
+                        } else {
+                            None
+                        };
+                        if let Some(expiry) = expiry {
                             // Cgroup kill first: it reaches
                             // descendants that escaped the group and
                             // would otherwise survive into the
@@ -426,39 +626,32 @@ impl Supervisor {
                                 }
                                 None => false,
                             };
-                            match signal_child_group(child, &self.sender, Signal::Kill) {
-                                Ok(()) => {
-                                    service.notify = None;
-                                    service.state = NotifyState::default();
-                                    service.schedule_restart(now);
-                                    service.log(&self.journal, 4, "watchdog expired");
-                                    events.push(SupervisorEvent::WatchdogExpired {
-                                        name: service.spec.name.clone(),
-                                    });
+                            let killed = signal_child_group(child, &self.sender, Signal::Kill);
+                            // A group-kill error after a cgroup kill is most
+                            // likely ESRCH racing the reap: the cgroup kill
+                            // already SIGKILLed the leader.
+                            if killed.is_ok() || cgroup_killed {
+                                service.notify = None;
+                                service.state = NotifyState::default();
+                                if matches!(expiry, Expiry::Start) {
+                                    service.fail_start();
                                 }
-                                Err(error) if cgroup_killed => {
-                                    // The cgroup kill already SIGKILLed
-                                    // the leader; the group error is
-                                    // most likely ESRCH racing the reap.
-                                    service.notify = None;
-                                    service.state = NotifyState::default();
-                                    service.schedule_restart(now);
-                                    service.log(
-                                        &self.journal,
-                                        4,
-                                        &format!(
-                                            "watchdog expired; group kill after cgroup kill: {error}"
-                                        ),
-                                    );
-                                    events.push(SupervisorEvent::WatchdogExpired {
-                                        name: service.spec.name.clone(),
-                                    });
-                                }
-                                Err(error) => service.log(
+                                service.schedule_restart(now);
+                                let detail = match killed {
+                                    Ok(()) => expiry.label().to_owned(),
+                                    Err(error) => format!(
+                                        "{}; group kill after cgroup kill: {error}",
+                                        expiry.label()
+                                    ),
+                                };
+                                service.log(&self.journal, 4, &detail);
+                                events.push(expiry.event(service.spec.name.clone()));
+                            } else if let Err(error) = killed {
+                                service.log(
                                     &self.journal,
                                     4,
-                                    &format!("watchdog kill failed: {error}"),
-                                ),
+                                    &format!("{} kill failed: {error}", expiry.label()),
+                                );
                             }
                         }
                     }
@@ -480,6 +673,7 @@ impl Supervisor {
                 ));
             }
         }
+        events.extend(self.resolve_pending(now));
         // A dead service's fd inbox must not receive descriptors meant
         // for its next incarnation; it re-registers after restart.
         if let Some(control) = &mut self.control {
@@ -835,7 +1029,11 @@ impl Supervisor {
                     let mut status = format!("services={}", self.services.len());
                     for service in &self.services {
                         let state = match &service.child {
+                            Some(child) if service.awaiting_ready => {
+                                format!("running pid={} starting", child.id())
+                            }
                             Some(child) => format!("running pid={}", child.id()),
+                            None if service.gate == Gate::Pending => "pending".to_owned(),
                             None => "stopped".to_owned(),
                         };
                         status.push_str(&format!(

@@ -1147,3 +1147,501 @@ fn cli_control_socket_wiring_and_clients() {
     assert!(status.success());
     assert!(!control.exists(), "control socket removed at exit");
 }
+
+// --- Type=notify readiness gating, sender attribution, start timeout ---
+
+fn collect(
+    supervisor: &mut Supervisor,
+    mut now: impl FnMut() -> Instant,
+    done: impl Fn(&[SupervisorEvent]) -> bool,
+) -> Vec<SupervisorEvent> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut all = Vec::new();
+    loop {
+        all.extend(supervisor.tick(now()));
+        if done(&all) {
+            return all;
+        }
+        assert!(Instant::now() < deadline, "expected events, got {all:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn spawned(events: &[SupervisorEvent], service: &str) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, SupervisorEvent::Spawned { name, .. } if name == service))
+}
+
+fn index_of(events: &[SupervisorEvent], wanted: impl Fn(&SupervisorEvent) -> bool) -> usize {
+    events
+        .iter()
+        .position(wanted)
+        .unwrap_or_else(|| panic!("event missing in {events:?}"))
+}
+
+fn notify_socket(temp: &TempDir, service: &str) -> PathBuf {
+    temp.0.join("run").join(format!("{service}.notify.sock"))
+}
+
+#[test]
+fn notify_ready_gates_dependent_start() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!(
+            "api[type=notify]:{BIN} --notify-after 300 READY=1;\
+             web[requires=api,after=api]:{BIN} --sleep-child 5000"
+        ),
+        &temp,
+        true,
+    );
+    let start = supervisor.spawn_all();
+    assert!(
+        spawned(&start, "api") && !spawned(&start, "web"),
+        "{start:?}"
+    );
+    assert!(supervisor.child_pid("web").is_none());
+    // Not ready yet: ticking alone must not release the dependent.
+    assert!(!spawned(&supervisor.tick(Instant::now()), "web"));
+    let events = collect(&mut supervisor, Instant::now, |events| {
+        spawned(events, "web")
+    });
+    let ready = index_of(
+        &events,
+        |event| matches!(event, SupervisorEvent::NotifyReady { name } if name == "api"),
+    );
+    let web = index_of(
+        &events,
+        |event| matches!(event, SupervisorEvent::Spawned { name, .. } if name == "web"),
+    );
+    assert!(ready < web, "web spawned before api READY: {events:?}");
+}
+
+#[test]
+fn notify_gate_does_not_hold_simple_dependencies_or_unrelated_services() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!(
+            "api[type=notify]:{BIN} --sleep-child 5000;\
+             other:{BIN} --sleep-child 5000;\
+             dep[after=other]:{BIN} --sleep-child 5000;\
+             web[after=api]:{BIN} --sleep-child 5000"
+        ),
+        &temp,
+        true,
+    );
+    let start = supervisor.spawn_all();
+    assert!(spawned(&start, "api") && spawned(&start, "other") && spawned(&start, "dep"));
+    assert!(!spawned(&start, "web"), "{start:?}");
+}
+
+#[test]
+fn before_orders_startup_and_gates_on_the_earlier_service() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!(
+            "web:{BIN} --sleep-child 5000;\
+             db[type=notify,before=web]:{BIN} --notify-after 200 READY=1"
+        ),
+        &temp,
+        true,
+    );
+    let start = supervisor.spawn_all();
+    assert!(
+        spawned(&start, "db") && !spawned(&start, "web"),
+        "{start:?}"
+    );
+    collect(&mut supervisor, Instant::now, |events| {
+        spawned(events, "web")
+    });
+}
+
+#[test]
+fn forged_ready_from_another_process_is_rejected() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!(
+            "api[type=notify,start_timeout_ms=60000]:{BIN} --sleep-child 5000;\
+             web[requires=api]:{BIN} --sleep-child 5000"
+        ),
+        &temp,
+        true,
+    );
+    supervisor.spawn_all();
+    // This test process is not the service's main PID, so even a perfectly
+    // formed datagram to the right socket must not release web.
+    oxidation_init::notify::send_notify(&notify_socket(&temp, "api"), b"READY=1\nWATCHDOG=1")
+        .unwrap();
+    let events = collect(&mut supervisor, Instant::now, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, SupervisorEvent::NotifyRejected { .. }))
+    });
+    assert!(events.contains(&SupervisorEvent::NotifyRejected {
+        name: "api".into(),
+        sender_pid: Some(std::process::id()),
+    }));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        SupervisorEvent::NotifyReady { .. } | SupervisorEvent::NotifyWatchdog { .. }
+    )));
+    assert!(supervisor.child_pid("web").is_none());
+    assert!(fs::read_to_string(temp.0.join("journal"))
+        .unwrap()
+        .contains("rejected notify datagram"));
+}
+
+#[test]
+fn forged_extend_timeout_cannot_defer_the_start_timeout() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!("api[type=notify,start_timeout_ms=200]:{BIN} --sleep-child 5000"),
+        &temp,
+        true,
+    );
+    supervisor.spawn_all();
+    oxidation_init::notify::send_notify(
+        &notify_socket(&temp, "api"),
+        b"EXTEND_TIMEOUT_USEC=3600000000",
+    )
+    .unwrap();
+    let later = Instant::now() + Duration::from_secs(10);
+    let events = collect(
+        &mut supervisor,
+        || later,
+        |events| {
+            events
+                .iter()
+                .any(|event| matches!(event, SupervisorEvent::StartTimeout { .. }))
+        },
+    );
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, SupervisorEvent::NotifyRejected { .. })));
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, SupervisorEvent::NotifyExtendTimeout { .. })));
+}
+
+#[test]
+fn start_timeout_kills_notify_service_and_fails_required_dependents_only() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!(
+            "api[type=notify,start_timeout_ms=200]:{BIN} --sleep-child 5000;\
+             strict[requires=api]:{BIN} --sleep-child 5000;\
+             chained[requires=strict]:{BIN} --sleep-child 5000;\
+             loose[after=api,wants=api]:{BIN} --sleep-child 5000"
+        ),
+        &temp,
+        true,
+    );
+    supervisor.spawn_all();
+    let events = supervisor.tick(Instant::now() + Duration::from_secs(10));
+    assert!(events.contains(&SupervisorEvent::StartTimeout { name: "api".into() }));
+    assert!(events.contains(&SupervisorEvent::DependencyFailed {
+        name: "strict".into(),
+        dependency: "api".into(),
+    }));
+    // Failure propagates through a chain of Requires.
+    assert!(events.contains(&SupervisorEvent::DependencyFailed {
+        name: "chained".into(),
+        dependency: "strict".into(),
+    }));
+    // After=/Wants= only order; they do not fail the dependent.
+    assert!(spawned(&events, "loose"), "{events:?}");
+    assert!(supervisor.child_pid("strict").is_none());
+    assert!(supervisor.child_pid("chained").is_none());
+    // The unready service was killed, not left running: the next real
+    // poll reaps it.
+    let reaped = collect(&mut supervisor, Instant::now, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, SupervisorEvent::Exited { name, .. } if name == "api"))
+    });
+    assert!(reaped.iter().any(|event| matches!(
+        event,
+        SupervisorEvent::Exited { status, .. } if !status.success()
+    )));
+    assert!(fs::read_to_string(temp.0.join("journal"))
+        .unwrap()
+        .contains("start timeout expired before READY=1"));
+}
+
+#[test]
+fn notify_service_exiting_before_ready_fails_required_dependents() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!(
+            "api[type=notify,restart_ms=60000]:{BIN} --exit-child;\
+             web[requires=api]:{BIN} --sleep-child 5000"
+        ),
+        &temp,
+        true,
+    );
+    supervisor.spawn_all();
+    let events = collect(&mut supervisor, Instant::now, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, SupervisorEvent::DependencyFailed { .. }))
+    });
+    assert!(events.contains(&SupervisorEvent::DependencyFailed {
+        name: "web".into(),
+        dependency: "api".into(),
+    }));
+    assert!(supervisor.child_pid("web").is_none());
+}
+
+#[test]
+fn extend_timeout_from_the_service_defers_the_start_timeout() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!(
+            "api[type=notify,start_timeout_ms=200]:{BIN} --notify-after 0 EXTEND_TIMEOUT_USEC=60000000;\
+             web[requires=api]:{BIN} --sleep-child 5000"
+        ),
+        &temp,
+        true,
+    );
+    supervisor.spawn_all();
+    collect(&mut supervisor, Instant::now, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event, SupervisorEvent::NotifyExtendTimeout { .. }))
+    });
+    // Far beyond the 200 ms base timeout, but inside the 60 s extension.
+    let inside = supervisor.tick(Instant::now() + Duration::from_secs(10));
+    assert!(
+        !inside
+            .iter()
+            .any(|event| matches!(event, SupervisorEvent::StartTimeout { .. })),
+        "{inside:?}"
+    );
+    assert!(supervisor.child_pid("web").is_none());
+    let after = supervisor.tick(Instant::now() + Duration::from_secs(120));
+    assert!(after.contains(&SupervisorEvent::StartTimeout { name: "api".into() }));
+}
+
+#[test]
+fn failed_spawn_fails_required_dependents_transitively_but_not_wants() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!(
+            "a:/nonexistent/oxidation-init-test-binary;\
+             b[requires=a]:{BIN} --sleep-child 5000;\
+             c[requires=b]:{BIN} --sleep-child 5000;\
+             d[wants=a,after=a]:{BIN} --sleep-child 5000"
+        ),
+        &temp,
+        false,
+    );
+    let events = supervisor.spawn_all();
+    assert!(events.contains(&SupervisorEvent::DependencyFailed {
+        name: "b".into(),
+        dependency: "a".into(),
+    }));
+    assert!(events.contains(&SupervisorEvent::DependencyFailed {
+        name: "c".into(),
+        dependency: "b".into(),
+    }));
+    assert!(spawned(&events, "d") && !spawned(&events, "b") && !spawned(&events, "c"));
+}
+
+#[test]
+fn notify_service_without_runtime_dir_is_refused() {
+    let temp = TempDir::new();
+    let error = Supervisor::new(
+        spec::parse(&format!("api[type=notify]:{BIN} --sleep-child 1")).unwrap(),
+        CgroupManager {
+            root: temp.0.clone(),
+        },
+        JournalSink::Stderr,
+        None,
+    )
+    .err()
+    .expect("Type=notify without a notify socket must be refused");
+    assert!(error.contains("Type=notify") && error.contains("runtime directory"));
+}
+
+#[test]
+fn watchdog_usec_is_exported_to_the_service_environment() {
+    let temp = TempDir::new();
+    let script = temp.0.join("env.sh");
+    let out = temp.0.join("env.out");
+    fs::write(
+        &script,
+        format!(
+            "printf '%s|%s' \"$WATCHDOG_USEC\" \"${{WATCHDOG_PID-unset}}\" > {}\nsleep 5\n",
+            out.display()
+        ),
+    )
+    .unwrap();
+    let mut first = supervisor(
+        &format!("worker[watchdog_ms=60000]:/bin/sh {}", script.display()),
+        &temp,
+        false,
+    );
+    first.spawn_all();
+    wait_for_file(&out);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(fs::read_to_string(&out).unwrap(), "60000000|unset");
+
+    let plain = temp.0.join("plain.out");
+    let script = temp.0.join("plain.sh");
+    fs::write(
+        &script,
+        format!(
+            "printf '%s' \"${{WATCHDOG_USEC-unset}}\" > {}\nsleep 5\n",
+            plain.display()
+        ),
+    )
+    .unwrap();
+    let mut no_watchdog =
+        self::supervisor(&format!("plain:/bin/sh {}", script.display()), &temp, false);
+    no_watchdog.spawn_all();
+    wait_for_file(&plain);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(fs::read_to_string(&plain).unwrap(), "unset");
+}
+
+#[test]
+fn unit_file_notify_directives_drive_the_supervisor() {
+    let temp = TempDir::new();
+    let api = parse_unit(
+        "api.service",
+        &format!(
+            "[Unit]\nBefore=web.service\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=250ms\nExecStart={BIN} --sleep-child 5000\n"
+        ),
+    )
+    .unwrap();
+    assert!(api.warnings.is_empty(), "{:?}", api.warnings);
+    let web = parse_unit(
+        "web.service",
+        &format!("[Unit]\nRequires=api.service\nAfter=api.service\n[Service]\nExecStart={BIN} --sleep-child 5000\n"),
+    )
+    .unwrap();
+    let mut supervisor = Supervisor::new(
+        vec![web.spec, api.spec],
+        CgroupManager {
+            root: temp.0.clone(),
+        },
+        JournalSink::append_file(&temp.0.join("journal")).unwrap(),
+        Some(temp.0.join("run")),
+    )
+    .unwrap();
+    supervisor.set_launcher(PathBuf::from(BIN));
+    let start = supervisor.spawn_all();
+    assert!(
+        spawned(&start, "api") && !spawned(&start, "web"),
+        "{start:?}"
+    );
+    let events = supervisor.tick(Instant::now() + Duration::from_secs(5));
+    assert!(events.contains(&SupervisorEvent::StartTimeout { name: "api".into() }));
+    assert!(events.contains(&SupervisorEvent::DependencyFailed {
+        name: "web".into(),
+        dependency: "api".into(),
+    }));
+}
+
+#[test]
+fn check_units_reports_notify_gating_and_rejects_wider_notify_access() {
+    let temp = TempDir::new();
+    let api = temp.0.join("api.service");
+    fs::write(
+        &api,
+        "[Unit]\nBefore=web.service\n[Service]\nType=notify\nTimeoutStartSec=5s\nExecStart=/bin/true\n",
+    )
+    .unwrap();
+    let web = temp.0.join("web.service");
+    fs::write(&web, "[Service]\nExecStart=/bin/true\n").unwrap();
+    let output = Command::new(BIN)
+        .arg("--check-units")
+        .args([&web, &api])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let api_line = stdout
+        .lines()
+        .position(|line| line.starts_with("api:"))
+        .unwrap();
+    let web_line = stdout
+        .lines()
+        .position(|line| line.starts_with("web:"))
+        .unwrap();
+    assert!(
+        api_line < web_line,
+        "Before= must order api first: {stdout}"
+    );
+    assert!(stdout.contains("before=[\"web\"]") && stdout.contains("notify=true"));
+    assert!(stdout.contains("start_timeout=5s"));
+
+    fs::write(
+        &api,
+        "[Service]\nType=notify\nNotifyAccess=all\nExecStart=/bin/true\n",
+    )
+    .unwrap();
+    let output = Command::new(BIN)
+        .arg("--check-units")
+        .arg(&api)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported NotifyAccess=all"));
+}
+
+#[test]
+fn cli_gates_dependents_on_notify_ready_end_to_end() {
+    let temp = TempDir::new();
+    let control = temp.0.join("ctl/control.sock");
+    let journal = temp.0.join("journal");
+    let mut child = Command::new(BIN)
+        .env(
+            "OX_INIT_SERVICES",
+            format!(
+                "api[type=notify]:{BIN} --notify-after 1500 READY=1;\
+                 web[requires=api,after=api]:{BIN} --sleep-child 20000"
+            ),
+        )
+        .env("OX_INIT_RUNTIME_DIR", temp.0.join("run"))
+        .env("OX_INIT_CONTROL_SOCKET", &control)
+        .env("OX_INIT_CGROUP_ROOT", &temp.0)
+        .env("OX_INIT_JOURNAL_FILE", &journal)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_file(&control);
+    let status = || {
+        let output = Command::new(BIN)
+            .args(["--control-status", control.to_str().unwrap()])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let early = status();
+    assert!(
+        early.contains("api running pid=") && early.contains("starting"),
+        "{early}"
+    );
+    assert!(early.contains("web pending"), "{early}");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let now = status();
+        if now.contains("web running pid=") {
+            assert!(
+                !now.contains("api running pid=") || !now.contains("starting"),
+                "{now}"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "web never started: {now}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    RustixSender.send(child.id(), Signal::Term).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "supervisor ignored SIGTERM");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
