@@ -10,8 +10,8 @@ Every push to `main`, every PR, and manual dispatch:
 
 | Check | Command | Gate |
 |---|---|---|
-| Format | `cargo fmt --all -- --check` | Advisory* |
-| Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Advisory* |
+| Format | `cargo fmt --all -- --check` | Hard |
+| Clippy | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Hard |
 | Build | `cargo build --workspace --locked` | Hard |
 | Unit tests | `cargo test --workspace --locked` | Hard |
 | Binary smoke | `tests/smoke.sh target/debug` | Hard |
@@ -19,13 +19,18 @@ Every push to `main`, every PR, and manual dispatch:
 | Boot-test args | `tests/boot-test-check.sh` | Hard |
 | Rechunk guards | `tests/rechunk-image.sh` | Hard |
 | Secure Boot QEMU guards | `tests/secure-boot-qemu-test-check.sh` | Hard |
+| Telemetry TLS feature | `cargo clippy -p oxidation-telemetry --all-targets --features rustls --locked -- -D warnings` and the matching `cargo test` | Hard |
+| SBOM verifier | `tests/sbom-verify.sh` | Hard |
+| Reproducibility audit | `tests/reproducibility-check.sh` | Hard |
+| Docs checker | `tests/docs-check.sh` and `scripts/docs-check.sh` | Hard |
 
-\* Advisory = `continue-on-error` with a `::warning::` annotation. The
-stub crates predate the gate and are not rustfmt/clippy clean yet, and
-formatting them belongs to the crates track. To make them hard gates:
-run `cargo fmt --all`, fix clippy warnings, then delete the two
-`continue-on-error` lines in `ci.yml`. Until then a green CI run does
-**not** mean fmt/clippy are clean — read the warnings.
+CI also runs `tests/security-config.sh`, `tests/rechunk-publish-check.sh`,
+`tests/publish-gate-check.sh`, `tests/action-pins.sh`,
+`tests/action-pins-negative.sh`, `tests/qcow2-guards.sh`,
+`tests/kernel-ci-readiness.sh`, `tests/build-uki.sh`,
+`tests/web-proxy-config.sh`, and `tests/verify-secure-boot-check.sh`
+(all Hard). The authoritative list is `.github/workflows/ci.yml`.
+`tests/bench-smoke.sh` and `tests/avc-sweep.sh` are local-only.
 
 Local equivalent (needs `rustfmt`/`clippy` components and `shellcheck`
 installed; a stock Fedora cargo may not ship them):
@@ -40,6 +45,10 @@ shellcheck scripts/*.sh tests/*.sh
 tests/boot-test-check.sh
 tests/rechunk-image.sh
 tests/secure-boot-qemu-test-check.sh
+tests/sbom-verify.sh
+tests/reproducibility-check.sh
+tests/docs-check.sh
+scripts/docs-check.sh
 ```
 
 `tests/smoke.sh` checks host status, package probes, fish completions,

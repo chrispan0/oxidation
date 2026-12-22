@@ -126,6 +126,7 @@ cargo test --workspace --locked
 tests/smoke.sh target/debug
 shellcheck scripts/*.sh tests/*.sh
 tests/boot-test-check.sh
+scripts/docs-check.sh         # for doc changes: links, script references
 scripts/build-image.sh        # for Containerfile/rootfs/crate changes
 ```
 

@@ -49,5 +49,6 @@ probed.
 
 ## Packaging
 
-The binary is not yet installed in the image (the Containerfile only
-installs `oxctl` and `oxpkg` from the workspace build).
+The `Containerfile` installs the binary at
+`/usr/libexec/oxidation-update` (not on `PATH`); it has not been run on
+a booted host.
