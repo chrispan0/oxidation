@@ -5,9 +5,10 @@
 # `bootc status --json`. Needs no sudo and never touches a real disk: the
 # target is a new file (qcow2 via qemu-img, else sparse raw).
 # Scope: proves install+boot of THAT iso to a scratch disk only. It is not a
-# Secure Boot test (OVMF -bios, no vars: the installed disk must boot through
-# the EFI/BOOT fallback path), not a live-GUI check, and not bootc-image-builder
-# provenance. The ISO, manifest and boot_tested are never modified.
+# Secure Boot test, live-GUI check, or bootc-image-builder provenance check.
+# Split OVMF uses read-only CODE pflash and shares one scratch VARS copy
+# across install and boot to preserve UEFI boot entries. The ISO, manifest
+# and boot_tested are never modified.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/artifact-lib.sh
@@ -35,7 +36,7 @@ Usage: scripts/iso-install-test.sh [--dry-run] [--timeout N] [--boot-timeout N]
   -h, --help           Show this help.
 
 Default ISO: output/bootiso/install.iso
-Env: OX_QEMU_BIN OX_QEMU_MEMORY (4096 MiB) OX_QEMU_CPUS (2) OX_OVMF_CODE
+Env: OX_QEMU_BIN OX_QEMU_MEMORY (4096 MiB) OX_QEMU_CPUS (2) OX_OVMF_CODE OX_OVMF_VARS_TEMPLATE
      OX_SSH_PORT (2223) OX_COCKPIT_PORT (9091) OX_ISO_POLL (5 seconds)
      OX_ISO_INSTALL_MIN_SECONDS (60: a faster QEMU exit cannot be an install)
 Exit: 0 installed and booted with all probes passing; 1 failure; 2 usage error;
@@ -154,13 +155,10 @@ if [[ ! -w /dev/kvm ]]; then
   warn "/dev/kvm not writable, falling back to TCG (slow; raise --timeout)"
   machine=(-machine "q35,accel=tcg" -cpu max)
 fi
-firmware=()
 ovmf="${OX_OVMF_CODE:-}"
 [[ -z "$ovmf" || -f "$ovmf" ]] || die 1 "OX_OVMF_CODE not found: $ovmf"
 [[ -n "$ovmf" ]] || ovmf=$(art_find_ovmf)
-if [[ -n "$ovmf" ]]; then
-  firmware=(-bios "$ovmf")
-else
+if [[ -z "$ovmf" ]]; then
   warn "no OVMF firmware found, trying legacy BIOS boot"
 fi
 target_format=raw
@@ -170,7 +168,7 @@ net="user,id=net0,hostfwd=tcp:127.0.0.1:$ssh_port-:22,hostfwd=tcp:127.0.0.1:$coc
 # qemu_args install|boot TARGET MONITOR SERIAL_LOG
 qemu_args() {
   local phase=$1 target=$2 monitor=$3 serial=$4
-  args=(-m "$mem" -smp "$cpus" "${machine[@]}" "${firmware[@]}" -no-reboot)
+  args=(-m "$mem" -smp "$cpus" "${machine[@]}" "${art_firmware_args[@]}" -no-reboot)
   if [[ "$phase" == install ]]; then
     args+=(-drive "file=${iso//,/,,},format=raw,media=cdrom,readonly=on" -boot order=d)
   fi
@@ -182,6 +180,7 @@ qemu_args() {
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
 if (( dry_run )); then
+  art_ovmf_firmware_args "$ovmf" '<scratch>/OVMF_VARS.run.fd' dry-run || exit 1
   t="${target_arg:-<scratch>/target.$target_format}"
   echo "Dry run: no VM started, nothing written."
   qemu_args install "$t" '<scratch>/monitor.sock' "$log_dir/serial-install.log"
@@ -220,6 +219,7 @@ cleanup() {
     [[ ! -f "$target" ]] || echo "Kept user-supplied target: $target"
     rm -rf -- "$scratch"
   elif (( keep_target )) && [[ -f "$target" ]]; then
+    rm -f -- "$scratch/OVMF_VARS.run.fd"
     echo "Kept scratch target: $target"
   else
     rm -rf -- "$scratch"
@@ -230,6 +230,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+art_ovmf_firmware_args "$ovmf" "$scratch/OVMF_VARS.run.fd" || exit 1
 
 if [[ "$target_format" == qcow2 ]]; then
   qemu-img create -f qcow2 "$target" "${target_size}G" >/dev/null

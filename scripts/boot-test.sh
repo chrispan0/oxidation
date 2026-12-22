@@ -15,7 +15,7 @@
 #
 # Env overrides: OX_BOOT_DISK, OX_BOOT_TIMEOUT, OX_BOOT_LOG,
 # OX_BOOT_SUCCESS_REGEX, OX_QEMU_BIN, OX_QEMU_MEMORY (MiB), OX_QEMU_CPUS,
-# OX_SSH_PORT, OX_COCKPIT_PORT, OX_OVMF_CODE, OX_BOOT_POLL (seconds between
+# OX_SSH_PORT, OX_COCKPIT_PORT, OX_OVMF_CODE, OX_OVMF_VARS_TEMPLATE, OX_BOOT_POLL (seconds between
 # --check polls, default 5; tests lower it).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -44,7 +44,8 @@ Usage: scripts/boot-test.sh [--check] [--dry-run] [--timeout SECONDS] [--log FIL
                         with the VM still up; its exit status is the result
   -h, --help            Show this help
 Env: OX_BOOT_DISK OX_BOOT_TIMEOUT OX_BOOT_LOG OX_BOOT_SUCCESS_REGEX
-     OX_QEMU_BIN OX_QEMU_MEMORY OX_QEMU_CPUS OX_SSH_PORT OX_COCKPIT_PORT OX_OVMF_CODE
+     OX_QEMU_BIN OX_QEMU_MEMORY OX_QEMU_CPUS OX_SSH_PORT OX_COCKPIT_PORT
+     OX_OVMF_CODE OX_OVMF_VARS_TEMPLATE
 USAGE
 }
 
@@ -156,9 +157,7 @@ if [ -n "$ovmf" ] && [ ! -f "$ovmf" ]; then
   die "OX_OVMF_CODE not found: $ovmf"
 fi
 [ -n "$ovmf" ] || ovmf=$(art_find_ovmf)
-if [ -n "$ovmf" ]; then
-  args+=(-bios "$ovmf")
-else
+if [ -z "$ovmf" ]; then
   echo "warning: no OVMF firmware found, trying legacy BIOS boot" >&2
 fi
 
@@ -177,6 +176,8 @@ if [[ "$mode" == check ]]; then
 fi
 
 if [ "$dry_run" -eq 1 ]; then
+  art_ovmf_firmware_args "$ovmf" '<scratch>/OVMF_VARS.run.fd' dry-run || exit 1
+  args+=("${art_firmware_args[@]}")
   echo "Dry run (boot-test, $mode): nothing started, nothing written."
   printf 'QEMU command:'; printf ' %q' "$qemu_bin" "${args[@]}" "${final[@]}"; printf '\n'
   if [ "$mode" = "check" ]; then
@@ -193,26 +194,17 @@ if [ "$dry_run" -eq 1 ]; then
   exit 0
 fi
 
-if [ "$mode" = "interactive" ]; then
-  echo "Booting $disk (SSH localhost:$ssh_port, Cockpit localhost:$cockpit_port, Ctrl-A x quits; disk is writable)"
-  exec "$qemu_bin" "${args[@]}" "${final[@]}"
+# A listener already on a forwarded port would false-pass the SSH banner probe.
+if [[ "$mode" == check ]]; then
+  for p in "$ssh_port" "$cockpit_port"; do
+    if port_busy "$p"; then
+      die "port $p on 127.0.0.1 already accepts connections; refusing (free it or set OX_SSH_PORT/OX_COCKPIT_PORT)"
+    fi
+  done
 fi
 
-# A listener already on a forwarded port would false-pass the SSH banner probe.
-for p in "$ssh_port" "$cockpit_port"; do
-  if port_busy "$p"; then
-    die "port $p on 127.0.0.1 already accepts connections; refusing (free it or set OX_SSH_PORT/OX_COCKPIT_PORT)"
-  fi
-done
-
-# Headless check: success = serial marker or a real SSH banner from the guest.
-# Note: the serial marker needs a serial console in the image; the SSH banner
-# does not, but needs sshd enabled and first-boot provisioning finished.
-mkdir -p "$(dirname "$log")"
-: > "$log"
-echo "Boot check: $disk (snapshot), timeout ${timeout_s}s, serial log $log"
-"$qemu_bin" "${args[@]}" "${final[@]}" &
-qpid="$!"
+scratch=""
+qpid=""
 then_pid=""
 # shellcheck disable=SC2317,SC2329 # Invoked by the EXIT trap.
 cleanup() {
@@ -223,14 +215,42 @@ cleanup() {
     kill -TERM "$then_pid" 2>/dev/null || true
     wait "$then_pid" 2>/dev/null || true
   fi
-  kill -TERM "$qpid" 2>/dev/null || true
-  wait "$qpid" 2>/dev/null || true
+  if [[ -n "$qpid" ]]; then
+    kill -TERM "$qpid" 2>/dev/null || true
+    wait "$qpid" 2>/dev/null || true
+  fi
+  if [[ -n "$scratch" ]]; then rm -rf -- "$scratch"; fi
   exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+if [[ -n "$ovmf" ]]; then
+  scratch=$(mktemp -d "${TMPDIR:-/tmp}/boot-test.XXXXXXXX")
+fi
+art_ovmf_firmware_args "$ovmf" "$scratch/OVMF_VARS.run.fd" || exit 1
+args+=("${art_firmware_args[@]}")
+
+if [[ "$mode" == interactive ]]; then
+  echo "Booting $disk (SSH localhost:$ssh_port, Cockpit localhost:$cockpit_port, Ctrl-A x quits; disk is writable)"
+  "$qemu_bin" "${args[@]}" "${final[@]}" <&0 &
+  qpid=$!
+  rc=0
+  wait "$qpid" || rc=$?
+  qpid=""
+  exit "$rc"
+fi
+
+# Headless check: success = serial marker or a real SSH banner from the guest.
+# Note: the serial marker needs a serial console in the image; the SSH banner
+# does not, but needs sshd enabled and first-boot provisioning finished.
+mkdir -p "$(dirname "$log")"
+: > "$log"
+echo "Boot check: $disk (snapshot), timeout ${timeout_s}s, serial log $log"
+"$qemu_bin" "${args[@]}" "${final[@]}" &
+qpid=$!
 
 passed() {
   echo "boot check passed: $1"

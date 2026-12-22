@@ -178,6 +178,10 @@ export OX_SSH_PORT=24322 OX_COCKPIT_PORT=29190 OX_BOOT_POLL=1
 export FAKE_SUDO_LOG="$tmp/sudo.log" FAKE_PODMAN_LOG="$tmp/podman.log" FAKE_QEMU_ARGS="$tmp/qemu.args"
 export FAKE_SSH_ARGS="$tmp/ssh.args" FAKE_SSH_KEYCOPY="$tmp/ssh.key" FAKE_SSH_STDIN="$tmp/ssh.stdin"
 unset OX_ISO_BOOT_MARKER OX_ISO_BOOT_TIMEOUT OX_BOOT_SUCCESS_REGEX OX_QEMU_MEMORY OX_QEMU_CPUS OX_OVMF_CODE FAIL_LEG
+unset OX_OVMF_VARS_TEMPLATE
+export OX_OVMF_CODE="$tmp/OVMF_CODE_4M.fd"
+printf 'fake CODE\n' > "$OX_OVMF_CODE"
+printf 'fake VARS\n' > "$tmp/OVMF_VARS_4M.fd"
 
 # run <VAR=val>... -- <boot-proof args>: rc in $rc, output in $tmp/out.
 rc=0
@@ -277,7 +281,9 @@ after=$(snapshot)
 chk "ISO dry-run exits 0 with a marker" test "$rc" -eq 0
 chk "ISO dry-run wrote nothing" test "$before" = "$after"
 chk "ISO dry-run ran no sudo/podman/QEMU" no_files "$tmp/sudo.log" "$tmp/podman.log" "$tmp/qemu.args"
-chk "ISO plan: exactly one -drive, the scratch disk" test "$(grep -o -- '-drive' "$tmp/out" | wc -l)" = 1
+chk "ISO plan: two pflash drives and one scratch disk" test "$(grep -o -- '-drive' "$tmp/out" | wc -l)" = 3
+chk "ISO plan: read-only CODE and scratch VARS pflash" grep -Fq -- \
+  "-drive if=pflash,format=raw,readonly=on,file=$OX_OVMF_CODE -drive if=pflash,format=raw,file=<tempdir>/OVMF_VARS.run.fd" "$tmp/out"
 chk "ISO plan: scratch disk in temp dir" grep -q 'file=<tempdir>/scratch.qcow2' "$tmp/out"
 chk "ISO plan: ISO as cdrom, no network" grep -Eq -- '-nic none.*-cdrom|-cdrom .*-nic none|-nic none' "$tmp/out"
 chk_not "ISO plan never names a host disk or the qcow2 artifact" grep -Eq '/dev/(sd|nvme|vd|disk)|disk\.qcow2' "$tmp/out"
@@ -397,7 +403,9 @@ podman image inspect localhost/oxidation:dev --format {{.Id}}
 $tree/scripts/build-iso.sh localhost/oxidation:dev
 EXPECTED
 chk "ISO host sudo calls match the announced sequence" cmp -s "$tmp/sudo.expected" "$tmp/sudo.log"
-chk "ISO QEMU had exactly one -drive" test "$(grep -c '^-drive$' "$tmp/qemu.args")" = 1
+chk "ISO QEMU had two pflash drives and one scratch disk" test "$(grep -c '^-drive$' "$tmp/qemu.args")" = 3
+chk "ISO QEMU uses read-only CODE pflash" grep -Fxq -- "if=pflash,format=raw,readonly=on,file=$OX_OVMF_CODE" "$tmp/qemu.args"
+chk "ISO QEMU uses temporary VARS pflash" grep -Eq '^if=pflash,format=raw,file=.*/ox-boot-proof\.[^/]+/OVMF_VARS\.run\.fd$' "$tmp/qemu.args"
 chk "ISO QEMU drive is the scratch disk in a private temp dir" grep -Eq '^file=.*/ox-boot-proof\..*/scratch\.qcow2,format=qcow2,if=virtio$' "$tmp/qemu.args"
 arg_pair() { awk -v flag="$1" -v arg="$2" 'previous == flag && $0 == arg { hit=1 } { previous=$0 } END { exit !hit }' "$tmp/qemu.args"; }
 chk "ISO QEMU has -nic followed by none" arg_pair -nic none

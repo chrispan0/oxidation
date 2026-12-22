@@ -1,7 +1,8 @@
 #!/bin/bash
 # A structural pass proves bootable layout only. A serial marker or SSH banner
 # shows the installer environment reached that point. Neither proves a completed
-# install, Secure Boot (OVMF -bios without vars), or live-GUI kernel append scope.
+# install, Secure Boot, or live-GUI kernel append scope.
+# Split OVMF uses read-only CODE pflash and a scratch VARS copy.
 # The ISO is read-only and the script leaves the manifest and boot_tested alone.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -32,11 +33,12 @@ Usage: scripts/iso-boot-test.sh [--check|--structural] [--dry-run]
 Default ISO: output/bootiso/install.iso
 Env: OX_BOOT_ISO OX_ISO_TIMEOUT OX_ISO_LOG OX_ISO_SUCCESS_REGEX (case insensitive)
      OX_QEMU_BIN OX_QEMU_MEMORY (4096 MiB) OX_QEMU_CPUS (2) OX_SSH_PORT (2222)
-     OX_OVMF_CODE OX_ISO_POLL (5 seconds) OX_XORRISO_BIN (xorriso)
+     OX_OVMF_CODE OX_OVMF_VARS_TEMPLATE OX_ISO_POLL (5 seconds) OX_XORRISO_BIN (xorriso)
 
 Structural success proves bootable layout only. A serial or SSH marker shows
 the installer environment reached that point. Neither proves a completed
-install, Secure Boot (OVMF -bios without vars), or live-GUI kernel append scope.
+install, Secure Boot, or live-GUI kernel append scope.
+Split OVMF uses read-only CODE pflash and a scratch VARS copy.
 A live VM with no marker at timeout is INCONCLUSIVE (exit 3). Use the log and
 screendump to assess the boot. The script never updates boot_tested.
 USAGE
@@ -206,13 +208,10 @@ if [[ ! -w /dev/kvm ]]; then
   warn "/dev/kvm not writable, falling back to TCG (slow)"
   machine=(-machine "q35,accel=tcg" -cpu max)
 fi
-firmware=()
 ovmf="${OX_OVMF_CODE:-}"
 [[ -z "$ovmf" || -f "$ovmf" ]] || die 1 "OX_OVMF_CODE not found: $ovmf"
 [[ -n "$ovmf" ]] || ovmf=$(art_find_ovmf)
-if [[ -n "$ovmf" ]]; then
-  firmware=(-bios "$ovmf")
-else
+if [[ -z "$ovmf" ]]; then
   warn "no OVMF firmware found, trying legacy BIOS boot"
 fi
 
@@ -224,7 +223,7 @@ qemu_args() {
   local target=$1 monitor=$2
   args=(
     -m "$mem" -smp "$cpus"
-    "${machine[@]}" "${firmware[@]}"
+    "${machine[@]}" "${art_firmware_args[@]}"
     -drive "file=${iso//,/,,},format=raw,media=cdrom,readonly=on"
     -drive "file=${target//,/,,},format=$target_format,if=virtio"
     -boot order=d
@@ -237,6 +236,7 @@ qemu_args() {
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$ssh_port") 2>/dev/null; }
 
 if (( dry_run )); then
+  art_ovmf_firmware_args "$ovmf" '<scratch>/OVMF_VARS.run.fd' dry-run || exit 1
   qemu_args "<scratch>/target.$target_format" '<scratch>/monitor.sock'
   echo "Dry run (check): no VM started, nothing written."
   print_cmd "QEMU command" "$qemu_bin" "${args[@]}"
@@ -277,6 +277,7 @@ cleanup() {
     wait "$pid" 2>/dev/null || true
   done
   if (( keep_target )) && [[ -f "$target" ]]; then
+    rm -f -- "$scratch/OVMF_VARS.run.fd"
     echo "Kept scratch target: $target"
   else
     rm -rf -- "$scratch"
@@ -287,6 +288,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+art_ovmf_firmware_args "$ovmf" "$scratch/OVMF_VARS.run.fd" || exit 1
 
 if [[ "$target_format" == qcow2 ]]; then
   qemu-img create -f qcow2 "$target" "${target_size}G"

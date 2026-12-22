@@ -23,7 +23,7 @@
 # working tree), --allow-degraded (accept systemd "degraded"), --timeout S
 # (boot wait, default 300), --ssh-wait S (default 120).
 # Env: OX_SSH_PORT OX_COCKPIT_PORT OX_QEMU_BIN OX_QEMU_MEMORY OX_QEMU_CPUS
-#      OX_OVMF_CODE OX_BOOT_POLL (poll seconds, default 5); ISO: OX_ISO_BOOT_MARKER (required extended regex, no
+#      OX_OVMF_CODE OX_OVMF_VARS_TEMPLATE OX_BOOT_POLL (poll seconds, default 5); ISO: OX_ISO_BOOT_MARKER (required extended regex, no
 #      default: set it to a line seen in a real installer serial log),
 #      OX_ISO_BOOT_TIMEOUT (default 300).
 # Unproven until Chris runs this for real; nothing here claims a boot passed.
@@ -153,9 +153,17 @@ elif [[ -n "$tree_status" ]]; then
   else bad "working tree is dirty; the image is built from the working tree, so the proof would not match git_rev. Commit/stash, or pass --allow-dirty"; fi
 else ok "working tree clean"; fi
 if [[ -w /dev/kvm ]]; then ok "/dev/kvm writable"; else warn "/dev/kvm not writable: TCG is slow, raise --timeout"; fi
-if [[ -n "${OX_OVMF_CODE:-}" ]]; then
-  if [[ -f "$OX_OVMF_CODE" ]]; then ok "OVMF $OX_OVMF_CODE"; else bad "OX_OVMF_CODE not found: $OX_OVMF_CODE"; fi
-elif [[ -n "$(art_find_ovmf)" ]]; then ok "OVMF $(art_find_ovmf)"; else warn "no OVMF firmware found; UEFI-only images will not boot"; fi
+ovmf=${OX_OVMF_CODE:-$(art_find_ovmf)}
+art_firmware_args=()
+if [[ -z "$ovmf" ]]; then
+  warn "no OVMF firmware found; trying legacy BIOS boot (UEFI-only images will not boot)"
+elif [[ ! -f "$ovmf" ]]; then
+  bad "OX_OVMF_CODE not found: $ovmf"
+elif art_ovmf_firmware_args "$ovmf" '<tempdir>/OVMF_VARS.run.fd' dry-run; then
+  ok "OVMF $ovmf"
+else
+  bad "OVMF firmware preparation failed"
+fi
 if [[ $iso -eq 1 ]]; then
   iso_marker=${OX_ISO_BOOT_MARKER:-}
   iso_timeout=${OX_ISO_BOOT_TIMEOUT:-300}
@@ -203,7 +211,7 @@ if [[ $iso -eq 1 ]]; then
   leg build-iso "sudo scripts/build-iso.sh $IMAGE   # image must already be fresh in rootful storage (build-image + load first)"
   leg verify "hash, size, manifest fields, built_utc fresh (<=2h, not future) for $isodir/install.iso" "git_rev and image_id must match this checkout"
   leg boot-iso "scratch disk in a private temp dir ONLY (host disks never attached); ISO read-only"
-  printf '   %s' "$qemu_bin"; printf ' %s' -m "${OX_QEMU_MEMORY:-4096}" -smp "${OX_QEMU_CPUS:-2}" -machine q35 -bios '<ovmf>' -nic none -display none \
+  printf '   %s' "$qemu_bin"; printf ' %s' -m "${OX_QEMU_MEMORY:-4096}" -smp "${OX_QEMU_CPUS:-2}" -machine q35 "${art_firmware_args[@]}" -nic none -display none \
     -serial 'file:<tempdir>/iso-serial.log' -monitor none -drive 'file=<tempdir>/scratch.qcow2,format=qcow2,if=virtio' \
     -cdrom "$isodir/install.iso" -boot d; echo
   echo "   success = marker /${OX_ISO_BOOT_MARKER:-<unset>}/ in the serial log within ${OX_ISO_BOOT_TIMEOUT:-300}s; the run stops at the marker"
@@ -301,12 +309,12 @@ if [[ $iso -eq 1 ]]; then
   cur_leg=boot-iso
   tmpd=$(mktemp -d "${TMPDIR:-/tmp}/ox-boot-proof.XXXXXX")
   [[ "$(stat -c '%a %u' "$tmpd")" == "700 $(id -u)" ]] || { echo "temp dir $tmpd is not private (0700, owned by you)" >&2; exit 1; }
+  art_ovmf_firmware_args "$ovmf" "$tmpd/OVMF_VARS.run.fd" || exit 1
   qemu-img create -q -f qcow2 "$tmpd/scratch.qcow2" 20G
-  ovmf=${OX_OVMF_CODE:-$(art_find_ovmf)}
   qargs=(-m "${OX_QEMU_MEMORY:-4096}" -smp "${OX_QEMU_CPUS:-2}" -nic none -display none
+    "${art_firmware_args[@]}"
     -serial "file:$tmpd/iso-serial.log" -monitor none
     -drive "file=${tmpd//,/,,}/scratch.qcow2,format=qcow2,if=virtio" -cdrom "$isodir/install.iso" -boot d)
-  [[ -n "$ovmf" ]] && qargs+=(-bios "$ovmf")
   if [[ -w /dev/kvm ]]; then qargs+=(-machine "q35,accel=kvm" -cpu host); else qargs+=(-machine "q35,accel=tcg" -cpu max); fi
   : > "$tmpd/iso-serial.log"
   "$qemu_bin" "${qargs[@]}" &

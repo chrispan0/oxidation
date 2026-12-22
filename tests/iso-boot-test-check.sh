@@ -90,7 +90,7 @@ chmod +x "$tmp/bin/"*
 export PATH="$tmp/bin:$PATH" TMPDIR="$tmp/scratch"
 export OX_QEMU_BIN="$tmp/bin/fake-qemu" OX_XORRISO_BIN="$tmp/bin/fake-xorriso"
 export OX_ISO_LOG="$tmp/logs/serial.log" OX_ISO_POLL=1 FAKE_QEMU_ARGS="$tmp/args"
-unset OX_ISO_TIMEOUT OX_ISO_SUCCESS_REGEX OX_QEMU_MEMORY OX_QEMU_CPUS OX_BOOT_ISO OX_OVMF_CODE
+unset OX_ISO_TIMEOUT OX_ISO_SUCCESS_REGEX OX_QEMU_MEMORY OX_QEMU_CPUS OX_BOOT_ISO OX_OVMF_CODE OX_OVMF_VARS_TEMPLATE
 
 export OX_SSH_PORT=24222
 
@@ -149,8 +149,29 @@ t "missing ISO gives rootful build hint" 1 'scripts/build-iso.sh.*rootful.*sudo'
 : > "$tmp/empty.iso"
 t "empty ISO refused" 1 'empty ISO' -- "$boot" "$tmp/empty.iso"
 
+# shellcheck source=scripts/artifact-lib.sh
+. "$PWD/scripts/artifact-lib.sh"
+mkdir "$tmp/ovmf,fixtures"
+export OX_OVMF_CODE="$tmp/ovmf,fixtures/OVMF_CODE_4M.fd"
+vars_template="$tmp/ovmf,fixtures/OVMF_VARS_4M.fd"
+vars_copy="$tmp/ovmf,fixtures/OVMF_VARS.run.fd"
+printf 'fake CODE\n' > "$OX_OVMF_CODE"
+t "split CODE without VARS fails closed" 1 'split OVMF CODE.*requires an OVMF VARS template' -- "$boot" --dry-run
+printf 'fake VARS\n' > "$vars_template"
+t "missing explicit VARS override fails closed" 1 'OX_OVMF_VARS_TEMPLATE is not a readable file' -- \
+  env OX_OVMF_VARS_TEMPLATE="$tmp/missing.fd" "$boot" --dry-run
+t "helper copies the VARS template" 0 '' -- art_ovmf_firmware_args "$OX_OVMF_CODE" "$vars_copy"
+chk "VARS copy matches the template" cmp -s "$vars_template" "$vars_copy"
+chk "VARS copy has mode 0600" test "$(stat -c %a "$vars_copy")" = 600
+chk "pflash VARS path escapes commas" test "${art_firmware_args[3]}" = "if=pflash,format=raw,file=${vars_copy//,/,,}"
+printf 'guest write\n' > "$vars_copy"
+chk "writing to the copy leaves the template intact" grep -Fxq 'fake VARS' "$vars_template"
+
 before=$(find "$tmp" ! -path "$tmp/out" | sort)
 t "default check dry-run plans readonly CD-ROM" 0 'QEMU command:.*media=cdrom.*readonly=on' -- "$boot" --dry-run
+chk "dry-run prints readonly CODE and writable scratch VARS pflash" grep -Fq -- \
+  "$(printf -- '-drive %q -drive %q' "if=pflash,format=raw,readonly=on,file=${OX_OVMF_CODE//,/,,}" \
+    'if=pflash,format=raw,file=<scratch>/OVMF_VARS.run.fd')" "$tmp/out"
 chk "dry-run plans CD-ROM boot" grep -q -- '-boot order=d' "$tmp/out"
 chk "dry-run plans virtio scratch target" grep -Eq -- '<scratch.*target\.qcow2.*if=virtio' "$tmp/out"
 t "structural dry-run prints xorriso checks" 0 'El Torito command:.*-report_el_torito plain' -- "$boot" --structural --dry-run
@@ -204,6 +225,8 @@ chk_not "refusals and structural runs never start QEMU" test -e "$FAKE_QEMU_ARGS
 
 t "fake QEMU passes on case-insensitive serial marker" 0 'boot check passed: serial success marker' -- "$boot" --verify-manifest --timeout 10 --screendump "$shot"
 chk "QEMU uses readonly CD-ROM with an escaped comma" grep -Fxq -- "file=${iso//,/,,},format=raw,media=cdrom,readonly=on" "$FAKE_QEMU_ARGS"
+chk "QEMU uses readonly CODE with an escaped comma" grep -Fxq -- "if=pflash,format=raw,readonly=on,file=${OX_OVMF_CODE//,/,,}" "$FAKE_QEMU_ARGS"
+chk "QEMU uses scratch VARS" grep -Eq '^if=pflash,format=raw,file=.*/scratch/iso-boot-test\.[^/]+/OVMF_VARS\.run\.fd$' "$FAKE_QEMU_ARGS"
 chk "QEMU uses a disposable virtio target" grep -Eq '^file=.*scratch/iso-boot-test\.[^/]+/target\.qcow2,format=qcow2,if=virtio$' "$FAKE_QEMU_ARGS"
 boots_from_cdrom() { grep -Fx -A1 -- '-boot' "$FAKE_QEMU_ARGS" | grep -Fxq order=d; }
 chk "QEMU boots CD-ROM first" boots_from_cdrom
@@ -222,6 +245,7 @@ chk_not "failed capture creates no screenshot" test -e "$shot"
 t "--keep-target keeps a sized scratch disk" 0 'Kept scratch target: .*target.qcow2' -- "$boot" --timeout 10 --target-size-gb 5 --keep-target
 target=$(sed -n 's/^Kept scratch target: //p' "$tmp/out")
 chk "kept target exists and has the requested size in fake qemu-img" grep -Fxq 'scratch volume of size 5G' "$target"
+chk_not "kept target does not retain scratch VARS" test -e "${target%/*}/OVMF_VARS.run.fd"
 
 echo "iso-boot-test-check: $pass pass, $fail fail"
 [[ "$fail" -eq 0 ]]

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Shared helpers, sourced by boot-test.sh, build-iso.sh, build-qcow2.sh and
 # boot-proof.sh. Not meant to be run directly. Callers set their own shell
-# options; nothing here changes global state.
+# options; sourcing this file only defines functions.
 
 # art_field FILE KEY: last value of KEY= in a manifest, empty if absent.
 art_field() { sed -n "s/^$2=//p" "$1" | tail -n 1; }
@@ -49,6 +49,50 @@ art_find_ovmf() {
            /usr/share/qemu-kvm/edk2-x86_64-code.fd; do
     if [[ -f "$f" ]]; then echo "$f"; return 0; fi
   done
+}
+
+# art_ovmf_firmware_args CODE VARS_COPY [dry-run]
+# Populate art_firmware_args. The caller owns the private scratch directory
+# containing VARS_COPY and can reuse the populated array across QEMU launches.
+# shellcheck disable=SC2034 # The calling script consumes art_firmware_args.
+art_ovmf_firmware_args() {
+  local code=$1 vars_copy=$2 name=${1##*/} template=""
+  art_firmware_args=()
+  [[ -n "$code" ]] || return 0
+
+  if [[ ${OX_OVMF_VARS_TEMPLATE+x} ]]; then
+    template=$OX_OVMF_VARS_TEMPLATE
+    if [[ ! -f "$template" || ! -r "$template" ]]; then
+      echo "ERROR: OX_OVMF_VARS_TEMPLATE is not a readable file: '$template'" >&2
+      return 1
+    fi
+  elif [[ "$name" == OVMF_CODE*.fd ]]; then
+    template="${code%"$name"}OVMF_VARS${name#OVMF_CODE}"
+  fi
+
+  if [[ -n "$template" && ( -e "$template" || -L "$template" ) ]]; then
+    if [[ ! -f "$template" || ! -r "$template" ]]; then
+      echo "ERROR: OVMF VARS template is not a readable file: $template" >&2
+      return 1
+    fi
+    if [[ ${3:-} != dry-run ]]; then
+      if [[ -e "$vars_copy" || -L "$vars_copy" ]] ||
+         ! (umask 077; set -o noclobber; cat -- "$template" > "$vars_copy") ||
+         ! chmod 0600 -- "$vars_copy"; then
+        echo "ERROR: could not create private OVMF VARS copy: $vars_copy" >&2
+        return 1
+      fi
+    fi
+    art_firmware_args=(
+      -drive "if=pflash,format=raw,readonly=on,file=${code//,/,,}"
+      -drive "if=pflash,format=raw,file=${vars_copy//,/,,}"
+    )
+  elif [[ "$name" == *_4M.* || "$name" == *_4M ]]; then
+    echo "ERROR: split OVMF CODE $code requires an OVMF VARS template (expected ${template:-a matching VARS file}; set OX_OVMF_VARS_TEMPLATE)" >&2
+    return 1
+  else
+    art_firmware_args=(-bios "$code")
+  fi
 }
 
 # art_verify DIR ARTIFACT MAX_AGE_HOURS [EXPECT_FINGERPRINT]
