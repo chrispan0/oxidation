@@ -16,18 +16,105 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROBE_OUTPUT: u64 = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST_LINE: usize = 2048;
+/// Concurrent connection cap. Each connection is a thread and a /metrics
+/// scrape spawns subprocesses, so an unbounded accept loop is a resource
+/// exhaustion path. Excess connections are closed and counted.
+const MAX_CONNECTIONS: usize = 64;
+/// Upper bound for OX_AGENT_REBOOT_CHECK_SECS (one day). A larger interval is
+/// indistinguishable from "never" and is almost certainly a typo; 0 disables.
+const MAX_REBOOT_CHECK_SECS: u64 = 86_400;
 
+// Self-observability state. Label sets are fixed arrays, so cardinality is
+// bounded by construction (7 routes, 4 probes).
+const ROUTE_LABELS: [&str; 7] = [
+    "healthz",
+    "readyz",
+    "metrics",
+    "version",
+    "not_found",
+    "method_not_allowed",
+    "bad_request",
+];
+const PROBE_LABELS: [&str; 4] = ["systemctl", "df", "bootc", "update_config"];
+static REQUESTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static PROBE_FAILURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+static REJECTED_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+static ACCEPT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static CONNECTION_ERRORS: AtomicU64 = AtomicU64::new(0);
+static START: OnceLock<(Instant, Option<u64>)> = OnceLock::new();
+
+/// Record process start once. Called first in main so every mode (including
+/// --once) reports the same start-time series.
+fn init_start() {
+    START.get_or_init(|| {
+        (
+            Instant::now(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|elapsed| elapsed.as_secs()),
+        )
+    });
+}
+
+/// Usable CPUs. This is available_parallelism: it honours CPU affinity and
+/// cgroup CPU quotas, so inside a limited cgroup it is smaller than the host
+/// core count that the host-wide load average is measured against.
+fn cpu_count() -> Option<usize> {
+    std::thread::available_parallelism().ok().map(Into::into)
+}
+
+fn probe_failed(label: &str) {
+    if let Some(index) = PROBE_LABELS.iter().position(|known| *known == label) {
+        PROBE_FAILURES[index].fetch_add(1, Relaxed);
+    }
+}
+
+/// RAII slot in the connection cap; released on drop, including panics.
+struct ConnSlot<'a>(&'a AtomicUsize);
+
+impl<'a> ConnSlot<'a> {
+    fn try_acquire(active: &'a AtomicUsize, max: usize) -> Option<Self> {
+        if active.fetch_add(1, Relaxed) >= max {
+            active.fetch_sub(1, Relaxed);
+            return None;
+        }
+        Some(Self(active))
+    }
+}
+
+impl Drop for ConnSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Read a /proc or /sys file. A missing or unreadable file is `None`, never
+/// an empty string, so callers cannot turn a failed read into a fake value.
+fn read_opt(p: &str) -> Option<String> {
+    std::fs::read_to_string(p).ok()
+}
 fn read(p: &str) -> String {
-    std::fs::read_to_string(p).unwrap_or_default()
+    read_opt(p).unwrap_or_default()
 }
 fn cmd(program: &str, args: &[&str]) -> Option<String> {
+    let output = run_probe(program, args);
+    if output.is_none() {
+        probe_failed(program);
+    }
+    output
+}
+fn run_probe(program: &str, args: &[&str]) -> Option<String> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut child = Command::new(program)
         .args(args)
@@ -154,9 +241,10 @@ fn reboot_decision() -> Decision {
     let config = match Config::load(&update_config_path()) {
         Ok(config) => config,
         Err(err) => {
+            probe_failed("update_config");
             return Decision::Defer {
                 reason: format!("update config invalid ({err}); failing closed"),
-            }
+            };
         }
     };
     evaluate(
@@ -173,11 +261,8 @@ fn reboot_decision() -> Decision {
 }
 
 fn metrics() -> String {
-    let up: f64 = read("/proc/uptime")
-        .split_whitespace()
-        .next()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0.0);
+    let started = Instant::now();
+    let up: Option<f64> = read_opt("/proc/uptime").and_then(|text| uptime_seconds(&text));
     let load = loadavg(&read("/proc/loadavg"));
     let selinux = if read("/sys/fs/selinux/enforce").trim() == "1" {
         1
@@ -193,37 +278,41 @@ fn metrics() -> String {
         }
         _ => f64::NAN,
     };
-    let df = cmd("df", &["-P", "/", "/var", "/boot"]).unwrap_or_default();
+    // df exits non-zero if any operand is missing, which would turn the root
+    // metric into NaN on hosts without /boot, so only ask for what exists.
+    let mut df_args = vec!["-P", "/", "/var"];
+    if std::path::Path::new("/boot").exists() {
+        df_args.push("/boot");
+    }
+    let df = cmd("df", &df_args).unwrap_or_default();
     let disk_used = disk_used_percent(&df, "/").unwrap_or(f64::NAN);
     let failed = failed_units().map_or_else(|| "NaN".to_owned(), |count| count.to_string());
     let mut output = String::new();
-    gauge(
+    // An unreadable source is NaN, not 0: a fake zero would read as a real
+    // measurement (and make memory/load alerts and dashboards lie).
+    gauge_or_nan(
         &mut output,
         "oxidation_uptime_seconds",
-        "Seconds since system boot.",
-        "",
+        "Seconds since system boot; NaN if /proc/uptime is unreadable.",
         up,
     );
-    gauge(
+    gauge_or_nan(
         &mut output,
         "oxidation_load1",
-        "One-minute system load average.",
-        "",
-        load.one.unwrap_or(0.0),
+        "One-minute system load average; NaN if /proc/loadavg is unreadable.",
+        load.one,
     );
-    gauge(
+    gauge_or_nan(
         &mut output,
         "oxidation_memory_total_bytes",
-        "Total physical memory in bytes.",
-        "",
-        total.unwrap_or(0),
+        "Total physical memory in bytes; NaN if unreadable.",
+        total,
     );
-    gauge(
+    gauge_or_nan(
         &mut output,
         "oxidation_memory_available_bytes",
-        "Memory available without swapping in bytes.",
-        "",
-        available.unwrap_or(0),
+        "Memory available without swapping in bytes; NaN if unreadable.",
+        available,
     );
     gauge(
         &mut output,
@@ -280,7 +369,128 @@ fn metrics() -> String {
         disk_used_percent(&df, "/boot"),
     );
     proc_gauges(&mut output, &load, &memory);
+    gauge_or_nan(
+        &mut output,
+        "oxidation_cpu_count",
+        "Usable CPUs (available_parallelism: honours affinity and cgroup quota, so it can be below the host core count); NaN if unavailable.",
+        cpu_count(),
+    );
+    self_metrics(&mut output, started.elapsed().as_secs_f64());
     output
+}
+
+fn uptime_seconds(text: &str) -> Option<f64> {
+    text.split_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// Agent self-metrics. Every value is read from live state mutated on the
+/// real request/probe/accept paths; nothing is precomputed or constant.
+fn self_metrics(output: &mut String, scrape_seconds: f64) {
+    if let Some((_, Some(start))) = START.get() {
+        gauge(
+            output,
+            "oxidation_agent_process_start_time_seconds",
+            "Unix time the agent process started; changes indicate restarts.",
+            "",
+            start,
+        );
+    }
+    gauge(
+        output,
+        "oxidation_agent_scrape_duration_seconds",
+        "Seconds spent collecting this scrape's host metrics, including subprocess probes.",
+        "",
+        scrape_seconds,
+    );
+    counter_family(
+        output,
+        "oxidation_agent_http_requests_total",
+        "HTTP requests handled, by route (fixed set; unknown paths share not_found).",
+        "route",
+        &ROUTE_LABELS,
+        &REQUESTS,
+    );
+    counter_family(
+        output,
+        "oxidation_agent_probe_failures_total",
+        "Failed host probes (spawn error, timeout, non-zero exit, oversize output, or invalid update config), by probe.",
+        "probe",
+        &PROBE_LABELS,
+        &PROBE_FAILURES,
+    );
+    gauge(
+        output,
+        "oxidation_agent_connections_active",
+        "Connections currently being served.",
+        "",
+        ACTIVE_CONNECTIONS.load(Relaxed),
+    );
+    gauge(
+        output,
+        "oxidation_agent_connections_max",
+        "Configured concurrent connection cap.",
+        "",
+        MAX_CONNECTIONS,
+    );
+    for (name, help, counter) in [
+        (
+            "oxidation_agent_connections_rejected_total",
+            "Connections closed unserved because the connection cap was reached.",
+            &REJECTED_CONNECTIONS,
+        ),
+        (
+            "oxidation_agent_accept_errors_total",
+            "Errors returned by accept() on the listener.",
+            &ACCEPT_ERRORS,
+        ),
+        (
+            "oxidation_agent_connection_errors_total",
+            "Connections that ended in an I/O error or request timeout.",
+            &CONNECTION_ERRORS,
+        ),
+    ] {
+        writeln!(
+            output,
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name} {}",
+            counter.load(Relaxed)
+        )
+        .expect("writing to a String cannot fail");
+    }
+}
+
+fn counter_family(
+    output: &mut String,
+    name: &str,
+    help: &str,
+    key: &str,
+    labels: &[&str],
+    values: &[AtomicU64],
+) {
+    writeln!(output, "# HELP {name} {help}\n# TYPE {name} counter")
+        .expect("writing to a String cannot fail");
+    for (value_label, counter) in labels.iter().zip(values) {
+        writeln!(
+            output,
+            "{name}{} {}",
+            label(key, value_label),
+            counter.load(Relaxed)
+        )
+        .expect("writing to a String cannot fail");
+    }
+}
+
+fn gauge_or_nan(
+    output: &mut String,
+    name: &str,
+    help: &str,
+    value: Option<impl std::fmt::Display>,
+) {
+    let value = value.map_or_else(|| "NaN".to_owned(), |value| value.to_string());
+    gauge(output, name, help, "", value);
 }
 
 fn proc_gauges(output: &mut String, load: &LoadAvg, memory: &str) {
@@ -366,7 +576,9 @@ fn json_string(value: &str) -> String {
 }
 
 fn health() -> String {
-    let failed = failed_units().unwrap_or(0);
+    // null (not 0) when systemd cannot be queried, so liveness JSON never
+    // claims a clean unit state it did not observe.
+    let failed = failed_json(failed_units());
     let bootc = cmd("bootc", &["status", "--json"])
         .filter(|output| !output.is_empty())
         .unwrap_or_else(|| "null".into());
@@ -376,6 +588,10 @@ fn health() -> String {
         read("/sys/fs/selinux/enforce").trim() == "1",
         reboot_decision().token(),
     )
+}
+
+fn failed_json(failed: Option<usize>) -> String {
+    failed.map_or_else(|| "null".to_owned(), |count| count.to_string())
 }
 
 fn readiness(failed: Option<usize>) -> (&'static str, String) {
@@ -401,6 +617,20 @@ enum Route {
     NotFound,
     MethodNotAllowed,
     BadRequest,
+}
+
+impl Route {
+    fn label(&self) -> &'static str {
+        match self {
+            Route::Health => "healthz",
+            Route::Ready => "readyz",
+            Route::Metrics => "metrics",
+            Route::Version => "version",
+            Route::NotFound => "not_found",
+            Route::MethodNotAllowed => "method_not_allowed",
+            Route::BadRequest => "bad_request",
+        }
+    }
 }
 
 fn route(line: &str) -> (Route, bool) {
@@ -455,6 +685,12 @@ fn serve(mut stream: TcpStream) -> io::Result<()> {
         .as_deref()
         .map(route)
         .unwrap_or((Route::BadRequest, false));
+    if let Some(index) = ROUTE_LABELS
+        .iter()
+        .position(|known| *known == route.label())
+    {
+        REQUESTS[index].fetch_add(1, Relaxed);
+    }
     respond(stream, route, head)
 }
 
@@ -520,6 +756,7 @@ fn parse_flags<T: AsRef<OsStr>>(args: impl IntoIterator<Item = T>) -> Result<Mod
 }
 
 fn main() {
+    init_start();
     match parse_flags(std::env::args_os().skip(1)) {
         Ok(Mode::Serve) => {}
         Ok(Mode::Help) => {
@@ -556,25 +793,72 @@ fn main() {
             std::process::exit(2);
         }
     }
-    let addr = std::env::var("OX_AGENT_ADDR").unwrap_or_else(|_| "127.0.0.1:9109".into());
-    let listener = TcpListener::bind(&addr).expect("bind agent");
-    spawn_reboot_reporter();
-    eprintln!("oxidation-agent listening on {addr} (/healthz /readyz /metrics /version)");
-    for stream in listener.incoming().flatten() {
-        std::thread::spawn(move || {
-            let _ = serve(stream);
+    // Non-UTF-8 values are kept (lossily) so they fail loudly instead of
+    // silently falling back to the default.
+    let env_lossy = |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+    let addr = env_lossy("OX_AGENT_ADDR").unwrap_or_else(|| "127.0.0.1:9109".into());
+    let listener = TcpListener::bind(&addr).unwrap_or_else(|err| {
+        eprintln!("oxidation-agent: cannot bind {addr}: {err}");
+        std::process::exit(1);
+    });
+    // The surface is unauthenticated: say so loudly if it is not loopback-only.
+    if listener
+        .local_addr()
+        .is_ok_and(|bound| !bound.ip().is_loopback())
+    {
+        eprintln!(
+            "oxidation-agent: WARNING {addr} is not loopback; /healthz and /metrics are unauthenticated"
+        );
+    }
+    let reboot_secs = reboot_check_secs(env_lossy("OX_AGENT_REBOOT_CHECK_SECS").as_deref())
+        .unwrap_or_else(|err| {
+            eprintln!("oxidation-agent: {err}");
+            std::process::exit(2);
         });
+    spawn_reboot_reporter(reboot_secs);
+    eprintln!("oxidation-agent listening on {addr} (/healthz /readyz /metrics /version)");
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else {
+            ACCEPT_ERRORS.fetch_add(1, Relaxed);
+            continue;
+        };
+        let Some(slot) = ConnSlot::try_acquire(&ACTIVE_CONNECTIONS, MAX_CONNECTIONS) else {
+            REJECTED_CONNECTIONS.fetch_add(1, Relaxed);
+            continue;
+        };
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            if serve(stream).is_err() {
+                CONNECTION_ERRORS.fetch_add(1, Relaxed);
+            }
+        });
+        if spawned.is_err() {
+            // The closure (and its slot) was dropped with the failed spawn.
+            REJECTED_CONNECTIONS.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// OX_AGENT_REBOOT_CHECK_SECS: unset means 60; 0 disables; 1..=86400 is the
+/// interval. Anything else (non-integer, negative, over a day) is a hard
+/// config error rather than a silent fallback to the default.
+fn reboot_check_secs(value: Option<&str>) -> Result<u64, String> {
+    let Some(value) = value else { return Ok(60) };
+    match value.trim().parse::<u64>() {
+        Ok(secs) if secs <= MAX_REBOOT_CHECK_SECS => Ok(secs),
+        Ok(_) => Err(format!(
+            "OX_AGENT_REBOOT_CHECK_SECS={value:?} exceeds the maximum of {MAX_REBOOT_CHECK_SECS} seconds"
+        )),
+        Err(_) => Err(format!(
+            "OX_AGENT_REBOOT_CHECK_SECS={value:?} is not a non-negative integer"
+        )),
     }
 }
 
 /// Periodically evaluate the staged-reboot policy and log decision
 /// *changes* to the journal. Reporting only, never actuation.
 /// OX_AGENT_REBOOT_CHECK_SECS overrides the 60s interval; 0 disables.
-fn spawn_reboot_reporter() {
-    let secs: u64 = std::env::var("OX_AGENT_REBOOT_CHECK_SECS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(60);
+fn spawn_reboot_reporter(secs: u64) {
     if secs == 0 {
         return;
     }
@@ -833,5 +1117,188 @@ mod tests {
         assert_eq!(parse_flags(["--version"]), Ok(Mode::Version));
         assert_eq!(parse_flags(["--help", "--bogus"]), Err("--bogus"));
         assert_eq!(parse_flags(["unexpected"]), Err("unexpected"));
+    }
+
+    fn quoted_or_bare_names(text: &str, require_quote: bool) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for (index, _) in text.match_indices("oxidation_") {
+            let prev = text[..index].chars().next_back();
+            let ok = if require_quote {
+                prev == Some('"')
+            } else {
+                !prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
+            };
+            if ok {
+                names.insert(
+                    text[index..]
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect(),
+                );
+            }
+        }
+        names
+    }
+
+    fn emitted_names() -> std::collections::BTreeSet<String> {
+        let source = include_str!("main.rs");
+        let production = source.split_once("#[cfg(test)]").unwrap().0;
+        quoted_or_bare_names(production, true)
+    }
+
+    // These two files are read from the monorepo's observability/ directory at
+    // compile time, so the tests only build inside the full Oxidation checkout.
+    // Packaging this crate standalone (e.g. cargo package/publish) needs these
+    // include_str! paths vendored or the two tests below gated out.
+    const RULES: &str = include_str!("../../../observability/prometheus/oxidation-agent.rules.yml");
+    const DASHBOARD: &str = include_str!("../../../observability/grafana/oxidation-agent.json");
+
+    #[test]
+    fn alerts_and_dashboard_reference_only_emitted_metrics() {
+        let emitted = emitted_names();
+        assert!(emitted.contains("oxidation_load1"));
+        for (file, text) in [("rules", RULES), ("dashboard", DASHBOARD)] {
+            for name in quoted_or_bare_names(text, false) {
+                assert!(
+                    emitted.contains(&name),
+                    "{file} references unknown metric {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_emitted_metric_is_alerted_or_charted_unless_listed() {
+        // Deliberately unalerted: build_info is an identity series, and
+        // memory_used_percent duplicates the available/total ratio alerts use.
+        let exempt = [
+            "oxidation_agent_build_info",
+            "oxidation_memory_used_percent",
+        ];
+        let referenced: String = [RULES, DASHBOARD].concat();
+        for name in emitted_names() {
+            assert!(
+                exempt.contains(&name.as_str()) || referenced.contains(&name),
+                "{name} is emitted but neither alerted nor charted"
+            );
+        }
+    }
+
+    #[test]
+    fn connection_cap_is_enforced_and_released() {
+        let active = AtomicUsize::new(0);
+        let first = ConnSlot::try_acquire(&active, 2).unwrap();
+        let second = ConnSlot::try_acquire(&active, 2).unwrap();
+        assert!(ConnSlot::try_acquire(&active, 2).is_none());
+        assert_eq!(
+            active.load(Relaxed),
+            2,
+            "a rejected acquire must not leak a slot"
+        );
+        drop(first);
+        assert!(ConnSlot::try_acquire(&active, 2).is_some());
+        drop(second);
+        assert_eq!(active.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn route_labels_are_a_bounded_unique_set() {
+        let routes = [
+            Route::Health,
+            Route::Ready,
+            Route::Metrics,
+            Route::Version,
+            Route::NotFound,
+            Route::MethodNotAllowed,
+            Route::BadRequest,
+        ];
+        let labels: std::collections::BTreeSet<_> = routes.iter().map(Route::label).collect();
+        assert_eq!(labels.len(), ROUTE_LABELS.len());
+        assert!(labels.iter().all(|label| ROUTE_LABELS.contains(label)));
+    }
+
+    #[test]
+    fn probe_failures_count_real_failures_with_bounded_labels() {
+        let before = PROBE_FAILURES[0].load(Relaxed);
+        // Missing binary and non-zero exit both fail the probe.
+        assert_eq!(cmd("systemctl", &["--oxidation-no-such-flag"]), None);
+        assert!(PROBE_FAILURES[0].load(Relaxed) > before);
+
+        probe_failed("not-a-known-probe");
+        let mut output = String::new();
+        self_metrics(&mut output, 0.5);
+        assert_eq!(
+            output
+                .matches("oxidation_agent_probe_failures_total{probe=")
+                .count(),
+            4
+        );
+        assert_eq!(
+            output
+                .matches("oxidation_agent_http_requests_total{route=")
+                .count(),
+            7
+        );
+        assert!(output.contains("# TYPE oxidation_agent_probe_failures_total counter"));
+        assert!(output.contains("# TYPE oxidation_agent_connections_rejected_total counter"));
+        assert!(output.contains("oxidation_agent_scrape_duration_seconds 0.5\n"));
+        assert!(output.contains("oxidation_agent_connections_max 64\n"));
+    }
+
+    #[test]
+    fn unreadable_sources_are_nan_not_zero() {
+        let mut output = String::new();
+        gauge_or_nan(&mut output, "m", "h", None::<u64>);
+        assert!(output.ends_with("m NaN\n"));
+        assert_eq!(uptime_seconds("123.5 99.0"), Some(123.5));
+        assert_eq!(uptime_seconds(""), None);
+        assert_eq!(uptime_seconds("-1 0"), None);
+        assert_eq!(uptime_seconds("inf 0"), None);
+        assert_eq!(failed_json(None), "null");
+        assert_eq!(failed_json(Some(0)), "0");
+    }
+
+    #[test]
+    fn reboot_check_interval_is_validated() {
+        assert_eq!(reboot_check_secs(None), Ok(60));
+        assert_eq!(reboot_check_secs(Some("0")), Ok(0));
+        assert_eq!(reboot_check_secs(Some(" 30 ")), Ok(30));
+        assert!(reboot_check_secs(Some("soon")).is_err());
+        assert!(reboot_check_secs(Some("-5")).is_err());
+        assert!(reboot_check_secs(Some("")).is_err());
+        assert_eq!(reboot_check_secs(Some("86400")), Ok(86_400));
+        for over in ["86401", "18446744073709551615"] {
+            let err = reboot_check_secs(Some(over)).unwrap_err();
+            assert!(err.contains("exceeds the maximum of 86400"), "{err}");
+        }
+        // Overflows u64: rejected as not an integer, never wrapped.
+        assert!(reboot_check_secs(Some("18446744073709551616")).is_err());
+    }
+
+    #[test]
+    fn start_time_is_reported_once_initialised() {
+        init_start();
+        let mut output = String::new();
+        self_metrics(&mut output, 0.0);
+        let line = output
+            .lines()
+            .find(|l| l.starts_with("oxidation_agent_process_start_time_seconds "))
+            .expect("start time series present");
+        let secs: u64 = line.rsplit_once(' ').unwrap().1.parse().unwrap();
+        assert!(secs > 1_600_000_000);
+    }
+
+    #[test]
+    fn cpu_count_is_a_positive_number_or_nan_never_zero() {
+        let mut output = String::new();
+        gauge_or_nan(&mut output, "oxidation_cpu_count", "h", cpu_count());
+        let value = output.lines().last().unwrap().rsplit_once(' ').unwrap().1;
+        assert!(
+            value == "NaN" || value.parse::<usize>().is_ok_and(|n| n >= 1),
+            "{value}"
+        );
+        let mut output = String::new();
+        gauge_or_nan(&mut output, "oxidation_cpu_count", "h", None::<usize>);
+        assert!(output.ends_with("oxidation_cpu_count NaN\n"));
     }
 }
