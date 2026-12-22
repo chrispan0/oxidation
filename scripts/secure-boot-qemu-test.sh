@@ -28,6 +28,9 @@ prog="$(basename "$0")"
 mode=""                 # disk | esp | uki | shim
 disk="" esp_dir="" uki="" shim="" grub=""
 disk_format=""
+disk_writable=0
+sb_note=""              # why a success would NOT prove Secure Boot enforcement
+declare -A seen=()
 run=0
 secure_boot=1
 allow_non_secboot_code=0
@@ -56,11 +59,16 @@ material is accepted.
 
 Inputs (exactly one):
   --disk IMG            Disk image (qcow2 by extension, else raw;
-                        override with --disk-format qcow2|raw)
+                        override with --disk-format qcow2|raw). Attached
+                        with snapshot=on: guest writes are discarded and
+                        IMG is not modified unless --disk-writable.
   --esp-dir DIR         ESP directory, exposed read-only via vvfat.
                         Needs EFI/BOOT/BOOTX64.EFI (fallback) or a
                         shimx64.efi; fallback name is what firmware
                         auto-boots without an NVRAM entry.
+  --disk-writable       With --disk only: attach IMG writable (guest
+                        writes persist in IMG). Opt-in; prints a loud
+                        warning. Use on a copy, never an image you need.
   --uki FILE.efi        Unified Kernel Image; copied (renamed only,
                         signature unchanged) to EFI/BOOT/BOOTX64.EFI
                         in a temporary ESP.
@@ -104,6 +112,8 @@ Run control:
                         OX_SB_FAILURE_REGEX).
   -h, --help            This help.
 
+Every option may be given at most once; --run and --dry-run conflict.
+
 Refused always: --sign/--key/--cert/--mok* flags and any input ending
 .key/.pem/.p12/.pfx/.der. Enrollment and signing are separate,
 deliberate steps (docs/secure-boot.md), never this script.
@@ -131,7 +141,10 @@ set_mode() {
     mode="$1"
 }
 
+once() { [ -z "${seen[$1]:-}" ] || die_guard "duplicate option: $1"; seen[$1]=1; }
+
 while [ $# -gt 0 ]; do
+    case "$1" in --*) once "$1" ;; esac
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --run) run=1; shift ;;
@@ -162,6 +175,7 @@ while [ $# -gt 0 ]; do
             esac
             shift 2 ;;
         --allow-non-secboot-code) allow_non_secboot_code=1; shift ;;
+        --disk-writable) disk_writable=1; shift ;;
         --force-vars-overwrite) force_vars_overwrite=1; shift ;;
         --sign|--sign=*|--key|--key=*|--cert|--cert=*|--mok|--mok=*|--mokutil*|--enroll*)
             die_guard "'$1' is not supported: this script never signs or enrolls keys. See docs/secure-boot.md."
@@ -170,6 +184,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+[ -z "${seen[--run]:-}" ] || [ -z "${seen[--dry-run]:-}" ] || die_guard "--run and --dry-run conflict"
+[ "$disk_writable" -eq 0 ] || [ "$mode" = disk ] || die_guard "--disk-writable is only valid with --disk"
 [ -n "$mode" ] || die_guard "no input given: pass one of --disk, --esp-dir, --uki, --shim (see --help)"
 if [ -n "$grub" ] && [ "$mode" != "shim" ]; then
     die_guard "--grub is only valid together with --shim"
@@ -399,11 +415,13 @@ if [ "$secure_boot" -eq 1 ]; then
             if [ "$run" -eq 1 ] && [ "$allow_non_secboot_code" -eq 0 ]; then
                 die_guard "OVMF CODE '$ovmf_code' does not look like a secboot build (no 'secboot' in the name). It cannot enforce Secure Boot. Pass a secboot CODE image, or --allow-non-secboot-code to downgrade the claim."
             fi
-            warn "OVMF CODE '$ovmf_code' does not look like a secboot build; Secure Boot enforcement is NOT proven by this run."
+            sb_note="OVMF CODE '$ovmf_code' is not a secboot build"
+            warn "$sb_note; Secure Boot enforcement is NOT proven by this run."
             ;;
     esac
 else
-    warn "--secure-boot off: negative control only; this run proves nothing about Secure Boot."
+    sb_note="--secure-boot off (negative control)"
+    warn "$sb_note; this run proves nothing about Secure Boot."
 fi
 
 if [ "$run" -eq 1 ]; then
@@ -411,6 +429,9 @@ if [ "$run" -eq 1 ]; then
     if [ -e "$vars_out" ] && [ "$force_vars_overwrite" -eq 0 ]; then
         die_guard "VARS copy destination already exists: $vars_out (refusing to clobber; delete it or pass --force-vars-overwrite)"
     fi
+    # The template-unchanged check is fail-closed: no checksum tool, no run.
+    command -v sha256sum >/dev/null 2>&1 \
+        || die_missing "sha256sum not found; cannot verify the OVMF VARS template stays unchanged"
     # Note: CODE and VARS pflash sizes legitimately differ on Fedora
     # (e.g. ~1.9 MiB code, 128 KiB vars); do not demand equality.
     vars_bytes="$(stat -c %s "$ovmf_vars_template" 2>/dev/null || stat -f %z "$ovmf_vars_template")"
@@ -462,7 +483,10 @@ else
 fi
 case "$mode" in
     disk)
-        qemu_args+=(-drive "file=$disk,format=$disk_format,if=virtio")
+        disk_drive="file=$disk,format=$disk_format,if=virtio"
+        # snapshot=on keeps guest writes in a temp overlay, not in the image.
+        [ "$disk_writable" -eq 1 ] || disk_drive+=",snapshot=on"
+        qemu_args+=(-drive "$disk_drive")
         ;;
     esp|uki|shim)
         # vvfat read-only over virtio-blk: firmware sees a FAT ESP;
@@ -475,7 +499,14 @@ esac
 print_plan() {
     note "mode: $mode  secure-boot: $([ "$secure_boot" -eq 1 ] && echo on || echo off)  accel: $accel"
     case "$mode" in
-        disk) note "disk: $disk (format=$disk_format)" ;;
+        disk)
+            note "disk: $disk (format=$disk_format)"
+            if [ "$disk_writable" -eq 1 ]; then
+                note "disk mode: WRITABLE (--disk-writable): guest writes PERSIST in $disk"
+            else
+                note "disk mode: snapshot=on: guest writes are discarded; $disk is not modified"
+            fi
+            ;;
         esp) note "esp-dir: $esp_dir (boot entry: ${esp_boot_entry:-unknown})" ;;
         uki) note "uki: $uki -> temporary ESP EFI/BOOT/BOOTX64.EFI (copy/rename only, signature unchanged)" ;;
         shim)
@@ -490,6 +521,7 @@ print_plan() {
     note "qemu stderr log: $stderr_log"
     note "timeout: ${timeout_s}s  success-regex: $success_regex"
     note "failure-regex: $failure_regex"
+    [ -z "$sb_note" ] || note "Secure Boot enforcement NOT proven by this run: $sb_note"
     note "signing/keys/enrollment: none. No Oxidation key exists yet; trust comes only from the VARS copy's db/MOK."
     printf '%s: qemu command:' "$prog"
     local arg
@@ -516,6 +548,9 @@ fi
 
 # ---- --run from here ----
 mkdir -p "$workdir" "$(dirname "$serial_log")" "$(dirname "$vars_out")"
+if [ "$mode" = disk ] && [ "$disk_writable" -eq 1 ]; then
+    warn "--disk-writable: the guest can modify and corrupt '$disk'. Use a disposable copy."
+fi
 
 template_sum_before=""
 if command -v sha256sum >/dev/null 2>&1; then
@@ -524,8 +559,8 @@ fi
 
 # Per-run VARS copy. cp, never a symlink/hardlink: firmware writes must
 # land in the copy only.
-cp "$ovmf_vars_template" "$vars_out"
-chmod u+w "$vars_out"
+(umask 077; cp "$ovmf_vars_template" "$vars_out")
+chmod 600 "$vars_out"
 note "copied VARS template -> $vars_out"
 
 if [ "$mode" = "uki" ] || [ "$mode" = "shim" ]; then
@@ -607,6 +642,7 @@ if [ -s "$stderr_log" ]; then
     tail -n 20 "$stderr_log" | sed 's/^/  | /' || true
 fi
 if [ "$result" -eq 0 ]; then
+    [ -z "$sb_note" ] || note "Secure Boot enforcement NOT proven: $sb_note. The marker only shows the guest booted."
     note "claim limit: marker reached under this firmware/VARS only. Confirm in-guest with: mokutil --sb-state"
 fi
 exit "$result"

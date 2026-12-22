@@ -143,6 +143,36 @@ expect_exit 0 "dry-run ESP plan" "$script" "${base[@]}" --esp-dir "$tmp/esp"
 expect_exit 0 "dry-run shim+grub plan" "$script" "${base[@]}" --shim "$tmp/shimx64.efi" --grub "$tmp/grubx64.efi"
 expect_grep "grubx64.efi" "shim plan places grub beside shim" "$tmp/out.txt"
 
+# --disk is attached snapshot=on unless --disk-writable is given.
+expect_exit 0 "dry-run disk plan (snapshot)" "$script" "${base[@]}" --disk "$tmp/disk.qcow2"
+expect_grep "disk mode: snapshot=on" "dry-run disk plan states discard mode" "$tmp/out.txt"
+expect_grep "format=qcow2,if=virtio,snapshot=on" "dry-run disk drive has snapshot=on" "$tmp/out.txt"
+expect_exit 0 "dry-run --disk-writable plan" "$script" "${base[@]}" --disk "$tmp/disk.qcow2" --disk-writable
+expect_grep "disk mode: WRITABLE.*PERSIST" "dry-run writable plan is loud" "$tmp/out.txt"
+if grep -q "snapshot=on" "$tmp/out.txt"; then bad "writable plan still has snapshot=on"; else ok "writable plan has no snapshot=on"; fi
+expect_exit 2 "--disk-writable without --disk refused" "$script" "${base[@]}" --uki "$tmp/oxidation.efi" --disk-writable
+
+# Duplicate options and run-mode conflicts are refused, not last-wins.
+u=(--uki "$tmp/oxidation.efi")
+expect_exit 2 "duplicate --timeout refused" "$script" "${base[@]}" "${u[@]}" --timeout 30 --timeout 40
+expect_grep "duplicate option: --timeout" "duplicate diagnostic names the option" "$tmp/err.txt"
+expect_exit 2 "duplicate --ovmf-code refused" "$script" "${base[@]}" "${u[@]}" --ovmf-code "$code"
+expect_exit 2 "duplicate --ovmf-vars-template refused" "$script" "${base[@]}" "${u[@]}" --ovmf-vars-template "$vars"
+expect_exit 2 "duplicate --vars-out refused" "$script" "${base[@]}" "${u[@]}" --vars-out "$tmp/a.fd" --vars-out "$tmp/b.fd"
+expect_exit 2 "duplicate --workdir refused" "$script" "${base[@]}" "${u[@]}" --workdir "$tmp/w2"
+expect_exit 2 "duplicate --log refused" "$script" "${base[@]}" "${u[@]}" --log "$tmp/a.log" --log "$tmp/b.log"
+expect_exit 2 "duplicate --secure-boot refused" "$script" "${base[@]}" "${u[@]}" --secure-boot on --secure-boot off
+expect_exit 2 "duplicate --qemu-bin refused" "$script" "${base[@]}" "${u[@]}" --qemu-bin a --qemu-bin b
+expect_exit 2 "duplicate --run refused" "$script" "${base[@]}" "${u[@]}" --run --run
+expect_exit 2 "duplicate --dry-run refused" "$script" "${base[@]}" "${u[@]}" --dry-run --dry-run
+expect_exit 2 "--run then --dry-run conflicts" "$script" "${base[@]}" "${u[@]}" --run --dry-run
+expect_exit 2 "--dry-run then --run conflicts" "$script" "${base[@]}" "${u[@]}" --dry-run --run
+expect_grep "conflict" "run/dry-run conflict diagnostic" "$tmp/err.txt"
+
+# Secure Boot off: the plan says enforcement is not proven.
+expect_exit 0 "dry-run --secure-boot off" "$script" "${base[@]}" "${u[@]}" --secure-boot off
+expect_grep "Secure Boot enforcement NOT proven.*secure-boot off" "off plan says enforcement not proven" "$tmp/out.txt"
+
 # Missing inputs: dry-run warns + exits 0 (CI placeholders), run fails.
 expect_exit 0 "dry-run missing UKI warns, exits 0" "$script" "${base[@]}" --uki "$tmp/nope.efi"
 expect_grep "not found" "missing input warning printed" "$tmp/err.txt"
@@ -170,6 +200,8 @@ FAKE_QEMU_MARKER="oxidation login:" FAKE_QEMU_SLEEP=30 FAKE_QEMU_ARGV="$tmp/argv
     --qemu-bin "$tmp/fake-qemu" --uki "$tmp/oxidation.efi" --timeout 20 --run
 expect_grep "success marker" "success reported" "$tmp/out.txt"
 expect_grep "mokutil --sb-state" "claim limit printed on success" "$tmp/out.txt"
+if grep -q "enforcement NOT proven" "$tmp/out.txt"; then bad "secboot run wrongly flagged NOT proven"; else ok "secboot run has no downgrade note"; fi
+if [ "$(stat -c %a "$tmp/work/OVMF_VARS.run.fd")" = 600 ]; then ok "per-run VARS copy is mode 0600"; else bad "per-run VARS copy not 0600"; fi
 if [ -f "$tmp/work/OVMF_VARS.run.fd" ]; then ok "per-run VARS copy created"; else bad "per-run VARS copy missing"; fi
 if cmp -s "$vars" "$tmp/work/OVMF_VARS.run.fd"; then ok "VARS copy matches template"; else bad "VARS copy differs from template"; fi
 expect_grep "fat:ro:" "fake QEMU got vvfat ESP drive" "$tmp/argv.txt"
@@ -203,6 +235,39 @@ FAKE_QEMU_MARKER="$(printf 'login:\nAccess Denied')" FAKE_QEMU_SLEEP=0 \
     expect_exit 1 "failure marker beats success marker on early exit" \
     "$script" "${base[@]}" --qemu-bin "$tmp/fake-qemu" \
     --shim "$tmp/shimx64.efi" --timeout 20 --run
+
+# --disk in --run: snapshot=on by default, writable only on request.
+rm -rf "$tmp/work"
+FAKE_QEMU_MARKER="login:" FAKE_QEMU_SLEEP=30 FAKE_QEMU_ARGV="$tmp/argv-disk.txt" \
+    expect_exit 0 "run --disk success" "$script" "${base[@]}" \
+    --qemu-bin "$tmp/fake-qemu" --disk "$tmp/disk.qcow2" --timeout 20 --run
+expect_grep "snapshot=on" "fake QEMU got snapshot=on for --disk" "$tmp/argv-disk.txt"
+rm -rf "$tmp/work"
+FAKE_QEMU_MARKER="login:" FAKE_QEMU_SLEEP=30 FAKE_QEMU_ARGV="$tmp/argv-disk.txt" \
+    expect_exit 0 "run --disk-writable success" "$script" "${base[@]}" \
+    --qemu-bin "$tmp/fake-qemu" --disk "$tmp/disk.qcow2" --disk-writable --timeout 20 --run
+expect_grep "disk-writable" "writable run warns loudly" "$tmp/err.txt"
+if grep -q "snapshot=on" "$tmp/argv-disk.txt"; then bad "writable run still snapshot=on"; else ok "writable run drops snapshot=on"; fi
+
+# Success under --secure-boot off / non-secboot CODE must say SB is NOT proven.
+rm -rf "$tmp/work"
+FAKE_QEMU_MARKER="login:" FAKE_QEMU_SLEEP=30 expect_exit 0 "run --secure-boot off success" \
+    "$script" "${base[@]}" --qemu-bin "$tmp/fake-qemu" "${u[@]}" --secure-boot off --timeout 20 --run
+expect_grep "Secure Boot enforcement NOT proven: --secure-boot off" "off success says not proven" "$tmp/out.txt"
+rm -rf "$tmp/work"
+FAKE_QEMU_MARKER="login:" FAKE_QEMU_SLEEP=30 expect_exit 0 "run allow-non-secboot-code success" \
+    "$script" --ovmf-code "$tmp/fw/OVMF_CODE.fd" --ovmf-vars-template "$vars" --workdir "$tmp/work" \
+    --qemu-bin "$tmp/fake-qemu" "${u[@]}" --allow-non-secboot-code --timeout 20 --run
+expect_grep "Secure Boot enforcement NOT proven: OVMF CODE" "non-secboot success says not proven" "$tmp/out.txt"
+
+# Template checksum is fail-closed: --run without sha256sum is refused.
+mkdir "$tmp/nosha"
+for t in bash env tr head readlink dirname basename grep stat sed; do ln -s "$(command -v "$t")" "$tmp/nosha/$t"; done
+rm -rf "$tmp/work"
+PATH="$tmp/nosha" expect_exit 4 "run without sha256sum refused" "$script" "${base[@]}" \
+    --qemu-bin "$tmp/fake-qemu" "${u[@]}" --timeout 20 --run
+expect_grep "sha256sum" "missing sha256sum diagnostic" "$tmp/err.txt"
+if [ -e "$tmp/work" ]; then bad "sha256sum refusal still wrote workdir/VARS copy"; else ok "sha256sum refusal wrote nothing"; fi
 
 template_sum_after="$(sha256sum "$vars" | awk '{print $1}')"
 if [ "$template_sum_before" = "$template_sum_after" ]; then
