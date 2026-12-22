@@ -8,9 +8,9 @@
 #      there (GitHub-style slugs);
 #   3. `scripts/NAME.sh` / `tests/NAME.sh` references to files that do
 #      not exist (a documented command that is not real);
-#   4. overclaim phrases ("production-ready", "fully reproducible",
-#      "bit-for-bit", "bit for bit") on a line with no negation word
-#      (not/no/never/n't/without/until/yet/before/cannot/isn't).
+#   4. overclaim phrases on lines without negation, covering production
+#      readiness, reproducibility, default-on or opt-out telemetry,
+#      production signing, and Secure Boot readiness or enforcement.
 # It checks that references resolve, not that prose is true. Exit: 0
 # clean, 1 problems found, 2 usage / python3 missing.
 set -euo pipefail
@@ -40,7 +40,10 @@ files.sort()
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 SCRIPT = re.compile(r"(?<![\w./-])((?:scripts|tests)/[A-Za-z0-9._-]+\.sh)\b")
 OVERCLAIM = re.compile(
-    r"production[- ]ready|fully reproducible|bit[- ]for[- ]bit", re.I)
+    r"production[- ]ready|fully reproducible|bit[- ]for[- ]bit|"
+    r"\btelemetry(?: is)?[- ](?:enabled[- ]by[- ]default|opt[- ]out)\b|"
+    r"\bopt[- ]out[- ]telemetry\b|\bproduction[- ]signed\b|"
+    r"\bsecure[- ]boot(?: is)?[- ](?:ready|enforced)\b", re.I)
 NEGATION = re.compile(
     r"\b(not|no|never|without|until|yet|before|cannot|nothing|isn't|aren't|"
     r"doesn't|don't|won't)\b|n't", re.I)

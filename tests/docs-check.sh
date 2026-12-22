@@ -60,6 +60,22 @@ expect "reproducible overclaim"    1 'unqualified overclaim' "$script" "$tmp/ove
 tree negated 'Oxidation is not production-ready; builds are not bit-for-bit reproducible.'
 expect "negated claim ok"          0 '0 problem' "$script" "$tmp/negated"
 
+tree readiness_claims 'Telemetry is enabled by default.
+The image ships opt-out telemetry.
+Telemetry is opt-out.
+The UKI is production-signed.
+The image is Secure-Boot-ready.
+Secure Boot is enforced.'
+expect "unqualified readiness claims" 1 '6 problem' "$script" "$tmp/readiness_claims"
+
+tree readiness_negated "Telemetry isn't enabled by default.
+The image ships no opt-out telemetry.
+Telemetry is not opt-out.
+No production-signed UKI exists.
+The image is not Secure-Boot-ready.
+Secure Boot is not enforced."
+expect "negated readiness claims ok" 0 '0 problem' "$script" "$tmp/readiness_negated"
+
 # Fenced code is not scanned: sample commands may name placeholder files.
 tree fenced 'Example:
 ```sh
