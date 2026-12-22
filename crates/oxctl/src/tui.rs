@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use crate::{
-    bootc_image_lines, collect_status, doctor_checks, fmt_uptime, run_probe, which, Level,
+    bootc_image_lines, collect_status, doctor_checks, fmt_uptime, run_probe, which, Check, Level,
 };
 
 /// One dashboard snapshot: pre-rendered lines per panel. Collection is
@@ -41,6 +41,27 @@ fn probe3(prog: &str, args: &[&str]) -> Option<(bool, String)> {
     run_probe(prog, args, Duration::from_secs(3))
 }
 
+fn failed_lines(probe: Option<&(bool, String)>) -> Vec<String> {
+    let Some((true, t)) = probe else {
+        return vec!["failed units: probe failed".into()];
+    };
+    let names: Vec<&str> = t
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    if names.is_empty() {
+        return vec!["failed units: none".into()];
+    }
+    let mut out = vec![format!("failed units: {}", names.len())];
+    for n in names.iter().take(4) {
+        out.push(format!("  FAIL {n}"));
+    }
+    if names.len() > 4 {
+        out.push(format!("  … +{} more", names.len() - 4));
+    }
+    out
+}
+
 fn services_lines() -> Vec<String> {
     if which("systemctl").is_none() {
         return vec![
@@ -48,24 +69,8 @@ fn services_lines() -> Vec<String> {
             "(container or non-systemd dev host)".into(),
         ];
     }
-    let mut out = Vec::new();
-    match probe3("systemctl", &["--failed", "--no-legend", "--plain"]) {
-        Some((_, t)) if t.trim().is_empty() => out.push("failed units: none".into()),
-        Some((_, t)) => {
-            let names: Vec<&str> = t
-                .lines()
-                .filter_map(|l| l.split_whitespace().next())
-                .collect();
-            out.push(format!("failed units: {}", names.len()));
-            for n in names.iter().take(4) {
-                out.push(format!("  FAIL {n}"));
-            }
-            if names.len() > 4 {
-                out.push(format!("  … +{} more", names.len() - 4));
-            }
-        }
-        None => out.push("failed units: probe failed".into()),
-    }
+    let failed = probe3("systemctl", &["--failed", "--no-legend", "--plain"]);
+    let mut out = failed_lines(failed.as_ref());
     if let Some((true, t)) = probe3(
         "systemctl",
         &[
@@ -132,8 +137,7 @@ fn update_lines(bootc_present: bool, ostree_booted: bool) -> Vec<String> {
     out
 }
 
-fn health_lines() -> Vec<String> {
-    let checks = doctor_checks();
+fn health_lines(checks: &[Check]) -> Vec<String> {
     let count = |l: Level| checks.iter().filter(|c| c.level == l).count();
     let mut out = vec![format!(
         "{} fail · {} warn · {} pass · {} unknown",
@@ -142,8 +146,14 @@ fn health_lines() -> Vec<String> {
         count(Level::Pass),
         count(Level::Unknown)
     )];
-    // Problems first: a truncated panel must never hide a FAIL.
-    for c in checks.iter().filter(|c| c.level != Level::Pass) {
+    // Problems first, worst first: a truncated panel must never hide a FAIL.
+    let mut problems: Vec<&Check> = checks.iter().filter(|c| c.level != Level::Pass).collect();
+    problems.sort_by_key(|c| match c.level {
+        Level::Fail => 0,
+        Level::Warn => 1,
+        _ => 2,
+    });
+    for c in problems {
         out.push(format!("[{}] {}: {}", c.level.tag(), c.name, c.detail));
     }
     for c in checks.iter().filter(|c| c.level == Level::Pass) {
@@ -195,7 +205,7 @@ pub fn collect() -> Snapshot {
         ],
         services: services_lines(),
         update: update_lines(s.bootc_present, s.ostree_booted),
-        health: health_lines(),
+        health: health_lines(&doctor_checks()),
     }
 }
 
@@ -210,7 +220,16 @@ pub fn sanitize(s: &str) -> String {
 }
 
 fn fit(s: &str, width: usize) -> String {
-    let clean = sanitize(s);
+    // Std has no display-width table: keep ranges known to take one column and
+    // replace everything else (wide, combining, zero-width), so chars == columns.
+    let clean: String = sanitize(s)
+        .chars()
+        .map(|c| match c {
+            ' '..='~' | '\u{a0}'..='\u{ac}' | '\u{ae}'..='\u{24f}' => c,
+            '…' | '─'..='╿' | '⬢' => c,
+            _ => '?',
+        })
+        .collect();
     let mut out: String = clean.chars().take(width).collect();
     if clean.chars().count() > width && width > 0 {
         out.pop();
@@ -506,6 +525,43 @@ mod tests {
                 assert_eq!(line.chars().count(), w, "{w}x{h}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn wide_and_combining_text_becomes_single_column() {
+        assert_eq!(fit("os: 操作系统", 10), "os: ????  ");
+        assert_eq!(fit("e\u{301}\u{200b}é·…", 6), "e??é·…");
+    }
+
+    #[test]
+    fn health_lists_fail_before_warn_and_unknown() {
+        let check = |name, level| Check {
+            name,
+            level,
+            detail: String::new(),
+        };
+        let lines = health_lines(&[
+            check("u", Level::Unknown),
+            check("w", Level::Warn),
+            check("p", Level::Pass),
+            check("f", Level::Fail),
+        ]);
+        let tags: Vec<&str> = lines[1..].iter().map(|l| &l[..6]).collect();
+        assert_eq!(tags, ["[FAIL]", "[WARN]", "[????]", "[PASS]"]);
+    }
+
+    #[test]
+    fn failed_units_panel_ignores_unsuccessful_probe_text() {
+        for text in ["", "systemctl timed out after 3s"] {
+            assert_eq!(
+                failed_lines(Some(&(false, text.into()))),
+                ["failed units: probe failed"]
+            );
+        }
+        assert_eq!(
+            failed_lines(Some(&(true, String::new()))),
+            ["failed units: none"]
+        );
     }
 
     #[test]

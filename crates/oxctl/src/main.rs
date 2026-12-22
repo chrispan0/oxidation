@@ -8,8 +8,10 @@
 //! plainly instead of faking an atomic-update state.
 
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod completions;
@@ -43,10 +45,14 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    // Drain both pipes while the child runs, or a full pipe stalls it.
+    let (done, finished) = mpsc::channel();
+    let stdout = drain(child.stdout.take()?, done.clone());
+    let stderr = drain(child.stderr.take()?, done);
     let start = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if start.elapsed() > timeout {
                     let _ = child.kill();
@@ -57,17 +63,53 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
             }
             Err(_) => return None,
         }
+    };
+    // A background descendant can hold a pipe open after the child exits, so
+    // wait for EOF only until the deadline (at least 100ms) and keep what
+    // arrived. The reader thread ends when the last holder closes the pipe.
+    let deadline = (start + timeout).max(Instant::now() + Duration::from_millis(100));
+    for _ in 0..2 {
+        if finished
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .is_err()
+        {
+            break;
+        }
     }
-    let out = child.wait_with_output().ok()?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err = String::from_utf8_lossy(&out.stderr);
+    let take = |buffer: Arc<Mutex<Vec<u8>>>| buffer.lock().map(|b| b.clone()).ok();
+    let out = take(stdout)?;
+    let err = take(stderr)?;
+    let mut text = String::from_utf8_lossy(&out).into_owned();
+    let err = String::from_utf8_lossy(&err);
     if !err.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
         text.push_str(&err);
     }
-    Some((out.status.success(), text.trim().to_string()))
+    Some((status.success(), text.trim().to_string()))
+}
+
+fn drain(mut pipe: impl Read + Send + 'static, done: mpsc::Sender<()>) -> Arc<Mutex<Vec<u8>>> {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&buffer);
+    std::thread::spawn(move || {
+        let mut chunk = [0; 8192];
+        loop {
+            // A read error keeps whatever arrived before it.
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => match sink.lock() {
+                    Ok(mut bytes) => bytes.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+        let _ = done.send(());
+    });
+    buffer
 }
 
 fn probe(prog: &str, args: &[&str]) -> Option<(bool, String)> {
@@ -467,6 +509,26 @@ fn pending_reboot(bootc_present: bool, bootc: Option<&(bool, String)>) -> (Level
     }
 }
 
+/// Unit records are parsed only from a successful probe.
+fn failed_units_check(probe: Option<&(bool, String)>) -> (Level, String) {
+    match probe {
+        Some((true, t)) if t.trim().is_empty() => (Level::Pass, "no failed systemd units".into()),
+        Some((true, t)) => (
+            Level::Fail,
+            format!(
+                "{} failed unit(s): {}",
+                t.lines().count(),
+                t.lines().next().unwrap_or("").trim()
+            ),
+        ),
+        Some((false, t)) => (
+            Level::Unknown,
+            format!("systemctl probe failed: {}", t.lines().next().unwrap_or("")),
+        ),
+        None => (Level::Unknown, "systemctl not available".into()),
+    }
+}
+
 pub(crate) fn doctor_checks() -> Vec<Check> {
     let mut c: Vec<Check> = Vec::new();
     let mut push = |name, level, detail: String| {
@@ -601,27 +663,9 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         },
     );
 
-    match probe("systemctl", &["--failed", "--no-legend", "--plain"]) {
-        Some((_, t)) if t.trim().is_empty() => push(
-            "failed-units",
-            Level::Pass,
-            "no failed systemd units".into(),
-        ),
-        Some((_, t)) => push(
-            "failed-units",
-            Level::Fail,
-            format!(
-                "{} failed unit(s): {}",
-                t.lines().count(),
-                t.lines().next().unwrap_or("").trim()
-            ),
-        ),
-        None => push(
-            "failed-units",
-            Level::Unknown,
-            "systemctl not available".into(),
-        ),
-    }
+    let failed = probe("systemctl", &["--failed", "--no-legend", "--plain"]);
+    let (level, detail) = failed_units_check(failed.as_ref());
+    push("failed-units", level, detail);
     for unit in ["sshd", "firewalld"] {
         match probe("systemctl", &["is-active", unit]) {
             Some((true, _)) => push(
@@ -1410,6 +1454,44 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_probe_drains_output_larger_than_the_pipe_buffer() {
+        let (ok, text) = run_probe(
+            "sh",
+            &["-c", "head -c 300000 /dev/zero | tr '\\0' x"],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(ok, "{text}");
+        assert_eq!(text.len(), 300_000);
+    }
+
+    #[test]
+    fn run_probe_does_not_wait_for_a_background_pipe_holder() {
+        let start = Instant::now();
+        let (ok, text) = run_probe(
+            "sh",
+            &["-c", "sleep 5 & printf ok"],
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(ok);
+        assert_eq!(text, "ok");
+    }
+
+    #[test]
+    fn failed_probe_is_unknown_not_a_failed_unit() {
+        let check = |ok, text: &str| failed_units_check(Some(&(ok, text.into()))).0;
+        assert_eq!(
+            check(false, "systemctl timed out after 10s"),
+            Level::Unknown
+        );
+        assert_eq!(check(false, ""), Level::Unknown);
+        assert_eq!(check(true, ""), Level::Pass);
+        assert_eq!(check(true, "a.service loaded failed failed A"), Level::Fail);
+    }
 
     #[test]
     fn os_release_and_meminfo_parse() {

@@ -152,7 +152,16 @@ fn script(shell: Shell) -> String {
                     Argument::Shell => format!("-a '{shells}'"),
                     _ => continue,
                 };
-                writeln!(out, "complete -c oxctl -n 'test (count (commandline -opc)) -eq 2; and __fish_seen_subcommand_from {name}' {option}").unwrap();
+                // Several flags may be combined, so offer them at any position.
+                let position = match arg {
+                    Flags(_) => "",
+                    _ => "test (count (commandline -opc)) -eq 2; and ",
+                };
+                writeln!(
+                    out,
+                    "complete -c oxctl -n '{position}__fish_seen_subcommand_from {name}' {option}"
+                )
+                .unwrap();
             }
             out.pop();
         }
@@ -178,6 +187,13 @@ fn script(shell: Shell) -> String {
                 }
                 .unwrap();
             }
+            out.push_str("            esac\n            ;;\n        *)\n            case \"${COMP_WORDS[1]}\" in\n");
+            for &(name, arg, _) in COMMANDS {
+                if let Flags(flags) = arg {
+                    let flags = flags.join(" ");
+                    writeln!(out, "                {name}) candidates='{flags}' ;;").unwrap();
+                }
+            }
             out.push_str("            esac\n            ;;\n    esac\n    COMPREPLY=( $(compgen -W \"$candidates\" -- \"${COMP_WORDS[COMP_CWORD]}\") )\n}\ncomplete -F _oxctl oxctl");
         }
         Shell::Zsh => {
@@ -202,6 +218,15 @@ fn script(shell: Shell) -> String {
                 }
                 .unwrap();
             }
+            out.push_str(
+                "            esac\n            ;;\n        *)\n            case $words[2] in\n",
+            );
+            for &(name, arg, _) in COMMANDS {
+                if let Flags(flags) = arg {
+                    let flags = flags.join(" ");
+                    writeln!(out, "                {name}) compadd -- {flags} ;;").unwrap();
+                }
+            }
             out.push_str("            esac\n            ;;\n    esac\n}\ncompdef _oxctl oxctl");
         }
     }
@@ -211,6 +236,7 @@ fn script(shell: Shell) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn completion_shell_arguments() {
@@ -234,6 +260,23 @@ mod tests {
                 ("usage: oxctl completions <fish|bash|zsh>".into(), 2)
             );
         }
+    }
+
+    #[test]
+    fn doctor_flags_complete_after_the_first_flag() {
+        let probe = format!(
+            "{}\nCOMP_WORDS=(oxctl doctor --json '') COMP_CWORD=3; _oxctl; echo \"${{COMPREPLY[*]}}\"\n\
+             COMP_WORDS=(oxctl completions bash '') COMP_CWORD=3; _oxctl; echo \"[${{COMPREPLY[*]}}]\"",
+            script(Shell::Bash)
+        );
+        let (ok, text) =
+            crate::run_probe("bash", &["-c", &probe], Duration::from_secs(10)).unwrap();
+        assert!(ok, "{text}");
+        assert_eq!(text, "--json --strict\n[]");
+        assert!(script(Shell::Fish)
+            .contains("-n '__fish_seen_subcommand_from doctor' -l json -l strict"));
+        assert!(script(Shell::Zsh)
+            .contains("*)\n            case $words[2] in\n                doctor) compadd -- --json --strict ;;"));
     }
 
     #[test]
