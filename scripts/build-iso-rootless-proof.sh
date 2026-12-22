@@ -12,9 +12,14 @@
 # Honest limits: this is NOT a bootc-image-builder ISO. It has no
 # /.treeinfo, its installer environment is AlmaLinux Anaconda, and it
 # proves install/boot of the embedded image only. It does not prove
-# the BIB ISO, Secure Boot, or the live GUI. The manifest records
-# mode=rootless-proof-not-bib and boot_tested=no; pair it with
-# scripts/iso-install-test.sh for install+boot evidence.
+# the BIB ISO or Secure Boot. With --live-gui-args it also injects
+# the GUI unit/binary (taken from the payload image) into Anaconda's
+# install.img and refuses to write a manifest unless
+# scripts/live-gui-iso-check.sh passes on the built ISO; that is
+# structural gate evidence, not proof the GUI starts (the Kickstart
+# %pre probe marker on the serial console is the boot evidence).
+# The manifest records mode=rootless-proof-not-bib and
+# boot_tested=no; pair it with scripts/iso-install-test.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
@@ -28,10 +33,15 @@ Usage: scripts/build-iso-rootless-proof.sh [--dry-run] [--live-gui-args]
   --base-iso         AlmaLinux boot ISO to remaster (default: download pinned)
   --output-dir       Default output/rootless-proof
   --ssh-pubkey-file  Public key authorized for user oxidation (required)
-  --live-gui-args    Also put oxidation.live=1 + systemd.wants GUI args on the
-                     ISO boot entry, for live-GUI gate evidence. The GUI unit
-                     is not in Anaconda install.img, so this alone cannot
-                     start the GUI; see scripts/live-gui-iso-check.sh.
+  --live-gui-args    Put oxidation.live=1 + systemd.wants GUI args on the ISO
+                     boot entry AND inject the GUI unit/binary from the
+                     payload image into Anaconda install.img (a kernel
+                     append alone cannot start the GUI: install.img is
+                     the installer environment, not the payload rootfs).
+                     The build fails closed if the live-GUI gate check
+                     fails on the finished ISO. A Kickstart %pre probe
+                     logs OXIDATION_LIVE_GUI_HTTP=<code> to the serial
+                     console. See scripts/inject-live-gui-install-img.sh.
   --dry-run          Validate and print the plan; no network, writes, or Podman.
 Env: OX_ALMA_ISO_URL OX_ALMA_ISO_SHA256 OX_XORRISO_BIN
 Default base: AlmaLinux-10.3-x86_64-boot.iso, SHA-256 pinned below.
@@ -74,6 +84,10 @@ if (( dry )); then
   echo "Plan: render unattended Kickstart (poweroff, ostreecontainer --transport=oci, key-only oxidation user)"
   echo "Plan: remaster with $xorriso_bin -boot_image any replay -> $iso_out"
   echo "Plan: live GUI kernel args on ISO boot entry: $([[ $live_gui_args == 1 ]] && echo yes || echo no)"
+  if (( live_gui_args )); then
+    echo "Plan: inject GUI unit/binary from $image into Anaconda install.img (scripts/inject-live-gui-install-img.sh)"
+    echo "Plan: fail closed unless scripts/live-gui-iso-check.sh passes on $iso_out before writing the manifest"
+  fi
   echo "Plan: write $iso_out.sha256 and $outdir/manifest.txt (mode=rootless-proof-not-bib, boot_tested=no)"
   exit 0
 fi
@@ -81,6 +95,14 @@ fi
 for tool in podman skopeo curl python3 sha256sum ssh-keygen "$xorriso_bin"; do
   command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
 done
+if (( live_gui_args )); then
+  for tool in unsquashfs mksquashfs; do
+    command -v "$tool" >/dev/null 2>&1 ||
+      die "missing required tool for --live-gui-args injection: $tool"
+  done
+  "$repo/scripts/live-gui-check.sh" >/dev/null ||
+    die "live GUI wiring check failed; run scripts/live-gui-check.sh for details"
+fi
 [[ ! -e "$iso_out" ]] || die "refusing to overwrite existing $iso_out"
 [[ ! -e "$outdir/container" ]] || die "refusing to reuse existing $outdir/container"
 image_id=$(podman image inspect "$image" --format '{{.Id}}' 2>/dev/null) ||
@@ -121,6 +143,26 @@ part /boot --fstype=ext4 --size=1024 --ondisk=vda
 part / --fstype=xfs --size=1024 --grow --ondisk=vda
 poweroff
 KS
+if (( live_gui_args )); then
+  # Boot evidence probe: %pre runs in the installer environment, where
+  # the injected GUI should already be answering on loopback. Log the
+  # result to the serial console; never block the install on it.
+  cat >> "$outdir/oxidation.ks" <<'PRE'
+%pre --log=/tmp/oxidation-live-gui-probe.log
+code=000
+for i in $(seq 1 30); do
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:7878/ || echo 000)
+  [ "$code" = 200 ] && break
+  sleep 2
+done
+echo "OXIDATION_LIVE_GUI_HTTP=$code" > /dev/ttyS0
+if [ "$code" != 200 ]; then
+  systemctl status oxidation-installer-gui.service --no-pager > /dev/ttyS0 2>&1 || true
+  journalctl -u oxidation-installer-gui.service --no-pager -n 30 > /dev/ttyS0 2>&1 || true
+fi
+%end
+PRE
+fi
 extract="$outdir/iso-extract"
 mkdir -p -- "$extract"
 "$xorriso_bin" -osirrox on -indev "$base_iso" \
@@ -143,14 +185,43 @@ text = text.replace('set default="1"', 'set default="0"')
 text = text.replace("set timeout=60", "set timeout=5")
 p.write_text(text)
 PY
+install_img_map=()
+if (( live_gui_args )); then
+  # Take the unit and binary from the payload image itself, so the
+  # installer environment runs exactly what the installed system ships.
+  gui_dir="$outdir/live-gui"
+  mkdir -p -- "$gui_dir"
+  cid=$(podman create "$image") || die "podman create $image failed"
+  trap 'podman rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+  podman cp "$cid:/usr/lib/systemd/system/oxidation-installer-gui.service" "$gui_dir/unit.service" ||
+    die "payload image has no oxidation-installer-gui.service"
+  podman cp "$cid:/usr/libexec/oxidation-installer" "$gui_dir/oxidation-installer" ||
+    die "payload image has no /usr/libexec/oxidation-installer"
+  podman rm "$cid" >/dev/null; trap - EXIT
+  "$xorriso_bin" -osirrox on -indev "$base_iso" \
+    -extract /images/install.img "$gui_dir/install.img" >/dev/null 2>&1 ||
+    die "could not extract /images/install.img from base ISO"
+  "$repo/scripts/inject-live-gui-install-img.sh" \
+    "$gui_dir/install.img" "$gui_dir/install-injected.img" \
+    "$gui_dir/unit.service" "$gui_dir/oxidation-installer" ||
+    die "GUI injection into install.img failed"
+  install_img_map=(-map "$gui_dir/install-injected.img" /images/install.img)
+fi
 echo "Remastering proof ISO (no sudo)"
 "$xorriso_bin" -indev "$base_iso" -outdev "$iso_out" \
   -boot_image any replay \
   -map "$outdir/oxidation.ks" /oxidation.ks \
   -map "$outdir/container" /container \
   -map "$extract/grub.cfg" /EFI/BOOT/grub.cfg \
+  "${install_img_map[@]}" \
   -commit >/dev/null
 [[ -s "$iso_out" ]] || die "xorriso produced no ISO"
+if (( live_gui_args )); then
+  # Fail closed: no manifest/checksum for an ISO whose live GUI gate
+  # does not pass, so it cannot be mistaken for gate evidence.
+  "$repo/scripts/live-gui-iso-check.sh" "$iso_out" ||
+    die "live GUI gate failed on $iso_out; ISO kept without manifest/checksum"
+fi
 (cd -- "$outdir" && sha256sum oxidation-proof.iso > oxidation-proof.iso.sha256)
 iso_sha=$(awk '{print $1}' "$outdir/oxidation-proof.iso.sha256")
 {
@@ -164,6 +235,10 @@ iso_sha=$(awk '{print $1}' "$outdir/oxidation-proof.iso.sha256")
   echo "size_bytes=$(stat -c %s -- "$iso_out")"
   echo "ssh_key_fingerprint=$(ssh-keygen -lf "$pubkey_file" | awk '{print $2}')"
   echo "live_gui_args=$([[ $live_gui_args == 1 ]] && echo yes || echo no)"
+  if (( live_gui_args )); then
+    echo "live_gui_install_img=injected-from-payload-image"
+    echo "live_gui_gate=pass"
+  fi
   echo "boot_tested=no"
 } > "$outdir/manifest.txt"
 ls -lh -- "$iso_out"

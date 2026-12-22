@@ -29,8 +29,10 @@ else
   ok "bad pubkey refused"
 fi
 if out=$(scripts/build-iso-rootless-proof.sh --dry-run --live-gui-args --ssh-pubkey-file "$scratch/id.pub" 2>&1) &&
-  [[ "$out" == *"live GUI kernel args on ISO boot entry: yes"* ]]; then
-  ok "live-gui-args dry-run"
+  [[ "$out" == *"live GUI kernel args on ISO boot entry: yes"* &&
+     "$out" == *"inject GUI unit/binary"* &&
+     "$out" == *"fail closed unless scripts/live-gui-iso-check.sh passes"* ]]; then
+  ok "live-gui-args dry-run plans injection + fail-closed gate"
 else
   bad "live-gui-args dry-run"
 fi
@@ -65,6 +67,65 @@ if command -v xorriso >/dev/null && command -v mksquashfs >/dev/null && command 
   make_iso "$scratch/no-append" 1 0 "$scratch/no-append.iso"
   scripts/live-gui-iso-check.sh "$scratch/no-append.iso" >/dev/null 2>&1; rc=$?
   if [[ $rc -eq 1 ]]; then ok "GUI without append fails gate (1)"; else bad "no-append fixture exit"; fi
+  # install.img injection: exactly the GUI unit+binary added, root-owned
+  # with SELinux labels, original files preserved; refusals fail closed.
+  mkdir -p "$scratch/inject/root/usr/lib/systemd/system" "$scratch/inject/root/usr/libexec"
+  echo base > "$scratch/inject/root/usr/lib/systemd/system/anaconda.service"
+  mksquashfs "$scratch/inject/root" "$scratch/inject/install.img" -quiet -noappend -all-root -comp xz >/dev/null
+  cp rootfs/usr/lib/systemd/system/oxidation-installer-gui.service "$scratch/inject/unit.service"
+  printf '\177ELF fixture binary\n' > "$scratch/inject/installer"
+  if scripts/inject-live-gui-install-img.sh "$scratch/inject/install.img" \
+       "$scratch/inject/out.img" "$scratch/inject/unit.service" \
+       "$scratch/inject/installer" >/dev/null 2>&1 &&
+     unsquashfs -ll "$scratch/inject/out.img" 2>/dev/null |
+       grep -Eq '^-rw-r--r-- root/root .*oxidation-installer-gui\.service$' &&
+     unsquashfs -ll "$scratch/inject/out.img" 2>/dev/null |
+       grep -Eq '^-rwxr-xr-x root/root .*usr/libexec/oxidation-installer$' &&
+     unsquashfs -l "$scratch/inject/out.img" 2>/dev/null |
+       grep -q 'anaconda\.service$' &&
+     unsquashfs -pf - "$scratch/inject/out.img" 2>/dev/null |
+       grep -q 'oxidation-installer-gui.service x security.selinux=.*systemd_unit_file_t' &&
+     unsquashfs -pf - "$scratch/inject/out.img" 2>/dev/null |
+       grep -q 'usr/libexec/oxidation-installer x security.selinux=.*bin_t'; then
+    ok "inject adds root-owned labelled GUI unit+binary, preserves originals"
+  else
+    bad "inject fixture"
+  fi
+  scripts/inject-live-gui-install-img.sh "$scratch/inject/out.img" \
+    "$scratch/inject/out2.img" "$scratch/inject/unit.service" \
+    "$scratch/inject/installer" >/dev/null 2>&1; rc=$?
+  if [[ $rc -eq 1 && ! -e "$scratch/inject/out2.img" ]]; then
+    ok "double injection refused, no output"
+  else
+    bad "double injection"
+  fi
+  scripts/inject-live-gui-install-img.sh "$scratch/inject/install.img" \
+    "$scratch/inject/out.img" "$scratch/inject/unit.service" \
+    "$scratch/inject/installer" >/dev/null 2>&1; rc=$?
+  if [[ $rc -eq 1 ]]; then ok "overwrite refused"; else bad "overwrite"; fi
+  printf 'not an elf\n' > "$scratch/inject/badbin"
+  scripts/inject-live-gui-install-img.sh "$scratch/inject/install.img" \
+    "$scratch/inject/out3.img" "$scratch/inject/unit.service" \
+    "$scratch/inject/badbin" >/dev/null 2>&1; rc=$?
+  if [[ $rc -eq 1 && ! -e "$scratch/inject/out3.img" ]]; then
+    ok "non-ELF binary refused, no output"
+  else
+    bad "non-ELF binary"
+  fi
+  cp "$scratch/inject/unit.service" "$scratch/inject/unit with space.service"
+  if scripts/inject-live-gui-install-img.sh "$scratch/inject/install.img" \
+       "$scratch/inject/out-space.img" "$scratch/inject/unit with space.service" \
+       "$scratch/inject/installer" >/dev/null 2>&1 &&
+     unsquashfs -l "$scratch/inject/out-space.img" 2>/dev/null |
+       grep -q 'oxidation-installer-gui\.service$'; then
+    ok "inject handles unit path with spaces"
+  else
+    bad "inject unit path with spaces"
+  fi
+  scripts/inject-live-gui-install-img.sh "$scratch/inject/missing.img" \
+    "$scratch/inject/out4.img" "$scratch/inject/unit.service" \
+    "$scratch/inject/installer" >/dev/null 2>&1; rc=$?
+  if [[ $rc -eq 3 ]]; then ok "missing install.img inconclusive (3)"; else bad "missing install.img exit"; fi
 else
   echo "skip fixture ISO tests (xorriso/mksquashfs/unsquashfs missing)"
 fi

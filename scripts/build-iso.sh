@@ -21,11 +21,17 @@ Dry-run uses the host architecture for the default output directory.
 --live-gui renders the live installer GUI wiring (kernel append
 oxidation.live=1 + systemd.wants=oxidation-installer-gui.service and a
 non-destructive Kickstart with no clearpart/autopart). It is dry-run
-only and mutually exclusive with --kickstart: whether the builder's
-kernel append lands on the ISO boot or the installed system, and
-whether the GUI unit/binary exist in the ISO boot environment, are
-unverified until a real ISO boot test, so a real --live-gui build is
-refused rather than risk enabling the GUI on an installed system.
+only and mutually exclusive with --kickstart. Root cause: BIB's
+[customizations.kernel] append sets installed-system kernel
+arguments, not ISO-boot arguments, and BIB installer customizations
+(kickstart contents, Anaconda modules) cannot inject files into
+Anaconda's install.img, which is the installer environment rather
+than the payload root filesystem and contains no Oxidation GUI unit
+or binary. A real --live-gui build would therefore enable the GUI
+on every boot of the installed system while never starting it in
+the installer, so it is refused. The rootless proof ISO route
+(scripts/build-iso-rootless-proof.sh --live-gui-args) injects the
+GUI into install.img instead; see docs/installer-live.md.
 HELP
 }
 
@@ -74,7 +80,7 @@ mode=default-user
 if [[ "$live_gui" == true ]]; then
   [[ -z "$kickstart" ]] || usage_error "--live-gui and --kickstart are mutually exclusive: --live-gui renders its own non-destructive Kickstart"
   if [[ "$dry_run" != true ]]; then
-    echo "ERROR: --live-gui is dry-run only until an ISO boot test proves the kernel append targets the ISO boot (not the installed system) and the GUI unit/binary are present in the ISO boot environment. Re-run with --dry-run to inspect the rendered config." >&2
+    echo "ERROR: --live-gui is dry-run only: BIB [customizations.kernel] append sets installed-system kernel arguments (not ISO-boot), and BIB cannot inject the GUI unit/binary into Anaconda install.img, which lacks them. Use scripts/build-iso-rootless-proof.sh --live-gui-args for the install.img injection route, or re-run with --dry-run to inspect the rendered config." >&2
     exit 2
   fi
   # Fail closed if the unit/preset/listener wiring drifts from the
@@ -220,6 +226,9 @@ if "$dry_run"; then
   printf ' %q' "${cmd[@]}"
   printf '\nA real build would also: refuse an image older than 24h (or future-dated), write\n%s and\n%s, and leave boot_tested=no.\nNothing written, converted, or boot-tested.\n' \
     "$outdir/bootiso/install.iso.sha256" "$outdir/bootiso/manifest.txt"
+  if [[ "$live_gui" == true ]]; then
+    printf '\nWARN: --live-gui config below is a preview of a config that must not be built as-is: the kernel append would land on the installed system and install.img still lacks the GUI unit/binary.\n'
+  fi
   printf '\n%s\n%s\n' "$outdir/config.toml" "$config"
   exit 0
 fi
