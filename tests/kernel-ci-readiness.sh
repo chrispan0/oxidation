@@ -111,6 +111,13 @@ mutate_expect "full_build default true fails" \
 mutate_expect "prototype default true fails" \
   '/^      prototype:$/,/^      full_build:$/s/default: false/default: true/' \
   'prototype defaults to false'
+mutate_expect "guard must append the full-build flag" \
+  '/^  guard:$/,/^  syntax:$/s/args+=(--full-build)/echo --full-build/' \
+  'guard job appends --full-build'
+# shellcheck disable=SC2016 # literal shell array expansion in fixture
+mutate_expect "prototype validator must receive the assembled flags" \
+  '/^  prototype:$/,$s|scripts/kernel-dispatch-check.sh "${args\[@\]}"|scripts/kernel-dispatch-check.sh --prototype|' \
+  'prototype job passes the assembled arguments'
 # shellcheck disable=SC2016 # literal GitHub expression in fixture
 mutate_expect "unconditional continue-on-error fails" \
   's|continue-on-error: ${{ !inputs.full_build }}|continue-on-error: true|' \

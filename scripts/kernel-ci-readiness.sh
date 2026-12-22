@@ -177,9 +177,9 @@ has "$workflow" 'unsigned manifest|disabled-unsigned' "artifact manifest records
 wf_code=$(mktemp)
 trap 'rm -f "$wf_code"' EXIT
 grep -Ev '^[[:space:]]*#' "$workflow" > "$wf_code"
-# yaml_block <indent> <key> < file : that key's block (until indent <= N)
+# yaml_block <indent> <key> [suffix] < file : block until indent <= N
 yaml_block() {
-  awk -v head="$(printf '%*s%s:' "$1" '' "$2")" -v n="$1" '
+  awk -v head="$(printf '%*s%s:%s' "$1" '' "$2" "${3:-}")" -v n="$1" '
     $0 == head { on = 1; print; next }
     on && $0 != "" && match($0, /^ */) && RLENGTH <= n { exit }
     on { print }'
@@ -230,8 +230,16 @@ else
   bad "prototype timeout ${timeout_min}m outside 60..360 (full build needs room; hosted runners cap at 360)"
 fi
 for jobname in guard prototype; do
+  case "$jobname" in
+    guard) validator_step='Validate dispatch inputs against kernel/pin.env (dry-run)' ;;
+    prototype) validator_step='Re-validate dispatch inputs (same validator as guard)' ;;
+  esac
   jb=$(yaml_block 2 "$jobname" < "$wf_code")
-  need "$jobname job forwards --full-build to the validator" "$jb" '--full-build'
+  validation=$(step_block "$validator_step" <<<"$jb" | yaml_block 8 run ' |')
+  need "$jobname job appends --full-build when INPUT_FULL_BUILD is true" "$validation" \
+    '^          \[ "\$INPUT_FULL_BUILD" = "true" \] && args\+=\(--full-build\)$'
+  need "$jobname job passes the assembled arguments to the validator" "$validation" \
+    '^          scripts/kernel-dispatch-check\.sh "\$\{args\[@\]\}"$'
 done
 need "collect step runs via always()" \
   "$(step_block 'Collect artifacts (unsigned manifest)' <<<"$proto")" '^        if: always\(\)$'
