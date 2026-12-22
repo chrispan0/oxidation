@@ -69,6 +69,7 @@ jobs:
         run: |
           for script in scripts/*.sh tests/*.sh; do bash -n "$script" || exit; done
           tests/boot-test-check.sh
+          tests/boot-proof-check.sh
           tests/security-config.sh
           tests/rechunk-image.sh
           tests/rechunk-publish-check.sh
