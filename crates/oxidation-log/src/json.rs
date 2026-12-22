@@ -29,14 +29,12 @@ pub fn parse_json_line(line: &str) -> Option<Entry> {
             match (key.as_str(), raw.as_bytes().first()) {
                 (_, Some(b'"')) => entry.set_field(&key, Parser(raw).string()?),
                 ("MESSAGE", Some(b'[')) => {
-                    if let Some(bytes) = message_bytes(raw) {
-                        entry.message = String::from_utf8_lossy(&bytes).into_owned();
-                    } else if let Some(value) = last_string(raw) {
-                        entry.message = value;
+                    if let Some(value) = last_value(raw) {
+                        entry.message = value.unwrap_or_default();
                     }
                 }
                 (_, Some(b'[')) => {
-                    if let Some(value) = last_string(raw) {
+                    if let Some(Some(value)) = last_value(raw) {
                         entry.set_field(&key, value);
                     }
                 }
@@ -52,14 +50,31 @@ pub fn parse_json_line(line: &str) -> Option<Entry> {
     parser.0.is_empty().then_some(entry)
 }
 
-/// journalctl emits duplicated fields as an array of strings; take the last.
-fn last_string(array: &str) -> Option<String> {
+/// Decode an array field value, taking the last element.
+///
+/// journalctl emits a duplicated field as an array of its values, and a
+/// non-printable value as an array of bytes, so an element (or the whole
+/// value) may be a string or a byte array: `["first",[65,10]]`, `[97,10]`,
+/// and `["a","b"]` all decode. The outer `None` is a malformed array; the
+/// inner `None` is an empty array, which carries no value.
+fn last_value(array: &str) -> Option<Option<String>> {
     let mut parser = Parser(array);
     parser.expect(b'[')?;
+    parser.whitespace();
+    // A leading digit means the whole array is one byte-array value,
+    // not a list of repeated values.
+    if parser.0.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let bytes = parser.byte_array_tail()?;
+        parser.whitespace();
+        return parser
+            .0
+            .is_empty()
+            .then(|| Some(String::from_utf8_lossy(&bytes).into_owned()));
+    }
     let mut last = None;
     if !parser.take(b']') {
         loop {
-            last = Some(parser.string()?);
+            last = Some(parser.value_string()?);
             if parser.take(b']') {
                 break;
             }
@@ -67,18 +82,7 @@ fn last_string(array: &str) -> Option<String> {
         }
     }
     parser.whitespace();
-    parser.0.is_empty().then_some(last)?
-}
-
-fn message_bytes(array: &str) -> Option<Vec<u8>> {
-    let values = array[1..array.len() - 1].trim();
-    if values.is_empty() {
-        return Some(Vec::new());
-    }
-    values
-        .split(',')
-        .map(|value| value.trim().parse().ok())
-        .collect()
+    parser.0.is_empty().then_some(last)
 }
 
 pub fn entry_to_json(entry: &Entry) -> String {
@@ -155,6 +159,41 @@ impl Parser<'_> {
         let mut value = String::new();
         self.read_string(|character| value.push(character))?;
         Some(value)
+    }
+
+    /// One field value: a string, or a byte array for non-printable data.
+    fn value_string(&mut self) -> Option<String> {
+        self.whitespace();
+        match self.0.as_bytes().first() {
+            Some(b'"') => self.string(),
+            Some(b'[') => {
+                self.0 = &self.0[1..];
+                let bytes = self.byte_array_tail()?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            }
+            _ => None,
+        }
+    }
+
+    /// Bytes after an opening `[`, through the closing `]`. Elements must
+    /// be plain decimal bytes; anything else (signs, fractions, values
+    /// over 255) is malformed here even if it is valid JSON.
+    fn byte_array_tail(&mut self) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if self.take(b']') {
+            return Some(bytes);
+        }
+        loop {
+            self.whitespace();
+            let digits = self.0.trim_start_matches(|c: char| c.is_ascii_digit());
+            let (digits, rest) = self.0.split_at(self.0.len() - digits.len());
+            bytes.push(digits.parse().ok()?);
+            self.0 = rest;
+            if self.take(b']') {
+                return Some(bytes);
+            }
+            self.expect(b',')?;
+        }
     }
 
     fn read_string(&mut self, mut push: impl FnMut(char)) -> Option<()> {

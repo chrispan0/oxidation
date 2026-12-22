@@ -190,6 +190,47 @@ mod tests {
     }
 
     #[test]
+    fn json_decodes_binary_and_repeated_field_values() {
+        // Repeated values may mix strings and byte arrays; last wins.
+        let entry = parse_json_line(r#"{"MESSAGE":["first",[65,10]]}"#).unwrap();
+        assert_eq!(entry.message, "A\n");
+        let entry = parse_json_line(r#"{"MESSAGE":[[65,10],"last"]}"#).unwrap();
+        assert_eq!(entry.message, "last");
+        let entry = parse_json_line(r#"{"MESSAGE":["a","b"]}"#).unwrap();
+        assert_eq!(entry.message, "b");
+        // A single byte array is one value, for MESSAGE and metadata alike.
+        let entry = parse_json_line(r#"{"MESSAGE":[104,105]}"#).unwrap();
+        assert_eq!(entry.message, "hi");
+        let entry = parse_json_line(r#"{"SYSLOG_IDENTIFIER":[97,10],"MESSAGE":"ok"}"#).unwrap();
+        assert_eq!(entry.identifier.as_deref(), Some("a\n"));
+        assert_eq!(entry.message, "ok");
+        // Repeated metadata decodes each element the same way.
+        let entry = parse_json_line(r#"{"SYSLOG_IDENTIFIER":["old",[110,101,119]]}"#).unwrap();
+        assert_eq!(entry.identifier.as_deref(), Some("new"));
+        // The decoded message is visible to --grep.
+        let entry = parse_json_line(r#"{"MESSAGE":["first",[76,105,110,107]]}"#).unwrap();
+        let filter = Filter {
+            grep: Some("Link".into()),
+            ..Filter::default()
+        };
+        assert!(filter.matches(&entry));
+        // Empty arrays: MESSAGE clears, metadata is left unset.
+        let entry = parse_json_line(r#"{"MESSAGE":"x","MESSAGE":[]}"#).unwrap();
+        assert_eq!(entry.message, "");
+        let entry = parse_json_line(r#"{"SYSLOG_IDENTIFIER":[]}"#).unwrap();
+        assert_eq!(entry.identifier, None);
+        // Non-byte numbers are not decoded as bytes.
+        for line in [
+            r#"{"MESSAGE":[256]}"#,
+            r#"{"MESSAGE":[-1]}"#,
+            r#"{"MESSAGE":[1.5]}"#,
+            r#"{"MESSAGE":[65,"x"]}"#,
+        ] {
+            assert_eq!(parse_json_line(line).unwrap().message, "", "{line}");
+        }
+    }
+
+    #[test]
     fn json_rejects_malformed_syntax() {
         for line in [
             r#"{"MESSAGE":"\uD800"}"#,
