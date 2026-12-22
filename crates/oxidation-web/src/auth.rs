@@ -16,6 +16,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MIN_TOKEN_LEN: usize = 16;
 pub const MAX_TOKEN_LEN: usize = 512;
@@ -386,6 +387,49 @@ pub fn bearer_authorized(token: &Token, headers: &[(String, String)]) -> bool {
     bearers.len() == 1 && token.matches(bearers[0])
 }
 
+/// Server-side logout/restart invalidation for stateless sessions.
+/// Sessions carry only a signed expiry, so the issue time is
+/// `expiry - SESSION_TTL_SECS`; every session issued at or before
+/// the revocation mark is rejected even though its HMAC and expiry
+/// still verify. Logout moves the mark to "now" (so it ends every
+/// session, the right scope for a single shared token), and startup
+/// sets it just before the process start so sessions from a previous
+/// run do not silently outlive a restart.
+/// shortcut: second granularity, so a login in the same second as a
+/// logout is also revoked; the operator just signs in again.
+#[derive(Debug, Default)]
+pub struct SessionRevocations(AtomicU64);
+
+impl SessionRevocations {
+    pub fn revoke_through(&self, unix: u64) {
+        self.0.fetch_max(unix, Ordering::SeqCst);
+    }
+
+    pub fn is_revoked(&self, issued_at: u64) -> bool {
+        let mark = self.0.load(Ordering::SeqCst);
+        mark != 0 && issued_at <= mark
+    }
+}
+
+/// Issue time of the session cookie in `headers`, from its expiry
+/// field. Unverified: only meaningful once [`authorized_kind_at`]
+/// has accepted the same headers as a cookie credential.
+pub fn session_issued_at(headers: &[(String, String)]) -> Option<u64> {
+    let (_, cookie) = presented(headers)
+        .into_iter()
+        .find(|(kind, _)| *kind == CredentialKind::Cookie)?;
+    let expiry: u64 = cookie.split('.').nth(1)?.parse().ok()?;
+    Some(expiry.saturating_sub(SESSION_TTL_SECS))
+}
+
+/// True when the request presents any bearer-style credential (the
+/// only kind an attacker can guess). Drives the brute-force lockout.
+pub fn presents_bearer(headers: &[(String, String)]) -> bool {
+    presented(headers)
+        .iter()
+        .any(|(kind, _)| *kind == CredentialKind::Bearer)
+}
+
 /// `Set-Cookie` value issued by `/api/login`. `secure` adds the
 /// Secure attribute for deployments behind a TLS reverse proxy; it is
 /// off by default because the direct server is plain HTTP on loopback
@@ -557,6 +601,44 @@ mod tests {
             &headers(&[("X-Oxidation-Token", GOOD), ("X-Oxidation-Token", GOOD),]),
             NOW
         ));
+    }
+
+    #[test]
+    fn revocation_marks_sessions_by_issue_time() {
+        let token = Token::new(GOOD).unwrap();
+        let session = token.session_value(NOW);
+        let cookie = format!("{COOKIE_NAME}={session}");
+        let hdrs = headers(&[("Cookie", &cookie)]);
+        assert_eq!(session_issued_at(&hdrs), Some(NOW));
+        assert_eq!(
+            session_issued_at(&headers(&[("Authorization", "Bearer x")])),
+            None
+        );
+        assert_eq!(
+            session_issued_at(&headers(&[("Cookie", &format!("{COOKIE_NAME}=v1.bad.x"))])),
+            None
+        );
+        let revocations = SessionRevocations::default();
+        assert!(!revocations.is_revoked(NOW), "nothing revoked initially");
+        assert!(!revocations.is_revoked(0));
+        revocations.revoke_through(NOW);
+        assert!(revocations.is_revoked(NOW));
+        assert!(revocations.is_revoked(NOW - 1));
+        assert!(!revocations.is_revoked(NOW + 1));
+        // The mark only moves forward.
+        revocations.revoke_through(NOW - 100);
+        assert!(revocations.is_revoked(NOW));
+    }
+
+    #[test]
+    fn presents_bearer_ignores_cookies() {
+        let token = Token::new(GOOD).unwrap();
+        let cookie = format!("{COOKIE_NAME}={}", token.session_value(NOW));
+        assert!(presents_bearer(&headers(&[("Authorization", "Bearer x")])));
+        assert!(presents_bearer(&headers(&[("x-oxidation-token", "x")])));
+        assert!(!presents_bearer(&headers(&[("Cookie", &cookie)])));
+        assert!(!presents_bearer(&headers(&[("Authorization", "Basic x")])));
+        assert!(!presents_bearer(&headers(&[])));
     }
 
     #[test]

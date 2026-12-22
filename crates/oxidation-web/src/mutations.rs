@@ -14,6 +14,7 @@ use crate::probes::valid_unit;
 use crate::runner::run;
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_ALLOWLIST: usize = 64;
 pub const MAX_BODY: usize = 4096;
 const EXECUTE_MIN_INTERVAL: Duration = Duration::from_secs(2);
+/// Pre-authentication denial audit cap: at most this many records per
+/// window, process-wide (one fixed-size counter, no per-peer state).
+const PREAUTH_AUDIT_MAX: u32 = 20;
+const PREAUTH_AUDIT_WINDOW_SECS: u64 = 60;
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_CAP: usize = 16 * 1024;
@@ -379,6 +384,15 @@ struct Gate {
     poisoned: AtomicBool,
     sequence: AtomicU64,
     last_execute: Mutex<Option<Instant>>,
+    preauth: Mutex<PreauthCap>,
+}
+
+/// Fixed-window counter for unauthenticated denial audit records.
+#[derive(Debug, Default)]
+struct PreauthCap {
+    window_start: Option<u64>,
+    written: u32,
+    suppressed: u64,
 }
 
 #[derive(Debug)]
@@ -541,6 +555,77 @@ impl MutationConfig {
         }
         Ok(())
     }
+
+    /// Audit a mutation denied before any credential was verified.
+    /// Unauthenticated clients can send these without limit, so
+    /// records are capped globally (PREAUTH_AUDIT_MAX per
+    /// PREAUTH_AUDIT_WINDOW_SECS, time injected via `now_unix`); the
+    /// first record of the next window states how many were dropped.
+    /// Never use this for authenticated denials or intent/outcome
+    /// records: those gate execution and are never capped.
+    pub fn audit_preauth_denied(
+        &self,
+        now_unix: u64,
+        action: Action,
+        unit: Option<&str>,
+        detail: &str,
+    ) {
+        let carried = {
+            let mut cap = self.gate.preauth.lock().unwrap_or_else(|e| e.into_inner());
+            let expired = cap.window_start.is_none_or(|start| {
+                now_unix < start || now_unix - start >= PREAUTH_AUDIT_WINDOW_SECS
+            });
+            let mut carried = 0;
+            if expired {
+                carried = std::mem::take(&mut cap.suppressed);
+                cap.window_start = Some(now_unix);
+                cap.written = 0;
+            }
+            if cap.written >= PREAUTH_AUDIT_MAX {
+                cap.suppressed = cap.suppressed.saturating_add(1);
+                return;
+            }
+            cap.written += 1;
+            carried
+        };
+        let detail = if carried > 0 {
+            format!("{detail} (+{carried} similar denials suppressed in the previous window)")
+        } else {
+            detail.to_string()
+        };
+        let _ = self.audit("denied", action, unit, true, "denied", &detail);
+    }
+
+    /// Best-effort audit record for an authentication event (login,
+    /// logout, failed bearer, lockout). `peer` is the socket address;
+    /// `detail` is operator-facing text and is escaped and capped.
+    /// Never takes credentials. Unlike mutation records this cannot
+    /// gate anything, so a write failure is reported to stderr only.
+    pub fn audit_auth(&self, outcome: &str, peer: Option<IpAddr>, detail: &str) {
+        let line = self.auth_line(outcome, peer, detail);
+        eprintln!("oxidation-web audit {line}");
+        if let Some(path) = &self.audit_path {
+            if let Err(error) = append_audit(path, &line) {
+                eprintln!("oxidation-web: auth audit write failed: {error}");
+            }
+        }
+    }
+
+    fn auth_line(&self, outcome: &str, peer: Option<IpAddr>, detail: &str) -> String {
+        let sequence = self.gate.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let detail: String = detail.chars().take(200).collect();
+        format!(
+            "{{\"ts_unix\":{ts},\"seq\":{sequence},\"event\":\"auth\",\"outcome\":\"{}\",\
+             \"peer\":{},\"detail\":\"{}\"}}",
+            json_escape(outcome),
+            peer.map_or_else(|| "null".into(), |ip| format!("\"{ip}\"")),
+            json_escape(&detail),
+        )
+    }
 }
 
 /// The audit file must be a plain regular file with restrictive
@@ -648,6 +733,23 @@ mod tests {
             allowlist: units.iter().map(|u| u.to_string()).collect(),
             ..MutationConfig::default()
         }
+    }
+
+    #[test]
+    fn auth_audit_lines_are_escaped_capped_and_sequenced() {
+        let config = MutationConfig::default();
+        let peer = Some("192.0.2.7".parse().unwrap());
+        let evil = format!("x\"}}\n{{\"event\":\"forged\"}}\r{}", "A".repeat(500));
+        let first = config.auth_line("login-fail", peer, &evil);
+        assert!(!first.contains('\n') && !first.contains('\r'), "{first}");
+        assert!(first.contains(r#""event":"auth""#));
+        assert!(first.contains(r#""outcome":"login-fail""#));
+        assert!(first.contains(r#""peer":"192.0.2.7""#));
+        assert!(first.contains(r#"x\"}\n{\"event\":\"forged\"}"#));
+        assert!(first.len() < 400, "detail is capped: {}", first.len());
+        let second = config.auth_line("logout", None, "");
+        assert!(second.contains(r#""peer":null"#));
+        assert!(first.contains(r#""seq":1,"#) && second.contains(r#""seq":2,"#));
     }
 
     #[test]

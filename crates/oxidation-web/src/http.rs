@@ -1,12 +1,13 @@
-use crate::auth::{self, CredentialKind, Token};
+use crate::auth::{self, CredentialKind, SessionRevocations, Token};
 use crate::mutations::{
     parse_mutation_body, Action, Executor, MutationConfig, SystemExecutor, MAX_BODY,
 };
 use crate::probes::*;
+use crate::throttle::{AuthThrottle, Failure, LOCKOUT_SECS};
 use crate::{json_escape, status_json, ui, Interface, Mount};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ pub struct Response {
     /// Emit `WWW-Authenticate: Bearer` (401 responses).
     pub challenge: bool,
     pub set_cookie: Option<String>,
+    /// Emit `Retry-After: <secs>` (429 lockout responses).
+    pub retry_after: Option<u64>,
 }
 
 impl Response {
@@ -31,6 +34,7 @@ impl Response {
             allow: None,
             challenge: false,
             set_cookie: None,
+            retry_after: None,
         }
     }
 
@@ -384,6 +388,8 @@ struct RequestHead {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     content_length: Option<usize>,
+    /// TCP peer address (never a forwarded header); keys the lockout.
+    peer: Option<IpAddr>,
 }
 
 fn framing_error(message: &'static str) -> io::Error {
@@ -469,6 +475,7 @@ fn request_head(stream: &TcpStream) -> io::Result<RequestHead> {
         reader.consume(take);
     };
     let mut head = parse_head(&head_bytes)?;
+    head.peer = stream.peer_addr().ok().map(|addr| addr.ip());
     let expected = head.content_length.unwrap_or(0);
     if body.len() > expected {
         return Err(framing_error("bytes beyond declared content-length"));
@@ -537,17 +544,29 @@ fn parse_head(head: &[u8]) -> io::Result<RequestHead> {
         headers,
         body: Vec::new(),
         content_length,
+        peer: None,
     })
 }
 
-fn write_response(mut stream: TcpStream, response: Response, head_only: bool, timeout: Duration) {
+fn write_response(
+    mut stream: TcpStream,
+    response: Response,
+    head_only: bool,
+    timeout: Duration,
+    hsts: bool,
+) {
     if stream.set_write_timeout(Some(timeout)).is_err() {
         return;
     }
-    let _ = write_message(&mut stream, &response, head_only);
+    let _ = write_message(&mut stream, &response, head_only, hsts);
 }
 
-fn write_message(mut writer: impl Write, response: &Response, head_only: bool) -> io::Result<()> {
+fn write_message(
+    mut writer: impl Write,
+    response: &Response,
+    head_only: bool,
+    hsts: bool,
+) -> io::Result<()> {
     let allow = response
         .allow
         .map_or_else(String::new, |value| format!("Allow: {value}\r\n"));
@@ -560,12 +579,23 @@ fn write_message(mut writer: impl Write, response: &Response, head_only: bool) -
         .set_cookie
         .as_ref()
         .map_or_else(String::new, |value| format!("Set-Cookie: {value}\r\n"));
+    let hsts = if hsts {
+        "Strict-Transport-Security: max-age=31536000\r\n"
+    } else {
+        ""
+    };
+    let retry = response
+        .retry_after
+        .map_or_else(String::new, |secs| format!("Retry-After: {secs}\r\n"));
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
          Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+         X-Frame-Options: DENY\r\nCross-Origin-Opener-Policy: same-origin\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
+         Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n\
          Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; \
          script-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'\r\n\
-         {allow}{challenge}{cookie}Connection: close\r\n\r\n",
+         {hsts}{allow}{challenge}{retry}{cookie}Connection: close\r\n\r\n",
         response.code, response.reason(), response.content_type, response.body.len()
     );
     writer.write_all(head.as_bytes())?;
@@ -592,6 +622,10 @@ pub struct ServeConfig {
     /// Mutation executor override (tests). `None` runs the real
     /// absolute-path systemctl/bootc executor.
     pub executor: Option<Arc<dyn Executor>>,
+    /// Brute-force lockout state for bearer-token guessing.
+    pub throttle: Arc<AuthThrottle>,
+    /// Server-side session revocation (logout, restart).
+    pub sessions: Arc<SessionRevocations>,
 }
 
 fn unauthorized(browser_page: bool) -> Response {
@@ -881,6 +915,23 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Count a failed bearer credential and audit it. `via` is a static
+/// label, never request data; the lockout trip is logged exactly once.
+fn note_bearer_failure(config: &ServeConfig, peer: IpAddr, now_unix: u64, via: &str) {
+    match config.throttle.record_failure(peer, now_unix) {
+        Failure::LockedNow => config.mutations.audit_auth(
+            "lockout",
+            Some(peer),
+            &format!("locked for {LOCKOUT_SECS}s after repeated failed bearer attempts ({via})"),
+        ),
+        Failure::Counted => config.mutations.audit_auth(
+            "bearer-fail",
+            Some(peer),
+            &format!("invalid bearer credential ({via})"),
+        ),
+    }
+}
+
 /// Decide the response for one parsed request. Split from the socket
 /// code so auth behaviour is unit-testable without a listener.
 fn dispatch(head: &RequestHead, probes: &dyn Probes, config: &ServeConfig) -> (Response, bool) {
@@ -906,12 +957,10 @@ fn dispatch_at(
             return (
                 match route {
                     Ok((action, unit)) => {
-                        let _ = config.mutations.audit(
-                            "denied",
+                        config.mutations.audit_preauth_denied(
+                            now_unix,
                             action,
                             unit.as_deref(),
-                            true,
-                            "denied",
                             "no auth token configured",
                         );
                         Response::error(
@@ -920,12 +969,10 @@ fn dispatch_at(
                         )
                     }
                     Err((action, response)) => {
-                        let _ = config.mutations.audit(
-                            "denied",
+                        config.mutations.audit_preauth_denied(
+                            now_unix,
                             action,
                             None,
-                            true,
-                            "denied",
                             "invalid service unit",
                         );
                         response
@@ -949,13 +996,36 @@ fn dispatch_at(
     // sends (stale, expired, or from a rotated token) is ignored
     // here so it cannot lock the operator out of signing in again;
     // a cookie alone can never mint or extend a session.
+    let peer = head.peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    let guessing = auth::presents_bearer(&head.headers);
+    // A locked-out peer is refused before any credential is checked,
+    // so a correct guess during lockout reveals nothing. No delay:
+    // the refusal is cheap and must not tie up a worker.
+    if guessing {
+        if let Some(wait) = config.throttle.locked_for(peer, now_unix) {
+            return (
+                Response {
+                    retry_after: Some(wait),
+                    ..Response::error(429, "too many failed authentication attempts")
+                },
+                false,
+            );
+        }
+    }
     if head.method == "POST" && path == "/api/login" {
         if !auth::bearer_authorized(token, &head.headers) {
+            if guessing {
+                note_bearer_failure(config, peer, now_unix, "login");
+            }
             return (unauthorized(false), true);
         }
         if !head.body.is_empty() {
             return (Response::error(400, "login/logout take no body"), false);
         }
+        config.throttle.record_success(peer);
+        config
+            .mutations
+            .audit_auth("login-ok", Some(peer), "session issued");
         return (
             Response {
                 set_cookie: Some(auth::login_cookie(token, config.cookie_secure, now_unix)),
@@ -964,31 +1034,47 @@ fn dispatch_at(
             false,
         );
     }
-    let Some(kind) = auth::authorized_kind_at(token, &head.headers, now_unix) else {
+    // A correctly signed, unexpired session is still refused when it
+    // predates a logout or this process's start (see SessionRevocations).
+    let kind = auth::authorized_kind_at(token, &head.headers, now_unix).filter(|kind| {
+        *kind != CredentialKind::Cookie
+            || !auth::session_issued_at(&head.headers)
+                .is_some_and(|issued| config.sessions.is_revoked(issued))
+    });
+    let Some(kind) = kind else {
+        if guessing {
+            note_bearer_failure(config, peer, now_unix, "api");
+        }
         // Unauthenticated mutation attempts are audit-logged too
-        // (action/unit only, never credentials); the auth-failure
-        // delay bounds the rate.
+        // (action/unit only, never credentials) but capped: any
+        // client can send these, so the log must not grow per request.
         if let Some(route) = &mutation {
             let (action, unit) = match route {
                 Ok((action, unit)) => (*action, unit.as_deref()),
                 Err((action, _)) => (*action, None),
             };
-            let _ =
-                config
-                    .mutations
-                    .audit("denied", action, unit, true, "denied", "unauthenticated");
+            config
+                .mutations
+                .audit_preauth_denied(now_unix, action, unit, "unauthenticated");
         }
         let browser = head.method == "GET" && matches!(path, "/" | "/index.html");
         return (unauthorized(browser), true);
     };
     // Logout requires a valid credential first (bearer or session),
     // so it cannot be driven cross-site. Bodies are not accepted.
-    // It clears the browser cookie; a copied session value stays
-    // valid until its signed expiry (at most 24h) or token rotation.
+    // It clears the browser cookie and revokes every session issued
+    // up to now server-side, so a copied cookie dies with it.
+    if kind == CredentialKind::Bearer {
+        config.throttle.record_success(peer);
+    }
     if head.method == "POST" && path == "/api/logout" {
         if !head.body.is_empty() {
             return (Response::error(400, "login/logout take no body"), false);
         }
+        config.sessions.revoke_through(now_unix);
+        config
+            .mutations
+            .audit_auth("logout", Some(peer), "sessions revoked, cookie cleared");
         return (
             Response {
                 set_cookie: Some(auth::logout_cookie(config.cookie_secure)),
@@ -1039,6 +1125,7 @@ fn handle(stream: TcpStream, probes: &SystemProbes, config: &ServeConfig) {
                 Response::error(code, "invalid or oversized request"),
                 false,
                 SOCKET_TIMEOUT,
+                config.cookie_secure,
             );
             return;
         }
@@ -1049,7 +1136,13 @@ fn handle(stream: TcpStream, probes: &SystemProbes, config: &ServeConfig) {
     if auth_failed {
         std::thread::sleep(AUTH_FAILURE_DELAY);
     }
-    write_response(stream, response, head_only, SOCKET_TIMEOUT);
+    write_response(
+        stream,
+        response,
+        head_only,
+        SOCKET_TIMEOUT,
+        config.cookie_secure,
+    );
 }
 
 struct Connection(Arc<AtomicUsize>);
@@ -1104,6 +1197,10 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
         "read-only, mutations disabled".to_string()
     };
     eprintln!("oxidation-web listening on http://{bound}/ ({mutation_state}, {auth_state})");
+    // Sessions are stateless, so without this a restart would revive
+    // cookies the operator already logged out of. Sessions issued in
+    // earlier seconds are refused; users sign in again after restart.
+    config.sessions.revoke_through(now_unix().saturating_sub(1));
     let probes = Arc::new(SystemProbes::default());
     let config = Arc::new(config);
     let connections = Arc::new(AtomicUsize::new(0));
@@ -1117,6 +1214,7 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
                         Response::error(503, "connection limit reached"),
                         false,
                         Duration::from_millis(100),
+                        config.cookie_secure,
                     );
                     continue;
                 }
@@ -1480,10 +1578,91 @@ mod tests {
     }
 
     #[test]
+    fn hardening_headers_on_every_status_and_hsts_only_when_secure() {
+        let probes = Fake::default();
+        let token = Token::new(TOKEN).unwrap();
+        let config = ServeConfig {
+            token: Some(token),
+            ..ServeConfig::default()
+        };
+        let bearer = format!("Bearer {TOKEN}");
+        let bad = [("Authorization", "Bearer wrong-token-value-123456")];
+        let mut responses = vec![
+            dispatch_at(&head("GET", "/", &[]), &probes, &config, 1).0, // 401 login page
+            dispatch_at(
+                &head("GET", "/api/status", &[("Authorization", &bearer)]),
+                &probes,
+                &config,
+                1,
+            )
+            .0, // 200
+            dispatch_at(
+                &head("POST", "/api/status", &[("Authorization", &bearer)]),
+                &probes,
+                &config,
+                1,
+            )
+            .0, // 405
+            dispatch_at(
+                &head("GET", "/nope", &[("Authorization", &bearer)]),
+                &probes,
+                &config,
+                1,
+            )
+            .0, // 404
+        ];
+        for _ in 0..crate::throttle::MAX_FAILURES {
+            dispatch_at(
+                &peer_head("GET", "/api/status", &bad, "192.0.2.50"),
+                &probes,
+                &config,
+                1,
+            );
+        }
+        responses.push(
+            dispatch_at(
+                &peer_head("GET", "/api/status", &bad, "192.0.2.50"),
+                &probes,
+                &config,
+                2,
+            )
+            .0, // 429
+        );
+        let codes: Vec<u16> = responses.iter().map(|r| r.code).collect();
+        assert_eq!(codes, [401, 200, 405, 404, 429]);
+        for response in &responses {
+            let mut wire = Vec::new();
+            write_message(&mut wire, response, false, false).unwrap();
+            let wire = String::from_utf8(wire).unwrap();
+            for header in [
+                "Cache-Control: no-store\r\n",
+                "X-Content-Type-Options: nosniff\r\n",
+                "Referrer-Policy: no-referrer\r\n",
+                "X-Frame-Options: DENY\r\n",
+                "Cross-Origin-Opener-Policy: same-origin\r\n",
+                "Cross-Origin-Resource-Policy: same-origin\r\n",
+                "Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()\r\n",
+                "frame-ancestors 'none'",
+            ] {
+                assert!(wire.contains(header), "{} missing {header:?}", response.code);
+            }
+            assert!(
+                !wire.contains("Strict-Transport-Security"),
+                "plain HTTP: no HSTS"
+            );
+            assert!(!wire.to_ascii_lowercase().contains("gradient"));
+            let mut secure = Vec::new();
+            write_message(&mut secure, response, false, true).unwrap();
+            let secure = String::from_utf8(secure).unwrap();
+            assert!(secure.contains("Strict-Transport-Security: max-age=31536000\r\n"));
+        }
+    }
+
+    #[test]
     fn response_headers_and_head_body_on_wire() {
         let probes = Fake::default();
         let mut wire = Vec::new();
-        write_message(&mut wire, &route("POST", "/missing", &probes), false).unwrap();
+        write_message(&mut wire, &route("POST", "/missing", &probes), false, false).unwrap();
         let wire = String::from_utf8(wire).unwrap();
         assert!(wire.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
         assert!(wire.contains("Allow: GET, HEAD\r\n"));
@@ -1498,7 +1677,7 @@ mod tests {
             .contains(MUTATIONS_NOTE));
 
         let mut wire = Vec::new();
-        write_message(&mut wire, &route("HEAD", "/healthz", &probes), true).unwrap();
+        write_message(&mut wire, &route("HEAD", "/healthz", &probes), true, false).unwrap();
         let wire = String::from_utf8(wire).unwrap();
         assert!(wire.contains("Content-Length: 3\r\n"));
         assert!(wire.ends_with("\r\n\r\n"));
@@ -1546,6 +1725,7 @@ mod tests {
                 .collect(),
             body: Vec::new(),
             content_length: Some(0),
+            peer: None,
         }
     }
 
@@ -1688,6 +1868,276 @@ mod tests {
         assert_eq!((response.code, failed), (200, false));
     }
 
+    #[test]
+    fn logout_revokes_copied_sessions_server_side() {
+        let probes = Fake::default();
+        let config = ServeConfig {
+            token: Some(Token::new(TOKEN).unwrap()),
+            ..ServeConfig::default()
+        };
+        let bearer = format!("Bearer {TOKEN}");
+        let auth = [("Authorization", bearer.as_str())];
+        let t0 = 1_800_000_000;
+        let login = |now| {
+            let (response, _) =
+                dispatch_at(&head("POST", "/api/login", &auth), &probes, &config, now);
+            assert_eq!(response.code, 200);
+            response
+                .set_cookie
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let status = |cookie: &str, now| {
+            dispatch_at(
+                &head("GET", "/api/status", &[("Cookie", cookie)]),
+                &probes,
+                &config,
+                now,
+            )
+            .0
+            .code
+        };
+        let (first, second) = (login(t0), login(t0 + 10));
+        assert_eq!(
+            (status(&first, t0 + 11), status(&second, t0 + 11)),
+            (200, 200)
+        );
+        // Logout with the *cookie itself* (the browser case).
+        let (response, _) = dispatch_at(
+            &head("POST", "/api/logout", &[("Cookie", &second)]),
+            &probes,
+            &config,
+            t0 + 20,
+        );
+        assert_eq!(response.code, 200);
+        assert!(response.set_cookie.unwrap().contains("Max-Age=0"));
+        // Both previously issued cookies are dead although their HMAC
+        // and expiry still verify; the browser page falls back to login.
+        assert_eq!(
+            (status(&first, t0 + 21), status(&second, t0 + 21)),
+            (401, 401)
+        );
+        let (response, failed) = dispatch_at(
+            &head("GET", "/", &[("Cookie", &first)]),
+            &probes,
+            &config,
+            t0 + 21,
+        );
+        assert_eq!(response.code, 401);
+        assert!(failed && response.body.contains("/api/login"));
+        // Logging in again afterwards works and is not collateral.
+        let fresh = login(t0 + 30);
+        assert_eq!(status(&fresh, t0 + 31), 200);
+        assert_eq!(status(&first, t0 + 31), 401);
+        // Bearer logout revokes too, and mutations via a revoked
+        // cookie are refused as unauthenticated.
+        dispatch_at(
+            &head("POST", "/api/logout", &auth),
+            &probes,
+            &config,
+            t0 + 40,
+        );
+        assert_eq!(status(&fresh, t0 + 41), 401);
+    }
+
+    #[test]
+    fn revoked_cookie_cannot_mutate() {
+        let probes = Fake::default();
+        let executor = Arc::new(FakeExecutor::default());
+        let config = mutation_config(executor.clone());
+        let now = 1_800_000_000;
+        let token = Token::new(TOKEN).unwrap();
+        let cookie = format!("{}={}", auth::COOKIE_NAME, token.session_value(now));
+        config.sessions.revoke_through(now + 5);
+        let mut request = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[("Origin", "http://127.0.0.1:9091"), ("Cookie", &cookie)],
+        );
+        request.headers.retain(|(name, _)| name != "Authorization");
+        let (response, _) = dispatch_at(&request, &probes, &config, now + 10);
+        assert_eq!(response.code, 401);
+        assert!(executor.calls.lock().unwrap().is_empty());
+        // The same cookie is valid when issued after the mark.
+        let fresh = Token::new(TOKEN).unwrap().session_value(now + 6);
+        request.headers.retain(|(name, _)| name != "Cookie");
+        request
+            .headers
+            .push(("Cookie".into(), format!("{}={fresh}", auth::COOKIE_NAME)));
+        let (response, _) = dispatch_at(&request, &probes, &config, now + 10);
+        assert_eq!(response.code, 200, "{}", response.body);
+    }
+
+    fn peer_head(method: &str, target: &str, headers: &[(&str, &str)], peer: &str) -> RequestHead {
+        RequestHead {
+            peer: Some(peer.parse().unwrap()),
+            ..head(method, target, headers)
+        }
+    }
+
+    #[test]
+    fn repeated_bad_bearer_locks_out_peer_even_for_correct_token() {
+        let probes = Fake::default();
+        let config = ServeConfig {
+            token: Some(Token::new(TOKEN).unwrap()),
+            ..ServeConfig::default()
+        };
+        let bad = [("Authorization", "Bearer wrong-token-value-123456")];
+        let good_header = format!("Bearer {TOKEN}");
+        let good = [("Authorization", good_header.as_str())];
+        let now = 1_800_000_000;
+        for attempt in 1..=crate::throttle::MAX_FAILURES {
+            let (response, failed) = dispatch_at(
+                &peer_head("GET", "/api/status", &bad, "192.0.2.9"),
+                &probes,
+                &config,
+                now,
+            );
+            assert_eq!((response.code, failed), (401, true), "attempt {attempt}");
+        }
+        // Locked: wrong token, correct token, and login are all 429
+        // with Retry-After and no auth-failure sleep.
+        for (method, target, headers) in [
+            ("GET", "/api/status", &bad),
+            ("GET", "/api/status", &good),
+            ("POST", "/api/login", &good),
+        ] {
+            let (response, failed) = dispatch_at(
+                &peer_head(method, target, headers, "192.0.2.9"),
+                &probes,
+                &config,
+                now + 1,
+            );
+            assert_eq!(response.code, 429, "{method} {target}");
+            assert!(!failed, "lockout must not hold a worker");
+            assert_eq!(
+                response.retry_after,
+                Some(crate::throttle::LOCKOUT_SECS - 1)
+            );
+            assert!(response.set_cookie.is_none());
+            assert!(!response.body.contains(TOKEN));
+            let mut wire = Vec::new();
+            write_message(&mut wire, &response, false, false).unwrap();
+            let wire = String::from_utf8(wire).unwrap();
+            assert!(wire.starts_with("HTTP/1.1 429 Too Many Requests\r\n"));
+            assert!(wire.contains("Retry-After: 299\r\n"));
+        }
+        // A different peer is unaffected; healthz stays open; a
+        // credential-less request from the locked peer is a plain 401.
+        let (response, _) = dispatch_at(
+            &peer_head("GET", "/api/status", &good, "192.0.2.10"),
+            &probes,
+            &config,
+            now + 1,
+        );
+        assert_eq!(response.code, 200);
+        let (response, _) = dispatch_at(
+            &peer_head("GET", "/healthz", &[], "192.0.2.9"),
+            &probes,
+            &config,
+            now + 1,
+        );
+        assert_eq!(response.code, 200);
+        let (response, _) = dispatch_at(
+            &peer_head("GET", "/api/status", &[], "192.0.2.9"),
+            &probes,
+            &config,
+            now + 1,
+        );
+        assert_eq!(response.code, 401);
+        // Lockout expires.
+        let (response, _) = dispatch_at(
+            &peer_head("GET", "/api/status", &good, "192.0.2.9"),
+            &probes,
+            &config,
+            now + crate::throttle::LOCKOUT_SECS,
+        );
+        assert_eq!(response.code, 200);
+    }
+
+    #[test]
+    fn lockout_counts_only_bearer_guesses_and_success_resets() {
+        let probes = Fake::default();
+        let config = ServeConfig {
+            token: Some(Token::new(TOKEN).unwrap()),
+            ..ServeConfig::default()
+        };
+        let now = 1_800_000_000;
+        let stale = format!("{}=v1.1.{}", auth::COOKIE_NAME, "0".repeat(64));
+        // Stale/forged cookies and missing credentials never lock.
+        for _ in 0..(crate::throttle::MAX_FAILURES * 2) {
+            for headers in [&[("Cookie", stale.as_str())][..], &[][..]] {
+                let (response, _) = dispatch_at(
+                    &peer_head("GET", "/api/status", headers, "192.0.2.20"),
+                    &probes,
+                    &config,
+                    now,
+                );
+                assert_eq!(response.code, 401);
+            }
+        }
+        // Failures below the limit, then a success, reset the budget.
+        let bad = [("Authorization", "Bearer wrong-token-value-123456")];
+        let good_header = format!("Bearer {TOKEN}");
+        let good = [("Authorization", good_header.as_str())];
+        for _ in 0..crate::throttle::MAX_FAILURES - 1 {
+            dispatch_at(
+                &peer_head("GET", "/api/status", &bad, "192.0.2.20"),
+                &probes,
+                &config,
+                now,
+            );
+        }
+        let (response, _) = dispatch_at(
+            &peer_head("POST", "/api/login", &good, "192.0.2.20"),
+            &probes,
+            &config,
+            now,
+        );
+        assert_eq!(response.code, 200);
+        for _ in 0..crate::throttle::MAX_FAILURES - 1 {
+            let (response, _) = dispatch_at(
+                &peer_head("GET", "/api/status", &bad, "192.0.2.20"),
+                &probes,
+                &config,
+                now,
+            );
+            assert_eq!(response.code, 401, "budget was reset by the success");
+        }
+    }
+
+    #[test]
+    fn bad_bearer_on_mutation_route_counts_and_never_executes() {
+        let probes = Fake::default();
+        let executor = Arc::new(FakeExecutor::default());
+        let config = mutation_config(executor.clone());
+        let now = 1_800_000_000;
+        let mut request = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        request.peer = Some("192.0.2.30".parse().unwrap());
+        for (name, value) in &mut request.headers {
+            if name == "Authorization" {
+                *value = "Bearer wrong-token-value-123456".into();
+            }
+        }
+        for _ in 0..crate::throttle::MAX_FAILURES {
+            let (response, _) = dispatch_at(&request, &probes, &config, now);
+            assert_eq!(response.code, 401);
+        }
+        // Even the right token is now refused for mutations.
+        request.headers.retain(|(name, _)| name != "Authorization");
+        request
+            .headers
+            .push(("Authorization".into(), format!("Bearer {TOKEN}")));
+        let (response, _) = dispatch_at(&request, &probes, &config, now + 1);
+        assert_eq!(response.code, 429);
+        assert!(executor.calls.lock().unwrap().is_empty());
+    }
+
     #[derive(Default)]
     struct FakeExecutor {
         calls: std::sync::Mutex<Vec<String>>,
@@ -1741,6 +2191,7 @@ mod tests {
             headers,
             body: body.as_bytes().to_vec(),
             content_length: Some(body.len()),
+            peer: None,
         }
     }
 
@@ -1870,6 +2321,124 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn audit_lines(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn audit_tmp(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oxweb-cap-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = dir.join("audit.log");
+        (dir, audit)
+    }
+
+    #[test]
+    fn unauthenticated_mutation_flood_audit_is_capped_and_recovers() {
+        let probes = Fake::default();
+        let (dir, audit) = audit_tmp("unauth");
+        let mut config = mutation_config(Arc::new(FakeExecutor::default()));
+        config.mutations.audit_path = Some(audit.clone());
+        let mut anon = mutation_head("", &[]);
+        anon.headers.clear();
+        let mut bad_unit = mutation_head("", &[]);
+        bad_unit.headers.clear();
+        bad_unit.target = "/api/services/bad;unit/restart".into();
+        for i in 0..200 {
+            let head = if i % 2 == 0 { &anon } else { &bad_unit };
+            let (response, auth_failed) = dispatch_at(head, &probes, &config, 1_000 + i / 100);
+            assert_eq!(response.code, 401);
+            assert!(auth_failed, "responses and delays are unchanged");
+        }
+        let lines = audit_lines(&audit);
+        assert_eq!(lines.len(), 20, "{lines:?}");
+        assert!(lines.iter().all(|l| l.contains(r#""event":"denied""#)));
+        // Still inside the window: nothing more is written.
+        dispatch_at(&anon, &probes, &config, 1_059);
+        assert_eq!(audit_lines(&audit).len(), 20);
+        // Window elapsed: first record is written and reports the loss.
+        dispatch_at(&anon, &probes, &config, 1_060);
+        let lines = audit_lines(&audit);
+        assert_eq!(lines.len(), 21);
+        let last = lines.last().unwrap();
+        assert!(
+            last.contains("+181 similar denials suppressed"),
+            "200 sent + 1 in-window - 20 written = 181: {last}"
+        );
+        // The suppressed count is reported once, not repeated.
+        dispatch_at(&anon, &probes, &config, 1_061);
+        assert!(!audit_lines(&audit).last().unwrap().contains("suppressed"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn no_token_mutation_flood_audit_is_capped() {
+        let probes = Fake::default();
+        let (dir, audit) = audit_tmp("notoken");
+        let mut config = ServeConfig::default();
+        config.mutations.audit_path = Some(audit.clone());
+        let ok = head("POST", "/api/services/example.service/restart", &[]);
+        let bad = head("POST", "/api/services/bad;unit/restart", &[]);
+        for i in 0..500 {
+            let (response, auth_failed) =
+                dispatch_at(if i % 2 == 0 { &ok } else { &bad }, &probes, &config, 5_000);
+            assert!(!auth_failed, "no-token path keeps its no-delay behaviour");
+            assert_eq!(response.code, if i % 2 == 0 { 403 } else { 400 });
+        }
+        assert_eq!(audit_lines(&audit).len(), 20);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn authenticated_mutation_audit_is_never_capped() {
+        let probes = Fake::default();
+        let (dir, audit) = audit_tmp("authed");
+        let mut config = mutation_config(Arc::new(FakeExecutor::default()));
+        config.mutations.audit_path = Some(audit.clone());
+        // Saturate the pre-auth cap first.
+        let mut anon = mutation_head("", &[]);
+        anon.headers.clear();
+        for _ in 0..50 {
+            dispatch_at(&anon, &probes, &config, 9_000);
+        }
+        assert_eq!(audit_lines(&audit).len(), 20);
+        // Authenticated previews and invalid-unit denials: all recorded.
+        let mut bad_unit = mutation_head("", &[]);
+        bad_unit.target = "/api/services/bad;unit/restart".into();
+        for _ in 0..30 {
+            assert_eq!(
+                dispatch_at(&mutation_head("", &[]), &probes, &config, 9_000)
+                    .0
+                    .code,
+                200
+            );
+            assert_eq!(dispatch_at(&bad_unit, &probes, &config, 9_000).0.code, 400);
+        }
+        let lines = audit_lines(&audit);
+        let count = |event: &str| {
+            lines
+                .iter()
+                .filter(|l| l.contains(&format!(r#""event":"{event}""#)))
+                .count()
+        };
+        assert_eq!(count("preview"), 30);
+        assert_eq!(count("denied"), 20 + 30);
+        // An authenticated execute still writes intent and outcome.
+        let exec = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        assert_eq!(dispatch_at(&exec, &probes, &config, 9_000).0.code, 200);
+        let lines = audit_lines(&audit);
+        assert!(lines.iter().any(|l| l.contains(r#""event":"intent""#)));
+        assert!(lines.iter().any(|l| l.contains(r#""event":"outcome""#)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn mutations_dry_run_only_update_check_and_executor_failure() {
         let probes = Fake::default();
@@ -1993,7 +2562,7 @@ mod tests {
     fn unauthorized_wire_has_challenge_and_no_token() {
         let response = unauthorized(false);
         let mut wire = Vec::new();
-        write_message(&mut wire, &response, false).unwrap();
+        write_message(&mut wire, &response, false, false).unwrap();
         let wire = String::from_utf8(wire).unwrap();
         assert!(wire.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
         assert!(wire.contains("WWW-Authenticate: Bearer\r\n"));
