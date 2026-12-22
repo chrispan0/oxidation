@@ -125,9 +125,10 @@ The elevated scopes exist only on the `publish` job; the `gate` and
 write token and never logs in or signs. Only the immutable
 `sha-<short>` tag is pushed before signing; mutable tags
 (version/minor/`main`/`latest`) move only after signature and SBOM
-attestation verify, and only to that verified digest. Optional
-hardening later: put the publish job behind a GitHub Environment with
-required reviewers, so a tag push still needs a human approval.
+attestation verify, and only to that verified digest. The publish job sits behind the `ghcr-release` GitHub Environment;
+once required reviewers are configured on it in repo Settings
+(before the first publish — GitHub auto-creates a missing
+environment unprotected), a tag push still needs a human approval.
 
 First publish note: GHCR creates the `oxidation` package on first
 push. Afterwards, check the package settings on GitHub: link it to
