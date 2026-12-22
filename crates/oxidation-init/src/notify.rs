@@ -2,7 +2,9 @@
 
 use crate::socket_activation::unlink_stale_socket;
 use std::{
-    fs, io,
+    fs,
+    io::{self, IoSliceMut},
+    mem::MaybeUninit,
     os::unix::net::UnixDatagram,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
@@ -18,7 +20,14 @@ pub enum NotifyEvent {
     MainPid(u32),
     Errno(i32),
     WatchdogUsec(u64),
+    /// `EXTEND_TIMEOUT_USEC=`: push the start deadline out by this many
+    /// microseconds from receipt.
+    ExtendTimeout(u64),
 }
+
+/// Longest start-timeout extension honoured from one message (1 h).
+/// Larger requests are clamped, not rejected.
+pub const MAX_EXTEND_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 pub fn parse_notify(payload: &[u8]) -> Vec<NotifyEvent> {
     payload
@@ -41,6 +50,11 @@ pub fn parse_notify(payload: &[u8]) -> Vec<NotifyEvent> {
                     .filter(|&errno| errno >= 0)
                     .map(NotifyEvent::Errno),
                 ("WATCHDOG_USEC", value) => value.parse().ok().map(NotifyEvent::WatchdogUsec),
+                ("EXTEND_TIMEOUT_USEC", value) => value
+                    .parse()
+                    .ok()
+                    .filter(|&usec| usec > 0)
+                    .map(NotifyEvent::ExtendTimeout),
                 _ => None,
             }
         })
@@ -56,6 +70,7 @@ pub struct NotifyState {
     pub last_watchdog_ping: Option<Instant>,
     ready_at: Option<Instant>,
     spawned_at: Option<Instant>,
+    extended_until: Option<Instant>,
 }
 
 impl NotifyState {
@@ -78,8 +93,26 @@ impl NotifyState {
             NotifyEvent::Stopping => self.stopping = true,
             NotifyEvent::Status(status) => self.status = Some(status),
             NotifyEvent::MainPid(pid) => self.main_pid = Some(pid),
+            NotifyEvent::ExtendTimeout(usec) => {
+                let extension = Duration::from_micros(usec).min(MAX_EXTEND_TIMEOUT);
+                // Only ever moves the deadline later.
+                self.extended_until = self.extended_until.max(now.checked_add(extension));
+            }
             NotifyEvent::Errno(_) | NotifyEvent::WatchdogUsec(_) => {}
         }
+    }
+
+    /// Start timeout: `timeout` from spawn, or later if `EXTEND_TIMEOUT_USEC`
+    /// pushed it out. Never expires once READY was seen or when not spawned
+    /// through [`NotifyState::spawned`].
+    pub fn start_expired(&self, now: Instant, timeout: Duration) -> bool {
+        if self.ready {
+            return false;
+        }
+        let Some(deadline) = self.spawned_at.and_then(|at| at.checked_add(timeout)) else {
+            return false;
+        };
+        now >= deadline.max(self.extended_until.unwrap_or(deadline))
     }
 
     /// First READY and subsequent pings extend the deadline. The configured
@@ -92,6 +125,13 @@ impl NotifyState {
     }
 }
 
+/// One received notification datagram and its kernel-attested sender.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotifyDatagram {
+    pub sender_pid: Option<u32>,
+    pub events: Vec<NotifyEvent>,
+}
+
 pub struct NotifyServer {
     socket: UnixDatagram,
     path: PathBuf,
@@ -100,8 +140,12 @@ pub struct NotifyServer {
 impl NotifyServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
         unlink_stale_socket(path)?;
+        let socket = UnixDatagram::bind(path)?;
+        // Ask the kernel to attach sender credentials to every datagram so
+        // the supervisor can attribute notifications to a process.
+        rustix::net::sockopt::set_socket_passcred(&socket, true).map_err(io::Error::from)?;
         Ok(Self {
-            socket: UnixDatagram::bind(path)?,
+            socket,
             path: path.into(),
         })
     }
@@ -114,20 +158,62 @@ impl NotifyServer {
         self.socket.set_nonblocking(nonblocking)
     }
 
+    /// Receive one datagram, ignoring who sent it. Prefer
+    /// [`NotifyServer::recv`] wherever the sender matters.
     pub fn poll(&self) -> io::Result<Vec<NotifyEvent>> {
-        let mut buffer = [0; 65536];
-        match self.socket.recv(&mut buffer) {
-            Ok(size) => Ok(parse_notify(&buffer[..size])),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                Ok(Vec::new())
+        Ok(self
+            .recv()?
+            .map(|datagram| datagram.events)
+            .unwrap_or_default())
+    }
+
+    /// Receive one datagram with the kernel-reported sender PID
+    /// (`SCM_CREDENTIALS`), translated into this PID namespace. `None`
+    /// means nothing was pending. A truncated datagram yields no events.
+    /// `sender_pid` is `None` when the kernel supplied no credentials, which
+    /// callers must treat as unauthenticated.
+    pub fn recv(&self) -> io::Result<Option<NotifyDatagram>> {
+        let mut buffer = vec![0_u8; 65536];
+        // One ucred cmsg is 32 bytes aligned; leave room for padding.
+        let mut space = [MaybeUninit::<u8>::uninit(); 128];
+        let mut control = rustix::net::RecvAncillaryBuffer::new(&mut space);
+        let received = {
+            let mut iov = [IoSliceMut::new(&mut buffer)];
+            match rustix::net::recvmsg(
+                &self.socket,
+                &mut iov,
+                &mut control,
+                rustix::net::RecvFlags::CMSG_CLOEXEC,
+            ) {
+                Ok(received) => received,
+                Err(error) => {
+                    let error = io::Error::from(error);
+                    return if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) {
+                        Ok(None)
+                    } else {
+                        Err(error)
+                    };
+                }
             }
-            Err(error) => Err(error),
+        };
+        let mut sender_pid = None;
+        for message in control.drain() {
+            if let rustix::net::RecvAncillaryMessage::ScmCredentials(credentials) = message {
+                sender_pid = u32::try_from(credentials.pid.as_raw_pid()).ok();
+            }
         }
+        let truncated = received
+            .flags
+            .intersects(rustix::net::ReturnFlags::TRUNC | rustix::net::ReturnFlags::CTRUNC);
+        let events = if truncated {
+            Vec::new()
+        } else {
+            parse_notify(&buffer[..received.bytes])
+        };
+        Ok(Some(NotifyDatagram { sender_pid, events }))
     }
 }
 
@@ -199,6 +285,56 @@ mod tests {
         assert!(state.watchdog_expired(ping + timeout, timeout));
         state.apply(NotifyEvent::Stopping, ping);
         assert!(state.stopping);
+    }
+
+    #[test]
+    fn extend_timeout_parses_positive_values_only() {
+        assert_eq!(
+            parse_notify(b"EXTEND_TIMEOUT_USEC=2500000\nEXTEND_TIMEOUT_USEC=0\nEXTEND_TIMEOUT_USEC=-1\nEXTEND_TIMEOUT_USEC=x"),
+            [NotifyEvent::ExtendTimeout(2_500_000)]
+        );
+    }
+
+    #[test]
+    fn start_deadline_extends_clamps_and_stops_at_ready() {
+        let now = Instant::now();
+        let timeout = Duration::from_millis(100);
+        let mut state = NotifyState::spawned(now);
+        assert!(!state.start_expired(now + Duration::from_millis(99), timeout));
+        assert!(state.start_expired(now + timeout, timeout));
+        // Extension is measured from receipt, not from spawn.
+        let at = now + Duration::from_millis(50);
+        state.apply(NotifyEvent::ExtendTimeout(1_000_000), at);
+        assert!(!state.start_expired(at + Duration::from_millis(999), timeout));
+        assert!(state.start_expired(at + Duration::from_secs(1), timeout));
+        // A shorter later extension cannot pull the deadline back in.
+        state.apply(NotifyEvent::ExtendTimeout(1), at);
+        assert!(!state.start_expired(at + Duration::from_millis(999), timeout));
+        // Absurd requests are clamped to MAX_EXTEND_TIMEOUT.
+        state.apply(NotifyEvent::ExtendTimeout(u64::MAX), at);
+        assert!(!state.start_expired(at + MAX_EXTEND_TIMEOUT - Duration::from_millis(1), timeout));
+        assert!(state.start_expired(at + MAX_EXTEND_TIMEOUT, timeout));
+        // READY ends the start phase for good; unarmed state never expires.
+        state.apply(NotifyEvent::Ready, at);
+        assert!(!state.start_expired(at + MAX_EXTEND_TIMEOUT * 2, timeout));
+        assert!(!NotifyState::default().start_expired(now + MAX_EXTEND_TIMEOUT, timeout));
+    }
+
+    #[test]
+    fn recv_reports_kernel_attested_sender_pid() {
+        let temp = TempDir::new();
+        let path = temp.0.join("notify");
+        let server = NotifyServer::bind(&path).unwrap();
+        server.set_nonblocking(true).unwrap();
+        assert_eq!(server.recv().unwrap(), None);
+        send_notify(&path, b"READY=1\nSTATUS=up").unwrap();
+        let datagram = server.recv().unwrap().unwrap();
+        assert_eq!(datagram.sender_pid, Some(std::process::id()));
+        assert_eq!(
+            datagram.events,
+            [NotifyEvent::Ready, NotifyEvent::Status("up".into())]
+        );
+        assert_eq!(server.recv().unwrap(), None);
     }
 
     #[test]

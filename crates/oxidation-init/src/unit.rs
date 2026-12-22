@@ -1,6 +1,9 @@
 //! Explicitly loaded systemd service unit subset.
 
-use crate::spec::{parse_start_limit_burst, validate_restart_delay, RestartPolicy, ServiceSpec};
+use crate::spec::{
+    parse_start_limit_burst, validate_restart_delay, validate_start_timeout, RestartPolicy,
+    ServiceSpec,
+};
 use std::{mem, time::Duration};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -19,9 +22,10 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
     let mut warnings = Vec::new();
     parse_directives(name, text, |line, section, key, value| {
         match (section, key) {
-            ("Unit", "After" | "Requires" | "Wants") => {
+            ("Unit", "After" | "Before" | "Requires" | "Wants") => {
                 let dependencies = match key {
                     "After" => &mut spec.after,
+                    "Before" => &mut spec.before,
                     "Requires" => &mut spec.requires,
                     _ => &mut spec.wants,
                 };
@@ -69,12 +73,26 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
                     parse_duration(value).ok_or_else(|| format!("invalid WatchdogSec={value}"))?;
                 spec.watchdog = (!duration.is_zero()).then_some(duration);
             }
+            ("Service", "TimeoutStartSec") => {
+                let duration = parse_duration(value)
+                    .ok_or_else(|| format!("invalid TimeoutStartSec={value}"))?;
+                spec.start_timeout = validate_start_timeout(duration)
+                    .map_err(|error| format!("invalid TimeoutStartSec={value}: {error}"))?;
+            }
+            // Only the default is implemented: datagrams are accepted from the
+            // service's main PID. Anything wider must not be silently narrowed.
+            ("Service", "NotifyAccess") if value == "main" => {}
+            ("Service", "NotifyAccess") => {
+                return Err(format!("unsupported NotifyAccess={value}"));
+            }
             ("Service", "X-OxidationSession") => {
                 spec.session = value
                     .parse()
                     .map_err(|_| format!("invalid X-OxidationSession={value}"))?;
             }
-            ("Service", "Type") if matches!(value, "simple" | "notify") => {}
+            ("Service", "Type") if matches!(value, "simple" | "notify") => {
+                spec.notify = value == "notify";
+            }
             ("Service", "Type") => return Err(format!("unsupported Type={value}")),
             ("Unit", "Description") | ("Install", "WantedBy") => {}
             _ => warnings.push(format!(
@@ -254,6 +272,7 @@ WantedBy=multi-user.target
             service.argv,
             ["/bin/worker", "--label", "two words", "", "key=two words"]
         );
+        assert!(service.notify);
         assert_eq!(service.after, ["prep", "cache"]);
         assert_eq!(service.requires, ["prep"]);
         assert_eq!(service.wants, ["metrics"]);
@@ -286,6 +305,35 @@ WantedBy=multi-user.target
             let error =
                 parse_unit("worker", &format!("[Service]\nExecStart=cmd \"{ch}\"")).unwrap_err();
             assert!(error.contains("shell metacharacter"), "{error}");
+        }
+    }
+
+    #[test]
+    fn notify_readiness_directives_are_validated() {
+        let text = "[Unit]\nBefore=web.service db.target\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=1500ms\nExecStart=cmd";
+        let outcome = parse_unit("api", text).unwrap();
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        assert!(outcome.spec.notify);
+        assert_eq!(outcome.spec.before, ["web"]);
+        assert_eq!(outcome.spec.start_timeout, Duration::from_millis(1500));
+        let simple = parse_unit("api", "[Service]\nType=simple\nExecStart=cmd").unwrap();
+        assert!(!simple.spec.notify);
+        assert_eq!(
+            simple.spec.start_timeout,
+            crate::spec::DEFAULT_START_TIMEOUT
+        );
+        let zero = parse_unit("api", "[Service]\nTimeoutStartSec=0\nExecStart=cmd").unwrap();
+        assert_eq!(zero.spec.start_timeout, Duration::ZERO);
+        for (directive, expected) in [
+            ("TimeoutStartSec=2h", "invalid TimeoutStartSec"),
+            ("TimeoutStartSec=61min", "invalid TimeoutStartSec"),
+            ("TimeoutStartSec=-1", "invalid TimeoutStartSec"),
+            ("NotifyAccess=all", "unsupported NotifyAccess=all"),
+            ("NotifyAccess=none", "unsupported NotifyAccess=none"),
+        ] {
+            let error =
+                parse_unit("api", &format!("[Service]\nExecStart=cmd\n{directive}")).unwrap_err();
+            assert!(error.contains(expected), "{error}");
         }
     }
 

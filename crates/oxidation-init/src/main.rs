@@ -250,6 +250,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             thread::sleep(Duration::from_millis(300));
             return Ok(());
         }
+        Some("--notify-after") => {
+            // Parity-test service: after a delay, send one notification
+            // (`\n` in the argument becomes a newline) then idle.
+            let milliseconds = args
+                .get(1)
+                .ok_or("--notify-after needs milliseconds")?
+                .parse()?;
+            let payload = args.get(2).ok_or("--notify-after needs a payload")?;
+            thread::sleep(Duration::from_millis(milliseconds));
+            let path = env::var_os("NOTIFY_SOCKET").ok_or("NOTIFY_SOCKET is unset")?;
+            send_notify(Path::new(&path), payload.replace("\\n", "\n").as_bytes())?;
+            thread::sleep(Duration::from_secs(30));
+            return Ok(());
+        }
         _ => {}
     }
 
@@ -365,8 +379,9 @@ fn check_units(paths: &[String]) -> Result<(), String> {
     for index in start_order(&services)? {
         let service = &services[index];
         println!(
-            "{}: argv={:?} after={:?} requires={:?} wants={:?} restart={:?} restart_delay={:?} start_limit_burst={} start_limit_interval={:?} watchdog={:?} session={}",
-            service.name, service.argv, service.after, service.requires, service.wants,
+            "{}: argv={:?} after={:?} before={:?} requires={:?} wants={:?} notify={} start_timeout={:?} restart={:?} restart_delay={:?} start_limit_burst={} start_limit_interval={:?} watchdog={:?} session={}",
+            service.name, service.argv, service.after, service.before, service.requires,
+            service.wants, service.notify, service.start_timeout,
             service.restart, service.restart_delay, service.start_limit_burst,
             service.start_limit_interval, service.watchdog, service.session
         );
