@@ -24,11 +24,15 @@ scripts/secure-boot-qemu-test.sh --esp-dir ./esp
 scripts/secure-boot-qemu-test.sh --disk output/qcow2/disk.qcow2
 ```
 
-Add `--run` to boot. Exactly one input mode per run:
+Add `--run` to boot. Exactly one input mode per run; every option
+may be given at most once and `--run`/`--dry-run` conflict (both
+refused, exit 2, instead of last-one-wins). A success under
+`--secure-boot off` or `--allow-non-secboot-code` prints that Secure
+Boot enforcement is NOT proven by the run.
 
 | Mode | How firmware sees it |
 |---|---|
-| `--disk IMG` | virtio disk (qcow2 by extension, else raw; `--disk-format` overrides) |
+| `--disk IMG` | virtio disk (qcow2 by extension, else raw; `--disk-format` overrides), attached `snapshot=on` so guest writes are discarded and IMG is not modified; `--disk-writable` opts into persistent writes with a loud warning (use a disposable copy) |
 | `--esp-dir DIR` | read-only vvfat ESP over virtio-blk (IDE vvfat is rejected by QEMU as a read-only block node); needs `EFI/BOOT/BOOTX64.EFI` fallback or a `shimx64.efi` (fallback is what firmware auto-boots without an NVRAM entry) |
 | `--uki FILE.efi` | copied to `EFI/BOOT/BOOTX64.EFI` in a temporary ESP (rename only; PE signature unchanged) |
 | `--shim FILE.efi [--grub FILE.efi]` | shim as `EFI/BOOT/BOOTX64.EFI`, GRUB beside it as `grubx64.efi`, where shim looks for it |
@@ -37,10 +41,12 @@ Firmware wiring (the parts that silently break Secure Boot if wrong):
 
 - OVMF CODE is pflash unit 0, `readonly=on`; a **per-run copy** of
   the VARS template is pflash unit 1. The template itself is never
-  written: the script copies it, refuses `--vars-out` paths that
-  resolve to the template or the CODE image, refuses to clobber an
-  existing VARS copy without `--force-vars-overwrite`, and verifies
-  the template checksum after the run.
+  written: the script copies it (mode 0600), refuses `--vars-out`
+  paths that resolve to the template or the CODE image, refuses to
+  clobber an existing VARS copy without `--force-vars-overwrite`,
+  and verifies the template checksum after the run. `--run` refuses
+  to start if `sha256sum` is unavailable, so that check is never
+  silently skipped.
 - Secure Boot on (default) uses `-machine q35,smm=on` plus
   `-global driver=cfi.pflash01,property=secure,value=on`. Secboot
   OVMF needs SMM to protect PK/KEK/db; without it, firmware may boot

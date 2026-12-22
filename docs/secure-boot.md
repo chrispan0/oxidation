@@ -14,6 +14,15 @@ and the guarded scripts (`scripts/build-uki.sh`,
 `scripts/verify-secure-boot.sh`, `.github/workflows/secure-boot.yml`) that
 implement the mechanics in dry-run form.
 
+Honest state, wave 25: no production key exists and none was generated
+this wave; nothing is signed; the scripts and their tests below were
+exercised with stub tools and dummy files only (no real signature was
+created or verified by them). The stock AlmaLinux kernel has no
+`CONFIG_RUST` and cannot load Rust modules; the custom kernel is a
+prototype (`docs/kernel.md`). The future custody procedure is written
+down in [key-custody-runbook.md](key-custody-runbook.md); it authorizes
+nothing, and any ceremony needs Chris's explicit approval.
+
 Decision (Chris): **shim first, Oxidation's own keys later.** Phase 1
 relies on the upstream EL10 shim/GRUB/kernel chain, which already boots
 under stock firmware `db`. Phase 2 (beta, per `docs/roadmap.md`) adds an
@@ -153,8 +162,9 @@ The approved path remains **shim first, Oxidation's own keys later**
   not show the positive case — the same binary booting once its key
   is in MOK — and MOK enrollment itself (QEMU or hardware, including
   the interactive MokManager flow) is still untested.
-- **Production key custody** (before the first real signature, rules
-  1–6 above): generated offline, RSA-3072, private key only on a
+- **Production key custody** (the step-by-step future procedure is in
+  [key-custody-runbook.md](key-custody-runbook.md); it authorizes
+  nothing) (before the first real signature, rules 1–6 above): generated offline, RSA-3072, private key only on a
   PKCS#11 hardware token/HSM or encrypted offline media in two physical
   locations, passphrase held separately, fingerprint published in this
   document in the same commit that adds the public cert (repo commits
@@ -178,15 +188,35 @@ The approved path remains **shim first, Oxidation's own keys later**
 
 ## Building and signing a UKI
 
-Wave 10 hardening rejects duplicate or conflicting options, output paths
-that alias inputs, and execute-mode output under ESP paths. Kernel command
-lines are world-readable in the UKI. The builder rejects obvious secret
-assignments in inline text in both modes and checks command-line files
-only in execute mode. Execute mode warns when the command line is omitted
-or the signing key is readable by group or others. CI exercises these
-guards with fake ukify. Execute mode also refuses an existing
-output file and output on a vfat filesystem (a mounted ESP under
-any path), and option values that look like flags.
+`scripts/build-uki.sh` rejects duplicate or conflicting options, output
+paths that alias inputs, and execute-mode output under ESP paths. Kernel
+command lines are world-readable in the UKI. The builder rejects secret
+assignments (`password`, `passwd`, `passphrase`, `secret`, `token`, and
+`api`/`access`/`auth`/`private`/`signing` followed by `key`, `token`, or
+`secret`, with optional `-`, `_`, or `.`) in inline text in both modes and
+checks command-line files with the same pattern only in execute mode.
+Ordinary options such as `root=UUID=`, `console=`, `rd.luks.uuid=` and
+`rd.luks.key=<path>` are not matched. The match is a name heuristic, not a
+guarantee: a secret passed under another name is not detected. Execute
+mode warns when the command line is omitted. CI exercises these guards
+with fake ukify and fake sbverify (no real signature is made or checked).
+
+Execute-mode refusals (exit 2): empty kernel, initrd, stub,
+command-line file, os-release, key, or certificate; an existing output or a
+dangling-symlink output; output on a vfat filesystem, checked on the
+resolved parent (nearest existing ancestor when the directory is not yet
+created); a signing key readable or writable by group or others (mode
+must be `0600`-like; this used to be a warning); and `--sign` without
+`sbverify` installed. Dry-run reads no key material and does not inspect
+key permissions.
+
+Signed builds fail closed: after building, `sbverify --cert CERT OUTPUT`
+must pass. On failure the script exits 1, moves the output to
+`OUTPUT.unverified` (or removes it), and prints an error; it never prints
+a success message for an unverified UKI. A pass means the signature
+matches that certificate. It does not show that firmware or MOK trusts the
+certificate, or that the UKI boots. Unsigned builds still print that the
+UKI is NOT bootable under Secure Boot without MOK/db trust.
 
 `scripts/build-uki.sh` wraps `systemd-ukify` (preferred; `ukify` on some
 distros) and falls back to reporting what is missing. It is dry-run by
@@ -223,10 +253,33 @@ Caveats:
 `scripts/verify-secure-boot.sh` checks, read-only:
 
 - Secure Boot state on a booted host (`mokutil --sb-state`, efivar
-  fallback), enrolled MOKs (`mokutil --list-enrolled`) when available.
-- A PE binary's signature against a certificate with `sbverify --cert`,
-  and/or signature listing with `pesign -S -i` when present.
+  fallback only when `mokutil` is not installed), enrolled MOKs
+  (`mokutil --list-enrolled`) when available. A failing `mokutil` leaves
+  the state `unknown`; it is never counted as a performed check.
+- A PE binary's signature against a certificate with `sbverify --cert`.
+  Only a passing `sbverify` prints `PASS` and counts as verified.
+  `pesign -S -i` output is a listing, labelled as such: it never counts as
+  verification, never substitutes for a missing `sbverify` when `--cert`
+  is given (that is a `FAIL`), and a `pesign` failure on a supplied file is
+  a `FAIL`. Without `--cert`, files print `UNVERIFIED`.
 - It never modifies firmware variables, MOK, or the ESP.
+
+Default mode is report-only for host state (disabled or unknown Secure
+Boot does not change the exit status) and exits 1 on any failed requested
+verification. Strict flags fail closed:
+
+| Flag | Fails (exit 1) unless |
+|------|----------------------|
+| `--require-secure-boot` | Secure Boot state is positively `enabled` |
+| `--require-verified` (needs `--cert`) | at least one FILE is given and every FILE verifies with `sbverify` |
+| `--strict` | both of the above |
+
+Usage errors exit 2: duplicate `--cert`, an option-like `--cert` value,
+empty or non-regular certificate or file arguments, strict flags without
+`--cert`. `--` ends option parsing. The tests
+(`tests/verify-secure-boot-check.sh`) use PATH-stubbed `mokutil`,
+`sbverify`, `pesign` and dummy files, so they cover the decision logic,
+not the real tools.
 
 Expected phase-1 result on real hardware: Secure Boot enabled, shim/GRUB/
 kernel verify against the vendor cert, no Oxidation cert enrolled.
@@ -286,7 +339,8 @@ For a user installing an Oxidation UKI on their own machine:
    it and the next reboot offers MokManager again.
 4. Verify after boot: `mokutil --list-enrolled` shows the Oxidation
    cert; `mokutil --sb-state` reports Secure Boot enabled;
-   `scripts/verify-secure-boot.sh --cert oxidation-sb.crt <uki>` passes.
+   `scripts/verify-secure-boot.sh --strict --cert oxidation-sb.crt <uki>`
+   passes (exit 0, `PASS` line from `sbverify`).
 5. Removal: `sudo mokutil --delete oxidation-sb.der`, reboot, confirm in
    MokManager. Deleting the MOK makes Oxidation UKIs unbootable on that
    machine — keep an upstream-chain rescue entry first.
@@ -379,6 +433,19 @@ the tooling changed). Real signing in CI
 is intentionally not wired: it waits on the HSM/PKCS#11 decision above,
 and any future signing job must be environment-gated with required
 reviewers, never triggered by pull requests or tags alone.
+
+### QEMU harness guards (wave 25)
+
+`scripts/secure-boot-qemu-test.sh` (details in
+`docs/secure-boot-qemu-test.md`) now attaches `--disk` images with
+`snapshot=on`, so guest writes are discarded and the image is not
+modified; `--disk-writable` opts out with a loud warning. Duplicate
+options and `--run` with `--dry-run` are refused. `--run` refuses to start
+without `sha256sum` (the VARS template-unchanged check is fail-closed),
+and the per-run VARS copy is created mode 0600. A success marker under
+`--secure-boot off` or a non-`secboot` OVMF CODE image prints that
+Secure Boot enforcement is NOT proven. The tests use a fake QEMU; no VM
+was booted for this change.
 
 ## Open questions / blockers
 

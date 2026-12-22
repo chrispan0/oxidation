@@ -100,4 +100,55 @@ grep -q 'FAIL dispatch validator missing from guard job' "$tmp/out" \
   || fail "guard validator failure not reported: $(cat "$tmp/out")"
 echo "ok   validator removed from guard job fails"
 
+# full_build gating: each mutation must fail with the scoped FAIL line.
+mutate_expect() { # mutate_expect <name> <sed-script> <FAIL substring>
+  mutate "$1" "$2"
+  grep -q "FAIL .*$3" "$tmp/out" || fail "$1: expected FAIL matching '$3': $(grep '^FAIL' "$tmp/out")"
+}
+mutate_expect "full_build default true fails" \
+  '/^      full_build:$/,/^      kernel_version:$/s/default: false/default: true/' \
+  'full_build defaults to false'
+mutate_expect "prototype default true fails" \
+  '/^      prototype:$/,/^      full_build:$/s/default: false/default: true/' \
+  'prototype defaults to false'
+# shellcheck disable=SC2016 # literal GitHub expression in fixture
+mutate_expect "unconditional continue-on-error fails" \
+  's|continue-on-error: ${{ !inputs.full_build }}|continue-on-error: true|' \
+  'continue-on-error'
+mutate_expect "full-build step gated on the wrong input fails" \
+  's|^        if: inputs.full_build$|        if: inputs.prototype|' \
+  'gated exactly on inputs.full_build'
+# shellcheck disable=SC2016 # literal GitHub expression in fixture
+mutate_expect "modules_prepare ungated fails" \
+  '/^        if: ${{ !inputs.full_build }}$/d' \
+  'modules_prepare gated'
+mutate_expect "prototype timeout too small for a full build fails" \
+  's|^    timeout-minutes: 120$|    timeout-minutes: 20|' \
+  'timeout'
+mutate_expect "summary drops module-not-tested claim fails" \
+  's|module load: not tested|module load: ok|' \
+  'module load not tested'
+mutate_expect "summary claims signing enabled fails" \
+  's|Signing: disabled|Signing: enabled|' \
+  'signing disabled'
+
+# Comment-only spoofs: the real gate is broken and a comment restates it.
+# shellcheck disable=SC2016 # literal GitHub expression in fixture
+mutate_expect "comment-only continue-on-error spoof fails" \
+  's|^\( *\)continue-on-error: ${{ !inputs.full_build }}$|\1continue-on-error: true\n\1# continue-on-error: ${{ !inputs.full_build }}|' \
+  'continue-on-error'
+mutate_expect "commented-out full-build gate spoof fails" \
+  's|^        if: inputs.full_build$|        # if: inputs.full_build|' \
+  'gated exactly on inputs.full_build'
+mutate_expect "comment-only default spoof fails" \
+  '/^      full_build:$/,/^      kernel_version:$/s/^\( *\)default: false$/\1default: true\n\1# default: false/' \
+  'full_build defaults to false'
+# A '#' inside a quoted value is content, not a comment.
+mutate_expect "hash inside a string does not hide a defect" \
+  '/^      full_build:$/,/^      kernel_version:$/s/^\( *\)default: false$/\1default: "true # false"/' \
+  'full_build defaults to false'
+
+case "$out" in *"full-kernel-build step gated exactly on inputs.full_build"*) echo "ok   real workflow passes full_build gating" ;;
+  *) fail "full_build gating assertions missing from real run" ;; esac
+
 echo "kernel-ci-readiness: all checks passed"

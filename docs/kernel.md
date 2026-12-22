@@ -106,7 +106,9 @@ anything (the `guard` job alone is no longer the only check).
 Local prep verified: defaults, `--prototype`,
 `--prototype --full-build`, and an in-series override all pass;
 out-of-series, 4-segment, path-injection, duplicate-key, and
-signing-claim pins all fail (`tests/kernel-pipeline.sh`, 30 checks).
+signing-claim pins all fail (`tests/kernel-pipeline.sh`, 30 checks at
+the time; 40 checks as of wave 25, which adds duplicate-flag and
+empty-value refusals).
 
 Wave 10 CI readiness audit (2026-12-21):
 `scripts/kernel-ci-readiness.sh` statically audits the workflow and
@@ -114,17 +116,65 @@ pin (permissions/secrets, dispatch gating, guard dependency,
 validator wiring, checkout credentials, timeouts, pinned
 rustc/bindgen, checksum step, artifact retention) and runs in the
 syntax job plus `tests/kernel-ci-readiness.sh` mutated-fixture
-tests. Current verdict: **READY-WITH-WARNINGS** (30 pass, 3 warn,
-0 fail) for a manual prototype dispatch. The warnings are blockers
-for any release/signed claim, not for the prototype experiment:
-actions are tag-pinned not SHA-pinned, `sha256sums.asc` is
-checksum-checked but not GPG-signature-verified, apt build deps are
-unpinned (LLVM can drift with the runner image). Concurrency no
-longer cancels manual dispatches, and the config-audit step now
-sets `pipefail` so `| tee` cannot mask an audit failure (both
-Claude-review findings, wave 10). `--strict` fails on warnings. The audit refuses
+tests. Wave 10 verdict was READY-WITH-WARNINGS with three warnings
+(including tag-pinned actions); the actions have since been
+SHA-pinned. Current verdict (wave 25 run): **READY-WITH-WARNINGS**
+(59 pass, 2 warn, 0 fail) for a manual prototype dispatch. The two
+remaining warnings are blockers for any release/signed claim, not for
+the prototype experiment: `sha256sums.asc` is checksum-checked but not
+GPG-signature-verified, and apt build deps are unpinned (LLVM can
+drift with the runner image). Concurrency no longer cancels manual
+dispatches, and the config-audit step sets `pipefail` so `| tee`
+cannot mask an audit failure (both Claude-review findings, wave 10).
+`--strict` fails on warnings, so it currently exits 1; that is
+expected until both gaps are closed. The audit refuses
 `--dispatch/--build/--sign/--publish`; it proves workflow shape
 only, not that the prototype passes.
+
+## full_build readiness checklist
+
+Run this before dispatching with `full_build=true` (the slow run that
+attempts a `.ko`). Everything here is static or dry-run; none of it
+dispatches, downloads, builds, or signs.
+
+1. `scripts/kernel-dispatch-check.sh --prototype --full-build`
+   resolves the inputs against `kernel/pin.env`, previews the artifact
+   name, and prints the exact `gh workflow run` command. It refuses
+   `full_build` without `prototype` (exit 1), duplicate flags, and an
+   empty `--kernel-version=` or `--pin=` value (exit 2); a
+   `kernel_version` outside the pinned series is still refused.
+2. `scripts/kernel-ci-readiness.sh` exits 0 with zero FAIL. It now
+   asserts, scoped to the `prototype` job and its steps with full-line
+   YAML comments stripped (a comment cannot satisfy a check):
+   `prototype` and `full_build` inputs are boolean with
+   `default: false`; the full kernel build step is gated exactly on
+   `inputs.full_build` and runs the real `make`; `modules_prepare` is
+   gated on `!inputs.full_build`; `continue-on-error` appears exactly
+   once, on the module step, as `${{ !inputs.full_build }}` (so a
+   module failure is tolerated only without a full build); the job
+   timeout is between 60 and 360 minutes (now 120); the guard and
+   prototype jobs forward `--full-build` to the validator; the collect,
+   upload and summary steps run under `always()`; the summary still says
+   signing disabled, Secure Boot not enrolled, module load not tested,
+   unsigned manifest, and makes no signed or enforced claim.
+   `tests/kernel-ci-readiness.sh` proves these checks fail on mutated
+   copies (default flipped to true, unconditional `continue-on-error`,
+   comment-only spoofs).
+3. `scripts/kernel-ci-readiness.sh --strict` is expected to fail today
+   because of the two warnings above. Do not treat that as a regression
+   and do not loosen `--strict`; a release-kernel claim needs both gaps
+   closed first.
+4. Run `scripts/kernel-dispatch-check.sh --prototype` first and
+   dispatch `full_build=false` once; only then `full_build=true`.
+   Dispatch is Chris's call.
+
+Honest limits: this checklist proves the workflow shape and the
+unsigned bookkeeping. It does not prove the full build succeeds within
+120 minutes, that a `.ko` is produced, that it loads, or anything about
+signing or Secure Boot. The stock AlmaLinux kernel has no `CONFIG_RUST`
+and cannot load Rust modules; a custom kernel exists only as this
+prototype. With `full_build=true` a module-step failure fails the job
+(no `continue-on-error`), which is intended.
 
 Dispatch itself is Chris's call; agents do not dispatch. The first
 run (above) used exactly:
