@@ -167,5 +167,5 @@ topic. Small PRs that land beat large PRs that stall.
 
 [docs/roadmap-issues.md](docs/roadmap-issues.md) lists prioritised,
 issue-ready work with acceptance criteria — from the qcow2 boot test to the
-first GHCR publish. Comment on an issue before starting large work so two
+first GHCR + Docker Hub publish. Comment on an issue before starting large work so two
 people do not build the same thing.

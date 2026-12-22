@@ -1,7 +1,9 @@
 # Supply chain: publishing, signing, SBOM, provenance
 
-Status: workflow landed, no image published yet. The first real publish
-is a deliberate act (tag push or manual dispatch); until then this
+Status: workflow landed, no image published yet, to GHCR or to its
+Docker Hub mirror. The first real publish is a deliberate act (tag push
+or manual dispatch) and also needs the one-time Docker Hub account and
+token setup below, which has not been done yet; until then this
 document describes the mechanism, not a shipped guarantee. It covers
 the "signed images, SBOM, and provenance" release blockers named in
 `docs/security.md`.
@@ -20,26 +22,79 @@ The publish workflow:
 2. Generates an SPDX JSON SBOM with Syft via `scripts/sbom.sh`
    (scans an OCI archive export of the exact image) and uploads it as
    a workflow artifact on every run, dry or not.
-3. On a real publish only: pushes to `ghcr.io/chrispan0/oxidation`,
-   signs the pushed **digest** with cosign keyless (GitHub OIDC, no
-   stored key), attests the SBOM to that digest
-   (`cosign attest --type spdxjson`), creates a GitHub build-provenance
-   attestation pushed to the registry
-   (`actions/attest-build-provenance`), then verifies its own
-   signature and SBOM attestation before reporting success.
+3. On a real publish only: validates the Docker Hub mirror
+   configuration (below) before building, then pushes the same
+   SBOM'd image ID to `ghcr.io/chrispan0/oxidation` (canonical) and
+   to `docker.io/<DOCKERHUB_NAMESPACE>/oxidation` (mirror), failing
+   if the two registries do not record the exact same **digest**.
+   It then signs that digest with cosign keyless (GitHub OIDC, no
+   stored key), attests the SBOM to it
+   (`cosign attest --type spdxjson`), creates a GitHub
+   build-provenance attestation pushed to the registry
+   (`actions/attest-build-provenance`), and verifies its own
+   signature and SBOM attestation before reporting success. Every
+   one of those steps runs **once per registry**: a cosign
+   signature or attestation lives in a single registry repository,
+   so signing GHCR does not sign the Docker Hub copy. Mutable tags
+   move in both registries only after both verify, and only to the
+   verified digest.
 
 Podman pushes a single manifest rather than a buildx index with
 attestation manifests, which bootc/podman clients handle poorly.
-Signatures and attestations live beside the image (cosign `.sig`/`.att`
-tags, provenance referrer), never inside the image index.
+Signatures and attestations live beside the image in each registry
+(cosign `.sig`/`.att` tags, provenance referrer), never inside the
+image index.
+
+## Docker Hub mirror setup (one time, maintainer)
+
+No Docker Hub account, namespace, or token is recorded in this repo,
+and none is guessed: the workflow has no hardcoded namespace. Before
+the first publish, the maintainer must supply all three of:
+
+1. A Docker Hub account (personal account, or an organization the
+   maintainer can push to). The mirror repository will be
+   `docker.io/<namespace>/oxidation`, where `<namespace>` is the
+   personal username or the organization name. It is created on
+   first push; afterwards check it is public if it is meant to be
+   pullable without auth (the workflow cannot set that).
+2. A Docker Hub personal access token for the pushing account:
+   Docker Hub -> avatar -> **Account settings** -> **Personal
+   access tokens** -> **Generate new token**, description e.g.
+   `oxidation-github-actions`, repository permission **Repo Read &
+   Write** (not Read-only, not Delete, no Cloud Sandboxes access),
+   with an expiry the maintainer will actually rotate before. A PAT
+   cannot be limited to a single repository, which is why it is
+   stored as an environment secret (below) and never used elsewhere.
+   Never use the account password.
+3. The three values in GitHub, on the `ghcr-release` environment
+   (repo **Settings** -> **Environments** -> `ghcr-release`, the
+   same environment that holds the required reviewers):
+   - environment **variable** `DOCKERHUB_NAMESPACE` = the namespace
+     from step 1 (it becomes public in the image name);
+   - environment **secret** `DOCKERHUB_USERNAME` = the Docker Hub
+     username that owns the token (for an organization namespace,
+     a member account that can push to it);
+   - environment **secret** `DOCKERHUB_TOKEN` = the token from
+     step 2, pasted once into GitHub and nowhere else (not chat,
+     not this repo).
+
+Environment secrets/variables are only released to the `publish`
+job, after the required-reviewer approval. A publish run with any
+of the three missing or with a malformed namespace fails in its
+first steps, before building or pushing anything, rather than
+publishing GHCR-only. A dry run needs none of them and proves
+nothing about the mirror: the first real publish is also the first
+proof that Docker Hub login, digest equality, and per-registry
+signing/attestation/provenance work there.
 
 ## Dry run vs publish
 
-- **Dry run (default):** Actions tab -> "Publish image (GHCR, cosign,
-  SBOM)" -> Run workflow, leave `dry_run` checked. Builds, lints,
-  smokes, generates and uploads the SBOM, installs cosign and prints
-  its version. No registry login, no push, no signing, no secrets
-  used. Safe on any branch.
+- **Dry run (default):** Actions tab -> "Publish image (GHCR, Docker
+  Hub, cosign, SBOM)" -> Run workflow, leave `dry_run` checked.
+  Builds, lints, smokes, generates and uploads the SBOM, installs
+  cosign and prints its version. No registry login, no push, no
+  signing, no secrets used, and no Docker Hub configuration needed.
+  Safe on any branch.
 - **Publish by tag (the release path):** push a `vX.Y.Z` tag (or
   `vX.Y.Z-<prerelease>`), e.g.
   `git tag -s v0.1.0 && git push origin v0.1.0`. Any other `v*` tag
@@ -104,12 +159,13 @@ human/parent action in the Actions UI):
   and are executable; `rechunk_dry_run` defaults to `false` and only
   audits, never retags the publish image.
 
-To dispatch the dry run: Actions -> "Publish image (GHCR, cosign,
-SBOM)" -> Run workflow on `main`, leave `dry_run` checked. Expected
-result: green run, summary headed "Dry run (nothing pushed or
-signed)", SBOM artifact `oxidation-sbom-<sha>` uploaded, no GHCR
-package created. Anything else means stop and read the mode-step log
-line (`Mode: publish=...`) before re-running.
+To dispatch the dry run: Actions -> "Publish image (GHCR, Docker Hub,
+cosign, SBOM)" -> Run workflow on `main`, leave `dry_run` checked.
+Expected result: green run, summary headed "Dry run (nothing pushed
+or signed)", SBOM artifact `oxidation-sbom-<sha>` uploaded, no GHCR
+package or Docker Hub repository created. Anything else means stop
+and read the mode-step log line (`Mode: publish=...`) before
+re-running.
 
 Re-checked 2026-12-22 on `main` `76b8c43` (local checkout clean,
 `origin/main` at the same commit): `tests/publish-gate-check.sh`
@@ -171,7 +227,9 @@ which cancels the publish job with nothing pushed). Approving is
 the deliberate publish act: check the run's ref and commit are the
 intended release first. A dry run is unaffected and never asks.
 
-No stored secrets. The job requests exactly:
+The only stored secret is the Docker Hub token (plus its username),
+held as `ghcr-release` environment secrets as above; GHCR and
+signing need none. The job requests exactly:
 
 - `contents: read` — checkout.
 - `packages: write` — push to GHCR as the job `GITHUB_TOKEN`.
@@ -190,11 +248,13 @@ once required reviewers are configured on it in repo Settings
 (before the first publish — GitHub auto-creates a missing
 environment unprotected), a tag push still needs a human approval.
 
-First publish note: GHCR creates the `oxidation` package on first
-push. Afterwards, check the package settings on GitHub: link it to
-this repository and set visibility to public if the image is meant to
-be pullable without auth. That is a one-time manual step the workflow
-cannot do with `GITHUB_TOKEN`.
+First publish note: GHCR creates the `oxidation` package and Docker
+Hub creates the `oxidation` repository on first push. Afterwards,
+check the package settings on GitHub (link it to this repository,
+set visibility to public if the image is meant to be pullable
+without auth) and the repository settings on Docker Hub (public,
+description pointing at this repo). Those are one-time manual steps
+the workflow cannot do.
 
 ## Verifying a published image
 
@@ -232,6 +292,26 @@ gh attestation verify oci://ghcr.io/chrispan0/oxidation@sha256:<digest> \
   --repo chrispan0/oxidation
 ```
 
+The Docker Hub mirror verifies the same way, with the same digest
+and the same workflow identity, against its own repository (replace
+`<namespace>` with the configured `DOCKERHUB_NAMESPACE`):
+
+```sh
+cosign verify \
+  --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  docker.io/<namespace>/oxidation@sha256:<digest>
+cosign verify-attestation --type spdxjson \
+  --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  docker.io/<namespace>/oxidation@sha256:<digest>
+gh attestation verify oci://docker.io/<namespace>/oxidation@sha256:<digest> \
+  --repo chrispan0/oxidation
+```
+
+GHCR and Docker Hub must report the same digest for the same tag;
+if they ever differ, the mirror is stale or wrong and GHCR wins.
+
 The SBOM is also attached to every workflow run as the
 `oxidation-sbom-<sha>` artifact, and can be generated locally for any
 built image:
@@ -262,11 +342,20 @@ what is not in the build, see [reproducibility.md](reproducibility.md).
   is never published without an SBOM.
 - **Verify step fails after signing:** treat the release as not
   published; investigate before pointing anyone at the digest.
+- **Docker Hub config missing:** the publish job fails before
+  building, naming the missing `DOCKERHUB_*` values; nothing is
+  pushed to either registry. Complete the setup above; do not work
+  around it by publishing GHCR-only.
+- **Mirror push or signing fails after the GHCR sha tag pushed:**
+  mutable tags have not moved in either registry. Fix the cause
+  (token scope/expiry is the first suspect) and re-run; the same
+  content re-pushes to the same digest and is signed then. Do not
+  announce the GHCR copy as the release while the mirror is behind.
 
 ## Host-side bootc policy
 
 The image does not install an Oxidation signature policy, and there are no
-Oxidation bootc policy keys. GHCR blocker 5 remains open. Signature verification
+Oxidation bootc policy keys. GHCR blocker 6 remains open. Signature verification
 is manual until host-side enforcement is configured and verified.
 
 Run `scripts/bootc-policy-check.sh [policy.json]` to check a candidate file
@@ -287,8 +376,11 @@ and [bootc verification behavior](https://bootc.dev/bootc/security.html).
 
 ## Not yet done
 
-- No image has been published. The dry-run dispatch re-run on
-  `main` is still pending following the earlier failed attempt.
+- No image has been published to GHCR or Docker Hub. The dry-run
+  dispatch re-run on `main` is still pending following the earlier
+  failed attempt, and the Docker Hub account/token setup above has
+  not been done, so a publish would currently fail closed at mirror
+  config validation.
 - Host-side enforcement: `scripts/bootc-policy-check.sh` validates a
   candidate signature policy offline, but no policy is installed in
   the image and no bootc policy keys exist, so a host does not yet

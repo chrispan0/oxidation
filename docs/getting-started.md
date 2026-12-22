@@ -69,7 +69,8 @@ Treat the first successful boot as a milestone to record in
   Changes go into a new image; `bootc upgrade` / `bootc rollback` move
   between deployments. Wrapping that in `oxctl` is roadmap work.
 - No desktop. The Plymouth `oxidation` theme is wired in but has never
-  been seen during a boot. A publish workflow (GHCR, cosign, SBOM) exists,
+  been seen during a boot. A publish workflow (GHCR + Docker Hub mirror,
+cosign, SBOM) exists,
   but no signed release is claimed or verified yet.
 
 ## Next steps

@@ -1,4 +1,4 @@
-# Release gates: kernel, Secure Boot, GHCR, qcow2
+# Release gates: kernel, Secure Boot, GHCR + Docker Hub, qcow2
 
 Audit snapshot, 2026-12-21, re-reviewed in wave24 at `6a3eeda`
 (guards and docs only; no gate below was run, dispatched, or closed by
@@ -65,9 +65,12 @@ and record the digest). The default qcow2 build creates `oxidation` in
 with external key provisioning. ARM64 qcow2 has guards and still needs
 a scripted AAVMF boot test.
 
-## GHCR signed release
+## GHCR + Docker Hub signed release
 
-Status: **nothing published.** The publish workflow exists and its
+Status: **nothing published** to GHCR or to its Docker Hub mirror,
+and no Docker Hub account/namespace/token is configured yet (setup
+in `docs/supply-chain.md`, "Docker Hub mirror setup"). The publish
+workflow exists and its
 decision logic is tested (`scripts/publish-gate-check.sh`,
 `tests/publish-gate-check.sh`): forks/PRs forced dry, only exact
 `dry_run=false` publishes, publish dispatch only from `main` or a
@@ -92,7 +95,7 @@ Git fixtures. This change dispatched no workflow and published no image.
   `scripts/rechunk-publish-check.sh`, and `tests/sbom-verify.sh` on
   that revision. Expect every test to pass and the static audit to
   report `integration state: WIRED-DRY-RUN` with zero failures.
-- Review the planned inputs in **Publish image (GHCR, cosign, SBOM)**.
+- Review the planned inputs in **Publish image (GHCR, Docker Hub, cosign, SBOM)**.
   Select `main`, keep `dry_run` checked, and leave `rechunk_dry_run`
   unchecked for the baseline run. The optional rechunk audit requires
   both a manual opt-in and a resolved dry run.
@@ -104,7 +107,7 @@ Capture this evidence from the later authorized run:
 | Gate | Logs show `publish=false` and `tags=main latest sha-<first 12 characters of the run SHA>`. The **Dry run (build, SBOM; nothing pushed or signed)** job runs. |
 | Build and smoke | **Build bootc image** succeeds. **Image is a bootc image, lint, and smoke** logs `containers.bootc=1` and succeeds through `bootc container lint`, `oxctl status`, `oxpkg list`, and the `/usr/lib/os-release` read with `ID="oxidation"`. The rechunk audit is skipped for the baseline inputs. |
 | SBOM | **Generate SPDX SBOM** logs `SBOM verify OK: sbom.spdx.json:` and `SBOM generated for image ID <id>`. **Upload SBOM artifact** succeeds and the artifact `oxidation-sbom-<full run SHA>` contains `sbom.spdx.json`. |
-| Publish isolation | **Build, SBOM, push, sign, attest (publish only)** is skipped. GHCR login, push, signing, attestations, and tag promotion are confined to that job. The dry-run job reports a successful `cosign version` tool check. |
+| Publish isolation | **Build, SBOM, push, sign, attest GHCR + Docker Hub (publish only)** is skipped. GHCR/Docker Hub login, push, signing, attestations, and tag promotion are confined to that job, and no Docker Hub configuration is needed or read. The dry-run job reports a successful `cosign version` tool check. |
 | Summary | The run succeeds. The **Dry run (nothing pushed or signed)** summary records `Job status: success`, the same built image ID, and the SBOM artifact name. Record the run URL and full commit SHA with the evidence. |
 
 The local checks establish workflow wiring and fixture behavior. Runner
@@ -117,11 +120,20 @@ Exact blockers, in order:
 1. Dry-run re-run on `main` with the checklist evidence above. The
    first attempt failed on the missing `installer/gui/index.html` COPY.
    The current Containerfile includes it and the re-run is pending.
-2. First real publish is a deliberate `vX.Y.Z` tag or a
-   `dry_run=false` dispatch from `main`. Afterwards, link the GHCR
-   package to the repo and set visibility public by hand; the
-   workflow token cannot do that step.
-3. The publish job names the `ghcr-release` GitHub Environment
+2. Docker Hub mirror setup (maintainer, one time): a Docker Hub
+   account/namespace, a Repo Read & Write personal access token,
+   and `DOCKERHUB_NAMESPACE` (variable) plus `DOCKERHUB_USERNAME` /
+   `DOCKERHUB_TOKEN` (secrets) on the `ghcr-release` environment.
+   None of that exists yet and no namespace is hardcoded; a publish
+   without it fails before building rather than going GHCR-only.
+   Exact steps: `docs/supply-chain.md`, "Docker Hub mirror setup".
+3. First real publish is a deliberate `vX.Y.Z` tag or a
+   `dry_run=false` dispatch from `main`; it pushes the same digest
+   to GHCR and Docker Hub and signs/attests/verifies both.
+   Afterwards, link the GHCR package to the repo, set both the GHCR
+   package and the Docker Hub repository public by hand; the
+   workflow cannot do those steps.
+4. The publish job names the `ghcr-release` GitHub Environment
    (wave28), but no required reviewers are configured on it yet, so
    an eligible tag push can still publish without a second human
    check. Before the first publish, create `ghcr-release` in repo
@@ -134,18 +146,18 @@ Exact blockers, in order:
    reviewer, is in `docs/supply-chain.md` under "Publish gate:
    `ghcr-release` environment reviewers". The ancestry check applies when
    the tagged revision runs the updated gate script.
-4. Actions are commit-SHA-pinned with the resolved tag/branch kept as
+5. Actions are commit-SHA-pinned with the resolved tag/branch kept as
    a comment, and `tests/action-pins.sh` (wired into CI, scans `.yml`,
    `.yaml`, and composite actions, requires `docker://` digests) refuses
    a tag/branch pin creeping back; `tests/action-pins-negative.sh`
    proves it rejects bad pins. Pins still need deliberate bumps;
    Dependabot proposes weekly grouped bump PRs for review; no auto-merge.
-5. Host-side enforcement is not done: no `bootc` signature policy
+6. Host-side enforcement is not done: no `bootc` signature policy
    makes an installed host accept only images signed by this
    workflow, so verification is manual (`docs/supply-chain.md`).
-6. A signed image still needs an upgrade-and-rollback test on the
+7. A signed image still needs an upgrade-and-rollback test on the
    real bootc path before it is a release, per beta-readiness phase 3.
-7. `tests/rechunk-publish-check.sh` was failing at `6a3eeda` because it
+8. `tests/rechunk-publish-check.sh` was failing at `6a3eeda` because it
    grepped `publish.yml` for decision strings that moved into
    `scripts/publish-gate-check.sh`; it now checks the workflow calls the
    gate and the gate keeps its rules. A passing run still proves only
@@ -210,7 +222,8 @@ Exact blockers:
 ## What "ready" means
 
 Gate B closes when: qcow2 boots from a fresh download with SSH and
-`bootc status` recorded, GHCR image is published and signed with
+`bootc status` recorded, the GHCR image and its Docker Hub mirror
+are published at the same digest and signed in both registries with
 verification steps a stranger can follow, the Secure Boot chain is
 proven with the real key path, and the kernel claims match whichever
 kernel actually ships. Until then: pre-release, no download claim,

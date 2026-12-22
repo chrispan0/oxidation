@@ -45,22 +45,28 @@ Acceptance criteria:
 - [ ] Any failure found is filed as its own issue rather than silently
       worked around.
 
-## P0-2. First GHCR publish (signed image + SBOM + provenance)
+## P0-2. First GHCR + Docker Hub publish (signed image + SBOM + provenance)
 
 Labels: `release`, `supply-chain`
 
 Current state: `.github/workflows/publish.yml` implements build, SPDX SBOM,
-GHCR push, cosign keyless signing by digest, SBOM attestation, and
-provenance, with a dry-run default. No image has been published yet, so
-there is no signed release. Detail: [supply-chain.md](supply-chain.md).
+GHCR push plus a Docker Hub mirror of the same digest, cosign keyless
+signing by digest, SBOM attestation, and provenance in both registries,
+with a dry-run default. No image has been published yet and no Docker
+Hub account/namespace/token is configured, so there is no signed
+release. Detail: [supply-chain.md](supply-chain.md).
 
 Depends on: P0-1 (do not publish an image that has not booted).
 
 Acceptance criteria:
 
 - [ ] Dry run passes on the release commit.
-- [ ] Real publish pushes `ghcr.io/chrispan0/oxidation` and signs the
-      pushed digest; the workflow's own verify steps pass.
+- [ ] Docker Hub account/namespace/token configured on the
+      `ghcr-release` environment (see supply-chain.md); no namespace
+      is hardcoded or guessed.
+- [ ] Real publish pushes `ghcr.io/chrispan0/oxidation` and the
+      Docker Hub mirror at the same digest and signs that digest in
+      both registries; the workflow's own verify steps pass.
 - [ ] Independent verification from a clean machine: `cosign verify` and
       `cosign verify-attestation --type spdxjson` succeed against the
       digest (commands in [supply-chain.md](supply-chain.md)), output

@@ -94,11 +94,11 @@ rather than assuming either way. A valid SBOM is an inventory of what a scanner 
 of provenance.
 
 Dry-run dispatch (nothing pushed or signed): Actions, "Publish image
-(GHCR, cosign, SBOM)", Run workflow on `main`, leave `dry_run` checked.
+(GHCR, Docker Hub, cosign, SBOM)", Run workflow on `main`, leave `dry_run` checked.
 Dispatch is a human action in the Actions UI; an agent does not run it.
 [supply-chain.md](supply-chain.md) records the local readiness checks
 and the expected result (green run, "Dry run" summary, SBOM artifact, no
-GHCR package) and what to do on any other result. It records no
+GHCR package or Docker Hub repository) and what to do on any other result. It records no
 outcome of a dispatch, so record yours.
 
 **Deliberate:** the first real publish (a `vX.Y.Z` tag or a
@@ -164,7 +164,7 @@ boot-proven).
 | qcow2 and QEMU boot | `sudo scripts/build-qcow2.sh`, then `scripts/boot-test.sh` | **Unverified**: never run end to end. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
 | Plain-ext4 VM | none documented | The maintainer's VM exists (SSH and Cockpit verified, SELinux permissive, not bootc/OSTree), but no reproducible procedure for it is in the tree, so none is given here. |
 
-**Does not exist:** a published GHCR image or any signed release, a
+**Does not exist:** a published GHCR or Docker Hub image or any signed release, a
 boot-tested qcow2 or ISO, a destructive installer (the Kickstart output
 can erase a disk when fed to Anaconda; `oxidation-installer` itself
 cannot), an upgrade-and-rollback test on a booted host, and any

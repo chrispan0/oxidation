@@ -19,7 +19,7 @@ signed, or boot-tested, and no checkbox below changed state.
 
 - The bootc container image builds from the AlmaLinux 10 bootc base
   (pinned by digest) and passes `bootc container lint`. It is **not
-  published** to GHCR and there is no signed release.
+  published** to GHCR or Docker Hub and there is no signed release.
 - The running VM is a plain-ext4 rootfs in virt-manager with SSH and
   Cockpit verified. It is **not bootc/OSTree**, SELinux runs permissive
   there, and it proves nothing about atomic update or rollback.
@@ -71,15 +71,19 @@ ISO boot and the GUI unit/binary exist there, so the first checkbox
 stays open. See [installer.md](installer.md) and
 [installer-live.md](installer-live.md).
 
-### 3. Signed GHCR release
+### 3. Signed GHCR + Docker Hub release
 
-- [ ] Image published to GHCR from CI, signed, with an SBOM.
+- [ ] Image published from CI to GHCR and its Docker Hub mirror at
+      the same digest, signed and SBOM-attested in both registries.
 - [ ] A release is only real once the signed image has passed an
       upgrade-and-rollback test; a workflow existing is not a release.
 - [ ] Release channels (rolling dev, monthly stable, yearly LTS) start
       only when there is a release worth cutting.
 
-Current blockers: nothing is published yet. The first GHCR dry-run
+Current blockers: nothing is published yet, and no Docker Hub
+account/namespace/token is configured (maintainer setup in
+[supply-chain.md](supply-chain.md)); a publish without it fails
+closed before building. The first GHCR dry-run
 dispatch failed on a missing `installer/gui/index.html` COPY; that is
 fixed in the Containerfile but the re-dispatch has not happened, so the
 workflow is still unproven end to end. The `gh` CLI is not
@@ -145,8 +149,10 @@ at all, even where that leaves parity incomplete for longer
 
 1. **sudo qcow2 rerun** in the main checkout (`~/Oxidation`): real
    qcow2/ISO builds need rootful Podman; no boot-tested disk image yet.
-2. **GHCR dry-run dispatch**: workflow exists, nothing published; `gh`
-   CLI is absent on the maintainer laptop.
+2. **GHCR + Docker Hub publish**: workflow exists, nothing
+   published; the dry-run dispatch is still pending (`gh` CLI is
+   absent on the maintainer laptop) and the Docker Hub
+   account/token setup has not been done.
 3. **Secure Boot keys**: the
    [custody and revocation design](key-custody-runbook.md) awaits Chris's decisions and approval. No production keys exist.
 4. **Telemetry endpoint**: no project endpoint exists by design. The

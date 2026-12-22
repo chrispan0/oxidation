@@ -53,7 +53,8 @@ eventual release notes start from measured facts instead of plans.
 - CI gates: `cargo fmt --check`, clippy with `-D warnings`, build,
   test, binary smoke probes, ShellCheck, and a podman image build
   with lint and smoke (no push).
-- A publish workflow exists (GHCR push, cosign keyless signing,
+- A publish workflow exists (GHCR push with a Docker Hub mirror,
+  cosign keyless signing in both registries,
   Syft SPDX SBOM, provenance attestation). No signed release is
   claimed here: nothing has been published and verified as a
   release yet. See [supply-chain.md](supply-chain.md).

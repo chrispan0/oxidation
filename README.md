@@ -45,7 +45,7 @@ what exists, not what is planned as if it shipped.
 
 | Piece | State |
 |---|---|
-| bootc image (`scripts/build-image.sh`) | Builds, about 1.9 GB, `bootc container lint` clean in CI; **not published** to GHCR, no signed release |
+| bootc image (`scripts/build-image.sh`) | Builds, about 1.9 GB, `bootc container lint` clean in CI; **not published** to GHCR or Docker Hub, no signed release |
 | qcow2 / ISO disk images | Dry-runs work; real builds blocked on rootful Podman (sudo), not yet boot-tested |
 | VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |
 | systemd / Rust init | systemd is PID 1; `oxidation-init` is a supervisor prototype (process groups, opt-in setsid sessions, socket activation, orphan reaping) |

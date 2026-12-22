@@ -29,7 +29,8 @@ tracked in [../release-gates.md](../release-gates.md).
       not the plain ext4 VM.
 - [ ] SELinux enforcing proven on the shipped image, with denials
       checked, not just set.
-- [ ] GHCR images published and signed, verification steps documented.
+- [ ] GHCR image and Docker Hub mirror published at the same digest,
+      signed in both registries, verification steps documented.
 - [ ] Secure Boot path proven, shim through to our own keys, on real or
       virtual firmware with Secure Boot on.
 - [ ] Telemetry is opt-in with a real endpoint and a plain explanation,
