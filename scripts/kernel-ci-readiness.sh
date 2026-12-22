@@ -71,8 +71,6 @@ hasnt "$workflow" 'secrets\.' "no secrets referenced"
 
 # --- Trigger / gating shape ------------------------------------------
 has "$workflow" 'workflow_dispatch:' "manual dispatch trigger present"
-has "$workflow" "if: github.event_name == 'workflow_dispatch' && inputs\.prototype" \
-  "prototype job gated on dispatch + prototype=true"
 has "$workflow" '^[[:space:]]+needs: guard$' "prototype job needs the guard job"
 has "$workflow" '^[[:space:]]+prototype:' "prototype input declared"
 # The validator must run in the guard job AND be re-run by the
@@ -202,6 +200,8 @@ for inp in prototype full_build; do
   forbid "dispatch input $inp has no second default" "$(grep -E '^        default:' <<<"$blk" | sed 1d)" 'default:'
 done
 proto=$(yaml_block 2 prototype < "$wf_code")
+need "prototype job gated on dispatch and either prototype or full_build" "$proto" \
+  "^    if: github\.event_name == 'workflow_dispatch' && \(inputs\.prototype \|\| inputs\.full_build\)$"
 for jobname in guard syntax prototype; do
   need "$jobname runner is ubuntu-24.04" "$(yaml_block 2 "$jobname" < "$wf_code")" \
     '^    runs-on: ubuntu-24\.04$'
@@ -333,6 +333,9 @@ for jobname in guard prototype; do
   esac
   jb=$(yaml_block 2 "$jobname" < "$wf_code")
   validation=$(step_block "$validator_step" <<<"$jb" | yaml_block 8 run ' |')
+  # shellcheck disable=SC2016 # literal input variables in regex
+  need "$jobname job appends --prototype when either input is true" "$validation" \
+    '^          \[\[ "\$INPUT_PROTOTYPE" = "true" \|\| "\$INPUT_FULL_BUILD" = "true" \]\] && args\+=\(--prototype\)$'
   # shellcheck disable=SC2016 # literal $INPUT_FULL_BUILD/${args[@]} in regex
   need "$jobname job appends --full-build when INPUT_FULL_BUILD is true" "$validation" \
     '^          \[ "\$INPUT_FULL_BUILD" = "true" \] && args\+=\(--full-build\)$'

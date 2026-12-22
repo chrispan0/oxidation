@@ -59,7 +59,7 @@ mutate "write permission fails" \
 mutate "prototype without guard fails" \
   '/^    needs: guard$/d'
 mutate "prototype ungated from dispatch fails" \
-  "s|if: github.event_name == 'workflow_dispatch' && inputs.prototype|if: inputs.prototype|"
+  "s/if: github.event_name == 'workflow_dispatch' && (/if: (/"
 mutate "persist-credentials removal fails" \
   '0,/persist-credentials: false/s/persist-credentials: false/persist-credentials: true/'
 mutate "signing claim in pin fails" \
@@ -126,6 +126,17 @@ mutate_expect "prototype default true fails" \
 mutate_expect "guard must append the full-build flag" \
   '/^  guard:$/,/^  syntax:$/s/args+=(--full-build)/echo --full-build/' \
   'guard job appends --full-build'
+mutate_expect "prototype job must run for full_build alone" \
+  's/(inputs\.prototype || inputs\.full_build)/inputs.prototype/' \
+  'prototype job gated on dispatch and either prototype or full_build'
+# shellcheck disable=SC2016 # literal input variables in fixture
+mutate_expect "guard must append the prototype flag for full_build alone" \
+  '/^  guard:$/,/^  syntax:$/s/ || "$INPUT_FULL_BUILD" = "true" \]\]/ ]]/' \
+  'guard job appends --prototype when either input is true'
+# shellcheck disable=SC2016 # literal input variables in fixture
+mutate_expect "prototype re-validation must append the prototype flag for full_build alone" \
+  '/^  prototype:$/,$s/ || "$INPUT_FULL_BUILD" = "true" \]\]/ ]]/' \
+  'prototype job appends --prototype when either input is true'
 # shellcheck disable=SC2016 # literal shell array expansion in fixture
 mutate_expect "prototype validator must receive the assembled flags" \
   '/^  prototype:$/,$s|scripts/kernel-dispatch-check.sh "${args\[@\]}"|scripts/kernel-dispatch-check.sh --prototype|' \

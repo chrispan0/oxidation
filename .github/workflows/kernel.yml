@@ -43,7 +43,7 @@ name: Kernel (Rust prototype)
         type: boolean
         default: false
       full_build:
-        description: "Build the whole kernel before the module (slow; required for .ko)"
+        description: "Build the whole kernel before the module (implies prototype; slow; required for .ko)"
         type: boolean
         default: false
       kernel_version:
@@ -77,7 +77,7 @@ jobs:
       - name: Validate dispatch inputs against kernel/pin.env (dry-run)
         run: |
           args=()
-          [ "$INPUT_PROTOTYPE" = "true" ] && args+=(--prototype)
+          [[ "$INPUT_PROTOTYPE" = "true" || "$INPUT_FULL_BUILD" = "true" ]] && args+=(--prototype)
           [ "$INPUT_FULL_BUILD" = "true" ] && args+=(--full-build)
           [ -n "$INPUT_KERNEL_VERSION" ] && \
             args+=(--kernel-version "$INPUT_KERNEL_VERSION")
@@ -140,7 +140,7 @@ jobs:
   prototype:
     name: Pinned Rust toolchain + fragment merge + module prototype (manual)
     needs: guard
-    if: github.event_name == 'workflow_dispatch' && inputs.prototype
+    if: github.event_name == 'workflow_dispatch' && (inputs.prototype || inputs.full_build)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -162,7 +162,7 @@ jobs:
           INPUT_PROTOTYPE: ${{ inputs.prototype }}
         run: |
           args=()
-          [ "$INPUT_PROTOTYPE" = "true" ] && args+=(--prototype)
+          [[ "$INPUT_PROTOTYPE" = "true" || "$INPUT_FULL_BUILD" = "true" ]] && args+=(--prototype)
           [ "$INPUT_FULL_BUILD" = "true" ] && args+=(--full-build)
           [ -n "$INPUT_KERNEL_VERSION" ] && \
             args+=(--kernel-version "$INPUT_KERNEL_VERSION")
