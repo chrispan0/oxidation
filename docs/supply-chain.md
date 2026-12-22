@@ -1,9 +1,12 @@
 # Supply chain: publishing, signing, SBOM, provenance
 
 Status: workflow landed, no image published yet, to GHCR or to its
-Docker Hub mirror. The first real publish is a deliberate act (tag push
-or manual dispatch) and also needs the one-time Docker Hub account and
-token setup below, which has not been done yet; until then this
+Docker Hub mirror (`docker.io/cpan0/oxidation`). The maintainer reports
+(2026-12-22) the Docker Hub token is stored in the `ghcr-release`
+environment; no run has proven it, and required reviewers on that
+environment are not verified. The first real publish is a deliberate act
+(tag push or manual dispatch) gated by
+[publish-readiness.md](publish-readiness.md); until it happens this
 document describes the mechanism, not a shipped guarantee. It covers
 the "signed images, SBOM, and provenance" release blockers named in
 `docs/security.md`.
@@ -47,9 +50,13 @@ image index.
 
 ## Docker Hub mirror setup (one time, maintainer)
 
-No Docker Hub account, namespace, or token is recorded in this repo,
-and none is guessed: the workflow has no hardcoded namespace. Before
-the first publish, the maintainer must supply all three of:
+The mirror namespace is `cpan0`. The workflow does not hardcode it; it
+reads `DOCKERHUB_NAMESPACE` from the environment. The maintainer reports
+(2026-12-22) a dedicated `oxidation-ci` token (Repo Read & Write, no
+expiration) stored only as `ghcr-release` environment secret(s). Before
+the first publish, confirm the names below (never the values) in
+Settings > Environments > `ghcr-release`. The steps also serve as the
+reference for rotation:
 
 1. A Docker Hub account (personal account, or an organization the
    maintainer can push to). The mirror repository will be
@@ -62,7 +69,9 @@ the first publish, the maintainer must supply all three of:
    access tokens** -> **Generate new token**, description e.g.
    `oxidation-github-actions`, repository permission **Repo Read &
    Write** (not Read-only, not Delete, no Cloud Sandboxes access),
-   with an expiry the maintainer will actually rotate before. A PAT
+   with an expiry the maintainer will actually rotate before (the
+   reported current token has none, so rotation needs a reminder; see
+   [publish-readiness.md](publish-readiness.md#docker-hub-token-custody-and-rotation)). A PAT
    cannot be limited to a single repository, which is why it is
    stored as an environment secret (below) and never used elsewhere.
    Never use the account password.
@@ -378,9 +387,10 @@ and [bootc verification behavior](https://bootc.dev/bootc/security.html).
 
 - No image has been published to GHCR or Docker Hub. The dry-run
   dispatch re-run on `main` is still pending following the earlier
-  failed attempt, and the Docker Hub account/token setup above has
-  not been done, so a publish would currently fail closed at mirror
-  config validation.
+  failed attempt. The Docker Hub environment configuration is
+  maintainer-reported and unproven by any run; if any of the three
+  values is missing, a publish fails closed at mirror config
+  validation.
 - Host-side enforcement: `scripts/bootc-policy-check.sh` validates a
   candidate signature policy offline, but no policy is installed in
   the image and no bootc policy keys exist, so a host does not yet

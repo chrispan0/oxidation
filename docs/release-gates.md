@@ -99,6 +99,8 @@ a scripted AAVMF boot test.
 
 ## GHCR + Docker Hub signed release
 
+First-publish checklist: [publish-readiness.md](publish-readiness.md).
+
 Status: **nothing published** to GHCR or to its Docker Hub mirror,
 and no Docker Hub account/namespace/token is configured yet (setup
 in `docs/supply-chain.md`, "Docker Hub mirror setup"). The publish
@@ -152,13 +154,13 @@ Exact blockers, in order:
 1. Dry-run re-run on `main` with the checklist evidence above. The
    first attempt failed on the missing `installer/gui/index.html` COPY.
    The current Containerfile includes it and the re-run is pending.
-2. Docker Hub mirror setup (maintainer, one time): a Docker Hub
-   account/namespace, a Repo Read & Write personal access token,
-   and `DOCKERHUB_NAMESPACE` (variable) plus `DOCKERHUB_USERNAME` /
-   `DOCKERHUB_TOKEN` (secrets) on the `ghcr-release` environment.
-   None of that exists yet and no namespace is hardcoded; a publish
-   without it fails before building rather than going GHCR-only.
-   Exact steps: `docs/supply-chain.md`, "Docker Hub mirror setup".
+2. Docker Hub mirror configuration check: namespace `cpan0`. The
+   maintainer reports (2026-12-22) a Repo Read & Write token stored as
+   `ghcr-release` environment secret(s). Confirm by name, not value,
+   `DOCKERHUB_NAMESPACE` (variable) plus `DOCKERHUB_USERNAME` /
+   `DOCKERHUB_TOKEN` (secrets); no run has proven them. A publish
+   without all three fails before building rather than going
+   GHCR-only. Steps: `docs/supply-chain.md`, "Docker Hub mirror setup".
 3. First real publish is a deliberate `vX.Y.Z` tag or a
    `dry_run=false` dispatch from `main`; it pushes the same digest
    to GHCR and Docker Hub and signs/attests/verifies both.
@@ -166,10 +168,10 @@ Exact blockers, in order:
    package and the Docker Hub repository public by hand; the
    workflow cannot do those steps.
 4. The publish job names the `ghcr-release` GitHub Environment
-   (wave28), but no required reviewers are configured on it yet, so
-   an eligible tag push can still publish without a second human
-   check. Before the first publish, create `ghcr-release` in repo
-   Settings > Environments with required reviewers (and optionally
+   (wave28), but required reviewers on it are not verified; without
+   them an eligible tag push publishes with no human approval.
+   Before the first publish, confirm in repo
+   Settings > Environments that `ghcr-release` has required reviewers (and optionally
    restrict deployment branches/tags to `main` and `v*`); if the
    environment does not exist when a publish first runs, GitHub
    auto-creates it unprotected. Dry runs never start the publish
