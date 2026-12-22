@@ -8,9 +8,10 @@ Usage: scripts/build-iso.sh [--dry-run] [--allow-stale] [--live-gui] [--kickstar
 Default image: localhost/oxidation:dev
 Real builds require rootful Podman, a locally stored image, and >=20 GB free.
 Dry-run prints the Podman command and config without invoking Podman, root, or writing files.
-A real build refuses an image Created >24h ago (or in the future, never
-overridable); --allow-stale overrides the age refusal only. BOOTC_IMAGE_BUILDER_IMAGE
-overrides the builder image (pin by digest for release builds; unpinned warns).
+A real build refuses an image Created >24h ago unless its clean revision
+matches HEAD or --allow-stale is set. Future or invalid timestamps always fail.
+BOOTC_IMAGE_BUILDER_IMAGE overrides the builder image (pin by digest for
+release builds; unpinned warns).
 A real build writes install.iso.sha256 and manifest.txt next to the ISO
 (boot_tested=no; no Kickstart contents or keys). While a build runs,
 BUILD-INCOMPLETE.txt marks any older ISO in that directory as untrusted;
@@ -169,9 +170,11 @@ else
   }
   created=$(podman image inspect "$image" --format '{{.Created}}')
   image_id=$(podman image inspect "$image" --format '{{.Id}}')
-  echo "Image: $image"
+  revision=$(podman image inspect "$image" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' 2>/dev/null) || revision=
+  head_rev=$(git -c safe.directory="$repo" -C "$repo" rev-parse --verify HEAD 2>/dev/null) || head_rev=
+  echo "Image: $image Revision: ${revision:-unknown}"
   echo "Id: $image_id Arch: $arch Created: $created"
-  art_image_age_guard "$created" "$allow_stale" "$image" || exit 2
+  art_image_age_guard "$created" "$allow_stale" "$image" "$revision" "$head_rev" || exit 2
 fi
 case "$builder" in
   *@sha256:*) ;;
@@ -256,7 +259,7 @@ built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) ||
   echo "arch=$arch"
   echo "image_created=$created"
   echo "builder=$builder"
-  echo "git_rev=$(git -c safe.directory="$repo" -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "git_rev=${head_rev:-unknown}"
   echo "built_utc=$built_utc"
   echo "format=anaconda-iso"
   echo "sha256=$iso_sha256"
