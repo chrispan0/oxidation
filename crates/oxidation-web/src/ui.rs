@@ -225,6 +225,28 @@ mod tests {
     }
 
     #[test]
+    fn filter_change_clears_cached_services_before_loading() {
+        // Regression: a failed load for a new state filter kept the
+        // previous filter's rows in `loaded`, so editing Search
+        // rendered them under the new filter and replaced the failure
+        // message with a row count.
+        let script = include_str!("index.js");
+        let (_, load) = script
+            .split_once("async function loadServices")
+            .expect("loadServices");
+        let non_quiet = load.split_once("try {").unwrap().0;
+        assert!(non_quiet.contains("loaded = {units: [], truncated: false};"));
+        assert!(non_quiet.contains("updateBanner();"));
+        assert!(load.contains("if (!quiet) servicesError = note.textContent;"));
+        let (_, render) = script
+            .split_once("function renderServices()")
+            .expect("renderServices");
+        let render = render.split_once("\n}\n").unwrap().0;
+        assert!(render.contains("if (servicesError)"));
+        assert!(render.contains("note.textContent = servicesError;"));
+    }
+
+    #[test]
     fn polish_adds_no_external_urls_or_gradients() {
         let html = page();
         assert!(!html.contains("gradient"));

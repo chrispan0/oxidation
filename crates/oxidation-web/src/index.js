@@ -72,6 +72,9 @@ function validUnit(unit) {
 
 // Last loaded list; search filters this client-side with no extra fetch.
 let loaded = {units: [], truncated: false};
+// Set when a non-quiet load fails: the cache is cleared then, and search
+// must keep showing this failure instead of a row count for stale rows.
+let servicesError = "";
 
 // Failed-units banner. Decision: computed from the last loaded list only (the search
 // box never affects it), worded "in the loaded list" so it never claims fleet-wide
@@ -92,6 +95,12 @@ function renderServices() {
   const note = byId("services-note");
   const region = byId("service-region");
   const rows = byId("service-rows");
+  if (servicesError) {
+    rows.replaceChildren();
+    region.hidden = true;
+    note.textContent = servicesError;
+    return;
+  }
   const needle = byId("search").value.trim().toLowerCase();
   const shown = loaded.units.filter(service => !needle ||
     service.unit.toLowerCase().includes(needle) ||
@@ -129,6 +138,12 @@ async function loadServices(quiet = false) {
   const note = byId("services-note");
   const state = byId("state").value;
   if (!quiet) {
+    // A new filter must never fall back to the previous filter's rows:
+    // drop the cache and banner until this load succeeds. Quiet
+    // auto-refresh keeps the current table instead (no flicker).
+    loaded = {units: [], truncated: false};
+    servicesError = "";
+    updateBanner();
     byId("service-region").hidden = true;
     byId("service-rows").replaceChildren();
     note.textContent = "Loading services…";
@@ -138,10 +153,14 @@ async function loadServices(quiet = false) {
     const data = await get("/api/services" + query, controller.signal);
     if (controller.signal.aborted) return;
     loaded = {units: data.units, truncated: !!data.truncated};
+    servicesError = "";
     renderServices();
     updateBanner();
   } catch (error) {
-    if (!controller.signal.aborted) note.textContent = "Unavailable — " + error.message;
+    if (!controller.signal.aborted) {
+      note.textContent = "Unavailable — " + error.message;
+      if (!quiet) servicesError = note.textContent;
+    }
   } finally {
     if (serviceRequest === controller) servicesBusy = false;
   }
