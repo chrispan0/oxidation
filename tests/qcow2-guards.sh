@@ -11,12 +11,22 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/tree/scripts" "$tmp/bin"
 cp scripts/build-qcow2.sh scripts/build-qcow2-arm64.sh scripts/artifact-lib.sh "$tmp/tree/scripts/"
 
+# Supply a fixed HEAD in the disposable script copies without a commit.
+export FAKE_HEAD=0123456789012345678901234567890123456789
+cat > "$tmp/bin/git" <<'FAKE'
+#!/bin/bash
+case "$*" in
+  '-c safe.directory='*' rev-parse --verify HEAD') echo "$FAKE_HEAD" ;;
+  *) exit 99 ;;
+esac
+FAKE
 cat > "$tmp/bin/podman" <<'FAKE'
 #!/bin/bash
-# Fake podman: FAKE_EXISTS=0/1, FAKE_ARCH, FAKE_CREATED drive guards.
+# Fake podman: FAKE_EXISTS, FAKE_ARCH, FAKE_CREATED and FAKE_REVISION drive guards.
 if [ "$1 $2" = "image exists" ]; then exit "${FAKE_EXISTS:-0}"; fi
 if [ "$1 $2" = "image inspect" ]; then
   case "$*" in
+    *'{{index .Config.Labels "org.opencontainers.image.revision"}}') echo "${FAKE_REVISION:-}" ;;
     *Architecture*) echo "${FAKE_ARCH:-amd64}" ;;
     *Created*) echo "${FAKE_CREATED:-}" ;;
     *Id*) echo "sha256:fakeid" ;;
@@ -41,7 +51,7 @@ cat > "$tmp/bin/df" <<'FAKE'
 echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
 echo "/dev/fake 100000000 0 ${FAKE_FREE_KB:-100000000} 0% /"
 FAKE
-chmod +x "$tmp/bin/podman" "$tmp/bin/df"
+chmod +x "$tmp/bin/git" "$tmp/bin/podman" "$tmp/bin/df"
 
 fresh=$(date -u -d '1 hour ago' '+%Y-%m-%d %H:%M:%S +0000 UTC')
 stale=$(date -u -d '3 days ago' '+%Y-%m-%d %H:%M:%S +0000 UTC')
@@ -62,11 +72,17 @@ check() {
   fi
 }
 
-unset OX_QCOW2_SSH_PUBKEY_FILE
+unset OX_QCOW2_SSH_PUBKEY_FILE FAKE_REVISION
 export FAKE_EXISTS=0 FAKE_FREE_KB=100000000
 FAKE_ARCH=amd64 FAKE_CREATED="$fresh" check "x86 dry-run fresh" 0 build-qcow2.sh --dry-run
 FAKE_ARCH=arm64 FAKE_CREATED="$fresh" check "x86 wrong arch" 2 build-qcow2.sh --dry-run
 FAKE_ARCH=amd64 FAKE_CREATED="$stale" check "x86 stale refused" 2 build-qcow2.sh --dry-run
+FAKE_CREATED="$stale" FAKE_REVISION="$FAKE_HEAD" check "x86 stale with matching revision accepted" 0 build-qcow2.sh --dry-run
+FAKE_CREATED="$stale" FAKE_REVISION=abcdef check "x86 stale with mismatched revision refused" 2 build-qcow2.sh --dry-run
+FAKE_CREATED="$stale" FAKE_REVISION=unknown check "x86 stale with unknown revision refused" 2 build-qcow2.sh --dry-run
+FAKE_CREATED="$stale" FAKE_REVISION="$FAKE_HEAD-dirty" check "x86 stale with dirty revision refused" 2 build-qcow2.sh --dry-run
+FAKE_CREATED="$future" FAKE_REVISION="$FAKE_HEAD" check "x86 future with matching revision refused" 2 build-qcow2.sh --dry-run
+FAKE_CREATED=now FAKE_REVISION="$FAKE_HEAD" check "x86 invalid Created with matching revision refused" 2 build-qcow2.sh --dry-run
 FAKE_ARCH=amd64 FAKE_CREATED="$stale" check "x86 stale allowed" 0 build-qcow2.sh --dry-run --allow-stale
 FAKE_CREATED="$(date -u -d '24 hours 30 minutes ago' '+%Y-%m-%d %H:%M:%S +0000 UTC')" \
   check "x86 age just over 24h refused" 2 build-qcow2.sh --dry-run
@@ -143,6 +159,12 @@ fi
 # assert <label> <cmd...>: pass when the command succeeds.
 assert() { local l=$1; shift; if "$@"; then pass=$((pass + 1)); else echo "FAIL $l"; tail -n 4 "$tmp/bout" 2> /dev/null | sed 's/^/    /'; fail=$((fail + 1)); fi; }
 assert_not() { local l=$1; shift; if "$@"; then echo "FAIL $l"; fail=$((fail + 1)); else pass=$((pass + 1)); fi; }
+
+# Call the shared guard directly to verify callers can still omit revision args.
+. scripts/artifact-lib.sh
+assert_not "guard without revision arguments refuses stale image" art_image_age_guard "$stale" 0 fake-image
+assert "guard without revision arguments accepts explicit override" art_image_age_guard "$stale" 1 fake-image
+
 mkdir -p "$tmp/t2/scripts" "$tmp/t2/.git"
 cp scripts/build-qcow2.sh scripts/build-iso.sh scripts/artifact-lib.sh "$tmp/t2/scripts/"
 # Neutralize the root guard only in these disposable copies. PATH still
@@ -196,6 +218,8 @@ assert "qcow2 verifies again" verify "$o" disk.qcow2
 i="$tmp/t2/output/bootiso"
 FAKE_CREATED="$stale" assert_not "iso stale image refused" build build-iso.sh
 assert "iso stale refusal says so" grep -q '>24h' "$tmp/bout"
+FAKE_CREATED="$stale" FAKE_REVISION="$FAKE_HEAD" assert "iso stale with matching revision accepted" build build-iso.sh
+assert "iso reports that matching HEAD overrides age" grep -qF "Image revision $FAKE_HEAD matches HEAD. Ignoring cache-hit Created age." "$tmp/bout"
 FAKE_CREATED="$stale" assert "iso stale allowed with --allow-stale" build build-iso.sh --allow-stale
 rm -rf "$tmp/t2/output"
 FAKE_CREATED="$future" assert_not "iso future image refused" build build-iso.sh --allow-stale

@@ -8,7 +8,8 @@
 #   podman save localhost/oxidation:dev | sudo podman load
 #
 # Guards (tests/qcow2-guards.sh): x86_64 image only, >=20 GB free,
-# image present in rootful storage, and image Created within 24h.
+# image present in rootful storage, and image Created within 24h or a
+# clean image revision matching HEAD. Future or invalid timestamps fail.
 # A stale :dev tag converts fine and silently boot-tests an old
 # image, so staleness is a refusal, not a warning; --allow-stale is
 # the explicit override. BOOTC_IMAGE_BUILDER_IMAGE overrides the
@@ -95,9 +96,11 @@ if [[ "$arch" != "amd64" ]]; then
 fi
 created=$(podman image inspect "$IMAGE" --format '{{.Created}}')
 image_id=$(podman image inspect "$IMAGE" --format '{{.Id}}')
-echo "Image: $IMAGE"
+revision=$(podman image inspect "$IMAGE" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' 2>/dev/null) || revision=
+head_rev=$(git -c safe.directory="$PWD" rev-parse --verify HEAD 2>/dev/null) || head_rev=
+echo "Image: $IMAGE Revision: ${revision:-unknown}"
 echo "Id: $image_id Arch: $arch Created: $created"
-art_image_age_guard "$created" "$ALLOW_STALE" "$IMAGE" || exit 2
+art_image_age_guard "$created" "$ALLOW_STALE" "$IMAGE" "$revision" "$head_rev" || exit 2
 case "$BUILDER" in
   *@sha256:*) ;;
   *) echo "WARN: builder image $BUILDER is not digest-pinned; set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest> for a release build" >&2 ;;
@@ -169,7 +172,7 @@ disk_sha=$(awk '{print $1}' "$out_dir/disk.qcow2.sha256")
   echo "arch=$arch"
   echo "image_created=$created"
   echo "builder=$BUILDER"
-  echo "git_rev=$(git -c safe.directory="$PWD" rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "git_rev=${head_rev:-unknown}"
   echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo "format=qcow2"
   echo "sha256=$disk_sha"

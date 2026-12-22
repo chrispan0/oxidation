@@ -6,10 +6,11 @@
 # art_field FILE KEY: last value of KEY= in a manifest, empty if absent.
 art_field() { sed -n "s/^$2=//p" "$1" | tail -n 1; }
 
-# art_image_age_guard CREATED ALLOW_STALE IMAGE: refuse stale (>24h), future
-# or unparseable image Created stamps. Future is never overridable.
+# art_image_age_guard CREATED ALLOW_STALE IMAGE [REVISION [HEAD_REV]]:
+# Accept stale (>24h) image timestamps with an override or a clean revision
+# matching HEAD. Always refuse future or unparseable timestamps.
 art_image_age_guard() {
-  local created=$1 allow=$2 image=$3 epoch age_h now
+  local created=$1 allow=$2 image=$3 revision=${4:-} head_rev=${5:-} epoch age_h now
   now=$(date +%s)
   # Podman prints "... +0000 UTC"; GNU date rejects the trailing zone name.
   epoch=""
@@ -27,6 +28,11 @@ art_image_age_guard() {
   age_h=$(( (now - epoch) / 3600 ))
   echo "Image age: ${age_h}h"
   if (( now - epoch > 86400 && allow == 0 )); then
+    if [[ -n "$revision" && "$revision" != unknown && "$revision" != *-dirty &&
+          -n "$head_rev" && "$revision" == "$head_rev" ]]; then
+      echo "Image revision $revision matches HEAD. Ignoring cache-hit Created age."
+      return 0
+    fi
     echo "ERROR: image is >24h old. Refresh it, or pass --allow-stale if you really mean to convert this one:" >&2
     echo "  scripts/build-image.sh && podman save $image | sudo podman load" >&2
     return 1

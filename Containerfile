@@ -128,3 +128,7 @@ RUN rm -rf /var/cache/* /var/log/* /var/lib/dnf /var/lib/cloud /tmp/* /run/* 2>/
           /var/lib/systemd/random-seed; \
     : > /etc/machine-id; \
     bootc container lint
+
+# Stamp the revision so the freshness guard can recognize cache-hit rebuilds.
+ARG OX_GIT_REV=unknown
+LABEL org.opencontainers.image.revision="$OX_GIT_REV"

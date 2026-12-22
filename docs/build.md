@@ -11,9 +11,16 @@ Podman, QEMU, OpenSSH, Python 3, and OVMF for UEFI. The script uses KVM
 when available. Base is AlmaLinux 10 bootc pinned by digest; budget
 roughly 20 GB free (built image a few GB, qcow2 sparse). Add
 `--dry-run` to check prerequisites and print the plan. If forwarded
-ports 2222/9090 are taken (for example by the virt-manager VM), pass
-free ones: `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh`. A dirty checkout requires `--allow-dirty`. The record then says
+ports 2222/9090 are held by the virt-manager VM, run
+`OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh`.
+A dirty checkout requires `--allow-dirty`. The record then says
 `git_dirty=yes` because the image includes working-tree changes.
+
+The image is stamped with its Git revision, so the age guard accepts a
+cache-hit rebuild with an older `Created` timestamp when its clean revision
+matches `HEAD`. Stale images with dirty or mismatched revisions are still refused.
+Cached package layers can still be older than the revision, so a matching
+label proves source identity, not package freshness.
 
 | Leg | Check and failure triage |
 |---|---|
