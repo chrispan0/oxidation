@@ -10,7 +10,8 @@
 #
 # Invariants checked (FAIL exits 1):
 # - dry_run input defaults true; publish only on v* tag or explicit
-#   dry_run=false; forks/PRs forced dry.
+#   dry_run=false; forks/PRs forced dry (enforced by the gate script
+#   scripts/publish-gate-check.sh, which publish.yml must call).
 # - Step order: build -> bootc lint/smoke -> SBOM -> GHCR login ->
 #   push -> cosign sign (by digest) -> SBOM attest -> provenance ->
 #   verify. SBOM/sign/attest must bind to the pushed digest.
@@ -85,8 +86,16 @@ if grep -Eq 'default: true' <<<"$dry_block"; then
 else
   bad "dry_run does not default to true"
 fi
-has "$workflow" 'DRY_INPUT.*= "false"' "publish requires dry_run exactly false"
-has "$workflow" 'forced dry: fork or pull_request' "forks/PRs forced dry"
+# The publish/dry decision lives in the tested gate script
+# (tests/publish-gate-check.sh), not inline YAML: the workflow must call
+# it with the dry_run input, and the gate must keep its fail-closed rules.
+gate=scripts/publish-gate-check.sh
+[ -f "$gate" ] || die "missing file: $gate"
+has "$workflow" 'scripts/publish-gate-check\.sh' "publish mode resolved by the tested gate script"
+has "$workflow" 'OX_DRY_INPUT: \$\{\{ inputs\.dry_run \}\}' "gate receives the dry_run input"
+has "$gate" '"\$dry_input" = "false"' "gate publishes on dispatch only for exact dry_run=false"
+has "$gate" 'forced dry: not chrispan0/oxidation' "forks forced dry (gate)"
+has "$gate" 'forced dry: pull request event' "PRs forced dry (gate)"
 has "$workflow" 'tags: \["v\*"\]' "tag publish trigger is v* only"
 # Every registry/signing step must carry the publish gate, not just
 # one of them: login, push, sign, attest, provenance, verify = 6.

@@ -35,6 +35,7 @@ chmod +x "$tmp/bin/podman" "$tmp/bin/df"
 
 fresh=$(date -u -d '1 hour ago' '+%Y-%m-%d %H:%M:%S +0000 UTC')
 stale=$(date -u -d '3 days ago' '+%Y-%m-%d %H:%M:%S +0000 UTC')
+future=$(date -u -d '3 days' '+%Y-%m-%d %H:%M:%S +0000 UTC')
 pass=0 fail=0
 
 # check <label> <want-rc> <script> [args...]  (FAKE_* set by caller)
@@ -60,6 +61,10 @@ FAKE_ARCH=amd64 FAKE_CREATED="$stale" check "x86 stale allowed" 0 build-qcow2.sh
 FAKE_ARCH=arm64 FAKE_CREATED="$fresh" check "arm64 dry-run fresh" 0 build-qcow2-arm64.sh --dry-run
 FAKE_ARCH=amd64 FAKE_CREATED="$fresh" check "arm64 wrong arch" 2 build-qcow2-arm64.sh --dry-run
 FAKE_ARCH=arm64 FAKE_CREATED="$stale" check "arm64 stale refused" 2 build-qcow2-arm64.sh --dry-run
+FAKE_ARCH=amd64 FAKE_CREATED="$future" check "x86 future-dated refused" 2 build-qcow2.sh --dry-run
+FAKE_ARCH=amd64 FAKE_CREATED="$future" check "x86 future-dated refused with --allow-stale" 2 build-qcow2.sh --dry-run --allow-stale
+FAKE_ARCH=arm64 FAKE_CREATED="$future" check "arm64 future-dated refused" 2 build-qcow2-arm64.sh --dry-run
+FAKE_ARCH=arm64 FAKE_CREATED="$future" check "arm64 future-dated refused with --allow-stale" 2 build-qcow2-arm64.sh --dry-run --allow-stale
 FAKE_EXISTS=1 FAKE_ARCH=amd64 FAKE_CREATED="$fresh" check "missing image" 2 build-qcow2.sh --dry-run
 export FAKE_EXISTS=0
 FAKE_FREE_KB=1048576 FAKE_ARCH=amd64 FAKE_CREATED="$fresh" check "low disk" 2 build-qcow2.sh --dry-run

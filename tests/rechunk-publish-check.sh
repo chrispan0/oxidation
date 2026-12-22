@@ -46,10 +46,14 @@ mutate "dry_run default false fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("default: true", "default: false", 1); p.write_text(s)'
-mutate "fork/PR forced-dry removal fails" '
+mutate "publish gate script call removal fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
-s = s.replace("forced dry: fork or pull_request", "dry"); p.write_text(s)'
+s = s.replace("scripts/publish-gate-check.sh", "true"); p.write_text(s)'
+mutate "gate no longer fed dry_run input fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+s = s.replace("OX_DRY_INPUT: ${{ inputs.dry_run }}", "OX_DRY_INPUT: false"); p.write_text(s)'
 mutate "rechunk step moved after SBOM fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); lines = p.read_text().splitlines(True)
