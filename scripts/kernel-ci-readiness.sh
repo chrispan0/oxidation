@@ -161,9 +161,6 @@ if [ -n "$unpinned" ]; then
 else
   ok "all actions pinned by commit SHA"
 fi
-if grep -Eq 'apt-get install -y [a-z]' "$workflow"; then
-  wrn "apt build dependencies unpinned (runner image decides versions; LLVM version can drift)"
-fi
 
 # --- Artifacts --------------------------------------------------------
 has "$workflow" 'retention-days: 14' "prototype artifacts retained 14 days (experiment output)"
@@ -194,6 +191,18 @@ step_block() {
 # need/forbid <label> <block> <ERE>: an empty/renamed block fails closed.
 need()   { if grep -Eq -- "$3" <<<"$2"; then ok "$1"; else bad "$1 (not found in scoped block: $3)"; fi; }
 forbid() { if grep -Eq -- "$3" <<<"$2"; then bad "$1 (forbidden in scoped block: $3)"; else ok "$1"; fi; }
+# Match consecutive executable lines in a run block. Checking the sequence
+# keeps a command or failure branch elsewhere from satisfying the audit.
+need_run() { # need_run <label> <step> < expected shell lines
+  local body expected
+  body=$(yaml_block 8 run ' |' <<<"$2" | sed -n 's/^          //p')
+  expected=$(cat)
+  if [[ $'\n'"$body"$'\n' == *$'\n'"$expected"$'\n'* ]]; then
+    ok "$1"
+  else
+    bad "$1 (required shell sequence missing from scoped run block)"
+  fi
+}
 
 for inp in prototype full_build; do
   blk=$(yaml_block 6 "$inp" < "$wf_code")
@@ -202,11 +211,71 @@ for inp in prototype full_build; do
   forbid "dispatch input $inp has no second default" "$(grep -E '^        default:' <<<"$blk" | sed 1d)" 'default:'
 done
 proto=$(yaml_block 2 prototype < "$wf_code")
+for jobname in guard syntax prototype; do
+  need "$jobname runner is ubuntu-24.04" "$(yaml_block 2 "$jobname" < "$wf_code")" \
+    '^    runs-on: ubuntu-24\.04$'
+done
+pin_step=$(step_block 'Resolve and validate pin + inputs' <<<"$proto")
+# shellcheck disable=SC2016 # match the literal shell variable
+need "pin resolver publishes step outputs" "$pin_step" \
+  '^          \} >> "\$GITHUB_OUTPUT"$'
+need "pin resolver sources kernel/pin.env" "$pin_step" '^          \. kernel/pin\.env$'
+need "pin resolver has id pin" "$pin_step" '^        id: pin$'
+llvm_step=$(step_block 'Install LLVM/Clang and kernel build dependencies' <<<"$proto")
+has "$pin" '^OXIDATION_KERNEL_LLVM_VERSION=18$' "LLVM pin selects Ubuntu 24.04 LLVM 18"
+# shellcheck disable=SC2016 # match the literal shell variable
+need "pin step exports the LLVM major from kernel/pin.env" "$pin_step" \
+  '^            echo "llvm=\$OXIDATION_KERNEL_LLVM_VERSION"$'
+need "LLVM install receives the pin output" "$llvm_step" \
+  '^          LLVM_VERSION: \$\{\{ steps\.pin\.outputs\.llvm \}\}$'
+need_run "apt installs versioned LLVM packages from the pin" "$llvm_step" <<'SHELL'
+set -euo pipefail
+sudo apt-get update
+sudo apt-get install -y "clang-$LLVM_VERSION" "llvm-$LLVM_VERSION" \
+  "lld-$LLVM_VERSION" "libclang-$LLVM_VERSION-dev" \
+SHELL
+llvm_packages=$(awk '
+  /^[[:space:]]*sudo apt-get install / { installing = 1 }
+  installing { print; if ($NF != "\\") installing = 0 }
+' <<<"$llvm_step")
+forbid "prototype dependency install has no unversioned LLVM packages" "$llvm_packages" \
+  "(^|[[:space:]])[\"']?(clang|llvm|lld|libclang-dev)[\"']?([[:space:]]|$)"
+need_run "LLVM version assertions fail closed for clang and ld.lld and publish the pinned PATH" "$llvm_step" <<'SHELL'
+llvm_bin="/usr/lib/llvm-$LLVM_VERSION/bin"
+export PATH="$llvm_bin:$PATH"
+clang_major=$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')
+lld_major=$(ld.lld --version | sed -n '1s/.*LLD \([0-9][0-9]*\)\..*/\1/p')
+if [ "$clang_major" != "$LLVM_VERSION" ] || [ "$lld_major" != "$LLVM_VERSION" ]; then
+  echo "::error::Expected LLVM $LLVM_VERSION, found clang ${clang_major:-unknown} and ld.lld ${lld_major:-unknown}"
+  exit 1
+fi
+echo "$llvm_bin" >> "$GITHUB_PATH"
+SHELL
+
+disk_step=$(step_block 'Check workspace space for full kernel build' <<<"$proto")
+full_step=$(step_block 'Full kernel build (only when requested)' <<<"$proto")
+need "disk check gated exactly on inputs.full_build" "$disk_step" '^        if: inputs\.full_build$'
+need_run "workspace disk check prints free space and fails below 24 GiB" "$disk_step" <<'SHELL'
+set -euo pipefail
+df -h -- "$GITHUB_WORKSPACE"
+available=$(df -B1 --output=avail -- "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $1 }')
+minimum=$((24 * 1024 * 1024 * 1024))
+if ! [[ $available =~ ^[0-9]+$ ]] || (( available < minimum )); then
+  echo "::error::Full kernel build needs 24 GiB free on the workspace filesystem (${available:-unknown} bytes available)"
+  exit 1
+fi
+SHELL
+if [ -n "$disk_step" ] && [ -n "$full_step" ] &&
+    [[ $proto == *"$disk_step"*"$full_step"* ]]; then
+  ok "workspace disk check precedes the full kernel build"
+else
+  bad "workspace disk check must precede the full kernel build"
+fi
 need "full-kernel-build step gated exactly on inputs.full_build" \
-  "$(step_block 'Full kernel build (only when requested)' <<<"$proto")" \
+  "$full_step" \
   '^        if: inputs\.full_build$'
 need "full-kernel-build step runs the real make (not modules_prepare)" \
-  "$(step_block 'Full kernel build (only when requested)' <<<"$proto")" 'LLVM=1 -j'
+  "$full_step" 'LLVM=1 -j'
 mp=$(step_block 'modules_prepare (prototype without full build)' <<<"$proto")
 need "modules_prepare gated on not full_build" "$mp" '^        if: \$\{\{ !inputs\.full_build \}\}$'
 need "modules_prepare step runs modules_prepare" "$mp" 'modules_prepare$'

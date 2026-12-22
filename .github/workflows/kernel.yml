@@ -196,17 +196,30 @@ jobs:
             echo "tarball_base=$OXIDATION_KERNEL_TARBALL_BASE"
             echo "rustc=$OXIDATION_KERNEL_RUSTC_VERSION"
             echo "bindgen=$OXIDATION_KERNEL_BINDGEN_VERSION"
+            echo "llvm=$OXIDATION_KERNEL_LLVM_VERSION"
             echo "arch=$OXIDATION_KERNEL_ARCH"
           } >> "$GITHUB_OUTPUT"
           echo "kernel $version, rustc $OXIDATION_KERNEL_RUSTC_VERSION," \
             "bindgen $OXIDATION_KERNEL_BINDGEN_VERSION (kernel/pin.env)"
 
       - name: Install LLVM/Clang and kernel build dependencies
+        env:
+          LLVM_VERSION: ${{ steps.pin.outputs.llvm }}
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang llvm lld libclang-dev \
+          sudo apt-get install -y "clang-$LLVM_VERSION" "llvm-$LLVM_VERSION" \
+            "lld-$LLVM_VERSION" "libclang-$LLVM_VERSION-dev" \
             flex bison bc libelf-dev libssl-dev dwarves xz-utils curl
-          clang --version
+          llvm_bin="/usr/lib/llvm-$LLVM_VERSION/bin"
+          export PATH="$llvm_bin:$PATH"
+          clang_major=$(clang --version | sed -n '1s/.*clang version \([0-9][0-9]*\)\..*/\1/p')
+          lld_major=$(ld.lld --version | sed -n '1s/.*LLD \([0-9][0-9]*\)\..*/\1/p')
+          if [ "$clang_major" != "$LLVM_VERSION" ] || [ "$lld_major" != "$LLVM_VERSION" ]; then
+            echo "::error::Expected LLVM $LLVM_VERSION, found clang ${clang_major:-unknown} and ld.lld ${lld_major:-unknown}"
+            exit 1
+          fi
+          echo "$llvm_bin" >> "$GITHUB_PATH"
 
       - name: Install pinned rustc + rust-src via rustup
         env:
@@ -253,6 +266,19 @@ jobs:
           "$GITHUB_WORKSPACE/scripts/kernel-config-audit.sh" .config \
             | tee "$GITHUB_WORKSPACE/config-audit.txt"
           grep -E '^CONFIG_(RUSTC_VERSION|BINDGEN_VERSION)=' .config || true
+
+      - name: Check workspace space for full kernel build
+        if: inputs.full_build
+        run: |
+          set -euo pipefail
+          df -h -- "$GITHUB_WORKSPACE"
+          available=$(df -B1 --output=avail -- "$GITHUB_WORKSPACE" | awk 'NR == 2 { print $1 }')
+          # Budget for kernel object files, Rust build artifacts and linker output.
+          minimum=$((24 * 1024 * 1024 * 1024))
+          if ! [[ $available =~ ^[0-9]+$ ]] || (( available < minimum )); then
+            echo "::error::Full kernel build needs 24 GiB free on the workspace filesystem (${available:-unknown} bytes available)"
+            exit 1
+          fi
 
       - name: Full kernel build (only when requested)
         if: inputs.full_build

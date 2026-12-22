@@ -132,6 +132,24 @@ mutate_expect "modules_prepare ungated fails" \
 mutate_expect "prototype timeout too small for a full build fails" \
   's|^    timeout-minutes: 120$|    timeout-minutes: 20|' \
   'timeout'
+# shellcheck disable=SC2016 # literal shell variable in fixture
+mutate_expect "unversioned clang package fails" \
+  's/"clang-\$LLVM_VERSION"/clang/' \
+  'versioned LLVM packages'
+mutate_expect "additional unversioned LLVM package fails" \
+  's/flex bison bc libelf-dev/flex clang bison bc libelf-dev/' \
+  'no unversioned LLVM packages'
+# shellcheck disable=SC2016 # literal shell variable in fixture
+mutate_expect "LLVM assertion removed fails" \
+  '/^          if \[ "\$clang_major"/,/^          fi$/d' \
+  'LLVM version assertions'
+mutate_expect "disk guard removed fails" \
+  '/^      - name: Check workspace space/,/^      - name: Full kernel build/{ /^      - name: Full kernel build/!d; }' \
+  'workspace disk check prints free space'
+# shellcheck disable=SC2016 # literal shell variable in fixture
+mutate_expect "lower disk threshold fails" \
+  's/minimum=\$((24 \*/minimum=$((1 */' \
+  'workspace disk check prints free space'
 mutate_expect "summary drops module-not-tested claim fails" \
   's|module load: not tested|module load: ok|' \
   'module load not tested'
