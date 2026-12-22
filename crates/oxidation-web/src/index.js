@@ -22,7 +22,7 @@ async function refreshHost() {
   note.textContent = "Refreshing…";
   try {
     const status = await get("/api/status");
-    for (const field of fields) byId(field).textContent = String(status[field]);
+    for (const field of fields) byId(field).textContent = String(status[field] ?? "unknown");
     note.textContent = "Updated " + new Date().toLocaleTimeString();
   } catch (error) {
     note.textContent = "Refresh failed — " + error.message;

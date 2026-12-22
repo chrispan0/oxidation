@@ -1,6 +1,10 @@
 use crate::probes::*;
 use crate::{fmt_uptime, html_escape, Status};
 
+/// The dashboard's only script, inlined verbatim between `<script>` and
+/// `</script>`; the CSP pins it by hash (see `http::content_security_policy`).
+pub(crate) const SCRIPT: &str = include_str!("index.js");
+
 fn row(id: &str, label: &str, value: &str) -> String {
     format!(
         r#"<div class="row"><dt>{label}</dt><dd id="{id}">{}</dd></div>"#,
@@ -45,7 +49,11 @@ pub(crate) fn index(
         row("os_version", "OS version", &s.os_version),
         row("kernel", "Kernel", &s.kernel),
         row("arch", "Architecture", &s.arch),
-        row("uptime", "Uptime", &fmt_uptime(s.uptime_secs)),
+        row(
+            "uptime",
+            "Uptime",
+            &s.uptime_secs.map_or_else(|| "unknown".into(), fmt_uptime),
+        ),
     ]
     .concat();
     let checks = health
@@ -137,7 +145,7 @@ pub(crate) fn index(
                 "journal" => JOURNAL_NOTE,
                 "update" => &update,
                 "mutations" => MUTATIONS_NOTE,
-                "script" => include_str!("index.js"),
+                "script" => SCRIPT,
                 _ => "",
             }
         });
@@ -157,7 +165,7 @@ mod tests {
             os_version: "1".into(),
             kernel: "6".into(),
             arch: "x86_64".into(),
-            uptime_secs: 60,
+            uptime_secs: Some(60),
         };
         render_index(&s)
     }

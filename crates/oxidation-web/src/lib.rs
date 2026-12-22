@@ -30,7 +30,17 @@ pub struct Status {
     pub os_version: String,
     pub kernel: String,
     pub arch: String,
-    pub uptime_secs: u64,
+    /// `None` when /proc/uptime is unreadable or malformed; rendered as
+    /// JSON null / "unknown", never as a fake 0.
+    pub uptime_secs: Option<u64>,
+}
+
+/// One line to stderr that never panics (`eprintln!` panics when stderr
+/// is a broken pipe, which would kill a worker mid-request). Returns
+/// whether the write succeeded.
+pub(crate) fn stderr_line(line: &str) -> bool {
+    use std::io::Write;
+    writeln!(std::io::stderr().lock(), "{line}").is_ok()
 }
 
 pub(crate) fn read_trim(path: &str) -> Option<String> {
@@ -62,14 +72,14 @@ pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
     map
 }
 
-/// First field of /proc/uptime ("12345.67 8901.23") as whole seconds.
-pub fn parse_uptime(text: &str) -> u64 {
+/// First field of /proc/uptime ("12345.67 8901.23") as whole seconds,
+/// or `None` for empty/garbled input.
+pub fn parse_uptime(text: &str) -> Option<u64> {
     text.split_whitespace()
         .next()
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v >= 0.0)
         .map(|v| v as u64)
-        .unwrap_or(0)
 }
 
 pub fn fmt_uptime(secs: u64) -> String {
@@ -99,7 +109,7 @@ pub fn collect_status() -> Status {
         os_version: get("VERSION_ID"),
         kernel: read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into()),
         arch: std::env::consts::ARCH.to_string(),
-        uptime_secs: parse_uptime(&read_trim("/proc/uptime").unwrap_or_default()),
+        uptime_secs: read_trim("/proc/uptime").and_then(|text| parse_uptime(&text)),
     }
 }
 
@@ -114,7 +124,15 @@ pub fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // C0, DEL, C1 and the Unicode line/paragraph separators: some
+            // terminals and log viewers act on them, so audit lines and
+            // API output never carry them raw.
+            c if (c as u32) < 0x20
+                || ('\u{7f}'..='\u{9f}').contains(&c)
+                || matches!(c, '\u{2028}' | '\u{2029}') =>
+            {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -124,17 +142,19 @@ pub fn json_escape(s: &str) -> String {
 /// Field names match `oxctl status --json` where they overlap, so the
 /// Cockpit plugin and this API can share rendering code.
 pub fn status_json(s: &Status) -> String {
+    let (secs, uptime) = s.uptime_secs.map_or_else(
+        || ("null".to_string(), "null".to_string()),
+        |secs| (secs.to_string(), format!("\"{}\"", fmt_uptime(secs))),
+    );
     format!(
         "{{\"hostname\":\"{}\",\"os\":\"{}\",\"os_id\":\"{}\",\"os_version\":\"{}\",\
-         \"kernel\":\"{}\",\"arch\":\"{}\",\"uptime_secs\":{},\"uptime\":\"{}\"}}",
+         \"kernel\":\"{}\",\"arch\":\"{}\",\"uptime_secs\":{secs},\"uptime\":{uptime}}}",
         json_escape(&s.hostname),
         json_escape(&s.os),
         json_escape(&s.os_id),
         json_escape(&s.os_version),
         json_escape(&s.kernel),
         json_escape(&s.arch),
-        s.uptime_secs,
-        fmt_uptime(s.uptime_secs),
     )
 }
 
@@ -160,7 +180,7 @@ mod tests {
             os_version: "1".into(),
             kernel: "6.12.0".into(),
             arch: "x86_64".into(),
-            uptime_secs: 90_061,
+            uptime_secs: Some(90_061),
         }
     }
 
@@ -178,10 +198,12 @@ mod tests {
 
     #[test]
     fn parses_and_formats_uptime() {
-        assert_eq!(parse_uptime("90061.42 123.0"), 90_061);
-        assert_eq!(parse_uptime(""), 0);
-        assert_eq!(parse_uptime("-5 x"), 0);
-        assert_eq!(parse_uptime("NaN"), 0);
+        assert_eq!(parse_uptime("90061.42 123.0"), Some(90_061));
+        assert_eq!(parse_uptime("0.5 1"), Some(0));
+        // Unreadable/garbled is unknown, never a fake 0.
+        assert_eq!(parse_uptime(""), None);
+        assert_eq!(parse_uptime("-5 x"), None);
+        assert_eq!(parse_uptime("NaN"), None);
         assert_eq!(fmt_uptime(90_061), "1d 1h 1m");
         assert_eq!(fmt_uptime(3_660), "1h 1m");
         assert_eq!(fmt_uptime(59), "0m");
@@ -195,6 +217,31 @@ mod tests {
         assert!(json.contains(r#""uptime_secs":90061"#));
         assert!(json.contains(r#""uptime":"1d 1h 1m""#));
         assert_eq!(json_escape("a\\b\nc\u{1}"), "a\\\\b\\nc\\u0001");
+    }
+
+    #[test]
+    fn unknown_uptime_is_null_and_unknown_not_zero() {
+        let s = Status {
+            uptime_secs: None,
+            ..sample()
+        };
+        let json = status_json(&s);
+        assert!(
+            json.contains(r#""uptime_secs":null,"uptime":null"#),
+            "{json}"
+        );
+        let html = render_index(&s);
+        assert!(html.contains(r#"<dd id="uptime">unknown</dd>"#));
+        assert!(!html.contains(r#"<dd id="uptime">0m</dd>"#));
+    }
+
+    #[test]
+    fn json_escape_neutralises_terminal_and_line_controls() {
+        let escaped = json_escape("a\u{1b}[31mb\u{7f}c\u{9b}d\u{2028}e\u{2029}f");
+        assert_eq!(escaped, "a\\u001b[31mb\\u007fc\\u009bd\\u2028e\\u2029f");
+        assert!(escaped.chars().all(|c| !c.is_control()));
+        // Ordinary non-ASCII text is untouched.
+        assert_eq!(json_escape("Café — ✓"), "Café — ✓");
     }
 
     #[test]

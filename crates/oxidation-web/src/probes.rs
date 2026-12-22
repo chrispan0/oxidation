@@ -17,7 +17,9 @@ const BOOTC_STATUS_UNAVAILABLE: &str =
 const PROPERTIES: &str = "--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,MainPID,ExecMainStatus,ActiveEnterTimestamp,FragmentPath";
 pub(crate) const JOURNAL_NOTE: &str =
     "Journal access depends on the server process user and groups.";
-pub(crate) const MUTATIONS_NOTE: &str = "Mutations are disabled by default. When the operator     enables them they require token auth, a CSRF header, an exact unit allowlist, and explicit     confirmation; see docs/web-ui-mutations.md.";
+pub(crate) const MUTATIONS_NOTE: &str = "Mutations are disabled by default. When the operator \
+     enables them they require token auth, a CSRF header, an exact unit allowlist, and explicit \
+     confirmation; see docs/web-ui-mutations.md.";
 
 pub type Probe<T> = Result<T, String>;
 
@@ -487,10 +489,13 @@ pub fn parse_loadavg(text: &str) -> Option<f64> {
         .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
+/// Ordered by severity for the overall verdict (the max of all checks).
+/// Unknown ranks above Pass so a check that could not be evaluated is
+/// never hidden behind an overall "pass".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
-    Unknown,
     Pass,
+    Unknown,
     Warn,
     Fail,
 }
@@ -753,6 +758,17 @@ mod tests {
         let unknown = health(&Err("no systemd".into()), HealthInputs::default());
         assert_eq!(unknown.checks[0].level, Level::Unknown);
         assert_eq!(unknown.level, Level::Warn);
+        // Regression: with bootc present and every other probe failing,
+        // the overall verdict used to be "pass". It must be unknown.
+        let blind = health(
+            &Err("no systemd".into()),
+            HealthInputs {
+                bootc_present: true,
+                ..HealthInputs::default()
+            },
+        );
+        assert_eq!(blind.checks[3].level, Level::Pass);
+        assert_eq!(blind.level, Level::Unknown);
         let failed = Ok(parse_services(
             "unit.service loaded failed failed example",
             None,
