@@ -30,20 +30,25 @@ kernel_version=""
 pin_file="kernel/pin.env"
 
 die() { echo "kernel-dispatch-check: $*" >&2; exit 2; }
+# Each flag at most once: last-wins would hide a mistyped dispatch command.
+seen=" "
+once() { case "$seen" in *" $1 "*) die "duplicate option: $1" ;; esac; seen="$seen$1 "; }
 fail() { echo "kernel-dispatch-check: FAIL: $*" >&2; exit 1; }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --prototype) prototype=true ;;
-        --full-build) full_build=true ;;
+        --prototype) once --prototype; prototype=true ;;
+        --full-build) once --full-build; full_build=true ;;
         --kernel-version)
+            once --kernel-version
             [ "$#" -ge 2 ] || die "--kernel-version needs a value"
             kernel_version="$2"; shift ;;
-        --kernel-version=*) kernel_version="${1#*=}" ;;
+        --kernel-version=*) once --kernel-version; kernel_version="${1#*=}" ;;
         --pin)
+            once --pin
             [ "$#" -ge 2 ] || die "--pin needs a value"
             pin_file="$2"; shift ;;
-        --pin=*) pin_file="${1#*=}" ;;
+        --pin=*) once --pin; pin_file="${1#*=}" ;;
         -h|--help)
             sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
@@ -51,6 +56,13 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+# An empty value is a mistake, not "use the default": the workflow only
+# passes --kernel-version when the input is non-empty.
+case "$seen" in *" --kernel-version "*)
+    [ -n "$kernel_version" ] || die "--kernel-version needs a non-empty value" ;;
+esac
+[ -n "$pin_file" ] || die "--pin needs a non-empty value"
 
 # --- dispatch input combination (mirrors the workflow guard job) ---
 if [ "$full_build" = true ] && [ "$prototype" != true ]; then

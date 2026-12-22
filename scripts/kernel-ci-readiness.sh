@@ -170,6 +170,85 @@ has "$workflow" 'retention-days: 14' "prototype artifacts retained 14 days (expe
 has "$workflow" 'if-no-files-found: error' "missing artifacts fail loudly"
 has "$workflow" 'unsigned manifest|disabled-unsigned' "artifact manifest records unsigned state"
 
+# --- full_build gating (job/step scoped, comments stripped) -----------
+# Full-line YAML comments are dropped first so a comment cannot satisfy an
+# assertion; '#' inside strings or after content is left alone. Blocks are
+# cut by indent, so a matching line elsewhere in the file does not count.
+wf_code=$(mktemp)
+trap 'rm -f "$wf_code"' EXIT
+grep -Ev '^[[:space:]]*#' "$workflow" > "$wf_code"
+# yaml_block <indent> <key> < file : that key's block (until indent <= N)
+yaml_block() {
+  awk -v head="$(printf '%*s%s:' "$1" '' "$2")" -v n="$1" '
+    $0 == head { on = 1; print; next }
+    on && $0 != "" && match($0, /^ */) && RLENGTH <= n { exit }
+    on { print }'
+}
+# step_block <name> < job-block : one step (list item at indent 6)
+step_block() {
+  awk -v head="      - name: $1" '
+    $0 == head { on = 1; print; next }
+    on && /^      - / { exit }
+    on { print }'
+}
+# need/forbid <label> <block> <ERE>: an empty/renamed block fails closed.
+need()   { if grep -Eq -- "$3" <<<"$2"; then ok "$1"; else bad "$1 (not found in scoped block: $3)"; fi; }
+forbid() { if grep -Eq -- "$3" <<<"$2"; then bad "$1 (forbidden in scoped block: $3)"; else ok "$1"; fi; }
+
+for inp in prototype full_build; do
+  blk=$(yaml_block 6 "$inp" < "$wf_code")
+  need "dispatch input $inp is boolean" "$blk" '^        type: boolean$'
+  need "dispatch input $inp defaults to false" "$blk" '^        default: false$'
+  forbid "dispatch input $inp has no second default" "$(grep -E '^        default:' <<<"$blk" | sed 1d)" 'default:'
+done
+proto=$(yaml_block 2 prototype < "$wf_code")
+need "full-kernel-build step gated exactly on inputs.full_build" \
+  "$(step_block 'Full kernel build (only when requested)' <<<"$proto")" \
+  '^        if: inputs\.full_build$'
+need "full-kernel-build step runs the real make (not modules_prepare)" \
+  "$(step_block 'Full kernel build (only when requested)' <<<"$proto")" 'LLVM=1 -j'
+mp=$(step_block 'modules_prepare (prototype without full build)' <<<"$proto")
+need "modules_prepare gated on not full_build" "$mp" '^        if: \$\{\{ !inputs\.full_build \}\}$'
+need "modules_prepare step runs modules_prepare" "$mp" 'modules_prepare$'
+mod=$(step_block 'Build oxidation-hello out-of-tree module' <<<"$proto")
+need "module step continue-on-error only when not full_build" "$mod" \
+  '^        continue-on-error: \$\{\{ !inputs\.full_build \}\}$'
+forbid "module step is never skipped by an if:" "$mod" '^        if:'
+n_coe=$(grep -Ec 'continue-on-error:' "$wf_code" || true)
+if [ "$n_coe" -eq 1 ]; then
+  ok "exactly one continue-on-error in the workflow (the module step)"
+else
+  bad "continue-on-error appears $n_coe times (want exactly 1, on the module step)"
+fi
+forbid "no unconditional continue-on-error" "$(cat "$wf_code")" "continue-on-error:[[:space:]]*['\"]?(true|yes|on)"
+timeout_min=$(sed -n 's/^    timeout-minutes: \([0-9][0-9]*\)$/\1/p' <<<"$proto")
+if [ -z "$timeout_min" ]; then
+  bad "prototype job has no timeout-minutes"
+elif [ "$timeout_min" -ge 60 ] && [ "$timeout_min" -le 360 ]; then
+  ok "prototype timeout ${timeout_min}m is sane for a full kernel build (60..360)"
+else
+  bad "prototype timeout ${timeout_min}m outside 60..360 (full build needs room; hosted runners cap at 360)"
+fi
+for jobname in guard prototype; do
+  jb=$(yaml_block 2 "$jobname" < "$wf_code")
+  need "$jobname job forwards --full-build to the validator" "$jb" '--full-build'
+done
+need "collect step runs via always()" \
+  "$(step_block 'Collect artifacts (unsigned manifest)' <<<"$proto")" '^        if: always\(\)$'
+need "collect step calls kernel-artifacts.sh manifest" \
+  "$(step_block 'Collect artifacts (unsigned manifest)' <<<"$proto")" 'scripts/kernel-artifacts\.sh manifest'
+need "upload step runs via always()" \
+  "$(step_block 'Upload kernel prototype artifacts' <<<"$proto")" '^        if: always\(\)$'
+sm=$(step_block 'Summary (honest outcome)' <<<"$proto")
+need "summary step runs via always()" "$sm" '^        if: always\(\)$'
+need "summary states signing disabled" "$sm" 'Signing: disabled'
+need "summary states Secure Boot not enrolled" "$sm" 'Secure Boot: not enrolled'
+need "summary states module load not tested" "$sm" 'module load: not tested'
+need "summary states unsigned manifest" "$sm" 'unsigned manifest'
+need "summary reports module step outcome" "$sm" 'steps\.module\.outcome'
+need "summary reports whether full build was requested" "$sm" 'INPUT_FULL_BUILD'
+forbid "summary makes no signed/enforced claim" "$sm" '[Ss]igned (kernel|artifact|image|module)|signature verified|Secure Boot: (enabled|enforced|verified)'
+
 echo
 echo "readiness: $pass pass, $warn warn, $fail fail"
 if [ "$fail" -gt 0 ]; then

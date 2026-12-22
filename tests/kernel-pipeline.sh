@@ -184,4 +184,26 @@ sed 's/^OXIDATION_KERNEL_ARTIFACT_PREFIX=.*/OXIDATION_KERNEL_ARTIFACT_PREFIX=..\
 expect_fail "dispatch dry-run rejects unsafe artifact prefix" \
     scripts/kernel-dispatch-check.sh --pin "$tmp/prefix.pin"
 
+# --- dispatch dry-run: duplicate flags and empty values are refused ---
+# Word-splitting of the fixed literals below is intended.
+for dup in "--prototype --prototype" "--prototype --full-build --full-build" \
+           "--kernel-version 6.12.4 --kernel-version 6.12.5" \
+           "--kernel-version 6.12.4 --kernel-version=6.12.5" \
+           "--pin kernel/pin.env --pin kernel/pin.env"; do
+    # shellcheck disable=SC2086
+    expect_fail "dispatch dry-run refuses duplicate: $dup" scripts/kernel-dispatch-check.sh $dup
+done
+expect_fail "dispatch dry-run refuses empty --kernel-version=" \
+    scripts/kernel-dispatch-check.sh --prototype --kernel-version=
+expect_fail "dispatch dry-run refuses empty --kernel-version value" \
+    scripts/kernel-dispatch-check.sh --prototype --kernel-version ""
+expect_fail "dispatch dry-run refuses empty --pin=" scripts/kernel-dispatch-check.sh --pin=
+expect_fail "dispatch dry-run refuses empty --pin value" scripts/kernel-dispatch-check.sh --pin ""
+# Refusals are usage errors (2); full_build-requires-prototype stays a validation failure (1).
+rc=0; scripts/kernel-dispatch-check.sh --prototype --prototype >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 2 ] || { echo "FAIL - duplicate flag exit $rc, want 2" >&2; exit 1; }
+rc=0; scripts/kernel-dispatch-check.sh --full-build >/dev/null 2>&1 || rc=$?
+[ "$rc" -eq 1 ] || { echo "FAIL - full_build without prototype exit $rc, want 1" >&2; exit 1; }
+ok "duplicate/empty inputs exit 2; full_build without prototype still exits 1"
+
 echo "kernel pipeline fake tests passed ($pass checks)"
