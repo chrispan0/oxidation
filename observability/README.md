@@ -18,7 +18,7 @@ receive HTTP 404 for GET or HEAD.
 | File | Use |
 |---|---|
 | `prometheus/prometheus.yml` | Minimal Prometheus config: `oxidation-agent` scrape job + rule file. Merge into an existing config or run as-is. |
-| `prometheus/oxidation-agent.rules.yml` | Recording rule + alerts (agent down/absent, SELinux not enforcing, low available memory, high swap usage, high load, staged-reboot unhealthy/pending). |
+| `prometheus/oxidation-agent.rules.yml` | Recording rule + alerts (agent down/absent, SELinux not enforcing, low available memory, high swap usage, high raw and per-CPU load, root-disk fill prediction, staged-reboot unhealthy/pending). |
 | `grafana/oxidation-agent.json` | Importable Grafana dashboard (uid `oxidation-agent`), datasource + instance variables. |
 
 ## Metrics (source: `crates/oxidation-agent/src/main.rs`)
@@ -39,7 +39,8 @@ oxidation_agent_build_info{version="0.1.0"} 1
 | Metric | Meaning |
 |---|---|
 | `oxidation_uptime_seconds` | Seconds since boot (`/proc/uptime`). A drop marks a reboot. |
-| `oxidation_load1` | 1-minute load average (`/proc/loadavg`). No CPU-count metric exists; read against the host core count. |
+| `oxidation_load1` | 1-minute load average (`/proc/loadavg`). Raw, host-wide; read against `oxidation_cpu_count`. |
+| `oxidation_cpu_count` | Usable CPUs from `std::thread::available_parallelism`. Reports `NaN` if unavailable, never a fake `0`. Cgroup caveat below. |
 | `oxidation_memory_total_bytes` | `MemTotal` from `/proc/meminfo`, in bytes. |
 | `oxidation_memory_available_bytes` | `MemAvailable` from `/proc/meminfo`, in bytes: usable without swapping, not free memory. |
 | `oxidation_memory_used_percent` | Percentage of total memory in use, derived from `MemTotal` and `MemAvailable`. Reports `NaN` if either reading is unavailable. |
@@ -48,7 +49,7 @@ oxidation_agent_build_info{version="0.1.0"} 1
 | `oxidation_selinux_enforcing` | `1` when `/sys/fs/selinux/enforce` reads `1`, else `0`. |
 | `oxidation_staged_reboot_decision{state}` | Always `1`; the `state` label is one of `reboot`, `defer`, `disabled`, `no-staged`, `unhealthy`. The agent reports the decision only; it never reboots. |
 | `oxidation_agent_build_info{version}` | Value `1` with the agent's Cargo package version as a label. |
-| `oxidation_agent_process_start_time_seconds` | Unix start time of the agent process (restart detector). |
+| `oxidation_agent_process_start_time_seconds` | Unix start time of the agent process (restart detector). Present in `--once` output too. |
 | `oxidation_agent_scrape_duration_seconds` | Seconds spent collecting host metrics for this scrape. |
 | `oxidation_agent_http_requests_total{route}` | Counter. `route` is one of `healthz`, `readyz`, `metrics`, `version`, `not_found`, `method_not_allowed`, `bad_request`. |
 | `oxidation_agent_probe_failures_total{probe}` | Counter. `probe` is one of `systemctl`, `df`, `bootc`, `update_config`. `bootc` fails by design on non-bootc hosts. |
@@ -58,12 +59,14 @@ oxidation_agent_build_info{version="0.1.0"} 1
 | `oxidation_agent_connection_errors_total` | Counter of connections ending in an I/O error or timeout. |
 | `up{job="oxidation-agent"}` | Prometheus synthetic scrape-health series. |
 
-Uptime, load1, memory total/available report `NaN` when their `/proc` source
+Uptime, load1, CPU count, memory total/available report `NaN` when their `/proc` source
 is unreadable, never a fake `0`. Optional metrics (`load5`, swap, process
 counts, `/var` and `/boot` disk) are omitted when unavailable. Label sets are
 fixed in code, so cardinality is bounded (7 routes, 4 probes).
-`OX_AGENT_REBOOT_CHECK_SECS` must be a non-negative integer or the agent exits
-with status 2. A non-loopback `OX_AGENT_ADDR` logs a startup warning because
+`OX_AGENT_REBOOT_CHECK_SECS` is the staged-reboot report interval: unset is 60,
+`0` disables it, and `1` to `86400` (one day) is the interval. Anything else
+(not an integer, negative, over 86400, non-UTF-8) exits with status 2. A
+non-UTF-8 `OX_AGENT_ADDR` fails to bind (exit 1) instead of falling back. A non-loopback `OX_AGENT_ADDR` logs a startup warning because
 the endpoints are unauthenticated.
 
 ## Prometheus
@@ -82,11 +85,26 @@ target per host and set the `host` label per target.
 
 The crate's tests (`cargo test -p oxidation-agent`) fail if any alert or
 dashboard metric name is not emitted by `main.rs`, or if an emitted metric
-is neither alerted nor charted (two documented exemptions).
+is neither alerted nor charted (two documented exemptions). They read these
+files from this monorepo directory via `include_str!`, so the crate's tests
+only build inside the full checkout, not from a standalone `cargo package`.
 
 `OxidationLoadHigh` and `OxidationLoad15High` warn when the 1-minute or
-15-minute load average, respectively, stays above 4 for 15 minutes. Tune
-the raw load threshold to the host core count and workload.
+15-minute load average, respectively, stays above a fixed 4 for 15 minutes;
+they are unchanged and not CPU-aware. `OxidationLoadPerCpuHigh` is the
+CPU-aware companion: 15-minute load divided by `oxidation_cpu_count` above 1
+for 15 minutes, built on the recording rules `oxidation:load1_per_cpu` and
+`oxidation:load15_per_cpu` (NaN, so silent, when the CPU count is
+unavailable). Cgroup caveat: `available_parallelism` honours CPU affinity and
+cgroup CPU quotas, but `/proc/loadavg` is host-wide. In a CPU-limited
+cgroup the count is the quota, so the ratio overstates saturation. On an
+unconfined host (the default systemd unit) both are host values.
+`OxidationDiskRootFillingUp` extrapolates 6h of root usage 24h ahead and
+fires if it crosses 100% while usage is already above 60%, for 1h. Linear
+prediction on a sawtooth (log rotation, package caches) is noisy, so it is
+deliberately warning-only, slow to fire, and gated on current usage; the
+fixed 85% and 95% alerts remain the hard backstops. Drop or retune it if a
+host has regular large temporary writes.
 `OxidationSwapUsageHigh` warns when more than 80% of configured swap
 stays in use for 10 minutes. Hosts with zero total swap are excluded.
 Memory alerts use available/total ratios (10% warning, 5% critical).
@@ -155,11 +173,15 @@ Sustained swapping. Identify swapped processes (`smem` or `/proc/*/status` VmSwa
 
 ### OxidationLoadHigh
 
-Compare with core count (`nproc`); inspect `top`/`pidstat` for CPU or IO wait.
+Fixed threshold of 4. Compare with core count (`nproc`) or use `oxidation_cpu_count`; inspect `top`/`pidstat` for CPU or IO wait.
 
 ### OxidationLoad15High
 
 Sustained load. Same checks as `OxidationLoadHigh`; also review cron/timers.
+
+### OxidationLoadPerCpuHigh
+
+15-minute load above 1 per usable CPU. Check `oxidation_cpu_count` against `nproc`; if the agent runs in a CPU-limited cgroup the count is the quota and the ratio overstates saturation. Then `top`/`pidstat` for CPU or IO wait.
 
 ### OxidationStagedRebootUnhealthy
 
@@ -181,6 +203,10 @@ Informational. A staged deployment is ready; reboot via `oxpkg reboot-window --a
 
 Same as `OxidationDiskRootHigh`, urgently; writes are about to fail.
 
+### OxidationDiskRootFillingUp
+
+Root usage is above 60% and trending to 100% within 24h. Same cleanup as `OxidationDiskRootHigh`; find what is growing (`du -xh / --max-depth=2 | sort -h`, journal size). If the trend is a recurring rotation sawtooth, ignore and consider retuning the rule.
+
 ### OxidationDiskVarHigh
 
 `du -xh /var --max-depth=2 | sort -h`; check journal, container and package caches.
@@ -191,7 +217,7 @@ Remove old kernels/deployments (`bootc status`, `rpm-ostree cleanup` equivalents
 
 ### OxidationAgentProbeFailing
 
-The label names the probe. systemctl: systemd unreachable or missing; df: filesystem hang; update_config: invalid update config file (agent fails closed to `defer`).
+The label names the probe. Fires when the probe failed at least once in every 10m window for 15m, so persistent failure and sparse flapping both qualify. systemctl: systemd unreachable or missing; df: filesystem hang; update_config: invalid update config file (agent fails closed to `defer`).
 
 ### OxidationAgentScrapeSlow
 
@@ -199,7 +225,7 @@ A probe subprocess is slow (hung mount for `df`, busy systemd). Time `systemctl 
 
 ### OxidationAgentConnectionsSaturated
 
-Many concurrent clients. List `ss -tnp sport = :9109`; look for stuck or abusive local clients.
+Peak (1m) active connections above 80% of the cap of 64. The scrape itself counts as one, so an idle agent shows 1. List `ss -tnp sport = :9109`; look for stuck or abusive local clients.
 
 ### OxidationAgentRejectingConnections
 
@@ -207,4 +233,4 @@ Cap reached. Find the client flooding the port; the endpoint is unauthenticated,
 
 ### OxidationAgentRestarting
 
-`journalctl -u oxidation-agent` for the exit reason (bind failure exits 1, bad config exits 2, crash otherwise).
+More than 3 start-time changes in 1h (a first deployment has none). `journalctl -u oxidation-agent` for the exit reason (bind failure exits 1, bad config exits 2, crash otherwise).

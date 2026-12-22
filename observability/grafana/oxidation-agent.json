@@ -532,7 +532,7 @@
       "id": 9,
       "type": "timeseries",
       "title": "Load average (1m / 5m / 15m)",
-      "description": "Raw load averages over 1, 5, and 15 minutes. Compare with the host core count.",
+      "description": "Raw load averages over 1, 5, and 15 minutes. Compare with the host core count; see the load-per-CPU panel for the CPU-normalised view.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -2017,6 +2017,151 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "id": 23,
+      "type": "timeseries",
+      "title": "Load per CPU (1m / 15m)",
+      "description": "Load average divided by oxidation_cpu_count. Around 1.0 means the usable CPUs are saturated. The CPU count is std::thread::available_parallelism: it honours CPU affinity and cgroup quotas, while the load average is host-wide, so inside a CPU-limited cgroup the ratio overstates saturation. Empty if the CPU count is unavailable (NaN).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 65,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#2E8B7A"
+          },
+          "custom": {
+            "axisBorderShow": false,
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "insertNulls": false,
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#2E8B7A",
+                "value": null
+              },
+              {
+                "color": "#C75124",
+                "value": 1
+              }
+            ]
+          },
+          "unit": "none"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^1m /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#C75124"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^15m /"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#C75124"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    8,
+                    4
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "oxidation_load1{job=\"oxidation-agent\",instance=~\"$instance\"} / oxidation_cpu_count{job=\"oxidation-agent\",instance=~\"$instance\"}",
+          "legendFormat": "1m ({{instance}})",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "oxidation_load15{job=\"oxidation-agent\",instance=~\"$instance\"} / oxidation_cpu_count{job=\"oxidation-agent\",instance=~\"$instance\"}",
+          "legendFormat": "15m ({{instance}})",
+          "refId": "B"
+        }
+      ]
     }
   ],
   "refresh": "30s",
@@ -2084,6 +2229,6 @@
   "timezone": "browser",
   "title": "Oxidation Agent",
   "uid": "oxidation-agent",
-  "version": 2,
+  "version": 3,
   "weekStart": ""
 }

@@ -29,6 +29,9 @@ const MAX_REQUEST_LINE: usize = 2048;
 /// scrape spawns subprocesses, so an unbounded accept loop is a resource
 /// exhaustion path. Excess connections are closed and counted.
 const MAX_CONNECTIONS: usize = 64;
+/// Upper bound for OX_AGENT_REBOOT_CHECK_SECS (one day). A larger interval is
+/// indistinguishable from "never" and is almost certainly a typo; 0 disables.
+const MAX_REBOOT_CHECK_SECS: u64 = 86_400;
 
 // Self-observability state. Label sets are fixed arrays, so cardinality is
 // bounded by construction (7 routes, 4 probes).
@@ -49,6 +52,27 @@ static REJECTED_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 static ACCEPT_ERRORS: AtomicU64 = AtomicU64::new(0);
 static CONNECTION_ERRORS: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<(Instant, Option<u64>)> = OnceLock::new();
+
+/// Record process start once. Called first in main so every mode (including
+/// --once) reports the same start-time series.
+fn init_start() {
+    START.get_or_init(|| {
+        (
+            Instant::now(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .map(|elapsed| elapsed.as_secs()),
+        )
+    });
+}
+
+/// Usable CPUs. This is available_parallelism: it honours CPU affinity and
+/// cgroup CPU quotas, so inside a limited cgroup it is smaller than the host
+/// core count that the host-wide load average is measured against.
+fn cpu_count() -> Option<usize> {
+    std::thread::available_parallelism().ok().map(Into::into)
+}
 
 fn probe_failed(label: &str) {
     if let Some(index) = PROBE_LABELS.iter().position(|known| *known == label) {
@@ -254,7 +278,13 @@ fn metrics() -> String {
         }
         _ => f64::NAN,
     };
-    let df = cmd("df", &["-P", "/", "/var", "/boot"]).unwrap_or_default();
+    // df exits non-zero if any operand is missing, which would turn the root
+    // metric into NaN on hosts without /boot, so only ask for what exists.
+    let mut df_args = vec!["-P", "/", "/var"];
+    if std::path::Path::new("/boot").exists() {
+        df_args.push("/boot");
+    }
+    let df = cmd("df", &df_args).unwrap_or_default();
     let disk_used = disk_used_percent(&df, "/").unwrap_or(f64::NAN);
     let failed = failed_units().map_or_else(|| "NaN".to_owned(), |count| count.to_string());
     let mut output = String::new();
@@ -339,6 +369,12 @@ fn metrics() -> String {
         disk_used_percent(&df, "/boot"),
     );
     proc_gauges(&mut output, &load, &memory);
+    gauge_or_nan(
+        &mut output,
+        "oxidation_cpu_count",
+        "Usable CPUs (available_parallelism: honours affinity and cgroup quota, so it can be below the host core count); NaN if unavailable.",
+        cpu_count(),
+    );
     self_metrics(&mut output, started.elapsed().as_secs_f64());
     output
 }
@@ -720,6 +756,7 @@ fn parse_flags<T: AsRef<OsStr>>(args: impl IntoIterator<Item = T>) -> Result<Mod
 }
 
 fn main() {
+    init_start();
     match parse_flags(std::env::args_os().skip(1)) {
         Ok(Mode::Serve) => {}
         Ok(Mode::Help) => {
@@ -756,14 +793,10 @@ fn main() {
             std::process::exit(2);
         }
     }
-    let _ = START.set((
-        Instant::now(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|elapsed| elapsed.as_secs()),
-    ));
-    let addr = std::env::var("OX_AGENT_ADDR").unwrap_or_else(|_| "127.0.0.1:9109".into());
+    // Non-UTF-8 values are kept (lossily) so they fail loudly instead of
+    // silently falling back to the default.
+    let env_lossy = |name| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+    let addr = env_lossy("OX_AGENT_ADDR").unwrap_or_else(|| "127.0.0.1:9109".into());
     let listener = TcpListener::bind(&addr).unwrap_or_else(|err| {
         eprintln!("oxidation-agent: cannot bind {addr}: {err}");
         std::process::exit(1);
@@ -777,12 +810,11 @@ fn main() {
             "oxidation-agent: WARNING {addr} is not loopback; /healthz and /metrics are unauthenticated"
         );
     }
-    let reboot_secs =
-        reboot_check_secs(std::env::var("OX_AGENT_REBOOT_CHECK_SECS").ok().as_deref())
-            .unwrap_or_else(|err| {
-                eprintln!("oxidation-agent: {err}");
-                std::process::exit(2);
-            });
+    let reboot_secs = reboot_check_secs(env_lossy("OX_AGENT_REBOOT_CHECK_SECS").as_deref())
+        .unwrap_or_else(|err| {
+            eprintln!("oxidation-agent: {err}");
+            std::process::exit(2);
+        });
     spawn_reboot_reporter(reboot_secs);
     eprintln!("oxidation-agent listening on {addr} (/healthz /readyz /metrics /version)");
     for stream in listener.incoming() {
@@ -807,15 +839,20 @@ fn main() {
     }
 }
 
-/// OX_AGENT_REBOOT_CHECK_SECS: unset means 60; 0 disables; anything else
-/// that is not a non-negative integer is a hard config error rather than a
-/// silent fallback to the default.
+/// OX_AGENT_REBOOT_CHECK_SECS: unset means 60; 0 disables; 1..=86400 is the
+/// interval. Anything else (non-integer, negative, over a day) is a hard
+/// config error rather than a silent fallback to the default.
 fn reboot_check_secs(value: Option<&str>) -> Result<u64, String> {
-    value.map_or(Ok(60), |value| {
-        value.trim().parse().map_err(|_| {
-            format!("OX_AGENT_REBOOT_CHECK_SECS={value:?} is not a non-negative integer")
-        })
-    })
+    let Some(value) = value else { return Ok(60) };
+    match value.trim().parse::<u64>() {
+        Ok(secs) if secs <= MAX_REBOOT_CHECK_SECS => Ok(secs),
+        Ok(_) => Err(format!(
+            "OX_AGENT_REBOOT_CHECK_SECS={value:?} exceeds the maximum of {MAX_REBOOT_CHECK_SECS} seconds"
+        )),
+        Err(_) => Err(format!(
+            "OX_AGENT_REBOOT_CHECK_SECS={value:?} is not a non-negative integer"
+        )),
+    }
 }
 
 /// Periodically evaluate the staged-reboot policy and log decision
@@ -1109,6 +1146,10 @@ mod tests {
         quoted_or_bare_names(production, true)
     }
 
+    // These two files are read from the monorepo's observability/ directory at
+    // compile time, so the tests only build inside the full Oxidation checkout.
+    // Packaging this crate standalone (e.g. cargo package/publish) needs these
+    // include_str! paths vendored or the two tests below gated out.
     const RULES: &str = include_str!("../../../observability/prometheus/oxidation-agent.rules.yml");
     const DASHBOARD: &str = include_str!("../../../observability/grafana/oxidation-agent.json");
 
@@ -1225,5 +1266,39 @@ mod tests {
         assert!(reboot_check_secs(Some("soon")).is_err());
         assert!(reboot_check_secs(Some("-5")).is_err());
         assert!(reboot_check_secs(Some("")).is_err());
+        assert_eq!(reboot_check_secs(Some("86400")), Ok(86_400));
+        for over in ["86401", "18446744073709551615"] {
+            let err = reboot_check_secs(Some(over)).unwrap_err();
+            assert!(err.contains("exceeds the maximum of 86400"), "{err}");
+        }
+        // Overflows u64: rejected as not an integer, never wrapped.
+        assert!(reboot_check_secs(Some("18446744073709551616")).is_err());
+    }
+
+    #[test]
+    fn start_time_is_reported_once_initialised() {
+        init_start();
+        let mut output = String::new();
+        self_metrics(&mut output, 0.0);
+        let line = output
+            .lines()
+            .find(|l| l.starts_with("oxidation_agent_process_start_time_seconds "))
+            .expect("start time series present");
+        let secs: u64 = line.rsplit_once(' ').unwrap().1.parse().unwrap();
+        assert!(secs > 1_600_000_000);
+    }
+
+    #[test]
+    fn cpu_count_is_a_positive_number_or_nan_never_zero() {
+        let mut output = String::new();
+        gauge_or_nan(&mut output, "oxidation_cpu_count", "h", cpu_count());
+        let value = output.lines().last().unwrap().rsplit_once(' ').unwrap().1;
+        assert!(
+            value == "NaN" || value.parse::<usize>().is_ok_and(|n| n >= 1),
+            "{value}"
+        );
+        let mut output = String::new();
+        gauge_or_nan(&mut output, "oxidation_cpu_count", "h", None::<usize>);
+        assert!(output.ends_with("oxidation_cpu_count NaN\n"));
     }
 }

@@ -11,6 +11,16 @@ groups:
         expr: |
           oxidation_memory_available_bytes{job="oxidation-agent"}
             / oxidation_memory_total_bytes{job="oxidation-agent"}
+      # Load normalised by usable CPUs. NaN (so no alert) when the CPU count
+      # is unavailable. See the cgroup caveat in observability/README.md.
+      - record: oxidation:load1_per_cpu
+        expr: |
+          oxidation_load1{job="oxidation-agent"}
+            / oxidation_cpu_count{job="oxidation-agent"}
+      - record: oxidation:load15_per_cpu
+        expr: |
+          oxidation_load15{job="oxidation-agent"}
+            / oxidation_cpu_count{job="oxidation-agent"}
 
   - name: oxidation-agent-alerts
     rules:
@@ -86,8 +96,8 @@ groups:
           description: "More than 80% of configured swap has been in use for 10m (now {{ $value | humanizePercentage }})."
           runbook: "observability/README.md#oxidationswapusagehigh"
 
-      # Both load alerts use a raw threshold of 4. Tune it to the host core
-      # count and workload since the agent emits no CPU-count metric.
+      # The two raw-threshold load alerts below use a fixed 4 and stay as
+      # they were; OxidationLoadPerCpuHigh is the CPU-aware companion.
       - alert: OxidationLoadHigh
         expr: oxidation_load1{job="oxidation-agent"} > 4
         for: 15m
@@ -96,7 +106,7 @@ groups:
           component: oxidation-agent
         annotations:
           summary: "1-minute load above 4 for 15m on {{ $labels.instance }}"
-          description: "oxidation_load1 is {{ $value }}. There is no CPU-count metric, so confirm this threshold matches the host core count before treating it as saturation."
+          description: "oxidation_load1 is {{ $value }}. The threshold is a fixed 4, not CPU-aware; see OxidationLoadPerCpuHigh for the per-CPU view."
           runbook: "observability/README.md#oxidationloadhigh"
 
       - alert: OxidationLoad15High
@@ -109,6 +119,17 @@ groups:
           summary: "15-minute load above 4 for 15m on {{ $labels.instance }}"
           description: "The raw 15-minute load average is {{ $value }}. Interpret it against the host core count and workload."
           runbook: "observability/README.md#oxidationload15high"
+
+      - alert: OxidationLoadPerCpuHigh
+        expr: oxidation:load15_per_cpu{job="oxidation-agent"} > 1
+        for: 15m
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "15-minute load above 1 per CPU on {{ $labels.instance }}"
+          description: "The 15-minute load average is {{ $value }} per usable CPU. CPU count is available parallelism (affinity and cgroup quota aware) while load is host-wide, so a CPU-limited cgroup overstates this."
+          runbook: "observability/README.md#oxidationloadpercpuhigh"
 
       - alert: OxidationStagedRebootUnhealthy
         expr: oxidation_staged_reboot_decision{job="oxidation-agent", state="unhealthy"} == 1
@@ -165,6 +186,22 @@ groups:
           description: "Root filesystem is {{ $value }}% full (df -P /). Writes will start failing; free space now."
           runbook: "observability/README.md#oxidationdiskrootcritical"
 
+      # Conservative on purpose: 6h of history, 24h look-ahead, only when the
+      # disk is already over 60% and the prediction holds for 1h, so sawtooth
+      # log rotation on a mostly empty disk does not page.
+      - alert: OxidationDiskRootFillingUp
+        expr: |
+          predict_linear(oxidation_disk_root_used_percent{job="oxidation-agent"}[6h], 24 * 3600) > 100
+            and oxidation_disk_root_used_percent{job="oxidation-agent"} > 60
+        for: 1h
+        labels:
+          severity: warning
+          component: oxidation-agent
+        annotations:
+          summary: "Root filesystem predicted full within 24h on {{ $labels.instance }}"
+          description: "Linear extrapolation of the last 6h of root usage reaches 100% within 24h (predicted {{ $value }}%). Current usage is above 60%."
+          runbook: "observability/README.md#oxidationdiskrootfillingup"
+
       - alert: OxidationDiskVarHigh
         expr: oxidation_disk_var_used_percent{job="oxidation-agent"} > 85
         for: 10m
@@ -195,7 +232,7 @@ groups:
           component: oxidation-agent
         annotations:
           summary: "Agent probe {{ $labels.probe }} failing on {{ $labels.instance }}"
-          description: "The {{ $labels.probe }} probe has failed continuously for 15m, so the matching metrics read NaN and /readyz may report 503. The bootc probe is excluded: it fails by design on hosts without bootc."
+          description: "The {{ $labels.probe }} probe failed at least once in every 10m window for 15m, so the matching metrics read NaN or stale and /readyz may report 503. Sparse flapping also fires. The bootc probe is excluded: it fails by design on hosts without bootc."
           runbook: "observability/README.md#oxidationagentprobefailing"
 
       - alert: OxidationAgentScrapeSlow
@@ -210,7 +247,9 @@ groups:
           runbook: "observability/README.md#oxidationagentscrapeslow"
 
       - alert: OxidationAgentConnectionsSaturated
-        expr: oxidation_agent_connections_active{job="oxidation-agent"} / oxidation_agent_connections_max{job="oxidation-agent"} > 0.8
+        # Gauge is sampled per scrape and each scrape counts itself (idle
+        # baseline is 1), so use the 1m peak to avoid missing a busy moment.
+        expr: max_over_time(oxidation_agent_connections_active{job="oxidation-agent"}[1m]) / oxidation_agent_connections_max{job="oxidation-agent"} > 0.8
         for: 5m
         labels:
           severity: warning
