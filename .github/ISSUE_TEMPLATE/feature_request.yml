@@ -1,0 +1,58 @@
+name: Feature request
+description: Propose new work, or claim a roadmap item. Check docs/roadmap-issues.md first.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Oxidation maximises Rust in layers (management tools and services
+        first) while the kernel, glibc, systemd, and OpenSSH remain upstream
+        C until a replacement passes parity gates. Proposals that respect
+        that staging, and state how success will be measured, land fastest.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or gap
+      description: What cannot be done today, or what is unverified/stubbed?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: The smallest change that closes the gap. Name the files/components touched.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Observable checks (commands, output, logs) that prove it works. "Script exists" is not acceptance.
+      placeholder: |
+        - [ ] Command X exits 0 and prints Y
+        - [ ] Log attached showing Z
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Rust crate (oxctl / oxpkg / agent / installer / init / web)
+        - bootc image / Containerfile / rootfs
+        - Disk image / boot (qcow2 / ISO / QEMU)
+        - SELinux policy
+        - CI / publishing / supply chain
+        - Brand / docs / site
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: willingness
+    attributes:
+      label: Contribution
+      options:
+        - label: I am willing to implement this (in a worktree, minor signed commits).
+        - label: I checked docs/roadmap.md and docs/roadmap-issues.md for an existing item.
+          required: true
