@@ -34,7 +34,7 @@ repo=$PWD
 . "$repo/scripts/artifact-lib.sh"
 
 IMAGE="localhost/oxidation:dev"
-dry=0 iso=0 allow_dirty=0 allow_degraded=0 internal=""
+dry=0 iso=0 allow_dirty=0 allow_degraded=0 rootful=0 internal=""
 timeout_s=300 ssh_wait=120
 usage() { sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; s/^# \{0,1\}//; p; }' "$0"; }
 need_val() { [[ "$2" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "ERROR: $1 needs a positive integer, got: $2" >&2; exit 2; }; }
@@ -44,6 +44,7 @@ while [[ $# -gt 0 ]]; do
     --iso) iso=1 ;;
     --allow-dirty) allow_dirty=1 ;;
     --allow-degraded) allow_degraded=1 ;;
+    --rootful-image) rootful=1 ;; # CI: image already built in rootful storage; skip rootless build+save/load
     --timeout) [[ $# -ge 2 ]] || { echo "ERROR: --timeout needs a value" >&2; exit 2; }; need_val "$1" "$2"; timeout_s=$2; shift ;;
     --ssh-wait) [[ $# -ge 2 ]] || { echo "ERROR: --ssh-wait needs a value" >&2; exit 2; }; need_val "$1" "$2"; ssh_wait=$2; shift ;;
     --ssh-leg) internal=ssh ;; # internal: run by boot-test.sh --then while the VM is up
@@ -376,13 +377,21 @@ read -r _ fp _ < <(ssh-keygen -l -E sha256 -f "$key.pub")
 [[ "$fp" =~ ^SHA256:[A-Za-z0-9+/]+$ ]] || { echo "could not read the throwaway key fingerprint" >&2; exit 1; }
 echo; echo "Throwaway key fingerprint: $fp (private key stays in a 0700 temp dir, removed on exit)"
 
-cur_leg=build-image
-scripts/build-image.sh
-cur_leg=load-image
-podman save "$IMAGE" | sudo podman load
-user_id=$(podman image inspect "$IMAGE" --format '{{.Id}}')
-root_id=$(sudo podman image inspect "$IMAGE" --format '{{.Id}}')
-[[ -n "$user_id" && "$user_id" == "$root_id" ]] || { echo "rootless image id '$user_id' != rootful '$root_id'" >&2; exit 1; }
+if (( rootful )); then
+  cur_leg=build-image
+  echo "rootful-image mode: using $IMAGE already in rootful storage (built by caller, e.g. CI sudo podman build)"
+  root_id=$(sudo podman image inspect "$IMAGE" --format '{{.Id}}')
+  [[ -n "$root_id" ]] || { echo "No image ID in rootful storage for $IMAGE" >&2; exit 1; }
+  user_id=$root_id
+else
+  cur_leg=build-image
+  scripts/build-image.sh
+  cur_leg=load-image
+  podman save "$IMAGE" | sudo podman load
+  user_id=$(podman image inspect "$IMAGE" --format '{{.Id}}')
+  root_id=$(sudo podman image inspect "$IMAGE" --format '{{.Id}}')
+  [[ -n "$user_id" && "$user_id" == "$root_id" ]] || { echo "rootless image id '$user_id' != rootful '$root_id'" >&2; exit 1; }
+fi
 cur_leg=build-qcow2
 OX_QCOW2_SSH_PUBKEY_FILE="$key.pub" scripts/build-qcow2.sh --dry-run
 archive_record output/qcow2/boot-proof.txt

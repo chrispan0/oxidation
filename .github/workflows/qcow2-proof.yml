@@ -70,13 +70,27 @@ jobs:
       # systemd state), and it writes output/qcow2/boot-proof.txt only
       # when every leg passed. The qcow2 embeds the throwaway public key,
       # so it is a test artifact and is never uploaded or published.
+      # Split legs so a failure names its stage. Build rootful directly
+      # like iso-proof.yml: rootless build + podman save | sudo load
+      # duplicates multi-GB storage on the runner and failed run
+      # 51137426826 after 15m26 with no leg attribution.
+      - name: Build image (rootful)
+        id: build
+        timeout-minutes: 60
+        run: |
+          set -o pipefail
+          sudo podman build -t localhost/oxidation:dev -f Containerfile . 2>&1 |
+            tee "$RUNNER_TEMP/qcow2-proof-logs/build-image.log"
+          sudo podman image inspect localhost/oxidation:dev --format '{{.Id}}'
+
       - name: Build qcow2 and prove boot
         id: proof
-        timeout-minutes: 90
+        timeout-minutes: 60
         env:
           ALLOW_DEGRADED: ${{ inputs.allow_degraded }}
         run: |
-          args=(--timeout 900 --ssh-wait 300)
+          set -o pipefail
+          args=(--rootful-image --timeout 900 --ssh-wait 300)
           if [[ "$ALLOW_DEGRADED" == true ]]; then
             args+=(--allow-degraded)
           fi
@@ -88,6 +102,7 @@ jobs:
         env:
           ACCELERATION: ${{ steps.runner.outputs.acceleration }}
           PROOF: ${{ steps.proof.outcome }}
+          BUILD: ${{ steps.build.outcome }}
         run: |
           {
             echo '## CI-built qcow2 boot proof'
