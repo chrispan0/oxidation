@@ -83,7 +83,10 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
       selinux-policy-targeted selinux-policy-extra policycoreutils \
       dnf-plugins-core \
       NetworkManager \
-      plymouth plymouth-plugin-script policycoreutils-python-utils selinux-policy-devel \
+      plymouth plymouth-plugin-script plymouth-plugin-label \
+      policycoreutils-python-utils selinux-policy-devel \
+    && { test -n "$(find /usr/lib64/plymouth -maxdepth 1 -type f -name 'label*.so' -print -quit)" \
+         || { echo 'Missing Plymouth label plugin (label*.so) in /usr/lib64/plymouth' >&2; exit 1; }; } \
     && cp -a /tmp/oxidation-rootfs/. / \
     && plymouth-set-default-theme oxidation \
     && make -C /tmp/oxidation-selinux \

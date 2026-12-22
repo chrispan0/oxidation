@@ -1,10 +1,10 @@
 # Boot splash (Plymouth) and SELinux policy wiring
 
-Status: wired into the Containerfile, compile/install/dracut verified
-against the AlmaLinux 10 bootc base image. One
-[QEMU capture](#qemu-capture-2026-12-22) at 1024x768 shows the mark and
-progress bar, but **no text renders**, and it needed an extra kernel
-argument. Do not claim a branded boot until the checklist below passes.
+The Plymouth label plugin fix landed in the Containerfile. Wordmark
+rendering remains **UNVERIFIED** until the next QEMU capture of a rebuilt
+image. An earlier [QEMU capture](#qemu-capture-2026-12-22) at 1024x768
+showed the mark and progress bar with an extra kernel argument. The
+wordmark was missing from that capture.
 
 ## Plymouth theme `oxidation`
 
@@ -19,19 +19,17 @@ argument. Do not claim a branded boot until the checklist below passes.
   progress bar, no spinner, no gradients. Boot messages bottom-left,
   password prompt as asterisks.
 - `rootfs/etc/plymouth/plymouthd.conf` sets `Theme=oxidation`.
-- Containerfile installs `plymouth` + `plymouth-plugin-script`, runs
+- Containerfile installs `plymouth`, `plymouth-plugin-script`, and
+  `plymouth-plugin-label`. The build fails if `/usr/lib64/plymouth`
+  contains no `label*.so` after installation. It then runs
   `plymouth-set-default-theme oxidation` (fails the build if the theme
   is missing/misnamed), writes bootc kargs `rhgb quiet`
   (`/usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml`), and rebuilds
   the initramfs with `dracut --no-hostonly` so the theme is embedded.
-  Verified: `lsinitrd` on a test rebuild lists the oxidation theme.
-- **Known defect, no text:** the image has no Plymouth label plugin (no
-  `label*.so` in `/usr/lib64/plymouth` or the initramfs), which Plymouth
-  needs to draw text. That is the likely reason the wordmark is missing
-  from the capture below. Boot messages and the LUKS prompt use the same
-  `Image.Text` call, so expect them to be invisible too (not tested).
-  The fix belongs in the Containerfile: install the label plugin, rebuild
-  the initramfs, and capture again.
+  `lsinitrd` on an earlier test rebuild listed the oxidation theme.
+- The captured image lacked the label plugin that `Image.Text` needs to
+  draw the wordmark. Boot messages and the LUKS prompt use `Image.Text`
+  as well and still need testing.
 - Fonts: Space Grotesk / JetBrains Mono are not in the Alma base repos
   and are not packaged. Once the label plugin is present, the script's
   font names should fall back to a default face. Packaging the brand
@@ -76,8 +74,8 @@ were not archived.
    - The bar advanced steadily from 14 to 136 of 480 pixels over 24
      seconds. The capture ended before the boot finished, so the end of
      the splash was not seen.
-   - The "Oxidation OS" wordmark is **missing**. See the known defect
-     above.
+   - The "Oxidation OS" wordmark was **missing** in this capture, which
+     predates the label plugin fix.
 
 Not covered: any other resolution, a boot without the extra argument on a
 system with no serial console, a boot without `quiet`, LUKS, and the
@@ -89,7 +87,7 @@ Only the first box is backed by evidence, and only at that resolution.
 
 - [x] 1024x768 in QEMU, with `plymouth.ignore-serial-consoles`: mark
       centred, bar advances, no gradient/banding
-- [ ] Wordmark renders (**failed** 2026-12-22, no label plugin)
+- [ ] Wordmark renders (**UNVERIFIED** pending the next QEMU capture)
 
 - [ ] QEMU boot of the built image, unmodified kernel arguments, at
       800x600, 1024x768, 1920x1080:
