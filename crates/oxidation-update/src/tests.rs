@@ -1,5 +1,5 @@
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 fn reading(weekday: Weekday, hour: u16, minute: u16) -> ClockReading {
     ClockReading {
@@ -290,6 +290,106 @@ fn operator_deferral_and_cap() {
         ),
         Decision::Reboot { .. }
     ));
+}
+
+/// Clock returning a scripted sequence of readings, one per `now()`.
+/// Panics if read more often than scripted, so tests also pin down
+/// where the policy does and does not re-read the clock.
+struct SequenceClock(RefCell<std::collections::VecDeque<Result<ClockReading, String>>>);
+
+impl SequenceClock {
+    fn new(readings: Vec<Result<ClockReading, String>>) -> Self {
+        Self(RefCell::new(readings.into()))
+    }
+}
+
+impl Clock for SequenceClock {
+    fn now(&self) -> Result<ClockReading, String> {
+        self.0
+            .borrow_mut()
+            .pop_front()
+            .expect("clock read more often than scripted")
+    }
+}
+
+#[test]
+fn window_closing_during_probes_defers_instead_of_rebooting() {
+    // 03:59 passes the first check; the probes finish at 04:00, when
+    // the default 02:00-04:00 window has closed.
+    let clock = SequenceClock::new(vec![
+        Ok(reading(Weekday::Wed, 3, 59)),
+        Ok(reading(Weekday::Wed, 4, 0)),
+    ]);
+    match evaluate(&opted_in(), &clock, &staged(), &healthy(), None) {
+        Decision::Defer { reason } => {
+            assert!(reason.contains("outside reboot window"), "{reason}")
+        }
+        other => panic!("expected defer, got {other:?}"),
+    }
+    // Still inside on the refreshed reading: reboot.
+    let clock = SequenceClock::new(vec![
+        Ok(reading(Weekday::Wed, 3, 0)),
+        Ok(reading(Weekday::Wed, 3, 59)),
+    ]);
+    assert!(matches!(
+        evaluate(&opted_in(), &clock, &staged(), &healthy(), None),
+        Decision::Reboot { .. }
+    ));
+    // A clock that fails on the refresh fails closed.
+    let clock = SequenceClock::new(vec![
+        Ok(reading(Weekday::Wed, 3, 0)),
+        Err("date missing".into()),
+    ]);
+    match evaluate(&opted_in(), &clock, &staged(), &healthy(), None) {
+        Decision::Defer { reason } => {
+            assert!(reason.contains("clock unavailable"), "{reason}")
+        }
+        other => panic!("expected defer, got {other:?}"),
+    }
+}
+
+#[test]
+fn deferral_rechecked_on_refreshed_clock() {
+    // Over the 7-day cap at the first reading (ignored), within the
+    // cap by the refreshed reading: the final check defers.
+    let start = reading(Weekday::Wed, 3, 0);
+    let later = ClockReading {
+        unix_secs: start.unix_secs + 2 * 24 * 3600,
+        ..start
+    };
+    let clock = SequenceClock::new(vec![Ok(start), Ok(later)]);
+    match evaluate(
+        &opted_in(),
+        &clock,
+        &staged(),
+        &healthy(),
+        Some(start.unix_secs + 8 * 24 * 3600),
+    ) {
+        Decision::Defer { reason } => {
+            assert!(reason.contains("operator deferral"), "{reason}")
+        }
+        other => panic!("expected defer, got {other:?}"),
+    }
+}
+
+#[test]
+fn check_still_in_window_is_the_last_moment_gate() {
+    let clock = FakeClock(reading(Weekday::Wed, 3, 0));
+    let now = clock.0.unix_secs;
+    assert!(check_still_in_window(&opted_in(), &clock, Deferral::None).is_ok());
+    // A deferral written after evaluation is honoured.
+    let err = check_still_in_window(&opted_in(), &clock, Deferral::Until(now + 3600)).unwrap_err();
+    assert!(err.contains("operator deferral"), "{err}");
+    let err = check_still_in_window(&opted_in(), &clock, Deferral::Invalid("garbage".into()))
+        .unwrap_err();
+    assert!(err.contains("failing closed"), "{err}");
+    // Window closed by the time of the recheck.
+    let clock = FakeClock(reading(Weekday::Wed, 4, 0));
+    let err = check_still_in_window(&opted_in(), &clock, Deferral::None).unwrap_err();
+    assert!(err.contains("outside reboot window"), "{err}");
+    // Opt-in withdrawn, or clock broken: fail closed.
+    assert!(check_still_in_window(&Config::default(), &clock, Deferral::None).is_err());
+    assert!(check_still_in_window(&opted_in(), &BrokenClock, Deferral::None).is_err());
 }
 
 #[test]

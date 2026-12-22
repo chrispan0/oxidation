@@ -9,8 +9,8 @@
 use crate::deployment::{acquire_lock, find_binary, is_root};
 use crate::state::{self, RebootLedger, Txn};
 use oxidation_update::{
-    act, evaluate_deferral, BootcProbe, Clock, Config, Decision, Rebooter, StagedProbe,
-    SystemClock, SystemctlRebooter, SystemdHealth, DEFAULT_CONFIG_PATH,
+    act, check_still_in_window, evaluate_deferral, BootcProbe, Clock, Config, Decision, Rebooter,
+    StagedProbe, SystemClock, SystemctlRebooter, SystemdHealth, DEFAULT_CONFIG_PATH,
 };
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -74,10 +74,18 @@ impl StagedProbe for MissingBootc {
 struct LedgerRebooter<'a> {
     inner: SystemctlRebooter,
     ledger: &'a RebootLedger,
+    config: &'a Config,
+    clock: &'a dyn Clock,
 }
 
 impl Rebooter for LedgerRebooter<'_> {
     fn reboot(&self) -> Result<(), String> {
+        // Last-moment gate, immediately before recording: time spent
+        // evaluating, locking, and checking preconditions must not
+        // carry the reboot past the window end, and an operator
+        // deferral written in the meantime (re-read here) is honoured.
+        check_still_in_window(self.config, self.clock, self.config.deferral())
+            .map_err(|err| format!("reboot withheld: {err}"))?;
         let now = state::now_unix()?;
         // Unattended path: a corrupt ledger must refuse, never be silently
         // reset by `record` (its reset warning has no operator to read it).
@@ -224,6 +232,8 @@ pub(crate) fn run_with(args: &[String], ctx: &Ctx) -> (String, u8) {
     let rebooter = LedgerRebooter {
         inner: SystemctlRebooter { program: systemctl },
         ledger: &ledger,
+        config: &config,
+        clock: ctx.clock,
     };
     report(act(&decision, true, &rebooter))
 }
@@ -352,6 +362,60 @@ mod tests {
         assert_eq!(ledger.lines().count(), 1, "{ledger}");
     }
 
+    /// Clock that stays in-window for a scripted number of readings,
+    /// then reports the window closed.
+    struct ClosingClock {
+        readings_left: std::cell::Cell<usize>,
+    }
+
+    impl Clock for ClosingClock {
+        fn now(&self) -> Result<oxidation_update::ClockReading, String> {
+            let left = self.readings_left.get();
+            self.readings_left.set(left.saturating_sub(1));
+            Ok(oxidation_update::ClockReading {
+                weekday: Weekday::Wed,
+                minute_of_day: if left > 0 { IN_WINDOW } else { 4 * 60 },
+                unix_secs: 1_700_000_000,
+            })
+        }
+    }
+
+    #[test]
+    fn window_closing_before_recording_withholds_the_reboot() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        let state_dir = host.state_dir();
+        // Two evaluations (before and under the lock), each reading
+        // the clock before and after its probes: four in-window
+        // readings. The fifth, in LedgerRebooter immediately before
+        // recording, finds the window closed.
+        let clock = ClosingClock {
+            readings_left: std::cell::Cell::new(4),
+        };
+        let args: Vec<String> = ["--config", &conf, "--apply"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let (out, code) = run_with(
+            &args,
+            &Ctx {
+                bootc: Some(host.dir.join("bootc")),
+                systemctl: Some(host.dir.join("systemctl")),
+                is_root: true,
+                lock_path: &host.dir.join("lock"),
+                state_dir: &state_dir,
+                clock: &clock,
+            },
+        );
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("outside reboot window"), "{out}");
+        no_reboot(&host);
+        assert!(
+            !host.state_dir().join("reboot-ledger").exists(),
+            "no reboot request may be recorded"
+        );
+    }
+
     #[test]
     fn apply_without_root_or_outside_the_window_never_reboots() {
         let host = staged_host();
@@ -461,11 +525,15 @@ mod tests {
         let path = host.state_dir().join("reboot-ledger");
         std::fs::write(&path, "x\n").unwrap();
         let ledger = RebootLedger::new(&host.state_dir());
+        let config = Config::parse("auto_reboot=true\n").unwrap();
+        let clock = clock(IN_WINDOW);
         let rebooter = LedgerRebooter {
             inner: SystemctlRebooter {
                 program: host.dir.join("systemctl"),
             },
             ledger: &ledger,
+            config: &config,
+            clock: &clock,
         };
         let err = rebooter.reboot().unwrap_err();
         assert!(err.contains("corrupt"), "{err}");

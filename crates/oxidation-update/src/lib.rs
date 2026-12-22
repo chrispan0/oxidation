@@ -593,7 +593,73 @@ pub fn evaluate(
     evaluate_deferral(config, clock, probe, health, defer_until.into())
 }
 
+/// Why the clock alone forbids rebooting right now, if it does.
+enum TimeBlock {
+    InvalidDeferral(String),
+    OperatorDeferral { until: i64, remaining: i64 },
+    OutsideWindow { opens_in: u32 },
+}
+
+impl TimeBlock {
+    fn describe(&self, config: &Config, staged: Option<&str>) -> String {
+        let for_staged = staged.map_or_else(String::new, |staged| format!(" for staged {staged}"));
+        match self {
+            Self::InvalidDeferral(reason) => {
+                format!("deferral file unusable ({reason}); failing closed{for_staged}")
+            }
+            Self::OperatorDeferral { until, remaining } => {
+                format!("operator deferral until unix {until} ({remaining}s remaining){for_staged}")
+            }
+            Self::OutsideWindow { opens_in } => format!(
+                "outside reboot window {} (opens in {opens_in} min){}",
+                config.window.describe(),
+                staged.map_or_else(String::new, |staged| format!("; staged {staged} waits"))
+            ),
+        }
+    }
+}
+
+/// Deferral and window check against one clock reading. An over-cap
+/// deferral is ignored (see `Config::max_defer_hours`), so a stale file
+/// cannot defer forever.
+fn time_block(config: &Config, reading: &ClockReading, deferral: &Deferral) -> Option<TimeBlock> {
+    match deferral {
+        Deferral::Invalid(reason) => {
+            return Some(TimeBlock::InvalidDeferral(reason.clone()));
+        }
+        Deferral::Until(until) => {
+            let remaining = until.saturating_sub(reading.unix_secs);
+            let cap = i64::try_from(config.max_defer_hours)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(3600);
+            if remaining > 0 && remaining <= cap {
+                return Some(TimeBlock::OperatorDeferral {
+                    until: *until,
+                    remaining,
+                });
+            }
+        }
+        Deferral::None => {}
+    }
+    if !config.window.contains(reading) {
+        return Some(TimeBlock::OutsideWindow {
+            opens_in: config.window.minutes_until_open(reading),
+        });
+    }
+    None
+}
+
+fn read_clock(clock: &dyn Clock) -> Result<ClockReading, Decision> {
+    clock.now().map_err(|err| Decision::Defer {
+        reason: format!("clock unavailable ({err}); failing closed"),
+    })
+}
+
 /// The policy. Pure given its inputs; every failure defers.
+///
+/// The clock is read again after the staged and health probes succeed:
+/// a reading taken before slow probes must not authorize a reboot
+/// after the window has closed (or a deferral has begun) in between.
 pub fn evaluate_deferral(
     config: &Config,
     clock: &dyn Clock,
@@ -604,13 +670,9 @@ pub fn evaluate_deferral(
     if !config.auto_reboot {
         return Decision::Disabled;
     }
-    let reading = match clock.now() {
+    let reading = match read_clock(clock) {
         Ok(reading) => reading,
-        Err(err) => {
-            return Decision::Defer {
-                reason: format!("clock unavailable ({err}); failing closed"),
-            }
-        }
+        Err(decision) => return decision,
     };
     let staged = match probe.staged() {
         Ok(Some(staged)) => staged,
@@ -621,40 +683,9 @@ pub fn evaluate_deferral(
             }
         }
     };
-    if let Deferral::Invalid(reason) = &deferral {
+    if let Some(block) = time_block(config, &reading, &deferral) {
         return Decision::Defer {
-            reason: format!(
-                "deferral file unusable ({reason}); failing closed for staged {staged}"
-            ),
-        };
-    }
-    if let Deferral::Until(until) = deferral {
-        let remaining = until.saturating_sub(reading.unix_secs);
-        if remaining > 0 {
-            let cap = i64::try_from(config.max_defer_hours)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(3600);
-            if remaining <= cap {
-                return Decision::Defer {
-                    reason: format!(
-                        "operator deferral until unix {until} ({remaining}s remaining) \
-                         for staged {staged}"
-                    ),
-                };
-            }
-            // Over-cap deferral: ignored below, but say so in the
-            // eventual reason if we defer for another cause. If we
-            // reboot, act() callers log the decision; the stale file
-            // is the operator's to remove.
-        }
-    }
-    if !config.window.contains(&reading) {
-        return Decision::Defer {
-            reason: format!(
-                "outside reboot window {} (opens in {} min); staged {staged} waits",
-                config.window.describe(),
-                config.window.minutes_until_open(&reading)
-            ),
+            reason: block.describe(config, Some(&staged)),
         };
     }
     if config.require_healthy {
@@ -662,7 +693,39 @@ pub fn evaluate_deferral(
             return Decision::Unhealthy { reason: err };
         }
     }
+    // Final check on a fresh reading, now that the probes have run.
+    let reading = match read_clock(clock) {
+        Ok(reading) => reading,
+        Err(decision) => return decision,
+    };
+    if let Some(block) = time_block(config, &reading, &deferral) {
+        return Decision::Defer {
+            reason: block.describe(config, Some(&staged)),
+        };
+    }
     Decision::Reboot { staged }
+}
+
+/// Last-moment recheck for the actuating caller, immediately before it
+/// records and issues a reboot that [`evaluate_deferral`] approved:
+/// re-reads the clock (and takes a freshly read `deferral`) so time
+/// spent on locks and preconditions cannot carry the reboot past the
+/// window end or into an operator deferral written in the meantime.
+pub fn check_still_in_window(
+    config: &Config,
+    clock: &dyn Clock,
+    deferral: Deferral,
+) -> Result<(), String> {
+    if !config.auto_reboot {
+        return Err("auto_reboot is false; failing closed".into());
+    }
+    let reading = clock
+        .now()
+        .map_err(|err| format!("clock unavailable ({err}); failing closed"))?;
+    match time_block(config, &reading, &deferral) {
+        Some(block) => Err(block.describe(config, None)),
+        None => Ok(()),
+    }
 }
 
 /// Act on a decision. The rebooter is invoked only for
