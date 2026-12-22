@@ -196,11 +196,13 @@ fn disk_used_percent(output: &str, mountpoint: &str) -> Option<f64> {
 }
 
 fn meminfo(info: &str, key: &str) -> Option<u64> {
-    info.lines()
-        .find_map(|line| line.strip_prefix(key))
-        .and_then(|line| line.split_whitespace().next())
-        .and_then(|value| value.parse::<u64>().ok())
-        .and_then(|kib| kib.checked_mul(1024))
+    let line = info.lines().find_map(|line| line.strip_prefix(key))?;
+    let mut fields = line.split_whitespace();
+    // For byte-valued fields, the kernel reports KiB with the unit "kB".
+    let (Some(kib), Some("kB"), None) = (fields.next(), fields.next(), fields.next()) else {
+        return None;
+    };
+    kib.parse::<u64>().ok()?.checked_mul(1024)
 }
 
 struct LoadAvg {
@@ -1224,6 +1226,27 @@ mod tests {
             None
         );
         assert_eq!(meminfo("SwapCached: 10 kB", "SwapFree:"), None);
+    }
+
+    #[test]
+    fn malformed_meminfo_fields_do_not_emit_numeric_readings() {
+        for malformed in ["0", "0 B", "0 kB extra"] {
+            let memory = format!("MemAvailable: {malformed}\nSwapFree: {malformed}\n");
+            let mut output = String::new();
+            gauge_or_nan(
+                &mut output,
+                "oxidation_memory_available_bytes",
+                "Memory available without swapping in bytes.",
+                meminfo(&memory, "MemAvailable:"),
+            );
+            proc_gauges(&mut output, &loadavg(""), &memory);
+
+            assert!(
+                output.contains("\noxidation_memory_available_bytes NaN\n"),
+                "{malformed:?}: {output}"
+            );
+            assert!(!output.contains("oxidation_swap_free_bytes"), "{output}");
+        }
     }
 
     #[test]
