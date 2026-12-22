@@ -80,16 +80,22 @@ exclusive with `--kickstart`, and it fails closed if
 drifted. The default ISO dry-run renders no `oxidation.live` argument,
 so the GUI is never enabled by accident.
 
-A real `--live-gui` build is refused, on purpose. Two things are
-unverified until an actual ISO boot test: whether the builder's kernel
-append lands on the ISO boot or on the installed system (the latter
-would start the dry-run GUI on every boot of an installed machine), and
-whether `oxidation-installer-gui.service` and the installer binary
-exist in the ISO boot environment at all, since the Anaconda
-environment is not the payload root filesystem. Lifting the refusal
-needs that boot test as evidence, in its own change. Until then the
-live-session path above still requires a separate live environment,
-and no ISO is claimed to boot into the GUI.
+A real `--live-gui` build is refused, on purpose, and the root cause
+is now pinned down (2026-12-22). BIB's `[customizations.kernel]`
+append sets installed-system kernel arguments, not ISO-boot
+arguments, so building this config as-is would start the dry-run GUI
+on every boot of the installed system. And BIB installer
+customizations are only Kickstart contents and Anaconda module
+enable/disable: there is no knob to inject files into Anaconda's
+`install.img`, which is the installer environment rather than the
+payload root filesystem and contains no Oxidation GUI unit or
+binary. So this config can never start the GUI in the installer.
+The dry-run prints a warning to that effect. Lifting the refusal
+needs an upstream BIB feature (ISO-boot kernel arguments plus
+install.img file injection, or a live rootfs ISO type), not just a
+boot test. Until then no BIB ISO is claimed to boot into the GUI;
+the rootless proof route below injects the GUI into `install.img`
+itself.
 
 ## Check ISO readiness without building
 
@@ -182,6 +188,38 @@ Anaconda installer environment, manifest `mode=rootless-proof-not-bib`
 and `boot_tested=no`. It proves install and first boot of the embedded
 image; it does not prove the BIB ISO or Secure Boot.
 
+With `--live-gui-args` the builder also injects the GUI unit and
+binary, taken from the payload image itself, into Anaconda's
+`install.img` (`scripts/inject-live-gui-install-img.sh`: squashfs
+pseudo-file transcode preserving modes, owners and SELinux labels,
+root-owned unit `0644`/`systemd_unit_file_t` and binary
+`0755`/`bin_t`, exactly two paths added or the build fails), puts
+`oxidation.live=1 systemd.wants=oxidation-installer-gui.service` on
+the ISO boot entry, and refuses to write the manifest/checksum
+unless `scripts/live-gui-iso-check.sh` passes on the finished ISO.
+The Kickstart gains a `%pre` probe that curls
+`http://127.0.0.1:7878/` in the installer environment and logs
+`OXIDATION_LIVE_GUI_HTTP=<code>` (plus unit status/journal on
+failure) to the serial console without blocking the install. That
+marker, not the structural gate, is the evidence the GUI actually
+starts in the installer environment.
+
+Recorded run, 2026-12-22: proof ISO built with `--live-gui-args`
+(SHA-256
+`937f2b06d8de65393d0da516fb66dbf09033aa03105c20a34c3ae265b103209a`,
+image `localhost/oxidation:dev`, AlmaLinux 10.3 boot ISO base)
+passed `live-gui-iso-check.sh` (`live_gui_gate=pass` in the
+manifest), booted in QEMU with `OXIDATION_LIVE_GUI_HTTP=200` on the
+serial console during Anaconda `%pre`, installed unattended in
+146s, and the installed disk booted key-only SSH, systemd
+`running`, SELinux Enforcing, with no `oxidation.live` on the
+installed kernel command line. That is GUI-in-installer evidence
+for the rootless proof ISO only, not for a BIB ISO. Note the GUI is loopback-only
+and the proof Kickstart still installs unattended: this proves the
+GUI runs alongside Anaconda, not that a user can drive an install
+from it. A usable live installer still needs a live session with a
+browser or SSH port-forward, as above.
+
 Recorded run, 2026-12-22: proof ISO SHA-256
 `8100ff8fe0d4c96a2c33bfc874a21c631aa25d91fb6fccaa74ebecdd388c456e`
 (AlmaLinux 10.3 boot ISO base, Oxidation image
@@ -197,12 +235,14 @@ rpm-ostree status (`bootc status` is root-only).
 entry carries `oxidation.live=1` + `systemd.wants=...`, and
 Anaconda's `/images/install.img` contains the GUI unit and
 `/usr/libexec/oxidation-installer`. On 2026-12-22 a rootless proof ISO
-built with `--live-gui-args` passed the append leg and failed the
-install.img leg: the Anaconda environment is not the payload root
-filesystem and contains no Oxidation unit or binary. A kernel append
-alone therefore cannot start the GUI in the ISO boot environment,
-whether it comes from BIB `[customizations.kernel]` or a hand-edited
-grub entry. Lifting the `--live-gui` real-build refusal needs a live
-rootfs ISO (GUI in the live squashfs) or GUI injection into
-install.img, then a boot test showing the GUI answering on loopback.
-Until then real `--live-gui` BIB builds stay refused.
+built with `--live-gui-args` (append only, at the time) passed the
+append leg and failed the install.img leg: the Anaconda environment
+is not the payload root filesystem and contains no Oxidation unit or
+binary. A kernel append alone therefore cannot start the GUI in the
+ISO boot environment, whether it comes from BIB
+`[customizations.kernel]` (which in any case targets the installed
+system, above) or a hand-edited grub entry. The rootless proof
+builder now does the GUI injection into `install.img` and gates the
+manifest on this check; the `%pre` serial marker is the boot
+evidence. Real `--live-gui` BIB builds stay refused until BIB can
+inject into `install.img` or ship a live rootfs ISO.

@@ -90,11 +90,15 @@ unimplemented. `scripts/build-iso.sh --dry-run --live-gui` now renders
 the ISO wiring (kernel append plus a non-destructive guard Kickstart)
 and `scripts/iso-readiness-check.sh` verifies it. The
 [live GUI gate](installer-live.md#live-gui-gate-kernel-append-is-not-enough)
-**failed** on 2026-12-22: on a rootless proof ISO the kernel append was
-present, but Anaconda's `install.img` contains neither the GUI unit nor
-the installer binary. Real `--live-gui` BIB builds stay refused until the
-GUI is in the ISO boot environment and a boot test shows it running, so
-the first checkbox stays open. The proof ISO's unattended install used
+**failed** on 2026-12-22 with a kernel append alone: Anaconda's
+`install.img` contained neither the GUI unit nor the installer
+binary, and BIB has no knob to inject them (its kernel append
+targets the installed system). Later the same day the rootless
+proof builder gained `install.img` injection: the gate passed and
+the GUI answered HTTP 200 on loopback in the installer environment
+during a QEMU install. Real `--live-gui` BIB builds stay refused,
+and the first checkbox stays open until a BIB/live-rootfs ISO does
+the same. The proof ISO's unattended install used
 Anaconda with a Kickstart, not `oxidation-installer`, and proves nothing
 for this phase. See [installer.md](installer.md) and
 [installer-live.md](installer-live.md).

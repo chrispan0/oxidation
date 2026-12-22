@@ -236,9 +236,10 @@ scripts/build-iso.sh --dry-run --live-gui localhost/oxidation:dev
 `oxidation.live=1 systemd.wants=oxidation-installer-gui.service` plus a
 non-destructive guard Kickstart with no `clearpart`/`autopart`). It is
 dry-run only and mutually exclusive with `--kickstart`; real builds are
-refused because Anaconda's `install.img` lacks the GUI, and until an ISO
-boot test shows the GUI running from the ISO rather than on the installed
-system. See the
+refused because BIB's kernel append targets the installed system and
+BIB cannot inject the GUI into Anaconda's `install.img`, which lacks
+it. The rootless proof builder injects the GUI into `install.img`
+instead. See the
 [live GUI guide](installer-live.md#preview-the-iso-live-gui-wiring-dry-run-only).
 
 Dry-run prints the shell-escaped Podman invocation and the TOML

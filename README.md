@@ -52,7 +52,7 @@ what exists, not what is planned as if it shipped.
 | Rootless proof install (not BIB) | 2026-12-22, QEMU: proof ISO installed unattended in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing. A second run installed to a qcow2 in 135s, which also booted standalone. Test artifacts only; upgrade/rollback unproven ([evidence](docs/beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)) |
 | VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |
 | systemd / Rust init | systemd is PID 1; `oxidation-init` is a supervisor prototype (process groups, opt-in setsid sessions, socket activation, orphan reaping) |
-| Installer | Dry-run only; GUI/TUI/answer-file front ends, live-session GUI prototype gated on `oxidation.live=1` does not run from an ISO (Anaconda's `install.img` lacks it); destructive install unimplemented |
+| Installer | Dry-run only; GUI/TUI/answer-file front ends, live GUI gated on `oxidation.live=1` runs in the rootless proof ISO's Anaconda environment via `install.img` injection (HTTP 200 probe 2026-12-22), not in a BIB ISO (no injection knob); destructive install unimplemented |
 | First boot | Wizard stages files under a root directory (hostname, timezone, locale, keymap, firewall plan); `--status [--json]` is read-only; never executes commands or creates users |
 | Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default (status, services, logs, deployments, storage, network panels), opt-in authenticated mutations for allowlisted units |
 | ARM64 | Native CI builds; no ARM64 release image published |
