@@ -147,6 +147,19 @@ jobs:
           if (( rc == 3 )); then
             echo 'result=INCONCLUSIVE' >> "$GITHUB_OUTPUT"
           fi
+          if (( rc != 0 )); then
+            # Annotations are readable via the public API; logs and
+            # artifacts are not. Surface the failure tail there
+            # (run 51162264918 failed in 6s with no public reason).
+            for f in "$RUNNER_TEMP/iso-proof-logs/install.log" \
+                     "$RUNNER_TEMP/iso-proof-logs/serial-install.log"; do
+              [[ -f "$f" ]] || continue
+              echo "::error::tail of $f"
+              tail -n 30 "$f" |
+                while IFS= read -r line; do echo "::error::$line"; done
+            done
+            df -h . /var/lib || true
+          fi
           exit "$rc"
 
       - name: Check ISO boot markers

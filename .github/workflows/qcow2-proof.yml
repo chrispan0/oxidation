@@ -94,8 +94,22 @@ jobs:
           if [[ "$ALLOW_DEGRADED" == true ]]; then
             args+=(--allow-degraded)
           fi
+          # Free build cache first: boot-proof preflight needs >=20 GiB
+          # free, and the rootful build can eat the headroom the runner
+          # check verified before the build (run 51161994654 failed in
+          # 1s with exit 2, the preflight refusal code).
+          sudo podman builder prune --all --force || true
+          df -h . /var/lib || true
+          rc=0
           scripts/boot-proof.sh "${args[@]}" 2>&1 |
-            tee "$RUNNER_TEMP/qcow2-proof-logs/boot-proof.log"
+            tee "$RUNNER_TEMP/qcow2-proof-logs/boot-proof.log" || rc=$?
+          if (( rc != 0 )); then
+            # Annotations are readable via the public API; logs and
+            # artifacts are not. Surface the failure tail there.
+            tail -n 30 "$RUNNER_TEMP/qcow2-proof-logs/boot-proof.log" |
+              while IFS= read -r line; do echo "::error::$line"; done
+          fi
+          exit "$rc"
 
       - name: Summarize qcow2 evidence
         if: always()
