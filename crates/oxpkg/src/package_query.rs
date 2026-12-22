@@ -60,57 +60,64 @@ pub fn list_output(text: &str, pattern: &str, json: bool) -> (String, u8) {
     }
 }
 
-fn info_field(line: &str) -> Option<(&str, &str)> {
-    let (label, value) = line.split_once(':')?;
-    Some((label.trim_end(), value.trim_start()))
-}
+/// Explicitly framed `rpm -q` queryformat for JSON info: \f starts a
+/// record, \v starts a field, \a separates key from value (rpm
+/// emits these escapes as control bytes). Record boundaries must
+/// never be inferred from description text: `rpm --info` puts no blank
+/// separator between records, a description can contain blank lines and
+/// header-shaped lines, and Epoch can sit between Name and Version.
+/// Field set and order mirror rpm's own --info format.
+pub const INFO_QUERYFORMAT: &str = concat!(
+    r"\f\vname\a%{NAME}",
+    r"%|EPOCH?{\vepoch\a%{EPOCH}}|",
+    r"\vversion\a%{VERSION}",
+    r"\vrelease\a%{RELEASE}",
+    r"%|DISTTAG?{\vdisttag\a%{DISTTAG}}|",
+    r"\varch\a%{ARCH}",
+    r"\vinstall_date\a%|INSTALLTIME?{%{INSTALLTIME:date}}:{(not installed)}|",
+    r"\vgroup\a%{GROUP}",
+    r"\vsize\a%{LONGSIZE}",
+    r"%|LICENSE?{\vlicense\a%{LICENSE}}|",
+    r"\vsignature\a%|OPENPGP?{[\n%{OPENPGP:pgpsig}]}:{(none)}|",
+    r"\vsource_rpm\a%{SOURCERPM}",
+    r"\vbuild_date\a%{BUILDTIME:date}",
+    r"\vbuild_host\a%{BUILDHOST}",
+    r"%|PREFIXES?{\vrelocations\a[ %{PREFIXES}]}|",
+    r"%|PACKAGER?{\vpackager\a%{PACKAGER}}|",
+    r"%|VENDOR?{\vvendor\a%{VENDOR}}|",
+    r"%|VCS?{\vvcs\a%{VCS}}|",
+    r"%|URL?{\vurl\a%{URL}}|",
+    r"%|BUGURL?{\vbug_url\a%{BUGURL}}|",
+    r"\vsummary\a%{SUMMARY}",
+    r"\vdescription\a%{DESCRIPTION}",
+);
 
-/// Read the first record from C-locale rpm -qi output. Description is the
-/// last field and can contain unindented text and colons.
-pub fn parse_info(text: &str) -> Vec<(String, String)> {
-    let mut fields: Vec<(String, String)> = Vec::new();
-    let mut lines = text.lines();
-    while let Some(line) = lines.next() {
-        if let Some((key, value)) = fields.last_mut() {
-            if key == "description" {
-                // After a blank line, look for the next record's header.
-                if line.is_empty() {
-                    let mut next = lines.clone();
-                    if matches!(next.next().and_then(info_field), Some(("Name", _)))
-                        && matches!(next.next().and_then(info_field), Some(("Version", _)))
-                    {
-                        break;
-                    }
-                }
-                if !value.is_empty() {
-                    value.push('\n');
-                }
-                value.push_str(line);
-                continue;
-            }
-            if line.starts_with(char::is_whitespace) {
-                if !value.is_empty() {
-                    value.push('\n');
-                }
-                value.push_str(line.trim_start());
-                continue;
-            }
-        }
-        if let Some((label, value)) = info_field(line) {
-            if label == "Name" && !fields.is_empty() {
-                break;
-            }
-            if fields.is_empty() && label != "Name" {
-                continue;
-            }
-            let key = match label {
-                "Architecture" => "arch".into(),
-                _ => label.to_ascii_lowercase().replace(' ', "_"),
+/// Read the first record from [`INFO_QUERYFORMAT`] output. Description
+/// text is preserved verbatim (minus trailing newlines); it is data,
+/// never a delimiter.
+pub fn parse_framed_info(text: &str) -> Vec<(String, String)> {
+    let Some(record) = text.split('\u{c}').find(|record| !record.is_empty()) else {
+        return Vec::new();
+    };
+    let fields: Vec<(String, String)> = record
+        .split('\u{b}')
+        .filter(|field| !field.is_empty())
+        .filter_map(|field| {
+            let (key, value) = field.split_once('\u{7}')?;
+            let value = if key == "description" {
+                value.trim_end_matches('\n')
+            } else {
+                value.trim()
             };
-            fields.push((key, value.trim_end().into()));
-        }
+            Some((key.to_owned(), value.to_owned()))
+        })
+        .collect();
+    // A record without a name is not a package record at all.
+    if fields.first().is_some_and(|(key, _)| key == "name") {
+        fields
+    } else {
+        Vec::new()
     }
-    fields
 }
 
 fn object_json<'a>(fields: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
@@ -160,25 +167,23 @@ mod tests {
     const LIST: &str = "zlib\t1.3\t2.fc45\tx86_64\n\
                         rpm\t6.1\t1.fc45\tx86_64\n\
                         key\t1\t2\t(none)\n";
+    // Framed as rpm emits it: second record starts immediately after the
+    // first description (no blank separator), Epoch between Name and
+    // Version, and the description itself contains blank lines plus
+    // header-shaped lines that must stay description text.
     const INFO: &str = concat!(
-        "Name         : rpm\n",
-        "Version      : 6.1\n",
-        "Release      : 1.fc45\n",
-        "Architecture : x86_64\n",
-        "Install Date : Sun Dec 6 20:33:16 2026\n",
-        "License      : GPL-2.0-or-later\n",
-        "Signature    :\n",
-        "               RSA/SHA256, Key ID 1234\n",
-        "URL          : (none)\n",
-        "Summary      : A \"quoted\" C:\\path\twith café\u{1}\n",
-        "Description  :\n",
-        "First line.\n",
-        "\n",
-        "Name: documentation heading\n",
-        "Usage: a second paragraph.\n",
-        "\n",
-        "Name         : rpm\n",
-        "Version      : 6.2\n",
+        "\u{c}\u{b}name\u{7}rpm",
+        "\u{b}epoch\u{7}2",
+        "\u{b}version\u{7}6.1",
+        "\u{b}release\u{7}1.fc45",
+        "\u{b}arch\u{7}x86_64",
+        "\u{b}install_date\u{7}Sun Dec 6 20:33:16 2026",
+        "\u{b}license\u{7}GPL-2.0-or-later",
+        "\u{b}signature\u{7}\nRSA/SHA256, Key ID 1234",
+        "\u{b}url\u{7}(none)",
+        "\u{b}summary\u{7}A \"quoted\" C:\\path\twith café\u{4}",
+        "\u{b}description\u{7}First line.\n\nName         : not a record\nVersion      : also not\n",
+        "\u{c}\u{b}name\u{7}rpm\u{b}version\u{7}6.2",
     );
 
     #[test]
@@ -224,17 +229,21 @@ mod tests {
     }
 
     #[test]
-    fn info_parses_first_record_and_escapes_fields() {
+    fn info_parses_first_framed_record_and_escapes_fields() {
         assert_eq!(
-            info_json(&parse_info(INFO)),
+            info_json(&parse_framed_info(INFO)),
             concat!(
-                r#"{"name":"rpm","version":"6.1","release":"1.fc45","arch":"x86_64","#,
+                r#"{"name":"rpm","epoch":"2","version":"6.1","release":"1.fc45","arch":"x86_64","#,
                 r#""install_date":"Sun Dec 6 20:33:16 2026","license":"GPL-2.0-or-later","#,
                 r#""signature":"RSA/SHA256, Key ID 1234","url":null,"#,
-                r#""summary":"A \"quoted\" C:\\path\twith café\u0001","#,
-                r#""description":"First line.\n\nName: documentation heading\nUsage: a second paragraph."}"#
+                r#""summary":"A \"quoted\" C:\\path\twith café\u0004","#,
+                r#""description":"First line.\n\nName         : not a record\nVersion      : also not"}"#
             )
         );
-        assert!(parse_info("package missing is not installed\n").is_empty());
+        assert!(parse_framed_info("package missing is not installed\n").is_empty());
+        assert!(parse_framed_info("").is_empty());
+        // The query itself carries the explicit framing escapes for rpm.
+        assert!(INFO_QUERYFORMAT.starts_with(r"\f\vname\a"));
+        assert!(INFO_QUERYFORMAT.contains(r"\vdescription\a%{DESCRIPTION}"));
     }
 }

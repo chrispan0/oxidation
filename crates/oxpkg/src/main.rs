@@ -262,12 +262,20 @@ fn run(args: &[String]) -> (String, u8) {
                 return (format!("oxpkg info: {e}"), 2);
             }
             let pkg = &rest[0];
-            // Installed? rpm -qi is authoritative and fully offline.
-            if let Some(out) = capture_output("rpm", &["-qi", pkg], json) {
+            // Installed? rpm is authoritative and fully offline. JSON
+            // uses an explicitly framed queryformat: record boundaries
+            // in human -qi output cannot be told apart from description
+            // text. Human output stays plain -qi.
+            let rpm_args: Vec<&str> = if json {
+                vec!["-q", "--qf", package_query::INFO_QUERYFORMAT, pkg]
+            } else {
+                vec!["-qi", pkg]
+            };
+            if let Some(out) = capture_output("rpm", &rpm_args, json) {
                 if out.status.success() {
                     if json {
                         let fields =
-                            package_query::parse_info(&String::from_utf8_lossy(&out.stdout));
+                            package_query::parse_framed_info(&String::from_utf8_lossy(&out.stdout));
                         if fields.is_empty() {
                             return (format!("oxpkg info: no parseable rpm output for {pkg}"), 1);
                         }
