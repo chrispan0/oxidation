@@ -79,13 +79,44 @@ commit, and requires that commit to be reachable from the checkout's
 the gate refuses the publish. This is a static gate verified with local
 Git fixtures. This change dispatched no workflow and published no image.
 
+### GHCR dry-run pre-dispatch checklist
+
+- Review the exact `main` commit intended for the later run. The
+  workflow uses the repository root as the Podman build context.
+  Confirm all seven context COPY sources are tracked at that commit
+  and included by `.containerignore`: `Cargo.toml`, `Cargo.lock`,
+  `crates/`, `installer/oxidation.ks.in`, `installer/gui/index.html`,
+  `rootfs/`, and `selinux/`. The stage COPY reads `/out/` produced by
+  the builder stage.
+- Run `tests/publish-gate-check.sh`, `tests/rechunk-publish-check.sh`,
+  `scripts/rechunk-publish-check.sh`, and `tests/sbom-verify.sh` on
+  that revision. Expect every test to pass and the static audit to
+  report `integration state: WIRED-DRY-RUN` with zero failures.
+- Review the planned inputs in **Publish image (GHCR, cosign, SBOM)**.
+  Select `main`, keep `dry_run` checked, and leave `rechunk_dry_run`
+  unchecked for the baseline run. The optional rechunk audit requires
+  both a manual opt-in and a resolved dry run.
+
+Capture this evidence from the later authorized run:
+
+| Check | Expected evidence |
+| --- | --- |
+| Gate | Logs show `publish=false` and `tags=main latest sha-<first 12 characters of the run SHA>`. The **Dry run (build, SBOM; nothing pushed or signed)** job runs. |
+| Build and smoke | **Build bootc image** succeeds. **Image is a bootc image, lint, and smoke** logs `containers.bootc=1` and succeeds through `bootc container lint`, `oxctl status`, `oxpkg list`, and the `/usr/lib/os-release` read with `ID="oxidation"`. The rechunk audit is skipped for the baseline inputs. |
+| SBOM | **Generate SPDX SBOM** logs `SBOM verify OK: sbom.spdx.json:` and `SBOM generated for image ID <id>`. **Upload SBOM artifact** succeeds and the artifact `oxidation-sbom-<full run SHA>` contains `sbom.spdx.json`. |
+| Publish isolation | **Build, SBOM, push, sign, attest (publish only)** is skipped. GHCR login, push, signing, attestations, and tag promotion are confined to that job. The dry-run job reports a successful `cosign version` tool check. |
+| Summary | The run succeeds. The **Dry run (nothing pushed or signed)** summary records `Job status: success`, the same built image ID, and the SBOM artifact name. Record the run URL and full commit SHA with the evidence. |
+
+The local checks establish workflow wiring and fixture behavior. Runner
+build, smoke, real SBOM generation and upload still need the signed-off
+run. Systemd remains PID 1 in the shipped image. `oxidation-init` is a
+prototype.
+
 Exact blockers, in order:
 
-1. Dry-run dispatch re-run on `main` with `dry_run` checked and
-   `rechunk_dry_run` unchecked (the first attempt failed on a missing
-   `installer/gui/index.html` COPY, since fixed; the re-dispatch has
-   not happened). Expected: green run, "Dry run" summary, SBOM
-   artifact, no GHCR package.
+1. Dry-run re-run on `main` with the checklist evidence above. The
+   first attempt failed on the missing `installer/gui/index.html` COPY.
+   The current Containerfile includes it and the re-run is pending.
 2. First real publish is a deliberate `vX.Y.Z` tag or a
    `dry_run=false` dispatch from `main`. Afterwards, link the GHCR
    package to the repo and set visibility public by hand; the

@@ -54,6 +54,12 @@ mutate "gate no longer fed dry_run input fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("OX_DRY_INPUT: ${{ inputs.dry_run }}", "OX_DRY_INPUT: false"); p.write_text(s)'
+mutate "manual publish can run the rechunk audit fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+guard = "if: needs.gate.outputs.publish == \x27false\x27 && github.event_name"
+assert s.count(guard) == 2
+p.write_text(s.replace(guard, "if: github.event_name"))'
 mutate "rechunk step moved after SBOM fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); lines = p.read_text().splitlines(True)
@@ -68,7 +74,7 @@ import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("scripts/rechunk-image.sh --dry-run",
               "scripts/rechunk-image.sh --apply")
-s = s.replace("if: github.event_name == \x27workflow_dispatch\x27 && inputs.rechunk_dry_run\n", "")
+s = "\n".join(line for line in s.split("\n") if "if:" not in line or "inputs.rechunk_dry_run" not in line)
 p.write_text(s)'
 # shellcheck disable=SC2016 # literal $IMAGE in fixture mutation
 mutate "sign-by-tag instead of digest fails" '
@@ -87,7 +93,7 @@ import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("scripts/rechunk-image.sh --dry-run \\\n            --source",
               "scripts/rechunk-image.sh \\\n            --apply --source")
-s = s.replace("if: github.event_name == \x27workflow_dispatch\x27 && inputs.rechunk_dry_run\n", "")
+s = "\n".join(line for line in s.split("\n") if "if:" not in line or "inputs.rechunk_dry_run" not in line)
 p.write_text(s)'
 
 # Gated --apply on a continuation line is WIRED-APPLY and passes.

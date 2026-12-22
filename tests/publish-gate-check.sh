@@ -52,6 +52,9 @@ expect() { # expect <label> <want-rc> <want-publish|-> <want-tags|->
     if [ "$want_rc" -eq 1 ] && { [ -n "$out" ] || [ -s "$ghout" ]; }; then
         echo "FAIL $label: refused case emitted gate outputs"; fail=$((fail + 1)); return
     fi
+    if [ "$want_rc" -eq 0 ] && ! diff -q "$ghout" <(printf '%s\n' "$out") >/dev/null; then
+        echo "FAIL $label: GITHUB_OUTPUT differs from stdout"; fail=$((fail + 1)); return
+    fi
     if [ "$want_pub" != "-" ] && ! grep -qx "publish=$want_pub" <<<"$out"; then
         echo "FAIL $label: want publish=$want_pub, got: $out"; fail=$((fail + 1)); return
     fi
@@ -160,6 +163,8 @@ shape "publish.yml top-level permissions are contents: read only" \
     test "$(grep -c . <<<"$perm_block")" -eq 1 -a "$(tr -d ' ' <<<"$perm_block")" = "contents:read"
 shape "publish.yml dry_run input is a boolean defaulting to true" \
     bash -c 'grep -A3 -E "^      dry_run:" "$1" | grep -q "type: boolean" && grep -A3 -E "^      dry_run:" "$1" | grep -q "default: true"' _ "$wf"
+shape "publish.yml rechunk_dry_run input is a boolean defaulting to false" \
+    bash -c 'grep -A3 -E "^      rechunk_dry_run:" "$1" | grep -q "type: boolean" && grep -A3 -E "^      rechunk_dry_run:" "$1" | grep -q "default: false"' _ "$wf"
 
 echo "publish-gate-check: $pass pass, $fail fail"
 [ "$fail" -eq 0 ]
