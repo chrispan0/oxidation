@@ -1,0 +1,17 @@
+#cloud-config
+# Minimal Oxidation VPS user-data: hostname + one SSH key, nothing else.
+# Relies on image defaults (key-only sshd, firewalld ssh+cockpit,
+# SELinux enforcing, staged updates opt-in with auto_reboot=false).
+# Replace the placeholder key before use. See docs/vps.md for the
+# current provider datasource gap.
+hostname: oxidation-01
+users:
+  - name: oxidation
+    groups: [wheel]
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    ssh_authorized_keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithYourRealPublicKeyMaterialHere admin@example.com"
+ssh_pwauth: false
+disable_root: true

@@ -1,0 +1,68 @@
+/* Oxidation Cockpit plugin. Flat two-tone only (brand/BRAND.md):
+   Rust #C75124 + Verdigris #2E8B7A on Charcoal #0E1514, Bone #F4E9DC.
+   No gradients, no third hue; status is never colour alone. */
+:root {
+  --charcoal: #0E1514;
+  --bone: #F4E9DC;
+  --rust: #C75124;
+  --verdigris: #2E8B7A;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--charcoal);
+  color: var(--bone);
+  font: 16px/1.55 Inter, system-ui, sans-serif;
+}
+main { max-width: 52rem; margin: 0 auto; padding: 2rem 1.25rem; }
+h1 {
+  font-family: "Space Grotesk", Inter, system-ui, sans-serif;
+  font-size: 2rem; letter-spacing: -0.01em; margin: 0;
+}
+h1 .os { color: var(--verdigris); }
+h2 { font-size: 1.25rem; margin: 0 0 0.75rem; }
+.sub { opacity: 0.72; }
+code, dd, .checks .detail {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.9rem;
+}
+.panel {
+  border: 1px solid color-mix(in srgb, var(--bone) 22%, transparent);
+  border-top: 4px solid var(--rust);
+  padding: 1.25rem 1.5rem;
+  margin: 1.25rem 0;
+}
+dl { margin: 0; }
+.row {
+  display: flex; justify-content: space-between; gap: 1rem;
+  padding: 0.55rem 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--bone) 14%, transparent);
+}
+.row:last-child { border-bottom: 0; }
+dt { opacity: 0.72; }
+dd { margin: 0; text-align: right; overflow-wrap: anywhere; }
+.checks { list-style: none; margin: 0; padding: 0; }
+.checks li {
+  display: flex; gap: 0.75rem; align-items: baseline;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--bone) 14%, transparent);
+}
+.checks li:last-child { border-bottom: 0; }
+.level { font-weight: 700; min-width: 4.5rem; }
+.level-pass { color: var(--verdigris); }
+.level-warn, .level-unknown { color: var(--rust); }
+.level-fail { color: var(--rust); text-decoration: underline; }
+.checks .name { min-width: 9rem; }
+.checks .detail { opacity: 0.85; overflow-wrap: anywhere; }
+button {
+  background: var(--verdigris); color: var(--charcoal); border: 0;
+  padding: 0.55rem 1.1rem; font: inherit; font-weight: 600; cursor: pointer;
+}
+button:focus-visible { outline: 2px solid var(--verdigris); outline-offset: 2px; }
+@media (prefers-color-scheme: light) {
+  body { background: var(--bone); color: var(--charcoal); }
+  .panel { border-color: color-mix(in srgb, var(--charcoal) 22%, transparent); }
+  .row, .checks li {
+    border-bottom-color: color-mix(in srgb, var(--charcoal) 14%, transparent);
+  }
+}

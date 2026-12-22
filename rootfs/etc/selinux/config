@@ -1,0 +1,3 @@
+# Oxidation OS: SELinux enforcing by default. Do not set permissive in production.
+SELINUX=enforcing
+SELINUXTYPE=targeted

@@ -1,0 +1,545 @@
+name: Publish image (GHCR, Docker Hub, cosign, SBOM)
+
+# Release path for the bootc image: build, SBOM, push to GHCR and to
+# its Docker Hub mirror, cosign keyless sign, SBOM attestation, and
+# build-provenance attestation in BOTH registries, all bound to the
+# one pushed digest. GHCR is canonical; Docker Hub is a mirror of the
+# same image ID, and the run fails if the two registries do not agree
+# on the digest. See docs/supply-chain.md.
+#
+# Safety model:
+# - workflow_dispatch defaults to dry_run=true: build + lint + smoke +
+#   SBOM + artifact upload only. No registry login, no push, no signing,
+#   and no secrets beyond the default token are used.
+# - Publishing happens only on a vX.Y.Z[-pre] tag push, or a manual
+#   dispatch with dry_run=false from main or such a tag, only in
+#   chrispan0/oxidation, and only for a commit on main. Forks and pull
+#   requests are forced dry even if this file gains a PR trigger later.
+# - Three jobs. `gate` (read-only) resolves the mode with the tested
+#   scripts/publish-gate-check.sh. `dry-run` (read-only) builds and
+#   SBOMs. `publish` is the only job holding packages/id-token/
+#   attestations write; it runs only when gate said publish=true and
+#   re-runs the gate itself, failing unless it again says publish=true.
+#   Its build steps are byte-identical to dry-run's, enforced by
+#   scripts/rechunk-publish-check.sh, so a green dry run exercised them.
+# - The publish job also sits behind the `ghcr-release` GitHub
+#   Environment; with required reviewers configured in repo Settings
+#   a tag push still waits for a human approval. Until that is
+#   configured the environment is only a named placeholder.
+# - GHCR auth is the publish job GITHUB_TOKEN; cosign/provenance use
+#   GitHub OIDC. The only stored secret is the Docker Hub token: the
+#   publish job reads DOCKERHUB_USERNAME / DOCKERHUB_TOKEN from the
+#   ghcr-release environment secrets and DOCKERHUB_NAMESPACE from its
+#   environment variables. No namespace is hardcoded here: the mirror
+#   image is docker.io/<DOCKERHUB_NAMESPACE>/oxidation, and a publish
+#   with any of the three unset fails before building, so a release
+#   can never silently go out GHCR-only. Dry runs need none of them.
+# - A cosign signature lives in one registry repository, so signing
+#   GHCR does not sign Docker Hub: sign, SBOM-attest, provenance, and
+#   verify each run once per registry, by the same digest and with
+#   the same workflow identity.
+# - Only the immutable sha-<short> tag is pushed before signing.
+#   Mutable tags (version, minor, main, latest) move only after the
+#   signature and SBOM attestation verify, and only to that digest.
+# - Podman (not buildx) builds and pushes a single manifest, matching
+#   image.yml and avoiding buildx attestation manifests in the image
+#   index, which bootc/podman clients handle poorly. Signatures and
+#   attestations live beside the image in each registry (cosign
+#   .sig/.att tags and the provenance referrer), never inside the
+#   image index.
+
+"on":
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: build + SBOM only, no push or signing"
+        type: boolean
+        default: true
+      rechunk_dry_run:
+        description: "Also audit rechunk publish prep (dry-run only; published image unchanged)"
+        type: boolean
+        default: false
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Never cancel a publish halfway through push/sign. The group also
+# splits by event and dry_run input: GitHub keeps one pending run per
+# group and a newer pending run cancels the older pending one, so a
+# dry-run dispatch must never share a group with a pending publish.
+concurrency:
+  group: publish-${{ github.ref }}-${{ github.event_name }}-${{ inputs.dry_run }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/chrispan0/oxidation
+  LOCAL_IMAGE: localhost/oxidation:publish
+
+jobs:
+  gate:
+    name: Resolve publish vs dry-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.mode.outputs.publish }}
+      tags: ${{ steps.mode.outputs.tags }}
+    steps:
+      # fetch-depth 0: the gate proves a publish commit is on origin/main.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Decision + tags live in a tested script, not inline YAML:
+      # forks/PRs forced dry, only exact dry_run=false publishes on
+      # dispatch, publish dispatch only from main or a vX.Y.Z tag,
+      # invalid release tags and off-main commits refused before
+      # anything builds.
+      - name: Resolve publish vs dry-run and image tags
+        id: mode
+        env:
+          OX_EVENT: ${{ github.event_name }}
+          OX_DRY_INPUT: ${{ inputs.dry_run }}
+          OX_REPO: ${{ github.repository }}
+          OX_REF: ${{ github.ref }}
+          OX_SHA: ${{ github.sha }}
+        run: |
+          out="$(scripts/publish-gate-check.sh)"
+          printf '%s\n' "$out"
+          if ! grep -qx 'publish=true' <<<"$out"; then
+            echo "::notice::Dry run: building and generating the SBOM only. Nothing will be pushed or signed."
+          fi
+
+  dry-run:
+    name: Dry run (build, SBOM; nothing pushed or signed)
+    needs: gate
+    if: needs.gate.outputs.publish == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # BEGIN build phase: byte-identical in dry-run and publish.
+      - name: Install podman if missing
+        run: |
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y podman
+          }
+          podman --version
+          df -h /
+
+      - name: Build bootc image
+        run: podman build --pull=newer -t "$LOCAL_IMAGE" -f Containerfile .
+
+      - name: Image is a bootc image, lint, and smoke
+        run: |
+          label="$(podman image inspect "$LOCAL_IMAGE" \
+            --format '{{ index .Labels "containers.bootc" }}')"
+          echo "containers.bootc=$label"
+          [ "$label" = "1" ]
+          podman run --rm "$LOCAL_IMAGE" bootc container lint
+          podman run --rm "$LOCAL_IMAGE" /usr/bin/oxctl status
+          podman run --rm "$LOCAL_IMAGE" /usr/bin/oxpkg list
+          podman run --rm "$LOCAL_IMAGE" cat /usr/lib/os-release
+          podman run --rm "$LOCAL_IMAGE" grep -qx 'ID="oxidation"' /usr/lib/os-release
+
+      # Wave 10 rechunk integration dry-run (opt-in dispatch input,
+      # default off; tag pushes never set it): audits the built image
+      # and the publish ordering only. It does not rechunk, retag, or
+      # change LOCAL_IMAGE, so the SBOM/signature/provenance below
+      # still bind to the plain build. Apply wiring is a separate
+      # change; see scripts/rechunk-publish-check.sh plan output.
+      - name: Rechunk publish prep audit (dry-run only)
+        if: needs.gate.outputs.publish == 'false' && github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run
+        run: |
+          scripts/rechunk-publish-check.sh
+          scripts/rechunk-image.sh --dry-run \
+            --source "$LOCAL_IMAGE" \
+            --output localhost/oxidation:rechunked
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+
+      # image_id is the immutable ID of exactly what was scanned; the
+      # publish job pushes that ID, not the mutable local tag.
+      - name: Generate SPDX SBOM
+        id: sbom
+        run: |
+          image_id="$(podman image inspect --format '{{ .Id }}' "$LOCAL_IMAGE")"
+          scripts/sbom.sh "$LOCAL_IMAGE" sbom.spdx.json
+          echo "SBOM generated for image ID $image_id"
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+
+      - name: Upload SBOM artifact
+        id: sbom-upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-sbom-${{ github.sha }}
+          path: sbom.spdx.json
+          if-no-files-found: error
+
+      # Installed in dry runs too (no credentials needed) so a broken
+      # pin is caught before a real release; only signing is gated.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Cosign version
+        run: cosign version
+      # END build phase
+
+      - name: Summary (dry run)
+        if: always()
+        env:
+          TAGS: ${{ needs.gate.outputs.tags }}
+          IMAGE_ID: ${{ steps.sbom.outputs.image_id }}
+          SBOM_UPLOAD: ${{ steps.sbom-upload.outcome }}
+          SHA: ${{ github.sha }}
+          STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "### Dry run (nothing pushed or signed)"
+            echo ""
+            echo "- Job status: $STATUS"
+            echo "- Would push: \`$IMAGE\` with tags \`$TAGS\`"
+            echo "- Would mirror: \`docker.io/<DOCKERHUB_NAMESPACE>/oxidation\` (same digest, signed and attested separately; namespace/token are publish-only ghcr-release environment config, not needed for a dry run)"
+            echo "- Built image ID: \`${IMAGE_ID:-none}\`"
+            if [ "$SBOM_UPLOAD" = "success" ]; then
+              echo "- SBOM: uploaded as the \`oxidation-sbom-$SHA\` artifact"
+            else
+              echo "- SBOM: NOT uploaded (step outcome: ${SBOM_UPLOAD:-not run})"
+            fi
+            echo "- To publish: push a \`vX.Y.Z\` tag on a main commit, or dispatch from main with \`dry_run\` unchecked"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Build, SBOM, push, sign, attest GHCR + Docker Hub (publish only)
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    # Human gate: create this environment in repo Settings with
+    # required reviewers BEFORE the first publish; if it does not
+    # exist yet, GitHub auto-creates it unprotected on first use.
+    # Dry runs never start this job, so they never create it.
+    environment: ghcr-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # The only job with write scopes; it never runs on a dry run.
+    permissions:
+      contents: read # checkout
+      packages: write # push ghcr.io/chrispan0/oxidation as the job GITHUB_TOKEN
+      id-token: write # GitHub OIDC for cosign keyless signing and provenance
+      attestations: write # store the build-provenance attestation
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Defense in depth: do not trust the job-level if: alone. Same
+      # inputs, same tested gate; anything but publish=true fails here,
+      # before any build, login, or token use.
+      - name: Re-assert publish gate (fails unless publish=true)
+        id: mode
+        env:
+          OX_EVENT: ${{ github.event_name }}
+          OX_DRY_INPUT: ${{ inputs.dry_run }}
+          OX_REPO: ${{ github.repository }}
+          OX_REF: ${{ github.ref }}
+          OX_SHA: ${{ github.sha }}
+        run: |
+          out="$(scripts/publish-gate-check.sh)"
+          printf '%s\n' "$out"
+          if ! grep -qx 'publish=true' <<<"$out"; then
+            echo "::error::Publish job started but the gate did not resolve publish=true. Refusing; nothing pushed or signed."
+            exit 1
+          fi
+
+      # Fail before building if the Docker Hub mirror is not
+      # configured: a publish must never go out GHCR-only because a
+      # secret was forgotten. Values are never printed. The namespace
+      # is a variable (it becomes public in the image name); username
+      # and token are environment secrets, so they are only released
+      # to this job after the ghcr-release approval. Setup steps for
+      # Chris are in docs/supply-chain.md ("Docker Hub mirror setup").
+      - name: Validate Docker Hub mirror configuration
+        id: mirror-config
+        env:
+          DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          missing=""
+          [ -n "$DOCKERHUB_NAMESPACE" ] || missing="$missing DOCKERHUB_NAMESPACE(environment-variable)"
+          [ -n "$DOCKERHUB_USERNAME" ] || missing="$missing DOCKERHUB_USERNAME(environment-secret)"
+          [ -n "$DOCKERHUB_TOKEN" ] || missing="$missing DOCKERHUB_TOKEN(environment-secret)"
+          if [ -n "$missing" ]; then
+            echo "::error::Docker Hub mirror not configured; missing:$missing in the ghcr-release environment. Refusing to publish GHCR-only; nothing built, pushed, or signed. See docs/supply-chain.md."
+            exit 1
+          fi
+          if ! [[ $DOCKERHUB_NAMESPACE =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+            echo "::error::DOCKERHUB_NAMESPACE '$DOCKERHUB_NAMESPACE' is not a valid Docker Hub namespace (lowercase letters, digits, '-' and '_', no slash). Refusing; nothing built, pushed, or signed."
+            exit 1
+          fi
+          image="docker.io/$DOCKERHUB_NAMESPACE/oxidation"
+          echo "Docker Hub mirror image: $image"
+          echo "dockerhub_image=$image" >> "$GITHUB_OUTPUT"
+
+      # BEGIN build phase: byte-identical in dry-run and publish.
+      - name: Install podman if missing
+        run: |
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y podman
+          }
+          podman --version
+          df -h /
+
+      - name: Build bootc image
+        run: podman build --pull=newer -t "$LOCAL_IMAGE" -f Containerfile .
+
+      - name: Image is a bootc image, lint, and smoke
+        run: |
+          label="$(podman image inspect "$LOCAL_IMAGE" \
+            --format '{{ index .Labels "containers.bootc" }}')"
+          echo "containers.bootc=$label"
+          [ "$label" = "1" ]
+          podman run --rm "$LOCAL_IMAGE" bootc container lint
+          podman run --rm "$LOCAL_IMAGE" /usr/bin/oxctl status
+          podman run --rm "$LOCAL_IMAGE" /usr/bin/oxpkg list
+          podman run --rm "$LOCAL_IMAGE" cat /usr/lib/os-release
+          podman run --rm "$LOCAL_IMAGE" grep -qx 'ID="oxidation"' /usr/lib/os-release
+
+      # Wave 10 rechunk integration dry-run (opt-in dispatch input,
+      # default off; tag pushes never set it): audits the built image
+      # and the publish ordering only. It does not rechunk, retag, or
+      # change LOCAL_IMAGE, so the SBOM/signature/provenance below
+      # still bind to the plain build. Apply wiring is a separate
+      # change; see scripts/rechunk-publish-check.sh plan output.
+      - name: Rechunk publish prep audit (dry-run only)
+        if: needs.gate.outputs.publish == 'false' && github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run
+        run: |
+          scripts/rechunk-publish-check.sh
+          scripts/rechunk-image.sh --dry-run \
+            --source "$LOCAL_IMAGE" \
+            --output localhost/oxidation:rechunked
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+
+      # image_id is the immutable ID of exactly what was scanned; the
+      # publish job pushes that ID, not the mutable local tag.
+      - name: Generate SPDX SBOM
+        id: sbom
+        run: |
+          image_id="$(podman image inspect --format '{{ .Id }}' "$LOCAL_IMAGE")"
+          scripts/sbom.sh "$LOCAL_IMAGE" sbom.spdx.json
+          echo "SBOM generated for image ID $image_id"
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+
+      - name: Upload SBOM artifact
+        id: sbom-upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-sbom-${{ github.sha }}
+          path: sbom.spdx.json
+          if-no-files-found: error
+
+      # Installed in dry runs too (no credentials needed) so a broken
+      # pin is caught before a real release; only signing is gated.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      - name: Cosign version
+        run: cosign version
+      # END build phase
+
+      # Docker-format auth file on purpose: podman reads it as a
+      # fallback, cosign (go-containerregistry) reads it first, and
+      # attest-build-provenance push-to-registry (@sigstore/oci) reads
+      # only ~/.docker/config.json. podman's default auth.json would
+      # leave provenance without credentials.
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          mkdir -p "$HOME/.docker"
+          printf '%s' "$GHCR_TOKEN" | \
+            podman login ghcr.io --authfile "$HOME/.docker/config.json" \
+              -u "$GHCR_ACTOR" --password-stdin
+
+      # Same Docker-format auth file as GHCR, so cosign and the
+      # provenance pusher find Docker Hub credentials beside GHCR's.
+      # The token is a Docker Hub personal access token with Repo
+      # Read & Write (never the account password, never Delete).
+      - name: Log in to Docker Hub
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          printf '%s' "$DOCKERHUB_TOKEN" | \
+            podman login docker.io --authfile "$HOME/.docker/config.json" \
+              -u "$DOCKERHUB_USERNAME" --password-stdin
+
+      # Only the immutable sha-<short> tag before signing, pushed from
+      # the SBOM'd image ID to both registries. The mirror is only a
+      # mirror if Docker Hub records the exact GHCR digest; anything
+      # else fails here, before signing or mutable tags.
+      - name: Push immutable sha tag to GHCR and Docker Hub
+        id: push
+        env:
+          TAGS: ${{ steps.mode.outputs.tags }}
+          IMAGE_ID: ${{ steps.sbom.outputs.image_id }}
+          DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
+        run: |
+          [[ $IMAGE_ID =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::SBOM step recorded no image ID: '$IMAGE_ID'"; exit 1; }
+          sha_tag=""
+          for tag in $TAGS; do
+            case "$tag" in sha-*) sha_tag="$tag" ;; esac
+          done
+          [ -n "$sha_tag" ] || { echo "::error::no sha- tag in '$TAGS'"; exit 1; }
+          rm -f digest.txt
+          podman tag "$IMAGE_ID" "$IMAGE:$sha_tag"
+          podman push --authfile "$HOME/.docker/config.json" \
+            --digestfile digest.txt "$IMAGE:$sha_tag"
+          digest="$(cat digest.txt)"
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::Unexpected digest from GHCR push: '$digest'"; exit 1; }
+          echo "Pushed $IMAGE:$sha_tag -> $digest (image ID $IMAGE_ID)"
+          rm -f digest.txt
+          podman tag "$IMAGE_ID" "$DOCKERHUB_IMAGE:$sha_tag"
+          podman push --authfile "$HOME/.docker/config.json" \
+            --digestfile digest.txt "$DOCKERHUB_IMAGE:$sha_tag"
+          mirror_digest="$(cat digest.txt)"
+          if [ "$mirror_digest" != "$digest" ]; then
+            echo "::error::Docker Hub mirror digest '$mirror_digest' != GHCR digest '$digest'. Refusing to sign or promote; mutable tags have not moved."
+            exit 1
+          fi
+          echo "Pushed $DOCKERHUB_IMAGE:$sha_tag -> $mirror_digest (mirror digest matches GHCR)"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # Sign each registry separately: a signature stored beside the
+      # GHCR image does not exist in the Docker Hub repository.
+      - name: Cosign keyless sign GHCR and Docker Hub (by digest)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
+        run: |
+          cosign sign --yes "$IMAGE@$DIGEST"
+          cosign sign --yes "$DOCKERHUB_IMAGE@$DIGEST"
+
+      - name: Cosign attest SBOM GHCR and Docker Hub (SPDX)
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
+        run: |
+          cosign attest --yes --type spdxjson \
+            --predicate sbom.spdx.json "$IMAGE@$DIGEST"
+          cosign attest --yes --type spdxjson \
+            --predicate sbom.spdx.json "$DOCKERHUB_IMAGE@$DIGEST"
+
+      # subject-name is a literal because the env context is not
+      # available in `with:`; keep it in sync with env.IMAGE above
+      # (scripts/rechunk-publish-check.sh fails if they differ).
+      - name: Build provenance attestation (GHCR)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ghcr.io/chrispan0/oxidation
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      # Same digest, Docker Hub subject: provenance is per-registry
+      # too, so the mirror gets its own pushed attestation.
+      - name: Build provenance attestation (Docker Hub)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ steps.mirror-config.outputs.dockerhub_image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify signature and SBOM attestation (both registries)
+        id: verify
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
+          REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+        run: |
+          identity="https://github.com/$REPO/.github/workflows/publish.yml@$REF"
+          for image in "$IMAGE" "$DOCKERHUB_IMAGE"; do
+            echo "Verifying $image@$DIGEST as $identity"
+            cosign verify \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$image@$DIGEST" > /dev/null
+            cosign verify-attestation --type spdxjson \
+              --certificate-identity "$identity" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$image@$DIGEST" > /dev/null
+          done
+          echo "Signature and SBOM attestation verified in GHCR and Docker Hub."
+
+      # Mutable tags move only now, in both registries, and each must
+      # resolve to the verified digest. A mismatch fails the run.
+      - name: Promote release tags to the verified digest (both registries)
+        id: promote
+        env:
+          TAGS: ${{ steps.mode.outputs.tags }}
+          IMAGE_ID: ${{ steps.sbom.outputs.image_id }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
+        run: |
+          for image in "$IMAGE" "$DOCKERHUB_IMAGE"; do
+            for tag in $TAGS; do
+              case "$tag" in sha-*) continue ;; esac
+              rm -f digest.txt
+              podman tag "$IMAGE_ID" "$image:$tag"
+              podman push --authfile "$HOME/.docker/config.json" \
+                --digestfile digest.txt "$image:$tag"
+              got="$(cat digest.txt)"
+              if [ "$got" != "$DIGEST" ]; then
+                echo "::error::Tag $image:$tag pushed '$got', expected verified $DIGEST"; exit 1
+              fi
+              echo "Promoted $image:$tag -> $DIGEST"
+            done
+          done
+
+      - name: Summary (publish)
+        if: always()
+        env:
+          REF: ${{ github.ref }}
+          REPO: ${{ github.repository }}
+          TAGS: ${{ steps.mode.outputs.tags }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
+          VERIFIED: ${{ steps.verify.outcome }}
+          PROMOTED: ${{ steps.promote.outcome }}
+        run: |
+          identity="https://github.com/$REPO/.github/workflows/publish.yml@$REF"
+          {
+            if [ "$VERIFIED" = "success" ] && [ "$PROMOTED" = "success" ]; then
+              echo "### Published and signed"
+              echo ""
+              echo "- Image (GHCR, canonical): \`$IMAGE@$DIGEST\`"
+              echo "- Image (Docker Hub mirror): \`$DOCKERHUB_IMAGE@$DIGEST\`"
+              echo "- Tags (both registries): \`$TAGS\`"
+              echo "- Signed in both registries: cosign keyless (GitHub OIDC), SBOM attested (SPDX), provenance attested"
+              echo "- Verify GHCR: \`cosign verify --certificate-identity $identity --certificate-oidc-issuer https://token.actions.githubusercontent.com $IMAGE@$DIGEST\`"
+              echo "- Verify Docker Hub: \`cosign verify --certificate-identity $identity --certificate-oidc-issuer https://token.actions.githubusercontent.com $DOCKERHUB_IMAGE@$DIGEST\`"
+            else
+              echo "### PUBLISH INCOMPLETE: do not use or announce"
+              echo ""
+              echo "- Pushed digest: \`${DIGEST:-none}\` (only the sha- tag moves before verify, in either registry)"
+              echo "- Verify: ${VERIFIED:-not run}; tag promotion: ${PROMOTED:-not run}"
+              echo "- See docs/supply-chain.md, Failure modes"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

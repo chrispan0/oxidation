@@ -1,0 +1,68 @@
+# Security policy
+
+Oxidation OS is a pre-alpha, image-mode (bootc) server distribution built on
+an EL10-family base (currently AlmaLinux 10 bootc, pinned by digest; see
+`docs/base-image.md`). It is not yet suitable for production use, and no
+release is currently supported with security updates. This policy describes
+how to report issues now, and the process that applies once releases exist.
+
+## Reporting a vulnerability
+
+- Preferred: GitHub private vulnerability reporting for this repository
+  (Security tab -> "Report a vulnerability"). This keeps the report private
+  until a fix and advisory are ready.
+- If private reporting is unavailable, open a GitHub issue that says only
+  that you have a security report and how to reach you. Do not put exploit
+  details, credentials, or proof-of-concept code in a public issue.
+- Please include: affected version or image digest, component (base package,
+  Oxidation Rust crate, installer, image build, or docs), impact, and
+  reproduction steps. A minimal proof of concept helps; a working exploit
+  is not required.
+- Do not test against systems you do not own, and do not access or modify
+  other people's data while researching.
+
+## What to expect
+
+Targets, not guarantees, while the project is pre-alpha and single-maintainer:
+
+| Step | Target |
+| --- | --- |
+| Acknowledge report | 3 business days |
+| Initial triage / severity | 7 days |
+| Fix or mitigation plan for critical/high | 14 days from triage |
+| Public advisory | With the fixed image, or 90 days after report, whichever is sooner |
+
+If a report is a duplicate, not a vulnerability, or belongs upstream
+(AlmaLinux/RHEL kernel, systemd, OpenSSH, etc.), we will say so and point
+to the right tracker. Upstream CVEs are handled per `docs/cve-process.md`.
+
+## Supported versions
+
+| Version | Supported |
+| --- | --- |
+| `main` / `localhost/oxidation:dev` builds | Best effort only |
+| Any tagged release | None yet; none exist |
+
+Once the first release ships, this table will list the supported release
+streams and their end-of-life dates before that release is announced.
+
+## Scope
+
+In scope: the bootc image definition and rootfs overlay in this repo, the
+Rust userspace crates (`oxctl`, `oxpkg`, `oxidation-agent`,
+`oxidation-installer`), SELinux policy in `selinux/`, image variant build
+scripts, and update/rollback behaviour.
+
+Out of scope: vulnerabilities in upstream EL10 packages with no Oxidation
+change (report upstream; we still want to know so we can rebuild), social
+engineering, and denial of service against GitHub or other third parties.
+
+## Disclosure
+
+Coordinated disclosure: please give us a chance to ship a fixed image
+before publishing details. Reporters are credited in the advisory unless
+they ask not to be. There is currently no bug bounty.
+
+See `docs/security.md` for the security architecture and hardening
+baseline, and `docs/cve-process.md` for CVE intake, rebuild, and advisory
+process.

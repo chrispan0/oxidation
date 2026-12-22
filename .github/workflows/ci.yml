@@ -1,0 +1,96 @@
+name: CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, build, test, smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust (stable, rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Strict gates: crates are rustfmt/clippy clean; fmt or clippy
+      # regressions fail CI (workspace lints also deny unsafe_code and
+      # clippy::all locally).
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo build
+        run: cargo build --workspace --locked
+      - name: cargo test
+        run: cargo test --workspace --locked
+      - name: cargo clippy (telemetry rustls)
+        run: cargo clippy -p oxidation-telemetry --all-targets --features rustls --locked -- -D warnings
+      - name: cargo test (telemetry rustls)
+        run: cargo test -p oxidation-telemetry --features rustls --locked
+      - name: Binary smoke probes
+        run: tests/smoke.sh target/debug
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: ISO readiness checks
+        run: scripts/iso-readiness-check.sh
+      - name: Install shellcheck if missing
+        run: |
+          command -v shellcheck >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          }
+          shellcheck --version
+      - name: shellcheck scripts and tests
+        run: shellcheck scripts/*.sh tests/*.sh
+      - name: bash syntax + boot-test argument checks
+        run: |
+          for script in scripts/*.sh tests/*.sh; do bash -n "$script" || exit; done
+          tests/boot-test-check.sh
+          tests/boot-proof-check.sh
+          tests/security-config.sh
+          tests/rechunk-image.sh
+          tests/rechunk-publish-check.sh
+          tests/publish-gate-check.sh
+          tests/action-pins.sh
+          tests/action-pins-negative.sh
+          tests/qcow2-guards.sh
+          tests/kernel-ci-readiness.sh
+          tests/build-uki.sh
+          tests/web-proxy-config.sh
+          tests/secure-boot-qemu-test-check.sh
+          tests/verify-secure-boot-check.sh
+          tests/sbom-verify.sh
+          tests/reproducibility-check.sh
+          tests/docs-check.sh
+          tests/iso-manifest-guards.sh
+          tests/iso-boot-test-check.sh
+          tests/iso-install-test-check.sh
+          tests/iso-proof-workflow-check.sh
+          tests/qcow2-proof-workflow-check.sh
+          tests/rootless-iso-check.sh
+          tests/host-readiness-check.sh
+          tests/bootc-policy-check.sh
+          scripts/docs-check.sh

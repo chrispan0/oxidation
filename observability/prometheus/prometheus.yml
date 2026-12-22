@@ -1,0 +1,29 @@
+# Prometheus scrape config for oxidation-agent.
+# Merge the scrape job and rule_files into an existing Prometheus config,
+# or run this file as-is for a single-host setup:
+#   promtool check config observability/prometheus/prometheus.yml
+#   prometheus --config.file=observability/prometheus/prometheus.yml
+#
+# oxidation-agent binds 127.0.0.1:9109 by default (override OX_AGENT_ADDR)
+# and serves plain HTTP with no authentication. Scrape it from the same
+# host, or reach it over a private network / SSH tunnel / authenticated
+# reverse proxy. Do not expose :9109 to an untrusted network as-is.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - oxidation-agent.rules.yml
+
+scrape_configs:
+  - job_name: oxidation-agent
+    metrics_path: /metrics
+    scrape_interval: 15s
+    static_configs:
+      - targets:
+          - 127.0.0.1:9109
+        labels:
+          # Set per host when scraping more than one Oxidation machine,
+          # e.g. host: vps-1. The dashboard instance variable lists the
+          # target address; this label is for alert routing/grouping.
+          host: localhost

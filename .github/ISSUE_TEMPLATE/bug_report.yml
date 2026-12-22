@@ -1,0 +1,71 @@
+name: Bug report
+description: Something that exists behaves incorrectly. For planned-but-missing work, use a feature request.
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Oxidation is pre-alpha: no signed release exists yet, and the
+        bootc-image-builder qcow2 and ISO are not boot-tested (only local
+        rootless proof artifacts have booted, in QEMU). Upgrade and rollback
+        are unproven. Reports with exact commands and output are the most
+        useful. Security issues go through SECURITY.md instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands, in order, from a clean checkout or image if possible.
+      placeholder: |
+        git rev-parse HEAD
+        scripts/build-image.sh
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output / logs
+      description: Paste the relevant output or log tail. Redact secrets and tokens.
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit / image digest
+      description: Git commit, or image reference plus digest. "latest" is not a version.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Rust crate (oxctl / oxpkg / agent / installer / init / web)
+        - bootc image / Containerfile / rootfs
+        - Disk image / boot (qcow2 / ISO / QEMU)
+        - SELinux policy
+        - CI / publishing / supply chain
+        - Brand / docs / site
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Host OS and architecture, podman/QEMU versions, rootful or rootless, KVM/OVMF if booting.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked this is not a security vulnerability (those go through SECURITY.md).
+          required: true
+        - label: I searched existing issues for a duplicate.
+          required: true

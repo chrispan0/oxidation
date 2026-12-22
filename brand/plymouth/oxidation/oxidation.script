@@ -1,0 +1,72 @@
+# Oxidation OS Plymouth theme (script plugin). Flat two-tone, no gradients.
+# Palette: Charcoal #0E1514, Bone #F4E9DC, Rust #C75124, Turquoise #2E8B7A.
+# Status: theme assets only, not yet wired into the bootc image or tested
+# in QEMU. See ../README.md for install and test steps.
+
+# Flat charcoal background, top and bottom identical (no gradient).
+Window.SetBackgroundTopColor(0.055, 0.082, 0.078);
+Window.SetBackgroundBottomColor(0.055, 0.082, 0.078);
+
+cx = Window.GetX() + Window.GetWidth() / 2;
+cy = Window.GetY() + Window.GetHeight() / 2;
+
+# Centred mark. Use the 512px render on wide framebuffers, 256px otherwise.
+if (Window.GetWidth() >= 1920)
+  logo_image = Image("logo-512.png");
+else
+  logo_image = Image("logo-256.png");
+logo = Sprite(logo_image);
+logo.SetX(cx - logo_image.GetWidth() / 2);
+logo.SetY(cy - logo_image.GetHeight() / 2 - 40);
+logo.SetZ(1);
+
+# Wordmark below the mark, Bone text. Font falls back if Space Grotesk is
+# not in the initramfs; packaging the font is an image-build task.
+wordmark_image = Image.Text("Oxidation OS", 0.957, 0.914, 0.863, 1, "Space Grotesk 28");
+wordmark = Sprite(wordmark_image);
+wordmark.SetX(cx - wordmark_image.GetWidth() / 2);
+wordmark.SetY(cy + logo_image.GetHeight() / 2 - 16);
+wordmark.SetZ(1);
+
+# Progress: thin flat turquoise bar on a bone-at-25% track, no spinner.
+bar_width = 480;
+bar_x = cx - bar_width / 2;
+bar_y = wordmark.GetY() + wordmark_image.GetHeight() + 24;
+track = Sprite(Image("progress-track.png"));
+track.SetPosition(bar_x, bar_y, 1);
+fill = Sprite();
+fill.SetPosition(bar_x, bar_y, 2);
+
+fun boot_progress(duration, progress) {
+  width = Math.Int(bar_width * progress);
+  if (width < 1) width = 1;
+  if (width > bar_width) width = bar_width;
+  fill.SetImage(Image("progress-fill.png").Scale(width, 4));
+}
+Plymouth.SetBootProgressFunction(boot_progress);
+
+# Boot messages: Bone, bottom-left.
+message = Sprite();
+message.SetPosition(Window.GetX() + 24, Window.GetY() + Window.GetHeight() - 48, 3);
+fun display_message(text) {
+  message.SetImage(Image.Text(text, 0.957, 0.914, 0.863, 0.7, "JetBrains Mono 13"));
+}
+Plymouth.SetMessageFunction(display_message);
+
+# LUKS / password prompt: Bone label, rust only on failure is handled by
+# the caller re-prompting; bullets are shown as asterisks, never plaintext.
+prompt = Sprite();
+prompt.SetZ(3);
+fun display_password(prompt_text, bullets) {
+  text = prompt_text + " ";
+  for (i = 0; i < bullets; i++) text += "*";
+  prompt.SetImage(Image.Text(text, 0.957, 0.914, 0.863, 1, "Inter 16"));
+  prompt.SetX(cx - prompt.GetImage().GetWidth() / 2);
+  prompt.SetY(bar_y + 32);
+}
+Plymouth.SetDisplayPasswordFunction(display_password);
+
+fun display_normal() {
+  prompt.SetImage(Image.Text("", 0.957, 0.914, 0.863));
+}
+Plymouth.SetDisplayNormalFunction(display_normal);

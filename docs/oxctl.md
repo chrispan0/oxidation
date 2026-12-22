@@ -1,0 +1,314 @@
+# oxctl and oxpkg
+
+Both are std-only Rust and read-only by default. Probes read `/proc`
+and `/sys` directly and shell out only to the platform tools that own
+the state (`bootc`, `systemctl`, `journalctl`, `dnf`, `rpm`), each with
+a timeout where a hang would otherwise stall the CLI. On a host that
+is not image-mode (dev laptop, container) they say so plainly instead
+of faking atomic-update state.
+
+## oxctl (crates/oxctl)
+
+```
+oxctl status [--json]      host, OS (os-release), kernel, uptime, load,
+                           memory, /usr read-only?, OSTree-booted?,
+                           bootc summary when present
+oxctl doctor [--json] [--strict]
+                           health checks (below); exit 1 on any FAIL,
+                           with --strict also on any WARN
+oxctl tui [--once]         read-only dashboard (below)
+oxctl update-check         bootc upgrade --check
+oxctl update [--apply]     check, or stage the update (root + bootc)
+oxctl rollback-list        booted/staged/rollback deployments
+oxctl rollback [--apply]   list, or bootc rollback (root + bootc)
+oxctl service <unit>       systemctl status (20 log lines)
+oxctl log [unit]           journalctl, last 50 lines
+oxctl metrics [--json]     metrics from /proc (text by default)
+oxctl disk [--json]        block devices and filesystem usage
+oxctl net [--json]         interfaces and IPv4 default route
+oxctl user [--json]        human users from /etc/passwd
+```
+
+`--apply` is the only mutating path. It refuses without root and
+without `bootc`, prints the exact command it runs (`bootc upgrade` /
+`bootc rollback`), and reminds that a reboot applies the staged
+deployment. There is no silent auto-reboot here; staged security
+updates with health-check rollback are a separate, later mechanism
+(see docs/architecture.md).
+
+### doctor checks
+
+| Check | Source | FAIL/WARN when |
+|---|---|---|
+| os-release | `/etc/os-release` | WARN if `ID` is not `oxidation` |
+| immutable /usr | `/proc/mounts` (longest match) | WARN if read-write |
+| bootc | `bootc status` | FAIL if present but failing, WARN if absent |
+| ostree-booted | `/run/ostree-booted` | WARN if absent |
+| selinux | `/sys/fs/selinux/enforce`, else config | WARN if permissive or config-only |
+| secure-boot | `SecureBoot-*` efivar | WARN if disabled |
+| tpm | `/dev/tpmrm0`, `/dev/tpm0` | WARN if absent |
+| failed-units | `systemctl --failed` | FAIL if any |
+| sshd, firewalld | `systemctl is-active` | WARN if not active |
+| root-disk | `df -P /` | WARN ≥85%, FAIL ≥95% |
+| dns | `/etc/resolv.conf` | WARN if no nameserver |
+| default-route | `/proc/net/route` | WARN if no IPv4 default |
+| time-sync | `timedatectl` | WARN if NTP unsynchronized |
+| var-disk | `df -P /var` | WARN ≥85% full, FAIL ≥95% full |
+| memory-available | `MemAvailable` / `MemTotal` in `/proc/meminfo` | WARN <10% available, FAIL <5% available |
+| swap-usage | `SwapTotal` and `SwapFree` in `/proc/meminfo` | WARN >50% used, PASS if no swap is configured |
+| load-per-cpu | 1-minute load in `/proc/loadavg` divided by Rust's `available_parallelism()` | WARN >1.5×, FAIL >3× |
+| pending-reboot | `/run/reboot-required` and existing `bootc status` output when bootc is installed | WARN if the marker exists or a bootc deployment is staged |
+
+These five checks report WARN with a reason if required data is unavailable.
+On hosts without bootc, the pending reboot check uses the marker alone.
+
+Doctor prints a one-line remediation hint under every non-PASS check
+and `--json` carries it as a per-check `hint` (string, or null for
+PASS). Hints are static advice text; oxctl never runs them. UNKNOWN
+checks never affect the exit code, even with `--strict`. Unknown
+`doctor` arguments exit 2 with a usage line. `doctor --json` has a
+top-level `schema_version` (currently 2; 1 was the unversioned
+shape). Adding fields does not bump it; removing, renaming or
+retyping a field does.
+
+`--json` on `status`/`doctor` emits one JSON object (hand-rolled
+escaping; no serde dependency) for Cockpit/agent consumption later.
+Doctor JSON keeps `fails`/`warns`/`checks` and adds `passes`,
+`unknowns`, and a `facts` object: `os_id` (os-release `ID`),
+`selinux_mode` (`enforcing`/`permissive`/`disabled`),
+`failed_units` (count from `systemctl --failed`), `bootc_present`,
+and `root_disk_free_bytes`/`root_disk_total_bytes`/
+`root_disk_used_percent` for `/` (from `df -P -k /`). Facts are
+read-only, need no sudo, and degrade to `null` when a probe is
+unavailable instead of failing the command.
+
+### Argument validation
+
+Every subcommand rejects unknown or repeated arguments with a usage
+line and exit code 2: `status`/`metrics`/`disk`/`net`/`user` accept only
+`--json`; `update`/`rollback` only `--apply`; `update-check` and
+`rollback-list` take none (so `--json` there is an error, not silently
+text). `service` takes exactly one unit and `log` at most one; a unit
+starting with `-` is rejected. These positional arguments are
+intentional.
+
+### JSON stability
+
+Every `--json` output is a single top-level object (never an array;
+lists such as `devices`, `interfaces`, `users` are nested under a key)
+whose first key is an integer `schema_version`. A first-versioned
+output starts at 1.
+
+| Command | `schema_version` | Why |
+|---|---|---|
+| `status` | 1 | first versioned shape |
+| `metrics` | 1 | first versioned shape |
+| `disk` | 1 | first versioned shape |
+| `net` | 1 | first versioned shape |
+| `user` | 1 | first versioned shape |
+| `doctor` | 2 | shape changed after an unversioned v1 |
+
+Policy: the version of one command bumps when a field is removed,
+renamed, retyped (including non-null becoming nullable) or changes
+meaning. Adding a field does not bump it, so consumers must ignore
+unknown keys. Key order is not guaranteed except that `schema_version`
+is emitted first. Versions are per command and independent. Before this
+change `status`, `metrics`, `disk`, `net` and `user` emitted the same
+fields without a version; consumers can treat a missing
+`schema_version` as that unversioned shape. Tests parse every output
+with a small test-only JSON parser and check version and top-level keys.
+
+### metrics
+
+`oxctl metrics --json` emits one JSON object using the same metric names
+and units as the default text output.
+
+| Key | Value |
+|---|---|
+| `oxidation_uptime_seconds` | Uptime in whole seconds |
+| `oxidation_load1` | One-minute load average |
+| `oxidation_memory_total_bytes` | Total memory in bytes |
+| `oxidation_memory_available_bytes` | Available memory in bytes |
+
+Every key has a numeric value or `null` when the metric is unavailable.
+The CPU line from `/proc/stat` appears as a comment in the text output.
+
+### disk, net, and user
+
+Each command defaults to text and emits one JSON object with `--json`.
+Extra arguments produce a usage error with exit code 2.
+
+- `disk` lists block devices from `/sys/block` in `devices`, excluding names
+  that start with `loop`, `ram`, or `zram`. Each entry has `path` and a numeric
+  `size_gib` rounded to one decimal place. An unreadable or invalid size
+  appears as zero. `df` contains the text from a successful
+  `df -hP / /var /boot` probe, or `null` if the probe is unavailable or fails.
+- `net` lists `interfaces` from `/sys/class/net` with `name`, `state`, and
+  `mac` strings. Missing state or address values appear as empty strings.
+  `has_default_route` is `true` when `/proc/net/route` lists an IPv4 default
+  route and `false` otherwise.
+- `user` lists `users` from `/etc/passwd` with `name`, numeric `uid`, `home`,
+  and `shell`. It includes UID 0 and UIDs 1000 through 59999.
+
+### tui dashboard
+
+`oxctl tui` draws four panels from the same probes as `status` and
+`doctor`: **status** (host/OS/kernel/uptime/memory/immutable /usr),
+**services** (failed units first, running-service count, sshd /
+firewalld / NetworkManager / cockpit.socket state), **update**
+(booted/staged/rollback images from `bootc status`, or a plain
+"bootc not found" on a dev host), and **health** (doctor summary with
+FAIL/WARN lines before passes, so truncation never hides a problem).
+Keys: `q` (or Esc/Ctrl-C) quits, `r` refreshes the snapshot and
+re-reads the terminal size after a resize. Wide terminals (>=96
+columns) get a 2x2 grid, narrow ones stack the panels.
+
+It is std-only like the rest of oxctl: no ratatui/crossterm/libc.
+Raw mode goes through the platform `stty` (`stty -g` is saved and
+restored verbatim on exit, including on unwind), drawing is ANSI
+alternate-screen with the flat turquoise brand accent (`NO_COLOR`
+disables colour). Probe output is stripped of control characters
+before rendering, so a hostile unit name cannot inject escape
+sequences. The dashboard never mutates anything and never runs the
+network update check itself; the update panel points at
+`oxctl update-check` / `sudo oxctl update --apply`.
+
+`oxctl tui --once` prints one plain frame and exits. The same
+fallback happens automatically when stdin/stdout is not a terminal,
+`TERM=dumb`, or `stty` is unavailable, so the dashboard stays
+scriptable. Rendering is a pure function of (snapshot, width,
+height) with unit tests for layout invariants at wide/narrow sizes,
+truncation, sanitising, and keys.
+
+## oxpkg (crates/oxpkg)
+
+Oxidation is image-mode: packages belong in the signed OS image, not
+layered onto a read-only `/usr`. oxpkg therefore wraps rpm/dnf
+read-only and refuses mutation on immutable hosts. It does not
+reimplement dnf's solver (docs/decisions.md: RPM-native, oxpkg wraps).
+
+```
+oxpkg status                    host tools, booted/staged/rollback images
+oxpkg update [--dry-run|--apply] [--reboot] [--force]
+oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
+oxpkg reboot-window [--config PATH] [--dry-run|--apply]
+oxpkg search <term> [--refresh] dnf search
+oxpkg info <pkg> [--refresh]    rpm -qi if installed, else dnf info
+oxpkg history <pkg> [--json]    install time/size of each installed version,
+                                newest first (rpm -q --queryformat, read-only).
+                                Not installed: exit 1; rpm missing or bad
+                                name: exit 2. Unavailable tags show unknown
+                                (null in --json)
+oxpkg list [pattern]            installed packages (rpm -qa), sorted
+oxpkg query <pkg>               installed? which version (rpm -q)
+oxpkg provides|requires <pkg>   rpm --provides/--requires, dnf repoquery
+                                fallback for uninstalled packages
+oxpkg verify [pkg]              rpm -V <pkg> (silence = clean), or
+                                rpm --verifydb with no argument
+oxpkg install|remove|upgrade <pkg>...
+```
+
+Read-only means read-only: dnf runs with `--cacheonly` so metadata is
+never refreshed or written unless `--refresh` is passed explicitly
+(a hint is printed when the cache-only path comes up empty). Package
+names are validated (no leading `-`, no shell metacharacters) before
+anything is executed, and commands are exec'd directly, never via a
+shell.
+
+### Image update and rollback
+
+`oxpkg update` previews `bootc upgrade`, and `oxpkg rollback` previews
+`bootc rollback`. `--dry-run` selects the same preview explicitly. The
+preview prints the command and reads local deployment status. Pass
+`--apply` as root on a bootc host to change the queued deployment.
+
+If a staged image is pending reboot, reboot first or use `--force` to
+supersede it. Rollback always requires an existing rollback deployment.
+`oxpkg status` shows the detected images and whether a staged image is
+pending reboot when bootc status is available.
+
+Apply checks for a booted image and failed systemd units before and
+after the bootc command. It skips the failed-unit check when `systemctl`
+is absent. If verification fails after an update and oxpkg confirms a
+new staged image, it attempts a compensating `bootc rollback` and reports
+the outcome. Bootc rollback discards the staged update and queues the
+fallback deployment. [bootc rollback manual](https://bootc.dev/bootc/man/bootc-rollback.8.html)
+If an explicit rollback still leaves an upgrade staged, oxpkg reports
+verification failure, retains the transaction marker, and withholds any
+requested reboot.
+
+Reboot is manual by default. `--apply --reboot` requests a reboot only
+after the operation and its health checks succeed. `--dry-run --reboot`
+previews that request. Test hooks `OXPKG_BOOTC_BIN` and
+`OXPKG_SYSTEMCTL_BIN` select alternate executable paths for
+unprivileged preview/status only; a root process ignores them and
+resolves `bootc`/`systemctl` from `PATH`, so an inherited environment
+cannot select the binary a privileged apply/reboot executes.
+
+### Staged-reboot window (opt-in auto-reboot)
+
+A staged deployment boots on the next reboot, whenever that happens.
+`oxpkg reboot-window` evaluates whether *now* is an acceptable moment
+to reboot into it, using the shared policy in `crates/oxidation-update`.
+Preview is the default; it prints one decision: `disabled`, `defer`
+(with the reason and when the window next opens), `no staged
+deployment`, `unhealthy`, or `would reboot now`.
+
+**Auto-reboot is off by default and takes two explicit opt-ins:**
+`auto_reboot=true` in `/etc/oxidation/update.conf` (shipped with
+`auto_reboot=false`; a missing file means the same) and enabling
+`oxidation-reboot-window.timer` (shipped disabled in the preset; it
+runs `oxpkg reboot-window --apply` as root every 15 minutes). Even
+then a reboot happens only when all of these hold, and every probe
+failure defers instead of rebooting:
+
+- a deployment is actually staged (`bootc status`),
+- local time is inside the window (`window_start`/`window_end`,
+  default 02:00-04:00; may wrap midnight, e.g. 23:00-01:00, and
+  `window_days` are the weekdays the window *starts* on),
+- no operator deferral is active (`defer_until_file` holding a
+  unix-seconds timestamp; deferrals beyond `max_defer_hours`,
+  default 168, are ignored as typos),
+- the health gate passes (`require_healthy=true` by default: no
+  failed systemd units; absent `systemctl` fails closed).
+
+Config parsing is strict: unknown or duplicate keys and bad values are errors, so a
+typo fails closed. Local time comes from `date` (std has no timezone
+API), so the window follows `/etc/localtime` including DST.
+
+`oxidation-agent` evaluates the same policy and reports it — the
+`staged_reboot` field in `/healthz`, the
+`oxidation_staged_reboot_decision` metric,
+`oxidation-agent --reboot-check`, and a journal line when the decision
+changes (`OX_AGENT_REBOOT_CHECK_SECS`, default 60, 0 disables) — but
+never reboots: its unit is `DynamicUser` + `NoNewPrivileges`, and
+actuation stays with the root timer/`oxpkg --apply` path above.
+
+### install/remove/upgrade refusal
+
+A host is immutable if it is OSTree-booted (`/run/ostree-booted`) or
+`/usr` is mounted read-only. There, mutation is refused (exit 1) with
+the supported paths spelled out:
+
+1. **Add it to the image** — `RUN dnf install -y <pkg> && dnf clean all`
+   in the Containerfile, rebuild + push, then
+   `oxctl update-check && sudo oxctl update --apply` (`bootc upgrade`).
+   Rollback stays `sudo oxctl rollback --apply`.
+2. **User-space app** — `flatpak install <app>` where available.
+3. **Dev/mutable sandbox** — toolbox/distrobox/`podman run`, none of
+   which touch the host `/usr`.
+
+If `rpm-ostree` is present the refusal notes that layering exists but
+is deliberately not wrapped (it complicates upgrades/rollback).
+
+On a mutable dev host oxpkg still refuses by default; passing
+`--allow-mutable-host` delegates to `dnf install|remove|upgrade`
+(dnf itself enforces root). That flag exists for development only and
+must never be needed on an Oxidation host.
+
+## Shell completions
+
+`oxctl completions <fish|bash|zsh>` prints a completion script for all
+subcommands and flags to stdout, generated from the same command table as
+the usage text. Redirect it to your shell's completion directory; oxctl
+itself writes no files.

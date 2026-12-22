@@ -1,0 +1,126 @@
+<p align="center"><img src="brand/logo.svg" alt="Oxidation OS logo: a ring of rust hexagons with one turquoise hexagon on charcoal" width="160"></p>
+
+# Oxidation OS
+
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2E8B7A?style=flat)](LICENSE)
+
+A Rust-first layer on an AlmaLinux 10 bootc base: an image-mode,
+RHEL-compatible server Linux in staging.
+
+**Status: staging / pre-alpha. Not for production.** The bootc container
+image builds and passes `bootc container lint`. On 2026-12-22 it installed
+and booted in QEMU from a rootless proof ISO, a local test artifact. The
+bootc-image-builder (BIB) qcow2 and ISO are still not boot-tested
+(see [docs/beta-readiness.md](docs/beta-readiness.md)).
+The Oxidation tools are small and mostly read-only today. This README says
+what exists, not what is planned as if it shipped.
+
+## What Oxidation is
+
+- A bootc/OSTree OCI image built `FROM` AlmaLinux 10 bootc, pinned by digest
+  ([docs/base-image.md](docs/base-image.md)). Updates are new images, applied
+  atomically, with rollback to the previous deployment.
+- Immutable `/usr`, three-way-merged `/etc`, persistent `/var`.
+- Upstream Linux kernel, glibc, systemd (PID 1), SELinux in enforcing mode,
+  firewalld, NetworkManager, Cockpit, cloud-init, and podman from the
+  EL10-family base.
+- Rust userspace tooling written for Oxidation: `oxctl` (read-only probes
+  plus `--json`; `update`/`rollback` mutate only with `--apply`, untested
+  on a booted host), read-only `oxpkg`, `oxidation-agent` (`/healthz`,
+  `/metrics` on localhost), a dry-run-only `oxidation-installer`, and a
+  `oxidation-web` status UI (read-only by default; opt-in
+  authenticated mutations for allowlisted units).
+
+## What Oxidation is not
+
+- **Not a new kernel, and the kernel is not rewritten in Rust.** It is the
+  upstream Linux kernel from the AlmaLinux base. "Rust-first" describes the
+  Oxidation layer on top, not the whole system.
+- Not a RHEL rebuild and not RHEL-certified. It aims for RHEL compatibility
+  by building on an EL10-family base; that is not a certification claim.
+- Not a desktop distribution. Server / VPS use is the target.
+- Not a replacement package solver. `oxpkg` is RPM-native: an
+  RPM-compatible wrapper around the image model, not a new package format
+  (decided 2026-12-21, see [docs/decisions.md](docs/decisions.md)).
+
+## Current state (2026-12-22)
+
+| Piece | State |
+|---|---|
+| bootc image (`scripts/build-image.sh`) | Builds, about 1.9 GB, `bootc container lint` clean in CI; **not published** to GHCR or Docker Hub, no signed release |
+| BIB qcow2 / ISO disk images | Dry-runs work; real builds need rootful Podman (sudo or CI), not yet boot-tested |
+| Rootless proof install (not BIB) | 2026-12-22, QEMU: proof ISO installed unattended in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing. A second run installed to a qcow2 in 135s, which also booted standalone. Test artifacts only; upgrade/rollback unproven ([evidence](docs/beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)) |
+| VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |
+| systemd / Rust init | systemd is PID 1; `oxidation-init` is a supervisor prototype (process groups, opt-in setsid sessions, socket activation, orphan reaping) |
+| Installer | Dry-run only; GUI/TUI/answer-file front ends, live-session GUI prototype gated on `oxidation.live=1` does not run from an ISO (Anaconda's `install.img` lacks it); destructive install unimplemented |
+| First boot | Wizard stages files under a root directory (hostname, timezone, locale, keymap, firewall plan); `--status [--json]` is read-only; never executes commands or creates users |
+| Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default (status, services, logs, deployments, storage, network panels), opt-in authenticated mutations for allowlisted units |
+| ARM64 | Native CI builds; no ARM64 release image published |
+| Secure Boot | Disposable-key signed UKI test only; no production keys, nothing production-signed |
+| Telemetry | Opt-in design only; disabled, no endpoint, nothing collected |
+
+Detail: [docs/phase2-build-report.md](docs/phase2-build-report.md) and
+[docs/roadmap.md](docs/roadmap.md). Roadmap items are goals, not promises,
+and carry no dates.
+
+## Build
+
+```sh
+cargo build --workspace && cargo test --workspace   # Rust crates
+scripts/build-image.sh                              # bootc OCI image
+# One-command qcow2 build + boot proof (prompts for sudo; use alternate
+# ports if the virt-manager VM holds 2222/9090):
+OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh
+```
+
+See [docs/build.md](docs/build.md) and
+[docs/getting-started.md](docs/getting-started.md).
+
+## Docs
+
+- [Getting started](docs/getting-started.md) — build, and what to expect
+- [v0.1 release notes (draft)](docs/release-notes-v0.1.md) — real features and blockers
+- [FAQ](docs/faq.md) — the honest answers, including the kernel question
+- [Architecture](docs/architecture.md) · [Base image](docs/base-image.md) ·
+  [Build](docs/build.md) · [Image size](docs/image-size.md) ·
+  [Roadmap](docs/roadmap.md) ·
+  [Decisions](docs/decisions.md)
+- [Brand kit](brand/BRAND.md) · [Brand exports](brand/README.md) ·
+  [Static site source](docs/site/index.html)
+- [Installer](docs/installer.md) · [Live installer GUI](docs/installer-live.md) ·
+  [First boot](docs/first-boot.md) · [Init parity](docs/init-parity.md)
+- [Roadmap issues](docs/roadmap-issues.md) — prioritised, issue-ready work
+  with acceptance criteria
+- [Beta readiness](docs/beta-readiness.md) — production-phase checklist
+  and current blockers · [Beta runbook](docs/beta-runbook.md) ·
+  [Reproducibility](docs/reproducibility.md) ·
+  [Support](SUPPORT.md) — where questions go
+- [Teaser copy](docs/marketing/teaser-copy.md) ·
+  [Asset checklist](docs/marketing/asset-checklist.md) ·
+  [Launch gates](docs/marketing/launch-gates.md) — advertising prep,
+  honest claims only, no launch until the gates pass
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, worktree and signed-commit
+conventions, model-offload attribution, tests, brand rules, and the
+honest-claims rule. Participation follows the
+[Code of Conduct](CODE_OF_CONDUCT.md); security reports go through
+[SECURITY.md](SECURITY.md).
+
+## Brand
+
+Flat two-tone only, no gradients: Rust `#C75124` hexagon ring, one
+Turquoise `#2E8B7A` segment, on Charcoal `#0E1514`, text in Bone `#F4E9DC`.
+Exports (favicons, wallpaper, Plymouth theme) live in `brand/` and are
+regenerated by `brand/generate-exports.py`.
+
+## License
+
+Oxidation OS is licensed under the Apache License, Version 2.0
+(Apache-2.0). See [LICENSE](LICENSE) for the full text. The Rust crates
+declare `license = "Apache-2.0"` in the workspace `Cargo.toml` and inherit
+it per crate. Upstream components in the base image (kernel, glibc,
+systemd, and other EL10-family packages) remain under their own licenses;
+the Apache-2.0 grant covers the Oxidation layer and this repository, not
+those upstream works.
