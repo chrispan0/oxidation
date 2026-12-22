@@ -22,7 +22,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --allow-stale) ALLOW_STALE=1 ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; s/^# \{0,1\}//; p; }' "$0"; exit 0 ;;
     -*) echo "ERROR: unknown argument: $arg" >&2; exit 2 ;;
     *) IMAGE="$arg" ;;
   esac

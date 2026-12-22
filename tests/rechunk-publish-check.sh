@@ -105,4 +105,26 @@ case "$out" in *"integration state: WIRED-APPLY"*)
   echo "ok   gated continuation --apply is WIRED-APPLY" ;;
   *) fail "gated continuation --apply not WIRED-APPLY: $out" ;; esac
 
+# Gate mutations: run the checker against a temp copy of the gate with
+# the fork/PR forced-dry rule altered. Real tree is never touched.
+for pair in "fork:forced dry: not chrispan0/oxidation" "PR:forced dry: pull request event"; do
+  name="${pair%%:*}" needle="${pair#*:}"
+  cp scripts/publish-gate-check.sh "$tmp/gate.sh"
+  NEEDLE="$needle" GATE="$tmp/gate.sh" python3 -c '
+import os, pathlib
+p = pathlib.Path(os.environ["GATE"]); s = p.read_text()
+assert os.environ["NEEDLE"] in s
+p.write_text(s.replace(os.environ["NEEDLE"], "publish allowed"))'
+  if scripts/rechunk-publish-check.sh --gate "$tmp/gate.sh" >"$tmp/out" 2>&1; then
+    fail "$name forced-dry rule removed from gate: still passed"
+  fi
+  grep -q '^FAIL .*forced dry (gate)' "$tmp/out" \
+    || fail "$name mutation failed without the matching FAIL line: $(cat "$tmp/out")"
+  echo "ok   $name forced-dry rule removal fails"
+done
+cp scripts/publish-gate-check.sh "$tmp/gate.sh"
+scripts/rechunk-publish-check.sh --gate "$tmp/gate.sh" >"$tmp/out" 2>&1 \
+  || fail "unmutated gate copy failed: $(cat "$tmp/out")"
+echo "ok   unmutated gate copy passes"
+
 echo "rechunk-publish-check: all checks passed"

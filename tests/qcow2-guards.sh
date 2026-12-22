@@ -103,6 +103,20 @@ OX_QCOW2_SSH_PUBKEY_FILE="$tmp/malformed.pub" check "malformed key blob refused"
 printf '%s %s\0\n' "$key_type" "$key_blob" > "$tmp/nul.pub"
 OX_QCOW2_SSH_PUBKEY_FILE="$tmp/nul.pub" check "NUL byte refused" 2 build-qcow2.sh --dry-run
 
+# --help: usage printed, no code leaked, exit 0, nothing written.
+cp scripts/build-iso.sh "$tmp/tree/scripts/"
+for s in build-qcow2.sh build-qcow2-arm64.sh build-iso.sh; do
+  before=$(cd "$tmp/tree" && find . | sort)
+  rc=0; PATH="$tmp/bin:$PATH" "$tmp/tree/scripts/$s" --help >"$tmp/out" 2>&1 || rc=$?
+  after=$(cd "$tmp/tree" && find . | sort)
+  if [ "$rc" -eq 0 ] && grep -qi 'usage' "$tmp/out" &&
+     ! grep -qF 'set -euo pipefail' "$tmp/out" && [ "$before" = "$after" ]; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL $s --help: rc=$rc"; sed 's/^/  /' "$tmp/out"; fail=$((fail + 1))
+  fi
+done
+
 if [ -e "$tmp/tree/output" ] || [ -e "$tmp/tree/output-arm64" ]; then
   echo "FAIL dry run wrote output directories"; fail=$((fail + 1))
 else
