@@ -93,4 +93,5 @@ jobs:
           tests/rootless-iso-check.sh
           tests/host-readiness-check.sh
           tests/bootc-policy-check.sh
+          tests/upgrade-rollback-check.sh
           scripts/docs-check.sh
