@@ -233,6 +233,9 @@ is absent. If verification fails after an update and oxpkg confirms a
 new staged image, it attempts a compensating `bootc rollback` and reports
 the outcome. Bootc rollback discards the staged update and queues the
 fallback deployment. [bootc rollback manual](https://bootc.dev/bootc/man/bootc-rollback.8.html)
+If an explicit rollback still leaves an upgrade staged, oxpkg reports
+verification failure, retains the transaction marker, and withholds any
+requested reboot.
 
 Reboot is manual by default. `--apply --reboot` requests a reboot only
 after the operation and its health checks succeed. `--dry-run --reboot`

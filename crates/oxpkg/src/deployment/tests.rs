@@ -25,6 +25,7 @@ pub(crate) const BOOTED: &str = concat!(
     " (amd64)\n"
 );
 pub(crate) const ROLLBACK: &str = "  Rollback image: example/os:previous\n";
+const QUEUED_ROLLBACK: &str = "  Rollback image (queued): example/os:previous\n";
 pub(crate) const STAGED: &str = concat!(
     "  Staged image: example/os:latest\n        Digest: ",
     digest!(new),
@@ -84,7 +85,7 @@ impl FakeHost {
       printf '<html>not bootc output</html>\n'
       exit 0
     fi
-    if [ -e rolled-back ] && [ ! -e rollback-leaves-staged ]; then /bin/cat before
+    if [ -e rolled-back ] && [ ! -e rollback-leaves-staged ]; then /bin/cat after-rollback
     elif [ -e mutated ]; then /bin/cat after; else /bin/cat before; fi
     ;;
   upgrade)
@@ -113,6 +114,7 @@ esac
             "systemctl",
             r#"case "$1" in
   --failed)
+    if [ -e crash-before-commit ] && [ -e mutated ]; then kill -KILL "$PPID"; exit 1; fi
     if [ -e systemctl-hangs ] && [ -e mutated ]; then exec sleep 30; fi
     if [ -e preflight-fails ] || { [ -e post-fails ] && [ -e mutated ]; }; then
       printf 'example.service loaded failed failed\n'
@@ -125,6 +127,7 @@ esac
 esac
 "#,
         );
+        host.write("after-rollback", before);
         host
     }
 
@@ -162,11 +165,21 @@ esac
         root: bool,
         systemctl: bool,
     ) -> (String, u8) {
+        Self::run_in(&self.dir, self.limits, action, flags, root, systemctl)
+    }
+
+    fn run_in(
+        dir: &Path,
+        limits: Limits,
+        action: Action,
+        flags: &[&str],
+        root: bool,
+        systemctl: bool,
+    ) -> (String, u8) {
         let options =
             Options::parse(&flags.iter().map(ToString::to_string).collect::<Vec<_>>()).unwrap();
-        let systemctl = systemctl.then(|| self.dir.join("systemctl"));
-        let bootc = self.dir.join("bootc");
-        let state_dir = self.state_dir();
+        let systemctl = systemctl.then(|| dir.join("systemctl"));
+        let bootc = dir.join("bootc");
         execute(
             action,
             options,
@@ -174,9 +187,9 @@ esac
                 bootc: Some(&bootc),
                 systemctl: systemctl.as_deref(),
                 is_root: root,
-                lock_path: &self.dir.join("lock"),
-                state_dir: &state_dir,
-                limits: self.limits,
+                lock_path: &dir.join("lock"),
+                state_dir: &dir.join("state"),
+                limits,
             },
         )
     }
@@ -449,6 +462,132 @@ fn quarantined(host: &FakeHost) -> String {
 fn seed_state(host: &FakeHost, file: &str, body: &str) {
     state::ensure_dir(&host.state_dir()).unwrap();
     fs::write(host.state_dir().join(file), body).unwrap();
+}
+
+#[test]
+fn upgrade_then_rollback_before_reboot() {
+    let host = FakeHost::new(
+        &format!("{BOOTED}{ROLLBACK}"),
+        &format!("{UPGRADED}{ROLLBACK}"),
+    );
+    host.write("after-rollback", &format!("{BOOTED}{QUEUED_ROLLBACK}"));
+
+    let (out, code) = host.run(Action::Update, &["--apply"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(marker(&host), None);
+    let bootc = host.dir.join("bootc");
+    let staged = read_status(&bootc, host.limits).unwrap();
+    assert_eq!(staged.staged_digest.as_deref(), Some(NEW_DIGEST));
+
+    let (out, code) = host.run(Action::Rollback, &["--apply", "--force"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Reboot required"), "{out}");
+    let status = run_command(
+        &bootc,
+        &["status", "--format=humanreadable"],
+        host.limits.query,
+    )
+    .unwrap();
+    assert_eq!(status, format!("{BOOTED}{QUEUED_ROLLBACK}").trim());
+    assert_eq!(marker(&host), None);
+    assert_eq!(quarantined(&host), "");
+    assert!(!RebootLedger::new(&host.state_dir()).path().exists());
+    host.commands(&[
+        STATUS,
+        HEALTH,
+        "bootc upgrade",
+        STATUS,
+        HEALTH,
+        STATUS,
+        STATUS,
+        HEALTH,
+        "bootc rollback",
+        STATUS,
+        HEALTH,
+        STATUS,
+    ]);
+}
+
+#[test]
+fn explicit_rollback_that_leaves_an_upgrade_staged_withholds_reboot() {
+    let staged = format!("{UPGRADED}{ROLLBACK}");
+    let host = FakeHost::new(&staged, &staged);
+    host.write("rollback-leaves-staged", "");
+    let (out, code) = host.run(Action::Rollback, &["--apply", "--force", "--reboot"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("still staged after rollback"), "{out}");
+    assert!(marker(&host).is_some());
+    assert!(!RebootLedger::new(&host.state_dir()).path().exists());
+    host.commands(&[STATUS, HEALTH, "bootc rollback", STATUS, HEALTH]);
+}
+
+#[test]
+fn crash_after_staging_preserves_ledger_through_rollback_recovery() {
+    use std::os::unix::process::ExitStatusExt;
+
+    const CHILD_DIR: &str = "OXPKG_TEST_CRASH_CHILD_DIR";
+    if let Some(dir) = std::env::var_os(CHILD_DIR) {
+        let result = FakeHost::run_in(
+            Path::new(&dir),
+            Limits::DEFAULT,
+            Action::Update,
+            &["--apply", "--reboot"],
+            true,
+            true,
+        );
+        panic!("update survived the simulated crash: {result:?}");
+    }
+
+    let host = FakeHost::new(
+        &format!("{BOOTED}{ROLLBACK}"),
+        &format!("{UPGRADED}{ROLLBACK}"),
+    );
+    let original_ledger = "1700000000\n1700000300\n";
+    seed_state(&host, "reboot-ledger", original_ledger);
+    let ledger = RebootLedger::new(&host.state_dir());
+    host.write("after-rollback", &format!("{BOOTED}{QUEUED_ROLLBACK}"));
+    host.write("crash-before-commit", "");
+    // The fake post-stage health probe kills only the child transaction process.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "deployment::tests::crash_after_staging_preserves_ledger_through_rollback_recovery",
+        ])
+        .env(CHILD_DIR, &host.dir)
+        .output()
+        .unwrap();
+    assert_eq!(child.status.signal(), Some(9), "{child:?}");
+    fs::remove_file(host.dir.join("crash-before-commit")).unwrap();
+    host.commands(&[STATUS, HEALTH, "bootc upgrade", STATUS, HEALTH]);
+    let txn = Txn::load(&host.state_dir()).unwrap().unwrap();
+    assert_eq!(txn.action, "update");
+    assert_eq!(txn.phase, "verifying");
+    assert_eq!(fs::read_to_string(ledger.path()).unwrap(), original_ledger);
+    let bootc = host.dir.join("bootc");
+    let staged = read_status(&bootc, host.limits).unwrap();
+    assert_eq!(staged.staged_digest.as_deref(), Some(NEW_DIGEST));
+
+    let (out, code) = host.run(Action::Rollback, &["--apply", "--force"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("--force: overriding interrupted update"),
+        "{out}"
+    );
+    assert_eq!(marker(&host), None);
+    assert_eq!(fs::read_to_string(ledger.path()).unwrap(), original_ledger);
+    host.commands(&[
+        STATUS,
+        HEALTH,
+        "bootc upgrade",
+        STATUS,
+        HEALTH,
+        STATUS,
+        STATUS,
+        HEALTH,
+        "bootc rollback",
+        STATUS,
+        HEALTH,
+    ]);
 }
 
 #[test]
