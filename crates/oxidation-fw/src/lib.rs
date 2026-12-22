@@ -14,7 +14,7 @@ Usage:
   oxidation-fw list [--zone <zone>] [--permanent]
   oxidation-fw export [--zone <zone>] [--permanent]
   oxidation-fw check [--zone <zone>]
-  oxidation-fw add-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]
+  oxidation-fw add-port <port>/<proto> [--zone <zone>] [--permanent] [--allow-wide-range] [--apply]
   oxidation-fw remove-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]
   oxidation-fw add-service <service> [--zone <zone>] [--permanent] [--apply]
   oxidation-fw remove-service <service> [--zone <zone>] [--permanent] [--apply]
@@ -22,6 +22,8 @@ Usage:
   oxidation-fw --version
 
 Port ranges use <low>-<high>/<proto>. Protocols: tcp, udp, sctp, dccp.
+add-port refuses ranges wider than 1024 ports unless --allow-wide-range is given,
+and always refuses a range covering all ports (1-65535).
 Mutations are dry-run by default. Pass --apply to make a change.
 Permanent changes require a manual firewall-cmd --reload.
 ";
@@ -47,6 +49,7 @@ pub struct Action {
     zone: Option<String>,
     permanent: bool,
     apply: bool,
+    allow_wide: bool,
 }
 
 pub struct RunOutput {
@@ -135,6 +138,21 @@ fn normalize_port(spec: &str) -> Option<String> {
     }
 }
 
+/// Widest add-port range accepted without --allow-wide-range.
+const MAX_PLAIN_RANGE: u32 = 1024;
+
+/// Number of ports in a normalized `<low>[-<high>]/<proto>` spec.
+fn port_width(spec: &str) -> u32 {
+    let ports = spec.split_once('/').map_or(spec, |(ports, _)| ports);
+    ports.split_once('-').map_or(1, |(low, high)| {
+        let (low, high) = (low.parse::<u32>(), high.parse::<u32>());
+        match (low, high) {
+            (Ok(low), Ok(high)) => high.saturating_sub(low).saturating_add(1),
+            _ => u32::MAX,
+        }
+    })
+}
+
 fn validate_port(spec: &str) -> Result<String, String> {
     normalize_port(spec).ok_or_else(|| {
         format!(
@@ -190,6 +208,7 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
         zone: None,
         permanent: false,
         apply: false,
+        allow_wide: false,
     };
     while let Some(arg) = args.next() {
         let (flag, value) = arg
@@ -226,6 +245,12 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
                 }
                 action.permanent = true;
             }
+            "--allow-wide-range" if value.is_none() && command == "add-port" => {
+                if action.allow_wide {
+                    return Err("--allow-wide-range may only be specified once".to_owned());
+                }
+                action.allow_wide = true;
+            }
             "--apply"
                 if value.is_none() && matches!(action.operation, Operation::Change { .. }) =>
             {
@@ -240,6 +265,21 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
                     arg.escape_default()
                 ))
             }
+        }
+    }
+    if let Operation::Change {
+        option: "--add-port",
+        value,
+    } = &action.operation
+    {
+        let width = port_width(value);
+        if width >= 65535 {
+            return Err(format!("refusing to open every port with add-port {value}"));
+        }
+        if width > MAX_PLAIN_RANGE && !action.allow_wide {
+            return Err(format!(
+                "add-port {value} opens {width} ports (limit {MAX_PLAIN_RANGE}); pass --allow-wide-range to confirm"
+            ));
         }
     }
     Ok(action)

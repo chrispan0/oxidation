@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use oxidation_backup::{
     apply_prune, apply_restore, apply_snapshot, default_destination, diff_snapshots, plan_prune,
-    plan_restore, plan_snapshot, scan_snapshots, verify_snapshot, Error, RestoreAction, Totals,
-    DEFAULT_DEST_PARENT, DEFAULT_SOURCES,
+    plan_restore_pinned, plan_snapshot, scan_snapshots, verify_snapshot_pinned, Error,
+    RestoreAction, Totals, DEFAULT_DEST_PARENT, DEFAULT_SOURCES,
 };
 
 const GENERAL: &str =
@@ -13,9 +13,9 @@ const GENERAL: &str =
 const LIST_SNAPSHOTS: &str = "Usage: oxidation-backup list --dest DIR [--json]\nLists snapshot-<unix_secs> directories containing a manifest, oldest first.";
 const PRUNE: &str = "Usage: oxidation-backup prune --dest DIR --keep N [--apply]\nN must be at least 1. Defaults to a dry-run; --apply deletes the oldest snapshots beyond N.";
 const SNAPSHOT: &str = "Usage: oxidation-backup snapshot [--source PATH]... [--dest DIR] [--apply]\nDefaults to a dry-run of /etc and /var/lib.";
-const VERIFY: &str = "Usage: oxidation-backup verify --snapshot DIR [--json]";
+const VERIFY: &str = "Usage: oxidation-backup verify --snapshot DIR [--expect-manifest-sha256 HEX] [--json]\nThe manifest is unauthenticated; pass the digest printed by snapshot --apply to detect a rewritten manifest.";
 const DIFF: &str = "Usage: oxidation-backup diff --from SNAPSHOT --to SNAPSHOT";
-const RESTORE: &str = "Usage: oxidation-backup restore --snapshot DIR [--target-root DIR] [--force]\n       oxidation-backup restore --snapshot DIR --target-root DIR --apply [--force]\nDefaults to a dry-run under /.";
+const RESTORE: &str = "Usage: oxidation-backup restore --snapshot DIR [--target-root DIR] [--expect-manifest-sha256 HEX] [--force]\n       oxidation-backup restore --snapshot DIR --target-root DIR --apply [--expect-manifest-sha256 HEX] [--force]\nDefaults to a dry-run under /.";
 const LIST: &str = "Usage: oxidation-backup list-sources";
 
 enum Command {
@@ -29,6 +29,7 @@ enum Command {
     Verify {
         snapshot: PathBuf,
         json: bool,
+        expect: Option<String>,
     },
     Diff {
         from: PathBuf,
@@ -48,6 +49,7 @@ enum Command {
         target: PathBuf,
         apply: bool,
         force: bool,
+        expect: Option<String>,
     },
 }
 
@@ -84,6 +86,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
     let mut json = false;
     let mut force = false;
     let mut keep = None;
+    let mut expect = None;
     let mut help = false;
     while let Some(arg) = args.next() {
         let mut path = |flag| path_arg(flag, &mut args).map_err(|error| (error, usage));
@@ -113,6 +116,14 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
             (Some("restore"), Some("--target-root")) if target.is_none() => {
                 target = Some(path("--target-root")?);
             }
+            (Some("verify" | "restore"), Some("--expect-manifest-sha256")) if expect.is_none() => {
+                expect = Some(
+                    path("--expect-manifest-sha256")?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| ("digest must be hex".to_owned(), usage))?,
+                );
+            }
             (Some("snapshot" | "restore" | "prune"), Some("--apply")) => apply = true,
             (Some("list" | "verify"), Some("--json")) if !json => json = true,
             (Some("restore"), Some("--force")) => force = true,
@@ -138,6 +149,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
         Some("verify") => Ok(Command::Verify {
             snapshot: require_snapshot()?,
             json,
+            expect,
         }),
         Some("diff") => Ok(Command::Diff {
             from: from.ok_or_else(|| ("--from is required".into(), usage))?,
@@ -163,6 +175,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
             target: target.unwrap_or_else(|| PathBuf::from("/")),
             apply,
             force,
+            expect,
         }),
         _ => Err(("expected a subcommand".into(), GENERAL)),
     }
@@ -216,6 +229,7 @@ fn run(command: Command) -> oxidation_backup::Result<ExitCode> {
             let (totals, skipped) = if apply {
                 let report = apply_snapshot(&plan)?;
                 println!("Snapshot applied at {}", plan.dest().display());
+                println!("Manifest SHA-256 {}", report.manifest_sha256);
                 (report.totals, report.skipped)
             } else {
                 println!("Snapshot dry-run for {}", plan.dest().display());
@@ -321,8 +335,12 @@ fn run(command: Command) -> oxidation_backup::Result<ExitCode> {
                 )));
             }
         }
-        Command::Verify { snapshot, json } => {
-            let report = verify_snapshot(&snapshot)?;
+        Command::Verify {
+            snapshot,
+            json,
+            expect,
+        } => {
+            let report = verify_snapshot_pinned(&snapshot, expect.as_deref())?;
             if json {
                 let mismatches: Vec<String> =
                     report.mismatches.iter().map(|m| json_escape(m)).collect();
@@ -358,8 +376,9 @@ fn run(command: Command) -> oxidation_backup::Result<ExitCode> {
             target,
             apply,
             force,
+            expect,
         } => {
-            let plan = plan_restore(snapshot, target)?;
+            let plan = plan_restore_pinned(snapshot, target, expect.as_deref())?;
             if apply {
                 let report = apply_restore(&plan, force)?;
                 println!("Restore applied under {}", plan.target_root().display());
@@ -531,5 +550,56 @@ mod tests {
         ]))
         .is_err());
         assert_eq!(json_escape("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+
+    #[test]
+    fn expect_manifest_digest_only_for_verify_and_restore() {
+        let args = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let hex = "a".repeat(64);
+        assert!(matches!(
+            parse(args(&["verify", "--snapshot", "s", "--expect-manifest-sha256", &hex])),
+            Ok(Command::Verify { expect: Some(e), .. }) if e == hex
+        ));
+        assert!(matches!(
+            parse(args(&[
+                "restore",
+                "--snapshot",
+                "s",
+                "--expect-manifest-sha256",
+                &hex
+            ])),
+            Ok(Command::Restore {
+                expect: Some(_),
+                apply: false,
+                ..
+            })
+        ));
+        assert!(parse(args(&[
+            "diff",
+            "--from",
+            "a",
+            "--to",
+            "b",
+            "--expect-manifest-sha256",
+            &hex
+        ]))
+        .is_err());
+        assert!(parse(args(&[
+            "verify",
+            "--snapshot",
+            "s",
+            "--expect-manifest-sha256",
+            &hex,
+            "--expect-manifest-sha256",
+            &hex
+        ]))
+        .is_err());
+        assert!(parse(args(&[
+            "verify",
+            "--snapshot",
+            "s",
+            "--expect-manifest-sha256"
+        ]))
+        .is_err());
     }
 }

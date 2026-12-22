@@ -280,7 +280,7 @@ fn snapshot_apply_skips_vanished_file() {
     assert_eq!(report.skipped, plan.skipped() + 1);
     assert_eq!(report.totals.files, 1);
     assert!(verify_snapshot(&f.snapshot).unwrap().is_valid());
-    assert!(!read_manifest(&f.snapshot)
+    assert!(!read_manifest(&f.snapshot, None)
         .unwrap()
         .contains_key(relative(&vanished)));
 }
@@ -684,4 +684,129 @@ fn list_and_prune_refuse_system_destinations() {
             "{dest}"
         );
     }
+}
+
+/// Rewrite the payload and its manifest entry together, as an attacker with
+/// write access to the snapshot would.
+fn forge_consistently(f: &Fixture) {
+    fs::write(f.data_file(), "evil\n").unwrap();
+    let manifest = f.snapshot.join(MANIFEST_NAME);
+    let text = fs::read_to_string(&manifest)
+        .unwrap()
+        .replace(&sha(b"oxidation\n"), &sha(b"evil\n"))
+        .replace("\t10\t", "\t5\t");
+    fs::write(manifest, text).unwrap();
+}
+
+#[test]
+fn snapshot_reports_manifest_digest_matching_file() {
+    let f = Fixture::new();
+    let plan = plan_snapshot(&[&f.source], &f.snapshot).unwrap();
+    let report = apply_snapshot(&plan).unwrap();
+    let on_disk = sha(&fs::read(f.snapshot.join(MANIFEST_NAME)).unwrap());
+    assert_eq!(report.manifest_sha256, on_disk);
+    assert_eq!(manifest_digest(&f.snapshot).unwrap(), on_disk);
+}
+
+#[test]
+fn pinned_verify_accepts_matching_digest_in_any_case() {
+    let f = Fixture::new();
+    f.snapshot();
+    let digest = manifest_digest(&f.snapshot).unwrap();
+    assert!(verify_snapshot_pinned(&f.snapshot, Some(&digest))
+        .unwrap()
+        .is_valid());
+    let upper = digest.to_ascii_uppercase();
+    assert!(verify_snapshot_pinned(&f.snapshot, Some(&upper))
+        .unwrap()
+        .is_valid());
+    assert!(plan_restore_pinned(&f.snapshot, &f.target, Some(&digest)).is_ok());
+}
+
+#[test]
+fn consistent_forgery_passes_unpinned_but_fails_pinned() {
+    let f = Fixture::new();
+    f.snapshot();
+    let digest = manifest_digest(&f.snapshot).unwrap();
+    forge_consistently(&f);
+    // The documented gap: payload and manifest agree, so the plain check passes.
+    assert!(verify_snapshot(&f.snapshot).unwrap().is_valid());
+    assert!(matches!(
+        verify_snapshot_pinned(&f.snapshot, Some(&digest)),
+        Err(Error::VerificationFailed(m)) if m[0].contains("manifest SHA-256 mismatch")
+    ));
+    assert!(matches!(
+        plan_restore_pinned(&f.snapshot, &f.target, Some(&digest)),
+        Err(Error::VerificationFailed(_))
+    ));
+    assert!(!f.target.exists());
+}
+
+#[test]
+fn pinned_apply_rechecks_the_pin_after_planning() {
+    let f = Fixture::new();
+    f.snapshot();
+    let digest = manifest_digest(&f.snapshot).unwrap();
+    let plan = plan_restore_pinned(&f.snapshot, &f.target, Some(&digest)).unwrap();
+    forge_consistently(&f);
+    assert!(matches!(
+        apply_restore(&plan, true),
+        Err(Error::VerificationFailed(_))
+    ));
+    assert!(!f.target.exists());
+}
+
+#[test]
+fn malformed_pins_are_rejected_before_any_work() {
+    let f = Fixture::new();
+    f.snapshot();
+    for bad in [
+        "",
+        "abc",
+        &"g".repeat(64),
+        &"a".repeat(63),
+        &"a".repeat(65),
+        "../x",
+    ] {
+        assert!(matches!(
+            verify_snapshot_pinned(&f.snapshot, Some(bad)),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            plan_restore_pinned(&f.snapshot, &f.target, Some(bad)),
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert!(!f.target.exists());
+}
+
+#[test]
+fn non_utf8_manifest_is_refused() {
+    let f = Fixture::new();
+    f.snapshot();
+    let manifest = f.snapshot.join(MANIFEST_NAME);
+    let mut bytes = fs::read(&manifest).unwrap();
+    bytes.extend_from_slice(b"\xff\xfe\n");
+    fs::write(manifest, bytes).unwrap();
+    assert!(matches!(
+        verify_snapshot(&f.snapshot),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        plan_restore(&f.snapshot, &f.target),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn pinned_check_does_not_follow_a_symlinked_manifest() {
+    let f = Fixture::new();
+    f.snapshot();
+    let digest = manifest_digest(&f.snapshot).unwrap();
+    let manifest = f.snapshot.join(MANIFEST_NAME);
+    let real = f.temp.0.join("real-manifest");
+    fs::rename(&manifest, &real).unwrap();
+    symlink(&real, &manifest).unwrap();
+    assert!(verify_snapshot_pinned(&f.snapshot, Some(&digest)).is_err());
+    assert!(manifest_digest(&f.snapshot).is_err());
 }
