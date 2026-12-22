@@ -101,7 +101,9 @@ if [[ -n "$key" || -n "$cert" ]] && ! $sign; then
   usage_error "--key/--cert given without --sign; refusing to touch key material"
 fi
 
-secret_assignment='(^|[^[:alnum:]])(password|passwd|secret|token)='
+# Names are matched only when directly followed by '=' so root=UUID=,
+# console=, rd.luks.uuid= and rd.luks.key=<path> stay allowed.
+secret_assignment='(^|[^[:alnum:]])(password|passwd|passphrase|secret|token|(api|access|auth|private|secret|signing)[-_.]?(key|token|secret))='
 # ukify also interprets an @path supplied through --cmdline as a file.
 if [[ "$cmdline" == @?* ]]; then
   cmdline_file=${cmdline#@}
@@ -130,30 +132,38 @@ command -v sbsign >/dev/null 2>&1 && sbsign_bin=sbsign
 if $execute; then
   output_path=$(realpath -ms -- "$output") || usage_error "cannot resolve output path: $output"
   output_target=$(realpath -m -- "$output") || usage_error "cannot resolve output path: $output"
+  parent_target=$(dirname -- "$output_target")
   for path in "$output" "$output_path" "$output_target"; do
     case "${path,,}" in
       /boot/efi|/boot/efi/*|/efi|/efi/*) usage_error "output is an ESP path: $output" ;;
     esac
   done
   if command -v findmnt >/dev/null 2>&1; then
-    output_dir=$(dirname -- "$output")
-    fstype=$(findmnt -no FSTYPE --target "$output_dir" 2>/dev/null || true)
+    # Resolved parent, or its nearest existing ancestor when not yet created.
+    probe=$parent_target
+    while [[ ! -d "$probe" && "$probe" != / ]]; do probe=$(dirname -- "$probe"); done
+    fstype=$(findmnt -no FSTYPE --target "$probe" 2>/dev/null || true)
     [[ "$fstype" != "vfat" ]] \
       || usage_error "output is on a vfat filesystem (mounted ESP?): $output"
   fi
-  [[ ! -e "$output" ]] \
+  # -L catches a dangling symlink, which -e reports as absent.
+  [[ ! -e "$output" && ! -L "$output" ]] \
     || usage_error "output already exists (refusing to overwrite/stale-check): $output"
   [[ -n "$kernel" ]] || usage_error "--execute requires --kernel FILE"
   [[ -n "$initrd" ]] || usage_error "--execute requires --initrd FILE"
   for f in "$kernel" "$initrd" "$stub" ${cmdline_file:+"$cmdline_file"} \
            ${os_release:+"$os_release"}; do
-    [[ -f "$f" && -r "$f" ]] || usage_error "cannot read input file: $f"
+    [[ -f "$f" && -r "$f" && -s "$f" ]] \
+      || usage_error "input is not a readable non-empty regular file: $f"
   done
   [[ -n "$ukify" ]] || usage_error \
     "systemd-ukify/ukify not found; install systemd-ukify (EL10) or run --dry-run"
   if $sign; then
-    [[ -f "$key" && -r "$key" ]] || usage_error "cannot read signing key: $key"
-    [[ -f "$cert" && -r "$cert" ]] || usage_error "cannot read certificate: $cert"
+    [[ -f "$key" && -r "$key" && -s "$key" ]] || usage_error "cannot read signing key: $key"
+    [[ -f "$cert" && -r "$cert" && -s "$cert" ]] || usage_error "cannot read certificate: $cert"
+    # Signed builds are verified after building; do not build what we cannot check.
+    command -v sbverify >/dev/null 2>&1 \
+      || usage_error "sbverify (sbsigntools) not found; --execute --sign verifies the result"
     [[ ! "$key" -ef "$cert" ]] || usage_error "signing key and certificate alias each other"
     # Check both the supplied path and its target for keys in the repo.
     repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
@@ -165,8 +175,8 @@ if $execute; then
       esac
     done
     key_mode=$(stat -Lc '%a' -- "$key") || usage_error "cannot check signing key permissions: $key"
-    if (( 8#$key_mode & 044 )); then
-      warn "signing key is readable by group or others: $key"
+    if (( 8#$key_mode & 077 )); then
+      usage_error "signing key is accessible to group or others (mode $key_mode); chmod 600: $key"
     fi
   fi
   if [[ -n "$cmdline_file" ]]; then
@@ -205,11 +215,12 @@ print_cmd() {
 
 if ! $execute; then
   note "DRY RUN: no UKI will be built, no key material read, nothing written."
-  note "Tool check: ukify=${ukify:-NOT FOUND} sbsign=${sbsign_bin:-NOT FOUND}"
+  note "Tool check: ukify=${ukify:-NOT FOUND} sbsign=${sbsign_bin:-NOT FOUND} sbverify=$(command -v sbverify >/dev/null 2>&1 && echo sbverify || echo 'NOT FOUND (required for --execute --sign)')"
   note "Would run:"
   print_cmd "${cmd[@]}"
   if $sign; then
     note "Signing: via ukify flags above (key path shown, contents never read in dry-run)."
+    note "After building, --execute --sign runs sbverify --cert and quarantines the output as .unverified on failure."
     note "Alternative post-sign: sbsign --key <key> --cert <cert> --output <signed.efi> $output"
   else
     note "Signing: none (unsigned UKI). Add --sign --key FILE --cert FILE to sign."
@@ -225,8 +236,25 @@ print_cmd "${cmd[@]}"
 [[ -f "$output" ]] || { printf 'ERROR: ukify reported success but %s is missing\n' "$output" >&2; exit 1; }
 
 if $sign; then
-  note "Signed UKI built. Verify before use:"
-  note "  scripts/verify-secure-boot.sh --cert $cert $output"
+  if sbverify --cert "$cert" -- "$output" >/dev/null 2>&1; then
+    note "UKI built and sbverify confirms its signature against $cert."
+    note "This does not prove firmware/MOK trust or boot success. Re-check:"
+    note "  scripts/verify-secure-boot.sh --require-verified --cert $cert $output"
+  else
+    # Fail closed: an unverified "signed" UKI must not keep a bootable name.
+    quarantine=$output.unverified
+    if [[ -e "$quarantine" || -L "$quarantine" ]]; then
+      # Never overwrite an earlier quarantined artifact.
+      rm -f -- "$output"; where="removed (quarantine path already existed)"
+    elif mv -T -- "$output" "$quarantine"; then
+      where="moved to $quarantine"
+    else
+      rm -f -- "$output"; where="removed"
+    fi
+    printf 'ERROR: signed build FAILED verification (sbverify --cert %s); output %s. Do not use it.\n' \
+      "$cert" "$where" >&2
+    exit 1
+  fi
 else
   note "Unsigned UKI built (NOT bootable under Secure Boot without MOK/db trust)."
 fi
