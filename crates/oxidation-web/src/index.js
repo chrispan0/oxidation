@@ -65,9 +65,24 @@ async function refreshHealth() {
   }
 }
 
+// Mirrors probes::valid_unit: valid systemd \xHH escapes are accepted
+// for read-only detail/log queries (mutations stay stricter server-side).
 function validUnit(unit) {
-  return unit.length <= 128 && unit.endsWith(".service") &&
-    !/[^A-Za-z0-9@._:-]/.test(unit) && !/^[.-]/.test(unit) && !unit.includes("..");
+  if (unit.length > 128 || !unit.endsWith(".service") ||
+      /^[.\\-]/.test(unit) || unit.includes("..")) return false;
+  for (let i = 0; i < unit.length;) {
+    if (unit[i] === "\\") {
+      const hex = unit.slice(i + 2, i + 4);
+      if (unit[i + 1] !== "x" || !/^[0-9A-Fa-f]{2}$/.test(hex) ||
+          parseInt(hex, 16) === 0) return false;
+      i += 4;
+    } else if (/[A-Za-z0-9@._:-]/.test(unit[i])) {
+      i += 1;
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Last loaded list; search filters this client-side with no extra fetch.

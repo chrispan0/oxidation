@@ -58,7 +58,9 @@ pub fn unit_allowlistable(unit: &str) -> Result<(), String> {
     if !valid_unit(unit) {
         return Err(format!("invalid service unit {unit:?}"));
     }
-    if unit.contains('@') || unit.contains(':') {
+    // valid_unit accepts systemd \xHH escapes for read-only queries;
+    // mutations stay stricter and refuse them here.
+    if unit.contains('@') || unit.contains(':') || unit.contains('\\') {
         return Err(format!(
             "unit {unit:?} is a template instance or escaped name; \
              allowlist only plain canonical .service units"
@@ -943,6 +945,7 @@ mod tests {
             "polkit.service",
             "foo@bar.service",
             "foo\\x2dbar.service",
+            "example@a\\x20b.service",
             "a:b.service",
             "../a.service",
             "-a.service",

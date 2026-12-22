@@ -1558,6 +1558,10 @@ mod tests {
         assert!(!valid_unit(&format!("{}.service", "x".repeat(121))));
         let response = route("GET", "/api/services/a%40b%3Ac_0-d.service", &probes);
         assert!(response.body.contains(r#""Id":"a@b:c_0-d.service""#));
+        // Escaped instance names are valid read-only detail targets.
+        let response = route("GET", "/api/services/example%40a%5Cx20b.service", &probes);
+        assert_eq!(response.code, 200, "{}", response.body);
+        assert!(log_options("unit=example%40a%5Cx20b.service").is_ok());
     }
 
     #[test]
