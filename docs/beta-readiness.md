@@ -8,7 +8,10 @@ current-state table is updated to match for anything user-visible. Roadmap
 direction lives in [roadmap.md](roadmap.md); this file tracks the
 production phases and the blockers that currently hold them.
 
-Last reviewed against `main` at `fbcf3d1` on 2026-12-21.
+Last reviewed 2026-12-21 (wave24, scripts/release-gates track) at
+`6a3eeda`, after wave23 merged. That review only tightened guards and
+docs: nothing was built, dispatched, published, signed, or boot-tested,
+and no checkbox below changed state.
 
 ## Where things stand
 
@@ -74,8 +77,10 @@ stays open. See [installer.md](installer.md) and
 - [ ] Release channels (rolling dev, monthly stable, yearly LTS) start
       only when there is a release worth cutting.
 
-Current blockers: nothing is published yet. The GHCR dry-run workflow
-still needs to be dispatched and verified; the `gh` CLI is not
+Current blockers: nothing is published yet. The first GHCR dry-run
+dispatch failed on a missing `installer/gui/index.html` COPY; that is
+fixed in the Containerfile but the re-dispatch has not happened, so the
+workflow is still unproven end to end. The `gh` CLI is not
 installed on the maintainer laptop, so dispatch has to happen another
 way (GitHub web UI or a machine with `gh`). See
 [supply-chain.md](supply-chain.md).
