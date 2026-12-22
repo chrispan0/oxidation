@@ -225,7 +225,7 @@ Exact blockers:
 Status: **prototype pipeline only; shipped kernel is stock AlmaLinux
 10** (no `CONFIG_RUST`, so no Rust module builds or loads against
 it). The first prototype dispatch succeeded 2026-12-21 (run
-50848003965, `prototype=true`, no full build): tarball checksum,
+50848101882, `prototype=true`, no full build): tarball checksum,
 pinned rustc 1.78.0/bindgen 0.65.1, `rustavailable`, fragment merge,
 and config audit proven against upstream 6.12 + `defconfig`.
 Artifacts are unsigned experiment output

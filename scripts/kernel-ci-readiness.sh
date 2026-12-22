@@ -236,8 +236,10 @@ for jobname in guard prototype; do
   esac
   jb=$(yaml_block 2 "$jobname" < "$wf_code")
   validation=$(step_block "$validator_step" <<<"$jb" | yaml_block 8 run ' |')
+  # shellcheck disable=SC2016 # literal $INPUT_FULL_BUILD/${args[@]} in regex
   need "$jobname job appends --full-build when INPUT_FULL_BUILD is true" "$validation" \
     '^          \[ "\$INPUT_FULL_BUILD" = "true" \] && args\+=\(--full-build\)$'
+  # shellcheck disable=SC2016 # literal $INPUT_FULL_BUILD/${args[@]} in regex
   need "$jobname job passes the assembled arguments to the validator" "$validation" \
     '^          scripts/kernel-dispatch-check\.sh "\$\{args\[@\]\}"$'
 done

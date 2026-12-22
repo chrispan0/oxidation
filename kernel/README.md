@@ -107,8 +107,9 @@ dependencies. Known traps, all handled in the fragment:
   `oxidation-kernel-<version>-<arch>-<config-hash8>-<git-short>` name. With `full_build=true` it builds the
   whole kernel first (the only way the `kernel` crate artifacts the
   module links against exist) and then requires the module build to
-  pass. The prototype job has not been run yet; treat its first run
-  as the experiment, not as a gate.
+  pass. The prototype job ran 2026-12-21 (run 50848101882,
+  prototype only); full_build has not run yet, treat its first run as
+  the experiment, not as a gate.
 
 Note the prototype uses upstream 6.12 + `defconfig`, not the EL10
 kernel source + Alma config. It proves the toolchain and module shape;

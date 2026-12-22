@@ -25,8 +25,8 @@ release kernel.
 
 ## Build flow (manual prototype)
 
-First prototype dispatch succeeded 2026-12-21: run 50848003965
-(https://github.com/chrispan0/oxidation/actions/runs/50848003965),
+First prototype dispatch succeeded 2026-12-21: run 50848101882
+(https://github.com/chrispan0/oxidation/actions/runs/50848101882),
 prototype only, no full build, nothing shipped or signed.
 
 The prototype job is `workflow_dispatch` only, with `prototype=true`.
