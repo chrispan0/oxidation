@@ -49,7 +49,8 @@ case " $* " in
     fi ;;
   *' -find / -type f '*)
     if [[ "${FAKE_NO_EFI:-0}" == 0 ]]; then printf "'/efi/boot/bootx64.efi'\n"; fi
-    printf "'/efi/boot/Grub.cfg'\n'/.treeinfo'\n"
+    printf "'/efi/boot/Grub.cfg'\n"
+    if [[ "${FAKE_DISCINFO_ONLY:-0}" == 1 ]]; then printf "'/.discinfo'\n"; elif [[ "${FAKE_NO_TREEINFO:-0}" == 0 ]]; then printf "'/.treeinfo'\n"; fi
     if [[ "${FAKE_NO_INSTALL_IMG:-0}" == 0 ]]; then printf "'/images/install.img'\n"; fi ;;
   *) exit 99 ;;
 esac
@@ -158,6 +159,8 @@ after=$(find "$tmp" ! -path "$tmp/out" | sort)
 chk "dry-runs create no files or directories" test "$before" = "$after"
 
 t "structural check passes without QEMU" 0 'structural check passed' -- env OX_QEMU_BIN="$tmp/missing-qemu" "$boot" --structural
+t "structural check passes with .discinfo only (BIB layout)" 0 'structural check passed' -- env FAKE_DISCINFO_ONLY=1 "$boot" --structural
+t "structural check fails without treeinfo or discinfo" 1 'missing /.treeinfo or /.discinfo' -- env FAKE_NO_TREEINFO=1 "$boot" --structural
 t "structural check fails without install.img" 1 'missing /images/install.img' -- env FAKE_NO_INSTALL_IMG=1 "$boot" --structural
 t "structural check fails without UEFI entry" 1 'missing a UEFI El Torito boot image' -- env FAKE_NO_UEFI=1 "$boot" --structural
 t "check dry-run warns without install.img" 0 'WARNING:.*missing /images/install.img' -- env FAKE_NO_INSTALL_IMG=1 "$boot" --dry-run

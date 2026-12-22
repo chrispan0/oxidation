@@ -140,13 +140,13 @@ check_layout() {
   files=$("${list_cmd[@]}" 2>/dev/null) || die 1 "xorriso could not list ISO files"
   grep -Eiq "^'/EFI/BOOT/BOOT(X64|AA64)\.EFI'$" <<< "$files" ||
     die 1 "ISO is missing /EFI/BOOT/BOOTX64.EFI or /EFI/BOOT/BOOTAA64.EFI"
-  for path in '/EFI/(.*/)?grub\.cfg' '/images/install\.img' '/\.treeinfo'; do
+  for path in '/EFI/(.*/)?grub\.cfg' '/images/install\.img' '/\.(treeinfo|discinfo)'; do
     if ! grep -Eiq "^'${path}'$" <<< "$files"; then
       local name
       case "$path" in
         /EFI/*) name="grub.cfg under /EFI/" ;;
         /images/*) name=/images/install.img ;;
-        *) name=/.treeinfo ;;
+        *) name="/.treeinfo or /.discinfo" ;;
       esac
       [[ "$mode" == check ]] || die 1 "ISO is missing $name"
       warn "ISO is missing $name; continuing to the QEMU check"
@@ -167,7 +167,7 @@ if [[ "$mode" == structural ]]; then
     echo "Dry run (structural): nothing written."
     print_cmd "El Torito command" "${report_cmd[@]}"
     print_cmd "File list command" "${list_cmd[@]}"
-    echo "Required: UEFI El Torito, EFI boot binary, grub.cfg under /EFI/, /images/install.img and /.treeinfo."
+    echo "Required: UEFI El Torito, EFI boot binary, grub.cfg under /EFI/, /images/install.img and /.treeinfo or /.discinfo (BIB Anaconda ISOs carry .discinfo, no .treeinfo)."
   else
     echo "ISO structural check passed: bootable layout only"
   fi
