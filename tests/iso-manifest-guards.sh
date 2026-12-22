@@ -78,5 +78,16 @@ for scenario in success size checksum timestamp; do
   cat "$tmp/log"
   fail=$((fail + 1))
 done
+# BIB cannot resolve distro "oxidation-10.3" from os-release, so the
+# Anaconda build must force the AlmaLinux 10 installer repos.
+dry=$(bash scripts/build-iso.sh --dry-run 2>/dev/null)
+for repo_name in BaseOS AppStream CRB; do
+  if [[ "$dry" == *"--force-repo https://repo.almalinux.org/almalinux/10/$repo_name/"*"/os/"* ]]; then
+    pass=$((pass + 1))
+  else
+    printf 'FAIL dry-run missing --force-repo %s\n' "$repo_name"
+    fail=$((fail + 1))
+  fi
+done
 printf 'iso-manifest-guards: %s pass, %s fail\n' "$pass" "$fail"
 [[ $fail -eq 0 ]]

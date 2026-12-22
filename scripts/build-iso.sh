@@ -181,10 +181,23 @@ case "$builder" in
   *) echo "WARN: builder image $builder is not digest-pinned; set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest> for a release build" >&2 ;;
 esac
 case "$arch" in
-  amd64|x86_64) default_outdir=output ;;
-  arm64|aarch64) default_outdir=output-arm64 ;;
+  amd64|x86_64) default_outdir=output; repo_arch=x86_64 ;;
+  arm64|aarch64) default_outdir=output-arm64; repo_arch=aarch64 ;;
   *) echo "ERROR: unsupported architecture: $arch" >&2; exit 1 ;;
 esac
+# BIB's legacy Anaconda path derives the distro from os-release
+# ID+VERSION_ID ("oxidation-10.3") and fails manifest generation with
+# "requested repository not found" because no such distro exists in its
+# repo registry (osbuild/bootc-image-builder#690: ID_LIKE is not
+# consulted). Oxidation is an AlmaLinux 10 derivative, so point the
+# installer depsolve at the AlmaLinux 10 repos explicitly. These repos
+# are build-time only and are not configured in the installed system.
+# OX_FORCE_REPO_BASE overrides the mirror base (no trailing slash).
+force_repo_base=${OX_FORCE_REPO_BASE:-https://repo.almalinux.org/almalinux/10}
+force_repo_args=()
+for repo_name in BaseOS AppStream CRB; do
+  force_repo_args+=(--force-repo "$force_repo_base/$repo_name/$repo_arch/os/")
+done
 if [[ -z "$outdir" ]]; then
   outdir="$repo/$default_outdir"
 elif [[ "$outdir" != /* ]]; then
@@ -200,7 +213,8 @@ cmd=(podman run --rm "${tty_args[@]}" --privileged --pull=newer
   -v "$outdir:/output"
   -v /var/lib/containers/storage:/var/lib/containers/storage
   "$builder"
-  --type anaconda-iso --local --config /output/config.toml "$image")
+  --type anaconda-iso --local --config /output/config.toml \
+  "${force_repo_args[@]}" "$image")
 if "$dry_run"; then
   printf 'Command:'
   printf ' %q' "${cmd[@]}"
