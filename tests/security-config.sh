@@ -1,0 +1,68 @@
+#!/bin/bash
+# Regression checks for the shipped security configuration (rootfs +
+# Containerfile). Fast, no VM, no network. Run in CI shellcheck job.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+fail=0
+need() { # need <file> <fixed-string> <label>
+  if grep -qF "$2" "$1"; then echo "ok   $3"; else
+    echo "FAIL $3: '$2' not in $1" >&2; fail=1; fi
+}
+forbid() { # forbid <file> <fixed-string> <label>
+  if grep -qF "$2" "$1"; then
+    echo "FAIL $3: '$2' present in $1" >&2; fail=1; else echo "ok   $3"; fi
+}
+
+sshd=rootfs/etc/ssh/sshd_config.d/01-oxidation.conf
+need "$sshd" "PermitRootLogin no" "sshd: no root login"
+need "$sshd" "PasswordAuthentication no" "sshd: no password auth"
+need "$sshd" "KbdInteractiveAuthentication no" "sshd: no kbd-interactive"
+need "$sshd" "AuthenticationMethods publickey" "sshd: publickey only"
+
+cloud=rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg
+need "$cloud" "ssh_pwauth: false" "cloud-init: ssh_pwauth off"
+need "$cloud" "disable_root: true" "cloud-init: root disabled"
+need "$cloud" "ssh_deletekeys: true" "cloud-init: host keys regenerated"
+need "$cloud" "lock_passwd: true" "cloud-init: default user locked"
+
+zone=rootfs/etc/firewalld/zones/public.xml
+need "$zone" '<service name="ssh"/>' "firewall: ssh allowed"
+forbid "$zone" "<forward" "firewall: no intra-zone forwarding"
+
+sysctl=rootfs/usr/lib/sysctl.d/50-oxidation.conf
+need "$sysctl" "kernel.kptr_restrict = 2" "sysctl: kptr_restrict"
+need "$sysctl" "kernel.dmesg_restrict = 1" "sysctl: dmesg_restrict"
+need "$sysctl" "kernel.unprivileged_bpf_disabled = 1" "sysctl: no unpriv BPF"
+need "$sysctl" "kernel.yama.ptrace_scope = 1" "sysctl: ptrace_scope"
+forbid "$sysctl" "net.ipv4.ip_forward" "sysctl: forwarding left to firewalld/podman"
+
+for unit in oxidation-agent oxidation-web; do
+  f="rootfs/usr/lib/systemd/system/$unit.service"
+  need "$f" "DynamicUser=yes" "$unit: DynamicUser"
+  need "$f" "ProtectSystem=strict" "$unit: ProtectSystem=strict"
+  need "$f" "NoNewPrivileges=yes" "$unit: NoNewPrivileges"
+  need "$f" "CapabilityBoundingSet=" "$unit: no capabilities"
+  need "$f" "IPAddressAllow=localhost" "$unit: loopback only"
+done
+
+preset=rootfs/usr/lib/systemd/system-preset/90-oxidation.preset
+need "$preset" "enable oxidation-agent.service" "preset: agent enabled"
+need "$preset" "disable oxidation-web.service" "preset: web opt-in only"
+need Containerfile "cloud-init-local" "image: cloud-init-local enabled"
+need Containerfile "ssh_host_" "image: host keys purged at build"
+need Containerfile "/etc/machine-id" "image: machine-id reset at build"
+need scripts/boot-test.sh "hostfwd=tcp:127.0.0.1:" "boot-test: forwards loopback"
+
+# No baked-in host keys or private keys anywhere in the overlay/tree.
+if [ -n "$(find rootfs -name 'ssh_host_*' -print -quit)" ]; then
+  echo "FAIL rootfs contains SSH host key files" >&2; fail=1
+else echo "ok   rootfs: no SSH host keys"; fi
+# Secrets scan: report matching paths only, never values.
+hits="$(grep -RIlE 'BEGIN [A-Z ]*PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}' \
+  --exclude-dir=.git --exclude=security-config.sh . || true)"
+if [ -n "$hits" ]; then
+  echo "FAIL possible secrets in: $hits" >&2; fail=1
+else echo "ok   secrets scan: no matches"; fi
+
+[ "$fail" -eq 0 ] && echo "security-config: all checks passed"
+exit "$fail"
