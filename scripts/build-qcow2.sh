@@ -36,6 +36,8 @@ if [[ -n "$key_file" && "$key_file" != /* ]]; then
   key_file="$PWD/$key_file"
 fi
 cd "$(dirname "$0")/.."
+# shellcheck source=scripts/artifact-lib.sh
+. "$PWD/scripts/artifact-lib.sh"
 
 if [[ $DRY_RUN -eq 0 && $EUID -ne 0 ]]; then
   echo "ERROR: run with sudo from the repo root: sudo scripts/build-qcow2.sh" >&2
@@ -95,27 +97,7 @@ created=$(podman image inspect "$IMAGE" --format '{{.Created}}')
 image_id=$(podman image inspect "$IMAGE" --format '{{.Id}}')
 echo "Image: $IMAGE"
 echo "Id: $image_id Arch: $arch Created: $created"
-# Podman prints "... +0000 UTC"; GNU date rejects the trailing zone name.
-created_epoch=$(date -d "${created% UTC}" +%s 2>/dev/null || echo "")
-if [[ -n "$created_epoch" ]]; then
-  age_h=$(( ( $(date +%s) - created_epoch ) / 3600 ))
-  echo "Image age: ${age_h}h"
-  # A future Created stamp (beyond 1h clock skew) would pass the age check forever.
-  if (( created_epoch > $(date +%s) + 3600 )); then
-    echo "ERROR: image Created time ($created) is in the future; refusing (not overridable by --allow-stale)" >&2
-    exit 2
-  fi
-  if [[ $age_h -gt 24 && $ALLOW_STALE -eq 0 ]]; then
-    echo "ERROR: image is ${age_h}h old (>24h). Refresh it, or pass --allow-stale if you really mean to convert this one:" >&2
-    echo "  scripts/build-image.sh && podman save $IMAGE | sudo podman load" >&2
-    exit 2
-  fi
-elif [[ $ALLOW_STALE -eq 0 ]]; then
-  echo "ERROR: could not parse image Created time ($created); staleness unchecked. Pass --allow-stale to convert anyway." >&2
-  exit 2
-else
-  echo "WARN: could not parse image Created time; converting under --allow-stale" >&2
-fi
+art_image_age_guard "$created" "$ALLOW_STALE" "$IMAGE" || exit 2
 case "$BUILDER" in
   *@sha256:*) ;;
   *) echo "WARN: builder image $BUILDER is not digest-pinned; set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest> for a release build" >&2 ;;
@@ -130,14 +112,34 @@ if [[ $DRY_RUN -eq 1 ]]; then
 fi
 
 mkdir -p output
-cat > output/config.toml <<'TOML'
+exec {build_lock}<output
+flock --nonblock "$build_lock" || { echo "ERROR: another build is using output" >&2; exit 1; }
+out_dir=output/qcow2
+mkdir -p "$out_dir"
+disk=$out_dir/disk.qcow2
+# A failed or killed rebuild must not leave an older disk looking fresh. The
+# old artifacts are kept (never deleted); this marker makes every verifier
+# (boot-test.sh --verify-manifest, boot-proof.sh) refuse them until a build
+# finishes and regenerates hash + manifest.
+marker=$out_dir/BUILD-INCOMPLETE.txt
+pre_id=$(stat -c '%i:%s:%.9Y' "$disk" 2>/dev/null || echo none)
+printf 'A build of %s started %s and has not finished.\nAny disk.qcow2 here may be an older build; its manifest.txt/.sha256 must not be trusted.\n' \
+  "$IMAGE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"
+config_tmp=$(mktemp output/.qcow2-config.XXXXXX)
+cleanup_config() { rm -f -- "$config_tmp" output/config.toml; }
+trap cleanup_config EXIT
+# Written 0600; with an embedded key it is a labelled test artifact and is
+# removed again on every exit path.
+cat > "$config_tmp" <<'TOML'
+# TEST ARTIFACT: transient bootc-image-builder config, removed after the build.
 [[customizations.user]]
 name = "oxidation"
 groups = ["wheel"]
 TOML
 if [[ -n "$ssh_key" ]]; then
-  printf 'key = "%s"\n' "$ssh_key" >> output/config.toml
+  printf 'key = "%s"\n' "$ssh_key" >> "$config_tmp"
 fi
+mv -fT -- "$config_tmp" output/config.toml
 tty_args=()
 [[ -t 0 && -t 1 ]] && tty_args=(-it)
 podman run --rm "${tty_args[@]}" --privileged --pull=newer \
@@ -146,21 +148,32 @@ podman run --rm "${tty_args[@]}" --privileged --pull=newer \
   -v /var/lib/containers/storage:/var/lib/containers/storage \
   "$BUILDER" \
   --type qcow2 --local --config /output/config.toml "$IMAGE"
-ls -lh output/qcow2/disk.qcow2
+cleanup_config
+echo "Removed transient output/config.toml"
+[[ -s "$disk" ]] || { echo "ERROR: builder produced no $disk; $marker left in place" >&2; exit 1; }
+if [[ "$(stat -c '%i:%s:%.9Y' "$disk")" == "$pre_id" ]]; then
+  echo "ERROR: $disk is unchanged by this build (an older artifact); $marker left in place, old files kept" >&2
+  exit 1
+fi
+ls -lh "$disk"
 if command -v qemu-img >/dev/null; then
-  qemu-img check output/qcow2/disk.qcow2
+  qemu-img check "$disk"
 else
   echo "WARN: qemu-img not found; disk.qcow2 not integrity-checked" >&2
 fi
-(cd output/qcow2 && sha256sum disk.qcow2 > disk.qcow2.sha256)
+(cd "$out_dir" && sha256sum disk.qcow2 > disk.qcow2.sha256)
+disk_sha=$(awk '{print $1}' "$out_dir/disk.qcow2.sha256")
 {
   echo "image=$IMAGE"
   echo "image_id=$image_id"
   echo "arch=$arch"
   echo "image_created=$created"
   echo "builder=$BUILDER"
-  echo "git_rev=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "git_rev=$(git -c safe.directory="$PWD" rev-parse HEAD 2>/dev/null || echo unknown)"
   echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "format=qcow2"
+  echo "sha256=$disk_sha"
+  echo "size_bytes=$(stat -c %s "$disk")"
   if [[ -n "$ssh_key" ]]; then
     echo "ssh_key_embedded=yes"
     echo "ssh_key_fingerprint=$ssh_key_fingerprint"
@@ -170,5 +183,11 @@ fi
     echo "ssh_key_fingerprint="
   fi
   echo "boot_tested=no"
-} > output/qcow2/manifest.txt
-echo "Wrote output/qcow2/disk.qcow2.sha256 and manifest.txt (boot_tested=no until QEMU boot + SSH + bootc status pass)"
+} > "$out_dir/manifest.txt"
+# Under sudo, hand the artifacts to the invoking user so an unprivileged
+# boot-test/boot-proof can read them and write its record next to them.
+if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+  chown "$SUDO_UID:$SUDO_GID" output "$out_dir" "$disk" "$out_dir/disk.qcow2.sha256" "$out_dir/manifest.txt"
+fi
+rm -f -- "$marker"
+echo "Wrote output/qcow2/disk.qcow2.sha256 and manifest.txt (boot_tested=no)"

@@ -4,10 +4,17 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: scripts/build-iso.sh [--dry-run] [--live-gui] [--kickstart FILE] [--output-dir DIR] [IMAGE]
+Usage: scripts/build-iso.sh [--dry-run] [--allow-stale] [--live-gui] [--kickstart FILE] [--output-dir DIR] [IMAGE]
 Default image: localhost/oxidation:dev
 Real builds require rootful Podman, a locally stored image, and >=20 GB free.
-Dry-run prints the Podman command and config without invoking Podman or writing files.
+Dry-run prints the Podman command and config without invoking Podman, root, or writing files.
+A real build refuses an image Created >24h ago (or in the future, never
+overridable); --allow-stale overrides the age refusal only. BOOTC_IMAGE_BUILDER_IMAGE
+overrides the builder image (pin by digest for release builds; unpinned warns).
+A real build writes install.iso.sha256 and manifest.txt next to the ISO
+(boot_tested=no; no Kickstart contents or keys). While a build runs,
+BUILD-INCOMPLETE.txt marks any older ISO in that directory as untrusted;
+old files are never deleted, and a build that leaves the ISO unchanged fails.
 Default output: output/bootiso/install.iso (output-arm64/ for arm64 images).
 Dry-run uses the host architecture for the default output directory.
 --live-gui renders the live installer GUI wiring (kernel append
@@ -24,6 +31,7 @@ HELP
 usage_error() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 dry_run=false
 live_gui=false
+allow_stale=0
 image=
 kickstart=
 outdir=
@@ -33,6 +41,7 @@ while (( $# )); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --dry-run) dry_run=true; shift ;;
+    --allow-stale) allow_stale=1; shift ;;
     --live-gui)
       [[ "$live_gui" == false ]] || usage_error "--live-gui may only be given once"
       live_gui=true; shift ;;
@@ -56,6 +65,10 @@ while (( $# )); do
   esac
 done
 image=${image:-localhost/oxidation:dev}
+builder=${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder:latest}
+# shellcheck source=scripts/artifact-lib.sh
+. "$repo/scripts/artifact-lib.sh"
+mode=default-user
 
 if [[ "$live_gui" == true ]]; then
   [[ -z "$kickstart" ]] || usage_error "--live-gui and --kickstart are mutually exclusive: --live-gui renders its own non-destructive Kickstart"
@@ -79,6 +92,7 @@ if [[ "$live_gui" == true ]]; then
   # (the builder supplies the image source), so this mode can never be
   # the destructive install path; that stays the reviewed --kickstart
   # flow. rootpw is locked and no password ships.
+  mode=live-gui
   config=$(cat <<'TOML'
 [customizations.kernel]
 append = "oxidation.live=1 systemd.wants=oxidation-installer-gui.service"
@@ -99,6 +113,7 @@ TOML
   )
 elif [[ -n "$kickstart" ]]; then
   [[ -f "$kickstart" && -r "$kickstart" ]] || usage_error "cannot read Kickstart file: $kickstart"
+  mode=kickstart
   command -v python3 >/dev/null || usage_error "python3 is required to encode Kickstart in TOML"
   config=$(python3 - "$kickstart" "$dry_run" <<'PY'
 import json
@@ -144,7 +159,7 @@ fi
 if "$dry_run"; then
   arch=$(uname -m)
 else
-  if [[ "$(id -u)" -ne 0 ]]; then
+  if [[ $EUID -ne 0 ]]; then
     echo "ERROR: bootc-image-builder needs rootful podman." >&2
     exit 1
   fi
@@ -152,7 +167,16 @@ else
     echo "ERROR: image $image not in rootful storage. Build/load it first." >&2
     exit 1
   }
+  created=$(podman image inspect "$image" --format '{{.Created}}')
+  image_id=$(podman image inspect "$image" --format '{{.Id}}')
+  echo "Image: $image"
+  echo "Id: $image_id Arch: $arch Created: $created"
+  art_image_age_guard "$created" "$allow_stale" "$image" || exit 2
 fi
+case "$builder" in
+  *@sha256:*) ;;
+  *) echo "WARN: builder image $builder is not digest-pinned; set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest> for a release build" >&2 ;;
+esac
 case "$arch" in
   amd64|x86_64) default_outdir=output ;;
   arm64|aarch64) default_outdir=output-arm64 ;;
@@ -166,16 +190,20 @@ fi
 
 [[ "$outdir" != *:* ]] || usage_error "--output-dir must not contain ':'"
 
-cmd=(podman run --rm -it --privileged --pull=newer
+tty_args=()
+[[ -t 0 && -t 1 ]] && tty_args=(-it)
+cmd=(podman run --rm "${tty_args[@]}" --privileged --pull=newer
   --security-opt label=type:unconfined_t
   -v "$outdir:/output"
   -v /var/lib/containers/storage:/var/lib/containers/storage
-  quay.io/centos-bootc/bootc-image-builder:latest
+  "$builder"
   --type anaconda-iso --local --config /output/config.toml "$image")
 if "$dry_run"; then
   printf 'Command:'
   printf ' %q' "${cmd[@]}"
-  printf '\n\n%s\n%s\n' "$outdir/config.toml" "$config"
+  printf '\nA real build would also: refuse an image older than 24h (or future-dated), write\n%s and\n%s, and leave boot_tested=no.\nNothing written, converted, or boot-tested.\n' \
+    "$outdir/bootiso/install.iso.sha256" "$outdir/bootiso/manifest.txt"
+  printf '\n%s\n%s\n' "$outdir/config.toml" "$config"
   exit 0
 fi
 
@@ -188,10 +216,47 @@ echo "Free disk: ${free_gb} GB"
 
 echo "Building anaconda-iso for arch=$arch into $outdir/"
 mkdir -p -- "$outdir"
+# Serialize both builders that share this directory and config.toml.
+exec {build_lock}<"$outdir"
+flock --nonblock "$build_lock" || usage_error "another build is using $outdir"
 config_tmp=$(mktemp -- "$outdir/.config.toml.XXXXXX")
 trap 'rm -f -- "$config_tmp"' EXIT
 printf '%s\n' "$config" > "$config_tmp"
 mv -fT -- "$config_tmp" "$outdir/config.toml"
+iso_dir=$outdir/bootiso
+iso=$iso_dir/install.iso
+mkdir -p -- "$iso_dir"
+# Old artifacts stay (never deleted), but the marker makes verifiers refuse
+# them until this build finishes and regenerates hash + manifest.
+marker=$iso_dir/BUILD-INCOMPLETE.txt
+pre_id=$(stat -c '%i:%s:%.9Y' -- "$iso" 2>/dev/null || echo none)
+printf 'A build of %s started %s and has not finished.\nAny install.iso here may be an older build; its manifest.txt/.sha256 must not be trusted.\n' \
+  "$image" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"
 "${cmd[@]}"
-ls -lh -- "$outdir/bootiso/install.iso"
-sha256sum -- "$outdir/bootiso/install.iso"
+[[ -s "$iso" ]] || { echo "ERROR: builder produced no $iso; $marker left in place" >&2; exit 1; }
+if [[ "$(stat -c '%i:%s:%.9Y' -- "$iso")" == "$pre_id" ]]; then
+  echo "ERROR: $iso is unchanged by this build (an older artifact); $marker left in place, old files kept" >&2
+  exit 1
+fi
+ls -lh -- "$iso"
+(cd -- "$iso_dir" && sha256sum install.iso > install.iso.sha256)
+cat -- "$iso_dir/install.iso.sha256"
+{
+  echo "image=$image"
+  echo "image_id=$image_id"
+  echo "arch=$arch"
+  echo "image_created=$created"
+  echo "builder=$builder"
+  echo "git_rev=$(git -c safe.directory="$repo" -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
+  echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "format=anaconda-iso"
+  echo "sha256=$(awk '{print $1}' "$iso_dir/install.iso.sha256")"
+  echo "size_bytes=$(stat -c %s -- "$iso")"
+  echo "mode=$mode"
+  echo "boot_tested=no"
+} > "$iso_dir/manifest.txt"
+if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then
+  chown "$SUDO_UID:$SUDO_GID" -- "$iso_dir" "$iso" "$iso_dir/install.iso.sha256" "$iso_dir/manifest.txt"
+fi
+rm -f -- "$marker"
+echo "Wrote $iso_dir/install.iso.sha256 and manifest.txt (boot_tested=no)"
