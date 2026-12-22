@@ -386,9 +386,9 @@ fn compensate(
     if let Err(err) = marker.store(dir) {
         notes.push(format!("Could not update transaction marker: {err}"));
     }
-    match staged_digest {
+    match &staged_digest {
         Some(digest) => {
-            if let Err(err) = state::quarantine_digest(dir, &digest) {
+            if let Err(err) = state::quarantine_digest(dir, digest) {
                 notes.push(format!("Could not quarantine failed deployment: {err}"));
             }
         }
@@ -404,7 +404,19 @@ fn compensate(
             ))
         }
     };
-    match read_status(bootc, ctx.limits).and_then(|after| after.require_booted()) {
+    // Verified means: status parses, a booted image exists, and the failed
+    // deployment is no longer staged (a rollback that exits 0 but leaves it
+    // queued would let the next reboot boot straight into it).
+    let verified = read_status(bootc, ctx.limits).and_then(|after| {
+        after.require_booted()?;
+        match (&after.staged_digest, &staged_digest) {
+            (Some(now), Some(bad)) if now == bad => Err(format!(
+                "failed deployment {bad} is still staged after rollback"
+            )),
+            _ => Ok(()),
+        }
+    });
+    match verified {
         Ok(()) => match Txn::clear(dir) {
             Ok(()) => format!("Compensating bootc rollback succeeded. {output}")
                 .trim_end()
