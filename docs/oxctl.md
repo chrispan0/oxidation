@@ -269,7 +269,7 @@ failure defers instead of rebooting:
 - the health gate passes (`require_healthy=true` by default: no
   failed systemd units; absent `systemctl` fails closed).
 
-Config parsing is strict: unknown keys and bad values are errors, so a
+Config parsing is strict: unknown or duplicate keys and bad values are errors, so a
 typo fails closed. Local time comes from `date` (std has no timezone
 API), so the window follows `/etc/localtime` including DST.
 

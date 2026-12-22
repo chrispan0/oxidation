@@ -16,6 +16,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod tls;
@@ -122,6 +123,7 @@ impl Config {
 
     pub fn parse(text: &str) -> Result<Self> {
         let mut cfg = Self::default();
+        let mut seen: Vec<&str> = Vec::new();
         for (n, raw) in text.lines().enumerate() {
             let line = raw.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -131,6 +133,11 @@ impl Config {
                 return invalid(format!("config line {}: expected key=value", n + 1));
             };
             let (key, value) = (key.trim(), value.trim());
+            // A later duplicate must not silently override (e.g. unlock) an earlier line.
+            if seen.contains(&key) {
+                return invalid(format!("duplicate config key {key:?}"));
+            }
+            seen.push(key);
             match key {
                 "enabled" => cfg.enabled = parse_bool(key, value)?,
                 "endpoint" => {
@@ -166,6 +173,14 @@ impl Config {
             return invalid("enabled=true requires an explicit endpoint");
         }
         Ok(cfg)
+    }
+
+    /// Best-effort read of the policy lock from a config that failed to parse,
+    /// so resetting a broken file can never drop `policy=disabled`.
+    pub fn salvage_policy_lock(text: &str) -> bool {
+        text.lines()
+            .filter_map(|l| l.trim().split_once('='))
+            .any(|(k, v)| k.trim() == "policy" && v.trim() == "disabled")
     }
 
     pub fn to_text(&self) -> String {
@@ -219,7 +234,11 @@ fn parse_bool(key: &str, value: &str) -> Result<bool> {
 /// config/opt-in can never hold an endpoint the TLS transport would refuse.
 /// HTTPS sends require the optional `rustls` feature.
 pub fn validate_endpoint(endpoint: &str) -> Result<&str> {
-    if endpoint.len() > 512 || endpoint.chars().any(|c| c.is_whitespace() || c == '@') {
+    if endpoint.len() > 512
+        || endpoint
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '\\'))
+    {
         return invalid("endpoint is malformed");
     }
     if endpoint.starts_with("https://") {
@@ -227,29 +246,68 @@ pub fn validate_endpoint(endpoint: &str) -> Result<&str> {
         return Ok(endpoint);
     }
     if let Some(rest) = endpoint.strip_prefix("http://") {
-        let host = rest.split(['/', ':']).next().unwrap_or("");
-        if matches!(host, "127.0.0.1" | "localhost" | "[::1]") {
+        if rest.contains(['?', '#']) {
+            return invalid("endpoint must not contain query or fragment");
+        }
+        let authority = rest.split('/').next().unwrap_or("");
+        let (host, port) = match authority.strip_prefix("[::1]") {
+            Some("") => ("[::1]", None),
+            Some(tail) => ("[::1]", Some(tail.strip_prefix(':').unwrap_or("x"))),
+            None => match authority.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            },
+        };
+        // An empty/garbled port ("localhost:", ":abc", ":0", ":99999") is rejected.
+        let port_ok = port.is_none_or(|p| {
+            !p.starts_with('0')
+                && p.len() <= 5
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u16>().is_ok()
+        });
+        if matches!(host, "127.0.0.1" | "localhost" | "[::1]") && port_ok {
             return Ok(endpoint);
         }
-        return invalid("plain http endpoint is only allowed on loopback");
+        return invalid("plain http endpoint is only allowed on loopback (valid port)");
     }
     invalid("endpoint must start with https:// (http:// loopback only)")
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Atomic 0600 write. The temp name is unique per process and call, so
+/// concurrent writers can never rename each other's half-written file, and
+/// `create_new` never follows a planted file or symlink.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp: PathBuf = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp: PathBuf = path.with_file_name(name);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    fs::rename(&tmp, path)?;
+    let result = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io(e));
+    }
     Ok(())
 }
 
@@ -303,7 +361,9 @@ impl State {
     }
 
     pub fn rotation_due(&self, today: u64, rotation_days: u64) -> bool {
-        today.saturating_sub(self.created_day) >= rotation_days
+        // A future-dated state (clock rolled back or tampered) rotates now
+        // rather than pinning one id indefinitely.
+        self.created_day > today || today - self.created_day >= rotation_days
     }
 }
 
@@ -312,6 +372,16 @@ pub fn today() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() / 86_400)
         .unwrap_or(0)
+}
+
+/// `unknown` or a version-shaped token starting with a digit, so a
+/// hostname-like word cannot ride in the one free-form field.
+pub fn valid_os_version(v: &str) -> bool {
+    v == "unknown"
+        || (v.len() <= 32
+            && v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
 }
 
 pub fn valid_install_id(id: &str) -> bool {
@@ -434,13 +504,7 @@ impl Payload {
         if !valid_install_id(&self.install_id) {
             return invalid("install_id must be 32 lowercase hex chars");
         }
-        if self.os_version.is_empty()
-            || self.os_version.len() > 32
-            || !self
-                .os_version
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-        {
+        if !valid_os_version(&self.os_version) {
             return invalid("os_version has an unexpected shape");
         }
         if !ALLOWED_ARCH.contains(&self.arch.as_str()) {
@@ -765,8 +829,10 @@ impl Store {
     pub fn purge(&mut self, today: u64) -> usize {
         let before = self.records.len();
         let retention = self.retention_days;
+        // Future-dated records (clock stepped back, or a tampered store) are
+        // dropped too: retention is a privacy promise, so fail toward deleting.
         self.records
-            .retain(|r| today.saturating_sub(r.receipt_day) < retention);
+            .retain(|r| r.receipt_day <= today && today - r.receipt_day < retention);
         before - self.records.len()
     }
     pub fn delete(&mut self, install_id: &str) -> usize {
@@ -827,8 +893,13 @@ impl RateLimiter {
             self.per_id.clear();
             self.global = 0;
         }
+        // Check before inserting: a flood of random ids must not grow the map
+        // once the global cap is hit.
+        if self.global >= self.global_per_day {
+            return false;
+        }
         let count = self.per_id.entry(install_id.to_owned()).or_insert(0);
-        if *count >= self.per_id_per_day || self.global >= self.global_per_day {
+        if *count >= self.per_id_per_day {
             return false;
         }
         *count += 1;
@@ -856,11 +927,7 @@ pub fn detect_os_version() -> String {
         for line in text.lines() {
             if let Some(v) = line.strip_prefix("VERSION_ID=") {
                 let v = v.trim().trim_matches('"');
-                if !v.is_empty()
-                    && v.len() <= 32
-                    && v.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
-                {
+                if valid_os_version(v) {
                     return v.to_owned();
                 }
             }

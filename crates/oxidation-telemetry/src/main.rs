@@ -141,7 +141,25 @@ impl Transport for ConfiguredTransport<'_> {
 }
 
 fn run(args: &Args) -> Result<(), String> {
-    let mut cfg = Config::load(&args.config).map_err(|e| e.to_string())?;
+    // Set only when opt-out cannot read the config at all: rewriting it
+    // blind could erase a policy lock, so the file is left alone and reported.
+    let mut config_unreadable = false;
+    let mut cfg = match Config::load(&args.config) {
+        Ok(cfg) => cfg,
+        // A broken config must never block revoking consent.
+        Err(e) if args.command == "opt-out" => {
+            let mut reset = Config::default();
+            match std::fs::read_to_string(&args.config) {
+                Ok(text) => {
+                    reset.policy_locked_off = Config::salvage_policy_lock(&text);
+                    eprintln!("warning: config was invalid ({e}); resetting it to disabled");
+                }
+                Err(_) => config_unreadable = true,
+            }
+            reset
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     match args.command.as_str() {
         "status" if args.json => println!("{}", status_json(&cfg, args)),
         "status" => {
@@ -203,28 +221,46 @@ fn run(args: &Args) -> Result<(), String> {
             println!("opt out any time: oxidation-telemetry opt-out --send-delete");
         }
         "opt-out" => {
-            let state = State::load(&args.state).map_err(|e| e.to_string())?;
+            // Revoke consent first-class: a failed deletion request (offline,
+            // bad endpoint, corrupt state) is reported but never blocks opt-out.
+            let state = State::load(&args.state);
+            let mut delete_err = None;
             if args.send_delete {
-                if let (Some(state), Some(_)) = (&state, &cfg.endpoint) {
-                    match send_delete(
-                        &cfg,
-                        &state.install_id,
-                        false,
-                        &ConfiguredTransport(&cfg.tls_pins),
-                    )
-                    .map_err(|e| e.to_string())?
-                    {
-                        SendOutcome::Sent(code) => println!("deletion sent (HTTP {code})"),
-                        SendOutcome::DryRun => unreachable!(),
+                match (&state, &cfg.endpoint) {
+                    (Ok(Some(state)), Some(_)) => {
+                        match send_delete(
+                            &cfg,
+                            &state.install_id,
+                            false,
+                            &ConfiguredTransport(&cfg.tls_pins),
+                        ) {
+                            Ok(SendOutcome::Sent(code)) => println!("deletion sent (HTTP {code})"),
+                            Ok(SendOutcome::DryRun) => unreachable!(),
+                            Err(e) => delete_err = Some(e.to_string()),
+                        }
                     }
-                } else {
-                    println!("nothing to delete (no install id or endpoint)");
+                    (Err(e), _) => delete_err = Some(e.to_string()),
+                    _ => println!("nothing to delete (no install id or endpoint)"),
                 }
             }
             cfg.opt_out();
-            cfg.save(&args.config).map_err(|e| e.to_string())?;
-            clear_state(&args.state).map_err(|e| e.to_string())?;
+            // Attempt both steps; report every failure instead of stopping at the first.
+            let mut failures = Vec::new();
+            if config_unreadable {
+                failures.push("config unreadable, left unchanged".to_owned());
+            } else if let Err(e) = cfg.save(&args.config) {
+                failures.push(format!("config not saved: {e}"));
+            }
+            if let Err(e) = clear_state(&args.state) {
+                failures.push(format!("install id not cleared: {e}"));
+            }
+            if !failures.is_empty() {
+                return Err(format!("opt-out incomplete: {}", failures.join("; ")));
+            }
             println!("telemetry disabled; install id cleared. Nothing will be sent.");
+            if let Some(e) = delete_err {
+                return Err(format!("deletion request failed (opt-out completed): {e}"));
+            }
         }
         "rotate" => {
             if !cfg.enabled {

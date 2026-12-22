@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use oxidation_telemetry::{
-    parse_delete_json, today, Payload, RateLimiter, Store, DEFAULT_RETENTION_DAYS,
+    parse_delete_json, today, write_private, Payload, RateLimiter, Store, DEFAULT_RETENTION_DAYS,
     MAX_PAYLOAD_BYTES,
 };
 
@@ -46,7 +46,9 @@ fn parse_opts() -> Result<Opts, String> {
             "--retention-days" => {
                 opts.retention_days = value("--retention-days")?
                     .parse()
-                    .map_err(|_| "bad --retention-days")?
+                    .ok()
+                    .filter(|d| *d >= 1)
+                    .ok_or("bad --retention-days (must be >= 1)")?
             }
             "--per-id-per-day" => {
                 opts.per_id_per_day = value("--per-id-per-day")?
@@ -73,6 +75,7 @@ fn respond(stream: &mut std::net::TcpStream, code: u16, body: &str) {
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let _ = write!(
@@ -138,10 +141,11 @@ fn handle(
     let body = String::from_utf8_lossy(&body).into_owned();
     let day = today();
 
-    let persist = |store: &Store| {
-        if let Some(path) = store_path {
-            let _ = std::fs::write(path, store.to_lines());
-        }
+    // A failed write must not be reported as success: a delete that is not
+    // on disk would resurrect the records on restart.
+    let persist = |store: &Store| match store_path {
+        Some(path) => write_private(path, store.to_lines().as_bytes()).is_ok(),
+        None => true,
     };
 
     match (method, path) {
@@ -153,16 +157,22 @@ fn handle(
                     return;
                 }
                 store.ingest(payload, day);
-                persist(store);
-                respond(stream, 202, "{\"accepted\":true}");
+                if persist(store) {
+                    respond(stream, 202, "{\"accepted\":true}");
+                } else {
+                    respond(stream, 500, "{\"error\":\"store write failed\"}");
+                }
             }
             Err(_) => respond(stream, 400, "{\"error\":\"invalid payload\"}"),
         },
         ("POST", "/v1/delete") => match parse_delete_json(&body) {
             Ok(id) => {
                 let removed = store.delete(&id);
-                persist(store);
-                respond(stream, 202, &format!("{{\"deleted\":{removed}}}"));
+                if persist(store) {
+                    respond(stream, 202, &format!("{{\"deleted\":{removed}}}"));
+                } else {
+                    respond(stream, 500, "{\"error\":\"store write failed\"}");
+                }
             }
             Err(_) => respond(stream, 400, "{\"error\":\"invalid delete request\"}"),
         },

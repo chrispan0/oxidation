@@ -17,8 +17,8 @@ calls `evaluate` and does not call `act`.
 
 ### check-config
 
-Parses and validates the file (strict: unknown keys and bad values are
-errors) and prints the effective settings: `auto_reboot`, `window`,
+Parses and validates the file (strict: unknown or duplicate keys and bad
+values are errors) and prints the effective settings: `auto_reboot`, `window`,
 `defer_until_file`, `max_defer_hours`, `require_healthy`.
 
 With `--json`, stdout contains one JSON object with those settings plus

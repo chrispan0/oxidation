@@ -293,12 +293,13 @@ fn parse_hhmm(key: &str, value: &str) -> Result<u16, String> {
     let (hour, minute) = value
         .split_once(':')
         .ok_or_else(|| format!("{key}: expected HH:MM, got {value:?}"))?;
-    let hour: u16 = hour
-        .parse()
-        .map_err(|_| format!("{key}: bad hour in {value:?}"))?;
-    let minute: u16 = minute
-        .parse()
-        .map_err(|_| format!("{key}: bad minute in {value:?}"))?;
+    // Digits only: u16::parse would also accept a leading "+".
+    let digits =
+        |text: &str| (1..=2).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+    if !digits(hour) || !digits(minute) {
+        return Err(format!("{key}: expected HH:MM, got {value:?}"));
+    }
+    let (hour, minute): (u16, u16) = (hour.parse().unwrap_or(99), minute.parse().unwrap_or(99));
     if hour > 23 || minute > 59 {
         return Err(format!("{key}: time out of range {value:?}"));
     }
@@ -311,6 +312,7 @@ impl Config {
     /// something other than what the operator wrote.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut config = Self::default();
+        let mut seen: Vec<&str> = Vec::new();
         for (index, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -320,6 +322,12 @@ impl Config {
                 .split_once('=')
                 .ok_or_else(|| format!("line {}: expected key=value, got {raw:?}", index + 1))?;
             let (key, value) = (key.trim(), value.trim());
+            // Consent must be unambiguous: a repeated key (even
+            // `auto_reboot` twice) is an error, never "last one wins".
+            if seen.contains(&key) {
+                return Err(format!("line {}: duplicate key {key:?}", index + 1));
+            }
+            seen.push(key);
             match key {
                 "auto_reboot" => config.auto_reboot = parse_bool(key, value)?,
                 "window_start" => config.window.start_minute = parse_hhmm(key, value)?,

@@ -295,3 +295,191 @@ fn tls_pins_config_roundtrips_and_https_validation_is_strict() {
     assert!(validate_endpoint("https://telemetry.example.org/?q=1").is_err());
     assert!(validate_endpoint("http://127.0.0.1:8797").is_ok());
 }
+
+#[test]
+fn duplicate_config_keys_fail_closed() {
+    // A later line must not override the lock or flip consent.
+    assert!(Config::parse("policy=disabled\npolicy=opt-in\n").is_err());
+    assert!(Config::parse("enabled=false\nenabled=false\n").is_err());
+}
+
+#[test]
+fn http_endpoint_loopback_edges() {
+    for ok in [
+        "http://localhost",
+        "http://localhost:8797",
+        "http://127.0.0.1:1",
+        "http://[::1]",
+        "http://[::1]:8797",
+        "http://127.0.0.1:8797/x",
+    ] {
+        assert!(validate_endpoint(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "http://0.0.0.0:8797",
+        "http://[::]:8797",
+        "http://localhost.:8797",
+        "http://127.1",
+        "http://127.0.0.1.evil.example",
+        "http://localhost:",
+        "http://localhost:0",
+        "http://localhost:99999",
+        "http://localhost:80a",
+        "http://[::1]x",
+        "http://localhost?x=1",
+        "http://localhost/x#f",
+        "http://localhost\\@evil.example",
+        "http://localhost\0",
+        "HTTP://localhost",
+        "http://",
+        "https://",
+        "https://localhost./",
+    ] {
+        assert!(validate_endpoint(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn future_dated_state_rotates() {
+    let path = temp_path("state-future");
+    let _ = fs::remove_file(&path);
+    let cfg = enabled_cfg();
+    let first = ensure_state(&cfg, &path, 1000).unwrap().unwrap();
+    // Clock rolled back: stored day is now in the future.
+    let again = ensure_state(&cfg, &path, 10).unwrap().unwrap();
+    assert_ne!(again.install_id, first.install_id);
+    assert_eq!(again.created_day, 10);
+    clear_state(&path).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn private_files_are_0600_and_planted_tmp_symlink_is_not_followed() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let path = temp_path("state-private");
+    let victim = temp_path("state-victim");
+    let _ = fs::remove_file(&path);
+    fs::write(&victim, "untouched").unwrap();
+    let _ = fs::remove_file(path.with_extension("tmp"));
+    symlink(&victim, path.with_extension("tmp")).unwrap();
+    State {
+        install_id: PREVIEW_INSTALL_ID.into(),
+        created_day: 1,
+    }
+    .save(&path)
+    .unwrap();
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(&path).unwrap();
+    fs::remove_file(&victim).unwrap();
+}
+
+#[test]
+fn os_version_cannot_carry_hostname_like_words() {
+    for bad in ["myhost", "laptop-of-chris", "host1", "1\u{e9}", "1.0\n", ""] {
+        assert!(
+            Payload::new(
+                PREVIEW_INSTALL_ID,
+                bad,
+                "x86_64",
+                UpdateSuccess::No,
+                "unknown"
+            )
+            .is_err(),
+            "{bad:?}"
+        );
+    }
+    for ok in ["unknown", "10.0", "2025.11-rc1"] {
+        assert!(
+            Payload::new(
+                PREVIEW_INSTALL_ID,
+                ok,
+                "x86_64",
+                UpdateSuccess::No,
+                "unknown"
+            )
+            .is_ok(),
+            "{ok}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_private_writes_never_tear_or_leave_tmp_files() {
+    let dir = temp_path("concurrent-dir");
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("f");
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let p = path.clone();
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    write_private(&p, format!("{i}").repeat(4096).as_bytes()).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.len(), 4096);
+    assert!(text.bytes().all(|b| b == text.as_bytes()[0]));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no stray tmp files");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn salvage_policy_lock_reads_a_broken_config() {
+    assert!(Config::salvage_policy_lock(
+        "junk\npolicy = disabled\nenabled=maybe"
+    ));
+    assert!(!Config::salvage_policy_lock("policy=opt-in\nsurprise=1"));
+    assert!(!Config::salvage_policy_lock("# policy=disabled"));
+}
+
+#[test]
+fn rotation_bounds_and_clock_edges() {
+    let s = State {
+        install_id: PREVIEW_INSTALL_ID.into(),
+        created_day: 100,
+    };
+    assert!(!s.rotation_due(129, 30));
+    assert!(s.rotation_due(130, 30));
+    assert!(s.rotation_due(99, 30), "clock rolled back rotates");
+    for bad in ["0", "366", "-1", "", "1.5", "99999999999999999999"] {
+        assert!(
+            Config::parse(&format!("rotation_days={bad}")).is_err(),
+            "{bad:?}"
+        );
+    }
+    assert!(Config::parse("rotation_days=1").is_ok());
+    assert!(Config::parse("rotation_days=365").is_ok());
+}
+
+#[test]
+fn store_purges_future_dated_records_and_limiter_ignores_flood_after_cap() {
+    let mut store = Store::new(10);
+    store.records.push(Record {
+        receipt_day: 500,
+        payload: payload(),
+    });
+    store.records.push(Record {
+        receipt_day: 95,
+        payload: payload(),
+    });
+    assert_eq!(store.purge(100), 1, "future-dated record is dropped");
+    assert_eq!(store.records[0].receipt_day, 95);
+    assert_eq!(store.purge(105), 1, "expired at exactly retention");
+
+    let mut rl = RateLimiter::new(2, 3);
+    for i in 0..50 {
+        let _ = rl.allow(&format!("{i:032x}"), 1);
+    }
+    assert!(rl.per_id.len() <= 3, "denied ids are not remembered");
+    assert!(!rl.allow(&format!("{:032x}", 99), 1));
+    assert!(rl.allow(&format!("{:032x}", 99), 2), "new day resets");
+}
