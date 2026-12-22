@@ -11,6 +11,11 @@
 # Exit codes: 0 pass, 1 audit failed, 2 usage / unreadable input.
 set -euo pipefail
 
+# Resolve a caller-supplied config path against the caller's cwd before
+# cd-ing to the repo root: kernel.yml runs this from inside the kernel
+# tree as `kernel-config-audit.sh .config`, and resolving .config after
+# the cd looked in the repo root and exited 2 (run 51190541893).
+caller_pwd=$PWD
 cd "$(dirname "$0")/.."
 
 strict=0
@@ -33,6 +38,8 @@ for arg in "$@"; do
 done
 if [ -z "$config" ]; then
     if [ "$fragment" -eq 1 ]; then config=kernel/config.fragment; else config=.config; fi
+elif [ "${config#/}" = "$config" ]; then
+    config="$caller_pwd/$config"
 fi
 [ -f "$config" ] || { echo "no such config: $config" >&2; exit 2; }
 
