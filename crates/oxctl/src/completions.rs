@@ -4,12 +4,13 @@ use std::fmt::Write;
 enum Argument {
     None,
     Flag(&'static str),
+    Flags(&'static [&'static str]),
     Unit,
     OptionalUnit,
     Shell,
 }
 
-use Argument::{Flag, OptionalUnit, Unit};
+use Argument::{Flag, Flags, OptionalUnit, Unit};
 
 const COMMANDS: &[(&str, Argument, &str)] = &[
     (
@@ -19,8 +20,8 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
     ),
     (
         "doctor",
-        Flag("--json"),
-        "health checks; exit 1 if any FAIL",
+        Flags(&["--json", "--strict"]),
+        "health checks with hints; exit 1 on FAIL (--strict: or WARN)",
     ),
     (
         "tui",
@@ -101,6 +102,7 @@ pub(super) fn usage() -> String {
         let syntax = match arg {
             Argument::None => name.to_string(),
             Flag(flag) => format!("{name} [{flag}]"),
+            Flags(flags) => format!("{name} [{}]", flags.join("] [")),
             Unit => format!("{name} <unit>"),
             OptionalUnit => format!("{name} [unit]"),
             Argument::Shell => format!("{name} <{}>", Shell::names().join("|")),
@@ -142,6 +144,11 @@ fn script(shell: Shell) -> String {
             for &(name, arg, _) in COMMANDS {
                 let option = match arg {
                     Flag(flag) => format!("-l {}", flag.trim_start_matches("--")),
+                    Flags(flags) => flags
+                        .iter()
+                        .map(|f| format!("-l {}", f.trim_start_matches("--")))
+                        .collect::<Vec<_>>()
+                        .join(" "),
                     Argument::Shell => format!("-a '{shells}'"),
                     _ => continue,
                 };
@@ -157,6 +164,13 @@ fn script(shell: Shell) -> String {
             for &(name, arg, _) in COMMANDS {
                 match arg {
                     Flag(flag) => writeln!(out, "                {name}) candidates='{flag}' ;;"),
+                    Flags(flags) => {
+                        writeln!(
+                            out,
+                            "                {name}) candidates='{}' ;;",
+                            flags.join(" ")
+                        )
+                    }
                     Argument::Shell => {
                         writeln!(out, "                {name}) candidates='{shells}' ;;")
                     }
@@ -174,6 +188,13 @@ fn script(shell: Shell) -> String {
             for &(name, arg, _) in COMMANDS {
                 match arg {
                     Flag(flag) => writeln!(out, "                {name}) compadd -- {flag} ;;"),
+                    Flags(flags) => {
+                        writeln!(
+                            out,
+                            "                {name}) compadd -- {} ;;",
+                            flags.join(" ")
+                        )
+                    }
                     Argument::Shell => {
                         writeln!(out, "                {name}) compadd -- {shells} ;;")
                     }
@@ -239,17 +260,25 @@ mod tests {
                 let mut usage = line.split_whitespace();
                 let name = usage.next().unwrap();
                 assert!(words.contains(&name), "{} is missing {name}", shell.name());
-                if let Some(flag) = usage
-                    .next()
-                    .and_then(|arg| arg.strip_prefix("[--"))
-                    .and_then(|arg| arg.strip_suffix(']'))
-                {
-                    let entry = match shell {
-                        Shell::Fish => format!("__fish_seen_subcommand_from {name}' -l {flag}"),
-                        Shell::Bash => format!("{name}) candidates='--{flag}'"),
-                        Shell::Zsh => format!("{name}) compadd -- --{flag}"),
+                for flag in usage.filter_map(|arg| {
+                    arg.strip_prefix("[--")
+                        .and_then(|arg| arg.strip_suffix(']'))
+                }) {
+                    let (prefix, needle) = match shell {
+                        Shell::Fish => (
+                            format!("__fish_seen_subcommand_from {name}' "),
+                            format!(" -l {flag}"),
+                        ),
+                        Shell::Bash => (format!("{name}) candidates='"), format!("--{flag}")),
+                        Shell::Zsh => (format!("{name}) compadd -- "), format!("--{flag}")),
                     };
-                    assert!(out.contains(&entry), "{} is missing {entry}", shell.name());
+                    let needle = format!(" {} ", needle.trim());
+                    let found = out.lines().any(|l| {
+                        l.split(&prefix).nth(1).is_some_and(|rest| {
+                            format!(" {} ", rest.replace('\'', " ")).contains(&needle)
+                        })
+                    });
+                    assert!(found, "{} is missing {name} {needle}", shell.name());
                 }
             }
             let entry = match shell {
