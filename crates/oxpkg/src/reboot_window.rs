@@ -86,8 +86,14 @@ impl Rebooter for LedgerRebooter<'_> {
     }
 }
 
+/// Effective uid of this process (owner of /proc/self), std-only.
+fn current_uid() -> Option<u32> {
+    std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+}
+
 /// The config can switch on unattended reboots, so as an actuating input
-/// it must not be group/world writable, and as root must be root-owned.
+/// it must not be group/world writable, and a root process requires it
+/// to be owned by that same (root) uid.
 fn check_config_trust(path: &Path, root: bool) -> Result<(), String> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.mode() & 0o022 != 0 => Err(format!(
@@ -95,9 +101,10 @@ fn check_config_trust(path: &Path, root: bool) -> Result<(), String> {
             path.display(),
             meta.mode() & 0o7777
         )),
-        Ok(meta) if root && meta.uid() != 0 => {
-            Err(format!("{} is not owned by root", path.display()))
-        }
+        Ok(meta) if root && Some(meta.uid()) != current_uid() => Err(format!(
+            "{} is not owned by the invoking (root) user",
+            path.display()
+        )),
         Ok(_) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("cannot stat {}: {err}", path.display())),
@@ -261,5 +268,223 @@ mod tests {
         assert_eq!(run(&["--apply".into(), "--dry-run".into()]).1, 2);
         assert_eq!(run(&["--config".into()]).1, 2);
         assert_eq!(run(&["--config=".into()]).1, 2);
+    }
+
+    // ---- fake bootc/systemctl harness (shared with deployment tests) ----
+    use crate::deployment::tests::{FakeHost, BOOTED, HEALTH, STAGED, STATUS};
+    use oxidation_update::{ClockReading, FakeClock, Weekday};
+    use std::os::unix::fs::PermissionsExt;
+
+    const REBOOT: &str = "systemctl reboot";
+
+    fn staged_host() -> FakeHost {
+        FakeHost::new(&format!("{STAGED}{BOOTED}"), "")
+    }
+
+    fn clock(minute_of_day: u16) -> FakeClock {
+        FakeClock(ClockReading {
+            weekday: Weekday::Wed,
+            minute_of_day,
+            unix_secs: 1_700_000_000,
+        })
+    }
+
+    /// Config opting in, written next to the fake binaries.
+    fn opted_in(host: &FakeHost, extra: &str) -> String {
+        host.write("update.conf", &format!("auto_reboot=true\n{extra}"));
+        host.dir.join("update.conf").display().to_string()
+    }
+
+    fn go(host: &FakeHost, args: &[&str], root: bool, minute: u16) -> (String, u8) {
+        let state_dir = host.state_dir();
+        let clock = clock(minute);
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        run_with(
+            &args,
+            &Ctx {
+                bootc: Some(host.dir.join("bootc")),
+                systemctl: Some(host.dir.join("systemctl")),
+                is_root: root,
+                lock_path: &host.dir.join("lock"),
+                state_dir: &state_dir,
+                clock: &clock,
+            },
+        )
+    }
+
+    const IN_WINDOW: u16 = 3 * 60;
+
+    fn no_reboot(host: &FakeHost) {
+        let log = std::fs::read_to_string(host.dir.join("log")).unwrap_or_default();
+        assert!(!log.contains(REBOOT), "reboot must not be issued: {log}");
+    }
+
+    #[test]
+    fn preview_is_the_default_and_never_reboots_even_when_everything_lines_up() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        let (out, code) = go(&host, &["--config", &conf], true, IN_WINDOW);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("would reboot"), "{out}");
+        host.commands(&[STATUS, HEALTH]);
+        assert!(!host.state_dir().exists(), "preview must not create state");
+    }
+
+    #[test]
+    fn apply_issues_exactly_one_reboot_after_a_recorded_request() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("reboot requested"), "{out}");
+        // Evaluated once, re-evaluated under the lock, then one reboot.
+        host.commands(&[STATUS, HEALTH, STATUS, HEALTH, REBOOT]);
+        let ledger = std::fs::read_to_string(host.state_dir().join("reboot-ledger")).unwrap();
+        assert_eq!(ledger.lines().count(), 1, "{ledger}");
+    }
+
+    #[test]
+    fn apply_without_root_or_outside_the_window_never_reboots() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], false, IN_WINDOW);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("requires root"), "{out}");
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, 12 * 60);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("outside reboot window"), "{out}");
+        no_reboot(&host);
+    }
+
+    #[test]
+    fn unhealthy_host_withholds_the_reboot() {
+        let host = staged_host();
+        host.write("preflight-fails", "");
+        let conf = opted_in(&host, "");
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("health gate failed"), "{out}");
+        no_reboot(&host);
+    }
+
+    #[test]
+    fn missing_bootc_or_systemctl_fails_closed() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        let state_dir = host.state_dir();
+        let clock = clock(IN_WINDOW);
+        let args: Vec<String> = ["--config", &conf, "--apply"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let mut ctx = Ctx {
+            bootc: None,
+            systemctl: Some(host.dir.join("systemctl")),
+            is_root: true,
+            lock_path: &host.dir.join("lock"),
+            state_dir: &state_dir,
+            clock: &clock,
+        };
+        let (out, code) = run_with(&args, &ctx);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("bootc not found"), "{out}");
+        ctx.bootc = Some(host.dir.join("bootc"));
+        ctx.systemctl = None;
+        let (out, code) = run_with(&args, &ctx);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("health unverifiable"), "{out}");
+        assert!(!out.contains("reboot requested"), "{out}");
+        no_reboot(&host);
+    }
+
+    #[test]
+    fn apply_is_refused_while_an_update_holds_the_deployment_lock() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        let held = crate::deployment::acquire_lock(&host.dir.join("lock")).unwrap();
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("deployment lock"), "{out}");
+        no_reboot(&host);
+        drop(held);
+    }
+
+    #[test]
+    fn interrupted_or_corrupt_transaction_marker_blocks_unattended_reboot() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        crate::state::ensure_dir(&host.state_dir()).unwrap();
+        for body in [
+            "action=update\nphase=compensating\nstarted=1\n",
+            "garbage\n",
+        ] {
+            std::fs::write(host.state_dir().join("oxpkg-txn"), body).unwrap();
+            let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+            assert_eq!(code, 1, "{out}");
+            assert!(out.contains("oxpkg-txn"), "{out}");
+        }
+        no_reboot(&host);
+    }
+
+    #[test]
+    fn reboot_loop_guard_caps_unattended_reboots() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        let now = crate::state::now_unix().unwrap();
+        crate::state::ensure_dir(&host.state_dir()).unwrap();
+        let recent = format!("{}\n{}\n{}\n", now - 600, now - 300, now - 60);
+        std::fs::write(host.state_dir().join("reboot-ledger"), recent).unwrap();
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("reboot loop guard"), "{out}");
+        no_reboot(&host);
+        // A corrupt ledger fails closed too.
+        std::fs::write(host.state_dir().join("reboot-ledger"), "x\n").unwrap();
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+        assert_eq!(code, 1, "{out}");
+        no_reboot(&host);
+    }
+
+    #[test]
+    fn unrecordable_request_withholds_the_reboot() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        crate::state::ensure_dir(&host.state_dir()).unwrap();
+        std::fs::create_dir(host.state_dir().join("reboot-ledger")).unwrap();
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+        assert_eq!(code, 1, "{out}");
+        no_reboot(&host);
+    }
+
+    #[test]
+    fn garbage_or_empty_deferral_file_defers_instead_of_rebooting() {
+        let host = staged_host();
+        let defer = host.dir.join("defer");
+        let conf = opted_in(&host, &format!("defer_until_file={}\n", defer.display()));
+        for body in ["tomorrow\n", ""] {
+            host.write("defer", body);
+            let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+            assert_eq!(code, 0, "{out}");
+            assert!(out.contains("failing closed"), "{out}");
+        }
+        no_reboot(&host);
+        // A missing file is genuinely "no deferral".
+        std::fs::remove_file(&defer).unwrap();
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("reboot requested"), "{out}");
+    }
+
+    #[test]
+    fn writable_config_is_refused_for_apply_but_not_preview() {
+        let host = staged_host();
+        let conf = opted_in(&host, "");
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let (out, code) = go(&host, &["--config", &conf, "--apply"], true, IN_WINDOW);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("writable"), "{out}");
+        no_reboot(&host);
+        let (_, code) = go(&host, &["--config", &conf], true, IN_WINDOW);
+        assert_eq!(code, 0);
     }
 }

@@ -518,15 +518,17 @@ fn apply(
                 Ok(deployments) if deployments.newly_staged_since(&before) => {
                     compensate(ctx, bootc, notes, deployments.staged_digest)
                 }
-                Ok(_) => {
-                    // Verified: nothing new was staged, so state is as before.
+                // Verified (parseable, booted image present): nothing new
+                // was staged, so state is as before.
+                Ok(deployments) if deployments.require_booted().is_ok() => {
                     if let Err(clear) = Txn::clear(dir) {
                         notes.push(format!("Could not clear transaction marker: {clear}"));
                     }
                     "Compensating rollback skipped: no newly staged update could be confirmed."
                         .into()
                 }
-                Err(_) => "Compensating rollback skipped: no newly staged update could be \
+                // Unparseable status proves nothing: keep the marker.
+                Ok(_) | Err(_) => "Compensating rollback skipped: no newly staged update could be \
                            confirmed. Transaction marker retained."
                     .into(),
             });
