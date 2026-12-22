@@ -949,8 +949,11 @@ fn handle_mutation(
                     unit_ref,
                     false,
                     true,
+                    // audit_recorded:false lets the browser tell
+                    // executed-but-unrecorded from a refusal without
+                    // matching on the error text.
                     &format!(
-                        r#","error":{}"#,
+                        r#","audit_recorded":false,"error":{}"#,
                         quote(
                             "executed but the audit outcome could not be recorded; \
                              mutations suspended until restart (see the server log)"
@@ -991,7 +994,7 @@ fn handle_mutation(
                     false,
                     true,
                     &format!(
-                        r#","outcome":"unknown","error":{}"#,
+                        r#","outcome":"unknown","audit_recorded":false,"error":{}"#,
                         quote(
                             "execution outcome could not be audit-logged; \
                              mutations suspended until restart (see the server log)"
@@ -1555,6 +1558,10 @@ mod tests {
         assert!(!valid_unit(&format!("{}.service", "x".repeat(121))));
         let response = route("GET", "/api/services/a%40b%3Ac_0-d.service", &probes);
         assert!(response.body.contains(r#""Id":"a@b:c_0-d.service""#));
+        // Escaped instance names are valid read-only detail targets.
+        let response = route("GET", "/api/services/example%40a%5Cx20b.service", &probes);
+        assert_eq!(response.code, 200, "{}", response.body);
+        assert!(log_options("unit=example%40a%5Cx20b.service").is_ok());
     }
 
     #[test]
@@ -2283,6 +2290,9 @@ mod tests {
     struct FakeExecutor {
         calls: std::sync::Mutex<Vec<String>>,
         fail: bool,
+        /// When set, make this audit file group/world-readable during
+        /// execution so the outcome record (not the intent) fails.
+        break_audit: Option<std::path::PathBuf>,
     }
 
     impl Executor for FakeExecutor {
@@ -2291,6 +2301,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(format!("{} {unit}", action.label()));
+            if let Some(path) = &self.break_audit {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                }
+            }
             if self.fail {
                 Err("systemctl: exit status: 1: Access denied".into())
             } else {
@@ -2619,6 +2636,55 @@ mod tests {
         let (response, _) = dispatch(&head, &probes, &config);
         assert_eq!(response.code, 502);
         assert!(response.body.contains(r#""outcome":"failed""#));
+    }
+
+    #[test]
+    fn executed_but_unrecorded_is_distinguishable_from_refusal() {
+        // The mutation runs, then the outcome audit write fails: the
+        // response must say executed + audit_recorded:false so the
+        // browser can warn "verify before retrying" instead of
+        // showing a generic failure that invites a blind retry. A
+        // refusal before execution carries neither marker.
+        let (dir, audit) = audit_tmp("unrecorded");
+        let executor = Arc::new(FakeExecutor {
+            break_audit: Some(audit.clone()),
+            ..FakeExecutor::default()
+        });
+        let mut config = mutation_config(executor.clone());
+        config.mutations.audit_path = Some(audit.clone());
+        let head = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        let (response, _) = dispatch(&head, &Fake::default(), &config);
+        assert_eq!(executor.calls.lock().unwrap().len(), 1, "it did execute");
+        assert_eq!(response.code, 503);
+        assert!(
+            response.body.contains(r#""executed":true"#),
+            "{}",
+            response.body
+        );
+        assert!(
+            response.body.contains(r#""audit_recorded":false"#),
+            "{}",
+            response.body
+        );
+        // Poisoned afterwards: restore the audit file, and the next
+        // execute is still refused (503 from the gate), unexecuted.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&audit, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (response, _) = dispatch(&head, &Fake::default(), &config);
+        assert_eq!(response.code, 503);
+        assert!(
+            !response.body.contains(r#""executed":true"#),
+            "{}",
+            response.body
+        );
+        assert_eq!(executor.calls.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -65,13 +65,31 @@ async function refreshHealth() {
   }
 }
 
+// Mirrors probes::valid_unit: valid systemd \xHH escapes are accepted
+// for read-only detail/log queries (mutations stay stricter server-side).
 function validUnit(unit) {
-  return unit.length <= 128 && unit.endsWith(".service") &&
-    !/[^A-Za-z0-9@._:-]/.test(unit) && !/^[.-]/.test(unit) && !unit.includes("..");
+  if (unit.length > 128 || !unit.endsWith(".service") ||
+      /^[.\\-]/.test(unit) || unit.includes("..")) return false;
+  for (let i = 0; i < unit.length;) {
+    if (unit[i] === "\\") {
+      const hex = unit.slice(i + 2, i + 4);
+      if (unit[i + 1] !== "x" || !/^[0-9A-Fa-f]{2}$/.test(hex) ||
+          parseInt(hex, 16) === 0) return false;
+      i += 4;
+    } else if (/[A-Za-z0-9@._:-]/.test(unit[i])) {
+      i += 1;
+    } else {
+      return false;
+    }
+  }
+  return true;
 }
 
 // Last loaded list; search filters this client-side with no extra fetch.
 let loaded = {units: [], truncated: false};
+// Set when a non-quiet load fails: the cache is cleared then, and search
+// must keep showing this failure instead of a row count for stale rows.
+let servicesError = "";
 
 // Failed-units banner. Decision: computed from the last loaded list only (the search
 // box never affects it), worded "in the loaded list" so it never claims fleet-wide
@@ -92,6 +110,12 @@ function renderServices() {
   const note = byId("services-note");
   const region = byId("service-region");
   const rows = byId("service-rows");
+  if (servicesError) {
+    rows.replaceChildren();
+    region.hidden = true;
+    note.textContent = servicesError;
+    return;
+  }
   const needle = byId("search").value.trim().toLowerCase();
   const shown = loaded.units.filter(service => !needle ||
     service.unit.toLowerCase().includes(needle) ||
@@ -129,6 +153,12 @@ async function loadServices(quiet = false) {
   const note = byId("services-note");
   const state = byId("state").value;
   if (!quiet) {
+    // A new filter must never fall back to the previous filter's rows:
+    // drop the cache and banner until this load succeeds. Quiet
+    // auto-refresh keeps the current table instead (no flicker).
+    loaded = {units: [], truncated: false};
+    servicesError = "";
+    updateBanner();
     byId("service-region").hidden = true;
     byId("service-rows").replaceChildren();
     note.textContent = "Loading services…";
@@ -138,10 +168,14 @@ async function loadServices(quiet = false) {
     const data = await get("/api/services" + query, controller.signal);
     if (controller.signal.aborted) return;
     loaded = {units: data.units, truncated: !!data.truncated};
+    servicesError = "";
     renderServices();
     updateBanner();
   } catch (error) {
-    if (!controller.signal.aborted) note.textContent = "Unavailable — " + error.message;
+    if (!controller.signal.aborted) {
+      note.textContent = "Unavailable — " + error.message;
+      if (!quiet) servicesError = note.textContent;
+    }
   } finally {
     if (serviceRequest === controller) servicesBusy = false;
   }
@@ -171,7 +205,13 @@ async function postMutation(path, note) {
       body: JSON.stringify(body)});
     if (response.status === 401) { location.reload(); throw new Error("sign-in required"); }
     const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+    if (!response.ok) {
+      // Keep the structured body: executed/audit_recorded distinguish
+      // "ran but unrecorded" from a refusal before anything ran.
+      const error = new Error(data.error || "HTTP " + response.status);
+      error.data = data;
+      throw error;
+    }
     return data;
   };
   const preview = await send({dry_run: true});
@@ -183,7 +223,25 @@ async function postMutation(path, note) {
     note.textContent = "Cancelled after dry-run preview.";
     return;
   }
-  const result = await send({dry_run: false, confirm: preview.confirm_required});
+  let result;
+  try {
+    result = await send({dry_run: false, confirm: preview.confirm_required});
+  } catch (error) {
+    if (!error.data?.executed) throw error;
+    // It ran (or may have): refresh the service state and tell the
+    // operator to verify before retrying, instead of a generic
+    // failure that reads like nothing happened. The unrecorded case
+    // also means mutations are suspended until restart.
+    loadServices();
+    note.textContent = error.data.audit_recorded === false ?
+      "Executed " + preview.confirm_required + ", but the audit outcome could not " +
+        "be recorded; mutations are suspended until restart. Do not retry yet: " +
+        "verify the unit's current state first (service list refreshed)." :
+      "Execution of " + preview.confirm_required + " was attempted but reported " +
+        (error.data.outcome || "failure") + ": " + error.message +
+        " Verify the unit's current state before retrying (service list refreshed).";
+    return;
+  }
   note.textContent = "Executed " + result.confirm_required + " at " +
     new Date().toLocaleTimeString();
 }

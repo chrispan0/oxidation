@@ -225,6 +225,48 @@ mod tests {
     }
 
     #[test]
+    fn filter_change_clears_cached_services_before_loading() {
+        // Regression: a failed load for a new state filter kept the
+        // previous filter's rows in `loaded`, so editing Search
+        // rendered them under the new filter and replaced the failure
+        // message with a row count.
+        let script = include_str!("index.js");
+        let (_, load) = script
+            .split_once("async function loadServices")
+            .expect("loadServices");
+        let non_quiet = load.split_once("try {").unwrap().0;
+        assert!(non_quiet.contains("loaded = {units: [], truncated: false};"));
+        assert!(non_quiet.contains("updateBanner();"));
+        assert!(load.contains("if (!quiet) servicesError = note.textContent;"));
+        let (_, render) = script
+            .split_once("function renderServices()")
+            .expect("renderServices");
+        let render = render.split_once("\n}\n").unwrap().0;
+        assert!(render.contains("if (servicesError)"));
+        assert!(render.contains("note.textContent = servicesError;"));
+    }
+
+    #[test]
+    fn executed_but_unrecorded_mutation_warns_and_refreshes() {
+        // Regression: postMutation threw away the structured body, so
+        // an executed-but-unrecorded mutation showed the same generic
+        // failure as a refusal, with no state refresh and nothing
+        // telling the operator to verify before retrying.
+        let script = include_str!("index.js");
+        let (_, post) = script
+            .split_once("async function postMutation")
+            .expect("postMutation");
+        let post = post.split_once("\n}\n").unwrap().0;
+        assert!(post.contains("error.data = data;"));
+        assert!(post.contains("if (!error.data?.executed) throw error;"));
+        assert!(post.contains("error.data.audit_recorded === false"));
+        assert!(post.contains("audit outcome could not"));
+        assert!(post.contains("Do not retry yet"));
+        assert!(post.contains("verify the unit's current state first"));
+        assert!(post.contains("loadServices();"));
+    }
+
+    #[test]
     fn polish_adds_no_external_urls_or_gradients() {
         let html = page();
         assert!(!html.contains("gradient"));

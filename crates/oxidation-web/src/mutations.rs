@@ -58,7 +58,9 @@ pub fn unit_allowlistable(unit: &str) -> Result<(), String> {
     if !valid_unit(unit) {
         return Err(format!("invalid service unit {unit:?}"));
     }
-    if unit.contains('@') || unit.contains(':') {
+    // valid_unit accepts systemd \xHH escapes for read-only queries;
+    // mutations stay stricter and refuse them here.
+    if unit.contains('@') || unit.contains(':') || unit.contains('\\') {
         return Err(format!(
             "unit {unit:?} is a template instance or escaped name; \
              allowlist only plain canonical .service units"
@@ -709,7 +711,17 @@ pub fn check_audit_path(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Serializes every audit-file append in this process, including
+/// previews, auth records and pre-auth denials that never take the
+/// execute gate. Without it, concurrent `writeln!` calls can split a
+/// record around another writer's, leaving concatenated JSON objects
+/// and empty lines in the JSONL file while both writes report
+/// success. oxidation-web is a single process per audit file, so a
+/// process-wide lock is the whole contention domain.
+static AUDIT_APPEND_LOCK: Mutex<()> = Mutex::new(());
+
 fn append_audit(path: &Path, line: &str) -> Result<(), String> {
+    let _guard = AUDIT_APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     check_audit_path(path)?;
     // Identity of the validated file, when it already exists, so a
     // swap between validation and open is detected.
@@ -763,7 +775,12 @@ fn append_audit(path: &Path, line: &str) -> Result<(), String> {
             }
         }
     }
-    writeln!(file, "{line}")
+    // One buffer, one write: the newline cannot be split from the
+    // record even by a writer outside this process.
+    let mut record = Vec::with_capacity(line.len() + 1);
+    record.extend_from_slice(line.as_bytes());
+    record.push(b'\n');
+    file.write_all(&record)
         .and_then(|()| file.sync_data())
         .map_err(|e| format!("cannot write audit log {}: {e}", path.display()))
 }
@@ -928,6 +945,7 @@ mod tests {
             "polkit.service",
             "foo@bar.service",
             "foo\\x2dbar.service",
+            "example@a\\x20b.service",
             "a:b.service",
             "../a.service",
             "-a.service",
@@ -1011,6 +1029,50 @@ mod tests {
         // Poison is checked before rate limiting so the operator
         // sees the real reason mutations stopped.
         assert_eq!(config.begin_execute().unwrap_err().0, 503);
+    }
+
+    #[test]
+    fn concurrent_audit_appends_never_interleave_records() {
+        // Regression: writeln! could write the JSON and its newline
+        // separately, so concurrent appenders (previews, auth,
+        // pre-auth denials: none take the execute gate) produced
+        // concatenated objects and empty lines in the JSONL file.
+        let dir = std::env::temp_dir().join(format!("oxweb-audit-race-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("audit.log");
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for n in 0..50 {
+                        append_audit(
+                            &path,
+                            &format!(
+                                r#"{{"writer":{writer},"n":{n},"pad":"{}"}}"#,
+                                "x".repeat(200)
+                            ),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with('\n'));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 400);
+        for line in lines {
+            assert!(
+                line.starts_with(r#"{"writer":"#) && line.ends_with(r#""}"#),
+                "malformed audit record: {line}"
+            );
+            assert_eq!(line.matches(r#""writer":"#).count(), 1, "{line}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

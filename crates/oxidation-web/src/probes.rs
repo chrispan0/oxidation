@@ -14,6 +14,11 @@ const SERVICE_CAP: usize = 500;
 const SUMMARY_CAP: usize = 16 * 1024;
 const BOOTC_STATUS_UNAVAILABLE: &str =
     "bootc is absent from PATH. Image-mode status is unavailable on this host.";
+/// Explicit format: the runner gives bootc a socket, not a terminal,
+/// and non-terminal `bootc status` defaults to YAML, which
+/// `parse_bootc_status` cannot read (empty image fields, no error).
+/// Same explicit format the oxpkg and oxidation-update callers use.
+const BOOTC_STATUS_ARGS: &[&str] = &["status", "--format=humanreadable"];
 const PROPERTIES: &str = "--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,MainPID,ExecMainStatus,ActiveEnterTimestamp,FragmentPath";
 pub(crate) const JOURNAL_NOTE: &str =
     "Journal access depends on the server process user and groups.";
@@ -237,7 +242,7 @@ impl Probes for SystemProbes {
     fn update(&self) -> Update {
         let present = bootc_present();
         let status = if present {
-            run("bootc", &["status"], PROBE_TIMEOUT, SUMMARY_CAP).map(|output| {
+            run("bootc", BOOTC_STATUS_ARGS, PROBE_TIMEOUT, SUMMARY_CAP).map(|output| {
                 parse_bootc_status(parse_lines(
                     &output.text(),
                     SUMMARY_CAP,
@@ -322,14 +327,44 @@ impl Probes for SystemProbes {
     }
 }
 
+/// Read-only unit validator. Accepts valid systemd `\xHH` escapes
+/// (e.g. `example@a\x20b.service`, as `systemctl list-units` prints
+/// them) so detail/log queries work for such units. This is not the
+/// mutation gate: `mutations::unit_allowlistable` additionally
+/// rejects escapes, template instances and `:` names.
 pub fn valid_unit(unit: &str) -> bool {
-    unit.len() <= 128
-        && unit.ends_with(".service")
-        && !unit.starts_with(['-', '.'])
-        && !unit.contains("..")
-        && unit
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"@._:-".contains(&b))
+    if unit.len() > 128
+        || !unit.ends_with(".service")
+        || unit.starts_with(['-', '.', '\\'])
+        || unit.contains("..")
+    {
+        return false;
+    }
+    let bytes = unit.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                // Exactly \xHH with a non-zero byte value.
+                let hex = |b: u8| (b as char).to_digit(16);
+                let (Some(&x), Some(&hi), Some(&lo)) =
+                    (bytes.get(i + 1), bytes.get(i + 2), bytes.get(i + 3))
+                else {
+                    return false;
+                };
+                if x != b'x' || hex(hi).is_none() || hex(lo).is_none() {
+                    return false;
+                }
+                if hex(hi).unwrap() * 16 + hex(lo).unwrap() == 0 {
+                    return false;
+                }
+                i += 4;
+            }
+            b if b.is_ascii_alphanumeric() || b"@._:-".contains(&b) => i += 1,
+            _ => return false,
+        }
+    }
+    true
 }
 
 pub(crate) fn valid_priority(priority: &str) -> bool {
@@ -652,6 +687,34 @@ mod tests {
     }
 
     #[test]
+    fn valid_unit_accepts_systemd_escapes_for_read_only_queries() {
+        for unit in [
+            "example.service",
+            r"example@a\x20b.service",
+            r"foo\x2dbar.service",
+            r"foo\x2Ebar.service",
+            "good@x.service",
+        ] {
+            assert!(valid_unit(unit), "{unit}");
+        }
+        for unit in [
+            r"example@a\x2.service",
+            r"example@a\xzzb.service",
+            r"example@a\x00b.service",
+            r"example@a\qb.service",
+            r"\x2dfoo.service",
+            "a b.service",
+            "a/b.service",
+            "../a.service",
+            "-a.service",
+            "a.socket",
+            "",
+        ] {
+            assert!(!valid_unit(unit), "{unit}");
+        }
+    }
+
+    #[test]
     fn show_splits_only_at_first_equals() {
         let props = parse_show(
             "Id=example.service\nDescription=One = Two\nFragmentPath=\n=ignored\ninvalid",
@@ -675,6 +738,13 @@ mod tests {
         let full = parse_lines("one\ntwo", 256, 2, false);
         assert_eq!(full.lines, ["one", "two"]);
         assert!(!full.truncated);
+    }
+
+    #[test]
+    fn bootc_status_requests_explicit_humanreadable_format() {
+        // Regression: bare `bootc status` on a non-terminal stdout
+        // emits YAML, which parse_bootc_status reads as no images.
+        assert_eq!(BOOTC_STATUS_ARGS, ["status", "--format=humanreadable"]);
     }
 
     #[test]
