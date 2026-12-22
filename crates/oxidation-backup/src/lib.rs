@@ -395,6 +395,8 @@ fn collect_source(
 pub struct SnapshotReport {
     pub totals: Totals,
     pub skipped: usize,
+    /// SHA-256 of the written manifest; record it to pin later verify/restore.
+    pub manifest_sha256: String,
 }
 
 /// Publish a snapshot via a private sibling staging directory.
@@ -457,11 +459,13 @@ pub fn apply_snapshot(plan: &SnapshotPlan) -> Result<SnapshotReport> {
         }
         write_manifest(&partial.join(MANIFEST_NAME), &plan.sources, &entries)?;
         reject_existing_dest(&plan.dest)?;
+        let manifest_sha256 = read_manifest_text(&partial, None)?.1;
         fs::rename(&partial, &plan.dest)?;
         sync_parent(&plan.dest);
         Ok(SnapshotReport {
             totals: Totals::from_entries(&entries),
             skipped,
+            manifest_sha256,
         })
     })();
     if result.is_err() {
@@ -545,11 +549,58 @@ fn write_manifest(path: &Path, sources: &[PathBuf], entries: &[Entry]) -> Result
     Ok(())
 }
 
-fn read_manifest(snapshot: &Path) -> Result<BTreeMap<PathBuf, Entry>> {
+/// Upper bound on manifest size, so a hostile snapshot cannot exhaust memory.
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Parse a 64-digit SHA-256 hex string, rejecting anything else.
+fn normalize_digest(value: &str) -> Result<String> {
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(value.to_ascii_lowercase())
+    } else {
+        Err(invalid("expected manifest digest must be 64 hex digits"))
+    }
+}
+
+/// Read the manifest bytes once, optionally require their SHA-256 to equal
+/// `expected`, and return the text. Hashing and parsing share one read.
+fn read_manifest_text(snapshot: &Path, expected: Option<&str>) -> Result<(String, String)> {
+    use std::io::Read;
+    let expected = expected.map(normalize_digest).transpose()?;
     require_kind(snapshot, Kind::Dir)?;
     let path = snapshot.join(MANIFEST_NAME);
     require_kind(&path, Kind::File)?;
-    let content = fs::read_to_string(path)?;
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err(invalid("manifest exceeds the maximum supported size"));
+    }
+    let mut hasher = sha256::Sha256::new();
+    hasher.update(&bytes);
+    let digest = to_hex(&hasher.finalize());
+    if expected
+        .as_ref()
+        .is_some_and(|expected| *expected != digest)
+    {
+        return Err(Error::VerificationFailed(vec![format!(
+            "manifest SHA-256 mismatch: expected {}, found {digest}",
+            expected.unwrap_or_default()
+        )]));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| invalid("manifest is not valid UTF-8"))?;
+    Ok((text, digest))
+}
+
+/// SHA-256 of the snapshot manifest as lowercase hex. Record it out of band
+/// (it transitively covers every payload hash) and pass it back to detect a
+/// manifest that was rewritten together with its payload.
+pub fn manifest_digest(snapshot: impl AsRef<Path>) -> Result<String> {
+    Ok(read_manifest_text(&fs::canonicalize(snapshot)?, None)?.1)
+}
+
+fn read_manifest(snapshot: &Path, expected: Option<&str>) -> Result<BTreeMap<PathBuf, Entry>> {
+    let content = read_manifest_text(snapshot, expected)?.0;
     let mut lines = content.split_terminator('\n');
     if lines.next() != Some("OXB\t1") {
         return Err(invalid(
@@ -729,14 +780,26 @@ fn verify_entries(snapshot: &Path, entries: &BTreeMap<PathBuf, Entry>) -> Result
 
 /// Read the manifest and verify the payload tree without making changes.
 pub fn verify_snapshot(snapshot_dir: impl AsRef<Path>) -> Result<VerifyReport> {
+    verify_snapshot_pinned(snapshot_dir, None)
+}
+
+/// Like [`verify_snapshot`], but first requires the manifest SHA-256 to equal
+/// `expected_manifest_sha256`, which authenticates the manifest itself.
+pub fn verify_snapshot_pinned(
+    snapshot_dir: impl AsRef<Path>,
+    expected_manifest_sha256: Option<&str>,
+) -> Result<VerifyReport> {
     let snapshot = fs::canonicalize(snapshot_dir)?;
-    verify_entries(&snapshot, &read_manifest(&snapshot)?)
+    verify_entries(
+        &snapshot,
+        &read_manifest(&snapshot, expected_manifest_sha256)?,
+    )
 }
 
 /// Write a path-ordered comparison of two snapshot manifests. Returns true if entries differ.
 pub fn diff_snapshots(from: &Path, to: &Path, mut out: impl Write) -> Result<bool> {
-    let from = read_manifest(&fs::canonicalize(from)?)?;
-    let to = read_manifest(&fs::canonicalize(to)?)?;
+    let from = read_manifest(&fs::canonicalize(from)?, None)?;
+    let to = read_manifest(&fs::canonicalize(to)?, None)?;
     let paths: BTreeSet<_> = from.keys().chain(to.keys()).collect();
     let (mut added, mut removed, mut changed) = (0, 0, 0);
     for path in paths {
@@ -948,6 +1011,7 @@ pub struct RestorePlan {
     snapshot: PathBuf,
     target_root: PathBuf,
     entries: Vec<RestoreEntry>,
+    pinned_manifest: Option<String>,
 }
 
 impl RestorePlan {
@@ -981,8 +1045,18 @@ pub fn plan_restore(
     snapshot_dir: impl AsRef<Path>,
     target_root: impl AsRef<Path>,
 ) -> Result<RestorePlan> {
+    plan_restore_pinned(snapshot_dir, target_root, None)
+}
+
+/// Like [`plan_restore`], but refuses a manifest whose SHA-256 differs from
+/// `expected_manifest_sha256`. The pin is re-checked by [`apply_restore`].
+pub fn plan_restore_pinned(
+    snapshot_dir: impl AsRef<Path>,
+    target_root: impl AsRef<Path>,
+    expected_manifest_sha256: Option<&str>,
+) -> Result<RestorePlan> {
     let snapshot = fs::canonicalize(snapshot_dir)?;
-    let entries = read_manifest(&snapshot)?;
+    let entries = read_manifest(&snapshot, expected_manifest_sha256)?;
     let report = verify_entries(&snapshot, &entries)?;
     if !report.is_valid() {
         return Err(Error::VerificationFailed(report.mismatches));
@@ -994,6 +1068,7 @@ pub fn plan_restore(
         snapshot,
         target_root,
         entries: Vec::new(),
+        pinned_manifest: expected_manifest_sha256.map(normalize_digest).transpose()?,
     };
     // Descendants of a directory that will be created or replaced are absent
     // in the planned tree, even if the old path is a symlink to a directory.
@@ -1115,7 +1190,11 @@ fn restore_file(source: &Path, output: &Path, entry: &Entry) -> Result<()> {
 /// Re-verify and reclassify before writing. Force permits conflicting entries
 /// to be replaced, but only an empty directory can be replaced by another kind.
 pub fn apply_restore(plan: &RestorePlan, force: bool) -> Result<RestoreReport> {
-    let plan = plan_restore(&plan.snapshot, &plan.target_root)?;
+    let plan = plan_restore_pinned(
+        &plan.snapshot,
+        &plan.target_root,
+        plan.pinned_manifest.as_deref(),
+    )?;
     for item in &plan.entries {
         let output = plan.target_root.join(&item.entry.path);
         if item.requires_force && !force {
