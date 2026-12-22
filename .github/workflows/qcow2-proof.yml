@@ -108,9 +108,15 @@ jobs:
           # free, and the rootful build can eat the headroom the runner
           # check verified before the build (run 51161994654 failed in
           # 1s with exit 2, the preflight refusal code).
-          sudo podman builder prune --all --force || true
-          # Dangling images only. Keep the tagged localhost/oxidation:dev.
+          # Never builder prune --all here: buildah/podman prune --all
+          # removes every image without a container, including the tagged
+          # localhost/oxidation:dev just built (run 51190067499 then failed
+          # in boot-proof build-image with "image not known"). Prune only
+          # intermediate build cache and dangling images, then prove the
+          # tagged image survived before handing off to boot-proof.sh.
+          sudo podman builder prune --force || true
           sudo podman image prune --force || true
+          sudo podman image inspect localhost/oxidation:dev --format '{{.Id}}'
           df -h -- "$GITHUB_WORKSPACE" /var/lib "$RUNNER_TEMP" || true
           rc=0
           scripts/boot-proof.sh "${args[@]}" 2>&1 |
