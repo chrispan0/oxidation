@@ -14,6 +14,11 @@ const SERVICE_CAP: usize = 500;
 const SUMMARY_CAP: usize = 16 * 1024;
 const BOOTC_STATUS_UNAVAILABLE: &str =
     "bootc is absent from PATH. Image-mode status is unavailable on this host.";
+/// Explicit format: the runner gives bootc a socket, not a terminal,
+/// and non-terminal `bootc status` defaults to YAML, which
+/// `parse_bootc_status` cannot read (empty image fields, no error).
+/// Same explicit format the oxpkg and oxidation-update callers use.
+const BOOTC_STATUS_ARGS: &[&str] = &["status", "--format=humanreadable"];
 const PROPERTIES: &str = "--property=Id,Description,LoadState,ActiveState,SubState,UnitFileState,MainPID,ExecMainStatus,ActiveEnterTimestamp,FragmentPath";
 pub(crate) const JOURNAL_NOTE: &str =
     "Journal access depends on the server process user and groups.";
@@ -237,7 +242,7 @@ impl Probes for SystemProbes {
     fn update(&self) -> Update {
         let present = bootc_present();
         let status = if present {
-            run("bootc", &["status"], PROBE_TIMEOUT, SUMMARY_CAP).map(|output| {
+            run("bootc", BOOTC_STATUS_ARGS, PROBE_TIMEOUT, SUMMARY_CAP).map(|output| {
                 parse_bootc_status(parse_lines(
                     &output.text(),
                     SUMMARY_CAP,
@@ -675,6 +680,13 @@ mod tests {
         let full = parse_lines("one\ntwo", 256, 2, false);
         assert_eq!(full.lines, ["one", "two"]);
         assert!(!full.truncated);
+    }
+
+    #[test]
+    fn bootc_status_requests_explicit_humanreadable_format() {
+        // Regression: bare `bootc status` on a non-terminal stdout
+        // emits YAML, which parse_bootc_status reads as no images.
+        assert_eq!(BOOTC_STATUS_ARGS, ["status", "--format=humanreadable"]);
     }
 
     #[test]
