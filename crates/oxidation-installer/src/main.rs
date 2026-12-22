@@ -160,6 +160,9 @@ fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
     let mut section = String::new();
     for (i, raw) in text.lines().enumerate() {
         let line_no = i + 1;
+        if raw.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(format!("line {line_no}: unexpected control character"));
+        }
         let line = strip_comment(raw).trim().to_string();
         if line.is_empty() {
             continue;
@@ -2232,8 +2235,27 @@ mod tests {
 
     #[test]
     fn comments_and_hash_in_string() {
-        let map = parse_answer_file("[system]\nhostname = \"a#b\" # trailing\n").unwrap();
+        let map = parse_answer_file("[system]\r\n\thostname\t= \"a#b\" # trailing\r\n").unwrap();
         assert_eq!(map["system.hostname"], Value::Str("a#b".into()));
+    }
+
+    #[test]
+    fn rejects_raw_control_characters_before_trimming_or_stripping_comments() {
+        for line in [
+            "\u{000b}hostname = \"oxidation\"",
+            "hostname = \"oxidation\"\u{000c}",
+            "hostname = \"ox\u{0085}idation\"",
+            "hostname = \"oxidation\" # comment\0",
+            "# comment\u{007f}",
+            "\rhostname = \"oxidation\"",
+        ] {
+            let input = format!("[system]\n{line}\n");
+            assert_eq!(
+                parse_answer_file(&input).unwrap_err(),
+                "line 2: unexpected control character",
+                "{line:?}"
+            );
+        }
     }
 
     #[test]
