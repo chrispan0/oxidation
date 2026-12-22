@@ -97,16 +97,21 @@ dependencies. Known traps, all handled in the fragment:
   No kernel download.
 - Manual `workflow_dispatch` with `prototype=true`: downloads the
   upstream tarball pinned in `kernel/pin.env` from kernel.org
-  (~140 MB, SHA256 verified against the published `sha256sums.asc`),
-  installs the pinned toolchain above, runs `rustavailable`, merges
-  the fragment into `defconfig`, audits the merged config with
+  (~140 MB, SHA256 checked against plaintext from the GPG-verified
+  `sha256sums.asc`). The pinned kernel.org autosigner authenticates
+  mirror-vs-master checksums. A developer tarball signature is a separate
+  check. Ubuntu 24.04 installs the pinned LLVM 18 major and checks the
+  compiler and linker versions. Non-LLVM apt packages float within the
+  signed archive. The job installs the pinned Rust toolchain, runs
+  `rustavailable`, merges the fragment into `defconfig`, and audits it with
   `scripts/kernel-config-audit.sh`, and attempts `modules_prepare`
   plus an out-of-tree build of `oxidation-hello`. Artifacts (merged
   config, audit output, unsigned manifest + `SHA256SUMS`, `.ko` if
   built) upload under a deterministic
-  `oxidation-kernel-<version>-<arch>-<config-hash8>-<git-short>` name. With `full_build=true` it builds the
-  whole kernel first (the only way the `kernel` crate artifacts the
-  module links against exist) and then requires the module build to
+  `oxidation-kernel-<version>-<arch>-<config-hash8>-<git-short>` name.
+  With `full_build=true` it requires 24 GiB free on the workspace
+  filesystem, builds the whole kernel to produce the `kernel` crate
+  artifacts the module links against, and then requires the module build to
   pass. The prototype job ran 2026-12-21 (run 50848101882,
   prototype only); full_build has not run yet, treat its first run as
   the experiment, not as a gate.
@@ -116,6 +121,10 @@ kernel source + Alma config. It proves the toolchain and module shape;
 it does not prove an EL10 rebuild, module signing, or bootability.
 
 ## Local check
+
+Static CI readiness is **READY** with 80 pass, 0 warn, 0 fail.
+`scripts/kernel-ci-readiness.sh --strict` exits 0. The full-build dispatch,
+module output and load, signing, and Secure Boot enrollment remain pending.
 
 ```sh
 scripts/kernel-rust-check.sh            # syntax/fragment gate

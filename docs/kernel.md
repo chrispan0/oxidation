@@ -13,7 +13,7 @@ release kernel.
 
 | Piece | Role |
 | --- | --- |
-| `kernel/pin.env` | Single source of truth: kernel series/version, tarball base, pinned rustc/bindgen, arch, artifact prefix, signing state |
+| `kernel/pin.env` | Single source of truth: kernel series/version, tarball base, checksum signer, pinned rustc/bindgen and LLVM major, arch, artifact prefix, signing state |
 | `kernel/config.fragment` | Config delta merged onto a full kernel tree |
 | `scripts/kernel-config-audit.sh` | Core (Rust/SELinux/LSM) audit; `--strict` adds the hardening gate; `--fragment` audits the delta itself |
 | `scripts/kernel-rust-check.sh` | Cheap syntax gate; with `KDIR` set, `rustavailable` + out-of-tree module build |
@@ -36,13 +36,19 @@ slow and too unproven to gate ordinary changes.
 1. Read `kernel/pin.env`; a `kernel_version` input may override the
    version but is validated against a strict pattern before it reaches
    any URL or path, and rustc/bindgen always come from the pin.
-2. Install LLVM/Clang and the pinned rustc (+ `rust-src`) and
-   `bindgen-cli`. The kernel uses unstable rustc features, so "latest
-   stable" is not a substitute for the pin.
-3. Fetch the upstream tarball from kernel.org and verify it against the
-   published `sha256sums.asc` before extracting. (The checksum file
-   itself is not signature-verified in CI yet; that is a known gap, not
-   a verified supply chain.)
+2. On Ubuntu 24.04, install `clang-18`, `llvm-18`, `lld-18`, and
+   `libclang-18-dev` from the LLVM major in the pin. Prepend
+   `/usr/lib/llvm-18/bin` for `LLVM=1` and check the `clang` and
+   `ld.lld` majors before building. LLVM point releases and non-LLVM
+   apt dependencies (including flex, bison, and ShellCheck when installed)
+   float within the signed Ubuntu 24.04 archive. The job also installs
+   the pinned rustc (+ `rust-src`) and `bindgen-cli`.
+3. Look up `autosigner@kernel.org` over WKD in a temporary keyring and
+   verify the clearsigned `sha256sums.asc` against the pinned GPG
+   fingerprint. Check the tarball's SHA256 against the verified
+   plaintext before extracting. The autosigner authenticates
+   mirror-vs-master checksums. A developer tarball signature is a
+   separate verification.
 4. `make LLVM=1 rustavailable`, `defconfig`, merge
    `kernel/config.fragment` with `scripts/kconfig/merge_config.sh`,
    `olddefconfig`, then `scripts/kernel-config-audit.sh` on the result.
@@ -50,7 +56,11 @@ slow and too unproven to gate ordinary changes.
    unmet dependencies (the SAMPLES chain, `GENDWARFKSYMS` needing
    pahole/`DEBUG_INFO`, and so on).
 5. `modules_prepare` by default; a full kernel build only with
-   `full_build=true` (which requires `prototype=true`). Without a full
+   `full_build=true` (which requires `prototype=true`). The full-build
+   disk guard prints workspace filesystem usage and requires at least
+   24 GiB free after configuration, budgeting for kernel objects, Rust
+   build artifacts, and linker output. Actual usage will be measured on
+   the first full build. Without a full
    build the `kernel` crate artifacts do not exist, so the
    `oxidation-hello` module build is expected to fail and is reported
    as such, not hidden.
@@ -110,26 +120,18 @@ signing-claim pins all fail (`tests/kernel-pipeline.sh`, 30 checks at
 the time; 40 checks as of wave 25, which adds duplicate-flag and
 empty-value refusals).
 
-Wave 10 CI readiness audit (2026-12-21):
-`scripts/kernel-ci-readiness.sh` statically audits the workflow and
-pin (permissions/secrets, dispatch gating, guard dependency,
-validator wiring, checkout credentials, timeouts, pinned
-rustc/bindgen, checksum step, artifact retention) and runs in the
-syntax job plus `tests/kernel-ci-readiness.sh` mutated-fixture
-tests. Wave 10 verdict was READY-WITH-WARNINGS with three warnings
-(including tag-pinned actions); the actions have since been
-SHA-pinned. Current verdict: **READY-WITH-WARNINGS**
-(61 pass, 2 warn, 0 fail) for a manual prototype dispatch. The two
-remaining warnings are blockers for any release/signed claim, not for
-the prototype experiment: `sha256sums.asc` is checksum-checked but not
-GPG-signature-verified, and apt build deps are unpinned (LLVM can
-drift with the runner image). Concurrency no longer cancels manual
-dispatches, and the config-audit step sets `pipefail` so `| tee`
-cannot mask an audit failure (both Claude-review findings, wave 10).
-`--strict` fails on warnings, so it currently exits 1; that is
-expected until both gaps are closed. The audit refuses
-`--dispatch/--build/--sign/--publish`; it proves workflow shape
-only, not that the prototype passes.
+The static audit and fixture tests run in the syntax job. The current
+verdict is **READY** with **80 pass, 0 warn, 0 fail**, and
+`scripts/kernel-ci-readiness.sh --strict` exits 0. The audit checks
+the pinned checksum verification path, LLVM package and PATH selection,
+version enforcement, the full-build disk guard, dispatch gating, and
+unsigned artifact reporting. Manual dispatches are protected from
+concurrency cancellation, and `pipefail` propagates config-audit failures
+through `tee`.
+
+ccache is deferred. This is a single manual full build on a fresh hosted
+runner with no persistent cache. LLVM/Rust kernel cache behavior and the
+build itself still need a baseline.
 
 ## full_build readiness checklist
 
@@ -162,10 +164,8 @@ dispatches, downloads, builds, or signs.
    `tests/kernel-ci-readiness.sh` proves these checks fail on mutated
    copies (default flipped to true, dropped `--full-build` forwarding,
    unconditional `continue-on-error`, comment-only spoofs).
-3. `scripts/kernel-ci-readiness.sh --strict` is expected to fail today
-   because of the two warnings above. Do not treat that as a regression
-   and do not loosen `--strict`; a release-kernel claim needs both gaps
-   closed first.
+3. `scripts/kernel-ci-readiness.sh --strict` exits 0 with
+   80 pass, 0 warn, 0 fail. Scope is static readiness for dispatch.
 4. Run `scripts/kernel-dispatch-check.sh --prototype` first and
    dispatch `full_build=false` once; only then `full_build=true`.
    Dispatch is Chris's call.

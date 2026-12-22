@@ -234,21 +234,25 @@ Artifacts are unsigned experiment output
 (`signing=disabled-unsigned`, `secure_boot=not-enrolled`,
 `module_loaded=not-tested`).
 
+Static readiness is **READY** with 80 pass, 0 warn, 0 fail.
+`scripts/kernel-ci-readiness.sh --strict` exits 0. The prototype
+verifies `sha256sums.asc` with the pinned kernel.org autosigner
+(mirror-vs-master checksum integrity, distinct from developer tarball
+signatures), pins the LLVM 18 major, and checks for 24 GiB free before a
+full build. Non-LLVM apt dependencies float within Ubuntu 24.04's signed
+archive.
+
 Exact blockers:
 
 1. `full_build=true` run not yet proven, so no built `.ko` exists;
    without a full build the module step is expected to fail.
-2. `sha256sums.asc` is checksum-checked but not GPG-signature-verified
-   in CI; apt build deps are unpinned (LLVM can drift).
-   `scripts/kernel-ci-readiness.sh --strict` fails on these warnings
-   and must pass before any release-kernel claim.
-3. No EL10-source tree or Alma base config: the prototype proves
+2. No EL10-source tree or Alma base config: the prototype proves
    toolchain shape, not a shippable kernel. A release config must
    pass `scripts/kernel-config-audit.sh --strict`.
-4. Module signing needs a key the custom kernel trusts
+3. Module signing needs a key the custom kernel trusts
    (`CONFIG_MODULE_SIG` with an enrolled key) plus the Secure Boot
    story above; neither exists.
-5. Owning the kernel means owning its update stream (weekly tracking,
+4. Owning the kernel means owning its update stream (weekly tracking,
    security rebuilds, VM boot test, rollback kernel) per
    `docs/kernel.md`; if that cannot be staffed, staying on the stock
    kernel is the correct move.
