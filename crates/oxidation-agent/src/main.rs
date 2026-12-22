@@ -13,7 +13,7 @@ use oxidation_update::{
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -24,7 +24,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROBE_OUTPUT: u64 = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_REQUEST_LINE: usize = 2048;
+/// Whole request head (request line + headers) cap.
+const MAX_REQUEST_HEAD: usize = 8192;
 /// Concurrent connection cap. Each connection is a thread and a /metrics
 /// scrape spawns subprocesses, so an unbounded accept loop is a resource
 /// exhaustion path. Excess connections are closed and counted.
@@ -124,7 +125,11 @@ fn run_probe(program: &str, args: &[&str]) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let stdout = child.stdout.take().expect("piped stdout");
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let (sender, receiver) = std::sync::mpsc::channel();
     // Drain stdout while the child runs, even if it fills the pipe.
     let reader = std::thread::Builder::new().spawn(move || {
@@ -180,8 +185,13 @@ fn disk_used_percent(output: &str, mountpoint: &str) -> Option<f64> {
             .split_whitespace()
             .next_back()?
             .strip_suffix('%')?
-            .parse()
+            .parse::<f64>()
             .ok()
+            // f64 parsing accepts "NaN"/"inf"/"-5": none is a reading.
+            // df can print >100% when reserved blocks are in use; the
+            // gauge is a 0-100 share, so clamp rather than drop it.
+            .filter(|percent| percent.is_finite() && *percent >= 0.0)
+            .map(|percent| percent.min(100.0))
     })
 }
 
@@ -210,7 +220,7 @@ fn loadavg(input: &str) -> LoadAvg {
     }
 
     let mut fields = input.split_whitespace();
-    let one = fields.next().and_then(|value| value.parse().ok());
+    let one = average(fields.next());
     let five = average(fields.next());
     let fifteen = average(fields.next());
     let (running, total) = fields
@@ -260,24 +270,46 @@ fn reboot_decision() -> Decision {
     )
 }
 
+/// SELinux enforcement from /sys/fs/selinux/enforce. No selinuxfs means
+/// SELinux is off, a real "not enforcing"; an unreadable or garbled file
+/// is unknown, never a fake 0.
+fn selinux_enforcing(read: io::Result<String>) -> Option<bool> {
+    match read {
+        Ok(text) => match text.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+fn read_selinux() -> Option<bool> {
+    selinux_enforcing(std::fs::read_to_string("/sys/fs/selinux/enforce"))
+}
+
+/// Used share of memory, 0-100. `None` (NaN on the wire) unless both
+/// figures are present and consistent: MemAvailable above MemTotal is a
+/// broken source, and saturating it would fake a 0% reading.
+fn memory_used_percent(total: Option<u64>, available: Option<u64>) -> Option<f64> {
+    match (total, available) {
+        (Some(total), Some(available)) if total > 0 && available <= total => {
+            Some(100.0 * (total - available) as f64 / total as f64)
+        }
+        _ => None,
+    }
+}
+
 fn metrics() -> String {
     let started = Instant::now();
     let up: Option<f64> = read_opt("/proc/uptime").and_then(|text| uptime_seconds(&text));
     let load = loadavg(&read("/proc/loadavg"));
-    let selinux = if read("/sys/fs/selinux/enforce").trim() == "1" {
-        1
-    } else {
-        0
-    };
+    let selinux = read_selinux().map(u8::from);
     let memory = read("/proc/meminfo");
     let total = meminfo(&memory, "MemTotal:");
     let available = meminfo(&memory, "MemAvailable:");
-    let memory_used = match (total, available) {
-        (Some(total), Some(available)) if total > 0 => {
-            100.0 * total.saturating_sub(available) as f64 / total as f64
-        }
-        _ => f64::NAN,
-    };
+    let memory_used = memory_used_percent(total, available);
     // df exits non-zero if any operand is missing, which would turn the root
     // metric into NaN on hosts without /boot, so only ask for what exists.
     let mut df_args = vec!["-P", "/", "/var"];
@@ -314,11 +346,10 @@ fn metrics() -> String {
         "Memory available without swapping in bytes; NaN if unreadable.",
         available,
     );
-    gauge(
+    gauge_or_nan(
         &mut output,
         "oxidation_memory_used_percent",
-        "Percentage of physical memory in use.",
-        "",
+        "Percentage of physical memory in use; NaN if meminfo is unreadable or inconsistent.",
         memory_used,
     );
     gauge(
@@ -335,11 +366,10 @@ fn metrics() -> String {
         "",
         failed,
     );
-    gauge(
+    gauge_or_nan(
         &mut output,
         "oxidation_selinux_enforcing",
-        "Whether SELinux is enforcing.",
-        "",
+        "Whether SELinux is enforcing (0 when selinuxfs is absent); NaN if unreadable.",
         selinux,
     );
     gauge(
@@ -582,10 +612,12 @@ fn health() -> String {
     let bootc = cmd("bootc", &["status", "--json"])
         .filter(|output| !output.is_empty())
         .unwrap_or_else(|| "null".into());
+    // Unreadable host/SELinux state is null, not "" or false.
+    let host = read_opt("/proc/sys/kernel/hostname")
+        .map_or_else(|| "null".to_owned(), |name| json_string(name.trim()));
+    let selinux = read_selinux().map_or_else(|| "null".to_owned(), |on| on.to_string());
     format!(
-        "{{\"host\":{},\"selinux_enforcing\":{},\"failed_units\":{failed},\"staged_reboot\":\"{}\",\"bootc\":{bootc}}}",
-        json_string(read("/proc/sys/kernel/hostname").trim()),
-        read("/sys/fs/selinux/enforce").trim() == "1",
+        "{{\"host\":{host},\"selinux_enforcing\":{selinux},\"failed_units\":{failed},\"staged_reboot\":\"{}\",\"bootc\":{bootc}}}",
         reboot_decision().token(),
     )
 }
@@ -649,42 +681,107 @@ fn route(line: &str) -> (Route, bool) {
         "/healthz" => Route::Health,
         "/readyz" => Route::Ready,
         "/metrics" => Route::Metrics,
-        "/version" if !head => Route::Version,
+        "/version" => Route::Version,
         _ => Route::NotFound,
     };
     (route, head)
 }
 
-fn read_request_line(stream: &mut TcpStream) -> io::Result<Option<String>> {
+/// End of the request head (index just past the blank line), accepting
+/// CRLF or bare-LF line endings; the earliest terminator wins.
+fn head_end(bytes: &[u8]) -> Option<usize> {
+    let crlf = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4);
+    let lf = bytes.windows(2).position(|w| w == b"\n\n").map(|i| i + 2);
+    crlf.into_iter().chain(lf).min()
+}
+
+/// Read the whole request head under one deadline and size cap. The old
+/// reader stopped at the first line, leaving headers unread in the
+/// socket; closing with unread input makes the kernel send a reset that
+/// can truncate the response. `None` for an oversized or incomplete head.
+fn read_head(stream: &mut TcpStream) -> io::Result<Option<Vec<u8>>> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
-    let mut line = [0; MAX_REQUEST_LINE];
-    let mut used = 0;
-    while used < line.len() {
+    let mut head = Vec::new();
+    let mut buf = [0; 2048];
+    loop {
+        if let Some(end) = head_end(&head) {
+            head.truncate(end);
+            return Ok(Some(head));
+        }
+        let room = MAX_REQUEST_HEAD.saturating_sub(head.len()).min(buf.len());
+        if room == 0 {
+            return Ok(None);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
         stream.set_read_timeout(Some(remaining))?;
-        let n = stream.read(&mut line[used..])?;
-        if let Some(end) = line[used..used + n].iter().position(|&byte| byte == b'\n') {
-            return Ok(std::str::from_utf8(&line[..used + end])
-                .ok()
-                .map(str::to_owned));
-        }
+        let n = stream.read(&mut buf[..room])?;
         if n == 0 {
-            break;
+            return Ok(None);
         }
-        used += n;
+        head.extend_from_slice(&buf[..n]);
     }
-    Ok(None)
 }
 
-fn serve(mut stream: TcpStream) -> io::Result<()> {
+/// Request line and every Host header value from a request head.
+fn parse_head(head: &[u8]) -> Option<(&str, Vec<&str>)> {
+    let mut lines = std::str::from_utf8(head).ok()?.lines();
+    let line = lines.next()?;
+    let hosts = lines
+        .filter_map(|header| header.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value.trim())
+        .collect();
+    Some((line, hosts))
+}
+
+/// DNS-rebinding guard for a loopback-bound agent: a web page can point
+/// its own name at 127.0.0.1 and read the unauthenticated endpoints as
+/// same-origin, but cannot make a browser send a loopback Host. No Host
+/// at all is not a browser and is allowed.
+fn loopback_host(hosts: &[&str]) -> bool {
+    let port_ok = |port: &str| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit());
+    match hosts {
+        [] => true,
+        [host] => {
+            if let Some(rest) = host.strip_prefix('[') {
+                let Some((addr, tail)) = rest.split_once(']') else {
+                    return false;
+                };
+                let tail_ok = tail.is_empty() || tail.strip_prefix(':').is_some_and(port_ok);
+                return tail_ok && addr.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+            }
+            let name = match host.rsplit_once(':') {
+                Some((name, port)) if port_ok(port) => name,
+                Some(_) => return false,
+                None => host,
+            };
+            name.eq_ignore_ascii_case("localhost")
+                || name.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
+/// Route one request head. A non-loopback Host on a loopback-bound agent
+/// is a 400 (the label set is fixed, and rejecting a bad Host as a bad
+/// request is the common convention).
+fn route_head(head: Option<&[u8]>, loopback_only: bool) -> (Route, bool) {
+    match head.and_then(parse_head) {
+        Some((_, hosts)) if loopback_only && !loopback_host(&hosts) => (Route::BadRequest, false),
+        Some((line, _)) => route(line),
+        None => (Route::BadRequest, false),
+    }
+}
+
+fn serve(mut stream: TcpStream, loopback_only: bool) -> io::Result<()> {
     stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
-    let (route, head) = read_request_line(&mut stream)?
-        .as_deref()
-        .map(route)
-        .unwrap_or((Route::BadRequest, false));
+    let (route, head) = route_head(read_head(&mut stream)?.as_deref(), loopback_only);
     if let Some(index) = ROUTE_LABELS
         .iter()
         .position(|known| *known == route.label())
@@ -722,7 +819,8 @@ fn respond(mut output: impl Write, route: Route, head: bool) -> io::Result<()> {
     };
     write!(
         output,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{allow}\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{allow}\r\n",
         body.len()
     )?;
     if !head {
@@ -802,10 +900,12 @@ fn main() {
         std::process::exit(1);
     });
     // The surface is unauthenticated: say so loudly if it is not loopback-only.
-    if listener
+    // On loopback, enforce loopback Host names (DNS-rebinding guard); a
+    // non-loopback bind is scraped by name/IP, so the guard cannot apply.
+    let loopback_only = listener
         .local_addr()
-        .is_ok_and(|bound| !bound.ip().is_loopback())
-    {
+        .is_ok_and(|bound| bound.ip().is_loopback());
+    if !loopback_only {
         eprintln!(
             "oxidation-agent: WARNING {addr} is not loopback; /healthz and /metrics are unauthenticated"
         );
@@ -820,6 +920,9 @@ fn main() {
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             ACCEPT_ERRORS.fetch_add(1, Relaxed);
+            // EMFILE/ENFILE persist until a connection closes: back off
+            // instead of spinning the accept loop at full CPU.
+            std::thread::sleep(Duration::from_millis(100));
             continue;
         };
         let Some(slot) = ConnSlot::try_acquire(&ACTIVE_CONNECTIONS, MAX_CONNECTIONS) else {
@@ -828,7 +931,7 @@ fn main() {
         };
         let spawned = std::thread::Builder::new().spawn(move || {
             let _slot = slot;
-            if serve(stream).is_err() {
+            if serve(stream, loopback_only).is_err() {
                 CONNECTION_ERRORS.fetch_add(1, Relaxed);
             }
         });
@@ -862,17 +965,27 @@ fn spawn_reboot_reporter(secs: u64) {
     if secs == 0 {
         return;
     }
-    std::thread::spawn(move || {
-        let mut last = String::new();
-        loop {
-            let report = reboot_decision().describe();
-            if report != last {
-                eprintln!("oxidation-agent staged-reboot: {report}");
-                last = report;
+    let spawned = std::thread::Builder::new()
+        .name("reboot-reporter".into())
+        .spawn(move || {
+            let mut last = String::new();
+            loop {
+                let report = reboot_decision().describe();
+                if report != last {
+                    // eprintln! would panic (killing reporting for good)
+                    // if stderr became a broken pipe.
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "oxidation-agent staged-reboot: {report}"
+                    );
+                    last = report;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(secs));
             }
-            std::thread::sleep(std::time::Duration::from_secs(secs));
-        }
-    });
+        });
+    if let Err(err) = spawned {
+        eprintln!("oxidation-agent: WARNING staged-reboot reporter not started: {err}");
+    }
 }
 
 #[cfg(test)]
@@ -888,7 +1001,7 @@ mod tests {
             ("GET /version HTTP/1.1", (Route::Version, false)),
             ("GET /version?probe=1 HTTP/1.0", (Route::Version, false)),
             ("GET /version-extra HTTP/1.1", (Route::NotFound, false)),
-            ("HEAD /version HTTP/1.1", (Route::NotFound, true)),
+            ("HEAD /version HTTP/1.1", (Route::Version, true)),
             ("POST /version HTTP/1.1", (Route::MethodNotAllowed, false)),
             ("HEAD /nope HTTP/1.1", (Route::NotFound, true)),
             ("GET /nope?/metrics HTTP/1.1", (Route::NotFound, false)),
@@ -909,7 +1022,7 @@ mod tests {
         assert_eq!(
             headers,
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close",
                 body.len()
             )
         );
@@ -929,7 +1042,7 @@ mod tests {
         respond(&mut output, Route::NotFound, true).unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 21\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
         );
 
         let mut output = Vec::new();
@@ -937,6 +1050,85 @@ mod tests {
         let response = String::from_utf8(output).unwrap();
         assert!(response.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
         assert!(response.ends_with("Allow: GET, HEAD\r\n\r\n{\"error\":\"method_not_allowed\"}"));
+    }
+
+    #[test]
+    fn loopback_host_guard_blocks_dns_rebinding_names() {
+        assert!(loopback_host(&[]));
+        for ok in [
+            "localhost",
+            "LOCALHOST:9109",
+            "127.0.0.1",
+            "127.1.2.3:9109",
+            "[::1]",
+            "[::1]:9109",
+        ] {
+            assert!(loopback_host(&[ok]), "{ok}");
+        }
+        for bad in [
+            "evil.example",
+            "evil.example:9109",
+            "192.168.1.5",
+            "[2001:db8::1]",
+            "localhost:abc",
+            "localhost:",
+            "127.0.0.1:9109:extra",
+            "[::1]x",
+            "",
+        ] {
+            assert!(!loopback_host(&[bad]), "{bad}");
+        }
+        // Duplicate Host headers are ambiguous, even if both loopback.
+        assert!(!loopback_host(&["127.0.0.1", "127.0.0.1"]));
+        // route_head applies the guard only on a loopback bind.
+        let head = b"GET /metrics HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+        assert_eq!(route_head(Some(head), true), (Route::BadRequest, false));
+        assert_eq!(route_head(Some(head), false), (Route::Metrics, false));
+        let ok = b"GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:9109\r\n\r\n";
+        assert_eq!(route_head(Some(ok), true), (Route::Metrics, false));
+        assert_eq!(route_head(None, true), (Route::BadRequest, false));
+    }
+
+    #[test]
+    fn unavailable_readings_are_unknown_never_fake_zero() {
+        // SELinux: absent selinuxfs is a real "off"; unreadable/garbled
+        // is unknown.
+        assert_eq!(selinux_enforcing(Ok("1\n".into())), Some(true));
+        assert_eq!(selinux_enforcing(Ok("0".into())), Some(false));
+        assert_eq!(selinux_enforcing(Ok("yes".into())), None);
+        assert_eq!(
+            selinux_enforcing(Err(io::ErrorKind::NotFound.into())),
+            Some(false)
+        );
+        assert_eq!(
+            selinux_enforcing(Err(io::ErrorKind::PermissionDenied.into())),
+            None
+        );
+        // Memory: inconsistent meminfo must not saturate to 0%.
+        assert_eq!(memory_used_percent(Some(100), Some(25)), Some(75.0));
+        assert_eq!(memory_used_percent(Some(100), Some(100)), Some(0.0));
+        assert_eq!(memory_used_percent(Some(100), Some(101)), None);
+        assert_eq!(memory_used_percent(Some(0), Some(0)), None);
+        assert_eq!(memory_used_percent(None, Some(1)), None);
+        assert_eq!(memory_used_percent(Some(100), None), None);
+        // Disk: NaN/inf/negative df output is not a reading; >100%
+        // (reserved blocks) clamps to the 0-100 gauge.
+        let df = |pct: &str| {
+            format!("Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sda1 100 50 50 {pct} /\n")
+        };
+        assert_eq!(disk_used_percent(&df("50%"), "/"), Some(50.0));
+        assert_eq!(disk_used_percent(&df("105%"), "/"), Some(100.0));
+        assert_eq!(disk_used_percent(&df("NaN%"), "/"), None);
+        assert_eq!(disk_used_percent(&df("inf%"), "/"), None);
+        assert_eq!(disk_used_percent(&df("-5%"), "/"), None);
+    }
+
+    #[test]
+    fn head_end_finds_earliest_terminator() {
+        assert_eq!(head_end(b"GET / HTTP/1.1\r\n\r\nbody"), Some(18));
+        assert_eq!(head_end(b"GET / HTTP/1.1\n\n"), Some(16));
+        assert_eq!(head_end(b"GET / HTTP/1.1\r\nHost: x\r\n"), None);
+        assert_eq!(head_end(b""), None);
     }
 
     #[test]

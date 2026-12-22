@@ -168,7 +168,7 @@ const SHA256_K: [u32; 64] = [
 
 /// One-shot SHA-256 (FIPS 180-4). Inputs here are tiny (a token,
 /// an expiry, HMAC pads), so no streaming state is needed.
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     let mut state: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
@@ -277,10 +277,20 @@ pub fn load(
     if let Some(path) = token_file {
         return read_token_file(path);
     }
-    if let Some(path) = getenv("OXIDATION_WEB_TOKEN_FILE").filter(|v| !v.is_empty()) {
+    // Set-but-empty is a broken template or unset secret, not "no
+    // auth": silently falling through would start unauthenticated.
+    for name in ["OXIDATION_WEB_TOKEN_FILE", "OXIDATION_WEB_TOKEN"] {
+        if getenv(name).is_some_and(|v| v.trim().is_empty()) {
+            return Err(format!(
+                "{name} is set but empty; unset it or give it a value \
+                 (refusing to fall back to running without a token)"
+            ));
+        }
+    }
+    if let Some(path) = getenv("OXIDATION_WEB_TOKEN_FILE") {
         return read_token_file(Path::new(&path));
     }
-    if let Some(raw) = getenv("OXIDATION_WEB_TOKEN").filter(|v| !v.is_empty()) {
+    if let Some(raw) = getenv("OXIDATION_WEB_TOKEN") {
         return Ok(Loaded {
             token: Some(Token::new(&raw)?),
             warnings: vec![
@@ -447,6 +457,25 @@ pub fn logout_cookie(secure: bool) -> String {
     format!("{COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure}")
 }
 
+/// The login page's only script, inlined verbatim between `<script>`
+/// and `</script>`; the CSP pins it by hash.
+pub(crate) const LOGIN_SCRIPT: &str = r#"
+"use strict";
+document.getElementById("login").addEventListener("submit", async event => {
+  event.preventDefault();
+  const note = document.getElementById("note");
+  const token = document.getElementById("token").value.trim();
+  try {
+    const response = await fetch("/api/login", {method: "POST",
+      headers: {Authorization: "Bearer " + token}});
+    if (!response.ok) throw new Error("token rejected");
+    location.reload();
+  } catch (error) {
+    note.textContent = "Sign-in failed — " + error.message + ".";
+  }
+});
+"#;
+
 /// Minimal login page served for unauthenticated browser requests to
 /// `/`. Contains no host data. The script POSTs the typed token to
 /// `/api/login` as a bearer header (never in a URL) and reloads.
@@ -470,24 +499,9 @@ border:0;cursor:pointer}#note{min-height:1.2em}
 <form id="login"><label for="token">Access token</label>
 <input id="token" type="password" autocomplete="current-password" required>
 <button type="submit">Sign in</button><p id="note" role="status"></p></form>
-<script>
-"use strict";
-document.getElementById("login").addEventListener("submit", async event => {
-  event.preventDefault();
-  const note = document.getElementById("note");
-  const token = document.getElementById("token").value.trim();
-  try {
-    const response = await fetch("/api/login", {method: "POST",
-      headers: {Authorization: "Bearer " + token}});
-    if (!response.ok) throw new Error("token rejected");
-    location.reload();
-  } catch (error) {
-    note.textContent = "Sign-in failed — " + error.message + ".";
-  }
-});
-</script></main></body></html>
+<script>@@script@@</script></main></body></html>
 "#
-    .to_string()
+    .replace("@@script@@", LOGIN_SCRIPT)
 }
 
 #[cfg(test)]
@@ -795,6 +809,21 @@ mod tests {
             _ => None,
         })
         .is_err());
+        // Regression: set-but-empty used to be skipped, so the server
+        // started with no token at all. Now it is a hard error, even
+        // when a credential directory would otherwise supply one.
+        for name in ["OXIDATION_WEB_TOKEN", "OXIDATION_WEB_TOKEN_FILE"] {
+            for empty in ["", "  "] {
+                let error = load(None, |k| match k {
+                    k if k == name => Some(empty.into()),
+                    "CREDENTIALS_DIRECTORY" => Some(dir_s.clone()),
+                    _ => None,
+                })
+                .unwrap_err();
+                assert!(error.contains(name) && error.contains("empty"), "{error}");
+                assert!(!error.contains(GOOD));
+            }
+        }
 
         std::fs::remove_dir_all(&dir).ok();
     }

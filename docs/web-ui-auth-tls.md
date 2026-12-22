@@ -73,6 +73,12 @@ warning. The escape hatch `--allow-unauthenticated-nonloopback`
 exists only for deployments where an authenticating proxy is the
 sole possible client (for example a container network namespace);
 it prints a loud warning and should not be used on a LAN.
+Without a token the server also answers only requests whose `Host`
+is `localhost`, `127.0.0.0/8`, or `[::1]` (any port; a request with
+no `Host` is allowed). This blocks DNS rebinding, where a web page
+points its own name at 127.0.0.1 to read the open dashboard. Other
+names get 403: configure a token, or with the escape hatch above the
+check is skipped because the proxy is the only client.
 
 Token auth is a single shared secret, not per-user accounts: anyone
 with the token sees host, service, journal, update, and storage data.
