@@ -83,14 +83,22 @@ pub fn immutable_guidance(verb: &str, pkgs: &[String], host: &Host) -> String {
     } else {
         pkgs.join(" ")
     };
+    // The image-rebuild step must perform the operation that was asked
+    // for: telling `remove htop` to `dnf install -y htop` does the
+    // opposite of the request.
+    let (step, dnf_verb) = match verb {
+        "remove" => ("Remove it from the image", "remove"),
+        "upgrade" => ("Upgrade it in the image", "upgrade"),
+        _ => ("Add it to the image", "install"),
+    };
     let mut s = format!(
         "oxpkg {verb}: refused - this host has an immutable rootfs{}\n\
          Packages are part of the signed OS image, not installed onto a\n\
          read-only /usr at runtime. Supported paths:\n\
          \n\
-         1. Add it to the image (the normal path):\n\
+         1. {step} (the normal path):\n\
          \x20    # Containerfile\n\
-         \x20    RUN dnf install -y {list} && dnf clean all\n\
+         \x20    RUN dnf {dnf_verb} -y {list} && dnf clean all\n\
          \x20  rebuild + push the image, then on this host:\n\
          \x20    oxctl update-check && sudo oxctl update --apply   # bootc upgrade\n\
          \x20  Rollback stays one command: sudo oxctl rollback --apply\n\
@@ -185,6 +193,18 @@ USAGE:
         refused on immutable hosts with image-rebuild guidance;
         on a mutable dev host requires --allow-mutable-host (+ root for dnf)
 See docs/oxctl.md (oxpkg section).";
+
+/// `rpm --verifydb` is a low-level database integrity check only; it
+/// does not verify package signatures, and the report must not claim it
+/// does.
+const VERIFYDB_CLEAN: &str = "rpm database integrity check clean (rpm --verifydb); \
+                              package signatures were not checked";
+
+/// Read-only verification must not execute package code: `rpm -V` runs
+/// a package's %verifyscript unless --noscripts disables it.
+fn verify_args(pkg: &str) -> [&str; 3] {
+    ["-V", "--noscripts", pkg]
+}
 
 fn run(args: &[String]) -> (String, u8) {
     let json = args.iter().any(|a| a == "--json");
@@ -323,11 +343,7 @@ fn run(args: &[String]) -> (String, u8) {
         Some("verify") => {
             if rest.is_empty() {
                 match capture("rpm", &["--verifydb"]) {
-                    Some((true, t)) if t.is_empty() => (
-                        "rpm database verified: signature/integrity check clean (rpm --verifydb)"
-                            .into(),
-                        0,
-                    ),
+                    Some((true, t)) if t.is_empty() => (VERIFYDB_CLEAN.into(), 0),
                     Some((ok, t)) => (t, u8::from(!ok)),
                     None => ("oxpkg verify: rpm not found on this host".into(), 1),
                 }
@@ -335,7 +351,7 @@ fn run(args: &[String]) -> (String, u8) {
                 (format!("oxpkg verify: {e}"), 2)
             } else {
                 // rpm -V prints only discrepancies; silence + exit 0 = clean.
-                match capture("rpm", &["-V", &rest[0]]) {
+                match capture("rpm", &verify_args(&rest[0])) {
                     Some((true, t)) if t.is_empty() => {
                         (format!("{}: verified, no discrepancies", rest[0]), 0)
                     }
@@ -416,6 +432,32 @@ mod tests {
         assert!(g.contains("dnf install -y htop"), "{g}");
         assert!(g.contains("bootc upgrade"), "{g}");
         assert!(g.contains("flatpak"), "{g}");
+    }
+
+    #[test]
+    fn guidance_matches_the_requested_operation() {
+        let remove = immutable_guidance("remove", &["htop".into()], &host(true, Some(true)));
+        assert!(remove.contains("dnf remove -y htop"), "{remove}");
+        assert!(!remove.contains("dnf install"), "{remove}");
+        let upgrade = immutable_guidance("upgrade", &["htop".into()], &host(true, Some(true)));
+        assert!(upgrade.contains("dnf upgrade -y htop"), "{upgrade}");
+    }
+
+    #[test]
+    fn verify_is_read_only_and_honest_about_signatures() {
+        assert_eq!(verify_args("htop"), ["-V", "--noscripts", "htop"]);
+        assert!(
+            VERIFYDB_CLEAN.contains("database integrity"),
+            "{VERIFYDB_CLEAN}"
+        );
+        assert!(
+            VERIFYDB_CLEAN.contains("signatures were not checked"),
+            "{VERIFYDB_CLEAN}"
+        );
+        assert!(
+            !VERIFYDB_CLEAN.contains("signature/integrity"),
+            "{VERIFYDB_CLEAN}"
+        );
     }
 
     #[test]
