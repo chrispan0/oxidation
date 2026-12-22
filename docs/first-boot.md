@@ -13,6 +13,10 @@ cargo run -p oxidation-firstboot -- --dry-run \
 
 The defaults are hostname `oxidation`, timezone `UTC`, locale `en_US.UTF-8`, user `admin`,
 firewall services `ssh` and `cockpit`, and daily bootc update checks.
+Firstboot accepts hostnames up to the Linux limit of 64 bytes total, including dots.
+Each dot-separated label must contain 1–63 characters drawn from ASCII letters,
+digits and hyphens, and must begin and end with a letter or digit. An overlong `--hostname`
+exits with status 2 before staging. Interactive mode prompts again.
 Repeat `--ssh-key` for multiple public keys. Public keys and timezone
 names receive syntax checks. Supply keys and a timezone that are valid
 for the target system. `--locale` accepts `ll_CC.UTF-8` with a lowercase

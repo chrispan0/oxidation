@@ -76,7 +76,8 @@ impl Default for Config {
 }
 
 fn valid_hostname(value: &str) -> bool {
-    value.len() <= 253
+    // Linux limits the full hostname to 64 bytes, including dots.
+    value.len() <= 64
         && value.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -152,7 +153,7 @@ fn valid_key(value: &str) -> bool {
     key_identity(value).is_some() && !value.chars().any(char::is_control)
 }
 
-const HOST_HINT: &str = "expected a valid RFC hostname";
+const HOST_HINT: &str = "expected a valid hostname of at most 64 bytes";
 const ZONE_HINT: &str = "expected UTC or an Area/City timezone";
 const LOCALE_HINT: &str = "expected ll_CC.UTF-8, C.UTF-8 or POSIX";
 const KEYMAP_HINT: &str = "expected 1-32 characters using a-z, 0-9, underscore or hyphen, starting with a letter or digit";
