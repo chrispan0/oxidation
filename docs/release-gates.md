@@ -121,11 +121,16 @@ Exact blockers, in order:
    `dry_run=false` dispatch from `main`. Afterwards, link the GHCR
    package to the repo and set visibility public by hand; the
    workflow token cannot do that step.
-3. No GitHub Environment with required reviewers gates the publish
-   job yet, so an eligible tag push can publish without a second human
-   check. Configuring that environment is a repo-settings decision.
-   The ancestry check applies when the tagged revision runs the
-   updated gate script.
+3. The publish job names the `ghcr-release` GitHub Environment
+   (wave28), but no required reviewers are configured on it yet, so
+   an eligible tag push can still publish without a second human
+   check. Before the first publish, create `ghcr-release` in repo
+   Settings > Environments with required reviewers (and optionally
+   restrict deployment branches/tags to `main` and `v*`); if the
+   environment does not exist when a publish first runs, GitHub
+   auto-creates it unprotected. Dry runs never start the publish
+   job, so they never create it. The ancestry check applies when
+   the tagged revision runs the updated gate script.
 4. Actions are commit-SHA-pinned with the resolved tag/branch kept as
    a comment, and `tests/action-pins.sh` (wired into CI, scans `.yml`,
    `.yaml`, and composite actions, requires `docker://` digests) refuses

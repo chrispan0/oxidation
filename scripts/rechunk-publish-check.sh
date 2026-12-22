@@ -136,6 +136,32 @@ if grep -Eq "^    if: needs\.gate\.outputs\.publish == 'false'$" <<<"$dry"; then
 else
   bad "dry-run job lacks job-level if: needs.gate.outputs.publish == 'false'"
 fi
+# Human gate: the publish job (only) sits behind the ghcr-release
+# GitHub Environment, so required reviewers configured in repo
+# Settings can hold a tag publish for approval. A dry run never
+# starts the publish job, so it never creates the environment.
+env_all=$(count '^[[:space:]]+environment:' "$all_nc")
+if grep -Eq '^    environment: ghcr-release$' <<<"$pub" && [ "$env_all" -eq 1 ]; then
+  ok "publish job behind ghcr-release environment (only job with one)"
+else
+  bad "ghcr-release environment missing from publish job or present elsewhere ($env_all)"
+fi
+# Concurrency groups split dry runs from publishes: GitHub keeps one
+# pending run per group, so a shared group lets a dry-run dispatch
+# cancel a pending publish.
+# shellcheck disable=SC2016 # literal ${{ }} in the workflow
+if grep -Eq '^  group: publish-.*inputs\.dry_run' "$workflow"; then
+  ok "concurrency group splits dry runs from publishes"
+else
+  bad "concurrency group does not split on inputs.dry_run"
+fi
+# OS identity smoke asserts ID, not just prints os-release (both jobs).
+id_asserts=$(count "grep -qx 'ID=\"oxidation\"' /usr/lib/os-release" "$all_nc")
+if [ "$id_asserts" -eq 2 ]; then
+  ok "os-release ID asserted in dry-run and publish smoke"
+else
+  bad "os-release ID assert count is $id_asserts, want 2"
+fi
 # Defense in depth: the publish job re-runs the gate and fails unless it
 # again says publish=true, so a broken job-level if: still cannot publish.
 if grep -q 'scripts/publish-gate-check\.sh' <<<"$pub" \

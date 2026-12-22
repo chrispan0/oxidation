@@ -19,6 +19,10 @@ name: Publish image (GHCR, cosign, SBOM)
 #   re-runs the gate itself, failing unless it again says publish=true.
 #   Its build steps are byte-identical to dry-run's, enforced by
 #   scripts/rechunk-publish-check.sh, so a green dry run exercised them.
+# - The publish job also sits behind the `ghcr-release` GitHub
+#   Environment; with required reviewers configured in repo Settings
+#   a tag push still waits for a human approval. Until that is
+#   configured the environment is only a named placeholder.
 # - No stored secrets: GHCR auth is the publish job GITHUB_TOKEN;
 #   cosign/provenance use GitHub OIDC.
 # - Only the immutable sha-<short> tag is pushed before signing.
@@ -47,9 +51,12 @@ name: Publish image (GHCR, cosign, SBOM)
 permissions:
   contents: read
 
-# Never cancel a publish halfway through push/sign.
+# Never cancel a publish halfway through push/sign. The group also
+# splits by event and dry_run input: GitHub keeps one pending run per
+# group and a newer pending run cancels the older pending one, so a
+# dry-run dispatch must never share a group with a pending publish.
 concurrency:
-  group: publish-${{ github.ref }}
+  group: publish-${{ github.ref }}-${{ github.event_name }}-${{ inputs.dry_run }}
   cancel-in-progress: false
 
 env:
@@ -129,6 +136,7 @@ jobs:
           podman run --rm "$LOCAL_IMAGE" /usr/bin/oxctl status
           podman run --rm "$LOCAL_IMAGE" /usr/bin/oxpkg list
           podman run --rm "$LOCAL_IMAGE" cat /usr/lib/os-release
+          podman run --rm "$LOCAL_IMAGE" grep -qx 'ID="oxidation"' /usr/lib/os-release
 
       # Wave 10 rechunk integration dry-run (opt-in dispatch input,
       # default off; tag pushes never set it): audits the built image
@@ -201,6 +209,11 @@ jobs:
     name: Build, SBOM, push, sign, attest (publish only)
     needs: gate
     if: needs.gate.outputs.publish == 'true'
+    # Human gate: create this environment in repo Settings with
+    # required reviewers BEFORE the first publish; if it does not
+    # exist yet, GitHub auto-creates it unprotected on first use.
+    # Dry runs never start this job, so they never create it.
+    environment: ghcr-release
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     # The only job with write scopes; it never runs on a dry run.
@@ -257,6 +270,7 @@ jobs:
           podman run --rm "$LOCAL_IMAGE" /usr/bin/oxctl status
           podman run --rm "$LOCAL_IMAGE" /usr/bin/oxpkg list
           podman run --rm "$LOCAL_IMAGE" cat /usr/lib/os-release
+          podman run --rm "$LOCAL_IMAGE" grep -qx 'ID="oxidation"' /usr/lib/os-release
 
       # Wave 10 rechunk integration dry-run (opt-in dispatch input,
       # default off; tag pushes never set it): audits the built image

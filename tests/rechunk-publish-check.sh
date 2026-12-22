@@ -42,6 +42,21 @@ mutate() { # mutate <name> <python-mutation>
   echo "ok   $name"
 }
 
+mutate "publish environment removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+assert "    environment: ghcr-release\n" in s
+p.write_text(s.replace("    environment: ghcr-release\n", ""))'
+mutate "shared concurrency group fails" '
+import os, pathlib, re
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+s2 = re.sub(r"^  group: publish-.*$", "  group: publish-${{ github.ref }}", s, flags=re.M)
+assert s2 != s; p.write_text(s2)'
+mutate "os-release ID assert removal fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); lines = p.read_text().splitlines(True)
+kept = [l for l in lines if "grep -qx" not in l]
+assert len(kept) < len(lines); p.write_text("".join(kept))'
 mutate "dry_run default false fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
