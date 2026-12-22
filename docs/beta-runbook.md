@@ -161,7 +161,7 @@ boot-proven).
 | Inspect the image without booting | `podman run --rm localhost/oxidation:dev oxctl status` | Works. |
 | Plan a first-boot config | `cargo run -p oxidation-firstboot -- --dry-run --hostname oxidation-01 --user admin` (more flags in [first-boot.md](first-boot.md)) | Prints a plan; `--apply --root DIR` stages files into a scratch directory only. |
 | Preview an install | `oxidation-installer --print-example`, then `oxidation-installer --answer-file FILE --dry-run` ([installer.md](installer.md)) | Dry run only. |
-| qcow2 and QEMU boot | `sudo scripts/build-qcow2.sh`, then `scripts/boot-test.sh` | **Unverified**: never run end to end. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
+| qcow2 and QEMU boot | `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh` | **Unverified**: never run end to end. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
 | Plain-ext4 VM | none documented | The maintainer's VM exists (SSH and Cockpit verified, SELinux permissive, not bootc/OSTree), but no reproducible procedure for it is in the tree, so none is given here. |
 
 **Does not exist:** a published GHCR or Docker Hub image or any signed release, a

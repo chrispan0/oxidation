@@ -16,9 +16,9 @@ Every push to `main`, every PR, and manual dispatch:
 | Unit tests | `cargo test --workspace --locked` | Hard |
 | Binary smoke | `tests/smoke.sh target/debug` | Hard |
 | Shell lint | `shellcheck scripts/*.sh tests/*.sh` | Hard |
-| Builder guards (96 checks) | `tests/qcow2-guards.sh` | Hard |
+| Builder guards (106 checks) | `tests/qcow2-guards.sh` | Hard |
 | Boot-test arguments and snapshot checks (65 checks) | `tests/boot-test-check.sh` | Hard |
-| Boot-proof orchestration (200 checks) | `tests/boot-proof-check.sh` | Hard |
+| Boot-proof orchestration (206 checks) | `tests/boot-proof-check.sh` | Hard |
 | ISO readiness (16 checks) | `scripts/iso-readiness-check.sh` | Hard |
 | Rechunk guards | `tests/rechunk-image.sh` | Hard |
 | Secure Boot QEMU guards | `tests/secure-boot-qemu-test-check.sh` | Hard |

@@ -50,14 +50,15 @@ podman run --rm localhost/oxidation:dev cat /usr/lib/os-release
 
 ```sh
 cd ~/Oxidation
-scripts/build-image.sh        # refresh localhost/oxidation:dev from main
-podman save localhost/oxidation:dev | sudo podman load
-sudo scripts/build-qcow2.sh   # output/qcow2/disk.qcow2
-scripts/boot-test.sh          # QEMU, SSH forwarded to localhost:2222
+OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh
 ```
 
-As of 2026-12-20 this path has **not** been run end to end: the qcow2 step
+As of 2026-12-22 this path has **not** been run end to end: the qcow2 step
 needs a sudo password on the build laptop, so it cannot run unattended.
+The one command builds a fresh image, loads it into rootful Podman,
+converts it, boots a snapshot, and authenticates over SSH. Alternate
+ports avoid the virt-manager VM on 2222/9090. Add `--dry-run` first to
+check prerequisites without sudo.
 Treat the first successful boot as a milestone to record in
 `docs/phase2-build-report.md`, not as a given. See `docs/build.md`.
 

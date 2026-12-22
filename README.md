@@ -65,9 +65,9 @@ and carry no dates.
 ```sh
 cargo build --workspace && cargo test --workspace   # Rust crates
 scripts/build-image.sh                              # bootc OCI image
-podman save localhost/oxidation:dev | sudo podman load
-sudo scripts/build-qcow2.sh                         # disk image, rootful podman
-scripts/boot-test.sh                                # QEMU, SSH on localhost:2222
+# One-command qcow2 build + boot proof (prompts for sudo; use alternate
+# ports if the virt-manager VM holds 2222/9090):
+OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh
 ```
 
 See [docs/build.md](docs/build.md) and
