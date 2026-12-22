@@ -536,6 +536,15 @@ fn http_endpoint_parts_default_port_and_base_path() {
         "/ingest"
     );
     assert!(http_endpoint_parts("http://example.org").is_err());
+    // Unknown API paths are refused before any connect attempt.
+    assert!(HttpTransport
+        .post(
+            "http://127.0.0.1:8797",
+            "/v1/telemetry HTTP/1.1
+Injected: 1",
+            "{}"
+        )
+        .is_err());
     assert!(http_endpoint_parts("https://127.0.0.1").is_err());
 }
 
