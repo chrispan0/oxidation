@@ -2,7 +2,9 @@ use super::*;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const KEY: &str = "ssh-ed25519 AAAA test@example";
+const KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG/l/UfpPUNlWXG2ZBicGB2kZtLaPgZQe5d1bfQy2+N9 test@example";
+const RSA_KEY: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDDeZExX5c8ljHCLt6dk+heX7e15rKp86zuSzlbpZw64wcUfQieETAFY24Eyps6iBZ9V1c9Kf2Tr4UuTkMYplH67k8mCQDpQoovKKgA+8HzYc0F+EpbMRqoHl1PJF8+Tg26EkBd3kvKEp5dzILCaxToerRrYZIc5r/fmenqcJWyZCbF1+K3LSDhcZFMKC+tm5JruAKGg3DSQrhPiAKBFBR1tSQwaFnUPKYPrI3k+tSerBKJxB4SgG6CR7KH3HN7I6FXWV692/SJu7y7nusowtngW9l4k/VaxT6d/rchxtKMJJOtLyn3y4TSd/JoSFqijrw+3GkdqjVYk0PnRjcE/UKJ";
 const AUTHORIZED_KEYS: &str = "home/admin/.ssh/authorized_keys";
 
 fn options(args: &[&str]) -> Result<Options, String> {
@@ -47,6 +49,7 @@ fn rejects_invalid_configuration() {
         ("--user", "../escape", USER_HINT),
         ("--ssh-key", "ssh-ed25519 bad!data", KEY_HINT),
         ("--ssh-key", "ssh-ed25519 AAAA\nssh-rsa BBBB", KEY_HINT),
+        ("--ssh-key", "ssh-ed25519 AAAA", KEY_HINT),
         ("--timezone", "America/../UTC", ZONE_HINT),
         ("--firewall-service", "ssh;reboot", SERVICE_HINT),
     ] {
@@ -192,9 +195,9 @@ fn plan_lists_commands_and_counts_unique_keys() {
         "--ssh-key",
         KEY,
         "--ssh-key",
-        "ssh-ed25519 AAAA other-comment",
+        &format!("{KEY} other-comment"),
         "--ssh-key",
-        "ssh-rsa BBBB",
+        RSA_KEY,
         "--firewall-service",
         "ssh",
     ])
@@ -283,16 +286,16 @@ fn apply_merges_keys_and_reapply_does_not_duplicate_them() {
     let root = TestRoot::new();
     let path = root.0.join(AUTHORIZED_KEYS);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let existing =
-        b"# existing keys \xff\ncommand=\"echo with spaces\",restrict ssh-rsa BBBB original";
-    fs::write(&path, existing).unwrap();
+    let restricted = format!("command=\"echo with spaces\",restrict {RSA_KEY} original");
+    let existing = [b"# existing keys \xff\n".as_slice(), restricted.as_bytes()].concat();
+    fs::write(&path, &existing).unwrap();
     let config = options(&[
         "--ssh-key",
         KEY,
         "--ssh-key",
-        "ssh-ed25519 AAAA different",
+        &format!("{KEY} different"),
         "--ssh-key",
-        "ssh-rsa BBBB new-comment",
+        &format!("{RSA_KEY} new-comment"),
     ])
     .unwrap()
     .config;
@@ -420,7 +423,7 @@ fn status_reports_not_staged_then_staged_without_secrets() {
     assert!(text.contains("\n  locale = \"en_US.UTF-8\"\n"));
     assert!(!text.contains("\n  keymap ="));
     assert!(!root.0.join("etc/vconsole.conf").exists());
-    assert!(!text.contains("AAAA"));
+    assert!(!text.contains("AAAA") && !text.contains("test@example"));
 }
 
 #[test]
@@ -513,7 +516,7 @@ fn interactive_confirm_accepts_yes_and_aborts_otherwise() {
 #[test]
 fn interactive_ssh_loop_adds_two_keys_and_cli_keys_skip_it() {
     let mut config = Config::default();
-    let input = answers(&format!("bad key\n{KEY}\nssh-rsa BBBB two\n\n\n\ny\n"));
+    let input = answers(&format!("bad key\n{KEY}\n{RSA_KEY} two\n\n\n\ny\n"));
     let mut out = Vec::new();
     assert!(interactive(&mut config, input.as_bytes(), &mut out, "dry-run").unwrap());
     assert_eq!(config.keys.len(), 2);
@@ -570,4 +573,104 @@ fn status_json_converts_summary_values_and_nulls_absent_keys() {
     assert!(json.contains("\"keymap\":null"));
     assert!(json.contains("\"auto_updates\":false"));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ssh_key_blobs_must_match_their_declared_type() {
+    for key in [
+        KEY,
+        RSA_KEY,
+        "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBOiUFC4USehxOCSCMTyPRVhiq6z6OJa6s0ZIDBC1oGLgx/CfvzT4ncB4lGT3rzV4lEdwiMBDZ6/+TPfT3VsLTac=",
+        "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBMDZyQ/LysOXYaL6VYmbgyBiCSREyoDf8+kyukiNCXCJxzwJQciF560OgoKkNvHPFU5F6CHw6npcsEhlIU9EDmHgItdc4O//ME2nN8FH6LOM3d1o/y0RKd7RUHjTWRdMxQ==",
+        "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAFY6xtfqPmH0XYETYTD/iTeXOjRMtpQGJQTLV+vxXnKgbJKzLQ++nd5T9Lga1MpUfgJGGYiPWg4UYr169RXoC/1NwCEONnlU/edsWKmiw5SzDq2oN4+XlmadHLHB+ikC7/oE7xEH9Rr3jrs40VA9wDlGxNfvcNbOxLC2k7aOsTBH2jL+Q==",
+        "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABHNzaDo=",
+    ] {
+        assert!(valid_key(key), "{key}");
+        // Dropping one base64 quantum truncates the last field.
+        let (kind, data) = key_identity(key).unwrap();
+        let encoded = key.split(' ').nth(1).unwrap();
+        let truncated = &encoded[..encoded.len() - 4];
+        assert!(!valid_key(&format!("{kind} {truncated}")), "{key}");
+        let other = if kind == "ssh-rsa" { "ssh-ed25519" } else { "ssh-rsa" };
+        assert!(!valid_key(&format!("{other} {data}")), "{key}");
+    }
+    // Well formed but 1024-bit RSA, and a valid blob with a trailing field.
+    let short_rsa = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQCqfoBgr61IUloljbpCGlgbdH20CkspRX0Bx1fTJPH94dCHnAi05FDceWdxjZsO8i+ZA6Pd0+ragdQTYmMu4lODtWp6VQsaWqMfMpgnVyLo6OmN8eiYNeEUe+jtkIp0i+YGn5pDAb9RGYSGY0RNKKrW+CSvgxelcWqCjFCjcnEefQ==";
+    for key in [
+        short_rsa,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAXg=",
+    ] {
+        assert!(!valid_key(key), "{key}");
+    }
+}
+
+#[test]
+fn password_is_never_locked_without_an_ssh_key() {
+    let plan = Config::default().plan();
+    assert!(!plan.contains("--lock") && !plan.contains("-p '!'"));
+    assert!(
+        plan.contains("\npasswd oxadmin  #") || plan.contains("\npasswd admin  #"),
+        "{plan}"
+    );
+    let config = options(&["--ssh-key", KEY]).unwrap().config;
+    assert!(config.plan().contains("passwd --lock"));
+    let user = &config.username;
+    assert!(config
+        .plan()
+        .contains(&format!("chown {user}: /home/{user} /home/{user}/.ssh ")));
+}
+
+#[test]
+fn failed_restage_removes_the_old_stamp() {
+    let root = TestRoot::new();
+    staging::apply(&root.0, &Config::default()).unwrap();
+    fs::remove_file(root.0.join(FIREWALL_PLAN)).unwrap();
+    fs::create_dir(root.0.join(FIREWALL_PLAN)).unwrap();
+    assert!(staging::apply(&root.0, &Config::default()).is_err());
+    assert!(!stamp_exists(&root.0).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn ancestor_swapped_for_a_symlink_mid_write_cannot_redirect_it() {
+    use std::os::unix::fs::symlink;
+
+    for swapped in ["home", "home/admin", "home/admin/.ssh"] {
+        let root = TestRoot::new();
+        let outside = TestRoot::new();
+        let decoy = outside.0.join("admin/.ssh");
+        fs::create_dir_all(&decoy).unwrap();
+        let target = match swapped {
+            "home" => outside.0.clone(),
+            "home/admin" => outside.0.join("admin"),
+            _ => decoy.clone(),
+        };
+        let moved = root.0.join("moved");
+        // The closure runs after validation and before the temporary file.
+        staging::write_file(&root.0, AUTHORIZED_KEYS, 0o600, |_| {
+            fs::rename(root.0.join(swapped), &moved).unwrap();
+            symlink(&target, root.0.join(swapped)).unwrap();
+            Ok(b"key\n".to_vec())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&decoy).unwrap().count(), 0, "{swapped}");
+        let rest = AUTHORIZED_KEYS.strip_prefix(swapped).unwrap();
+        let landed = moved.join(rest.trim_start_matches('/'));
+        assert_eq!(fs::read_to_string(landed).unwrap(), "key\n");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_authorized_keys_is_not_read() {
+    let root = TestRoot::new();
+    let outside = TestRoot::new();
+    fs::write(outside.0.join("secret"), "secret\n").unwrap();
+    let path = root.0.join(AUTHORIZED_KEYS);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(outside.0.join("secret"), &path).unwrap();
+    let result = staging::write_file(&root.0, AUTHORIZED_KEYS, 0o600, |_| {
+        panic!("symlinked destination was read")
+    });
+    assert!(result.is_err());
 }

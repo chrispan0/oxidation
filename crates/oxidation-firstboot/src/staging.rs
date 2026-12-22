@@ -3,13 +3,23 @@ use super::{
     VCONSOLE_CONF,
 };
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+// Linux open(2) flags, which std does not export; values differ by architecture.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64"))]
+const O_DIRECTORY: i32 = 0o200000;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+const O_DIRECTORY: i32 = 0o40000;
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o100000;
+const O_NONBLOCK: i32 = 0o4000;
 
 pub(super) fn apply(root: &Path, config: &Config) -> Result<Vec<String>, String> {
     if !valid_username(&config.username) {
@@ -69,6 +79,8 @@ pub(super) fn apply(root: &Path, config: &Config) -> Result<Vec<String>, String>
     }
     files.push((STAMP.into(), "configuration staged\n".into(), 0o644));
 
+    // The stamp means completed staging, so a failed restage must not keep it.
+    clear_stamp(root).map_err(|error| format!("cannot clear stamp: {error}"))?;
     for (relative, contents, mode) in &files {
         write_file(root, relative, *mode, |existing| {
             if *relative == authorized_keys {
@@ -106,8 +118,8 @@ fn existing_key(line: &str) -> Option<(&str, &str)> {
     key_identity(line).or_else(|| key_identity(&line[options_end?..]))
 }
 
-fn merge_keys(path: Option<&Path>, config: &Config) -> io::Result<Vec<u8>> {
-    let mut contents = path.map(fs::read).transpose()?.unwrap_or_default();
+fn merge_keys(existing: Option<Vec<u8>>, config: &Config) -> io::Result<Vec<u8>> {
+    let mut contents = existing.unwrap_or_default();
     let existing: BTreeSet<_> = String::from_utf8_lossy(&contents)
         .lines()
         .filter_map(existing_key)
@@ -125,11 +137,78 @@ fn merge_keys(path: Option<&Path>, config: &Config) -> io::Result<Vec<u8>> {
     Ok(contents)
 }
 
-fn write_file(
+// `dir`/`name` resolved from the open directory itself (openat semantics), so
+// renaming or symlinking an ancestor cannot redirect the operation. Needs /proc.
+fn entry(dir: &File, name: &str) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
+}
+
+fn open_nofollow(path: &Path, flags: i32) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(flags | O_NOFOLLOW)
+        .open(path)
+}
+
+// Walk `parent` one component at a time, never following a symlink.
+fn open_dir(root: &Path, parent: &str, create: bool) -> io::Result<File> {
+    let mut dir = open_nofollow(root, O_DIRECTORY)?;
+    let mut logical = root.to_path_buf();
+    for component in parent.split('/') {
+        logical.push(component);
+        let path = entry(&dir, component);
+        if create {
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(if component == ".ssh" { 0o700 } else { 0o755 });
+            match builder.create(&path) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
+        }
+        dir = open_nofollow(&path, O_DIRECTORY).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "expected a directory without symlinks at {}: {error}",
+                    logical.display()
+                ),
+            )
+        })?;
+        if create && component == ".ssh" {
+            dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(dir)
+}
+
+fn clear_stamp(root: &Path) -> io::Result<()> {
+    let (parent, name) = STAMP.rsplit_once('/').expect("stamp has a parent");
+    match open_dir(root, parent, false).and_then(|dir| fs::remove_file(entry(&dir, name))) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+// O_NONBLOCK keeps a planted FIFO from hanging the open.
+fn read_existing(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let mut file = match open_nofollow(path, O_NONBLOCK) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("destination must be a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+pub(super) fn write_file(
     root: &Path,
     relative: &str,
     mode: u32,
-    contents: impl FnOnce(Option<&Path>) -> io::Result<Vec<u8>>,
+    contents: impl FnOnce(Option<Vec<u8>>) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
     let (parent, name) = relative
         .rsplit_once('/')
@@ -142,55 +221,21 @@ fn write_file(
             "expected a relative staging path without traversal",
         ));
     }
-    let mut dir = root.to_path_buf();
-    for component in parent.split('/') {
-        dir.push(component);
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(if component == ".ssh" { 0o700 } else { 0o755 });
-        match builder.create(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if !fs::symlink_metadata(&dir)?.is_dir() {
-                    return Err(io::Error::other(format!(
-                        "expected a directory without symlinks at {}",
-                        dir.display()
-                    )));
-                }
-            }
-            Err(error) => return Err(error),
-        }
-        #[cfg(unix)]
-        if component == ".ssh" {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-        }
-    }
-
-    let path = dir.join(name);
-    let existing = match fs::symlink_metadata(&path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::other("destination must be a regular file"))
-        }
-        Ok(_) => Some(path.as_path()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    let contents = contents(existing)?;
+    let dir = open_dir(root, parent, true)?;
+    let path = entry(&dir, name);
+    let contents = contents(read_existing(&path)?)?;
 
     // Create and write a new inode so existing hard links cannot redirect writes.
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
     options.mode(0o600);
-    #[cfg(not(unix))]
-    let _ = mode;
     let (mut file, temporary) = loop {
         let index = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        let temp = dir.join(format!(
-            ".oxidation-firstboot-{}-{index}.tmp",
-            std::process::id()
-        ));
+        let temp = entry(
+            &dir,
+            &format!(".oxidation-firstboot-{}-{index}.tmp", std::process::id()),
+        );
         match options.open(&temp) {
             Ok(file) => break (file, TemporaryFile(temp)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -198,7 +243,6 @@ fn write_file(
         }
     };
     file.write_all(&contents)?;
-    #[cfg(unix)]
     file.set_permissions(fs::Permissions::from_mode(mode))?;
     fs::rename(&temporary.0, path)
 }

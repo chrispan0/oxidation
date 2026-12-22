@@ -150,7 +150,91 @@ fn key_identity(value: &str) -> Option<(&str, &str)> {
 }
 
 fn valid_key(value: &str) -> bool {
-    key_identity(value).is_some() && !value.chars().any(char::is_control)
+    !value.chars().any(char::is_control)
+        && key_identity(value).is_some_and(|(kind, _)| {
+            // The identity strips padding; decode the field as written.
+            let data = value.split_ascii_whitespace().nth(1);
+            data.and_then(decode_base64)
+                .is_some_and(|blob| valid_key_blob(kind, &blob))
+        })
+}
+
+// Padded base64 as sshd requires it: whole quanta and zero trailing bits.
+fn decode_base64(data: &str) -> Option<Vec<u8>> {
+    if !data.len().is_multiple_of(4) {
+        return None;
+    }
+    let body = data.trim_end_matches('=');
+    let (mut out, mut buffer, mut bits) = (Vec::new(), 0u32, 0);
+    for c in body.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    (buffer == 0).then_some(out)
+}
+
+// The SSH wire format of each supported type: length-prefixed fields only.
+fn valid_key_blob(kind: &str, mut blob: &[u8]) -> bool {
+    let mut fields = Vec::new();
+    while !blob.is_empty() {
+        let Some((length, rest)) = blob.split_first_chunk::<4>() else {
+            return false;
+        };
+        let length = u32::from_be_bytes(*length) as usize;
+        if length > rest.len() {
+            return false;
+        }
+        let (field, rest) = rest.split_at(length);
+        fields.push(field);
+        blob = rest;
+    }
+    let Some((&algorithm, fields)) = fields.split_first() else {
+        return false;
+    };
+    if algorithm != kind.as_bytes() {
+        return false;
+    }
+    match (kind, fields) {
+        ("ssh-ed25519", [key]) => key.len() == 32,
+        ("sk-ssh-ed25519@openssh.com", [key, application]) => {
+            key.len() == 32 && !application.is_empty()
+        }
+        ("ssh-rsa", [exponent, modulus]) => {
+            let positive = |n: &[u8]| n.first().is_some_and(|b| b & 0x80 == 0);
+            let digits = &modulus[modulus.iter().take_while(|&&b| b == 0).count()..];
+            // EL crypto policy makes sshd refuse shorter RSA keys (same floor as the installer).
+            let bits = digits
+                .first()
+                .map_or(0, |b| digits.len() * 8 - b.leading_zeros() as usize);
+            positive(exponent) && positive(modulus) && bits >= 2048
+        }
+        (_, [curve, point]) => {
+            let size = match kind {
+                "ecdsa-sha2-nistp256" => 32,
+                "ecdsa-sha2-nistp384" => 48,
+                "ecdsa-sha2-nistp521" => 66,
+                _ => return false,
+            };
+            kind.as_bytes().ends_with(curve)
+                && curve.starts_with(b"nistp")
+                && point.len() == 1 + 2 * size
+                && point[0] == 4
+        }
+        _ => false,
+    }
 }
 
 const HOST_HINT: &str = "expected a valid hostname of at most 64 bytes";
@@ -414,11 +498,22 @@ impl Config {
 
     fn system_commands(&self) -> String {
         let user = &self.username;
+        // Never lock the password unless a key gives another way to log in.
+        let account = if self.keys.is_empty() {
+            format!(
+                "useradd -m -G wheel {user}  # if the account is absent\n\
+                 passwd {user}  # no SSH key configured: set a password if the account has none\n"
+            )
+        } else {
+            format!(
+                "useradd -m -G wheel -p '!' {user}  # if the account is absent\n\
+                 passwd --lock {user}  # if the account already exists\n"
+            )
+        };
         let mut commands = format!(
             "hostnamectl set-hostname {}\ntimedatectl set-timezone {}\n\
-             useradd -m -G wheel -p '!' {user}  # if the account is absent\n\
-             passwd --lock {user}  # if the account already exists\n\
-             chown {user}: /home/{user}/.ssh /home/{user}/.ssh/authorized_keys\n\
+             {account}\
+             chown {user}: /home/{user} /home/{user}/.ssh /home/{user}/.ssh/authorized_keys\n\
              restorecon -RF /home/{user}/.ssh /etc/ssh/sshd_config.d\n\
              sshd -t && systemctl reload sshd\n{}",
             self.hostname,
