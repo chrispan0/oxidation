@@ -14,6 +14,7 @@ use crate::probes::valid_unit;
 use crate::runner::run;
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -541,6 +542,37 @@ impl MutationConfig {
         }
         Ok(())
     }
+
+    /// Best-effort audit record for an authentication event (login,
+    /// logout, failed bearer, lockout). `peer` is the socket address;
+    /// `detail` is operator-facing text and is escaped and capped.
+    /// Never takes credentials. Unlike mutation records this cannot
+    /// gate anything, so a write failure is reported to stderr only.
+    pub fn audit_auth(&self, outcome: &str, peer: Option<IpAddr>, detail: &str) {
+        let line = self.auth_line(outcome, peer, detail);
+        eprintln!("oxidation-web audit {line}");
+        if let Some(path) = &self.audit_path {
+            if let Err(error) = append_audit(path, &line) {
+                eprintln!("oxidation-web: auth audit write failed: {error}");
+            }
+        }
+    }
+
+    fn auth_line(&self, outcome: &str, peer: Option<IpAddr>, detail: &str) -> String {
+        let sequence = self.gate.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let detail: String = detail.chars().take(200).collect();
+        format!(
+            "{{\"ts_unix\":{ts},\"seq\":{sequence},\"event\":\"auth\",\"outcome\":\"{}\",\
+             \"peer\":{},\"detail\":\"{}\"}}",
+            json_escape(outcome),
+            peer.map_or_else(|| "null".into(), |ip| format!("\"{ip}\"")),
+            json_escape(&detail),
+        )
+    }
 }
 
 /// The audit file must be a plain regular file with restrictive
@@ -648,6 +680,23 @@ mod tests {
             allowlist: units.iter().map(|u| u.to_string()).collect(),
             ..MutationConfig::default()
         }
+    }
+
+    #[test]
+    fn auth_audit_lines_are_escaped_capped_and_sequenced() {
+        let config = MutationConfig::default();
+        let peer = Some("192.0.2.7".parse().unwrap());
+        let evil = format!("x\"}}\n{{\"event\":\"forged\"}}\r{}", "A".repeat(500));
+        let first = config.auth_line("login-fail", peer, &evil);
+        assert!(!first.contains('\n') && !first.contains('\r'), "{first}");
+        assert!(first.contains(r#""event":"auth""#));
+        assert!(first.contains(r#""outcome":"login-fail""#));
+        assert!(first.contains(r#""peer":"192.0.2.7""#));
+        assert!(first.contains(r#"x\"}\n{\"event\":\"forged\"}"#));
+        assert!(first.len() < 400, "detail is capped: {}", first.len());
+        let second = config.auth_line("logout", None, "");
+        assert!(second.contains(r#""peer":null"#));
+        assert!(first.contains(r#""seq":1,"#) && second.contains(r#""seq":2,"#));
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod net;
 mod probes;
 mod runner;
 mod storage;
+pub mod throttle;
 mod ui;
 
 pub use auth::Token;

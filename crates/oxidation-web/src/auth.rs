@@ -386,6 +386,14 @@ pub fn bearer_authorized(token: &Token, headers: &[(String, String)]) -> bool {
     bearers.len() == 1 && token.matches(bearers[0])
 }
 
+/// True when the request presents any bearer-style credential (the
+/// only kind an attacker can guess). Drives the brute-force lockout.
+pub fn presents_bearer(headers: &[(String, String)]) -> bool {
+    presented(headers)
+        .iter()
+        .any(|(kind, _)| *kind == CredentialKind::Bearer)
+}
+
 /// `Set-Cookie` value issued by `/api/login`. `secure` adds the
 /// Secure attribute for deployments behind a TLS reverse proxy; it is
 /// off by default because the direct server is plain HTTP on loopback
@@ -557,6 +565,17 @@ mod tests {
             &headers(&[("X-Oxidation-Token", GOOD), ("X-Oxidation-Token", GOOD),]),
             NOW
         ));
+    }
+
+    #[test]
+    fn presents_bearer_ignores_cookies() {
+        let token = Token::new(GOOD).unwrap();
+        let cookie = format!("{COOKIE_NAME}={}", token.session_value(NOW));
+        assert!(presents_bearer(&headers(&[("Authorization", "Bearer x")])));
+        assert!(presents_bearer(&headers(&[("x-oxidation-token", "x")])));
+        assert!(!presents_bearer(&headers(&[("Cookie", &cookie)])));
+        assert!(!presents_bearer(&headers(&[("Authorization", "Basic x")])));
+        assert!(!presents_bearer(&headers(&[])));
     }
 
     #[test]
