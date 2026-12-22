@@ -23,6 +23,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const MAX_ALLOWLIST: usize = 64;
 pub const MAX_BODY: usize = 4096;
 const EXECUTE_MIN_INTERVAL: Duration = Duration::from_secs(2);
+/// Pre-authentication denial audit cap: at most this many records per
+/// window, process-wide (one fixed-size counter, no per-peer state).
+const PREAUTH_AUDIT_MAX: u32 = 20;
+const PREAUTH_AUDIT_WINDOW_SECS: u64 = 60;
 const SERVICE_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_CAP: usize = 16 * 1024;
@@ -380,6 +384,15 @@ struct Gate {
     poisoned: AtomicBool,
     sequence: AtomicU64,
     last_execute: Mutex<Option<Instant>>,
+    preauth: Mutex<PreauthCap>,
+}
+
+/// Fixed-window counter for unauthenticated denial audit records.
+#[derive(Debug, Default)]
+struct PreauthCap {
+    window_start: Option<u64>,
+    written: u32,
+    suppressed: u64,
 }
 
 #[derive(Debug)]
@@ -541,6 +554,46 @@ impl MutationConfig {
             append_audit(path, &line)?;
         }
         Ok(())
+    }
+
+    /// Audit a mutation denied before any credential was verified.
+    /// Unauthenticated clients can send these without limit, so
+    /// records are capped globally (PREAUTH_AUDIT_MAX per
+    /// PREAUTH_AUDIT_WINDOW_SECS, time injected via `now_unix`); the
+    /// first record of the next window states how many were dropped.
+    /// Never use this for authenticated denials or intent/outcome
+    /// records: those gate execution and are never capped.
+    pub fn audit_preauth_denied(
+        &self,
+        now_unix: u64,
+        action: Action,
+        unit: Option<&str>,
+        detail: &str,
+    ) {
+        let carried = {
+            let mut cap = self.gate.preauth.lock().unwrap_or_else(|e| e.into_inner());
+            let expired = cap.window_start.is_none_or(|start| {
+                now_unix < start || now_unix - start >= PREAUTH_AUDIT_WINDOW_SECS
+            });
+            let mut carried = 0;
+            if expired {
+                carried = std::mem::take(&mut cap.suppressed);
+                cap.window_start = Some(now_unix);
+                cap.written = 0;
+            }
+            if cap.written >= PREAUTH_AUDIT_MAX {
+                cap.suppressed = cap.suppressed.saturating_add(1);
+                return;
+            }
+            cap.written += 1;
+            carried
+        };
+        let detail = if carried > 0 {
+            format!("{detail} (+{carried} similar denials suppressed in the previous window)")
+        } else {
+            detail.to_string()
+        };
+        let _ = self.audit("denied", action, unit, true, "denied", &detail);
     }
 
     /// Best-effort audit record for an authentication event (login,

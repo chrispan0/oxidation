@@ -957,12 +957,10 @@ fn dispatch_at(
             return (
                 match route {
                     Ok((action, unit)) => {
-                        let _ = config.mutations.audit(
-                            "denied",
+                        config.mutations.audit_preauth_denied(
+                            now_unix,
                             action,
                             unit.as_deref(),
-                            true,
-                            "denied",
                             "no auth token configured",
                         );
                         Response::error(
@@ -971,12 +969,10 @@ fn dispatch_at(
                         )
                     }
                     Err((action, response)) => {
-                        let _ = config.mutations.audit(
-                            "denied",
+                        config.mutations.audit_preauth_denied(
+                            now_unix,
                             action,
                             None,
-                            true,
-                            "denied",
                             "invalid service unit",
                         );
                         response
@@ -1050,17 +1046,16 @@ fn dispatch_at(
             note_bearer_failure(config, peer, now_unix, "api");
         }
         // Unauthenticated mutation attempts are audit-logged too
-        // (action/unit only, never credentials); the auth-failure
-        // delay bounds the rate.
+        // (action/unit only, never credentials) but capped: any
+        // client can send these, so the log must not grow per request.
         if let Some(route) = &mutation {
             let (action, unit) = match route {
                 Ok((action, unit)) => (*action, unit.as_deref()),
                 Err((action, _)) => (*action, None),
             };
-            let _ =
-                config
-                    .mutations
-                    .audit("denied", action, unit, true, "denied", "unauthenticated");
+            config
+                .mutations
+                .audit_preauth_denied(now_unix, action, unit, "unauthenticated");
         }
         let browser = head.method == "GET" && matches!(path, "/" | "/index.html");
         return (unauthorized(browser), true);
@@ -2323,6 +2318,124 @@ mod tests {
         assert!(log.contains(r#""event":"intent""#));
         assert!(log.contains(r#""event":"outcome""#));
         assert!(!log.contains(TOKEN), "audit must never contain the token");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn audit_lines(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn audit_tmp(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("oxweb-cap-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let audit = dir.join("audit.log");
+        (dir, audit)
+    }
+
+    #[test]
+    fn unauthenticated_mutation_flood_audit_is_capped_and_recovers() {
+        let probes = Fake::default();
+        let (dir, audit) = audit_tmp("unauth");
+        let mut config = mutation_config(Arc::new(FakeExecutor::default()));
+        config.mutations.audit_path = Some(audit.clone());
+        let mut anon = mutation_head("", &[]);
+        anon.headers.clear();
+        let mut bad_unit = mutation_head("", &[]);
+        bad_unit.headers.clear();
+        bad_unit.target = "/api/services/bad;unit/restart".into();
+        for i in 0..200 {
+            let head = if i % 2 == 0 { &anon } else { &bad_unit };
+            let (response, auth_failed) = dispatch_at(head, &probes, &config, 1_000 + i / 100);
+            assert_eq!(response.code, 401);
+            assert!(auth_failed, "responses and delays are unchanged");
+        }
+        let lines = audit_lines(&audit);
+        assert_eq!(lines.len(), 20, "{lines:?}");
+        assert!(lines.iter().all(|l| l.contains(r#""event":"denied""#)));
+        // Still inside the window: nothing more is written.
+        dispatch_at(&anon, &probes, &config, 1_059);
+        assert_eq!(audit_lines(&audit).len(), 20);
+        // Window elapsed: first record is written and reports the loss.
+        dispatch_at(&anon, &probes, &config, 1_060);
+        let lines = audit_lines(&audit);
+        assert_eq!(lines.len(), 21);
+        let last = lines.last().unwrap();
+        assert!(
+            last.contains("+181 similar denials suppressed"),
+            "200 sent + 1 in-window - 20 written = 181: {last}"
+        );
+        // The suppressed count is reported once, not repeated.
+        dispatch_at(&anon, &probes, &config, 1_061);
+        assert!(!audit_lines(&audit).last().unwrap().contains("suppressed"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn no_token_mutation_flood_audit_is_capped() {
+        let probes = Fake::default();
+        let (dir, audit) = audit_tmp("notoken");
+        let mut config = ServeConfig::default();
+        config.mutations.audit_path = Some(audit.clone());
+        let ok = head("POST", "/api/services/example.service/restart", &[]);
+        let bad = head("POST", "/api/services/bad;unit/restart", &[]);
+        for i in 0..500 {
+            let (response, auth_failed) =
+                dispatch_at(if i % 2 == 0 { &ok } else { &bad }, &probes, &config, 5_000);
+            assert!(!auth_failed, "no-token path keeps its no-delay behaviour");
+            assert_eq!(response.code, if i % 2 == 0 { 403 } else { 400 });
+        }
+        assert_eq!(audit_lines(&audit).len(), 20);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn authenticated_mutation_audit_is_never_capped() {
+        let probes = Fake::default();
+        let (dir, audit) = audit_tmp("authed");
+        let mut config = mutation_config(Arc::new(FakeExecutor::default()));
+        config.mutations.audit_path = Some(audit.clone());
+        // Saturate the pre-auth cap first.
+        let mut anon = mutation_head("", &[]);
+        anon.headers.clear();
+        for _ in 0..50 {
+            dispatch_at(&anon, &probes, &config, 9_000);
+        }
+        assert_eq!(audit_lines(&audit).len(), 20);
+        // Authenticated previews and invalid-unit denials: all recorded.
+        let mut bad_unit = mutation_head("", &[]);
+        bad_unit.target = "/api/services/bad;unit/restart".into();
+        for _ in 0..30 {
+            assert_eq!(
+                dispatch_at(&mutation_head("", &[]), &probes, &config, 9_000)
+                    .0
+                    .code,
+                200
+            );
+            assert_eq!(dispatch_at(&bad_unit, &probes, &config, 9_000).0.code, 400);
+        }
+        let lines = audit_lines(&audit);
+        let count = |event: &str| {
+            lines
+                .iter()
+                .filter(|l| l.contains(&format!(r#""event":"{event}""#)))
+                .count()
+        };
+        assert_eq!(count("preview"), 30);
+        assert_eq!(count("denied"), 20 + 30);
+        // An authenticated execute still writes intent and outcome.
+        let exec = mutation_head(
+            r#"{"dry_run":false,"confirm":"restart example.service"}"#,
+            &[],
+        );
+        assert_eq!(dispatch_at(&exec, &probes, &config, 9_000).0.code, 200);
+        let lines = audit_lines(&audit);
+        assert!(lines.iter().any(|l| l.contains(r#""event":"intent""#)));
+        assert!(lines.iter().any(|l| l.contains(r#""event":"outcome""#)));
         std::fs::remove_dir_all(&dir).ok();
     }
 
