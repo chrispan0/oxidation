@@ -67,7 +67,7 @@ mutate "ungated rechunk --apply fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("scripts/rechunk-image.sh --dry-run",
-              "scripts/rechunk-image.sh --apply", 1)
+              "scripts/rechunk-image.sh --apply")
 s = s.replace("if: github.event_name == \x27workflow_dispatch\x27 && inputs.rechunk_dry_run\n", "")
 p.write_text(s)'
 # shellcheck disable=SC2016 # literal $IMAGE in fixture mutation
@@ -77,16 +77,16 @@ p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("cosign sign --yes \"$IMAGE@$DIGEST\"",
               "cosign sign --yes \"$IMAGE:latest\"", 1); p.write_text(s)'
 
-mutate "one publish step ungated fails" '
+mutate "publish job ungated fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
-s = s.replace("if: steps.mode.outputs.publish == \x27true\x27", "if: true", 1)
+s = s.replace("if: needs.gate.outputs.publish == \x27true\x27", "if: true", 1)
 p.write_text(s)'
 mutate "ungated --apply on continuation line fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 s = s.replace("scripts/rechunk-image.sh --dry-run \\\n            --source",
-              "scripts/rechunk-image.sh \\\n            --apply --source", 1)
+              "scripts/rechunk-image.sh \\\n            --apply --source")
 s = s.replace("if: github.event_name == \x27workflow_dispatch\x27 && inputs.rechunk_dry_run\n", "")
 p.write_text(s)'
 
@@ -96,7 +96,7 @@ python3 - "$tmp/fixture.yml" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1]); s = p.read_text()
 s = s.replace("scripts/rechunk-image.sh --dry-run \\\n            --source",
-              "scripts/rechunk-image.sh \\\n            --apply --source", 1)
+              "scripts/rechunk-image.sh \\\n            --apply --source")
 p.write_text(s)
 PYEOF
 out="$(scripts/rechunk-publish-check.sh --workflow "$tmp/fixture.yml")" \
