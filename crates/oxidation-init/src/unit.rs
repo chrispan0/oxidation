@@ -1,10 +1,18 @@
 //! Explicitly loaded systemd service unit subset.
 
-use crate::spec::{
-    parse_start_limit_burst, validate_restart_delay, validate_start_timeout, RestartPolicy,
-    ServiceSpec,
+use crate::{
+    cgroup::valid_service_name,
+    condition::parse_condition,
+    spec::{
+        parse_id, parse_start_limit_burst, validate_restart_delay, validate_start_timeout,
+        validate_stop_timeout, RestartPolicy, ServiceSpec,
+    },
 };
-use std::{mem, time::Duration};
+use std::{
+    mem,
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ParseOutcome {
@@ -15,14 +23,27 @@ pub struct ParseOutcome {
 /// Parse one unit, using its filename or service name as the supervisor name.
 pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
     let name = name.strip_suffix(".service").unwrap_or(name);
-    if name.is_empty() || name.contains(|ch: char| ch.is_whitespace() || ch.is_control()) {
+    if !valid_service_name(name) {
         return Err(format!("invalid service name {name:?}"));
     }
     let mut spec = ServiceSpec::new(name);
     let mut warnings = Vec::new();
     parse_directives(name, text, |line, section, key, value| {
+        let timeout = |validate: fn(Duration) -> Result<Duration, String>| {
+            let duration = parse_duration(value).ok_or_else(|| format!("invalid {key}={value}"))?;
+            validate(duration).map_err(|error| format!("invalid {key}={value}: {error}"))
+        };
         match (section, key) {
             ("Unit", "After" | "Before" | "Requires" | "Wants") => {
+                // Requires= is a hard dependency: an entry this subset cannot
+                // model (target, socket, suffixless name) must not be dropped.
+                if let Some(entry) = value.split_whitespace().find(|entry| {
+                    key == "Requires" && entry.strip_suffix(".service").is_none_or(str::is_empty)
+                }) {
+                    return Err(format!(
+                        "unsupported Requires={entry}: only .service units are supported"
+                    ));
+                }
                 let dependencies = match key {
                     "After" => &mut spec.after,
                     "Before" => &mut spec.before,
@@ -94,7 +115,62 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
                 spec.notify = value == "notify";
             }
             ("Service", "Type") => return Err(format!("unsupported Type={value}")),
+            ("Service", "TimeoutStopSec") => {
+                spec.stop_timeout = Some(timeout(validate_stop_timeout)?)
+            }
+            ("Service", "TimeoutSec") => {
+                spec.start_timeout = timeout(validate_start_timeout)?;
+                spec.stop_timeout = Some(timeout(validate_stop_timeout)?);
+            }
+            ("Service", "SuccessExitStatus") => spec
+                .success_exit_status
+                .extend_from(value)
+                .map_err(|error| format!("invalid {key}=: {error}"))?,
+            ("Service", "RestartPreventExitStatus") => spec
+                .restart_prevent_exit_status
+                .extend_from(value)
+                .map_err(|error| format!("invalid {key}=: {error}"))?,
+            ("Service", "Environment") => spec.environment.extend_from_directive(value)?,
+            ("Service", "EnvironmentFile") if value.is_empty() => spec.environment_files.clear(),
+            ("Service", "EnvironmentFile") => spec
+                .environment_files
+                .push(optional_absolute_path(key, value)?),
+            ("Service", "WorkingDirectory") => {
+                spec.working_directory = (!value.is_empty())
+                    .then(|| optional_absolute_path(key, value))
+                    .transpose()?;
+            }
+            ("Service", "User" | "Group") => {
+                let id = (!value.is_empty())
+                    .then(|| {
+                        parse_id(value).ok_or_else(|| {
+                            format!("unsupported {key}={value}: only numeric ids are supported (no NSS lookup)")
+                        })
+                    })
+                    .transpose()?;
+                if key == "User" {
+                    spec.user = id;
+                } else {
+                    spec.group = id;
+                }
+            }
+            ("Unit", _) if key.starts_with("Condition") || key.starts_with("Assert") => {
+                match parse_condition(key, value)? {
+                    Some(condition) => spec.conditions.push(condition),
+                    // The empty assignment resets conditions (or asserts).
+                    None => {
+                        let assert = key.starts_with("Assert");
+                        spec.conditions
+                            .retain(|condition| condition.assert != assert);
+                    }
+                }
+            }
             ("Unit", "Description") | ("Install", "WantedBy") => {}
+            _ if refused_directive(key) => {
+                return Err(format!(
+                    "unsupported [{section}] {key}=: ignoring it would run the service with fewer restrictions or guards than requested"
+                ));
+            }
             _ => warnings.push(format!(
                 "{name}:{line}: ignored [{section}] directive {key}"
             )),
@@ -104,7 +180,93 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
     if spec.argv.is_empty() {
         return Err(format!("{name}: missing [Service] ExecStart"));
     }
+    // Without NSS the primary group is unknown; keeping the supervisor's
+    // (often root) group would be a silent privilege leak.
+    if spec.user.is_some_and(|uid| uid != 0) && spec.group.is_none() {
+        return Err(format!("{name}: User= needs an explicit numeric Group="));
+    }
     Ok(ParseOutcome { spec, warnings })
+}
+
+/// Directives outside the subset that restrict credentials, sandboxing,
+/// capabilities, or resources, run extra commands, gate startup, or add
+/// hard dependencies. Ignoring one would start the service with more
+/// privilege or fewer guards than written, so they are errors, not warnings.
+fn refused_directive(key: &str) -> bool {
+    const PREFIXES: [&str; 17] = [
+        "Condition",
+        "Assert",
+        "Exec",
+        "Protect",
+        "Private",
+        "Restrict",
+        "Limit",
+        "SystemCall",
+        "Capability",
+        "IPAddress",
+        "Device",
+        "Bind",
+        "Root",
+        "Memory",
+        "LoadCredential",
+        "SetCredential",
+        "ImportCredential",
+    ];
+    const EXACT: [&str; 30] = [
+        "DynamicUser",
+        "SupplementaryGroups",
+        "AmbientCapabilities",
+        "NoNewPrivileges",
+        "SecureBits",
+        "ReadOnlyPaths",
+        "ReadWritePaths",
+        "InaccessiblePaths",
+        "NoExecPaths",
+        "TemporaryFileSystem",
+        "LockPersonality",
+        "SELinuxContext",
+        "AppArmorProfile",
+        "SmackProcessLabel",
+        "UMask",
+        "PAMName",
+        "PassEnvironment",
+        "UnsetEnvironment",
+        "NetworkNamespacePath",
+        "RemoveIPC",
+        "KeyringMode",
+        "Personality",
+        "Delegate",
+        "Slice",
+        "CPUQuota",
+        "CPUWeight",
+        "TasksMax",
+        "Requisite",
+        "Conflicts",
+        "RequiresMountsFor",
+    ];
+    // No reload operation exists, so ignoring ExecReload= never changes
+    // start or stop behaviour; *Accounting= only toggles bookkeeping.
+    key != "ExecReload"
+        && !key.ends_with("Accounting")
+        && (EXACT.contains(&key) || PREFIXES.iter().any(|prefix| key.starts_with(prefix)))
+}
+
+/// `[-]/absolute/path` without `..` components or `%` specifiers; a `-`
+/// prefix marks it optional.
+fn optional_absolute_path(key: &str, value: &str) -> Result<(PathBuf, bool), String> {
+    let (optional, path) = value
+        .strip_prefix('-')
+        .map_or((false, value), |path| (true, path));
+    let path = Path::new(path);
+    if !path.is_absolute()
+        || value.contains('%')
+        || path.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(format!(
+            "unsupported {key}={value}: needs an absolute path without '..' or % specifiers"
+        ));
+    }
+    Ok((path.to_owned(), optional))
 }
 
 pub(crate) fn parse_directives(
@@ -260,6 +422,7 @@ RestartSec=250ms
 WatchdogSec=2min
 X-OxidationSession=true
 Environment=DEMO=1
+SyslogIdentifier=worker
 
 [Install]
 WantedBy=multi-user.target
@@ -280,8 +443,218 @@ WantedBy=multi-user.target
         assert_eq!(service.restart_delay, Duration::from_millis(250));
         assert_eq!(service.watchdog, Some(Duration::from_secs(120)));
         assert!(service.session);
+        assert_eq!(service.environment.0, [("DEMO".to_owned(), "1".to_owned())]);
         assert_eq!(outcome.warnings.len(), 1);
-        assert!(outcome.warnings[0].contains("ignored [Service] directive Environment"));
+        assert!(outcome.warnings[0].contains("ignored [Service] directive SyslogIdentifier"));
+    }
+
+    fn unit_error(directives: &str) -> String {
+        parse_unit("worker", &format!("[Service]\nExecStart=cmd\n{directives}")).unwrap_err()
+    }
+
+    #[test]
+    fn refuses_directives_that_would_weaken_confinement_or_start_guards() {
+        for directive in [
+            "User=example",
+            "User=root",
+            "User=+5",
+            "User=4294967295",
+            "Group=wheel",
+            "DynamicUser=yes",
+            "SupplementaryGroups=wheel",
+            "NoNewPrivileges=yes",
+            "CapabilityBoundingSet=CAP_NET_ADMIN",
+            "AmbientCapabilities=CAP_NET_BIND_SERVICE",
+            "ProtectSystem=strict",
+            "PrivateTmp=yes",
+            "RestrictNamespaces=yes",
+            "SystemCallFilter=@system-service",
+            "ReadOnlyPaths=/etc",
+            "RootDirectory=/srv/root",
+            "BindPaths=/a:/b",
+            "LimitCORE=0",
+            "MemoryMax=512M",
+            "TasksMax=64",
+            "DeviceAllow=/dev/null rw",
+            "IPAddressDeny=any",
+            "SELinuxContext=system_u:system_r:svc_t:s0",
+            "UMask=0077",
+            "LoadCredential=token:/etc/token",
+            "PassEnvironment=HOME",
+            "ExecStartPre=/bin/check",
+            "ExecCondition=/bin/check",
+            "ExecStop=/bin/stop",
+            "ExecStopPost=/bin/cleanup",
+            "ConditionPathExists=/etc/x",
+        ] {
+            let error = unit_error(directive);
+            let key = directive.split_once('=').unwrap().0;
+            assert!(error.contains(key), "{directive}: {error}");
+            assert!(error.starts_with("worker:3: "), "{directive}: {error}");
+        }
+        for directive in [
+            "BindsTo=db.service",
+            "Requisite=db.service",
+            "Conflicts=other.service",
+            "RequiresMountsFor=/var",
+            "ConditionVirtualization=vm",
+            "AssertKernelVersion=>=6",
+        ] {
+            let error = parse_unit(
+                "worker",
+                &format!("[Unit]\n{directive}\n[Service]\nExecStart=cmd"),
+            )
+            .unwrap_err();
+            assert!(error.starts_with("worker:2: "), "{directive}: {error}");
+        }
+        // Reload is never performed and accounting is bookkeeping: warn only.
+        let outcome = parse_unit(
+            "worker",
+            "[Service]\nExecStart=cmd\nExecReload=/bin/kill -HUP\nMemoryAccounting=yes\nNice=5",
+        )
+        .unwrap();
+        assert_eq!(outcome.warnings.len(), 3, "{:?}", outcome.warnings);
+    }
+
+    #[test]
+    fn requires_accepts_only_service_units() {
+        for value in ["network-online.target", "db", ".service", "db.socket"] {
+            let error = parse_unit(
+                "worker",
+                &format!("[Unit]\nRequires=db.service {value}\n[Service]\nExecStart=cmd"),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains(&format!("unsupported Requires={value}")),
+                "{error}"
+            );
+        }
+        // Ordering and soft dependencies on other unit types stay skipped.
+        let spec = parse_unit(
+            "worker",
+            "[Unit]\nAfter=network.target db.service\nWants=x.socket\n[Service]\nExecStart=cmd",
+        )
+        .unwrap()
+        .spec;
+        assert_eq!(spec.after, ["db"]);
+        assert!(spec.wants.is_empty());
+    }
+
+    #[test]
+    fn rejects_unsafe_service_names() {
+        for name in ["../x.service", "a b", "a/b", "a..b", "x\u{0}", ""] {
+            assert!(parse_unit(name, "[Service]\nExecStart=cmd")
+                .unwrap_err()
+                .contains("invalid service name"));
+        }
+        assert!(parse_unit("getty@tty1.service", "[Service]\nExecStart=cmd").is_ok());
+    }
+
+    #[test]
+    fn exec_environment_directives() {
+        let spec = parse_unit(
+            "worker",
+            "[Service]\nExecStart=cmd\nEnvironment=A=1 \"B=two words\"\nEnvironment=A=3\nEnvironmentFile=/etc/a.env\nEnvironmentFile=-/etc/b.env\nWorkingDirectory=-/srv/app\nUser=1000\nGroup=1000",
+        )
+        .unwrap()
+        .spec;
+        assert_eq!(
+            spec.environment.0,
+            [("B", "two words"), ("A", "3")].map(|(key, value)| (key.to_owned(), value.to_owned()))
+        );
+        assert_eq!(
+            spec.environment_files,
+            [
+                (PathBuf::from("/etc/a.env"), false),
+                (PathBuf::from("/etc/b.env"), true)
+            ]
+        );
+        assert_eq!(spec.working_directory, Some(("/srv/app".into(), true)));
+        assert_eq!((spec.user, spec.group), (Some(1000), Some(1000)));
+        // Empty assignments reset.
+        let reset = parse_unit(
+            "worker",
+            "[Service]\nExecStart=cmd\nEnvironment=A=1\nEnvironment=\nEnvironmentFile=/a\nEnvironmentFile=\nWorkingDirectory=/srv\nWorkingDirectory=\nUser=5\nUser=",
+        )
+        .unwrap()
+        .spec;
+        assert!(reset.environment.0.is_empty() && reset.environment_files.is_empty());
+        assert_eq!((reset.working_directory, reset.user), (None, None));
+        // Root without a group keeps the supervisor's group, which is root's.
+        assert_eq!(
+            parse_unit("worker", "[Service]\nExecStart=cmd\nUser=0")
+                .unwrap()
+                .spec
+                .user,
+            Some(0)
+        );
+        for (directive, expected) in [
+            ("User=1000", "User= needs an explicit numeric Group="),
+            ("EnvironmentFile=relative.env", "absolute path"),
+            ("EnvironmentFile=-", "absolute path"),
+            ("EnvironmentFile=/etc/%n.env", "absolute path"),
+            ("WorkingDirectory=~", "absolute path"),
+            ("WorkingDirectory=/srv/../etc", "absolute path"),
+            (
+                "Environment=NOTIFY_SOCKET=/tmp/x",
+                "NOTIFY_SOCKET is reserved",
+            ),
+            ("Environment=hunter2", "assignment 1: expected KEY=VALUE"),
+        ] {
+            let error = unit_error(directive);
+            assert!(error.contains(expected), "{directive}: {error}");
+        }
+        assert!(!unit_error("Environment=hunter2").contains("hunter2"));
+    }
+
+    #[test]
+    fn stop_timeout_and_exit_status_directives() {
+        let spec = parse_unit(
+            "worker",
+            "[Service]\nExecStart=cmd\nTimeoutStopSec=250ms\nSuccessExitStatus=3 SIGUSR1\nSuccessExitStatus=4\nRestartPreventExitStatus=7",
+        )
+        .unwrap()
+        .spec;
+        assert_eq!(spec.stop_timeout, Some(Duration::from_millis(250)));
+        assert_eq!(spec.success_exit_status.codes, [3, 4]);
+        assert_eq!(spec.success_exit_status.signals.len(), 1);
+        assert_eq!(spec.restart_prevent_exit_status.codes, [7]);
+        let both = parse_unit("worker", "[Service]\nExecStart=cmd\nTimeoutSec=2s")
+            .unwrap()
+            .spec;
+        assert_eq!(both.start_timeout, Duration::from_secs(2));
+        assert_eq!(both.stop_timeout, Some(Duration::from_secs(2)));
+        for (directive, expected) in [
+            ("TimeoutStopSec=0", "invalid TimeoutStopSec=0"),
+            ("TimeoutStopSec=2h", "invalid TimeoutStopSec=2h"),
+            ("TimeoutStopSec=soon", "invalid TimeoutStopSec=soon"),
+            ("TimeoutSec=0", "invalid TimeoutSec=0"),
+            ("SuccessExitStatus=TEMPFAIL", "invalid SuccessExitStatus="),
+            (
+                "RestartPreventExitStatus=300",
+                "invalid RestartPreventExitStatus=",
+            ),
+        ] {
+            let error = unit_error(directive);
+            assert!(error.contains(expected), "{directive}: {error}");
+        }
+    }
+
+    #[test]
+    fn condition_directives_accumulate_and_reset() {
+        let text = "[Unit]\nConditionPathExists=/a\nConditionPathExists=\nConditionPathIsDirectory=|/b\nAssertArchitecture=native\nAssertPathExists=/c\nAssertPathExists=\n[Service]\nExecStart=cmd";
+        let conditions = parse_unit("worker", text).unwrap().spec.conditions;
+        assert_eq!(conditions.len(), 1);
+        assert!(conditions[0].trigger && !conditions[0].assert);
+        let error = parse_unit(
+            "worker",
+            "[Unit]\nConditionPathExists=rel\n[Service]\nExecStart=cmd",
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("worker:2: ConditionPathExists= needs an absolute path"),
+            "{error}"
+        );
     }
 
     #[test]

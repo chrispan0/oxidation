@@ -109,7 +109,7 @@ fn check_units_validates_and_reports_without_launching() {
     fs::write(
         &unit,
         format!(
-            "[Service]\nExecStart=/bin/touch \"{}\"\nRestart=no\nUser=example\n",
+            "[Service]\nExecStart=/bin/touch \"{}\"\nRestart=no\nUser=1000\nGroup=1000\n",
             marker.display()
         ),
     )
@@ -126,7 +126,7 @@ fn check_units_validates_and_reports_without_launching() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("worker: argv=") && stdout.contains("restart=No"));
     assert!(stdout.contains("setup: argv="));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ignored [Service] directive User"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("ignored [Service] directive User"));
     assert!(!marker.exists());
 
     let other = temp.0.join("other");

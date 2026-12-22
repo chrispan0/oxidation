@@ -3,6 +3,7 @@
 
 use crate::{
     cgroup::{valid_service_name, CgroupKillOutcome, CgroupKillVia, CgroupManager, CgroupOutcome},
+    condition::{evaluate, Verdict},
     control::{ControlCommand, ControlServer},
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
@@ -40,10 +41,17 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// rather than silently shortened to 5 s. With the default 100 ms base this
 /// is the previous 100 ms, 200 ms, ..., 5 s sequence.
 fn restart_backoff(base: Duration, restarts: u32) -> Duration {
-    let cap = MAX_BACKOFF.max(base);
+    let cap = backoff_cap(base);
     base.checked_mul(1_u32 << restarts.min(6))
         .unwrap_or(cap)
         .min(cap)
+}
+
+/// Longest backoff delay for a base. An incarnation that stays up at least
+/// this long has left the crash loop, so the next failure starts over from
+/// the base delay and a fresh retry budget.
+fn backoff_cap(base: Duration) -> Duration {
+    MAX_BACKOFF.max(base)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,6 +96,16 @@ pub enum SupervisorEvent {
         name: String,
     },
     NotifyReady {
+        name: String,
+    },
+    /// A `Condition*=` check failed: the start was skipped. This is not a
+    /// failure, so `Requires=` dependents still start, and nothing restarts.
+    ConditionFailed {
+        name: String,
+    },
+    /// An `Assert*=` check failed: the start failed (dependents that
+    /// require it fail) and is not retried automatically.
+    AssertFailed {
         name: String,
     },
     NotifyWatchdog {
@@ -183,7 +201,14 @@ struct Service {
     listener: Option<UnixListener>,
     notify: Option<NotifyServer>,
     state: NotifyState,
+    /// Total automatic restart attempts (reported; never reset).
     restarts: u32,
+    /// Consecutive restarts driving the backoff delay and the
+    /// `MAX_RESTARTS` budget; reset after a stable run (`backoff_cap`).
+    backoff_step: u32,
+    /// When this incarnation became usable: spawn for a plain service,
+    /// first READY=1 for a notify service (`None` until then).
+    up_since: Option<Instant>,
     next_restart: Option<Instant>,
     start_attempts: VecDeque<Instant>,
     stop_phase: StopPhase,
@@ -227,6 +252,8 @@ impl Service {
                 "session=true requires an exec launcher",
             ));
         }
+        // Read before any side effect so a bad EnvironmentFile= fails cleanly.
+        let environment = self.spec.exec_environment()?;
         let activation = self.spec.socket.is_some();
         let mut command =
             if let Some(launcher) = launcher.filter(|_| activation || self.spec.session) {
@@ -245,6 +272,24 @@ impl Service {
                 Command::new(program)
             };
         command.args(arguments);
+        // Unit environment first so the protocol variables set below win
+        // (reserved names are refused at parse and read time anyway).
+        command.envs(environment);
+        if let Some((directory, optional)) = &self.spec.working_directory {
+            // `-` prefix: a missing directory keeps the inherited one.
+            if !optional || directory.is_dir() {
+                command.current_dir(directory);
+            }
+        }
+        // std applies these before exec (setgroups(0) when dropping from
+        // root); if the supervisor may not switch, the spawn fails rather
+        // than running with the supervisor's credentials.
+        if let Some(gid) = self.spec.group {
+            command.gid(gid);
+        }
+        if let Some(uid) = self.spec.user {
+            command.uid(uid);
+        }
         if let Some(path) = &self.spec.socket {
             if self.listener.is_none() {
                 self.listener = Some(bind_listener(path)?);
@@ -289,6 +334,7 @@ impl Service {
         let child = command.spawn()?;
         let pid = child.id();
         self.awaiting_ready = self.spec.notify && notify.is_some();
+        self.up_since = (!self.awaiting_ready).then_some(now);
         self.child = Some(child);
         self.notify = notify;
         self.state = NotifyState::spawned(now);
@@ -297,9 +343,16 @@ impl Service {
     }
 
     fn schedule_restart(&mut self, now: Instant) {
-        if self.spec.restart != RestartPolicy::No && self.restarts < MAX_RESTARTS {
-            let delay = restart_backoff(self.spec.restart_delay, self.restarts);
-            self.next_restart = now.checked_add(delay);
+        let base = self.spec.restart_delay;
+        if self
+            .up_since
+            .take()
+            .is_some_and(|since| now.saturating_duration_since(since) >= backoff_cap(base))
+        {
+            self.backoff_step = 0;
+        }
+        if self.spec.restart != RestartPolicy::No && self.backoff_step < MAX_RESTARTS {
+            self.next_restart = now.checked_add(restart_backoff(base, self.backoff_step));
         }
     }
 
@@ -352,6 +405,7 @@ impl Service {
                 match notification {
                     NotifyEvent::Ready => {
                         self.awaiting_ready = false;
+                        self.up_since.get_or_insert(now);
                         if self.gate == Gate::Starting {
                             self.gate = Gate::Satisfied;
                         }
@@ -475,6 +529,8 @@ impl Supervisor {
                     notify: None,
                     state: NotifyState::default(),
                     restarts: 0,
+                    backoff_step: 0,
+                    up_since: None,
                     next_restart: None,
                     start_attempts: VecDeque::new(),
                     stop_phase: StopPhase::Running,
@@ -546,15 +602,19 @@ impl Supervisor {
                 });
                 continue;
             }
-            events.extend(spawn(
+            let event = spawn(
                 service,
                 &self.cgroup,
                 &self.journal,
                 self.runtime_dir.as_deref(),
                 self.launcher.as_deref(),
                 now,
-            ));
+            );
+            // A skipped start (unmet condition) settles without failing.
+            let skipped = matches!(event, Some(SupervisorEvent::ConditionFailed { .. }));
+            events.extend(event);
             service.gate = match (service.child.is_some(), service.awaiting_ready) {
+                (false, _) if skipped => Gate::Satisfied,
                 (false, _) => Gate::Failed,
                 (true, true) => Gate::Starting,
                 (true, false) => Gate::Satisfied,
@@ -586,9 +646,7 @@ impl Supervisor {
                             name: service.spec.name.clone(),
                             status,
                         });
-                        if service.next_restart.is_none()
-                            && (!status.success() || service.spec.restart == RestartPolicy::Always)
-                        {
+                        if service.next_restart.is_none() && service.spec.restarts_after(status) {
                             service.schedule_restart(now);
                         }
                     }
@@ -801,8 +859,11 @@ impl Supervisor {
                 let mut cgroup_killed = false;
                 let alive = matches!(child.try_wait(), Ok(None) | Err(_));
                 if alive {
-                    let (phase, action) =
-                        service.stop_phase.begin(self.stop_policy, Instant::now());
+                    let policy = StopPolicy {
+                        grace: service.spec.stop_timeout.unwrap_or(self.stop_policy.grace),
+                        ..self.stop_policy
+                    };
+                    let (phase, action) = service.stop_phase.begin(policy, Instant::now());
                     service.stop_phase = phase;
                     if let StopAction::SendSignal(signal) = action {
                         match signal_child_group(child, &self.sender, signal) {
@@ -1261,6 +1322,23 @@ fn spawn(
     now: Instant,
 ) -> Option<SupervisorEvent> {
     let restarting = service.next_restart.take().is_some();
+    // Checked before the start limit, as systemd does: a skipped or
+    // asserted start is not an attempt and is never retried.
+    match evaluate(&service.spec.conditions) {
+        Verdict::Pass => {}
+        Verdict::ConditionFailed => {
+            service.log(journal, 5, "start skipped: condition not met");
+            return Some(SupervisorEvent::ConditionFailed {
+                name: service.spec.name.clone(),
+            });
+        }
+        Verdict::AssertFailed => {
+            service.log(journal, 3, "start failed: assertion not met");
+            return Some(SupervisorEvent::AssertFailed {
+                name: service.spec.name.clone(),
+            });
+        }
+    }
     let interval = service.spec.start_limit_interval;
     let burst = service.spec.start_limit_burst;
     if !interval.is_zero() {
@@ -1285,6 +1363,7 @@ fn spawn(
     }
     if restarting {
         service.restarts += 1;
+        service.backoff_step += 1;
     }
     match service.spawn(runtime_dir, launcher, now) {
         Ok(pid) => {

@@ -313,6 +313,11 @@ fn parse_service(service: &str) -> io::Result<String> {
     if service.is_empty() || service.len() > 128 {
         return Err(invalid_data("invalid service name length"));
     }
+    // Same rule as the supervisor's service names, so traversal-shaped or
+    // otherwise unaddressable names are refused before any lookup.
+    if !crate::cgroup::valid_service_name(service) {
+        return Err(invalid_data("invalid service name"));
+    }
     Ok(service.to_owned())
 }
 
@@ -455,6 +460,11 @@ mod tests {
             "PASSFD web bad:name\n",
             "PASSFD web http extra\n",
             &format!("REGISTER {}\n", "s".repeat(129)),
+            "REGISTER ../etc\n",
+            "REQUESTFD ..\n",
+            "REQUESTFD a/b\n",
+            "PASSFD ../web http\n",
+            "REGISTER web*\n",
         ] {
             assert!(parse_control_line(line.as_bytes()).is_err(), "{line:?}");
         }

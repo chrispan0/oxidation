@@ -51,8 +51,26 @@ impl Default for CgroupManager {
     }
 }
 
+/// systemd unit-name characters without `\` escapes, at most 255 bytes with
+/// the `.service` suffix, and no `..`, so the name is always one safe path
+/// component in cgroup and notify-socket paths.
 pub(crate) fn valid_service_name(service: &str) -> bool {
-    !service.is_empty() && !service.contains('/') && !service.contains("..")
+    !service.is_empty()
+        && service.len() <= 255 - ".service".len()
+        && !service.contains("..")
+        && service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b":_.@-".contains(&byte))
+}
+
+/// `cpu.max` accepts `max` or a quota, optionally followed by one space and
+/// a period; anything else (extra fields, newlines) is refused.
+fn valid_cpu_max(value: &str) -> bool {
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let (quota, period) = value
+        .split_once(' ')
+        .map_or((value, None), |(quota, period)| (quota, Some(period)));
+    (quota == "max" || numeric(quota)) && period.is_none_or(numeric)
 }
 
 impl CgroupManager {
@@ -75,6 +93,12 @@ impl CgroupManager {
         cpu_max: Option<&str>,
     ) -> CgroupOutcome {
         self.with_service_dir(service, |path| {
+            if cpu_max.is_some_and(|value| !valid_cpu_max(value)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "malformed cpu.max value",
+                ));
+            }
             let memory_file = path.join("memory.max");
             let cpu_file = path.join("cpu.max");
             for (requested, file) in [
@@ -282,7 +306,27 @@ mod tests {
             fs::read_to_string(path.join("cpu.max")).unwrap(),
             "1000 10000"
         );
-        for name in ["", "bad/name", "bad..name"] {
+        for cpu_max in ["", "max 1 2", "1000\n2000", "-1", "1000  10000", "max max"] {
+            assert!(
+                matches!(manager.set_limits("worker", None, Some(cpu_max)), CgroupOutcome::Skipped { reason } if reason.contains("malformed cpu.max")),
+                "{cpu_max:?}"
+            );
+        }
+        assert!(matches!(
+            manager.set_limits("worker", None, Some("max 100000")),
+            CgroupOutcome::Placed { .. }
+        ));
+        assert!(valid_service_name(&"a".repeat(247)) && valid_service_name("getty@tty1:x_y-z.v"));
+        let long = "a".repeat(248);
+        for name in [
+            "",
+            "bad/name",
+            "bad..name",
+            "two words",
+            "nul\0",
+            "x\n",
+            &long,
+        ] {
             assert!(
                 matches!(manager.place(name, 42), CgroupOutcome::Skipped { reason } if reason.contains("invalid service name"))
             );
