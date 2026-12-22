@@ -300,7 +300,18 @@ if [ -n "$l_rechunk" ]; then
     fi
   else
     state=WIRED-DRY-RUN
-    ok "rechunk step is dry-run/audit only (published image unchanged)"
+    # Audit steps share the build phase, so require the resolved dry-run
+    # mode as well as the manual opt-in on the step that runs the audit.
+    if awk -v guard="        if: needs.gate.outputs.publish == 'false' && github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run" '
+      /^      - / { gated = 0 }
+      $0 == guard { gated = 1 }
+      /^          scripts\/rechunk-image\.sh / { found = 1; if (!gated) exit 1 }
+      END { if (!found) exit 1 }
+    ' <<<"$pub"; then
+      ok "rechunk audit requires dry-run mode and manual opt-in"
+    else
+      bad "rechunk audit lacks the dry-run mode and manual opt-in guard"
+    fi
   fi
 fi
 

@@ -137,7 +137,7 @@ jobs:
       # still bind to the plain build. Apply wiring is a separate
       # change; see scripts/rechunk-publish-check.sh plan output.
       - name: Rechunk publish prep audit (dry-run only)
-        if: github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run
+        if: needs.gate.outputs.publish == 'false' && github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run
         run: |
           scripts/rechunk-publish-check.sh
           scripts/rechunk-image.sh --dry-run \
@@ -265,7 +265,7 @@ jobs:
       # still bind to the plain build. Apply wiring is a separate
       # change; see scripts/rechunk-publish-check.sh plan output.
       - name: Rechunk publish prep audit (dry-run only)
-        if: github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run
+        if: needs.gate.outputs.publish == 'false' && github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run
         run: |
           scripts/rechunk-publish-check.sh
           scripts/rechunk-image.sh --dry-run \
