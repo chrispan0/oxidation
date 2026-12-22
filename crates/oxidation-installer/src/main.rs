@@ -235,8 +235,10 @@ fn parse_value(v: &str, line_no: usize) -> Result<Value, String> {
         }
         return Ok(Value::Arr(items));
     }
+    // Never echo the raw value: a mistyped `password = hunter2` line
+    // must not print the secret back to the terminal or a log.
     Err(format!(
-        "line {line_no}: unsupported value {v:?} (quote strings; only string arrays)"
+        "line {line_no}: unsupported value (quote strings; only string arrays)"
     ))
 }
 
@@ -262,7 +264,7 @@ fn split_array(s: &str) -> Vec<&str> {
 fn parse_quoted(v: &str, line_no: usize) -> Result<String, String> {
     let b = v.as_bytes();
     if b.len() < 2 || b[0] != b'"' || b[b.len() - 1] != b'"' {
-        return Err(format!("line {line_no}: expected quoted string, got {v:?}"));
+        return Err(format!("line {line_no}: expected a quoted string"));
     }
     let mut s = String::new();
     let mut chars = v[1..v.len() - 1].chars();
@@ -299,12 +301,10 @@ fn answers_from_as(map: &BTreeMap<String, Value>, example: bool) -> Result<Answe
     let mut a = Answers::default();
     let mut errs: Vec<String> = Vec::new();
     // Plaintext passwords must never land in an answer file.
-    for k in map.keys() {
-        if k.ends_with(".password") || k == "user.password" {
-            errs.push(format!(
-                "{k}: plaintext passwords are rejected; use user.password_hash or SSH keys"
-            ));
-        }
+    for k in map.keys().filter(|k| plaintext_password_key(k)) {
+        errs.push(format!(
+            "{k}: plaintext passwords are rejected; use user.password_hash or SSH keys"
+        ));
     }
     let get_str = |k: &str, dst: &mut String, errs: &mut Vec<String>| match map.get(k) {
         Some(Value::Str(s)) => *dst = s.clone(),
@@ -444,7 +444,7 @@ fn answers_from_as(map: &BTreeMap<String, Value>, example: bool) -> Result<Answe
         "safety.rollback_plan",
     ];
     for k in map.keys() {
-        if !KNOWN.contains(&k.as_str()) && !k.ends_with(".password") {
+        if !KNOWN.contains(&k.as_str()) && !plaintext_password_key(k) {
             errs.push(format!("unknown key {k} (typo? see --print-example)"));
         }
     }
@@ -456,9 +456,22 @@ fn answers_from_as(map: &BTreeMap<String, Value>, example: bool) -> Result<Answe
     }
 }
 
+/// `password`, `passwd`, `root_password`, `rootpw`... in any section: the
+/// only credential key the format has is `user.password_hash`.
+fn plaintext_password_key(key: &str) -> bool {
+    let name = key.rsplit('.').next().unwrap_or(key);
+    key != "user.password_hash"
+        && (name.contains("password") || name.contains("passwd") || name == "rootpw")
+}
+
+/// HOST_NAME_MAX is 64 on Linux: the kernel and systemd refuse anything
+/// longer, so a 253-byte DNS name would fail only on the installed host.
+/// `localhost` names collide with the loopback name every host already has.
 pub(crate) fn valid_hostname(h: &str) -> bool {
     !h.is_empty()
-        && h.len() <= 253
+        && h.len() <= 64
+        && !h.eq_ignore_ascii_case("localhost")
+        && !h.eq_ignore_ascii_case("localhost.localdomain")
         && h.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -483,11 +496,116 @@ pub(crate) fn valid_cidr(s: &str) -> bool {
     parse_cidr(s).is_some()
 }
 
+/// Canonical CIDR only: the prefix is plain decimal without sign or
+/// leading zeros (`u8::from_str` alone would take "+24" and "024").
 fn parse_cidr(s: &str) -> Option<(IpAddr, u8)> {
     let (ip, prefix) = s.split_once('/')?;
     let addr = ip.parse::<IpAddr>().ok()?;
+    if !(1..=3).contains(&prefix.len())
+        || !prefix.bytes().all(|b| b.is_ascii_digit())
+        || (prefix.len() > 1 && prefix.starts_with('0'))
+    {
+        return None;
+    }
     let prefix = prefix.parse::<u8>().ok()?;
     (prefix <= if addr.is_ipv4() { 32 } else { 128 }).then_some((addr, prefix))
+}
+
+/// Why `ip` can never be a host, gateway or resolver address.
+fn non_unicast(ip: IpAddr) -> Option<&'static str> {
+    match ip {
+        IpAddr::V4(v4) if v4.octets()[0] == 0 => Some("in 0.0.0.0/8 (this network)"),
+        IpAddr::V4(v4) if v4.is_loopback() => Some("loopback"),
+        IpAddr::V4(v4) if v4.octets()[0] >= 224 => Some("multicast, reserved or broadcast"),
+        IpAddr::V6(v6) if v6.is_unspecified() => Some("unspecified"),
+        IpAddr::V6(v6) if v6.is_loopback() => Some("loopback"),
+        IpAddr::V6(v6) if v6.is_multicast() => Some("multicast"),
+        IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some() => Some("IPv4-mapped (use plain IPv4)"),
+        _ => None,
+    }
+}
+
+fn ipv6_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80)
+}
+
+/// (network part, host part, all-ones host part) of `ip` under `prefix`.
+fn split_prefix(ip: IpAddr, prefix: u8) -> (u128, u128, u128) {
+    let (value, width) = match ip {
+        IpAddr::V4(v4) => (u128::from(u32::from(v4)), 32),
+        IpAddr::V6(v6) => (u128::from(v6), 128),
+    };
+    let host_max = u128::MAX
+        .checked_shr(128 - (width - u32::from(prefix)))
+        .unwrap_or(0);
+    (value & !host_max, value & host_max, host_max)
+}
+
+/// Semantic checks for a parsed static address and gateway: a usable host
+/// address in a real subnet, and a same-family gateway the host can reach
+/// without an extra on-link route (an IPv6 link-local router counts).
+fn validate_static_network(
+    address: IpAddr,
+    prefix: u8,
+    gateway: Option<IpAddr>,
+    e: &mut Vec<String>,
+) {
+    let (network, host, host_max) = split_prefix(address, prefix);
+    let v4_subnet = address.is_ipv4() && prefix <= 30;
+    if prefix == 0 {
+        e.push("network.address: /0 is the default route, not a host prefix".into());
+    }
+    if let Some(why) = non_unicast(address) {
+        e.push(format!(
+            "network.address {address}: {why}, not a host address"
+        ));
+    }
+    if address.is_ipv4() && prefix == 32 {
+        e.push(
+            "network.address: an IPv4 /32 leaves no on-link gateway; use /31 for \
+             point-to-point or the real subnet prefix"
+                .into(),
+        );
+    } else if v4_subnet && (host == 0 || host == host_max) {
+        e.push(format!(
+            "network.address {address}/{prefix}: the subnet's network or broadcast address"
+        ));
+    } else if ipv6_link_local(address) {
+        e.push(
+            "network.address: IPv6 link-local addresses are automatic; use a global \
+             or unique-local address"
+                .into(),
+        );
+    } else if address.is_ipv6() && prefix <= 126 && host == 0 {
+        e.push(format!(
+            "network.address {address}/{prefix}: the subnet-router anycast address"
+        ));
+    }
+    let Some(gateway) = gateway else {
+        return;
+    };
+    if gateway.is_ipv4() != address.is_ipv4() {
+        e.push("network.gateway: must be the same IP family as network.address".into());
+        return;
+    }
+    if gateway == address {
+        e.push("network.gateway: must differ from network.address".into());
+    }
+    if let Some(why) = non_unicast(gateway) {
+        e.push(format!(
+            "network.gateway {gateway}: {why}, not a usable gateway"
+        ));
+    }
+    let (gateway_network, gateway_host, _) = split_prefix(gateway, prefix);
+    if gateway_network != network && !ipv6_link_local(gateway) {
+        e.push(format!(
+            "network.gateway {gateway}: not on-link for {address}/{prefix}"
+        ));
+    } else if v4_subnet && (gateway_host == 0 || gateway_host == host_max) {
+        e.push(format!(
+            "network.gateway {gateway}: the subnet's network or broadcast address"
+        ));
+    }
 }
 
 /// Partition names: vda1/sda2 (letter+digit), nvme0n1p1, mmcblk0p1.
@@ -532,6 +650,22 @@ fn validate_free_text(a: &Answers, e: &mut Vec<String>) {
         .is_some_and(|h| !rules::sha256_hex(h))
     {
         e.push("safety.backup_sha256: expected exactly 64 lowercase hex digits".into());
+    }
+    // Plans, safety reports and gates print backup_location verbatim.
+    if let Some((_, rest)) = a
+        .backup_location
+        .as_deref()
+        .and_then(|location| location.trim().split_once("://"))
+    {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if authority.contains('@') || rest.contains(['?', '#']) {
+            e.push(
+                "safety.backup_location: URIs must not carry user info, query strings or \
+                 fragments (credentials would be printed in plans); keep them in the \
+                 backup tool's own configuration"
+                    .into(),
+            );
+        }
     }
     for (key, value) in [
         ("safety.wipe_phrase", &a.wipe_phrase),
@@ -703,7 +837,9 @@ fn validate_ssh_as(a: &Answers, e: &mut Vec<String>, example: bool) {
         } else if !rules::valid_ssh_key(k, example) {
             e.push(format!(
                 "user.ssh_authorized_keys[{i}]: expected one OpenSSH public key line \
-                 (supported type, base64 data, no quotes/backslashes/control characters)"
+                 (supported type, complete key data matching that type, RSA at least {} \
+                 bits, no quotes/backslashes/control characters)",
+                rules::MIN_RSA_BITS
             ));
         } else if a.ssh_authorized_keys[..i].contains(k) {
             e.push(format!("user.ssh_authorized_keys[{i}]: duplicate key"));
@@ -712,7 +848,9 @@ fn validate_ssh_as(a: &Answers, e: &mut Vec<String>, example: bool) {
     if let Some(h) = &a.password_hash {
         if !rules::valid_password_hash(h) {
             e.push(
-                "user.password_hash: expected a crypt hash ($5$, $6$, $y$, $2b$ or $2y$ with salt and hash)"
+                "user.password_hash: expected a complete crypt hash ($5$, $6$, $y$, $2b$ or \
+                 $2y$; e.g. `mkpasswd -m sha-512`); truncated or shell-expanded hashes are \
+                 refused because they can never match"
                     .into(),
             );
         }
@@ -732,28 +870,55 @@ pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
         }
         return;
     }
-    match &a.address {
-        None => e.push("network.address: required in static mode (CIDR)".into()),
-        Some(c) if !valid_cidr(c) => e.push(format!(
-            "network.address {c:?}: expected CIDR like 192.0.2.10/24 or 2001:db8::10/64"
-        )),
-        _ => {}
-    }
-    match &a.gateway {
-        None => e.push("network.gateway: required in static mode".into()),
-        Some(g) if g.parse::<IpAddr>().is_err() => {
-            e.push(format!("network.gateway {g:?}: not an IP address"));
+    let address = match &a.address {
+        None => {
+            e.push("network.address: required in static mode (CIDR)".into());
+            None
         }
-        _ => {}
+        Some(c) => {
+            let parsed = parse_cidr(c);
+            if parsed.is_none() {
+                e.push(format!(
+                    "network.address {c:?}: expected CIDR like 192.0.2.10/24 or 2001:db8::10/64"
+                ));
+            }
+            parsed
+        }
+    };
+    let gateway = match &a.gateway {
+        None => {
+            e.push("network.gateway: required in static mode".into());
+            None
+        }
+        Some(g) => {
+            let parsed = g.parse::<IpAddr>().ok();
+            if parsed.is_none() {
+                e.push(format!("network.gateway {g:?}: not an IP address"));
+            }
+            parsed
+        }
+    };
+    if let Some((address, prefix)) = address {
+        validate_static_network(address, prefix, gateway, e);
     }
     if a.dns.len() > rules::MAX_DNS {
         e.push(format!("network.dns: at most {} servers", rules::MAX_DNS));
     }
-    for (i, d) in a.dns.iter().enumerate() {
-        if d.parse::<IpAddr>().is_err() {
-            e.push(format!("network.dns {d:?}: not an IP address"));
-        } else if a.dns[..i].contains(d) {
-            e.push(format!("network.dns {d:?}: duplicate server"));
+    let mut seen = Vec::new();
+    for d in &a.dns {
+        match d.parse::<IpAddr>() {
+            Err(_) => e.push(format!("network.dns {d:?}: not an IP address")),
+            Ok(ip) => {
+                if let Some(why) = non_unicast(ip) {
+                    // Loopback included: nothing serves DNS there on a fresh install.
+                    e.push(format!("network.dns {d}: {why}, not a usable resolver"));
+                }
+                // Compared parsed, so 2001:db8::53 and 2001:DB8:0::53 collide.
+                if seen.contains(&ip) {
+                    e.push(format!("network.dns {d:?}: duplicate server"));
+                }
+                seen.push(ip);
+            }
         }
     }
 }
@@ -1154,8 +1319,15 @@ fn write_answer_file(path: &str, a: &Answers) -> Result<(), (String, u8)> {
             2,
         ));
     }
-    std::fs::write(path, to_answer_file(a))
-        .map_err(|e| (format!("error: cannot write {path}: {e}"), 1))?;
+    // Same writer as `--tui --output`: mode 0600 (it may hold a password
+    // hash), never overwrites or follows an existing path.
+    tui::save_answers(Path::new(path), a).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            (format!("error: not writing {path}: file already exists"), 2)
+        } else {
+            (format!("error: cannot write {path}: {e}"), 1)
+        }
+    })?;
     println!("answer file written to {path}");
     Ok(())
 }
@@ -1180,7 +1352,7 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
         out,
         "Timezone",
         &a.timezone.clone(),
-        |v| v == "UTC" || v.contains('/'),
+        rules::valid_timezone,
         "UTC or Area/City",
     );
     let disk_default = disks()
@@ -1192,7 +1364,7 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
         out,
         "Target disk (WILL BE WIPED in a real run)",
         &disk_default,
-        |v| v.starts_with("/dev/"),
+        rules::valid_disk_name,
         "/dev/vda style whole-disk device",
     );
     a.wipe = prompt_until(
@@ -1208,7 +1380,7 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
         out,
         "Image ref (tag or @sha256: digest)",
         "",
-        |v| !v.is_empty() && (v.contains(':') || v.contains("@sha256:")),
+        |v| rules::valid_image_chars(v) && rules::image_has_pin(v),
         "e.g. ghcr.io/chrispan0/oxidation:0.1.0",
     );
     a.username = prompt_until(
@@ -1219,13 +1391,14 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
         valid_username,
         "lowercase, not root",
     );
-    let key = prompt(
+    let key = prompt_until(
         input,
         out,
         "SSH public key (blank to skip; then a password hash is required)",
         "",
-    )
-    .unwrap_or_default();
+        |v| v.is_empty() || rules::valid_ssh_key(v, false),
+        "one OpenSSH public key line (RSA at least 2048 bits), or blank",
+    );
     if !key.is_empty() {
         a.ssh_authorized_keys.push(key);
     }
@@ -1235,8 +1408,8 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
             out,
             "Password hash ($6$...)",
             "",
-            |v| v.starts_with('$'),
-            "crypt hash, never plaintext",
+            rules::valid_password_hash,
+            "complete crypt hash (mkpasswd -m sha-512), never plaintext",
         );
         a.password_hash = Some(h);
     }
@@ -1564,11 +1737,7 @@ fn execution_plan(args: &[String]) -> (String, u8) {
         // SHA-256 streamed read-only, canonical path off /dev, and the
         // GPT capture target must not already exist.
         if let Some(location) = answers.backup_location.as_deref() {
-            let local = location
-                .trim()
-                .strip_prefix("file://localhost")
-                .or_else(|| location.trim().strip_prefix("file://"))
-                .unwrap_or(location.trim());
+            let local = safety::local_backup_path(location);
             if Path::new(local).is_absolute() {
                 let mut blockers = exec_plan::verify_local_backup(Path::new(local), &evidence);
                 match std::fs::canonicalize(local) {
@@ -1721,13 +1890,17 @@ fn json_string_array(values: &[String]) -> String {
     format!("[{}]", items.join(","))
 }
 
+/// Bumped only when a `--validate-only --json` field changes meaning or
+/// disappears; adding a field keeps the version.
+const JSON_SCHEMA_VERSION: u32 = 1;
+
 /// `--answer-file FILE --validate-only --json`: one JSON object, no secrets
 /// (password hashes, SSH keys, and safety pins are never included).
 fn validate_json(path: &str) -> (String, u8) {
     let report = |valid: bool, errors: Vec<String>, warnings: Vec<String>, summary: String| {
         (
             format!(
-                "{{\"valid\":{valid},\"answer_file\":{},\"errors\":{},\"warnings\":{},\"summary\":{summary}}}",
+                "{{\"schema_version\":{JSON_SCHEMA_VERSION},\"valid\":{valid},\"answer_file\":{},\"errors\":{},\"warnings\":{},\"summary\":{summary}}}",
                 json_escape(path),
                 json_string_array(&errors),
                 json_string_array(&warnings),
@@ -1740,7 +1913,7 @@ fn validate_json(path: &str) -> (String, u8) {
         Err(error) => {
             return (
                 format!(
-                    "{{\"valid\":false,\"answer_file\":{},\"errors\":[{}],\"warnings\":[],\"summary\":null}}",
+                    "{{\"schema_version\":{JSON_SCHEMA_VERSION},\"valid\":false,\"answer_file\":{},\"errors\":[{}],\"warnings\":[],\"summary\":null}}",
                     json_escape(path),
                     json_escape(&format!("cannot read {path}: {error}")),
                 ),
@@ -1953,7 +2126,7 @@ mod tests {
 
     /// EXAMPLE with a real-shaped key: the shipped placeholder never validates.
     fn real_example() -> String {
-        EXAMPLE.replace("AAAA...REPLACE-ME", "AAAAC3NzaC1lZDI1NTE5AAAAIExample")
+        EXAMPLE.replace("AAAA...REPLACE-ME", crate::rules::fixtures::ED25519_BLOB)
     }
 
     #[test]
@@ -2004,9 +2177,10 @@ mod tests {
         let shipped = example_answers().unwrap();
         assert!(render_kickstart(&shipped, false).is_err());
         assert!(render_kickstart(&shipped, true).is_ok());
-        a.ssh_authorized_keys[0] = "ssh-ed25519 AAAA primary".into();
-        a.password_hash = Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into());
-        a.ssh_authorized_keys.push("ssh-rsa AAAA second".into());
+        a.ssh_authorized_keys[0] = crate::rules::fixtures::ED25519.into();
+        a.password_hash = Some(crate::rules::fixtures::HASH.into());
+        a.ssh_authorized_keys
+            .push(crate::rules::fixtures::RSA_2048.into());
         let rendered = render_kickstart(&a, false).unwrap();
         assert!(rendered.starts_with("# Oxidation OS Anaconda Kickstart template."));
         assert!(rendered.contains(
@@ -2024,7 +2198,7 @@ mod tests {
             2
         );
         assert!(!rendered.contains("@@"));
-        assert!(!rendered.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
+        assert!(!rendered.contains(crate::rules::fixtures::HASH));
         assert!(kickstart(&["--kickstart".into()])
             .0
             .starts_with("# WARNING: EXAMPLE ONLY"));
@@ -2042,7 +2216,7 @@ mod tests {
         a.wipe = false;
         assert!(render_kickstart(&a, true).is_err());
         a.wipe = true;
-        a.password_hash = Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into());
+        a.password_hash = Some(crate::rules::fixtures::HASH.into());
         a.ssh_authorized_keys.clear();
         assert!(render_kickstart(&a, true).is_err());
     }
@@ -2148,16 +2322,18 @@ mod tests {
                 "--ip=192.0.2.10 --netmask=255.255.255.0 --gateway=192.0.2.1 --nameserver=192.0.2.53,2001:db8::53",
             ),
             (
-                "192.0.2.10/0",
-                "192.0.2.1",
+                // RFC 3021 point-to-point: both addresses are hosts.
+                "192.0.2.10/31",
+                "192.0.2.11",
                 "",
-                "--ip=192.0.2.10 --netmask=0.0.0.0 --gateway=192.0.2.1",
+                "--ip=192.0.2.10 --netmask=255.255.255.254 --gateway=192.0.2.11",
             ),
             (
+                // A /128 reaches its router through a link-local gateway.
                 "2001:db8::10/128",
-                "2001:db8::1",
+                "fe80::1",
                 "dns = [\"2001:db8::53\"]",
-                "--ipv6=2001:db8::10/128 --noipv4 --ipv6gateway=2001:db8::1 --nameserver=2001:db8::53",
+                "--ipv6=2001:db8::10/128 --noipv4 --ipv6gateway=fe80::1 --nameserver=2001:db8::53",
             ),
         ] {
             let mut answers = answers_with_network(&format!(
@@ -2183,18 +2359,205 @@ mod tests {
     }
 
     #[test]
+    fn static_network_refuses_unusable_addresses_gateways_and_resolvers() {
+        let static_net = |address: &str, gateway: &str, dns: &str| {
+            let section = format!(
+                "[network]\nmode = \"static\"\naddress = \"{address}\"\ngateway = \"{gateway}\"\n{dns}"
+            );
+            answers_with_network(&section)
+        };
+        for (address, gateway, dns, expected) in [
+            ("192.0.2.10/+24", "192.0.2.1", "", "expected CIDR"),
+            ("192.0.2.10/024", "192.0.2.1", "", "expected CIDR"),
+            ("192.0.2.10/", "192.0.2.1", "", "expected CIDR"),
+            ("192.0.2.10/0", "192.0.2.1", "", "default route"),
+            ("192.0.2.10/32", "192.0.2.1", "", "/32"),
+            ("192.0.2.0/24", "192.0.2.1", "", "network or broadcast"),
+            ("192.0.2.255/24", "192.0.2.1", "", "network or broadcast"),
+            ("127.0.0.2/8", "127.0.0.1", "", "loopback"),
+            ("0.1.2.3/8", "0.1.2.1", "", "this network"),
+            ("224.0.0.5/24", "224.0.0.1", "", "multicast"),
+            ("192.0.2.10/24", "2001:db8::1", "", "same IP family"),
+            ("192.0.2.10/24", "192.0.2.10", "", "must differ"),
+            ("192.0.2.10/24", "198.51.100.1", "", "not on-link"),
+            ("192.0.2.10/24", "192.0.2.255", "", "network or broadcast"),
+            ("2001:db8::/64", "2001:db8::1", "", "subnet-router anycast"),
+            ("fe80::10/64", "fe80::1", "", "link-local"),
+            ("::1/128", "fe80::1", "", "loopback"),
+            ("::ffff:192.0.2.10/120", "fe80::1", "", "IPv4-mapped"),
+            ("2001:db8::10/64", "2001:db9::1", "", "not on-link"),
+            ("2001:db8::10/64", "ff02::2", "", "multicast"),
+            (
+                "192.0.2.10/24",
+                "192.0.2.1",
+                "dns = [\"127.0.0.53\"]",
+                "not a usable resolver",
+            ),
+            (
+                "192.0.2.10/24",
+                "192.0.2.1",
+                "dns = [\"0.0.0.0\"]",
+                "not a usable resolver",
+            ),
+            (
+                "192.0.2.10/24",
+                "192.0.2.1",
+                "dns = [\"2001:db8::53\", \"2001:DB8:0::53\"]",
+                "duplicate",
+            ),
+        ] {
+            let errors = static_net(address, gateway, dns).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains(expected)),
+                "{address} via {gateway} {dns}: {errors:?}"
+            );
+        }
+        for (address, gateway) in [
+            ("192.0.2.10/24", "192.0.2.1"),
+            ("10.0.0.2/8", "10.255.255.254"),
+            ("192.0.2.10/31", "192.0.2.11"),
+            ("2001:db8::10/64", "2001:db8::1"),
+            ("2001:db8::10/64", "fe80::1"),
+            ("fd00::10/48", "fd00::1"),
+        ] {
+            assert!(
+                static_net(address, gateway, "").is_ok(),
+                "{address} via {gateway}"
+            );
+        }
+    }
+
+    #[test]
+    fn hostname_respects_kernel_limit_and_refuses_localhost() {
+        let label = "a".repeat(63);
+        assert!(valid_hostname(&label));
+        assert!(valid_hostname(&format!("{}.b", "a".repeat(62)))); // 64 bytes
+        assert!(!valid_hostname(&format!("{label}.b"))); // 65 bytes
+        for name in ["localhost", "LOCALHOST", "localhost.localdomain"] {
+            assert!(!valid_hostname(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn parse_errors_never_echo_values_and_password_like_keys_are_named() {
+        for line in [
+            "password = hunter2-secret",
+            "password = \"hunter2-secret",
+            "password_hash = $6$hunter2-secret",
+            "ssh_authorized_keys = [hunter2-secret]",
+        ] {
+            let error = parse_answer_file(&format!("[user]\n{line}\n")).unwrap_err();
+            assert!(error.starts_with("line 2:"), "{error}");
+            assert!(!error.contains("hunter2-secret"), "{error}");
+        }
+        for key in ["passwd", "root_password", "rootpw", "admin_password"] {
+            let text = format!("{}\n[user]\n{key} = \"hunter2-secret\"\n", real_example());
+            let errors = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains("plaintext passwords")),
+                "{key}: {errors:?}"
+            );
+            assert!(!errors.iter().any(|e| e.contains("hunter2")), "{errors:?}");
+            assert!(
+                !errors.iter().any(|e| e.contains("unknown key")),
+                "{errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_key_across_reopened_section_is_refused() {
+        let text = format!("{}\n[system]\nhostname = \"other\"\n", real_example());
+        let error = parse_answer_file(&text).unwrap_err();
+        assert!(error.contains("duplicate key system.hostname"), "{error}");
+    }
+
+    #[test]
+    fn backup_uri_credentials_are_refused_before_any_plan_prints_them() {
+        for location in [
+            "https://user:hunter2@backup.example/vda.img",
+            "s3://AKIAEXAMPLE@bucket/vda.img",
+            "https://backup.example/vda.img?X-Amz-Signature=abc",
+            "https://backup.example/vda.img#token",
+        ] {
+            let text = format!(
+                "{}\n[safety]\nbackup_location = \"{location}\"\n",
+                real_example()
+            );
+            let errors = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains("user info")),
+                "{location}: {errors:?}"
+            );
+            assert!(!errors.iter().any(|e| e.contains("hunter2")), "{errors:?}");
+        }
+        for location in ["s3://bucket/vda.img", "/mnt/backup/vda@2026.img"] {
+            let text = format!(
+                "{}\n[safety]\nbackup_location = \"{location}\"\n",
+                real_example()
+            );
+            assert!(
+                answers_from(&parse_answer_file(&text).unwrap()).is_ok(),
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_output_is_private_and_never_overwrites() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ox-inst-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("answers.toml");
+        let a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
+        let path_str = path.to_str().unwrap();
+        write_answer_file(path_str, &a).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let (message, code) = write_answer_file(path_str, &a).unwrap_err();
+        assert_eq!(code, 2, "{message}");
+        assert!(message.contains("already exists"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        // A symlink at the destination is refused, not followed.
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(dir.join("target.toml"), &link).unwrap();
+        assert!(write_answer_file(link.to_str().unwrap(), &a).is_err());
+        assert!(!dir.join("target.toml").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn interactive_prompts_use_the_shared_rules() {
+        // Each weak answer the old prompts accepted re-prompts now.
+        let script = format!(
+            "myhost\nMars\nUTC\n/dev/vda1\n/dev/vda\nyes\nghcr.io/x/y:\nghcr.io/x/y:1\n\
+             admin\nssh-ed25519 AAAA a@b\n{}\nyes\n",
+            crate::rules::fixtures::ED25519
+        );
+        let mut out = Vec::new();
+        let a = interactive(&mut script.as_bytes(), &mut out);
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out.matches("invalid:").count(), 4, "{out}");
+        assert_eq!(a.timezone, "UTC");
+        assert_eq!(a.disk, "/dev/vda");
+        assert_eq!(a.ssh_authorized_keys, [crate::rules::fixtures::ED25519]);
+        assert!(validate(&a).is_empty(), "{:?}", validate(&a));
+    }
+
+    #[test]
     fn plan_names_partitions_and_redacts_hash() {
         let a = Answers {
             disk: "/dev/nvme0n1".into(),
             image: format!("ghcr.io/x/y@sha256:{}", "a".repeat(64)),
-            password_hash: Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into()),
+            password_hash: Some(crate::rules::fixtures::HASH.into()),
             ..Default::default()
         };
         let p = plan(&a);
         assert!(p.contains("/dev/nvme0n1p1"), "{p}");
         assert!(p.contains("bootc install to-disk"), "{p}");
         assert!(
-            !p.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"),
+            !p.contains(crate::rules::fixtures::HASH),
             "hash must be redacted"
         );
     }
@@ -2305,8 +2668,10 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         // EOF partway: remaining prompts take defaults (image/key prompts
         // loop on invalid empty default... so feed a full script instead)
-        let script =
-            "myhost\nUTC\n/dev/vda\nyes\nghcr.io/x/y:1\nadmin\nssh-ed25519 AAAA a@b\nyes\n";
+        let script = format!(
+            "myhost\nUTC\n/dev/vda\nyes\nghcr.io/x/y:1\nadmin\n{}\nyes\n",
+            crate::rules::fixtures::ED25519
+        );
         let mut input2: &[u8] = script.as_bytes();
         let a = interactive(&mut input2, &mut out);
         assert_eq!(a.hostname, "myhost");
@@ -2382,6 +2747,7 @@ mod tests {
             "--json".into(),
         ]);
         assert_eq!(code, 0, "{out}");
+        assert!(out.starts_with("{\"schema_version\":1,"), "{out}");
         assert!(out.contains("\"valid\":true"), "{out}");
         assert!(out.contains("\"network_mode\":\"dhcp\""), "{out}");
         assert!(!out.contains("ssh-ed25519"), "keys must not leak: {out}");

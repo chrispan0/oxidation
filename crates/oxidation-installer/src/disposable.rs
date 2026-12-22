@@ -559,15 +559,7 @@ pub fn evaluate(a: &Answers, sys: &SystemState, now_unix: u64) -> GateReport {
             // Scheme matching is case-insensitive: FILE:///path is a
             // local backup and gets local verification, never the
             // remote-attestation path.
-            let trimmed = location.trim();
-            let lowered = trimmed.to_ascii_lowercase();
-            let local = if lowered.starts_with("file://localhost/") {
-                &trimmed["file://localhost".len()..]
-            } else if lowered.starts_with("file://") {
-                &trimmed["file://".len()..]
-            } else {
-                trimmed
-            };
+            let local = safety::local_backup_path(location);
             if Path::new(local).is_absolute() {
                 match std::fs::canonicalize(local) {
                     Ok(real) if real.starts_with("/dev") => block(format!(

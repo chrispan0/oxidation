@@ -263,13 +263,29 @@ mod tests {
         assert!(!HTML.to_ascii_lowercase().contains("gradient"));
     }
 
-    const VALID_FORM: &str = concat!(
-        "disk=%2Fdev%2Fvda&efi=512&boot=1024&wipe=true&dhcp=false",
-        "&address=192.0.2.10%2F24&gateway=192.0.2.1&dns=192.0.2.53%2C+2001%3Adb8%3A%3A53",
-        "&hostname=oxidation&timezone=America%2FToronto&locale=en_US.UTF-8&username=admin",
-        "&keys=ssh-ed25519+AAAA+user%2Btag%0D%0Assh-rsa+BBBB",
-        "&hash=%246%24saltsalt%24abcdefghijklmnopqrstuvwxyz&image=registry.example%2Foxidation%3A1.0",
-    );
+    use crate::rules::fixtures::{ECDSA_256, ED25519, HASH};
+
+    fn encode(value: &str) -> String {
+        value
+            .bytes()
+            .map(|b| match b {
+                b' ' => "+".into(),
+                b if b.is_ascii_alphanumeric() => char::from(b).to_string(),
+                b => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    fn valid_form() -> String {
+        format!(
+            "disk=%2Fdev%2Fvda&efi=512&boot=1024&wipe=true&dhcp=false\
+             &address=192.0.2.10%2F24&gateway=192.0.2.1&dns=192.0.2.53%2C+2001%3Adb8%3A%3A53\
+             &hostname=oxidation&timezone=America%2FToronto&locale=en_US.UTF-8&username=admin\
+             &keys={}&hash={}&image=registry.example%2Foxidation%3A1.0",
+            encode(&format!("{ED25519}\r\n{ECDSA_256}")),
+            encode(HASH),
+        )
+    }
 
     fn post_request(body: &str) -> String {
         format!(
@@ -284,7 +300,7 @@ mod tests {
 
     #[test]
     fn decodes_form_fields() {
-        let answers = parse_form(VALID_FORM.as_bytes()).unwrap();
+        let answers = parse_form(valid_form().as_bytes()).unwrap();
         assert_eq!(answers.disk, "/dev/vda");
         assert!(answers.wipe);
         assert!(!answers.dhcp);
@@ -292,14 +308,9 @@ mod tests {
         assert_eq!(answers.gateway.as_deref(), Some("192.0.2.1"));
         assert_eq!(answers.dns, ["192.0.2.53", "2001:db8::53"]);
         assert_eq!(answers.timezone, "America/Toronto");
-        assert_eq!(
-            answers.ssh_authorized_keys,
-            ["ssh-ed25519 AAAA user+tag", "ssh-rsa BBBB"]
-        );
-        assert_eq!(
-            answers.password_hash.as_deref(),
-            Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz")
-        );
+        // '+' in key data arrives as %2B; a literal '+' decodes to a space.
+        assert_eq!(answers.ssh_authorized_keys, [ED25519, ECDSA_256]);
+        assert_eq!(answers.password_hash.as_deref(), Some(HASH));
     }
 
     #[test]
@@ -318,7 +329,7 @@ mod tests {
 
     #[test]
     fn enforces_body_limit_independently_of_header_limit() {
-        let mut form = VALID_FORM.to_owned();
+        let mut form = valid_form();
         form.extend(std::iter::repeat_n('&', MAX_BODY - form.len()));
         assert_eq!(post(&form).0, 200);
         form.push('&');
@@ -331,18 +342,18 @@ mod tests {
 
     #[test]
     fn successful_validation_returns_plan_and_round_trippable_answers() {
-        let (code, content_type, body) = post(VALID_FORM);
+        let (code, content_type, body) = post(&valid_form());
         assert_eq!(code, 200);
         assert_eq!(content_type, "text/plain; charset=utf-8");
         let (summary, toml) = body.split_once(ANSWER_FILE_DELIMITER).unwrap();
         assert!(summary.contains("dry run"));
         assert!(summary.contains("password_hash=set (redacted)"));
-        assert!(!summary.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
-        assert!(toml.contains("password_hash = \"$6$saltsalt$abcdefghijklmnopqrstuvwxyz\""));
+        assert!(!summary.contains(HASH));
+        assert!(toml.contains(&format!("password_hash = \"{HASH}\"")));
         let map = crate::parse_answer_file(toml).unwrap();
         assert_eq!(
             crate::answers_from(&map).unwrap(),
-            parse_form(VALID_FORM.as_bytes()).unwrap()
+            parse_form(valid_form().as_bytes()).unwrap()
         );
     }
 
@@ -370,7 +381,7 @@ mod tests {
                 (200, "text/html; charset=utf-8", HTML.into())
             );
         }
-        assert_eq!(post(VALID_FORM).0, 200);
+        assert_eq!(post(&valid_form()).0, 200);
         for request in [
             "GET /missing",
             "POST /",

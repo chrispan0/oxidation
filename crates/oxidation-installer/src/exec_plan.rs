@@ -214,10 +214,7 @@ pub fn build_execution_plan(
         .trim();
     // file:// URIs name a local path; treat them as local so device
     // confinement and checksum argv apply instead of an out-of-band gate.
-    let backup_path = backup
-        .strip_prefix("file://localhost")
-        .or_else(|| backup.strip_prefix("file://"))
-        .unwrap_or(backup);
+    let backup_path = safety::local_backup_path(backup);
     let local = Path::new(backup_path).is_absolute();
     let mut steps = vec![
         PlanStep::check(
@@ -459,6 +456,10 @@ pub fn check_identity_unchanged(before: &DiskIdentity, after: &DiskIdentity) -> 
         (before.device != after.device, "target device changed"),
         (before.serial != after.serial, "target serial changed"),
         (before.size_bytes != after.size_bytes, "target size changed"),
+        (
+            before.logical_block_size != after.logical_block_size,
+            "target logical block size changed",
+        ),
         (before.model != after.model, "target model changed"),
         (
             before.removable != after.removable,
@@ -966,6 +967,7 @@ mod tests {
             serial: Some("DISK-1234".into()),
             model: None,
             size_bytes: 32 * 1024 * safety::MIB,
+            logical_block_size: 512,
             removable: false,
             hosts_running_root: false,
             hosts_live_media: false,

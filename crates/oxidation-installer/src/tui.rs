@@ -322,7 +322,7 @@ pub(crate) fn run_tui(answer_path: Option<&Path>) -> (String, u8) {
     )
 }
 
-fn save_answers(path: &Path, answers: &Answers) -> io::Result<()> {
+pub(crate) fn save_answers(path: &Path, answers: &Answers) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -415,6 +415,7 @@ fn run_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::fixtures::{ED25519, HASH, RSA_2048};
 
     fn wizard() -> Wizard {
         Wizard::new(Answers::default(), Step::Disk)
@@ -485,7 +486,7 @@ mod tests {
                 ],
             ),
             (Step::User, &[("hostname", "ox-01")]),
-            (Step::Ssh, &[("ssh_key", "ssh-ed25519 AAAA admin")]),
+            (Step::Ssh, &[("ssh_key", ED25519)]),
             (Step::Update, &[("image", "registry.example:5000/os:1")]),
         ] {
             assert_eq!(wizard.step, step);
@@ -564,7 +565,7 @@ mod tests {
     fn frames_show_progress_and_redact_password_hash() {
         let mut wizard = Wizard::new(
             Answers {
-                password_hash: Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into()),
+                password_hash: Some(HASH.into()),
                 ..Answers::default()
             },
             Step::Ssh,
@@ -576,17 +577,26 @@ mod tests {
         assert!(frame.contains("[SSH]"));
         assert!(frame.contains("DRY RUN"));
         assert!(frame.contains("set (redacted)"));
-        assert!(!frame.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
+        assert!(!frame.contains(HASH));
         assert!(!frame.contains('\x1b'));
         wizard.step = Step::Review;
-        assert!(!render_frame(&wizard).contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
+        assert!(!render_frame(&wizard).contains(HASH));
     }
 
-    const REVIEW_SCRIPT: &str = concat!(
-        "disk=/dev/vda\nwipe=yes\nn\nnext\nn\n",
-        "password_hash=$6$saltsalt$abcdefghijklmnopqrstuvwxyz\nssh_key=ssh-ed25519 AAAA first\n",
-        "ssh_key=ssh-rsa AAAA cafe\u{301} # backup\nn\nimage=example:1\nn\n",
-    );
+    /// RSA fixture with a non-ASCII comment containing '#'.
+    fn rsa_with_comment() -> String {
+        let (key, _) = RSA_2048.rsplit_once(' ').unwrap();
+        format!("{key} cafe\u{301} # backup")
+    }
+
+    fn review_script() -> String {
+        format!(
+            "disk=/dev/vda\nwipe=yes\nn\nnext\nn\n\
+             password_hash={HASH}\nssh_key={ED25519}\n\
+             ssh_key={}\nn\nimage=example:1\nn\n",
+            rsa_with_comment()
+        )
+    }
 
     #[test]
     fn session_saves_only_after_confirm_and_refuses_overwrite() {
@@ -594,34 +604,29 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("answers.toml");
 
-        for script in [REVIEW_SCRIPT.to_owned(), format!("{REVIEW_SCRIPT}q\n")] {
+        for script in [review_script(), format!("{}q\n", review_script())] {
             let (output, code) = run_session(&mut script.as_bytes(), &mut Vec::new(), Some(&path));
             assert_eq!(code, 1);
             assert!(output.contains("aborted"));
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         }
 
-        let script = format!("{REVIEW_SCRIPT}confirm\n");
+        let script = format!("{}confirm\n", review_script());
         let mut frames = Vec::new();
         let (output, code) = run_session(&mut script.as_bytes(), &mut frames, Some(&path));
         assert_eq!(code, 0);
         assert!(output.contains(&format!("answer file written to {}", path.display())));
         assert!(output.contains("bootc install to-disk"));
         assert!(output.ends_with("dry run only - nothing was installed"));
-        assert!(!output.contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
-        assert!(!String::from_utf8(frames)
-            .unwrap()
-            .contains("$6$saltsalt$abcdefghijklmnopqrstuvwxyz"));
+        assert!(!output.contains(HASH));
+        assert!(!String::from_utf8(frames).unwrap().contains(HASH));
 
         let saved = fs::read_to_string(&path).unwrap();
         let expected = Answers {
             disk: "/dev/vda".into(),
             wipe: true,
-            password_hash: Some("$6$saltsalt$abcdefghijklmnopqrstuvwxyz".into()),
-            ssh_authorized_keys: vec![
-                "ssh-ed25519 AAAA first".into(),
-                "ssh-rsa AAAA cafe\u{301} # backup".into(),
-            ],
+            password_hash: Some(HASH.into()),
+            ssh_authorized_keys: vec![ED25519.into(), rsa_with_comment()],
             image: "example:1".into(),
             ..Answers::default()
         };
