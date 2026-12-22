@@ -31,6 +31,15 @@ timeout.
 The build manifest keeps `boot_tested=no`. This dispatch does not
 publish to GHCR or establish Secure Boot or live GUI installer proof.
 
+First dispatch (run 51127348707, 2026-12-22) failed in the Build
+Anaconda ISO step: bootc-image-builder derives the distro from
+os-release `ID`+`VERSION_ID` (`oxidation-10.3`), which has no entry in
+its repository registry, and `ID_LIKE` is not consulted
+(osbuild/bootc-image-builder#690). `scripts/build-iso.sh` now passes
+the AlmaLinux 10 BaseOS/AppStream/CRB repos via `--force-repo`
+(build-time only; `OX_FORCE_REPO_BASE` overrides the mirror). The gate
+stays open until a re-dispatch on current `main` succeeds.
+
 ## qcow2 boot proof
 
 Status: **not built, not boot-proven.** The x86_64 builder has dry-run
