@@ -1,0 +1,2254 @@
+//! oxctl: Oxidation admin CLI.
+//!
+//! Std-only. Read-only probes by default (status/doctor/update-check/
+//! rollback-list read /proc, /sys and, when present, bootc/systemctl).
+//! The only mutating paths are `update --apply` and `rollback --apply`,
+//! which require root + bootc and say exactly what they run. On a
+//! non-bootc host (dev laptop, container) every probe reports that
+//! plainly instead of faking an atomic-update state.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant};
+
+mod completions;
+mod tui;
+
+// ------------------------------------------------------------- utilities
+
+fn read_trim(p: &str) -> Option<String> {
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
+pub(crate) fn which(prog: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(prog);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Run a probe with a hard timeout; a hung systemctl/bootc must not hang
+/// oxctl. Returns (success, combined stdout+stderr trimmed).
+pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some((false, format!("{prog} timed out after {timeout:?}")));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if !err.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&err);
+    }
+    Some((out.status.success(), text.trim().to_string()))
+}
+
+fn probe(prog: &str, args: &[&str]) -> Option<(bool, String)> {
+    which(prog)?;
+    run_probe(prog, args, Duration::from_secs(10))
+}
+
+pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            m.insert(k.trim().to_string(), v.to_string());
+        }
+    }
+    m
+}
+
+fn os_release() -> BTreeMap<String, String> {
+    for p in ["/etc/os-release", "/usr/lib/os-release"] {
+        if let Ok(t) = std::fs::read_to_string(p) {
+            return parse_os_release(&t);
+        }
+    }
+    BTreeMap::new()
+}
+
+pub fn parse_meminfo(text: &str) -> BTreeMap<String, u64> {
+    let mut m = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, rest)) = line.split_once(':') {
+            if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                m.insert(k.trim().to_string(), n);
+            }
+        }
+    }
+    m
+}
+
+pub fn fmt_uptime(secs: u64) -> String {
+    let (d, h, m) = (secs / 86400, (secs % 86400) / 3600, (secs % 3600) / 60);
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// Is /usr (or /) mounted read-only? The immutable-rootfs signal.
+pub fn mount_readonly(mounts: &str, target: &str) -> Option<bool> {
+    // Longest matching mountpoint wins (e.g. /usr over /).
+    let mut best: Option<(usize, bool)> = None;
+    for line in mounts.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() < 4 {
+            continue;
+        }
+        let mp = f[1].replace("\\040", " ");
+        if target == mp || target.starts_with(&format!("{}/", mp.trim_end_matches('/'))) {
+            let ro = f[3].split(',').any(|o| o == "ro");
+            if best.is_none_or(|(len, _)| mp.len() >= len) {
+                best = Some((mp.len(), ro));
+            }
+        }
+    }
+    best.map(|(_, ro)| ro)
+}
+
+fn is_ostree_booted() -> bool {
+    Path::new("/run/ostree-booted").exists()
+}
+
+fn bootc_status() -> Option<(bool, String)> {
+    probe("bootc", &["status"])
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn euid_root() -> bool {
+    // /proc/self/status Uid: real effective saved fs
+    read_trim("/proc/self/status")
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Uid:"))
+                .and_then(|l| l.split_whitespace().nth(2).map(str::to_string))
+        })
+        .is_some_and(|u| u == "0")
+}
+
+// ---------------------------------------------------------------- status
+
+pub(crate) struct Status {
+    pub(crate) hostname: String,
+    pub(crate) os: String,
+    pub(crate) os_id: String,
+    pub(crate) kernel: String,
+    pub(crate) arch: String,
+    pub(crate) uptime_secs: u64,
+    pub(crate) load: String,
+    pub(crate) mem_total_kib: u64,
+    pub(crate) mem_avail_kib: u64,
+    pub(crate) usr_readonly: Option<bool>,
+    pub(crate) ostree_booted: bool,
+    pub(crate) bootc_present: bool,
+    pub(crate) bootc_summary: Option<String>,
+}
+
+pub(crate) fn collect_status() -> Status {
+    let osr = os_release();
+    let mem = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let bootc = bootc_status();
+    Status {
+        hostname: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "?".into()),
+        os: osr
+            .get("PRETTY_NAME")
+            .cloned()
+            .unwrap_or_else(|| "unknown".into()),
+        os_id: osr.get("ID").cloned().unwrap_or_else(|| "unknown".into()),
+        kernel: read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "?".into()),
+        arch: std::env::consts::ARCH.to_string(),
+        uptime_secs: read_trim("/proc/uptime")
+            .and_then(|s| {
+                s.split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
+            .unwrap_or(0.0) as u64,
+        load: read_trim("/proc/loadavg")
+            .map(|s| s.split_whitespace().take(3).collect::<Vec<_>>().join(" "))
+            .unwrap_or_else(|| "?".into()),
+        mem_total_kib: *mem.get("MemTotal").unwrap_or(&0),
+        mem_avail_kib: *mem.get("MemAvailable").unwrap_or(&0),
+        usr_readonly: mount_readonly(&mounts, "/usr"),
+        ostree_booted: is_ostree_booted(),
+        bootc_present: which("bootc").is_some(),
+        bootc_summary: bootc.map(|(ok, text)| {
+            if ok {
+                // First non-empty lines only; full output is `bootc status`.
+                text.lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(6)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                format!("bootc status failed: {}", text.lines().next().unwrap_or(""))
+            }
+        }),
+    }
+}
+
+/// JSON contract versions (see docs/oxctl.md "JSON stability"). Bump only
+/// on a breaking change: field removed/renamed, type or meaning changed.
+const STATUS_SCHEMA_VERSION: u32 = 1;
+const METRICS_SCHEMA_VERSION: u32 = 1;
+const DISK_SCHEMA_VERSION: u32 = 1;
+const NET_SCHEMA_VERSION: u32 = 1;
+const USER_SCHEMA_VERSION: u32 = 1;
+
+fn status_json(s: &Status) -> String {
+    format!(
+        "{{\"schema_version\":{STATUS_SCHEMA_VERSION},\"hostname\":\"{}\",\"os\":\"{}\",\"os_id\":\"{}\",\"kernel\":\"{}\",\"arch\":\"{}\",\"uptime_secs\":{},\"load\":\"{}\",\"mem_total_kib\":{},\"mem_available_kib\":{},\"usr_readonly\":{},\"ostree_booted\":{},\"bootc_present\":{}}}",
+        json_escape(&s.hostname), json_escape(&s.os), json_escape(&s.os_id),
+        json_escape(&s.kernel), json_escape(&s.arch), s.uptime_secs, json_escape(&s.load),
+        s.mem_total_kib, s.mem_avail_kib,
+        s.usr_readonly.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+        s.ostree_booted, s.bootc_present
+    )
+}
+
+fn status(json: bool) -> (String, u8) {
+    let s = collect_status();
+    if json {
+        return (status_json(&s), 0);
+    }
+    let mut out = format!(
+        "host=      {}\nos:        {} (ID={})\nkernel:    {} ({})\nuptime:    {}  load: {}\nmemory:    {:.1} GiB available / {:.1} GiB total\n/usr:      {}\nostree:    {}\nbootc:     {}",
+        s.hostname, s.os, s.os_id, s.kernel, s.arch,
+        fmt_uptime(s.uptime_secs), s.load,
+        s.mem_avail_kib as f64 / 1_048_576.0, s.mem_total_kib as f64 / 1_048_576.0,
+        match s.usr_readonly { Some(true) => "read-only (immutable)", Some(false) => "read-write", None => "unknown" },
+        if s.ostree_booted { "booted deployment" } else { "not an OSTree-booted system" },
+        if s.bootc_present { "present" } else { "not found (not an image-mode host?)" },
+    );
+    if let Some(b) = &s.bootc_summary {
+        out += &format!("\nbootc status:\n{}", indent(b));
+    }
+    (out, 0)
+}
+
+fn indent(s: &str) -> String {
+    s.lines()
+        .map(|l| format!("  {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---------------------------------------------------------------- doctor
+
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub(crate) enum Level {
+    Pass,
+    Warn,
+    Fail,
+    Unknown,
+}
+impl Level {
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Level::Pass => "PASS",
+            Level::Warn => "WARN",
+            Level::Fail => "FAIL",
+            Level::Unknown => "????",
+        }
+    }
+}
+
+pub(crate) struct Check {
+    pub(crate) name: &'static str,
+    pub(crate) level: Level,
+    pub(crate) detail: String,
+}
+
+fn secure_boot_state() -> &'static str {
+    let Ok(rd) = std::fs::read_dir("/sys/firmware/efi/efivars") else {
+        return "unknown";
+    };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with("SecureBoot-") {
+            return match std::fs::read(e.path()) {
+                Ok(b) if b.len() >= 5 => {
+                    if b[4] == 1 {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                }
+                _ => "unknown",
+            };
+        }
+    }
+    "unknown"
+}
+
+fn parse_df_usage(text: &str) -> Option<u32> {
+    // df -P for a single path: header + one line, Use% is field 5.
+    text.lines()
+        .nth(1)?
+        .split_whitespace()
+        .nth(4)?
+        .strip_suffix('%')?
+        .parse()
+        .ok()
+}
+
+fn disk_level(percent: u32) -> Level {
+    match percent {
+        95.. => Level::Fail,
+        85.. => Level::Warn,
+        _ => Level::Pass,
+    }
+}
+
+fn memory_available(mem: &BTreeMap<String, u64>) -> (Level, String) {
+    let (Some(&total), Some(&available)) = (mem.get("MemTotal"), mem.get("MemAvailable")) else {
+        return (
+            Level::Warn,
+            "missing or invalid MemTotal or MemAvailable".into(),
+        );
+    };
+    if total == 0 || available > total {
+        return (Level::Warn, "inconsistent MemTotal and MemAvailable".into());
+    }
+    let scaled = u128::from(available) * 100;
+    let total = u128::from(total);
+    let level = if scaled < total * 5 {
+        Level::Fail
+    } else if scaled < total * 10 {
+        Level::Warn
+    } else {
+        Level::Pass
+    };
+    (
+        level,
+        format!("{:.2}% memory available", scaled as f64 / total as f64),
+    )
+}
+
+fn swap_usage(mem: &BTreeMap<String, u64>) -> (Level, String) {
+    let Some(&total) = mem.get("SwapTotal") else {
+        return (Level::Warn, "missing or invalid SwapTotal".into());
+    };
+    if total == 0 {
+        return (Level::Pass, "no swap configured".into());
+    }
+    let Some(used) = mem
+        .get("SwapFree")
+        .and_then(|&free| total.checked_sub(free))
+    else {
+        return (Level::Warn, "missing or invalid SwapFree".into());
+    };
+    let level = if used > total / 2 {
+        Level::Warn
+    } else {
+        Level::Pass
+    };
+    (
+        level,
+        format!("{:.2}% swap used", used as f64 * 100.0 / total as f64),
+    )
+}
+
+fn parse_load1(text: &str) -> Option<f64> {
+    let load: f64 = text.split_whitespace().next()?.parse().ok()?;
+    (load.is_finite() && load >= 0.0).then_some(load)
+}
+
+fn load_per_cpu(load: f64, cpus: std::num::NonZeroUsize) -> (Level, String) {
+    let ratio = load / cpus.get() as f64;
+    let level = if ratio > 3.0 {
+        Level::Fail
+    } else if ratio > 1.5 {
+        Level::Warn
+    } else {
+        Level::Pass
+    };
+    (
+        level,
+        format!("{ratio:.2}x load per CPU (1 min, {cpus} available CPUs)"),
+    )
+}
+
+fn parse_staged_bootc(text: &str) -> Option<bool> {
+    let mut booted = false;
+    let mut staged = None;
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches(['●', '•', '*', ' ', '\t']);
+        let Some((label, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        let has_image = !value.is_empty()
+            && !value.eq_ignore_ascii_case("none")
+            && !value.eq_ignore_ascii_case("n/a");
+        match label.trim().to_ascii_lowercase().as_str() {
+            "staged image" => staged = Some(has_image),
+            "booted image" | "current booted image" => booted = has_image,
+            _ => {}
+        }
+    }
+    staged.or(booted.then_some(false))
+}
+
+fn pending_reboot(bootc_present: bool, bootc: Option<&(bool, String)>) -> (Level, String) {
+    let marker = "/run/reboot-required";
+    match std::fs::metadata(marker) {
+        Ok(_) => return (Level::Warn, format!("{marker} exists")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return (Level::Warn, format!("could not check {marker}: {err}")),
+    }
+
+    if !bootc_present {
+        return (Level::Pass, format!("{marker} absent; bootc not installed"));
+    }
+    let Some((true, output)) = bootc else {
+        return (
+            Level::Warn,
+            "could not check staged deployment: bootc status failed".into(),
+        );
+    };
+    match parse_staged_bootc(output) {
+        Some(true) => (Level::Warn, "bootc deployment staged for reboot".into()),
+        Some(false) => (
+            Level::Pass,
+            "reboot marker absent and no staged bootc deployment".into(),
+        ),
+        None => (
+            Level::Warn,
+            "could not determine staged deployment from bootc status".into(),
+        ),
+    }
+}
+
+pub(crate) fn doctor_checks() -> Vec<Check> {
+    let mut c: Vec<Check> = Vec::new();
+    let mut push = |name, level, detail: String| {
+        c.push(Check {
+            name,
+            level,
+            detail,
+        })
+    };
+
+    let osr = os_release();
+    let id = osr.get("ID").cloned().unwrap_or_default();
+    push(
+        "os-release",
+        if id == "oxidation" {
+            Level::Pass
+        } else {
+            Level::Warn
+        },
+        format!(
+            "ID={} PRETTY_NAME={:?}",
+            if id.is_empty() { "?" } else { &id },
+            osr.get("PRETTY_NAME").map(String::as_str).unwrap_or("?")
+        ),
+    );
+
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    match mount_readonly(&mounts, "/usr") {
+        Some(true) => push(
+            "immutable /usr",
+            Level::Pass,
+            "/usr mounted read-only".into(),
+        ),
+        Some(false) => push(
+            "immutable /usr",
+            Level::Warn,
+            "/usr is read-write (dev host or mutable install; image-mode expects ro)".into(),
+        ),
+        None => push(
+            "immutable /usr",
+            Level::Unknown,
+            "no /usr mount found".into(),
+        ),
+    }
+
+    let bootc_present = which("bootc").is_some();
+    let bootc = if bootc_present { bootc_status() } else { None };
+    if bootc_present {
+        match &bootc {
+            Some((true, _)) => push("bootc", Level::Pass, "bootc status ok".into()),
+            Some((false, t)) => push(
+                "bootc",
+                Level::Fail,
+                format!("bootc status failed: {}", t.lines().next().unwrap_or("")),
+            ),
+            None => push(
+                "bootc",
+                Level::Unknown,
+                "bootc present but probe failed".into(),
+            ),
+        }
+    } else {
+        push(
+            "bootc",
+            Level::Warn,
+            "bootc not found: atomic update/rollback unavailable on this host".into(),
+        );
+    }
+    push(
+        "ostree-booted",
+        if is_ostree_booted() {
+            Level::Pass
+        } else {
+            Level::Warn
+        },
+        if is_ostree_booted() {
+            "/run/ostree-booted present".into()
+        } else {
+            "not booted from an OSTree deployment".into()
+        },
+    );
+
+    // SELinux: live enforce flag beats config file.
+    match read_trim("/sys/fs/selinux/enforce") {
+        Some(v) if v == "1" => push("selinux", Level::Pass, "enforcing".into()),
+        Some(v) if v == "0" => push(
+            "selinux",
+            Level::Warn,
+            "permissive (Oxidation default: enforcing)".into(),
+        ),
+        _ => {
+            let cfg = read_trim("/etc/selinux/config").unwrap_or_default();
+            let mode = cfg
+                .lines()
+                .find(|l| l.starts_with("SELINUX="))
+                .map(|l| l.trim_start_matches("SELINUX=").to_string());
+            match mode.as_deref() {
+                Some("enforcing") => push(
+                    "selinux",
+                    Level::Warn,
+                    "config says enforcing but no live /sys/fs/selinux (container?)".into(),
+                ),
+                Some(m) => push(
+                    "selinux",
+                    Level::Warn,
+                    format!("config SELINUX={m}, not live"),
+                ),
+                None => push("selinux", Level::Unknown, "no SELinux state found".into()),
+            }
+        }
+    }
+
+    push(
+        "secure-boot",
+        match secure_boot_state() {
+            "enabled" => Level::Pass,
+            "disabled" => Level::Warn,
+            _ => Level::Unknown,
+        },
+        format!("Secure Boot {}", secure_boot_state()),
+    );
+    let tpm = ["/dev/tpmrm0", "/dev/tpm0"]
+        .iter()
+        .any(|p| Path::new(p).exists());
+    push(
+        "tpm",
+        if tpm { Level::Pass } else { Level::Warn },
+        if tpm {
+            "TPM device present".into()
+        } else {
+            "no /dev/tpm* found".into()
+        },
+    );
+
+    match probe("systemctl", &["--failed", "--no-legend", "--plain"]) {
+        Some((_, t)) if t.trim().is_empty() => push(
+            "failed-units",
+            Level::Pass,
+            "no failed systemd units".into(),
+        ),
+        Some((_, t)) => push(
+            "failed-units",
+            Level::Fail,
+            format!(
+                "{} failed unit(s): {}",
+                t.lines().count(),
+                t.lines().next().unwrap_or("").trim()
+            ),
+        ),
+        None => push(
+            "failed-units",
+            Level::Unknown,
+            "systemctl not available".into(),
+        ),
+    }
+    for unit in ["sshd", "firewalld"] {
+        match probe("systemctl", &["is-active", unit]) {
+            Some((true, _)) => push(
+                if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Pass,
+                format!("{unit} active"),
+            ),
+            Some((false, t)) => push(
+                if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Warn,
+                format!("{unit} {}", t.lines().next().unwrap_or("not active")),
+            ),
+            None => push(
+                if unit == "sshd" { "sshd" } else { "firewalld" },
+                Level::Unknown,
+                "systemctl not available".into(),
+            ),
+        }
+    }
+
+    match probe("df", &["-P", "/"]) {
+        Some((true, t)) => match parse_df_usage(&t) {
+            Some(p) => push("root-disk", disk_level(p), format!("/ is {p}% full")),
+            None => push(
+                "root-disk",
+                Level::Unknown,
+                "could not parse df output".into(),
+            ),
+        },
+        _ => push("root-disk", Level::Unknown, "df not available".into()),
+    }
+
+    let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    let dns = resolv
+        .lines()
+        .filter(|l| l.trim_start().starts_with("nameserver"))
+        .count();
+    push(
+        "dns",
+        if dns > 0 { Level::Pass } else { Level::Warn },
+        format!("{dns} nameserver(s) in /etc/resolv.conf"),
+    );
+
+    // Default route: /proc/net/route destination 00000000.
+    let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let has_default = routes
+        .lines()
+        .skip(1)
+        .any(|l| l.split_whitespace().nth(1).is_some_and(|d| d == "00000000"));
+    push(
+        "default-route",
+        if has_default {
+            Level::Pass
+        } else {
+            Level::Warn
+        },
+        if has_default {
+            "IPv4 default route present".into()
+        } else {
+            "no IPv4 default route in /proc/net/route".into()
+        },
+    );
+
+    match probe("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]) {
+        Some((true, t)) if t.trim() == "yes" => {
+            push("time-sync", Level::Pass, "NTP synchronized".into())
+        }
+        Some((true, _)) => push("time-sync", Level::Warn, "NTP not synchronized".into()),
+        _ => push(
+            "time-sync",
+            Level::Unknown,
+            "timedatectl unavailable".into(),
+        ),
+    }
+    let (level, detail) = match probe("df", &["-P", "/var"]) {
+        Some((true, output)) => match parse_df_usage(&output) {
+            Some(percent) => (disk_level(percent), format!("/var is {percent}% full")),
+            None => (Level::Warn, "could not parse df output for /var".into()),
+        },
+        Some((false, output)) => (Level::Warn, format!("df -P /var failed: {output}")),
+        None => (Level::Warn, "could not run df -P /var".into()),
+    };
+    push("var-disk", level, detail);
+
+    match std::fs::read_to_string("/proc/meminfo") {
+        Ok(text) => {
+            let mem = parse_meminfo(&text);
+            let (level, detail) = memory_available(&mem);
+            push("memory-available", level, detail);
+            let (level, detail) = swap_usage(&mem);
+            push("swap-usage", level, detail);
+        }
+        Err(err) => {
+            let detail = format!("could not read /proc/meminfo: {err}");
+            push("memory-available", Level::Warn, detail.clone());
+            push("swap-usage", Level::Warn, detail);
+        }
+    }
+
+    let (level, detail) = match std::fs::read_to_string("/proc/loadavg") {
+        Ok(text) => match parse_load1(&text) {
+            Some(load) => match std::thread::available_parallelism() {
+                Ok(cpus) => load_per_cpu(load, cpus),
+                Err(err) => (
+                    Level::Warn,
+                    format!("could not determine available CPUs: {err}"),
+                ),
+            },
+            None => (
+                Level::Warn,
+                "could not parse 1-minute load from /proc/loadavg".into(),
+            ),
+        },
+        Err(err) => (Level::Warn, format!("could not read /proc/loadavg: {err}")),
+    };
+    push("load-per-cpu", level, detail);
+
+    let (level, detail) = pending_reboot(bootc_present, bootc.as_ref());
+    push("pending-reboot", level, detail);
+    c
+}
+
+/// Structured facts for `doctor --json`, alongside the check list.
+/// Every field degrades to `None` (JSON null) when its probe is
+/// unavailable; collecting facts never fails and never mutates.
+struct DoctorFacts {
+    os_id: Option<String>,
+    selinux_mode: Option<&'static str>,
+    failed_units: Option<usize>,
+    bootc_present: bool,
+    /// (available KiB, total KiB, used percent) for `/`.
+    root_disk: Option<(u64, u64, u32)>,
+}
+
+/// Live enforce flag wins; otherwise the configured mode. Anything
+/// unrecognised is unknown (`None`), never guessed.
+fn selinux_mode(enforce: Option<&str>, config: Option<&str>) -> Option<&'static str> {
+    match enforce.map(str::trim) {
+        Some("1") => return Some("enforcing"),
+        Some("0") => return Some("permissive"),
+        _ => {}
+    }
+    let mode = config?
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("SELINUX="))?
+        .trim();
+    match mode {
+        "enforcing" => Some("enforcing"),
+        "permissive" => Some("permissive"),
+        "disabled" => Some("disabled"),
+        _ => None,
+    }
+}
+
+/// Parse `df -P -k <path>`: header plus one line of
+/// filesystem, 1024-blocks, used, available, capacity, mount.
+fn parse_df_kib(text: &str) -> Option<(u64, u64, u32)> {
+    let f: Vec<&str> = text.lines().nth(1)?.split_whitespace().collect();
+    let total: u64 = f.get(1)?.parse().ok()?;
+    let available: u64 = f.get(3)?.parse().ok()?;
+    let percent: u32 = f.get(4)?.strip_suffix('%')?.parse().ok()?;
+    (total > 0 && available <= total && percent <= 100).then_some((available, total, percent))
+}
+
+/// Count `systemctl --failed --no-legend --plain` lines; `None` when
+/// systemctl was unavailable or failed, so unknown is not read as zero.
+fn failed_units_count(probe: Option<&(bool, String)>) -> Option<usize> {
+    let (true, text) = probe? else { return None };
+    Some(text.lines().filter(|l| !l.trim().is_empty()).count())
+}
+
+fn collect_doctor_facts() -> DoctorFacts {
+    let os_id = os_release()
+        .get("ID")
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    let enforce = read_trim("/sys/fs/selinux/enforce");
+    let config = read_trim("/etc/selinux/config");
+    let failed = probe("systemctl", &["--failed", "--no-legend", "--plain"]);
+    let root_disk = match probe("df", &["-P", "-k", "/"]) {
+        Some((true, text)) => parse_df_kib(&text),
+        _ => None,
+    };
+    DoctorFacts {
+        os_id,
+        selinux_mode: selinux_mode(enforce.as_deref(), config.as_deref()),
+        failed_units: failed_units_count(failed.as_ref()),
+        bootc_present: which("bootc").is_some(),
+        root_disk,
+    }
+}
+
+fn opt_json_str(v: Option<&str>) -> String {
+    match v {
+        Some(s) => format!("\"{}\"", json_escape(s)),
+        None => "null".into(),
+    }
+}
+
+fn doctor_json(checks: &[Check], facts: &DoctorFacts) -> String {
+    let count = |level: Level| checks.iter().filter(|c| c.level == level).count();
+    let items: Vec<String> = checks
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"check\":\"{}\",\"level\":\"{}\",\"detail\":\"{}\",\"hint\":{}}}",
+                c.name,
+                c.level.tag(),
+                json_escape(&c.detail),
+                opt_json_str(hint_for(c.name, c.level))
+            )
+        })
+        .collect();
+    let (free, total, percent) = match facts.root_disk {
+        Some((avail_kib, total_kib, percent)) => (
+            avail_kib
+                .checked_mul(1024)
+                .map_or("null".into(), |b| b.to_string()),
+            total_kib
+                .checked_mul(1024)
+                .map_or("null".into(), |b| b.to_string()),
+            percent.to_string(),
+        ),
+        None => ("null".into(), "null".into(), "null".into()),
+    };
+    format!(
+        "{{\"schema_version\":{DOCTOR_SCHEMA_VERSION},\"fails\":{},\"warns\":{},\"passes\":{},\"unknowns\":{},\"facts\":{{\"os_id\":{},\"selinux_mode\":{},\"failed_units\":{},\"bootc_present\":{},\"root_disk_free_bytes\":{free},\"root_disk_total_bytes\":{total},\"root_disk_used_percent\":{percent}}},\"checks\":[{}]}}",
+        count(Level::Fail),
+        count(Level::Warn),
+        count(Level::Pass),
+        count(Level::Unknown),
+        opt_json_str(facts.os_id.as_deref()),
+        opt_json_str(facts.selinux_mode),
+        facts.failed_units.map_or("null".into(), |n| n.to_string()),
+        facts.bootc_present,
+        items.join(",")
+    )
+}
+
+/// JSON contract version for `doctor --json`. Bump only on a breaking
+/// change (field removed/renamed/retyped); adding fields is not breaking.
+pub(crate) const DOCTOR_SCHEMA_VERSION: u32 = 2;
+
+/// Remediation text per check name. Advice only: oxctl never runs these.
+/// Every name `doctor_checks` can emit must appear here (tested).
+const HINTS: &[(&str, &str)] = &[
+    ("os-release", "Expected ID=oxidation in /etc/os-release; on a non-Oxidation host this is informational."),
+    ("immutable /usr", "Image-mode hosts mount /usr read-only. If it is read-write, check for a manual remount or a non-image install."),
+    ("bootc", "Run `bootc status` for details; on a bootc host a failure usually means the deployment or its registry config is broken. Without bootc, atomic update/rollback is unavailable."),
+    ("ostree-booted", "Not booted from an OSTree deployment: update and rollback are unavailable. Informational on dev hosts and containers."),
+    ("selinux", "Check `getenforce`; to enforce now run `sudo setenforce 1` and set SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."),
+    ("secure-boot", "Check `mokutil --sb-state`; enable Secure Boot in firmware setup. Unknown is normal on non-UEFI hosts and VMs."),
+    ("tpm", "No TPM device node found; enable the TPM/fTPM in firmware, or ignore on hosts without one."),
+    ("failed-units", "Run `systemctl --failed`, then `journalctl -u <unit> -b` for the cause; after fixing, `sudo systemctl reset-failed`."),
+    ("sshd", "If remote access is expected: `sudo systemctl enable --now sshd`. Ignore on hosts that should not accept SSH."),
+    ("firewalld", "If a firewall is expected: `sudo systemctl enable --now firewalld`."),
+    ("root-disk", "Find what is using space with `du -xh / --max-depth=1`; `sudo journalctl --vacuum-size=200M` frees journal space."),
+    ("dns", "Add a nameserver to /etc/resolv.conf or check your resolver service (`resolvectl status`)."),
+    ("default-route", "Check link and addressing with `ip -4 route` and `ip addr`; verify DHCP or static gateway configuration."),
+    ("time-sync", "Check `timedatectl status`; enable time sync with `sudo timedatectl set-ntp true` (needs chronyd or timesyncd)."),
+    ("var-disk", "Find what is using space with `du -xh /var --max-depth=2`; `sudo journalctl --vacuum-size=200M` frees journal space."),
+    ("memory-available", "Find memory users with `ps aux --sort=-%mem | head`; consider restarting leaking services or adding RAM."),
+    ("swap-usage", "High swap use means memory pressure; check `free -h` and `ps aux --sort=-%mem | head`."),
+    ("load-per-cpu", "Find busy processes with `top` or `ps aux --sort=-%cpu | head`; sustained load above CPU count needs investigation."),
+    ("pending-reboot", "Reboot to finish applying the staged update or reboot-required change; `oxctl rollback-list` shows the fallback."),
+];
+
+/// Remediation hint for a non-passing check; `None` for PASS or an
+/// unknown check name (never invent advice).
+pub(crate) fn hint_for(name: &str, level: Level) -> Option<&'static str> {
+    if level == Level::Pass {
+        return None;
+    }
+    HINTS.iter().find(|(n, _)| *n == name).map(|(_, h)| *h)
+}
+
+/// Exit code: 1 on any FAIL; with `strict`, WARN also fails. UNKNOWN
+/// never fails (an absent probe is not evidence of a fault).
+fn doctor_exit_code(checks: &[Check], strict: bool) -> u8 {
+    u8::from(
+        checks
+            .iter()
+            .any(|c| c.level == Level::Fail || (strict && c.level == Level::Warn)),
+    )
+}
+
+fn doctor_text(checks: &[Check]) -> String {
+    let count = |level: Level| checks.iter().filter(|c| c.level == level).count();
+    let mut out = String::from("oxctl doctor\n");
+    for c in checks {
+        out += &format!("[{}] {:<14} {}\n", c.level.tag(), c.name, c.detail);
+        if let Some(h) = hint_for(c.name, c.level) {
+            out += &format!("       hint: {h}\n");
+        }
+    }
+    out += &format!(
+        "summary: {} fail, {} warn, {} pass",
+        count(Level::Fail),
+        count(Level::Warn),
+        count(Level::Pass)
+    );
+    out
+}
+
+fn doctor(json: bool, strict: bool) -> (String, u8) {
+    let checks = doctor_checks();
+    let code = doctor_exit_code(&checks, strict);
+    if json {
+        return (doctor_json(&checks, &collect_doctor_facts()), code);
+    }
+    (doctor_text(&checks), code)
+}
+
+// ------------------------------------------------- update / rollback
+
+fn update_check() -> (String, u8) {
+    if which("bootc").is_none() {
+        return (
+            "update-check: bootc not found on this host, so there is no staged\n\
+             atomic update to check. On an Oxidation (image-mode) host this runs\n\
+             `bootc upgrade --check` against the booted image's registry.\n\
+             (oxpkg search/info still work read-only via dnf/rpm.)"
+                .into(),
+            1,
+        );
+    }
+    match run_probe("bootc", &["upgrade", "--check"], Duration::from_secs(120)) {
+        Some((true, t)) => (
+            format!(
+                "update-check (bootc upgrade --check):\n{}",
+                if t.is_empty() {
+                    "  no update available".into()
+                } else {
+                    indent(&t)
+                }
+            ),
+            0,
+        ),
+        Some((false, t)) => (
+            format!(
+                "update-check failed (bootc upgrade --check):\n{}",
+                indent(&t)
+            ),
+            1,
+        ),
+        None => ("update-check: could not run bootc".into(), 1),
+    }
+}
+
+fn update_apply() -> (String, u8) {
+    if which("bootc").is_none() {
+        return (
+            "update --apply: bootc not found; nothing to apply on this host".into(),
+            1,
+        );
+    }
+    if !euid_root() {
+        return (
+            "update --apply: needs root (re-run with sudo); staged update not started".into(),
+            1,
+        );
+    }
+    println!("running: bootc upgrade   (stages the new deployment; reboot to apply)");
+    match run_probe("bootc", &["upgrade"], Duration::from_secs(1800)) {
+        Some((true, t)) => (
+            format!(
+                "{}\nstaged. Reboot to apply; `oxctl rollback-list` shows the fallback.",
+                indent(&t)
+            ),
+            0,
+        ),
+        Some((false, t)) => (format!("bootc upgrade failed:\n{}", indent(&t)), 1),
+        None => ("could not run bootc upgrade".into(), 1),
+    }
+}
+
+/// Extract image refs from `bootc status` text (booted/staged/rollback).
+pub fn bootc_image_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("booted image")
+                || low.contains("staged image")
+                || low.contains("rollback image")
+                || low.starts_with("image:")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+fn rollback_list() -> (String, u8) {
+    if which("bootc").is_some() {
+        return match bootc_status() {
+            Some((true, t)) => {
+                let lines = bootc_image_lines(&t);
+                if lines.is_empty() {
+                    (format!("rollback-list (bootc status):\n{}", indent(&t)), 0)
+                } else {
+                    (format!("deployments (bootc status):\n{}\nrollback with: sudo oxctl rollback --apply", indent(&lines.join("\n"))), 0)
+                }
+            }
+            Some((false, t)) => (
+                format!("rollback-list: bootc status failed:\n{}", indent(&t)),
+                1,
+            ),
+            None => ("rollback-list: could not run bootc".into(), 1),
+        };
+    }
+    if which("ostree").is_some() {
+        return match probe("ostree", &["admin", "status"]) {
+            Some((true, t)) => (
+                format!("deployments (ostree admin status):\n{}", indent(&t)),
+                0,
+            ),
+            Some((false, t)) => (
+                format!("rollback-list: ostree admin status failed:\n{}", indent(&t)),
+                1,
+            ),
+            None => ("rollback-list: could not run ostree".into(), 1),
+        };
+    }
+    (
+        "rollback-list: neither bootc nor ostree found on this host; there are\n\
+         no atomic deployments to roll back to here."
+            .into(),
+        1,
+    )
+}
+
+fn rollback_apply() -> (String, u8) {
+    if which("bootc").is_none() {
+        return ("rollback --apply: bootc not found on this host".into(), 1);
+    }
+    if !euid_root() {
+        return ("rollback --apply: needs root (re-run with sudo)".into(), 1);
+    }
+    println!("running: bootc rollback   (previous deployment becomes the boot default)");
+    match run_probe("bootc", &["rollback"], Duration::from_secs(300)) {
+        Some((true, t)) => (
+            format!("{}\nreboot to boot the rolled-back deployment.", indent(&t)),
+            0,
+        ),
+        Some((false, t)) => (format!("bootc rollback failed:\n{}", indent(&t)), 1),
+        None => ("could not run bootc rollback".into(), 1),
+    }
+}
+
+// ------------------------------------------------------- other read-only
+
+fn format_metrics_json(
+    uptime_seconds: Option<u64>,
+    load1: Option<f64>,
+    memory_total_bytes: Option<u64>,
+    memory_available_bytes: Option<u64>,
+) -> String {
+    fn number(value: Option<impl ToString>) -> String {
+        value.map_or_else(|| "null".into(), |n| n.to_string())
+    }
+
+    format!(
+        "{{\"schema_version\":{METRICS_SCHEMA_VERSION},\"oxidation_uptime_seconds\":{},\"oxidation_load1\":{},\
+         \"oxidation_memory_total_bytes\":{},\"oxidation_memory_available_bytes\":{}}}",
+        number(uptime_seconds),
+        number(load1.filter(|n| n.is_finite())),
+        number(memory_total_bytes),
+        number(memory_available_bytes),
+    )
+}
+
+fn metrics(json: bool) -> (String, u8) {
+    let uptime_seconds = read_trim("/proc/uptime")
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0 && *secs < u64::MAX as f64)
+        .map(|secs| secs as u64);
+    let load = read_trim("/proc/loadavg");
+    let mem = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default());
+    let memory_total_bytes = mem.get("MemTotal").and_then(|kib| kib.checked_mul(1024));
+    let memory_available_bytes = mem
+        .get("MemAvailable")
+        .and_then(|kib| kib.checked_mul(1024));
+
+    if json {
+        return (
+            format_metrics_json(
+                uptime_seconds,
+                load.as_deref().and_then(parse_load1),
+                memory_total_bytes,
+                memory_available_bytes,
+            ),
+            0,
+        );
+    }
+
+    let cpu = read_trim("/proc/stat").unwrap_or_default();
+    let cpu_line = cpu.lines().next().unwrap_or("");
+    let load1 = match load.as_deref() {
+        Some(load) => load.split_whitespace().next().unwrap_or("0"),
+        None => "?",
+    };
+    (
+        format!(
+            "# oxctl metrics (text exposition, node-exporter style names)\n\
+             oxidation_uptime_seconds {}\n\
+             oxidation_load1 {}\n\
+             oxidation_memory_total_bytes {}\n\
+             oxidation_memory_available_bytes {}\n\
+             # {cpu_line}",
+            uptime_seconds.unwrap_or(0),
+            load1,
+            memory_total_bytes.unwrap_or(0),
+            memory_available_bytes.unwrap_or(0),
+        ),
+        0,
+    )
+}
+
+fn format_disk(devices: &[(String, u64)], df: Option<&str>, json: bool) -> String {
+    let size_gib = |sectors| sectors as f64 * 512.0 / 1_073_741_824.0;
+    if json {
+        let items: Vec<String> = devices
+            .iter()
+            .map(|(name, sectors)| {
+                format!(
+                    "{{\"path\":\"/dev/{}\",\"size_gib\":{:.1}}}",
+                    json_escape(name),
+                    size_gib(*sectors),
+                )
+            })
+            .collect();
+        let df = df.map_or_else(|| "null".into(), |t| format!("\"{}\"", json_escape(t)));
+        return format!(
+            "{{\"schema_version\":{DISK_SCHEMA_VERSION},\"devices\":[{}],\"df\":{df}}}",
+            items.join(","),
+        );
+    }
+
+    let mut out = String::new();
+    for (name, sectors) in devices {
+        out += &format!("/dev/{name}  {:.1} GiB\n", size_gib(*sectors));
+    }
+    if let Some(t) = df {
+        out += &format!("\n{t}");
+    }
+    out.trim_end().into()
+}
+
+fn disk(json: bool) -> (String, u8) {
+    let mut devices = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/block") {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with("loop") && !n.starts_with("ram") && !n.starts_with("zram"))
+            .collect();
+        names.sort();
+        for n in names {
+            let sectors = read_trim(&format!("/sys/block/{n}/size"))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            devices.push((n, sectors));
+        }
+    }
+    let df = probe("df", &["-hP", "/", "/var", "/boot"]).and_then(|(ok, t)| ok.then_some(t));
+    (format_disk(&devices, df.as_deref(), json), 0)
+}
+
+fn format_net(interfaces: &[(String, String, String)], has_default: bool, json: bool) -> String {
+    if json {
+        let items: Vec<String> = interfaces
+            .iter()
+            .map(|(name, state, mac)| {
+                format!(
+                    "{{\"name\":\"{}\",\"state\":\"{}\",\"mac\":\"{}\"}}",
+                    json_escape(name),
+                    json_escape(state),
+                    json_escape(mac),
+                )
+            })
+            .collect();
+        return format!(
+            "{{\"schema_version\":{NET_SCHEMA_VERSION},\"interfaces\":[{}],\"has_default_route\":{has_default}}}",
+            items.join(","),
+        );
+    }
+
+    let mut out = String::new();
+    for (name, state, mac) in interfaces {
+        out += &format!("{name:<12} {state:<8} {mac}\n");
+    }
+    out += if has_default {
+        "default route: present"
+    } else {
+        "default route: none (IPv4)"
+    };
+    out
+}
+
+fn net(json: bool) -> (String, u8) {
+    let mut interfaces = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for n in names {
+            let state = read_trim(&format!("/sys/class/net/{n}/operstate")).unwrap_or_default();
+            let mac = read_trim(&format!("/sys/class/net/{n}/address")).unwrap_or_default();
+            interfaces.push((n, state, mac));
+        }
+    }
+    let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+    let has_default = routes
+        .lines()
+        .skip(1)
+        .any(|l| l.split_whitespace().nth(1).is_some_and(|d| d == "00000000"));
+    (format_net(&interfaces, has_default, json), 0)
+}
+
+fn format_users(passwd: &str, json: bool) -> String {
+    let users = passwd.lines().filter_map(|line| {
+        let f: Vec<&str> = line.split(':').collect();
+        let [name, _, uid, _, _, home, shell, ..] = f.as_slice() else {
+            return None;
+        };
+        let uid = uid.parse::<u32>().ok()?;
+        (uid == 0 || (1000..60000).contains(&uid)).then_some((*name, uid, *home, *shell))
+    });
+    if json {
+        let items: Vec<String> = users
+            .map(|(name, uid, home, shell)| {
+                format!(
+                    "{{\"name\":\"{}\",\"uid\":{uid},\"home\":\"{}\",\"shell\":\"{}\"}}",
+                    json_escape(name),
+                    json_escape(home),
+                    json_escape(shell),
+                )
+            })
+            .collect();
+        return format!(
+            "{{\"schema_version\":{USER_SCHEMA_VERSION},\"users\":[{}]}}",
+            items.join(","),
+        );
+    }
+    let mut out = String::new();
+    for (name, uid, home, shell) in users {
+        out += &format!("{name:<16} uid={uid:<6} home={home} shell={shell}\n");
+    }
+    if out.is_empty() {
+        out = "no human users found in /etc/passwd".into();
+    }
+    out.trim_end().into()
+}
+
+fn users(json: bool) -> (String, u8) {
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    (format_users(&passwd, json), 0)
+}
+
+fn service(args: &[String]) -> (String, u8) {
+    let [unit] = args else {
+        return ("usage: oxctl service <unit>".into(), 2);
+    };
+    if unit.starts_with('-') {
+        return ("usage: oxctl service <unit>".into(), 2);
+    }
+    match probe("systemctl", &["status", unit, "--no-pager", "-n", "20"]) {
+        Some((ok, t)) => (t, u8::from(!ok)),
+        None => ("systemctl not available on this host".into(), 1),
+    }
+}
+
+fn log(args: &[String]) -> (String, u8) {
+    if args.len() > 1 || args.first().is_some_and(|u| u.starts_with('-')) {
+        return ("usage: oxctl log [unit]".into(), 2);
+    }
+    let unit = args.first();
+    let mut a = vec!["--no-pager", "-n", "50"];
+    if let Some(u) = unit {
+        a.push("-u");
+        a.push(u.as_str());
+    }
+    match probe("journalctl", &a) {
+        Some((ok, t)) => (t, u8::from(!ok)),
+        None => ("journalctl not available on this host".into(), 1),
+    }
+}
+
+// ------------------------------------------------------------------ main
+
+/// True when every arg is one of `allowed` and none repeats.
+fn flags_ok(args: &[String], allowed: &[&str]) -> bool {
+    args.iter()
+        .enumerate()
+        .all(|(i, a)| allowed.contains(&a.as_str()) && !args[..i].contains(a))
+}
+
+fn run(args: &[String]) -> (String, u8) {
+    let json = args.iter().any(|a| a == "--json");
+    let apply = args.iter().any(|a| a == "--apply");
+    let rest: Vec<String> = args
+        .iter()
+        .skip(1)
+        .filter(|a| !matches!(a.as_str(), "--json" | "--apply"))
+        .cloned()
+        .collect();
+    let tail = args.get(1..).unwrap_or_default();
+    // Commands with a fixed flag set: anything else is a usage error (exit 2).
+    let flag_set: Option<(&[&str], &str)> = match args.first().map(String::as_str) {
+        Some("status") => Some((&["--json"], "usage: oxctl status [--json]")),
+        Some("metrics") => Some((&["--json"], "usage: oxctl metrics [--json]")),
+        Some("disk") => Some((&["--json"], "usage: oxctl disk [--json]")),
+        Some("net") => Some((&["--json"], "usage: oxctl net [--json]")),
+        Some("user") => Some((&["--json"], "usage: oxctl user [--json]")),
+        Some("update-check") => Some((&[], "usage: oxctl update-check")),
+        Some("rollback-list") => Some((&[], "usage: oxctl rollback-list")),
+        Some("update") => Some((&["--apply"], "usage: oxctl update [--apply]")),
+        Some("rollback") => Some((&["--apply"], "usage: oxctl rollback [--apply]")),
+        _ => None,
+    };
+    if let Some((allowed, usage)) = flag_set {
+        if !flags_ok(tail, allowed) {
+            return (usage.into(), 2);
+        }
+    }
+    match args.first().map(String::as_str) {
+        Some("status") => status(json),
+        Some("doctor") => {
+            if apply || rest.iter().any(|a| a != "--strict") {
+                ("usage: oxctl doctor [--json] [--strict]".into(), 2)
+            } else {
+                doctor(json, !rest.is_empty())
+            }
+        }
+        Some("update-check") => update_check(),
+        Some("update") => {
+            if apply {
+                update_apply()
+            } else {
+                update_check()
+            }
+        }
+        Some("rollback-list") => rollback_list(),
+        Some("rollback") => {
+            if apply {
+                rollback_apply()
+            } else {
+                rollback_list()
+            }
+        }
+        Some("service") => service(tail),
+        Some("log") => log(tail),
+        Some("metrics") => metrics(json),
+        Some("disk") => disk(json),
+        Some("net") => net(json),
+        Some("user") => users(json),
+        Some("completions") => completions::run(&args[1..]),
+        Some("--help" | "-h" | "help") | None => (completions::usage(), 0),
+        Some(other) => (
+            format!(
+                "oxctl: unknown command {other:?}\n\n{}",
+                completions::usage()
+            ),
+            2,
+        ),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("tui") {
+        return tui::main(&args[1..]);
+    }
+    let (out, code) = run(&args);
+    if code == 0 {
+        println!("{out}");
+    } else {
+        eprintln!("{out}");
+    }
+    ExitCode::from(code)
+}
+
+// ----------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_release_and_meminfo_parse() {
+        let m = parse_os_release("NAME=\"Oxidation OS\"\nID=oxidation\n# comment\nBADLINE\n");
+        assert_eq!(m["ID"], "oxidation");
+        assert_eq!(m["NAME"], "Oxidation OS");
+        let mem = parse_meminfo("MemTotal:       16384 kB\nMemAvailable:    8192 kB\n");
+        assert_eq!(mem["MemTotal"], 16384);
+    }
+
+    #[test]
+    fn uptime_format() {
+        assert_eq!(fmt_uptime(90), "1m");
+        assert_eq!(fmt_uptime(3661), "1h 1m");
+        assert_eq!(fmt_uptime(90061), "1d 1h 1m");
+    }
+
+    #[test]
+    fn mount_readonly_longest_match_wins() {
+        let mounts = "/dev/vda3 / xfs rw,relatime 0 0\n\
+                      /dev/vda3 /usr xfs ro,relatime 0 0\n\
+                      tmpfs /run tmpfs rw,nosuid 0 0\n";
+        assert_eq!(mount_readonly(mounts, "/usr"), Some(true));
+        assert_eq!(mount_readonly(mounts, "/etc"), Some(false));
+        assert_eq!(mount_readonly("", "/usr"), None);
+    }
+
+    #[test]
+    fn df_parse() {
+        let t = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                 /dev/vda3 100 74 26 74% /\n";
+        assert_eq!(parse_df_usage(t), Some(74));
+        assert_eq!(parse_df_usage("garbage"), None);
+        assert_eq!(parse_df_usage(&t.replace("74%", "74")), None);
+        for (percent, expected) in [
+            (84, Level::Pass),
+            (85, Level::Warn),
+            (94, Level::Warn),
+            (95, Level::Fail),
+        ] {
+            assert_eq!(disk_level(percent), expected);
+        }
+    }
+
+    #[test]
+    fn memory_available_thresholds_and_invalid_data() {
+        for (available, expected) in [
+            (100, Level::Pass),
+            (99, Level::Warn),
+            (50, Level::Warn),
+            (49, Level::Fail),
+            (0, Level::Fail),
+            (1001, Level::Warn),
+        ] {
+            let mem = parse_meminfo(&format!("MemTotal: 1000 kB\nMemAvailable: {available} kB"));
+            assert_eq!(memory_available(&mem).0, expected);
+        }
+        for text in [
+            "MemTotal: 0\nMemAvailable: 0",
+            "MemTotal: 100\nMemAvailable: invalid",
+        ] {
+            assert_eq!(memory_available(&parse_meminfo(text)).0, Level::Warn);
+        }
+    }
+
+    #[test]
+    fn swap_threshold_and_no_swap() {
+        for (free, expected) in [(51, Level::Pass), (50, Level::Pass), (49, Level::Warn)] {
+            let mem = parse_meminfo(&format!("SwapTotal: 100 kB\nSwapFree: {free} kB"));
+            assert_eq!(swap_usage(&mem).0, expected);
+        }
+        assert_eq!(
+            swap_usage(&parse_meminfo("SwapTotal: 0 kB\nSwapFree: 0 kB")),
+            (Level::Pass, "no swap configured".into())
+        );
+        for text in ["", "SwapTotal: 100", "SwapTotal: 100\nSwapFree: 101"] {
+            assert_eq!(swap_usage(&parse_meminfo(text)).0, Level::Warn);
+        }
+    }
+
+    #[test]
+    fn load_parser_and_cpu_thresholds() {
+        let cpus = std::num::NonZeroUsize::new(2).unwrap();
+        for (load, expected) in [
+            ("3.00", Level::Pass),
+            ("3.01", Level::Warn),
+            ("6.00", Level::Warn),
+            ("6.01", Level::Fail),
+        ] {
+            let load = parse_load1(&format!("{load} 0.85 0.50 1/123 456")).unwrap();
+            assert_eq!(load_per_cpu(load, cpus).0, expected);
+        }
+        for text in ["", "invalid", "NaN", "inf", "-0.01"] {
+            assert_eq!(parse_load1(text), None);
+        }
+    }
+
+    #[test]
+    fn staged_bootc_status_parses_deployment_and_placeholders() {
+        let booted = "● Booted image: example/os:current";
+        assert_eq!(
+            parse_staged_bootc(&format!("  * Staged image: example/os:next\n{booted}")),
+            Some(true)
+        );
+        assert_eq!(parse_staged_bootc(booted), Some(false));
+        for placeholder in ["", "none", "N/A"] {
+            assert_eq!(
+                parse_staged_bootc(&format!("Staged image: {placeholder}\n{booted}")),
+                Some(false)
+            );
+        }
+        assert_eq!(parse_staged_bootc("Warning: staged image unknown"), None);
+    }
+
+    #[test]
+    fn bootc_lines_extracted() {
+        let t = "● Booted image: ghcr.io/x/y:1\n  Staged image: ghcr.io/x/y:2\n  Rollback image: ghcr.io/x/y:0\nrandom\n";
+        let lines = bootc_image_lines(t);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("ghcr.io/x/y:1"));
+    }
+
+    #[test]
+    fn json_escapes() {
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn metrics_json_emits_one_object_with_numeric_values() {
+        assert_eq!(
+            format_metrics_json(Some(120), Some(0.25), Some(16_777_216), Some(8_388_608)),
+            r#"{"schema_version":1,"oxidation_uptime_seconds":120,"oxidation_load1":0.25,"oxidation_memory_total_bytes":16777216,"oxidation_memory_available_bytes":8388608}"#,
+        );
+    }
+
+    #[test]
+    fn metrics_json_distinguishes_unavailable_values_from_zero() {
+        for load in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(
+                format_metrics_json(None, load, None, Some(0)),
+                r#"{"schema_version":1,"oxidation_uptime_seconds":null,"oxidation_load1":null,"oxidation_memory_total_bytes":null,"oxidation_memory_available_bytes":0}"#,
+            );
+        }
+    }
+
+    #[test]
+    fn disk_formats_devices_and_df() {
+        let devices = [("vd\"a".into(), 3_145_728), ("vdb".into(), 0)];
+        let df = "Filesystem Size\n/dev/vd\"a 1.5G \\";
+        assert_eq!(
+            format_disk(&devices, Some(df), true),
+            r#"{"schema_version":1,"devices":[{"path":"/dev/vd\"a","size_gib":1.5},{"path":"/dev/vdb","size_gib":0.0}],"df":"Filesystem Size\n/dev/vd\"a 1.5G \\"}"#,
+        );
+        assert_eq!(
+            format_disk(&devices, Some(df), false),
+            format!("/dev/vd\"a  1.5 GiB\n/dev/vdb  0.0 GiB\n\n{df}"),
+        );
+        assert_eq!(
+            format_disk(&[], None, true),
+            r#"{"schema_version":1,"devices":[],"df":null}"#,
+        );
+    }
+
+    #[test]
+    fn net_formats_interfaces_and_default_route() {
+        let interfaces = [("eth\\0".into(), "up".into(), "00:11:22:33:44:55".into())];
+        assert_eq!(
+            format_net(&interfaces, true, true),
+            r#"{"schema_version":1,"interfaces":[{"name":"eth\\0","state":"up","mac":"00:11:22:33:44:55"}],"has_default_route":true}"#,
+        );
+        assert_eq!(
+            format_net(&interfaces, true, false),
+            "eth\\0        up       00:11:22:33:44:55\ndefault route: present",
+        );
+        assert_eq!(
+            format_net(&[], false, true),
+            r#"{"schema_version":1,"interfaces":[],"has_default_route":false}"#,
+        );
+    }
+
+    #[test]
+    fn users_format_selected_passwd_entries() {
+        let passwd = "root:x:0:0::/root:/bin/sh\n\
+                      daemon:x:999:0::/:/bin/false\n\
+                      al\"ice:x:1000:1000::/home/al\\ice:/bin/\tsh\n\
+                      last:x:59999:0::/:/bin/sh:extra\n\
+                      nobody:x:60000:0::/:/bin/false\n\
+                      invalid:x:uid:0::/:/bin/sh\n\
+                      short:x:1001:0::/\n";
+        assert_eq!(
+            format_users(passwd, true),
+            r#"{"schema_version":1,"users":[{"name":"root","uid":0,"home":"/root","shell":"/bin/sh"},{"name":"al\"ice","uid":1000,"home":"/home/al\\ice","shell":"/bin/\tsh"},{"name":"last","uid":59999,"home":"/","shell":"/bin/sh"}]}"#,
+        );
+        assert_eq!(
+            format_users(passwd, false),
+            concat!(
+                "root             uid=0      home=/root shell=/bin/sh\n",
+                "al\"ice           uid=1000   home=/home/al\\ice shell=/bin/\tsh\n",
+                "last             uid=59999  home=/ shell=/bin/sh",
+            ),
+        );
+        assert_eq!(format_users("", true), r#"{"schema_version":1,"users":[]}"#);
+        assert_eq!(
+            format_users("", false),
+            "no human users found in /etc/passwd",
+        );
+    }
+
+    #[test]
+    fn disk_net_and_user_reject_extra_args() {
+        for cmd in ["disk", "net", "user"] {
+            for extras in [
+                &["extra"][..],
+                &["--bogus"],
+                &["--apply"],
+                &["--json", "extra"],
+                &["--json", "--json"],
+            ] {
+                let args: Vec<String> = [cmd]
+                    .into_iter()
+                    .chain(extras.iter().copied())
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(run(&args), (format!("usage: oxctl {cmd} [--json]"), 2));
+            }
+        }
+    }
+
+    #[test]
+    fn doctor_fact_parsers_degrade_to_unknown() {
+        assert_eq!(selinux_mode(Some("1"), None), Some("enforcing"));
+        assert_eq!(
+            selinux_mode(Some("0"), Some("SELINUX=enforcing")),
+            Some("permissive")
+        );
+        assert_eq!(
+            selinux_mode(None, Some("# c\nSELINUX=disabled\n")),
+            Some("disabled")
+        );
+        assert_eq!(selinux_mode(Some("?"), Some("SELINUX=bogus")), None);
+        assert_eq!(selinux_mode(None, None), None);
+
+        let df = "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/vda1 1000 400 600 40% /\n";
+        assert_eq!(parse_df_kib(df), Some((600, 1000, 40)));
+        assert_eq!(parse_df_kib("header only\n"), None);
+        assert_eq!(parse_df_kib("h\n/dev/vda1 1000 400 1600 40% /\n"), None);
+
+        assert_eq!(failed_units_count(None), None);
+        assert_eq!(failed_units_count(Some(&(false, "dbus down".into()))), None);
+        assert_eq!(failed_units_count(Some(&(true, String::new()))), Some(0));
+        assert_eq!(
+            failed_units_count(Some(&(
+                true,
+                "a.service failed\n\nb.service failed\n".into()
+            ))),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn doctor_json_shape_with_facts_and_nulls() {
+        let checks = vec![
+            Check {
+                name: "os-release",
+                level: Level::Pass,
+                detail: "ID=oxidation".into(),
+            },
+            Check {
+                name: "selinux",
+                level: Level::Unknown,
+                detail: "none".into(),
+            },
+        ];
+        let facts = DoctorFacts {
+            os_id: Some("oxidation".into()),
+            selinux_mode: Some("enforcing"),
+            failed_units: Some(0),
+            bootc_present: true,
+            root_disk: Some((600, 1000, 40)),
+        };
+        assert_eq!(
+            doctor_json(&checks, &facts),
+            r#"{"schema_version":2,"fails":0,"warns":0,"passes":1,"unknowns":1,"facts":{"os_id":"oxidation","selinux_mode":"enforcing","failed_units":0,"bootc_present":true,"root_disk_free_bytes":614400,"root_disk_total_bytes":1024000,"root_disk_used_percent":40},"checks":[{"check":"os-release","level":"PASS","detail":"ID=oxidation","hint":null},{"check":"selinux","level":"????","detail":"none","hint":"Check `getenforce`; to enforce now run `sudo setenforce 1` and set SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."}]}"#
+        );
+        let unknown = DoctorFacts {
+            os_id: None,
+            selinux_mode: None,
+            failed_units: None,
+            bootc_present: false,
+            root_disk: None,
+        };
+        let out = doctor_json(&[], &unknown);
+        assert!(out.contains(r#""os_id":null,"selinux_mode":null,"failed_units":null,"bootc_present":false,"root_disk_free_bytes":null"#), "{out}");
+    }
+
+    fn chk(name: &'static str, level: Level) -> Check {
+        Check {
+            name,
+            level,
+            detail: "d".into(),
+        }
+    }
+
+    #[test]
+    fn every_emitted_check_name_has_a_hint() {
+        // Names come from the live probe list, so a newly added check
+        // without a HINTS entry fails here.
+        for c in doctor_checks() {
+            assert!(
+                HINTS.iter().any(|(n, _)| *n == c.name),
+                "no remediation hint for check {:?}",
+                c.name
+            );
+        }
+    }
+
+    #[test]
+    fn hints_are_unique_nonempty_single_line() {
+        for (i, (name, hint)) in HINTS.iter().enumerate() {
+            assert!(!hint.trim().is_empty() && !hint.contains('\n'), "{name}");
+            assert!(HINTS[i + 1..].iter().all(|(n, _)| n != name), "dup {name}");
+        }
+    }
+
+    #[test]
+    fn hint_only_for_non_pass_known_checks() {
+        assert_eq!(hint_for("failed-units", Level::Pass), None);
+        assert_eq!(hint_for("no-such-check", Level::Fail), None);
+        for level in [Level::Warn, Level::Fail, Level::Unknown] {
+            assert!(hint_for("failed-units", level)
+                .unwrap()
+                .contains("systemctl --failed"));
+        }
+    }
+
+    #[test]
+    fn exit_code_fail_always_warn_only_when_strict() {
+        let pass = [chk("a", Level::Pass), chk("b", Level::Unknown)];
+        let warn = [chk("a", Level::Pass), chk("b", Level::Warn)];
+        let fail = [chk("a", Level::Warn), chk("b", Level::Fail)];
+        assert_eq!(doctor_exit_code(&pass, false), 0);
+        assert_eq!(doctor_exit_code(&pass, true), 0, "UNKNOWN never fails");
+        assert_eq!(doctor_exit_code(&warn, false), 0);
+        assert_eq!(doctor_exit_code(&warn, true), 1);
+        assert_eq!(doctor_exit_code(&fail, false), 1);
+        assert_eq!(doctor_exit_code(&[], true), 0);
+    }
+
+    #[test]
+    fn doctor_text_shows_hints_under_problems_only() {
+        let checks = [
+            chk("dns", Level::Pass),
+            chk("tpm", Level::Warn),
+            chk("failed-units", Level::Fail),
+            chk("mystery", Level::Fail),
+        ];
+        let out = doctor_text(&checks);
+        assert_eq!(out.matches("hint:").count(), 2, "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        let tpm = lines
+            .iter()
+            .position(|l| l.starts_with("[WARN] tpm"))
+            .unwrap();
+        assert!(
+            lines[tpm + 1].trim_start().starts_with("hint: No TPM"),
+            "{out}"
+        );
+        assert!(lines
+            .last()
+            .unwrap()
+            .starts_with("summary: 2 fail, 1 warn, 1 pass"));
+    }
+
+    #[test]
+    fn doctor_json_hint_is_string_or_null_and_escaped() {
+        let facts = DoctorFacts {
+            os_id: None,
+            selinux_mode: None,
+            failed_units: None,
+            bootc_present: false,
+            root_disk: None,
+        };
+        let out = doctor_json(&[chk("dns", Level::Pass), chk("tpm", Level::Warn)], &facts);
+        assert!(out.starts_with(r#"{"schema_version":2,"#), "{out}");
+        assert!(
+            out.contains(r#""check":"dns","level":"PASS","detail":"d","hint":null"#),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#""check":"tpm","level":"WARN","detail":"d","hint":"No TPM"#),
+            "{out}"
+        );
+        // Unknown check name: null, not invented advice.
+        let out = doctor_json(&[chk("mystery", Level::Fail)], &facts);
+        assert!(out.contains(r#""hint":null"#), "{out}");
+    }
+
+    #[test]
+    fn doctor_schema_version_is_pinned() {
+        assert_eq!(DOCTOR_SCHEMA_VERSION, 2);
+    }
+
+    #[test]
+    fn doctor_rejects_unknown_args_and_accepts_strict() {
+        for extras in [
+            &["extra"][..],
+            &["--bogus"],
+            &["--apply"],
+            &["--strict", "x"],
+        ] {
+            let args: Vec<String> = ["doctor"]
+                .into_iter()
+                .chain(extras.iter().copied())
+                .map(str::to_string)
+                .collect();
+            assert_eq!(
+                run(&args),
+                ("usage: oxctl doctor [--json] [--strict]".into(), 2)
+            );
+        }
+        for extras in [
+            &["--strict"][..],
+            &["--json", "--strict"],
+            &["--strict", "--json"],
+        ] {
+            let args: Vec<String> = ["doctor"]
+                .into_iter()
+                .chain(extras.iter().copied())
+                .map(str::to_string)
+                .collect();
+            assert_ne!(run(&args).1, 2, "{extras:?}");
+        }
+    }
+
+    #[test]
+    fn strict_flag_is_in_help_and_completions() {
+        let (help, _) = run(&["help".into()]);
+        assert!(help.contains("doctor [--json] [--strict]"), "{help}");
+        let (zsh, _) = run(&["completions".into(), "zsh".into()]);
+        assert!(zsh.contains("doctor) compadd -- --json --strict"), "{zsh}");
+    }
+
+    #[test]
+    fn status_and_doctor_run_on_this_host() {
+        // Smoke: real probes must not panic and must produce output.
+        let (out, code) = status(false);
+        assert_eq!(code, 0);
+        assert!(out.contains("host="), "{out}");
+        let (out, _) = doctor(true, false);
+        assert!(out.starts_with("{\"schema_version\":2,\"fails\":"), "{out}");
+    }
+
+    // ---- minimal JSON parser (no deps): proves emitted text is well-formed.
+    #[derive(Debug, PartialEq)]
+    enum J {
+        Null,
+        Bool(bool),
+        Num(f64),
+        Str(String),
+        Arr(Vec<J>),
+        Obj(Vec<(String, J)>),
+    }
+
+    impl J {
+        fn get(&self, k: &str) -> Option<&J> {
+            match self {
+                J::Obj(v) => v.iter().find(|(n, _)| n == k).map(|(_, v)| v),
+                _ => None,
+            }
+        }
+        fn keys(&self) -> Vec<&str> {
+            match self {
+                J::Obj(v) => v.iter().map(|(k, _)| k.as_str()).collect(),
+                _ => vec![],
+            }
+        }
+    }
+
+    fn parse_json(text: &str) -> Result<J, String> {
+        struct P<'a>(&'a [u8], usize);
+        impl P<'_> {
+            fn ws(&mut self) {
+                while self.0.get(self.1).is_some_and(u8::is_ascii_whitespace) {
+                    self.1 += 1;
+                }
+            }
+            fn eat(&mut self, c: u8) -> Result<(), String> {
+                self.ws();
+                if self.0.get(self.1) == Some(&c) {
+                    self.1 += 1;
+                    Ok(())
+                } else {
+                    Err(format!("expected {:?} at {}", c as char, self.1))
+                }
+            }
+            fn lit(&mut self, w: &str, v: J) -> Result<J, String> {
+                if self.0[self.1..].starts_with(w.as_bytes()) {
+                    self.1 += w.len();
+                    Ok(v)
+                } else {
+                    Err(format!("bad literal at {}", self.1))
+                }
+            }
+            fn string(&mut self) -> Result<String, String> {
+                self.eat(b'"')?;
+                let mut out = Vec::new();
+                loop {
+                    let c = *self.0.get(self.1).ok_or("unterminated string")?;
+                    self.1 += 1;
+                    match c {
+                        b'"' => return String::from_utf8(out).map_err(|e| e.to_string()),
+                        0..=0x1f => return Err("raw control char in string".into()),
+                        b'\\' => {
+                            let e = *self.0.get(self.1).ok_or("bad escape")?;
+                            self.1 += 1;
+                            match e {
+                                b'"' | b'\\' | b'/' => out.push(e),
+                                b'n' => out.push(b'\n'),
+                                b'r' => out.push(b'\r'),
+                                b't' => out.push(b'\t'),
+                                b'b' => out.push(8),
+                                b'f' => out.push(12),
+                                b'u' => {
+                                    let h = self.0.get(self.1..self.1 + 4).ok_or("short \\u")?;
+                                    let n = u32::from_str_radix(
+                                        std::str::from_utf8(h).map_err(|e| e.to_string())?,
+                                        16,
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    self.1 += 4;
+                                    let ch = char::from_u32(n).ok_or("surrogate")?;
+                                    out.extend(ch.to_string().as_bytes());
+                                }
+                                _ => return Err("bad escape".into()),
+                            }
+                        }
+                        _ => out.push(c),
+                    }
+                }
+            }
+            fn value(&mut self) -> Result<J, String> {
+                self.ws();
+                match self.0.get(self.1).copied() {
+                    Some(b'n') => self.lit("null", J::Null),
+                    Some(b't') => self.lit("true", J::Bool(true)),
+                    Some(b'f') => self.lit("false", J::Bool(false)),
+                    Some(b'"') => self.string().map(J::Str),
+                    Some(b'[') => {
+                        self.1 += 1;
+                        let mut v = Vec::new();
+                        self.ws();
+                        if self.0.get(self.1) == Some(&b']') {
+                            self.1 += 1;
+                            return Ok(J::Arr(v));
+                        }
+                        loop {
+                            v.push(self.value()?);
+                            self.ws();
+                            match self.0.get(self.1) {
+                                Some(b',') => self.1 += 1,
+                                Some(b']') => {
+                                    self.1 += 1;
+                                    return Ok(J::Arr(v));
+                                }
+                                _ => return Err(format!("bad array at {}", self.1)),
+                            }
+                        }
+                    }
+                    Some(b'{') => {
+                        self.1 += 1;
+                        let mut v: Vec<(String, J)> = Vec::new();
+                        self.ws();
+                        if self.0.get(self.1) == Some(&b'}') {
+                            self.1 += 1;
+                            return Ok(J::Obj(v));
+                        }
+                        loop {
+                            let k = self.string()?;
+                            if v.iter().any(|(n, _)| *n == k) {
+                                return Err(format!("duplicate key {k}"));
+                            }
+                            self.eat(b':')?;
+                            v.push((k, self.value()?));
+                            self.ws();
+                            match self.0.get(self.1) {
+                                Some(b',') => self.1 += 1,
+                                Some(b'}') => {
+                                    self.1 += 1;
+                                    return Ok(J::Obj(v));
+                                }
+                                _ => return Err(format!("bad object at {}", self.1)),
+                            }
+                        }
+                    }
+                    Some(b'-' | b'0'..=b'9') => {
+                        let st = self.1;
+                        while self.0.get(self.1).is_some_and(|c| {
+                            matches!(c, b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                        }) {
+                            self.1 += 1;
+                        }
+                        let t =
+                            std::str::from_utf8(&self.0[st..self.1]).map_err(|e| e.to_string())?;
+                        t.parse::<f64>().map(J::Num).map_err(|e| e.to_string())
+                    }
+                    _ => Err(format!("unexpected input at {}", self.1)),
+                }
+            }
+        }
+        let mut p = P(text.as_bytes(), 0);
+        let v = p.value()?;
+        p.ws();
+        if p.1 == text.len() {
+            Ok(v)
+        } else {
+            Err("trailing data".into())
+        }
+    }
+
+    fn fixture_status() -> Status {
+        Status {
+            hostname: "ho\"st".into(),
+            os: "Oxidation \\ OS".into(),
+            os_id: "oxidation".into(),
+            kernel: "7.0".into(),
+            arch: "x86_64".into(),
+            uptime_secs: 90,
+            load: "0.1 0.2 0.3".into(),
+            mem_total_kib: 2048,
+            mem_avail_kib: 1024,
+            usr_readonly: None,
+            ostree_booted: true,
+            bootc_present: false,
+            bootc_summary: None,
+        }
+    }
+
+    fn assert_shape(out: &str, version: u32, keys: &[&str]) -> J {
+        let j = parse_json(out).unwrap_or_else(|e| panic!("invalid JSON ({e}): {out}"));
+        assert!(matches!(j, J::Obj(_)), "top level must be an object: {out}");
+        assert_eq!(j.get("schema_version"), Some(&J::Num(f64::from(version))));
+        assert_eq!(j.keys()[0], "schema_version", "version comes first");
+        let mut want: Vec<&str> = keys.to_vec();
+        want.insert(0, "schema_version");
+        assert_eq!(j.keys(), want, "{out}");
+        j
+    }
+
+    #[test]
+    fn test_parser_rejects_malformed_json() {
+        for bad in [
+            "",
+            "{",
+            "{\"a\":1,}",
+            "{\"a\":1}x",
+            "{\"a\":\"\n\"}",
+            "{\"a\":1,\"a\":2}",
+            "[1 2]",
+        ] {
+            assert!(parse_json(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(parse_json("{\"a\":[1,null,true,\"x\\u0041\"]}").is_ok());
+    }
+
+    #[test]
+    fn status_json_shape_and_values() {
+        let j = assert_shape(
+            &status_json(&fixture_status()),
+            1,
+            &[
+                "hostname",
+                "os",
+                "os_id",
+                "kernel",
+                "arch",
+                "uptime_secs",
+                "load",
+                "mem_total_kib",
+                "mem_available_kib",
+                "usr_readonly",
+                "ostree_booted",
+                "bootc_present",
+            ],
+        );
+        assert_eq!(j.get("hostname"), Some(&J::Str("ho\"st".into())));
+        assert_eq!(j.get("usr_readonly"), Some(&J::Null));
+        assert_eq!(j.get("ostree_booted"), Some(&J::Bool(true)));
+        assert_eq!(j.get("uptime_secs"), Some(&J::Num(90.0)));
+        let mut s = fixture_status();
+        s.usr_readonly = Some(true);
+        let j = parse_json(&status_json(&s)).unwrap();
+        assert_eq!(j.get("usr_readonly"), Some(&J::Bool(true)));
+    }
+
+    #[test]
+    fn metrics_json_shape_parses_with_and_without_values() {
+        let keys = [
+            "oxidation_uptime_seconds",
+            "oxidation_load1",
+            "oxidation_memory_total_bytes",
+            "oxidation_memory_available_bytes",
+        ];
+        let j = assert_shape(
+            &format_metrics_json(Some(5), Some(1.5), Some(10), Some(4)),
+            1,
+            &keys,
+        );
+        assert_eq!(j.get("oxidation_load1"), Some(&J::Num(1.5)));
+        let j = assert_shape(&format_metrics_json(None, None, None, None), 1, &keys);
+        assert_eq!(j.get("oxidation_uptime_seconds"), Some(&J::Null));
+    }
+
+    #[test]
+    fn disk_json_shape_parses_with_hostile_strings() {
+        let devices = [("vd\"a\n".into(), 2048)];
+        let j = assert_shape(
+            &format_disk(&devices, Some("a\tb\u{1}\\"), true),
+            1,
+            &["devices", "df"],
+        );
+        let Some(J::Arr(d)) = j.get("devices") else {
+            panic!("devices not array")
+        };
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].keys(), ["path", "size_gib"]);
+        assert_eq!(j.get("df"), Some(&J::Str("a\tb\u{1}\\".into())));
+        let j = assert_shape(&format_disk(&[], None, true), 1, &["devices", "df"]);
+        assert_eq!(j.get("df"), Some(&J::Null));
+    }
+
+    #[test]
+    fn net_json_shape_parses() {
+        let ifs = [("lo".into(), "unknown".into(), "00:00:00:00:00:00".into())];
+        let j = assert_shape(
+            &format_net(&ifs, false, true),
+            1,
+            &["interfaces", "has_default_route"],
+        );
+        let Some(J::Arr(a)) = j.get("interfaces") else {
+            panic!("interfaces not array")
+        };
+        assert_eq!(a[0].keys(), ["name", "state", "mac"]);
+        assert_eq!(j.get("has_default_route"), Some(&J::Bool(false)));
+    }
+
+    #[test]
+    fn user_json_shape_parses() {
+        let j = assert_shape(
+            &format_users("a\"b:x:1000:1:::/bin/sh\n", true),
+            1,
+            &["users"],
+        );
+        let Some(J::Arr(u)) = j.get("users") else {
+            panic!("users not array")
+        };
+        assert_eq!(u[0].keys(), ["name", "uid", "home", "shell"]);
+        assert_eq!(u[0].get("name"), Some(&J::Str("a\"b".into())));
+        assert_shape(&format_users("", true), 1, &["users"]);
+    }
+
+    #[test]
+    fn doctor_json_still_parses_at_version_2() {
+        let facts = DoctorFacts {
+            os_id: None,
+            selinux_mode: None,
+            failed_units: None,
+            bootc_present: false,
+            root_disk: None,
+        };
+        let j = parse_json(&doctor_json(&[], &facts)).expect("doctor json parses");
+        assert_eq!(j.get("schema_version"), Some(&J::Num(2.0)));
+    }
+
+    #[test]
+    fn json_outputs_are_all_top_level_objects_with_a_version() {
+        for out in [
+            status_json(&fixture_status()),
+            format_metrics_json(None, None, None, None),
+            format_disk(&[], None, true),
+            format_net(&[], false, true),
+            format_users("", true),
+        ] {
+            assert!(out.starts_with("{\"schema_version\":1,"), "{out}");
+        }
+    }
+
+    #[test]
+    fn status_metrics_and_update_commands_reject_bad_args() {
+        let usage = [
+            ("status", "usage: oxctl status [--json]"),
+            ("metrics", "usage: oxctl metrics [--json]"),
+            ("update-check", "usage: oxctl update-check"),
+            ("rollback-list", "usage: oxctl rollback-list"),
+            ("update", "usage: oxctl update [--apply]"),
+            ("rollback", "usage: oxctl rollback [--apply]"),
+        ];
+        for (cmd, u) in usage {
+            for extra in [&["extra"][..], &["--bogus"], &["--json", "--json"]] {
+                let a: Vec<String> = std::iter::once(cmd)
+                    .chain(extra.iter().copied())
+                    .map(Into::into)
+                    .collect();
+                assert_eq!(run(&a), (u.to_string(), 2), "{a:?}");
+            }
+        }
+        for cmd in ["update-check", "rollback-list"] {
+            assert_eq!(run(&[cmd.into(), "--apply".into()]).1, 2);
+            assert_eq!(run(&[cmd.into(), "--json".into()]).1, 2);
+        }
+        for cmd in ["update", "rollback"] {
+            assert_eq!(run(&[cmd.into(), "--json".into()]).1, 2);
+            assert_eq!(run(&[cmd.into(), "--apply".into(), "--apply".into()]).1, 2);
+        }
+        assert_eq!(run(&["status".into(), "--apply".into()]).1, 2);
+    }
+
+    #[test]
+    fn service_and_log_validate_positionals() {
+        for a in [
+            &["service"][..],
+            &["service", "a", "b"],
+            &["service", "--json"],
+            &["service", "-x"],
+        ] {
+            let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            assert_eq!(run(&a), ("usage: oxctl service <unit>".into(), 2));
+        }
+        for a in [&["log", "a", "b"][..], &["log", "--json"], &["log", "-f"]] {
+            let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
+            assert_eq!(run(&a), ("usage: oxctl log [unit]".into(), 2));
+        }
+    }
+
+    #[test]
+    fn flags_ok_rejects_unknown_and_duplicates() {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(flags_ok(&v(&[]), &[]));
+        assert!(flags_ok(&v(&["--json"]), &["--json"]));
+        assert!(!flags_ok(&v(&["--json", "--json"]), &["--json"]));
+        assert!(!flags_ok(&v(&["--x"]), &["--json"]));
+    }
+}

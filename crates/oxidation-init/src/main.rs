@@ -1,0 +1,413 @@
+//! Command-line wiring for the oxidation-init supervisor prototype.
+//! Systemd remains PID 1 in the shipped image. Signals delivered to the
+//! supervisor are caught via signal-hook (safe API, no unsafe in this
+//! crate): termination signals graceful-stop children and exit, others
+//! forward. `--signal-child` is a parity-test mode proving the catcher.
+
+use oxidation_init::{
+    activation::recv_fds,
+    cgroup::CgroupManager,
+    control::{control_request, register_for_fds},
+    journal::JournalSink,
+    notify::send_notify,
+    order::start_order,
+    orphans::{become_child_subreaper, reap_adopted_zombies},
+    signals::{Signal, SignalCatcher},
+    socket_activation::{listener_from_activation, listener_from_stdin},
+    spec::{self, ServiceSpec},
+    supervisor::Supervisor,
+    timer::parse_timer,
+    unit::parse_unit,
+};
+use std::{
+    collections::HashSet,
+    env,
+    error::Error,
+    fs,
+    io::{Read, Write},
+    os::{
+        fd::AsFd,
+        unix::{net::UnixListener, process::CommandExt},
+    },
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--check-units") => {
+            if let Err(error) = check_units(&args[1..]) {
+                eprintln!("oxidation-init: {error}");
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
+        Some("--check-timers") => {
+            if !check_timers(&args[1..]) {
+                std::process::exit(2);
+            }
+            return Ok(());
+        }
+        Some("--exit-child") => return Ok(()),
+        Some("--signal-child") => {
+            // Parity-test mode: prove SignalCatcher observes SIGTERM.
+            let mut catcher = SignalCatcher::new()?;
+            println!("ready");
+            std::io::stdout().flush()?;
+            loop {
+                for signal in catcher.poll() {
+                    if signal == Signal::Term {
+                        println!("got SIGTERM");
+                        std::process::exit(42);
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        Some("--orphan-reaper-child") => {
+            // Parity-test mode: adopt and reap an orphaned grandchild.
+            become_child_subreaper()?;
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 0.3 & exit 0")
+                .spawn()?;
+            child.wait()?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let reaped = reap_adopted_zombies(
+                    Path::new("/proc"),
+                    std::process::id(),
+                    &std::collections::HashSet::new(),
+                )?;
+                if let Some(orphan) = reaped.first() {
+                    println!("reaped {}", orphan.pid);
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    eprintln!("orphan was not reaped");
+                    std::process::exit(1);
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Some("--sleep-child") => {
+            let milliseconds = args
+                .get(1)
+                .ok_or("--sleep-child needs milliseconds")?
+                .parse()?;
+            thread::sleep(Duration::from_millis(milliseconds));
+            return Ok(());
+        }
+        Some(mode @ ("--activation-launch" | "--session-launch")) => {
+            let activation = mode == "--activation-launch";
+            let mut rest = &args[1..];
+            let activation_session = activation
+                && rest.first().is_some_and(|arg| arg == "--setsid")
+                && rest.get(1).is_some_and(|arg| arg == "--");
+            if activation_session {
+                rest = &rest[1..];
+            }
+            if rest.first().is_some_and(|arg| arg == "--") {
+                rest = &rest[1..];
+            } else if !activation {
+                return Err("--session-launch needs -- PROGRAM [ARGS...]".into());
+            }
+            let (program, arguments) = rest
+                .split_first()
+                .ok_or_else(|| format!("{mode} needs a program"))?;
+            if !activation || activation_session {
+                rustix::process::setsid()
+                    .map_err(|error| format!("{mode}: setsid failed: {error}"))?;
+            }
+            let mut command = std::process::Command::new(program);
+            command.args(arguments);
+            if activation {
+                // The launcher keeps its PID and fd 3 across exec.
+                command.env("LISTEN_PID", std::process::id().to_string());
+            }
+            return Err(command.exec().into());
+        }
+        Some("--socket-child") => {
+            // Launcher tests require LISTEN_PID to name this process
+            // and the activation descriptor to start at fd 3.
+            if args.get(1).is_some_and(|arg| arg == "--require-listen-pid")
+                || env::var_os("LISTEN_PID").is_some()
+            {
+                let env_map: std::collections::HashMap<String, String> = env::vars().collect();
+                let activation =
+                    oxidation_init::activation::parse_activation(&env_map, std::process::id())?
+                        .ok_or("LISTEN_PID does not name this process")?;
+                if activation.fds.first().map(|fd| fd.fd) != Some(3) {
+                    return Err("activation fd is not 3".into());
+                }
+            }
+            if let Ok(expected) = env::var("OX_EXPECT_FDNAME") {
+                if env::var("LISTEN_FDNAMES").as_deref() != Ok(expected.as_str()) {
+                    return Err(format!(
+                        "LISTEN_FDNAMES {:?} != expected {expected:?}",
+                        env::var("LISTEN_FDNAMES")
+                    )
+                    .into());
+                }
+            }
+            let listener = if env::var("OX_LISTEN_FD").as_deref() == Ok("3") {
+                listener_from_activation()?
+            } else {
+                listener_from_stdin()?
+            };
+            let (mut connection, _) = listener.accept()?;
+            connection.write_all(b"hello\n")?;
+            return Ok(());
+        }
+        Some("--control-ping") | Some("--control-status") => {
+            let path = args.get(1).ok_or("control mode needs a socket path")?;
+            let line = if args[0] == "--control-ping" {
+                "PING"
+            } else {
+                "STATUS"
+            };
+            let reply = control_request(Path::new(path), line, None)?;
+            print!("{}", reply.payload);
+            return Ok(());
+        }
+        Some("--control-request-fd") => {
+            // Ask the supervisor for a running service's activation
+            // listener over the control socket (SCM_RIGHTS), then
+            // accept one connection on the received descriptor.
+            let path = args
+                .get(1)
+                .ok_or("--control-request-fd needs a socket path")?;
+            let service = args.get(2).ok_or("--control-request-fd needs a service")?;
+            let mut reply =
+                control_request(Path::new(path), &format!("REQUESTFD {service}"), None)?;
+            print!("{}", reply.payload);
+            std::io::stdout().flush()?;
+            let fd = reply
+                .fds
+                .pop()
+                .ok_or("REQUESTFD reply carried no descriptor")?;
+            let listener = UnixListener::from(fd);
+            let (mut connection, _) = listener.accept()?;
+            connection.write_all(b"hello\n")?;
+            return Ok(());
+        }
+        Some("--control-pass-file") => {
+            // Pass an open file descriptor to a registered running
+            // service through the supervisor control socket.
+            let path = args
+                .get(1)
+                .ok_or("--control-pass-file needs a socket path")?;
+            let service = args.get(2).ok_or("--control-pass-file needs a service")?;
+            let fd_name = args.get(3).ok_or("--control-pass-file needs an fd name")?;
+            let file_path = args.get(4).ok_or("--control-pass-file needs a file")?;
+            let file = std::fs::File::open(file_path)?;
+            let reply = control_request(
+                Path::new(path),
+                &format!("PASSFD {service} {fd_name}"),
+                Some(file.as_fd()),
+            )?;
+            print!("{}", reply.payload);
+            return Ok(());
+        }
+        Some("--fd-receiver-child") => {
+            // Parity-test service: register this process's fd inbox
+            // with the supervisor, wait for one forwarded descriptor,
+            // then use it as a listener (accept + hello) or a file
+            // (print contents).
+            let path = args
+                .get(1)
+                .ok_or("--fd-receiver-child needs a socket path")?;
+            let service = args.get(2).ok_or("--fd-receiver-child needs a service")?;
+            let kind = args.get(3).map(String::as_str).unwrap_or("listener");
+            let inbox = register_for_fds(Path::new(path), service)?;
+            inbox.set_read_timeout(Some(Duration::from_secs(10)))?;
+            println!("registered");
+            std::io::stdout().flush()?;
+            let mut received = recv_fds(&inbox, 64, 1)?;
+            println!("got {}", String::from_utf8_lossy(&received.payload).trim());
+            std::io::stdout().flush()?;
+            let fd = received.fds.pop().ok_or("forwarded message had no fd")?;
+            match kind {
+                "file" => {
+                    let mut contents = String::new();
+                    std::fs::File::from(fd).read_to_string(&mut contents)?;
+                    println!("contents {contents}");
+                }
+                _ => {
+                    let listener = UnixListener::from(fd);
+                    let (mut connection, _) = listener.accept()?;
+                    connection.write_all(b"hello\n")?;
+                }
+            }
+            return Ok(());
+        }
+        Some("--notify-child") => {
+            let path = env::var_os("NOTIFY_SOCKET").ok_or("NOTIFY_SOCKET is unset")?;
+            send_notify(Path::new(&path), b"READY=1")?;
+            send_notify(Path::new(&path), b"WATCHDOG=1")?;
+            thread::sleep(Duration::from_millis(300));
+            return Ok(());
+        }
+        Some("--notify-after") => {
+            // Parity-test service: after a delay, send one notification
+            // (`\n` in the argument becomes a newline) then idle.
+            let milliseconds = args
+                .get(1)
+                .ok_or("--notify-after needs milliseconds")?
+                .parse()?;
+            let payload = args.get(2).ok_or("--notify-after needs a payload")?;
+            thread::sleep(Duration::from_millis(milliseconds));
+            let path = env::var_os("NOTIFY_SOCKET").ok_or("NOTIFY_SOCKET is unset")?;
+            send_notify(Path::new(&path), payload.replace("\\n", "\n").as_bytes())?;
+            thread::sleep(Duration::from_secs(30));
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let input = env::var("OX_INIT_SERVICES").unwrap_or_default();
+    let mut check = false;
+    let mut paths = Vec::new();
+    let mut options = args.iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            "--check" => check = true,
+            "--unit-file" => paths.push(
+                options
+                    .next()
+                    .filter(|path| !path.starts_with("--"))
+                    .ok_or("--unit-file needs a path")?,
+            ),
+            _ => return Err(format!("unknown option {option:?}").into()),
+        }
+    }
+    if check || (paths.is_empty() && input.is_empty()) {
+        println!("oxidation-init supervisor prototype: ordering, restart/backoff, cgroups, notify/watchdog, socket activation, control socket with SCM_RIGHTS fd passing, structured journal output");
+        println!(
+            "Systemd remains PID 1. Set OX_INIT_SERVICES=\"name:/path args;...\" or use --unit-file PATH (repeatable) to run services. Use --check-units PATH... to validate service units or --check-timers PATH... to validate timer units. OX_INIT_CONTROL_SOCKET=<path> enables the control socket (--control-ping/--control-status/--control-request-fd/--control-pass-file are clients)."
+        );
+        return Ok(());
+    }
+    let units = load_units(paths.into_iter().map(String::as_str))?;
+    let unit_names: HashSet<_> = units.iter().map(|unit| unit.name.as_str()).collect();
+    let mut services = spec::parse(&input)?;
+    services.retain(|service| !unit_names.contains(service.name.as_str()));
+    services.extend(units);
+
+    let cgroup = env::var_os("OX_INIT_CGROUP_ROOT").map_or_else(CgroupManager::default, |root| {
+        CgroupManager { root: root.into() }
+    });
+    let runtime = env::var_os("OX_INIT_RUNTIME_DIR").map(Into::into);
+    let configured_journal = if let Some(path) = env::var_os("OX_INIT_JOURNAL_SOCKET") {
+        JournalSink::datagram(Path::new(&path))
+    } else if let Some(path) = env::var_os("OX_INIT_JOURNAL_FILE") {
+        JournalSink::append_file(Path::new(&path))
+    } else {
+        Ok(JournalSink::Stderr)
+    };
+    let journal = configured_journal.unwrap_or_else(|error| {
+        eprintln!("oxidation-init: journal setup failed, using stderr: {error}");
+        JournalSink::Stderr
+    });
+    // Register handlers before spawning so no termination signal can
+    // arrive with the default disposition once children exist.
+    let mut catcher = SignalCatcher::new()?;
+    if let Err(error) = become_child_subreaper() {
+        eprintln!("oxidation-init: child-subreaper setup failed: {error}");
+    }
+    let mut supervisor = Supervisor::new(services, cgroup, journal, runtime)?;
+    if let Ok(exe) = env::current_exe() {
+        supervisor.set_launcher(exe);
+    }
+    if let Some(path) = env::var_os("OX_INIT_CONTROL_SOCKET") {
+        supervisor.enable_control_socket(Path::new(&path))?;
+    }
+    supervisor.spawn_all();
+    loop {
+        for signal in catcher.poll() {
+            if signal.is_termination() {
+                supervisor.stop_all();
+                return Ok(());
+            }
+            if signal == Signal::Child {
+                supervisor.reap_orphans();
+            } else {
+                supervisor.forward_signal(signal);
+            }
+        }
+        supervisor.tick(Instant::now());
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn load_units<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<Vec<ServiceSpec>, String> {
+    let mut services = Vec::new();
+    let mut names = HashSet::new();
+    for path in paths {
+        let (name, text) = read_unit(path).map_err(|error| format!("{path:?}: {error}"))?;
+        let outcome = parse_unit(name, &text).map_err(|error| format!("{path:?}: {error}"))?;
+        if !names.insert(outcome.spec.name.clone()) {
+            return Err(format!(
+                "{path:?}: duplicate service name {:?}",
+                outcome.spec.name
+            ));
+        }
+        for warning in outcome.warnings {
+            eprintln!("oxidation-init: {path:?}: warning: {warning}");
+        }
+        services.push(outcome.spec);
+    }
+    Ok(services)
+}
+
+fn read_unit(path: &str) -> Result<(&str, String), String> {
+    let name = Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("expected a unit filename")?;
+    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    Ok((name, text))
+}
+
+fn check_units(paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("--check-units needs at least one path".into());
+    }
+    let services = load_units(paths.iter().map(String::as_str))?;
+    for index in start_order(&services)? {
+        let service = &services[index];
+        println!(
+            "{}: argv={:?} after={:?} before={:?} requires={:?} wants={:?} notify={} start_timeout={:?} restart={:?} restart_delay={:?} start_limit_burst={} start_limit_interval={:?} watchdog={:?} session={}",
+            service.name, service.argv, service.after, service.before, service.requires,
+            service.wants, service.notify, service.start_timeout,
+            service.restart, service.restart_delay, service.start_limit_burst,
+            service.start_limit_interval, service.watchdog, service.session
+        );
+    }
+    Ok(())
+}
+
+fn check_timers(paths: &[String]) -> bool {
+    if paths.is_empty() {
+        eprintln!("oxidation-init: --check-timers needs at least one path");
+        return false;
+    }
+    let mut valid = true;
+    for path in paths {
+        match read_unit(path).and_then(|(name, text)| parse_timer(name, &text)) {
+            Ok(outcome) => {
+                for warning in outcome.warnings {
+                    eprintln!("oxidation-init: {path:?}: warning: {warning}");
+                }
+                println!("{path:?}: OK");
+            }
+            Err(error) => {
+                eprintln!("oxidation-init: {path:?}: {error}");
+                valid = false;
+            }
+        }
+    }
+    valid
+}
