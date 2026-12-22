@@ -1,6 +1,8 @@
 //! Service configuration. Arguments use the original whitespace splitting.
 
-use crate::{cgroup::valid_service_name, condition::Condition, environment::Environment};
+use crate::{
+    cgroup::valid_service_name, condition::Condition, environment::Environment, signals::Signal,
+};
 use signal_hook::{
     consts::signal::{SIGHUP, SIGINT, SIGPIPE, SIGTERM},
     low_level::signal_name,
@@ -136,6 +138,8 @@ pub struct ServiceSpec {
     /// Sliding window for spawn attempts. Zero disables rate limiting.
     pub start_limit_interval: Duration,
     pub watchdog: Option<Duration>,
+    /// Initial watchdog expiry signal. SIGKILL retains immediate escalation.
+    pub watchdog_signal: Signal,
     /// `Type=notify`: dependents wait for READY=1 from this service.
     pub notify: bool,
     /// Time allowed to reach READY for a notify service; zero disables.
@@ -216,6 +220,7 @@ impl ServiceSpec {
             start_limit_burst: DEFAULT_START_LIMIT_BURST,
             start_limit_interval: DEFAULT_START_LIMIT_INTERVAL,
             watchdog: None,
+            watchdog_signal: Signal::Kill,
             notify: false,
             start_timeout: DEFAULT_START_TIMEOUT,
             socket: None,

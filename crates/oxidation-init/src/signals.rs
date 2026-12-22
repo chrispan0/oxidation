@@ -31,6 +31,7 @@ pub enum Signal {
     Hup,
     Int,
     Quit,
+    Abrt,
     Usr1,
     Usr2,
     Term,
@@ -44,6 +45,7 @@ impl Signal {
             Self::Hup => 1,
             Self::Int => 2,
             Self::Quit => 3,
+            Self::Abrt => 6,
             Self::Usr1 => 10,
             Self::Usr2 => 12,
             Self::Term => 15,
@@ -57,6 +59,7 @@ impl Signal {
             Self::Hup => "SIGHUP",
             Self::Int => "SIGINT",
             Self::Quit => "SIGQUIT",
+            Self::Abrt => "SIGABRT",
             Self::Usr1 => "SIGUSR1",
             Self::Usr2 => "SIGUSR2",
             Self::Term => "SIGTERM",
@@ -70,6 +73,7 @@ impl Signal {
             1 => Some(Self::Hup),
             2 => Some(Self::Int),
             3 => Some(Self::Quit),
+            6 => Some(Self::Abrt),
             9 => Some(Self::Kill),
             10 => Some(Self::Usr1),
             12 => Some(Self::Usr2),
@@ -95,7 +99,7 @@ pub const fn forwarded_signal(received: Signal) -> Option<Signal> {
         Signal::Term | Signal::Int | Signal::Quit | Signal::Hup | Signal::Usr1 | Signal::Usr2 => {
             Some(received)
         }
-        Signal::Kill | Signal::Child => None,
+        Signal::Abrt | Signal::Kill | Signal::Child => None,
     }
 }
 
@@ -194,6 +198,7 @@ impl Signal {
             Self::Hup => rustix::process::Signal::HUP,
             Self::Int => rustix::process::Signal::INT,
             Self::Quit => rustix::process::Signal::QUIT,
+            Self::Abrt => rustix::process::Signal::ABORT,
             Self::Usr1 => rustix::process::Signal::USR1,
             Self::Usr2 => rustix::process::Signal::USR2,
             Self::Term => rustix::process::Signal::TERM,
@@ -272,6 +277,7 @@ impl SignalCatcher {
             Signal::Hup,
             Signal::Int,
             Signal::Quit,
+            Signal::Abrt,
             Signal::Usr1,
             Signal::Usr2,
             Signal::Term,
@@ -432,6 +438,7 @@ mod tests {
         assert_eq!(forwarded_signal(Signal::Term), Some(Signal::Term));
         assert_eq!(forwarded_signal(Signal::Int), Some(Signal::Int));
         assert_eq!(forwarded_signal(Signal::Hup), Some(Signal::Hup));
+        assert_eq!(forwarded_signal(Signal::Abrt), None);
         assert_eq!(forwarded_signal(Signal::Kill), None);
         assert_eq!(forwarded_signal(Signal::Child), None);
     }
