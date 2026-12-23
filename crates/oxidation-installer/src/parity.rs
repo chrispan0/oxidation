@@ -123,14 +123,12 @@ fn hash_validation_agrees_on_surfaces_that_support_it() {
         a.password_hash = Some(hash.into());
         assert_eq!(file_accepts(&a), valid_hash);
         assert_eq!(tui_accepts(&a), valid_hash);
-        assert_eq!(
-            render_kickstart(&a, crate::KickstartMode::AdminPassword).is_ok(),
-            valid_hash
-        );
-        assert_eq!(
-            render_kickstart(&a, crate::KickstartMode::Locked).is_ok(),
-            valid_hash
-        );
+        for mode in [
+            crate::KickstartMode::AdminPassword,
+            crate::KickstartMode::Locked,
+        ] {
+            assert_eq!(render_kickstart(&a, mode).is_ok(), valid_hash);
+        }
         let (report, _) = preflight::render(&preflight::run(&a));
         assert_eq!(report.contains("[ok] validate"), valid_hash);
         assert_eq!(report.contains("[BLOCKED] validate"), !valid_hash);
