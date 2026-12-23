@@ -55,9 +55,13 @@ images (password auth disabled, no panel root-password reset).
    instead). The in-OS firewalld already allows only ssh + cockpit; the
    provider firewall is the outer layer.
 5. Log in as `oxidation` with your key and run the verification checklist
-   in [vps.md](vps.md#first-boot-verification-checklist). Confirm
-   `cloud-init status` shows the DigitalOcean/ConfigDrive datasource was
-   actually used.
+   in [vps.md](vps.md#first-boot-verification-checklist). Confirm the
+   datasource that was actually used with `cloud-init status --long`:
+   its `detail:` line should name `DataSourceDigitalOcean` (or
+   `DataSourceConfigDrive`). Plain `cloud-init status` prints only
+   the run state and cannot show this; equivalently,
+   `cloud-init status --format json` reports it in the `datasource`
+   key (lowercased, e.g. `digitalocean`).
 6. Snapshot the verified Droplet if you want a reusable image, named with
    the source digest/date.
 

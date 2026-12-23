@@ -178,10 +178,15 @@ user, `poweroff`):
 
 ```sh
 scripts/build-iso-rootless-proof.sh --ssh-pubkey-file ~/.ssh/id_ed25519.pub
-scripts/live-gui-iso-check.sh output/rootless-proof/oxidation-proof.iso
 scripts/iso-install-test.sh --key ~/.ssh/id_ed25519 \
   output/rootless-proof/oxidation-proof.iso
 ```
+
+`scripts/live-gui-iso-check.sh` is not part of this plain proof
+procedure: on an ISO built without `--live-gui-args` it is expected
+to fail (no GUI boot args, and no GUI unit or binary in
+`install.img`). With `--live-gui-args` (below) the builder injects
+the GUI and already gates the manifest on that check passing.
 
 This is a proof ISO, not a BIB ISO: no `/.treeinfo`, AlmaLinux
 Anaconda installer environment, manifest `mode=rootless-proof-not-bib`
