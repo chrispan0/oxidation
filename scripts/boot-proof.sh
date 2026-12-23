@@ -195,6 +195,10 @@ echo "  sudo -v    (preflight)"
 if [[ $iso -eq 1 ]]; then
   echo "  sudo podman image inspect $IMAGE --format '{{.Id}}'    (build-iso)"
   echo "  sudo scripts/build-iso.sh $IMAGE    (build-iso)"
+elif (( rootful )); then
+  echo "  sudo podman image inspect $IMAGE --format '{{.Id}}'    (build-image)"
+  echo "  sudo env OX_QCOW2_SSH_PUBKEY_FILE=<tempdir>/id_ed25519.pub scripts/build-qcow2.sh --dry-run $IMAGE    (build-qcow2 guards, rootful storage)"
+  echo "  sudo env OX_QCOW2_SSH_PUBKEY_FILE=<tempdir>/id_ed25519.pub scripts/build-qcow2.sh $IMAGE    (build-qcow2)"
 else
   echo "  sudo podman load    (load-image)"
   echo "  sudo podman image inspect $IMAGE --format '{{.Id}}'    (load-image)"
@@ -219,10 +223,16 @@ if [[ $iso -eq 1 ]]; then
 else
   leg keygen "ssh-keygen -q -t ed25519 -N '' -f <private 0700 mktemp dir>/id_ed25519   # throwaway; private key never printed" \
     "temp dir removed on EXIT/INT/TERM/HUP; fingerprint printed; no ~/.ssh key or agent is used"
-  leg build-image "scripts/build-image.sh   # podman build from this working tree (no sudo)"
-  leg load-image "podman save $IMAGE | sudo podman load" \
-    "then rootless and rootful image ids must match"
-  leg build-qcow2 "OX_QCOW2_SSH_PUBKEY_FILE=<tempdir>/id_ed25519.pub scripts/build-qcow2.sh --dry-run   # guards, no sudo" \
+  if (( rootful )); then
+    leg build-image "sudo podman image inspect $IMAGE   # caller already built it in rootful storage; no rootless build or save/load"
+    dry_line="sudo env OX_QCOW2_SSH_PUBKEY_FILE=<tempdir>/id_ed25519.pub scripts/build-qcow2.sh --dry-run $IMAGE   # guards against rootful storage"
+  else
+    leg build-image "scripts/build-image.sh   # podman build from this working tree (no sudo)"
+    leg load-image "podman save $IMAGE | sudo podman load" \
+      "then rootless and rootful image ids must match"
+    dry_line="OX_QCOW2_SSH_PUBKEY_FILE=<tempdir>/id_ed25519.pub scripts/build-qcow2.sh --dry-run $IMAGE   # guards, no sudo"
+  fi
+  leg build-qcow2 "$dry_line" \
     "sudo env OX_QCOW2_SSH_PUBKEY_FILE=<tempdir>/id_ed25519.pub scripts/build-qcow2.sh   # public key only" \
     "an older output/qcow2/boot-proof.txt is renamed aside, never deleted"
   leg verify "hash, size, manifest fields, built_utc fresh (<=2h, not future) for $qcow" \
@@ -401,7 +411,15 @@ else
   [[ -n "$user_id" && "$user_id" == "$root_id" ]] || { echo "rootless image id '$user_id' != rootful '$root_id'" >&2; exit 1; }
 fi
 cur_leg=build-qcow2
-OX_QCOW2_SSH_PUBKEY_FILE="$key.pub" scripts/build-qcow2.sh --dry-run
+if (( rootful )); then
+  # The image exists only in rootful storage in this mode, so the guard
+  # dry-run must query rootful storage too. Unprivileged it checks the
+  # caller's rootless storage and refuses a present image (CI run
+  # 51201741417: "not in current-user podman storage", exit 2).
+  sudo env OX_QCOW2_SSH_PUBKEY_FILE="$key.pub" "$repo/scripts/build-qcow2.sh" --dry-run "$IMAGE"
+else
+  OX_QCOW2_SSH_PUBKEY_FILE="$key.pub" scripts/build-qcow2.sh --dry-run "$IMAGE"
+fi
 archive_record output/qcow2/boot-proof.txt
 sudo env OX_QCOW2_SSH_PUBKEY_FILE="$key.pub" "$repo/scripts/build-qcow2.sh" "$IMAGE"
 

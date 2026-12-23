@@ -31,7 +31,14 @@ echo "stub build-image ok"
 STUB
 cat > "$tree/scripts/build-qcow2.sh" <<'STUB'
 #!/bin/bash
-[ "${1:-}" != --dry-run ] || { echo "stub build-qcow2 dry-run ok"; exit 0; }
+if [ "${1:-}" = --dry-run ]; then
+  echo "dry-run via_sudo=${FAKE_VIA_SUDO:-0} args=$*" >> "${FAKE_QCOW2_LOG:-/dev/null}"
+  if [ -n "${FAKE_ROOTFUL_ONLY:-}" ] && [ -z "${FAKE_VIA_SUDO:-}" ]; then
+    echo "ERROR: localhost/oxidation:dev not in current-user podman storage." >&2
+    exit 2
+  fi
+  echo "stub build-qcow2 dry-run ok"; exit 0
+fi
 [ "${FAIL_LEG:-}" != build-qcow2 ] || { echo "stub build-qcow2 failure" >&2; exit 1; }
 pub=${OX_QCOW2_SSH_PUBKEY_FILE:?}
 fp=$(ssh-keygen -l -E sha256 -f "$pub" | awk '{print $2}')
@@ -91,6 +98,7 @@ cat > "$tmp/bin/sudo" <<'FAKE'
 #!/bin/bash
 printf '%s\n' "$*" >> "${FAKE_SUDO_LOG:?}"
 [ "${1:-}" != -v ] || exit 0
+export FAKE_VIA_SUDO=1
 exec "$@"
 FAKE
 cat > "$tmp/bin/podman" <<'FAKE'
@@ -176,8 +184,10 @@ chmod +x "$tmp/loosebin/mktemp"
 export TMPDIR="$tmp/tmpdir" OX_QEMU_BIN="$tmp/bin/fake-qemu"
 export OX_SSH_PORT=24322 OX_COCKPIT_PORT=29190 OX_BOOT_POLL=1
 export FAKE_SUDO_LOG="$tmp/sudo.log" FAKE_PODMAN_LOG="$tmp/podman.log" FAKE_QEMU_ARGS="$tmp/qemu.args"
+export FAKE_QCOW2_LOG="$tmp/qcow2.log"
 export FAKE_SSH_ARGS="$tmp/ssh.args" FAKE_SSH_KEYCOPY="$tmp/ssh.key" FAKE_SSH_STDIN="$tmp/ssh.stdin"
 unset OX_ISO_BOOT_MARKER OX_ISO_BOOT_TIMEOUT OX_BOOT_SUCCESS_REGEX OX_QEMU_MEMORY OX_QEMU_CPUS OX_OVMF_CODE FAIL_LEG
+unset FAKE_ROOTFUL_ONLY FAKE_VIA_SUDO
 unset OX_OVMF_VARS_TEMPLATE
 export OX_OVMF_CODE="$tmp/OVMF_CODE_4M.fd"
 printf 'fake CODE\n' > "$OX_OVMF_CODE"
@@ -194,7 +204,7 @@ run() {
 }
 snapshot() { find "$tmp" -not -path "$tmp/out" -not -path '*/.git/*' | sort | tr '\n' ' '; }
 leftover_keydirs() { find "$tmp/tmpdir" -mindepth 1 -maxdepth 1 -name 'ox-boot-proof.*' | wc -l; }
-fresh() { rm -rf "$tree/output" "$tmp/sudo.log" "$tmp/podman.log" "$tmp/qemu.args" "$tmp/qemu.args.pid" "$tmp/ssh.args" "$tmp/ssh.key" "$tmp/ssh.stdin"; }
+fresh() { rm -rf "$tree/output" "$tmp/sudo.log" "$tmp/podman.log" "$tmp/qcow2.log" "$tmp/qemu.args" "$tmp/qemu.args.pid" "$tmp/ssh.args" "$tmp/ssh.key" "$tmp/ssh.stdin"; }
 no_files() { local f; for f in "$@"; do [ ! -e "$f" ] || return 1; done; }
 fail_leg() { # <label> <leg>
   chk "$1: exits nonzero" test "$rc" -ne 0
@@ -338,6 +348,26 @@ run -- --timeout 20 --ssh-wait 5
 chk "rerun passes" test "$rc" -eq 0
 # shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 chk "rerun moved the old record aside, never deleted" bash -c 'ls "$1"/output/qcow2/boot-proof.txt.prev-* > /dev/null' _ "$tree"
+
+# ---- rootful-image mode (CI): image only in rootful storage ----
+# Regression, CI run 51201741417: the workflow built rootful-only and
+# passed --rootful-image, but the build-qcow2 guard dry-run ran
+# unprivileged, queried rootless storage, and refused the present image.
+fresh
+run -- --rootful-image --dry-run
+chk "rootful dry-run exits 0" test "$rc" -eq 0
+chk "rootful plan guards against rootful storage" grep -Fq 'scripts/build-qcow2.sh --dry-run localhost/oxidation:dev' "$tmp/out"
+chk_not "rootful plan has no rootless save/load" grep -q 'sudo podman load' "$tmp/out"
+fresh; run FAKE_ROOTFUL_ONLY=1 -- --rootful-image --timeout 20 --ssh-wait 5
+chk "rootful run exits 0" test "$rc" -eq 0
+chk "rootful run says BOOT PROOF PASSED" grep -q 'BOOT PROOF PASSED' "$tmp/out"
+chk "rootful dry-run guard ran via sudo" grep -qx 'dry-run via_sudo=1 args=--dry-run localhost/oxidation:dev' "$tmp/qcow2.log"
+chk "rootful sudo calls include the guard dry-run" grep -Fq 'build-qcow2.sh --dry-run localhost/oxidation:dev' "$tmp/sudo.log"
+chk_not "rootful run does no rootless save" grep -q '^save ' "$tmp/podman.log"
+chk "rootful proof record written" test -s "$tree/output/qcow2/boot-proof.txt"
+fresh; run -- --timeout 20 --ssh-wait 5
+chk "default run exits 0" test "$rc" -eq 0
+chk "default dry-run guard stays unprivileged" grep -qx 'dry-run via_sudo=0 args=--dry-run localhost/oxidation:dev' "$tmp/qcow2.log"
 
 # ---- qcow2 failures: each names its leg and leaves no record ----
 fresh; run FAIL_LEG=build-image -- --timeout 20
