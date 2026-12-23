@@ -78,10 +78,26 @@ prometheus --config.file=observability/prometheus/prometheus.yml
 ```
 
 The agent binds `127.0.0.1:9109` by default and serves plain HTTP with
-no authentication. Scrape from the same host, or reach it over a
-private network, SSH tunnel, or authenticated reverse proxy. Do not
-expose `:9109` to an untrusted network as-is. For several hosts, add a
-target per host and set the `host` label per target.
+no authentication. Scrape from the same host, or reach it through an
+SSH tunnel or authenticated reverse proxy on that host. Do not expose
+`:9109` to an untrusted network as-is. For several hosts, add a target
+per host and set the `host` label per target.
+
+Changing `OX_AGENT_ADDR` alone does not allow a direct scrape over a
+private network: the shipped unit also sets `IPAddressDeny=any` and
+`IPAddressAllow=localhost`. Widen both in one drop-in, allowing only the
+Prometheus host (example addresses):
+
+```ini
+# /etc/systemd/system/oxidation-agent.service.d/remote-scrape.conf
+[Service]
+Environment=OX_AGENT_ADDR=10.0.0.5:9109
+IPAddressAllow=10.0.0.9
+```
+
+Then run `sudo systemctl daemon-reload` and
+`sudo systemctl restart oxidation-agent`, and open the port in firewalld
+for that source only.
 
 The crate's tests (`cargo test -p oxidation-agent`) fail if any alert or
 dashboard metric name is not emitted by `main.rs`, or if an emitted metric
@@ -185,7 +201,7 @@ Sustained load. Same checks as `OxidationLoadHigh`; also review cron/timers.
 
 ### OxidationStagedRebootUnhealthy
 
-Run `oxidation-agent --reboot-check` and `systemctl --failed`; fix failed units. The agent never reboots.
+Run `/usr/libexec/oxidation-agent --reboot-check` and `systemctl --failed`; fix failed units. The agent never reboots.
 
 ### OxidationStagedRebootPending
 
@@ -197,7 +213,7 @@ Informational. A staged deployment is ready; reboot via `oxpkg reboot-window --a
 
 ### OxidationDiskRootHigh
 
-`du -xh / --max-depth=2 | sort -h`; clear caches and old logs (`journalctl --vacuum-size`).
+`du -xh / --max-depth=2 | sort -h`; clear caches and old logs (for example `sudo journalctl --vacuum-size=200M`, with a limit that suits the host).
 
 ### OxidationDiskRootCritical
 

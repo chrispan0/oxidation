@@ -2,7 +2,12 @@
     "content-security-policy": "default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'",
     "menu": {
         "index": {
-            "docs": "https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md",
+            "docs": [
+                {
+                    "label": "Oxidation documentation",
+                    "url": "https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md"
+                }
+            ],
             "label": "Oxidation",
             "order": 10
         }

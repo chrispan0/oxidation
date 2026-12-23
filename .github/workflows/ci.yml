@@ -78,6 +78,7 @@ jobs:
           tests/action-pins-negative.sh
           tests/qcow2-guards.sh
           tests/kernel-ci-readiness.sh
+          tests/cockpit-plugin-check.sh
           tests/build-uki.sh
           tests/web-proxy-config.sh
           tests/secure-boot-qemu-test-check.sh

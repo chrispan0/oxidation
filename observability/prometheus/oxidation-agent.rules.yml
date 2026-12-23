@@ -139,7 +139,7 @@ groups:
           component: oxidation-agent
         annotations:
           summary: "Staged-reboot health gate failing on {{ $labels.instance }}"
-          description: "The staged-reboot decision has been unhealthy for 10m. Check oxidation-agent --reboot-check and failed units; the agent reports only and never reboots by itself."
+          description: "The staged-reboot decision has been unhealthy for 10m. Check /usr/libexec/oxidation-agent --reboot-check and failed units; the agent reports only and never reboots by itself."
           runbook: "observability/README.md#oxidationstagedrebootunhealthy"
 
       - alert: OxidationStagedRebootPending

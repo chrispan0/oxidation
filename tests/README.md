@@ -15,6 +15,9 @@ Fast, no-VM checks (also run in CI, see docs/testing.md):
 - `tests/reproducibility-check.sh` — fixture tests for
   `scripts/reproducibility-check.sh` (input-pinning audit, SBOM and
   image comparison with a stub podman). See docs/reproducibility.md.
+- `tests/cockpit-plugin-check.sh`: Cockpit manifest shape, doctor
+  report on non-zero exit, and stale refresh handling. Needs `node`;
+  uses a stub Cockpit, no live host.
 - `tests/docs-check.sh` — fixture tests for `scripts/docs-check.sh`
   (broken links, missing script references, overclaim phrases); it also
   runs the checker on the real tree.
