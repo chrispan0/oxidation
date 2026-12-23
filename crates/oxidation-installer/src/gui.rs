@@ -55,10 +55,7 @@ fn parse_form(body: &[u8]) -> Result<crate::Answers, RequestError> {
             return Err((400, "Unexpected control character in form field\n"));
         }
         // Never reflect a crypt hash pasted into another field, even a key comment.
-        if (name == "hash" && !decoded.is_empty())
-            || ["$5$", "$6$", "$y$", "$2b$", "$2y$"]
-                .iter()
-                .any(|prefix| decoded.contains(prefix))
+        if (name == "hash" && !decoded.is_empty()) || crate::rules::contains_crypt_prefix(&decoded)
         {
             return Err((400, "SSH keys only. Password hashes are not accepted.\n"));
         }

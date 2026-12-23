@@ -19,6 +19,7 @@ mod gui;
 #[cfg(test)]
 mod parity;
 mod preflight;
+mod private_file;
 mod rules;
 mod safety;
 mod tui;
@@ -194,6 +195,11 @@ fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
             return Err(format!("line {line_no}: bad key"));
         }
         let full = format!("{section}.{key}");
+        if full != "user.password_hash" && rules::contains_crypt_prefix(val) {
+            return Err(format!(
+                "line {line_no}: crypt hashes belong only in user.password_hash"
+            ));
+        }
         if out.contains_key(&full) {
             return Err(format!("line {line_no}: duplicate key {full}"));
         }
@@ -913,7 +919,7 @@ pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
     let mut seen = Vec::new();
     for d in &a.dns {
         match d.parse::<IpAddr>() {
-            Err(_) => e.push(format!("network.dns {d:?}: not an IP address")),
+            Err(_) => e.push("network.dns: not an IP address".into()),
             Ok(ip) => {
                 if let Some(why) = non_unicast(ip) {
                     // Loopback included: nothing serves DNS there on a fresh install.
@@ -1325,15 +1331,7 @@ fn write_answer_file(path: &str, a: &Answers) -> Result<(), (String, u8)> {
             2,
         ));
     }
-    // Same writer as `--tui --output`: mode 0600 (it may hold a password
-    // hash), never overwrites or follows an existing path.
-    tui::save_answers(Path::new(path), a).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            (format!("error: not writing {path}: file already exists"), 2)
-        } else {
-            (format!("error: cannot write {path}: {e}"), 1)
-        }
-    })?;
+    private_file::write(Path::new(path), &to_answer_file(a))?;
     println!("answer file written to {path}");
     Ok(())
 }
@@ -2483,6 +2481,7 @@ mod tests {
             "password_hash = $6$hunter2-secret",
             "password_hash \"$6$hunter2-secret\" = false",
             "[$6$hunter2-secret]",
+            "name = \"$6$hunter2-secret\"",
             "ssh_authorized_keys = [hunter2-secret]",
         ] {
             let error = parse_answer_file(&format!("[user]\n{line}\n")).unwrap_err();

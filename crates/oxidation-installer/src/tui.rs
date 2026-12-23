@@ -3,10 +3,7 @@ use crate::{
     validate_ssh, validate_system, validate_username, Answers,
 };
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +158,9 @@ impl Wizard {
     }
 
     fn set(&mut self, field: &str, value: String) -> Result<(), String> {
+        if field != "password_hash" && crate::rules::contains_crypt_prefix(&value) {
+            return Err("Use password_hash on the SSH step for a crypt hash.".into());
+        }
         let boolean = || match value.as_str() {
             "yes" | "true" => Ok(true),
             "no" | "false" => Ok(false),
@@ -322,44 +322,6 @@ pub(crate) fn run_tui(answer_path: Option<&Path>) -> (String, u8) {
     )
 }
 
-pub(crate) fn save_answers(path: &Path, answers: &Answers) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    for sequence in 0u64.. {
-        let temp = path.with_file_name(format!(
-            ".oxidation-answers-{}-{sequence}.tmp",
-            std::process::id()
-        ));
-        if temp == path {
-            continue;
-        }
-        let mut file = match options.open(&temp) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        let result = file.write_all(to_answer_file(answers).as_bytes());
-        #[cfg(unix)]
-        let result = result.and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o600)));
-        let result = result.and_then(|()| file.sync_all());
-        drop(file);
-        // A hard link installs the complete file atomically and fails if the
-        // destination appeared since the check above.
-        let result = result.and_then(|()| fs::hard_link(&temp, path));
-        let cleanup = fs::remove_file(&temp);
-        return result.and(cleanup);
-    }
-    unreachable!()
-}
-
 fn run_session(
     input: &mut impl BufRead,
     output: &mut impl Write,
@@ -388,16 +350,8 @@ fn run_session(
     if wizard.status == Status::Confirmed {
         let mut message = String::new();
         if let Some(path) = answer_path {
-            if let Err(error) = save_answers(path, &wizard.answers) {
-                let (error, code) = if error.kind() == io::ErrorKind::AlreadyExists {
-                    ("file already exists".into(), 2)
-                } else {
-                    (error.to_string(), 1)
-                };
-                return (
-                    format!("error: cannot write {}: {error}", path.display()),
-                    code,
-                );
+            if let Err(error) = crate::private_file::write(path, &to_answer_file(&wizard.answers)) {
+                return error;
             }
             let _ = writeln!(message, "answer file written to {}", path.display());
         }
@@ -416,6 +370,8 @@ fn run_session(
 mod tests {
     use super::*;
     use crate::rules::fixtures::{ED25519, HASH, RSA_2048};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     fn wizard() -> Wizard {
         Wizard::new(Answers::default(), Step::Disk)
@@ -579,6 +535,9 @@ mod tests {
         assert!(frame.contains("set (redacted)"));
         assert!(!frame.contains(HASH));
         assert!(!frame.contains('\x1b'));
+        set(&mut wizard, "ssh_key", &format!("{ED25519} {HASH}"));
+        assert!(!wizard.errors.is_empty());
+        assert!(!render_frame(&wizard).contains(HASH));
         wizard.step = Step::Review;
         assert!(!render_frame(&wizard).contains(HASH));
     }

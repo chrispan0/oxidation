@@ -50,6 +50,7 @@ pub(crate) fn valid_ssh_key(key: &str, example: bool) -> bool {
         || key.chars().any(char::is_control)
         || key.contains(['"', '\\'])
         || key.contains("@@")
+        || contains_crypt_prefix(key)
     {
         return false;
     }
@@ -163,6 +164,14 @@ fn key_blob_ok(kind: &str, blob: &str) -> bool {
 
 pub(crate) fn is_placeholder_key(key: &str) -> bool {
     key.split_ascii_whitespace().nth(1) == Some(PLACEHOLDER_KEY_BLOB)
+}
+
+/// A pasted hash must not be echoed as a different field (e.g. a key comment).
+/// This is a disclosure guard, not a substitute for valid_password_hash.
+pub(crate) fn contains_crypt_prefix(value: &str) -> bool {
+    ["$5$", "$6$", "$y$", "$2b$", "$2y$"]
+        .iter()
+        .any(|prefix| value.contains(prefix))
 }
 
 /// Exact crypt(3) output shape per scheme: sha256crypt `$5$` and
