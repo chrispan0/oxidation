@@ -155,14 +155,16 @@ if grep -Eq '^    environment: ghcr-release$' <<<"$pub" && [ "$env_all" -eq 1 ];
 else
   bad "ghcr-release environment missing from publish job or present elsewhere ($env_all)"
 fi
-# Concurrency groups split dry runs from publishes: GitHub keeps one
-# pending run per group, so a shared group lets a dry-run dispatch
-# cancel a pending publish.
+# Concurrency: every publish shares one constant group (no overlap),
+# and each dry run gets a run-unique group, so a dry run can never
+# cancel or replace a pending publish. GitHub keeps one pending run
+# per group.
 # shellcheck disable=SC2016 # literal ${{ }} in the workflow
-if grep -Eq '^  group: publish-.*inputs\.dry_run' "$workflow"; then
-  ok "concurrency group splits dry runs from publishes"
+if grep -Fqx "  group: \${{ (github.event_name == 'push' || inputs.dry_run == false) && 'publish-release' || format('publish-dry-{0}', github.run_id) }}" "$workflow" \
+   && grep -Eq '^  cancel-in-progress: false$' "$workflow"; then
+  ok "one shared publish concurrency group; dry runs run-unique"
 else
-  bad "concurrency group does not split on inputs.dry_run"
+  bad "concurrency group is not the shared publish group with run-unique dry runs"
 fi
 # OS identity smoke asserts ID, not just prints os-release (both jobs).
 id_asserts=$(count "grep -qx 'ID=\"oxidation\"' /usr/lib/os-release" "$all_nc")
@@ -258,30 +260,43 @@ if [ "$n_subj_digest" -eq 2 ]; then
 else
   bad "provenance subject-digest count is $n_subj_digest, want 2 (GHCR + Docker Hub)"
 fi
-n_tag=$(count 'podman tag ' "$pub")
-n_tag_ok=$(count 'podman tag "\$IMAGE_ID" ' "$pub")
-if [ "$n_tag" -ge 1 ] && [ "$n_tag" -eq "$n_tag_ok" ] \
-   && grep -q 'IMAGE_ID: \${{ steps\.sbom\.outputs\.image_id }}' <<<"$pub"; then
-  ok "pushed tags come from the SBOM'd image ID"
+if [ "$(count 'podman (tag|push) ' "$pub")" -eq 0 ] \
+   && grep -q 'IMAGE_ID: \${{ steps\.sbom\.outputs\.image_id }}' <<<"$pub" \
+   && grep -qF 'OX_IMAGE_ID="$IMAGE_ID"' <<<"$pub"; then
+  ok "the only push is the tested script's, of the SBOM'd image ID"
 else
-  bad "a pushed tag is not the SBOM step's image ID ($n_tag_ok of $n_tag)"
+  bad "inline podman tag/push in publish job, or prepare not fed the SBOM image ID"
 fi
 # @sigstore/oci (provenance push-to-registry) reads only this file.
 auth='--authfile "\$HOME/\.docker/config\.json"'
-n_push=$(count 'podman push ' "$pub_j")
-n_push_ok=$(count "podman push $auth" "$pub_j")
+n_reg=$(count 'scripts/publish-registry\.sh (prepare|promote)' "$pub_j")
+n_reg_ok=$(count 'OX_AUTHFILE="\$HOME/\.docker/config\.json" .*scripts/publish-registry\.sh (prepare|promote)' "$pub_j")
 if grep -Eq "podman login ghcr\.io $auth" <<<"$pub_j" \
    && grep -Eq "podman login docker\.io $auth" <<<"$pub_j" \
-   && [ "$n_push" -ge 1 ] && [ "$n_push" -eq "$n_push_ok" ]; then
+   && grep -q 'scripts/publish-registry\.sh auth-alias' <<<"$pub" \
+   && [ "$n_reg" -eq 2 ] && [ "$n_reg" -eq "$n_reg_ok" ]; then
   ok "GHCR + Docker Hub login/push use the Docker-format auth file"
 else
   bad "GHCR/Docker Hub login/push not on \$HOME/.docker/config.json (provenance push would lack credentials)"
 fi
-# Mirror push must prove digest equality before signing/promotion.
-if grep -qF 'if [ "$mirror_digest" != "$digest" ]; then' <<<"$pub"; then
-  ok "Docker Hub push digest must equal the GHCR digest"
+# Mirror is a digest copy of GHCR, checked by the tested script.
+if grep -q 'skopeo copy --all --preserve-digests' scripts/publish-registry.sh \
+   && grep -q 'Docker Hub \$stage is \$got, GHCR is \$digest' scripts/publish-registry.sh; then
+  ok "Docker Hub stage is a digest-preserving copy checked against GHCR"
 else
-  bad "Docker Hub mirror digest is not checked against the GHCR digest"
+  bad "publish-registry.sh no longer copies/checks the mirror digest"
+fi
+# Locked runs (version already public) sign and attest nothing new.
+n_fresh=$(count "^        if: steps\.push\.outputs\.mode == 'fresh'$" "$pub")
+if [ "$n_fresh" -eq 4 ]; then
+  ok "sign, SBOM attest and both provenance steps run only in fresh mode"
+else
+  bad "fresh-mode guard on sign/attest/provenance count is $n_fresh, want 4"
+fi
+if grep -Eq 'gh attestation verify "oci://\$image@\$DIGEST" --bundle-from-oci .*--cert-identity "\$identity" .*--source-ref "\$REF" --source-digest "\$COMMIT"' <<<"$pub_j"; then
+  ok "verify checks provenance in both registries, pinned to identity, ref and commit"
+else
+  bad "verify does not check provenance attestations per registry"
 fi
 }
 # Tag-pinned actions run in this privileged job (id-token/packages/
@@ -343,7 +358,7 @@ l_lint=$(line_of 'bootc container lint')
 l_sbom=$(line_of 'scripts/sbom\.sh')
 l_login=$(line_of 'podman login ghcr\.io')
 l_login_dh=$(line_of 'podman login docker\.io')
-l_push=$(line_of 'podman push ')
+l_push=$(line_of 'scripts/publish-registry\.sh prepare')
 l_sign=$(line_of 'cosign sign --yes')
 l_attest=$(line_of 'cosign attest --yes')
 l_prov=$(line_of 'attest-build-provenance')
@@ -361,6 +376,8 @@ order "sign before SBOM attest" "$l_sign" "$l_attest"
 order "attest before provenance" "$l_attest" "$l_prov"
 order "provenance before verify" "$l_prov" "$l_verify"
 order "verify before mutable tags move" "$l_verify" "$l_promote"
+l_promote_cmd=$(line_of 'scripts/publish-registry\.sh promote')
+order "promote step runs the tested promote" "$l_promote" "$l_promote_cmd"
 
 # --- Rechunk script stays publish-free --------------------------------
 if grep -Eq 'podman[[:space:]]+push|podman[[:space:]]+login|skopeo[[:space:]]+copy|cosign[[:space:]]+(sign|attest)' "$rechunk"; then

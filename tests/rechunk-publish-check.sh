@@ -48,10 +48,10 @@ p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 assert "    environment: ghcr-release\n" in s
 p.write_text(s.replace("    environment: ghcr-release\n", ""))'
 # shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
-mutate "shared concurrency group fails" '
+mutate "per-ref concurrency group fails" '
 import os, pathlib, re
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
-s2 = re.sub(r"^  group: publish-.*$", "  group: publish-${{ github.ref }}", s, flags=re.M)
+s2 = re.sub(r"^  group: .*$", "  group: publish-${{ github.ref }}", s, flags=re.M)
 assert s2 != s; p.write_text(s2)'
 mutate "os-release ID assert removal fails" '
 import os, pathlib
@@ -127,11 +127,23 @@ old = "image=\"docker.io/$DOCKERHUB_NAMESPACE/oxidation\""
 assert old in s
 p.write_text(s.replace(old, "image=\"docker.io/guessed/oxidation\"", 1))'
 # shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
-mutate "mirror digest equality check removal fails" '
+mutate "provenance verification removal fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
-old = "if [ \"$mirror_digest\" != \"$digest\" ]; then"
-assert old in s; p.write_text(s.replace(old, "if false; then", 1))'
+old = "gh attestation verify"
+assert old in s; p.write_text(s.replace(old, "true", 1))'
+mutate "locked run re-signing fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+old = "        if: steps.push.outputs.mode == \x27fresh\x27\n"
+assert old in s; p.write_text(s.replace(old, "", 1))'
+# shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
+mutate "inline tag push before verify fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+old = "            scripts/publish-registry.sh prepare\n"
+assert old in s
+p.write_text(s.replace(old, old + "          podman push \"$IMAGE:latest\"\n", 1))'
 # shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 mutate "Docker Hub provenance subject removal fails" '
 import os, pathlib
