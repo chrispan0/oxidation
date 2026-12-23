@@ -40,8 +40,9 @@ trap 'rm -rf -- "$scratch"' EXIT
 append_ok=no
 if "$xorriso_bin" -osirrox on -indev "$iso" \
      -extract /EFI/BOOT/grub.cfg "$scratch/grub.cfg" >/dev/null 2>&1 &&
-   grep -E 'linuxefi' "$scratch/grub.cfg" | grep -q 'oxidation\.live=1' &&
-   grep -E 'linuxefi' "$scratch/grub.cfg" | grep -q 'systemd\.wants=oxidation-installer-gui\.service'; then
+   grep -E 'linuxefi' "$scratch/grub.cfg" | grep -Eq '(^|[[:space:]])oxidation\.live=1([[:space:]]|$)' &&
+   grep -E 'linuxefi' "$scratch/grub.cfg" | grep -Eq '(^|[[:space:]])systemd\.wants=oxidation-installer-gui\.service([[:space:]]|$)' &&
+   awk '/linuxefi/ && /(^|[[:space:]])oxidation\.live=1([[:space:]]|$)/ && /(^|[[:space:]])systemd\.wants=oxidation-installer-gui\.service([[:space:]]|$)/ {found=1} END{exit !found}' "$scratch/grub.cfg"; then
   append_ok=yes
 fi
 echo "iso_boot_append=$append_ok (oxidation.live=1 + systemd.wants on a linuxefi entry)"

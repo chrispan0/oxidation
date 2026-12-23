@@ -167,9 +167,10 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/kernel-artifacts"
 cp kernel/config.fragment "$tmp/kernel-artifacts/kernel.config"
 git_short=$(git rev-parse --short HEAD 2>/dev/null || echo dryrun)
-artifact_name=$(scripts/kernel-artifacts.sh name "$version" "$arch" \
+pin_abs=$(realpath -m -- "$pin_file")
+artifact_name=$(OX_KERNEL_PIN="$pin_abs" scripts/kernel-artifacts.sh name "$version" "$arch" \
     "$tmp/kernel-artifacts/kernel.config" "$git_short")
-scripts/kernel-artifacts.sh manifest "$tmp/kernel-artifacts" \
+OX_KERNEL_PIN="$pin_abs" scripts/kernel-artifacts.sh manifest "$tmp/kernel-artifacts" \
     "$artifact_name" >/dev/null
 manifest="$tmp/kernel-artifacts/$artifact_name.manifest.txt"
 grep -qx 'signing=disabled-unsigned' "$manifest" || \

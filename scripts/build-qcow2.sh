@@ -13,8 +13,8 @@
 # A stale :dev tag converts fine and silently boot-tests an old
 # image, so staleness is a refusal, not a warning; --allow-stale is
 # the explicit override. BOOTC_IMAGE_BUILDER_IMAGE overrides the
-# builder image (pin it by digest for release builds; the default
-# :latest is unpinned and says so).
+# builder image (digest-pinned by default; an unpinned override
+# is refused for a real privileged build).
 # Set OX_QCOW2_SSH_PUBKEY_FILE to a throwaway OpenSSH public key for
 # an SSH login test as oxidation. Keyed images are test artifacts.
 set -euo pipefail
@@ -31,7 +31,7 @@ for arg in "$@"; do
     *) IMAGE="$arg" ;;
   esac
 done
-BUILDER="${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder:latest}"
+BUILDER="${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder@sha256:d4898a27ad6376f2fb813b3600c16813f5765388edbc73e809eb4a61b031932d}"
 key_file="${OX_QCOW2_SSH_PUBKEY_FILE:-}"
 if [[ -n "$key_file" && "$key_file" != /* ]]; then
   key_file="$PWD/$key_file"
@@ -102,8 +102,9 @@ echo "Image: $IMAGE Revision: ${revision:-unknown}"
 echo "Id: $image_id Arch: $arch Created: $created"
 art_image_age_guard "$created" "$ALLOW_STALE" "$IMAGE" "$revision" "$head_rev" || exit 2
 case "$BUILDER" in
-  *@sha256:*) ;;
-  *) echo "WARN: builder image $BUILDER is not digest-pinned; set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest> for a release build" >&2 ;;
+  *@sha256:[0-9a-f]*) ;;
+  *) if [[ $DRY_RUN -eq 1 ]]; then echo "WARN: builder image $BUILDER is not digest-pinned; a real privileged build would refuse it" >&2;
+     else echo "ERROR: builder image $BUILDER is not digest-pinned; refusing privileged execution of a mutable tag. Set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest>" >&2; exit 2; fi ;;
 esac
 
 if [[ $DRY_RUN -eq 1 ]]; then
@@ -125,6 +126,12 @@ disk=$out_dir/disk.qcow2
 # (boot-test.sh --verify-manifest, boot-proof.sh) refuse them until a build
 # finishes and regenerates hash + manifest.
 marker=$out_dir/BUILD-INCOMPLETE.txt
+# A rebuild invalidates any earlier boot proof beside the artifact.
+if [[ -f "$out_dir/boot-proof.txt" ]]; then
+  proof_backup=$(mktemp -- "$out_dir/boot-proof.txt.prev-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+  mv -fT -- "$out_dir/boot-proof.txt" "$proof_backup"
+  echo "Moved the previous boot proof to $proof_backup (rebuild invalidates it)"
+fi
 pre_id=$(stat -c '%i:%s:%.9Y' "$disk" 2>/dev/null || echo none)
 printf 'A build of %s started %s and has not finished.\nAny disk.qcow2 here may be an older build; its manifest.txt/.sha256 must not be trusted.\n' \
   "$IMAGE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"
@@ -145,7 +152,7 @@ fi
 mv -fT -- "$config_tmp" output/config.toml
 tty_args=()
 [[ -t 0 && -t 1 ]] && tty_args=(-it)
-podman run --rm "${tty_args[@]}" --privileged --pull=newer \
+podman run --rm "${tty_args[@]}" --privileged \
   --security-opt label=type:unconfined_t \
   -v "$(pwd)/output:/output" \
   -v /var/lib/containers/storage:/var/lib/containers/storage \
@@ -166,6 +173,10 @@ else
 fi
 (cd "$out_dir" && sha256sum disk.qcow2 > disk.qcow2.sha256)
 disk_sha=$(awk '{print $1}' "$out_dir/disk.qcow2.sha256")
+[[ "$disk_sha" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: cannot record disk checksum; $marker left in place" >&2; exit 1; }
+disk_size=$(stat -c %s "$disk") || { echo "ERROR: cannot record disk size; $marker left in place" >&2; exit 1; }
+[[ "$disk_size" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: cannot record disk size; $marker left in place" >&2; exit 1; }
+built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) || { echo "ERROR: cannot record timestamp; $marker left in place" >&2; exit 1; }
 {
   echo "image=$IMAGE"
   echo "image_id=$image_id"
@@ -173,10 +184,10 @@ disk_sha=$(awk '{print $1}' "$out_dir/disk.qcow2.sha256")
   echo "image_created=$created"
   echo "builder=$BUILDER"
   echo "git_rev=${head_rev:-unknown}"
-  echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "built_utc=$built_utc"
   echo "format=qcow2"
   echo "sha256=$disk_sha"
-  echo "size_bytes=$(stat -c %s "$disk")"
+  echo "size_bytes=$disk_size"
   if [[ -n "$ssh_key" ]]; then
     echo "ssh_key_embedded=yes"
     echo "ssh_key_fingerprint=$ssh_key_fingerprint"

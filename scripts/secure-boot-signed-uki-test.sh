@@ -329,7 +329,7 @@ printf '%s\n' 'ID=oxidation-sb-test' 'NAME="Oxidation Secure Boot Test"' > os-re
     die_failure "disposable certificate generation failed"
 "$openssl" x509 -in test.crt -outform DER -out test.der || die_failure "DER conversion failed"
 
-uki_args=(build "--linux=$kernel" --initrd=initrd.img --cmdline=@cmdline.txt
+uki_args=(--config=/dev/null build "--linux=$kernel" --initrd=initrd.img --cmdline=@cmdline.txt
     --os-release=@os-release "--stub=$stub")
 "$ukify" "${uki_args[@]}" --output=uki-unsigned.efi || die_failure "unsigned UKI build failed"
 "$ukify" "${uki_args[@]}" --secureboot-private-key=test.key --secureboot-certificate=test.crt \

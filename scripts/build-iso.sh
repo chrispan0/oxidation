@@ -10,7 +10,7 @@ Real builds require rootful Podman, a locally stored image, and >=20 GB free.
 Dry-run prints the Podman command and config without invoking Podman, root, or writing files.
 A real build refuses an image Created >24h ago unless its clean revision
 matches HEAD or --allow-stale is set. Future or invalid timestamps always fail.
-BOOTC_IMAGE_BUILDER_IMAGE overrides the builder image (pin by digest for
+BOOTC_IMAGE_BUILDER_IMAGE overrides the builder image (digest-pinned by
 release builds; unpinned warns).
 A real build writes install.iso.sha256 and manifest.txt next to the ISO
 (boot_tested=no; no Kickstart contents or keys). While a build runs,
@@ -72,7 +72,7 @@ while (( $# )); do
   esac
 done
 image=${image:-localhost/oxidation:dev}
-builder=${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder:latest}
+builder=${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder@sha256:d4898a27ad6376f2fb813b3600c16813f5765388edbc73e809eb4a61b031932d}
 # shellcheck source=scripts/artifact-lib.sh
 . "$repo/scripts/artifact-lib.sh"
 mode=default-user
@@ -183,8 +183,9 @@ else
   art_image_age_guard "$created" "$allow_stale" "$image" "$revision" "$head_rev" || exit 2
 fi
 case "$builder" in
-  *@sha256:*) ;;
-  *) echo "WARN: builder image $builder is not digest-pinned; set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest> for a release build" >&2 ;;
+  *@sha256:[0-9a-f]*) ;;
+  *) if "$dry_run"; then echo "WARN: builder image $builder is not digest-pinned; a real privileged build would refuse it" >&2;
+     else echo "ERROR: builder image $builder is not digest-pinned; refusing privileged execution of a mutable tag. Set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest>" >&2; exit 2; fi ;;
 esac
 case "$arch" in
   amd64|x86_64) default_outdir=output; repo_arch=x86_64 ;;
@@ -214,7 +215,7 @@ fi
 
 tty_args=()
 [[ -t 0 && -t 1 ]] && tty_args=(-it)
-cmd=(podman run --rm "${tty_args[@]}" --privileged --pull=newer
+cmd=(podman run --rm "${tty_args[@]}" --privileged
   --security-opt label=type:unconfined_t
   -v "$outdir:/output"
   -v /var/lib/containers/storage:/var/lib/containers/storage
@@ -255,6 +256,11 @@ mkdir -p -- "$iso_dir"
 # Old artifacts stay (never deleted), but the marker makes verifiers refuse
 # them until this build finishes and regenerates hash + manifest.
 marker=$iso_dir/BUILD-INCOMPLETE.txt
+if [[ -f "$iso_dir/boot-proof-iso.txt" ]]; then
+  proof_backup=$(mktemp -- "$iso_dir/boot-proof-iso.txt.prev-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+  mv -fT -- "$iso_dir/boot-proof-iso.txt" "$proof_backup"
+  echo "Moved the previous ISO boot proof to $proof_backup (rebuild invalidates it)"
+fi
 pre_id=$(stat -c '%i:%s:%.9Y' -- "$iso" 2>/dev/null || echo none)
 printf 'A build of %s started %s and has not finished.\nAny install.iso here may be an older build; its manifest.txt/.sha256 must not be trusted.\n' \
   "$image" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"

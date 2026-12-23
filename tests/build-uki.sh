@@ -214,7 +214,7 @@ expect_exit 0 'unsigned execute uses fake ukify' "${base[@]}" --execute --output
 expect_text 'unsigned success keeps the NOT-bootable wording' 'NOT bootable under Secure Boot' "$tmp/stdout"
 expect_text 'missing cmdline emits a warning' 'WARNING: no kernel command line supplied' "$tmp/stderr"
 expect_text 'unsigned artifact created' 'fake UKI' "$output"
-unsigned_argv=(build "--linux=$kernel" "--initrd=$initrd" "--stub=$stub" "--output=$output")
+unsigned_argv=(--config=/dev/null build "--linux=$kernel" "--initrd=$initrd" "--stub=$stub" "--output=$output")
 if cmp -s "$FAKE_UKIFY_ARGV" <(printf '%s\n' "${unsigned_argv[@]}"); then
   ok 'unsigned build passes the expected ukify arguments'
 else

@@ -49,14 +49,12 @@ warn=0
 # value_of CONFIG_X -> y, m, "string", n (explicitly not set), or absent.
 value_of() {
     local line
-    line=$(grep -E "^$1=" "$config" | tail -n 1 || true)
-    if [ -n "$line" ]; then
-        printf '%s' "${line#*=}"
-    elif grep -qx "# $1 is not set" "$config"; then
-        printf 'n'
-    else
-        printf 'absent'
-    fi
+    line=$(grep -E "^($1=|# $1 is not set$)" "$config" | tail -n 1 || true)
+    case "$line" in
+        "# "*" is not set") printf 'n' ;;
+        ?*) printf '%s' "${line#*=}" ;;
+        *) printf 'absent' ;;
+    esac
 }
 
 require() { # key expected...
@@ -90,7 +88,7 @@ if [ "$fragment" -eq 1 ]; then
     # A fragment is a delta, not a full config: check the lines it must
     # carry, reject duplicates, and reject anything that would weaken
     # the base config when merged.
-    dupes=$(grep -oE '^CONFIG_[A-Z0-9_]+' "$config" | sort | uniq -d || true)
+    dupes=$(grep -oE '^(CONFIG_[A-Z0-9_]+|# CONFIG_[A-Z0-9_]+ is not set)' "$config" | sed -E 's/^# //; s/ is not set$//' | sort | uniq -d || true)
     if [ -n "$dupes" ]; then
         echo "FAIL duplicate fragment keys: $dupes" >&2
         fail=1

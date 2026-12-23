@@ -64,8 +64,8 @@ chmod 600 "$key"
 iso_args=(--image "$image" --output-dir "$outdir/iso" --ssh-pubkey-file "$key.pub")
 [[ -n "$base_iso" ]] && iso_args+=(--base-iso "$base_iso")
 scripts/build-iso-rootless-proof.sh "${iso_args[@]}"
-iso=$(find "$outdir/iso" -maxdepth 1 -name '*.iso' | head -1)
-[[ -n "$iso" ]] || { echo "ERROR: proof ISO not found under $outdir/iso" >&2; exit 1; }
+iso="$outdir/iso/oxidation-proof.iso"
+[[ -s "$iso" ]] || { echo "ERROR: proof ISO not found or empty: $iso" >&2; exit 1; }
 
 OX_SSH_PORT="${OX_SSH_PORT:-2223}" OX_COCKPIT_PORT="${OX_COCKPIT_PORT:-9091}" \
   scripts/iso-install-test.sh --target "$disk" --keep-target \
@@ -77,15 +77,30 @@ OX_SSH_PORT="${OX_SSH_PORT:-2223}" OX_COCKPIT_PORT="${OX_COCKPIT_PORT:-9091}" \
 
 qemu-img check "$disk"
 (cd "$outdir" && sha256sum disk.qcow2 > disk.qcow2.sha256)
+disk_sha=$(awk '{print $1}' "$outdir/disk.qcow2.sha256")
+[[ "$disk_sha" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: cannot record disk checksum" >&2; exit 1; }
+disk_size=$(stat -c %s "$disk") || { echo "ERROR: cannot record disk size" >&2; exit 1; }
+[[ "$disk_size" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: cannot record disk size" >&2; exit 1; }
+built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) || { echo "ERROR: cannot record timestamp" >&2; exit 1; }
+git_rev=$(git rev-parse HEAD) || { echo "ERROR: cannot record git revision" >&2; exit 1; }
+image_id=$(podman image inspect "$image" --format '{{.Id}}') || { echo "ERROR: cannot record image ID" >&2; exit 1; }
+image_arch=$(podman image inspect "$image" --format '{{.Architecture}}') || { echo "ERROR: cannot record image arch" >&2; exit 1; }
+[[ -n "$image_id" && -n "$image_arch" ]] || { echo "ERROR: empty image ID/arch" >&2; exit 1; }
+key_info=$(ssh-keygen -l -E sha256 -f "$key.pub") || { echo "ERROR: cannot fingerprint embedded key" >&2; exit 1; }
+read -r _ ssh_key_fingerprint _ <<< "$key_info"
+[[ "$ssh_key_fingerprint" =~ ^SHA256:[A-Za-z0-9+/]+$ ]] || { echo "ERROR: cannot fingerprint embedded key" >&2; exit 1; }
 {
   echo "image=$image"
+  echo "image_id=$image_id"
+  echo "arch=$image_arch"
   echo "mode=rootless-iso-install-not-bib"
   echo "format=qcow2"
-  echo "sha256=$(awk '{print $1}' "$outdir/disk.qcow2.sha256")"
-  echo "size_bytes=$(stat -c %s "$disk")"
-  echo "git_rev=$(git rev-parse HEAD)"
-  echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "sha256=$disk_sha"
+  echo "size_bytes=$disk_size"
+  echo "git_rev=$git_rev"
+  echo "built_utc=$built_utc"
   echo "ssh_key_embedded=yes"
+  echo "ssh_key_fingerprint=$ssh_key_fingerprint"
   echo "artifact_warning=Embedded throwaway SSH key. Test artifact only. Do not publish."
   echo "boot_tested=yes"
 } > "$outdir/manifest.txt"

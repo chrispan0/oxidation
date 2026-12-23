@@ -69,6 +69,16 @@ pubkey=$(cat -- "$pubkey_file")
 [[ "$pubkey" != *$'\n'* ]] || die "SSH public key file must contain exactly one key" 2
 [[ "$pubkey" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[A-Za-z0-9-]+|sk-ssh-ed25519@openssh\.com)[[:space:]][A-Za-z0-9+/=]+([[:space:]].*)?$ ]] ||
   die "SSH public key does not look like a public key line" 2
+command -v ssh-keygen >/dev/null 2>&1 || die "missing required tool: ssh-keygen" 2
+key_info=$(ssh-keygen -l -E sha256 -f "$pubkey_file" 2>/dev/null) ||
+  die "SSH public key is not a valid OpenSSH public key" 2
+read -r _ ssh_key_fingerprint _ <<< "$key_info"
+[[ "$ssh_key_fingerprint" =~ ^SHA256:[A-Za-z0-9+/]+$ ]] || die "could not read SSH key fingerprint" 2
+command -v ssh-keygen >/dev/null 2>&1 || die "missing required tool: ssh-keygen" 2
+key_info=$(ssh-keygen -l -E sha256 -f "$pubkey_file" 2>/dev/null) ||
+  die "SSH public key is not a valid OpenSSH public key" 2
+read -r _ ssh_key_fingerprint _ <<< "$key_info"
+[[ "$ssh_key_fingerprint" =~ ^SHA256:[A-Za-z0-9+/]+$ ]] || die "could not read SSH key fingerprint" 2
 outdir=${outdir:-output/rootless-proof}
 [[ "$outdir" == /* ]] || outdir="$repo/$outdir"
 iso_out="$outdir/oxidation-proof.iso"
@@ -224,16 +234,24 @@ if (( live_gui_args )); then
 fi
 (cd -- "$outdir" && sha256sum oxidation-proof.iso > oxidation-proof.iso.sha256)
 iso_sha=$(awk '{print $1}' "$outdir/oxidation-proof.iso.sha256")
+[[ "$iso_sha" =~ ^[0-9a-f]{64}$ ]] || die "cannot record ISO checksum"
+iso_size=$(stat -c %s -- "$iso_out") || die "cannot record ISO size"
+[[ "$iso_size" =~ ^[1-9][0-9]*$ ]] || die "cannot record ISO size"
+built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) || die "cannot record timestamp"
+git_rev=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
 {
   echo "mode=rootless-proof-not-bib"
   echo "image=$image"
   echo "image_id=$image_id"
+  echo "arch=amd64"
+  echo "format=anaconda-iso"
   echo "base_iso_sha256=$alma_sha"
-  echo "git_rev=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)"
-  echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "git_rev=$git_rev"
+  echo "built_utc=$built_utc"
   echo "sha256=$iso_sha"
-  echo "size_bytes=$(stat -c %s -- "$iso_out")"
-  echo "ssh_key_fingerprint=$(ssh-keygen -lf "$pubkey_file" | awk '{print $2}')"
+  echo "size_bytes=$iso_size"
+  echo "ssh_key_embedded=yes"
+  echo "ssh_key_fingerprint=$ssh_key_fingerprint"
   echo "live_gui_args=$([[ $live_gui_args == 1 ]] && echo yes || echo no)"
   if (( live_gui_args )); then
     echo "live_gui_install_img=injected-from-payload-image"

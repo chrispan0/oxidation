@@ -79,13 +79,22 @@ exit 0
 REMOTE
 )
   deadline=$((SECONDS + ssh_wait))
-  until out=$(ssh "${sshopts[@]}" 'sh -s' <<< "$remote" 2> "$dir/ssh.err"); do
-    if (( SECONDS >= deadline )); then
+  # Bound the complete probe (incl. remote bootc status), not just connect.
+  command -v timeout >/dev/null || { echo "ssh-auth: timeout(1) required to bound the SSH probe" >&2; exit 1; }
+  while :; do
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
       echo "ssh-auth: key-only SSH as oxidation did not succeed within ${ssh_wait}s (client key fingerprint $want_fp); last ssh error:" >&2
       tail -n 5 "$dir/ssh.err" >&2
       exit 1
     fi
-    sleep "${OX_BOOT_POLL:-5}"
+    if out=$(timeout --signal=TERM --kill-after=2 "${remaining}s" ssh "${sshopts[@]}" 'sh -s' <<< "$remote" 2> "$dir/ssh.err"); then
+      break
+    fi
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || continue
+    poll=${OX_BOOT_POLL:-5}; (( poll > remaining )) && poll=$remaining
+    sleep "$poll"
   done
   field() { sed -n "s/^$1=//p" <<< "$out" | sed -n '1p'; }
   [[ "$(field user)" == oxidation ]] || { echo "ssh-auth: logged in as '$(field user)', not oxidation" >&2; exit 1; }
@@ -282,6 +291,12 @@ stop_child() {
     child_pid=""
   fi
 }
+proof_lock_fd=""
+acquire_proof_lock() { # same output-dir lock the builders hold
+  [[ -z "$proof_lock_fd" ]] || return 0
+  exec {proof_lock_fd}<output
+  flock --nonblock "$proof_lock_fd" || { echo "another build is using output; refusing to publish proof beside a changing artifact" >&2; exit 1; }
+}
 archive_record() {
   local old=$1 backup
   if [[ -f "$old" ]]; then
@@ -358,6 +373,7 @@ if [[ $iso -eq 1 ]]; then
     exit 1
   fi
   stop_child
+  acquire_proof_lock
   cur_leg=verify
   art_verify "$isodir" install.iso 2 || exit 1
   [[ "$(art_field "$man" sha256)" == "$iso_sha" ]] || { echo "install.iso changed during the boot test" >&2; exit 1; }
@@ -451,6 +467,7 @@ if (( boot_rc != 0 )); then
 fi
 [[ -s "$tmpd/ssh-result" ]] || { cur_leg=ssh-auth; echo "no ssh-auth result was recorded" >&2; exit 1; }
 
+acquire_proof_lock
 cur_leg=verify
 art_verify output/qcow2 disk.qcow2 2 "$fp" || exit 1
 [[ "$(art_field "$man" sha256)" == "$disk_sha" ]] || { echo "disk.qcow2 changed during the boot test (snapshot did not protect it)" >&2; exit 1; }

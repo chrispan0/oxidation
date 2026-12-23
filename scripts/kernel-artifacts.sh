@@ -21,8 +21,12 @@ cd "$(dirname "$0")/.."
 # An env override may request signing, but until a signing
 # implementation exists that request is refused below, never faked.
 _signing_override="${OXIDATION_KERNEL_SIGNING:-}"
-# shellcheck disable=SC1091
-. kernel/pin.env
+# OX_KERNEL_PIN selects an alternate pin file (kernel-dispatch-check
+# --pin); default is the checkout pin. Values are validated by caller.
+_pin_file="${OX_KERNEL_PIN:-kernel/pin.env}"
+[ -f "$_pin_file" ] || { echo "no such pin file: $_pin_file" >&2; exit 2; }
+# shellcheck disable=SC1090,SC1091
+. "$_pin_file"
 [ -z "$_signing_override" ] || OXIDATION_KERNEL_SIGNING="$_signing_override"
 
 die() { echo "$*" >&2; exit 2; }
@@ -74,11 +78,16 @@ case "$cmd" in
         fi
         [ "${#files[@]}" -gt 0 ] || die "no files to manifest in $dir"
         sums="$dir/SHA256SUMS"
-        : > "$sums"
         for f in "${files[@]}"; do
             base=$(basename "$f")
             [ -f "$dir/$base" ] || die "no such file in $dir: $f"
-            (cd "$dir" && sha256sum "$base") >> "$sums"
+        done
+        sums_tmp=$(mktemp "$dir/.SHA256SUMS.XXXXXX")
+        manifest_tmp=$(mktemp "$dir/.manifest.XXXXXX")
+        trap 'rm -f -- "$sums_tmp" "$manifest_tmp"' EXIT
+        for f in "${files[@]}"; do
+            base=$(basename "$f")
+            (cd "$dir" && sha256sum "$base") >> "$sums_tmp"
         done
         {
             echo "artifact=$name"
@@ -91,8 +100,11 @@ case "$cmd" in
             echo "secure_boot=not-enrolled"
             echo "module_loaded=not-tested"
             echo "files:"
-            sed 's/^/  /' "$sums"
-        } > "$dir/$name.manifest.txt"
+            sed 's/^/  /' "$sums_tmp"
+        } > "$manifest_tmp"
+        mv -fT -- "$sums_tmp" "$sums"
+        mv -fT -- "$manifest_tmp" "$dir/$name.manifest.txt"
+        trap - EXIT
         echo "wrote $dir/$name.manifest.txt and $sums (unsigned)"
         ;;
     *)

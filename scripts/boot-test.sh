@@ -268,19 +268,25 @@ passed() {
 
 deadline=$((SECONDS + timeout_s))
 while kill -0 "$qpid" 2>/dev/null; do
-  if grep -Eiq -- "$success_regex" "$log"; then
-    passed "serial success marker in $log"
-  fi
-  if command -v ssh-keyscan >/dev/null 2>&1 &&
-     ssh-keyscan -T 2 -p "$ssh_port" 127.0.0.1 >/dev/null 2>&1; then
-    passed "SSH banner on localhost:$ssh_port"
-  fi
-  if [ "$SECONDS" -ge "$deadline" ]; then
+  remaining=$((deadline - SECONDS))
+  if [ "$remaining" -le 0 ]; then
     echo "boot check failed: no success marker within ${timeout_s}s" >&2
     tail -n 40 "$log" >&2 || true
     exit 1
   fi
-  sleep "${OX_BOOT_POLL:-5}"
+  if grep -Eiq -- "$success_regex" "$log"; then
+    passed "serial success marker in $log"
+  fi
+  probe_t=$(( remaining < 2 ? remaining : 2 ))
+  if command -v ssh-keyscan >/dev/null 2>&1 &&
+     ssh-keyscan -T "$probe_t" -p "$ssh_port" 127.0.0.1 >/dev/null 2>&1 &&
+     [ "$SECONDS" -lt "$deadline" ]; then
+    passed "SSH banner on localhost:$ssh_port"
+  fi
+  remaining=$((deadline - SECONDS))
+  [ "$remaining" -gt 0 ] || continue
+  poll=${OX_BOOT_POLL:-5}; [ "$poll" -gt "$remaining" ] && poll=$remaining
+  sleep "$poll"
 done
 
 echo "boot check failed: QEMU exited before a success marker" >&2

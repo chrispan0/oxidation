@@ -11,8 +11,8 @@
 #
 # Guards mirror build-qcow2.sh (tests/qcow2-guards.sh): arm64 image
 # only, image present, Created within 24h unless --allow-stale.
-# BOOTC_IMAGE_BUILDER_IMAGE overrides the builder image (pin by
-# digest for release builds; the default :latest is unpinned).
+# BOOTC_IMAGE_BUILDER_IMAGE overrides the builder image (digest-pinned by default;
+# an unpinned override is refused for a real privileged build).
 set -euo pipefail
 
 IMAGE="localhost/oxidation:dev-arm64"
@@ -27,7 +27,7 @@ for arg in "$@"; do
     *) IMAGE="$arg" ;;
   esac
 done
-BUILDER="${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder:latest}"
+BUILDER="${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder@sha256:d4898a27ad6376f2fb813b3600c16813f5765388edbc73e809eb4a61b031932d}"
 cd "$(dirname "$0")/.."
 
 if [[ $DRY_RUN -eq 0 && $EUID -ne 0 ]]; then
@@ -60,14 +60,15 @@ echo "Id: $image_id Arch: $arch Created: $created"
 # Podman prints "... +0000 UTC"; GNU date rejects the trailing zone name.
 created_epoch=$(date -d "${created% UTC}" +%s 2>/dev/null || echo "")
 if [[ -n "$created_epoch" ]]; then
-  age_h=$(( ( $(date +%s) - created_epoch ) / 3600 ))
+  age_s=$(( $(date +%s) - created_epoch ))
+  age_h=$(( age_s / 3600 ))
   echo "Image age: ${age_h}h"
   # A future Created stamp (beyond 1h clock skew) would pass the age check forever.
   if (( created_epoch > $(date +%s) + 3600 )); then
     echo "ERROR: image Created time ($created) is in the future; refusing (not overridable by --allow-stale)" >&2
     exit 2
   fi
-  if [[ $age_h -gt 24 && $ALLOW_STALE -eq 0 ]]; then
+  if [[ $age_s -gt 86400 && $ALLOW_STALE -eq 0 ]]; then
     echo "ERROR: image is ${age_h}h old (>24h). Refresh it, or pass --allow-stale if you really mean to convert this one." >&2
     exit 2
   fi
@@ -78,8 +79,9 @@ else
   echo "WARN: could not parse image Created time; converting under --allow-stale" >&2
 fi
 case "$BUILDER" in
-  *@sha256:*) ;;
-  *) echo "WARN: builder image $BUILDER is not digest-pinned; set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest> for a release build" >&2 ;;
+  *@sha256:[0-9a-f]*) ;;
+  *) if [[ $DRY_RUN -eq 1 ]]; then echo "WARN: builder image $BUILDER is not digest-pinned; a real privileged build would refuse it" >&2;
+     else echo "ERROR: builder image $BUILDER is not digest-pinned; refusing privileged execution of a mutable tag. Set BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest>" >&2; exit 2; fi ;;
 esac
 
 if [[ $DRY_RUN -eq 1 ]]; then
@@ -91,6 +93,9 @@ if [[ $DRY_RUN -eq 1 ]]; then
 fi
 
 mkdir -p output-arm64
+# Same directory lock build-iso.sh takes: config.toml is shared.
+exec {build_lock}<output-arm64
+flock --nonblock "$build_lock" || { echo "ERROR: another build is using output-arm64" >&2; exit 1; }
 cat > output-arm64/config.toml <<'TOML'
 [[customizations.user]]
 name = "oxidation"
@@ -99,12 +104,17 @@ groups = ["wheel"]
 TOML
 tty_args=()
 [[ -t 0 && -t 1 ]] && tty_args=(-it)
-podman run --rm "${tty_args[@]}" --privileged --pull=newer \
+pre_id=$(stat -c '%i:%s:%.9Y' output-arm64/qcow2/disk.qcow2 2>/dev/null || echo none)
+podman run --rm "${tty_args[@]}" --privileged \
   --security-opt label=type:unconfined_t \
   -v "$(pwd)/output-arm64:/output" \
   -v /var/lib/containers/storage:/var/lib/containers/storage \
   "$BUILDER" \
   --type qcow2 --local --config /output/config.toml "$IMAGE"
+[[ -s output-arm64/qcow2/disk.qcow2 ]] || { echo "ERROR: builder produced no disk.qcow2" >&2; exit 1; }
+if [[ "$(stat -c '%i:%s:%.9Y' output-arm64/qcow2/disk.qcow2)" == "$pre_id" ]]; then
+  echo "ERROR: disk.qcow2 is unchanged by this build (an older artifact); manifest not written" >&2; exit 1
+fi
 ls -lh output-arm64/qcow2/disk.qcow2
 if command -v qemu-img >/dev/null; then
   qemu-img check output-arm64/qcow2/disk.qcow2
@@ -112,14 +122,25 @@ else
   echo "WARN: qemu-img not found; disk.qcow2 not integrity-checked" >&2
 fi
 (cd output-arm64/qcow2 && sha256sum disk.qcow2 > disk.qcow2.sha256)
+disk_sha=$(awk '{print $1}' output-arm64/qcow2/disk.qcow2.sha256)
+[[ "$disk_sha" =~ ^[0-9a-f]{64}$ ]] || { echo "ERROR: cannot record disk checksum" >&2; exit 1; }
+disk_size=$(stat -c %s output-arm64/qcow2/disk.qcow2) || { echo "ERROR: cannot record disk size" >&2; exit 1; }
+[[ "$disk_size" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: cannot record disk size" >&2; exit 1; }
+built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) || { echo "ERROR: cannot record timestamp" >&2; exit 1; }
+git_rev=$(git rev-parse HEAD 2>/dev/null || echo unknown)
 {
   echo "image=$IMAGE"
   echo "image_id=$image_id"
   echo "arch=$arch"
   echo "image_created=$created"
   echo "builder=$BUILDER"
-  echo "git_rev=$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-  echo "built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  echo "git_rev=$git_rev"
+  echo "built_utc=$built_utc"
+  echo "format=qcow2"
+  echo "sha256=$disk_sha"
+  echo "size_bytes=$disk_size"
+  echo "ssh_key_embedded=no"
+  echo "ssh_key_fingerprint="
   echo "boot_tested=no"
 } > output-arm64/qcow2/manifest.txt
 echo "Wrote output-arm64/qcow2/disk.qcow2.sha256 and manifest.txt (boot_tested=no)"

@@ -195,7 +195,7 @@ if $execute; then
 fi
 
 # Assemble the ukify command as an array so dry-run printing is exact.
-cmd=("${ukify:-systemd-ukify}" build
+cmd=("${ukify:-systemd-ukify}" --config=/dev/null build
      "--linux=${kernel:-<vmlinuz>}"
      "--initrd=${initrd:-<initramfs.img>}"
      "--stub=$stub"

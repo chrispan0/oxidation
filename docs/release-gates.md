@@ -90,9 +90,9 @@ the future (no override), and writes
 Update the boot test status only after reviewing the authenticated guest
 evidence. The release gate still requires proof from a fresh download.
 
-Remaining gaps: `bootc-image-builder` defaults to an unpinned
-`:latest` (override with `BOOTC_IMAGE_BUILDER_IMAGE=<image>@sha256:<digest>`
-and record the digest). The default qcow2 build creates `oxidation` in
+Remaining gaps: `bootc-image-builder` defaults to a digest-pinned
+builder (the same digest CI uses); an unpinned
+`BOOTC_IMAGE_BUILDER_IMAGE` override is refused for real builds. The default qcow2 build creates `oxidation` in
 `wheel` with no password or SSH key. Its login path still requires proof
 with external key provisioning. ARM64 qcow2 has guards and still needs
 a scripted AAVMF boot test.

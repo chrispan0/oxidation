@@ -112,7 +112,7 @@ iso="${iso_arg:-${OX_BOOT_ISO:-output/bootiso/install.iso}}"
   die 1 "missing or empty ISO: $iso. Build it with scripts/build-iso.sh (rootful Podman via sudo) or take the CI artifact."
 iso_dir=$(dirname -- "$iso")
 [[ -f "$key" && -r "$key" ]] || die 1 "SSH key not found or unreadable: $key"
-key_mode=$(stat -c %a -- "$key")
+key_mode=$(stat -Lc %a -- "$key")
 if (( 8#$key_mode & 8#077 )); then
   die 1 "SSH key $key is group/world accessible (mode $key_mode); chmod 600 it"
 fi
@@ -131,10 +131,19 @@ guard_alias() {
     fi
   done
 }
+# Serial logs must not alias the key or target (canonical + inode).
+guard_pair() { # what file protected-label protected
+  if [[ "$(realpath -m -- "$2")" == "$(realpath -m -- "$4")" || "$2" -ef "$4" ]]; then
+    die 1 "$1 $2 aliases $3 $4; refusing to truncate/create over it"
+  fi
+}
 log_dir=$(realpath -m -- "$log_dir")
 [[ "$log_dir" != "$iso_dir" ]] || die 1 "--log-dir must not be the ISO directory: $log_dir"
 guard_alias "log dir entry" "$log_dir/serial-install.log"
 guard_alias "log dir entry" "$log_dir/serial-boot.log"
+guard_pair "serial log" "$log_dir/serial-install.log" "SSH key" "$key"
+guard_pair "serial log" "$log_dir/serial-boot.log" "SSH key" "$key"
+guard_pair "serial log" "$log_dir/serial-install.log" "serial log" "$log_dir/serial-boot.log"
 if [[ -n "$target_arg" ]]; then
   [[ "$target_arg" == /* ]] || target_arg="$PWD/$target_arg"
   guard_alias "target" "$target_arg"
@@ -143,6 +152,9 @@ if [[ -n "$target_arg" ]]; then
     [[ ! -s "$target_arg" ]] || die 1 "refusing existing non-empty target: $target_arg"
   fi
   [[ -d "$(dirname -- "$target_arg")" ]] || die 1 "target directory does not exist: $(dirname -- "$target_arg")"
+  guard_pair "target" "$target_arg" "SSH key" "$key"
+  guard_pair "target" "$target_arg" "serial log" "$log_dir/serial-install.log"
+  guard_pair "target" "$target_arg" "serial log" "$log_dir/serial-boot.log"
 fi
 
 qemu_bin="${OX_QEMU_BIN:-qemu-system-x86_64}"
@@ -241,6 +253,15 @@ fi
 mkdir -p -- "$log_dir"
 guard_alias "log dir entry" "$log_dir/serial-install.log"
 guard_alias "log dir entry" "$log_dir/serial-boot.log"
+guard_pair "serial log" "$log_dir/serial-install.log" "SSH key" "$key"
+guard_pair "serial log" "$log_dir/serial-boot.log" "SSH key" "$key"
+guard_pair "target" "$target" "SSH key" "$key"
+guard_pair "target" "$target" "serial log" "$log_dir/serial-install.log"
+guard_pair "target" "$target" "serial log" "$log_dir/serial-boot.log"
+# Invalidate any earlier screendump so it cannot pass as this run's.
+if [[ -e "$log_dir/screendump.ppm" || -L "$log_dir/screendump.ppm" ]]; then
+  mv -fT -- "$log_dir/screendump.ppm" "$log_dir/screendump.ppm.prev-$(date -u +%Y%m%dT%H%M%SZ)"
+fi
 : > "$log_dir/serial-install.log"
 : > "$log_dir/serial-boot.log"
 
@@ -332,19 +353,27 @@ printf 'BOOTC_BEGIN\n%s\nBOOTC_END\n' "$b"
 exit 0
 REMOTE
 )
-tmo=(); if command -v timeout >/dev/null 2>&1; then tmo=(timeout 150); fi
+command -v timeout >/dev/null 2>&1 || die 1 "timeout(1) required to bound SSH probes"
 deadline=$((SECONDS + boot_timeout))
-until out=$("${tmo[@]}" ssh "${sshopts[@]}" 'sh -s' <<< "$remote" 2> "$scratch/ssh.err"); do
-  if ! kill -0 "$qpid" 2>/dev/null; then
-    tail -n 40 -- "$log_dir/serial-boot.log" >&2 || true
-    die 1 "boot failed: QEMU exited before SSH succeeded"
-  fi
-  if (( SECONDS >= deadline )); then
+while :; do
+  remaining=$((deadline - SECONDS))
+  if (( remaining <= 0 )); then
     tail -n 5 -- "$scratch/ssh.err" >&2 || true
     tail -n 20 -- "$log_dir/serial-boot.log" >&2 || true
     die 1 "boot failed: key-only SSH as $user did not succeed within ${boot_timeout}s"
   fi
-  sleep "$poll"
+  attempt=$(( remaining < 150 ? remaining : 150 ))
+  if out=$(timeout --signal=TERM --kill-after=2 "${attempt}s" ssh "${sshopts[@]}" 'sh -s' <<< "$remote" 2> "$scratch/ssh.err") &&
+     (( SECONDS < deadline )); then
+    break
+  fi
+  if ! kill -0 "$qpid" 2>/dev/null; then
+    tail -n 40 -- "$log_dir/serial-boot.log" >&2 || true
+    die 1 "boot failed: QEMU exited before SSH succeeded"
+  fi
+  remaining=$((deadline - SECONDS))
+  (( remaining > 0 )) || continue
+  sleep "$(( poll < remaining ? poll : remaining ))"
 done
 field() { sed -n "s/^$1=//p" <<< "$out" | sed -n '1p'; }
 fail() { tail -n 20 -- "$log_dir/serial-boot.log" >&2 || true; die 1 "probe failed: $*"; }

@@ -193,12 +193,15 @@ fi
 
 # Numeric guards (apply in dry-run too: a bad plan is a bad plan).
 case "$timeout_s" in ''|*[!0-9]*) die_guard "--timeout must be an integer, got '$timeout_s'" ;; esac
+timeout_s=$((10#$timeout_s))
 if [ "$timeout_s" -lt 2 ] || [ "$timeout_s" -gt 3600 ]; then
     die_guard "--timeout must be 2..3600 seconds, got $timeout_s"
 fi
 case "$memory_mib" in ''|*[!0-9]*) die_guard "--memory must be an integer MiB, got '$memory_mib'" ;; esac
+memory_mib=$((10#$memory_mib))
 [ "$memory_mib" -ge 512 ] || die_guard "--memory must be at least 512 MiB, got $memory_mib"
 case "$cpus" in ''|*[!0-9]*) die_guard "--cpus must be an integer, got '$cpus'" ;; esac
+cpus=$((10#$cpus))
 if [ "$cpus" -lt 1 ] || [ "$cpus" -gt 64 ]; then
     die_guard "--cpus must be 1..64, got $cpus"
 fi
@@ -318,6 +321,13 @@ for _oi in "${!_out_paths[@]}"; do
             "$(canon "$esp_dir")"/*)
                 die_guard "${_out_labels[$_oi]} '${_out_paths[$_oi]}' is inside the ESP source directory '$esp_dir'. Refusing to write into the input ESP." ;;
         esac
+        if [ -e "${_out_paths[$_oi]}" ] && [ -d "$esp_dir" ]; then
+            while IFS= read -r -d '' _esp_file; do
+                if [ "${_out_paths[$_oi]}" -ef "$_esp_file" ]; then
+                    die_guard "${_out_labels[$_oi]} '${_out_paths[$_oi]}' aliases ESP file '$_esp_file'. Refusing to overwrite/truncate an input."
+                fi
+            done < <(find "$esp_dir" -type f -print0 2>/dev/null)
+        fi
     fi
 done
 
@@ -441,9 +451,17 @@ fi
 # Build the QEMU argv. ESP for uki/shim modes is materialized in --run;
 # in dry-run we name the path it would use.
 tmp_esp=""
+qemu_pid=""
 # Invoked via the EXIT trap below, not called directly.
 # shellcheck disable=SC2317,SC2329
 cleanup() {
+    if [ -n "$qemu_pid" ] && kill -0 "$qemu_pid" 2>/dev/null; then
+        kill -TERM "$qemu_pid" 2>/dev/null || true
+        for _ in 1 2 3 4 5; do kill -0 "$qemu_pid" 2>/dev/null || break; sleep 1; done
+        kill -KILL "$qemu_pid" 2>/dev/null || true
+        wait "$qemu_pid" 2>/dev/null || true
+qemu_pid=""
+    fi
     if [ -n "$tmp_esp" ] && [ -d "$tmp_esp" ]; then rm -rf "$tmp_esp"; fi
 }
 trap cleanup EXIT
@@ -591,19 +609,21 @@ note "QEMU started (pid $qemu_pid); watching $serial_log for up to ${timeout_s}s
 result=3 result_text="timeout after ${timeout_s}s with no success/failure marker"
 deadline=$(( $(date +%s) + timeout_s ))
 while [ "$(date +%s)" -lt "$deadline" ]; do
-    if grep -Eiq -- "$failure_regex" "$serial_log" 2>/dev/null; then
+    snapshot=$(cat "$serial_log" 2>/dev/null || true)
+    if grep -Eiq -- "$failure_regex" <<<"$snapshot"; then
         result=1; result_text="failure marker matched in serial log"; break
     fi
-    if grep -Eiq -- "$success_regex" "$serial_log" 2>/dev/null; then
+    if grep -Eiq -- "$success_regex" <<<"$snapshot"; then
         result=0; result_text="success marker matched in serial log"; break
     fi
     if ! kill -0 "$qemu_pid" 2>/dev/null; then
         # Final scan: markers may have landed just before exit.
         # Failure wins over success, same precedence as the loop above:
         # a guest that printed both must not be reported as a pass.
-        if grep -Eiq -- "$failure_regex" "$serial_log" 2>/dev/null; then
+        snapshot=$(cat "$serial_log" 2>/dev/null || true)
+        if grep -Eiq -- "$failure_regex" <<<"$snapshot"; then
             result=1; result_text="failure marker matched; QEMU exited"
-        elif grep -Eiq -- "$success_regex" "$serial_log" 2>/dev/null; then
+        elif grep -Eiq -- "$success_regex" <<<"$snapshot"; then
             result=0; result_text="success marker matched; QEMU exited"
         else
             result=1; result_text="QEMU exited early with no success marker"

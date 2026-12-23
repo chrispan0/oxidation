@@ -32,4 +32,5 @@ if [ "${SMOKE:-0}" = "1" ]; then
 else
   echo "Skipping smoke run; set SMOKE=1 to run oxctl under emulation/native."
 fi
-echo "Next: sudo scripts/build-qcow2-arm64.sh $TAG   # rootful, see images/variants.md"
+echo "Next: podman save \"$TAG\" | sudo podman load   # rootless -> rootful storage"
+echo "Then: sudo scripts/build-qcow2-arm64.sh $TAG   # rootful, see images/variants.md"
