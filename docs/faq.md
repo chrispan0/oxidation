@@ -44,8 +44,10 @@ bootc-image-builder ISO passed an unattended install-and-boot check in QEMU
 ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)).
 The bootc-image-builder qcow2 passed its CI boot check on 2026-12-23 UTC
 ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)).
-All of these are test artifacts. Upgrade and rollback are unproven.
-See [release-gates.md](release-gates.md). The Oxidation tools are small and mostly
+All of these are test artifacts. An unsigned local KVM lab proved
+upgrade and rollback on older commits; the signed release path is
+unproven. See
+[release gates](release-gates.md#local-upgrade-and-rollback-proof). The Oxidation tools are small and mostly
 read-only, and the installer is dry-run only. There is no release and no
 update channel yet; a publish workflow (GHCR + Docker Hub mirror, cosign,
 SBOM) exists, but no

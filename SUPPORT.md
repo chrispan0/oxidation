@@ -51,10 +51,12 @@ exist yet and that is documented, not a bug:
 Known non-features today, so nobody has to file them to learn them: no
 published GHCR/Docker Hub release image, no signed release, no ISO or
 qcow2 download (the ones that passed the CI boot tests are test
-artifacts), no tested
-upgrade or rollback, no GUI-driven install, no destructive
-`oxidation-installer`, nothing signed for Secure Boot with the Oxidation
-key, and no telemetry endpoint. systemd is PID 1. The Rust init is a
+artifacts), no signed-release upgrade or rollback proof (an
+unsigned local KVM lab passed on older commits; see
+[release gates](docs/release-gates.md#local-upgrade-and-rollback-proof)),
+no GUI-driven install, no destructive `oxidation-installer`, nothing
+signed for Secure Boot with the Oxidation key, and no default telemetry
+endpoint (telemetry is disabled and opt-in only). systemd is PID 1. The Rust init is a
 prototype, not the shipped init. The kernel, glibc, systemd, and
 OpenSSH are the upstream C components from the AlmaLinux 10 bootc base.
 
