@@ -743,6 +743,28 @@ fn supervisor_wires_activation_socket_in_new_session() {
 }
 
 fn check_supervisor_activation(session: bool) {
+    // Other parallel tests fork subprocesses. A transient inherited listener
+    // legitimately prevents safe unlink on shutdown. Re-exec just this fixture
+    // so its cleanup assertion observes only descriptors owned by its service.
+    let test_name = if session {
+        "supervisor_wires_activation_socket_in_new_session"
+    } else {
+        "supervisor_wires_activation_socket"
+    };
+    if std::env::var("OX_INIT_ACTIVATION_TEST_CHILD").as_deref() != Ok(test_name) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env("OX_INIT_ACTIVATION_TEST_CHILD", test_name)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated activation fixture failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let temp = TempDir::new();
     let path = temp.0.join("worker.sock");
     let mut supervisor = supervisor(
