@@ -49,3 +49,11 @@ beta installer ISO for trying Oxidation in a virtual machine.
 Use UEFI firmware (OVMF in virt-manager/QEMU), at least 4 GB RAM,
 2 vCPUs, and at least 20 GB of disk. Verify the ISO against the
 SHA-256 checksum published with the release before installing.
+
+The installer is interactive and embeds no account, password or SSH
+key: you choose the disk and partitioning, and you create the first
+admin account (make it an administrator so sudo works) during
+installation. Root stays locked. Log in on the VM console or in
+Cockpit (`https://<host>:9090`) with the password you set; SSH
+password login is disabled, so add your SSH key after first login
+before relying on SSH.

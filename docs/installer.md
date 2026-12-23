@@ -290,9 +290,36 @@ The answer-file Secure Boot setting is not enforced by the Kickstart.
 
 ```sh
 scripts/build-iso.sh --dry-run
+scripts/build-iso.sh --dry-run --public-beta localhost/oxidation:dev
 scripts/build-iso.sh --dry-run --kickstart "$work/locked.ks" --output-dir "$work/iso" localhost/oxidation:dev  # locked file only
 scripts/build-iso.sh --dry-run --live-gui localhost/oxidation:dev
 ```
+
+`--public-beta` is the only mode whose ISO may be handed to anyone
+else. It renders a graphical, interactive Anaconda installer (the
+Localization, Network, Payloads, Storage, Timezone and Users modules)
+with root locked and no embedded user, password or SSH key. The
+Kickstart answers nothing destructive: no `clearpart`, `autopart`,
+`part`, `ignoredisk` or `zerombr`, so the person installing chooses
+the language, keyboard, timezone, network/hostname, installation
+destination and partitioning, and creates the first admin account
+(wheel, so sudo works with the password they set) in the User
+Creation spoke. That account logs in on the console and Cockpit;
+SSH password authentication is disabled in the image, so add an SSH
+key after first login before relying on remote access. The
+`Beta ISO` GitHub workflow (dispatch only) builds this ISO, audits
+the Kickstart actually embedded in it, boots it in QEMU to the
+installer summary hub with a blank scratch disk, verifies the disk
+is untouched, and attaches the ISO to the workflow run as an
+artifact. It creates no release and pushes no image.
+
+Neither other ISO is a public download. The default (no flag) build
+only adds a credential-less `oxidation` user to the builder's own
+installer defaults, so it is neither interactive nor able to log
+in. The CI ISO proof and rootless proof ISOs embed a throwaway SSH
+key and an unattended Kickstart that erases a named disk. A private
+`--kickstart` ISO embeds whatever account or key that Kickstart
+carries. Keep all three private.
 
 `--live-gui` previews the live GUI ISO wiring (kernel append
 `oxidation.live=1 systemd.wants=oxidation-installer-gui.service` plus a

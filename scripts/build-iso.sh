@@ -4,10 +4,20 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-Usage: scripts/build-iso.sh [--dry-run] [--allow-stale] [--live-gui] [--kickstart FILE] [--output-dir DIR] [IMAGE]
+Usage: scripts/build-iso.sh [--dry-run] [--allow-stale] [--public-beta] [--live-gui] [--kickstart FILE] [--output-dir DIR] [IMAGE]
 Default image: localhost/oxidation:dev
 Real builds require rootful Podman, a locally stored image, and >=20 GB free.
 Dry-run prints the Podman command and config without invoking Podman, root, or writing files.
+--public-beta renders the public interactive installer: graphical
+Anaconda with the Localization, Network, Payloads, Storage, Timezone
+and Users modules, root locked, and no embedded user, password or SSH
+key. Language, keyboard, timezone, network/hostname, installation
+destination and user creation are left for the person installing; the
+Kickstart has no clearpart/autopart/part, so no disk is selected or
+erased unattended. It is mutually exclusive with --kickstart and
+--live-gui. The default (no flag) config is not a public ISO: it only
+adds a credential-less oxidation user to the builder's own installer
+defaults, so it is neither interactive nor able to log in.
 Password-bearing Kickstarts cannot be previewed. A private build needs a new
 bootiso directory and suppresses builder logs. Protect the config and ISO.
 A real build refuses an image Created >24h ago unless its clean revision
@@ -40,6 +50,7 @@ HELP
 usage_error() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 dry_run=false
 live_gui=false
+public_beta=false
 allow_stale=0
 image=
 kickstart=
@@ -51,6 +62,9 @@ while (( $# )); do
     --help|-h) usage; exit 0 ;;
     --dry-run) dry_run=true; shift ;;
     --allow-stale) allow_stale=1; shift ;;
+    --public-beta)
+      [[ "$public_beta" == false ]] || usage_error "--public-beta may only be given once"
+      public_beta=true; shift ;;
     --live-gui)
       [[ "$live_gui" == false ]] || usage_error "--live-gui may only be given once"
       live_gui=true; shift ;;
@@ -80,6 +94,11 @@ builder=${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder@sh
 mode=default-user
 private_ks=false
 
+if [[ "$public_beta" == true ]]; then
+  [[ -z "$kickstart" ]] || usage_error "--public-beta and --kickstart are mutually exclusive: --public-beta renders its own interactive Kickstart"
+  [[ "$live_gui" == false ]] || usage_error "--public-beta and --live-gui are mutually exclusive"
+fi
+
 if [[ "$live_gui" == true ]]; then
   [[ -z "$kickstart" ]] || usage_error "--live-gui and --kickstart are mutually exclusive: --live-gui renders its own non-destructive Kickstart"
   if [[ "$dry_run" != true ]]; then
@@ -94,7 +113,47 @@ if [[ "$live_gui" == true ]]; then
   }
 fi
 
-if [[ "$live_gui" == true ]]; then
+if [[ "$public_beta" == true ]]; then
+  # Public beta installer. A custom Kickstart replaces the builder's
+  # own unattended defaults (which answer locale/timezone and run
+  # clearpart/autopart), so every destructive or credential decision
+  # is left to the person at the graphical installer. No
+  # [[customizations.user]]: user + installer.kickstart is unsupported,
+  # and no account may ship in a public ISO. The Users module gives
+  # the User Creation spoke; with root locked, the installer requires
+  # creating an admin user before it will begin. That user logs in on
+  # the console/Cockpit with the password they set; SSH stays key-only
+  # (rootfs/etc/ssh/sshd_config.d/01-oxidation.conf).
+  mode=public-beta
+  config=$(cat <<'TOML'
+[customizations.installer.modules]
+enable = [
+  "org.fedoraproject.Anaconda.Modules.Localization",
+  "org.fedoraproject.Anaconda.Modules.Network",
+  "org.fedoraproject.Anaconda.Modules.Payloads",
+  "org.fedoraproject.Anaconda.Modules.Storage",
+  "org.fedoraproject.Anaconda.Modules.Timezone",
+  "org.fedoraproject.Anaconda.Modules.Users",
+]
+
+[customizations.installer.kickstart]
+contents = """
+# Oxidation OS public beta installer.
+# Interactive graphical Anaconda: language, keyboard, timezone,
+# network/hostname, installation destination and user creation are
+# left for the person installing. No user, password or SSH key is
+# embedded, and no disk is selected or erased by this Kickstart.
+graphical
+eula --agreed
+rootpw --lock
+selinux --enforcing
+firewall --enabled --service=ssh --service=cockpit
+services --enabled=sshd,firewalld,cockpit.socket
+reboot
+"""
+TOML
+  )
+elif [[ "$live_gui" == true ]]; then
   # Dry-run only (enforced above). No [[customizations.user]] here:
   # user + installer.kickstart is an unsupported combination, and the
   # live GUI needs no login credential. The Kickstart deliberately has

@@ -91,6 +91,7 @@ jobs:
           tests/iso-boot-test-check.sh
           tests/iso-install-test-check.sh
           tests/iso-proof-workflow-check.sh
+          tests/beta-iso-workflow-check.sh
           tests/qcow2-proof-workflow-check.sh
           tests/rootless-iso-check.sh
           tests/host-readiness-check.sh

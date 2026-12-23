@@ -1,0 +1,335 @@
+name: Beta ISO
+
+# Builds the interactive public-beta installer ISO and attaches it to
+# this workflow run as an artifact. It never creates a release and
+# never pushes an image; a human decides if/when the artifact becomes
+# a public download.
+"on":
+  workflow_dispatch:
+    inputs:
+      upload_iso:
+        description: Attach the audited ISO to this workflow run
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: beta-iso-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  beta-iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOOTC_IMAGE_BUILDER_IMAGE: quay.io/centos-bootc/bootc-image-builder@sha256:d4898a27ad6376f2fb813b3600c16813f5765388edbc73e809eb4a61b031932d
+      OX_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+      OX_OVMF_VARS_TEMPLATE: /usr/share/OVMF/OVMF_VARS_4M.fd
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare runner
+        id: runner
+        timeout-minutes: 10
+        run: |
+          mkdir -p "$RUNNER_TEMP/beta-iso-logs"
+          exec > >(tee "$RUNNER_TEMP/beta-iso-logs/runner.log") 2>&1
+          for path in "$GITHUB_WORKSPACE" /var/lib "$RUNNER_TEMP"; do
+            free_kib=$(df -Pk -- "$path" | awk 'NR == 2 { print $4 }')
+            if (( free_kib < 30 * 1024 * 1024 )); then
+              echo "::error::Need at least 30 GiB free on the filesystem for $path (available: $free_kib KiB)"
+              exit 1
+            fi
+            echo "$path: $free_kib KiB free"
+          done
+          sudo apt-get update
+          sudo apt-get install -y podman qemu-system-x86 qemu-utils xorriso ovmf tesseract-ocr netpbm
+          test -r "$OX_OVMF_CODE"
+          test -r "$OX_OVMF_VARS_TEMPLATE"
+          if [[ -c /dev/kvm ]]; then
+            sudo chmod a+rw /dev/kvm
+          fi
+          if [[ -w /dev/kvm ]]; then
+            acceleration='KVM selected (/dev/kvm writable)'
+          else
+            acceleration='TCG selected (/dev/kvm unavailable to runner)'
+          fi
+          printf '%s\n' "$acceleration"
+          printf 'acceleration=%s\n' "$acceleration" >> "$GITHUB_OUTPUT"
+
+      - name: Build bootc image with rootful Podman
+        timeout-minutes: 25
+        run: |
+          sudo podman build --pull=newer \
+            --build-arg "OX_GIT_REV=$GITHUB_SHA" \
+            -t localhost/oxidation:dev -f Containerfile . 2>&1 |
+            tee "$RUNNER_TEMP/beta-iso-logs/image-build.log"
+
+      - name: Build interactive beta ISO
+        id: build
+        timeout-minutes: 30
+        run: |
+          sudo --preserve-env=BOOTC_IMAGE_BUILDER_IMAGE \
+            scripts/build-iso.sh --public-beta \
+            --output-dir "$RUNNER_TEMP/beta-iso-build" localhost/oxidation:dev 2>&1 |
+            tee "$RUNNER_TEMP/beta-iso-logs/iso-build.log"
+          grep -Fx 'mode=public-beta' \
+            "$RUNNER_TEMP/beta-iso-build/bootiso/manifest.txt"
+
+      - name: Verify SHA-256 and ISO structure
+        id: structural
+        run: |
+          {
+            (cd "$RUNNER_TEMP/beta-iso-build/bootiso" && sha256sum -c install.iso.sha256) &&
+            scripts/iso-boot-test.sh --structural --verify-manifest \
+              "$RUNNER_TEMP/beta-iso-build/bootiso/install.iso"
+          } 2>&1 | tee "$RUNNER_TEMP/beta-iso-logs/structural.log"
+
+      # The embedded Kickstart is the safety contract of a public ISO:
+      # extract what the builder actually put in the ISO (not just the
+      # config we asked for) and fail on any destructive directive,
+      # account, password or SSH key.
+      - name: Audit embedded Kickstart
+        id: audit
+        run: |
+          exec > >(tee "$RUNNER_TEMP/beta-iso-logs/kickstart-audit.log") 2>&1
+          iso="$RUNNER_TEMP/beta-iso-build/bootiso/install.iso"
+          audit_dir="$RUNNER_TEMP/beta-iso-logs/embedded"
+          mkdir -p "$audit_dir"
+          xorriso -osirrox on -indev "$iso" -find / -maxdepth 3 -type f \
+            > "$audit_dir/iso-files.txt" 2>/dev/null
+          cat "$audit_dir/iso-files.txt"
+          for name in osbuild.ks osbuild-base.ks; do
+            if grep -Fq "'/$name'" "$audit_dir/iso-files.txt"; then
+              xorriso -osirrox on -indev "$iso" \
+                -extract "/$name" "$audit_dir/$name" >/dev/null 2>&1
+              echo "extracted /$name"
+            fi
+          done
+          cp "$RUNNER_TEMP/beta-iso-build/config.toml" "$audit_dir/config.toml"
+          python3 - "$audit_dir" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          audit = Path(sys.argv[1])
+          ks_files = sorted(audit.glob("osbuild*.ks"))
+          assert ks_files, "no osbuild kickstart found in ISO"
+          banned = ("clearpart", "autopart", "part", "ignoredisk", "zerombr",
+                    "user", "sshkey", "sshpw")
+          saw_graphical = saw_root_lock = saw_payload = False
+          for path in ks_files:
+              text = path.read_text(errors="replace")
+              print(f"----- {path.name} -----")
+              print(text)
+              directives = [
+                  line.split()[0]
+                  for line in text.splitlines()
+                  if line.strip() and not line.lstrip().startswith(("#", "%"))
+              ]
+              for directive in banned:
+                  assert directive not in directives, \
+                      f"{path.name}: banned directive {directive}"
+              assert "--non-interactive" not in text, path.name
+              assert not re.search(r"--(iscrypted|plaintext|password)", text), path.name
+              assert not re.search(r"ssh-(ed25519|rsa|ecdsa)\s+[A-Za-z0-9+/=]{40,}", text), \
+                  f"{path.name}: embedded SSH key"
+              assert not re.search(r"\$[0-9a-z]+\$[A-Za-z0-9./$]{20,}", text), \
+                  f"{path.name}: embedded password hash"
+              saw_graphical |= "graphical" in directives
+              saw_root_lock |= "rootpw --lock" in text
+              saw_payload |= "ostreecontainer" in directives
+          assert saw_graphical, "embedded kickstart is not graphical/interactive"
+          assert saw_root_lock, "embedded kickstart does not lock root"
+          assert saw_payload, "embedded kickstart has no ostreecontainer payload"
+          print("kickstart audit: PASS (interactive, no account/key/password, "
+                "no disk selection or erasure)")
+          PY
+
+      # Boot the ISO in QEMU with a blank scratch disk. Success is the
+      # graphical installer waiting on its summary hub (Installation
+      # Destination + User Creation spokes visible via OCR of the
+      # screendump) with the scratch disk still untouched: proof it
+      # neither installs nor wipes unattended, and that the person
+      # installing creates the first account.
+      - name: Boot to interactive installer hub
+        id: boot
+        timeout-minutes: 20
+        run: |
+          exec > >(tee "$RUNNER_TEMP/beta-iso-logs/boot.log") 2>&1
+          python3 - \
+            "$RUNNER_TEMP/beta-iso-build/bootiso/install.iso" \
+            "$RUNNER_TEMP/beta-iso-logs" \
+            "$OX_OVMF_CODE" "$OX_OVMF_VARS_TEMPLATE" <<'PY'
+          import json
+          import shutil
+          import socket
+          import subprocess
+          import sys
+          import time
+          from pathlib import Path
+
+          iso, logs, ovmf_code, ovmf_vars = sys.argv[1:5]
+          logs = Path(logs)
+          scratch = logs / "boot-scratch"
+          scratch.mkdir(exist_ok=True)
+          target = scratch / "target.raw"
+          with open(target, "wb") as fh:
+              fh.truncate(20 * 1024**3)
+          vars_copy = scratch / "OVMF_VARS.fd"
+          shutil.copyfile(ovmf_vars, vars_copy)
+          monitor_path = scratch / "monitor.sock"
+          accel = "kvm" if Path("/dev/kvm").exists() else "tcg"
+          cpu = "host" if accel == "kvm" else "max"
+          qemu = subprocess.Popen([
+              "qemu-system-x86_64",
+              "-machine", f"q35,accel={accel}", "-cpu", cpu,
+              "-m", "4096", "-smp", "2",
+              "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+              "-drive", f"if=pflash,format=raw,file={vars_copy}",
+              "-drive", f"file={iso},format=raw,media=cdrom,readonly=on",
+              "-drive", f"file={target},format=raw,if=virtio",
+              "-boot", "order=d",
+              "-netdev", "user,id=net0",
+              "-device", "virtio-net-pci,netdev=net0",
+              "-display", "none",
+              "-serial", f"file:{logs / 'boot-serial.log'}",
+              "-monitor", f"unix:{monitor_path},server,nowait",
+          ])
+
+          def monitor_cmd(cmd):
+              with socket.socket(socket.AF_UNIX) as mon:
+                  mon.settimeout(5)
+                  mon.connect(str(monitor_path))
+                  buf = b""
+                  while not buf.endswith(b"(qemu) "):
+                      chunk = mon.recv(4096)
+                      if not chunk:
+                          raise RuntimeError("monitor closed")
+                      buf = (buf + chunk)[-64:]
+                  mon.sendall((cmd + "\n").encode())
+                  buf = b""
+                  while not buf.endswith(b"(qemu) "):
+                      chunk = mon.recv(4096)
+                      if not chunk:
+                          break
+                      buf = (buf + chunk)[-64:]
+
+          def screendump(name):
+              ppm = logs / f"{name}.ppm"
+              monitor_cmd("screendump " + json.dumps(str(ppm)))
+              png = logs / f"{name}.png"
+              with open(ppm, "rb") as src, open(png, "wb") as dst:
+                  subprocess.run(["pnmtopng"], stdin=src, stdout=dst, check=True)
+              ocr = subprocess.run(
+                  ["tesseract", str(png), "stdout"],
+                  capture_output=True, text=True, check=False).stdout
+              (logs / f"{name}.ocr.txt").write_text(ocr)
+              return ocr
+
+          hub = False
+          pressed_continue = False
+          deadline = time.time() + 600
+          try:
+              while time.time() < deadline:
+                  if qemu.poll() is not None:
+                      raise RuntimeError(
+                          f"QEMU exited early rc={qemu.returncode}: installer "
+                          "did not wait interactively")
+                  time.sleep(30)
+                  try:
+                      ocr = screendump("installer-latest")
+                  except Exception as error:  # monitor/display not up yet
+                      print(f"screendump not ready: {error}", flush=True)
+                      continue
+                  flat = " ".join(ocr.split()).lower()
+                  print(f"OCR: {flat[:300]}", flush=True)
+                  if "installation destination" in flat and \
+                          "user creation" in flat:
+                      screendump("installer-hub")
+                      hub = True
+                      break
+                  if not pressed_continue and "continue" in flat:
+                      # Welcome/language screen: accept the default
+                      # language to reach the summary hub.
+                      screendump("installer-welcome")
+                      monitor_cmd("sendkey ret")
+                      pressed_continue = True
+                      print("sent Return on welcome screen", flush=True)
+          finally:
+              if qemu.poll() is None:
+                  qemu.terminate()
+                  try:
+                      qemu.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      qemu.kill()
+          if not hub:
+              raise SystemExit(
+                  "installer hub (Installation Destination + User Creation) "
+                  "not seen within 600s; see installer-latest.png/OCR")
+          # The scratch disk must be untouched: no MBR signature, no GPT.
+          with open(target, "rb") as fh:
+              fh.seek(510)
+              mbr_sig = fh.read(2)
+              fh.seek(512)
+              gpt_sig = fh.read(8)
+          assert mbr_sig != b"\x55\xaa", "scratch disk has an MBR signature"
+          assert gpt_sig != b"EFI PART", "scratch disk has a GPT header"
+          print("boot check: PASS (hub reached, installer waiting, "
+                "scratch disk untouched)")
+          PY
+
+      - name: Summarize beta ISO evidence
+        if: always()
+        env:
+          ACCELERATION: ${{ steps.runner.outputs.acceleration }}
+          BUILD: ${{ steps.build.outcome }}
+          STRUCTURAL: ${{ steps.structural.outcome }}
+          AUDIT: ${{ steps.audit.outcome }}
+          BOOT: ${{ steps.boot.outcome }}
+        run: |
+          {
+            echo '## Beta ISO (interactive installer)'
+            printf '\n- ISO build (--public-beta): %s\n' "$BUILD"
+            printf -- '- SHA-256, manifest and ISO structure checks: %s\n' "$STRUCTURAL"
+            printf -- '- Embedded Kickstart audit (no account/key/password, no disk erasure): %s\n' "$AUDIT"
+            printf -- '- QEMU boot to installer hub, scratch disk untouched: %s\n' "$BOOT"
+            printf -- '- QEMU acceleration: %s\n' "${ACCELERATION:-not selected}"
+            if [[ -f "$RUNNER_TEMP/beta-iso-build/bootiso/install.iso.sha256" ]]; then
+              printf -- '- ISO SHA-256: %s\n' \
+                "$(awk '{print $1}' "$RUNNER_TEMP/beta-iso-build/bootiso/install.iso.sha256")"
+              printf -- '- ISO size: %s bytes\n' \
+                "$(stat -c %s "$RUNNER_TEMP/beta-iso-build/bootiso/install.iso")"
+            fi
+            echo '- Artifact only: no release was created and no image was pushed.'
+            echo '- The manifest records boot_tested=no; runtime evidence is in the logs/screenshots.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload beta ISO evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: beta-iso-evidence
+          path: |
+            ${{ runner.temp }}/beta-iso-logs/
+            ${{ runner.temp }}/beta-iso-build/bootiso/manifest.txt
+            ${{ runner.temp }}/beta-iso-build/bootiso/install.iso.sha256
+
+      - name: Upload beta ISO
+        if: ${{ always() && inputs.upload_iso && steps.audit.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-beta-iso
+          path: |
+            ${{ runner.temp }}/beta-iso-build/bootiso/install.iso
+            ${{ runner.temp }}/beta-iso-build/bootiso/install.iso.sha256
+            ${{ runner.temp }}/beta-iso-build/bootiso/manifest.txt
+          compression-level: 0
+          if-no-files-found: error
