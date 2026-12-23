@@ -1,13 +1,13 @@
 # Oxidation OS Anaconda Kickstart template. Prefer the generated form.
 # Never ship this file with unresolved placeholders or a known password.
-# Passwords are locked. The answer-file password hash is intentionally omitted.
+# @@ACCESS_NOTICE@@
 text
 eula --agreed
 lang @@LOCALE@@
 timezone @@TIMEZONE@@
 network --bootproto=dhcp --device=link --activate --hostname=@@HOSTNAME@@
 rootpw --lock
-user --name=@@USERNAME@@ --groups=wheel --lock
+user --name=@@USERNAME@@ --groups=wheel @@ADMIN_AUTH@@
 @@SSH_KEYS@@
 firewall --enabled --service=ssh --service=cockpit
 selinux --enforcing

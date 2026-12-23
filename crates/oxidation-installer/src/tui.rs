@@ -272,6 +272,7 @@ pub(crate) fn render_frame(wizard: &Wizard) -> String {
                 "none"
             };
             row(&format!("password_hash: {hash}"));
+            row(crate::LOCKED_NOTICE);
         }
         Step::Update => row(&format!("image={}", a.image)),
         Step::Review => {

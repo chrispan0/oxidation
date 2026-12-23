@@ -91,7 +91,7 @@ fn verdicts(a: &Answers) -> [bool; 4] {
         file_accepts(a),
         gui_status(a) == 200,
         tui_accepts(a),
-        render_kickstart(a, false).is_ok(),
+        render_kickstart(a, crate::KickstartMode::Locked).is_ok(),
     ]
 }
 
@@ -123,7 +123,14 @@ fn hash_validation_agrees_on_surfaces_that_support_it() {
         a.password_hash = Some(hash.into());
         assert_eq!(file_accepts(&a), valid_hash);
         assert_eq!(tui_accepts(&a), valid_hash);
-        assert_eq!(render_kickstart(&a, false).is_ok(), valid_hash);
+        assert_eq!(
+            render_kickstart(&a, crate::KickstartMode::AdminPassword).is_ok(),
+            valid_hash
+        );
+        assert_eq!(
+            render_kickstart(&a, crate::KickstartMode::Locked).is_ok(),
+            valid_hash
+        );
         let (report, _) = preflight::render(&preflight::run(&a));
         assert_eq!(report.contains("[ok] validate"), valid_hash);
         assert_eq!(report.contains("[BLOCKED] validate"), !valid_hash);
@@ -248,8 +255,8 @@ fn placeholder_key_is_rejected_everywhere_except_the_explicit_example() {
     assert!(report.0.contains("placeholder"), "{}", report.0);
     // Only the explicit example path renders, and it keeps its warning.
     let shipped = crate::example_answers().unwrap();
-    assert!(render_kickstart(&shipped, false).is_err());
-    assert!(render_kickstart(&shipped, true).is_ok());
+    assert!(render_kickstart(&shipped, crate::KickstartMode::Locked).is_err());
+    assert!(render_kickstart(&shipped, crate::KickstartMode::Example).is_ok());
     let (text, code) = crate::run(&["--kickstart".to_string()]);
     assert_eq!(code, 0);
     assert!(text.starts_with("# WARNING: EXAMPLE ONLY"), "{text}");
@@ -263,7 +270,7 @@ fn placeholder_key_is_rejected_everywhere_except_the_explicit_example() {
     let mut a = valid();
     a.wipe = false;
     assert!(file_accepts(&a) && gui_status(&a) == 200 && tui_accepts(&a));
-    assert!(render_kickstart(&a, false).is_err());
+    assert!(render_kickstart(&a, crate::KickstartMode::Locked).is_err());
     assert!(preflight_blockers(&a) > 0);
 }
 

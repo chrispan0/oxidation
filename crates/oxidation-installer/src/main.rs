@@ -136,7 +136,9 @@ ref = "ghcr.io/chrispan0/oxidation:0.1.0"
 [user]
 name = "admin"
 ssh_authorized_keys = ["ssh-ed25519 AAAA...REPLACE-ME admin@example"]
-# password_hash = "$6$..."   # crypt hash only; plaintext is rejected
+# Default Kickstart: no root access, even with a hash here.
+# For sudo use --kickstart --use-password-hash --output NEWFILE.
+# password_hash = "$6$..."   # complete crypt hash only; keep this file private
 
 [network]
 mode = "dhcp"
@@ -935,6 +937,9 @@ pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
     }
 }
 
+const LOCKED_NOTICE: &str = "Default Kickstart: no root access for the admin. Both passwords are locked, so sudo cannot authenticate.";
+const PRIVATE_NOTICE: &str = "This Kickstart contains the admin password hash for sudo. Keep it and the ISO private. Do not pass it to build-iso.sh --dry-run.";
+
 fn warnings(a: &Answers) -> Vec<String> {
     let mut w = Vec::new();
     if !a.wipe {
@@ -964,7 +969,7 @@ fn warnings(a: &Answers) -> Vec<String> {
         w.push("safety.wipe_phrase missing: wipe = true alone never authorises a wipe".into());
     }
     if a.password_hash.is_some() && a.ssh_authorized_keys.is_empty() {
-        w.push("password-only login; SSH keys are preferred".into());
+        w.push("Kickstart requires an SSH key. SSH password login is disabled.".into());
     }
     w
 }
@@ -1009,6 +1014,7 @@ pub(crate) fn plan(a: &Answers) -> String {
          4. First-boot config (cloud-init/Ignition seed):\n\
          \x20  hostname={} timezone={} locale={} selinux={}\n\
          \x20  user={} ssh_keys={} password_hash={}\n\
+         \x20  {LOCKED_NOTICE}\n\
          \x20  network: {}\n\
          5. Enable: sshd, firewalld, cockpit.socket, cloud-init; SELinux relabel on first boot\n\
          6. Reboot into the installed deployment; keep the live media for rescue\n\
@@ -1501,7 +1507,24 @@ fn kickstart_network(a: &Answers) -> Result<String, String> {
     Ok(network)
 }
 
-fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KickstartMode {
+    Example,
+    Locked,
+    AdminPassword,
+}
+
+impl KickstartMode {
+    fn notice(self) -> &'static str {
+        match self {
+            Self::Example | Self::Locked => LOCKED_NOTICE,
+            Self::AdminPassword => PRIVATE_NOTICE,
+        }
+    }
+}
+
+fn render_kickstart(a: &Answers, mode: KickstartMode) -> Result<String, String> {
+    let example = mode == KickstartMode::Example;
     // Same rules as every other surface; the checks below are defence in depth.
     let errors = validate_as(a, example);
     if !errors.is_empty() {
@@ -1511,8 +1534,19 @@ fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
         return Err("Kickstart requires disk.wipe = true and enforcing SELinux".into());
     }
     if a.ssh_authorized_keys.is_empty() {
-        return Err("Kickstart requires an SSH key because passwords are locked".into());
+        return Err("Kickstart requires an SSH key. SSH password login is disabled.".into());
     }
+    // A hash in an existing answer file is not permission to embed it in media.
+    let admin_auth = match mode {
+        KickstartMode::Example | KickstartMode::Locked => "--lock".to_owned(),
+        KickstartMode::AdminPassword => {
+            let hash = a
+                .password_hash
+                .as_deref()
+                .ok_or("--use-password-hash requires user.password_hash in the answer file")?;
+            format!("--iscrypted --password={hash}")
+        }
+    };
 
     let disk = a.disk.strip_prefix("/dev/").unwrap_or("");
     let token = |value: &str, punctuation: &str| {
@@ -1577,6 +1611,8 @@ fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
         ("EFI_SIZE", &a.efi_size_mib.to_string()),
         ("BOOT_SIZE", &a.boot_size_mib.to_string()),
         ("SSH_KEYS", &keys.join("\n")),
+        ("ACCESS_NOTICE", mode.notice()),
+        ("ADMIN_AUTH", &admin_auth),
     ] {
         output = output.replace(&format!("@@{name}@@"), value);
     }
@@ -1584,44 +1620,70 @@ fn render_kickstart(a: &Answers, example: bool) -> Result<String, String> {
 }
 
 fn kickstart(args: &[String]) -> (String, u8) {
-    let (text, example) = match args {
-        [flag] if flag == "--kickstart" => (EXAMPLE.to_string(), true),
-        [first, second, third] => {
-            let path = match (first.as_str(), second.as_str(), third.as_str()) {
-                ("--kickstart", "--answer-file", path) | ("--answer-file", path, "--kickstart")
-                    if !path.starts_with("--") =>
-                {
-                    path
+    const USAGE: &str = "usage: oxidation-installer --kickstart [--answer-file FILE [--output NEWFILE [--use-password-hash]]]";
+    let mut render = false;
+    let mut use_hash = false;
+    let mut input = None;
+    let mut output = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "--kickstart" if !render => render = true,
+            "--use-password-hash" if !use_hash => use_hash = true,
+            "--answer-file" | "--output" => {
+                let Some(path) = args.next().filter(|p| !p.is_empty() && !p.starts_with('-'))
+                else {
+                    return (USAGE.into(), 2);
+                };
+                let slot = if arg == "--answer-file" {
+                    &mut input
+                } else {
+                    &mut output
+                };
+                if slot.replace(path).is_some() {
+                    return (USAGE.into(), 2);
                 }
-                _ => {
-                    return (
-                        "usage: oxidation-installer --kickstart [--answer-file FILE]".into(),
-                        2,
-                    )
-                }
-            };
-            match std::fs::read_to_string(path) {
-                Ok(text) => (text, false),
-                Err(e) => return (format!("error: cannot read {path}: {e}"), 1),
             }
+            _ => return (USAGE.into(), 2),
         }
-        _ => {
-            return (
-                "usage: oxidation-installer --kickstart [--answer-file FILE]".into(),
-                2,
-            )
+    }
+    if !render || (output.is_some() && input.is_none()) {
+        return (USAGE.into(), 2);
+    }
+    if use_hash && output.is_none() {
+        return ("error: --use-password-hash requires --answer-file FILE and --output NEWFILE. Never print a private Kickstart.".into(), 2);
+    }
+    let (text, mode) = if let Some(path) = input {
+        let mode = if use_hash {
+            KickstartMode::AdminPassword
+        } else {
+            KickstartMode::Locked
+        };
+        match std::fs::read_to_string(path) {
+            Ok(text) => (text, mode),
+            Err(e) => return (format!("error: cannot read {path}: {e}"), 1),
         }
+    } else {
+        (EXAMPLE.to_owned(), KickstartMode::Example)
     };
+    let example = mode == KickstartMode::Example;
     let result = parse_answer_file(&text)
         .and_then(|map| answers_from_as(&map, example).map_err(|errors| errors.join("\n")))
-        .and_then(|answers| render_kickstart(&answers, example));
-    match result {
-        Ok(output) if example => (
-            format!("# WARNING: EXAMPLE ONLY. Replace the sample SSH key and verify disk and image.\n{output}"),
-            0,
-        ),
-        Ok(output) => (output, 0),
-        Err(error) => (format!("error: {error}"), 2),
+        .and_then(|answers| render_kickstart(&answers, mode));
+    let ks = match result {
+        Ok(ks) => ks,
+        Err(error) => return (format!("error: {error}"), 2),
+    };
+    eprintln!("warning: {}", mode.notice());
+    if let Some(path) = output {
+        if let Err(error) = private_file::write(Path::new(path), &ks) {
+            return error;
+        }
+        (format!("Kickstart written to {path}"), 0)
+    } else if example {
+        (format!("# WARNING: EXAMPLE ONLY. Replace the sample SSH key and verify disk and image.\n{ks}"), 0)
+    } else {
+        (ks, 0)
     }
 }
 
@@ -1854,7 +1916,8 @@ oxidation-installer - answer-file driven, dry-run-first
 
 USAGE:
   oxidation-installer --check
-  oxidation-installer --kickstart [--answer-file FILE]
+  oxidation-installer --kickstart [--answer-file FILE [--output NEWFILE]]
+  oxidation-installer --kickstart --answer-file FILE --use-password-hash --output NEWFILE
   oxidation-installer --print-example
   oxidation-installer --answer-file FILE [--dry-run | --validate-only [--json]]
   oxidation-installer --answer-file FILE --safety-check
@@ -1868,6 +1931,10 @@ USAGE:
   oxidation-installer --gui [--port N]
   oxidation-installer --dry-run            (labelled EXAMPLE plan; use --answer-file for a real one)
   oxidation-installer                      (interactive on a TTY, else this help)
+
+The default Kickstart locks both passwords: no root access via sudo.
+--use-password-hash embeds user.password_hash for the wheel admin only.
+Keep the answer file, 0600 Kickstart and ISO private. SSH stays key-only.
 
 A real (destructive) install is not implemented yet: --dry-run prints the
 exact plan and every other path refuses to touch a disk. See docs/installer.md.";
@@ -1944,7 +2011,9 @@ fn validate_json(path: &str) -> (String, u8) {
         json_escape(&answers.selinux),
         answers.secure_boot,
     );
-    report(errors.is_empty(), errors, warnings(&answers), summary)
+    let mut notices = warnings(&answers);
+    notices.push(LOCKED_NOTICE.into());
+    report(errors.is_empty(), errors, notices, summary)
 }
 
 fn run(args: &[String]) -> (String, u8) {
@@ -1960,6 +2029,9 @@ fn run_with_interactive(
     collect_answers: impl FnOnce() -> Answers,
 ) -> (String, u8) {
     let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--kickstart") || has("--use-password-hash") {
+        return kickstart(args);
+    }
     let output_requested = matches!(args, [mode, flag, path]
         if matches!(mode.as_str(), "--tui" | "--interactive")
             && flag == "--output" && !path.is_empty() && !path.starts_with('-'));
@@ -2018,9 +2090,6 @@ fn run_with_interactive(
         // Never silently ignore a wizard flag mixed with other modes.
         _ if has("--tui") || has("--tui-frame") || has("--gui") => return (USAGE.into(), 2),
         _ => {}
-    }
-    if has("--kickstart") {
-        return kickstart(args);
     }
     if has("--check") {
         return (check(), 0);
@@ -2103,7 +2172,7 @@ fn run_with_interactive(
         s += &format!("warning: {w}\n");
     }
     if has("--validate-only") {
-        s += "answer file valid";
+        s += &format!("warning: {LOCKED_NOTICE}\nanswer file valid");
         return (s, 0);
     }
     s += &plan(&answers);
@@ -2191,13 +2260,13 @@ mod tests {
     fn kickstart_renders_with_locked_passwords_and_all_keys() {
         let mut a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
         let shipped = example_answers().unwrap();
-        assert!(render_kickstart(&shipped, false).is_err());
-        assert!(render_kickstart(&shipped, true).is_ok());
+        assert!(render_kickstart(&shipped, crate::KickstartMode::Locked).is_err());
+        assert!(render_kickstart(&shipped, crate::KickstartMode::Example).is_ok());
         a.ssh_authorized_keys[0] = crate::rules::fixtures::ED25519.into();
         a.password_hash = Some(crate::rules::fixtures::HASH.into());
         a.ssh_authorized_keys
             .push(crate::rules::fixtures::RSA_2048.into());
-        let rendered = render_kickstart(&a, false).unwrap();
+        let rendered = render_kickstart(&a, crate::KickstartMode::Locked).unwrap();
         assert!(rendered.starts_with("# Oxidation OS Anaconda Kickstart template."));
         assert!(rendered.contains(
             "network --bootproto=dhcp --device=link --activate --hostname=oxidation-01\n"
@@ -2224,17 +2293,17 @@ mod tests {
     fn kickstart_rejects_injection_and_unsafe_install_settings() {
         let mut a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
         a.ssh_authorized_keys.push("ssh-rsa AAAA\n%post".into());
-        assert!(render_kickstart(&a, true).is_err());
+        assert!(render_kickstart(&a, crate::KickstartMode::Example).is_err());
         a.ssh_authorized_keys.pop();
         a.disk = "/dev/vda --all".into();
-        assert!(render_kickstart(&a, true).is_err());
+        assert!(render_kickstart(&a, crate::KickstartMode::Example).is_err());
         a.disk = "/dev/vda".into();
         a.wipe = false;
-        assert!(render_kickstart(&a, true).is_err());
+        assert!(render_kickstart(&a, crate::KickstartMode::Example).is_err());
         a.wipe = true;
         a.password_hash = Some(crate::rules::fixtures::HASH.into());
         a.ssh_authorized_keys.clear();
-        assert!(render_kickstart(&a, true).is_err());
+        assert!(render_kickstart(&a, crate::KickstartMode::Example).is_err());
     }
 
     #[test]
@@ -2384,12 +2453,12 @@ mod tests {
                 answers_from(&parse_answer_file(&exported).unwrap()).unwrap(),
                 answers
             );
-            let output = render_kickstart(&answers, true).unwrap();
+            let output = render_kickstart(&answers, crate::KickstartMode::Example).unwrap();
             assert!(output.contains(&format!(
                 "network --bootproto=static {options} --device=link --activate --hostname=oxidation-01\n"
             )));
             answers.dns.push("192.0.2.53\n%post".into());
-            assert!(render_kickstart(&answers, true).is_err());
+            assert!(render_kickstart(&answers, crate::KickstartMode::Example).is_err());
         }
     }
 
@@ -2789,7 +2858,8 @@ mod tests {
         assert!(out.contains("\"valid\":true"), "{out}");
         assert!(out.contains("\"network_mode\":\"dhcp\""), "{out}");
         assert!(!out.contains("ssh-ed25519"), "keys must not leak: {out}");
-        assert!(!out.to_lowercase().contains("password"), "{out}");
+        assert!(out.contains("no root access"));
+        assert!(!out.contains("password_hash"));
         let bad = dir.join("bad.toml");
         std::fs::write(&bad, "[system]\nhostname = \"bad host!\"\n").unwrap();
         let (out, code) = run(&[
