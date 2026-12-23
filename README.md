@@ -46,7 +46,7 @@ what exists, not what is planned as if it shipped.
   RPM-compatible wrapper around the image model, not a new package format
   (decided 2026-12-21, see [docs/decisions.md](docs/decisions.md)).
 
-## Current state (2026-12-22)
+## Current state (2026-12-23 UTC)
 
 | Piece | State |
 |---|---|
@@ -63,7 +63,7 @@ what exists, not what is planned as if it shipped.
 | ARM64 | Native CI builds; no ARM64 release image published |
 | Secure Boot | A production public certificate is published in [`brand/secure-boot/`](brand/secure-boot/oxidation-sb.crt). No image, kernel, or UKI is signed with it yet; the only signed-boot test used a disposable key |
 | Kernel | Stock AlmaLinux 10 kernel, in C. A separate unsigned prototype kernel and Rust module compiled in CI; neither has been booted, loaded, or shipped |
-| Telemetry | Opt-in design only; disabled, no endpoint, nothing collected |
+| Telemetry | Opt-in only; disabled by default, no default endpoint, nothing collected until an operator opts in |
 
 Detail: [docs/phase2-build-report.md](docs/phase2-build-report.md) and
 [docs/roadmap.md](docs/roadmap.md). Roadmap items are goals, not promises,
@@ -101,6 +101,11 @@ See [docs/build.md](docs/build.md) and
   checks, upgrade, rollback, recovery, and what is unproven
 - [v1.0.0 release notes (draft)](docs/release-notes-v1.0.0.md): real features and blockers
 - [Release gates](docs/release-gates.md): what must be proven before `v1.0.0`
+- [Publish readiness](docs/publish-readiness.md): the first-publish
+  checklist, separate from the beta checklist
+- [End-of-life policy](docs/eol-policy.md): two years of security support
+  per stable minor stream from `v1.0.0`; [Support](SUPPORT.md) and
+  [Security](SECURITY.md) say where reports go today
 - [FAQ](docs/faq.md): the honest answers, including the kernel question
 - [Architecture](docs/architecture.md) · [Base image](docs/base-image.md) ·
   [Build](docs/build.md) · [Image size](docs/image-size.md) ·
