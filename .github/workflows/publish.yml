@@ -138,7 +138,13 @@ jobs:
           df -h /
 
       - name: Build bootc image
-        run: podman build --pull=newer -t "$LOCAL_IMAGE" -f Containerfile .
+        run: |
+          rev="$(git rev-parse --verify HEAD)"
+          podman build --pull=newer --build-arg "OX_GIT_REV=$rev" -t "$LOCAL_IMAGE" -f Containerfile .
+          revision="$(podman image inspect "$LOCAL_IMAGE" \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
+          echo "org.opencontainers.image.revision=$revision"
+          [ "$revision" = "$rev" ]
 
       - name: Image is a bootc image, lint, and smoke
         run: |
@@ -303,7 +309,13 @@ jobs:
           df -h /
 
       - name: Build bootc image
-        run: podman build --pull=newer -t "$LOCAL_IMAGE" -f Containerfile .
+        run: |
+          rev="$(git rev-parse --verify HEAD)"
+          podman build --pull=newer --build-arg "OX_GIT_REV=$rev" -t "$LOCAL_IMAGE" -f Containerfile .
+          revision="$(podman image inspect "$LOCAL_IMAGE" \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
+          echo "org.opencontainers.image.revision=$revision"
+          [ "$revision" = "$rev" ]
 
       - name: Image is a bootc image, lint, and smoke
         run: |
