@@ -2,8 +2,9 @@
 
 **Draft, not released.** Staging / pre-alpha, not for production. `v1.0.0`
 will be the first public release, once the [release gates](release-gates.md)
-pass. These notes record what a build from commit `baed40f` contains and
-what has been tested as of 2026-12-22. No release or download exists yet,
+pass. These draft notes are reviewed against the release gates; evidence
+below is dated per item, most recently 2026-12-23 UTC. No release or
+download exists yet,
 and the signed release upgrade path is unproven. A
 [local unsigned upgrade and rollback lab](release-gates.md#local-upgrade-and-rollback-proof)
 passed on older commits, not the release commit.
@@ -39,7 +40,9 @@ passed on older commits, not the release commit.
 - `oxpkg`: dnf/rpm query wrapper. It refuses package install, remove,
   and upgrade on the immutable rootfs and explains the image model. Its
   `update` and `rollback` commands preview by default, change deployments
-  only with `--apply` as root, and are untested on a booted host.
+  only with `--apply` as root. `oxpkg rollback --apply` ran in the
+  unsigned local KVM lab on older commits; `oxpkg update --apply` and
+  the signed release path are untested on a booted host.
 - `oxidation-agent`: health and metrics on `127.0.0.1:9109`
   (`/healthz`, `/metrics`), hardened systemd unit.
 - `oxidation-installer`: answer-file parsing and validation,
@@ -79,7 +82,7 @@ passed on older commits, not the release commit.
   case for uutils is memory safety, not speed.
 - Boot time is not measured. No boot-speed claim is made.
 
-## Boot evidence (2026-12-22)
+## Boot evidence (2026-12-22 to 2026-12-23 UTC)
 
 - A bootc-image-builder (BIB) ISO built in CI from `c217443` installed
   unattended in QEMU. The installed disk booted with key-only SSH and
@@ -98,7 +101,8 @@ Two local runs used a rootless proof ISO, not BIB:
 - The same route installed to a qcow2 in 135s and passed the same guest
   checks. That qcow2 then booted standalone to an SSH banner.
 - These are test artifacts, not downloads. None of these runs proves
-  Secure Boot, a GUI-driven install, or upgrade and rollback. Records:
+  Secure Boot, a GUI-driven install, or upgrade and rollback from a
+  signed release image. Records:
   [beta-readiness.md](beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)
   and [installer-live.md](installer-live.md#rootless-proof-iso-non-sudo-not-bootc-image-builder).
 
