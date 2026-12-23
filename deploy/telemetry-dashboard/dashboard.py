@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Oxidation telemetry dashboard. Tailscale-only, aggregate-only, no IPs stored/shown."""
-import json, os, collections
+import json, os, collections, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -22,7 +22,10 @@ def load():
                 day,_,payload=line.partition(" ")
                 try: r=json.loads(payload)
                 except Exception: continue
-                r["_day"]=day
+                # store day is epoch-days; show an ISO date, never a timestamp
+                try: r["_day"]=datetime.date(1970,1,1).fromordinal(
+                        datetime.date(1970,1,1).toordinal()+int(day)).isoformat()
+                except Exception: r["_day"]=day
                 # never surface identifiers
                 r.pop("install_id",None)
                 recs.append(r)
