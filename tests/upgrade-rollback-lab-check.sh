@@ -32,13 +32,9 @@ grep -Fq -- '-b "$disk" -F qcow2' "$s" || fail "disk is not a backing file"
 # Lab privilege must be explicit, never inherited from the shipped cloud policy.
 python3 - <<'PY'
 from pathlib import Path
-import yaml
 source = Path('scripts/upgrade-rollback-lab.sh').read_text()
 seed = source.split('cat > "$scratch/user-data" <<SEED\n', 1)[1].split('\nSEED', 1)[0]
-users = yaml.safe_load(seed)['users']
-assert len(users) == 1 and users[0]['name'] == 'oxidation'
-assert users[0]['sudo'] == ['ALL=(ALL) NOPASSWD:ALL']
-assert users[0]['lock_passwd'] is True
+assert 'users:\n  - name: oxidation\n    lock_passwd: true\n    sudo: ["ALL=(ALL) NOPASSWD:ALL"]\n' in seed
 PY
 # Lab access must never reach the shipped image.
 if grep -rnE 'upgrade-lab|10\.0\.2\.2' Containerfile rootfs; then fail "lab configuration in the shipped image"; fi
