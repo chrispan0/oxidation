@@ -74,6 +74,7 @@ jobs:
           tests/rechunk-image.sh
           tests/rechunk-publish-check.sh
           tests/publish-gate-check.sh
+          tests/publish-registry.sh
           tests/action-pins.sh
           tests/action-pins-negative.sh
           tests/qcow2-guards.sh
