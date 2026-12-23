@@ -167,6 +167,11 @@ assert "guard without revision arguments accepts explicit override" art_image_ag
 
 mkdir -p "$tmp/t2/scripts" "$tmp/t2/.git"
 cp scripts/build-qcow2.sh scripts/build-iso.sh scripts/artifact-lib.sh "$tmp/t2/scripts/"
+# build-iso.sh rebrands before checksum/manifest; the fixture ISO is
+# a placeholder, so stub the rebrand with a copy (real rebrand is
+# covered in tests/rootless-iso-check.sh).
+printf '#!/bin/bash\nset -euo pipefail\ncp -- "$1" "$2"\n' > "$tmp/t2/scripts/rebrand-iso.sh"
+chmod +x "$tmp/t2/scripts/rebrand-iso.sh"
 # Neutralize the root guard only in these disposable copies. PATH still
 # points at fake Podman for every invocation of either copy.
 # shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
