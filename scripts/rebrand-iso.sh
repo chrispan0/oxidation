@@ -84,8 +84,10 @@ fi
 # Rewrite titles and label references. Menu entries are renamed by
 # pattern, not by exact base-distro string, so a base version bump
 # does not silently leak its name back into the boot menu.
+boot_configs=("$scratch/grub.cfg")
+[[ $have_isolinux == 1 ]] && boot_configs+=("$scratch/isolinux.cfg")
 OLD_VOLUME_ID=$old_volume_id NEW_VOLUME_ID=$volume_id python3 - \
-  "$scratch/grub.cfg" $([[ $have_isolinux == 1 ]] && echo "$scratch/isolinux.cfg") <<'PY'
+  "${boot_configs[@]}" <<'PY'
 import os, re, sys
 from pathlib import Path
 
