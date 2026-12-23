@@ -7,6 +7,14 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/scripts" "$tmp/bin"
 cp scripts/build-iso.sh scripts/artifact-lib.sh "$tmp/scripts/"
+# The fixture ISO is a text placeholder, so stub the rebrand step
+# (covered for real in tests/rootless-iso-check.sh) with a copy.
+cat > "$tmp/scripts/rebrand-iso.sh" <<'FAKE'
+#!/bin/bash
+set -euo pipefail
+cp -- "$1" "$2"
+FAKE
+chmod +x "$tmp/scripts/rebrand-iso.sh"
 # Bypass the root check only in the disposable copy.
 # shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 sed -i 's/\$EUID -ne 0/0 -ne 0/' "$tmp/scripts/build-iso.sh"
