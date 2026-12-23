@@ -102,6 +102,11 @@ for name in sys.argv[1:]:
     text = re.sub(r"install AlmaLinux [0-9.]+", "install Oxidation OS 1.0 Azure", text)
     text = text.replace("Rescue an AlmaLinux system", "Rescue an Oxidation OS system")
     text = text.replace("AlmaLinux", "Oxidation OS")
+    # BIB titles carry the payload VERSION_ID ("Install Oxidation OS
+    # 10.3" on pre-branding payloads, "1.0.0" now); normalize every
+    # Oxidation title to the release name so no base version leaks.
+    text = re.sub(r"Oxidation OS [0-9]+\.[0-9]+(\.[0-9]+)?",
+                  "Oxidation OS 1.0 Azure", text)
     # GRUB theme icon class for the base distro; Oxidation has no
     # theme icons, the class name is the only visible trace in config.
     text = text.replace("--class fedora", "--class oxidation")
