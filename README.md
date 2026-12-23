@@ -7,8 +7,10 @@
 A Rust-first layer on an AlmaLinux 10 bootc base: an image-mode,
 RHEL-compatible server Linux in staging.
 
-**Status: staging / pre-alpha. Not for production, and nothing to download
-yet.** The first public release will be `v1.0.0`. The bootc container image
+**Status: beta. Not for production.** The first public download is a
+beta ISO (`v0.9.0-beta`); `v1.0.0` remains the future stable release,
+gated on the release checklist including physical-hardware Secure Boot
+and MokManager enrollment testing. The bootc container image
 builds and passes `bootc container lint`. In CI, an installer ISO installed
 it unattended in QEMU and the installed disk booted, and a
 bootc-image-builder (BIB) qcow2 booted too. Both proofs must pass again on
@@ -61,7 +63,7 @@ what exists, not what is planned as if it shipped.
 | First boot | Wizard stages files under a root directory (hostname, timezone, locale, keymap, firewall plan); `--status [--json]` is read-only; never executes commands or creates users |
 | Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default (status, services, logs, deployments, storage, network panels), opt-in authenticated mutations for allowlisted units |
 | ARM64 | Native CI builds; no ARM64 release image published |
-| Secure Boot | A production public certificate is published in [`brand/secure-boot/`](brand/secure-boot/oxidation-sb.crt). No image, kernel, or UKI is signed with it yet; the only signed-boot test used a disposable key |
+| Secure Boot | Production public certificate in [`brand/secure-boot/`](brand/secure-boot/oxidation-sb.crt); a test UKI signed with the production key booted under QEMU/OVMF via shim with the cert in MokList on 2026-12-23, and unsigned/no-MOK cases were rejected. Interactive MokManager enrollment, physical hardware, and a signed shipped artifact remain untested |
 | Kernel | Stock AlmaLinux 10 kernel, in C. A separate unsigned prototype kernel and Rust module compiled in CI; neither has been booted, loaded, or shipped |
 | Telemetry | Opt-in only; disabled by default, no default endpoint, nothing collected until an operator opts in |
 
@@ -99,7 +101,8 @@ See [docs/build.md](docs/build.md) and
 - [Getting started](docs/getting-started.md): build, and what to expect
 - [Operator guide](docs/operator-guide.md): test install, first-boot
   checks, upgrade, rollback, recovery, and what is unproven
-- [v1.0.0 release notes (draft)](docs/release-notes-v1.0.0.md): real features and blockers
+- [Beta release notes](docs/release-notes-beta.md): what the beta ISO
+  is and is not · [v1.0.0 release notes (draft)](docs/release-notes-v1.0.0.md)
 - [Release gates](docs/release-gates.md): what must be proven before `v1.0.0`
 - [Publish readiness](docs/publish-readiness.md): the first-publish
   checklist, separate from the beta checklist

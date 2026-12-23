@@ -407,8 +407,8 @@ enrolled into `MokList` of a throwaway VARS copy (`virt-fw-vars
 
 | case | setup | result |
 |---|---|---|
-| prod-boot | shim + production-signed test UKI, MokList(prod cert), SB on | **boots**; marker `OXIDATION_SB_MOK_BOOT_OK`, in-guest SecureBoot efivar `6 0 0 0 1` |
-| prod-nomok | shim + production-signed test UKI, stock VARS (no MokList), SB on | **rejected by shim**: `Verification failed: (0x1A) Security Violation` |
+| prod-boot | shim + test UKI signed with the production key, MokList(prod cert), SB on, QEMU/OVMF test only | **boots in this QEMU test**; marker `OXIDATION_SB_MOK_BOOT_OK`, in-guest SecureBoot efivar `6 0 0 0 1` |
+| prod-nomok | shim + test UKI signed with the production key, stock VARS (no MokList), SB on | **rejected by shim**: `Verification failed: (0x1A) Security Violation` |
 | prod-unsigned | shim + unsigned test UKI, MokList(prod cert), SB on | **rejected by shim**: same `Verification failed` |
 
 Also verified: `sbverify --cert oxidation-sb.crt` passes the signed
