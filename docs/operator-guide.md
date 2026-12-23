@@ -175,10 +175,17 @@ it in a VM first.
 
    Both commands create a new file (0600) and refuse to overwrite it.
    The private form requires `--output` and never prints the Kickstart.
-   The ISO builder refuses to preview this file with `--dry-run`. Use a
-   fresh output directory. Keep the answer file, private Kickstart,
+   The ISO builder refuses to preview this file with `--dry-run`.
+   Keep the answer file, private Kickstart,
    builder `config.toml` and ISO private. Remove the target's copy of the
    answer file when done.
+
+   Create the fresh output directory as your own user, before running
+   `sudo`, so you can reach the finished ISO with `umask 077`:
+
+   ```sh
+   mkdir -m 700 "$work/iso"
+   ```
 
 4. Review `"$ks"` privately. **`clearpart` erases the
    named disk without asking.** Build with at least 20 GB free:
