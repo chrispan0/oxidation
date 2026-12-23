@@ -15,7 +15,7 @@ how to report issues now, and the process that applies once releases exist.
   [pre-publish check](docs/publish-readiness.md#pre-publish-checks).
 - If the button is missing, open a
   [GitHub issue](https://github.com/chrispan0/oxidation/issues/new/choose)
-  with the feature request form, titled `security contact request`. Say
+  with the "Security contact request" form. Say
   only that you have a security report and how to reach you. Do not name
   the component, and do not put exploit details, credentials, or
   proof-of-concept code in a public issue.
