@@ -15,9 +15,10 @@ CONFIG_MODULES=y
 CONFIG_SAMPLES=y
 CONFIG_SAMPLES_RUST=y
 CONFIG_SAMPLE_RUST_MINIMAL=m
-# Stock AlmaLinux 10 config has CONFIG_MODVERSIONS=y. CONFIG_RUST requires
-# MODVERSIONS off or GENDWARFKSYMS on; keep MODVERSIONS and enable this
-# (needs pahole/dwarves at build time and DEBUG_INFO in the base config).
+# Stock AlmaLinux 10 config has CONFIG_MODVERSIONS=y. Keeping it with
+# CONFIG_RUST needs a tree that backports GENDWARFKSYMS (and DEBUG_INFO in
+# the base config); unverified for the EL10 source. Upstream 6.12 lacks the
+# symbol and needs MODVERSIONS off, so this line does nothing there.
 CONFIG_GENDWARFKSYMS=y
 # Hardening baseline, matching the verified stock AlmaLinux 10.3 config.
 # The audit warns if any of these drop on a defconfig prototype and
