@@ -24,6 +24,9 @@ case "$1 $2" in
     esac
     ;;
   'run --rm')
+    if [[ -n "${ECHO_CONFIG:-}" ]]; then
+      cat "$FAKE_OUTDIR/config.toml" >&2
+    fi
     printf 'placeholder artifact\n' > "${FAKE_OUTDIR:?}/bootiso/install.iso"
     ;;
   *) exit 99 ;;
@@ -79,6 +82,31 @@ for scenario in success size checksum timestamp; do
   cat "$tmp/log"
   fail=$((fail + 1))
 done
+# Use a synthetic marker, never a real credential. Even a noisy builder must
+# not copy private config into the operator's terminal or a CI log.
+out="$tmp/private"
+# shellcheck disable=SC2016 # The crypt separators are literal.
+printf 'user --name=admin --groups=wheel --iscrypted --password=$6$privateMarker$%086d\n' 0 > "$tmp/private.ks"
+builder=(bash "$tmp/scripts/build-iso.sh" --kickstart "$tmp/private.ks" --output-dir "$out")
+rc=0
+preview=$("${builder[@]}" --dry-run 2>&1) || rc=$?
+if [[ $rc == 2 && "$preview" == *'refusing to preview'* && "$preview" != *privateMarker* && ! -e "$out" ]]; then
+  pass=$((pass + 1))
+else
+  echo 'FAIL private Kickstart preview guard'
+  fail=$((fail + 1))
+fi
+if FAKE_OUTDIR="$out" ECHO_CONFIG=1 "${builder[@]}" > "$tmp/log" 2>&1 &&
+   grep -qF 'privateMarker' "$out/config.toml" &&
+   ! grep -qF 'privateMarker' "$tmp/log" "$out/bootiso/manifest.txt" &&
+   [[ $(stat -c %a "$out/config.toml") == 600 && $(stat -c %a "$out/bootiso/install.iso") == 600 &&
+      $(stat -c %a "$out/bootiso") == 700 ]] &&
+   ! FAKE_OUTDIR="$out" "${builder[@]}" >/dev/null 2>&1; then
+  pass=$((pass + 1))
+else
+  echo 'FAIL private Kickstart build or permissions'
+  fail=$((fail + 1))
+fi
 # BIB cannot resolve distro "oxidation-10.3" from os-release, so the
 # Anaconda build must force the AlmaLinux 10 installer repos.
 dry=$(bash scripts/build-iso.sh --dry-run 2>/dev/null)

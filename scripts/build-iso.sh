@@ -8,6 +8,8 @@ Usage: scripts/build-iso.sh [--dry-run] [--allow-stale] [--live-gui] [--kickstar
 Default image: localhost/oxidation:dev
 Real builds require rootful Podman, a locally stored image, and >=20 GB free.
 Dry-run prints the Podman command and config without invoking Podman, root, or writing files.
+Password-bearing Kickstarts cannot be previewed. A private build needs a new
+bootiso directory and suppresses builder logs. Protect the config and ISO.
 A real build refuses an image Created >24h ago unless its clean revision
 matches HEAD or --allow-stale is set. Future or invalid timestamps always fail.
 BOOTC_IMAGE_BUILDER_IMAGE overrides the builder image (digest-pinned by
@@ -76,6 +78,7 @@ builder=${BOOTC_IMAGE_BUILDER_IMAGE:-quay.io/centos-bootc/bootc-image-builder@sh
 # shellcheck source=scripts/artifact-lib.sh
 . "$repo/scripts/artifact-lib.sh"
 mode=default-user
+private_ks=false
 
 if [[ "$live_gui" == true ]]; then
   [[ -z "$kickstart" ]] || usage_error "--live-gui and --kickstart are mutually exclusive: --live-gui renders its own non-destructive Kickstart"
@@ -119,6 +122,8 @@ firewall --enabled --service=ssh
 TOML
   )
 elif [[ -n "$kickstart" ]]; then
+  # Never trace the config assignment or the write to config.toml.
+  set +x
   [[ -f "$kickstart" && -r "$kickstart" ]] || usage_error "cannot read Kickstart file: $kickstart"
   mode=kickstart
   command -v python3 >/dev/null || usage_error "python3 is required to encode Kickstart in TOML"
@@ -152,6 +157,14 @@ print("\n".join(json.dumps(line, ensure_ascii=False)[1:-1].replace("\x7f", r"\u0
                 for line in contents.split("\n")), end='"""\n')
 PY
   ) || exit 2
+  # Check the exact content being built, not the filename or a second read.
+  if [[ "$config" == *--iscrypted* || "$config" == *--password* || "$config" =~ \$[[:alnum:]]+\$ ]]; then
+    if "$dry_run"; then
+      usage_error "refusing to preview a Kickstart containing credentials"
+    fi
+    private_ks=true
+    echo 'WARNING: private Kickstart. Keep config.toml and the ISO private. Builder logs suppressed.' >&2
+  fi
 else
   config=$(cat <<'TOML'
 [[customizations.user]]
@@ -214,7 +227,7 @@ fi
 [[ "$outdir" != *:* ]] || usage_error "--output-dir must not contain ':'"
 
 tty_args=()
-[[ -t 0 && -t 1 ]] && tty_args=(-it)
+[[ -t 0 && -t 1 && "$private_ks" == false ]] && tty_args=(-it)
 cmd=(podman run --rm "${tty_args[@]}" --privileged
   --security-opt label=type:unconfined_t
   -v "$outdir:/output"
@@ -246,13 +259,18 @@ mkdir -p -- "$outdir"
 # Serialize both builders that share this directory and config.toml.
 exec {build_lock}<"$outdir"
 flock --nonblock "$build_lock" || usage_error "another build is using $outdir"
+iso_dir=$outdir/bootiso
+iso=$iso_dir/install.iso
+if "$private_ks"; then
+  # Protect the artifact even while Podman is writing it or if the build fails.
+  mkdir -m 700 -- "$iso_dir" || usage_error "use a fresh --output-dir for a private ISO"
+else
+  mkdir -p -- "$iso_dir"
+fi
 config_tmp=$(mktemp -- "$outdir/.config.toml.XXXXXX")
 trap 'rm -f -- "$config_tmp"' EXIT
 printf '%s\n' "$config" > "$config_tmp"
 mv -fT -- "$config_tmp" "$outdir/config.toml"
-iso_dir=$outdir/bootiso
-iso=$iso_dir/install.iso
-mkdir -p -- "$iso_dir"
 # Old artifacts stay (never deleted), but the marker makes verifiers refuse
 # them until this build finishes and regenerates hash + manifest.
 marker=$iso_dir/BUILD-INCOMPLETE.txt
@@ -264,7 +282,13 @@ fi
 pre_id=$(stat -c '%i:%s:%.9Y' -- "$iso" 2>/dev/null || echo none)
 printf 'A build of %s started %s and has not finished.\nAny install.iso here may be an older build; its manifest.txt/.sha256 must not be trusted.\n' \
   "$image" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$marker"
-"${cmd[@]}"
+if "$private_ks"; then
+  # The external builder may quote its input even in errors.
+  "${cmd[@]}" >/dev/null 2>&1 || { echo 'ERROR: private ISO build failed' >&2; exit 1; }
+  chmod 600 -- "$iso"
+else
+  "${cmd[@]}"
+fi
 [[ -s "$iso" ]] || { echo "ERROR: builder produced no $iso; $marker left in place" >&2; exit 1; }
 if [[ "$(stat -c '%i:%s:%.9Y' -- "$iso")" == "$pre_id" ]]; then
   echo "ERROR: $iso is unchanged by this build (an older artifact); $marker left in place, old files kept" >&2
