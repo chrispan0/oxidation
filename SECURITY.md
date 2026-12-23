@@ -10,10 +10,15 @@ how to report issues now, and the process that applies once releases exist.
 
 - Preferred: GitHub private vulnerability reporting for this repository
   (Security tab -> "Report a vulnerability"). This keeps the report private
-  until a fix and advisory are ready.
-- If private reporting is unavailable, open a GitHub issue that says only
-  that you have a security report and how to reach you. Do not put exploit
-  details, credentials, or proof-of-concept code in a public issue.
+  until a fix and advisory are ready. **It was switched off when last
+  checked (2026-12-22)**, so the button may be missing. Turning it on is a
+  [pre-publish check](docs/publish-readiness.md#pre-publish-checks).
+- If the button is missing, open a
+  [GitHub issue](https://github.com/chrispan0/oxidation/issues/new/choose)
+  with the feature request form, titled `security contact request`. Say
+  only that you have a security report and how to reach you. Do not name
+  the component, and do not put exploit details, credentials, or
+  proof-of-concept code in a public issue.
 - Please include: affected version or image digest, component (base package,
   Oxidation Rust crate, installer, image build, or docs), impact, and
   reproduction steps. A minimal proof of concept helps; a working exploit
@@ -52,8 +57,8 @@ AlmaLinux security support ceiling.
 ## Scope
 
 In scope: the bootc image definition and rootfs overlay in this repo, the
-Rust userspace crates (`oxctl`, `oxpkg`, `oxidation-agent`,
-`oxidation-installer`), SELinux policy in `selinux/`, image variant build
+Rust userspace crates in `crates/` (including `oxctl`, `oxpkg`,
+`oxidation-agent`, `oxidation-web`, and `oxidation-installer`), SELinux policy in `selinux/`, image variant build
 scripts, and update/rollback behaviour.
 
 Out of scope: vulnerabilities in upstream EL10 packages with no Oxidation
