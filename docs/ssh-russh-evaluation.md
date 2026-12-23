@@ -50,7 +50,7 @@ fixes. This evaluation found no public record of a formal third-party audit.
 | 0.64.0 | RSA signature algorithm mismatch during public-key authentication. [CVE-2026-111062](https://nvd.nist.gov/vuln/detail/CVE-2026-111062) |
 | 0.65.0 | High-severity agent confirmation bypass. [CVE-2026-116794](https://github.com/advisories/GHSA-vp5q-ff62-jwqv) |
 | 0.65.1 | Host-key verification ordering and agent lock enforcement. [CVE-2026-128087](https://github.com/advisories/GHSA-9264-jvgf-6w2f), [CVE-2026-128088](https://github.com/advisories/GHSA-736f-c93q-9fwx) |
-| 0.66.0 | Certificate-type confusion and an agent lock issue. [GHSA-x27v-4rm5-89m6](https://github.com/advisories/GHSA-x27v-4rm5-89m6), [GHSA-x28r-6p66-v6mv](https://github.com/advisories/GHSA-x28r-6p66-v6mv) |
+| 0.66.0 | Certificate-type confusion and an agent lock issue. [GHSA-x27v-4rm5-89m6](https://github.com/Eugeny/russh/security/advisories/GHSA-x27v-4rm5-89m6), [GHSA-x28r-6p66-v6mv](https://github.com/Eugeny/russh/security/advisories/GHSA-x28r-6p66-v6mv) |
 
 OpenSSH brings decades of hardening, privilege separation, and EL10 vendor
 security backports. Its EL10 packaging integrates SELinux policy, PAM, and

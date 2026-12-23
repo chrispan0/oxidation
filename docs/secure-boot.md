@@ -29,9 +29,9 @@ UEFI firmware (PK/KEK/db, Microsoft + vendor keys)
      -> grubx64.efi       (signed by the EL vendor key in shim's vendor_db)
         -> vmlinuz        (EL kernel, vendor-signed; lockdown=integrity
                            is enabled automatically under Secure Boot)
-           -> initramfs   (unsigned in the classic GRUB flow; integrity
-                           rests on the signed kernel + lockdown, not on
-                           a signature over the initrd)
+           -> initramfs   (unsigned in the classic GRUB flow; neither the
+                           signed kernel nor lockdown authenticates it, so
+                           it has no integrity beyond the disk contents)
               -> bootc/OSTree deployment (immutable /usr, rollback)
 ```
 
@@ -246,7 +246,9 @@ For a user installing an Oxidation UKI on their own machine:
 
 1. Download `oxidation-sb.der` and verify its SHA-256 fingerprint against
    the value published in this document / release notes (to be filled in
-   when a real key exists — there is none today).
+   when a real key exists — there is none today). Convert it to the PEM
+   form `sbverify` (via `scripts/verify-secure-boot.sh --cert`) expects:
+   `openssl x509 -inform DER -in oxidation-sb.der -out oxidation-sb.crt`.
 2. Enroll: `sudo mokutil --import oxidation-sb.der` and set a one-time
    enrollment password when prompted. This only *stages* the request.
 3. Reboot. shim's MokManager (blue screen) appears: **Enroll MOK →
