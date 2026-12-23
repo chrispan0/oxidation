@@ -1,7 +1,8 @@
 # Release gates: kernel, Secure Boot, GHCR + Docker Hub, qcow2, ISO
 
-Status as of 2026-12-22, reviewed at commit `baed40f`. The first public
-release is `v1.0.0`.
+Status checkpoint: 2026-12-23 UTC, based on read-only GitHub API checks.
+Local `main` at this checkpoint is `4e4d23f`. The first public release is
+`v1.0.0`.
 
 | Gate | State | Evidence |
 |---|---|---|
@@ -18,6 +19,35 @@ Gate B in [marketing/launch-gates.md](marketing/launch-gates.md) and
 phases 1, 3, and 4 in [beta-readiness.md](beta-readiness.md). Nothing
 here is dispatched, published, signed, or boot-proven by writing it
 down; each gate closes only when its proof exists.
+
+## 2026-12-23 UTC configuration and proof checkpoint
+
+Read-only `gh api` checks at approximately 04:03 UTC confirmed:
+
+- `repos/chrispan0/oxidation/environments/ghcr-release`: required reviewer
+  `chrispan0`, `prevent_self_review=false`, and custom deployment policies.
+  Administrator bypass remains allowed (`can_admins_bypass=true`).
+- The environment's `deployment-branch-policies` endpoint selects branch
+  `main` and tag pattern `v*`.
+- The environment's `secrets` endpoint lists `DOCKERHUB_USERNAME` and
+  `DOCKERHUB_TOKEN` by name only. Its `variables` endpoint confirms
+  `DOCKERHUB_NAMESPACE=cpan0`. No secret values were read. These metadata
+  checks do not prove token validity, permissions, or a working mirror.
+- `repos/chrispan0/oxidation/private-vulnerability-reporting` returns
+  `enabled=true`.
+
+The Actions run endpoints reported the following existing runs as
+`in_progress`, with no conclusion, at this checkpoint:
+
+| Proof | Run | Commit |
+|---|---|---|
+| Publish dry run | [51241891490](https://github.com/chrispan0/oxidation/actions/runs/51241891490) | `58b3fce05a85d8af82b75e8970cdf12df3f8cdf7` |
+| qcow2 | [51241659672](https://github.com/chrispan0/oxidation/actions/runs/51241659672) | `58b3fce05a85d8af82b75e8970cdf12df3f8cdf7` |
+| ISO | [51241447834](https://github.com/chrispan0/oxidation/actions/runs/51241447834) | `58b3fce05a85d8af82b75e8970cdf12df3f8cdf7` |
+
+These runs cover neither current local `main` (`4e4d23f`) nor an established
+exact release commit. They do not close any exact-release proof gate.
+The passed runs in the summary above remain historical evidence.
 
 ## Local upgrade and rollback proof
 
@@ -163,7 +193,8 @@ First-publish checklist: [publish-readiness.md](publish-readiness.md).
 Chris approved publishing `v1.0.0`, the first public release, to both
 GHCR and Docker Hub on 2026-12-22, conditional on passing the applicable
 pre-publish proofs and confirming reviewer protection. **Nothing is
-published yet.** Docker Hub setup is maintainer-reported and unverified.
+published yet.** Docker Hub configuration metadata was verified on
+2026-12-23 UTC as recorded above, but publishing remains unproven.
 
 The publish workflow exists and its
 decision logic is tested (`scripts/publish-gate-check.sh`,
@@ -206,8 +237,8 @@ Capture this evidence from the later authorized run:
 | Summary | The run succeeds. The **Dry run (nothing pushed or signed)** summary records `Job status: success`, the same built image ID, and the SBOM artifact name. Record the run URL and full commit SHA with the evidence. |
 
 The local checks establish workflow wiring and fixture behavior. Runner
-build, smoke, real SBOM generation and upload still need the signed-off
-run. Systemd remains PID 1 in the shipped image. `oxidation-init` is a
+build, smoke, real SBOM generation and upload still need evidence on the
+exact release commit, regardless of historical dry-run results. Systemd remains PID 1 in the shipped image. `oxidation-init` is a
 prototype.
 
 Exact blockers, in order:
@@ -218,28 +249,21 @@ Exact blockers, in order:
    [Run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) succeeded on 2026-12-22 on
    `e0370f7`, with the SBOM uploaded and the publish job skipped. That
    does not cover a later release commit.
-2. Docker Hub mirror configuration check: namespace `cpan0`. The
-   maintainer reports (2026-12-22) a Repo Read & Write token stored as
-   `ghcr-release` environment secret(s). Confirm by name, not value,
-   `DOCKERHUB_NAMESPACE` (variable) plus `DOCKERHUB_USERNAME` /
-   `DOCKERHUB_TOKEN` (secrets); no run has proven them. A publish
-   without all three fails before building rather than going
-   GHCR-only. Steps: `docs/supply-chain.md`, "Docker Hub mirror setup".
-3. The publish job names the `ghcr-release` GitHub Environment
-   (wave28), but required reviewers on it are not verified; without
-   them an eligible tag push publishes with no human approval.
-   Do not push a release tag or dispatch a publish run until this
-   step is verified; reviewer setup is a pre-publish gate, not
-   post-publish cleanup. Before the first publish, confirm in repo
-   Settings > Environments that `ghcr-release` has required reviewers (and optionally
-   restrict deployment branches/tags to `main` and `v*`); if the
-   environment does not exist when a publish first runs, GitHub
-   auto-creates it unprotected. Dry runs never start the publish
-   job, so they never create it. Exact click-by-click setup,
-   including why Prevent self-review stays off with a single
-   reviewer, is in `docs/supply-chain.md` under "Publish gate:
-   `ghcr-release` environment reviewers". The ancestry check applies when
-   the tagged revision runs the updated gate script.
+2. Docker Hub mirror runtime proof remains open. On 2026-12-23 UTC,
+   read-only API checks confirmed namespace `cpan0` and the environment
+   secret names `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`, without reading
+   secret values. The 2026-12-22 maintainer report described a Repo Read &
+   Write token, but metadata cannot verify those permissions or credentials.
+   A publish without all three settings fails before building rather than
+   going GHCR-only. See `docs/supply-chain.md`, "Docker Hub mirror setup".
+3. Reviewer configuration was verified on 2026-12-23 UTC: `ghcr-release`
+   requires `chrispan0`, with `prevent_self_review=false`, and selected
+   deployment branch `main` and tag `v*`. Administrator bypass is allowed.
+   This replaces the earlier unverified reviewer-setup claim, not the
+   requirement for approval of an eligible publish job. Dry runs skip that
+   job. See `docs/supply-chain.md` under "Publish gate: `ghcr-release`
+   environment reviewers". The ancestry check applies when the tagged
+   revision runs the updated gate script.
 4. Record the passing release-candidate proofs, including local bootc
    upgrade and rollback, before pushing the signed `v1.0.0` tag.
    The approved publish pushes the same digest to GHCR and Docker Hub
