@@ -25,22 +25,62 @@ The publish workflow:
 2. Generates an SPDX JSON SBOM with Syft via `scripts/sbom.sh`
    (scans an OCI archive export of the exact image) and uploads it as
    a workflow artifact on every run, dry or not.
-3. On a real publish only: validates the Docker Hub mirror
-   configuration (below) before building, then pushes the same
-   SBOM'd image ID to `ghcr.io/chrispan0/oxidation` (canonical) and
-   to `docker.io/<DOCKERHUB_NAMESPACE>/oxidation` (mirror), failing
-   if the two registries do not record the exact same **digest**.
-   It then signs that digest with cosign keyless (GitHub OIDC, no
-   stored key), attests the SBOM to it
-   (`cosign attest --type spdxjson`), creates a GitHub
-   build-provenance attestation pushed to the registry
-   (`actions/attest-build-provenance`), and verifies its own
-   signature and SBOM attestation before reporting success. Every
-   one of those steps runs **once per registry**: a cosign
-   signature or attestation lives in a single registry repository,
-   so signing GHCR does not sign the Docker Hub copy. Mutable tags
-   move in both registries only after both verify, and only to the
-   verified digest.
+3. On a real publish only, with registry logic in
+   `scripts/publish-registry.sh` (fixture-tested by
+   `tests/publish-registry.sh`):
+   - **Config and login.** Validates the Docker Hub mirror
+     configuration (below) before building. Logs in to both
+     registries with `podman login --password-stdin --authfile
+     "$HOME/.docker/config.json"`. podman stores the Docker Hub entry
+     under `docker.io`, which podman, skopeo and the provenance
+     action read, but the cosign build the workflow pins looks up
+     only `https://index.docker.io/v1/`, so
+     `scripts/publish-registry.sh auth-alias` copies the entry to
+     that key as well (values are never printed).
+   - **Preflight (authoritative).** `skopeo list-tags` must succeed
+     against `ghcr.io/chrispan0/oxidation` (canonical) and
+     `docker.io/<DOCKERHUB_NAMESPACE>/oxidation` (mirror). A failed
+     listing or inspection stops the run; it is never read as
+     "tag absent". The one exception is a repository that does not
+     exist yet (`NAME_UNKNOWN`), which is the first publish.
+   - **Version lock.** If the full version tag (including any
+     prerelease suffix, e.g. `v1.1.0-rc1`) exists in either
+     registry, its digest is locked. The run then skips fresh
+     upload, signing, SBOM attestation and provenance creation, and
+     re-verifies the original digest in both registries. That digest
+     must already be present in both repositories (the stage copy
+     put it there) with valid evidence; the version tag itself may
+     be missing from one of them after a partial promotion, and the
+     retry adds it. The SBOM rebuilt by this run is never used for
+     it. Version tags with different digests stop the run.
+   - **Fresh stage.** Otherwise it pushes the SBOM'd image ID once
+     to a unique scratch tag `stage-<run_id>-<run_attempt>` on GHCR,
+     copies `GHCR@digest` to the same stage tag on Docker Hub with
+     `skopeo copy --all --preserve-digests`, and reads both back,
+     failing unless they record the exact same **digest**. Stage
+     tags may be public and stay unsigned, are never reused or
+     deployed, and are not deleted automatically. No production
+     alias, including `sha-<short>`, is written before verify.
+   - **Sign and attest (fresh only).** Signs that digest with cosign
+     keyless (GitHub OIDC, no stored key), attests the SBOM
+     (`cosign attest --type spdxjson`), and creates a GitHub SLSA v1
+     build-provenance attestation pushed to the registry
+     (`actions/attest-build-provenance`). Each runs **once per
+     registry**: a signature or attestation lives in a single
+     registry repository, so signing GHCR does not sign Docker Hub.
+   - **Verify.** In both registries: cosign signature, SPDX
+     attestation, and `gh attestation verify ... --bundle-from-oci`
+     pinned to repo, identity, source ref and source commit (see
+     [verifying](#verifying-a-published-image)).
+   - **Promote.** Within each registry, by digest only, with
+     `skopeo copy --all --preserve-digests` and a readback check
+     after each write. Order: the full version in both registries
+     first (never overwriting an existing one), then the other
+     aliases (`sha-<short>`, the minor alias, or `main`), `latest`
+     last. Aliases already at the digest are skipped, so a retry
+     resumes where a failed run stopped. The run summary records
+     every attempted and confirmed write with its digest, and may
+     list an incomplete step split across registries.
 
 Podman pushes a single manifest rather than a buildx index with
 attestation manifests, which bootc/podman clients handle poorly.
@@ -108,13 +148,14 @@ signing/attestation/provenance work there.
   `vX.Y.Z-<prerelease>`), e.g.
   `git tag -s v1.0.0 && git push origin v1.0.0`. Any other `v*` tag
   (`vfoo`, `v1`, `v1.2`) is refused by `scripts/publish-gate-check.sh`
-  before anything builds. Tags pushed:
-  `v1.0.0`, `v1.0`, `latest`, `sha-<short>`. Prerelease tags
+  before anything builds. Tags pushed, in order:
+  `v1.0.0`, `sha-<short>`, `v1.0`, `latest`. Prerelease tags
   (`v1.1.0-rc1`) get only the full version and `sha-<short>`, no
-  `latest`, no minor alias.
+  `latest`, no minor alias. Full versions are immutable; `sha-<short>`
+  is an alias, and a stale `sha-<short>` never blocks a rebuild.
 - **Publish by dispatch:** Run workflow with `dry_run` unchecked,
-  from `main` (pushes `main`, `latest`, `sha-<short>`) or from a
-  release tag. A publish dispatch from any other branch is refused by
+  from `main` (promotes `main`, `sha-<short>`, `latest`, in that
+  order) or from a release tag. A publish dispatch from any other branch is refused by
   the gate script, not silently downgraded to a dry run; dry-run
   dispatch stays allowed from any branch. Prefer the tag path for
   anything called a release. The gate decision and tag computation
@@ -147,9 +188,12 @@ human/parent action in the Actions UI):
   or a pull-request event forces dry even with `false`.
 - Registry/signing commands live only in the `publish` job, which
   runs only when the read-only `gate` job resolved `publish=true`
-  and re-runs the gate itself before building. The `dry-run` job is
-  read-only and its build phase is byte-identical to publish's
-  (enforced by `scripts/rechunk-publish-check.sh`).
+  and re-runs the gate itself before building. The `publish` job
+  holds one constant job-level concurrency group with
+  `cancel-in-progress: false`, so publishes queue rather than
+  overlap or cancel each other. The separate gated `dry-run` job is
+  read-only and its gates and build phase are byte-identical to
+  publish's (enforced by `scripts/rechunk-publish-check.sh`).
 - The builder-stage `include_str!` gap that would have failed the
   workflow build is fixed (`af55eb4` copies
   `installer/gui/index.html`). Audited every `include_str!` /
@@ -248,10 +292,11 @@ signing need none. The job requests exactly:
 
 The elevated scopes exist only on the `publish` job; the `gate` and
 `dry-run` jobs are `contents: read` only, so a dry run holds no
-write token and never logs in or signs. Only the immutable
-`sha-<short>` tag is pushed before signing; mutable tags
-(version/minor/`main`/`latest`) move only after signature and SBOM
-attestation verify, and only to that verified digest. The publish job sits behind the
+write token and never logs in or signs. Only the unique
+`stage-<run_id>-<run_attempt>` scratch tag is written before
+verification; every production tag (version, `sha-<short>`, minor,
+`main`, `latest`) moves only after signature, SBOM attestation and
+provenance verify in both registries, and only to that digest. The publish job sits behind the
 `ghcr-release` GitHub Environment;
 once required reviewers are configured on it in repo Settings
 (before the first publish: GitHub auto-creates a missing
@@ -286,51 +331,39 @@ The printed digest already includes its `sha256:` prefix; use it whole
 after the `@` in the commands below (`@<digest>`, not
 `@sha256:<digest>`).
 
-Signature (identity is this repo's publish workflow; tighten the
-regexp to `@refs/tags/v.*` for releases):
+Set the exact workflow identity, ref and commit of the run that
+created the evidence (from the run summary), then verify each registry
+separately: signatures and attestations do not cross registries.
+Replace `<namespace>` with the configured `DOCKERHUB_NAMESPACE`:
 
 ```sh
-cosign verify \
-  --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/chrispan0/oxidation@<digest>
+digest='sha256:REPLACE_ME'
+ref='refs/tags/v1.0.0'
+commit='REPLACE_WITH_FULL_COMMIT_SHA'
+identity="https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@$ref"
+for image in ghcr.io/chrispan0/oxidation docker.io/<namespace>/oxidation; do
+  cosign verify \
+    --certificate-identity "$identity" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    "$image@$digest"
+  cosign verify-attestation --type spdxjson \
+    --certificate-identity "$identity" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    "$image@$digest"
+  gh attestation verify "oci://$image@$digest" --bundle-from-oci \
+    --repo chrispan0/oxidation \
+    --cert-identity "$identity" \
+    --source-ref "$ref" --source-digest "$commit"
+done
 ```
 
-SBOM attestation (SPDX JSON predicate):
-
-```sh
-cosign verify-attestation --type spdxjson \
-  --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/chrispan0/oxidation@<digest>
-```
-
-Build provenance (GitHub artifact attestation):
-
-```sh
-gh attestation verify oci://ghcr.io/chrispan0/oxidation@<digest> \
-  --repo chrispan0/oxidation
-```
-
-The Docker Hub mirror verifies the same way, with the same digest
-and the same workflow identity, against its own repository (replace
-`<namespace>` with the configured `DOCKERHUB_NAMESPACE`):
-
-```sh
-cosign verify \
-  --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  docker.io/<namespace>/oxidation@<digest>
-cosign verify-attestation --type spdxjson \
-  --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  docker.io/<namespace>/oxidation@<digest>
-gh attestation verify oci://docker.io/<namespace>/oxidation@<digest> \
-  --repo chrispan0/oxidation
-```
+`gh attestation verify` checks the SLSA v1 build provenance stored in
+that registry. For a re-verified locked version, `ref` and `commit` are
+those of the run that originally signed it.
 
 GHCR and Docker Hub must report the same digest for the same tag;
-if they ever differ, the mirror is stale or wrong and GHCR wins.
+if they ever differ, stop: do not deploy either copy until the
+conflict is investigated (see [failure modes](#failure-modes)).
 
 The SBOM is also attached to every workflow run as the
 `oxidation-sbom-<sha>` artifact, and can be generated locally for any
@@ -352,32 +385,47 @@ what is not in the build, see [reproducibility.md](reproducibility.md).
 
 ## Failure modes
 
-- **Push succeeds, signing fails:** an unsigned image exists under
-  only the immutable `sha-<short>` tag; mutable tags have not moved.
-  Do not announce or deploy it. Fix the cause and re-run
-  the workflow (dispatch with `dry_run=false` from the same ref, or
-  re-push the tag). A re-run rebuilds the image, and builds are
-  not bit-for-bit reproducible ([reproducibility.md](reproducibility.md)),
-  so the re-run may push and sign a different digest than the failed
-  run: record the digest the re-run actually produces, verify that
-  digest, and announce only it. Never assume the original digest is
-  the one that got signed. Consumers verifying signatures are
-  protected either way.
-- **SBOM generation fails:** the run stops before any push. The image
-  is never published without an SBOM.
-- **Verify step fails after signing:** treat the release as not
-  published; investigate before pointing anyone at the digest.
-- **Docker Hub config missing:** the publish job fails before
-  building, naming the missing `DOCKERHUB_*` values; nothing is
-  pushed to either registry. Complete the setup above; do not work
-  around it by publishing GHCR-only.
-- **Mirror push or signing fails after the GHCR sha tag pushed:**
-  mutable tags have not moved in either registry. Fix the cause
-  (token scope/expiry is the first suspect) and re-run. The re-run
-  rebuilds, so it may push and sign a new digest rather than the
-  original one; record and verify the re-run digest as the release
-  digest before announcing anything. Do not announce the GHCR copy
-  as the release while the mirror is behind.
+There is no transaction across registries and no registry
+compare-and-swap. Correctness relies on the workflow being the only
+writer (the constant concurrency group plus reviewer approval); never
+push these repositories by hand during a run. There is no automated
+rollback. Never re-tag, replace, or delete a full version tag to retry.
+To retry, start a new dispatch with `dry_run=false` on the same tagged
+ref and commit (not a re-run of the failed attempt, which can collide
+with its SBOM artifact), and approve it again in `ghcr-release`.
+
+Recovery by stage (read the summary's attempted and confirmed writes
+first):
+
+- **Config, login or preflight fails** (missing `DOCKERHUB_*`, bad
+  token, `skopeo list-tags` or inspection error): nothing was written.
+  Fix the cause and retry. Never publish GHCR-only.
+- **SBOM generation fails:** stops before any push. Retry after fixing.
+- **Version conflict** (the full version exists with different digests,
+  its digest is missing from one repository, or its evidence does not
+  verify): stop. Do not
+  delete or overwrite it. Investigate by hand; repairing a missing copy
+  means copying the original digest with
+  `skopeo copy --all --preserve-digests` and verifying its original
+  evidence, never a rebuild.
+- **Stage push, copy or readback fails, or digests differ:** only
+  `stage-<run_id>-<run_attempt>` may exist. Leave it (it is never
+  deployed or reused) and retry; the retry rebuilds and gets a new
+  stage tag and probably a new digest.
+- **Signing, attestation, provenance or verify fails:** no production
+  tag moved. The staged digest is not a release. Retry; record and
+  verify only the digest the retry reports.
+- **Promotion fails part way, times out, or loses the acknowledgement:**
+  treat the write as unknown. Inspect every tag in both registries by
+  digest. If the full version reached either registry, it is now
+  locked: a retry re-verifies that digest and finishes the missing
+  version copy and aliases. A partly moved alias (for example `latest`
+  in GHCR only) is stale, not wrong; the retry repoints it.
+- **Stale aliases after a newer release:** never retry or replay an
+  older release once a newer one has moved `latest` or a minor alias;
+  that would roll the aliases back. Repoint by hand to the newest
+  verified digest and record it. A stale `sha-<short>` never blocks a
+  rebuild.
 
 ## Host-side bootc policy
 
