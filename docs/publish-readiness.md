@@ -157,6 +157,20 @@ The identity is exact on purpose. It matches only the `v1.0.0` tag run. See
       booted bootc host (`bootc switch` or `bootc upgrade`, reboot,
       `bootc rollback`, reboot). **Until this passes, the image is not a
       release and is not announced as one.**
+- [ ] Docs and support updated before announcing: the first supported
+      stream and its EOL date are listed in
+      [SECURITY.md](../SECURITY.md) per the
+      [approved policy](eol-policy.md); [README.md](../README.md),
+      [SUPPORT.md](../SUPPORT.md), [FAQ](faq.md), the
+      [operator guide](operator-guide.md), and the
+      [release notes](release-notes-v1.0.0.md) no longer say nothing is
+      published or that the notes are a draft; and
+      `scripts/docs-check.sh` passes on that change. Support stays
+      best-effort with no response-time promise unless a separate
+      decision changes [SUPPORT.md](../SUPPORT.md).
+- [ ] Announcement recorded with the release commit, digest, run URL,
+      and verification evidence above, so support answers can point at
+      one exact artifact instead of a mutable tag.
 
 ## Stop and roll back
 
