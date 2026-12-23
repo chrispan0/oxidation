@@ -114,21 +114,43 @@ CI has proven this ISO builder with its own Kickstart, in QEMU. The
 Kickstart that `oxidation-installer` renders has no recorded install, so try
 it in a VM first.
 
-1. Write an answer file. Set your real disk, SSH public key, and hostname:
+1. Start in a private checkout with no existing `answers.toml`. Set the
+   disposable VM disk, SSH public key, and hostname:
 
    ```sh
+   umask 077
    cargo build --release -p oxidation-installer
    target/release/oxidation-installer --print-example > answers.toml
    # Edit answers.toml, then:
    target/release/oxidation-installer --answer-file answers.toml --validate-only
    target/release/oxidation-installer --answer-file answers.toml --dry-run
-   target/release/oxidation-installer --kickstart --answer-file answers.toml > oxidation.ks
    ```
 
-2. Read `oxidation.ks`. **Its `clearpart` line erases the disk you named,
-   without asking.** Decide now how the admin user will become root
-   ([root access](#root-access-on-an-installed-host)).
-3. Build the ISO. This needs at least 20 GB free:
+2. Choose **one** Kickstart. The default gives SSH access but no root
+   access. It omits `[user].password_hash` even when present. Without
+   `--output` this locked version goes to stdout:
+
+   ```sh
+   target/release/oxidation-installer --kickstart --answer-file answers.toml --output oxidation.ks
+   ```
+
+   For sudo instead, follow [Password-backed sudo](installer.md#password-backed-sudo)
+   to add a hash, then render a separate private file:
+
+   ```sh
+   target/release/oxidation-installer --kickstart --answer-file answers.toml \
+     --use-password-hash --output private.ks
+   ```
+
+   Both commands create a new file (0600) and refuse to overwrite it.
+   The private form requires `--output` and never prints the Kickstart.
+   **Never run `scripts/build-iso.sh --dry-run --kickstart` on private
+   input.** It prints the Kickstart, including the hash. Keep the answer
+   file, private Kickstart, `output/config.toml`, and ISO private.
+
+3. Use your chosen filename in all steps below (`private.ks` instead of
+   `oxidation.ks` for sudo). Review it privately. **`clearpart` erases the
+   named disk without asking.** Build with at least 20 GB free:
 
    ```sh
    scripts/build-image.sh
@@ -137,32 +159,34 @@ it in a VM first.
    (cd output/bootiso && sha256sum -c install.iso.sha256)
    ```
 
-4. Boot `output/bootiso/install.iso` in a UEFI VM whose disk matches the
-   Kickstart. To use `scripts/iso-install-test.sh` instead, add a `poweroff`
-   line to `oxidation.ks` before step 3 and name the disk `/dev/vda`. The
+4. Boot `output/bootiso/install.iso` in a UEFI VM with only the disposable
+   target disk attached. After installation, eject the ISO, boot from disk
+   and [check root access](#root-access-on-an-installed-host). To use
+   `scripts/iso-install-test.sh` instead, add a `poweroff` line to the
+   chosen Kickstart before step 3 and name the disk `/dev/vda`. The
    script waits for the installer to power off.
-
-Keep `answers.toml`, `oxidation.ks`, and the ISO private if they hold a
-password hash.
 
 ### Root access on an installed host
 
-The proof Kickstarts and the Kickstart from `oxidation-installer` lock the
-passwords of `root` and the admin user. The SSH key still logs in, but
-`sudo` and Cockpit both need a password, so that account **cannot upgrade,
-roll back, or read `bootc status`.** Arrange root access before you install
-a host you intend to keep. Neither way below has a recorded test on
-Oxidation, so try it in a VM:
+The proof and default Kickstarts lock both passwords. There is no default
+password for sudo or Cockpit. Only the private form sets
+`--iscrypted --password=HASH` on the admin user in `wheel`. `rootpw --lock`
+and the shipped key-only SSH settings stay unchanged.
 
-- **Kickstart password hash.** Run `openssl passwd -6`. In `oxidation.ks`,
-  on the `user` line, replace `--lock` with
-  `--iscrypted --password=THE_HASH`. The user is in `wheel`, so `sudo` can
-  then ask for that password. SSH stays key-only.
-- **cloud-init.** Where a provider datasource is found, the image defaults
-  give the `oxidation` user passwordless `sudo` ([vps.md](vps.md)). Its SSH
-  key is then as powerful as root.
+**Password-backed sudo is unproven on an installed VM.** Test each mode on
+a fresh VM without a cloud-init datasource:
 
-Check it on the first login with `sudo -v`.
+1. Log in as the admin by SSH key. From the host, retry with
+   `ssh -o PreferredAuthentications=password,keyboard-interactive USER@HOST`.
+   Expect refusal without a password prompt in both modes.
+2. In the key session, run `sudo -k` then `sudo -v`. The locked login
+   should not gain root. On the private install, enter the admin password
+   at the prompt, then check that `sudo id -u` prints `0`, `sudo passwd -S root`
+   reports a locked password and `sudo bootc status` shows the deployment.
+
+Separately, a provider datasource can give `oxidation` passwordless sudo
+through [cloud-init](vps.md). That path is unproven and makes its SSH key
+as powerful as root.
 
 ### Install from the release image (not available yet)
 

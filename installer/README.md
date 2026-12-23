@@ -11,7 +11,7 @@ activation, server validation, and answer-file export.
 `--kickstart` alone to inspect the example.
 
 ```sh
-cargo run -p oxidation-installer -- --kickstart --answer-file /tmp/oxidation-answers.toml > /tmp/oxidation.ks
+cargo run -p oxidation-installer -- --kickstart --answer-file /tmp/oxidation-answers.toml --output /tmp/oxidation.ks
 scripts/build-iso.sh --dry-run --kickstart /tmp/oxidation.ks
 ```
 
@@ -34,8 +34,10 @@ than `oxidation-firstboot` (quotes, backslashes and `@@` are also refused).
 `--interactive --output` refuses to write (exit 2) when answers are invalid.
 
 Replace all placeholders and supply a real admin SSH public key.
-The root and admin passwords are locked, and the Kickstart contains
-no known password. **Anaconda's `clearpart` erases the selected disk.**
+By default both passwords are locked and the admin has no root access.
+For sudo, follow [password-backed sudo](../docs/installer.md#password-backed-sudo)
+and keep the private Kickstart out of build-iso dry runs. Root stays locked
+and SSH stays key-only. **Anaconda's `clearpart` erases the selected disk.**
 The Rust installer renders configuration and plans. Its destructive
 install path is unimplemented.
 

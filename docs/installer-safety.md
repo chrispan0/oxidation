@@ -135,6 +135,26 @@ existing path that can erase a disk (via Anaconda `clearpart`); run
 `--safety-check` against the same answer file before using a
 rendered Kickstart, and treat a failed gate as a stop.
 
+## Kickstart credentials and private media
+
+A known default password would give anyone with it the same access on
+every install. The GUI is SSH-key-only. The default Kickstart locks both
+passwords and omits `[user].password_hash` even if supplied, so stdout
+does not expose it and the admin key alone gives no root access.
+
+Only `--kickstart --answer-file answers.toml --use-password-hash --output NEWFILE`
+uses the hash, for the `wheel` admin only. The supported crypt formats,
+`rootpw --lock` and key-only SSH settings are unchanged. See
+[Password-backed sudo](installer.md#password-backed-sudo).
+
+An exposed hash lets anyone test password guesses offline.
+`--output` creates a new 0600 file
+in either mode, but that protection does not follow copies. Restrict the
+answer file, Kickstart, builder `config.toml` and ISO to the operator.
+Keep them out of Git, logs and published artifacts. Remove unneeded copies.
+**Never pass a private Kickstart to `scripts/build-iso.sh --dry-run --kickstart`.**
+It prints the Kickstart contents, including the hash.
+
 ## Execution-plan dry run
 
 ```sh
