@@ -1,5 +1,5 @@
 [Unit]
-Description=Oxidation staged-reboot window check (opt-in)
+Description=Oxidation staged-reboot window check
 Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/oxctl.md
 After=network.target
 

@@ -2,7 +2,9 @@
 # Minimal VPS user-data: hostname and one SSH key with passwordless sudo.
 # This overrides the image default. Protect the key as a root credential.
 # Relies on image defaults (key-only sshd, firewalld ssh+cockpit,
-# SELinux enforcing, staged updates opt-in with auto_reboot=false).
+# SELinux enforcing, automatic updates on by default: staged daily,
+# reboot in the 02:00-04:00 window; opt out in
+# /etc/oxidation/update.conf).
 # Replace the placeholder key before use. See docs/vps.md for the
 # current provider datasource gap.
 hostname: oxidation-01

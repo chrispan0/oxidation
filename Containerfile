@@ -123,7 +123,7 @@ RUN sed -i \
       -e '/^ALMALINUX_/d; /^REDHAT_SUPPORT_/d' \
       /usr/lib/os-release \
     && echo 'LOGO="oxidation"' >> /usr/lib/os-release \
-    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket \
+    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket oxidation-update-stage.timer oxidation-reboot-window.timer \
     && systemctl set-default multi-user.target
 
 # bootc/ostree hygiene: no mutable state baked into /var or /home.

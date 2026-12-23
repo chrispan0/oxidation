@@ -15,8 +15,12 @@ enable qemu-guest-agent.service
 enable podman.socket
 # Unauthenticated status page: opt-in only, loopback bind.
 disable oxidation-web.service
-# Staged-reboot window timer: opt-in only, and inert unless
-# auto_reboot=true in /etc/oxidation/update.conf (default false).
-disable oxidation-reboot-window.timer
+# Automatic updates on by default (Azure beta direction): stage
+# daily, reboot in the configured window. Both timers are gated by
+# /etc/oxidation/update.conf (shipped auto_update=true and
+# auto_reboot=true; missing/invalid config fails closed, local image
+# origin stages nothing). Opt out in that file or disable the timers.
+enable oxidation-update-stage.timer
+enable oxidation-reboot-window.timer
 # Live kernel command line only. Never enable on installed systems.
 disable oxidation-installer-gui.service

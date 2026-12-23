@@ -33,8 +33,10 @@ runcmd:
   - [firewall-cmd, --permanent, --add-service=cockpit]
   - [firewall-cmd, --reload]
   - [systemctl, enable, --now, cockpit.socket]
-  # Staged updates stay opt-in: check only, never auto-reboot.
-  # To stage an update later: sudo bootc upgrade, then reboot manually.
-  - [sh, -c, "grep -q '^auto_reboot=' /etc/oxidation/update.conf || echo 'auto_reboot=false' >> /etc/oxidation/update.conf"]
+  # Automatic updates are on by default in the image; this example
+  # opts out of both staging and auto-reboot. To update later:
+  # sudo oxpkg update --apply, then reboot manually. Remove these
+  # lines to keep the shipped auto-update default.
+  - [sh, -c, "sed -i 's/^auto_update=.*/auto_update=false/; s/^auto_reboot=.*/auto_reboot=false/' /etc/oxidation/update.conf"]
 
 final_message: "Oxidation first boot done. Verify: cloud-init status, getenforce, firewall-cmd --list-all, bootc status."

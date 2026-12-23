@@ -1,0 +1,23 @@
+[Unit]
+Description=Oxidation automatic update staging (bootc upgrade)
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/update.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Stages only if auto_update=true in /etc/oxidation/update.conf
+# (shipped true; missing/invalid config fails closed), the booted
+# image follows a registry reference (local-ISO origin is a no-op),
+# and nothing is already staged. Health-checked via the oxpkg update
+# path; never reboots (oxidation-reboot-window.timer owns that).
+# Deliberately not ProtectSystem=strict: bootc must write the OSTree
+# repo under /sysroot and pull over the network as root.
+ExecStart=/usr/bin/oxpkg auto-update --apply
+TimeoutStartSec=2h30min
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes

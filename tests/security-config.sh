@@ -59,6 +59,17 @@ done
 preset=rootfs/usr/lib/systemd/system-preset/90-oxidation.preset
 need "$preset" "enable oxidation-agent.service" "preset: agent enabled"
 need "$preset" "disable oxidation-web.service" "preset: web opt-in only"
+need "$preset" "enable oxidation-update-stage.timer" "preset: update staging timer on"
+need "$preset" "enable oxidation-reboot-window.timer" "preset: reboot-window timer on"
+upd=rootfs/etc/oxidation/update.conf
+need "$upd" "auto_update=true" "update.conf: auto_update shipped on"
+need "$upd" "auto_reboot=true" "update.conf: auto_reboot shipped on"
+need "$upd" "require_healthy=true" "update.conf: health gate on"
+stage=rootfs/usr/lib/systemd/system/oxidation-update-stage.service
+need "$stage" "ExecStart=/usr/bin/oxpkg auto-update --apply" "stage service: gated oxpkg auto-update"
+need rootfs/usr/lib/systemd/system/oxidation-update-stage.timer "Persistent=true" "stage timer: persistent"
+need_substr Containerfile "oxidation-update-stage.timer" "image: staging timer enabled"
+need_substr Containerfile "oxidation-reboot-window.timer" "image: reboot-window timer enabled"
 need_substr Containerfile "cloud-init-local" "image: cloud-init-local enabled"
 need_substr Containerfile "ssh_host_" "image: host keys purged at build"
 need_substr Containerfile "/etc/machine-id" "image: machine-id reset at build"
