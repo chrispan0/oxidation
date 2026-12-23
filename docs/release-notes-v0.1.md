@@ -28,7 +28,9 @@ and the upgrade path is unproven.
 
 - `oxctl`: read-only probes (`status`, `doctor`, `update-check`,
   `rollback-list`, `service`, `log`, `metrics`, `disk`, `net`,
-  `user`), with `--json`. `update` and `rollback` only mutate with
+  `user`); `--json` on `status`, `doctor`, `metrics`, `disk`, `net`
+  and `user` only (`update-check`/`rollback-list` take no arguments).
+  `update` and `rollback` only mutate with
   `--apply` (root plus bootc) and are untested on a booted host.
 - `oxpkg`: read-only dnf/rpm wrapper. It refuses install, remove,
   and upgrade on the immutable rootfs and explains the image model.

@@ -24,8 +24,11 @@ cargo test --workspace
 ```
 
 `oxctl` subcommands (`status`, `doctor`, `update-check`, `rollback-list`,
-`service`, `log`, `metrics`, `disk`, `net`, `user`) are read-only probes,
-with `--json` output. Only `update --apply` and `rollback --apply` mutate,
+`service`, `log`, `metrics`, `disk`, `net`, `user`) are read-only probes.
+`--json` output is available on `status`, `doctor`, `metrics`, `disk`,
+`net` and `user` only; `update-check` and `rollback-list` take no
+arguments (so `--json` there is a usage error), and `service`/`log`
+take a unit name instead. Only `update --apply` and `rollback --apply` mutate,
 and only with root plus bootc on a booted host, where they are untested.
 
 ## Build the image
