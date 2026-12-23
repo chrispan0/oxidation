@@ -6,6 +6,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use oxidation_telemetry::{
@@ -109,12 +111,28 @@ fn arm_read_timeout(stream: &std::net::TcpStream, deadline: Instant) -> bool {
     }
 }
 
-fn handle(
-    stream: &mut std::net::TcpStream,
-    store: &mut Store,
-    limiter: &mut RateLimiter,
-    store_path: &Option<PathBuf>,
-) {
+/// Shared ingest state. Connections are handled on their own threads so
+/// one slow or stalled client (or a proxy health-check connection that
+/// sends nothing) cannot head-of-line block every other POST behind the
+/// per-request deadline: that synchronous accept loop was the public
+/// ingest timeout. The store lock is held only for the in-memory update
+/// plus its persist, never across socket reads.
+struct Shared {
+    store: Mutex<Store>,
+    limiter: Mutex<RateLimiter>,
+    store_path: Option<PathBuf>,
+    active: AtomicUsize,
+}
+
+/// Bound concurrent connection threads; excess connections get 429
+/// instead of unbounded thread/memory growth under a connection flood.
+const MAX_CONNECTIONS: usize = 32;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn handle(stream: &mut std::net::TcpStream, shared: &Shared) {
     let deadline = Instant::now() + REQUEST_DEADLINE;
     // Headers + capped body; anything larger is rejected, never buffered whole.
     let mut raw = Vec::new();
@@ -172,7 +190,7 @@ fn handle(
 
     // A failed write must not be reported as success: a delete that is not
     // on disk would resurrect the records on restart.
-    let persist = |store: &Store| match store_path {
+    let persist = |store: &Store| match &shared.store_path {
         Some(path) => write_private(path, store.to_lines().as_bytes()).is_ok(),
         None => true,
     };
@@ -188,16 +206,17 @@ fn handle(
                 // records under the deleted id. Drop it without consuming
                 // rate budget; 202 so the (already opted-out) client does
                 // not retry.
+                let mut store = lock(&shared.store);
                 if store.is_tombstoned(&payload.install_id, day) {
                     respond(stream, 202, "{\"accepted\":false,\"deleted\":true}");
                     return;
                 }
-                if !limiter.allow(&payload.install_id, day) {
+                if !lock(&shared.limiter).allow(&payload.install_id, day) {
                     respond(stream, 429, "{\"error\":\"rate limited\"}");
                     return;
                 }
                 store.ingest(payload, day);
-                if persist(store) {
+                if persist(&store) {
                     respond(stream, 202, "{\"accepted\":true}");
                 } else {
                     respond(stream, 500, "{\"error\":\"store write failed\"}");
@@ -207,8 +226,9 @@ fn handle(
         },
         ("POST", "/v1/delete") => match parse_delete_json(&body) {
             Ok(id) => {
+                let mut store = lock(&shared.store);
                 let removed = store.delete(&id, day);
-                if persist(store) {
+                if persist(&store) {
                     respond(stream, 202, &format!("{{\"deleted\":{removed}}}"));
                 } else {
                     respond(stream, 500, "{\"error\":\"store write failed\"}");
@@ -296,7 +316,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut store = match &opts.store {
+    let store = match &opts.store {
         Some(path) => match load_store(path, opts.retention_days, today()) {
             Ok(store) => store,
             Err(e) => {
@@ -322,17 +342,41 @@ fn main() -> ExitCode {
         "oxidation-telemetry-receiver listening on {} (retention {}d, per-id {}/day, global {}/day; peer addresses are not logged)",
         opts.listen, opts.retention_days, opts.per_id_per_day, opts.global_per_day
     );
-    let mut limiter = RateLimiter::new(opts.per_id_per_day, opts.global_per_day);
+    let shared = Arc::new(Shared {
+        store: Mutex::new(store),
+        limiter: Mutex::new(RateLimiter::new(opts.per_id_per_day, opts.global_per_day)),
+        store_path: opts.store,
+        active: AtomicUsize::new(0),
+    });
+    serve(&listener, &shared);
+    ExitCode::SUCCESS
+}
+
+/// Accept loop: one thread per connection (bounded), retention purge on
+/// the accept thread while idle. Peer addresses are never read or logged.
+fn serve(listener: &TcpListener, shared: &Arc<Shared>) {
     let mut retention = RetentionSchedule::new(today());
     loop {
-        retention.maybe_purge(&mut store, &opts.store, today());
+        {
+            let mut store = lock(&shared.store);
+            retention.maybe_purge(&mut store, &shared.store_path, today());
+        }
         match listener.accept() {
             // Peer address is deliberately never read, logged, or stored.
             Ok((mut stream, _peer)) => {
-                // Accepted sockets may inherit non-blocking mode on some
-                // platforms; handle() expects blocking reads with timeouts.
-                let _ = stream.set_nonblocking(false);
-                handle(&mut stream, &mut store, &mut limiter, &opts.store)
+                if shared.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    shared.active.fetch_sub(1, Ordering::SeqCst);
+                    respond(&mut stream, 429, "{\"error\":\"too many connections\"}");
+                    continue;
+                }
+                let shared = Arc::clone(shared);
+                std::thread::spawn(move || {
+                    // Accepted sockets may inherit non-blocking mode on
+                    // some platforms; handle() expects blocking reads.
+                    let _ = stream.set_nonblocking(false);
+                    handle(&mut stream, &shared);
+                    shared.active.fetch_sub(1, Ordering::SeqCst);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(200));
@@ -363,6 +407,35 @@ mod tests {
             "oxidation-telemetry-receiver-test-{}-{name}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn slow_client_does_not_block_other_connections() {
+        // Regression: the synchronous accept loop let one stalled
+        // connection time out every queued POST (public ingest timeout).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Shared {
+            store: Mutex::new(Store::new(90)),
+            limiter: Mutex::new(RateLimiter::new(4, 100)),
+            store_path: None,
+            active: AtomicUsize::new(0),
+        });
+        let server = Arc::clone(&shared);
+        std::thread::spawn(move || serve(&listener, &server));
+        // Stalled client: partial headers, then silence.
+        let mut slow = std::net::TcpStream::connect(addr).unwrap();
+        slow.write_all(b"POST /v1/telemetry HTTP/1.1\r\n").unwrap();
+        // A second connection must still be answered promptly.
+        let mut fast = std::net::TcpStream::connect(addr).unwrap();
+        fast.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        fast.write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        fast.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("200"), "{resp}");
+        drop(slow);
     }
 
     #[test]
