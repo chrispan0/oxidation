@@ -47,6 +47,12 @@ pub struct Answers {
     pub dns: Vec<String>,
     pub selinux: String, // enforcing | permissive
     pub secure_boot: bool,
+    /// Telemetry consent asked during install (Chris, 2026-12-23).
+    /// Default false. True records consent only: there is no default
+    /// endpoint, so nothing is collected or sent until the operator
+    /// also runs `oxidation-telemetry opt-in --endpoint ...`.
+    /// Turn off any time with `oxidation-telemetry opt-out`.
+    pub telemetry: bool,
     // Destructive-install safety pins (see safety.rs / docs/installer-safety.md).
     pub disk_serial: Option<String>,
     pub disk_size_bytes: Option<u64>,
@@ -84,6 +90,7 @@ impl Default for Answers {
             dns: Vec::new(),
             selinux: "enforcing".into(),
             secure_boot: true,
+            telemetry: false,
             disk_serial: None,
             disk_size_bytes: None,
             wipe_phrase: None,
@@ -140,6 +147,13 @@ ssh_authorized_keys = ["ssh-ed25519 AAAA...REPLACE-ME admin@example"]
 # For sudo use --kickstart --answer-file FILE --use-password-hash --output NEWFILE.
 # password_hash = "$6$..."   # complete crypt hash only; keep this file private
 
+[telemetry]
+# Asked during install; default no. Yes records consent only: no
+# default endpoint exists, so nothing is sent until you also run
+# oxidation-telemetry opt-in --endpoint <url>. Turn off any time:
+# oxidation-telemetry opt-out (see docs/telemetry.md).
+enabled = false
+
 [network]
 mode = "dhcp"
 # address = "192.0.2.10/24"  # for mode = "static", set address and gateway
@@ -180,7 +194,7 @@ fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
             section = line[1..line.len() - 1].trim().to_string();
             if !matches!(
                 section.as_str(),
-                "system" | "disk" | "image" | "user" | "network" | "safety"
+                "system" | "disk" | "image" | "user" | "network" | "safety" | "telemetry"
             ) {
                 return Err(format!("line {line_no}: unknown section"));
             }
@@ -400,6 +414,7 @@ fn answers_from_as(map: &BTreeMap<String, Value>, example: bool) -> Result<Answe
         errs.push("network.dns: forbidden in DHCP mode".into());
     }
     get_bool("system.secure_boot", &mut a.secure_boot, &mut errs);
+    get_bool("telemetry.enabled", &mut a.telemetry, &mut errs);
     get_bool("safety.backup_verified", &mut a.backup_verified, &mut errs);
     get_bool(
         "safety.backup_restore_tested",
@@ -432,6 +447,7 @@ fn answers_from_as(map: &BTreeMap<String, Value>, example: bool) -> Result<Answe
         "system.locale",
         "system.selinux",
         "system.secure_boot",
+        "telemetry.enabled",
         "disk.device",
         "disk.wipe",
         "disk.efi_size_mib",
@@ -1104,6 +1120,11 @@ fn to_answer_file(a: &Answers) -> String {
     if let Some(h) = &a.password_hash {
         s += &format!("password_hash = {}\n", quote(h));
     }
+    s += &format!(
+        "\n[telemetry]\n# Consent only; no endpoint = nothing sent. \
+         Turn off: oxidation-telemetry opt-out\nenabled = {}\n",
+        a.telemetry
+    );
     if a.disk_serial.is_some() || a.disk_size_bytes.is_some() || a.disposable_image.is_some() {
         // Re-open [disk] so the pins round-trip; duplicate sections are
         // accepted by the parser, duplicate keys are not.
@@ -1461,6 +1482,24 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
             .filter(|s| !s.is_empty())
             .collect();
     }
+    let _ = writeln!(
+        out,
+        "Telemetry (optional, default no): aggregate version/arch, \
+         update/boot success, and coarse hardware class only; never \
+         hostname, IP, username, or free text (docs/telemetry.md). \
+         Yes records consent only: no default endpoint exists, so \
+         nothing is sent until you run \
+         `oxidation-telemetry opt-in --endpoint <url>`. Turn it off \
+         any time with `oxidation-telemetry opt-out`."
+    );
+    a.telemetry = prompt_until(
+        input,
+        out,
+        "Share anonymous telemetry? (yes/no)",
+        "no",
+        |v| matches!(v, "yes" | "no"),
+        "yes or no",
+    ) == "yes";
     a
 }
 
@@ -1997,7 +2036,7 @@ fn validate_json(path: &str) -> (String, u8) {
     };
     let errors = validate(&answers);
     let summary = format!(
-        "{{\"hostname\":{},\"timezone\":{},\"locale\":{},\"disk\":{},\"image\":{},\"network_mode\":{},\"selinux\":{},\"secure_boot\":{}}}",
+        "{{\"hostname\":{},\"timezone\":{},\"locale\":{},\"disk\":{},\"image\":{},\"network_mode\":{},\"selinux\":{},\"secure_boot\":{},\"telemetry\":{}}}",
         json_escape(&answers.hostname),
         json_escape(&answers.timezone),
         json_escape(&answers.locale),
@@ -2006,6 +2045,7 @@ fn validate_json(path: &str) -> (String, u8) {
         json_escape(if answers.dhcp { "dhcp" } else { "static" }),
         json_escape(&answers.selinux),
         answers.secure_boot,
+        answers.telemetry,
     );
     let mut notices = warnings(&answers);
     notices.push(LOCKED_NOTICE.into());
@@ -2758,6 +2798,29 @@ mod tests {
         );
         let b = answers_from(&parse_answer_file(&to_answer_file(&a)).unwrap()).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn telemetry_asked_default_no_consent_round_trips() {
+        // Default and example: no.
+        assert!(!Answers::default().telemetry);
+        let a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
+        assert!(!a.telemetry);
+        // Explicit yes records consent and round-trips; bad type fails.
+        let text = real_example().replacen("enabled = false", "enabled = true", 1);
+        let a = answers_from(&parse_answer_file(&text).unwrap()).unwrap();
+        assert!(a.telemetry);
+        let rendered = to_answer_file(&a);
+        assert!(
+            rendered.contains("oxidation-telemetry opt-out"),
+            "{rendered}"
+        );
+        assert_eq!(
+            answers_from(&parse_answer_file(&rendered).unwrap()).unwrap(),
+            a
+        );
+        let bad = real_example().replacen("enabled = false", "enabled = 1", 1);
+        assert!(answers_from(&parse_answer_file(&bad).unwrap()).is_err());
     }
 
     #[test]
