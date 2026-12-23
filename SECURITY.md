@@ -10,9 +10,11 @@ how to report issues now, and the process that applies once releases exist.
 
 - Preferred: GitHub private vulnerability reporting for this repository
   (Security tab -> "Report a vulnerability"). This keeps the report private
-  until a fix and advisory are ready. **It was switched off when last
-  checked (2026-12-22)**, so the button may be missing. Turning it on is a
-  [pre-publish check](docs/publish-readiness.md#pre-publish-checks).
+  until a fix and advisory are ready. It was enabled and read back as
+  `enabled=true` on 2026-12-23 UTC (see the
+  [pre-publish checks](docs/publish-readiness.md#pre-publish-checks)). If
+  the button is missing, use the fallback below and say so; do not put
+  details in a public issue instead.
 - If the button is missing, open a
   [GitHub issue](https://github.com/chrispan0/oxidation/issues/new/choose)
   with the "Security contact request" form. Say
