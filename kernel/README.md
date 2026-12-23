@@ -135,7 +135,7 @@ it does not prove an EL10 rebuild, module signing, or bootability.
 
 ## Local check
 
-Static CI readiness is **READY** with 80 pass, 0 warn, 0 fail.
+Static CI readiness is **READY** with 84 pass, 0 warn, 0 fail.
 `scripts/kernel-ci-readiness.sh --strict` exits 0. The full-build dispatch,
 module output and load, signing, and Secure Boot enrollment remain pending.
 
