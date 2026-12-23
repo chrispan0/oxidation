@@ -74,12 +74,12 @@ provider is recorded.
 - **SELinux enforcing, immutable `/usr`.** You do not `dnf install` into a
   running system; changes go into a new image and arrive via `bootc upgrade`
   with `bootc rollback` as the way back.
-- **Automatic updates are on by default.** The staging timer stages
-  daily and the reboot-window timer reboots in the configured window
-  (default 02:00-04:00 local), gated by shipped `auto_update=true` /
-  `auto_reboot=true` in `/etc/oxidation/update.conf`. A local image
-  origin stages nothing. Opt out per half in that file (the
-  cloud-init example does), or change the window to your own. See
+- **Background staging is on by default; reboot is your choice.**
+  The staging timer stages daily, gated by shipped `auto_update=true`
+  in `/etc/oxidation/update.conf`; shipped `auto_reboot=false` and
+  the reboot-window timer is disabled, so nothing reboots the host
+  for you. A local image origin stages nothing. Opt out of staging
+  in that file (the cloud-init example does). See
   [update.md](update.md) and [first-boot.md](first-boot.md).
 
 ## Cloud-init datasources

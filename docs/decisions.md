@@ -1,7 +1,7 @@
 # Decisions
 
-Decisions made by Chris on 2026-12-21, with the Azure beta direction
-of 2026-12-23 superseding #10 (auto-update) as noted in that row. This file records what was decided
+Decisions made by Chris on 2026-12-21, with Azure beta direction and
+later 2026-12-23 overrides superseding #8/#10/#14 as noted there. This file records what was decided
 and what it does and does not mean yet. A decision here is direction, not a
 claim that the work has shipped: where a row says "eventually", "after
 tests", or "later", the current state is the one named in the same row and
@@ -23,13 +23,13 @@ approved earlier and stands.
 | 5 | sudo | **Promote sudo-rs after tests, C fallback kept** | sudo-rs ships for evaluation today and is not `/usr/bin/sudo`. It becomes the default only after parity tests pass (SELinux contexts, scriptlets, edge cases); the C sudo stays available as fallback until then, and as a documented fallback after. |
 | 6 | Release channels | **Rolling dev, monthly stable, yearly LTS** | Three channels: a rolling development channel, a monthly stable cut, and a yearly long-term-support cut. This is the intended cadence once releases exist; no channel is published yet (see #16). |
 | 7 | Architectures | **x86_64 primary, ARM64 supported** | ARM64 compatibility matters and is a supported target, not an afterthought; x86_64 is where development and testing land first. Features should not be designed x86-only without a recorded reason. |
-| 8 | Installer | **GUI + TUI + answer file** | One installer, three front ends: a graphical installer, a terminal UI, and an unattended answer-file mode. The answer file is the contract the other two generate, so all three install the same system. The installer is dry-run only today. |
+| 8 | Installer | **GUI + TUI + answer file; GUI held to next beta** | One installer, three front ends sharing one core. Chris, 2026-12-23: the GUI front end is held until the next beta and is not an Azure gate; Azure uses the existing interactive/TUI/answer-file paths. The installer is dry-run only today. |
 | 9 | Secure Boot | **Shim first, own keys later** | Boot through the distribution shim path first so installs work on stock Secure Boot firmware; move to Oxidation's own signing keys (UKI/TPM attestation work) only once that path is proven. Current state: a production public certificate exists and a test UKI signed with the production key booted under QEMU/OVMF via shim with the cert in MokList (2026-12-23, unsigned/no-MOK rejected); interactive MokManager enrollment, physical hardware, and a signed shipped artifact remain untested ([secure-boot.md](secure-boot.md)). |
-| 10 | Auto-update | **On by default (Azure, 2026-12-23; supersedes opt-in)** | `oxidation-update-stage.timer` stages daily and `oxidation-reboot-window.timer` reboots into the staged deployment in the configured window (default 02:00-04:00 local), gated by shipped `auto_update=true`/`auto_reboot=true` in `/etc/oxidation/update.conf`. Opt out per half in that file or by disabling the timers; a missing/invalid config fails closed and a local image origin (local-ISO install) stages nothing. Health checks are pre/post-stage only: no post-boot watchdog yet, so a deployment that breaks after boot is not auto-rolled-back ([update.md](update.md)). |
+| 10 | Auto-update | **Background staging, reboot user-chosen (Chris, 2026-12-23)** | `oxidation-update-stage.timer` stages daily (shipped `auto_update=true`); reboot is never forced: shipped `auto_reboot=false`, reboot-window timer disabled, staged deployment applies on the user's next reboot. Windowed auto-reboot is opt-in (config true plus enabling the timer). Missing/invalid config fails closed; local image origin stages nothing. Health checks pre/post-stage only, no post-boot watchdog ([update.md](update.md)). |
 | 11 | Packaging | **RPM-native `oxpkg`** | `oxpkg` is RPM-native: an RPM-compatible wrapper around the image model. No new package format and no replacement solver. |
 | 12 | Web admin UI | **Rust web UI replaces Cockpit eventually** | Cockpit (with the Oxidation plugin) is the admin UI today. The Rust web UI is the replacement track; Cockpit is dropped only when the Rust UI covers the workflows people actually use. |
 | 13 | Kernel | **Custom kernel track** | A long-term track for an Oxidation kernel configuration and Rust kernel work (upstream Rust subsystem, modules, config fragment), on top of the upstream Linux kernel. This is not a kernel rewrite and not a v1 item; today's kernel is the base image's kernel. |
-| 14 | Telemetry | **Opt-in only** | No telemetry is collected by default, and none is collected before explicit consent. See the design constraints in [roadmap.md](roadmap.md#telemetry-opt-in-only-decisions-14). No telemetry exists today. |
+| 14 | Telemetry | **Ask during install, default no; no feedback form** | Installer asks (interactive prompt + answer-file `[telemetry] enabled=false`), explains the aggregate payload and turn-off (`oxidation-telemetry opt-out`). Yes records consent only: no default endpoint, nothing sent until `oxidation-telemetry opt-in --endpoint ...`. No feedback form is shipped or planned as a substitute. See [telemetry.md](telemetry.md). |
 | 15 | Logo / brand | **Final: hexagon ring, one turquoise segment** | The mark is final: a flat two-tone ring of rust hexagons with exactly one turquoise segment and an empty centre, no gradients. Source of truth is [`brand/BRAND.md`](../brand/BRAND.md). |
 | 16 | Public release | **Wait until ready** | No public release announcement until the system actually boots, installs, updates, and rolls back under test. Staging/pre-alpha labelling stays honest until then. |
 | 17 | Audience | **Enterprise is the ideal; homelab, VPS, and students are the real first users** | Design standards aim at enterprise use (SELinux enforcing, signed images, staged updates, LTS), but the users who will actually run the early releases are homelabs, VPS operators, and students, so install size, docs, and defaults must work for them first. |
@@ -38,7 +38,7 @@ approved earlier and stands.
 ## How to use this file
 
 - New work should cite the decision it implements (for example "per
-  decisions #10, auto-update is on by default with an opt-out").
+  decisions #10, staging is automatic and reboot is user-chosen").
 - Changing a decision means editing this file in the same change that
   changes the behaviour, with the date and the reason. Silent drift between
   this file and the image is a bug.

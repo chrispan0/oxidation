@@ -1,29 +1,28 @@
 # Automatic updates
 
-On by default (Azure beta direction, decisions #10). Two timers,
-both enabled by the shipped preset and gated by
-`/etc/oxidation/update.conf` (shipped `auto_update=true` and
-`auto_reboot=true`):
+Background staging on by default, reboot is the user's choice
+(Chris, 2026-12-23, decisions #10). One timer enabled by the shipped
+preset, gated by `/etc/oxidation/update.conf` (shipped
+`auto_update=true`, `auto_reboot=false`):
 
 | Timer | When | Does |
 |---|---|---|
 | `oxidation-update-stage.timer` | daily 00:30 local + up to 30 min jitter, `Persistent=true` | `oxpkg auto-update --apply`: stage the next deployment (`bootc upgrade` via the health-checked `oxpkg update` path) |
-| `oxidation-reboot-window.timer` | every 15 min | `oxpkg reboot-window --apply`: reboot into a staged deployment only inside the configured window (default 02:00-04:00 local) |
+| `oxidation-reboot-window.timer` | every 15 min, **opt-in only** (shipped disabled) | `oxpkg reboot-window --apply`: reboot into a staged deployment only inside the configured window (default 02:00-04:00 local) |
 
-Staging never reboots; the reboot window never stages. A staged
-deployment also boots on any manual reboot, whenever that happens.
+Staging never reboots. A staged deployment boots on your next manual
+reboot, whenever you choose it. No forced auto reboot.
 
-## Opt out
+## Opt out of staging / opt in to auto-reboot
 
-Either half independently, in `/etc/oxidation/update.conf`:
+In `/etc/oxidation/update.conf`:
 
 - `auto_update=false`: never stage automatically. Update manually
-  with `sudo oxpkg update --apply`.
-- `auto_reboot=false`: stage automatically, reboot manually
-  (`sudo systemctl reboot`).
-
-Full opt-out: set both false, or
-`sudo systemctl disable --now oxidation-update-stage.timer oxidation-reboot-window.timer`.
+  with `sudo oxpkg update --apply`. Or
+  `sudo systemctl disable --now oxidation-update-stage.timer`.
+- Windowed auto-reboot is opt-in: set `auto_reboot=true` **and**
+  `sudo systemctl enable --now oxidation-reboot-window.timer`.
+  Shipped default is `auto_reboot=false` with the timer disabled.
 Deleting or emptying the config file also fails closed: the code
 defaults are both false, so only the shipped file's explicit `true`
 values enable anything. An invalid file (unknown/duplicate key, bad
@@ -82,7 +81,7 @@ path is unproven; an unsigned local KVM lab passed on older commits.
 | Key | Shipped | Code default (missing file) | Meaning |
 |---|---|---|---|
 | `auto_update` | `true` | `false` | stage automatically |
-| `auto_reboot` | `true` | `false` | reboot into staged deployment in window |
+| `auto_reboot` | `false` | `false` | opt-in: reboot into staged deployment in window (also enable the timer) |
 | `window_start` / `window_end` | commented | `02:00` / `04:00` | local-time reboot window; may wrap midnight |
 | `window_days` | commented | every day | weekdays the window starts on |
 | `defer_until_file` | commented | none | file with a unix-seconds "do not reboot before" timestamp; empty/garbage defers (fail closed), absent means no deferral |

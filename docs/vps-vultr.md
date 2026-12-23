@@ -67,8 +67,8 @@ Do not rename a qcow2 to `.iso`; it will not boot.
 - The ISO route installs through Anaconda and your Kickstart, which erases
   the instance disk. `oxidation-installer` itself does not install
   ([installer.md](installer.md)).
-- Updates are automatic by default (staged daily, reboot in the
-  configured window; opt out in `/etc/oxidation/update.conf`):
+- Updates stage daily in the background; reboot is your choice
+  (opt out of staging in `/etc/oxidation/update.conf`):
   `bootc upgrade --check`, stage, reboot
   manually. Vultr snapshots/backups are the provider-level rollback;
   `bootc rollback` is the in-OS one. Neither has been exercised on Vultr.

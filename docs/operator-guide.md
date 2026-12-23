@@ -388,10 +388,9 @@ For a host that already follows the right image:
    staged. It checks again after staging and runs `bootc rollback` itself
    if that check fails. `sudo oxctl update --apply` is a thinner wrapper
    around `bootc upgrade` without those checks.
-4. Reboot when you are ready (`sudo systemctl reboot`), or let the
-   default auto-reboot window do it (02:00-04:00 local; opt out with
-   `auto_reboot=false`). The staged image takes effect only then.
-   Automatic staging is likewise on by default for registry-following
+4. Reboot when you are ready (`sudo systemctl reboot`): reboot is
+   your choice, never forced. The staged image takes effect only
+   then. Background staging is on by default for registry-following
    hosts; a local image origin stages nothing ([update.md](update.md)).
 5. Repeat the first-boot checks, and run `sudo bootc status`.
 

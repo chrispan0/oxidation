@@ -78,7 +78,7 @@ Why the other boxes stay open:
 - SELinux was Enforcing on the proof boots, but no AVC comparison
   against the base is recorded.
 
-### 2. GUI installer ISO
+### 2. GUI installer ISO (held to next beta, Chris 2026-12-23; not an Azure gate)
 
 - [ ] Installer ISO boots into the graphical installer without a
       hand-set kernel flag.

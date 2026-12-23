@@ -136,13 +136,13 @@ advance:
 
 ## Updates, Secure Boot, shells, and sudo
 
-- Auto-update (decisions #10, Azure direction): on by default. Stage
-  daily in the background, reboot only in the configured window
-  (default 02:00-04:00 local); operators opt out per half in
-  `/etc/oxidation/update.conf` or by disabling the timers. Missing
-  config fails closed, a local image origin stages nothing, and
-  health-check rollback is pre/post-stage only (no post-boot
-  watchdog yet). Manual `oxpkg update` keeps the same checks.
+- Auto-update (decisions #10): stage daily in the background by
+  default; reboot is the user's choice, never forced (windowed
+  auto-reboot is opt-in). Opt out of staging in
+  `/etc/oxidation/update.conf`. Missing config fails closed, a local
+  image origin stages nothing, and health-check rollback is
+  pre/post-stage only (no post-boot watchdog yet). Manual
+  `oxpkg update` keeps the same checks.
 - Secure Boot (decisions #9): shim path first so stock firmware boots
   Oxidation; own signing keys, UKI, and TPM attestation are beta work,
   gated on key-custody and revocation procedures being written down.
@@ -163,11 +163,12 @@ advance:
   (Azure, then B..., C...), one per beta/stable series.
 - Public beta download link after Chris has played with the ISO
   himself; no announcement before that.
-- Nice GUI installer is the priority front end (TUI/answer file keep
-  parity). Server only; no desktop edition.
-- Auto updates on by default (staged daily, reboot in the configured
-  window, pre/post-stage health checks with compensating rollback;
-  no post-boot watchdog yet); operators can opt out per half in
+- GUI installer held to the next beta (Chris, 2026-12-23); not an
+  Azure gate. TUI/answer file/interactive paths ship for Azure.
+  Server only; no desktop edition.
+- Background staging on by default (daily, pre/post-stage health
+  checks with compensating rollback; no post-boot watchdog yet);
+  reboot is the user's choice, never forced. Opt out of staging in
   `/etc/oxidation/update.conf`. Local-ISO installs stage nothing
   until switched to a registry reference.
 - EOL support window: 2 years per stable minor stream, security
@@ -177,5 +178,7 @@ advance:
   then ARM64.
 - Beta win condition: nothing breaks and 10 different users on
   diverse systems experience no errors.
-- Telemetry: opt-in, schema v2 crash/boot failure enum, private
-  Tailscale-only dashboard (see telemetry.md).
+- Telemetry: asked during install, default no, with payload and
+  turn-off explained; consent only until an endpoint is configured.
+  Schema v2 crash/boot failure enum, private Tailscale-only
+  dashboard (see telemetry.md). No feedback form.

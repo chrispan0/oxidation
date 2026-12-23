@@ -7,14 +7,20 @@ what class of hardware people run - so releases can be prioritized. It is
 or by any timer.** Nothing is collected, queued, or sent until an operator
 explicitly opts in with an endpoint they chose. This crate
 (`crates/oxidation-telemetry`) provides the manual client and example receiver.
-There is no timer, image, installer, or first-boot integration.
+The installer asks during install (default no, payload and turn-off
+explained; answer-file `[telemetry] enabled=false`): yes records
+consent only and still sends nothing until an endpoint is configured
+with `opt-in --endpoint`. There is no timer or first-boot integration,
+and no feedback form.
 
 ## Principles
 
 1. **Disabled by default, forever.** Fresh installs and upgrades ship with
-   no config file, which means disabled. Enabling requires the explicit
-   `opt-in` command (or a future installer/first-boot checkbox that is
-   unchecked by default and shows the exact payload first).
+   no config file, which means disabled. The installer asks during
+   install (default no) and explains what would be sent and how to
+   turn it off (`oxidation-telemetry` `opt-out`); answering yes records
+   consent in the answer file only. Enabling still requires the
+   explicit `opt-in` command with an endpoint.
 2. **No default endpoint.** Opt-in requires `--endpoint`. Homelab and
    enterprise operators point it at their own receiver; there is no
    phone-home destination baked in.

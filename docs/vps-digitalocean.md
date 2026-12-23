@@ -72,8 +72,8 @@ images (password auth disabled, no panel root-password reset).
 - If first boot has no key and no user data applied, check which
   datasource cloud-init selected before debugging anything else; use the
   Droplet console/rescue or rebuild rather than weakening sshd.
-- Updates are automatic by default (staged daily, reboot in the
-  configured window; opt out in `/etc/oxidation/update.conf`):
+- Updates stage daily in the background; reboot is your choice
+  (opt out of staging in `/etc/oxidation/update.conf`):
   `bootc upgrade --check`, stage, reboot
   manually in your window. DigitalOcean snapshots/backups are the
   provider-level rollback; `bootc rollback` is the in-OS one. Neither has

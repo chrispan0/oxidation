@@ -46,8 +46,8 @@ tracked in [../release-gates.md](../release-gates.md).
       status.
 - [ ] Chris has a free half day to answer comments. Do not post and go
       to class.
-- [ ] One feedback question ready for each audience, so replies turn
-      into a roadmap.
+- [ ] No feedback form (Chris, 2026-12-23); replies in the launch
+      thread / pinned issue only.
 - [ ] A pinned issue or discussion for "what would make you try this" so
       answers do not scatter.
 

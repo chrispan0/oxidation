@@ -81,11 +81,11 @@ unless marked "today".
   `cockpit.socket`, cloud-init (all stages), `qemu-guest-agent`, the
   rootful `podman.socket` (root-owned, socket-activated; Cockpit's
   Podman page uses it. Disable it if you do not run root containers),
-  and the auto-update timers (`oxidation-update-stage.timer`,
-  `oxidation-reboot-window.timer`; gated by
-  `/etc/oxidation/update.conf`, shipped enabled, opt-out there).
-  Justification: Azure direction is auto-updates on by default so
-  security fixes land without operator action; the staging service
+  and the background staging timer (`oxidation-update-stage.timer`;
+  gated by `/etc/oxidation/update.conf`, opt-out there). The
+  reboot-window timer ships disabled: reboot is the user's choice.
+  Justification: staging on by default so security fixes are ready
+  to apply; the staging service
   runs as root because `bootc upgrade` must, and is gated by the
   root-owned config, local-origin no-op, and health checks in
   [update.md](update.md).
@@ -105,8 +105,8 @@ unless marked "today".
   policy), so a host only stages updates signed by the Oxidation key.
 - SBOM per image (Syft, SPDX) and SLSA-style provenance from CI, attached
   to the signed digest, not to a mutable tag.
-- Automatic updates are on by default (staging + reboot-window
-  timers, shipped `auto_update=true`/`auto_reboot=true`), but two
+- Background staging is on by default (staging timer, shipped
+  `auto_update=true`/`auto_reboot=false`, reboot user-chosen), but two
   gaps remain release blockers: there is no post-boot watchdog, so a
   deployment that stages cleanly and breaks after boot is not rolled
   back automatically (health checks are pre/post-stage only), and

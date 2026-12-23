@@ -71,8 +71,8 @@ community tutorial: <https://community.hetzner.com/tutorials/deploy-img-to-cloud
   suspect, not the network.
 - **Architecture:** an x86_64 image needs an x86 server type; do not try to
   `dd` it onto an Arm (CAX) server.
-- Updates are automatic by default (staged daily, reboot in the
-  configured window; opt out in `/etc/oxidation/update.conf`):
+- Updates stage daily in the background; reboot is your choice
+  (opt out of staging in `/etc/oxidation/update.conf`):
   `bootc upgrade --check`, stage, reboot
   manually. Hetzner snapshots are your provider-level rollback; `bootc
   rollback` is the in-OS one. Neither has been exercised on Hetzner yet.

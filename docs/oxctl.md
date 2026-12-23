@@ -33,7 +33,7 @@ oxctl user [--json]        human users from /etc/passwd
 without `bootc`, prints the exact command it runs (`bootc upgrade` /
 `bootc rollback`), and reminds that a reboot applies the staged
 deployment. `oxctl` itself never reboots silently; automatic staging
-and windowed auto-reboot are the `oxpkg auto-update` /
+and opt-in windowed auto-reboot are the `oxpkg auto-update` /
 `oxpkg reboot-window` timers, on by default with an opt-out
 ([update.md](update.md)).
 
@@ -262,7 +262,7 @@ Preview is the default; `--apply` requires root. Opt out with
 `auto_update=false` or by disabling the timer. Full policy, including
 the no-post-boot-watchdog gap: [update.md](update.md).
 
-### Staged-reboot window (auto-reboot on by default)
+### Staged-reboot window (opt-in; reboot is user-chosen by default)
 
 A staged deployment boots on the next reboot, whenever that happens.
 `oxpkg reboot-window` evaluates whether *now* is an acceptable moment
@@ -271,14 +271,14 @@ Preview is the default; it prints one decision: `disabled`, `defer`
 (with the reason and when the window next opens), `no staged
 deployment`, `unhealthy`, or `would reboot now`.
 
-**Auto-reboot is on by default:** the shipped config sets
-`auto_reboot=true` and the preset enables
-`oxidation-reboot-window.timer` (runs `oxpkg reboot-window --apply`
-as root every 15 minutes). Opt out with `auto_reboot=false` or by
-disabling the timer; a missing, empty, or invalid config fails
-closed (code default false). Even when enabled, a reboot happens
-only when all of these hold, and every probe failure defers instead
-of rebooting:
+**Auto-reboot is opt-in:** shipped `auto_reboot=false` and the preset
+disables `oxidation-reboot-window.timer`, so a staged deployment
+applies on your next manual reboot, never forced. To opt in, set
+`auto_reboot=true` in `/etc/oxidation/update.conf` and enable the
+timer (runs `oxpkg reboot-window --apply` as root every 15 minutes).
+A missing, empty, or invalid config fails closed. Even when opted
+in, a reboot happens only when all of these hold, and every probe
+failure defers instead of rebooting:
 
 - a deployment is actually staged (`bootc status`),
 - local time is inside the window (`window_start`/`window_end`,
