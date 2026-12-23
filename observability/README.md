@@ -33,7 +33,7 @@ oxidation_disk_root_used_percent 35
 oxidation_failed_units 0
 oxidation_selinux_enforcing 1
 oxidation_staged_reboot_decision{state="disabled"} 1
-oxidation_agent_build_info{version="0.1.0"} 1
+oxidation_agent_build_info{version="1.0.0"} 1
 ```
 
 | Metric | Meaning |

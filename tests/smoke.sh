@@ -5,7 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 bin_dir="${1:-target/debug}"
 
-for b in oxctl oxpkg oxidation-agent oxidation-init oxidation-installer oxidation-backup oxidation-fw; do
+versioned=(oxidation-agent oxidation-fw oxidation-log oxidation-update)
+for b in oxctl oxpkg oxidation-init oxidation-installer oxidation-backup "${versioned[@]}"; do
   [ -x "$bin_dir/$b" ] || {
     echo "missing $bin_dir/$b - run: cargo build --workspace" >&2
     exit 1
@@ -33,6 +34,25 @@ check() { # check <name> <expected-substring> <cmd...>
 check_json() {
   "$bin_dir/oxctl" "$1" --json | python3 -B -m json.tool >/dev/null
 }
+
+# Only the registry tag carries the leading v. Check the built tools against
+# the image label without requiring a local Podman build.
+version=$(awk -F'"' '/^[[:space:]]*org\.opencontainers\.image\.version=/ {print $2}' Containerfile)
+if [[ -z "$version" || $(<rootfs/etc/issue) != "Oxidation OS $version" ]]; then
+  echo "FAIL OCI version '$version' missing or inconsistent with /etc/issue" >&2
+  exit 1
+fi
+check "os-release VERSION" "VERSION=\"$version\"" grep -F 's/^VERSION=' Containerfile
+check "os-release PRETTY_NAME" "PRETTY_NAME=\"Oxidation OS $version\"" grep -F 's/^PRETTY_NAME=' Containerfile
+check "installer image tag" "ref = \"ghcr.io/chrispan0/oxidation:v$version\"" "$bin_dir/oxidation-installer" --print-example
+for b in "${versioned[@]}"; do
+  actual=$("$bin_dir/$b" --version)
+  if [[ "$actual" != "$b $version" ]]; then
+    echo "FAIL expected '$b $version', got '$actual'" >&2
+    exit 1
+  fi
+done
+echo "ok   image and tool versions ($version)"
 
 check "oxctl usage"        "oxctl <status"          "$bin_dir/oxctl"
 check "oxctl status"       "host="                  "$bin_dir/oxctl" status

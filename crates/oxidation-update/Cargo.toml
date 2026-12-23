@@ -1,6 +1,6 @@
 [package]
 name="oxidation-update"
-version="0.1.0"
+version.workspace=true
 edition.workspace=true
 license.workspace=true
 description="Staged-reboot window policy shared by oxidation-agent and oxpkg (std-only)"
