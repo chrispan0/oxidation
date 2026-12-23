@@ -167,7 +167,7 @@ footer a{text-decoration:none}
   <div class="sub">
     <div>
       <p class="lede">Carry it on a Ventoy stick. Install it on whatever box is in front of you — a retired desktop, a rack server, a VM, a five-dollar VPS. Then <b>leave it alone.</b> It updates itself atomically, and if an update ever breaks, it rolls back. That is the entire idea.</p>
-      <span class="stamp">Beta — maintainer play-test first</span>
+      <span class="stamp">Beta — public download</span>
     </div>
     <div class="spec" aria-label="Specification">
       <div><span>Family</span><span>RHEL-compatible Linux</span></div>
@@ -266,18 +266,18 @@ bootc: update staged — reboot when <span class="r">you</span> choose
 
 <section id="download">
   <div class="sec-head"><span class="n">§5</span><h2>Take a copy</h2></div>
-  <p class="intro">Azure is built and install-tested. The public ISO link opens after the maintainer play-test — the signed container image is already public. Test in a VM first; that's what VMs are for.</p>
+  <p class="intro">Azure is built, install-tested and public. Download the ISO below or pull the signed container image. Test in a VM first; that's what VMs are for.</p>
   <div class="ticket">
     <div>
       <p class="lbl" style="color:var(--rust)">Admit one server — beta ISO, x86_64</p>
       <p class="file">oxidation-1.0.0-x86_64.iso</p>
-      <p class="sha">2.0 GiB · SHA-256 published beside the ISO on the release page · Ventoy-ready · UEFI install</p>
-      <a class="biglink" href="https://github.com/chrispan0/oxidation/releases">Releases on GitHub ↗</a>
+      <p class="sha">2.0 GiB · SHA-256 77d967da388974f5f84e602b126595071ee108ab75d47e3eb501eced6a96761b · Ventoy-ready · UEFI install</p>
+      <a class="biglink" href="https://github.com/chrispan0/oxidation/releases/download/v1.0.0/oxidation-1.0.0-x86_64.iso">Download the ISO ↓</a> <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.0.0">Release notes ↗</a>
     </div>
     <div class="side">
       <p class="lbl">Or pull the image</p>
       <p class="mono" style="font-size:13.5px;word-break:break-all">ghcr.io/chrispan0/oxidation:latest<br>docker.io/cpan0/oxidation:latest</p>
-      <p style="margin:0">Tags <span class="mono">latest</span>, <span class="mono">main</span> and per-commit. Signed, with SBOM and provenance.</p>
+      <p style="margin:0">Tags <span class="mono">latest</span>, <span class="mono">v1.0.0</span>, <span class="mono">main</span> and per-commit. Signed, with SBOM and provenance.</p>
       <p class="lbl" style="margin-top:20px">Requirements</p>
       <p style="margin:0">x86_64, UEFI preferred. VM minimum 4 GiB RAM, 2 vCPU, 20 GiB disk; 8 / 4 / 40 is comfortable. ARM64 comes after the bare-metal beta goals.</p>
     </div>
@@ -319,7 +319,7 @@ bootc: update staged — reboot when <span class="r">you</span> choose
   <details><summary>Is this a desktop Linux?</summary><p>No. Never. Oxidation is server enterprise only — VMs, bare metal, cloud VPS. The only GUI anywhere near it is the installer.</p></details>
   <details><summary>What package manager does it use?</summary><p>DNF with RPM packages, plus bootc for atomic system-image updates and rollback. There is no second package manager; containers cover compatibility.</p></details>
   <details><summary>Is the kernel written in Rust?</summary><p>No. The kernel, glibc, systemd and OpenSSH are upstream C. Oxidation's own layer is Rust with zero unsafe, and the replacement paths are documented in the repo.</p></details>
-  <details><summary>When can I download the ISO?</summary><p>It's built and install-tested and sits in a draft release during maintainer play-testing. The public beta link opens after that. The signed container image is public now.</p></details>
+  <details><summary>When can I download the ISO?</summary><p>Now. The 1.0 Azure beta ISO and the signed container image are public in the <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.0.0">v1.0.0 release</a>.</p></details>
   <details><summary>Does it phone home?</summary><p>Only if you opt in during install. The default is no, and the installer explains where to turn it off. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Telemetry policy ↗</a></p></details>
   <details><summary>What about Secure Boot?</summary><p>Production signing key generated, public certificate in the repo, signed-UKI boot proven in QEMU with MOK trust; unsigned images are rejected. Interactive MokManager and physical hardware are the remaining beta gaps, stated plainly. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">Evidence ↗</a></p></details>
 </section>
