@@ -869,6 +869,14 @@ name = "oxidation-log"
 version = "1.0.0"
 
 [[package]]
+name = "oxidation-net"
+version = "0.1.0"
+
+[[package]]
+name = "oxidation-ntp"
+version = "0.1.0"
+
+[[package]]
 name = "oxidation-ssh"
 version = "0.1.0"
 dependencies = [
