@@ -76,7 +76,14 @@ if command -v xorriso >/dev/null && command -v mksquashfs >/dev/null && command 
   printf '\177ELF fixture binary\n' > "$scratch/inject/installer"
   # grep >/dev/null rather than -q in pipelines: under pipefail, grep -q
   # exiting early can SIGPIPE its producer and fail the pipeline (SC2337).
-  if scripts/inject-live-gui-install-img.sh "$scratch/inject/install.img" \
+  # Regression: run the inject under en_US collation when available; its
+  # sort order (usr/libexec before usr/lib/systemd) once made the inject
+  # script reject its own two intended paths. CI's C.UTF-8 hid it.
+  inject_lc=C
+  if locale -a 2>/dev/null | grep -iE '^en_US\.utf-?8$' >/dev/null; then
+    inject_lc=en_US.UTF-8
+  fi
+  if env LC_ALL="$inject_lc" scripts/inject-live-gui-install-img.sh "$scratch/inject/install.img" \
        "$scratch/inject/out.img" "$scratch/inject/unit.service" \
        "$scratch/inject/installer" >/dev/null 2>&1 &&
      unsquashfs -ll "$scratch/inject/out.img" 2>/dev/null |

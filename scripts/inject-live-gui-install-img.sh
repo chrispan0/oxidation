@@ -123,13 +123,17 @@ fi
 
 # Verify: exactly the two GUI paths added, nothing else changed in the
 # listing, inode count +2, root ownership and modes as injected.
+# LC_ALL=C on comm and sort alike: both collate by locale, and the
+# expected list below is in byte order. Under en_US collation sort
+# puts usr/libexec before usr/lib/systemd (punctuation ignored),
+# which would reject the exact two intended paths.
 listing_after=$("$unsquashfs_bin" -l "$tmp_out" 2>/dev/null) ||
   die "cannot list injected install.img"
-added=$(comm -13 <(sort <<<"$listing_before") <(sort <<<"$listing_after"))
-removed=$(comm -23 <(sort <<<"$listing_before") <(sort <<<"$listing_after"))
+added=$(LC_ALL=C comm -13 <(LC_ALL=C sort <<<"$listing_before") <(LC_ALL=C sort <<<"$listing_after"))
+removed=$(LC_ALL=C comm -23 <(LC_ALL=C sort <<<"$listing_before") <(LC_ALL=C sort <<<"$listing_after"))
 [[ -z "$removed" ]] || die "injection dropped paths from install.img: $removed"
 expected_added=$(printf 'squashfs-root/usr/lib/systemd/system/oxidation-installer-gui.service\nsquashfs-root/usr/libexec/oxidation-installer')
-[[ "$(sort <<<"$added")" == "$expected_added" ]] ||
+[[ "$(LC_ALL=C sort <<<"$added")" == "$expected_added" ]] ||
   die "injection added unexpected paths: ${added:-none}"
 inodes_after=$("$unsquashfs_bin" -stat "$tmp_out" 2>/dev/null |
   awk '/^Number of inodes / {print $4}')
