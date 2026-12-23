@@ -97,6 +97,10 @@ jobs:
           toolchain: stable
           components: rustfmt
       - name: Fragment, Kbuild, and rustfmt checks
+        env:
+          # This job installs rustfmt explicitly; fail loudly if it is
+          # not usable instead of silently skipping the format check.
+          OXIDATION_REQUIRE_RUSTFMT: "1"
         run: scripts/kernel-rust-check.sh
       - name: Config fragment audit
         run: scripts/kernel-config-audit.sh --fragment
@@ -222,12 +226,16 @@ jobs:
           fi
           echo "$llvm_bin" >> "$GITHUB_PATH"
 
-      - name: Install pinned rustc + rust-src via rustup
+      - name: Install pinned rustc + rust-src + rustfmt via rustup
         env:
           RUSTC_VERSION: ${{ steps.pin.outputs.rustc }}
         run: |
           rustup toolchain install "$RUSTC_VERSION" --profile minimal
-          rustup component add rust-src --toolchain "$RUSTC_VERSION"
+          # rustfmt too: kernel-rust-check.sh format-checks the module
+          # before building it, and the minimal profile omits the
+          # component while the rustup proxy stays on PATH (runs
+          # 51217576772 / 51221497994 died on exactly that).
+          rustup component add rust-src rustfmt --toolchain "$RUSTC_VERSION"
           rustup default "$RUSTC_VERSION"
           rustc --version
 

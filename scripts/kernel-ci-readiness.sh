@@ -159,6 +159,8 @@ has "$pin" '^OXIDATION_KERNEL_BINDGEN_VERSION=[0-9]+\.[0-9]+\.[0-9]+$' "bindgen 
 has "$pin" '^OXIDATION_KERNEL_TARBALL_BASE=https://' "tarball base is https"
 has "$workflow" 'cargo install --locked --version' "bindgen-cli installed --locked at pinned version"
 has "$workflow" 'rustup toolchain install' "pinned rustc installed via rustup"
+has "$workflow" 'component add rust-src rustfmt' "prototype toolchain includes rustfmt (minimal profile omits it; module check needs it)"
+has "$workflow" 'OXIDATION_REQUIRE_RUSTFMT' "syntax gate hard-fails without usable rustfmt"
 hasnt "$workflow" 'cosign|sbsign|pesign|mokutil' "no signing tooling in kernel workflow"
 
 has "$workflow" 'set -o pipefail' "pipefail set so config audit | tee cannot mask audit failure"
