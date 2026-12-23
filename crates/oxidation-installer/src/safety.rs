@@ -720,7 +720,7 @@ mod tests {
             backup_verified: true,
             backup_location: Some("/mnt/backup/vda-2026-12-21.img".into()),
             rollback_plan: Some("boot rescue USB and restore the disk image".into()),
-            image: "ghcr.io/chrispan0/oxidation:0.1.0".into(),
+            image: "registry.example/oxidation:test".into(),
             ssh_authorized_keys: vec!["ssh-ed25519 AAAA admin@example".into()],
             ..Default::default()
         }

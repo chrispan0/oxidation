@@ -55,7 +55,7 @@ FROM ${BASE_IMAGE}
 LABEL org.opencontainers.image.title="Oxidation OS" \
       org.opencontainers.image.description="Rust-first server Linux, RHEL-compatible, atomic, SELinux enforcing" \
       org.opencontainers.image.source="https://github.com/chrispan0/oxidation" \
-      org.opencontainers.image.version="0.1.0-dev" \
+      org.opencontainers.image.version="1.0.0" \
       containers.bootc=1
 
 # Server packages, rootfs overlay, Plymouth splash and SELinux module in
@@ -113,8 +113,8 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
 # naming the upstream base are deleted, not rewritten.
 RUN sed -i \
       -e 's/^NAME=.*/NAME="Oxidation OS"/' \
-      -e 's/^VERSION=.*/VERSION="0.1"/' \
-      -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 0.1"/' \
+      -e 's/^VERSION=.*/VERSION="1.0.0"/' \
+      -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 1.0.0"/' \
       -e 's/^ID=.*/ID="oxidation"/' \
       -e 's/^ID_LIKE=.*/ID_LIKE="rhel centos fedora"/' \
       -e 's|^HOME_URL=.*|HOME_URL="https://github.com/chrispan0/oxidation"|' \

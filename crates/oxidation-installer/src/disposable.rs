@@ -1570,7 +1570,7 @@ mod tests {
 
         // Tag-pinned image and loop device name both refuse.
         let mut tagged = a.clone();
-        tagged.image = "ghcr.io/chrispan0/oxidation:0.1.0".into();
+        tagged.image = "registry.example/oxidation:test".into();
         assert!(!evaluate(&tagged, &sys, NOW).ready());
         let mut loop_device = a;
         loop_device.disk = "/dev/loop0".into();
