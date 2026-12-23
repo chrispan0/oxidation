@@ -76,7 +76,10 @@ The intended path is `bootc upgrade` within a tag, or `bootc switch` to
 the supported tag, then reboot. `bootc rollback` queues the previous
 deployment for the next reboot.
 
-**None of this has been tested on a booted Oxidation host.** Rollback is
+**The signed release path for this has not been tested.** An unsigned
+local KVM lab proved upgrade and rollback on older commits
+([scope](release-gates.md#local-upgrade-and-rollback-proof)); that does
+not prove an EOL-stream switch from a published image. Rollback is
 limited to the previous deployment, does not undo changes to `/var`, and
 may not undo changes an application made to its own data. Rolling back
 to an EOL image returns the host to an unsupported state. Upgrades across
