@@ -6,10 +6,12 @@ body:
   - type: markdown
     attributes:
       value: |
-        Oxidation is pre-alpha: no signed release exists yet, and the
-        bootc-image-builder qcow2 and ISO are not boot-tested (only local
-        rootless proof artifacts have booted, in QEMU). Upgrade and rollback
-        are unproven. Reports with exact commands and output are the most
+        Oxidation is pre-alpha. No signed release exists yet. Earlier CI runs
+        tested bootc-image-builder artifacts in QEMU: the ISO installed unattended
+        and the installed disk booted (run 51201791866, `c217443`), and the
+        qcow2 booted (run 51230267833, `4250336`). Both tests must be rerun
+        on the release commit. Upgrade and rollback remain unproven.
+        Reports with exact commands and output are the most
         useful. Security issues go through SECURITY.md instead.
   - type: textarea
     id: what-happened

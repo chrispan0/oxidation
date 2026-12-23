@@ -1,12 +1,11 @@
 # Oxidation kernel track: Rust module prototype
 
-Status: **research + skeleton + CI prototype. No Rust kernel module has
-been built or loaded yet, and none can be against the stock AlmaLinux 10
-kernel.** Oxidation currently ships AlmaLinux's kernel unchanged. The
-direction is a custom kernel eventually; this track is the pipeline
-scaffolding for it (pin, fragment, config audit, artifact naming,
-manual CI prototype), not a shipped kernel. Pipeline policy, update
-cadence, and signing blockers: `docs/kernel.md`.
+Status: **CI prototype.** CI built `oxidation-hello` against upstream
+6.12, not the stock AlmaLinux 10 kernel. The module is unsigned, has
+never been loaded, and is not shipped. Oxidation still ships AlmaLinux's
+kernel unchanged. This track provides the scaffolding for a future custom
+kernel (pin, fragment, config audit, artifact naming, manual CI prototype).
+Pipeline policy, update cadence, and signing blockers: `docs/kernel.md`.
 
 ## Verified blocker: stock AlmaLinux 10 kernel has no Rust support
 
@@ -125,9 +124,12 @@ dependencies. Known traps:
   With `full_build=true` it requires 24 GiB free on the workspace
   filesystem, builds the whole kernel to produce the `kernel` crate
   artifacts the module links against, and then requires the module build to
-  pass. The prototype job ran 2026-12-21 (run 50848101882,
-  prototype only); full_build has not run yet, treat its first run as
-  the experiment, not as a gate.
+  pass. Run 50848101882 on 2026-12-21 was prototype only.
+
+The first full build (run 51229997537 on `35a0386`, 2026-12-23 UTC)
+passed the config audit and built upstream 6.12 and `oxidation-hello`
+within the 120-minute limit. The artifacts were unsigned. CI did not
+boot the kernel or load the module.
 
 Note the prototype uses upstream 6.12 + `defconfig`, not the EL10
 kernel source + Alma config. It proves the toolchain and module shape;
@@ -135,9 +137,8 @@ it does not prove an EL10 rebuild, module signing, or bootability.
 
 ## Local check
 
-Static CI readiness is **READY** with 84 pass, 0 warn, 0 fail.
-`scripts/kernel-ci-readiness.sh --strict` exits 0. The full-build dispatch,
-module output and load, signing, and Secure Boot enrollment remain pending.
+`scripts/kernel-ci-readiness.sh --strict` checks static readiness only.
+Boot testing, module loading, signing, and Secure Boot enrollment remain pending.
 
 ```sh
 scripts/kernel-rust-check.sh            # syntax/fragment gate
