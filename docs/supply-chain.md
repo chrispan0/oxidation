@@ -268,12 +268,19 @@ the workflow cannot do.
 ## Verifying a published image
 
 Always verify by digest, not by mutable tag. Get the digest from the
-workflow summary, or:
+workflow summary, or pull the tag first and then inspect it — inspecting
+without pulling reports whatever stale copy is cached locally, not the
+currently published image:
 
 ```sh
+podman pull ghcr.io/chrispan0/oxidation:latest
 podman image inspect ghcr.io/chrispan0/oxidation:latest \
   --format '{{ .Digest }}'
 ```
+
+The printed digest already includes its `sha256:` prefix; use it whole
+after the `@` in the commands below (`@<digest>`, not
+`@sha256:<digest>`).
 
 Signature (identity is this repo's publish workflow; tighten the
 regexp to `@refs/tags/v.*` for releases):
@@ -282,7 +289,7 @@ regexp to `@refs/tags/v.*` for releases):
 cosign verify \
   --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/chrispan0/oxidation@sha256:<digest>
+  ghcr.io/chrispan0/oxidation@<digest>
 ```
 
 SBOM attestation (SPDX JSON predicate):
@@ -291,13 +298,13 @@ SBOM attestation (SPDX JSON predicate):
 cosign verify-attestation --type spdxjson \
   --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/chrispan0/oxidation@sha256:<digest>
+  ghcr.io/chrispan0/oxidation@<digest>
 ```
 
 Build provenance (GitHub artifact attestation):
 
 ```sh
-gh attestation verify oci://ghcr.io/chrispan0/oxidation@sha256:<digest> \
+gh attestation verify oci://ghcr.io/chrispan0/oxidation@<digest> \
   --repo chrispan0/oxidation
 ```
 
@@ -309,12 +316,12 @@ and the same workflow identity, against its own repository (replace
 cosign verify \
   --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  docker.io/<namespace>/oxidation@sha256:<digest>
+  docker.io/<namespace>/oxidation@<digest>
 cosign verify-attestation --type spdxjson \
   --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  docker.io/<namespace>/oxidation@sha256:<digest>
-gh attestation verify oci://docker.io/<namespace>/oxidation@sha256:<digest> \
+  docker.io/<namespace>/oxidation@<digest>
+gh attestation verify oci://docker.io/<namespace>/oxidation@<digest> \
   --repo chrispan0/oxidation
 ```
 
@@ -345,8 +352,13 @@ what is not in the build, see [reproducibility.md](reproducibility.md).
   only the immutable `sha-<short>` tag; mutable tags have not moved.
   Do not announce or deploy it. Fix the cause and re-run
   the workflow (dispatch with `dry_run=false` from the same ref, or
-  re-push the tag); signing is by digest, so re-running signs the same
-  content. Consumers verifying signatures are protected either way.
+  re-push the tag). A re-run rebuilds the image, and builds are
+  not bit-for-bit reproducible ([reproducibility.md](reproducibility.md)),
+  so the re-run may push and sign a different digest than the failed
+  run: record the digest the re-run actually produces, verify that
+  digest, and announce only it — never assume the original digest is
+  the one that got signed. Consumers verifying signatures are
+  protected either way.
 - **SBOM generation fails:** the run stops before any push. The image
   is never published without an SBOM.
 - **Verify step fails after signing:** treat the release as not
@@ -357,9 +369,11 @@ what is not in the build, see [reproducibility.md](reproducibility.md).
   around it by publishing GHCR-only.
 - **Mirror push or signing fails after the GHCR sha tag pushed:**
   mutable tags have not moved in either registry. Fix the cause
-  (token scope/expiry is the first suspect) and re-run; the same
-  content re-pushes to the same digest and is signed then. Do not
-  announce the GHCR copy as the release while the mirror is behind.
+  (token scope/expiry is the first suspect) and re-run. The re-run
+  rebuilds, so it may push and sign a new digest rather than the
+  original one; record and verify the re-run digest as the release
+  digest before announcing anything. Do not announce the GHCR copy
+  as the release while the mirror is behind.
 
 ## Host-side bootc policy
 
