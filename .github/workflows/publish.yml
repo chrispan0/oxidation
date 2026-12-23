@@ -436,15 +436,18 @@ jobs:
           cosign sign --yes "$IMAGE@$DIGEST"
           cosign sign --yes "$DOCKERHUB_IMAGE@$DIGEST"
 
+      # SBOM predicate is ~29 MB, over the Rekor entry size limit,
+      # so SBOM attestation skips transparency-log upload; the image
+      # signature itself is still logged. Verify matches below.
       - name: Cosign attest SBOM GHCR and Docker Hub (SPDX)
         if: steps.push.outputs.mode == 'fresh'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
         run: |
-          cosign attest --yes --type spdxjson \
+          cosign attest --yes --tlog-upload=false --type spdxjson \
             --predicate sbom.spdx.json "$IMAGE@$DIGEST"
-          cosign attest --yes --type spdxjson \
+          cosign attest --yes --tlog-upload=false --type spdxjson \
             --predicate sbom.spdx.json "$DOCKERHUB_IMAGE@$DIGEST"
 
       # subject-name is a literal because the env context is not
@@ -488,7 +491,7 @@ jobs:
               --certificate-identity "$identity" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               "$image@$DIGEST" > /dev/null
-            cosign verify-attestation --type spdxjson \
+            cosign verify-attestation --insecure-ignore-tlog=true --type spdxjson \
               --certificate-identity "$identity" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               "$image@$DIGEST" > /dev/null
