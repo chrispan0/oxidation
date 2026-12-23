@@ -148,9 +148,9 @@ uses the hash, for the `wheel` admin only. The supported crypt formats,
 [Password-backed sudo](installer.md#password-backed-sudo).
 
 An exposed hash lets anyone test password guesses offline.
-`--output` creates a new 0600 file
-in either mode, but that protection does not follow copies. Restrict the
-answer file, Kickstart, builder `config.toml` and ISO to the operator.
+`--output` creates a new 0600 file in either mode, but that protection
+does not follow copies. Restrict the answer file, Kickstart, builder
+`config.toml` and ISO to the operator.
 Keep them out of Git, logs and published artifacts. Remove unneeded copies.
 **Never pass a private Kickstart to `scripts/build-iso.sh --dry-run --kickstart`.**
 It prints the Kickstart contents, including the hash.

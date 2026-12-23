@@ -88,7 +88,9 @@ Validation rules worth knowing:
   complete `$y$`, `$6$`, `$5$`, `$2b$` or `$2y$` crypt values only. SHA
   rounds are canonical decimal 1000 through 999999999, bcrypt costs are
   two digits 04 through 31, and every other field uses the crypt alphabet.
-  Whitespace, quotes, escapes, `#`, `$` and other Kickstart syntax fail.
+  Whitespace, quotes, escapes, `#`, extra `$` separators and other
+  Kickstart syntax fail. Validation checks the shape, not whether the
+  password works. A hash alone validates but Kickstart needs an SSH key.
   Crypt-like values elsewhere and in CLI arguments are refused without echo.
 - SSH keys must start with a recognised key type
   (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-*`, `sk-ssh-ed25519@openssh.com`).
@@ -183,7 +185,8 @@ untouched and exits with code `2`.
 
 Use `q` or `quit` to abort. End of input also aborts. Both exit with code
 `1` and write no answer file. The wizard only performs a dry run.
-`--output` is available with `--tui` and `--interactive`.
+`--output` saves answers with `--tui` and `--interactive`, or the rendered
+file with `--kickstart --answer-file FILE`.
 
 Run `oxidation-installer --tui-frame [STEP]` to print a single frame using
 the built-in example. Omit `STEP` for Disk or supply `disk`, `network`,
@@ -201,7 +204,9 @@ SSH-key-only: it has no hash field, rejects a submitted hash without
 echoing it and never puts one in its plan or download. Enter one public key
 per line. Use **Validate on server (dry run)** to check the answers and
 unlock **Download answer file**. Review warns that the admin has no root
-access by default. The Install button stays disabled. See the
+access by default. The browser controls download permissions. Make a
+private copy before adding a hash offline. The Install button stays
+disabled. See the
 [live GUI prototype guide](installer-live.md) for boot activation and
 exporting answers to Kickstart.
 
@@ -210,9 +215,13 @@ exporting answers to Kickstart.
 Render a standalone Anaconda Kickstart from a validated answer file:
 
 ```sh
-cargo run -p oxidation-installer -- --print-example > /tmp/oxidation-answers.toml
+umask 077
+mkdir -p output
+work=$(mktemp -d "$PWD/output/installer.XXXXXXXX") || exit 1
+answers="$work/answers.toml"
+cargo run -p oxidation-installer -- --print-example > "$answers"
 # Edit the answer file with your real SSH public key, target disk, and image.
-cargo run -p oxidation-installer -- --kickstart --answer-file /tmp/oxidation-answers.toml --output /tmp/oxidation.ks
+cargo run -p oxidation-installer -- --kickstart --answer-file "$answers" --output "$work/locked.ks"
 ```
 
 Running `--kickstart` alone emits a labeled example with an unusable
@@ -235,21 +244,23 @@ locked content to a new 0600 file.
 
 ### Password-backed sudo
 
-Use this only for a host you will keep, after testing it in a VM. Generate
-the hash on a trusted machine. Prefer yescrypt. `mkpasswd` prompts without
-putting the password in argv or shell history:
+Use a strong, unique password per host. On a trusted machine, start with
+the private answer file above, with no active `password_hash` entry.
+The installer allows reopening `[user]`. In Bash, `mkpasswd` prompts
+without putting the password in argv or shell history. Pipe the hash
+directly into the file rather than printing it on the terminal:
 
-```sh
-umask 077
-mkpasswd -m yescrypt
+```bash
+set -o pipefail
+chmod 600 "$answers" && printf '\n[user]\n' >> "$answers" &&
+  mkpasswd -m yescrypt | sed 's/^/password_hash = "/; s/$/"/' >> "$answers"
 ```
 
-Edit the private answer file with a non-syncing editor and set
-`user.password_hash` to the complete output. Do not pass hashes as CLI
-arguments, paste them into the browser, or commit the file. Then render:
+Stop on error. Do not pass hashes as CLI arguments, paste them into the
+browser, or commit the file. Opt in only when rendering private media:
 
 ```sh
-oxidation-installer --kickstart --answer-file answers.toml --use-password-hash --output private.ks
+oxidation-installer --kickstart --answer-file "$answers" --use-password-hash --output "$work/private.ks"
 ```
 
 This flag needs both a file and `--output`. The output must not exist,
@@ -260,7 +271,7 @@ print the hash. Only the admin line becomes
 required. The image adds no passwordless sudo.
 
 The file embeds the hash, which allows offline guessing. Restrict the
-answer file, Kickstart, `output/config.toml` and ISO to the operator.
+answer file, Kickstart, builder `config.toml` and ISO to the operator.
 **Never use the private file with `scripts/build-iso.sh --dry-run --kickstart`,**
 which prints all Kickstart contents. See
 [credentials and private media](installer-safety.md#kickstart-credentials-and-private-media).
@@ -273,7 +284,7 @@ The answer-file Secure Boot setting is not enforced by the Kickstart.
 
 ```sh
 scripts/build-iso.sh --dry-run
-scripts/build-iso.sh --dry-run --kickstart /tmp/oxidation.ks --output-dir /tmp/oxidation-iso localhost/oxidation:dev  # locked file only
+scripts/build-iso.sh --dry-run --kickstart "$work/locked.ks" --output-dir "$work/iso" localhost/oxidation:dev  # locked file only
 scripts/build-iso.sh --dry-run --live-gui localhost/oxidation:dev
 ```
 

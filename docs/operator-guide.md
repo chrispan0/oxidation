@@ -114,16 +114,20 @@ CI has proven this ISO builder with its own Kickstart, in QEMU. The
 Kickstart that `oxidation-installer` renders has no recorded install, so try
 it in a VM first.
 
-1. Start in a private checkout with no existing `answers.toml`. Set the
-   disposable VM disk, SSH public key, and hostname:
+1. Use a private directory under `output/`, excluded from both Git and
+   the image build context. Set the disposable VM disk, SSH public key,
+   and hostname:
 
    ```sh
    umask 077
+   mkdir -p output
+   work=$(mktemp -d "$PWD/output/installer.XXXXXXXX") || exit 1
+   answers="$work/answers.toml"
    cargo build --release -p oxidation-installer
-   target/release/oxidation-installer --print-example > answers.toml
-   # Edit answers.toml, then:
-   target/release/oxidation-installer --answer-file answers.toml --validate-only
-   target/release/oxidation-installer --answer-file answers.toml --dry-run
+   target/release/oxidation-installer --print-example > "$answers"
+   # Edit "$answers", then:
+   target/release/oxidation-installer --answer-file "$answers" --validate-only
+   target/release/oxidation-installer --answer-file "$answers" --dry-run
    ```
 
 2. Choose **one** Kickstart. The default gives SSH access but no root
@@ -131,40 +135,41 @@ it in a VM first.
    `--output` this locked version goes to stdout:
 
    ```sh
-   target/release/oxidation-installer --kickstart --answer-file answers.toml --output oxidation.ks
+   ks="$work/locked.ks"
+   target/release/oxidation-installer --kickstart --answer-file "$answers" --output "$ks"
    ```
 
    For sudo instead, follow [Password-backed sudo](installer.md#password-backed-sudo)
    to add a hash, then render a separate private file:
 
    ```sh
-   target/release/oxidation-installer --kickstart --answer-file answers.toml \
-     --use-password-hash --output private.ks
+   ks="$work/private.ks"
+   target/release/oxidation-installer --kickstart --answer-file "$answers" \
+     --use-password-hash --output "$ks"
    ```
 
    Both commands create a new file (0600) and refuse to overwrite it.
    The private form requires `--output` and never prints the Kickstart.
    **Never run `scripts/build-iso.sh --dry-run --kickstart` on private
    input.** It prints the Kickstart, including the hash. Keep the answer
-   file, private Kickstart, `output/config.toml`, and ISO private.
+   file, private Kickstart, builder `config.toml`, and ISO private.
 
-3. Use your chosen filename in all steps below (`private.ks` instead of
-   `oxidation.ks` for sudo). Review it privately. **`clearpart` erases the
+3. Review `"$ks"` privately. **`clearpart` erases the
    named disk without asking.** Build with at least 20 GB free:
 
    ```sh
    scripts/build-image.sh
    podman save localhost/oxidation:dev | sudo podman load
-   sudo scripts/build-iso.sh --kickstart oxidation.ks
-   (cd output/bootiso && sha256sum -c install.iso.sha256)
+   sudo scripts/build-iso.sh --kickstart "$ks" --output-dir "$work/iso"
+   (cd "$work/iso/bootiso" && sha256sum -c install.iso.sha256)
    ```
 
-4. Boot `output/bootiso/install.iso` in a UEFI VM with only the disposable
+4. Boot `"$work/iso/bootiso/install.iso"` in a UEFI VM with only the disposable
    target disk attached. After installation, eject the ISO, boot from disk
-   and [check root access](#root-access-on-an-installed-host). To use
-   `scripts/iso-install-test.sh` instead, add a `poweroff` line to the
-   chosen Kickstart before step 3 and name the disk `/dev/vda`. The
-   script waits for the installer to power off.
+   and [check root access](#root-access-on-an-installed-host). For an
+   automated install check of the locked variant, use `/dev/vda`, add a
+   `poweroff` line to the Kickstart before step 3, and pass the ISO path
+   to `scripts/iso-install-test.sh`. The script waits for poweroff.
 
 ### Root access on an installed host
 

@@ -11,8 +11,8 @@ activation, server validation, and answer-file export.
 `--kickstart` alone to inspect the example.
 
 ```sh
-cargo run -p oxidation-installer -- --kickstart --answer-file /tmp/oxidation-answers.toml --output /tmp/oxidation.ks
-scripts/build-iso.sh --dry-run --kickstart /tmp/oxidation.ks
+cargo run -p oxidation-installer -- --kickstart --answer-file answers.toml --output locked.ks &&
+  scripts/build-iso.sh --dry-run --kickstart locked.ks
 ```
 
 The answer file, `--interactive`, TUI review, GUI form and Kickstart renderer
@@ -22,8 +22,9 @@ and SSH key rules mirror `oxidation-firstboot` but are duplicated, not shared
 code. `--answer-file FILE --preflight` runs validation, the answer-file round
 trip, plan and Kickstart rendering and lists blockers deterministically; it
 probes no disk and executes nothing (`--safety-check` does the disk probe).
-Not at parity: the TUI requires `wipe=yes`, and the GUI and TUI do not expose
-SELinux, Secure Boot or the safety pins. The GUI page's client-side checks are
+Not at parity: the GUI is SSH-key-only, the TUI requires `wipe=yes`,
+and the GUI and TUI do not expose SELinux, Secure Boot or the safety
+pins. The GUI page's client-side checks are
 hints only; the server-side validator is authoritative.
 
 The shipped example's placeholder SSH key never validates: only
