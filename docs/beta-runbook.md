@@ -190,13 +190,14 @@ booted standalone
   have their own CI proofs ([release-gates.md](release-gates.md)).
 - `bootc status` was not read in these runs: it needs root and the proof user's
   password is locked. The deployment came from `rpm-ostree status`.
-- Upgrade and rollback have not run on any booted host.
+- A separate [local unsigned upgrade/rollback lab](release-gates.md#local-upgrade-and-rollback-proof)
+  has passed, not the signed release path.
 - No AVC comparison against the base image is recorded.
 
 **Does not exist:** a published GHCR or Docker Hub image or any signed release, a destructive installer (the Kickstart output
 can erase a disk when fed to Anaconda; `oxidation-installer` itself
-cannot), a passed upgrade-and-rollback test on a booted host (the harness
-exists, see [section 8](#8-update-and-rollback-what-exists-and-what-is-proven)),
+cannot), a signed release upgrade-and-rollback proof (the unsigned local
+lab passed, see [section 8](#8-update-and-rollback-what-exists-and-what-is-proven)),
 and any telemetry endpoint.
 
 The default qcow2 build creates `oxidation` in `wheel` with no password
@@ -270,16 +271,18 @@ commands, reboot ledger), `crates/oxpkg/src/state.rs` and
 decision logic, deferral files). Run them with
 `cargo test -p oxpkg -p oxidation-update --locked`.
 
-**Unproven.** None of this has run against a real booted bootc host:
-no real `bootc upgrade` or `bootc rollback`, no reboot into a new
-deployment and back, no enforcing-mode check across an update, and no update from a
-published image (none exists). There is no rollback mechanism beyond
+**Proven locally, not on the release path.** The
+[unsigned KVM lab](release-gates.md#local-upgrade-and-rollback-proof)
+switched to a new image, rebooted, ran `oxpkg rollback --apply`, and
+rebooted to the baseline with SELinux Enforcing and healthy units.
+`oxpkg update --apply`, a signed public-registry update, a BIB disk,
+and the release commit remain unproven. There is no rollback mechanism beyond
 bootc deployments plus the compensation above; there is no supported
 way to force a rollback that those commands refuse. Do not hand-edit
 `/var/lib/oxidation` files or ostree state to get past a refusal.
 
-**The test harness.** `scripts/upgrade-rollback-test.sh` is how to close
-that gap. Work through the modes in order:
+**The test harness.** `scripts/upgrade-rollback-test.sh` runs the checks.
+Work through the modes in order:
 
 ```sh
 scripts/upgrade-rollback-test.sh                  # dry run: print the plan

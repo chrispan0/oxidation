@@ -4,7 +4,9 @@
 will be the first public release, once the [release gates](release-gates.md)
 pass. These notes record what a build from commit `baed40f` contains and
 what has been tested as of 2026-12-22. No release or download exists yet,
-and upgrade and rollback are unproven.
+and the signed release upgrade path is unproven. A
+[local unsigned upgrade and rollback lab](release-gates.md#local-upgrade-and-rollback-proof)
+passed on older commits, not the release commit.
 
 ## What it is
 
@@ -104,7 +106,9 @@ Two local runs used a rootless proof ISO, not BIB:
 
 - Real hardware, the Plymouth splash, Cockpit login, and cloud-init first
   boot are unverified end to end.
-- Upgrade to a new image and rollback are unproven on a booted host.
+- Signed release upgrades remain unproven. The local unsigned KVM lab
+  passed using `bootc switch` and `oxpkg rollback --apply`, not
+  `oxpkg update --apply` or the release commit.
 - Proof and default Kickstarts give key-only SSH access without `sudo`.
   The [private admin password option](operator-guide.md#root-access-on-an-installed-host)
   still needs an installed VM test.

@@ -7,7 +7,7 @@ release is `v1.0.0`.
 |---|---|---|
 | CI ISO build, install, first boot | Passed on `c217443`; re-run needed on the release commit | [run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866) |
 | CI qcow2 build and boot | Passed on `4250336`; re-run needed on the release commit | [run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833) |
-| Upgrade and rollback on a booted host | **Not proven** | none |
+| Upgrade and rollback on a booted host | Local unsigned KVM lab passed; release path still open | [scope below](#local-upgrade-and-rollback-proof) |
 | Publish dry run | Passed on `e0370f7`; re-run needed on the release commit | [run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) |
 | GHCR and Docker Hub publish | **Not done** | nothing is published |
 | Secure Boot with the Oxidation key | **Not proven**; public certificate only | [below](#secure-boot--uki) |
@@ -18,6 +18,30 @@ Gate B in [marketing/launch-gates.md](marketing/launch-gates.md) and
 phases 1, 3, and 4 in [beta-readiness.md](beta-readiness.md). Nothing
 here is dispatched, published, signed, or boot-proven by writing it
 down; each gate closes only when its proof exists.
+
+## Local upgrade and rollback proof
+
+On 2026-12-23 UTC, the local KVM lab completed with `result=pass`,
+`mode=apply`, and exit code 0. Evidence is local to the maintainer's
+checkout in `output/upgrade-lab/proof-head/`, particularly
+`harness/result.txt` and `lab.txt`; it is not a public CI artifact.
+
+The rootless qcow2 baseline (revision `5c0e555`) booted, switched to an
+image built from `baed40f` plus a lab marker, rebooted, then used
+`oxpkg rollback --apply` and rebooted to the baseline checksum. The
+guest was healthy on every boot with zero failed units and SELinux
+Enforcing. The lab recorded that its backing disk was unchanged.
+
+| Deployment | Image digest |
+|---|---|
+| Baseline and final | `sha256:f9e8dd9696eef2c8f2d8d5cd0941e8ca9029957babff21e1f705ee380ef4eb0c` |
+| Upgraded | `sha256:194523503f5cf3cfc907afbb4d102eeee62c1039ff9bcf4af81ab97d0377513e` |
+
+This used `bootc switch` from an unsigned plain-HTTP registry on host
+loopback, with access confined to the disposable overlay. It does not
+prove a signed public-registry update, `oxpkg update --apply`, a BIB-built
+disk, Secure Boot, AVC parity, password-backed sudo after installation,
+or the eventual release commit. Those release-path checks remain open.
 
 ## CI ISO proof
 

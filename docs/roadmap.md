@@ -5,7 +5,9 @@ recorded in [decisions.md](decisions.md). This file is goals and gates, not
 promises: items carry no dates, and nothing here is shipped until the
 [README](../README.md) current-state table and a test say so. The honest
 starting point is staging/pre-alpha: the bootc image builds, a CI-built ISO
-and qcow2 have booted in QEMU, upgrade and rollback are unproven, and there is no public release yet
+and qcow2 have booted in QEMU, a local unsigned upgrade/rollback lab
+has passed, and there is no public release yet. The signed release
+upgrade path remains unproven
 (decisions #16: wait until ready). [release-gates.md](release-gates.md) has
 the evidence.
 

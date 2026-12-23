@@ -187,11 +187,14 @@ says **PUBLISH INCOMPLETE**. See
 - [ ] ISO proof on the release commit. It last passed on `c217443`.
 - [ ] qcow2 proof on the release commit. It last passed on `4250336`.
 - [ ] Private vulnerability reporting is off.
-- [ ] Release version strings in the image still say 0.1.
+- [x] Release version labels now say 1.0.0; publish builds stamp and
+      verify the source revision. Release-commit image proofs remain open.
 - [ ] `ghcr-release` required reviewers are not verified.
 - [ ] Docker Hub secret and variable names are maintainer-reported, not
       checked against the list above.
-- [ ] No upgrade and rollback test on a booted bootc host.
+- [ ] Signed release upgrade and rollback proof. A
+      [local unsigned KVM lab](release-gates.md#local-upgrade-and-rollback-proof)
+      passed on older commits, not the release commit or public registry.
 - [ ] No host-side signature policy; verification is manual.
 - [ ] Add the first stream and its EOL date to [SECURITY.md](../SECURITY.md)
       before announcing the release, per the [approved policy](eol-policy.md).

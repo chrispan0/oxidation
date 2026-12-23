@@ -170,7 +170,8 @@ at all, even where that leaves parity incomplete for longer
       beta image, not from dry-runs. The
       [operator guide](operator-guide.md) covers all four, but only
       install and first boot rest on a real run, and that run used test
-      artifacts; upgrade, rollback, and recovery are unproven.
+      artifacts. A local unsigned upgrade/rollback lab has passed;
+      the signed release path and recovery remain unproven.
 - [x] [End-of-life policy](eol-policy.md) approved on 2026-12-22.
 - [ ] List the first supported stream and its EOL date in
       [SECURITY.md](../SECURITY.md) before announcing the release.
@@ -196,11 +197,12 @@ at all, even where that leaves parity incomplete for longer
    schema and retention are documented in [telemetry.md](telemetry.md).
    Telemetry stays disabled by default and opt-in only, with no default
    endpoint.
-5. **Upgrade/rollback and VM fidelity**: the rootless proofs booted an
-   OSTree deployment with SELinux Enforcing, but upgrade and rollback
-   remain unproven on any booted host, and no enforcing-mode AVC
-   comparison is recorded. The virt-manager VM (plain ext4, permissive,
-   not bootc/OSTree) cannot supply either.
+5. **Upgrade/rollback and VM fidelity**: the
+   [local unsigned KVM lab](release-gates.md#local-upgrade-and-rollback-proof)
+   passed an upgrade and rollback with SELinux Enforcing. Signed
+   public-registry updates, the release commit and enforcing-mode AVC
+   parity remain unproven. The virt-manager VM (plain ext4, permissive,
+   not bootc/OSTree) cannot supply those proofs.
 6. **systemd still PID 1**: Rust init parity gates are not met.
 7. **Upstream C core**: kernel, glibc, systemd, and OpenSSH are still
    the upstream C components, with documented replacement paths rather
