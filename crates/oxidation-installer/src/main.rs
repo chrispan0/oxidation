@@ -137,7 +137,7 @@ ref = "ghcr.io/chrispan0/oxidation:0.1.0"
 name = "admin"
 ssh_authorized_keys = ["ssh-ed25519 AAAA...REPLACE-ME admin@example"]
 # Default Kickstart: no root access, even with a hash here.
-# For sudo use --kickstart --use-password-hash --output NEWFILE.
+# For sudo use --kickstart --answer-file FILE --use-password-hash --output NEWFILE.
 # password_hash = "$6$..."   # complete crypt hash only; keep this file private
 
 [network]
@@ -937,7 +937,7 @@ pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
     }
 }
 
-const LOCKED_NOTICE: &str = "Default Kickstart: no root access for the admin. Both passwords are locked, so sudo cannot authenticate.";
+const LOCKED_NOTICE: &str = "Default Kickstart: SSH key login only. The admin has no root access because sudo cannot authenticate.";
 const PRIVATE_NOTICE: &str = "This Kickstart contains the admin password hash for sudo. Keep it and the ISO private. Do not pass it to build-iso.sh --dry-run.";
 
 fn warnings(a: &Answers) -> Vec<String> {
@@ -1647,30 +1647,26 @@ fn kickstart(args: &[String]) -> (String, u8) {
             _ => return (USAGE.into(), 2),
         }
     }
-    if !render || (output.is_some() && input.is_none()) {
-        return (USAGE.into(), 2);
-    }
-    if use_hash && output.is_none() {
-        return ("error: --use-password-hash requires --answer-file FILE and --output NEWFILE. Never print a private Kickstart.".into(), 2);
-    }
-    let (text, mode) = if let Some(path) = input {
-        let mode = if use_hash {
-            KickstartMode::AdminPassword
-        } else {
-            KickstartMode::Locked
-        };
-        match std::fs::read_to_string(path) {
-            Ok(text) => (text, mode),
-            Err(e) => return (format!("error: cannot read {path}: {e}"), 1),
-        }
-    } else {
-        (EXAMPLE.to_owned(), KickstartMode::Example)
+    let mode = match (render, input, output, use_hash) {
+        (true, None, None, false) => KickstartMode::Example,
+        (true, Some(_), _, false) => KickstartMode::Locked,
+        (true, Some(_), Some(_), true) => KickstartMode::AdminPassword,
+        (true, _, _, true) => return (
+            "error: --use-password-hash requires --answer-file FILE and --output NEWFILE. Never print a private Kickstart.".into(),
+            2,
+        ),
+        _ => return (USAGE.into(), 2),
     };
-    let example = mode == KickstartMode::Example;
-    let result = parse_answer_file(&text)
-        .and_then(|map| answers_from_as(&map, example).map_err(|errors| errors.join("\n")))
-        .and_then(|answers| render_kickstart(&answers, mode));
-    let ks = match result {
+    let answers = if let Some(path) = input {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => return (format!("error: cannot read {path}: {e}"), 1),
+        };
+        parse_answer_file(&text).and_then(|map| answers_from(&map).map_err(|e| e.join("\n")))
+    } else {
+        example_answers()
+    };
+    let ks = match answers.and_then(|a| render_kickstart(&a, mode)) {
         Ok(ks) => ks,
         Err(error) => return (format!("error: {error}"), 2),
     };
@@ -1680,7 +1676,7 @@ fn kickstart(args: &[String]) -> (String, u8) {
             return error;
         }
         (format!("Kickstart written to {path}"), 0)
-    } else if example {
+    } else if mode == KickstartMode::Example {
         (format!("# WARNING: EXAMPLE ONLY. Replace the sample SSH key and verify disk and image.\n{ks}"), 0)
     } else {
         (ks, 0)
@@ -2028,6 +2024,13 @@ fn run_with_interactive(
     stdin_is_terminal: bool,
     collect_answers: impl FnOnce() -> Answers,
 ) -> (String, u8) {
+    // Paths appear in diagnostics, including JSON. Credentials are never CLI arguments.
+    if args.iter().any(|arg| rules::contains_crypt_prefix(arg)) {
+        return (
+            "error: put the crypt hash only in user.password_hash in a private answer file".into(),
+            2,
+        );
+    }
     let has = |f: &str| args.iter().any(|a| a == f);
     if has("--kickstart") || has("--use-password-hash") {
         return kickstart(args);
@@ -2261,6 +2264,7 @@ mod tests {
         let mut a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
         let shipped = example_answers().unwrap();
         assert!(render_kickstart(&shipped, crate::KickstartMode::Locked).is_err());
+        assert!(render_kickstart(&shipped, KickstartMode::AdminPassword).is_err());
         assert!(render_kickstart(&shipped, crate::KickstartMode::Example).is_ok());
         a.ssh_authorized_keys[0] = crate::rules::fixtures::ED25519.into();
         a.password_hash = Some(crate::rules::fixtures::HASH.into());
@@ -2287,6 +2291,47 @@ mod tests {
         assert!(kickstart(&["--kickstart".into()])
             .0
             .starts_with("# WARNING: EXAMPLE ONLY"));
+    }
+
+    #[test]
+    fn private_render_still_requires_an_ssh_key_wipe_and_enforcing_selinux() {
+        use KickstartMode::AdminPassword;
+        let mut a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
+        assert!(render_kickstart(&a, AdminPassword).is_err());
+        a.password_hash = Some(rules::fixtures::HASH.into());
+        assert!(render_kickstart(&a, AdminPassword).is_ok());
+        a.wipe = false;
+        assert!(render_kickstart(&a, AdminPassword).is_err());
+        a.wipe = true;
+        a.selinux = "permissive".into();
+        assert!(render_kickstart(&a, AdminPassword).is_err());
+        a.selinux = "enforcing".into();
+        a.ssh_authorized_keys.clear();
+        assert!(render_kickstart(&a, AdminPassword).is_err());
+    }
+
+    #[test]
+    fn private_render_requires_a_file_and_never_accepts_a_hash_argument() {
+        for args in [
+            &["--kickstart", "--use-password-hash"][..],
+            &[
+                "--kickstart",
+                "--use-password-hash",
+                "--output",
+                "example.ks",
+            ],
+            &[
+                "--answer-file",
+                rules::fixtures::HASH,
+                "--validate-only",
+                "--json",
+            ],
+        ] {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            let (error, code) = run(&args);
+            assert_eq!(code, 2);
+            assert!(!error.contains(rules::fixtures::HASH));
+        }
     }
 
     #[test]
@@ -2859,7 +2904,7 @@ mod tests {
         assert!(out.contains("\"network_mode\":\"dhcp\""), "{out}");
         assert!(!out.contains("ssh-ed25519"), "keys must not leak: {out}");
         assert!(out.contains("no root access"));
-        assert!(!out.contains("password_hash"));
+        assert!(!out.to_lowercase().contains("password"), "{out}");
         let bad = dir.join("bad.toml");
         std::fs::write(&bad, "[system]\nhostname = \"bad host!\"\n").unwrap();
         let (out, code) = run(&[
