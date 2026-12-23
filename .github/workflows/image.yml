@@ -18,6 +18,10 @@ name: Bootc image
       - Cargo.lock
       - "crates/**"
       - "rootfs/**"
+      - "selinux/**"
+      - installer/oxidation.ks.in
+      - installer/gui/index.html
+      - .containerignore
       - scripts/build-image.sh
       - scripts/build-arm64.sh
       - .github/workflows/image.yml
@@ -28,6 +32,10 @@ name: Bootc image
       - Cargo.lock
       - "crates/**"
       - "rootfs/**"
+      - "selinux/**"
+      - installer/oxidation.ks.in
+      - installer/gui/index.html
+      - .containerignore
       - scripts/build-image.sh
       - scripts/build-arm64.sh
       - .github/workflows/image.yml
