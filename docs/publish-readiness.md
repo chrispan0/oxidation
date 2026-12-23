@@ -14,18 +14,19 @@ GHCR and Docker Hub once the applicable pre-publish proofs in
 approval gates the registry push. Verify both published images and the
 bootc upgrade and rollback before announcing the release.
 
-## Current state (2026-12-22)
+## Current state (2026-12-23 UTC)
 
 - **Nothing is published** to GHCR or Docker Hub, and no release exists.
 - Canonical image: `ghcr.io/chrispan0/oxidation`. Mirror:
   `docker.io/cpan0/oxidation`.
-- The maintainer reports (2026-12-22) that a dedicated `oxidation-ci`
-  Docker Hub token was created, stored only as `ghcr-release` GitHub
-  Environment secret(s), and verified. Git cannot confirm any of this.
-- [ ] In **Settings** > **Environments** > `ghcr-release`, confirm by
+- The 2026-12-23 UTC name-only API checks confirmed environment secrets
+  `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, and environment variable
+  `DOCKERHUB_NAMESPACE=cpan0`. These checks did not read secret values or
+  prove registry authentication.
+- [x] In **Settings** > **Environments** > `ghcr-release`, confirm by
       **name only** (never open, copy, or re-type values elsewhere):
       secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`.
-- [ ] In the same place, confirm the environment **variable**
+- [x] In the same place, confirm the environment **variable**
       `DOCKERHUB_NAMESPACE` exists and equals `cpan0` (a variable, not a
       secret; it is public in the image name).
 
@@ -33,7 +34,10 @@ bootc upgrade and rollback before announcing the release.
 
 Click-by-click steps:
 [supply-chain.md](supply-chain.md#publish-gate-ghcr-release-environment-reviewers).
-These settings are not in git and are **not verified**.
+The 2026-12-23 UTC read-only API check found `protection_rules=[]` and
+`deployment_branch_policy=null` on `ghcr-release`. Required reviewers and
+branch/tag restrictions are absent, not merely unverified. **Do not push a
+release tag or dispatch a publish run.** No environment settings were changed.
 
 - [ ] `ghcr-release` lists required reviewers. An environment that
       merely exists (for example because secrets were added to it) may
@@ -179,19 +183,22 @@ says **PUBLISH INCOMPLETE**. See
 - A bad image that someone already pulled stays on their host until they
   roll back or switch.
 
-## Not ready (blockers as of 2026-12-22)
+## Not ready (blockers as of 2026-12-23 UTC)
 
 - [ ] Final dry run on the exact release commit, with evidence
       recorded. [Run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) passed on
       2026-12-22 on `e0370f7`, which is not the release commit.
 - [ ] ISO proof on the release commit. It last passed on `c217443`.
 - [ ] qcow2 proof on the release commit. It last passed on `4250336`.
-- [ ] Private vulnerability reporting is off.
+- [ ] Private vulnerability reporting is off, confirmed by
+      `gh api repos/chrispan0/oxidation/private-vulnerability-reporting`
+      returning `enabled=false` on 2026-12-23 UTC.
 - [x] Release version labels now say 1.0.0; publish builds stamp and
       verify the source revision. Release-commit image proofs remain open.
-- [ ] `ghcr-release` required reviewers are not verified.
-- [ ] Docker Hub secret and variable names are maintainer-reported, not
-      checked against the list above.
+- [ ] `ghcr-release` required reviewers and deployment restrictions are absent
+      (read-only API check, 2026-12-23 UTC).
+- [x] Docker Hub secret names and namespace variable checked by name against
+      the list above on 2026-12-23 UTC; authentication remains unproven.
 - [ ] Signed release upgrade and rollback proof. A
       [local unsigned KVM lab](release-gates.md#local-upgrade-and-rollback-proof)
       passed on older commits, not the release commit or public registry.
