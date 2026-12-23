@@ -1,17 +1,20 @@
-# Key custody runbook (future procedure)
+# Key custody runbook
 
 **Production key generated 2026-12-22** in a solo ceremony with Chris
 present, overriding the witness/HSM/rehearsal gates below at his explicit
-direction. Encrypted private key stored by Chris in 1Password and locally;
-never committed. Public certificate `brand/secure-boot/oxidation-sb.{crt,der}`,
+direction. The encrypted private key is recorded as stored by Chris in
+1Password and locally, and never committed. This repository can only show
+the public half. **No restore test of the backup is recorded here. Section 8
+requires one before anyone enrolls the certificate.** Public certificate `brand/secure-boot/oxidation-sb.{crt,der}`,
 SHA-256 fingerprint `C6:C5:A4:11:D7:74:36:59:85:79:7F:75:76:27:AD:6E:DD:4C:70:D7:63:6A:27:CB:4B:ED:4F:99:FE:A7:C2:41`.
 No Oxidation-signed UKI, kernel, module, or image is shipped yet. The
 [recorded OVMF test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
 used disposable test material.
 
 On 2026-12-22, Chris approved offline Secure Boot signing and storage
-of an encrypted signing-key backup in 1Password. **Do not generate a
-production key without Chris present for generation and for saving and
+of an encrypted signing-key backup in 1Password. The rest of this runbook
+is the procedure for replacement keys, signing, rotation, and recovery.
+**Do not generate a replacement production key without Chris present for generation and for saving and
 confirming the encrypted backup in 1Password during the same ceremony.**
 
 Use the [ceremony checklist](key-ceremony-checklist.md) with this runbook.
@@ -45,8 +48,8 @@ Each ceremony and signing session requires a distinct operator and
 independent witness throughout. The witness can halt the session and
 must attest to its result. Backup access additionally requires the
 escrow quorum in section 8. Neither approval nor a risk acceptance
-substitutes for a missing witness or share. The single-maintainer
-project is currently blocked. Before the first ceremony, name a
+substitutes for a missing witness or share. The 2026-12-22 ceremony did not
+meet this rule. Before the next ceremony, name a
 delegate with authority to freeze signing and coordinate recovery and
 revocation if the owner is unavailable.
 
@@ -282,8 +285,9 @@ signatures found in released artifacts with signing entries.
 ## 15. Decision packet for Chris
 
 The offline signing and encrypted 1Password backup decision is
-approved. The defaults below cover remaining choices. A production
-ceremony still needs the approval in section 16.
+approved. The first key was generated before the choices below were
+recorded here, so they still apply to signing sessions, enrollment, and any
+replacement ceremony, which also needs the approval in section 16.
 
 | # | Decision | Options | Recommended default | Blocked until decided |
 |---|----------|---------|---------------------|-----------------------|
@@ -299,8 +303,8 @@ Decide 1 and 2 first. They gate everything else.
 
 ## 16. Approval record (intentionally blank)
 
-No ceremony is approved. When one is, copy this block into the ceremony
-log, not into this file:
+No further ceremony is approved. When one is, copy this block into the
+ceremony log, not into this file:
 
 ```
 Ceremony approval

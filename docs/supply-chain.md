@@ -110,7 +110,7 @@ signing/attestation/provenance work there.
   (`vfoo`, `v1`, `v1.2`) is refused by `scripts/publish-gate-check.sh`
   before anything builds. Tags pushed:
   `v1.0.0`, `v1.0`, `latest`, `sha-<short>`. Prerelease tags
-  (`v1.1.0-rc1`) get only the full version and `sha-<short>` — no
+  (`v1.1.0-rc1`) get only the full version and `sha-<short>`, no
   `latest`, no minor alias.
 - **Publish by dispatch:** Run workflow with `dry_run` unchecked,
   from `main` (pushes `main`, `latest`, `sha-<short>`) or from a
@@ -186,9 +186,9 @@ Containerfile COPY sources tracked (`Cargo.toml`, `Cargo.lock`,
 `crates/`, `installer/oxidation.ks.in`, `installer/gui/index.html`,
 `rootfs/`, `selinux/`), none excluded by `.containerignore`. The
 baseline dispatch leaves `rechunk_dry_run` unchecked. This is static
-readiness only: the runner build, smoke, and SBOM upload still need
-the dispatched run itself as evidence, and no image is published by
-a dry run.
+readiness only. The runner build, smoke, and SBOM upload then passed in
+[run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) on `e0370f7`. A dry run publishes no
+image, and a later release commit needs its own run.
 
 ## Publish gate: `ghcr-release` environment reviewers
 
@@ -240,11 +240,11 @@ The only stored secret is the Docker Hub token (plus its username),
 held as `ghcr-release` environment secrets as above; GHCR and
 signing need none. The job requests exactly:
 
-- `contents: read` — checkout.
-- `packages: write` — push to GHCR as the job `GITHUB_TOKEN`.
-- `id-token: write` — OIDC identity for cosign keyless signing and
+- `contents: read`: checkout.
+- `packages: write`: push to GHCR as the job `GITHUB_TOKEN`.
+- `id-token: write`: OIDC identity for cosign keyless signing and
   the provenance attestation.
-- `attestations: write` — store the provenance attestation.
+- `attestations: write`: store the provenance attestation.
 
 The elevated scopes exist only on the `publish` job; the `gate` and
 `dry-run` jobs are `contents: read` only, so a dry run holds no
@@ -254,7 +254,7 @@ write token and never logs in or signs. Only the immutable
 attestation verify, and only to that verified digest. The publish job sits behind the
 `ghcr-release` GitHub Environment;
 once required reviewers are configured on it in repo Settings
-(before the first publish — GitHub auto-creates a missing
+(before the first publish: GitHub auto-creates a missing
 environment unprotected), a tag push still needs a human approval.
 
 First publish note: GHCR creates the `oxidation` package and Docker
@@ -267,8 +267,12 @@ the workflow cannot do.
 
 ## Verifying a published image
 
+**Nothing is published yet, so there is nothing to verify today.** You need
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/), and
+the GitHub CLI (`gh`) for provenance.
+
 Always verify by digest, not by mutable tag. Get the digest from the
-workflow summary, or pull the tag first and then inspect it — inspecting
+workflow summary, or pull the tag first and then inspect it. Inspecting
 without pulling reports whatever stale copy is cached locally, not the
 currently published image:
 
@@ -356,7 +360,7 @@ what is not in the build, see [reproducibility.md](reproducibility.md).
   not bit-for-bit reproducible ([reproducibility.md](reproducibility.md)),
   so the re-run may push and sign a different digest than the failed
   run: record the digest the re-run actually produces, verify that
-  digest, and announce only it — never assume the original digest is
+  digest, and announce only it. Never assume the original digest is
   the one that got signed. Consumers verifying signatures are
   protected either way.
 - **SBOM generation fails:** the run stops before any push. The image
@@ -399,9 +403,9 @@ and [bootc verification behavior](https://bootc.dev/bootc/security.html).
 
 ## Not yet done
 
-- No image has been published to GHCR or Docker Hub. The dry-run
-  dispatch re-run on `main` is still pending following the earlier
-  failed attempt. The Docker Hub environment configuration is
+- No image has been published to GHCR or Docker Hub. A dry run passed on
+  2026-12-22 on `e0370f7` ([run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347)). The
+  release commit needs its own. The Docker Hub environment configuration is
   maintainer-reported and unproven by any run; if any of the three
   values is missing, a publish fails closed at mirror config
   validation.

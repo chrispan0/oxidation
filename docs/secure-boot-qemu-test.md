@@ -3,8 +3,8 @@
 Status: **test harness, plus a recorded disposable-key end-to-end
 run.** `scripts/secure-boot-qemu-test.sh` boots a disk, ESP directory,
 UKI, or shim under OVMF Secure Boot firmware settings and watches the
-serial log. It signs nothing, enrolls nothing, and holds no keys — no
-Oxidation production Secure Boot key exists yet
+serial log. It signs nothing, enrolls nothing, and holds no keys. The
+Oxidation production certificate has not been used in any test
 (`docs/secure-boot.md`). The signing/enrollment half lives in
 `scripts/secure-boot-signed-uki-test.sh`, which generates a throwaway
 key, enrolls its cert only into a VARS copy, and drives this harness
@@ -69,7 +69,7 @@ Firmware wiring (the parts that silently break Secure Boot if wrong):
 
 The script polls the serial log every 2 seconds until a marker or
 the timeout (`--timeout`, default 180 s; raise it a lot under TCG
-emulation when `/dev/kvm` is absent — the script warns which
+emulation when `/dev/kvm` is absent. The script warns which
 accelerator it picked):
 
 | Exit | Meaning |
@@ -84,7 +84,7 @@ accelerator it picked):
 `OX_SB_FAILURE_REGEX`) override the markers, case-insensitively.
 On exit the script prints the serial-log tail and keeps the per-run
 VARS copy (delete it to reset firmware state between runs; keep it
-to test persistence, e.g. a staged MOK enrollment across reboots —
+to test persistence, e.g. a staged MOK enrollment across reboots,
 enrollment itself is still a manual guest action, never scripted
 here).
 
@@ -119,13 +119,13 @@ here).
   mostly go to the graphical console; the serial log only fills once
   the kernel/userspace uses the serial console. A timeout with an
   empty log usually means "no serial console in the guest", not
-  "Secure Boot rejected it" — check with a display-attached boot
+  "Secure Boot rejected it": check with a display-attached boot
   before concluding anything.
 - `--secure-boot off` is a negative control (same artifact, no
   enforcement) to prove the harness can tell the difference. It
   proves nothing about Secure Boot by itself. **Measured caveat
   (2026-12-21):** `--secure-boot off` alone does not disable
-  enforcement — with a stock VARS copy (`SecureBootEnable` on, PK
+  enforcement, with a stock VARS copy (`SecureBootEnable` on, PK
   enrolled) the unsigned UKI was still `Access Denied`. The control
   only boots with a VARS copy whose `SecureBootEnable` is false
   (`virt-fw-vars --set-false SecureBootEnable`), confirmed in-guest by
@@ -195,7 +195,7 @@ laptop (`fedora`, Fedora 45, `edk2-ovmf-20261117-3.fc45`,
 
 `scripts/secure-boot-signed-uki-test.sh --run` (Fedora laptop,
 `edk2-ovmf-20261117-3.fc45`, QEMU 11.1.3, KVM; tools extracted from
-downloaded RPMs, not installed — full provenance, hashes, and limits
+downloaded RPMs, not installed, full provenance, hashes, and limits
 in `docs/secure-boot.md`): signed UKI + disposable cert enrolled as
 PK/KEK/db in a VARS copy booted with in-guest SecureBoot efivar `1`;
 unsigned UKI under the same VARS and signed UKI under stock VARS were
@@ -205,7 +205,7 @@ Microsoft-signed shim + Fedora GRUB reached `GRUB version 2.12` under
 stock VARS; shim rejected the disposable-signed UKI as `grubx64.efi`
 with `Verification failed: (0x1A) Security Violation`. The vvfat ESP
 is therefore shown bootable by BDS, and Secure Boot rejection is now
-isolated from "invalid PE / no bootable device" — the two gaps the
+isolated from "invalid PE / no bootable device": the two gaps the
 harness-only smokes below could not close. Still not proven: MOK
 enrollment (QEMU or hardware), a production key, or an Oxidation
 image booting.
