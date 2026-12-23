@@ -107,9 +107,15 @@ fn only_explicit_private_output_can_contain_the_admin_hash() {
     )));
     assert_eq!(ks.matches(SECRET).count(), 1);
     assert!(ks.contains(&format!("sshkey --username=operator \"{KEY}\"")));
-    for forbidden in ["@@", "--plaintext", "--allow-ssh", "NOPASSWD", "%post"] {
+    for forbidden in ["@@", "--plaintext", "--allow-ssh", "NOPASSWD"] {
         assert!(!ks.contains(forbidden));
     }
+    // Exactly one %post: the fixed telemetry-answer block (no user input
+    // reaches it). Default answer is no, so it must be disabled with no
+    // endpoint recorded.
+    assert_eq!(ks.matches("%post").count(), 1);
+    assert!(ks.contains("enabled=false\nendpoint=\n"));
+    assert!(!ks.contains("telemetry.oxidation.me"));
     for file in ["locked.ks", "private.ks"] {
         assert_eq!(
             fs::metadata(f.0.join(file)).unwrap().permissions().mode() & 0o777,

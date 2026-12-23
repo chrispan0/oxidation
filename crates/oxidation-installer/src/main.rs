@@ -48,10 +48,11 @@ pub struct Answers {
     pub selinux: String, // enforcing | permissive
     pub secure_boot: bool,
     /// Telemetry consent asked during install (Chris, 2026-12-23).
-    /// Default false. True records consent only: there is no default
-    /// endpoint, so nothing is collected or sent until the operator
-    /// also runs `oxidation-telemetry opt-in --endpoint ...`.
-    /// Turn off any time with `oxidation-telemetry opt-out`.
+    /// Default false: nothing is collected or sent, ever. True is the
+    /// opt-in: the generated Kickstart writes the telemetry config
+    /// (endpoint TELEMETRY_ENDPOINT) into the installed system, and the
+    /// shipped weekly timer sends the allowlisted payload. Turn off
+    /// any time with `oxidation-telemetry opt-out --send-delete`.
     pub telemetry: bool,
     // Destructive-install safety pins (see safety.rs / docs/installer-safety.md).
     pub disk_serial: Option<String>,
@@ -69,6 +70,11 @@ pub struct Answers {
     /// only inside the file. See disposable.rs.
     pub disposable_image: Option<String>,
 }
+
+/// Recorded in the installed system's telemetry config only when the
+/// operator answers yes to the install-time ask. Keep in sync with
+/// oxidation_telemetry::OPT_IN_ENDPOINT (installer has no crate deps).
+pub const TELEMETRY_ENDPOINT: &str = "https://telemetry.oxidation.me";
 
 impl Default for Answers {
     fn default() -> Self {
@@ -148,10 +154,11 @@ ssh_authorized_keys = ["ssh-ed25519 AAAA...REPLACE-ME admin@example"]
 # password_hash = "$6$..."   # complete crypt hash only; keep this file private
 
 [telemetry]
-# Asked during install; default no. Yes records consent only: no
-# default endpoint exists, so nothing is sent until you also run
-# oxidation-telemetry opt-in --endpoint <url>. Turn off any time:
-# oxidation-telemetry opt-out (see docs/telemetry.md).
+# Asked during install; default no, and no means nothing is ever sent.
+# Yes opts in: the installed system gets a telemetry config pointing at
+# https://telemetry.oxidation.me and the weekly timer sends the
+# allowlisted aggregate payload (docs/telemetry.md). Turn off any time:
+# oxidation-telemetry opt-out --send-delete
 enabled = false
 
 [network]
@@ -1121,8 +1128,9 @@ fn to_answer_file(a: &Answers) -> String {
         s += &format!("password_hash = {}\n", quote(h));
     }
     s += &format!(
-        "\n[telemetry]\n# Consent only; no endpoint = nothing sent. \
-         Turn off: oxidation-telemetry opt-out\nenabled = {}\n",
+        "\n[telemetry]\n# Default no = nothing ever sent. Yes opts in to \
+         https://telemetry.oxidation.me (weekly timer). \
+         Turn off: oxidation-telemetry opt-out --send-delete\nenabled = {}\n",
         a.telemetry
     );
     if a.disk_serial.is_some() || a.disk_size_bytes.is_some() || a.disposable_image.is_some() {
@@ -1487,10 +1495,10 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
         "Telemetry (optional, default no): aggregate version/arch, \
          update/boot success, and coarse hardware class only; never \
          hostname, IP, username, or free text (docs/telemetry.md). \
-         Yes records consent only: no default endpoint exists, so \
-         nothing is sent until you run \
-         `oxidation-telemetry opt-in --endpoint <url>`. Turn it off \
-         any time with `oxidation-telemetry opt-out`."
+         Yes opts in: a weekly timer sends that payload to \
+         https://telemetry.oxidation.me. No means nothing is ever \
+         sent. Turn it off any time with \
+         `oxidation-telemetry opt-out --send-delete`."
     );
     a.telemetry = prompt_until(
         input,
@@ -1560,6 +1568,29 @@ impl KickstartMode {
             Self::AdminPassword => PRIVATE_NOTICE,
         }
     }
+}
+
+/// Kickstart %post that records the install-time telemetry answer in
+/// the installed system. Yes writes an enabled config with the opt-in
+/// endpoint; no writes an explicit disabled config, so the shipped
+/// weekly timer is a no-op either way until a later explicit opt-in.
+fn telemetry_post(enabled: bool) -> String {
+    let endpoint = if enabled { TELEMETRY_ENDPOINT } else { "" };
+    format!(
+        "%post\n\
+         # Telemetry answer from install (default no). Turn off any time:\n\
+         # oxidation-telemetry opt-out --send-delete (docs/telemetry.md)\n\
+         install -d -m 0755 /etc/oxidation\n\
+         cat > /etc/oxidation/telemetry.conf <<'OX_TELEMETRY_EOF'\n\
+         enabled={enabled}\n\
+         endpoint={endpoint}\n\
+         policy=opt-in\n\
+         rotation_days=30\n\
+         tls_pins=\n\
+         OX_TELEMETRY_EOF\n\
+         chmod 0644 /etc/oxidation/telemetry.conf\n\
+         %end"
+    )
 }
 
 fn render_kickstart(a: &Answers, mode: KickstartMode) -> Result<String, String> {
@@ -1652,6 +1683,7 @@ fn render_kickstart(a: &Answers, mode: KickstartMode) -> Result<String, String> 
         ("SSH_KEYS", &keys.join("\n")),
         ("ACCESS_NOTICE", mode.notice()),
         ("ADMIN_AUTH", &admin_auth),
+        ("TELEMETRY_POST", &telemetry_post(a.telemetry)),
     ] {
         output = output.replace(&format!("@@{name}@@"), value);
     }
@@ -2821,6 +2853,30 @@ mod tests {
         );
         let bad = real_example().replacen("enabled = false", "enabled = 1", 1);
         assert!(answers_from(&parse_answer_file(&bad).unwrap()).is_err());
+    }
+
+    #[test]
+    fn kickstart_records_telemetry_answer_in_installed_system() {
+        let mut a = answers_from(&parse_answer_file(&real_example()).unwrap()).unwrap();
+        a.ssh_authorized_keys[0] = crate::rules::fixtures::ED25519.into();
+        // Default no: explicit disabled config, no endpoint anywhere.
+        assert!(!a.telemetry);
+        let rendered = render_kickstart(&a, KickstartMode::Locked).unwrap();
+        assert!(
+            rendered.contains("enabled=false\nendpoint=\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("telemetry.oxidation.me"), "{rendered}");
+        assert!(rendered.contains("oxidation-telemetry opt-out"));
+        // Yes: enabled config with the opt-in endpoint, turn-off shown.
+        a.telemetry = true;
+        let rendered = render_kickstart(&a, KickstartMode::Locked).unwrap();
+        assert!(
+            rendered.contains(&format!("enabled=true\nendpoint={TELEMETRY_ENDPOINT}\n")),
+            "{rendered}"
+        );
+        assert!(rendered.contains("oxidation-telemetry opt-out --send-delete"));
+        assert!(!rendered.contains("@@"));
     }
 
     #[test]
