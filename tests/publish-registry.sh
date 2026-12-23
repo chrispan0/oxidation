@@ -175,6 +175,14 @@ for case in "fail:$G:$V" "fail:$H:$V" "fail:$G:$SHA" "fail:$H:$SHA" "fail:$G:v1.
     promote "$d1"
     unset STUB_FAIL_COPY STUB_LOSE_ACK
     [ $rc -ne 0 ] || { bad "$case: promote did not fail"; continue; }
+    if [ "$case" = "fail:$H:$V" ]; then
+        : >"$STUBLOG"
+        report=$(STUB_FAIL_READ="$H:latest" OX_TAGS="$TAGS" OX_STAGE_TAG=stage-4-1 "$script" report)
+        grep -Fq "| $V | $d1 | absent | **REGISTRIES DISAGREE**" <<<"$report" \
+            && ok "summary calls out the split release" || bad "missing split in summary"
+        grep -Fq '| latest | absent | unknown |' <<<"$report" && [ "$(writes)" -eq 0 ] \
+            && ok "read-only summary distinguishes unknown from absent" || bad "unreadable tag in summary"
+    fi
     if [ "$target" = "$G:latest" ] || [ "$target" = "$H:latest" ]; then
         [ "$(tagd $G $V)$(tagd $H $V)" = "$d1$d1" ] || bad "$case: versions not both done before latest"
     fi
@@ -267,6 +275,10 @@ if jq -e '.auths["https://index.docker.io/v1/"].auth == "c2VjcmV0" and .auths["d
     ok "auth-alias adds index.docker.io key, keeps docker.io, 0600, no secret printed"
 else bad "auth-alias: $out"; fi
 "$script" auth-alias 2>/dev/null && ok "auth-alias is idempotent" || bad "auth-alias not idempotent"
+printf '{"auths":{"docker.io":{"auth":"bmV3"},"https://index.docker.io/v1/":{"auth":"b2xk"}}}\n' >"$OX_AUTHFILE"
+out=$("$script" auth-alias 2>&1)
+jq -e '.auths["https://index.docker.io/v1/"].auth == "bmV3"' "$OX_AUTHFILE" >/dev/null && ! grep -Eq 'bmV3|b2xk' <<<"$out" \
+    && ok "a stale index key is refreshed from the new login" || bad "stale index credentials"
 printf '{"auths":{}}\n' >"$OX_AUTHFILE"
 "$script" auth-alias 2>/dev/null && bad "auth-alias without docker.io login passed" || ok "auth-alias fails without a docker.io login"
 

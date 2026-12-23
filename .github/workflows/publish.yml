@@ -391,12 +391,8 @@ jobs:
             podman login ghcr.io --authfile "$HOME/.docker/config.json" \
               -u "$GHCR_ACTOR" --password-stdin
 
-      # Same Docker-format auth file as GHCR. podman stores this login
-      # under "docker.io", which podman/skopeo and @sigstore/oci
-      # (provenance) read, but cosign's pinned go-containerregistry
-      # keychain looks up only "https://index.docker.io/v1/". auth-alias
-      # copies the entry to that key too (values never printed), so a
-      # Docker Hub signing step cannot fail after GHCR is signed.
+      # Podman writes "docker.io". Keep it for skopeo and @sigstore/oci,
+      # and copy it to the index URL for cosign and gh's Go keychain.
       # The token is a Docker Hub personal access token with Repo
       # Read & Write (never the account password, never Delete).
       - name: Log in to Docker Hub
@@ -409,18 +405,11 @@ jobs:
               -u "$DOCKERHUB_USERNAME" --password-stdin
           OX_AUTHFILE="$HOME/.docker/config.json" scripts/publish-registry.sh auth-alias
 
-      # Tested registry logic (tests/publish-registry.sh). If the full
-      # version tag is already public in either registry, mode=locked:
-      # that digest IS the release, nothing is pushed or signed, and the
-      # run only re-verifies and fills in missing tags. Otherwise
-      # mode=fresh: the SBOM'd image ID is pushed once to GHCR as the
-      # unique, never-public-alias stage-<run_id>-<run_attempt> tag and
-      # that exact digest is copied to Docker Hub; both are read back
-      # and must match before anything is signed.
-      - name: Stage digest in GHCR and Docker Hub (or lock to public version)
+      # Stage first: unpublished repositories can deny reads. Then lock
+      # to any public version and ignore this run's rebuild and SBOM.
+      - name: Stage in both registries and check the version lock
         id: push
         env:
-          TAGS: ${{ steps.mode.outputs.tags }}
           REF: ${{ github.ref }}
           IMAGE_ID: ${{ steps.sbom.outputs.image_id }}
           DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
@@ -515,6 +504,7 @@ jobs:
       # moves; tags already at the digest are skipped so a retry resumes.
       - name: Promote release tags to the verified digest (both registries)
         id: promote
+        if: steps.verify.outcome == 'success'
         env:
           TAGS: ${{ steps.mode.outputs.tags }}
           REF: ${{ github.ref }}
@@ -539,6 +529,7 @@ jobs:
           MODE: ${{ steps.push.outputs.mode }}
           DOCKERHUB_IMAGE: ${{ steps.mirror-config.outputs.dockerhub_image }}
           STAGED: ${{ steps.push.outcome }}
+          STAGE_TAG: stage-${{ github.run_id }}-${{ github.run_attempt }}
           VERIFIED: ${{ steps.verify.outcome }}
           PROMOTED: ${{ steps.promote.outcome }}
         run: |
@@ -559,13 +550,18 @@ jobs:
               echo ""
               echo "- Stage/lock: ${STAGED:-not run}; verify: ${VERIFIED:-not run}; tag promotion: ${PROMOTED:-not run}"
               echo "- Digest chosen: \`${DIGEST:-none recorded}\` (mode ${MODE:-unknown})"
-              echo "- Registry writes are listed below exactly as attempted and confirmed. A write marked attempted but not confirmed is in an unknown state: inspect that tag."
+              echo "- Tags may differ between registries. Inspect any attempted but unconfirmed write before retrying."
               echo "- See docs/supply-chain.md, Failure modes"
+              if [ -s "$log" ]; then
+                echo ""
+                OX_GHCR="$IMAGE" OX_HUB="$DOCKERHUB_IMAGE" OX_TAGS="$TAGS" OX_STAGE_TAG="$STAGE_TAG" \
+                  timeout 60s scripts/publish-registry.sh report || echo "Snapshot incomplete. Inspect both registries."
+              fi
             fi
             echo ""
-            echo "#### Registry write log"
+            echo "#### Staging and promotion log"
             echo ""
             echo '```'
-            if [ -s "$log" ]; then cat "$log"; else echo "(no registry write was attempted)"; fi
+            if [ -s "$log" ]; then cat "$log"; else echo "(no tag writes recorded)"; fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

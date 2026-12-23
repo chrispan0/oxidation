@@ -18,11 +18,10 @@
 #   the build phase is byte-identical in both. Unpinned actions FAIL.
 # - Publish job order: gate -> Docker Hub mirror config validation ->
 #   build -> bootc lint/smoke -> SBOM -> GHCR + Docker Hub login ->
-#   push sha tag to both (digests must match) -> cosign sign (by
-#   digest, both registries) -> SBOM attest (both) -> provenance
-#   (both) -> verify (both) -> promote mutable tags (both). Push uses
-#   the SBOM'd image ID; sign/attest/provenance/verify/promote use the
-#   pushed digest; GHCR provenance subject-name equals env.IMAGE and
+#   stage once and mirror by digest -> lock to any public version ->
+#   sign, SBOM attest and create provenance (fresh only) -> verify in
+#   both registries -> promote by verified digest. Staging uses the
+#   SBOM'd image ID; GHCR provenance subject-name equals env.IMAGE and
 #   the Docker Hub subject is the validated mirror image; logins and
 #   pushes use the Docker-format auth file provenance can read.
 # - Docker Hub mirror config comes only from the ghcr-release
@@ -261,6 +260,7 @@ else
   bad "provenance subject-digest count is $n_subj_digest, want 2 (GHCR + Docker Hub)"
 fi
 if [ "$(count 'podman (tag|push) ' "$pub")" -eq 0 ] \
+   && grep -Fq 'STAGE_TAG: stage-${{ github.run_id }}-${{ github.run_attempt }}' <<<"$pub" \
    && grep -q 'IMAGE_ID: \${{ steps\.sbom\.outputs\.image_id }}' <<<"$pub" \
    && grep -qF 'OX_IMAGE_ID="$IMAGE_ID"' <<<"$pub"; then
   ok "the only push is the tested script's, of the SBOM'd image ID"
@@ -288,10 +288,19 @@ else
 fi
 # Locked runs (version already public) sign and attest nothing new.
 n_fresh=$(count "^        if: steps\.push\.outputs\.mode == 'fresh'$" "$pub")
-if [ "$n_fresh" -eq 4 ]; then
+if [ "$n_fresh" -eq 4 ] && awk -v guard="        if: steps.push.outputs.mode == 'fresh'" '
+    /^      - / { fresh = 0 }
+    $0 == guard { fresh = 1 }
+    /cosign (sign|attest) --yes|uses: actions\/attest-build-provenance@/ && !fresh { exit 1 }
+  ' <<<"$pub"; then
   ok "sign, SBOM attest and both provenance steps run only in fresh mode"
 else
-  bad "fresh-mode guard on sign/attest/provenance count is $n_fresh, want 4"
+  bad "fresh-mode guards missing or misplaced on sign/attest/provenance"
+fi
+if grep -Fxq "        if: steps.verify.outcome == 'success'" <<<"$(grep -A1 -Fx '        id: promote' <<<"$pub")"; then
+  ok "promotion requires successful verification, never skipped verification"
+else
+  bad "promotion does not explicitly require successful verification"
 fi
 if grep -Eq 'gh attestation verify "oci://\$image@\$DIGEST" --bundle-from-oci .*--cert-identity "\$identity" .*--source-ref "\$REF" --source-digest "\$COMMIT"' <<<"$pub_j"; then
   ok "verify checks provenance in both registries, pinned to identity, ref and commit"

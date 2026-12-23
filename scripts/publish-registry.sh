@@ -7,10 +7,8 @@
 # attestation, provenance and verification stay in the workflow.
 #
 # Subcommands (inputs are OX_* environment variables):
-#   auth-alias  Copy the "docker.io" entry of the auth file to the
-#               "https://index.docker.io/v1/" key if that key is absent.
-#               podman/skopeo read "docker.io"; cosign's pinned
-#               go-containerregistry keychain reads only the index URL.
+#   auth-alias  Keep "docker.io" for podman/skopeo and copy the login
+#               to "https://index.docker.io/v1/" for cosign and gh.
 #               Never prints credentials.
 #   prepare     Stage OX_IMAGE_ID once to GHCR under OX_STAGE_TAG
 #               (stage-<run_id>-<run_attempt>), copy that exact digest
@@ -26,6 +24,7 @@
 #               registries, then other aliases in both, latest last.
 #               An existing full version tag never moves; an alias
 #               already at the digest is skipped, so a retry resumes.
+#   report      Read both registries after failure and flag split tags.
 #
 # Common inputs: OX_GHCR, OX_HUB (image names without tag), OX_AUTHFILE
 # (default $HOME/.docker/config.json), OX_PROGRESS (append-only log of
@@ -70,18 +69,15 @@ emit() {
 
 cmd_auth_alias() {
     [ -f "$auth" ] || die "auth file $auth missing"
-    if jq -e --arg k "$index_key" '.auths[$k]' "$auth" >/dev/null; then
-        echo "auth-alias: $index_key already present" >&2
-        return 0
-    fi
-    jq -e '.auths["docker.io"]' "$auth" >/dev/null || die "no docker.io entry in $auth; log in first"
+    jq -e '.auths["docker.io"].auth | strings | length > 0' "$auth" >/dev/null \
+        || die "no docker.io entry in $auth; log in first"
     local tmp
     tmp="$(umask 077; mktemp "$auth.XXXXXX")"
     jq --arg k "$index_key" '.auths[$k] = .auths["docker.io"]' "$auth" >"$tmp" \
         || { rm -f "$tmp"; die "could not rewrite $auth"; }
     chmod 600 "$tmp"
     mv "$tmp" "$auth"
-    echo "auth-alias: added $index_key beside docker.io (values not printed)" >&2
+    echo "auth-alias: synchronized $index_key with docker.io" >&2
 }
 
 # Check both versions before the first public write, even when only
@@ -198,10 +194,32 @@ cmd_promote() {
     note "promote: all tags confirmed in both registries"
 }
 
+# Best-effort snapshot, not a substitute for the write log. An unreadable
+# tag is not necessarily absent, especially after a lost acknowledgement.
+cmd_report() {
+    need OX_GHCR; need OX_HUB; need OX_TAGS; need OX_STAGE_TAG
+    local tag ghcr hub status progress=/dev/null
+    echo '| Tag | GHCR | Docker Hub | Status |'
+    echo '| --- | --- | --- | --- |'
+    for tag in $OX_TAGS "$OX_STAGE_TAG"; do
+        ghcr=$(digest_of "$OX_GHCR:$tag" optional 2>/dev/null) || ghcr=unknown
+        hub=$(digest_of "$OX_HUB:$tag" optional 2>/dev/null) || hub=unknown
+        if [ "$ghcr" = unknown ] || [ "$hub" = unknown ]; then
+            status='Check by hand'
+        elif [ "$ghcr" != "$hub" ]; then
+            status='**REGISTRIES DISAGREE**'
+        else
+            status='Match'
+        fi
+        echo "| $tag | ${ghcr:-absent} | ${hub:-absent} | $status |"
+    done
+}
+
 case "${1:-}" in
     auth-alias) cmd_auth_alias ;;
     prepare) cmd_prepare ;;
     promote) cmd_promote ;;
+    report) cmd_report ;;
     -h|--help) sed -n '2,/^set -/{ /^set -/d; s/^# \{0,1\}//; p; }' "$0" ;;
-    *) echo "usage: $0 auth-alias|prepare|promote" >&2; exit 2 ;;
+    *) echo "usage: $0 auth-alias|prepare|promote|report" >&2; exit 2 ;;
 esac

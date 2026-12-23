@@ -148,6 +148,11 @@ mutate "locked run re-signing fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
 old = "        if: steps.push.outputs.mode == \x27fresh\x27\n"
+assert old in s; p.write_text(s.replace(old, "", 1).replace("        id: verify\n", "        id: verify\n" + old))'
+mutate "promotion without verified evidence fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+old = "        if: steps.verify.outcome == \x27success\x27\n"
 assert old in s; p.write_text(s.replace(old, "", 1))'
 # shellcheck disable=SC2016 # literal $ in single-quoted pattern/fixture, no expansion intended
 mutate "inline tag push before verify fails" '
