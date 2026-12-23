@@ -5,7 +5,7 @@
 #
 # Covered: first publish, digest mismatch before promotion, failure
 # partway through promotion, retry after each, refusing to move an
-# existing version tag, listing failure is not "absent", ordering
+# existing version tag, read failure is not "absent", ordering
 # (version in both registries before aliases, latest last), and the
 # Docker Hub auth key alias.
 # ok/bad always return 0, so A && ok || bad is a safe if/else here.
@@ -17,12 +17,14 @@ script="$PWD/scripts/publish-registry.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export REG="$tmp/reg" STUBLOG="$tmp/stub.log"
+export GITHUB_OUTPUT="$tmp/output"
 mkdir -p "$tmp/bin"
 
 # Fake registry: $REG/<image path>/tags/<tag> holds the manifest text;
 # $REG/<image path>/m/<digest> holds every manifest the repo has.
 # Fault injection:
-#   STUB_FAIL_LIST=<image>        list-tags fails (network style)
+#   STUB_FAIL_PUSH=<image:tag>    GHCR push fails
+#   STUB_FAIL_READ=<image:tag>    inspect fails even if the tag exists
 #   STUB_FAIL_COPY=<image:tag>    copy to that destination fails
 #   STUB_LOSE_ACK=<image:tag>     copy writes, then reports failure
 #   STUB_MIRROR_RECOMPRESS=1      copy to a new repo changes the manifest
@@ -30,6 +32,9 @@ cat >"$tmp/bin/skopeo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "skopeo $*" >>"$STUBLOG"
+if [ "$1" = copy ]; then
+    [[ " $* " == *' --preserve-digests '* ]] || exit 98
+fi
 args=(); for a in "$@"; do case "$a" in --authfile|--all|--preserve-digests) ;; *) args+=("$a") ;; esac; done
 set -- "${args[@]}"
 # drop the value that followed --authfile (an absolute path)
@@ -40,20 +45,20 @@ ref() { local r="${1#docker://}"; case "$r" in *@*) echo "@${r#*@}" ;; *) echo "
 dig() { printf 'sha256:%s\n' "$(sha256sum <"$1" | cut -d' ' -f1)"; }
 cmd="$1"; shift
 case "$cmd" in
-  list-tags)
-    img="${1#docker://}"
-    [ "${STUB_FAIL_LIST:-}" != "$img" ] || { echo "dial tcp: i/o timeout" >&2; exit 1; }
-    d="$(dir "$1")"
-    [ -d "$d/tags" ] || { echo "Error: name unknown: repository name not known to registry" >&2; exit 1; }
-    printf '{"Tags":[%s]}\n' "$(ls "$d/tags" | sed 's/.*/"&"/' | paste -sd,)" ;;
   inspect)
-    [ "$1" = --raw ] && shift
+    [ "$1" = --raw ] || exit 98
+    shift
     d="$(dir "$1")"; r="$(ref "$1")"
+    if [ ! -d "$d/tags" ]; then
+        case "$1" in *ghcr.io/*) echo '403 Forbidden' >&2 ;; *) echo 'access denied' >&2 ;; esac
+        exit 1
+    fi
+    [ "${STUB_FAIL_READ:-}" != "${1#docker://}" ] || { echo "${STUB_ERROR:-403 Forbidden}" >&2; exit 1; }
     case "$r" in
       :*) f="$d/tags/${r#:}" ;;
       @*) f="$d/m/${r#@}" ;;
     esac
-    [ -f "$f" ] || { echo "manifest unknown" >&2; exit 1; }
+    [ -f "$f" ] || { echo "reading manifest ${r:1} in ${d#"$REG/"}: manifest unknown" >&2; exit 1; }
     cat "$f" ;;
   copy)
     src="$1" dst="$2"
@@ -78,6 +83,7 @@ case "$1" in
   push)
     shift; df=""; ref=""
     while [ $# -gt 0 ]; do case "$1" in --authfile) shift 2 ;; --digestfile) df="$2"; shift 2 ;; *) ref="$1"; shift ;; esac; done
+    [ "${STUB_FAIL_PUSH:-}" != "$ref" ] || exit 125
     id="$(cat "$REG/.tag-$(printf '%s' "$ref" | tr '/:' '__')")"
     img="${ref%:*}"; tag="${ref##*:}"; d="$REG/$img"
     mkdir -p "$d/tags" "$d/m"
@@ -101,8 +107,9 @@ pass=0 fail=0
 ok() { echo "ok   $1"; pass=$((pass + 1)); }
 bad() { echo "FAIL $1"; fail=$((fail + 1)); }
 tagd() { local f="$REG/$1/tags/$2"; [ -f "$f" ] && echo "sha256:$(sha256sum <"$f" | cut -d' ' -f1)" || echo absent; }
-reset() { rm -rf "$REG"; mkdir -p "$REG"; : >"$STUBLOG"; : >"$OX_PROGRESS"; unset STUB_FAIL_LIST STUB_FAIL_COPY STUB_LOSE_ACK STUB_MIRROR_RECOMPRESS; }
+reset() { rm -rf "$REG"; mkdir -p "$REG"; : >"$STUBLOG"; : >"$OX_PROGRESS"; unset STUB_FAIL_READ STUB_FAIL_COPY STUB_LOSE_ACK STUB_MIRROR_RECOMPRESS; }
 prepare() { # <image-id> <stage>  -> sets rc, out
+    : >"$GITHUB_OUTPUT"
     rc=0; out=$(OX_VERSION=$V OX_IMAGE_ID=$1 OX_STAGE_TAG=$2 "$script" prepare 2>"$tmp/err") || rc=$?
 }
 promote() { # <digest>
@@ -111,12 +118,13 @@ promote() { # <digest>
 val() { sed -n "s/^$1=//p" <<<"$out"; }
 writes() { grep -c '^skopeo copy\|^podman push' "$STUBLOG" || true; }
 
-# 1. First publish: stage only, no public tag; then promote.
+# 1. Unpublished repositories deny reads. Stage before resolving tags.
 reset
 prepare "$ID1" stage-1-1
 d1=$(val digest)
 if [ $rc -eq 0 ] && [ "$(val mode)" = fresh ] && [ "$(tagd $G stage-1-1)" = "$d1" ] \
-   && [ "$(tagd $H stage-1-1)" = "$d1" ] && [ "$(tagd $G $V)" = absent ] && [ "$(tagd $G $SHA)" = absent ]; then
+   && [ "$(tagd $H stage-1-1)" = "$d1" ] && [ "$(tagd $G $V)" = absent ] && [ "$(tagd $G $SHA)" = absent ] \
+   && [ "$(cat "$GITHUB_OUTPUT")" = "$(printf 'mode=fresh\ndigest=%s' "$d1")" ]; then
     ok "fresh prepare stages one digest in both registries, no public tag"
 else bad "fresh prepare: rc=$rc $out $(cat "$tmp/err")"; fi
 grep -q "copy .*$G@$d1 .*$H:stage-1-1" "$STUBLOG" && ok "mirror is a digest copy from GHCR, not a second push" || bad "mirror not copied from GHCR digest"
@@ -126,18 +134,29 @@ promote "$d1"
 order=$(grep '^skopeo copy' "$STUBLOG" | sed -E 's/.*docker:\/\/([^ ]+)$/\1/' | paste -sd' ')
 want="$G:$V $H:$V $G:$SHA $H:$SHA $G:v1.0 $H:v1.0 $G:latest $H:latest"
 [ $rc -eq 0 ] && [ "$order" = "$want" ] && ok "promote order: version both, aliases, latest last" || bad "promote order rc=$rc: $order"
-grep -q "skopeo copy .*docker://$G@$d1 docker://$G:latest" "$STUBLOG" && ok "promotion copies by digest within the registry" || bad "promotion not by digest"
+[ "$(grep -c "^skopeo copy .*docker://\(.*\)@$d1 docker://\1:" "$STUBLOG")" -eq 8 ] && ok "every promotion copies by digest within the registry" || bad "promotion not by digest"
+: >"$STUBLOG"; promote "$d1"
+[ $rc -eq 0 ] && [ "$(writes)" -eq 0 ] && ok "repeat promote writes nothing" || bad "repeat promotion"
 
 # 2. Digest mismatch before promotion: nothing public moves; retry is fresh.
 reset
-rc=0; out=$(STUB_MIRROR_RECOMPRESS=1 OX_VERSION=$V OX_IMAGE_ID=$ID1 OX_STAGE_TAG=stage-2-1 "$script" prepare 2>"$tmp/err") || rc=$?
-[ $rc -ne 0 ] && [ "$(tagd $G $V)$(tagd $H $V)" = absentabsent ] && grep -q 'Docker Hub stage-2-1 is' "$tmp/err" \
+STUB_MIRROR_RECOMPRESS=1 prepare "$ID1" stage-2-1
+[ $rc -ne 0 ] && [ ! -s "$GITHUB_OUTPUT" ] && [ "$(tagd $G $V)$(tagd $H $V)" = absentabsent ] && grep -q 'Docker Hub stage-2-1 is' "$tmp/err" \
     && ok "mirror digest mismatch stops before any public tag" || bad "mismatch not caught: rc=$rc"
 grep -q '^FAILED: ' "$OX_PROGRESS" && ok "progress log records the failure" || bad "no FAILED line"
 prepare "$ID2" stage-2-2
 d2=$(val digest)
 [ $rc -eq 0 ] && [ "$(val mode)" = fresh ] && promote "$d2" && [ $rc -eq 0 ] && [ "$(tagd $H $V)" = "$d2" ] \
     && ok "retry after mismatch publishes a fresh build (leftover stage does not block)" || bad "retry after mismatch rc=$rc $(cat "$tmp/err")"
+
+reset
+STUB_FAIL_PUSH="$G:stage-2-1" prepare "$ID1" stage-2-1
+[ $rc -ne 0 ] && [ ! -s "$GITHUB_OUTPUT" ] && [ "$(writes)" -eq 1 ] && ok "GHCR push failure stops before mirror" || bad "failed push continued"
+STUB_FAIL_COPY="$H:stage-2-2" prepare "$ID1" stage-2-2
+[ $rc -ne 0 ] && [ ! -s "$GITHUB_OUTPUT" ] && [ "$(tagd $G $V)$(tagd $H $V)" = absentabsent ] \
+    && ok "stage copy failure leaves no release" || bad "failed mirror continued"
+prepare "$ID2" stage-2-3
+[ $rc -eq 0 ] && [ "$(val mode)" = fresh ] && [ "$(val digest)" = "$d2" ] && ok "retry after stage failure is fresh" || bad "failed stage retry"
 
 # A stale unsigned sha- alias from an earlier attempt must not block.
 reset
@@ -147,7 +166,8 @@ promote "$d"
 [ $rc -eq 0 ] && [ "$(tagd $G $SHA)" = "$d" ] && ok "stale sha- alias is moved, never blocks a retry" || bad "stale sha alias rc=$rc $(cat "$tmp/err")"
 
 # 3. Failure partway through promotion, then retry (rebuilt image ID2).
-for case in "fail:$H:$V" "fail:$G:latest" "lostack:$G:$V" "lostack:$H:latest"; do
+for case in "fail:$G:$V" "fail:$H:$V" "fail:$G:$SHA" "fail:$H:$SHA" "fail:$G:v1.0" "fail:$H:v1.0" \
+            "fail:$G:latest" "fail:$H:latest" "lostack:$G:$V" "lostack:$H:latest"; do
     kind="${case%%:*}" target="${case#*:}"
     reset
     prepare "$ID1" stage-4-1; d1=$(val digest)
@@ -158,15 +178,15 @@ for case in "fail:$H:$V" "fail:$G:latest" "lostack:$G:$V" "lostack:$H:latest"; d
     if [ "$target" = "$G:latest" ] || [ "$target" = "$H:latest" ]; then
         [ "$(tagd $G $V)$(tagd $H $V)" = "$d1$d1" ] || bad "$case: versions not both done before latest"
     fi
-    # Retry: a rebuild (ID2) must lock to the public digest, not push.
+    # Retry stages ID2, but never selects it if either version is public.
     : >"$STUBLOG"
     prepare "$ID2" stage-4-2
     if [ "$(tagd $G $V)$(tagd $H $V)" = absentabsent ]; then
-        [ $rc -eq 0 ] && [ "$(val mode)" = fresh ] || bad "$case: retry with no public version should be fresh"
         d_retry=$(val digest)
+        [ $rc -eq 0 ] && [ "$(val mode)" = fresh ] && [ "$d_retry" != "$d1" ] || bad "$case: retry with no public version should be fresh"
     else
-        if [ $rc -eq 0 ] && [ "$(val mode)" = locked ] && [ "$(val digest)" = "$d1" ] && ! grep -q '^podman push' "$STUBLOG"; then
-            ok "$case: retry locks to the already public digest, pushes nothing"
+        if [ $rc -eq 0 ] && [ "$(cat "$GITHUB_OUTPUT")" = "$(printf 'mode=locked\ndigest=%s' "$d1")" ] && [ "$(tagd $G stage-4-2)" != "$d1" ]; then
+            ok "$case: retry locks to the already public digest, not the rebuild"
         else bad "$case: retry not locked rc=$rc $out $(cat "$tmp/err")"; continue; fi
         d_retry=$d1
     fi
@@ -186,19 +206,30 @@ mkdir -p "$REG/$H/m"; cp "$REG/$G/m/$d_other" "$REG/$H/m/$d_other"
 promote "$d_other"
 [ $rc -ne 0 ] && [ "$(tagd $G $V)" = "$d1" ] && grep -q 'refusing to move existing' "$tmp/err" && [ "$(writes)" -eq 0 ] \
     && ok "promote refuses to move an existing version tag, writes nothing" || bad "version moved rc=$rc"
+rc=0; OX_VERSION="" OX_DIGEST=$d_other OX_TAGS=$TAGS "$script" promote 2>"$tmp/err" || rc=$?
+[ $rc -ne 0 ] && [ "$(writes)" -eq 0 ] && ok "missing version input cannot turn a release into an alias" || bad "unguarded version"
 # Version split across registries with different digests: stop.
 cp "$REG/$G/m/$d_other" "$REG/$H/tags/$V"
 prepare "$ID2" stage-5-3
 [ $rc -ne 0 ] && grep -q 'differs between registries' "$tmp/err" && ok "conflicting version digests stop prepare" || bad "conflict not caught rc=$rc"
 
-# 5. Listing failure is never "absent" (would allow a fresh push over v1.0.0).
+# 5. A Hub-only version locks either registry, even if it appeared after prepare.
 reset
-prepare "$ID1" stage-6-1; d1=$(val digest); promote "$d1"
-: >"$STUBLOG"
-rc=0; STUB_FAIL_LIST=$H OX_VERSION=$V OX_IMAGE_ID=$ID2 OX_STAGE_TAG=stage-6-2 "$script" prepare >/dev/null 2>"$tmp/err" || rc=$?
-[ $rc -ne 0 ] && [ "$(writes)" -eq 0 ] && ok "list-tags failure stops prepare with no writes" || bad "list failure tolerated rc=$rc"
-rc=0; STUB_FAIL_LIST=$G OX_VERSION=$V OX_DIGEST=$d1 OX_TAGS=$TAGS "$script" promote 2>"$tmp/err" || rc=$?
-[ $rc -ne 0 ] && ok "list-tags failure stops promote" || bad "promote tolerated list failure"
+prepare "$ID1" stage-6-1; d1=$(val digest)
+prepare "$ID2" stage-6-2; d2=$(val digest)
+cp "$REG/$H/m/$d1" "$REG/$H/tags/$V"
+: >"$STUBLOG"; promote "$d2"
+[ $rc -ne 0 ] && [ "$(writes)" -eq 0 ] && ok "Hub version conflict stops before writing GHCR" || bad "missed Hub-only conflict"
+prepare "$ID2" stage-6-3
+[ $rc -eq 0 ] && [ "$(val mode)" = locked ] && [ "$(val digest)" = "$d1" ] && ok "Hub-only version locks prepare" || bad "missed Hub lock"
+attempt=3
+for error in '403 Forbidden' 'access denied' 'name unknown' 'dial tcp: i/o timeout'; do
+    attempt=$((attempt + 1))
+    STUB_FAIL_READ="$H:$V" STUB_ERROR="$error" prepare "$ID2" "stage-6-$attempt"
+    [ $rc -ne 0 ] && [ ! -s "$GITHUB_OUTPUT" ] && ok "$error stops prepare, no digest emitted" || bad "$error treated as absent"
+    : >"$STUBLOG"; STUB_FAIL_READ="$H:$V" STUB_ERROR="$error" promote "$d2"
+    [ $rc -ne 0 ] && [ "$(writes)" -eq 0 ] && ok "$error stops promote before any write" || bad "$error allowed a write"
+done
 # Locked digest missing from a registry: stop, recover by hand.
 reset
 prepare "$ID1" stage-7-1; d1=$(val digest); promote "$d1"
@@ -210,11 +241,16 @@ reset
 prepare "$ID1" stage-8-1; d1=$(val digest); rm -f "$REG/$H/m/$d1"; : >"$STUBLOG"
 promote "$d1"
 [ $rc -ne 0 ] && [ "$(writes)" -eq 0 ] && ok "promote with digest missing in a registry moves nothing" || bad "promote moved tags rc=$rc"
-# Stage tags are never reused.
+# Only run/attempt scratch tags are allowed before verification.
 reset
-prepare "$ID1" stage-9-1
-rc=0; OX_VERSION="" OX_IMAGE_ID=$ID1 OX_STAGE_TAG=stage-9-1 "$script" prepare >/dev/null 2>"$tmp/err" || rc=$?
-[ $rc -ne 0 ] && grep -q 'never reused' "$tmp/err" && ok "existing stage tag is refused" || bad "stage reuse rc=$rc"
+prepare "$ID1" latest
+[ $rc -ne 0 ] && [ "$(writes)" -eq 0 ] && ok "cannot stage under a public alias" || bad "public stage allowed"
+# A prerelease gets the same immutable lock but no minor or latest.
+V=v1.0.0-rc.1 TAGS="v1.0.0-rc.1 $SHA"
+prepare "$ID1" stage-9-1; d1=$(val digest); promote "$d1"
+prepare "$ID2" stage-9-2
+[ $rc -eq 0 ] && [ "$(val mode)" = locked ] && [ "$(val digest)" = "$d1" ] \
+    && [ "$(tagd $H latest)" = absent ] && ok "prerelease locks without latest" || bad "prerelease retry"
 # Main dispatch (no version): aliases move, latest last.
 reset
 rc=0; out=$(OX_VERSION="" OX_IMAGE_ID=$ID1 OX_STAGE_TAG=stage-10-1 "$script" prepare 2>"$tmp/err") || rc=$?
