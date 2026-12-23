@@ -31,6 +31,7 @@ JSON
 JSON
     ;;
   "run"*) echo "stub run ok: $*" ;;
+  "tag "*|"rmi "*) echo "stub promote ok: $*" ;;
   *" save "*|*" pull "*|"save "*|"pull "*) echo "stub transfer ok: $*" ;;
   "unshare "*) echo "stub unshare ok: $*" ;;
   *) echo "unexpected stub podman call: $*" >&2; exit 1 ;;
@@ -99,12 +100,14 @@ echo "ok   no publish/sign command in script"
 : > "$log"
 out="$(scripts/rechunk-image.sh --apply --max-layers 96)"
 case "$out" in *"Rechunked image ready locally"*) echo "ok   apply completes" ;; *) fail "apply output" ;; esac
-grep -q 'rpm-ostree compose build-chunked-oci --bootc --format-version=2 --max-layers=96 --from=localhost/oxidation:dev --output=containers-storage:localhost/oxidation:rechunked' "$log" ||
+grep -q 'rpm-ostree compose build-chunked-oci --bootc --format-version=2 --max-layers=96 --from=localhost/oxidation:dev --output=containers-storage:localhost/oxidation:rechunked-candidate-' "$log" ||
   fail "apply command shape wrong: $(cat "$log")"
 echo "ok   apply command is local containers-storage only"
 if grep -Eq 'push|login|cosign|skopeo' "$log"; then
   fail "apply touched a registry/signing tool: $(cat "$log")"
 fi
+grep -q 'podman tag localhost/oxidation:rechunked-candidate-' "$log" || fail "candidate not promoted after verify: $(cat "$log")"
+echo "ok   candidate promoted to output only after verify"
 echo "ok   apply never publishes"
 
 # 5. --apply without rpm-ostree is an honest blocker (exit 3).
@@ -121,7 +124,7 @@ echo "ok   missing rpm-ostree blocker"
 out="$(XDG_CACHE_HOME="$tmp/cache" scripts/rechunk-image.sh --apply --in-image)"
 case "$out" in *"Rechunked image ready locally"*) echo "ok   in-image apply completes" ;; *) fail "in-image output: $out" ;; esac
 grep -q 'podman run --rm --privileged' "$log" || fail "in-image run shape: $(cat "$log")"
-grep -q 'rpm-ostree compose build-chunked-oci --bootc --format-version=2 --max-layers=128 --from=localhost/oxidation:dev --output=containers-storage:localhost/oxidation:rechunked' "$log" ||
+grep -q 'rpm-ostree compose build-chunked-oci --bootc --format-version=2 --max-layers=128 --from=localhost/oxidation:dev --output=containers-storage:localhost/oxidation:rechunked-candidate-' "$log" ||
   fail "in-image rechunk shape: $(cat "$log")"
 echo "ok   in-image rechunk is local containers-storage only"
 if grep -Eq 'push|login|cosign|skopeo' "$log"; then

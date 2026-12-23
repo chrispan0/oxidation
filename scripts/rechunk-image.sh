@@ -170,12 +170,15 @@ bootc_label() {
 # Labels: source labels are preserved by build-chunked-oci; the extra
 # label marks the artifact as rechunked so SBOM/signing steps and
 # humans can tell it apart from the plain build.
+# Validate a candidate tag first; OUTPUT only moves after lint/status
+# pass, so a rejected rechunk never replaces the previous image there.
+CANDIDATE="${OUTPUT}-candidate-$$"
 CMD=("$RPM_OSTREE" compose build-chunked-oci
      --bootc
      --format-version=2
      "--max-layers=$MAX_LAYERS"
      "--from=$SOURCE"
-     "--output=containers-storage:$OUTPUT"
+     "--output=containers-storage:$CANDIDATE"
      --label containers.bootc=1
      --label oxidation.rechunked=1)
 
@@ -264,11 +267,11 @@ CONF
     "$SOURCE" \
     rpm-ostree compose build-chunked-oci \
       --bootc --format-version=2 "--max-layers=$MAX_LAYERS" \
-      "--from=$SOURCE" "--output=containers-storage:$OUTPUT" \
+      "--from=$SOURCE" "--output=containers-storage:$CANDIDATE" \
       --label containers.bootc=1 --label oxidation.rechunked=1
   "$PODMAN" --root "$work/storage" --runroot "$work/runroot" \
-    save --format oci-dir -o "$work/out-oci" "$OUTPUT" >/dev/null
-  "$PODMAN" pull "oci:$work/out-oci:$OUTPUT" >/dev/null
+    save --format oci-dir -o "$work/out-oci" "$CANDIDATE" >/dev/null
+  "$PODMAN" pull "oci:$work/out-oci:$CANDIDATE" >/dev/null
   trap - EXIT
   "$PODMAN" unshare rm -rf "$work" 2>/dev/null || rm -rf "$work"
 }
@@ -290,12 +293,15 @@ else
 fi
 
 echo
-echo "Verifying rechunked output (still local, still unpublished):"
-audit_image "$OUTPUT" || die "rechunked output $OUTPUT not found after rechunk"
-label="$(bootc_label "$OUTPUT")"
-[ "$label" = "1" ] || die "rechunked output lacks containers.bootc=1 (got: ${label:-<missing>})"
-"$PODMAN" run --rm "$OUTPUT" bootc container lint
-"$PODMAN" run --rm "$OUTPUT" /usr/bin/oxctl status
+echo "Verifying rechunked candidate (still local, still unpublished):"
+cleanup_candidate() { "$PODMAN" rmi "$CANDIDATE" >/dev/null 2>&1 || true; }
+audit_image "$CANDIDATE" || { cleanup_candidate; die "rechunked candidate $CANDIDATE not found after rechunk"; }
+label="$(bootc_label "$CANDIDATE")"
+[ "$label" = "1" ] || { cleanup_candidate; die "rechunked candidate lacks containers.bootc=1 (got: ${label:-<missing>}); $OUTPUT unchanged"; }
+"$PODMAN" run --rm "$CANDIDATE" bootc container lint || { cleanup_candidate; die "candidate failed bootc container lint; $OUTPUT unchanged"; }
+"$PODMAN" run --rm "$CANDIDATE" /usr/bin/oxctl status || { cleanup_candidate; die "candidate failed oxctl status; $OUTPUT unchanged"; }
+"$PODMAN" tag "$CANDIDATE" "$OUTPUT"
+cleanup_candidate
 echo "Rechunked image ready locally: $OUTPUT"
 echo "Not published. SBOM, signing, provenance, and an update test"
 echo "from a non-rechunked deployment must target this exact image"
