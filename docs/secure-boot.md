@@ -393,3 +393,33 @@ Remaining ceremony, trust route, and HSM choices are tracked in the
   package-name confirmation inside the bootc image (Fedora names are
   verified: `sbsigntools`, `systemd-ukify`, `systemd-boot-unsigned`,
   `python3-virt-firmware` + `virt-sb-certs`, `mokutil`).
+
+## Production-key MOK boot test (2026-12-23)
+
+Chris signed a test UKI offline with the production key (private key
+never left his custody; only the signed `.efi` was used here).
+Verified on the Fedora laptop in QEMU/OVMF (KVM, q35, SMM, secboot
+OVMF) via Microsoft-signed shim 16.1-7, with the production public
+certificate (`brand/secure-boot/oxidation-sb.der`, SHA-256 fingerprint
+`C6:C5:A4:11:D7:74:36:59:85:79:7F:75:76:27:AD:6E:DD:4C:70:D7:63:6A:27:CB:4B:ED:4F:99:FE:A7:C2:41`)
+enrolled into `MokList` of a throwaway VARS copy (`virt-fw-vars
+--add-mok`, `SecureBootEnable` true):
+
+| case | setup | result |
+|---|---|---|
+| prod-boot | shim + production-signed test UKI, MokList(prod cert), SB on | **boots**; marker `OXIDATION_SB_MOK_BOOT_OK`, in-guest SecureBoot efivar `6 0 0 0 1` |
+| prod-nomok | shim + production-signed test UKI, stock VARS (no MokList), SB on | **rejected by shim**: `Verification failed: (0x1A) Security Violation` |
+| prod-unsigned | shim + unsigned test UKI, MokList(prod cert), SB on | **rejected by shim**: same `Verification failed` |
+
+Also verified: `sbverify --cert oxidation-sb.crt` passes the signed
+UKI (SHA-256 `a0fb8ba5860e9279e13dc4bd6e5851a854c02eb03e1fdc65608afb6bc707e618`)
+and fails the unsigned UKI
+(`f84ee85e40e6656af08526bb91d713fe20a4c2e13cc46949a62851e09127cb3c`).
+Evidence logs retained on the laptop at `/tmp/ox-sb-prod-evidence/`
+(not committed; test UKI is a host-kernel + busybox fixture, not an
+Oxidation image, and is not shipped).
+
+Honest limits: this proves the production key/cert pair signs a UKI
+that shim trusts via MOK in QEMU. It does **not** prove interactive
+MokManager enrollment, boot on physical hardware, EL10 in-image
+tooling, or a signed Oxidation release artifact.
