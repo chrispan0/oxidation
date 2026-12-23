@@ -18,11 +18,10 @@
 #   the build phase is byte-identical in both. Unpinned actions FAIL.
 # - Publish job order: gate -> Docker Hub mirror config validation ->
 #   build -> bootc lint/smoke -> SBOM -> GHCR + Docker Hub login ->
-#   push sha tag to both (digests must match) -> cosign sign (by
-#   digest, both registries) -> SBOM attest (both) -> provenance
-#   (both) -> verify (both) -> promote mutable tags (both). Push uses
-#   the SBOM'd image ID; sign/attest/provenance/verify/promote use the
-#   pushed digest; GHCR provenance subject-name equals env.IMAGE and
+#   stage once and mirror by digest -> lock to any public version ->
+#   sign, SBOM attest and create provenance (fresh only) -> verify in
+#   both registries -> promote by verified digest. Staging uses the
+#   SBOM'd image ID; GHCR provenance subject-name equals env.IMAGE and
 #   the Docker Hub subject is the validated mirror image; logins and
 #   pushes use the Docker-format auth file provenance can read.
 # - Docker Hub mirror config comes only from the ghcr-release
@@ -155,14 +154,16 @@ if grep -Eq '^    environment: ghcr-release$' <<<"$pub" && [ "$env_all" -eq 1 ];
 else
   bad "ghcr-release environment missing from publish job or present elsewhere ($env_all)"
 fi
-# Concurrency groups split dry runs from publishes: GitHub keeps one
-# pending run per group, so a shared group lets a dry-run dispatch
-# cancel a pending publish.
-# shellcheck disable=SC2016 # literal ${{ }} in the workflow
-if grep -Eq '^  group: publish-.*inputs\.dry_run' "$workflow"; then
-  ok "concurrency group splits dry runs from publishes"
+# Only publish jobs queue. The default single pending slot replaces a
+# waiting publish when a third arrives, even with cancellation off.
+if [ "$(count '^[[:space:]]*concurrency:' "$all_nc")" -eq 1 ] \
+   && grep -Fxq '    concurrency:' <<<"$pub" \
+   && grep -Fxq '      group: publish-release' <<<"$pub" \
+   && grep -Fxq '      cancel-in-progress: false' <<<"$pub" \
+   && grep -Fxq '      queue: max' <<<"$pub"; then
+  ok "publish jobs share the max queue; dry runs do not participate"
 else
-  bad "concurrency group does not split on inputs.dry_run"
+  bad "expected a single non-cancelling max queue on publish only"
 fi
 # OS identity smoke asserts ID, not just prints os-release (both jobs).
 id_asserts=$(count "grep -qx 'ID=\"oxidation\"' /usr/lib/os-release" "$all_nc")
@@ -182,10 +183,10 @@ fi
 write_re=':[[:space:]]*write([[:space:]]|$)|write-all'
 w_all=$(count "$write_re" "$all_nc")
 w_pub=$(count "$write_re" "$pub")
-if [ "$w_all" -eq "$w_pub" ]; then
-  ok "write scopes appear only in the publish job ($w_pub)"
+if [ "$w_all" -eq 3 ] && [ "$w_all" -eq "$w_pub" ]; then
+  ok "only the three required write scopes appear, in publish only"
 else
-  bad "write scopes outside the publish job ($w_all in file, $w_pub in publish)"
+  bad "expected exactly three publish-only write scopes ($w_all in file, $w_pub in publish)"
 fi
 for scope in packages id-token attestations; do
   if grep -Eq "^      $scope: write([[:space:]]|$)" <<<"$pub"; then
@@ -195,7 +196,7 @@ for scope in packages id-token attestations; do
   fi
 done
 # Every registry/signing command lives in the publish job only.
-reg_re='podman[[:space:]]+(login|push)|docker[[:space:]]+(login|push)|login-action|skopeo[[:space:]]+copy|cosign[[:space:]]+(sign|attest|verify)|attest-build-provenance|crane[[:space:]]|oras[[:space:]]+push'
+reg_re='scripts/publish-registry\.sh|gh attestation verify|podman[[:space:]]+(login|push)|docker[[:space:]]+(login|push)|login-action|skopeo[[:space:]]+copy|cosign[[:space:]]+(sign|attest|verify)|attest-build-provenance|crane[[:space:]]|oras[[:space:]]+push'
 r_all=$(count "$reg_re" "$all_nc")
 r_pub=$(count "$reg_re" "$pub")
 if [ "$r_pub" -gt 0 ] && [ "$r_all" -eq "$r_pub" ]; then
@@ -258,30 +259,53 @@ if [ "$n_subj_digest" -eq 2 ]; then
 else
   bad "provenance subject-digest count is $n_subj_digest, want 2 (GHCR + Docker Hub)"
 fi
-n_tag=$(count 'podman tag ' "$pub")
-n_tag_ok=$(count 'podman tag "\$IMAGE_ID" ' "$pub")
-if [ "$n_tag" -ge 1 ] && [ "$n_tag" -eq "$n_tag_ok" ] \
-   && grep -q 'IMAGE_ID: \${{ steps\.sbom\.outputs\.image_id }}' <<<"$pub"; then
-  ok "pushed tags come from the SBOM'd image ID"
+if [ "$(count 'podman (tag|push) ' "$pub")" -eq 0 ] \
+   && grep -Fq 'STAGE_TAG: stage-${{ github.run_id }}-${{ github.run_attempt }}' <<<"$pub" \
+   && grep -q 'IMAGE_ID: \${{ steps\.sbom\.outputs\.image_id }}' <<<"$pub" \
+   && grep -qF 'OX_IMAGE_ID="$IMAGE_ID"' <<<"$pub"; then
+  ok "the only push is the tested script's, of the SBOM'd image ID"
 else
-  bad "a pushed tag is not the SBOM step's image ID ($n_tag_ok of $n_tag)"
+  bad "inline podman tag/push in publish job, or prepare not fed the SBOM image ID"
 fi
 # @sigstore/oci (provenance push-to-registry) reads only this file.
 auth='--authfile "\$HOME/\.docker/config\.json"'
-n_push=$(count 'podman push ' "$pub_j")
-n_push_ok=$(count "podman push $auth" "$pub_j")
+n_reg=$(count 'scripts/publish-registry\.sh (prepare|promote)' "$pub_j")
+n_reg_ok=$(count 'OX_AUTHFILE="\$HOME/\.docker/config\.json" .*scripts/publish-registry\.sh (prepare|promote)' "$pub_j")
 if grep -Eq "podman login ghcr\.io $auth" <<<"$pub_j" \
    && grep -Eq "podman login docker\.io $auth" <<<"$pub_j" \
-   && [ "$n_push" -ge 1 ] && [ "$n_push" -eq "$n_push_ok" ]; then
+   && grep -q 'scripts/publish-registry\.sh auth-alias' <<<"$pub" \
+   && [ "$n_reg" -eq 2 ] && [ "$n_reg" -eq "$n_reg_ok" ]; then
   ok "GHCR + Docker Hub login/push use the Docker-format auth file"
 else
   bad "GHCR/Docker Hub login/push not on \$HOME/.docker/config.json (provenance push would lack credentials)"
 fi
-# Mirror push must prove digest equality before signing/promotion.
-if grep -qF 'if [ "$mirror_digest" != "$digest" ]; then' <<<"$pub"; then
-  ok "Docker Hub push digest must equal the GHCR digest"
+# Mirror is a digest copy of GHCR, checked by the tested script.
+if grep -q 'skopeo copy --all --preserve-digests' scripts/publish-registry.sh \
+   && grep -q 'Docker Hub \$stage is \$got, GHCR is \$digest' scripts/publish-registry.sh; then
+  ok "Docker Hub stage is a digest-preserving copy checked against GHCR"
 else
-  bad "Docker Hub mirror digest is not checked against the GHCR digest"
+  bad "publish-registry.sh no longer copies/checks the mirror digest"
+fi
+# Locked runs (version already public) sign and attest nothing new.
+n_fresh=$(count "^        if: steps\.push\.outputs\.mode == 'fresh'$" "$pub")
+if [ "$n_fresh" -eq 4 ] && awk -v guard="        if: steps.push.outputs.mode == 'fresh'" '
+    /^      - / { fresh = 0 }
+    $0 == guard { fresh = 1 }
+    /cosign (sign|attest) --yes|uses: actions\/attest-build-provenance@/ && !fresh { exit 1 }
+  ' <<<"$pub"; then
+  ok "sign, SBOM attest and both provenance steps run only in fresh mode"
+else
+  bad "fresh-mode guards missing or misplaced on sign/attest/provenance"
+fi
+if grep -Fxq "        if: steps.verify.outcome == 'success'" <<<"$(grep -A1 -Fx '        id: promote' <<<"$pub")"; then
+  ok "promotion requires successful verification, never skipped verification"
+else
+  bad "promotion does not explicitly require successful verification"
+fi
+if grep -Eq 'gh attestation verify "oci://\$image@\$DIGEST" --bundle-from-oci .*--cert-identity "\$identity" .*--source-ref "\$REF" --source-digest "\$COMMIT"' <<<"$pub_j"; then
+  ok "verify checks provenance in both registries, pinned to identity, ref and commit"
+else
+  bad "verify does not check provenance attestations per registry"
 fi
 }
 # Tag-pinned actions run in this privileged job (id-token/packages/
@@ -343,7 +367,7 @@ l_lint=$(line_of 'bootc container lint')
 l_sbom=$(line_of 'scripts/sbom\.sh')
 l_login=$(line_of 'podman login ghcr\.io')
 l_login_dh=$(line_of 'podman login docker\.io')
-l_push=$(line_of 'podman push ')
+l_push=$(line_of 'scripts/publish-registry\.sh prepare')
 l_sign=$(line_of 'cosign sign --yes')
 l_attest=$(line_of 'cosign attest --yes')
 l_prov=$(line_of 'attest-build-provenance')
@@ -361,6 +385,8 @@ order "sign before SBOM attest" "$l_sign" "$l_attest"
 order "attest before provenance" "$l_attest" "$l_prov"
 order "provenance before verify" "$l_prov" "$l_verify"
 order "verify before mutable tags move" "$l_verify" "$l_promote"
+l_promote_cmd=$(line_of 'scripts/publish-registry\.sh promote')
+order "promote step runs the tested promote" "$l_promote" "$l_promote_cmd"
 
 # --- Rechunk script stays publish-free --------------------------------
 if grep -Eq 'podman[[:space:]]+push|podman[[:space:]]+login|skopeo[[:space:]]+copy|cosign[[:space:]]+(sign|attest)' "$rechunk"; then

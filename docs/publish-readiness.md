@@ -80,7 +80,8 @@ and store a replacement.
       SBOM artifact, publish job skipped).
 - [ ] On the release commit, `tests/publish-gate-check.sh`,
       `tests/rechunk-publish-check.sh`,
-      `scripts/rechunk-publish-check.sh`, and `tests/sbom-verify.sh` pass.
+      `scripts/rechunk-publish-check.sh`, `tests/publish-registry.sh`,
+      and `tests/sbom-verify.sh` pass.
 - [ ] The exact commit to release is written down, is on `origin/main`,
       and is the commit the dry run covered.
 - [ ] The first public release tag, `v1.0.0`, does not already exist.
@@ -106,9 +107,13 @@ and store a replacement.
 - [ ] Reviewer checks ref and commit, then **Review deployments** >
       **Approve and deploy**.
 - [ ] Run summary is headed **Published and signed**.
-- [ ] GHCR and Docker Hub show the **same digest**.
-- [ ] cosign signature, SPDX SBOM attestation, and build provenance exist
-      in **each** registry (signing one does not sign the other).
+- [ ] Summary lists the stage tag `stage-<run_id>-<run_attempt>` and
+      every attempted and confirmed write with its digest.
+- [ ] GHCR and Docker Hub show the **same digest** for `v1.0.0`,
+      `sha-<short>`, `v1.0`, and `latest`.
+- [ ] cosign signature, SPDX SBOM attestation, and SLSA v1 build
+      provenance verify in **each** registry (signing one does not sign
+      the other).
 
 ## After publish (manual)
 
@@ -121,7 +126,9 @@ and store a replacement.
 
 ```sh
 digest='sha256:REPLACE_ME'
-identity='https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@refs/tags/v1.0.0'
+ref='refs/tags/v1.0.0'
+commit='REPLACE_WITH_FULL_COMMIT_SHA'
+identity="https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@$ref"
 for image in ghcr.io/chrispan0/oxidation docker.io/cpan0/oxidation; do
   cosign verify \
     --certificate-identity "$identity" \
@@ -131,7 +138,9 @@ for image in ghcr.io/chrispan0/oxidation docker.io/cpan0/oxidation; do
     --certificate-identity "$identity" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
     "$image@$digest"
-  gh attestation verify "oci://$image@$digest" --repo chrispan0/oxidation
+  gh attestation verify "oci://$image@$digest" --bundle-from-oci \
+    --repo chrispan0/oxidation --cert-identity "$identity" \
+    --source-ref "$ref" --source-digest "$commit"
 done
 ```
 
@@ -150,12 +159,23 @@ differ, signing or attestation fails, verification fails, or the summary
 says **PUBLISH INCOMPLETE**. See
 [failure modes](supply-chain.md#failure-modes).
 
-- Before promotion, only the `sha-<short>` tag has moved.
-- A failure **during** promotion can leave some mutable tags moved, for
-  example `latest` in GHCR and not in Docker Hub, because promotion runs
-  one registry after the other. Check every tag in both registries.
-- There is no automated unpublish. Re-run after fixing the cause, or
-  remove or repoint the affected tags by hand. Record what was done.
+- Before promotion, only the unsigned `stage-<run_id>-<run_attempt>`
+  scratch tag exists. Never deploy or reuse it; it is not deleted
+  automatically.
+- Promotion runs per registry with no cross-registry transaction, so a
+  failure, timeout, or lost acknowledgement can leave tags split, for
+  example `latest` in GHCR and not in Docker Hub. Inspect every tag in
+  both registries by digest. Once `v1.0.0` exists in either registry its
+  digest is locked.
+- There is no automated rollback. Never re-tag, replace, or delete
+  `v1.0.0` to retry. Retry with a new dispatch, `dry_run=false`, on the
+  same tag and commit, and approve it again; it re-verifies a locked
+  digest and finishes missing tags.
+- Never replay an older release over aliases a newer release moved.
+  Repoint stale aliases by hand to the newest verified digest. Record
+  what was done.
+- Exact recovery per stage:
+  [failure modes](supply-chain.md#failure-modes).
 - A bad image that someone already pulled stays on their host until they
   roll back or switch.
 
