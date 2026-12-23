@@ -21,10 +21,8 @@
 # `bootc status --json` passwordlessly: the BIB user has no password,
 # so wheel sudo can never authenticate, and unprivileged
 # `bootc status` cannot read the deployment (qcow2 proof runs
-# 51217444726 and 51221368680 failed at ssh-auth on this). The
-# cloud-init route grants NOPASSWD via 99-oxidation.cfg; a BIB qcow2
-# booted without a datasource never gets that entry. Unkeyed builds
-# get neither the key nor the drop-in.
+# 51217444726 and 51221368680 failed at ssh-auth on this). Unkeyed
+# builds get neither the key nor the test-only drop-in.
 set -euo pipefail
 
 IMAGE="localhost/oxidation:dev"

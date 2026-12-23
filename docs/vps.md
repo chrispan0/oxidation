@@ -61,8 +61,10 @@ provider is recorded.
   `AuthenticationMethods publickey`. There is no password fallback over SSH;
   if cloud-init does not inject your key, you are locked out and must use
   the provider console/rescue or rebuild. The cloud-init default user is
-  `oxidation` (wheel, locked password, NOPASSWD sudo), so the injected key
-  is root-equivalent. Protect it like root. See [security.md](security.md).
+  `oxidation` (wheel, locked password). The image requires a password for
+  sudo, so a key alone does not grant root. **Both example user-data files
+  above explicitly grant passwordless sudo.** With either example, protect
+  the injected key like root. See [security.md](security.md).
 - **Firewall: SSH + Cockpit only.** The shipped firewalld public zone allows
   the `ssh` and `cockpit` (TCP 9090) services and nothing else. Cockpit is
   an admin web UI: also restrict 9090 at the provider firewall to your own

@@ -1,5 +1,6 @@
 #cloud-config
-# Minimal Oxidation VPS user-data: hostname + one SSH key, nothing else.
+# Minimal VPS user-data: hostname and one SSH key with passwordless sudo.
+# This overrides the image default. Protect the key as a root credential.
 # Relies on image defaults (key-only sshd, firewalld ssh+cockpit,
 # SELinux enforcing, staged updates opt-in with auto_reboot=false).
 # Replace the placeholder key before use. See docs/vps.md for the
