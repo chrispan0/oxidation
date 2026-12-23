@@ -54,6 +54,14 @@ fn parse_form(body: &[u8]) -> Result<crate::Answers, RequestError> {
         {
             return Err((400, "Unexpected control character in form field\n"));
         }
+        // Never reflect a crypt hash pasted into another field, even a key comment.
+        if (name == "hash" && !decoded.is_empty())
+            || ["$5$", "$6$", "$y$", "$2b$", "$2y$"]
+                .iter()
+                .any(|prefix| decoded.contains(prefix))
+        {
+            return Err((400, "SSH keys only. Password hashes are not accepted.\n"));
+        }
         let value = decoded.trim();
         match name.as_str() {
             "disk" => answers.disk = value.into(),
@@ -79,7 +87,7 @@ fn parse_form(body: &[u8]) -> Result<crate::Answers, RequestError> {
                 answers.ssh_authorized_keys =
                     value.lines().map(str::trim).filter_map(nonempty).collect()
             }
-            "hash" => answers.password_hash = nonempty(value),
+            "hash" => {} // Empty field from older clients.
             "image" => answers.image = value.into(),
             _ => return Err((400, "Unknown form field\n")),
         }
@@ -142,7 +150,12 @@ fn validate_request(
         .read_exact(request)
         .map_err(|_| (400, "Could not read complete form body\n"))?;
     let answers = parse_form(request)?;
-    let errors = crate::validate(&answers);
+    let mut errors = crate::validate(&answers);
+    if answers.ssh_authorized_keys.is_empty() {
+        // The shared no-login diagnostic also suggests an offline-only credential.
+        errors.retain(|error| !error.starts_with("user:"));
+        errors.push("user.ssh_authorized_keys: provide at least one SSH public key".into());
+    }
     if !errors.is_empty() {
         return Ok((422, errors.join("\n") + "\n"));
     }
@@ -263,6 +276,17 @@ mod tests {
         assert!(!HTML.to_ascii_lowercase().contains("gradient"));
     }
 
+    #[test]
+    fn html_offers_only_ssh_and_previews_only_the_plan() {
+        assert!(!HTML.contains("id=\"hash\""));
+        assert!(!HTML.contains("'hash'"));
+        assert!(HTML.contains("No root access by default"));
+        assert!(HTML.contains("user.password_hash"));
+        assert!(HTML.contains("--kickstart"));
+        assert!(HTML.contains("--use-password-hash --output FILE"));
+        assert!(HTML.contains("get('validation-result').textContent = result.slice(0, offset)"));
+    }
+
     use crate::rules::fixtures::{ECDSA_256, ED25519, HASH};
 
     fn encode(value: &str) -> String {
@@ -281,9 +305,8 @@ mod tests {
             "disk=%2Fdev%2Fvda&efi=512&boot=1024&wipe=true&dhcp=false\
              &address=192.0.2.10%2F24&gateway=192.0.2.1&dns=192.0.2.53%2C+2001%3Adb8%3A%3A53\
              &hostname=oxidation&timezone=America%2FToronto&locale=en_US.UTF-8&username=admin\
-             &keys={}&hash={}&image=registry.example%2Foxidation%3A1.0",
+             &keys={}&image=registry.example%2Foxidation%3A1.0",
             encode(&format!("{ED25519}\r\n{ECDSA_256}")),
-            encode(HASH),
         )
     }
 
@@ -310,7 +333,28 @@ mod tests {
         assert_eq!(answers.timezone, "America/Toronto");
         // '+' in key data arrives as %2B; a literal '+' decodes to a space.
         assert_eq!(answers.ssh_authorized_keys, [ED25519, ECDSA_256]);
-        assert_eq!(answers.password_hash.as_deref(), Some(HASH));
+        assert_eq!(answers.password_hash, None);
+    }
+
+    #[test]
+    fn rejects_hashes_without_echoing_them() {
+        let form = valid_form();
+        assert_eq!(post(&format!("{form}&hash=")), post(&form));
+        let encoded = encode(HASH);
+        let comment = form.replace("&image=", &format!("+{encoded}&image="));
+        assert_eq!(post(&comment).0, 400);
+        for field in [
+            format!("hash={encoded}"),
+            format!("%68ash={HASH}"),
+            format!("user.password_hash={encoded}"),
+            "hash=plaintext".into(),
+            "hash=+".into(),
+        ] {
+            let (code, _, body) = post(&format!("{field}&{form}"));
+            assert_eq!(code, 400);
+            assert!(!body.contains(HASH) && !body.contains(&encoded));
+            assert!(!body.contains("plaintext") && !body.contains(ANSWER_FILE_DELIMITER));
+        }
     }
 
     #[test]
@@ -347,9 +391,12 @@ mod tests {
         assert_eq!(content_type, "text/plain; charset=utf-8");
         let (summary, toml) = body.split_once(ANSWER_FILE_DELIMITER).unwrap();
         assert!(summary.contains("dry run"));
-        assert!(summary.contains("password_hash=set (redacted)"));
-        assert!(!summary.contains(HASH));
-        assert!(toml.contains(&format!("password_hash = \"{HASH}\"")));
+        assert_eq!(
+            summary,
+            crate::plan(&parse_form(valid_form().as_bytes()).unwrap())
+        );
+        assert!(!body.contains(HASH));
+        assert!(!toml.contains("password_hash"));
         let map = crate::parse_answer_file(toml).unwrap();
         assert_eq!(
             crate::answers_from(&map).unwrap(),
@@ -369,6 +416,8 @@ mod tests {
         assert!(headers.contains("\r\nX-Content-Type-Options: nosniff"));
         assert!(body.lines().any(|line| line.starts_with("system.hostname")));
         assert!(body.lines().any(|line| line.starts_with("disk.device")));
+        assert!(body.contains("at least one SSH public key"));
+        assert!(!body.contains("password_hash"));
         assert!(!body.contains(ANSWER_FILE_DELIMITER));
     }
 

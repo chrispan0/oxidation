@@ -1,4 +1,4 @@
-//! Cross-surface parity: the same Answers must be accepted or rejected
+//! Cross-surface parity: shared inputs must be accepted or rejected
 //! identically by the answer file, GUI form, TUI review, Kickstart
 //! renderer and preflight. Nothing here touches a disk.
 
@@ -18,7 +18,6 @@ fn valid() -> Answers {
         wipe: true,
         image: "registry.example:5000/oxidation:1.0".into(),
         ssh_authorized_keys: vec![KEY.into()],
-        password_hash: Some(HASH.into()),
         dhcp: false,
         address: Some("192.0.2.10/24".into()),
         gateway: Some("192.0.2.1".into()),
@@ -41,6 +40,7 @@ fn encode(value: &str) -> String {
 }
 
 fn gui_status(a: &Answers) -> u16 {
+    assert!(a.password_hash.is_none(), "GUI supports SSH keys only");
     let field = |k: &str, v: &str| format!("{k}={}", encode(v));
     let form = [
         field("disk", &a.disk),
@@ -56,7 +56,6 @@ fn gui_status(a: &Answers) -> u16 {
         field("locale", &a.locale),
         field("username", &a.username),
         field("keys", &a.ssh_authorized_keys.join("\n")),
-        field("hash", a.password_hash.as_deref().unwrap_or("")),
         field("image", &a.image),
     ]
     .join("&");
@@ -110,7 +109,28 @@ fn valid_config_is_accepted_identically_everywhere() {
         "{}",
         report.0
     );
-    assert!(!report.0.contains(HASH), "{}", report.0);
+}
+
+#[test]
+fn hash_validation_agrees_on_surfaces_that_support_it() {
+    for (hash, valid_hash) in [
+        (HASH, true),
+        ("hunter2", false),
+        ("$6$secret", false),
+        ("!", false),
+    ] {
+        let mut a = valid();
+        a.password_hash = Some(hash.into());
+        assert_eq!(file_accepts(&a), valid_hash);
+        assert_eq!(tui_accepts(&a), valid_hash);
+        assert_eq!(render_kickstart(&a, false).is_ok(), valid_hash);
+        let (report, _) = preflight::render(&preflight::run(&a));
+        assert_eq!(report.contains("[ok] validate"), valid_hash);
+        assert_eq!(report.contains("[BLOCKED] validate"), !valid_hash);
+        if valid_hash {
+            assert!(!report.contains(HASH));
+        }
+    }
 }
 
 #[test]
@@ -191,25 +211,7 @@ fn invalid_inputs_are_rejected_identically_everywhere() {
             "key too many",
             Box::new(move |a| a.ssh_authorized_keys = many_keys.clone()),
         ),
-        (
-            "hash plaintext",
-            Box::new(|a| a.password_hash = Some("hunter2".into())),
-        ),
-        (
-            "hash bare",
-            Box::new(|a| a.password_hash = Some("$6$secret".into())),
-        ),
-        (
-            "hash locked",
-            Box::new(|a| a.password_hash = Some("!".into())),
-        ),
-        (
-            "no login",
-            Box::new(|a| {
-                a.ssh_authorized_keys.clear();
-                a.password_hash = None;
-            }),
-        ),
+        ("no login", Box::new(|a| a.ssh_authorized_keys.clear())),
         (
             "dns duplicate",
             Box::new(|a| a.dns = vec!["192.0.2.53".into(), "192.0.2.53".into()]),
