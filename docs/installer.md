@@ -39,7 +39,7 @@ TOML-ish subset only: `[section]` headers, `key = value` where value is
 a quoted string, integer, `true`/`false`, or an array of quoted
 strings; `#` comments (a `#` inside a quoted string is literal).
 Anything else, unknown sections/keys, and duplicate keys are errors
-with line numbers — typos must not silently install the wrong thing.
+with line numbers. Typos must not silently install the wrong thing.
 
 ```toml
 [system]
@@ -99,7 +99,7 @@ Validation rules worth knowing:
 
 Architecture, UEFI presence (`/sys/firmware/efi`), Secure Boot state
 (parsed from the `SecureBoot-*` efivar), TPM device, total memory,
-x86-64-v3 CPU flags (the EL10 baseline — only meaningful on x86_64),
+x86-64-v3 CPU flags (the EL10 baseline, only meaningful on x86_64),
 and block devices from `/sys/block` with sizes/models/removable flag.
 Everything is read-only and works in a container (it just reports
 "no UEFI / no disks" there).
@@ -111,7 +111,7 @@ xfs/OSTree layout, with correct partition naming for `vda1` vs
 `nvme0n1p1`), the equivalent
 `bootc install to-disk --source-imgref docker://<ref> <disk>` command,
 the first-boot seed (cloud-init/Ignition: hostname, timezone, locale,
-SELinux mode, admin user with key count — password hash redacted,
+SELinux mode, admin user with key count, password hash redacted,
 network), services to enable, and the update/rollback story afterwards
 (`oxctl update-check`, `bootc upgrade`, `oxctl rollback-list`).
 
@@ -222,6 +222,8 @@ The directive includes the gateway and any configured DNS servers.
 The renderer emits a UEFI/GPT
 layout and locks both the root and admin passwords. The answer-file
 password hash is omitted, and the Kickstart ships with no known password.
+The admin user can therefore log in over SSH but cannot use `sudo` until you
+[arrange root access](operator-guide.md#root-access-on-an-installed-host).
 The answer-file Secure Boot setting is not enforced by the Kickstart.
 
 ## ISO build and dry-run
@@ -259,15 +261,18 @@ positional image passed to the script determines what the ISO installs.
 The default build configuration supplies no login credential. See the
 [bootc-image-builder Kickstart documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/using_image_mode_for_rhel_to_build_deploy_and_manage_operating_systems/creating-bootc-compatible-base-disk-images-by-using-bootc-image-builder).
 
-The bootc-image-builder (BIB) ISO from `scripts/build-iso.sh` has yet to
-be boot-tested; it needs rootful Podman (sudo locally or the CI ISO proof
-workflow). A separate
+The bootc-image-builder (BIB) ISO from `scripts/build-iso.sh` installed and
+booted in CI on 2026-12-22 on commit `c217443`
+([gate record](release-gates.md#ci-iso-proof)). That run used the workflow's
+own Kickstart, not one rendered by `oxidation-installer`. Building it needs
+rootful Podman (sudo locally or the CI workflow). A separate
 [rootless proof ISO](installer-live.md#rootless-proof-iso-non-sudo-not-bootc-image-builder)
 installed unattended through Anaconda in 115s on 2026-12-22, and the
 installed disk booted with key-only SSH, systemd `running`, and SELinux
-Enforcing. That does not prove the BIB ISO or `oxidation-installer`. The
-[live GUI gate](installer-live.md#live-gui-gate-kernel-append-is-not-enough)
-failed the same day: Anaconda's `install.img` contains no Oxidation GUI.
+Enforcing. Neither run proves `oxidation-installer`. A BIB ISO cannot start
+the [live GUI](installer-live.md#live-gui-gate-kernel-append-is-not-enough),
+because Anaconda's `install.img` contains no Oxidation GUI. The rootless
+proof builder can inject it.
 Upgrade and rollback are unproven. See [First boot](first-boot.md) for the
 independent staging tool.
 

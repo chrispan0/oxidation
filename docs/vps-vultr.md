@@ -1,10 +1,10 @@
 # Oxidation on Vultr
 
-Read [vps.md](vps.md) first: no Oxidation image exists for Vultr, and
-neither the bootc-image-builder (BIB) qcow2 nor the BIB ISO is boot-proven
-(both need rootful podman via sudo or CI). The rootless proof ISO that
-installed and booted locally on 2026-12-22 is a test artifact; do not upload
-it. This is the intended route, untested on Vultr.
+Read [vps.md](vps.md) first: no Oxidation image exists for Vultr. A
+bootc-image-builder (BIB) ISO installed and booted in QEMU in CI on
+2026-12-22 ([gate record](release-gates.md#ci-iso-proof)), never on Vultr.
+That ISO and the local rootless proof ISO are test artifacts. Do not upload
+either. This is the intended route, untested on Vultr.
 
 ## Why this route
 
@@ -17,13 +17,13 @@ user data on instances. Vultr guide (PDF):
 
 So on Vultr, Oxidation arrives one of two ways, both unproven on Vultr today:
 
-1. **Custom ISO install** — build an Oxidation ISO (`scripts/build-iso.sh`
-   exists; no BIB ISO has been boot-tested), upload it, deploy an instance from
+1. **Custom ISO install**: build an Oxidation ISO (`scripts/build-iso.sh`
+   works in the CI proof), upload it, deploy an instance from
    it, and complete installation via the Vultr console. Installing from a
    custom ISO disables the default credentials Vultr shows for the
    instance; your only login is what the installer/cloud-init set up
    (key-only SSH as `oxidation`).
-2. **Snapshot** — build Oxidation on a Vultr instance some other way first
+2. **Snapshot**: build Oxidation on a Vultr instance some other way first
    (for example the ISO route once it works), verify it, snapshot it, and
    deploy further instances from that snapshot. A snapshot of an unverified
    boot is not a release.
@@ -31,12 +31,14 @@ So on Vultr, Oxidation arrives one of two ways, both unproven on Vultr today:
 There is no third route where you upload `disk.qcow2` and Vultr runs it.
 Do not rename a qcow2 to `.iso`; it will not boot.
 
-## Steps (once a BIB ISO boots locally)
+## Steps (untested on Vultr)
 
 1. Build the ISO, checksum it, and host it at a direct public URL Vultr can
    fetch (object storage with a public link works; the URL must end in
-   `.iso` with no query string). Remember the hosted ISO is public to
-   anyone with the link — it must contain no private keys or secrets.
+   `.iso` with no query string). Follow
+   [option C](operator-guide.md#option-c-installer-iso-with-your-own-settings),
+   and leave out any password hash because the file will be public. Remember the hosted ISO is public to
+   anyone with the link. It must contain no private keys or secrets.
 2. In the Vultr console (Orchestration -> ISOs -> Add ISO), or with
    `vultr-cli iso create --url <ISO_URL>`, add it and wait for status
    `completed`.
@@ -62,10 +64,9 @@ Do not rename a qcow2 to `.iso`; it will not boot.
   data and key injection should be recognised; this is unverified on
   Vultr, so plan on console access for first boot. Never fix a lockout
   by enabling password SSH in a rebuilt image without recording why.
-- The ISO route depends on the installer actually installing to disk;
-  `oxidation-installer` destructive installation is still unimplemented
-  (dry-run/Kickstart only, see [installer.md](installer.md)), so today
-  there is nothing honest to upload to Vultr yet.
+- The ISO route installs through Anaconda and your Kickstart, which erases
+  the instance disk. `oxidation-installer` itself does not install
+  ([installer.md](installer.md)).
 - Updates stay staged and opt-in: `bootc upgrade --check`, stage, reboot
   manually. Vultr snapshots/backups are the provider-level rollback;
   `bootc rollback` is the in-OS one. Neither has been exercised on Vultr.

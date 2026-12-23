@@ -23,7 +23,7 @@ function properly" otherwise. Oxidation ships
 requirement and includes the `DigitalOcean` datasource. Run
 `cloud-init clean` before imaging so first boot re-detects. Key/user-data
 injection on DigitalOcean is still unverified; do not work around a
-failure by enabling password SSH — the image is key-only on purpose,
+failure by enabling password SSH: the image is key-only on purpose,
 and DigitalOcean likewise requires an SSH key for Droplets from custom
 images (password auth disabled, no panel root-password reset).
 
@@ -39,7 +39,7 @@ images (password auth disabled, no panel root-password reset).
 
    DigitalOcean also requires ext3/ext4 filesystem support in the image;
    confirm what bootc-image-builder produced before uploading, since the
-   installer plan uses xfs for the immutable root — if DigitalOcean rejects
+   installer plan uses xfs for the immutable root. If DigitalOcean rejects
    or mishandles it, that is a real incompatibility to record, not to paper
    over.
 2. Upload via Control Panel (Images -> Custom Images, upload or import from

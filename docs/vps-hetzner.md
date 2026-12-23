@@ -37,8 +37,8 @@ community tutorial: <https://community.hetzner.com/tutorials/deploy-img-to-cloud
 4. Stage the raw image somewhere that is not the target disk: an attached
    Hetzner volume, or stream it over SSH. Verify the checksum in rescue
    before writing anything.
-5. Identify the target disk in rescue (`lsblk`; typically `/dev/sda`) —
-   writing to the wrong device destroys the volume copy instead. Then:
+5. Identify the target disk in rescue (`lsblk`; typically `/dev/sda`).
+   Writing to the wrong device destroys the volume copy instead. Then:
 
    ```sh
    dd if=oxidation.raw of=/dev/sda bs=4M status=progress conv=fsync
@@ -67,7 +67,7 @@ community tutorial: <https://community.hetzner.com/tutorials/deploy-img-to-cloud
   to use.
 - **Firmware:** newer Hetzner server types boot UEFI by default; the image
   needs an EFI system partition that the firmware finds. Unverified until
-  first boot — if the console drops to a UEFI shell, that is the first
+  first boot. If the console drops to a UEFI shell, that is the first
   suspect, not the network.
 - **Architecture:** an x86_64 image needs an x86 server type; do not try to
   `dd` it onto an Arm (CAX) server.

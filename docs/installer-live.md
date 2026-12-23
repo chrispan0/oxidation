@@ -56,11 +56,11 @@ Replace `localhost/oxidation:dev` with the image intended for installation.
 Anaconda's `clearpart` erases the selected disk when the Kickstart is used
 for a real installation.
 
-The BIB ISO has yet to be boot-tested. A real BIB build requires
-rootful Podman (sudo locally or the CI ISO proof workflow);
-bootc-image-builder refuses rootless Podman. A rootless proof ISO
-installed and booted 2026-12-22 (see below), which does not prove the
-BIB ISO.
+A real BIB build requires rootful Podman (sudo locally or the CI ISO proof
+workflow) because bootc-image-builder refuses rootless Podman. The CI
+workflow's BIB ISO installed and booted on 2026-12-22 on commit `c217443`
+([gate record](release-gates.md#ci-iso-proof)), without the GUI. The rootless
+proof ISO below is a separate artifact.
 
 ## Preview the ISO live-GUI wiring (dry run only)
 
@@ -112,9 +112,9 @@ are refused.
 `scripts/iso-boot-test.sh --structural` checks the ISO's boot layout.
 The default `--check` mode also boots it in QEMU and looks for a serial
 marker or SSH banner. Exit 3 is inconclusive. Review the serial log and
-any screendump for boot evidence. The check leaves `boot_tested=no` and
-has yet to run on a real BIB ISO; it ran on the rootless proof ISO
-above via iso-install-test.sh. The live GUI's kernel append scope still requires separate evidence.
+any screendump for boot evidence. The check leaves `boot_tested=no`. The
+structural mode has passed on a BIB ISO in CI
+([gate record](release-gates.md#ci-iso-proof)). The live GUI's kernel append scope still requires separate evidence.
 
 ## Prove an unattended install and first boot
 
@@ -156,11 +156,10 @@ the ISO, its checksum or the manifest. A `--target` you supply is always
 kept; otherwise the temp disk is deleted unless `--keep-target`.
 
 Limits: this proves that this ISO installs and boots on a scratch disk.
-It is not a Secure Boot test (OVMF without vars, so the installed disk
-must boot via the EFI/BOOT fallback), not a live-GUI check, and not bootc
-image-builder provenance. It never edits the manifest or `boot_tested`.
-Running it from CI is a separate dispatch-workflow track and is not
-wired by this script.
+It is not a Secure Boot test, not a live-GUI check, and not bootc
+image-builder provenance. Install and boot share one scratch copy of the
+OVMF variables, so UEFI boot entries survive. It never edits the manifest
+or `boot_tested`. `.github/workflows/iso-proof.yml` runs it in CI.
 
 `tests/iso-manifest-guards.sh` uses fake Podman and a text fixture to
 check artifact finalization. A failed checksum read, ISO size lookup,
