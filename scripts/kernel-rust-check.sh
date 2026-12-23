@@ -38,10 +38,21 @@ grep -qx 'obj-m := oxidation_hello.o' "$kbuild" || {
     exit 1
 }
 
-if command -v rustfmt >/dev/null 2>&1; then
+# command -v is not enough: the rustup proxy is on PATH even when the
+# rustfmt component is not installed for the active toolchain (the
+# prototype job installs rustc with --profile minimal), and invoking
+# it then exits 1 before the module build is even attempted (kernel
+# runs 51217576772 / 51221497994: full build passed, module step died
+# in under a second). Probe usability, not just presence. The syntax
+# gate sets OXIDATION_REQUIRE_RUSTFMT=1 so a missing rustfmt fails
+# loudly there instead of silently skipping the format check.
+if command -v rustfmt >/dev/null 2>&1 && rustfmt --version >/dev/null 2>&1; then
     rustfmt --edition 2021 --check "$module_rs"
+elif [ "${OXIDATION_REQUIRE_RUSTFMT:-}" = "1" ]; then
+    echo "rustfmt required but not usable for the active toolchain" >&2
+    exit 1
 else
-    echo "rustfmt not found; skipping module format check" >&2
+    echo "rustfmt not usable; skipping module format check" >&2
 fi
 echo "kernel syntax/fragment checks passed"
 
