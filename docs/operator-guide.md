@@ -340,15 +340,19 @@ installs. See [first-boot.md](first-boot.md).
 
 ## Upgrade
 
-**Unproven on a booted host, and not possible on a proof install as
-built.** The proof login has no root access. The installed deployment also
-records its source as a path on the install media
+**Not possible on a proof install as built, and unproven from a signed
+release image.** The proof login has no root access. The installed
+deployment also records its source as a path on the install media
 (`/run/install/repo/container`), not a registry, and no published image
-exists to upgrade to.
+exists to upgrade to. An unsigned local KVM lab used `bootc switch` to a
+loopback registry on older commits
+([scope](release-gates.md#local-upgrade-and-rollback-proof)); it did not
+prove `bootc upgrade` following a published reference or
+`oxpkg update --apply`.
 
 The rest of this section applies to a host where you have
 [root access](#root-access-on-an-installed-host) and the image comes from a
-registry. It describes what the tools do, tested so far only against fake
+registry. Apart from that lab, the tools are tested against fake
 `bootc` and `systemctl` executables.
 
 Run `sudo bootc status` first and read the image reference. `bootc upgrade`
@@ -399,9 +403,12 @@ update is signed. Verification is manual
 
 ## Roll back
 
-**Unproven on a booted host.** Rollback needs an earlier deployment. A
-fresh install has only one, so there is nothing to roll back to until an
-upgrade has been booted.
+**Proven only in the unsigned local KVM lab** on older commits, where
+`oxpkg rollback --apply` returned the guest to the baseline deployment
+([scope](release-gates.md#local-upgrade-and-rollback-proof)); rollback
+from a signed release image is unproven. Rollback needs an earlier
+deployment. A fresh install has only one, so there is nothing to roll
+back to until an upgrade has been booted.
 
 ```sh
 sudo oxctl rollback-list

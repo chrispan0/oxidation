@@ -338,8 +338,10 @@ Enforcing. Neither run proves `oxidation-installer`. A BIB ISO cannot start
 the [live GUI](installer-live.md#live-gui-gate-kernel-append-is-not-enough),
 because Anaconda's `install.img` contains no Oxidation GUI. The rootless
 proof builder can inject it.
-Upgrade and rollback are unproven. See [First boot](first-boot.md) for the
-independent staging tool.
+Upgrade and rollback from a signed release image are unproven; an
+unsigned local KVM lab passed on older commits
+([scope](release-gates.md#local-upgrade-and-rollback-proof)). See
+[First boot](first-boot.md) for the independent staging tool.
 
 `oxidation-installer --answer-file FILE --validate-only --json` prints
 one JSON object: `valid`, `answer_file`, `errors`, `warnings`, and a
