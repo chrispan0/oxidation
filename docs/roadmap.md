@@ -136,13 +136,19 @@ advance:
 
 ## Updates, Secure Boot, shells, and sudo
 
-- Auto-update (decisions #10): stage in the background, apply only in an
-  operator-chosen reboot window, opt-in per host, with health-check
-  auto-rollback as the alpha goal. A host that never opts in still gets
-  manual `oxctl update` with the same rollback.
+- Auto-update (decisions #10, Azure direction): on by default. Stage
+  daily in the background, reboot only in the configured window
+  (default 02:00-04:00 local); operators opt out per half in
+  `/etc/oxidation/update.conf` or by disabling the timers. Missing
+  config fails closed, a local image origin stages nothing, and
+  health-check rollback is pre/post-stage only (no post-boot
+  watchdog yet). Manual `oxpkg update` keeps the same checks.
 - Secure Boot (decisions #9): shim path first so stock firmware boots
   Oxidation; own signing keys, UKI, and TPM attestation are beta work,
   gated on key-custody and revocation procedures being written down.
+  A production certificate exists and a production-key test UKI booted
+  under QEMU/OVMF via shim (2026-12-23); MokManager enrollment,
+  physical hardware, and a signed shipped artifact are still gaps.
 - Shells (decisions #4): fish for interactive use, bash for scripts.
   Roadmap work is packaging and defaults that keep that split clean, not
   rewriting system scripts in fish.
@@ -159,9 +165,14 @@ advance:
   himself; no announcement before that.
 - Nice GUI installer is the priority front end (TUI/answer file keep
   parity). Server only; no desktop edition.
-- Auto updates on by default (staged, health-checked rollback);
-  operators can opt out.
-- EOL support window: 2 years, security fixes only.
+- Auto updates on by default (staged daily, reboot in the configured
+  window, pre/post-stage health checks with compensating rollback;
+  no post-boot watchdog yet); operators can opt out per half in
+  `/etc/oxidation/update.conf`. Local-ISO installs stage nothing
+  until switched to a registry reference.
+- EOL support window: 2 years per stable minor stream, security
+  fixes only ([eol-policy.md](eol-policy.md)); no window has started
+  for the Azure beta.
 - Architecture order: x86_64 first, real bare-metal as the beta goal,
   then ARM64.
 - Beta win condition: nothing breaks and 10 different users on

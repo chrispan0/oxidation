@@ -32,9 +32,10 @@ oxctl user [--json]        human users from /etc/passwd
 `--apply` is the only mutating path. It refuses without root and
 without `bootc`, prints the exact command it runs (`bootc upgrade` /
 `bootc rollback`), and reminds that a reboot applies the staged
-deployment. There is no silent auto-reboot here; staged security
-updates with health-check rollback are a separate, later mechanism
-(see docs/architecture.md).
+deployment. `oxctl` itself never reboots silently; automatic staging
+and windowed auto-reboot are the `oxpkg auto-update` /
+`oxpkg reboot-window` timers, on by default with an opt-out
+([update.md](update.md)).
 
 ### doctor checks
 
@@ -191,6 +192,7 @@ reimplement dnf's solver (docs/decisions.md: RPM-native, oxpkg wraps).
 oxpkg status                    host tools, booted/staged/rollback images
 oxpkg update [--dry-run|--apply] [--reboot] [--force]
 oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
+oxpkg auto-update [--config PATH] [--dry-run|--apply]
 oxpkg reboot-window [--config PATH] [--dry-run|--apply]
 oxpkg search <term> [--refresh] dnf search
 oxpkg info <pkg> [--refresh]    rpm -qi if installed, else dnf info
@@ -228,8 +230,8 @@ supersede it. Rollback always requires an existing rollback deployment.
 pending reboot when bootc status is available.
 
 Apply checks for a booted image and failed systemd units before and
-after the bootc command. It skips the failed-unit check when `systemctl`
-is absent. If verification fails after an update and oxpkg confirms a
+after the bootc command. An absent `systemctl` makes health
+unverifiable and fails the check closed. If verification fails after an update and oxpkg confirms a
 new staged image, it attempts a compensating `bootc rollback` and reports
 the outcome. Bootc rollback discards the staged update and queues the
 fallback deployment. [bootc rollback manual](https://bootc.dev/bootc/man/bootc-rollback.8.html)
@@ -237,7 +239,8 @@ If an explicit rollback still leaves an upgrade staged, oxpkg reports
 verification failure, retains the transaction marker, and withholds any
 requested reboot.
 
-Reboot is manual by default. `--apply --reboot` requests a reboot only
+`oxpkg update` itself does not reboot unless `--reboot` is passed;
+`--apply --reboot` requests a reboot only
 after the operation and its health checks succeed. `--dry-run --reboot`
 previews that request. Test hooks `OXPKG_BOOTC_BIN` and
 `OXPKG_SYSTEMCTL_BIN` select alternate executable paths for
@@ -245,7 +248,21 @@ unprivileged preview/status only; a root process ignores them and
 resolves `bootc`/`systemctl` from `PATH`, so an inherited environment
 cannot select the binary a privileged apply/reboot executes.
 
-### Staged-reboot window (opt-in auto-reboot)
+### Automatic staging (`oxpkg auto-update`)
+
+`oxidation-update-stage.timer` (enabled by the shipped preset) runs
+`oxpkg auto-update --apply` daily at 00:30 local plus jitter. It
+stages only when `auto_update=true` in `/etc/oxidation/update.conf`
+(shipped true; missing/empty/invalid config fails closed), the booted
+image follows a registry reference (a local origin such as a
+local-ISO install is a clean no-op until `bootc switch` to a registry
+ref), and nothing is already staged. Staging delegates to the
+health-checked `oxpkg update --apply` path above and never reboots.
+Preview is the default; `--apply` requires root. Opt out with
+`auto_update=false` or by disabling the timer. Full policy, including
+the no-post-boot-watchdog gap: [update.md](update.md).
+
+### Staged-reboot window (auto-reboot on by default)
 
 A staged deployment boots on the next reboot, whenever that happens.
 `oxpkg reboot-window` evaluates whether *now* is an acceptable moment
@@ -254,13 +271,14 @@ Preview is the default; it prints one decision: `disabled`, `defer`
 (with the reason and when the window next opens), `no staged
 deployment`, `unhealthy`, or `would reboot now`.
 
-**Auto-reboot is off by default and takes two explicit opt-ins:**
-`auto_reboot=true` in `/etc/oxidation/update.conf` (shipped with
-`auto_reboot=false`; a missing file means the same) and enabling
-`oxidation-reboot-window.timer` (shipped disabled in the preset; it
-runs `oxpkg reboot-window --apply` as root every 15 minutes). Even
-then a reboot happens only when all of these hold, and every probe
-failure defers instead of rebooting:
+**Auto-reboot is on by default:** the shipped config sets
+`auto_reboot=true` and the preset enables
+`oxidation-reboot-window.timer` (runs `oxpkg reboot-window --apply`
+as root every 15 minutes). Opt out with `auto_reboot=false` or by
+disabling the timer; a missing, empty, or invalid config fails
+closed (code default false). Even when enabled, a reboot happens
+only when all of these hold, and every probe failure defers instead
+of rebooting:
 
 - a deployment is actually staged (`bootc status`),
 - local time is inside the window (`window_start`/`window_end`,

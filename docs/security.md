@@ -78,9 +78,17 @@ unless marked "today".
   preset, loopback-only and sandboxed; enabling it is opt-in behind an
   SSH tunnel or authenticating proxy.
 - Services enabled: `oxidation-agent`, `sshd`, `firewalld`,
-  `cockpit.socket`, cloud-init (all stages), `qemu-guest-agent`, and
-  the rootful `podman.socket` (root-owned, socket-activated; Cockpit's
-  Podman page uses it. Disable it if you do not run root containers).
+  `cockpit.socket`, cloud-init (all stages), `qemu-guest-agent`, the
+  rootful `podman.socket` (root-owned, socket-activated; Cockpit's
+  Podman page uses it. Disable it if you do not run root containers),
+  and the auto-update timers (`oxidation-update-stage.timer`,
+  `oxidation-reboot-window.timer`; gated by
+  `/etc/oxidation/update.conf`, shipped enabled, opt-out there).
+  Justification: Azure direction is auto-updates on by default so
+  security fixes land without operator action; the staging service
+  runs as root because `bootc upgrade` must, and is gated by the
+  root-owned config, local-origin no-op, and health checks in
+  [update.md](update.md).
   Preset (`90-oxidation.preset`) and the Containerfile enable list are
   kept in sync. Anything added needs a justification in its commit.
 - No baked-in credentials: the qcow2 build config creates an `oxidation`
@@ -97,14 +105,22 @@ unless marked "today".
   policy), so a host only stages updates signed by the Oxidation key.
 - SBOM per image (Syft, SPDX) and SLSA-style provenance from CI, attached
   to the signed digest, not to a mutable tag.
-- Automatic security updates: staged reboot with health check and
-  automatic rollback on failure. Until the health check is real, updates
-  are operator-initiated.
+- Automatic updates are on by default (staging + reboot-window
+  timers, shipped `auto_update=true`/`auto_reboot=true`), but two
+  gaps remain release blockers: there is no post-boot watchdog, so a
+  deployment that stages cleanly and breaks after boot is not rolled
+  back automatically (health checks are pre/post-stage only), and
+  update signature policy is not enforced on the host (above), so
+  auto-staging trusts the registry reference the host follows.
 - Secure Boot with Oxidation's own key and UKI, TPM measured boot and
   attestation. Until then, hosts rely on the base distro's Secure Boot
   chain where the firmware supports it. A production public certificate is
-  published, but no UKI has been signed with its key. The [recorded QEMU test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
-  booted a UKI signed with a disposable key under Secure Boot.
+  published and a test UKI signed with the production key booted under
+  QEMU/OVMF via shim with the cert in MokList on 2026-12-23 (unsigned
+  and no-MOK cases rejected); interactive MokManager enrollment,
+  physical hardware, and a signed shipped artifact remain untested.
+  The earlier [recorded QEMU test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
+  used a disposable key.
 - Boot-test verification of the shipped sshd/firewall/sysctl policy on
   a booted host (config is in the image and `sshd -T` was verified
   inside a built image 2026-12-21; first-boot behaviour (host-key

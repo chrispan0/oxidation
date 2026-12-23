@@ -50,11 +50,15 @@ to the right tracker. Upstream CVEs are handled per `docs/cve-process.md`.
 | `main` / `localhost/oxidation:dev` builds | Best effort only |
 | Any tagged release | None yet; none exist |
 
-Once the first release ships, this table will list the supported release
-streams and their end-of-life dates before that release is announced.
-The [approved end-of-life policy](docs/eol-policy.md) provides two years
-of support per stable minor stream starting with `v1.0.0`, subject to the
-AlmaLinux security support ceiling.
+The Azure beta is not a supported release and no support window has
+started; automatic updates being on by default does not create one.
+Once the first stable release ships, this table will list the supported
+release streams and their end-of-life dates before that release is
+announced. The [approved end-of-life policy](docs/eol-policy.md)
+provides two years of security fixes per stable minor stream starting
+with `v1.0.0`, subject to the AlmaLinux security support ceiling. At
+EOL a stream's tag stops moving, so auto-update hosts must switch
+streams manually to keep receiving fixes.
 
 ## Scope
 

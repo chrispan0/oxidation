@@ -123,7 +123,10 @@ ask for confirmation.
 Everything above still only stages files. The tool never executes the
 printed commands, creates users, or changes the live system.
 
-`--no-auto-updates` omits writing the timer and service. If a previous
+`--no-auto-updates` omits writing that check-only timer and service.
+It does **not** disable the shipped auto-update staging/reboot
+timers, which are on by default; opt out in
+`/etc/oxidation/update.conf` ([update.md](update.md)). If a previous
 run staged or enabled them, review the printed disable command and
 manage the existing unit files on the target.
 

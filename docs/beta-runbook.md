@@ -255,11 +255,15 @@ Oxidation wraps this two ways:
   Exit codes: 0 ok, 1 refused or failed cleanly, 2 usage, **3 the
   compensating rollback failed or could not be verified: a human must
   look**.
-- `oxpkg reboot-window`: decides whether *now* is an acceptable moment
-  to reboot into a staged deployment. `auto_reboot=false` is the
-  shipped default and `oxidation-reboot-window.timer` ships disabled, so
-  nothing reboots on its own. `oxidation-agent` only reports the
-  decision.
+- `oxpkg auto-update` + `oxpkg reboot-window`: automatic updates are
+  on by default. `oxidation-update-stage.timer` stages daily and
+  `oxidation-reboot-window.timer` reboots into a staged deployment in
+  the configured window, gated by shipped `auto_update=true` /
+  `auto_reboot=true` in `/etc/oxidation/update.conf`. Missing/invalid
+  config fails closed, a local image origin (local-ISO install) stages
+  nothing, and there is no post-boot watchdog. Opt out per half in
+  that file ([update.md](update.md)). `oxidation-agent` only reports
+  the reboot decision.
 
 **What tests prove it** (all against fake `bootc`/`systemctl`
 executables and scratch state directories, not a real host):
@@ -326,7 +330,7 @@ the output.
 | VM or qcow2 does not boot | No KVM or OVMF, corrupt disk, UEFI-only image on BIOS | `scripts/boot-test.sh --check --timeout 300 --log /tmp/boot.log`; `(cd output/qcow2 && sha256sum -c disk.qcow2.sha256)`; set `OX_OVMF_CODE` | Issue with the serial log tail |
 | SSH unreachable | Default image has no key or password; port in use; sshd or first-boot not finished | `ssh-keyscan -p 2222 127.0.0.1`; `OX_SSH_PORT=2223 scripts/boot-test.sh`; in the guest `systemctl status sshd` | Issue |
 | AVC denials, or "is SELinux enforcing?" | The verified VM is permissive; denials are logged, not enforced | `getenforce`; `tests/avc-sweep.sh --boot`; `oxctl doctor` | Issue with the sweep output; a clean permissive sweep is not an enforcing result |
-| Update staged but not applied | Staged deployments apply only on reboot; the reboot-window timer is disabled and `auto_reboot=false` by default | `sudo bootc status`; `oxpkg status`; `oxpkg reboot-window` (preview); `systemctl list-timers oxidation-reboot-window.timer` | Only if a manual reboot does not boot the staged image |
+| Update staged but not applied | Staged deployments apply only on reboot; auto-reboot is on by default but only inside the configured window (default 02:00-04:00), and defers on failed units/deferral/opt-out | `sudo bootc status`; `oxpkg status`; `oxpkg reboot-window` (preview); `systemctl list-timers oxidation-reboot-window.timer` | Only if a manual reboot does not boot the staged image |
 | Rollback unavailable or fails | No rollback deployment, leftover marker, held lock, or failed units | `oxctl rollback-list`; `oxpkg rollback --dry-run`; `oxpkg status`; `systemctl --failed --no-pager` | Issue; exit 3 is always a report |
 | SBOM generation or verify fails | `syft`, `podman`, or `python3` missing, or a structurally invalid SBOM | `command -v syft podman python3`; `scripts/verify-sbom.sh sbom.spdx.json` (`--strict` for warnings) | Issue with the FAIL lines |
 | Secure Boot verification fails | Secure Boot off, key not enrolled, wrong cert, or a disposable-key test artifact | `scripts/verify-secure-boot.sh`; `scripts/verify-secure-boot.sh --cert CERT.crt FILE.efi`; [secure-boot.md](secure-boot.md) | Issue; never post key material |

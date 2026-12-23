@@ -1,60 +1,112 @@
-# oxidation-update
+# Automatic updates
 
-Staged-reboot window policy, shared by `oxidation-agent` (reports) and
-`oxpkg reboot-window` (actuates with `--apply` as root). Config lives at
-`/etc/oxidation/update.conf`; `auto_reboot` defaults to false.
+On by default (Azure beta direction, decisions #10). Two timers,
+both enabled by the shipped preset and gated by
+`/etc/oxidation/update.conf` (shipped `auto_update=true` and
+`auto_reboot=true`):
+
+| Timer | When | Does |
+|---|---|---|
+| `oxidation-update-stage.timer` | daily 00:30 local + up to 30 min jitter, `Persistent=true` | `oxpkg auto-update --apply`: stage the next deployment (`bootc upgrade` via the health-checked `oxpkg update` path) |
+| `oxidation-reboot-window.timer` | every 15 min | `oxpkg reboot-window --apply`: reboot into a staged deployment only inside the configured window (default 02:00-04:00 local) |
+
+Staging never reboots; the reboot window never stages. A staged
+deployment also boots on any manual reboot, whenever that happens.
+
+## Opt out
+
+Either half independently, in `/etc/oxidation/update.conf`:
+
+- `auto_update=false`: never stage automatically. Update manually
+  with `sudo oxpkg update --apply`.
+- `auto_reboot=false`: stage automatically, reboot manually
+  (`sudo systemctl reboot`).
+
+Full opt-out: set both false, or
+`sudo systemctl disable --now oxidation-update-stage.timer oxidation-reboot-window.timer`.
+Deleting or emptying the config file also fails closed: the code
+defaults are both false, so only the shipped file's explicit `true`
+values enable anything. An invalid file (unknown/duplicate key, bad
+value) is an error and stages/reboots nothing; a typo never guesses.
+On the actuating (`--apply`) path the config must also be a regular
+file, not group/world writable, and root-owned.
+
+Note: `oxidation-firstboot --no-auto-updates` only omits its own
+check-only `oxidation-bootc-check.timer`; it does not disable the
+shipped staging/reboot timers. Use the opt-out above.
+
+## Local image origin: clean no-op
+
+Staging only follows a registry reference (`ghcr.io/...`,
+`docker.io/...`, `host:port/...`). A booted image with a local origin
+stages nothing and exits 0: an install-media path
+(`/run/install/repo/container`, the local-ISO case), `localhost/`, a
+loopback registry, a transport prefix (`oci:`, `containers-storage:`,
+...), or an unqualified name. `bootc upgrade` has no remote reference
+to follow there. Point the host at a registry image once
+(`sudo bootc switch ghcr.io/chrispan0/oxidation:<tag>`); that stages
+the switch for the next reboot, and daily staging follows the tag
+from then on. A digest-pinned or exact-version tag does not move, so
+it receives no updates. An already-staged deployment is never
+superseded silently.
+
+## Health checks and rollback: what is and is not covered
+
+Staging delegates to `oxpkg update --apply`:
+
+- Pre-stage: bootc status parses, a booted image exists, no failed
+  systemd units, no leftover transaction marker, deployment lock held.
+- Post-stage: status re-read, failed-unit check again, and a digest
+  that previously failed is quarantined and not re-applied. On
+  failure, a compensating `bootc rollback` runs and is verified by
+  re-reading status; unverifiable compensation exits 3 (human must
+  look) and keeps the transaction marker.
+- Reboot gate: staged deployment present, inside the window, no
+  operator deferral, health gate (`require_healthy=true`, no failed
+  units; absent `systemctl` fails closed), reboot-loop ledger.
+  Every probe failure defers instead of rebooting.
+
+**Gap: there is no post-boot watchdog.** A deployment that stages
+cleanly but fails to boot, or breaks after boot, is not rolled back
+automatically. Rollback is then manual (`sudo oxpkg rollback --apply`,
+previous deployment only; it does not undo `/var` or application data
+changes). Host update signature policy is also not yet enforced, so
+auto-staging trusts the registry reference the host follows
+([security.md](security.md)). The signed release upgrade/rollback
+path is unproven; an unsigned local KVM lab passed on older commits.
+
+## Config reference
+
+`/etc/oxidation/update.conf`, `key=value`, `#` comments, strict parse.
+
+| Key | Shipped | Code default (missing file) | Meaning |
+|---|---|---|---|
+| `auto_update` | `true` | `false` | stage automatically |
+| `auto_reboot` | `true` | `false` | reboot into staged deployment in window |
+| `window_start` / `window_end` | commented | `02:00` / `04:00` | local-time reboot window; may wrap midnight |
+| `window_days` | commented | every day | weekdays the window starts on |
+| `defer_until_file` | commented | none | file with a unix-seconds "do not reboot before" timestamp; empty/garbage defers (fail closed), absent means no deferral |
+| `max_defer_hours` | commented | `168` | deferrals further out are ignored as typos |
+| `require_healthy` | `true` | `true` | require no failed systemd units before auto-reboot |
 
 ## CLI
 
-The `oxidation-update` binary is read-only. The `status` command reports
-the result of `evaluate_deferral`.
-
+    oxpkg auto-update [--config PATH] [--dry-run|--apply]
+    oxpkg reboot-window [--config PATH] [--dry-run|--apply]
     oxidation-update check-config [--config PATH] [--json]
     oxidation-update status [--config PATH] [--json]
-    oxidation-update --help | --version
 
-`--config` defaults to `/etc/oxidation/update.conf`.
+Preview is the default for both `oxpkg` commands; `--apply` requires
+root. `oxidation-update` is read-only (installed at
+`/usr/libexec/oxidation-update`): `check-config` prints the effective
+settings including `auto_update`/`auto_reboot` (missing file: exit 0,
+`missing (defaults)`, both false; invalid: exit 2, reason on stderr);
+`status` evaluates the reboot decision exactly as `oxidation-agent`
+reports it and never reboots. See [oxctl.md](oxctl.md) for the full
+`oxpkg` reference and [eol-policy.md](eol-policy.md) for what happens
+when a stream reaches end of life (the tag stops moving; switching
+streams is an operator action).
 
-### check-config
-
-Parses and validates the file (strict: unknown or duplicate keys and bad
-values are errors) and prints the effective settings: `auto_reboot`, `window`,
-`defer_until_file`, `max_defer_hours`, `require_healthy`.
-
-With `--json`, stdout contains one JSON object with those settings plus
-`config` (the path), `config_source` (`file` or `missing (defaults)`),
-and `valid` (always `true` on success). The window uses the same
-description as the text output. An unset `defer_until_file` is `null`.
-
-* Valid: exit 0.
-* Invalid or unreadable: reason on stderr, empty stdout, exit 2 in either format.
-* Missing file: exit 0, reported as `missing (defaults)` with
-  `auto_reboot` set to false. This matches `Config::load`, which treats only
-  "not found" as defaults.
-
-### status
-
-Evaluates the decision with the same probes as the agent (`date`,
-`bootc status`, `systemctl --failed`) and prints the token and
-description, e.g. `disabled` / `disabled: auto_reboot is false ...`.
-With `--json`:
-
-    {"decision":"disabled","description":"...","auto_reboot":false,
-     "config":"/etc/oxidation/update.conf","config_source":"file"}
-
-`config_source` is `file` or `missing (defaults)`. Exit 0 whatever the
-decision is (probe failures show up as `defer`/`unhealthy`); exit 2 only
-for an invalid config or bad usage. With `auto_reboot=false` nothing is
-probed.
-
-A configured operator deferral file must contain a single Unix-seconds
-timestamp. Leading and trailing whitespace is allowed. An empty or unreadable
-file, trailing text, or a second timestamp blocks the staged reboot.
-An absent file means there is no operator deferral.
-
-## Packaging
-
-The `Containerfile` installs the binary at
-`/usr/libexec/oxidation-update` (not on `PATH`); it has not been run on
-a booted host. To test an upgrade and rollback on a booted guest, use
-`scripts/upgrade-rollback-test.sh` ([testing.md](testing.md#upgrade-and-rollback-harness)).
+To test an upgrade and rollback on a booted guest, use
+`scripts/upgrade-rollback-test.sh`
+([testing.md](testing.md#upgrade-and-rollback-harness)).

@@ -73,8 +73,15 @@ newest stream.
 ### Upgrade and rollback
 
 The intended path is `bootc upgrade` within a tag, or `bootc switch` to
-the supported tag, then reboot. `bootc rollback` queues the previous
-deployment for the next reboot.
+the supported tag, then reboot. With auto-updates on by default, a host
+following a supported moving tag stages security rebuilds daily and
+reboots in its configured window without operator action; a host that
+opted out, follows a digest/exact tag, or has a local image origin
+receives nothing automatically and must update manually. At EOL the
+tag stops moving, so auto-update hosts silently stop receiving fixes:
+moving to a supported stream is an operator action (`bootc switch`),
+announced at least six months ahead as above. `bootc rollback` queues
+the previous deployment for the next reboot.
 
 **The signed release path for this has not been tested.** An unsigned
 local KVM lab proved upgrade and rollback on older commits

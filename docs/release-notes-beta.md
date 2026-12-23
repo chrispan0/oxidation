@@ -39,6 +39,12 @@ beta installer ISO for trying Oxidation in a virtual machine.
   hardware are untested. Test in a VM first.
 - The signed release upgrade/rollback path is unproven; a local
   unsigned lab passed on older commits.
+- Automatic updates are on by default (daily staging, reboot in the
+  02:00-04:00 local window) for hosts following a registry reference;
+  a local-ISO install stages nothing until switched to a registry
+  ref. Opt out in `/etc/oxidation/update.conf`. There is no post-boot
+  watchdog: a deployment that breaks after boot is not rolled back
+  automatically. See [update.md](update.md).
 - ARM64 builds in CI, but this beta ISO is x86_64 only.
 - No support window has started; the two-year EOL policy applies
   from the future `v1.0.0` stable stream. See

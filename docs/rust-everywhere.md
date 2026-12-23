@@ -19,7 +19,9 @@ scriptlets, POSIX edge cases). Default PATH prefers Rust tools.
 ## Layer 3 - system services (roadmap)
 - SSH: [russh evaluation](ssh-russh-evaluation.md) and [`crates/oxidation-ssh`](../crates/oxidation-ssh) (prototype, not shipped). OpenSSH remains the shipped sshd.
 - Firewall: Rust agent over nftables netlink; firewalld stays as compat API.
-- Updates: oxidation-agent wraps bootc with health-check auto-rollback.
+- Updates: `oxpkg auto-update` stages via bootc with pre/post-stage
+  health checks and compensating rollback (no post-boot watchdog);
+  `oxidation-agent` only reports the reboot-window decision.
 - Cockpit: Rust backend plugin first, full Rust admin UI alpha.
 - Init: oxidation-init must pass cgroup v2, socket activation, journal,
   SELinux, watchdog parity before replacing systemd as host PID 1.
