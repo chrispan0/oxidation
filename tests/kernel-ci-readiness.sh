@@ -21,6 +21,12 @@ grep -qx 'OXIDATION_KERNEL_SHA256SUMS_SIGNER_FPR=B8868C80BA62A1FFFAF5FDA9632D3A0
   kernel/pin.env || fail "real pin does not contain the approved checksum signer"
 echo "ok   real workflow READY with zero warnings or failures"
 
+# A push must not share a concurrency group with a manual run: the incoming
+# run decides cancel-in-progress, so it would cancel the manual prototype.
+grep -Eq "^  group: .*github\.event_name == 'workflow_dispatch' && 'manual' \|\| 'auto'" \
+  .github/workflows/kernel.yml || fail "manual and automatic runs share a concurrency group"
+echo "ok   manual runs have their own concurrency group"
+
 # 2. Strict readiness also passes.
 scripts/kernel-ci-readiness.sh --strict >"$tmp/out" 2>&1 || fail "--strict failed: $(cat "$tmp/out")"
 echo "ok   --strict passes"

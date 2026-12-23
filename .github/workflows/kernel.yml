@@ -55,9 +55,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: kernel-${{ github.ref }}
-  # Manual prototype runs are never cancelled by a push/PR on the
-  # same ref; cheap push/PR syntax runs still cancel superseded ones.
+  # Manual prototype runs get their own group: cancel-in-progress is
+  # evaluated by the incoming run, so a push sharing the group would
+  # cancel them. Push/PR syntax runs still cancel superseded ones.
+  group: kernel-${{ github.event_name == 'workflow_dispatch' && 'manual' || 'auto' }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
