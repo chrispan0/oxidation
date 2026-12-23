@@ -44,7 +44,7 @@ if [[ -z "$version" || $(<rootfs/etc/issue) != "Oxidation OS $version" ]]; then
 fi
 check "os-release VERSION" "VERSION=\"$version\"" grep -F 's/^VERSION=' Containerfile
 check "os-release PRETTY_NAME" "PRETTY_NAME=\"Oxidation OS $version\"" grep -F 's/^PRETTY_NAME=' Containerfile
-check "os-release VERSION_ID" "VERSION_ID=\"${version%.*}\"" grep -F 's/^VERSION_ID=' Containerfile
+check "os-release VERSION_ID" "VERSION_ID=\"10\"" grep -F 's/^VERSION_ID=' Containerfile
 if [[ $(<rootfs/etc/hostname) != "oxidation" || $(<rootfs/etc/issue.net) != "Oxidation OS $version" ]]; then
   echo "FAIL default hostname/issue.net branding drifted" >&2
   exit 1

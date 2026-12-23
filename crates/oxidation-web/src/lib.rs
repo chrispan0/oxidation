@@ -106,7 +106,7 @@ pub fn collect_status() -> Status {
         hostname: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "unknown".into()),
         os: get("PRETTY_NAME"),
         os_id: get("ID"),
-        os_version: get("VERSION_ID"),
+        os_version: get("VERSION"),
         kernel: read_trim("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unknown".into()),
         arch: std::env::consts::ARCH.to_string(),
         uptime_secs: read_trim("/proc/uptime").and_then(|text| parse_uptime(&text)),

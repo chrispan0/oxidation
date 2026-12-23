@@ -115,7 +115,7 @@ else
   echo 'FAIL private Kickstart build or permissions'
   fail=$((fail + 1))
 fi
-# BIB cannot resolve distro "oxidation-1.0" from os-release, so the
+# BIB cannot resolve distro "oxidation-10" from os-release, so the
 # Anaconda build must force the AlmaLinux 10 installer repos.
 dry=$(bash scripts/build-iso.sh --dry-run 2>/dev/null)
 for repo_name in BaseOS AppStream CRB; do

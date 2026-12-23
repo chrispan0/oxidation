@@ -116,10 +116,12 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
 # user-visible surface (os-release drives Cockpit branding selection via
 # ID=oxidation -> /usr/share/cockpit/branding/oxidation). Vendor fields
 # naming the upstream base are deleted, not rewritten. VERSION_ID is
-# major.minor only ("1.0"): bootc-image-builder parses ID+VERSION_ID
-# as a distro name and rejects a second dot ("oxidation-1.0.0"),
-# verified in Beta ISO run 51358472092. VERSION/PRETTY_NAME keep the
-# full 1.0.0; Cockpit and the web UI display VERSION_ID.
+# the EL platform version ("10"), the derivative convention:
+# bootc-image-builder loads distro definitions for ID+VERSION_ID and
+# ID_LIKE, and only rhel-10 exists (oxidation-1.0.0 fails parsing,
+# oxidation-1.0 has no definitions; Beta ISO runs 51358472092 and
+# 51361442641). The Oxidation version lives in VERSION/PRETTY_NAME,
+# which Cockpit, the web UI and telemetry display.
 # dnf $releasever stays 10 because it comes from the installed
 # system-release package, verified 2026-12-23, and ID_LIKE/PLATFORM_ID
 # stay for EL10 compatibility detection. The release-file contents and
@@ -128,7 +130,7 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
 RUN sed -i \
       -e 's/^NAME=.*/NAME="Oxidation OS"/' \
       -e 's/^VERSION=.*/VERSION="1.0.0"/' \
-      -e 's/^VERSION_ID=.*/VERSION_ID="1.0"/' \
+      -e 's/^VERSION_ID=.*/VERSION_ID="10"/' \
       -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 1.0.0"/' \
       -e 's/^ID=.*/ID="oxidation"/' \
       -e 's/^ID_LIKE=.*/ID_LIKE="rhel centos fedora"/' \

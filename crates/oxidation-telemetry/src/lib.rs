@@ -1365,11 +1365,15 @@ pub fn detect_arch() -> &'static str {
 
 pub fn detect_os_version() -> String {
     if let Ok(text) = fs::read_to_string("/etc/os-release") {
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("VERSION_ID=") {
-                let v = v.trim().trim_matches('"');
-                if valid_os_version(v) {
-                    return v.to_owned();
+        // VERSION is the Oxidation version; VERSION_ID is the EL
+        // platform version ("10") bootc-image-builder requires.
+        for key in ["VERSION=", "VERSION_ID="] {
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix(key) {
+                    let v = v.trim().trim_matches('"');
+                    if valid_os_version(v) {
+                        return v.to_owned();
+                    }
                 }
             }
         }
