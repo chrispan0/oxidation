@@ -25,9 +25,24 @@ release kernel.
 
 ## Build flow (manual prototype)
 
-First prototype dispatch succeeded 2026-12-21: run 50848101882
-(https://github.com/chrispan0/oxidation/actions/runs/50848101882),
-prototype only, no full build, nothing shipped or signed.
+First prototype dispatch 2026-12-21 (run 50848101882) reported
+success, but that was masked: the audit step had no `pipefail` and
+the audit script resolved `.config` against the repo root, so its
+failure was hidden by `tee`. The merged config (hash `628f9787`,
+identical in runs 50848101882, 51190541893 and 51201836690) never
+had `CONFIG_RUST=y`: defconfig's
+`MITIGATION_CALL_DEPTH_TRACKING` selects `CALL_THUNKS` ->
+`CALL_PADDING`, and in linux-6.12 `CONFIG_RUST` depends on
+`!CALL_PADDING || RUSTC_VERSION >= 108100` while the pin is
+rustc 1.78.0, so `olddefconfig` silently dropped Rust. Run
+51201836690 (2026-12-22) failed the audit step for real once
+`pipefail` and the audit path were fixed. The prototype job now
+disables `MITIGATION_CALL_DEPTH_TRACKING` after `defconfig`
+(prototype only, `MITIGATION_RETHUNK` stays on); the shared EL10
+fragment is not weakened, and audit `--strict` fails while
+call-depth tracking is off, so a release kernel must validate
+rustc >= 1.81 or explicitly accept losing that mitigation.
+Nothing shipped or signed.
 
 The prototype job is `workflow_dispatch` only, with `prototype=true`.
 It never runs on push: a kernel download plus toolchain install is too
@@ -49,7 +64,9 @@ slow and too unproven to gate ordinary changes.
    plaintext before extracting. The autosigner authenticates
    mirror-vs-master checksums. A developer tarball signature is a
    separate verification.
-4. `make LLVM=1 rustavailable`, `defconfig`, merge
+4. `make LLVM=1 rustavailable`, `defconfig`, disable
+   `MITIGATION_CALL_DEPTH_TRACKING` (prototype-only, see above),
+   merge
    `kernel/config.fragment` with `scripts/kconfig/merge_config.sh`,
    `olddefconfig`, then `scripts/kernel-config-audit.sh` on the result.
    The audit exists because `olddefconfig` silently drops options with

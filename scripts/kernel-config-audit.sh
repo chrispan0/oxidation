@@ -119,7 +119,28 @@ require CONFIG_SAMPLE_RUST_MINIMAL m y
 require CONFIG_SECURITY_SELINUX y
 require CONFIG_SECURITY_SELINUX_DEVELOP n absent
 
+# linux-6.12: CONFIG_RUST depends on !CALL_PADDING ||
+# RUSTC_VERSION >= 108100. defconfig's
+# MITIGATION_CALL_DEPTH_TRACKING selects CALL_THUNKS ->
+# CALL_PADDING, so with the pinned rustc 1.78 olddefconfig drops
+# RUST silently; name that cause instead of only reporting the drop.
+if [ "$(value_of CONFIG_CALL_PADDING)" = "y" ]; then
+    rustc_version=$(value_of CONFIG_RUSTC_VERSION)
+    case "$rustc_version" in
+        ''|*[!0-9]*) ;;
+        *)
+            if [ "$rustc_version" -lt 108100 ]; then
+                echo "FAIL CONFIG_CALL_PADDING=y with CONFIG_RUSTC_VERSION=$rustc_version (<108100): CONFIG_RUST cannot be enabled; disable MITIGATION_CALL_DEPTH_TRACKING (prototype) or use rustc >= 1.81" >&2
+                fail=1
+            fi
+            ;;
+    esac
+fi
+
 # CONFIG_RUST cannot coexist with MODVERSIONS unless GENDWARFKSYMS is on.
+# Upstream 6.12 has no GENDWARFKSYMS at all (RUST depends on
+# !MODVERSIONS there); the fragment line is for the EL10 tree and
+# must be verified against that source before release.
 if [ "$(value_of CONFIG_MODVERSIONS)" = "y" ]; then
     require CONFIG_GENDWARFKSYMS y
 elif [ "$fragment" -eq 1 ]; then
@@ -154,6 +175,7 @@ harden CONFIG_STACKPROTECTOR_STRONG y
 harden CONFIG_STRICT_KERNEL_RWX y
 harden CONFIG_RANDOMIZE_BASE y
 harden CONFIG_PAGE_TABLE_ISOLATION y
+harden CONFIG_MITIGATION_CALL_DEPTH_TRACKING y
 harden CONFIG_INIT_ON_ALLOC_DEFAULT_ON y
 harden CONFIG_SLAB_FREELIST_HARDENED y
 harden CONFIG_FORTIFY_SOURCE y

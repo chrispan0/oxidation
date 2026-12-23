@@ -274,6 +274,19 @@ jobs:
           cd "linux-$KERNEL_VERSION"
           make LLVM=1 rustavailable
           make LLVM=1 defconfig
+          # Prototype-only: defconfig enables
+          # MITIGATION_CALL_DEPTH_TRACKING, which selects
+          # CALL_THUNKS -> CALL_PADDING. In linux-6.12 CONFIG_RUST
+          # depends on !CALL_PADDING || RUSTC_VERSION >= 108100, and
+          # the pin is rustc 1.78.0, so olddefconfig silently drops
+          # RUST/SAMPLES_RUST and the audit fails (run 51201836690).
+          # Disable call-depth tracking (retbleed=stuff) for this
+          # upstream prototype only; MITIGATION_RETHUNK stays on.
+          # The shared EL10 fragment is NOT weakened: a release
+          # kernel must either validate rustc >= 1.81 or explicitly
+          # accept losing this mitigation (audit --strict fails
+          # while it is off).
+          scripts/config --disable MITIGATION_CALL_DEPTH_TRACKING
           scripts/kconfig/merge_config.sh -m .config \
             "$GITHUB_WORKSPACE/kernel/config.fragment"
           make LLVM=1 olddefconfig
@@ -282,7 +295,7 @@ jobs:
           # hardening gaps that defconfig legitimately has. An
           # EL10-based release config must pass --strict instead.
           "$GITHUB_WORKSPACE/scripts/kernel-config-audit.sh" .config \
-            | tee "$GITHUB_WORKSPACE/config-audit.txt"
+            2>&1 | tee "$GITHUB_WORKSPACE/config-audit.txt"
           grep -E '^CONFIG_(RUSTC_VERSION|BINDGEN_VERSION)=' .config || true
 
       - name: Check workspace space for full kernel build

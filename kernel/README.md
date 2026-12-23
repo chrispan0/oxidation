@@ -74,7 +74,7 @@ grep -E '^CONFIG_(RUST|SAMPLES_RUST|SAMPLE_RUST_MINIMAL|GENDWARFKSYMS)=' .config
 ```
 
 The grep matters: `olddefconfig` silently drops options with unmet
-dependencies. Known traps, all handled in the fragment:
+dependencies. Known traps:
 
 - `CONFIG_SAMPLE_RUST_MINIMAL` needs `CONFIG_SAMPLES_RUST`, which needs
   `CONFIG_SAMPLES` and `CONFIG_RUST`.
@@ -82,6 +82,16 @@ dependencies. Known traps, all handled in the fragment:
   unless `CONFIG_GENDWARFKSYMS=y`; that in turn needs `pahole`
   (dwarves) and `DEBUG_INFO` in the base config - verify it survived
   `olddefconfig` on the real EL10 config, which is not yet done.
+- defconfig's `MITIGATION_CALL_DEPTH_TRACKING` selects
+  `CALL_THUNKS` -> `CALL_PADDING`, which blocks `CONFIG_RUST`
+  with rustc < 1.81 in 6.12 (`!CALL_PADDING || RUSTC >= 108100`).
+  The CI prototype disables call-depth tracking after defconfig;
+  the fragment deliberately does not, so an EL10 release config
+  keeps the mitigation unless rustc >= 1.81 is validated or the
+  tradeoff is explicitly accepted (audit `--strict` enforces it).
+- Upstream 6.12 has no `CONFIG_GENDWARFKSYMS` symbol at all
+  (`CONFIG_RUST` depends on `!MODVERSIONS` there); the fragment
+  line targets the EL10 tree and is unverified against it.
 - The `CONFIG_LSM` line matches the verified stock order
   (`lockdown,yama,integrity,selinux,bpf,landlock`); an earlier draft
   dropped `integrity` and reordered the list.

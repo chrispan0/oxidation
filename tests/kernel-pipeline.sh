@@ -56,6 +56,8 @@ CONFIG_PAGE_TABLE_ISOLATION=y
 CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
 CONFIG_SLAB_FREELIST_HARDENED=y
 CONFIG_FORTIFY_SOURCE=y
+CONFIG_MITIGATION_CALL_DEPTH_TRACKING=y
+CONFIG_RUSTC_VERSION=107800
 EOF
 scripts/kernel-config-audit.sh "$tmp/good.config" >/dev/null
 scripts/kernel-config-audit.sh --strict "$tmp/good.config" >/dev/null
@@ -80,6 +82,23 @@ expect_fail "selinux before lockdown in CONFIG_LSM fails audit" \
 grep -v '^CONFIG_GENDWARFKSYMS=y' "$tmp/good.config" > "$tmp/modver.config"
 expect_fail "MODVERSIONS=y without GENDWARFKSYMS fails audit" \
     scripts/kernel-config-audit.sh "$tmp/modver.config"
+
+# --- CALL_PADDING + old rustc: the run 51201836690 root cause ---
+cp "$tmp/good.config" "$tmp/padding.config"
+echo 'CONFIG_CALL_PADDING=y' >> "$tmp/padding.config"
+expect_fail "CALL_PADDING=y with rustc 1.78 fails audit" \
+    scripts/kernel-config-audit.sh "$tmp/padding.config"
+sed 's/CONFIG_RUSTC_VERSION=107800/CONFIG_RUSTC_VERSION=108100/' \
+    "$tmp/padding.config" > "$tmp/padding-newrustc.config"
+scripts/kernel-config-audit.sh "$tmp/padding-newrustc.config" >/dev/null
+ok "CALL_PADDING=y with rustc 1.81 passes audit"
+# Call-depth tracking off (prototype workaround): warn, strict-fail.
+sed 's/CONFIG_MITIGATION_CALL_DEPTH_TRACKING=y/# CONFIG_MITIGATION_CALL_DEPTH_TRACKING is not set/' \
+    "$tmp/good.config" > "$tmp/nocalldepth.config"
+scripts/kernel-config-audit.sh "$tmp/nocalldepth.config" >/dev/null 2>&1
+ok "call-depth tracking off passes non-strict audit (prototype)"
+expect_fail "call-depth tracking off fails --strict audit (release gate)" \
+    scripts/kernel-config-audit.sh --strict "$tmp/nocalldepth.config"
 
 # --- hardening gap: warn-only normally, fail under --strict ---
 grep -v '^CONFIG_MODULE_SIG=y' "$tmp/good.config" > "$tmp/weak.config"
