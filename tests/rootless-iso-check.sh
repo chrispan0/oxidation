@@ -70,14 +70,14 @@ fi
 if command -v cpio >/dev/null && command -v gzip >/dev/null; then
   if scripts/build-anaconda-product-img.sh "$scratch/product.img" >/dev/null 2>&1 &&
      listing=$(gzip -dc "$scratch/product.img" | cpio -it --quiet 2>/dev/null) &&
-     [[ "$listing" == *"./.buildstamp"* &&
-        "$listing" == *"./etc/anaconda/profile.d/oxidation.conf"* &&
-        "$listing" == *"./usr/share/anaconda/pixmaps/sidebar-logo.png"* &&
-        "$listing" == *"./usr/share/anaconda/pixmaps/sidebar-bg.png"* &&
-        "$listing" != *"./README.md"* ]] &&
-     gzip -dc "$scratch/product.img" | cpio -i --quiet --to-stdout ./.buildstamp 2>/dev/null |
+     [[ "$listing" == *".buildstamp"* &&
+        "$listing" == *"etc/anaconda/profile.d/oxidation.conf"* &&
+        "$listing" == *"usr/share/anaconda/pixmaps/sidebar-logo.png"* &&
+        "$listing" == *"usr/share/anaconda/pixmaps/sidebar-bg.png"* &&
+        "$listing" != *"README.md"* ]] &&
+     gzip -dc "$scratch/product.img" | cpio -i --quiet --to-stdout .buildstamp 2>/dev/null |
        grep -qx 'Product=Oxidation' &&
-     gzip -dc "$scratch/product.img" | cpio -i --quiet --to-stdout ./etc/anaconda/profile.d/oxidation.conf 2>/dev/null |
+     gzip -dc "$scratch/product.img" | cpio -i --quiet --to-stdout etc/anaconda/profile.d/oxidation.conf 2>/dev/null |
        grep -qx 'efi_dir = oxidation'; then
     ok "product.img carries Oxidation buildstamp, profile, sidebar artwork"
   else

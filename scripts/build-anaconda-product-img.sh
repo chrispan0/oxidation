@@ -85,10 +85,11 @@ trap 'rm -f -- "$tmp_out"' EXIT
 listing=$(gzip -dc -- "$tmp_out" | cpio -it --quiet 2>/dev/null) ||
   die "built product.img does not list as a cpio archive"
 for f in "${required[@]}"; do
-  grep -qx "./$f" <<<"$listing" ||
-    die "product.img is missing ./$f"
+  # cpio strips the leading ./ from archive member names.
+  grep -qxE "(\./)?$f" <<<"$listing" ||
+    die "product.img is missing $f"
 done
-if grep -qx './README.md' <<<"$listing"; then
+if grep -qxE '(\./)?README\.md' <<<"$listing"; then
   die "product.img must not contain the branding README.md"
 fi
 
