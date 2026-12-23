@@ -118,19 +118,21 @@ else
   bad "base image ARG BASE_IMAGE is not pinned by @sha256 digest"
 fi
 
+# grep >/dev/null rather than -q in pipelines: under pipefail, grep -q
+# exiting early can SIGPIPE its producer and fail the pipeline (SC2337).
 # Join backslash continuations so each RUN is one line.
 runs=$(sed -e ':a' -e '/\\$/N; s/\\\n//; ta' "$cf" | grep -E '^RUN ' || true)
-if printf '%s\n' "$runs" | grep -oE 'cargo install[^&|;]*' | grep -qv -- '--locked'; then
+if printf '%s\n' "$runs" | grep -oE 'cargo install[^&|;]*' | grep -v -- '--locked' >/dev/null; then
   bad "cargo install without --locked in Containerfile"
 else
   ok "every cargo install uses --locked"
 fi
-if printf '%s\n' "$runs" | grep -oE 'cargo build[^&|;]*' | grep -qv -- '--locked'; then
+if printf '%s\n' "$runs" | grep -oE 'cargo build[^&|;]*' | grep -v -- '--locked' >/dev/null; then
   warn "workspace cargo build lacks --locked (Cargo.lock is copied but not enforced)"
 else
   ok "cargo build uses --locked"
 fi
-if printf '%s\n' "$runs" | grep -q 'dnf install'; then
+if printf '%s\n' "$runs" | grep 'dnf install' >/dev/null; then
   warn "dnf packages are unpinned (latest EL10/EPEL at build time); image bytes drift between builds"
 fi
 
@@ -139,7 +141,7 @@ if [ -d "$root/.github" ]; then
   while IFS= read -r ref; do
     case "$ref" in ./*) continue ;; esac
     actions=$((actions + 1))
-    printf '%s' "$ref" | grep -Eq '^[^@[:space:]]+@[0-9a-f]{40}$' || {
+    printf '%s' "$ref" | grep -E '^[^@[:space:]]+@[0-9a-f]{40}$' >/dev/null || {
       bad "Action not pinned to a commit SHA: $ref"
       unpinned=$((unpinned + 1))
     }

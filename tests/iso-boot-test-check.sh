@@ -228,7 +228,8 @@ chk "QEMU uses readonly CD-ROM with an escaped comma" grep -Fxq -- "file=${iso//
 chk "QEMU uses readonly CODE with an escaped comma" grep -Fxq -- "if=pflash,format=raw,readonly=on,file=${OX_OVMF_CODE//,/,,}" "$FAKE_QEMU_ARGS"
 chk "QEMU uses scratch VARS" grep -Eq '^if=pflash,format=raw,file=.*/scratch/iso-boot-test\.[^/]+/OVMF_VARS\.run\.fd$' "$FAKE_QEMU_ARGS"
 chk "QEMU uses a disposable virtio target" grep -Eq '^file=.*scratch/iso-boot-test\.[^/]+/target\.qcow2,format=qcow2,if=virtio$' "$FAKE_QEMU_ARGS"
-boots_from_cdrom() { grep -Fx -A1 -- '-boot' "$FAKE_QEMU_ARGS" | grep -Fxq order=d; }
+# grep >/dev/null, not -q: pipefail + early exit can SIGPIPE the producer (SC2337).
+boots_from_cdrom() { grep -Fx -A1 -- '-boot' "$FAKE_QEMU_ARGS" | grep -Fx order=d >/dev/null; }
 chk "QEMU boots CD-ROM first" boots_from_cdrom
 chk "QEMU forwards only SSH on loopback" grep -Fxq -- "user,id=net0,hostfwd=tcp:127.0.0.1:$OX_SSH_PORT-:22" "$FAKE_QEMU_ARGS"
 chk "ISO and sidecar hashes unchanged" test "$(sha256sum -- "$iso" "${iso%/*}/manifest.txt" "$iso.sha256")" = "$sum_before"

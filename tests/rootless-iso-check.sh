@@ -74,19 +74,21 @@ if command -v xorriso >/dev/null && command -v mksquashfs >/dev/null && command 
   mksquashfs "$scratch/inject/root" "$scratch/inject/install.img" -quiet -noappend -all-root -comp xz >/dev/null
   cp rootfs/usr/lib/systemd/system/oxidation-installer-gui.service "$scratch/inject/unit.service"
   printf '\177ELF fixture binary\n' > "$scratch/inject/installer"
+  # grep >/dev/null rather than -q in pipelines: under pipefail, grep -q
+  # exiting early can SIGPIPE its producer and fail the pipeline (SC2337).
   if scripts/inject-live-gui-install-img.sh "$scratch/inject/install.img" \
        "$scratch/inject/out.img" "$scratch/inject/unit.service" \
        "$scratch/inject/installer" >/dev/null 2>&1 &&
      unsquashfs -ll "$scratch/inject/out.img" 2>/dev/null |
-       grep -Eq '^-rw-r--r-- root/root .*oxidation-installer-gui\.service$' &&
+       grep -E '^-rw-r--r-- root/root .*oxidation-installer-gui\.service$' >/dev/null &&
      unsquashfs -ll "$scratch/inject/out.img" 2>/dev/null |
-       grep -Eq '^-rwxr-xr-x root/root .*usr/libexec/oxidation-installer$' &&
+       grep -E '^-rwxr-xr-x root/root .*usr/libexec/oxidation-installer$' >/dev/null &&
      unsquashfs -l "$scratch/inject/out.img" 2>/dev/null |
-       grep -q 'anaconda\.service$' &&
+       grep 'anaconda\.service$' >/dev/null &&
      unsquashfs -pf - "$scratch/inject/out.img" 2>/dev/null |
-       grep -q 'oxidation-installer-gui.service x security.selinux=.*systemd_unit_file_t' &&
+       grep 'oxidation-installer-gui.service x security.selinux=.*systemd_unit_file_t' >/dev/null &&
      unsquashfs -pf - "$scratch/inject/out.img" 2>/dev/null |
-       grep -q 'usr/libexec/oxidation-installer x security.selinux=.*bin_t'; then
+       grep 'usr/libexec/oxidation-installer x security.selinux=.*bin_t' >/dev/null; then
     ok "inject adds root-owned labelled GUI unit+binary, preserves originals"
   else
     bad "inject fixture"
@@ -117,7 +119,7 @@ if command -v xorriso >/dev/null && command -v mksquashfs >/dev/null && command 
        "$scratch/inject/out-space.img" "$scratch/inject/unit with space.service" \
        "$scratch/inject/installer" >/dev/null 2>&1 &&
      unsquashfs -l "$scratch/inject/out-space.img" 2>/dev/null |
-       grep -q 'oxidation-installer-gui\.service$'; then
+       grep 'oxidation-installer-gui\.service$' >/dev/null; then
     ok "inject handles unit path with spaces"
   else
     bad "inject unit path with spaces"
