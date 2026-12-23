@@ -49,7 +49,7 @@
 <nav aria-label="Documentation">
   <a href="../getting-started.md">Getting started</a>
   <a href="../faq.md">FAQ</a>
-  <a href="../release-notes-v0.1.md">Pre-release notes</a>
+  <a href="../release-notes-v1.0.0.md">Release notes (draft)</a>
   <a href="../benchmarks.md">Benchmarks</a>
   <a href="../roadmap.md">Roadmap</a>
   <a href="../../brand/BRAND.md">Brand kit</a>
@@ -75,17 +75,16 @@
         care about.</p>
       </article>
       <article class="card card-rust">
-        <h3>Proof install booted; official images blocked</h3>
-        <p>On 2026-12-22 a rootless proof ISO installed the bootc image
-        unattended in QEMU, and the installed disk booted. It is a local
-        test artifact. The official bootc-image-builder qcow2 and ISO
-        still need rootful podman (<code>sudo</code> or CI) and are not
-        boot-tested.</p>
+        <h3>CI installer ISO and qcow2 booted</h3>
+        <p>On 2026-12-22 a bootc-image-builder ISO built in CI installed
+        the image unattended in QEMU, and the installed disk booted. A
+        qcow2 built the same way also booted. Both are test artifacts,
+        not downloads.</p>
       </article>
     </div>
     <p class="status"><strong>Not for production.</strong> SELinux is set to
-    enforcing in config and reported Enforcing on the 2026-12-22 proof
-    installs; the separate local VM runs permissive. Upgrade and rollback
+    enforcing in config and reported Enforcing on the 2026-12-22 rootless
+    proof installs; the separate local VM runs permissive. Upgrade and rollback
     on a booted host are unproven.
     Boot time is unmeasured and no boot-time claim is made.</p>
   </section>
@@ -106,10 +105,10 @@
               cloud-init, and podman enabled.</li>
           <li>Rust tooling written for Oxidation: <code>oxctl</code>
               read-only probes with <code>--json</code> (update/rollback
-              mutate only with <code>--apply</code>), read-only
-              <code>oxpkg</code>, an agent serving <code>/healthz</code>,
+              mutate only with <code>--apply</code>),
+              <code>oxpkg</code> under the same rule, an agent serving <code>/healthz</code>,
               <code>/readyz</code>, and <code>/metrics</code> on localhost, a dry-run-only
-              installer, and a read-only status web UI.</li>
+              installer, and a status web UI that is read-only by default.</li>
           <li>Rust userspace in the image: uutils-coreutils, fish, ripgrep,
               fd, bat, helix and friends, plus self-built sudo-rs,
               starship, zoxide, and bottom. <code>sudo-rs</code> is not
@@ -160,9 +159,10 @@ release:    none yet, wait for a release</code></pre>
           <tr><th scope="row">bootc image</th><td>Builds, about 1.9 GB, linted in CI</td></tr>
           <tr><th scope="row">Local VM</th><td>Booted to login on 2026-12-21; agent and Cockpit socket up</td></tr>
           <tr><th scope="row">Rootless proof install</th><td>2026-12-22 in QEMU: unattended ISO install in 115s, then key-only SSH, systemd running, 0 failed units. A qcow2 installed the same way in 135s also booted standalone. Test artifacts, not official images</td></tr>
-          <tr><th scope="row">Official qcow2 and ISO</th><td>Not boot-tested: bootc-image-builder needs rootful podman (<code>sudo</code> or CI)</td></tr>
+          <tr><th scope="row">CI installer ISO</th><td>Installed and booted in QEMU on 2026-12-22, commit <code>c217443</code>; must pass again on the release commit</td></tr>
+          <tr><th scope="row">qcow2</th><td>Built and booted in QEMU in CI, commit <code>4250336</code>; must pass again on the release commit</td></tr>
           <tr><th scope="row">Upgrade and rollback</th><td>Unproven on a booted host</td></tr>
-          <tr><th scope="row">Installer</th><td>Answer file, validation, dry-run only; no ISO boots into the live GUI</td></tr>
+          <tr><th scope="row">Installer</th><td>Answer file, validation, dry-run only. The GUI cannot install</td></tr>
           <tr><th scope="row">SELinux</th><td>Enforcing on the proof installs; permissive on the separate local VM</td></tr>
           <tr><th scope="row">Plymouth splash</th><td>Wired into the image; branded boot not verified</td></tr>
           <tr><th scope="row">Boot time</th><td>Not measured; no claim made</td></tr>
@@ -185,7 +185,9 @@ release:    none yet, wait for a release</code></pre>
     <h2 id="read-heading">Read more</h2>
     <ul>
       <li><a href="../getting-started.md">Getting started</a>: build it, and what to expect</li>
-      <li><a href="../release-notes-v0.1.md">Pre-release notes</a>: real features and blockers</li>
+      <li><a href="../operator-guide.md">Operator guide</a>: install in a VM, upgrade, roll back, recover</li>
+      <li><a href="../release-notes-v1.0.0.md">v1.0.0 release notes (draft)</a>: real features and blockers</li>
+      <li><a href="../../SUPPORT.md">Support</a>: where questions and bugs go</li>
       <li><a href="../faq.md">FAQ</a>: the honest answers, including the kernel question</li>
       <li><a href="../architecture.md">Architecture</a> &middot;
           <a href="../base-image.md">Base image</a> &middot;
@@ -200,9 +202,8 @@ release:    none yet, wait for a release</code></pre>
   <section aria-labelledby="build-heading">
     <h2 id="build-heading">Build it</h2>
     <pre><code>cargo build --workspace &amp;&amp; cargo test --workspace
-scripts/build-image.sh        # bootc OCI image
-sudo scripts/build-qcow2.sh   # disk image, rootful podman (blocker above)
-scripts/boot-test.sh          # QEMU, SSH on localhost:2222</code></pre>
+scripts/build-image.sh            # bootc OCI image
+scripts/build-qcow2-rootless.sh   # install it in a test VM, no sudo</code></pre>
   </section>
 </main>
 

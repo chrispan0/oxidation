@@ -1,8 +1,8 @@
 # Oxidation on DigitalOcean
 
 Read [vps.md](vps.md) first: no Oxidation image exists for DigitalOcean,
-and the bootc-image-builder (BIB) qcow2 used below is not yet boot-proven
-(it needs rootful podman via sudo or CI). The rootless proof qcow2 that
+and the bootc-image-builder (BIB) qcow2 used below has booted only in QEMU,
+in CI, with a test key ([gate record](release-gates.md#qcow2-boot-proof)). The rootless proof qcow2 that
 booted locally on 2026-12-22 is a test artifact; do not upload it. This is
 the intended route, untested on DigitalOcean.
 
@@ -23,11 +23,11 @@ function properly" otherwise. Oxidation ships
 requirement and includes the `DigitalOcean` datasource. Run
 `cloud-init clean` before imaging so first boot re-detects. Key/user-data
 injection on DigitalOcean is still unverified; do not work around a
-failure by enabling password SSH — the image is key-only on purpose,
+failure by enabling password SSH: the image is key-only on purpose,
 and DigitalOcean likewise requires an SSH key for Droplets from custom
 images (password auth disabled, no panel root-password reset).
 
-## Steps (once the BIB qcow2 boots locally)
+## Steps (untested on DigitalOcean)
 
 1. Build the qcow2 and checksum it:
 
@@ -39,7 +39,7 @@ images (password auth disabled, no panel root-password reset).
 
    DigitalOcean also requires ext3/ext4 filesystem support in the image;
    confirm what bootc-image-builder produced before uploading, since the
-   installer plan uses xfs for the immutable root — if DigitalOcean rejects
+   installer plan uses xfs for the immutable root. If DigitalOcean rejects
    or mishandles it, that is a real incompatibility to record, not to paper
    over.
 2. Upload via Control Panel (Images -> Custom Images, upload or import from

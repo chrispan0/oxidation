@@ -13,10 +13,11 @@ staging / pre-alpha and not for production. Open gates are tracked in
 | Build the bootc container image | Works; `bootc container lint` is clean in CI |
 | Rootless proof ISO install | 2026-12-22, QEMU: unattended Anaconda install in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing |
 | Rootless qcow2 install | 2026-12-22, QEMU: install in 135s, qcow2 booted standalone, `qemu-img check` clean |
-| bootc-image-builder (BIB) ISO and qcow2 | **Not boot-tested.** Needs rootful Podman (sudo locally, or CI) |
+| bootc-image-builder (BIB) ISO | Passed in CI on 2026-12-22 on commit `c217443` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)): unattended install in QEMU, then key-only SSH and systemd `running` on the installed disk. Needs a passing run on the release commit |
+| BIB qcow2 | Passed in CI on 2026-12-23 UTC on commit `4250336` ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)): booted in QEMU with key-only SSH and a booted image in `bootc status`. Needs a passing run on the release commit |
 | Upgrade and rollback on a booted host | **Unproven** |
 | Recovery steps below | **Unproven**; written from the code and the mechanism, not from a drill |
-| GUI installer | **Not done.** The live GUI gate failed on 2026-12-22: the kernel append was present, the installer binary was missing from the proof ISO. Real `--live-gui` BIB builds stay refused |
+| GUI installer | **Cannot install.** It checks answers and exports a file. On 2026-12-22 it started inside the installer environment of a rootless proof ISO, but real `--live-gui` BIB builds stay refused |
 | Published image | **None.** Nothing is on GHCR or Docker Hub, and there is no signed release |
 | Real hardware, Secure Boot | Not tested with these installs |
 
@@ -69,10 +70,11 @@ storage; nothing is pushed.
 
 ## Install
 
-These are the only install paths that have been run end to end. Both
-install to a disk file in QEMU. The Kickstart they use erases its target
-disk (`/dev/vda`) without asking, so **do not boot the proof ISO on a
-real machine or attach a disk you care about.**
+Options A and B install to a disk file in QEMU, need no sudo, and have been
+run end to end. The Kickstart they use erases its target disk (`/dev/vda`)
+without asking, so **do not boot the proof ISO on a real machine or attach a
+disk you care about.** Option C builds an installer ISO with your own
+settings and needs sudo.
 
 ### Option A: rootless qcow2 (one command, keeps the disk)
 
@@ -106,11 +108,105 @@ Exit 0 means installed and booted with every probe passing, 1 is a
 failure, 2 a usage error, and 3 is inconclusive (still installing at the
 timeout), which proves nothing either way.
 
+### Option C: installer ISO with your own settings
+
+CI has proven this ISO builder with its own Kickstart, in QEMU. The
+Kickstart that `oxidation-installer` renders has no recorded install, so try
+it in a VM first.
+
+1. Write an answer file. Set your real disk, SSH public key, and hostname:
+
+   ```sh
+   cargo build --release -p oxidation-installer
+   target/release/oxidation-installer --print-example > answers.toml
+   # Edit answers.toml, then:
+   target/release/oxidation-installer --answer-file answers.toml --validate-only
+   target/release/oxidation-installer --answer-file answers.toml --dry-run
+   target/release/oxidation-installer --kickstart --answer-file answers.toml > oxidation.ks
+   ```
+
+2. Read `oxidation.ks`. **Its `clearpart` line erases the disk you named,
+   without asking.** Decide now how the admin user will become root
+   ([root access](#root-access-on-an-installed-host)).
+3. Build the ISO. This needs at least 20 GB free:
+
+   ```sh
+   scripts/build-image.sh
+   podman save localhost/oxidation:dev | sudo podman load
+   sudo scripts/build-iso.sh --kickstart oxidation.ks
+   (cd output/bootiso && sha256sum -c install.iso.sha256)
+   ```
+
+4. Boot `output/bootiso/install.iso` in a UEFI VM whose disk matches the
+   Kickstart. To use `scripts/iso-install-test.sh` instead, add a `poweroff`
+   line to `oxidation.ks` before step 3 and name the disk `/dev/vda`. The
+   script waits for the installer to power off.
+
+Keep `answers.toml`, `oxidation.ks`, and the ISO private if they hold a
+password hash.
+
+### Root access on an installed host
+
+The proof Kickstarts and the Kickstart from `oxidation-installer` lock the
+passwords of `root` and the admin user. The SSH key still logs in, but
+`sudo` and Cockpit both need a password, so that account **cannot upgrade,
+roll back, or read `bootc status`.** Arrange root access before you install
+a host you intend to keep. Neither way below has a recorded test on
+Oxidation, so try it in a VM:
+
+- **Kickstart password hash.** Run `openssl passwd -6`. In `oxidation.ks`,
+  on the `user` line, replace `--lock` with
+  `--iscrypted --password=THE_HASH`. The user is in `wheel`, so `sudo` can
+  then ask for that password. SSH stays key-only.
+- **cloud-init.** Where a provider datasource is found, the image defaults
+  give the `oxidation` user passwordless `sudo` ([vps.md](vps.md)). Its SSH
+  key is then as powerful as root.
+
+Check it on the first login with `sudo -v`.
+
+### Install from the release image (not available yet)
+
+**Nothing is published today, so these commands fail until `v1.0.0` ships.**
+They have not been run against a real release. The release is a container
+image. You turn it into an installer yourself, from a checkout of the
+release tag. You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
+
+1. Fetch the image and note its digest:
+
+   ```sh
+   git clone --branch v1.0.0 https://github.com/chrispan0/oxidation.git
+   cd oxidation
+   sudo podman pull ghcr.io/chrispan0/oxidation:v1.0.0
+   digest=$(sudo podman image inspect ghcr.io/chrispan0/oxidation:v1.0.0 --format '{{ .Digest }}')
+   echo "$digest"
+   ```
+
+   The mirror `docker.io/cpan0/oxidation:v1.0.0` should show the same digest.
+2. Verify who built it. **Stop if this fails:**
+
+   ```sh
+   cosign verify \
+     --certificate-identity 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@refs/tags/v1.0.0' \
+     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+     "ghcr.io/chrispan0/oxidation@$digest"
+   ```
+
+   SBOM and provenance checks are in
+   [supply-chain.md](supply-chain.md#verifying-a-published-image).
+3. Follow option C, with this command in place of its build step.
+   `--allow-stale` is needed once the image is more than 24 hours old:
+
+   ```sh
+   sudo scripts/build-iso.sh --allow-stale --kickstart oxidation.ks \
+     ghcr.io/chrispan0/oxidation:v1.0.0
+   ```
+
 ### Paths that are not ready
 
-- **BIB qcow2 and ISO** (`scripts/build-qcow2.sh`, `scripts/build-iso.sh`,
-  or `scripts/boot-proof.sh` for the whole sequence): need rootful Podman
-  and are not boot-tested. Procedure: [build.md](build.md) and
+- **BIB qcow2** (`scripts/build-qcow2.sh`, or `scripts/boot-proof.sh` for
+  the whole sequence): boots in the CI proof, but that disk embeds a
+  throwaway key. A default build has no password or key, so you can only log
+  in if cloud-init supplies a key, which is unproven. Procedure: [build.md](build.md) and
   [release-gates.md](release-gates.md#qcow2-boot-proof).
 - **`oxidation-installer`**: dry-run only; it cannot install to a disk.
   A Kickstart it renders can erase a disk through Anaconda. Read
@@ -181,10 +277,25 @@ records its source as a path on the install media
 (`/run/install/repo/container`), not a registry, and no published image
 exists to upgrade to.
 
-The rest of this section applies to a host where you have root and the
-booted image comes from a registry you control. It describes what the
-tools do, tested so far only against fake `bootc` and `systemctl`
-executables.
+The rest of this section applies to a host where you have
+[root access](#root-access-on-an-installed-host) and the image comes from a
+registry. It describes what the tools do, tested so far only against fake
+`bootc` and `systemctl` executables.
+
+Run `sudo bootc status` first and read the image reference. `bootc upgrade`
+follows that reference. If it is a local path or a `localhost/` name, there
+is nothing to follow. Once a release exists, verify it as
+[above](#install-from-the-release-image-not-available-yet), then point the
+host at it. This stages the image for the next reboot:
+
+```sh
+sudo bootc switch ghcr.io/chrispan0/oxidation:v1.0
+```
+
+The `v1.0` tag moves with patch releases. An exact tag such as `v1.0.0` or
+a digest does not, so a host that tracks one sees no updates.
+
+For a host that already follows the right image:
 
 1. Take a [backup](#backups) and store it off the host.
 2. Check and preview. Neither command stages anything:
@@ -254,7 +365,8 @@ not edit `/var/lib/oxidation` or OSTree state to get past a refusal.
    ```
 
 2. If the failure followed an upgrade, the previous deployment should be
-   selectable in the boot menu. This has not been tested on Oxidation.
+   selectable in the boot menu, on the serial or provider console. This
+   has not been tested on Oxidation.
    Picking it there may not change the default, so read
    `sudo bootc status` before you roll back or reboot again.
 3. On a fresh proof install there is no earlier deployment and no root

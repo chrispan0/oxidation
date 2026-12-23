@@ -4,9 +4,10 @@ Direction decided by Chris on 2026-12-21; the decisions themselves are
 recorded in [decisions.md](decisions.md). This file is goals and gates, not
 promises: items carry no dates, and nothing here is shipped until the
 [README](../README.md) current-state table and a test say so. The honest
-starting point is staging/pre-alpha: the bootc image builds, the qcow2 and
-QEMU boot test are still blocked, and there is no public release yet
-(decisions #16: wait until ready).
+starting point is staging/pre-alpha: the bootc image builds, a CI-built ISO
+and qcow2 have booted in QEMU, upgrade and rollback are unproven, and there is no public release yet
+(decisions #16: wait until ready). [release-gates.md](release-gates.md) has
+the evidence.
 
 The production phases between here and beta, with current blockers,
 are tracked in [beta-readiness.md](beta-readiness.md); support

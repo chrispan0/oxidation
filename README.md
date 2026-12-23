@@ -7,11 +7,12 @@
 A Rust-first layer on an AlmaLinux 10 bootc base: an image-mode,
 RHEL-compatible server Linux in staging.
 
-**Status: staging / pre-alpha. Not for production.** The bootc container
-image builds and passes `bootc container lint`. On 2026-12-22 it installed
-and booted in QEMU from a rootless proof ISO, a local test artifact. The
-bootc-image-builder (BIB) qcow2 and ISO are still not boot-tested
-(see [docs/beta-readiness.md](docs/beta-readiness.md)).
+**Status: staging / pre-alpha. Not for production, and nothing to download
+yet.** The first public release will be `v1.0.0`. The bootc container image
+builds and passes `bootc container lint`. In CI, an installer ISO installed
+it unattended in QEMU and the installed disk booted, and a
+bootc-image-builder (BIB) qcow2 booted too. Both proofs must pass again on
+the release commit. Upgrade and rollback are unproven (see [docs/release-gates.md](docs/release-gates.md)).
 The Oxidation tools are small and mostly read-only today. This README says
 what exists, not what is planned as if it shipped.
 
@@ -26,7 +27,8 @@ what exists, not what is planned as if it shipped.
   EL10-family base.
 - Rust userspace tooling written for Oxidation: `oxctl` (read-only probes
   plus `--json`; `update`/`rollback` mutate only with `--apply`, untested
-  on a booted host), read-only `oxpkg`, `oxidation-agent` (`/healthz`,
+  on a booted host), `oxpkg` (package queries, plus `update`/`rollback`
+  under the same `--apply` rule), `oxidation-agent` (`/healthz`,
   `/metrics` on localhost), a dry-run-only `oxidation-installer`, and a
   `oxidation-web` status UI (read-only by default; opt-in
   authenticated mutations for allowlisted units).
@@ -48,15 +50,18 @@ what exists, not what is planned as if it shipped.
 | Piece | State |
 |---|---|
 | bootc image (`scripts/build-image.sh`) | Builds, about 1.9 GB, `bootc container lint` clean in CI; **not published** to GHCR or Docker Hub, no signed release |
-| BIB qcow2 / ISO disk images | Dry-runs work; real builds need rootful Podman (sudo or CI), not yet boot-tested |
-| Rootless proof install (not BIB) | 2026-12-22, QEMU: proof ISO installed unattended in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing. A second run installed to a qcow2 in 135s, which also booted standalone. Test artifacts only; upgrade/rollback unproven ([evidence](docs/beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)) |
+| BIB installer ISO | CI proof passed 2026-12-22 on commit `c217443` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)): built, installed unattended in QEMU, and the installed disk passed the SSH and systemd checks. Must be re-run on the release commit |
+| BIB qcow2 | CI proof passed 2026-12-23 UTC on commit `4250336` ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)): built, booted in QEMU, key-only SSH, booted image reported by `bootc status`. Must be re-run on the release commit |
+| Upgrade and rollback | Scripted, unproven on a booted host |
+| Rootless proof install (not BIB) | 2026-12-22, QEMU: proof ISO installed unattended in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing. A second run installed to a qcow2 in 135s, which also booted standalone. Test artifacts only ([evidence](docs/beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)) |
 | VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |
 | systemd / Rust init | systemd is PID 1; `oxidation-init` is a supervisor prototype (process groups, opt-in setsid sessions, socket activation, orphan reaping) |
-| Installer | Dry-run only; GUI/TUI/answer-file front ends, live GUI gated on `oxidation.live=1` runs in the rootless proof ISO's Anaconda environment via `install.img` injection (HTTP 200 probe 2026-12-22), not in a BIB ISO (no injection knob); destructive install unimplemented |
+| Installer | Dry-run only; GUI/TUI/answer-file front ends, live GUI gated on `oxidation.live=1` runs in the rootless proof ISO's Anaconda environment via `install.img` injection (HTTP 200 probe 2026-12-22), not in a BIB ISO (no injection knob); destructive install unimplemented, so real installs go through Anaconda and a Kickstart |
 | First boot | Wizard stages files under a root directory (hostname, timezone, locale, keymap, firewall plan); `--status [--json]` is read-only; never executes commands or creates users |
 | Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default (status, services, logs, deployments, storage, network panels), opt-in authenticated mutations for allowlisted units |
 | ARM64 | Native CI builds; no ARM64 release image published |
-| Secure Boot | Disposable-key signed UKI test only; no production keys, nothing production-signed |
+| Secure Boot | A production public certificate is published in [`brand/secure-boot/`](brand/secure-boot/oxidation-sb.crt). No image, kernel, or UKI is signed with it yet; the only signed-boot test used a disposable key |
+| Kernel | Stock AlmaLinux 10 kernel, in C. A separate unsigned prototype kernel and Rust module compiled in CI; neither has been booted, loaded, or shipped |
 | Telemetry | Opt-in design only; disabled, no endpoint, nothing collected |
 
 Detail: [docs/phase2-build-report.md](docs/phase2-build-report.md) and
@@ -76,13 +81,26 @@ OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh
 See [docs/build.md](docs/build.md) and
 [docs/getting-started.md](docs/getting-started.md).
 
+## Use it
+
+| I want to | Read |
+|---|---|
+| Build it and look around, without a VM | [Getting started](docs/getting-started.md) |
+| Install it in a test VM and check it | [Operator guide: install](docs/operator-guide.md#install) |
+| Verify a published image (once one exists) | [Operator guide: release image](docs/operator-guide.md#install-from-the-release-image-not-available-yet) |
+| Upgrade or roll back | [Upgrade](docs/operator-guide.md#upgrade), [roll back](docs/operator-guide.md#roll-back) |
+| Fix a host that will not boot or lets nobody in | [Recovery](docs/operator-guide.md#recovery) |
+| Report a bug or ask a question | [SUPPORT.md](SUPPORT.md) |
+| Report a vulnerability | [SECURITY.md](SECURITY.md) |
+
 ## Docs
 
-- [Getting started](docs/getting-started.md) — build, and what to expect
+- [Getting started](docs/getting-started.md): build, and what to expect
 - [Operator guide](docs/operator-guide.md): test install, first-boot
   checks, upgrade, rollback, recovery, and what is unproven
-- [v0.1 release notes (draft)](docs/release-notes-v0.1.md) — real features and blockers
-- [FAQ](docs/faq.md) — the honest answers, including the kernel question
+- [v1.0.0 release notes (draft)](docs/release-notes-v1.0.0.md): real features and blockers
+- [Release gates](docs/release-gates.md): what must be proven before `v1.0.0`
+- [FAQ](docs/faq.md): the honest answers, including the kernel question
 - [Architecture](docs/architecture.md) · [Base image](docs/base-image.md) ·
   [Build](docs/build.md) · [Image size](docs/image-size.md) ·
   [Roadmap](docs/roadmap.md) ·
@@ -91,15 +109,15 @@ See [docs/build.md](docs/build.md) and
   [Static site source](docs/site/index.html)
 - [Installer](docs/installer.md) · [Live installer GUI](docs/installer-live.md) ·
   [First boot](docs/first-boot.md) · [Init parity](docs/init-parity.md)
-- [Roadmap issues](docs/roadmap-issues.md) — prioritised, issue-ready work
+- [Roadmap issues](docs/roadmap-issues.md): prioritised, issue-ready work
   with acceptance criteria
-- [Beta readiness](docs/beta-readiness.md) — production-phase checklist
+- [Beta readiness](docs/beta-readiness.md): production-phase checklist
   and current blockers · [Beta runbook](docs/beta-runbook.md) ·
   [Reproducibility](docs/reproducibility.md) ·
-  [Support](SUPPORT.md) — where questions go
+  [Support](SUPPORT.md), where questions go
 - [Teaser copy](docs/marketing/teaser-copy.md) ·
   [Asset checklist](docs/marketing/asset-checklist.md) ·
-  [Launch gates](docs/marketing/launch-gates.md) — advertising prep,
+  [Launch gates](docs/marketing/launch-gates.md), advertising prep,
   honest claims only, no launch until the gates pass
 
 ## Contributing

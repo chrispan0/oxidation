@@ -2,9 +2,9 @@
 
 How a maintainer works through the open gates in
 [beta-readiness.md](beta-readiness.md), in order, and what evidence to
-record at each step. It is a procedure, not a status report: **every gate
-below is still open as of this writing**, nothing here has been run on
-a published image, and no release exists. When a step passes, record the
+record at each step. It is a procedure, not a status report. Current gate
+status is in [release-gates.md](release-gates.md). Nothing here has been run
+on a published image, and no release exists. When a step passes, record the
 evidence in the commit or PR that ticks the checkbox in
 [beta-readiness.md](beta-readiness.md); do not tick it from memory.
 
@@ -50,7 +50,7 @@ booted host.
 
 ## 1. bootc qcow2 / ISO proof (phase 1)
 
-Needs rootful Podman, about 15 GB free, and QEMU. The full command
+Needs rootful Podman, at least 20 GB free, and QEMU. The full command
 sequence, with a throwaway SSH key and an authenticated guest check, is
 in [release-gates.md](release-gates.md#qcow2-boot-proof); follow it
 verbatim rather than a paraphrase here. Summary of what must be recorded:
@@ -67,8 +67,9 @@ ISO: `scripts/build-iso.sh --dry-run --live-gui` and
 `scripts/iso-readiness-check.sh` render and verify wiring.
 `scripts/iso-boot-test.sh` offers a structural check and a QEMU boot
 check. A QEMU timeout without a boot marker is inconclusive (exit 3).
-The check leaves `boot_tested=no` and has yet to run on a real Oxidation
-ISO because the rootful build needs sudo. See [installer-live.md](installer-live.md).
+The check leaves `boot_tested=no`. The full install-and-boot proof is the
+CI ISO proof workflow, which passed on `c217443` and must pass again on the
+release commit ([gate record](release-gates.md#ci-iso-proof)).
 
 Upgrade and rollback: `scripts/upgrade-rollback-test.sh` scripts the
 sequence (upgrade, reboot, verify, rollback, reboot, verify) over SSH.
@@ -118,8 +119,9 @@ attestation verify` commands in [supply-chain.md](supply-chain.md).
 See [secure-boot-qemu-test.md](secure-boot-qemu-test.md) for the guard tests
 and disposable-key QEMU test. The [key custody runbook](key-custody-runbook.md)
 and [ceremony checklist](key-ceremony-checklist.md) document the custody
-and revocation design. Chris still needs to resolve the open decisions
-and approve the ceremony. The production ceremony has not been executed.
+and revocation design. A production public certificate exists and nothing is
+signed with it. A backup restore test and a MokManager enrollment rehearsal
+with a disposable key come before any use of it.
 Do not generate keys as a step in this beta runbook.
 
 ## 4. Reproducibility evidence
@@ -170,7 +172,8 @@ proof runs described below the table).
 | Preview an install | `oxidation-installer --print-example`, then `oxidation-installer --answer-file FILE --dry-run` ([installer.md](installer.md)) | Dry run only. |
 | Rootless proof qcow2 (no sudo) | `scripts/build-qcow2-rootless.sh --dry-run`, then without `--dry-run` | Installed and booted in QEMU on 2026-12-22. Test artifact, not BIB. |
 | Rootless proof ISO (no sudo) | `scripts/build-iso-rootless-proof.sh --ssh-pubkey-file KEY.pub --dry-run`, then without `--dry-run`; install and boot it with `scripts/iso-install-test.sh --key KEY ISO` | Installed and booted in QEMU on 2026-12-22. Test artifact, not BIB. |
-| BIB qcow2 and QEMU boot | `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh` | **Unverified**: needs rootful Podman; never run end to end. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
+| BIB qcow2 and QEMU boot | `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh` | Passed in CI on `4250336`; needs rootful Podman. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
+| BIB ISO with your own Kickstart | [Operator guide, option C](operator-guide.md#option-c-installer-iso-with-your-own-settings) | The builder passed the CI install proof on `c217443` with the workflow's Kickstart. A Kickstart from `oxidation-installer` has no recorded install. |
 | Plain-ext4 VM | none documented | The maintainer's VM exists (SSH and Cockpit verified, SELinux permissive, not bootc/OSTree), but no reproducible procedure for it is in the tree, so none is given here. |
 
 **What the rootless runs prove.** Two runs on 2026-12-22 installed the
@@ -183,15 +186,14 @@ booted standalone
 **What they do not prove.**
 
 - They are installer-produced test artifacts with a throwaway SSH key,
-  not bootc-image-builder (BIB) output. The BIB qcow2 and ISO are still
-  not boot-tested and need rootful Podman or CI.
-- `bootc status` was not read: it needs root and the proof user's
+  not bootc-image-builder (BIB) output. The BIB ISO and qcow2
+  have their own CI proofs ([release-gates.md](release-gates.md)).
+- `bootc status` was not read in these runs: it needs root and the proof user's
   password is locked. The deployment came from `rpm-ostree status`.
 - Upgrade and rollback have not run on any booted host.
 - No AVC comparison against the base image is recorded.
 
-**Does not exist:** a published GHCR or Docker Hub image or any signed release, a
-boot-tested BIB qcow2 or ISO, a destructive installer (the Kickstart output
+**Does not exist:** a published GHCR or Docker Hub image or any signed release, a destructive installer (the Kickstart output
 can erase a disk when fed to Anaconda; `oxidation-installer` itself
 cannot), a passed upgrade-and-rollback test on a booted host (the harness
 exists, see [section 8](#8-update-and-rollback-what-exists-and-what-is-proven)),

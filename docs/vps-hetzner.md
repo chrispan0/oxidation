@@ -1,8 +1,8 @@
 # Oxidation on Hetzner Cloud
 
 Read [vps.md](vps.md) first: no Oxidation image exists for Hetzner, and the
-bootc-image-builder (BIB) qcow2 used below is not yet boot-proven (it needs
-rootful podman via sudo or CI). The rootless proof qcow2 that booted locally
+bootc-image-builder (BIB) qcow2 used below has booted only in QEMU, in CI,
+with a test key ([gate record](release-gates.md#qcow2-boot-proof)). The rootless proof qcow2 that booted locally
 on 2026-12-22 is a test artifact; do not deploy it. This is the intended
 route, untested on Hetzner.
 
@@ -14,7 +14,7 @@ Hetzner's rescue system, write your raw disk image onto its disk with `dd`,
 reboot, and snapshot the result if you want a reusable image. Hetzner
 community tutorial: <https://community.hetzner.com/tutorials/deploy-img-to-cloud-server/>
 
-## Steps (once the BIB qcow2 boots locally)
+## Steps (untested on Hetzner)
 
 1. Build and convert. qcow2 cannot be `dd`'d directly; convert to raw and
    checksum both files:
@@ -37,8 +37,8 @@ community tutorial: <https://community.hetzner.com/tutorials/deploy-img-to-cloud
 4. Stage the raw image somewhere that is not the target disk: an attached
    Hetzner volume, or stream it over SSH. Verify the checksum in rescue
    before writing anything.
-5. Identify the target disk in rescue (`lsblk`; typically `/dev/sda`) —
-   writing to the wrong device destroys the volume copy instead. Then:
+5. Identify the target disk in rescue (`lsblk`; typically `/dev/sda`).
+   Writing to the wrong device destroys the volume copy instead. Then:
 
    ```sh
    dd if=oxidation.raw of=/dev/sda bs=4M status=progress conv=fsync
@@ -67,7 +67,7 @@ community tutorial: <https://community.hetzner.com/tutorials/deploy-img-to-cloud
   to use.
 - **Firmware:** newer Hetzner server types boot UEFI by default; the image
   needs an EFI system partition that the firmware finds. Unverified until
-  first boot — if the console drops to a UEFI shell, that is the first
+  first boot. If the console drops to a UEFI shell, that is the first
   suspect, not the network.
 - **Architecture:** an x86_64 image needs an x86 server type; do not try to
   `dd` it onto an Arm (CAX) server.

@@ -7,8 +7,8 @@ anywhere else, this file wins and the other copy should be fixed.
 
 No. Oxidation runs the upstream Linux kernel from its AlmaLinux 10 bootc
 base. The kernel is not rewritten, in Rust or anything else. "Rust-first"
-means the Oxidation layer on top of that base — `oxctl`, `oxpkg`, the
-agent, the installer — is written in Rust. systemd is PID 1; the
+means the Oxidation layer on top of that base (`oxctl`, `oxpkg`, the
+agent, the installer) is written in Rust. systemd is PID 1; the
 `oxidation-init` crate is a research stub and says so when run.
 
 ## Is it a RHEL rebuild?
@@ -39,15 +39,35 @@ and require `--apply`.
 No. The container image builds and is linted in CI, and on 2026-12-22 it
 installed unattended from a rootless proof ISO and booted in QEMU with
 key-only SSH, systemd `running`, and SELinux Enforcing. A qcow2 produced
-by the same route also booted standalone. Those are local test artifacts:
-the bootc-image-builder qcow2 and ISO are still not boot-tested
-because they need rootful podman, and upgrade and rollback are unproven.
-See [beta-readiness.md](beta-readiness.md). The Oxidation tools are small and mostly
+by the same route also booted standalone. The same day a CI-built
+bootc-image-builder ISO passed an unattended install-and-boot check in QEMU
+([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)).
+The bootc-image-builder qcow2 passed its CI boot check on 2026-12-23 UTC
+([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)).
+All of these are test artifacts. Upgrade and rollback are unproven.
+See [release-gates.md](release-gates.md). The Oxidation tools are small and mostly
 read-only, and the installer is dry-run only. There is no release and no
 update channel yet; a publish workflow (GHCR + Docker Hub mirror, cosign,
 SBOM) exists, but no
 signed release is claimed. See
-[pre-release notes](release-notes-v0.1.md).
+[v1.0.0 draft release notes](release-notes-v1.0.0.md).
+
+## Where can I download it?
+
+Nowhere yet. The first public release will be `v1.0.0`, as a container image
+at `ghcr.io/chrispan0/oxidation` with a mirror at `docker.io/cpan0/oxidation`.
+The publish workflow pushes only that image, not an ISO or qcow2. Until this
+page says otherwise, treat any download that claims to be Oxidation as not
+ours. The [operator guide](operator-guide.md#install-from-the-release-image-not-available-yet)
+shows how to verify and install the image once it exists.
+
+## Does it support Secure Boot?
+
+Not with an Oxidation key. A production signing certificate is
+[published](../brand/secure-boot/oxidation-sb.crt), but nothing is signed
+with it yet, so there is no reason to enroll it. The image uses the upstream
+AlmaLinux boot chain. No Oxidation install has a recorded test with Secure
+Boot on. See [secure-boot.md](secure-boot.md).
 
 ## How fast does it boot?
 

@@ -5,14 +5,17 @@ Status, stated plainly first, because everything below depends on it:
 - **No Oxidation provider image exists.** There is no Hetzner, DigitalOcean,
   or Vultr marketplace/catalogue image, no published qcow2/raw/ISO download,
   and no signed release to upload. Anyone offering one is not us.
-- **The uploadable qcow2 is not yet boot-proven.** `scripts/build-qcow2.sh`
-  (bootc-image-builder, BIB) needs rootful podman via sudo or CI, and that
-  step has not been run end to end. See
-  [getting-started.md](getting-started.md) and [build.md](build.md).
-- **A local proof has booted, on no provider.** On 2026-12-22 a rootless
+- **The qcow2 has booted only in QEMU, with a test key.** The
+  `scripts/build-qcow2.sh` (bootc-image-builder, BIB) proof passed in CI on
+  commit `4250336`. Your upload must not embed that key, so login depends on
+  cloud-init, which is unproven. See
+  [release-gates.md](release-gates.md#qcow2-boot-proof) and
+  [build.md](build.md).
+- **ISO installs have booted in QEMU, on no provider.** A BIB ISO passed in
+  CI on 2026-12-22 ([gate record](release-gates.md#ci-iso-proof)). The same
+  day a rootless
   proof ISO installed the image in QEMU, and a qcow2 installed the same way
-  booted standalone, with key-only SSH and SELinux Enforcing. These are not
-  BIB artifacts. The proof qcow2 embeds a throwaway SSH key: do not upload
+  booted standalone, with key-only SSH and SELinux Enforcing. The proof qcow2 embeds a throwaway SSH key: do not upload
   it. Its login came from the Kickstart, so it says nothing about provider
   cloud-init. See
   [beta-readiness.md](beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22).
@@ -22,26 +25,26 @@ Status, stated plainly first, because everything below depends on it:
   as a throwaway/rescue host) works as the staging point described in the
   Hetzner guide. That plain VM is not Oxidation.
 
-These guides are therefore **the intended path once the BIB qcow2 boots**, written
+These guides are therefore **the intended path, not a tested one**, written
 now so the first real deployment is a checklist, not improvisation. Treat
 every provider step as untested against Oxidation until a boot on that
 provider is recorded.
 
 ## Provider guides
 
-- [Hetzner Cloud](vps-hetzner.md) — no image-import endpoint; rescue system
+- [Hetzner Cloud](vps-hetzner.md): no image-import endpoint; rescue system
   plus `dd` of a raw image, then snapshot.
-- [DigitalOcean](vps-digitalocean.md) — Custom Images accept qcow2/raw;
+- [DigitalOcean](vps-digitalocean.md): Custom Images accept qcow2/raw;
   the image meets DigitalOcean's cloud-init datasource ordering
   requirement, provider boot still unverified.
-- [Vultr](vps-vultr.md) — custom ISO upload or snapshot; no qcow2 import.
+- [Vultr](vps-vultr.md): custom ISO upload or snapshot; no qcow2 import.
 
 ## Common shape, whichever provider
 
 1. Build the image yourself from this repo and record its digest/checksum.
    Do not upload an image someone else built for you.
 2. Get the disk image onto the provider by that provider's route above.
-3. Create the smallest plain VM that fits (x86_64; EL10 needs x86-64-v3 —
+3. Create the smallest plain VM that fits (x86_64; EL10 needs x86-64-v3, so
    check the provider CPU generation if boot fails early; disk at least as
    large as the uncompressed image; 2 GiB RAM is a starting guess, not a
    measured minimum).
@@ -59,7 +62,7 @@ provider is recorded.
   if cloud-init does not inject your key, you are locked out and must use
   the provider console/rescue or rebuild. The cloud-init default user is
   `oxidation` (wheel, locked password, NOPASSWD sudo), so the injected key
-  is root-equivalent — protect it like root. See [security.md](security.md).
+  is root-equivalent. Protect it like root. See [security.md](security.md).
 - **Firewall: SSH + Cockpit only.** The shipped firewalld public zone allows
   the `ssh` and `cockpit` (TCP 9090) services and nothing else. Cockpit is
   an admin web UI: also restrict 9090 at the provider firewall to your own

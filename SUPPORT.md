@@ -9,8 +9,10 @@ channels that do not exist.
 
 ## Where to ask
 
-- **Bugs and questions: GitHub issues** on this repository
-  (`chrispan0/oxidation`). That is the only support channel. There is no
+- **Bugs and questions:
+  [GitHub issues](https://github.com/chrispan0/oxidation/issues/new/choose).**
+  Blank issues are off, so ask a question with the bug report form and
+  start the title with `question:`. That is the only support channel. There is no
   mailing list, forum, chat server, or support email address for
   Oxidation today; any new channel will be listed here.
 - **Security reports: private reporting first, never details in a
@@ -19,29 +21,41 @@ channels that do not exist.
   issue before starting large work so two people do not build the same
   thing.
 
+## Find your problem first
+
+| Problem | Start here |
+|---|---|
+| Build, qcow2, SSH, SELinux, SBOM, or update error | [Troubleshooting table](docs/beta-runbook.md#9-troubleshooting) |
+| Installed host does not boot | [Recovery: the host does not boot](docs/operator-guide.md#the-host-does-not-boot) |
+| Locked out of SSH | [Recovery: SSH access is lost](docs/operator-guide.md#ssh-access-is-lost) |
+| `sudo` or Cockpit refuses the login | [Root access](docs/operator-guide.md#root-access-on-an-installed-host) |
+| `oxpkg` exits 3 or refuses to continue | [Update and rollback](docs/beta-runbook.md#8-update-and-rollback-what-exists-and-what-is-proven); collect the output before retrying |
+| Is this image really from this project? | [Verifying a published image](docs/supply-chain.md#verifying-a-published-image) |
+
 ## Before filing
 
 Check the current state first, because several expected features do not
 exist yet and that is documented, not a bug:
 
-- [README.md](README.md) — the current-state table (what is built, what
+- [README.md](README.md): the current-state table (what is built, what
   is blocked).
-- [docs/beta-readiness.md](docs/beta-readiness.md) — the production-phase
+- [docs/beta-readiness.md](docs/beta-readiness.md): the production-phase
   checklist and the current blockers, in one place.
-- [docs/beta-runbook.md](docs/beta-runbook.md) — how the open gates will
+- [docs/beta-runbook.md](docs/beta-runbook.md): how the open gates will
   be worked through, and what evidence each one needs.
-- [docs/faq.md](docs/faq.md) — including what "Rust-first" does and does
+- [docs/faq.md](docs/faq.md): including what "Rust-first" does and does
   not mean.
-- [docs/roadmap.md](docs/roadmap.md) — goals and gates; roadmap items are
+- [docs/roadmap.md](docs/roadmap.md): goals and gates; roadmap items are
   not shipped until the README table and a test say so.
 
 Known non-features today, so nobody has to file them to learn them: no
-published GHCR/Docker Hub release image, no signed release, no boot-tested
-bootc-image-builder qcow2 or ISO (a local rootless proof ISO and qcow2
-booted in QEMU on 2026-12-22; they are test artifacts and are not
-published), no tested upgrade or rollback, no live GUI installer ISO, no
-destructive `oxidation-installer`, and no telemetry endpoint. systemd is
-PID 1; the Rust init is a prototype, not the shipped init. The kernel, glibc, systemd, and
+published GHCR/Docker Hub release image, no signed release, no ISO or
+qcow2 download (the ones that passed the CI boot tests are test
+artifacts), no tested
+upgrade or rollback, no GUI-driven install, no destructive
+`oxidation-installer`, nothing signed for Secure Boot with the Oxidation
+key, and no telemetry endpoint. systemd is PID 1. The Rust init is a
+prototype, not the shipped init. The kernel, glibc, systemd, and
 OpenSSH are the upstream C components from the AlmaLinux 10 bootc base.
 
 ## What to include in a bug report
@@ -52,12 +66,16 @@ OpenSSH are the upstream C components from the AlmaLinux 10 bootc base.
   plain-ext4 virt-manager VM, QEMU, or real hardware. These differ in
   important ways today (for example, the VM is not bootc/OSTree and runs
   SELinux permissive), so say which one.
-- The command you ran and its full output, including the failure.
+- The command you ran, its full output, and its exit code.
+- From an installed host, if you can log in: `oxctl doctor --json`,
+  `rpm-ostree status`, and `systemctl --failed --no-pager`. If it does not
+  boot, the serial console log.
 - What you expected, and which document led you to expect it, if any.
   Documentation that overclaims is a bug worth filing.
 
-Do not paste credentials, private keys, tokens, or personal data into an
-issue.
+Do not paste credentials, private keys, tokens, password hashes, or
+personal data into an issue. Kickstart and answer files can contain them,
+and logs can contain public hostnames and IP addresses.
 
 ## What to expect
 

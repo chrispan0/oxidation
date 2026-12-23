@@ -1,8 +1,9 @@
 # Secure Boot, UKI signing, and TPM measured boot
 
-**Production Oxidation Secure Boot signing key generated 2026-12-22**
-(solo ceremony, Chris present; encrypted private key stored by Chris in
-1Password and locally, never in this repository). Public certificate:
+**A production public certificate exists. Nothing is signed with it yet**,
+so there is no reason to enroll it today. The maintainer records that the
+key was generated on 2026-12-22 in a solo ceremony and that the encrypted
+private key is kept outside this repository. Public certificate:
 `brand/secure-boot/oxidation-sb.crt` (PEM) and
 `brand/secure-boot/oxidation-sb.der` (DER), CN=Oxidation OS Secure Boot
 Signing Key, valid 2026-12-23 to 2029-12-22 UTC. SHA-256 fingerprint:
@@ -54,7 +55,7 @@ Notes that matter:
   `docs/supply-chain.md`) authenticates the *update*, not the *boot*;
   the two are complementary, neither substitutes for the other.
 - Plymouth (`docs/boot-splash.md`) runs from the initramfs and inherits
-  whatever integrity the initramfs has — in phase 1, none beyond disk
+  whatever integrity the initramfs has, in phase 1, none beyond disk
   contents. Do not claim splash/theme integrity before UKI.
 - Kernel lockdown: with Secure Boot on, EL kernels enable
   `lockdown=integrity` (no unsigned modules, no `/dev/mem`, restricted
@@ -76,7 +77,7 @@ UEFI firmware
 - A UKI folds kernel, initramfs, and kernel command line into one signed
   PE binary, closing the unsigned-initrd/cmdline gap of phase 1. The
   embedded cmdline is measured (PCR 11/12, below) and cannot be edited
-  at the GRUB prompt without invalidating the signature — which also
+  at the GRUB prompt without invalidating the signature, which also
   means rescue cmdline edits need a separately signed rescue UKI (see
   Recovery).
 - GRUB can chainload a UKI, or `systemd-boot` can load it directly.
@@ -100,7 +101,7 @@ Production signing requires separate custody for each key purpose,
 offline hardware-backed signing under dual control, quorum-controlled
 recovery, and a boot-tested rescue and revocation path. Chris approved
 offline signing with an encrypted backup stored in 1Password on
-2026-12-22. **Do not generate a production key without Chris present
+2026-12-22. **Do not generate a replacement key without Chris present
 for the offline generation and the 1Password save and confirmation
 during the same ceremony.** The offline station creates the wrapped
 backup. Chris saves it from a separate device with vault access.
@@ -212,7 +213,7 @@ Anything stronger claimed before phase 2 lands is a bug in the claim.
 ## TPM measured boot and PCR policy
 
 Measured boot records hashes of boot components into TPM PCRs; it does
-not by itself block boot (that is Secure Boot's job) — it lets secrets
+not by itself block boot (that is Secure Boot's job). It lets secrets
 (LUKS keys via `systemd-cryptenroll --tpm2-device=auto`) or a remote
 attester decide whether the boot path is the expected one.
 
@@ -250,7 +251,10 @@ Policy guidance:
 
 ## MOK enrollment (user guide, phase 2)
 
-For a user installing an Oxidation UKI on their own machine:
+**Not needed today.** No Oxidation-signed UKI exists, and enrollment has
+not been tested in QEMU or on hardware. Enrolling the certificate now adds
+trust and gives you nothing. Once a signed UKI ships, a user installing it
+on their own machine will:
 
 1. Download `brand/secure-boot/oxidation-sb.der` and verify its SHA-256
    fingerprint is `C6:C5:A4:11:D7:74:36:59:85:79:7F:75:76:27:AD:6E:DD:4C:70:D7:63:6A:27:CB:4B:ED:4F:99:FE:A7:C2:41`
@@ -288,7 +292,7 @@ you unsolicited.
   confirmation. [mokutil manual](https://github.com/lcp/mokutil/blob/master/man/mokutil.1)
 - **TPM/LUKS won't unlock after update:** use the recovery passphrase,
   then re-enroll the TPM slot against the new PCR values. If no recovery
-  passphrase exists, the data is gone by design — which is why the
+  passphrase exists, the data is gone by design, which is why the
   passphrase slot is mandatory above.
 - **Key compromise:** freeze signing and release promotion, switch to
   independent rescue, and distrust the affected signer as soon as rescue
@@ -380,7 +384,7 @@ Remaining ceremony, trust route, and HSM choices are tracked in the
 - Decide bootloader story for UKI (GRUB chainload vs systemd-boot) with
   the installer/bootc entry management, including A/B deployment entries
   pointing at per-deployment UKIs.
-- HSM choice and who holds the key (single maintainer today — bus factor
+- HSM choice and who holds the key (single maintainer today: bus factor
   is a real risk for a db/MOK key; document succession before shipping).
 - QEMU/OVMF test with Secure Boot enabled: the disposable-key,
   db-enrolled variant is done (recorded test above, wave 11). Still

@@ -1,7 +1,9 @@
 # Secure Boot key ceremony checklist
 
-**Planning template. No production keys exist and no ceremony is
-approved.** Record results and signatures in the restricted ceremony log.
+**Template for the next ceremony. None is approved.** The first production
+key was generated on 2026-12-22 without completing this checklist
+([record](key-custody-runbook.md)). The unticked boxes are not evidence
+about that key. Record results and signatures in the restricted ceremony log.
 The [key custody runbook](key-custody-runbook.md) defines the procedure.
 
 ## Readiness

@@ -79,7 +79,7 @@ unless marked "today".
 - Services enabled: `oxidation-agent`, `sshd`, `firewalld`,
   `cockpit.socket`, cloud-init (all stages), `qemu-guest-agent`, and
   the rootful `podman.socket` (root-owned, socket-activated; Cockpit's
-  Podman page uses it — disable it if you do not run root containers).
+  Podman page uses it. Disable it if you do not run root containers).
   Preset (`90-oxidation.preset`) and the Containerfile enable list are
   kept in sync. Anything added needs a justification in its commit.
 - No baked-in credentials: the qcow2 build config creates an `oxidation`
@@ -101,13 +101,13 @@ unless marked "today".
   are operator-initiated.
 - Secure Boot with Oxidation's own key and UKI, TPM measured boot and
   attestation. Until then, hosts rely on the base distro's Secure Boot
-  chain where the firmware supports it. The [recorded QEMU test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
-  booted a UKI signed with a disposable key under Secure Boot. No
-  production Oxidation signing key exists and no UKI has been signed with one.
+  chain where the firmware supports it. A production public certificate is
+  published, but no UKI has been signed with its key. The [recorded QEMU test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
+  booted a UKI signed with a disposable key under Secure Boot.
 - Boot-test verification of the shipped sshd/firewall/sysctl policy on
   a booted host (config is in the image and `sshd -T` was verified
-  inside a built image 2026-12-21; first-boot behaviour — host-key
-  generation, cloud-init, firewalld applying the zone — still needs a
+  inside a built image 2026-12-21; first-boot behaviour (host-key
+  generation, cloud-init, firewalld applying the zone) still needs a
   booted VM).
 - Reproducible builds: pinned digests, `SOURCE_DATE_EPOCH`, and a
   verification rebuild in CI.

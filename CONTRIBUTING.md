@@ -15,13 +15,13 @@ details. Participation is covered by the
 
 - The upstream Linux kernel, glibc, systemd (host PID 1), and OpenSSH are
   still C components from the EL10-family base. "Rust-first" describes the
-  Oxidation management layer, tools, and services on top — not a rewritten
+  Oxidation management layer, tools, and services on top, not a rewritten
   kernel, libc, init, or SSH daemon. See
   [docs/rust-everywhere.md](docs/rust-everywhere.md) for the layered plan and
   what remains C, and why.
 - Do not describe planned, stubbed, or scripted-but-unrun work as shipped.
-  Known examples at the time of writing: the qcow2 disk image and QEMU boot
-  test are unverified (building the qcow2 needs rootful podman via sudo),
+  Known examples at the time of writing: upgrade and rollback are
+  unproven on a booted host,
   no image has been published or signed yet (the publish workflow exists;
   see [docs/supply-chain.md](docs/supply-chain.md)), `sudo-rs` ships for
   evaluation only and is not `/usr/bin/sudo`, and the installer does not
@@ -35,8 +35,8 @@ details. Participation is covered by the
 
 ## Setup
 
-You need git, a Rust toolchain with `rustfmt` and `clippy`, and — for image
-work — podman. `shellcheck` is needed for the shell lint gate. QEMU and
+You need git, a Rust toolchain with `rustfmt` and `clippy`, and podman for image
+work. `shellcheck` is needed for the shell lint gate. QEMU and
 rootful podman are only needed for disk-image/boot work.
 
 ```sh
@@ -48,11 +48,12 @@ scripts/build-image.sh        # bootc OCI image, rootless
 ```
 
 Disk images need rootful podman because bootc-image-builder refuses
-rootless podman; the scripts never call sudo themselves:
+rootless podman. These two scripts never call sudo themselves:
 
 ```sh
-sudo scripts/build-qcow2.sh   # qcow2 disk image (currently unverified)
-scripts/boot-test.sh          # QEMU boot test (currently unverified)
+podman save localhost/oxidation:dev | sudo podman load
+sudo scripts/build-qcow2.sh   # qcow2 disk image
+scripts/boot-test.sh          # QEMU boot test of that image
 ```
 
 See [docs/build.md](docs/build.md) and
@@ -166,6 +167,6 @@ topic. Small PRs that land beat large PRs that stall.
 ## Where to help
 
 [docs/roadmap-issues.md](docs/roadmap-issues.md) lists prioritised,
-issue-ready work with acceptance criteria — from the qcow2 boot test to the
+issue-ready work with acceptance criteria, from the qcow2 boot test to the
 first GHCR + Docker Hub publish. Comment on an issue before starting large work so two
 people do not build the same thing.

@@ -71,6 +71,9 @@ and store a replacement.
 
 ## Pre-publish checks
 
+- [ ] CI [ISO proof](release-gates.md#ci-iso-proof) and
+      [qcow2 proof](release-gates.md#qcow2-boot-proof) runs are green on
+      the release commit.
 - [ ] Dry run on `main` dispatched and green, with every row of the
       [evidence checklist](release-gates.md#ghcr-dry-run-pre-dispatch-checklist)
       recorded (run URL, full commit SHA, `publish=false`, smoke output,
@@ -81,6 +84,12 @@ and store a replacement.
 - [ ] The exact commit to release is written down, is on `origin/main`,
       and is the commit the dry run covered.
 - [ ] The first public release tag, `v1.0.0`, does not already exist.
+- [ ] The image names the release. At `baed40f` the `Containerfile` still
+      sets os-release `VERSION="0.1"` and the image label
+      `0.1.0-dev`, and `rootfs/etc/issue` says `Oxidation OS 0.1`.
+- [ ] Private vulnerability reporting is on (**Settings** >
+      **Security**). The public API reported it off on 2026-12-22, and
+      [SECURITY.md](../SECURITY.md) names it as the preferred route.
 - [ ] Applicable release-candidate proofs are recorded, including local
       bootc upgrade and rollback on a booted host. The published digest
       gets its own upgrade and rollback verification after the push.
@@ -107,24 +116,26 @@ and store a replacement.
 - [ ] Docker Hub `cpan0/oxidation`: public, description pointing at this
       repository.
 - [ ] From a machine that is not logged in to either registry, the
-      commands below pass for both images. Replace `<digest>` with the
-      one from the run summary.
+      commands below pass for both images. Set `digest` to the whole value
+      from the run summary, including its `sha256:` prefix.
 
 ```sh
+digest='sha256:REPLACE_ME'
+identity='https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@refs/tags/v1.0.0'
 for image in ghcr.io/chrispan0/oxidation docker.io/cpan0/oxidation; do
   cosign verify \
-    --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@refs/tags/v.*' \
+    --certificate-identity "$identity" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    "$image@sha256:<digest>"
+    "$image@$digest"
   cosign verify-attestation --type spdxjson \
-    --certificate-identity-regexp 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@refs/tags/v.*' \
+    --certificate-identity "$identity" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-    "$image@sha256:<digest>"
-  gh attestation verify "oci://$image@sha256:<digest>" --repo chrispan0/oxidation
+    "$image@$digest"
+  gh attestation verify "oci://$image@$digest" --repo chrispan0/oxidation
 done
 ```
 
-The `refs/tags/v.*` identity applies to tag publishes; see
+The identity is exact on purpose. It matches only the `v1.0.0` tag run. See
 [verifying a published image](supply-chain.md#verifying-a-published-image).
 
 - [ ] Upgrade to the published image and rollback demonstrated on a
@@ -151,8 +162,12 @@ says **PUBLISH INCOMPLETE**. See
 ## Not ready (blockers as of 2026-12-22)
 
 - [ ] Final dry run on the exact release commit, with evidence
-      recorded. A dry run succeeded on 2026-12-22
-      (maintainer-reported; run URL and commit not recorded here).
+      recorded. [Run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) passed on
+      2026-12-22 on `e0370f7`, which is not the release commit.
+- [ ] ISO proof on the release commit. It last passed on `c217443`.
+- [ ] qcow2 proof on the release commit. It last passed on `4250336`.
+- [ ] Private vulnerability reporting is off.
+- [ ] Release version strings in the image still say 0.1.
 - [ ] `ghcr-release` required reviewers are not verified.
 - [ ] Docker Hub secret and variable names are maintainer-reported, not
       checked against the list above.

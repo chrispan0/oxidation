@@ -1,12 +1,12 @@
 # Custom kernel pipeline
 
-Status: **pipeline scaffolding only.** Oxidation ships AlmaLinux 10's
+Status: **prototype compiled in CI, never booted, not shipped.** Oxidation ships AlmaLinux 10's
 stock kernel today. That kernel has no `CONFIG_RUST`, is GCC-built, and
 enforces module signatures, so no Rust module can build or load against
 it (verified details in `kernel/README.md`). The direction is a custom
 kernel eventually; until one boots in CI/VM tests and replaces the stock
-kernel in the image, nothing here is shipped and no module has been
-built or loaded. Do not describe artifacts from this pipeline as a
+kernel in the image, nothing here is shipped. A module has been built
+against the prototype kernel, and none has been loaded. Do not describe artifacts from this pipeline as a
 release kernel.
 
 ## Pieces
@@ -24,6 +24,12 @@ release kernel.
 | `.github/workflows/kernel.yml` | Syntax/fragment gate on push; manual prototype build |
 
 ## Build flow (manual prototype)
+
+**First full build:** [run 51229997537](https://github.com/chrispan0/oxidation/actions/runs/51229997537) on `35a0386`
+passed on 2026-12-23 UTC. The config audit, the full upstream 6.12 build,
+and the `oxidation-hello` module build all succeeded. It proves that they
+compile, within the 120-minute limit. The kernel was not booted, the module
+was not loaded, and the artifacts are unsigned.
 
 First prototype dispatch 2026-12-21 (run 50848101882) reported
 success, but that was masked: the audit step had no `pipefail` and
@@ -76,8 +82,7 @@ slow and too unproven to gate ordinary changes.
    `full_build=true` (which requires `prototype=true`). The full-build
    disk guard prints workspace filesystem usage and requires at least
    24 GiB free after configuration, budgeting for kernel objects, Rust
-   build artifacts, and linker output. Actual usage will be measured on
-   the first full build. Without a full
+   build artifacts, and linker output. Without a full
    build the `kernel` crate artifacts do not exist, so the
    `oxidation-hello` module build is expected to fail and is reported
    as such, not hidden.
@@ -94,7 +99,7 @@ boot test, and keys that do not exist yet.
 
 ## Dispatching the prototype
 
-Validate locally first — no download, build, or keys involved:
+Validate locally first. No download, build, or keys involved:
 
 ```sh
 scripts/kernel-dispatch-check.sh --prototype            # recommended first run
@@ -109,7 +114,7 @@ command. The workflow `guard` job runs the same script, and the
 
 Inputs: `prototype` (bool, required true), `full_build` (bool,
 requires `prototype`), `kernel_version` (blank = pin; an override
-must stay inside the pinned series, e.g. `6.12.4` — rustc/bindgen
+must stay inside the pinned series, e.g. `6.12.4`: rustc/bindgen
 are pinned per series, so a series jump is a `kernel/pin.env`
 change, not a dispatch input).
 
@@ -188,9 +193,8 @@ dispatches, downloads, builds, or signs.
    Dispatch is Chris's call.
 
 Honest limits: this checklist proves the workflow shape and the
-unsigned bookkeeping. It does not prove the full build succeeds within
-120 minutes, that a `.ko` is produced, that it loads, or anything about
-signing or Secure Boot. The stock AlmaLinux kernel has no `CONFIG_RUST`
+unsigned bookkeeping. It does not prove that a given build will succeed,
+that the module loads, or anything about signing or Secure Boot. The stock AlmaLinux kernel has no `CONFIG_RUST`
 and cannot load Rust modules; a custom kernel exists only as this
 prototype. With `full_build=true` a module-step failure fails the job
 (no `continue-on-error`), which is intended.
