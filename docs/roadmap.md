@@ -182,3 +182,18 @@ advance:
   turn-off explained; consent only until an endpoint is configured.
   Schema v2 crash/boot failure enum, private Tailscale-only
   dashboard (see telemetry.md). No feedback form.
+
+## Rust swaps (2026-12-23, Chris)
+
+Twelve staged decisions, full table and gates in
+[rust-swaps.md](rust-swaps.md). Summary: Rust UI replaces Cockpit,
+GUI installer lands in the beta after Azure (held from Azure), Rust
+SSH is opt-in with OpenSSH kept as backup and chosen at install,
+systemd stays PID 1, musl static builds for Oxidation's own binaries
+only (glibc stays the system libc), uutils and sudo-rs promote to
+default providers with GNU/C fallbacks kept, Rust NTP via Statime
+(stable line, not the 2.0 alpha), a Rust network daemon track behind
+NetworkManager, kernel Rust only where upstream offers it, Plymouth
+stays, and RPM/DNF are never replaced. No item changes the Azure
+image; each moves prototype/opt-in, then default-with-fallback, and
+fallback removal needs its own decision after a clean beta cycle.
