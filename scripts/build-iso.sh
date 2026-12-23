@@ -269,7 +269,7 @@ case "$arch" in
   *) echo "ERROR: unsupported architecture: $arch" >&2; exit 1 ;;
 esac
 # BIB's legacy Anaconda path derives the distro from os-release
-# ID+VERSION_ID ("oxidation-1.0.0") and fails manifest generation with
+# ID+VERSION_ID ("oxidation-1.0") and fails manifest generation with
 # "requested repository not found" because no such distro exists in its
 # repo registry (osbuild/bootc-image-builder#690: ID_LIKE is not
 # consulted). Oxidation is an AlmaLinux 10 derivative, so point the
