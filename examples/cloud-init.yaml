@@ -33,8 +33,8 @@ runcmd:
   - [firewall-cmd, --permanent, --add-service=cockpit]
   - [firewall-cmd, --reload]
   - [systemctl, enable, --now, cockpit.socket]
-  # Automatic updates are on by default in the image; this example
-  # opts out of both staging and auto-reboot. To update later:
+  # Background staging is on by default in the image (reboot is
+  # already user-chosen); this example also opts out of staging. To update later:
   # sudo oxpkg update --apply, then reboot manually. Remove these
   # lines to keep the shipped auto-update default.
   - [sh, -c, "sed -i 's/^auto_update=.*/auto_update=false/; s/^auto_reboot=.*/auto_reboot=false/' /etc/oxidation/update.conf"]

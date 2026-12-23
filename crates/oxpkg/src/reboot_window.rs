@@ -1,12 +1,12 @@
 //! `oxpkg reboot-window`: evaluate the staged-reboot policy
 //! (oxidation-update crate) and, only with `--apply` as root, act on it.
 //!
-//! Preview is the default. The shipped /etc/oxidation/update.conf sets
-//! `auto_reboot=true` and the preset enables
-//! oxidation-reboot-window.timer, so a staged deployment reboots in
-//! the configured window by default. The crate default is false, so a
-//! missing, empty, or invalid config fails closed; setting
-//! `auto_reboot=false` (or disabling the timer) is the opt-out.
+//! Preview is the default. Reboot is the user's choice: the shipped
+//! /etc/oxidation/update.conf sets `auto_reboot=false` and the preset
+//! disables oxidation-reboot-window.timer, so nothing reboots a host
+//! by default. Windowed auto-reboot is opt-in (config true plus
+//! enabling the timer). The crate default is also false, so a
+//! missing, empty, or invalid config fails closed.
 
 use crate::deployment::{acquire_lock, find_binary, is_root};
 use crate::state::{self, RebootLedger, Txn};

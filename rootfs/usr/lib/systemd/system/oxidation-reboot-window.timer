@@ -3,9 +3,9 @@ Description=Check the Oxidation staged-reboot window every 15 minutes
 Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/oxctl.md
 
 [Timer]
-# Enabled by the shipped preset; inert unless auto_reboot=true in
-# /etc/oxidation/update.conf (shipped true, missing file fails
-# closed). Opt out there or disable this timer.
+# Opt-in only: shipped disabled in the preset, and inert unless
+# auto_reboot=true in /etc/oxidation/update.conf (shipped false:
+# reboot is the user's choice).
 OnCalendar=*:0/15
 RandomizedDelaySec=60
 Unit=oxidation-reboot-window.service

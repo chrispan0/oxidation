@@ -81,9 +81,9 @@ fn missing_config_file_is_disabled_default() {
         let config = Config::parse(text).unwrap();
         assert!(!config.auto_update && !config.auto_reboot, "{text:?}");
     }
-    // The shipped opt-in parses, and each half opts out independently.
-    let shipped = Config::parse("auto_update=true\nauto_reboot=true\n").unwrap();
-    assert!(shipped.auto_update && shipped.auto_reboot);
+    // The shipped defaults parse: staging on, reboot user-chosen.
+    let shipped = Config::parse("auto_update=true\nauto_reboot=false\n").unwrap();
+    assert!(shipped.auto_update && !shipped.auto_reboot);
     let no_stage = Config::parse("auto_update=false\nauto_reboot=true\n").unwrap();
     assert!(!no_stage.auto_update && no_stage.auto_reboot);
     let no_reboot = Config::parse("auto_update=true\nauto_reboot=false\n").unwrap();

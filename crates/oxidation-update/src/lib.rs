@@ -7,8 +7,9 @@
 //!
 //! Safety defaults, in order:
 //!   * `auto_update` and `auto_reboot` default to **false** in this
-//!     crate. The shipped image opts in explicitly via
-//!     `/etc/oxidation/update.conf` (both `true`); a missing, empty, or
+//!     crate. The shipped image stages in the background
+//!     (`auto_update=true`) but reboot is the user's choice
+//!     (`auto_reboot=false`, timer disabled); a missing, empty, or
 //!     invalid config therefore fails closed and nothing stages or
 //!     reboots. Even then, rebooting needs an explicit apply flag to
 //!     [`act`] from the caller.
@@ -264,9 +265,9 @@ pub struct Config {
     /// `oxidation-update-stage.timer`). Crate default false; the
     /// shipped config sets it true. False is the staging opt-out.
     pub auto_update: bool,
-    /// Reboot into a staged deployment inside the window. Crate
-    /// default false; the shipped config sets it true. False is the
-    /// reboot opt-out (staging can still happen; reboot manually).
+    /// Reboot into a staged deployment inside the window. Crate and
+    /// shipped default false: reboot is the user's choice. True plus
+    /// enabling the reboot-window timer is the auto-reboot opt-in.
     pub auto_reboot: bool,
     pub window: RebootWindow,
     /// File holding a unix-seconds "do not reboot before" timestamp,

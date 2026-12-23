@@ -5,8 +5,8 @@
 //! and reports* the decision (/healthz field, --reboot-check, journal
 //! log on change) but never reboots. Its unit runs DynamicUser +
 //! NoNewPrivileges, so it could not reboot even if it tried; actuation
-//! is `oxpkg reboot-window --apply` as root (timer shipped enabled),
-//! gated by auto_reboot=true in the shipped update config; a missing
+//! is `oxpkg reboot-window --apply` as root (timer shipped disabled,
+//! opt-in), gated by auto_reboot=true in the update config; a missing
 //! or invalid config fails closed.
 use oxidation_update::{
     evaluate, BootcProbe, Config, Decision, SystemClock, SystemdHealth, DEFAULT_CONFIG_PATH,

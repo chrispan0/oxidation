@@ -4,9 +4,9 @@ Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/update.md
 
 [Timer]
 # Enabled by the shipped preset; inert unless auto_update=true in
-# /etc/oxidation/update.conf. 00:30 + up to 30 min jitter lands
-# staging before the default 02:00-04:00 reboot window. Persistent
-# catches up after downtime; the reboot still waits for its window.
+# /etc/oxidation/update.conf. 00:30 + up to 30 min jitter, daily.
+# Persistent catches up after downtime. Staging never reboots: the
+# staged deployment applies on the user's next reboot.
 OnCalendar=*-*-* 00:30:00
 RandomizedDelaySec=30min
 Persistent=true

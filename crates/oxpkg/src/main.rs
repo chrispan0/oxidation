@@ -182,7 +182,7 @@ USAGE:
         local image origin is a no-op); preview by default
   oxpkg reboot-window [--config PATH] [--dry-run|--apply]
         staged-reboot window policy; preview by default, shipped
-        auto_reboot=true, missing config fails closed
+        shipped auto_reboot=false (reboot is user-chosen, opt-in)
         deployment changes preview by default; --apply requires root
         exit codes: 0 ok, 1 refused/failed, 2 usage, 3 compensating
         rollback failed or unverified (manual intervention required)
