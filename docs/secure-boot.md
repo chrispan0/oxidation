@@ -1,9 +1,17 @@
 # Secure Boot, UKI signing, and TPM measured boot
 
-**No production Oxidation Secure Boot keys exist.** The shipped image
-uses systemd as PID 1. `oxidation-init` is a prototype. The image and CI
-do not build an Oxidation UKI, and no Oxidation-signed boot artifact
-ships. This documentation update generated no keys or secrets.
+**Production Oxidation Secure Boot signing key generated 2026-12-22**
+(solo ceremony, Chris present; encrypted private key stored by Chris in
+1Password and locally, never in this repository). Public certificate:
+`brand/secure-boot/oxidation-sb.crt` (PEM) and
+`brand/secure-boot/oxidation-sb.der` (DER), CN=Oxidation OS Secure Boot
+Signing Key, valid 2026-12-23 to 2029-12-22 UTC. SHA-256 fingerprint:
+
+`C6:C5:A4:11:D7:74:36:59:85:79:7F:75:76:27:AD:6E:DD:4C:70:D7:63:6A:27:CB:4B:ED:4F:99:FE:A7:C2:41`
+
+The shipped image uses systemd as PID 1. `oxidation-init` is a prototype.
+The image and CI do not build an Oxidation UKI yet, and no
+Oxidation-signed boot artifact ships yet.
 
 The [recorded OVMF test](#recorded-disposable-key-test-2026-12-21-wave-11)
 used disposable material and showed firmware `db` acceptance, rejection
@@ -244,11 +252,10 @@ Policy guidance:
 
 For a user installing an Oxidation UKI on their own machine:
 
-1. Download `oxidation-sb.der` and verify its SHA-256 fingerprint against
-   the value published in this document / release notes (to be filled in
-   when a real key exists — there is none today). Convert it to the PEM
-   form `sbverify` (via `scripts/verify-secure-boot.sh --cert`) expects:
-   `openssl x509 -inform DER -in oxidation-sb.der -out oxidation-sb.crt`.
+1. Download `brand/secure-boot/oxidation-sb.der` and verify its SHA-256
+   fingerprint is `C6:C5:A4:11:D7:74:36:59:85:79:7F:75:76:27:AD:6E:DD:4C:70:D7:63:6A:27:CB:4B:ED:4F:99:FE:A7:C2:41`
+   (`openssl x509 -inform DER -in oxidation-sb.der -noout -fingerprint -sha256`).
+   The PEM form `sbverify` expects is `brand/secure-boot/oxidation-sb.crt`.
 2. Enroll: `sudo mokutil --import oxidation-sb.der` and set a one-time
    enrollment password when prompted. This only *stages* the request.
 3. Reboot. shim's MokManager (blue screen) appears: **Enroll MOK →

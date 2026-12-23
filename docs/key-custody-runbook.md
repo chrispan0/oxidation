@@ -1,10 +1,13 @@
 # Key custody runbook (future procedure)
 
-**No production Oxidation Secure Boot keys exist. No ceremony is approved.**
-No Oxidation-signed UKI, kernel, module, or image is shipped. The
+**Production key generated 2026-12-22** in a solo ceremony with Chris
+present, overriding the witness/HSM/rehearsal gates below at his explicit
+direction. Encrypted private key stored by Chris in 1Password and locally;
+never committed. Public certificate `brand/secure-boot/oxidation-sb.{crt,der}`,
+SHA-256 fingerprint `C6:C5:A4:11:D7:74:36:59:85:79:7F:75:76:27:AD:6E:DD:4C:70:D7:63:6A:27:CB:4B:ED:4F:99:FE:A7:C2:41`.
+No Oxidation-signed UKI, kernel, module, or image is shipped yet. The
 [recorded OVMF test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11)
-used disposable test material. This documentation update created no keys
-or secrets and performed no signing or enrollment.
+used disposable test material.
 
 On 2026-12-22, Chris approved offline Secure Boot signing and storage
 of an encrypted signing-key backup in 1Password. **Do not generate a
