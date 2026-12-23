@@ -69,18 +69,23 @@ function showError(where, message) {
   note.textContent = ` ${where} failed: ${message}`;
 }
 
-/* oxctl doctor exits 1 when a check FAILs, and cockpit.spawn rejects
- * on non-zero exit while still delivering stdout. Parse stdout first;
- * only treat it as an error when there is no usable JSON. */
+/* oxctl doctor exits 1 when a check FAILs. cockpit.spawn then rejects
+ * with an error that does not carry stdout, so collect stdout through
+ * .stream() and prefer the JSON report over the exit status. */
 async function runOxctl(args) {
   let stdout = "";
   try {
-    stdout = await cockpit.spawn(["oxctl", ...args], { err: "message" });
+    await cockpit
+      .spawn(["oxctl", ...args], { err: "message" })
+      .stream((data) => {
+        stdout += data;
+      });
   } catch (error) {
-    stdout = (error && error.message) || "";
-    if (!stdout.trim().startsWith("{")) {
+    try {
+      return JSON.parse(stdout);
+    } catch {
       throw new Error(
-        stdout.trim() ||
+        (error && error.message) ||
           "oxctl not found or not executable (is it installed in PATH?)",
       );
     }
@@ -88,19 +93,30 @@ async function runOxctl(args) {
   return JSON.parse(stdout);
 }
 
+/* Refreshes can overlap. Only the newest one may touch the page, for
+ * failures and the completion note as well as for results. */
+let latestRefresh = 0;
+
 async function refresh() {
+  const current = ++latestRefresh;
   const note = document.getElementById("note");
   note.textContent = " Refreshing…";
   let ok = true;
   try {
-    renderStatus(await runOxctl(["status", "--json"]));
+    const status = await runOxctl(["status", "--json"]);
+    if (current !== latestRefresh) return;
+    renderStatus(status);
   } catch (error) {
+    if (current !== latestRefresh) return;
     ok = false;
     showError("oxctl status", error.message);
   }
   try {
-    renderDoctor(await runOxctl(["doctor", "--json"]));
+    const doctor = await runOxctl(["doctor", "--json"]);
+    if (current !== latestRefresh) return;
+    renderDoctor(doctor);
   } catch (error) {
+    if (current !== latestRefresh) return;
     ok = false;
     document.getElementById("doctor-summary").textContent =
       `Doctor unavailable: ${error.message}`;
