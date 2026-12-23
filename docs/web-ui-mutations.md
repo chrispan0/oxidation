@@ -91,6 +91,33 @@ oxidation-web --bind 127.0.0.1:9091 \
   --audit-log /var/lib/oxidation-web/audit.log
 ```
 
+The allowlist above is created root-owned with mode `0600`, so only a
+server running as root could read it — and the dashboard must not run
+as root (see "Privilege" below). Give the file to the identity the
+server actually runs as. For the dedicated `oxidation-web` user
+recommended below, create it owned by that user and make sure
+`/etc/oxidation` is traversable by it (for example mode `0711`, or
+`0750` with a group the user belongs to):
+
+```sh
+install -o oxidation-web -g oxidation-web -m 600 /dev/null \
+  /etc/oxidation/web-mutations.allow
+```
+
+For the packaged `DynamicUser=yes` unit there is no fixed user to own
+the file, so hand it over as a systemd credential instead, the same
+way the token is handed over in
+[web-ui-auth-tls.md](web-ui-auth-tls.md#systemd): keep the source file
+root-owned `0600`, add
+`LoadCredential=web-mutations-allow:/etc/oxidation/web-mutations.allow`
+to the unit drop-in, and point the flag at the private copy systemd
+makes for the service user,
+`--mutation-allowlist ${CREDENTIALS_DIRECTORY}/web-mutations-allow`.
+The server does not look up that credential name itself; the path flag
+is what selects it. Likewise, a dedicated or dynamic user cannot read
+a root-owned `0600` `--token-file`, so give it the token via the
+`oxidation-web-token` credential rather than loosening either file.
+
 Equivalent environment: `OXIDATION_WEB_ENABLE_MUTATIONS=1`,
 `OXIDATION_WEB_MUTATION_ALLOWLIST_FILE=...`,
 `OXIDATION_WEB_ALLOW_UPDATE_CHECK=1`,

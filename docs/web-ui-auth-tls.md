@@ -25,10 +25,21 @@ Token sources, in precedence order:
 Generate and install one:
 
 ```sh
-oxidation-web --generate-token > /etc/oxidation/web-token
+# Secure an existing file before overwriting it: redirection keeps its
+# current mode, so a group/world-readable file would stay readable while
+# the new token is written.
+[ ! -e /etc/oxidation/web-token ] || chmod 600 /etc/oxidation/web-token
+# umask 077 makes a new file 0600 from the moment it is created, instead
+# of briefly 0644 under a typical umask 022 until a later chmod runs.
+(umask 077; oxidation-web --generate-token > /etc/oxidation/web-token)
 chmod 600 /etc/oxidation/web-token
 oxidation-web --bind 127.0.0.1:9091 --token-file /etc/oxidation/web-token
 ```
+
+If a token file was ever group/world-readable and the value may already
+have been read, `chmod` alone is not enough: generate a fresh token as
+above and restart `oxidation-web` so the old token (and session cookies
+keyed by it) stop working.
 
 Tokens must be 16–512 characters with no whitespace. The server
 warns if the token file is group/world accessible, never logs the
