@@ -1,6 +1,6 @@
-# Oxidation OS beta release notes
+# Oxidation OS beta release notes — Azure
 
-**Beta, not for production.** This is the first public download: a
+**Beta, not for production.** First beta codename **Azure** (alphabetical-colour codename system). This is the first public download: a
 beta installer ISO for trying Oxidation in a virtual machine.
 `v1.0.0` remains the future stable release and is not this release.
 

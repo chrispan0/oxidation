@@ -150,3 +150,21 @@ advance:
   only after parity tests pass, with the C sudo kept as fallback.
 - Packaging (decisions #11): `oxpkg` stays RPM-native. Roadmap work is
   image-aware RPM operations, not a new format or solver.
+
+## Beta direction (2026-12-23, Chris)
+
+- First beta codename: **Azure**. Codenames are alphabetical colours
+  (Azure, then B..., C...), one per beta/stable series.
+- Public beta download link after Chris has played with the ISO
+  himself; no announcement before that.
+- Nice GUI installer is the priority front end (TUI/answer file keep
+  parity). Server only; no desktop edition.
+- Auto updates on by default (staged, health-checked rollback);
+  operators can opt out.
+- EOL support window: 2 years, security fixes only.
+- Architecture order: x86_64 first, real bare-metal as the beta goal,
+  then ARM64.
+- Beta win condition: nothing breaks and 10 different users on
+  diverse systems experience no errors.
+- Telemetry: opt-in, schema v2 crash/boot failure enum, private
+  Tailscale-only dashboard (see telemetry.md).

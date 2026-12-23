@@ -194,3 +194,24 @@ sends nothing (counting transport), dry-run sends nothing, missing config
 is disabled, preview creates no state, server rejects
 hostname/ip/user/machine_id and other non-allowlisted fields, id rotation,
 opt-out/delete, rate limits, and retention purge.
+
+## Schema v2 (2026-12-23, beta codename Azure)
+
+Chris approved adding optional crash/boot-failure reporting, still
+opt-in only and off by default. Schema v2 keeps every v1 rule
+(allowlist, rotating anonymous id, no IP/hostname/username/free text,
+receipt day only, 90-day retention) and adds exactly four fields:
+
+| Field | Values | Why |
+|---|---|---|
+| `codename` | e.g. `azure` | Release codename adoption |
+| `update_channel` | `beta`, `stable`, `lts`, `rolling` | Channel health |
+| `boot_success` | `true`, `false`, `"unknown"` | Catch boot regressions |
+| `failure_reason` | `none`, `bootloader`, `kernel-panic`, `init-failed`, `disk-full`, `network`, `update-rollback`, `secure-boot`, `installer`, `driver`, `unknown` | Coarse crash/boot diagnosis; enum only, never free text, logs, or stack traces |
+
+The private dashboard (Tailscale-only, never public) aggregates
+installs by day, version, codename, architecture, channel, and
+hardware class, plus boot/update success rates and failure-reason
+counts. It never displays install ids or IP addresses and keeps no
+access log. Public reporting, if any, is aggregates only with small
+cells suppressed.
