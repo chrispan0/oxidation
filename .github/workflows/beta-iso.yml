@@ -113,7 +113,7 @@ jobs:
               echo "extracted /$name"
             fi
           done
-          cp "$RUNNER_TEMP/beta-iso-build/config.toml" "$audit_dir/config.toml"
+          sudo install -m 0644 "$RUNNER_TEMP/beta-iso-build/config.toml" "$audit_dir/config.toml"
           python3 - "$audit_dir" <<'PY'
           import re
           import sys
