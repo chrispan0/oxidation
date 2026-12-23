@@ -6,10 +6,10 @@
 # registry bound to 127.0.0.1, and runs the harness against the guest.
 #
 # The proof disk locks the oxidation password and has no sudo rule. This lab
-# attaches a NoCloud seed, so the shipped cloud-init policy
-# (rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg) grants its documented
-# NOPASSWD rule, as on a cloud host. The seed also allows plain HTTP to the
-# lab registry. Both exist only in the overlay, which is deleted on exit.
+# attaches a NoCloud seed granting passwordless sudo only to its disposable
+# oxidation account. The shipped cloud policy does not grant that access.
+# The seed also allows plain HTTP to the lab registry. Both changes exist
+# only in the overlay, which is deleted on exit.
 # No image, Containerfile or rootfs gains access, and the disk is not written.
 #
 # Limits: plain HTTP and unsigned, so this says nothing about signature
@@ -127,6 +127,10 @@ note "target digest $digest"
 printf 'instance-id: %s\nlocal-hostname: oxidation-lab\n' "$name" > "$scratch/meta-data"
 cat > "$scratch/user-data" <<SEED
 #cloud-config
+users:
+  - name: oxidation
+    lock_passwd: true
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
 write_files:
   - path: /etc/containers/registries.conf.d/99-upgrade-lab.conf
     permissions: '0644'
