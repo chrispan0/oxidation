@@ -1,0 +1,18 @@
+name: Security contact request
+description: Only if GitHub private vulnerability reporting is unavailable. Asks a maintainer to contact you, with no details.
+title: "security: contact request"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Use private vulnerability reporting (Security
+        tab, "Report a vulnerability") if you can. Otherwise say only how to
+        reach you. Do not include exploit details, credentials, or
+        proof-of-concept code. See SECURITY.md.
+  - type: input
+    id: contact
+    attributes:
+      label: How can a maintainer reach you?
+      description: A public contact address or profile. Do not describe the vulnerability.
+    validations:
+      required: true
