@@ -322,7 +322,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "oxidation_staged_reboot_decision{job=\"oxidation-agent\",instance=~\"$instance\"}",
-          "legendFormat": "{{state}}",
+          "legendFormat": "{{state}} ({{instance}})",
           "refId": "A",
           "instant": true,
           "range": false
@@ -751,8 +751,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "available %"
+              "id": "byRegexp",
+              "options": "/^available /"
             },
             "properties": [
               {
@@ -785,7 +785,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "100 * oxidation_memory_available_bytes{job=\"oxidation-agent\",instance=~\"$instance\"} / oxidation_memory_total_bytes{job=\"oxidation-agent\",instance=~\"$instance\"}",
-          "legendFormat": "available %",
+          "legendFormat": "available % ({{instance}})",
           "refId": "A"
         }
       ]
@@ -857,8 +857,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "total"
+              "id": "byRegexp",
+              "options": "/^total /"
             },
             "properties": [
               {
@@ -872,8 +872,8 @@
           },
           {
             "matcher": {
-              "id": "byName",
-              "options": "available"
+              "id": "byRegexp",
+              "options": "/^available /"
             },
             "properties": [
               {
@@ -906,7 +906,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "oxidation_memory_total_bytes{job=\"oxidation-agent\",instance=~\"$instance\"}",
-          "legendFormat": "total",
+          "legendFormat": "total ({{instance}})",
           "refId": "A"
         },
         {
@@ -915,7 +915,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "oxidation_memory_available_bytes{job=\"oxidation-agent\",instance=~\"$instance\"}",
-          "legendFormat": "available",
+          "legendFormat": "available ({{instance}})",
           "refId": "B"
         }
       ]
@@ -987,8 +987,8 @@
         "overrides": [
           {
             "matcher": {
-              "id": "byName",
-              "options": "uptime"
+              "id": "byRegexp",
+              "options": "/^uptime /"
             },
             "properties": [
               {
@@ -1021,7 +1021,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "oxidation_uptime_seconds{job=\"oxidation-agent\",instance=~\"$instance\"}",
-          "legendFormat": "uptime",
+          "legendFormat": "uptime ({{instance}})",
           "refId": "A"
         }
       ]
@@ -1106,7 +1106,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "up{job=\"oxidation-agent\",instance=~\"$instance\"}",
-          "legendFormat": "agent up",
+          "legendFormat": "agent up ({{instance}})",
           "refId": "A"
         },
         {
@@ -1115,7 +1115,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "oxidation_selinux_enforcing{job=\"oxidation-agent\",instance=~\"$instance\"}",
-          "legendFormat": "SELinux enforcing",
+          "legendFormat": "SELinux enforcing ({{instance}})",
           "refId": "B"
         }
       ]
@@ -2012,7 +2012,7 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
-          "expr": "oxidation_agent_process_start_time_seconds{job=\"oxidation-agent\",instance=~\"$instance\"}",
+          "expr": "oxidation_agent_process_start_time_seconds{job=\"oxidation-agent\",instance=~\"$instance\"} * 1000",
           "legendFormat": "started ({{instance}})",
           "refId": "A"
         }
