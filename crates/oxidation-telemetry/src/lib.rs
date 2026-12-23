@@ -2,7 +2,9 @@
 //!
 //! Design invariants (see `docs/telemetry.md`):
 //! - No config file, or `enabled=false`, means nothing is collected or sent.
-//!   There is no default endpoint and no timer/image integration.
+//!   The client and a weekly timer ship in the image, but the timer is a
+//!   no-op unless the operator opted in (installer ask, default no, or
+//!   `opt-in --endpoint`); only then is an endpoint recorded in config.
 //! - The payload schema is a strict allowlist (schema v2): schema, anonymous
 //!   rotating install id, OS version, codename, arch, update channel, update
 //!   success, boot success, coarse failure-reason enum, coarse hardware
@@ -36,6 +38,10 @@ pub const MAX_PAYLOAD_BYTES: usize = 1024;
 pub const DEFAULT_ROTATION_DAYS: u64 = 30;
 pub const DEFAULT_RETENTION_DAYS: u64 = 90;
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/oxidation/telemetry.conf";
+/// Endpoint the installer records when (and only when) the operator
+/// answers yes to the install-time telemetry ask. It is never used
+/// without that opt-in: no config, no send, whatever this constant says.
+pub const OPT_IN_ENDPOINT: &str = "https://telemetry.oxidation.me";
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/oxidation/telemetry.state";
 /// Placeholder shown by `preview` before opt-in, so preview creates no state.
 pub const PREVIEW_INSTALL_ID: &str = "00000000000000000000000000000000";

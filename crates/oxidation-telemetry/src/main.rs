@@ -11,14 +11,15 @@ use oxidation_telemetry::{
 
 const USAGE: &str = "\
 Usage: oxidation-telemetry <status|preview|opt-in|opt-out|rotate|send|delete> [options]
-Telemetry is disabled by default. There is no default endpoint and no timer.
+Telemetry is disabled by default. The weekly timer sends nothing unless you opted in.
   status [--json]                 show config/state (never sends)
   preview                         print the exact payload JSON (never sends, creates no state)
   opt-in --endpoint URL           explicitly enable with your endpoint (https, or http loopback)
   opt-out [--send-delete]         disable, clear install id; --send-delete also sends deletion
                                   (a failed deletion is kept for retry: delete --apply)
   rotate                          replace the install id now (enabled only)
-  send [--apply]                  dry-run by default; --apply actually sends (enabled only)
+  send [--apply] [--if-enabled]   dry-run by default; --apply actually sends (enabled only);
+                                  --if-enabled makes disabled a quiet no-op (timer use)
   delete [--apply]                dry-run by default; --apply sends deletion, then rotates id
 Options: --config PATH --state PATH --os-version V --arch A
          --update-success true|false|unknown --hardware-class CLASS
@@ -36,6 +37,7 @@ struct Args {
     apply: bool,
     dry_run: bool,
     send_delete: bool,
+    if_enabled: bool,
     os_version: Option<String>,
     arch: Option<String>,
     update_success: UpdateSuccess,
@@ -66,6 +68,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         apply: false,
         dry_run: false,
         send_delete: false,
+        if_enabled: false,
         os_version: None,
         arch: None,
         update_success: UpdateSuccess::Unknown,
@@ -105,6 +108,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 args.dry_run = false;
             }
             "--send-delete" => args.send_delete = true,
+            "--if-enabled" => args.if_enabled = true,
             "--dry-run" => {
                 args.dry_run = true;
                 args.apply = false;
@@ -131,6 +135,11 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     if args.send_delete && args.command != "opt-out" {
         return Err(format!(
             "--send-delete is only supported for opt-out; nothing was done\n{USAGE}"
+        ));
+    }
+    if args.if_enabled && args.command != "send" {
+        return Err(format!(
+            "--if-enabled is only supported for send; nothing was done\n{USAGE}"
         ));
     }
     if args.endpoint.is_some() && args.command != "opt-in" {
@@ -410,9 +419,17 @@ fn run(args: &Args) -> Result<(), String> {
                 println!("dry-run: nothing was sent. Use --apply to send (opt-in required).");
                 return Ok(());
             }
-            let state = ensure_state(&cfg, &args.state, today())
-                .map_err(|e| e.to_string())?
-                .ok_or("telemetry is disabled (opt-in required); nothing sent")?;
+            let Some(state) =
+                ensure_state(&cfg, &args.state, today()).map_err(|e| e.to_string())?
+            else {
+                // Timer path: opted-out installs must not fail a unit
+                // weekly or create state; they simply send nothing.
+                if args.if_enabled {
+                    println!("telemetry is disabled; nothing sent.");
+                    return Ok(());
+                }
+                return Err("telemetry is disabled (opt-in required); nothing sent".into());
+            };
             let payload = build_payload(args, &state.install_id)?;
             match send_payload(&cfg, &payload, false, &ConfiguredTransport(&cfg.tls_pins))
                 .map_err(|e| e.to_string())?

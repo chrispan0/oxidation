@@ -164,3 +164,34 @@ fn opt_out_keeps_failed_deletion_for_retry() {
     assert!(!st_p.exists(), "no new install id created by retry");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Timer contract: send --apply --if-enabled on a disabled install is a
+/// successful no-op that creates no state (opt-out sends nothing), while
+/// plain send --apply still errors so manual misuse is visible.
+#[test]
+fn if_enabled_send_is_quiet_noop_when_disabled() {
+    let dir = std::env::temp_dir().join(format!(
+        "oxidation-telemetry-ifenabled-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    let (cfg_p, st_p) = (dir.join("config"), dir.join("state"));
+    let (cfg_s, st_s) = (cfg_p.to_str().unwrap(), st_p.to_str().unwrap());
+    // No config file at all = disabled (fresh install / answered no).
+    let out = run(&[
+        "send",
+        "--apply",
+        "--if-enabled",
+        "--config",
+        cfg_s,
+        "--state",
+        st_s,
+    ]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(!st_p.exists(), "no state created while disabled");
+    let out = run(&["send", "--apply", "--config", cfg_s, "--state", st_s]);
+    assert!(!out.status.success());
+    assert!(!st_p.exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
