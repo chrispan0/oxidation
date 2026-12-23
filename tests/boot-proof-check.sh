@@ -141,7 +141,11 @@ fi
 echo "user=oxidation"
 echo "id=uid=1000(oxidation) gid=1000(oxidation) groups=1000(oxidation),10(wheel)"
 if [ "${FAKE_SSH_MODE:-ok}" = pid1 ]; then echo "pid1=bash"; else echo "pid1=systemd"; fi
-if [ "${FAKE_SSH_MODE:-ok}" = nobootc ]; then echo "bootc_rc=1"; else echo "bootc_rc=0"; fi
+if [ "${FAKE_SSH_MODE:-ok}" = nobootc ]; then
+  echo "bootc_rc=1"
+  echo "bootc_err=error: permission denied reading sysroot"
+  echo "bootc_sudo_err=sudo: a password is required"
+else echo "bootc_rc=0"; fi
 if [ "${FAKE_SSH_MODE:-ok}" = degraded ]; then echo "state=degraded"; else echo "state=running"; fi
 echo BOOTC_BEGIN
 if [ "${FAKE_SSH_MODE:-ok}" = noimage ]; then
@@ -393,6 +397,8 @@ fail_leg "SSH auth refused" ssh-auth
 fresh; run FAKE_SSH_MODE=nobootc -- --timeout 20 --ssh-wait 5
 fail_leg "bootc status fails in guest" ssh-auth
 chk "bootc failure reason shown" grep -q "'bootc status' failed" "$tmp/out"
+chk "bootc unprivileged error shown" grep -q 'unprivileged error: error: permission denied' "$tmp/out"
+chk "bootc sudo error shown" grep -q 'sudo -n error: sudo: a password is required' "$tmp/out"
 fresh; run FAKE_SSH_MODE=noimage -- --timeout 20 --ssh-wait 5
 fail_leg "bootc status without a booted image" ssh-auth
 
