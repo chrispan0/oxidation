@@ -72,7 +72,13 @@ if [[ "$internal" == ssh ]]; then
 echo "user=$(id -un)"
 echo "id=$(id)"
 echo "pid1=$(cat /proc/1/comm)"
-if b=$(bootc status --json 2>/dev/null) || b=$(sudo -n bootc status --json 2>&1); then echo bootc_rc=0; else echo bootc_rc=1; fi
+e1=$(mktemp); e2=$(mktemp)
+if b=$(bootc status --json 2>"$e1"); then echo bootc_rc=0
+elif b=$(sudo -n bootc status --json 2>"$e2"); then echo bootc_rc=0
+else b=""; echo bootc_rc=1; fi
+echo "bootc_err=$(head -n 1 "$e1")"
+echo "bootc_sudo_err=$(head -n 1 "$e2")"
+rm -f "$e1" "$e2"
 echo "state=$(timeout 90 systemctl is-system-running --wait 2>&1)"
 printf 'BOOTC_BEGIN\n%s\nBOOTC_END\n' "$b"
 exit 0
@@ -99,7 +105,13 @@ REMOTE
   field() { sed -n "s/^$1=//p" <<< "$out" | sed -n '1p'; }
   [[ "$(field user)" == oxidation ]] || { echo "ssh-auth: logged in as '$(field user)', not oxidation" >&2; exit 1; }
   [[ "$(field pid1)" == systemd ]] || { echo "ssh-auth: PID 1 is '$(field pid1)', not systemd" >&2; exit 1; }
-  [[ "$(field bootc_rc)" == 0 ]] || { echo "ssh-auth: 'bootc status' failed in the guest (not a bootc deployment?):" >&2; sed -n '/^BOOTC_BEGIN$/,/^BOOTC_END$/p' <<< "$out" >&2; exit 1; }
+  if [[ "$(field bootc_rc)" != 0 ]]; then
+    echo "ssh-auth: 'bootc status' failed in the guest (not a bootc deployment?):" >&2
+    echo "ssh-auth: unprivileged error: $(field bootc_err)" >&2
+    echo "ssh-auth: sudo -n error: $(field bootc_sudo_err)" >&2
+    sed -n '/^BOOTC_BEGIN$/,/^BOOTC_END$/p' <<< "$out" >&2
+    exit 1
+  fi
   state=$(field state)
   if [[ "$state" != running ]] \
      && ! [[ "$state" == degraded && $allow_degraded -eq 1 ]]; then

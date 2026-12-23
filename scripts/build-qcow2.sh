@@ -16,7 +16,15 @@
 # builder image (digest-pinned by default; an unpinned override
 # is refused for a real privileged build).
 # Set OX_QCOW2_SSH_PUBKEY_FILE to a throwaway OpenSSH public key for
-# an SSH login test as oxidation. Keyed images are test artifacts.
+# an SSH login test as oxidation. Keyed images are test artifacts and
+# also carry a sudoers drop-in letting oxidation run exactly
+# `bootc status --json` passwordlessly: the BIB user has no password,
+# so wheel sudo can never authenticate, and unprivileged
+# `bootc status` cannot read the deployment (qcow2 proof runs
+# 51217444726 and 51221368680 failed at ssh-auth on this). The
+# cloud-init route grants NOPASSWD via 99-oxidation.cfg; a BIB qcow2
+# booted without a datasource never gets that entry. Unkeyed builds
+# get neither the key nor the drop-in.
 set -euo pipefail
 
 IMAGE="localhost/oxidation:dev"
@@ -148,6 +156,15 @@ groups = ["wheel"]
 TOML
 if [[ -n "$ssh_key" ]]; then
   printf 'key = "%s"\n' "$ssh_key" >> "$config_tmp"
+  cat >> "$config_tmp" <<'TOML'
+
+[[customizations.files]]
+path = "/etc/sudoers.d/oxidation-bootc-status"
+mode = "0440"
+user = "root"
+group = "root"
+data = "oxidation ALL=(root) NOPASSWD: /usr/bin/bootc status --json\n"
+TOML
 fi
 mv -fT -- "$config_tmp" output/config.toml
 tty_args=()

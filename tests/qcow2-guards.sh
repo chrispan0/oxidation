@@ -194,10 +194,17 @@ FAKE_CFG_COPY="$cfg_copy" OX_QCOW2_SSH_PUBKEY_FILE="$tmp/test-key.pub" assert "q
 assert "qcow2 keyed config.toml permissions are 0600" test "$(stat -c %a "$cfg_copy")" = 600
 assert "qcow2 keyed config.toml labelled TEST ARTIFACT" grep -q 'TEST ARTIFACT' "$cfg_copy"
 assert "qcow2 keyed config.toml carried the public key" grep -qF "$key_blob" "$cfg_copy"
+assert "qcow2 keyed config.toml carries scoped bootc-status sudoers drop-in" grep -qF 'path = "/etc/sudoers.d/oxidation-bootc-status"' "$cfg_copy"
+assert "qcow2 keyed sudoers scope is bootc status only" grep -qF 'oxidation ALL=(root) NOPASSWD: /usr/bin/bootc status --json' "$cfg_copy"
 assert "qcow2 keyed config.toml removed after build" test ! -e "$tmp/t2/output/config.toml"
 assert "qcow2 keyed manifest has fingerprint, no key blob" test "$(field "$o/manifest.txt" ssh_key_fingerprint)" = "$fingerprint" -a "$(grep -cF "$key_blob" "$o/manifest.txt")" = 0
 assert "qcow2 keyed artifact verifies" verify "$o" disk.qcow2
 assert "qcow2 rebuild regenerated hash" test "$(field "$o/manifest.txt" sha256)" != "$first_sha"
+
+# qcow2 without a key: no sudoers drop-in either (test-artifact only).
+FAKE_CFG_COPY="$cfg_copy" assert "qcow2 unkeyed rebuild ok" build build-qcow2.sh
+assert "qcow2 unkeyed config.toml has no sudoers drop-in" test "$(grep -c sudoers "$cfg_copy")" = 0
+assert "qcow2 unkeyed config.toml has no key" test "$(grep -c '^key =' "$cfg_copy")" = 0
 
 # qcow2: failed rebuild leaves the old artifact (kept) but marked untrusted.
 cp "$o/disk.qcow2" "$tmp/old.qcow2"
