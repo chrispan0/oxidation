@@ -34,20 +34,22 @@ bootc upgrade and rollback before announcing the release.
 
 Click-by-click steps:
 [supply-chain.md](supply-chain.md#publish-gate-ghcr-release-environment-reviewers).
-The 2026-12-23 UTC read-only API check found `protection_rules=[]` and
-`deployment_branch_policy=null` on `ghcr-release`. Required reviewers and
-branch/tag restrictions are absent, not merely unverified. **Do not push a
-release tag or dispatch a publish run.** No environment settings were changed.
+The 2026-12-23 UTC check initially found no protection rules or deployment
+restrictions. They were configured and read back through the API the same
+session: required reviewer `chrispan0`, `prevent_self_review=false` for the
+single-maintainer setup, and selected deployment branch `main` and tag `v*`.
+No deployment was approved, and nothing was tagged or published. Exact-commit
+proofs below still block publication.
 
-- [ ] `ghcr-release` lists required reviewers. An environment that
+- [x] `ghcr-release` lists required reviewers. An environment that
       merely exists (for example because secrets were added to it) may
       have no protection rules, and then a publish runs with no approval.
       GitHub also auto-creates a missing environment unprotected.
-- [ ] **Prevent self-review** is unticked while the maintainer is the
+- [x] **Prevent self-review** is unticked while the maintainer is the
       only reviewer. Ticked, the person who pushed the tag cannot approve
       their own run and the publish waits forever. Tick it only after a
       second reviewer is added.
-- [ ] **Deployment branches and tags** is set to **Selected branches and
+- [x] **Deployment branches and tags** is set to **Selected branches and
       tags** with branch `main` and tag `v*`.
 
 ## Docker Hub token custody and rotation
@@ -92,9 +94,9 @@ and store a replacement.
 - [ ] On the built image, verify the OCI version label and os-release
       `VERSION` are `1.0.0`, `PRETTY_NAME` and `/etc/issue` say
       `Oxidation OS 1.0.0`, and the revision label matches the full commit SHA.
-- [ ] Private vulnerability reporting is on (**Settings** >
-      **Security**). The public API reported it off on 2026-12-22, and
-      [SECURITY.md](../SECURITY.md) names it as the preferred route.
+- [x] Private vulnerability reporting is on, enabled and confirmed through
+      `gh api repos/chrispan0/oxidation/private-vulnerability-reporting`
+      returning `enabled=true` on 2026-12-23 UTC.
 - [ ] Applicable release-candidate proofs are recorded, including local
       bootc upgrade and rollback on a booted host. The published digest
       gets its own upgrade and rollback verification after the push.
@@ -190,13 +192,12 @@ says **PUBLISH INCOMPLETE**. See
       2026-12-22 on `e0370f7`, which is not the release commit.
 - [ ] ISO proof on the release commit. It last passed on `c217443`.
 - [ ] qcow2 proof on the release commit. It last passed on `4250336`.
-- [ ] Private vulnerability reporting is off, confirmed by
-      `gh api repos/chrispan0/oxidation/private-vulnerability-reporting`
-      returning `enabled=false` on 2026-12-23 UTC.
+- [x] Private vulnerability reporting enabled and read back as
+      `enabled=true` on 2026-12-23 UTC.
 - [x] Release version labels now say 1.0.0; publish builds stamp and
       verify the source revision. Release-commit image proofs remain open.
-- [ ] `ghcr-release` required reviewers and deployment restrictions are absent
-      (read-only API check, 2026-12-23 UTC).
+- [x] `ghcr-release` requires reviewer `chrispan0` and restricts deployment
+      to branch `main` and tag `v*` (configured and read back, 2026-12-23 UTC).
 - [x] Docker Hub secret names and namespace variable checked by name against
       the list above on 2026-12-23 UTC; authentication remains unproven.
 - [ ] Signed release upgrade and rollback proof. A
