@@ -1,8 +1,8 @@
 # Telemetry (opt-in only, disabled by default)
 
-Oxidation telemetry exists to answer a few aggregate questions — which
+Oxidation telemetry exists to answer a few aggregate questions - which
 versions and architectures are in use, whether updates succeed, and roughly
-what class of hardware people run — so releases can be prioritized. It is
+what class of hardware people run - so releases can be prioritized. It is
 **off by default, has no default endpoint, and is not enabled in the image
 or by any timer.** Nothing is collected, queued, or sent until an operator
 explicitly opts in with an endpoint they chose. This crate
@@ -19,7 +19,7 @@ There is no timer, image, installer, or first-boot integration.
    enterprise operators point it at their own receiver; there is no
    phone-home destination baked in.
 3. **Allowlist, not blocklist.** The payload has exactly six fields (below).
-   Client and server both reject anything else — unknown fields are an
+   Client and server both reject anything else - unknown fields are an
    error, never silently dropped or stored.
 4. **Anonymous, rotating install id.** A random 128-bit id, generated from
    the OS RNG, not derived from hostname, MAC, machine-id, serial, or any
@@ -41,7 +41,7 @@ There is no timer, image, installer, or first-boot integration.
 7. **Enterprise lock-off.** Config `policy=disabled` refuses opt-in
    entirely, for managed fleets. Config management can also pre-seed an
    internal endpoint with `enabled=true` only where the organization's own
-   consent policy allows it — that is the operator's explicit act, not a
+   consent policy allows it - that is the operator's explicit act, not a
    default.
 
 ## Payload schema (v1)
@@ -65,7 +65,7 @@ Never sent: hostname, IP address, username, machine-id, MAC/serial,
 installed packages, file paths, command history, timestamps (the server
 records only the receipt *day*, for retention), or free-form strings.
 Payloads are capped at 1024 bytes; the server parser accepts only a flat
-object with string/bool/int values — no nesting, arrays, escapes, or
+object with string/bool/int values - no nesting, arrays, escapes, or
 duplicate keys.
 
 ## Client
@@ -123,7 +123,7 @@ SSL_CERT_FILE/SSL_CERT_DIR overrides the platform loader honors, so
 run it with a trusted environment). An enterprise CA works when the
 system trusts it and the receiver certificate matches the endpoint name.
 Certificate revocation (CRL/OCSP) is not checked. SPKI pins do not
-protect against a compromised pinned key — a compromised key still
+protect against a compromised pinned key - a compromised key still
 matches its own pin. If a pinned receiver key is compromised, replace
 the key and remove its pin from clients (ship the replacement pin
 first, per the backup-pin note below); pinning only narrows which keys
@@ -147,13 +147,13 @@ client-side timeout.
 Example receiver: `oxidation-telemetry-receiver` (std-only, same crate).
 It is a reference/example, not a hardened public service.
 
-- `POST /v1/telemetry` — strict allowlist validation as above.
+- `POST /v1/telemetry` - strict allowlist validation as above.
   `202` accepted, `400` invalid (including any non-allowlisted field),
   `413` over 1024 bytes, `429` rate-limited, `500` if the store file could
   not be written (never reported as accepted/deleted).
-- `POST /v1/delete` — `{"schema":1,"action":"delete","install_id":"…"}`;
+- `POST /v1/delete` - `{"schema":1,"action":"delete","install_id":"…"}`;
   possession of the anonymous id is the credential. Returns count deleted.
-- `GET /healthz` — `200`.
+- `GET /healthz` - `200`.
 - **No IP logging or storage.** The receiver never reads, logs, or stores
   the peer address, and stores only receipt day + payload. A production
   deployment must keep that property end-to-end: TLS-terminating proxy

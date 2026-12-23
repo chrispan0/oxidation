@@ -5,18 +5,18 @@ Reality: nobody rewrites the Linux kernel in a session, and a from-scratch kerne
 (Redox/Theseus style) has no RHEL drivers, SELinux, or VPS hardware support.
 Oxidation therefore maximizes Rust in layers, in this order:
 
-## Layer 1 — our services (Rust, shipping)
+## Layer 1 - our services (Rust, shipping)
 oxctl, oxpkg, oxidation-agent (liveness, readiness, and metrics on HTTP port 9109), oxidation-installer,
 oxidation-init (PID 1 supervisor, container-proven, host parity pending).
 
-## Layer 2 — packaged Rust userspace (shipping where EL10/EPEL provides it)
+## Layer 2 - packaged Rust userspace (shipping where EL10/EPEL provides it)
 uutils coreutils, sudo-rs, ripgrep, fd, bat, eza, starship, zellij, bottom,
-dust, duf, procs, hyperfine, zoxide, tealdeer, xh, delta — exact set is whatever
+dust, duf, procs, hyperfine, zoxide, tealdeer, xh, delta - exact set is whatever
 installs cleanly in the image build; Containerfile is source of truth.
 GNU coreutils/sudo remain as fallback until parity tests pass (SELinux contexts,
 scriptlets, POSIX edge cases). Default PATH prefers Rust tools.
 
-## Layer 3 — system services (roadmap)
+## Layer 3 - system services (roadmap)
 - SSH: [russh evaluation](ssh-russh-evaluation.md) and [`crates/oxidation-ssh`](../crates/oxidation-ssh) (prototype, not shipped). OpenSSH remains the shipped sshd.
 - Firewall: Rust agent over nftables netlink; firewalld stays as compat API.
 - Updates: oxidation-agent wraps bootc with health-check auto-rollback.
@@ -24,7 +24,7 @@ scriptlets, POSIX edge cases). Default PATH prefers Rust tools.
 - Init: oxidation-init must pass cgroup v2, socket activation, journal,
   SELinux, watchdog parity before replacing systemd as host PID 1.
 
-## Layer 4 — kernel (roadmap, no fake claims)
+## Layer 4 - kernel (roadmap, no fake claims)
 - Ship EL10 kernel with Rust subsystem enabled where upstream supports it
   (CONFIG_RUST, Rust drivers/modules), custom config fragment in kernel/.
 - Out-of-tree Rust module skeleton in kernel/oxidation-hello/ for learning/CI.

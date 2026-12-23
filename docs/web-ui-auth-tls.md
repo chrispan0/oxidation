@@ -193,7 +193,7 @@ If `oxidation-web` ever terminates TLS itself, the bar is:
 
 - An evaluated, maintained TLS library (rustls is the obvious
   candidate), adopted as a deliberate dependency-policy exception
-  for this crate — not a std-only hand-rolled implementation.
+  for this crate - not a std-only hand-rolled implementation.
 - Certificate provisioning story (ACME or operator-supplied files
   via systemd credentials), reload without dropping the listener,
   and TLS 1.2+ only with modern cipher suites.

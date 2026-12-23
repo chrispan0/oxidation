@@ -2,8 +2,8 @@
 
 EPEL 10 already provides ripgrep, fd-find, bat, duf, git-delta, helix, lsd
 and atuin (installed in the Containerfile). It does **not** provide
-sudo-rs, starship, zoxide or bottom — verified missing in the built image
-on 2026-12-20 — so those four are compiled from crates.io in the
+sudo-rs, starship, zoxide or bottom - verified missing in the built image
+on 2026-12-20 - so those four are compiled from crates.io in the
 Containerfile builder stage, against EL10 glibc (rust/cargo 1.97.1 from
 AppStream; all four crates need rust <= 1.95).
 
@@ -39,7 +39,7 @@ rebuild Oxidation's own crates, and vice versa.
 Build notes:
 
 - `sudo-rs` needs `pam-devel` in the builder (links `libpam.so.0`,
-  `libaudit.so.1` at runtime — both already in the final image) and is
+  `libaudit.so.1` at runtime - both already in the final image) and is
   built `--features pam-login` so `sudo-rs -i` uses the `sudo-i` PAM
   service, matching Fedora/RHEL convention. `/etc/pam.d/sudo` and
   `/etc/pam.d/sudo-i` already ship with EL10's sudo package.
@@ -90,4 +90,4 @@ in the changelog. Until then `scripts/check-rust-tools.sh` fails if
 3. Rebuild (`scripts/build-image.sh`) and run
    `scripts/check-rust-tools.sh <image>`.
 4. For sudo-rs bumps, re-read the upstream changelog for sudoers/PAM
-   behaviour changes before shipping — it is a setuid binary.
+   behaviour changes before shipping - it is a setuid binary.

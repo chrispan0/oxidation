@@ -18,7 +18,7 @@ TOOL_RUNS, SKIP_CONTAINER=1). Smoke test: `tests/bench-smoke.sh`.
 
 | Measurement | Median | n | Notes |
 |---|---|---|---|
-| Image `localhost/oxidation:dev` | 1.8 GB (1,799,001,324 B) | — | id 95537571f00c |
+| Image `localhost/oxidation:dev` | 1.8 GB (1,799,001,324 B) | - | id 95537571f00c |
 | oxctl status (host binary) | 3 ms | 20 | 530K binary |
 | oxctl --help (startup floor) | 2.5 ms | 20 | |
 | oxctl doctor | 283 ms | 20 | shells out to systemctl etc. |
@@ -29,7 +29,7 @@ TOOL_RUNS, SKIP_CONTAINER=1). Smoke test: `tests/bench-smoke.sh`.
 | podman run --rm IMAGE oxctl status | 338 ms | 5 | oxctl itself is noise here |
 
 An earlier run the same evening under heavier load gave /healthz
-404 ms, doctor 458 ms, container start 1.28 s — treat single-run
+404 ms, doctor 458 ms, container start 1.28 s - treat single-run
 numbers as load-sensitive, order-of-magnitude only.
 
 Correction to the note above: agent health is **not** <50 ms.
@@ -42,7 +42,7 @@ would fix it; not done yet.
 ### Rust tools vs GNU (inside the image, page-cached, n=10)
 
 Corpus: in-image `/usr/share/doc` (36 MB). Result counts matched
-(grep 1643 files vs rg 1642 — one broken symlink; find/fd both 212).
+(grep 1643 files vs rg 1642 - one broken symlink; find/fd both 212).
 
 | Task | GNU | Rust | |
 |---|---|---|---|

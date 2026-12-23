@@ -10,16 +10,16 @@ evaluates that gate read-only via `--safety-check`.
 
 The realistic installer disasters, in order:
 
-1. **Wrong disk selected** — `/dev/sda` vs `/dev/sdb`, device names
+1. **Wrong disk selected** - `/dev/sda` vs `/dev/sdb`, device names
    reshuffled between boots, identical twin drives.
-2. **Disk swapped after the answer file was written** — the file was
+2. **Disk swapped after the answer file was written** - the file was
    correct last week; the hardware changed.
 3. **Installing over the running system or the install media itself.**
-4. **A boolean waved through** — `wipe = true` copied from an example
+4. **A boolean waved through** - `wipe = true` copied from an example
    file nobody read.
-5. **No way back** — the wiped disk held the only copy of something,
+5. **No way back** - the wiped disk held the only copy of something,
    or the install fails halfway with no rescue path.
-6. **A partition layout that does not fit** — discovered mid-write.
+6. **A partition layout that does not fit** - discovered mid-write.
 
 ## Guard layers
 
@@ -43,7 +43,7 @@ WWID) and multiplies the sysfs sector count by 512 bytes, even on a
 disk with 4096-byte logical blocks. Refusals:
 
 - serial or size not pinned in the answer file;
-- probed disk reports no serial (identity unverifiable — this is the
+- probed disk reports no serial (identity unverifiable - this is the
   common case for virtio disks without a serial, and it refuses);
 - serial mismatch or size mismatch (swapped / different disk);
 - zero reported size.

@@ -65,7 +65,7 @@ Every layer must pass; any failure refuses and audit-logs the denial:
    outcome is a JSON line to stderr/journal and, with
    `--audit-log PATH`, appended to that file (created `0600`,
    symlinks and group/world-readable files refused). Records carry
-   timestamp, sequence, action, unit, dry-run flag, and outcome —
+   timestamp, sequence, action, unit, dry-run flag, and outcome -
    never the token or headers. If the intent record cannot be
    written, nothing executes. If an outcome record cannot be
    written, mutations are suspended until restart.
@@ -92,7 +92,7 @@ oxidation-web --bind 127.0.0.1:9091 \
 ```
 
 The allowlist above is created root-owned with mode `0600`, so only a
-server running as root could read it — and the dashboard must not run
+server running as root could read it - and the dashboard must not run
 as root (see "Privilege" below). Give the file to the identity the
 server actually runs as. For the dedicated `oxidation-web` user
 recommended below, create it owned by that user and make sure
@@ -141,7 +141,7 @@ curl -H "Authorization: Bearer $TOKEN" -H 'X-Oxidation-CSRF: 1' \
 
 The shipped `oxidation-web.service` uses `DynamicUser=yes` with no
 capabilities, so `systemctl start/stop/restart` will normally be
-denied by polkit and the mutation returns 502 — fail-closed, by
+denied by polkit and the mutation returns 502 - fail-closed, by
 design. Do **not** fix that by running the dashboard as root.
 Operators who want working mutations should run it as a dedicated
 user and grant that user a narrow polkit rule for exactly the

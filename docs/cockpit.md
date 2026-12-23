@@ -15,7 +15,7 @@ rollback stay on the CLI (`oxctl update --apply`,
 Brand for both is flat two-tone only (brand/BRAND.md): Rust `#C75124`
 + Verdigris `#2E8B7A` on Charcoal `#0E1514`, Bone `#F4E9DC` text, no
 gradients, `prefers-color-scheme` light theme on Bone. Status is
-never encoded by colour alone — doctor rows carry a PASS/WARN/FAIL
+never encoded by colour alone - doctor rows carry a PASS/WARN/FAIL
 label as well.
 
 ## Cockpit plugin
@@ -23,7 +23,7 @@ label as well.
 Files: `manifest.json` (menu entry "Oxidation" → `index.html`),
 `index.html`, `oxidation.css`, `oxidation.js`. The JS loads
 `../base1/cockpit.js` and calls `cockpit.spawn` **without** superuser
-escalation, so it runs as the logged-in Cockpit user — the same
+escalation, so it runs as the logged-in Cockpit user - the same
 privileges as `oxctl status` in a terminal. `oxctl` must be on that
 user's `PATH` (in the image: `/usr/bin/oxctl`).
 
@@ -45,7 +45,7 @@ For the image, the same directory belongs at
 done here). Opened outside Cockpit the page says so plainly instead
 of failing silently, and points at the standalone server.
 
-Not verified against a live Cockpit host yet — there is no booted
+Not verified against a live Cockpit host yet - there is no booted
 Oxidation image to verify against. The spawn contract follows the
 documented `cockpit.spawn(argv, {err: "message"})` promise API; treat
 first boot as the verification step.

@@ -276,11 +276,11 @@ Config parsing is strict: unknown or duplicate keys and bad values are errors, s
 typo fails closed. Local time comes from `date` (std has no timezone
 API), so the window follows `/etc/localtime` including DST.
 
-`oxidation-agent` evaluates the same policy and reports it — the
+`oxidation-agent` evaluates the same policy and reports it - the
 `staged_reboot` field in `/healthz`, the
 `oxidation_staged_reboot_decision` metric,
 `oxidation-agent --reboot-check`, and a journal line when the decision
-changes (`OX_AGENT_REBOOT_CHECK_SECS`, default 60, 0 disables) — but
+changes (`OX_AGENT_REBOOT_CHECK_SECS`, default 60, 0 disables) - but
 never reboots: its unit is `DynamicUser` + `NoNewPrivileges`, and
 actuation stays with the root timer/`oxpkg --apply` path above.
 
@@ -290,12 +290,12 @@ A host is immutable if it is OSTree-booted (`/run/ostree-booted`) or
 `/usr` is mounted read-only. There, mutation is refused (exit 1) with
 the supported paths spelled out:
 
-1. **Add it to the image** — `RUN dnf install -y <pkg> && dnf clean all`
+1. **Add it to the image** - `RUN dnf install -y <pkg> && dnf clean all`
    in the Containerfile, rebuild + push, then
    `oxctl update-check && sudo oxctl update --apply` (`bootc upgrade`).
    Rollback stays `sudo oxctl rollback --apply`.
-2. **User-space app** — `flatpak install <app>` where available.
-3. **Dev/mutable sandbox** — toolbox/distrobox/`podman run`, none of
+2. **User-space app** - `flatpak install <app>` where available.
+3. **Dev/mutable sandbox** - toolbox/distrobox/`podman run`, none of
    which touch the host `/usr`.
 
 If `rpm-ostree` is present the refusal notes that layering exists but

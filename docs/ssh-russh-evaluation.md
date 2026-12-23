@@ -84,7 +84,7 @@ and [Red Hat backporting practice](https://access.redhat.com/security/updates/ba
 - Run a side-by-side trial on port 2222 while OpenSSH serves port 22. Verify
   client interoperability, operational behavior, and rollback.
 
-**Verdict** — prototype only. OpenSSH remains the shipped sshd. Re-evaluate
+**Verdict** - prototype only. OpenSSH remains the shipped sshd. Re-evaluate
 replacement after the parity gates and side-by-side trial pass.
 
 ## sshd_config render and audit (prototype)

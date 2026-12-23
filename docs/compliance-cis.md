@@ -58,7 +58,7 @@ deliberate difference, documented with its reason.
 | 1.5 Additional process hardening (ASLR, core-dump restriction, ptrace scope) | `rootfs/usr/lib/sysctl.d/50-oxidation.conf`: `kernel.randomize_va_space=2`, `fs.suid_dumpable=0`, `kernel.yama.ptrace_scope=1`, `kernel.kptr_restrict=2`, `kernel.dmesg_restrict=1`, unprivileged BPF off, protected hardlinks/symlinks/fifos/regular files. systemd-coredump storage/backtrace limits are not configured. | Partial | Configure coredump limits (or disable storage) to close the core-dump sub-control. |
 | 1.6 Mandatory access control: SELinux enforcing, targeted policy, no unconfined daemons, no setroubleshoot/mcstrans | `SELINUX=enforcing`, `SELINUXTYPE=targeted` (`rootfs/etc/selinux/config`); kickstart `selinux --enforcing`; Oxidation policy module compiled and installed in the image build (`selinux/`, `Containerfile`); `oxidation-agent` runs in a dedicated domain and sandboxed unit. Unconfined-service list and setroubleshoot/mcstrans presence have not been audited in a booted image. | Aligned (config) / Verify (booted host) | On first boot confirm `getenforce`, `semanage permissive -l` is empty, and no unexpected unconfined daemons. Never ship permissive to work around an AVC. |
 | 1.7 Warning banner (`/etc/issue`, `/etc/issue.net`, MOTD without OS details) | MOTD is informational and names the OS and admin UI (`rootfs/etc/motd`); no legal banner in `/etc/issue*`, no sshd `Banner`. | Gap | Add a site banner if your policy requires one; the shipped MOTD is not a substitute and arguably leaks version detail. |
-| 1.8/1.9 GNOME display manager; system-wide crypto policy | No GUI/GDM in the server image. Crypto policy is whatever the AlmaLinux base defaults to (not set to FUTURE or FIPS, no FIPS claim — an explicit non-goal in `docs/security.md`). | Aligned (no GDM) / Verify (crypto policy) | Check `update-crypto-policies --show`; set FUTURE only after testing SSH/Cockpit clients against it. |
+| 1.8/1.9 GNOME display manager; system-wide crypto policy | No GUI/GDM in the server image. Crypto policy is whatever the AlmaLinux base defaults to (not set to FUTURE or FIPS, no FIPS claim - an explicit non-goal in `docs/security.md`). | Aligned (no GDM) / Verify (crypto policy) | Check `update-crypto-policies --show`; set FUTURE only after testing SSH/Cockpit clients against it. |
 
 ## 2. Services
 
@@ -85,7 +85,7 @@ This is the weakest area today. Treat it as the top compliance gap.
 
 | CIS area | Oxidation today | Status | Gap / operator action |
 | --- | --- | --- | --- |
-| 4.1 Audit daemon installed, enabled, `audit=1` boot parameter, backlog limit | `auditd` is not explicitly installed, enabled, or configured in `Containerfile`/rootfs (whether the base image inherits it is unverified — an image package inventory is still owed); no kernel audit boot args are set. SELinux AVC guidance assumes `ausearch` exists (`docs/security.md`), which is unverified. | Gap | Install and enable `auditd`, set `audit=1 audit_backlog_limit=8192` via bootc kargs, confirm AVCs are actually recorded. |
+| 4.1 Audit daemon installed, enabled, `audit=1` boot parameter, backlog limit | `auditd` is not explicitly installed, enabled, or configured in `Containerfile`/rootfs (whether the base image inherits it is unverified - an image package inventory is still owed); no kernel audit boot args are set. SELinux AVC guidance assumes `ausearch` exists (`docs/security.md`), which is unverified. | Gap | Install and enable `auditd`, set `audit=1 audit_backlog_limit=8192` via bootc kargs, confirm AVCs are actually recorded. |
 | 4.1 Audit rules: time, identity, network, MAC policy, login/logout, session initiation, permission/owner changes, failed access, mounts, deletions, sudoers, module loading, immutable config (`-e 2`) | No audit rules shipped. | Gap | Ship a rules file under `/etc/audit/rules.d/` adapted to the immutable layout (many classic paths are read-only `/usr` here; `/etc`, `/var` and sudoers matter most). |
 | 4.1 Audit log storage: size, retention, disk-full action, separate partition | No audit log configuration; no separate `/var/log/audit` partition (see 1.1). | Gap | Configure `auditd.conf` rotation and `space_left`/`admin_space_left` actions so a full disk cannot silently stop auditing. |
 | 4.2 System logging: journald persistent/compressed, rsyslog or forwarding, log file permissions, logrotate | journald is the base default; persistence, forwarding to a remote collector, and log permissions are not configured or verified. `/var/log` is cleared at image build (no build-host state ships). | Gap / Verify | Set `Storage=persistent` (and forwarding where required), verify `/var/log` permissions in a built image. |
@@ -116,16 +116,16 @@ This is the weakest area today. Treat it as the top compliance gap.
 
 In the order an assessor would probably raise them:
 
-1. **Auditing (4.1)** — no auditd, rules, or retention. Biggest gap.
-2. **Partition/mount scheme (1.1)** — single root filesystem, no
+1. **Auditing (4.1)** - no auditd, rules, or retention. Biggest gap.
+2. **Partition/mount scheme (1.1)** - single root filesystem, no
    hardened mount options; needs a bootc-aware design.
-3. **File integrity (1.3)** — no AIDE or equivalent monitoring of
+3. **File integrity (1.3)** - no AIDE or equivalent monitoring of
    `/etc`/`/var`.
-4. **PAM password policy (5.3)** — pwquality/faillock/history unset;
+4. **PAM password policy (5.3)** - pwquality/faillock/history unset;
    matters the moment any console/Cockpit password exists.
-5. **Logging persistence/forwarding (4.2)** and **time sync (2.1)** —
+5. **Logging persistence/forwarding (4.2)** and **time sync (2.1)** -
    unverified base defaults.
-6. **SSH allow-list, banner, verbose logging (5.2/1.7)** — small
+6. **SSH allow-list, banner, verbose logging (5.2/1.7)** - small
    drop-in changes.
 7. **Module blacklists (1.1/3.3)**, **bootloader password (1.4)**,
    **crypto policy choice (1.9)**.
