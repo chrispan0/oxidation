@@ -20,8 +20,9 @@ details. Participation is covered by the
   [docs/rust-everywhere.md](docs/rust-everywhere.md) for the layered plan and
   what remains C, and why.
 - Do not describe planned, stubbed, or scripted-but-unrun work as shipped.
-  Known examples at the time of writing: upgrade and rollback are
-  unproven on a booted host,
+  Known examples at the time of writing: an unsigned local KVM lab proved
+  upgrade and rollback on older commits, but signed release-path proof
+  remains open (see [release gates](docs/release-gates.md)),
   no image has been published or signed yet (the publish workflow exists;
   see [docs/supply-chain.md](docs/supply-chain.md)), `sudo-rs` ships for
   evaluation only and is not `/usr/bin/sudo`, and the installer does not
