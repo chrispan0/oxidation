@@ -89,7 +89,8 @@ fn config_source(path: &Path) -> &'static str {
 
 fn summary(config: &Config) -> String {
     format!(
-        "auto_reboot: {}\nwindow: {}\ndefer_until_file: {}\nmax_defer_hours: {}\nrequire_healthy: {}\n",
+        "auto_update: {}\nauto_reboot: {}\nwindow: {}\ndefer_until_file: {}\nmax_defer_hours: {}\nrequire_healthy: {}\n",
+        config.auto_update,
         config.auto_reboot,
         config.window.describe(),
         config
@@ -109,10 +110,12 @@ fn config_json(path: &Path, config: &Config) -> String {
         .map_or_else(|| "null".to_string(), |p| json_str(&p.to_string_lossy()));
     format!(
         "{{\"config\":{},\"config_source\":{},\"valid\":true,\
-         \"auto_reboot\":{},\"window\":{},\"defer_until_file\":{},\
-         \"max_defer_hours\":{},\"require_healthy\":{}}}\n",
+         \"auto_update\":{},\"auto_reboot\":{},\"window\":{},\
+         \"defer_until_file\":{},\"max_defer_hours\":{},\
+         \"require_healthy\":{}}}\n",
         json_str(&path.to_string_lossy()),
         json_str(source),
+        config.auto_update,
         config.auto_reboot,
         json_str(&config.window.describe()),
         defer_until_file,
@@ -174,9 +177,10 @@ fn run(args: &[String]) -> (u8, String, String) {
             );
             let out = if json {
                 format!(
-                    "{{\"decision\":{},\"description\":{},\"auto_reboot\":{},\"config\":{},\"config_source\":{}}}\n",
+                    "{{\"decision\":{},\"description\":{},\"auto_update\":{},\"auto_reboot\":{},\"config\":{},\"config_source\":{}}}\n",
                     json_str(decision.token()),
                     json_str(&decision.describe()),
+                    cfg.auto_update,
                     cfg.auto_reboot,
                     json_str(&config.display().to_string()),
                     json_str(config_source(&config)),
@@ -267,7 +271,7 @@ mod cli_tests {
             out,
             format!(
                 "{{\"config\":{},\"config_source\":\"file\",\"valid\":true,\
-                 \"auto_reboot\":true,\"window\":\"01:00-03:00 on every day\",\
+                 \"auto_update\":false,\"auto_reboot\":true,\"window\":\"01:00-03:00 on every day\",\
                  \"defer_until_file\":\"/run/a\\\"b\\\\c\\td\\u001fé\",\
                  \"max_defer_hours\":48,\"require_healthy\":false}}\n",
                 json_str(file.to_str().unwrap())
@@ -289,7 +293,7 @@ mod cli_tests {
             out,
             format!(
                 "{{\"config\":{},\"config_source\":\"missing (defaults)\",\"valid\":true,\
-                 \"auto_reboot\":false,\"window\":\"02:00-04:00 on every day\",\
+                 \"auto_update\":false,\"auto_reboot\":false,\"window\":\"02:00-04:00 on every day\",\
                  \"defer_until_file\":null,\"max_defer_hours\":168,\"require_healthy\":true}}\n",
                 json_str(missing.to_str().unwrap())
             )
@@ -341,7 +345,9 @@ mod cli_tests {
         let (code, out, _) = run(&a(&["check-config", "--config", missing.to_str().unwrap()]));
         assert_eq!(code, 0);
         assert!(
-            out.contains("missing (defaults)") && out.contains("auto_reboot: false"),
+            out.contains("missing (defaults)")
+                && out.contains("auto_update: false")
+                && out.contains("auto_reboot: false"),
             "{out}"
         );
         let _ = std::fs::remove_file(ok);
@@ -358,7 +364,9 @@ mod cli_tests {
             "{out}"
         );
         assert!(
-            out.contains("\"auto_reboot\":false") && out.contains("\"config_source\":\"file\"}"),
+            out.contains("\"auto_update\":false")
+                && out.contains("\"auto_reboot\":false")
+                && out.contains("\"config_source\":\"file\"}"),
             "{out}"
         );
         let (_, text, _) = run(&a(&["status", "--config", off.to_str().unwrap()]));

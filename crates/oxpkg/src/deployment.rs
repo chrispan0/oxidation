@@ -21,7 +21,7 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    const DEFAULT: Self = Self {
+    pub(crate) const DEFAULT: Self = Self {
         query: Duration::from_secs(60),
         mutate: Duration::from_secs(2 * 60 * 60),
     };
@@ -63,7 +63,7 @@ fn escalate(message: String) -> Failure {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Action {
+pub(crate) enum Action {
     Update,
     Rollback,
 }
@@ -85,10 +85,10 @@ impl Action {
 }
 
 #[derive(Default)]
-struct Options {
-    apply: bool,
-    reboot: bool,
-    force: bool,
+pub(crate) struct Options {
+    pub(crate) apply: bool,
+    pub(crate) reboot: bool,
+    pub(crate) force: bool,
 }
 
 impl Options {
@@ -112,9 +112,9 @@ impl Options {
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
-struct Deployments {
-    booted: Option<String>,
-    staged: Option<String>,
+pub(crate) struct Deployments {
+    pub(crate) booted: Option<String>,
+    pub(crate) staged: Option<String>,
     staged_digest: Option<String>,
     rollback: Option<String>,
     /// The rollback deployment is queued as the next boot target, not
@@ -280,7 +280,7 @@ fn run_command(program: &Path, args: &[&str], timeout: Duration) -> Result<Strin
     ))
 }
 
-fn read_status(bootc: &Path, limits: Limits) -> Result<Deployments, String> {
+pub(crate) fn read_status(bootc: &Path, limits: Limits) -> Result<Deployments, String> {
     // Capturing stdout makes bootc default to YAML unless the format is explicit.
     run_command(bootc, &["status", "--format=humanreadable"], limits.query)
         .map(|text| Deployments::parse(&text))
@@ -667,7 +667,7 @@ pub(crate) fn acquire_lock(path: &Path) -> Result<File, String> {
     Ok(lock)
 }
 
-fn execute(action: Action, options: Options, ctx: &Ctx) -> (String, u8) {
+pub(crate) fn execute(action: Action, options: Options, ctx: &Ctx) -> (String, u8) {
     if !options.apply {
         return (preview(action, options, ctx), 0);
     }

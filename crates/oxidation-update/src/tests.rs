@@ -49,6 +49,7 @@ fn healthy() -> FakeHealth {
 #[test]
 fn default_config_never_auto_reboots() {
     let config = Config::default();
+    assert!(!config.auto_update, "crate default must fail closed");
     assert!(!config.auto_reboot);
     // Even staged + in-window + healthy: disabled, and nothing probed
     // (a failing probe must not change the answer).
@@ -73,6 +74,20 @@ fn default_config_never_auto_reboots() {
 fn missing_config_file_is_disabled_default() {
     let config = Config::load(Path::new("/nonexistent/oxidation/update.conf")).unwrap();
     assert_eq!(config, Config::default());
+    assert!(!config.auto_update && !config.auto_reboot);
+    // Empty / comment-only files are the same fail-closed default:
+    // only the shipped file's explicit true values enable anything.
+    for text in ["", "# nothing here\n"] {
+        let config = Config::parse(text).unwrap();
+        assert!(!config.auto_update && !config.auto_reboot, "{text:?}");
+    }
+    // The shipped opt-in parses, and each half opts out independently.
+    let shipped = Config::parse("auto_update=true\nauto_reboot=true\n").unwrap();
+    assert!(shipped.auto_update && shipped.auto_reboot);
+    let no_stage = Config::parse("auto_update=false\nauto_reboot=true\n").unwrap();
+    assert!(!no_stage.auto_update && no_stage.auto_reboot);
+    let no_reboot = Config::parse("auto_update=true\nauto_reboot=false\n").unwrap();
+    assert!(no_reboot.auto_update && !no_reboot.auto_reboot);
 }
 
 #[test]
@@ -541,7 +556,9 @@ fn probes_fail_closed_on_hung_or_failing_commands() {
 #[test]
 fn ambiguous_or_malformed_consent_fails_closed() {
     for bad in [
-        "auto_reboot=true\nauto_reboot=false\n", // duplicate: no last-wins
+        "auto_update=true\nauto_update=false\n", // duplicate: no last-wins
+        "auto_update=maybe\n",
+        "auto_reboot=true\nauto_reboot=false\n",
         "auto_reboot=false\nauto_reboot=true\n",
         "window_start=01:00\nwindow_start=02:00\n",
         "auto_reboot=\n",

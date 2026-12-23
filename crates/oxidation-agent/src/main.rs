@@ -5,8 +5,9 @@
 //! and reports* the decision (/healthz field, --reboot-check, journal
 //! log on change) but never reboots. Its unit runs DynamicUser +
 //! NoNewPrivileges, so it could not reboot even if it tried; actuation
-//! is `oxpkg reboot-window --apply` as root (timer shipped disabled),
-//! and only when auto_reboot=true is set in the update config.
+//! is `oxpkg reboot-window --apply` as root (timer shipped enabled),
+//! gated by auto_reboot=true in the shipped update config; a missing
+//! or invalid config fails closed.
 use oxidation_update::{
     evaluate, BootcProbe, Config, Decision, SystemClock, SystemdHealth, DEFAULT_CONFIG_PATH,
 };
@@ -247,7 +248,7 @@ fn update_config_path() -> PathBuf {
 }
 
 /// Current staged-reboot decision. Config errors defer (fail closed).
-/// When auto_reboot is false (default) this is a config read only:
+/// When auto_reboot is false (opt-out, or missing config) this is a config read only:
 /// evaluate() returns Disabled before probing clock/bootc/health.
 fn reboot_decision() -> Decision {
     let config = match Config::load(&update_config_path()) {

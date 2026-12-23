@@ -1,10 +1,12 @@
 //! `oxpkg reboot-window`: evaluate the staged-reboot policy
 //! (oxidation-update crate) and, only with `--apply` as root, act on it.
 //!
-//! Preview is the default and `auto_reboot` defaults to false in
-//! /etc/oxidation/update.conf, so this command cannot reboot a host
-//! that has not opted in twice over. Intended caller for `--apply` is
-//! oxidation-reboot-window.timer (shipped disabled) or an operator.
+//! Preview is the default. The shipped /etc/oxidation/update.conf sets
+//! `auto_reboot=true` and the preset enables
+//! oxidation-reboot-window.timer, so a staged deployment reboots in
+//! the configured window by default. The crate default is false, so a
+//! missing, empty, or invalid config fails closed; setting
+//! `auto_reboot=false` (or disabling the timer) is the opt-out.
 
 use crate::deployment::{acquire_lock, find_binary, is_root};
 use crate::state::{self, RebootLedger, Txn};
@@ -112,9 +114,9 @@ fn current_uid() -> Option<u32> {
 /// Why a config load failed: `refused` failures are trust violations on
 /// the actuating path and are reported as refusals, the rest as errors.
 #[derive(Debug)]
-struct LoadError {
-    message: String,
-    refused: bool,
+pub(crate) struct LoadError {
+    pub(crate) message: String,
+    pub(crate) refused: bool,
 }
 
 fn load_error(message: String) -> LoadError {
@@ -136,7 +138,18 @@ fn load_error(message: String) -> LoadError {
 /// The config can switch on unattended reboots, so as an actuating input
 /// (`apply`) it must be a regular file, not group/world writable, and a
 /// root process requires it to be owned by that same (root) uid.
-fn load_config(path: &Path, apply: bool, root: bool) -> Result<Config, LoadError> {
+pub(crate) fn load_config(path: &Path, apply: bool, root: bool) -> Result<Config, LoadError> {
+    load_config_source(path, apply, root).map(|(config, _present)| config)
+}
+
+/// Like [`load_config`], also reporting whether the file was present.
+/// A missing file yields the crate defaults (everything disabled):
+/// fail closed, never the shipped image's enabled values.
+pub(crate) fn load_config_source(
+    path: &Path,
+    apply: bool,
+    root: bool,
+) -> Result<(Config, bool), LoadError> {
     // O_NONBLOCK so a FIFO/device path cannot wedge the open before the
     // regular-file check; it has no effect on regular files.
     const O_NONBLOCK: i32 = 0o4000;
@@ -147,7 +160,7 @@ fn load_config(path: &Path, apply: bool, root: bool) -> Result<Config, LoadError
     {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Config::default());
+            return Ok((Config::default(), false));
         }
         Err(err) => {
             return Err(load_error(format!("cannot read {}: {err}", path.display())));
@@ -179,7 +192,9 @@ fn load_config(path: &Path, apply: bool, root: bool) -> Result<Config, LoadError
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|err| load_error(format!("cannot read {}: {err}", path.display())))?;
-    Config::parse(&text).map_err(|err| load_error(format!("{}: {err}", path.display())))
+    Config::parse(&text)
+        .map(|config| (config, true))
+        .map_err(|err| load_error(format!("{}: {err}", path.display())))
 }
 
 pub(crate) struct Ctx<'a> {

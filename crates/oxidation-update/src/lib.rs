@@ -6,9 +6,12 @@
 //! and `oxpkg reboot-window` (which, as root with `--apply`, actuates).
 //!
 //! Safety defaults, in order:
-//!   * `auto_reboot` defaults to **false**. Nothing here ever reboots a
-//!     host that has not explicitly opted in via config, and even then
-//!     only when the caller passes an explicit apply flag to [`act`].
+//!   * `auto_update` and `auto_reboot` default to **false** in this
+//!     crate. The shipped image opts in explicitly via
+//!     `/etc/oxidation/update.conf` (both `true`); a missing, empty, or
+//!     invalid config therefore fails closed and nothing stages or
+//!     reboots. Even then, rebooting needs an explicit apply flag to
+//!     [`act`] from the caller.
 //!   * Every probe failure (clock, bootc, health) fails closed: the
 //!     decision is to defer, never to reboot.
 //!   * The reboot must fall inside the configured local-time window
@@ -31,7 +34,9 @@ use std::time::Duration;
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default config location on an Oxidation host. A missing file is not
-/// an error: it means the defaults, i.e. auto-reboot disabled.
+/// an error: it means the crate defaults, i.e. auto-update and
+/// auto-reboot disabled (fail closed). The shipped image provides the
+/// file with both enabled; deleting it is an opt-out, not a default-on.
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/oxidation/update.conf";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +260,13 @@ impl Default for RebootWindow {
 /// Parsed `/etc/oxidation/update.conf` (key=value, `#` comments).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// The opt-in. Default false: never auto-reboot.
+    /// Stage updates automatically (`oxpkg auto-update`, driven by
+    /// `oxidation-update-stage.timer`). Crate default false; the
+    /// shipped config sets it true. False is the staging opt-out.
+    pub auto_update: bool,
+    /// Reboot into a staged deployment inside the window. Crate
+    /// default false; the shipped config sets it true. False is the
+    /// reboot opt-out (staging can still happen; reboot manually).
     pub auto_reboot: bool,
     pub window: RebootWindow,
     /// File holding a unix-seconds "do not reboot before" timestamp,
@@ -272,6 +283,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            auto_update: false,
             auto_reboot: false,
             window: RebootWindow::default(),
             defer_until_file: None,
@@ -329,6 +341,7 @@ impl Config {
             }
             seen.push(key);
             match key {
+                "auto_update" => config.auto_update = parse_bool(key, value)?,
                 "auto_reboot" => config.auto_reboot = parse_bool(key, value)?,
                 "window_start" => config.window.start_minute = parse_hhmm(key, value)?,
                 "window_end" => config.window.end_minute = parse_hhmm(key, value)?,
@@ -369,8 +382,9 @@ impl Config {
         Ok(config)
     }
 
-    /// Missing file = defaults (auto-reboot disabled). Present but
-    /// unreadable or invalid = error; callers must fail closed.
+    /// Missing file = crate defaults (auto-update and auto-reboot
+    /// disabled, fail closed). Present but unreadable or invalid =
+    /// error; callers must fail closed.
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(text) => Self::parse(&text).map_err(|err| format!("{}: {err}", path.display())),

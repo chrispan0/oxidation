@@ -7,6 +7,7 @@
 //! on immutable hosts, with the image-rebuild path spelled out. It does
 //! not reimplement dnf's solver (see docs/decisions.md).
 
+mod auto_update;
 mod deployment;
 mod history;
 mod package_query;
@@ -169,15 +170,19 @@ fn check_pkgs(pkgs: &[String]) -> Result<(), String> {
 
 const USAGE: &str = "\
 oxpkg - RPM-compatible package CLI and bootc deployment manager
-oxpkg <list|search|info|history|query|provides|requires|verify|status|install|remove|upgrade|update|rollback|reboot-window>
+oxpkg <list|search|info|history|query|provides|requires|verify|status|install|remove|upgrade|update|rollback|auto-update|reboot-window>
 
 USAGE:
   oxpkg status                     host and bootc deployment state
   oxpkg update [--dry-run|--apply] [--reboot] [--force]
   oxpkg rollback [--dry-run|--apply] [--reboot] [--force]
+  oxpkg auto-update [--config PATH] [--dry-run|--apply]
+        stage the next deployment if auto_update=true (shipped enabled
+        in /etc/oxidation/update.conf; missing config fails closed,
+        local image origin is a no-op); preview by default
   oxpkg reboot-window [--config PATH] [--dry-run|--apply]
-        staged-reboot window policy; preview by default, auto_reboot
-        defaults false in /etc/oxidation/update.conf
+        staged-reboot window policy; preview by default, shipped
+        auto_reboot=true, missing config fails closed
         deployment changes preview by default; --apply requires root
         exit codes: 0 ok, 1 refused/failed, 2 usage, 3 compensating
         rollback failed or unverified (manual intervention required)
@@ -224,6 +229,7 @@ fn run(args: &[String]) -> (String, u8) {
     match args.first().map(String::as_str) {
         Some("update") => deployment::run(deployment::Action::Update, &args[1..]),
         Some("rollback") => deployment::run(deployment::Action::Rollback, &args[1..]),
+        Some("auto-update") => auto_update::run(&args[1..]),
         Some("reboot-window") => reboot_window::run(&args[1..]),
         Some("status") => {
             let mut status = format!(
