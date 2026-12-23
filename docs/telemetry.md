@@ -18,7 +18,7 @@ There is no timer, image, installer, or first-boot integration.
 2. **No default endpoint.** Opt-in requires `--endpoint`. Homelab and
    enterprise operators point it at their own receiver; there is no
    phone-home destination baked in.
-3. **Allowlist, not blocklist.** The payload has exactly six fields (below).
+3. **Allowlist, not blocklist.** The schema v2 payload has exactly ten fields (below); schema v1 payloads with exactly the six v1 fields are still accepted on ingest.
    Client and server both reject anything else - unknown fields are an
    error, never silently dropped or stored.
 4. **Anonymous, rotating install id.** A random 128-bit id, generated from
@@ -44,22 +44,26 @@ There is no timer, image, installer, or first-boot integration.
    consent policy allows it - that is the operator's explicit act, not a
    default.
 
-## Payload schema (v1)
+## Payload schema (v2; v1 still accepted on ingest)
 
 Exactly these fields, nothing else:
 
 ```json
-{"schema":1,"install_id":"0123456789abcdef0123456789abcdef","os_version":"10.0","arch":"x86_64","update_success":true,"hardware_class":"vm-medium"}
+{"schema":2,"install_id":"0123456789abcdef0123456789abcdef","os_version":"10.0","codename":"azure","arch":"x86_64","update_channel":"beta","update_success":true,"boot_success":true,"failure_reason":"none","hardware_class":"vm-medium"}
 ```
 
 | Field | Values | Why |
 |---|---|---|
-| `schema` | `1` | Versioning |
+| `schema` | `2` (clients emit v2; receiver also accepts exact v1) | Versioning |
 | `install_id` | 32 lowercase hex, rotates ≤30 days | Count installs / dedupe; rotation limits direct id linkage, not a guarantee of unlinkability |
 | `os_version` | e.g. `10.0` | Version adoption, EOL planning |
 | `arch` | `x86_64`, `aarch64`, `arm`, `riscv64`, `ppc64le`, `s390x` | Build/target priorities |
 | `update_success` | `true`, `false`, `"unknown"` | Catch broken updates early |
 | `hardware_class` | `unknown`, `vm-small/medium/large`, `bare-small/medium/large`, `sbc`, `laptop`, `server` | Coarse sizing; exact CPU/RAM would fingerprint a host |
+| `codename` | bounded label, e.g. `azure` (lowercase, <=32 chars) | Release codename adoption |
+| `update_channel` | `beta`, `stable`, `lts`, `rolling` | Channel health |
+| `boot_success` | `true`, `false`, `"unknown"` | Catch boot regressions |
+| `failure_reason` | `none`, `bootloader`, `kernel-panic`, `init-failed`, `disk-full`, `network`, `update-rollback`, `secure-boot`, `installer`, `driver`, `unknown` | Coarse diagnosis; enum only, never free text/logs |
 
 Never sent: hostname, IP address, username, machine-id, MAC/serial,
 installed packages, file paths, command history, timestamps (the server
@@ -151,7 +155,7 @@ It is a reference/example, not a hardened public service.
   `202` accepted, `400` invalid (including any non-allowlisted field),
   `413` over 1024 bytes, `429` rate-limited, `500` if the store file could
   not be written (never reported as accepted/deleted).
-- `POST /v1/delete` - `{"schema":1,"action":"delete","install_id":"…"}`;
+- `POST /v1/delete` - `{"schema":2,"action":"delete","install_id":"…"}` (schema 1 also accepted);
   possession of the anonymous id is the credential. Returns count deleted.
 - `GET /healthz` - `200`.
 - **No IP logging or storage.** The receiver never reads, logs, or stores
@@ -209,7 +213,13 @@ receipt day only, 90-day retention) and adds exactly four fields:
 | `boot_success` | `true`, `false`, `"unknown"` | Catch boot regressions |
 | `failure_reason` | `none`, `bootloader`, `kernel-panic`, `init-failed`, `disk-full`, `network`, `update-rollback`, `secure-boot`, `installer`, `driver`, `unknown` | Coarse crash/boot diagnosis; enum only, never free text, logs, or stack traces |
 
-The private dashboard (Tailscale-only, never public) aggregates
+Implemented in the client and receiver: clients emit v2 (defaults
+`codename=azure`, `update_channel=beta`, `boot_success="unknown"`,
+`failure_reason=none`; override with `--codename`, `--update-channel`,
+`--boot-success`, `--failure-reason` on `preview`/`send`), and the
+receiver accepts exact v1 or exact v2 payloads and rejects everything
+else. The private dashboard (`deploy/telemetry-dashboard/dashboard.py`,
+Tailscale-only, never public) aggregates
 installs by day, version, codename, architecture, channel, and
 hardware class, plus boot/update success rates and failure-reason
 counts. It never displays install ids or IP addresses and keeps no

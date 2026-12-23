@@ -113,7 +113,7 @@ fn server_rejects_non_allowlisted_fields() {
     assert!(Payload::from_json(&base.replace("\"x86_64\"", "42")).is_err());
     assert!(Payload::from_json(&base.replace("\"vm-medium\"", "{\"x\":1}")).is_err());
     assert!(Payload::from_json(&"x".repeat(MAX_PAYLOAD_BYTES + 1)).is_err());
-    assert!(Payload::from_json(&base.replace("\"schema\":1", "\"schema\":2")).is_err());
+    assert!(Payload::from_json(&base.replace("\"schema\":2", "\"schema\":3")).is_err());
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn store_retention_and_delete() {
     let mut store = Store::new(90);
     store.ingest(payload(), 123);
     let lines = store.to_lines();
-    assert!(lines.starts_with("123 {\"schema\":1,"));
+    assert!(lines.starts_with("123 {\"schema\":2,"));
     assert_eq!(
         Store::from_lines(&lines, 90).unwrap().records,
         store.records
@@ -699,4 +699,83 @@ fn pending_delete_roundtrip_grants_no_send_permission() {
     );
     clear_pending_delete(&state_path).unwrap();
     assert!(PendingDelete::load(&state_path).unwrap().is_none());
+}
+
+#[test]
+fn schema_v2_roundtrip_and_defaults() {
+    let p = payload()
+        .with_v2("azure", "beta", BootSuccess::No, "kernel-panic")
+        .unwrap();
+    let json = p.to_json();
+    assert!(json.contains(r#""schema":2"#), "{json}");
+    assert!(json.contains(r#""codename":"azure""#));
+    assert!(json.contains(r#""update_channel":"beta""#));
+    assert!(json.contains(r#""boot_success":false"#));
+    assert!(json.contains(r#""failure_reason":"kernel-panic""#));
+    assert_eq!(Payload::from_json(&json).unwrap(), p);
+    // Defaults from the v1-shaped constructor.
+    let d = payload();
+    assert_eq!(d.codename, "azure");
+    assert_eq!(d.update_channel, "beta");
+    assert_eq!(d.boot_success, BootSuccess::Unknown);
+    assert_eq!(d.failure_reason, "none");
+}
+
+#[test]
+fn schema_v1_still_accepted_exactly() {
+    let v1 = r#"{"schema":1,"install_id":"0123456789abcdef0123456789abcdef","os_version":"10.0","arch":"aarch64","update_success":"unknown","hardware_class":"sbc"}"#;
+    let p = Payload::from_json(v1).unwrap();
+    assert_eq!(p.arch, "aarch64");
+    assert_eq!(p.codename, "azure");
+    // v1 with a v2 field mixed in is rejected, not ignored.
+    let mixed = format!("{},\"boot_success\":true}}", v1.trim_end_matches('}'));
+    assert!(Payload::from_json(&mixed).is_err());
+    // Store lines written by a v1 receiver still load.
+    let store = Store::from_lines(&format!("20000 {v1}\n"), 90).unwrap();
+    assert_eq!(store.records.len(), 1);
+}
+
+#[test]
+fn schema_v2_rejects_free_text_and_bad_enums() {
+    let base = payload()
+        .with_v2("azure", "stable", BootSuccess::Yes, "none")
+        .unwrap()
+        .to_json();
+    for poisoned in [
+        base.replace(
+            r#""failure_reason":"none""#,
+            r#""failure_reason":"it broke at 3am""#,
+        ),
+        base.replace(
+            r#""update_channel":"stable""#,
+            r#""update_channel":"nightly""#,
+        ),
+        base.replace(r#""codename":"azure""#, r#""codename":"Azure; rm -rf""#),
+        base.replace(r#""codename":"azure""#, r#""codename":"""#),
+        base.replace(r#""boot_success":true"#, r#""boot_success":"yes""#),
+        // Missing a v2 field.
+        base.replace(r#","failure_reason":"none""#, ""),
+        // Extra identifier fields stay rejected in v2.
+        format!("{},\"ip\":\"203.0.113.7\"}}", base.trim_end_matches('}')),
+        format!("{},\"hostname\":\"secret\"}}", base.trim_end_matches('}')),
+    ] {
+        assert!(
+            Payload::from_json(&poisoned).is_err(),
+            "must reject {poisoned}"
+        );
+    }
+    assert!(payload()
+        .with_v2("azure", "beta", BootSuccess::No, "free text")
+        .is_err());
+}
+
+#[test]
+fn delete_accepts_v1_and_v2() {
+    let id = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        parse_delete_json(&delete_payload_json(id).unwrap()).unwrap(),
+        id
+    );
+    let v1 = format!(r#"{{"schema":1,"action":"delete","install_id":"{id}"}}"#);
+    assert_eq!(parse_delete_json(&v1).unwrap(), id);
 }

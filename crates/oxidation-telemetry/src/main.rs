@@ -21,7 +21,11 @@ Telemetry is disabled by default. There is no default endpoint and no timer.
   send [--apply]                  dry-run by default; --apply actually sends (enabled only)
   delete [--apply]                dry-run by default; --apply sends deletion, then rotates id
 Options: --config PATH --state PATH --os-version V --arch A
-         --update-success true|false|unknown --hardware-class CLASS";
+         --update-success true|false|unknown --hardware-class CLASS
+         --codename NAME --update-channel beta|stable|lts|rolling
+         --boot-success true|false|unknown
+         --failure-reason none|bootloader|kernel-panic|init-failed|disk-full|
+           network|update-rollback|secure-boot|installer|driver|unknown";
 
 struct Args {
     command: String,
@@ -36,6 +40,10 @@ struct Args {
     arch: Option<String>,
     update_success: UpdateSuccess,
     hardware_class: String,
+    codename: String,
+    update_channel: String,
+    boot_success: UpdateSuccess,
+    failure_reason: String,
 }
 
 fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -62,6 +70,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         arch: None,
         update_success: UpdateSuccess::Unknown,
         hardware_class: "unknown".into(),
+        codename: oxidation_telemetry::DEFAULT_CODENAME.into(),
+        update_channel: oxidation_telemetry::DEFAULT_UPDATE_CHANNEL.into(),
+        boot_success: UpdateSuccess::Unknown,
+        failure_reason: "none".into(),
     };
     while let Some(arg) = it.next() {
         let mut value = |flag: &str| {
@@ -79,6 +91,14 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--update-success" => {
                 args.update_success =
                     UpdateSuccess::parse(&value("--update-success")?).map_err(|e| e.to_string())?
+            }
+            "--codename" => args.codename = value("--codename")?,
+            "--update-channel" => args.update_channel = value("--update-channel")?,
+            "--failure-reason" => args.failure_reason = value("--failure-reason")?,
+            "--boot-success" => {
+                args.boot_success =
+                    UpdateSuccess::parse_field(&value("--boot-success")?, "boot_success")
+                        .map_err(|e| e.to_string())?
             }
             "--apply" => {
                 args.apply = true;
@@ -157,6 +177,14 @@ fn build_payload(args: &Args, install_id: &str) -> Result<Payload, String> {
         args.update_success,
         &args.hardware_class,
     )
+    .and_then(|p| {
+        p.with_v2(
+            &args.codename,
+            &args.update_channel,
+            args.boot_success,
+            &args.failure_reason,
+        )
+    })
     .map_err(|e| e.to_string())
 }
 
@@ -538,7 +566,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             status_json(&Config::default(), &args, false),
-            r#"{"enabled":false,"endpoint_configured":false,"pending_delete":false,"config_path":"cfg\"\\\n\r\t\u001f","state_path":"état","schema":1}"#
+            r#"{"enabled":false,"endpoint_configured":false,"pending_delete":false,"config_path":"cfg\"\\\n\r\t\u001f","state_path":"état","schema":2}"#
         );
     }
 }

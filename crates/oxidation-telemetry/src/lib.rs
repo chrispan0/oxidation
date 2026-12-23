@@ -3,8 +3,11 @@
 //! Design invariants (see `docs/telemetry.md`):
 //! - No config file, or `enabled=false`, means nothing is collected or sent.
 //!   There is no default endpoint and no timer/image integration.
-//! - The payload schema is a strict allowlist: schema, anonymous rotating
-//!   install id, OS version, arch, update success, coarse hardware class.
+//! - The payload schema is a strict allowlist (schema v2): schema, anonymous
+//!   rotating install id, OS version, codename, arch, update channel, update
+//!   success, boot success, coarse failure-reason enum, coarse hardware
+//!   class. Schema v1 payloads are still accepted on ingest (exact v1 field
+//!   set) so older opt-in clients keep working; clients now emit v2.
 //!   No hostname, IP address, username, machine-id, serial, or timestamp.
 //! - Preview and dry-run never touch the network and never create state.
 //! - The server side validates the same allowlist, rate-limits per install
@@ -24,7 +27,11 @@ pub mod tls;
 #[cfg(test)]
 mod tests;
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
+/// Previous schema, still accepted by the receiver (exact v1 field set).
+pub const SCHEMA_V1: u32 = 1;
+pub const DEFAULT_CODENAME: &str = "azure";
+pub const DEFAULT_UPDATE_CHANNEL: &str = "beta";
 pub const MAX_PAYLOAD_BYTES: usize = 1024;
 pub const DEFAULT_ROTATION_DAYS: u64 = 30;
 pub const DEFAULT_RETENTION_DAYS: u64 = 90;
@@ -33,13 +40,40 @@ pub const DEFAULT_STATE_PATH: &str = "/var/lib/oxidation/telemetry.state";
 /// Placeholder shown by `preview` before opt-in, so preview creates no state.
 pub const PREVIEW_INSTALL_ID: &str = "00000000000000000000000000000000";
 
-pub const ALLOWED_FIELDS: [&str; 6] = [
+pub const ALLOWED_FIELDS: [&str; 10] = [
+    "schema",
+    "install_id",
+    "os_version",
+    "codename",
+    "arch",
+    "update_channel",
+    "update_success",
+    "boot_success",
+    "failure_reason",
+    "hardware_class",
+];
+pub const ALLOWED_FIELDS_V1: [&str; 6] = [
     "schema",
     "install_id",
     "os_version",
     "arch",
     "update_success",
     "hardware_class",
+];
+pub const ALLOWED_UPDATE_CHANNEL: [&str; 4] = ["beta", "stable", "lts", "rolling"];
+/// Coarse enum only: never free text, logs, or stack traces.
+pub const ALLOWED_FAILURE_REASON: [&str; 11] = [
+    "none",
+    "bootloader",
+    "kernel-panic",
+    "init-failed",
+    "disk-full",
+    "network",
+    "update-rollback",
+    "secure-boot",
+    "installer",
+    "driver",
+    "unknown",
 ];
 pub const ALLOWED_ARCH: [&str; 6] = ["x86_64", "aarch64", "arm", "riscv64", "ppc64le", "s390x"];
 pub const ALLOWED_HARDWARE_CLASS: [&str; 10] = [
@@ -538,11 +572,14 @@ impl UpdateSuccess {
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
+        Self::parse_field(s, "update_success")
+    }
+    pub fn parse_field(s: &str, field: &str) -> Result<Self> {
         match s {
             "true" | "yes" => Ok(Self::Yes),
             "false" | "no" => Ok(Self::No),
             "unknown" => Ok(Self::Unknown),
-            _ => invalid("update_success must be true, false, or unknown"),
+            _ => invalid(format!("{field} must be true, false, or unknown")),
         }
     }
 }
@@ -567,16 +604,36 @@ pub fn classify_hardware(is_vm: Option<bool>, cpus: u32, mem_gib: u32) -> &'stat
     }
 }
 
+/// Boot outcome uses the same tri-state as update outcome.
+pub type BootSuccess = UpdateSuccess;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Payload {
     pub install_id: String,
     pub os_version: String,
+    pub codename: String,
     pub arch: String,
+    pub update_channel: String,
     pub update_success: UpdateSuccess,
+    pub boot_success: BootSuccess,
+    pub failure_reason: String,
     pub hardware_class: String,
 }
 
+/// Codename is a bounded release label, not free text: lowercase ASCII
+/// letter, then lowercase letters/digits/hyphens, at most 32 chars.
+pub fn valid_codename(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.ends_with('-')
+}
+
 impl Payload {
+    /// v1-shaped constructor kept for existing callers; v2 fields take
+    /// conservative defaults (azure/beta/unknown/none).
     pub fn new(
         install_id: &str,
         os_version: &str,
@@ -584,15 +641,60 @@ impl Payload {
         update_success: UpdateSuccess,
         hardware_class: &str,
     ) -> Result<Self> {
+        Self::new_v2(
+            install_id,
+            os_version,
+            DEFAULT_CODENAME,
+            arch,
+            DEFAULT_UPDATE_CHANNEL,
+            update_success,
+            BootSuccess::Unknown,
+            "none",
+            hardware_class,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_v2(
+        install_id: &str,
+        os_version: &str,
+        codename: &str,
+        arch: &str,
+        update_channel: &str,
+        update_success: UpdateSuccess,
+        boot_success: BootSuccess,
+        failure_reason: &str,
+        hardware_class: &str,
+    ) -> Result<Self> {
         let p = Self {
             install_id: install_id.to_owned(),
             os_version: os_version.to_owned(),
+            codename: codename.to_owned(),
             arch: arch.to_owned(),
+            update_channel: update_channel.to_owned(),
             update_success,
+            boot_success,
+            failure_reason: failure_reason.to_owned(),
             hardware_class: hardware_class.to_owned(),
         };
         p.validate()?;
         Ok(p)
+    }
+
+    /// Override the v2 fields on a payload built with `new`.
+    pub fn with_v2(
+        mut self,
+        codename: &str,
+        update_channel: &str,
+        boot_success: BootSuccess,
+        failure_reason: &str,
+    ) -> Result<Self> {
+        self.codename = codename.to_owned();
+        self.update_channel = update_channel.to_owned();
+        self.boot_success = boot_success;
+        self.failure_reason = failure_reason.to_owned();
+        self.validate()?;
+        Ok(self)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -602,8 +704,17 @@ impl Payload {
         if !valid_os_version(&self.os_version) {
             return invalid("os_version has an unexpected shape");
         }
+        if !valid_codename(&self.codename) {
+            return invalid("codename has an unexpected shape");
+        }
         if !ALLOWED_ARCH.contains(&self.arch.as_str()) {
             return invalid("arch is not in the allowlist");
+        }
+        if !ALLOWED_UPDATE_CHANNEL.contains(&self.update_channel.as_str()) {
+            return invalid("update_channel is not in the allowlist");
+        }
+        if !ALLOWED_FAILURE_REASON.contains(&self.failure_reason.as_str()) {
+            return invalid("failure_reason is not in the allowlist");
         }
         if !ALLOWED_HARDWARE_CLASS.contains(&self.hardware_class.as_str()) {
             return invalid("hardware_class is not in the allowlist");
@@ -611,40 +722,54 @@ impl Payload {
         Ok(())
     }
 
-    /// Exact bytes that would be sent. All values are allowlist-validated,
-    /// so no JSON escaping cases can occur.
+    /// Exact bytes that would be sent (schema v2). All values are
+    /// allowlist-validated, so no JSON escaping cases can occur.
     pub fn to_json(&self) -> String {
-        let update = match self.update_success {
+        let tri = |v: UpdateSuccess| match v {
             UpdateSuccess::Unknown => "\"unknown\"".to_owned(),
             other => other.as_str().to_owned(),
         };
         format!(
             "{{\"schema\":{SCHEMA},\"install_id\":\"{}\",\"os_version\":\"{}\",\
-             \"arch\":\"{}\",\"update_success\":{update},\"hardware_class\":\"{}\"}}",
-            self.install_id, self.os_version, self.arch, self.hardware_class
+             \"codename\":\"{}\",\"arch\":\"{}\",\"update_channel\":\"{}\",\
+             \"update_success\":{},\"boot_success\":{},\"failure_reason\":\"{}\",\
+             \"hardware_class\":\"{}\"}}",
+            self.install_id,
+            self.os_version,
+            self.codename,
+            self.arch,
+            self.update_channel,
+            tri(self.update_success),
+            tri(self.boot_success),
+            self.failure_reason,
+            self.hardware_class
         )
     }
 
-    /// Strict server-side parse: exact allowlist keys, no duplicates,
-    /// no unknown fields (hostname/ip/user/... are rejected, not ignored).
+    /// Strict server-side parse. Schema v1 requires exactly the v1 field
+    /// set; schema v2 exactly the v2 set. No duplicates, no unknown fields
+    /// (hostname/ip/user/free-text are rejected, not ignored), no mixing.
     pub fn from_json(text: &str) -> Result<Self> {
         if text.len() > MAX_PAYLOAD_BYTES {
             return invalid("payload too large");
         }
         let fields = parse_flat_json_object(text)?;
+        let schema = match fields.get("schema") {
+            Some(JsonValue::Number(n)) => *n,
+            _ => return invalid("missing or invalid schema"),
+        };
+        let allowed: &[&str] = match schema {
+            n if n == i64::from(SCHEMA_V1) => &ALLOWED_FIELDS_V1,
+            n if n == i64::from(SCHEMA) => &ALLOWED_FIELDS,
+            _ => return invalid("unsupported schema"),
+        };
         for key in fields.keys() {
-            if !ALLOWED_FIELDS.contains(&key.as_str()) {
+            if !allowed.contains(&key.as_str()) {
                 return invalid(format!("field {key:?} is not in the allowlist"));
             }
         }
-        if fields.len() != ALLOWED_FIELDS.len() {
+        if fields.len() != allowed.len() {
             return invalid("payload must contain exactly the allowlisted fields");
-        }
-        let schema = fields
-            .get("schema")
-            .ok_or_else(|| Error::Invalid("missing schema".into()))?;
-        if schema != &JsonValue::Number(SCHEMA as i64) {
-            return invalid("unsupported schema");
         }
         let get_str = |k: &str| -> Result<String> {
             match fields.get(k) {
@@ -652,17 +777,32 @@ impl Payload {
                 _ => invalid(format!("{k} must be a string")),
             }
         };
-        let update_success = match fields.get("update_success") {
-            Some(JsonValue::Bool(true)) => UpdateSuccess::Yes,
-            Some(JsonValue::Bool(false)) => UpdateSuccess::No,
-            Some(JsonValue::Str(s)) if s == "unknown" => UpdateSuccess::Unknown,
-            _ => return invalid("update_success must be true, false, or \"unknown\""),
+        let get_tri = |k: &str| -> Result<UpdateSuccess> {
+            match fields.get(k) {
+                Some(JsonValue::Bool(true)) => Ok(UpdateSuccess::Yes),
+                Some(JsonValue::Bool(false)) => Ok(UpdateSuccess::No),
+                Some(JsonValue::Str(s)) if s == "unknown" => Ok(UpdateSuccess::Unknown),
+                _ => invalid(format!("{k} must be true, false, or \"unknown\"")),
+            }
         };
-        Self::new(
+        if schema == i64::from(SCHEMA_V1) {
+            return Self::new(
+                &get_str("install_id")?,
+                &get_str("os_version")?,
+                &get_str("arch")?,
+                get_tri("update_success")?,
+                &get_str("hardware_class")?,
+            );
+        }
+        Self::new_v2(
             &get_str("install_id")?,
             &get_str("os_version")?,
+            &get_str("codename")?,
             &get_str("arch")?,
-            update_success,
+            &get_str("update_channel")?,
+            get_tri("update_success")?,
+            get_tri("boot_success")?,
+            &get_str("failure_reason")?,
             &get_str("hardware_class")?,
         )
     }
@@ -685,7 +825,11 @@ pub fn parse_delete_json(text: &str) -> Result<String> {
     }
     let fields = parse_flat_json_object(text)?;
     if fields.len() != 3
-        || fields.get("schema") != Some(&JsonValue::Number(SCHEMA as i64))
+        || !matches!(
+            fields.get("schema"),
+            Some(JsonValue::Number(n))
+                if *n == i64::from(SCHEMA_V1) || *n == i64::from(SCHEMA)
+        )
         || fields.get("action") != Some(&JsonValue::Str("delete".into()))
     {
         return invalid("not a valid delete request");
