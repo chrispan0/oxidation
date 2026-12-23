@@ -11,9 +11,10 @@ to work them in, with the commands and evidence to record, is in
 [beta-runbook.md](beta-runbook.md); what is and is not pinned for
 reproducible builds is in [reproducibility.md](reproducibility.md).
 
-Last reviewed 2026-12-22 at `baed40f`, against the rootless proof runs
-and the CI ISO proof of the same day. Per-gate evidence and run links are
-in [release-gates.md](release-gates.md).
+Last reviewed 2026-12-23 UTC against the configuration and proof
+checkpoint in [release-gates.md](release-gates.md), which also carries
+per-gate evidence and run links. Exact release-commit proofs remain
+open; historical passes below do not close them.
 
 ## Where things stand
 
@@ -28,6 +29,9 @@ in [release-gates.md](release-gates.md).
   2026-12-22 ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866), commit `c217443`). The
   BIB qcow2 built and booted in CI on 2026-12-23 UTC ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833), commit
   `4250336`).
+- An unsigned local KVM lab proved upgrade and rollback on older
+  commits ([scope](release-gates.md#local-upgrade-and-rollback-proof)).
+  The signed public-registry release path is still unproven.
 - The virt-manager VM is a separate plain-ext4 rootfs with SSH and
   Cockpit verified. It is **not bootc/OSTree**, SELinux runs permissive
   there, and it proves nothing about atomic update or rollback.
@@ -50,7 +54,10 @@ in [release-gates.md](release-gates.md).
 - [x] ISO image built the same way and boot-tested (CI, 2026-12-22,
       commit `c217443`). The release commit needs its own run.
 - [ ] Upgrade to a new image and rollback to the previous deployment,
-      demonstrated on the booted host.
+      demonstrated on the booted host from the signed release image. An
+      unsigned local KVM lab passed on older commits
+      ([scope](release-gates.md#local-upgrade-and-rollback-proof)); it
+      does not close this box.
 - [ ] SELinux enforcing on the booted image with no new AVC denials
       versus the base.
 
@@ -65,7 +72,9 @@ Why the other boxes stay open:
 
 - `bootc status` needs root and the rootless proof user has a locked
   password, so the rootless proofs read the deployment from `rpm-ostree status` instead.
-- Upgrade and rollback have not been run on any booted host.
+- Upgrade and rollback have run only in the unsigned local KVM lab on
+  older commits, not from a signed public-registry release image or on
+  the release commit.
 - SELinux was Enforcing on the proof boots, but no AVC comparison
   against the base is recorded.
 
@@ -109,15 +118,16 @@ for this phase. See [installer.md](installer.md) and
 - [ ] Release channels (rolling dev, monthly stable, yearly LTS) start
       only when there is a release worth cutting.
 
-Current blockers: nothing is published yet. The Docker Hub
-configuration (namespace `cpan0`) is maintainer-reported and unproven,
-and environment reviewers are unverified
-([publish-readiness.md](publish-readiness.md)). A publish dry run passed on
-2026-12-22 on `e0370f7` ([run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347)). Push,
-signing, and attestation have never run. The `gh` CLI is not
-installed on the maintainer laptop, so dispatch has to happen another
-way (GitHub web UI or a machine with `gh`). See
-[supply-chain.md](supply-chain.md).
+Current blockers: nothing is published yet. Read-only API checks on
+2026-12-23 UTC verified the `ghcr-release` required reviewer
+(`chrispan0`, `prevent_self_review=false`), its selected deployment
+branch `main` and tag `v*`, and the Docker Hub setting names plus
+namespace `cpan0` by name only; registry authentication and token
+permissions remain unproven ([publish-readiness.md](publish-readiness.md)).
+A publish dry run passed on 2026-12-22 on `e0370f7`
+([run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347)), but a final dry run on the exact
+release commit is still required. Push, signing, and attestation have
+never run. See [supply-chain.md](supply-chain.md).
 
 ### 4. Secure Boot / UKI
 
@@ -166,6 +176,9 @@ at all, even where that leaves parity incomplete for longer
       issues), routes security reports to [SECURITY.md](../SECURITY.md),
       and promises no general-support response time.
 - [x] This checklist exists and names the current blockers.
+- [x] [Publish readiness](publish-readiness.md) is the separate
+      first-publish checklist; ticking a box here does not authorize
+      or record a publish.
 - [ ] Install, upgrade, rollback, and recovery documented from a real
       beta image, not from dry-runs. The
       [operator guide](operator-guide.md) covers all four, but only
@@ -188,12 +201,14 @@ at all, even where that leaves parity incomplete for longer
 2. **GHCR + Docker Hub publish**: workflow exists, nothing
    published. A publish dry run passed on 2026-12-22 on `e0370f7`, but a
    final dry run on the exact release commit with the
-   evidence checklist recorded is still required, and the
-   `ghcr-release` environment configuration is not verified.
+   evidence checklist recorded is still required. The `ghcr-release`
+   reviewer and deployment restrictions and the Docker Hub setting
+   names were verified on 2026-12-23 UTC; registry authentication and
+   push, signing, and attestation remain unproven.
 3. **Secure Boot**: a production public certificate exists, but nothing is
    signed with it, a backup restore test is not recorded, and enrollment
    through MokManager is untested ([secure-boot.md](secure-boot.md)).
-4. **Telemetry endpoint**: no project endpoint exists by design. The
+4. **Telemetry**: no default endpoint is baked in by design. The
    schema and retention are documented in [telemetry.md](telemetry.md).
    Telemetry stays disabled by default and opt-in only, with no default
    endpoint.
