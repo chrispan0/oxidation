@@ -55,10 +55,10 @@ expect() { # expect <label> <want-rc> <want-publish|-> <want-tags|->
     if [ "$want_rc" -eq 0 ] && ! diff -q "$ghout" <(printf '%s\n' "$out") >/dev/null; then
         echo "FAIL $label: GITHUB_OUTPUT differs from stdout"; fail=$((fail + 1)); return
     fi
-    if [ "$want_pub" != "-" ] && ! grep -qx "publish=$want_pub" <<<"$out"; then
+    if [ "$want_pub" != "-" ] && ! grep -Fqx "publish=$want_pub" <<<"$out"; then
         echo "FAIL $label: want publish=$want_pub, got: $out"; fail=$((fail + 1)); return
     fi
-    if [ "$want_tags" != "-" ] && ! grep -qx "tags=$want_tags" <<<"$out"; then
+    if [ "$want_tags" != "-" ] && ! grep -Fqx "tags=$want_tags" <<<"$out"; then
         echo "FAIL $label: want tags='$want_tags', got: $out"; fail=$((fail + 1)); return
     fi
     pass=$((pass + 1))

@@ -31,15 +31,26 @@ inventory() {
   # pruned too: OSTree object files duplicate the deployed setuid set
   # under hash paths that change every build.
   prefix="${root%/}"
-  { find "$root" \
+  local tmp rc
+  tmp=$(mktemp)
+  if find "$root" \
       \( -path "$prefix/proc" -o -path "$prefix/sys" -o -path "$prefix/dev" \
          -o -path "$prefix/run" -o -path "$prefix/sysroot" \) -prune -o \
       -type f \( -perm -4000 -o -perm -2000 \) \
-      -printf '%m %u %g %p\n' 2>/dev/null || true; } | sort -k4
+      -printf '%m %u %g %p\n' > "$tmp"; then rc=0; else rc=$?; fi
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: setuid inventory traversal failed (find exit $rc); refusing an incomplete inventory" >&2
+    rm -f "$tmp"; return "$rc"
+  fi
+  sort -k4 "$tmp"; rm -f "$tmp"
 }
 
 if [ -n "$write_baseline" ]; then
-  inventory > "$write_baseline"
+  inv_tmp=$(mktemp "$(dirname "$write_baseline")/.setuid-baseline.XXXXXX")
+  trap 'rm -f "$inv_tmp"' EXIT
+  inventory > "$inv_tmp"
+  mv -fT -- "$inv_tmp" "$write_baseline"
+  trap - EXIT
   echo "wrote $(wc -l < "$write_baseline") entries to $write_baseline"
   exit 0
 fi

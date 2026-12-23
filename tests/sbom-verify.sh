@@ -80,6 +80,10 @@ mk norel    'del d["relationships"]'
 expect "relationships optional"   0 'SBOM verify OK' "$tmp/norel.json"
 
 # Warnings: pass by default, fail with --strict.
+mk listname 'd["packages"][0]["name"]=["bash"]'
+expect "list name refused"        1 'has no name' "$tmp/listname.json"
+mk barepurl 'd["packages"][0]["externalRefs"]=[{"referenceType":"purl"}]; d["packages"][0].pop("checksums",None)'
+expect "purl without locator warns" 1 'neither checksum nor purl' --strict "$tmp/barepurl.json"
 mk warn     'del d["packages"][0]["versionInfo"]; d["packages"][1].pop("checksums")'
 expect "warn only (versionInfo)"  0 'WARN: 1 package.*versionInfo' "$tmp/warn.json"
 expect "warn only (identity)"     0 'WARN: 1 package.*neither' "$tmp/warn.json"

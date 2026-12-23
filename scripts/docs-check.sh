@@ -58,18 +58,33 @@ def slug(heading):
     return re.sub(r"\s", "-", h)
 
 
+def fence_marker(line):
+    s = line.lstrip()
+    for ch in ("`", "~"):
+        n = len(s) - len(s.lstrip(ch))
+        if n >= 3:
+            return ch, n
+    return None
+
+
 def headings(path, cache={}):
     if path not in cache:
-        found, fence = set(), False
+        found, fence, counts = set(), None, {}
         try:
             lines = open(path, encoding="utf-8").read().splitlines()
         except OSError:
             lines = []
         for line in lines:
-            if line.lstrip().startswith("```"):
-                fence = not fence
+            marker = fence_marker(line)
+            if marker and fence is None:
+                fence = marker
+            elif marker and fence and marker[0] == fence[0] and marker[1] >= fence[1]:
+                fence = None
             elif not fence and line.startswith("#"):
-                found.add(slug(line.lstrip("#")))
+                base = slug(line.lstrip("#"))
+                n = counts.get(base, 0)
+                counts[base] = n + 1
+                found.add(base if n == 0 else f"{base}-{n}")
         cache[path] = found
     return cache[path]
 
@@ -81,10 +96,14 @@ for rel in files:
     except (OSError, UnicodeDecodeError) as exc:
         problems.append(f"{rel}: unreadable: {exc}")
         continue
-    fence = False
+    fence = None
     for n, line in enumerate(text.splitlines(), 1):
-        if line.lstrip().startswith("```"):
-            fence = not fence
+        marker = fence_marker(line)
+        if marker and fence is None:
+            fence = marker
+            continue
+        if marker and fence and marker[0] == fence[0] and marker[1] >= fence[1]:
+            fence = None
             continue
         if fence:
             continue
@@ -92,15 +111,20 @@ for rel in files:
             if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("//"):
                 continue
             file_part, _, frag = target.partition("#")
-            dest = path if not file_part else os.path.normpath(
-                os.path.join(os.path.dirname(path), unquote(file_part)))
+            if not file_part:
+                dest = path
+            elif file_part.startswith("/"):
+                dest = os.path.normpath(os.path.join(root, unquote(file_part).lstrip("/")))
+            else:
+                dest = os.path.normpath(
+                    os.path.join(os.path.dirname(path), unquote(file_part)))
             if not os.path.realpath(dest).startswith(root + os.sep) and \
                     os.path.realpath(dest) != root:
                 problems.append(f"{rel}:{n}: link escapes the checkout: {target}")
                 continue
             if not os.path.exists(dest):
                 problems.append(f"{rel}:{n}: broken link: {target}")
-            elif frag and dest.endswith(".md") and slug(unquote(frag)) not in headings(dest):
+            elif frag and dest.endswith(".md") and unquote(frag).lower() not in headings(dest) and slug(unquote(frag)) not in headings(dest):
                 problems.append(f"{rel}:{n}: no heading for #{frag} in {os.path.relpath(dest, root)}")
         for ref in SCRIPT.findall(line):
             if ref not in EXTERNAL and not os.path.isfile(os.path.join(root, ref)):

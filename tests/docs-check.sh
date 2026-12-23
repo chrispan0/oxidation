@@ -95,6 +95,21 @@ expect "nested relative links"     1 'docs/sub/a.md:1: broken link: ../nope.md' 
 expect "not a directory"           2 'not a directory' "$script" "$tmp/does-not-exist"
 expect "too many args"             2 'usage:' "$script" a b
 
+tree duphead '# Top
+## Setup
+## Setup
+[second](#setup-1) [root](/docs/other.md)'
+expect "duplicate heading anchor + root link" 0 '0 problem' "$script" "$tmp/duphead"
+tree tildefence 'Example:
+~~~sh
+scripts/ghost.sh
+~~~
+````sh
+```
+scripts/ghost.sh
+````'
+expect "tilde and long fences skipped" 0 '0 problem' "$script" "$tmp/tildefence"
+
 expect "real checkout is clean"    0 'docs-check: [0-9]+ files, 0 problem' "$script"
 
 echo "docs-check: $pass passed, $fail failed"

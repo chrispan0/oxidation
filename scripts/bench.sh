@@ -15,19 +15,29 @@ CONTAINER_RUNS="${CONTAINER_RUNS:-5}"
 TOOL_RUNS="${TOOL_RUNS:-10}"
 OUTPUT=""
 [ "${1:-}" = "--output" ] && OUTPUT="${2:?--output needs a file}"
-[ -n "$OUTPUT" ] && exec > >(tee "$OUTPUT") 2>&1
+if [ -n "$OUTPUT" ]; then
+  # Open synchronously so a bad path fails now, not in a process sub.
+  : >> "$OUTPUT" || { echo "ERROR: cannot write --output $OUTPUT" >&2; exit 1; }
+  exec > >(tee "$OUTPUT") 2>&1
+  bench_tee_pid=$!
+  trap 'exec >&- 2>&-; wait "$bench_tee_pid" 2>/dev/null || exit 1' EXIT
+fi
 
 now_ms() { date +%s%3N; }
 
 # bench LABEL RUNS CMD...  -> median/mean/min/max in ms, 1 warmup run first.
 bench() {
   local label="$1" runs="$2"; shift 2
-  "$@" >/dev/null 2>&1 || true
-  local times="" _ start end
+  local times="" _ start end fails=0 ok_runs=0
+  "$@" >/dev/null 2>&1 || { printf '%-46s FAILED warmup (exit %d), no samples\n' "$label" "$?"; return; }
   for _ in $(seq 1 "$runs"); do
-    start=$(now_ms); "$@" >/dev/null 2>&1; end=$(now_ms)
-    times="$times $((end - start))"
+    start=$(now_ms); if "$@" >/dev/null 2>&1; then rc=0; else rc=$?; fi; end=$(now_ms)
+    if [ "$rc" -eq 0 ]; then times="$times $((end - start))"; ok_runs=$((ok_runs + 1));
+    else fails=$((fails + 1)); fi
   done
+  if [ "$ok_runs" -eq 0 ]; then printf '%-46s FAILED all %d samples\n' "$label" "$runs"; return; fi
+  [ "$fails" -eq 0 ] || printf '%-46s %d/%d samples FAILED (excluded)\n' "$label" "$fails" "$runs"
+  runs=$ok_runs
   # shellcheck disable=SC2086
   printf '%s' "$times" | awk -v label="$label" -v n="$runs" '
     { for (i=1;i<=NF;i++) { a[i]=$i; s+=$i }
@@ -56,7 +66,7 @@ for b in oxctl oxpkg oxidation-agent oxidation-init oxidation-installer; do
 done
 if [ -x target/release/oxctl ]; then
   if command -v hyperfine >/dev/null; then
-    hyperfine --warmup 3 --runs "$RUNS" './target/release/oxctl status' './target/release/oxctl doctor' 2>&1 | grep -E 'Benchmark|Time \(mean|Range' || true
+    hyperfine --warmup 3 --runs "$RUNS" './target/release/oxctl status' './target/release/oxctl doctor' 2>&1 | grep -E 'Benchmark|Time \(mean|Range' || echo 'hyperfine FAILED (samples not reported)'
   else
     bench "oxctl status (host)" "$RUNS" ./target/release/oxctl status
     bench "oxctl doctor (host)" "$RUNS" ./target/release/oxctl doctor
@@ -72,12 +82,16 @@ if [ -x target/release/oxidation-agent ]; then
   AGENT_PORT="${AGENT_PORT:-19109}"
   OX_AGENT_ADDR="127.0.0.1:$AGENT_PORT" ./target/release/oxidation-agent >/dev/null 2>&1 &
   agent_pid=$!
-  trap 'kill "$agent_pid" 2>/dev/null' EXIT
-  for _ in $(seq 1 50); do curl -sf "http://127.0.0.1:$AGENT_PORT/healthz" >/dev/null 2>&1 && break; sleep 0.1; done
-  echo "healthz body: $(curl -s "http://127.0.0.1:$AGENT_PORT/healthz")"
-  bench "GET /healthz (host agent, curl incl.)" "$RUNS" curl -sf "http://127.0.0.1:$AGENT_PORT/healthz"
-  bench "GET /metrics (host agent, curl incl.)" "$RUNS" curl -sf "http://127.0.0.1:$AGENT_PORT/metrics"
-  kill "$agent_pid" 2>/dev/null; trap - EXIT
+  ready=0
+  for _ in $(seq 1 50); do curl -sf --connect-timeout 1 --max-time 2 "http://127.0.0.1:$AGENT_PORT/healthz" >/dev/null 2>&1 && { ready=1; break; }; sleep 0.1; done
+  if [ "$ready" -eq 1 ]; then
+    echo "healthz body: $(curl -s --connect-timeout 1 --max-time 2 "http://127.0.0.1:$AGENT_PORT/healthz")"
+    bench "GET /healthz (host agent, curl incl.)" "$RUNS" curl -sf --connect-timeout 1 --max-time 5 "http://127.0.0.1:$AGENT_PORT/healthz"
+    bench "GET /metrics (host agent, curl incl.)" "$RUNS" curl -sf --connect-timeout 1 --max-time 5 "http://127.0.0.1:$AGENT_PORT/metrics"
+  else
+    echo "SKIP: agent did not answer /healthz within deadline (port $AGENT_PORT); HTTP benchmarks skipped"
+  fi
+  kill "$agent_pid" 2>/dev/null || true
 else
   echo "SKIP: no target/release/oxidation-agent"
 fi
@@ -93,12 +107,16 @@ if [ "${SKIP_CONTAINER:-0}" != 1 ] && command -v podman >/dev/null && podman ima
 now_ms() { date +%s%3N; }
 bench() {
   label="$1"; runs="$2"; shift 2
-  "$@" >/dev/null 2>&1 || true
-  times=""; i=1
+  if ! "$@" >/dev/null 2>&1; then printf '%-46s FAILED warmup, no samples\n' "$label"; return; fi
+  times=""; i=1; fails=0; ok_runs=0
   while [ "$i" -le "$runs" ]; do
-    s=$(now_ms); "$@" >/dev/null 2>&1; e=$(now_ms)
-    times="$times $((e - s))"; i=$((i + 1))
+    s=$(now_ms); if "$@" >/dev/null 2>&1; then rc=0; else rc=$?; fi; e=$(now_ms)
+    if [ "$rc" -eq 0 ]; then times="$times $((e - s))"; ok_runs=$((ok_runs + 1)); else fails=$((fails + 1)); fi
+    i=$((i + 1))
   done
+  if [ "$ok_runs" -eq 0 ]; then printf '%-46s FAILED all %d samples\n' "$label" "$runs"; return; fi
+  [ "$fails" -eq 0 ] || printf '%-46s %d/%d samples FAILED (excluded)\n' "$label" "$fails" "$runs"
+  runs=$ok_runs
   printf '%s' "$times" | awk -v label="$label" -v n="$runs" '
     { for (i=1;i<=NF;i++) { a[i]=$i; s+=$i }
       for (i=2;i<=NF;i++) { v=a[i]; j=i-1; while (j>=1 && a[j]>v) { a[j+1]=a[j]; j-- } a[j+1]=v }

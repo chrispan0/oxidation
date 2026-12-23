@@ -94,8 +94,30 @@ done
 # Every inputs.* reference must be an if:/env:/continue-on-error
 # line; one inside a run: | script body would be shell interpolation
 # of untrusted dispatch input.
-input_lines=$(grep -nE 'inputs\.' "$workflow" || true)
-bad_input_lines=$(grep -vE '^[0-9]+:[[:space:]]+(if:|continue-on-error:|[A-Z_]+: \$\{\{ inputs\.)' <<<"$input_lines" || true)
+# Track YAML block context: an env-style line inside a run: | body is
+# shell text, not an env mapping, and must not whitelist inputs.*.
+bad_input_lines=$(python3 - "$workflow" <<'PYEOF'
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+stack = []  # (indent, key)
+for n, line in enumerate(lines, 1):
+    if not line.strip() or line.lstrip().startswith('#'):
+        continue
+    indent = len(line) - len(line.lstrip())
+    # Pop blocks at >= indent (list items keep parent keys)
+    while stack and stack[-1][0] >= indent and not line.lstrip().startswith('- '):
+        stack.pop()
+    m = re.match(r'\s*(?:-\s+)?([A-Za-z0-9_-]+):\s*(.*)$', line)
+    in_run = any(k == 'run' for _, k in stack)
+    if 'inputs.' in line:
+        ok = (not in_run) and bool(re.match(
+            r'\s+(if:|continue-on-error:|[A-Z_]+: \$\{\{ inputs\.)', line))
+        if not ok:
+            print(f"{n}:{line}")
+    if m and (m.group(2) in ('|', '>', '|-', '>-', '') or m.group(1) in ('run', 'env')):
+        stack.append((indent, m.group(1)))
+PYEOF
+)
 if [ -n "$bad_input_lines" ]; then
   bad "inputs.* outside if:/env: lines: $bad_input_lines"
 else

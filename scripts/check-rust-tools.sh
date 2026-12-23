@@ -16,10 +16,16 @@ done
 # sudo-rs/su-rs must be setuid-root to do anything; visudo-rs must not need it.
 for b in sudo-rs su-rs; do
   [ "$(stat -c%a "/usr/bin/$b")" = "4755" ] || { echo "BAD MODE $b (want 4755)"; fail=1; }
+  [ "$(stat -c%u "/usr/bin/$b")" = "0" ] || { echo "BAD OWNER $b (want uid 0 for setuid-root)"; fail=1; }
 done
 # /usr/bin/sudo must still be the EL10 original, NOT sudo-rs (SELinux/PAM gate).
-if rpm -qf /usr/bin/sudo >/dev/null 2>&1; then
-  echo "sudo: $(rpm -qf /usr/bin/sudo) (original, as intended)"
+if sudo_pkg=$(rpm -qf /usr/bin/sudo 2>/dev/null); then
+  # Ownership alone does not prove the file: verify digest/metadata.
+  if rpm -V "$sudo_pkg" 2>/dev/null | grep -E "(^| )/usr/bin/sudo$" >/dev/null; then
+    echo "WARNING: /usr/bin/sudo differs from $sudo_pkg (rpm -V) - was it replaced?"; fail=1
+  else
+    echo "sudo: $sudo_pkg (original, rpm -V clean, as intended)"
+  fi
 else
   echo "WARNING: /usr/bin/sudo is not rpm-owned - was it replaced?"; fail=1
 fi

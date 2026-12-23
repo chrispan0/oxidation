@@ -54,7 +54,10 @@ def fail(msg):
 try:
     with open(path, encoding="utf-8") as fh:
         doc = json.load(fh)
-except (OSError, ValueError) as exc:
+except OSError as exc:
+    print(f"FAIL: {path}: unreadable: {exc}", file=sys.stderr)
+    sys.exit(2)
+except ValueError as exc:
     print(f"FAIL: {path}: not valid JSON: {exc}", file=sys.stderr)
     sys.exit(1)
 if not isinstance(doc, dict):
@@ -67,21 +70,31 @@ def has(obj, key):
     return isinstance(v, (str, list)) and len(v) > 0
 
 
+def has_str(obj, key):
+    v = obj.get(key) if isinstance(obj, dict) else None
+    return isinstance(v, str) and len(v) > 0
+
+
+def has_list(obj, key):
+    v = obj.get(key) if isinstance(obj, dict) else None
+    return isinstance(v, list) and len(v) > 0
+
+
 version = doc.get("spdxVersion")
 if not (isinstance(version, str) and version.startswith("SPDX-")):
     fail(f"spdxVersion missing or not SPDX-*: {version!r}")
 for key, label in (("dataLicense", "dataLicense"), ("SPDXID", "document SPDXID"),
                    ("name", "documentName (name)")):
-    if not has(doc, key):
-        fail(f"{label} missing")
+    if not has_str(doc, key):
+        fail(f"{label} missing or not a string")
 info = doc.get("creationInfo")
 if not isinstance(info, dict):
     fail("creationInfo missing")
 else:
-    if not has(info, "created"):
-        fail("creationInfo.created missing")
-    if not has(info, "creators"):
-        fail("creationInfo.creators missing")
+    if not has_str(info, "created"):
+        fail("creationInfo.created missing or not a string")
+    if not has_list(info, "creators"):
+        fail("creationInfo.creators missing or not a list")
 
 ids = {}
 
@@ -110,16 +123,20 @@ else:
             fail(f"packages[{i}] is not an object")
             continue
         label = pkg.get("name") or f"packages[{i}]"
-        if not has(pkg, "name"):
-            fail(f"packages[{i}] has no name")
+        if not has_str(pkg, "name"):
+            fail(f"packages[{i}] has no name (string required)")
         if register("packages", i, pkg) is None:
             fail(f"packages[{i}] ({label}) has no SPDXID")
-        if not has(pkg, "versionInfo"):
+        if "versionInfo" in pkg and not isinstance(pkg["versionInfo"], str):
+            fail(f"packages[{i}] ({label}) versionInfo is not a string")
+        if not has_str(pkg, "versionInfo"):
             no_version.append(str(label))
         refs = pkg.get("externalRefs")
         purl = isinstance(refs, list) and any(
-            isinstance(r, dict) and r.get("referenceType") == "purl" for r in refs)
-        if not (has(pkg, "checksums") or purl):
+            isinstance(r, dict) and r.get("referenceType") == "purl"
+            and isinstance(r.get("referenceLocator"), str)
+            and r["referenceLocator"] for r in refs)
+        if not (has_list(pkg, "checksums") or purl):
             no_ident.append(str(label))
 
 for kind in ("files", "snippets"):

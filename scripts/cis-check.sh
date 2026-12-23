@@ -51,6 +51,19 @@ skip() { printf 'SKIP %s\n' "$1"; skip=$((skip + 1)); }
 # has_line <file> <fixed-string>: match on a non-comment line only, so
 # a commented-out directive never counts as configured.
 has_line() {
+  # Complete directive/value: needle must be the whole active line
+  # (allowing surrounding whitespace / trailing comment), so
+  # "MaxAuthTries 30" does not satisfy "MaxAuthTries 3".
+  [ -f "$1" ] || return 1
+  awk -v needle="$2" '
+    /^[[:space:]]*#/ { next }
+    { line=$0; sub(/[[:space:]]+#.*$/, "", line);
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", line);
+      if (line == needle) found=1 }
+    END { exit !found }' "$1" 2>/dev/null
+}
+# Presence-only variant for known-gap probes (AllowGroups, Banner /).
+has_prefix() {
   [ -f "$1" ] && grep -v '^[[:space:]]*#' "$1" 2>/dev/null | grep -qF "$2"
 }
 # abs_symlink <path>: under --root, an absolute symlink would resolve
@@ -73,7 +86,7 @@ file_has() {
 file_has_warn() {
   if abs_symlink "$prefix$1"; then
     skip "$3 ($1 is an absolute symlink under --root; not host evidence)"
-  elif has_line "$prefix$1" "$2"; then
+  elif has_line "$prefix$1" "$2" || { case "$2" in AllowGroups|"Banner /") has_prefix "$prefix$1" "$2" ;; *) false ;; esac; }; then
     ok "$3"
   else
     note "$3 (missing '$2' in $1)"
@@ -83,7 +96,7 @@ file_has_warn() {
 any_file_has() {
   label=$1; needle=$2; shift 2
   for f in "$@"; do
-    if has_line "$prefix$f" "$needle"; then
+    if has_prefix "$prefix$f" "$needle"; then
       ok "$label"; return
     fi
   done
@@ -118,22 +131,22 @@ file_has_warn "$sshd_dropin" "LogLevel VERBOSE" "5.2 sshd: LogLevel VERBOSE (kno
 file_has_warn "$sshd_dropin" "Banner /" "5.2/1.7 sshd: warning banner (known gap)"
 if [ "$live" -eq 1 ] && command -v sshd >/dev/null 2>&1; then
   sshd_t=$(sshd -T 2>/dev/null || true)
+  # Connection contexts so Match blocks cannot hide a weaker setting.
+  sshd_root=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null || true)
+  sshd_user=$(sshd -T -C user=oxidation,host=localhost,addr=127.0.0.1 2>/dev/null || true)
+  [ -n "$sshd_root" ] || sshd_root=$sshd_t
+  [ -n "$sshd_user" ] || sshd_user=$sshd_t
   if [ -n "$sshd_t" ]; then
-    case "$sshd_t" in
-      *"passwordauthentication no"*) ok "5.2 sshd -T: password auth off (effective)" ;;
-      *) bad "5.2 sshd -T: password auth is not off (effective config differs from drop-in)" ;;
-    esac
-    case "$sshd_t" in
-      *"permitrootlogin no"*) ok "5.2 sshd -T: root login off (effective)" ;;
-      *) bad "5.2 sshd -T: root login is not off (effective config differs from drop-in)" ;;
-    esac
+    if grep -qx "passwordauthentication no" <<<"$sshd_user"; then ok "5.2 sshd -T: password auth off (effective)"; else bad "5.2 sshd -T: password auth is not off (effective config differs from drop-in)"; fi
+    if grep -qx "permitrootlogin no" <<<"$sshd_root"; then ok "5.2 sshd -T: root login off (effective)"; else bad "5.2 sshd -T: root login is not off (effective config differs from drop-in)"; fi
     for kv in "kbdinteractiveauthentication no" "pubkeyauthentication yes" \
               "authenticationmethods publickey" "x11forwarding no" \
               "allowagentforwarding no" "maxauthtries 3"; do
-      case "$sshd_t" in
-        *"$kv"*) ok "5.2 sshd -T: $kv (effective)" ;;
-        *) bad "5.2 sshd -T: expected '$kv' (effective config differs from drop-in)" ;;
-      esac
+      if grep -qx "$kv" <<<"$sshd_user" && grep -qx "$kv" <<<"$sshd_root"; then
+        ok "5.2 sshd -T: $kv (effective)"
+      else
+        bad "5.2 sshd -T: expected '$kv' (effective config differs from drop-in)"
+      fi
     done
   elif [ "$(id -u)" -eq 0 ]; then
     bad "5.2 sshd -T failed as root (invalid config or missing host keys)"
@@ -147,7 +160,12 @@ fi
 # --- 3.4 firewalld ----------------------------------------------------
 zone=/etc/firewalld/zones/public.xml
 if [ -f "$prefix$zone" ]; then
-  services=$(grep -o 'name="[^"]*"' "$prefix$zone" 2>/dev/null | sort -u | tr '\n' ' ')
+  services=$(grep -oE '<service[[:space:]][^>]*name="[^"]*"' "$prefix$zone" 2>/dev/null | grep -o 'name="[^"]*"' | sort -u | tr '\n' ' ')
+  zone_target=$(grep -oE '<zone[^>]*target="[^"]*"' "$prefix$zone" 2>/dev/null | sed -E 's/.*target="([^"]*)".*/\1/' | head -n 1)
+  case "$zone_target" in
+    ""|default|DROP|REJECT) ok "3.4 firewalld public zone target is not ACCEPT (${zone_target:-default})" ;;
+    *) bad "3.4 firewalld public zone target=$zone_target accepts unmatched packets" ;;
+  esac
   case "$services" in
     *'name="ssh"'*) ok "3.4 firewalld public zone allows ssh" ;;
     *) note "3.4 firewalld public zone does not list ssh (found: ${services:-none})" ;;
@@ -223,13 +241,16 @@ if [ -d "$prefix/etc/audit/rules.d" ] && \
 else
   note "4.1 no audit rules in /etc/audit/rules.d (known gap)"
 fi
-if { [ -f "$prefix/etc/systemd/journald.conf" ] && \
-     grep -qF "Storage=persistent" "$prefix/etc/systemd/journald.conf" 2>/dev/null; } || \
-   { [ -d "$prefix/etc/systemd/journald.conf.d" ] && \
-     grep -rqF "Storage=persistent" "$prefix/etc/systemd/journald.conf.d" 2>/dev/null; }; then
+journald_storage=""
+for jf in "$prefix/etc/systemd/journald.conf" "$prefix"/etc/systemd/journald.conf.d/*.conf; do
+  [ -f "$jf" ] || continue
+  v=$(awk -F= '/^[[:space:]]*#/ {next} /^[[:space:]]*Storage[[:space:]]*=/ {gsub(/[[:space:]]/,"",$2); val=$2} END{print val}' "$jf" 2>/dev/null)
+  [ -n "$v" ] && journald_storage=$v
+done
+if [ "$journald_storage" = "persistent" ]; then
   ok "4.2 journald persistent storage"
 else
-  note "4.2 journald Storage=persistent not configured (known gap)"
+  note "4.2 journald Storage=persistent not configured (effective: ${journald_storage:-unset}; known gap)"
 fi
 
 # --- 1.3 integrity, 2.1 time sync, 5.3 PAM (known gaps) ---------------

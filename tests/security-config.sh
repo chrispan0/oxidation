@@ -4,7 +4,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
-need() { # need <file> <fixed-string> <label>
+need() { # need <file> <fixed-string> <label>: active line, complete value
+  if awk -v needle="$2" '
+      /^[[:space:]]*#/ { next }
+      { line=$0; sub(/[[:space:]]+#.*$/, "", line);
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", line);
+        if (line == needle) found=1 }
+      END { exit !found }' "$1" 2>/dev/null; then echo "ok   $3"; else
+    echo "FAIL $3: active '$2' not in $1" >&2; fail=1; fi
+}
+need_substr() {
   if grep -qF "$2" "$1"; then echo "ok   $3"; else
     echo "FAIL $3: '$2' not in $1" >&2; fail=1; fi
 }
@@ -48,10 +57,10 @@ done
 preset=rootfs/usr/lib/systemd/system-preset/90-oxidation.preset
 need "$preset" "enable oxidation-agent.service" "preset: agent enabled"
 need "$preset" "disable oxidation-web.service" "preset: web opt-in only"
-need Containerfile "cloud-init-local" "image: cloud-init-local enabled"
-need Containerfile "ssh_host_" "image: host keys purged at build"
-need Containerfile "/etc/machine-id" "image: machine-id reset at build"
-need scripts/boot-test.sh "hostfwd=tcp:127.0.0.1:" "boot-test: forwards loopback"
+need_substr Containerfile "cloud-init-local" "image: cloud-init-local enabled"
+need_substr Containerfile "ssh_host_" "image: host keys purged at build"
+need_substr Containerfile "/etc/machine-id" "image: machine-id reset at build"
+need_substr scripts/boot-test.sh "hostfwd=tcp:127.0.0.1:" "boot-test: forwards loopback"
 
 # No baked-in host keys or private keys anywhere in the overlay/tree.
 if [ -n "$(find rootfs -name 'ssh_host_*' -print -quit)" ]; then

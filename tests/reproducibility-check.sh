@@ -88,6 +88,9 @@ expect "sbom drift reports B side"  1 'only in B: bash 5.3' "$script" --sbom "$t
 printf 'nope{' >"$tmp/bad.json"
 expect "sbom unreadable is rc 2"    2 'unreadable SPDX' "$script" --sbom "$tmp/a.json" "$tmp/bad.json"
 expect "sbom missing file is rc 2"  2 'not found' "$script" --sbom "$tmp/a.json" "$tmp/none.json"
+mksbom "$tmp/nullver.json" '[{"name":"x","versionInfo":"1"},{"name":"x","versionInfo":null}]' one
+mksbom "$tmp/y.json" '[{"name":"y","versionInfo":"1"}]' two
+expect "sbom null version is rc 2"   2 'must be strings' "$script" --sbom "$tmp/nullver.json" "$tmp/y.json"
 
 # Image comparison via a stub podman: `image inspect --format X REF`.
 cat >"$tmp/podman" <<'STUB'

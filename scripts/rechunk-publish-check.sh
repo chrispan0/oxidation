@@ -373,16 +373,26 @@ has "$rechunk" 'localhost/\*' "rechunk refs restricted to localhost/..."
 # --- Integration state --------------------------------------------------
 # First rechunk reference in the publish job (the build phase is
 # identical in dry-run, enforced above).
-l_rechunk=$(line_of 'rechunk-image\.sh|rechunk-publish-check\.sh')
+# Every actual rechunk-image.sh invocation (checker calls excluded)
+# must sit after build and before SBOM.
+rechunk_lines=$(grep -nE 'rechunk-image\.sh' <<<"$pub" | cut -d: -f1 || true)
+l_rechunk=$(printf '%s\n' "$rechunk_lines" | head -n 1)
 state=NOT-WIRED
 if [ -n "$l_rechunk" ]; then
-  order "rechunk step after build" "$l_build" "$l_rechunk"
-  order "rechunk step before SBOM (attestations bind to rechunked digest)" \
-    "$l_rechunk" "$l_sbom"
+  for _rl in $rechunk_lines; do
+    order "rechunk step after build" "$l_build" "$_rl"
+    order "rechunk step before SBOM (attestations bind to rechunked digest)" \
+      "$_rl" "$l_sbom"
+  done
   # Join backslash continuations so --apply on a continuation line
   # (the shape publish.yml already uses) is still detected.
-  joined=$(join <"$workflow")
-  apply_lines=$(grep -E 'rechunk-image\.sh[^#]*--apply' <<<"$joined" || true)
+  joined=$(join <<<"$pub")
+  # Effective mode: last of --apply/--dry-run on the invocation wins.
+  apply_lines=$(grep -E 'rechunk-image\.sh' <<<"$joined" | grep -vE '^[[:space:]]*#' | while IFS= read -r _l; do
+    _mode=dry
+    for _tok in $_l; do case "$_tok" in --apply) _mode=apply ;; --dry-run) _mode=dry ;; esac; done
+    [ "$_mode" = apply ] && printf '%s\n' "$_l"
+  done || true)
   if [ -n "$apply_lines" ] && grep -qvE '^[[:space:]]*#' <<<"$apply_lines"; then
     state=WIRED-APPLY
     # The if: gate must be in the same step as the --apply command,
@@ -393,12 +403,13 @@ if [ -n "$l_rechunk" ]; then
         block = $0 ORS; next
       }
       { block = block $0 ORS }
-      /rechunk-image\.sh/ && /--apply/ { keep = 1 }
+      /rechunk-image\.sh/ && /--apply/ && !/--apply.*--dry-run/ { keep = 1 }
       END { if (keep) printf "%s", block }' <<<"$joined")
-    if grep -Eq '^[[:space:]]+if:' <<<"$apply_step"; then
-      ok "rechunk --apply step is gated by an if: in the same step"
+    if grep -Eq "^[[:space:]]+if:.*needs\.gate\.outputs\.publish == 'true'" <<<"$apply_step" &&
+       ! grep -Eq "publish == 'false'" <<<"$apply_step"; then
+      ok "rechunk --apply step is gated to publish=true in the same step"
     else
-      bad "rechunk --apply step has no if: gate in its own step"
+      bad "rechunk --apply step is not gated to publish=true in its own step (a publish=='false' condition can never run in the publish job)"
     fi
   else
     state=WIRED-DRY-RUN

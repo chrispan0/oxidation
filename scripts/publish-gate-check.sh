@@ -54,6 +54,8 @@ refuse() { echo "publish-gate-check: REFUSED: $*" >&2; exit 1; }
 
 [[ $sha =~ ^[0-9a-f]{40}$ ]] || refuse "OX_SHA is not a 40-hex commit sha: '$sha'"
 [ -n "$event" ] || refuse "OX_EVENT is empty"
+case "$event" in *[!A-Za-z0-9_-]*) refuse "OX_EVENT has unexpected characters" ;; esac
+case "$ref" in *$'\n'*|*$'\r'*) refuse "OX_REF contains a newline" ;; esac
 [ -n "$ref" ] || refuse "OX_REF is empty"
 
 # Release tag shape: vX.Y.Z, optional -prerelease with dot-separated

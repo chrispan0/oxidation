@@ -165,6 +165,8 @@ import pathlib, sys
 p = pathlib.Path(sys.argv[1]); s = p.read_text()
 s = s.replace("scripts/rechunk-image.sh --dry-run \\\n            --source",
               "scripts/rechunk-image.sh \\\n            --apply --source")
+s = s.replace("if: needs.gate.outputs.publish == 'false' && github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run",
+              "if: needs.gate.outputs.publish == 'true'")
 p.write_text(s)
 PYEOF
 out="$(scripts/rechunk-publish-check.sh --workflow "$tmp/fixture.yml")" \

@@ -55,7 +55,13 @@ def pkgs(path):
     try:
         with open(path, encoding="utf-8") as fh:
             doc = json.load(fh)
-        return {(p["name"], p.get("versionInfo", "")) for p in doc["packages"]}
+        out = set()
+        for p in doc["packages"]:
+            name, ver = p["name"], p.get("versionInfo", "")
+            if not isinstance(name, str) or not isinstance(ver, str):
+                raise TypeError(f"package name/versionInfo must be strings: {p!r}")
+            out.add((name, ver))
+        return out
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"error: {path}: unreadable SPDX packages: {exc}", file=sys.stderr)
         sys.exit(2)
@@ -137,8 +143,8 @@ if [ -d "$root/.github" ]; then
       bad "Action not pinned to a commit SHA: $ref"
       unpinned=$((unpinned + 1))
     }
-  done < <(grep -RhoE --include='*.yml' --include='*.yaml' 'uses:[[:space:]]*[^[:space:]#]+' "$root/.github" |
-    sed -E 's/uses:[[:space:]]*//')
+  done < <(grep -RhoE --include='*.yml' --include='*.yaml' 'uses[[:space:]]*:[[:space:]]*[^[:space:]#]+' "$root/.github" |
+    sed -E 's/uses[[:space:]]*:[[:space:]]*//; s/^"//; s/"$//; s/^'\''//; s/'\''$//')
 fi
 [ "$unpinned" -eq 0 ] && ok "$actions workflow Actions pinned to commit SHAs"
 

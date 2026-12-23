@@ -4,24 +4,42 @@
 # actions (./...) are exempt; docker:// must pin @sha256:<digest>.
 # Scans every *.yml/*.yaml under the root (default .github, so composite
 # actions count too); tests/action-pins-negative.sh passes a fixture root.
+# Extracts actual `uses` keys (any YAML spacing) and decodes quoted
+# scalars, so `uses : x` or `uses: "x"` cannot skip pin validation.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=${1:-.github}
-fail=0 count=0
-while IFS= read -r line; do
-  ref=$(printf '%s\n' "$line" | sed -E 's/.*uses:[[:space:]]*//; s/[[:space:]]+#.*//')
-  case "$ref" in
-    ./*) continue ;;
-  esac
-  count=$((count + 1))
-  case "$ref" in
-    docker://*) pin='^docker://[^@[:space:]]+@sha256:[0-9a-f]{64}$' ;;
-    *) pin='^[^@[:space:]]+@[0-9a-f]{40}$' ;;
-  esac
-  if ! printf '%s' "$ref" | grep -Eq "$pin"; then
-    echo "FAIL unpinned action: $line"
-    fail=$((fail + 1))
-  fi
-done < <(grep -RhoE --include='*.yml' --include='*.yaml' 'uses:[[:space:]]*[^[:space:]#]+([[:space:]]+#.*)?' "$root")
-echo "action-pins: $count actions, $fail unpinned"
-[ "$count" -gt 0 ] && [ "$fail" -eq 0 ]
+exec python3 -I - "$root" <<'PYEOF2'
+import os, re, sys
+root = sys.argv[1]
+refs = []
+for base, _dirs, names in os.walk(root):
+    for name in sorted(names):
+        if not name.endswith((".yml", ".yaml")):
+            continue
+        path = os.path.join(base, name)
+        for line in open(path, encoding="utf-8", errors="replace"):
+            if line.lstrip().startswith("#"):
+                continue
+            m = re.search(r'(?:^|[\s-])uses\s*:\s*(\S.*?)(?:\s+#.*)?$', line.rstrip("\n"))
+            if not m:
+                continue
+            ref = m.group(1).strip()
+            if len(ref) >= 2 and ref[0] == ref[-1] and ref[0] in "\"'":
+                ref = ref[1:-1]
+            refs.append((line.strip(), ref))
+count = fail = 0
+for line, ref in refs:
+    if ref.startswith("./"):
+        continue
+    count += 1
+    if ref.startswith("docker://"):
+        pin = r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$"
+    else:
+        pin = r"^[^@\s]+@[0-9a-f]{40}$"
+    if not re.match(pin, ref):
+        print(f"FAIL unpinned action: {line}")
+        fail += 1
+print(f"action-pins: {count} actions ({len(refs)} uses entries), {fail} unpinned")
+sys.exit(0 if refs and fail == 0 else 1)
+PYEOF2
