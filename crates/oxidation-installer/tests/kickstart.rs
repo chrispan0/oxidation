@@ -1,5 +1,6 @@
 //! Test both CLI streams as well as the file actually consumed by Anaconda.
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
@@ -55,6 +56,21 @@ const PRIVATE: &[&str] = &[
     "--output",
     "private.ks",
 ];
+
+#[test]
+fn invalid_utf8_in_arguments_cannot_leak_a_hash_in_a_panic() {
+    let mut arg = format!("$6${SECRET}${}", ".".repeat(86)).into_bytes();
+    arg.push(0xff);
+    let out = Command::new(env!("CARGO_BIN_EXE_oxidation-installer"))
+        .arg("--answer-file")
+        .arg(std::ffi::OsStr::from_bytes(&arg))
+        .arg("--dry-run")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(SECRET));
+}
 
 #[test]
 fn only_explicit_private_output_can_contain_the_admin_hash() {

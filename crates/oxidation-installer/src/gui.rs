@@ -277,6 +277,7 @@ mod tests {
     fn html_offers_only_ssh_and_previews_only_the_plan() {
         assert!(!HTML.contains("id=\"hash\""));
         assert!(!HTML.contains("'hash'"));
+        assert!(HTML.contains("SSH keys only. Password hashes are not accepted."));
         assert!(HTML.contains("No root access by default"));
         assert!(HTML.contains("user.password_hash"));
         assert!(HTML.contains("--kickstart"));
@@ -340,6 +341,9 @@ mod tests {
         let encoded = encode(HASH);
         let comment = form.replace("&image=", &format!("+{encoded}&image="));
         assert_eq!(post(&comment).0, 400);
+        let (code, _, body) = post(&format!("{form}{encoded}"));
+        assert_eq!(code, 400);
+        assert!(!body.contains(HASH) && !body.contains(&encoded));
         for field in [
             format!("hash={encoded}"),
             format!("%68ash={HASH}"),

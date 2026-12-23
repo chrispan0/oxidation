@@ -938,7 +938,7 @@ pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
 }
 
 const LOCKED_NOTICE: &str = "Default Kickstart: SSH key login only. The admin has no root access because sudo cannot authenticate.";
-const PRIVATE_NOTICE: &str = "This Kickstart contains the admin password hash for sudo. Keep it and the ISO private. Do not pass it to build-iso.sh --dry-run.";
+const PRIVATE_NOTICE: &str = "This Kickstart contains the admin password hash for sudo. Keep the answer file, Kickstart, builder config and ISO private.";
 
 fn warnings(a: &Answers) -> Vec<String> {
     let mut w = Vec::new();
@@ -2183,7 +2183,16 @@ fn run_with_interactive(
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // env::args panics with the original argument bytes on invalid UTF-8,
+    // before the credential guard in run_with_interactive can inspect them.
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("error: arguments must be valid UTF-8");
+        return ExitCode::from(2);
+    };
     let (out, code) = run(&args);
     if code == 0 {
         println!("{out}");

@@ -361,6 +361,12 @@
   get('dhcp').addEventListener('change', () => { get('static-fields').hidden = checked('dhcp'); });
   get('back').addEventListener('click', () => show(current - 1));
   get('next').addEventListener('click', () => {
+    // Review copies local fields into the page before server validation.
+    const fields = panels[current].querySelectorAll('input, textarea, select');
+    if ([...fields].some(field => /\$[a-zA-Z0-9]+\$/.test(field.value))) {
+      get('error').textContent = 'SSH keys only. Password hashes are not accepted.';
+      return;
+    }
     const error = validate[current]();
     if (error) get('error').textContent = error;
     else show(current + 1);
