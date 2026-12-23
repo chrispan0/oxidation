@@ -84,9 +84,9 @@ and store a replacement.
 - [ ] The exact commit to release is written down, is on `origin/main`,
       and is the commit the dry run covered.
 - [ ] The first public release tag, `v1.0.0`, does not already exist.
-- [ ] The image names the release. At `baed40f` the `Containerfile` still
-      sets os-release `VERSION="0.1"` and the image label
-      `0.1.0-dev`, and `rootfs/etc/issue` says `Oxidation OS 0.1`.
+- [ ] On the built image, verify the OCI version label and os-release
+      `VERSION` are `1.0.0`, `PRETTY_NAME` and `/etc/issue` say
+      `Oxidation OS 1.0.0`, and the revision label matches the full commit SHA.
 - [ ] Private vulnerability reporting is on (**Settings** >
       **Security**). The public API reported it off on 2026-12-22, and
       [SECURITY.md](../SECURITY.md) names it as the preferred route.

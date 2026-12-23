@@ -131,7 +131,7 @@ boot_size_mib = 1024
 # backup_restore_tested = true
 
 [image]
-ref = "ghcr.io/chrispan0/oxidation:0.1.0"
+ref = "ghcr.io/chrispan0/oxidation:v1.0.0"
 
 [user]
 name = "admin"
@@ -1391,7 +1391,7 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
         "Image ref (tag or @sha256: digest)",
         "",
         |v| rules::valid_image_chars(v) && rules::image_has_pin(v),
-        "e.g. ghcr.io/chrispan0/oxidation:0.1.0",
+        "e.g. ghcr.io/chrispan0/oxidation:v1.0.0",
     );
     a.username = prompt_until(
         input,
@@ -2287,7 +2287,7 @@ mod tests {
         assert!(rendered.contains("clearpart --all --initlabel --disklabel=gpt --drives=vda"));
         assert!(rendered.contains("rootpw --lock"));
         assert!(rendered.contains("user --name=admin --groups=wheel --lock"));
-        assert!(rendered.contains("ostreecontainer --url=ghcr.io/chrispan0/oxidation:0.1.0"));
+        assert!(rendered.contains(&format!("ostreecontainer --url={} ", shipped.image)));
         assert_eq!(
             rendered
                 .lines()
@@ -2700,6 +2700,7 @@ mod tests {
         let a = interactive(&mut script.as_bytes(), &mut out);
         let out = String::from_utf8(out).unwrap();
         assert_eq!(out.matches("invalid:").count(), 4, "{out}");
+        assert!(out.contains(&format!("e.g. {}", example_answers().unwrap().image)));
         assert_eq!(a.timezone, "UTC");
         assert_eq!(a.disk, "/dev/vda");
         assert_eq!(a.ssh_authorized_keys, [crate::rules::fixtures::ED25519]);

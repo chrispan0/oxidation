@@ -1,6 +1,6 @@
 [package]
 name = "oxidation-log"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Journal and log viewer for Oxidation OS"
