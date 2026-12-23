@@ -25,7 +25,11 @@ matches HEAD or --allow-stale is set. Future or invalid timestamps always fail.
 BOOTC_IMAGE_BUILDER_IMAGE overrides the builder image (digest-pinned by
 release builds; unpinned warns).
 A real build writes install.iso.sha256 and manifest.txt next to the ISO
-(boot_tested=no; no Kickstart contents or keys). While a build runs,
+(boot_tested=no; no Kickstart contents or keys). The built ISO is
+rebranded before hashing (scripts/rebrand-iso.sh: volume label
+OXIDATION_1_0_AZURE, Oxidation GRUB titles, /images/product.img
+Anaconda branding overlay) and the build fails closed if rebranding
+or its verification fails. While a build runs,
 BUILD-INCOMPLETE.txt marks any older ISO in that directory as untrusted;
 old files are never deleted, and a build that leaves the ISO unchanged fails.
 Default output: output/bootiso/install.iso (output-arm64/ for arm64 images).
@@ -353,6 +357,18 @@ if [[ "$(stat -c '%i:%s:%.9Y' -- "$iso")" == "$pre_id" ]]; then
   echo "ERROR: $iso is unchanged by this build (an older artifact); $marker left in place, old files kept" >&2
   exit 1
 fi
+# Rebrand before hashing/manifest: the builder's installer
+# environment carries base-distro GRUB titles, volume label and
+# Anaconda branding. rebrand-iso.sh verifies fail-closed; on failure
+# the marker stays and no checksum/manifest is written.
+"$repo/scripts/rebrand-iso.sh" "$iso" "$iso_dir/.install-rebranded.iso" || {
+  echo "ERROR: ISO rebrand failed; $marker left in place, no checksum/manifest written" >&2
+  exit 1
+}
+mv -fT -- "$iso_dir/.install-rebranded.iso" "$iso"
+if "$private_ks"; then
+  chmod 600 -- "$iso"
+fi
 ls -lh -- "$iso"
 (cd -- "$iso_dir" && sha256sum install.iso > install.iso.sha256)
 cat -- "$iso_dir/install.iso.sha256"
@@ -379,6 +395,8 @@ built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) ||
   echo "sha256=$iso_sha256"
   echo "size_bytes=$iso_size"
   echo "mode=$mode"
+  echo "iso_volume_id=OXIDATION_1_0_AZURE"
+  echo "anaconda_branding=product.img"
   echo "boot_tested=no"
 } > "$iso_dir/manifest.txt"
 if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then

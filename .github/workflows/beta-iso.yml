@@ -50,7 +50,7 @@ jobs:
             echo "$path: $free_kib KiB free"
           done
           sudo apt-get update
-          sudo apt-get install -y podman qemu-system-x86 qemu-utils xorriso ovmf tesseract-ocr netpbm
+          sudo apt-get install -y podman qemu-system-x86 qemu-utils xorriso ovmf tesseract-ocr netpbm cpio
           test -r "$OX_OVMF_CODE"
           test -r "$OX_OVMF_VARS_TEMPLATE"
           if [[ -c /dev/kvm ]]; then
@@ -331,14 +331,22 @@ jobs:
             ${{ runner.temp }}/beta-iso-build/bootiso/manifest.txt
             ${{ runner.temp }}/beta-iso-build/bootiso/install.iso.sha256
 
+      - name: Stage beta ISO under its release filename
+        if: ${{ always() && inputs.upload_iso && steps.audit.outcome == 'success' }}
+        run: |
+          cd "$RUNNER_TEMP/beta-iso-build/bootiso"
+          cp install.iso oxidation-1.0-azure-x86_64.iso
+          sha256sum oxidation-1.0-azure-x86_64.iso > oxidation-1.0-azure-x86_64.iso.sha256
+          sha256sum -c oxidation-1.0-azure-x86_64.iso.sha256
+
       - name: Upload beta ISO
         if: ${{ always() && inputs.upload_iso && steps.audit.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: oxidation-beta-iso
           path: |
-            ${{ runner.temp }}/beta-iso-build/bootiso/install.iso
-            ${{ runner.temp }}/beta-iso-build/bootiso/install.iso.sha256
+            ${{ runner.temp }}/beta-iso-build/bootiso/oxidation-1.0-azure-x86_64.iso
+            ${{ runner.temp }}/beta-iso-build/bootiso/oxidation-1.0-azure-x86_64.iso.sha256
             ${{ runner.temp }}/beta-iso-build/bootiso/manifest.txt
           compression-level: 0
           if-no-files-found: error
