@@ -48,10 +48,12 @@ pub(crate) fn run(a: &Answers) -> Vec<Stage> {
     });
     stages.push(Stage {
         name: "kickstart renders",
-        blockers: gated(match ok.then(|| render_kickstart(a, false)) {
-            Some(Err(error)) => error.lines().map(str::to_owned).collect(),
-            _ => Vec::new(),
-        }),
+        blockers: gated(
+            match ok.then(|| render_kickstart(a, crate::KickstartMode::Locked)) {
+                Some(Err(error)) => error.lines().map(str::to_owned).collect(),
+                _ => Vec::new(),
+            },
+        ),
     });
     let mut pins = Vec::new();
     if ok {
@@ -79,6 +81,7 @@ pub(crate) fn run(a: &Answers) -> Vec<Stage> {
 
 pub(crate) fn render(stages: &[Stage]) -> (String, u8) {
     let mut out = String::from("preflight (dry run: no disk probed, nothing executed)\n");
+    out += &format!("warning: {}\n", crate::LOCKED_NOTICE);
     let mut total = 0;
     for stage in stages {
         match &stage.blockers {

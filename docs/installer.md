@@ -14,7 +14,8 @@ Kickstart output can instruct Anaconda to erase and install to a disk.
 ```
 oxidation-installer --check                       # hardware probes
 oxidation-installer --print-example               # answer-file template
-oxidation-installer --kickstart [--answer-file FILE]
+oxidation-installer --kickstart [--answer-file FILE [--output NEWFILE]]
+oxidation-installer --kickstart --answer-file FILE --use-password-hash --output NEWFILE
 oxidation-installer --answer-file FILE --dry-run  # validate + print plan
 oxidation-installer --answer-file FILE --validate-only
 oxidation-installer --answer-file FILE --safety-check   # destructive-install gate, read-only
@@ -31,7 +32,9 @@ oxidation-installer                               # interactive on a TTY
 
 Exit codes: `0` ok, `1` I/O error, `2` invalid answer file / usage.
 Warnings (tag-only image pin, permissive SELinux, `wipe = false`,
-password-only login) print but do not fail validation.
+missing SSH key for Kickstart) print but do not fail validation.
+Dry-run, validation, preflight and Kickstart output state that the
+default Kickstart gives the admin no root access.
 
 ## Answer file
 
@@ -70,7 +73,7 @@ ref = "ghcr.io/chrispan0/oxidation:v1.0.0"   # planned release tag, or use a dig
 [user]
 name = "admin"                   # lowercase login, never root
 ssh_authorized_keys = ["ssh-ed25519 AAAA... admin@example"]
-# password_hash = "$6$..."       # crypt hash only
+# password_hash = "$6$..."       # only with --use-password-hash; keep private
 
 [network]
 mode = "dhcp"
@@ -81,9 +84,14 @@ mode = "dhcp"
 
 Validation rules worth knowing:
 
-- A plaintext `password` key anywhere is rejected. Use SSH keys
-  (preferred) and/or `password_hash`; at least one login method is
-  required by the answer-file validator.
+- A plaintext `password` key anywhere is rejected. `password_hash` accepts
+  complete `$y$`, `$6$`, `$5$`, `$2b$` or `$2y$` crypt values only. SHA
+  rounds are canonical decimal 1000 through 999999999, bcrypt costs are
+  two digits 04 through 31, and every other field uses the crypt alphabet.
+  Whitespace, quotes, escapes, `#`, extra `$` separators and other
+  Kickstart syntax fail. Validation checks the shape, not whether the
+  password works. A hash alone validates but Kickstart needs an SSH key.
+  Crypt-like values elsewhere and in CLI arguments are refused without echo.
 - SSH keys must start with a recognised key type
   (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-*`, `sk-ssh-ed25519@openssh.com`).
 - The optional `[network]` section defaults to DHCP. DHCP forbids
@@ -120,15 +128,17 @@ network), services to enable, and the update/rollback story afterwards
 `--safety-check` evaluates, read-only, the gate a future destructive
 install must pass: pinned disk serial + exact size matching the
 probed disk, refusal of system/live-media/mounted/swap disks, the
-exact `WIPE <device> SERIAL <serial>` phrase, a verified off-disk
-backup location and rollback plan, and partition-plan validation
-(GPT reserves, alignment, minimum sizes, fits the disk). Exit `0`
-only when every guard passes, `2` with the blocker list otherwise;
-passing still executes nothing. `--check` prints serials and byte
+exact `WIPE <device> SERIAL <serial>` phrase, off-disk backup and
+rollback declarations, and partition-plan validation (GPT reserves,
+alignment, minimum sizes, fits the disk). Exit `0` means every guard
+passed, `1` means an unreadable answer file, and `2` means a failed
+check or invalid input. Passing executes nothing. `--check` prints serials and byte
 sizes for pinning, and the dry-run plan shows the gate state.
 Full design and threat model: [installer-safety.md](installer-safety.md).
-Run the gate before using a rendered Kickstart, whose `clearpart`
-does erase the selected disk.
+Run `oxidation-installer --answer-file answers.toml --safety-check` in a
+trusted live environment on the machine whose disk will be erased, not
+on the build host. Stop if it fails. The renderer does not run this probe
+and Anaconda's `clearpart` does erase the selected disk.
 
 Use `--exec-plan` to review the proposed arguments and gates after the disk
 safety, backup evidence, and preflight checks pass. See the
@@ -139,7 +149,8 @@ required evidence and checks.
 
 Prompts for hostname, timezone, target disk (defaulting to the first
 disk `--check` sees), wipe confirmation, image ref, admin user, SSH key
-or password hash, and DHCP vs static networking. Invalid answers
+or password hash, and DHCP vs static networking. A password-only answer
+file validates but cannot render a Kickstart. Invalid answers
 re-prompt with a hint; EOF takes defaults and lets final validation
 report what is missing rather than hanging. `--output FILE` writes the
 answers back out as an answer file (round-trips through the parser),
@@ -157,7 +168,7 @@ explicitly acknowledge the wipe before advancing.
 | Disk | `disk`, `wipe`, `efi_size_mib`, `boot_size_mib` |
 | Network | `dhcp`, `address` (CIDR), `gateway`, `dns` (comma-separated IPs) |
 | User | `hostname`, `timezone`, `locale`, `username` |
-| SSH | `ssh_key` (appends one public key), `password_hash` |
+| SSH | `ssh_key` (appends one public key), `password_hash` (private file only) |
 | Update | `image` (an OCI reference with a tag or digest) |
 | Review | Review the plan and enter `confirm` |
 
@@ -176,7 +187,10 @@ untouched and exits with code `2`.
 
 Use `q` or `quit` to abort. End of input also aborts. Both exit with code
 `1` and write no answer file. The wizard only performs a dry run.
-`--output` is available with `--tui` and `--interactive`.
+`--output` saves answers with `--tui` and `--interactive`, or the rendered
+file with `--kickstart --answer-file FILE`. Terminal input can echo as
+you type. For private media use the file method below instead of pasting
+credentials into a wizard.
 
 Run `oxidation-installer --tui-frame [STEP]` to print a single frame using
 the built-in example. Omit `STEP` for Disk or supply `disk`, `network`,
@@ -189,12 +203,14 @@ Run `oxidation-installer --gui` and open
 1 through 65535. The server listens on IPv4 localhost only. Stop it with
 Ctrl-C.
 
-Use Back and Next to move through the same six steps and fields as the
-terminal wizard. Enter one public key per line on the SSH step. Review
-summarizes your local browser inputs and redacts the password hash. Use
-**Validate on server (dry run)** to check the answers and unlock
-**Download answer file**. The downloaded file preserves any hash you
-entered. The Install button stays disabled. See the
+Use Back and Next to move through the same six steps. The browser is
+SSH-key-only: it has no hash field, rejects a submitted hash without
+echoing it and never puts one in its plan or download. Enter one public key
+per line. Use **Validate on server (dry run)** to check the answers and
+unlock **Download answer file**. Review warns that the admin has no root
+access by default. The browser controls download permissions. Make a
+private copy before adding a hash offline. The Install button stays
+disabled. See the
 [live GUI prototype guide](installer-live.md) for boot activation and
 exporting answers to Kickstart.
 
@@ -203,9 +219,14 @@ exporting answers to Kickstart.
 Render a standalone Anaconda Kickstart from a validated answer file:
 
 ```sh
-cargo run -p oxidation-installer -- --print-example > /tmp/oxidation-answers.toml
+umask 077
+mkdir -p output
+work=$(mktemp -d "$PWD/output/installer.XXXXXXXX") || exit 1
+answers="$work/answers.toml"
+cargo build -p oxidation-installer
+target/debug/oxidation-installer --print-example > "$answers"
 # Edit the answer file with your real SSH public key, target disk, and image.
-cargo run -p oxidation-installer -- --kickstart --answer-file /tmp/oxidation-answers.toml > /tmp/oxidation.ks
+target/debug/oxidation-installer --kickstart --answer-file "$answers" --output "$work/locked.ks"
 ```
 
 Running `--kickstart` alone emits a labeled example with an unusable
@@ -220,17 +241,56 @@ from the answer file. Static IPv4 uses an address and dotted netmask.
 Static IPv6 uses an address with a prefix length and disables IPv4.
 The directive includes the gateway and any configured DNS servers.
 The renderer emits a UEFI/GPT
-layout and locks both the root and admin passwords. The answer-file
-password hash is omitted, and the Kickstart ships with no known password.
-The admin user can therefore log in over SSH but cannot use `sudo` until you
-[arrange root access](operator-guide.md#root-access-on-an-installed-host).
+layout. By default it locks the root and admin passwords and omits any
+answer-file hash, so stdout and the Kickstart contain no password. The
+admin can log in over SSH but has no root access through `sudo`. stderr
+and a comment in the Kickstart say so. `--output NEWFILE` writes the same
+locked content to a new 0600 file.
+
+### Password-backed sudo
+
+Use a strong, unique password per host. On a trusted machine, start with
+the private answer file above, with no active `password_hash` entry.
+The installer allows reopening `[user]`. In Bash, `mkpasswd` prompts
+without putting the password in argv or shell history. Pipe the hash
+directly into the file rather than printing it on the terminal:
+
+```bash
+set -o pipefail
+chmod 600 "$answers" && printf '\n[user]\n' >> "$answers" &&
+  mkpasswd -m yescrypt | sed 's/^/password_hash = "/; s/$/"/' >> "$answers"
+```
+
+Stop on error. Do not pass hashes as CLI arguments, paste them into the
+browser, or commit the file. Run the [safety check](#destructive-install-safety-check)
+on the target with the final answer file. Then opt in on the build host:
+
+```sh
+target/debug/oxidation-installer --kickstart --answer-file "$answers" --use-password-hash --output "$work/private.ks"
+```
+
+This flag needs both a file and `--output`. The output must not exist,
+including as a symlink, and is created as 0600. Output and errors never
+print the hash. Only the admin line becomes
+`user --name=ADMIN --groups=wheel --iscrypted --password=HASH`. Root stays
+`rootpw --lock`. Key-only SSH is unchanged and an SSH key is still
+required. The image adds no passwordless sudo.
+
+The file embeds the hash, which allows offline guessing. Restrict the
+answer file, Kickstart, builder `config.toml` and ISO to the operator.
+`scripts/build-iso.sh --dry-run --kickstart` refuses a private Kickstart
+without printing its contents. See
+[credentials and private media](installer-safety.md#kickstart-credentials-and-private-media).
+Installed behavior is unproven, so run the
+[VM checks](operator-guide.md#root-access-on-an-installed-host).
+
 The answer-file Secure Boot setting is not enforced by the Kickstart.
 
 ## ISO build and dry-run
 
 ```sh
 scripts/build-iso.sh --dry-run
-scripts/build-iso.sh --dry-run --kickstart /tmp/oxidation.ks --output-dir /tmp/oxidation-iso localhost/oxidation:dev
+scripts/build-iso.sh --dry-run --kickstart "$work/locked.ks" --output-dir "$work/iso" localhost/oxidation:dev  # locked file only
 scripts/build-iso.sh --dry-run --live-gui localhost/oxidation:dev
 ```
 
@@ -245,7 +305,8 @@ instead. See the
 [live GUI guide](installer-live.md#preview-the-iso-live-gui-wiring-dry-run-only).
 
 Dry-run prints the shell-escaped Podman invocation and the TOML
-configuration without invoking Podman or writing files. It uses the
+configuration, including a locked Kickstart, without invoking Podman or
+writing files. It uses the
 host architecture to choose the default output directory. Kickstart
 embedding uses Python 3 from the host.
 
@@ -258,7 +319,11 @@ x86_64 and `output-arm64/` for aarch64 when unspecified.
 For a rendered Oxidation Kickstart, the script removes its standalone
 `ostreecontainer` directive. Handwritten Kickstarts must omit it. The
 positional image passed to the script determines what the ISO installs.
-The default build configuration supplies no login credential. See the
+A real build writes the Kickstart into `config.toml` and the ISO. For a
+private Kickstart use a fresh `--output-dir`. The builder creates a new
+`bootiso` directory (0700), suppresses external builder logs and protects
+the config and ISO (0600). The default build configuration supplies no
+login credential. See the
 [bootc-image-builder Kickstart documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/using_image_mode_for_rhel_to_build_deploy_and_manage_operating_systems/creating-bootc-compatible-base-disk-images-by-using-bootc-image-builder).
 
 The bootc-image-builder (BIB) ISO from `scripts/build-iso.sh` installed and
@@ -281,4 +346,5 @@ one JSON object: `valid`, `answer_file`, `errors`, `warnings`, and a
 non-secret `summary` (hostname, timezone, locale, disk, image, network
 mode, SELinux, Secure Boot). Password hashes, SSH keys, and safety pins
 are never included. Exit 0 when valid, 2 when invalid, 1 when the file
-cannot be read. Destructive installation remains unimplemented.
+cannot be read. Warnings include the default no-root-access notice.
+Destructive installation remains unimplemented.

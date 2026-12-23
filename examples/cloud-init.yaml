@@ -10,9 +10,8 @@ fqdn: oxidation-01.example.com
 manage_etc_hosts: true
 timezone: UTC
 
-# Key-only access, matching the image's sshd policy. The oxidation user
-# has a locked password and NOPASSWD sudo in the image defaults, so this
-# key is root-equivalent: protect it accordingly.
+# This optional user-data overrides the image's password requirement for
+# sudo. The injected SSH key grants root access. Protect it accordingly.
 users:
   - name: oxidation
     groups: [wheel]

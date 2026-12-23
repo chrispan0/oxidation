@@ -33,6 +33,8 @@ need "$cloud" "ssh_pwauth: false" "cloud-init: ssh_pwauth off"
 need "$cloud" "disable_root: true" "cloud-init: root disabled"
 need "$cloud" "ssh_deletekeys: true" "cloud-init: host keys regenerated"
 need "$cloud" "lock_passwd: true" "cloud-init: default user locked"
+need "$cloud" 'sudo: ["ALL=(ALL) PASSWD:ALL"]' "cloud-init: require a password for sudo"
+forbid "$cloud" "NOPASSWD" "cloud-init: no passwordless sudo in the image"
 
 zone=rootfs/etc/firewalld/zones/public.xml
 need "$zone" '<service name="ssh"/>' "firewall: ssh allowed"

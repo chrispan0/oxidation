@@ -146,7 +146,7 @@
         <h2 tabindex="-1" id="ssh-title">SSH</h2>
         <div class="fields">
           <label>SSH public keys (one per line) <textarea id="keys" rows="4" spellcheck="false"></textarea></label>
-          <label>Password hash (optional with SSH keys) <input id="hash" type="password" autocomplete="off" placeholder="$6$..." spellcheck="false"></label>
+          <p class="warning">SSH keys only. No root access by default.</p>
         </div>
       </section>
       <section aria-labelledby="update-title" hidden>
@@ -157,6 +157,9 @@
         <h2 tabindex="-1" id="review-title">Review</h2>
         <p class="warning">Warning: A real install would erase the selected disk.</p>
         <dl id="summary"></dl>
+        <p class="warning"><strong>No root access by default.</strong> To enable root access, add
+          <code>user.password_hash</code> to a private answer file offline. When running
+          <code>--kickstart</code>, opt in with <code>--use-password-hash --output FILE</code>.</p>
         <p id="prototype-note">Prototype - install disabled (dry run only)</p>
         <div class="review-actions">
           <button id="validate-server" type="button">Validate on server (dry run)</button>
@@ -202,7 +205,7 @@
     get('validation-result').textContent = 'Validating…';
 
     const body = new URLSearchParams();
-    for (const id of ['disk', 'efi', 'boot', 'dns', 'hostname', 'timezone', 'locale', 'username', 'keys', 'hash', 'image']) {
+    for (const id of ['disk', 'efi', 'boot', 'dns', 'hostname', 'timezone', 'locale', 'username', 'keys', 'image']) {
       body.set(id, value(id));
     }
     body.set('wipe', checked('wipe'));
@@ -215,10 +218,12 @@
       const response = await fetch('/api/validate', { method: 'POST', body, signal: request.signal });
       const result = await response.text();
       if (validationRequest !== request) return;
-      get('validation-result').textContent = result;
-      if (response.ok) {
+      if (!response.ok) {
+        get('validation-result').textContent = result;
+      } else {
         const offset = result.lastIndexOf(answerFileDelimiter);
         if (offset < 0) throw new Error('Missing answer file');
+        get('validation-result').textContent = result.slice(0, offset);
         answerFile = result.slice(offset + answerFileDelimiter.length);
         get('download').disabled = false;
       }
@@ -305,13 +310,11 @@
       }
     },
     () => {
-      const hash = value('hash');
       const publicKeys = keys();
-      if (!publicKeys.length && !hash) return 'Enter at least one SSH public key or a password hash.';
+      if (!publicKeys.length) return 'Enter at least one SSH public key.';
       if (publicKeys.some(key => !/^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com)\s+\S/.test(key))) {
         return 'Each SSH public key must have a recognized key type and key data.';
       }
-      if (hash && !hash.startsWith('$')) return 'Enter a crypt password hash starting with $.';
     },
     () => hasPin(value('image')) ? '' : 'Pin the image with a tag or @sha256: digest and remove whitespace.'
   ];
@@ -328,7 +331,7 @@
       ['Hostname', value('hostname')], ['Timezone', value('timezone')],
       ['Locale', value('locale')], ['Admin username', value('username')],
       ['SSH public keys', String(keys().length)],
-      ['Password hash', value('hash') ? 'Set (redacted)' : 'None'], ['Image', value('image')]
+      ['Image', value('image')]
     ]) {
       const term = document.createElement('dt');
       const detail = document.createElement('dd');
@@ -358,6 +361,12 @@
   get('dhcp').addEventListener('change', () => { get('static-fields').hidden = checked('dhcp'); });
   get('back').addEventListener('click', () => show(current - 1));
   get('next').addEventListener('click', () => {
+    // Review copies local fields into the page before server validation.
+    const fields = panels[current].querySelectorAll('input, textarea, select');
+    if ([...fields].some(field => /\$[a-zA-Z0-9]+\$/.test(field.value))) {
+      get('error').textContent = 'SSH keys only. Password hashes are not accepted.';
+      return;
+    }
     const error = validate[current]();
     if (error) get('error').textContent = error;
     else show(current + 1);
