@@ -1,19 +1,26 @@
 # Getting started
 
-Oxidation OS is in staging. There is no installer image, no release, and
-nothing to download yet. What you can do today is build the bootc container
-image from source and inspect it.
+Oxidation OS is in staging. There is no release and nothing to download
+yet. What you can do today is build the bootc container image from source,
+inspect it, and install it in a throwaway VM. Do not install it on a
+machine you care about.
+
+Start by getting the source. Every command below runs from this directory:
+
+```sh
+git clone https://github.com/chrispan0/oxidation.git
+cd oxidation
+```
 
 ## Prerequisites
 
 - Linux with podman and cargo/rustc (the image build compiles the Rust
   crates in a builder stage, so a local Rust toolchain is only needed for
   working on the crates themselves).
-- Roughly 15 GB free if you go on to build a qcow2; the image build itself
+- At least 20 GB free if you go on to build a disk image; the image build itself
   used about 1 GB net on the reference laptop.
-- Rootful podman (sudo) for the qcow2 step. Rootless podman is refused by
-  bootc-image-builder; this is the current blocker, not a configuration
-  mistake on your side.
+- Rootful podman (sudo) only for bootc-image-builder (BIB) disk images,
+  because BIB refuses rootless podman. The VM route below needs no sudo.
 
 ## Build the crates
 
@@ -28,7 +35,8 @@ cargo test --workspace
 `--json` output is available on `status`, `doctor`, `metrics`, `disk`,
 `net` and `user` only; `update-check` and `rollback-list` take no
 arguments (so `--json` there is a usage error), and `service`/`log`
-take a unit name instead. Only `update --apply` and `rollback --apply` mutate,
+take a unit name instead. `tui` is a read-only dashboard and `completions`
+prints shell completions. Only `update --apply` and `rollback --apply` mutate,
 and only with root plus bootc on a booted host, where they are untested.
 
 ## Build the image
@@ -40,7 +48,7 @@ scripts/build-image.sh
 This builds `localhost/oxidation:dev` from the AlmaLinux 10 bootc base
 pinned by digest in the `Containerfile`, installs Cockpit, cloud-init,
 firewalld, podman and friends, copies in the Rust tools and the `rootfs/`
-overlay, and fails the build if `bootc container lint` warns.
+overlay, and runs `bootc container lint` as a build step.
 
 Inspect it without booting:
 
@@ -49,37 +57,49 @@ podman run --rm localhost/oxidation:dev oxctl status
 podman run --rm localhost/oxidation:dev cat /usr/lib/os-release
 ```
 
-## Build a disk image and boot it (not yet verified)
+## Install it in a VM
+
+The shortest route that has worked end to end needs no sudo. It builds a
+proof ISO, installs it to a new disk file in QEMU, and checks the result:
 
 ```sh
-cd ~/Oxidation
+scripts/build-qcow2-rootless.sh --dry-run
+scripts/build-qcow2-rootless.sh
+```
+
+The [operator guide](operator-guide.md) lists the tools you need, the other
+install routes, the checks to run after first boot, and what to do when
+something fails.
+
+### The BIB qcow2 (no passing proof yet)
+
+```sh
+OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh --dry-run
 OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh
 ```
 
-As of 2026-12-22 this path has **not** been run end to end: the qcow2 step
-needs a sudo password on the build laptop, so it cannot run unattended.
-The one command builds a fresh image, loads it into rootful Podman,
-converts it, boots a snapshot, and authenticates over SSH. Alternate
-ports avoid the virt-manager VM on 2222/9090. Add `--dry-run` first to
-check prerequisites without sudo.
-Treat the first successful boot as a milestone to record in
-`docs/phase2-build-report.md`, not as a given. See `docs/build.md`.
+This builds a fresh image, loads it into rootful Podman, converts it with
+bootc-image-builder, boots a snapshot, and authenticates over SSH. It asks
+for sudo. The dry run checks prerequisites without sudo. No run of this
+path has passed yet, so treat a pass as something to report, not as a
+given. See [build.md](build.md) and
+[release-gates.md](release-gates.md#qcow2-boot-proof).
 
-## What to expect if it boots
+## What to expect when it boots
 
 - systemd as PID 1, SELinux enforcing, firewalld allowing SSH and Cockpit
   (port 9090), cloud-init for first-boot provisioning.
 - An immutable `/usr`: you do not `dnf install` into a running system.
   Changes go into a new image; `bootc upgrade` / `bootc rollback` move
-  between deployments. Wrapping that in `oxctl` is roadmap work.
-- No desktop. The Plymouth `oxidation` theme is wired in but has never
-  been seen during a boot. A publish workflow (GHCR + Docker Hub mirror,
-cosign, SBOM) exists,
-  but no signed release is claimed or verified yet.
+  between deployments, and `oxctl` and `oxpkg` wrap them. Upgrade and
+  rollback are unproven on a booted host.
+- No desktop. The Plymouth `oxidation` theme is wired in, but the branded
+  splash has not been visually verified.
 
 ## Next steps
 
-- [Pre-release notes](release-notes-v0.1.md) for the current
+- [Operator guide](operator-guide.md) to install, upgrade, and recover.
+- [v1.0.0 draft release notes](release-notes-v1.0.0.md) for the current
   feature/blocker list, [FAQ](faq.md) for scope questions,
   [architecture.md](architecture.md)
   for the design, [roadmap.md](roadmap.md) for what is planned and in

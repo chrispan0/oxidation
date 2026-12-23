@@ -1,10 +1,10 @@
-# Oxidation OS pre-release notes
+# Oxidation OS v1.0.0 release notes (draft)
 
-Draft dated 2026-12-20, boot evidence updated 2026-12-22. Staging / pre-alpha. Not for production.
-The first public release will be `v1.0.0` when the
-[release gates](release-gates.md) pass. These notes record what a fresh
-build from source contains today. No release or download exists yet,
-and the upgrade path is unproven.
+**Draft, not released.** Staging / pre-alpha, not for production. `v1.0.0`
+will be the first public release, once the [release gates](release-gates.md)
+pass. These notes record what a build from commit `baed40f` contains and
+what has been tested as of 2026-12-22. No release or download exists yet,
+and upgrade and rollback are unproven.
 
 ## What it is
 
@@ -21,6 +21,8 @@ and the upgrade path is unproven.
   Enforcing, key-only SSH, and systemd `running` were observed on the
   2026-12-22 proof installs (below); Cockpit login and cloud-init
   provisioning were not checked.
+- The kernel, glibc, systemd, and OpenSSH are C. The kernel is the stock
+  AlmaLinux 10 kernel, which cannot load Rust modules.
 - Plymouth `oxidation` theme wired in (`rhgb quiet` kernel args).
   The branded splash has not been visually verified.
 
@@ -32,14 +34,18 @@ and the upgrade path is unproven.
   and `user` only (`update-check`/`rollback-list` take no arguments).
   `update` and `rollback` only mutate with
   `--apply` (root plus bootc) and are untested on a booted host.
-- `oxpkg`: read-only dnf/rpm wrapper. It refuses install, remove,
-  and upgrade on the immutable rootfs and explains the image model.
+- `oxpkg`: dnf/rpm query wrapper. It refuses package install, remove,
+  and upgrade on the immutable rootfs and explains the image model. Its
+  `update` and `rollback` commands preview by default, change deployments
+  only with `--apply` as root, and are untested on a booted host.
 - `oxidation-agent`: health and metrics on `127.0.0.1:9109`
   (`/healthz`, `/metrics`), hardened systemd unit.
 - `oxidation-installer`: answer-file parsing and validation,
   hardware checks, interactive prompts, dry-run plan. It does not
   partition, format, or install anything.
-- `oxidation-web`: read-only status UI plus Cockpit plugin source.
+- `oxidation-web`: status UI, disabled by default and read-only unless
+  authenticated mutations are switched on
+  ([web-ui-mutations.md](web-ui-mutations.md)).
 - `oxidation-init`: research container-mode supervisor. Not PID 1.
 - Rust userspace from the base repos: uutils-coreutils, fish,
   ripgrep, fd, bat, duf, git-delta, helix, lsd, atuin. Self-built
@@ -71,7 +77,15 @@ and the upgrade path is unproven.
   case for uutils is memory safety, not speed.
 - Boot time is not measured. No boot-speed claim is made.
 
-## Boot evidence (2026-12-22, rootless proof, not BIB)
+## Boot evidence (2026-12-22)
+
+- A bootc-image-builder (BIB) ISO built in CI from `c217443` installed
+  unattended in QEMU. The installed disk booted with key-only SSH and
+  systemd `running` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)). The release
+  commit needs its own passing run.
+- The BIB qcow2 has no passing boot proof.
+
+Two local runs used a rootless proof ISO, not BIB:
 
 - A rootless proof ISO (a remastered AlmaLinux boot ISO embedding the
   Oxidation image) installed unattended in QEMU in 115s. The installed
@@ -79,29 +93,32 @@ and the upgrade path is unproven.
   and SELinux Enforcing.
 - The same route installed to a qcow2 in 135s and passed the same guest
   checks. That qcow2 then booted standalone to an SSH banner.
-- These are local test artifacts. They do not prove a
-  bootc-image-builder (BIB) ISO or qcow2, Secure Boot, the live GUI
-  installer, or upgrade and rollback. Records:
+- These are test artifacts, not downloads. None of these runs proves
+  Secure Boot, a GUI-driven install, or upgrade and rollback. Records:
   [beta-readiness.md](beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)
   and [installer-live.md](installer-live.md#rootless-proof-iso-non-sudo-not-bootc-image-builder).
 
 ## Known blockers
 
-- No BIB qcow2 disk image: bootc-image-builder needs rootful podman,
-  and the build laptop's sudo needs a password, so the step cannot
-  run unattended. Unblock: run the rootful build once by hand
-  (see [getting-started.md](getting-started.md)).
-- No BIB artifact has been boot-tested. Real hardware, the Plymouth
-  splash, Cockpit login, and cloud-init first boot are unverified end
-  to end.
+- The BIB qcow2 has no passing boot proof
+  ([release-gates.md](release-gates.md#qcow2-boot-proof)).
+- Real hardware, the Plymouth splash, Cockpit login, and cloud-init first
+  boot are unverified end to end.
 - Upgrade to a new image and rollback are unproven on a booted host.
-- The live GUI installer gate failed on 2026-12-22: Anaconda's
-  `install.img` contains no Oxidation GUI, so no ISO boots into it.
-- The installer's destructive path is not implemented.
-- ARM64 disk-image and BIB ISO build scripts exist and are unverified.
-- Auto-rollback health checks, own Secure Boot key / UKI / TPM
-  attestation, and staged rollouts are roadmap items
-  ([roadmap.md](roadmap.md)), not features.
+- The Kickstarts in this repository lock every password, so a host
+  installed from them has SSH access but no `sudo` until you
+  [arrange root access](operator-guide.md#root-access-on-an-installed-host).
+- The GUI can check answers and export a file, but it cannot install. It
+  has started in the installer environment of a rootless proof ISO only.
+- The installer's destructive path is not implemented. Installs go through
+  Anaconda and a Kickstart.
+- Hosts do not check image signatures on update. Verification is manual
+  ([supply-chain.md](supply-chain.md#verifying-a-published-image)).
+- Secure Boot: a production public certificate is published, but no image,
+  kernel, or UKI is signed with it ([secure-boot.md](secure-boot.md)).
+- ARM64 images build in CI. ARM64 disk images and ISOs are unverified.
+- Auto-rollback health checks, UKI, TPM attestation, and staged rollouts
+  are roadmap items ([roadmap.md](roadmap.md)), not features.
 
 ## Brand
 
