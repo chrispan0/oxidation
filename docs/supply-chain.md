@@ -37,30 +37,26 @@ The publish workflow:
      only `https://index.docker.io/v1/`, so
      `scripts/publish-registry.sh auth-alias` copies the entry to
      that key as well (values are never printed).
-   - **Preflight (authoritative).** `skopeo list-tags` must succeed
-     against `ghcr.io/chrispan0/oxidation` (canonical) and
-     `docker.io/<DOCKERHUB_NAMESPACE>/oxidation` (mirror). A failed
-     listing or inspection stops the run; it is never read as
-     "tag absent". The one exception is a repository that does not
-     exist yet (`NAME_UNKNOWN`), which is the first publish.
+   - **Stage before reads.** Pushes the SBOM'd image ID once to a unique
+     scratch tag `stage-<run_id>-<run_attempt>` on GHCR, copies
+     `GHCR@digest` to the same stage tag on Docker Hub with
+     `skopeo copy --all --preserve-digests`, and reads both back.
+     Both must record the exact same **digest**. This creates previously
+     unpublished repositories before checking for a version. Only an
+     explicit manifest-unknown response means an optional tag is absent.
+     Authentication errors stop the run. Stage tags may be public and
+     stay unsigned, are never deployed, and are not deleted automatically.
+     No production alias, including `sha-<short>`, moves before verify.
    - **Version lock.** If the full version tag (including any
      prerelease suffix, e.g. `v1.1.0-rc1`) exists in either
-     registry, its digest is locked. The run then skips fresh
-     upload, signing, SBOM attestation and provenance creation, and
+     registry, its digest is locked. After staging the rebuild, the run
+     skips signing, SBOM attestation and provenance creation, and
      re-verifies the original digest in both registries. That digest
-     must already be present in both repositories (the stage copy
-     put it there) with valid evidence; the version tag itself may
+     must already be present in both repositories from the original
+     staging run, with valid evidence; the version tag itself may
      be missing from one of them after a partial promotion, and the
      retry adds it. The SBOM rebuilt by this run is never used for
      it. Version tags with different digests stop the run.
-   - **Fresh stage.** Otherwise it pushes the SBOM'd image ID once
-     to a unique scratch tag `stage-<run_id>-<run_attempt>` on GHCR,
-     copies `GHCR@digest` to the same stage tag on Docker Hub with
-     `skopeo copy --all --preserve-digests`, and reads both back,
-     failing unless they record the exact same **digest**. Stage
-     tags may be public and stay unsigned, are never reused or
-     deployed, and are not deleted automatically. No production
-     alias, including `sha-<short>`, is written before verify.
    - **Sign and attest (fresh only).** Signs that digest with cosign
      keyless (GitHub OIDC, no stored key), attests the SBOM
      (`cosign attest --type spdxjson`), and creates a GitHub SLSA v1
@@ -190,8 +186,9 @@ human/parent action in the Actions UI):
   runs only when the read-only `gate` job resolved `publish=true`
   and re-runs the gate itself before building. The `publish` job
   holds one constant job-level concurrency group with
-  `cancel-in-progress: false`, so publishes queue rather than
-  overlap or cancel each other. The separate gated `dry-run` job is
+  `cancel-in-progress: false` and `queue: max`, so publishes serialize
+  without replacing a pending publish (up to 100 queued jobs). The
+  separate gated `dry-run` job is
   read-only and its gates and build phase are byte-identical to
   publish's (enforced by `scripts/rechunk-publish-check.sh`).
 - The builder-stage `include_str!` gap that would have failed the
@@ -397,9 +394,10 @@ with its SBOM artifact), and approve it again in `ghcr-release`.
 Recovery by stage (read the summary's attempted and confirmed writes
 first):
 
-- **Config, login or preflight fails** (missing `DOCKERHUB_*`, bad
-  token, `skopeo list-tags` or inspection error): nothing was written.
-  Fix the cause and retry. Never publish GHCR-only.
+- **Config or login fails** (missing `DOCKERHUB_*` or bad token):
+  nothing was written. Fix the cause and retry. Never publish GHCR-only.
+  An inspection error after staging can leave scratch tags in either
+  registry, but no production alias has moved. Inspect the write log.
 - **SBOM generation fails:** stops before any push. Retry after fixing.
 - **Version conflict** (the full version exists with different digests,
   its digest is missing from one repository, or its evidence does not
