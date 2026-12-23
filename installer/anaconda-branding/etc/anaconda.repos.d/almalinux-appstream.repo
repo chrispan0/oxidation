@@ -1,0 +1,30 @@
+[appstream]
+name=Oxidation OS 1.0 Azure (EL10 AppStream)
+mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/appstream
+# baseurl=https://repo.almalinux.org/almalinux/10/AppStream/$basearch/os/
+enabled=1
+gpgcheck=1
+countme=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10
+metadata_expire=86400
+enabled_metadata=1
+
+[appstream-debuginfo]
+name=Oxidation OS 1.0 Azure (EL10 AppStream - Debug)
+mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/appstream-debug
+# baseurl=https://vault.almalinux.org/10/AppStream/debug/$basearch/
+enabled=0
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10
+metadata_expire=86400
+enabled_metadata=0
+
+[appstream-source]
+name=Oxidation OS 1.0 Azure (EL10 AppStream - Source)
+mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/appstream-source
+# baseurl=https://vault.almalinux.org/10/AppStream/Source/
+enabled=0
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-AlmaLinux-10
+metadata_expire=86400
+enabled_metadata=0

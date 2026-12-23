@@ -10,8 +10,11 @@
 # ostreecontainer --transport=oci (the same payload layout BIB uses).
 #
 # Honest limits: this is NOT a bootc-image-builder ISO. It has no
-# /.treeinfo, its installer environment is AlmaLinux Anaconda, and it
-# proves install/boot of the embedded image only. It does not prove
+# /.treeinfo, its installer environment is the base distro's Anaconda
+# with the Oxidation product.img branding overlay applied by
+# scripts/rebrand-iso.sh (volume label, GRUB titles, Anaconda
+# hub/sidebar/header, EFI vendor dir), and it proves install/boot of
+# the embedded image only. It does not prove
 # the BIB ISO or Secure Boot. With --live-gui-args it also injects
 # the GUI unit/binary (taken from the payload image) into Anaconda's
 # install.img and refuses to write a manifest unless
@@ -119,6 +122,7 @@ if (( dry )); then
     echo "Plan: render unattended Kickstart (poweroff, ostreecontainer --transport=oci, key-only oxidation user)"
   fi
   echo "Plan: remaster with $xorriso_bin -boot_image any replay -> $iso_out"
+  echo "Plan: rebrand ISO (scripts/rebrand-iso.sh): volume label OXIDATION_1_0_AZURE, Oxidation GRUB titles, /images/product.img Anaconda branding overlay"
   echo "Plan: live GUI kernel args on ISO boot entry: $([[ $live_gui_args == 1 ]] && echo yes || echo no)"
   if (( live_gui_args )); then
     echo "Plan: inject GUI unit/binary from $image into Anaconda install.img (scripts/inject-live-gui-install-img.sh)"
@@ -307,14 +311,21 @@ if (( live_gui_args )); then
   install_img_map=(-map "$gui_dir/install-injected.img" /images/install.img)
 fi
 echo "Remastering proof ISO (no sudo)"
-"$xorriso_bin" -indev "$base_iso" -outdev "$iso_out" \
+"$xorriso_bin" -indev "$base_iso" -outdev "$outdir/.oxidation-unbranded.iso" \
   -boot_image any replay \
   -map "$outdir/oxidation.ks" /oxidation.ks \
   -map "$outdir/container" /container \
   -map "$extract/grub.cfg" /EFI/BOOT/grub.cfg \
   "${install_img_map[@]}" \
   -commit >/dev/null
-[[ -s "$iso_out" ]] || die "xorriso produced no ISO"
+[[ -s "$outdir/.oxidation-unbranded.iso" ]] || die "xorriso produced no ISO"
+# Rebrand before anything records a checksum: volume label, GRUB
+# titles and the Anaconda product.img overlay must be Oxidation, and
+# rebrand-iso.sh fails closed (no output) if verification fails.
+"$repo/scripts/rebrand-iso.sh" "$outdir/.oxidation-unbranded.iso" "$iso_out" ||
+  die "ISO rebrand failed; unbranded intermediate kept at $outdir/.oxidation-unbranded.iso without manifest/checksum"
+rm -f -- "$outdir/.oxidation-unbranded.iso"
+[[ -s "$iso_out" ]] || die "rebrand produced no ISO"
 if (( live_gui_args )); then
   # Fail closed: no manifest/checksum for an ISO whose live GUI gate
   # does not pass, so it cannot be mistaken for gate evidence.
@@ -351,6 +362,8 @@ git_rev=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
     echo "live_gui_install_img=injected-from-payload-image"
     echo "live_gui_gate=pass"
   fi
+  echo "iso_volume_id=OXIDATION_1_0_AZURE"
+  echo "anaconda_branding=product.img"
   echo "boot_tested=no"
 } > "$outdir/manifest.txt"
 ls -lh -- "$iso_out"

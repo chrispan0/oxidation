@@ -1,0 +1,41 @@
+/* Oxidation OS Anaconda style overrides. Flat two-tone, no gradients:
+ * Charcoal #0E1514 surfaces, Bone #F4E9DC text, Rust #C75124 and
+ * Turquoise #2E8B7A accents (brand/BRAND.md). Loaded via the oxidation
+ * Anaconda profile custom_stylesheet; redhat.css in this directory is
+ * the same content, replacing the base profile's stylesheet so no
+ * base-distro sidebar/topbar artwork can show through. */
+
+@define-color oxidation_charcoal #0E1514;
+@define-color oxidation_bone #F4E9DC;
+@define-color oxidation_rust #C75124;
+@define-color oxidation_turquoise #2E8B7A;
+
+.logo-sidebar {
+    background-image: url('/usr/share/anaconda/pixmaps/sidebar-bg.png');
+    background-color: @oxidation_charcoal;
+    background-repeat: no-repeat;
+    background-size: cover;
+    background-position: top left;
+}
+
+.logo {
+    background-image: url('/usr/share/anaconda/pixmaps/sidebar-logo.png');
+    background-position: 50% 24px;
+    background-repeat: no-repeat;
+    background-size: 96px 96px;
+    background-color: transparent;
+}
+
+.product-logo {
+    background-image: none;
+    background-color: transparent;
+}
+
+AnacondaSpokeWindow #nav-box {
+    background-color: @oxidation_charcoal;
+    background-image: url('/usr/share/anaconda/pixmaps/topbar-bg.png');
+    background-repeat: no-repeat;
+    background-size: cover;
+    background-position: top left;
+    color: @oxidation_bone;
+}

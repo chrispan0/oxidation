@@ -56,6 +56,39 @@ else
   bad "interactive-gui kickstart rendering"
 fi
 
+if out=$(scripts/build-iso-rootless-proof.sh --dry-run --interactive-gui --ssh-pubkey-file "$scratch/id.pub" 2>&1) &&
+  [[ "$out" == *"rebrand ISO (scripts/rebrand-iso.sh): volume label OXIDATION_1_0_AZURE"* &&
+     "$out" == *"/images/product.img Anaconda branding overlay"* ]]; then
+  ok "dry-run plans ISO rebrand (volume label, GRUB titles, product.img)"
+else
+  bad "dry-run rebrand plan"
+fi
+
+# Anaconda branding overlay: buildstamp/product identity, sidebar
+# artwork, oxidation profile with efi_dir=oxidation, and no visible
+# base-distro name (upstream repo URLs are the only allowed mention).
+if command -v cpio >/dev/null && command -v gzip >/dev/null; then
+  if scripts/build-anaconda-product-img.sh "$scratch/product.img" >/dev/null 2>&1 &&
+     listing=$(gzip -dc "$scratch/product.img" | cpio -it --quiet 2>/dev/null) &&
+     [[ "$listing" == *"./.buildstamp"* &&
+        "$listing" == *"./etc/anaconda/profile.d/oxidation.conf"* &&
+        "$listing" == *"./usr/share/anaconda/pixmaps/sidebar-logo.png"* &&
+        "$listing" == *"./usr/share/anaconda/pixmaps/sidebar-bg.png"* &&
+        "$listing" != *"./README.md"* ]] &&
+     gzip -dc "$scratch/product.img" | cpio -i --quiet --to-stdout ./.buildstamp 2>/dev/null |
+       grep -qx 'Product=Oxidation' &&
+     gzip -dc "$scratch/product.img" | cpio -i --quiet --to-stdout ./etc/anaconda/profile.d/oxidation.conf 2>/dev/null |
+       grep -qx 'efi_dir = oxidation'; then
+    ok "product.img carries Oxidation buildstamp, profile, sidebar artwork"
+  else
+    bad "product.img contents"
+  fi
+  scripts/build-anaconda-product-img.sh "$scratch/product.img" >/dev/null 2>&1; rc=$?
+  if [[ $rc -eq 1 ]]; then ok "product.img overwrite refused"; else bad "product.img overwrite"; fi
+else
+  echo "skip product.img tests (cpio/gzip missing)"
+fi
+
 scripts/live-gui-iso-check.sh "$scratch/missing.iso" >/dev/null 2>&1; rc=$?
 if [[ $rc -eq 3 ]]; then ok "missing ISO inconclusive (3)"; else bad "missing ISO exit"; fi
 
@@ -154,6 +187,47 @@ if command -v xorriso >/dev/null && command -v mksquashfs >/dev/null && command 
     "$scratch/inject/out4.img" "$scratch/inject/unit.service" \
     "$scratch/inject/installer" >/dev/null 2>&1; rc=$?
   if [[ $rc -eq 3 ]]; then ok "missing install.img inconclusive (3)"; else bad "missing install.img exit"; fi
+  # ISO rebrand: volume label, GRUB titles and stage2 LABEL change
+  # together, product.img lands in /images, refusals fail closed.
+  if command -v cpio >/dev/null; then
+    mkdir -p "$scratch/rebrand/EFI/BOOT" "$scratch/rebrand/images"
+    cat > "$scratch/rebrand/EFI/BOOT/grub.cfg" <<'GRUB'
+set default="0"
+search --no-floppy --set=root -l 'AlmaLinux-10-3-x86_64-dvd'
+menuentry 'Install AlmaLinux 10.3' --class fedora --class gnu-linux {
+	linuxefi /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=AlmaLinux-10-3-x86_64-dvd inst.ks=cdrom:/oxidation.ks
+	initrdefi /images/pxeboot/initrd.img
+}
+menuentry 'Rescue an AlmaLinux system' --class fedora {
+	linuxefi /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=AlmaLinux-10-3-x86_64-dvd inst.rescue
+	initrdefi /images/pxeboot/initrd.img
+}
+GRUB
+    : > "$scratch/rebrand/images/install.img"
+    xorriso -as mkisofs -o "$scratch/rebrand-in.iso" -V AlmaLinux-10-3-x86_64-dvd \
+      -graft-points "/EFI=$scratch/rebrand/EFI" "/images=$scratch/rebrand/images" >/dev/null 2>&1
+    if scripts/rebrand-iso.sh "$scratch/rebrand-in.iso" "$scratch/rebrand-out.iso" >/dev/null 2>&1 &&
+       xorriso -indev "$scratch/rebrand-out.iso" -pvd_info 2>/dev/null |
+         grep -q 'Volume Id.*OXIDATION_1_0_AZURE' &&
+       xorriso -osirrox on -indev "$scratch/rebrand-out.iso" \
+         -extract /EFI/BOOT/grub.cfg "$scratch/rebrand-grub.cfg" >/dev/null 2>&1 &&
+       grep -q "Install Oxidation OS 1.0 Azure" "$scratch/rebrand-grub.cfg" &&
+       grep -q "Rescue an Oxidation OS system" "$scratch/rebrand-grub.cfg" &&
+       grep -q "LABEL=OXIDATION_1_0_AZURE" "$scratch/rebrand-grub.cfg" &&
+       ! grep -qi alma "$scratch/rebrand-grub.cfg" &&
+       xorriso -osirrox on -indev "$scratch/rebrand-out.iso" -find /images -maxdepth 1 -type f 2>/dev/null |
+         grep -qx "'/images/product.img'"; then
+      ok "rebrand-iso: volume label, GRUB titles, LABEL sync, product.img"
+    else
+      bad "rebrand-iso fixture"
+    fi
+    scripts/rebrand-iso.sh "$scratch/rebrand-in.iso" "$scratch/rebrand-out.iso" >/dev/null 2>&1; rc=$?
+    if [[ $rc -eq 1 ]]; then ok "rebrand overwrite refused"; else bad "rebrand overwrite"; fi
+    scripts/rebrand-iso.sh "$scratch/rebrand-in.iso" "$scratch/rebrand-in.iso" >/dev/null 2>&1; rc=$?
+    if [[ $rc -eq 2 ]]; then ok "rebrand in==out refused"; else bad "rebrand in==out"; fi
+  else
+    echo "skip rebrand fixture (cpio missing)"
+  fi
 else
   echo "skip fixture ISO tests (xorriso/mksquashfs/unsquashfs missing)"
 fi
