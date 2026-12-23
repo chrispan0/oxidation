@@ -11,10 +11,9 @@ to work them in, with the commands and evidence to record, is in
 [beta-runbook.md](beta-runbook.md); what is and is not pinned for
 reproducible builds is in [reproducibility.md](reproducibility.md).
 
-Last reviewed 2026-12-22 (docs only, base `a944414`), against the
-rootless proof runs of the same day. Those runs installed and booted
-the image in QEMU; they are not bootc-image-builder (BIB) artifacts and
-did not cover upgrade or rollback, so no checkbox below changed state.
+Last reviewed 2026-12-22 at `baed40f`, against the rootless proof runs
+and the CI ISO proof of the same day. Per-gate evidence and run links are
+in [release-gates.md](release-gates.md).
 
 ## Where things stand
 
@@ -24,8 +23,10 @@ did not cover upgrade or rollback, so no checkbox below changed state.
 - The image has been installed and booted in QEMU as an OSTree deployment
   by two [rootless proof runs](#rootless-qcow2-boot-proof-2026-12-22) on
   2026-12-22: key-only SSH, systemd `running`, SELinux Enforcing. The
-  outputs are local test artifacts with a throwaway SSH key. The BIB
-  qcow2 and ISO are **not boot-tested**.
+  outputs are local test artifacts with a throwaway SSH key.
+- The bootc-image-builder (BIB) ISO built, installed, and booted in CI on
+  2026-12-22 ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866), commit `c217443`). The
+  BIB qcow2 has **no passing boot proof**.
 - The virt-manager VM is a separate plain-ext4 rootfs with SSH and
   Cockpit verified. It is **not bootc/OSTree**, SELinux runs permissive
   there, and it proves nothing about atomic update or rollback.
@@ -44,7 +45,8 @@ did not cover upgrade or rollback, so no checkbox below changed state.
 
 - [ ] Real qcow2 built from the bootc image (not a dry-run), booted in
       QEMU, SSH reachable, `bootc status` sane on the booted host.
-- [ ] ISO image built the same way and boot-tested.
+- [x] ISO image built the same way and boot-tested (CI, 2026-12-22,
+      commit `c217443`). The release commit needs its own run.
 - [ ] Upgrade to a new image and rollback to the previous deployment,
       demonstrated on the booted host.
 - [ ] SELinux enforcing on the booted image with no new AVC denials
@@ -57,15 +59,11 @@ SELinux Enforcing, and a booted deployment in `rpm-ostree status`. A
 second run installed to a qcow2 in 135s, which also booted standalone
 ([evidence](#rootless-qcow2-boot-proof-2026-12-22)).
 
-Why every box stays open:
+Why the other boxes stay open:
 
-- BIB refuses rootless Podman, so the BIB qcow2 and ISO still need a
-  rootful build (sudo locally, or CI) and a boot test. The local sudo
-  attempt is recorded as blocked in
-  [phase2-build-report.md](phase2-build-report.md). The first CI ISO
-  dispatch failed in the build step on 2026-12-22; a fix is in
-  `scripts/build-iso.sh` and the re-dispatch is pending
-  ([CI ISO proof gate](release-gates.md#ci-iso-proof)).
+- BIB refuses rootless Podman, so the BIB qcow2 needs a rootful build
+  (sudo locally, or CI) and a boot test. No qcow2 proof run has passed
+  ([qcow2 gate](release-gates.md#qcow2-boot-proof)).
 - `bootc status` needs root and the proof user has a locked password, so
   the proofs read the deployment from `rpm-ostree status` instead.
 - Upgrade and rollback have not been run on any booted host.
@@ -115,10 +113,9 @@ for this phase. See [installer.md](installer.md) and
 Current blockers: nothing is published yet. The Docker Hub
 configuration (namespace `cpan0`) is maintainer-reported and unproven,
 and environment reviewers are unverified
-([publish-readiness.md](publish-readiness.md)). The first GHCR dry-run
-dispatch failed on a missing `installer/gui/index.html` COPY; that is
-fixed in the Containerfile but the re-dispatch has not happened, so the
-workflow is still unproven end to end. The `gh` CLI is not
+([publish-readiness.md](publish-readiness.md)). A publish dry run passed on
+2026-12-22 on `e0370f7` ([run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347)). Push,
+signing, and attestation have never run. The `gh` CLI is not
 installed on the maintainer laptop, so dispatch has to happen another
 way (GitHub web UI or a machine with `gh`). See
 [supply-chain.md](supply-chain.md).
@@ -136,9 +133,11 @@ QEMU boot evidence covers the
 [disposable-key UKI test](secure-boot.md#recorded-disposable-key-test-2026-12-21-wave-11).
 The [key custody runbook](key-custody-runbook.md) and
 [ceremony checklist](key-ceremony-checklist.md) document the custody and
-revocation design. The approval record is blank, open decisions still
-need Chris, and the production ceremony has not been executed. No
-production signing keys exist and no UKI has been signed with one.
+revocation design. A production public certificate is in
+`brand/secure-boot/` since `baed40f`. The custody box stays open because
+the maintainer records that the key was generated without the witness,
+hardware token, and rehearsal steps, and no backup restore test is
+recorded. Nothing in the repository is signed with it.
 
 ### 5. PID1 parity (post-v1 track, does not gate beta)
 
@@ -183,21 +182,17 @@ at all, even where that leaves parity incomplete for longer
 
 ## Current blockers, in one list
 
-1. **BIB qcow2 and ISO boot proof**: both need rootful Podman (sudo in
-   the main checkout, or CI) and neither is boot-tested. The first CI
-   ISO dispatch failed at the build step and needs a re-dispatch. The
-   rootless proof ISO and qcow2 did install and boot on 2026-12-22, but
-   they are test artifacts and do not close this.
+1. **BIB boot proof**: the qcow2 has no passing run. The ISO passed in CI
+   on `c217443` and needs a passing run on the release commit. The
+   rootless proof ISO and qcow2 are test artifacts and close neither.
 2. **GHCR + Docker Hub publish**: workflow exists, nothing
-   published. A publish dry run succeeded on 2026-12-22
-   (maintainer-reported; its run URL and commit are not recorded
-   here), but a final dry run on the exact release commit with the
+   published. A publish dry run passed on 2026-12-22 on `e0370f7`, but a
+   final dry run on the exact release commit with the
    evidence checklist recorded is still required, and the
    `ghcr-release` environment configuration is not verified.
-3. **Secure Boot keys**: offline signing and an encrypted 1Password
-   backup are approved. The [custody ceremony](key-custody-runbook.md)
-   still needs approval, rehearsal, and Chris present. No production
-   keys exist.
+3. **Secure Boot**: a production public certificate exists, but nothing is
+   signed with it, a backup restore test is not recorded, and enrollment
+   through MokManager is untested ([secure-boot.md](secure-boot.md)).
 4. **Telemetry endpoint**: no project endpoint exists by design. The
    schema and retention are documented in [telemetry.md](telemetry.md).
    Telemetry stays disabled by default and opt-in only, with no default

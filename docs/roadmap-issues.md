@@ -6,17 +6,16 @@ acceptance criteria that close it, and the evidence to attach. Nothing here
 is done until its criteria are met with evidence; a script existing is not
 acceptance. No dates are promised.
 
-Status baseline (2026-12-21): the bootc image builds and passes
-`bootc container lint`; the qcow2/QEMU boot path is unverified (qcow2
-building needs rootful podman via sudo); no image has been published or
-signed; the kernel, glibc, systemd, and OpenSSH are upstream C components,
+Status baseline (2026-12-22): the bootc image builds and passes
+`bootc container lint`; the CI ISO proof passed on `c217443`; no qcow2
+proof run has passed; no image has been published or signed; the kernel, glibc, systemd, and OpenSSH are upstream C components,
 with Rust in the Oxidation management layer, tools, and services. See
 [rust-everywhere.md](rust-everywhere.md). A plain-ext4 VM runs in
 virt-manager (permissive SELinux, not bootc) for tool verification;
 the AVC sweep script for P1-4 exists (`tests/avc-sweep.sh`) with a
 permissive baseline recorded in [testing.md](testing.md). Blockers
-that need a maintainer decision or credential: rootful-podman sudo
-for qcow2/ISO, GHCR publish dispatch, production Secure Boot keys,
+that need a maintainer decision or credential: the publish approval,
+offline Secure Boot signing (a public certificate exists, nothing is signed),
 and a telemetry endpoint (opt-in design only, nothing collected).
 
 Suggested labels are proposals until they exist in the repo; adjust when
@@ -27,9 +26,9 @@ filing.
 Labels: `boot`, `blocker`, `help wanted`
 
 Current state: `scripts/build-qcow2.sh` and `scripts/boot-test.sh` exist;
-neither has produced a verified boot. The blocker is procedural, not code:
-bootc-image-builder needs rootful podman, so a maintainer must run the
-build with sudo. Detail: [phase2-build-report.md](phase2-build-report.md),
+neither has produced a verified boot. bootc-image-builder needs rootful
+podman, so the proof runs in CI (`qcow2-proof.yml`) or locally with sudo.
+Detail: [release-gates.md](release-gates.md#qcow2-boot-proof),
 [testing.md](testing.md).
 
 Acceptance criteria:
@@ -52,9 +51,9 @@ Labels: `release`, `supply-chain`
 Current state: `.github/workflows/publish.yml` implements build, SPDX SBOM,
 GHCR push plus a Docker Hub mirror of the same digest, cosign keyless
 signing by digest, SBOM attestation, and provenance in both registries,
-with a dry-run default. No image has been published yet and no Docker
-Hub account/namespace/token is configured, so there is no signed
-release. Detail: [supply-chain.md](supply-chain.md).
+with a dry-run default. A dry run passed on `e0370f7`. No image has been
+published yet, and the Docker Hub settings are maintainer-reported and
+unproven by any run, so there is no signed release. Detail: [supply-chain.md](supply-chain.md).
 
 Depends on: P0-1 (do not publish an image that has not booted).
 
@@ -72,7 +71,7 @@ Acceptance criteria:
       digest (commands in [supply-chain.md](supply-chain.md)), output
       attached.
 - [ ] The published digest boots (qcow2 built from that digest, or
-      `bootc switch` to it in a VM) — attach evidence.
+      `bootc switch` to it in a VM). Attach evidence.
 - [ ] README/FAQ updated: what exists, how to verify, and that this is
       still pre-alpha with no support promise ([SECURITY.md](../SECURITY.md)
       supported-versions table updated).
@@ -98,7 +97,7 @@ Acceptance criteria:
 - [ ] ARM64 qcow2 boots under `qemu-system-aarch64` (or on real hardware,
       stated which) to login with SELinux enforcing; serial log attached.
 - [ ] CI decision recorded: path-filtered ARM64 build job, native runner,
-      or manual-only — with the reason.
+      or manual-only, with the reason.
 - [ ] Docs updated without implying ARM64 parity beyond what was tested.
 
 ## P1-4. SELinux AVC gate on a booted system
@@ -161,8 +160,11 @@ Acceptance criteria:
 Labels: `installer`, `boot`
 
 Current state: `scripts/build-iso.sh` builds an Anaconda ISO via
-bootc-image-builder (rootful podman, unverified), and
-`oxidation-installer` is dry-run-only — it partitions and writes nothing.
+bootc-image-builder (rootful podman). The CI proof installed one unattended
+and booted the disk on `c217443`
+([gate record](release-gates.md#ci-iso-proof)). The boxes below stay open
+until someone attaches the evidence each one asks for.
+`oxidation-installer` is dry-run-only. It partitions and writes nothing.
 Detail: [installer.md](installer.md).
 
 Depends on: P0-1, ideally P0-2 (install from a published, signed digest).
@@ -210,7 +212,8 @@ Acceptance criteria (all required before any default change is proposed):
 Labels: `kernel`, `research`
 
 Current state: the kernel is the upstream EL10 kernel, not rewritten in
-Rust, and will not be. The realistic scope is enabling the upstream Rust
+Rust, and will not be. A prototype upstream kernel and Rust module compiled
+in CI ([kernel.md](kernel.md)). Neither has been loaded. The realistic scope is enabling the upstream Rust
 subsystem where supported and an out-of-tree module skeleton for learning
 and CI. See [rust-everywhere.md](rust-everywhere.md) Layer 4.
 

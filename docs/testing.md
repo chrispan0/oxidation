@@ -1,8 +1,8 @@
 # Testing Oxidation OS
 
-Three layers, cheapest first. CI runs layers 1-2; layer 3 is local-only
-for now (rootful podman + a multi-GB qcow2 do not belong on hosted
-runners). Nothing here claims a gate passes until it has actually run.
+Three layers, cheapest first. CI runs layers 1-2 on changes. Layer 3 runs
+locally, or in CI by manual dispatch (`iso-proof.yml` and
+`qcow2-proof.yml`). Nothing here claims a gate passes until it has actually run.
 
 ## 1. Rust + shell (CI: `.github/workflows/ci.yml`)
 
@@ -92,10 +92,13 @@ separate deliberate step (signed image + SBOM, see
 `docs/architecture.md`); CI only proves the image builds and lints.
 Local equivalent: `scripts/build-image.sh`.
 
-## 3. QEMU boot test (local only)
+## 3. QEMU boot test (local, or manual CI dispatch)
+
+This section covers the local scripts. CI results are in
+[release-gates.md](release-gates.md).
 
 Prerequisites: a qcow2 from `sudo scripts/build-qcow2.sh`
-(rootful podman, privileged bootc-image-builder, at least 20 GB free — see
+(rootful podman, privileged bootc-image-builder, at least 20 GB free; see
 `docs/build.md`), `qemu-system-x86_64`, and ideally `/dev/kvm` access
 and OVMF firmware for UEFI boot.
 
@@ -108,7 +111,7 @@ scripts/boot-test.sh path/to/disk.qcow2
 OX_SSH_PORT=2223 OX_QEMU_MEMORY=8192 scripts/boot-test.sh
 ```
 
-Headless automation — boots the VM, polls every 5 s, succeeds on the
+Headless automation boots the VM, polls every 5 s, succeeds on the
 first of (a) a serial-log success marker or (b) a real SSH banner via
 `ssh-keyscan` on the forwarded port, then stops the VM. Exits 1 on
 timeout or early QEMU exit, printing the serial log tail:
@@ -145,7 +148,7 @@ If the headless check fails
   the image enables a serial console/getty. If it does not, the check
   relies on the SSH banner, which needs sshd enabled and first-boot
   provisioning (cloud-init user/keys) finished. If neither fires, read
-  `output/boot-test-serial.log` — firmware/bootloader output there
+  `output/boot-test-serial.log`. Firmware/bootloader output there
   means the VM started but userspace success was not observed.
 - Without `/dev/kvm` the script falls back to TCG emulation with a
   warning; EL10 under TCG is slow, so raise `--timeout` a lot.
@@ -186,14 +189,14 @@ permissive mode denials are logged without enforcing, so a clean
 permissive sweep is evidence toward enforcing, not an enforcing pass.
 First run (2026-12-21, plain-ext4 virt-manager VM, permissive): 41
 denials this boot, mostly systemd/fwupd/podman/cockpit against
-kernel_t contexts — that VM rootfs is not the bootc image, so this is
+kernel_t contexts. That VM rootfs is not the bootc image, so this is
 a baseline of the sweep working, not an image AVC verdict. The
 enforcing-mode gate on a bootc-booted system remains open (P1-4).
 
 ## Not yet automated
 
-Planned, not implemented — do not report these as passing: QEMU boot
-in CI (needs a self-hosted/KVM runner or a much cheaper disk image),
+Planned, not implemented. Do not report these as passing: QEMU boot
+on every change (the CI boot proofs are manual dispatches),
 upgrade/rollback between two image digests on a real host (the harness
 above exists, but it has only passed against its mock guest), SELinux AVC gate in
 enforcing mode on a bootc boot, cloud-init/Ignition smoke, boot-time

@@ -1,8 +1,19 @@
 # Release gates: kernel, Secure Boot, GHCR + Docker Hub, qcow2, ISO
 
-Audit snapshot, 2026-12-21, re-reviewed in wave24 at `6a3eeda`
-(guards and docs only; no gate below was run, dispatched, or closed by
-that review). This is the exact-blocker list behind
+Status as of 2026-12-22, reviewed at commit `baed40f`. The first public
+release is `v1.0.0`.
+
+| Gate | State | Evidence |
+|---|---|---|
+| CI ISO build, install, first boot | Passed on `c217443`; re-run needed on the release commit | [run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866) |
+| CI qcow2 build and boot | **Not passed** | [below](#qcow2-boot-proof) |
+| Upgrade and rollback on a booted host | **Not proven** | none |
+| Publish dry run | Passed on `e0370f7`; re-run needed on the release commit | [run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) |
+| GHCR and Docker Hub publish | **Not done** | nothing is published |
+| Secure Boot with the Oxidation key | **Not proven**; public certificate only | [below](#secure-boot--uki) |
+| Custom kernel | Prototype compiled; not part of `v1.0.0` | [run 51229997537](https://github.com/chrispan0/oxidation/actions/runs/51229997537) |
+
+This is the exact-blocker list behind
 Gate B in [marketing/launch-gates.md](marketing/launch-gates.md) and
 phases 1, 3, and 4 in [beta-readiness.md](beta-readiness.md). Nothing
 here is dispatched, published, signed, or boot-proven by writing it
@@ -31,20 +42,38 @@ timeout.
 The build manifest keeps `boot_tested=no`. This dispatch does not
 publish to GHCR or establish Secure Boot or live GUI installer proof.
 
-First dispatch (run 51127348707, 2026-12-22) failed in the Build
-Anaconda ISO step: bootc-image-builder derives the distro from
+**Passed on 2026-12-22, not yet on the release commit.**
+[Run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866) on `c217443` completed every enabled
+step: image build, ISO build, checksum and structure check, and the
+install check. That last step installs unattended to a scratch disk in
+QEMU, boots the disk alone, and requires key-only SSH, systemd as PID 1 in
+state `running`, and a booted OSTree deployment. It prints the SELinux mode
+without requiring Enforcing, so read the `iso-proof-evidence` artifact
+before claiming that. [Run 51190392054](https://github.com/chrispan0/oxidation/actions/runs/51190392054) on `cafbeb2`
+passed too. The image and the build scripts can change before the release,
+so **a passing run on the exact release commit is still required.** The ISO
+is a test artifact with a throwaway key. The run did not publish it.
+
+Earlier runs failed. The first dispatch (run 51127348707, 2026-12-22)
+failed in the Build Anaconda ISO step: bootc-image-builder derives the distro from
 os-release `ID`+`VERSION_ID` (`oxidation-10.3`), which has no entry in
 its repository registry, and `ID_LIKE` is not consulted
 (osbuild/bootc-image-builder#690). `scripts/build-iso.sh` now passes
 the AlmaLinux 10 BaseOS/AppStream/CRB repos via `--force-repo`
-(build-time only; `OX_FORCE_REPO_BASE` overrides the mirror). The gate
-stays open until a re-dispatch on current `main` succeeds.
+(build-time only; `OX_FORCE_REPO_BASE` overrides the mirror).
 
 ## qcow2 boot proof
 
-Status: **not built, not boot-proven.** The x86_64 builder has dry-run
-and SSH key validation coverage in `tests/qcow2-guards.sh`. Conversion
-still needs rootful Podman.
+Status: **not boot-proven.** No `qcow2-proof.yml` run has passed.
+[Run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833) on `4250336` was still in progress when
+this was written, and the runs before it failed. The x86_64 builder has
+dry-run and SSH key validation coverage in `tests/qcow2-guards.sh`.
+Conversion needs rootful Podman, in CI or locally.
+
+In CI, open **Actions → qcow2 proof → Run workflow** on `main`. It runs
+`scripts/boot-proof.sh`, which writes `boot-proof.txt` only when every leg
+passes. The same script runs locally ([build.md](build.md)). The manual
+sequence below does the same work step by step.
 
 On the laptop, from the directory containing this checkout, run in Bash
 and stop if any command fails:
@@ -154,11 +183,11 @@ prototype.
 Exact blockers, in order:
 
 1. Final dry run on the exact release commit, with the checklist
-   evidence above recorded. The first attempt failed on the missing
-   `installer/gui/index.html` COPY; a later dry run succeeded on
-   2026-12-22 (maintainer-reported, run URL and commit not recorded
-   here) and the publish job was skipped. That does not cover a
-   later release commit.
+   evidence above recorded. The first attempt (run 50847993674) failed
+   on the missing `installer/gui/index.html` COPY.
+   [Run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) succeeded on 2026-12-22 on
+   `e0370f7`, with the SBOM uploaded and the publish job skipped. That
+   does not cover a later release commit.
 2. Docker Hub mirror configuration check: namespace `cpan0`. The
    maintainer reports (2026-12-22) a Repo Read & Write token stored as
    `ghcr-release` environment secret(s). Confirm by name, not value,
@@ -199,26 +228,32 @@ Exact blockers, in order:
    workflow, so verification is manual (`docs/supply-chain.md`).
 7. A signed image still needs an upgrade-and-rollback test on the
    real bootc path before it is a release, per beta-readiness phase 3.
-8. `tests/rechunk-publish-check.sh` was failing at `6a3eeda` because it
-   grepped `publish.yml` for decision strings that moved into
-   `scripts/publish-gate-check.sh`; it now checks the workflow calls the
-   gate and the gate keeps its rules. A passing run still proves only
-   static workflow shape, not a publish.
+8. A passing `tests/rechunk-publish-check.sh` proves only static workflow
+   shape, not a publish.
 
 ## Secure Boot / UKI
 
-Status: **disposable-key mechanics proven, no production key.**
-A throwaway-signed UKI booted under OVMF with the key enrolled in a
+Status: **production public certificate published, nothing signed with
+it.** Commit `baed40f` adds `brand/secure-boot/oxidation-sb.crt` (PEM) and
+`oxidation-sb.der` (DER). They are the same certificate, valid from
+2026-12-23 to 2029-12-22 UTC. Its SHA-256 fingerprint is in
+[secure-boot.md](secure-boot.md). The commit proves that a public
+certificate exists. It does not show that any image, kernel, module, or
+UKI is signed with the matching key, or that Oxidation boots under Secure
+Boot.
+
+What has been tested used disposable keys: a throwaway-signed UKI booted under OVMF with the key enrolled in a
 VARS copy, and shim rejected a disposable signer with an empty MOK
 list (`docs/secure-boot.md`, recorded test). Guard tooling runs on
 push/PR and manual dispatch, dry-run only, no secrets.
 
 Exact blockers:
 
-1. Chris approved offline Secure Boot signing and an encrypted backup
-   in 1Password. The [custody ceremony](key-custody-runbook.md#6-offline-ceremony)
-   still needs approval and rehearsal. Chris must be present for
-   production key generation and the 1Password save.
+1. Custody evidence for the key is incomplete. The maintainer records that
+   it was generated on 2026-12-22 without the witness, hardware token, and
+   rehearsal the [runbook](key-custody-runbook.md) asks for. No restore
+   test of the encrypted backup is recorded. Do that test before anyone
+   enrolls the certificate.
 2. Positive MOK case unproven: shim booting a UKI once its key is
    enrolled via MokManager, in QEMU and then on real hardware.
 3. EL10 package names for `systemd-ukify`, `sbsigntools`, `pesign`,
@@ -233,10 +268,13 @@ Exact blockers:
 
 Status: **prototype pipeline only; shipped kernel is stock AlmaLinux
 10** (no `CONFIG_RUST`, so no Rust module builds or loads against
-it). The first prototype dispatch succeeded 2026-12-21 (run
-50848101882, `prototype=true`, no full build): tarball checksum,
-pinned rustc 1.78.0/bindgen 0.65.1, `rustavailable`, fragment merge,
-and config audit proven against upstream 6.12 + `defconfig`.
+it). [Run 51229997537](https://github.com/chrispan0/oxidation/actions/runs/51229997537) on `35a0386` passed on
+2026-12-23 UTC. It verified the tarball checksum, passed the config audit,
+built the full upstream 6.12 kernel from `defconfig` plus the Oxidation
+fragment, and built the `oxidation-hello` Rust module against it. That is a
+compile result: the kernel was not booted and the module was not loaded.
+An earlier success (run 50848101882) hid a failed config audit and proves
+less than it reported ([kernel.md](kernel.md#build-flow-manual-prototype)).
 Artifacts are unsigned experiment output
 (`signing=disabled-unsigned`, `secure_boot=not-enrolled`,
 `module_loaded=not-tested`).
@@ -251,8 +289,8 @@ archive.
 
 Exact blockers:
 
-1. `full_build=true` run not yet proven, so no built `.ko` exists;
-   without a full build the module step is expected to fail.
+1. The prototype kernel has not been booted and the module has not been
+   loaded, in a VM or anywhere else.
 2. No EL10-source tree or Alma base config: the prototype proves
    toolchain shape, not a shippable kernel. A release config must
    pass `scripts/kernel-config-audit.sh --strict`.

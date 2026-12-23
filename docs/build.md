@@ -2,8 +2,10 @@
 
 ## One-command boot proof
 
+From the repository root:
+
 ```sh
-cd ~/Oxidation && scripts/boot-proof.sh
+scripts/boot-proof.sh
 ```
 
 Run on an x86_64 host with at least 20 GB free, rootless and rootful
@@ -45,12 +47,18 @@ The proof record carries the result, and the build manifest keeps
 `boot_tested=no`. The script moves an earlier proof record aside
 before replacing its artifact.
 
-A real bootc boot is still unproven until this command passes on the
-build host. A plain-ext4 virt-manager VM can show that systemd runs as
+The BIB qcow2 boot is unproven until this command passes, here or in the
+CI qcow2 proof ([gate record](release-gates.md#qcow2-boot-proof)). A plain-ext4 virt-manager VM can show that systemd runs as
 PID 1. A bootc proof also requires an authenticated guest session and
 a booted image reported by bootc.
 
 ## Installer ISO
+
+To build an ISO that installs with your own settings, follow the
+[operator guide](operator-guide.md#option-c-installer-iso-with-your-own-settings).
+To prove an unattended install and first boot, use
+`scripts/iso-install-test.sh` ([guide](installer-live.md#prove-an-unattended-install-and-first-boot)).
+The check below is weaker: it stops when the installer starts.
 
 The ISO variant uses an existing fresh `localhost/oxidation:dev` in
 rootful Podman. Refresh the image with the qcow2 flow above or build
@@ -58,7 +66,6 @@ it with `scripts/build-image.sh` and load it with
 `podman save localhost/oxidation:dev | sudo podman load`.
 
 ```sh
-cd ~/Oxidation
 OX_ISO_BOOT_MARKER='<extended regex for a line observed in the installer serial log>' scripts/boot-proof.sh --iso
 ```
 
