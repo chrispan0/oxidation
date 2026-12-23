@@ -23,8 +23,12 @@ There is no timer, image, installer, or first-boot integration.
    error, never silently dropped or stored.
 4. **Anonymous, rotating install id.** A random 128-bit id, generated from
    the OS RNG, not derived from hostname, MAC, machine-id, serial, or any
-   account. It rotates every 30 days by default, so successive ids are
-   unlinkable. Deleting or rotating it breaks linkage to past records.
+   account. It rotates every 30 days by default, which limits direct
+   id linkage between periods but does not guarantee unlinkability:
+   records can still correlate through receipt days and distinctive
+   payload fields, especially in small populations. Deleting or
+   rotating it removes the direct id link to past records, nothing
+   more.
 5. **Preview and dry-run first.** `preview` prints the exact JSON bytes;
    `send` is a dry-run unless `--apply` is given. Neither touches the
    network, and preview before opt-in creates no state file.
@@ -51,7 +55,7 @@ Exactly these fields, nothing else:
 | Field | Values | Why |
 |---|---|---|
 | `schema` | `1` | Versioning |
-| `install_id` | 32 lowercase hex, rotates ≤30 days | Count installs / dedupe, unlinkable across rotations |
+| `install_id` | 32 lowercase hex, rotates ≤30 days | Count installs / dedupe; rotation limits direct id linkage, not a guarantee of unlinkability |
 | `os_version` | e.g. `10.0` | Version adoption, EOL planning |
 | `arch` | `x86_64`, `aarch64`, `arm`, `riscv64`, `ppc64le`, `s390x` | Build/target priorities |
 | `update_success` | `true`, `false`, `"unknown"` | Catch broken updates early |
@@ -118,8 +122,12 @@ HTTPS uses native system trust roots (including the usual
 SSL_CERT_FILE/SSL_CERT_DIR overrides the platform loader honors, so
 run it with a trusted environment). An enterprise CA works when the
 system trusts it and the receiver certificate matches the endpoint name.
-Certificate revocation (CRL/OCSP) is not checked; SPKI pins are the
-mitigation for a compromised receiver key.
+Certificate revocation (CRL/OCSP) is not checked. SPKI pins do not
+protect against a compromised pinned key — a compromised key still
+matches its own pin. If a pinned receiver key is compromised, replace
+the key and remove its pin from clients (ship the replacement pin
+first, per the backup-pin note below); pinning only narrows which keys
+are accepted, it revokes nothing.
 The client requires TLS 1.2 or 1.3 and offers `http/1.1` via ALPN.
 Optional `tls_pins=<hex>,<hex>` entries are SHA-256 hashes of the leaf
 certificate's SPKI, checked after chain and hostname verification. An empty
