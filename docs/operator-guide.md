@@ -15,7 +15,7 @@ staging / pre-alpha and not for production. Open gates are tracked in
 | Rootless qcow2 install | 2026-12-22, QEMU: install in 135s, qcow2 booted standalone, `qemu-img check` clean |
 | bootc-image-builder (BIB) ISO | Passed in CI on 2026-12-22 on commit `c217443` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)): unattended install in QEMU, then key-only SSH and systemd `running` on the installed disk. Needs a passing run on the release commit |
 | BIB qcow2 | Passed in CI on 2026-12-23 UTC on commit `4250336` ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)): booted in QEMU with key-only SSH and a booted image in `bootc status`. Needs a passing run on the release commit |
-| Upgrade and rollback on a booted host | **Unproven** |
+| Upgrade and rollback on a booted host | Unsigned local KVM lab passed on older commits ([scope](release-gates.md#local-upgrade-and-rollback-proof)); signed release path **unproven** |
 | Recovery steps below | **Unproven**; written from the code and the mechanism, not from a drill |
 | GUI installer | **Cannot install.** It checks answers and exports a file. On 2026-12-22 it started inside the installer environment of a rootless proof ISO, but real `--live-gui` BIB builds stay refused |
 | Published image | **None.** Nothing is on GHCR or Docker Hub, and there is no signed release |

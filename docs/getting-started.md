@@ -90,8 +90,10 @@ passed in CI. The disk embeds a throwaway key, so do not deploy it. See [build.m
   (port 9090), cloud-init for first-boot provisioning.
 - An immutable `/usr`: you do not `dnf install` into a running system.
   Changes go into a new image; `bootc upgrade` / `bootc rollback` move
-  between deployments, and `oxctl` and `oxpkg` wrap them. Upgrade and
-  rollback are unproven on a booted host.
+  between deployments, and `oxctl` and `oxpkg` wrap them. An unsigned
+  local KVM lab proved upgrade and rollback on older commits; the signed
+  release path is unproven
+  ([scope](release-gates.md#local-upgrade-and-rollback-proof)).
 - No desktop. The Plymouth `oxidation` theme is wired in, but the branded
   splash has not been visually verified.
 

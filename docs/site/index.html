@@ -84,8 +84,9 @@
     </div>
     <p class="status"><strong>Not for production.</strong> SELinux is set to
     enforcing in config and reported Enforcing on the 2026-12-22 rootless
-    proof installs; the separate local VM runs permissive. Upgrade and rollback
-    on a booted host are unproven.
+    proof installs; the separate local VM runs permissive. An unsigned
+    local KVM lab proved upgrade and rollback on older commits; the
+    signed release path is unproven.
     Boot time is unmeasured and no boot-time claim is made.</p>
   </section>
 
@@ -161,7 +162,7 @@ release:    none yet, wait for a release</code></pre>
           <tr><th scope="row">Rootless proof install</th><td>2026-12-22 in QEMU: unattended ISO install in 115s, then key-only SSH, systemd running, 0 failed units. A qcow2 installed the same way in 135s also booted standalone. Test artifacts, not official images</td></tr>
           <tr><th scope="row">CI installer ISO</th><td>Installed and booted in QEMU on 2026-12-22, commit <code>c217443</code>; must pass again on the release commit</td></tr>
           <tr><th scope="row">qcow2</th><td>Built and booted in QEMU in CI, commit <code>4250336</code>; must pass again on the release commit</td></tr>
-          <tr><th scope="row">Upgrade and rollback</th><td>Unproven on a booted host</td></tr>
+          <tr><th scope="row">Upgrade and rollback</th><td>Unsigned local KVM lab passed on older commits; signed release path unproven</td></tr>
           <tr><th scope="row">Installer</th><td>Answer file, validation, dry-run only. The GUI cannot install</td></tr>
           <tr><th scope="row">SELinux</th><td>Enforcing on the proof installs; permissive on the separate local VM</td></tr>
           <tr><th scope="row">Plymouth splash</th><td>Wired into the image; branded boot not verified</td></tr>
@@ -188,6 +189,11 @@ release:    none yet, wait for a release</code></pre>
       <li><a href="../operator-guide.md">Operator guide</a>: install in a VM, upgrade, roll back, recover</li>
       <li><a href="../release-notes-v1.0.0.md">v1.0.0 release notes (draft)</a>: real features and blockers</li>
       <li><a href="../../SUPPORT.md">Support</a>: where questions and bugs go</li>
+      <li><a href="../release-gates.md">Release gates</a> and
+          <a href="../publish-readiness.md">publish readiness</a>: what must
+          pass before <code>v1.0.0</code>, and the first-publish checklist</li>
+      <li><a href="../eol-policy.md">End-of-life policy</a>: two years of
+          security support per stable minor stream from <code>v1.0.0</code></li>
       <li><a href="../faq.md">FAQ</a>: the honest answers, including the kernel question</li>
       <li><a href="../architecture.md">Architecture</a> &middot;
           <a href="../base-image.md">Base image</a> &middot;
