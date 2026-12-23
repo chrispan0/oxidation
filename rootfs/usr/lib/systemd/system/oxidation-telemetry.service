@@ -1,0 +1,26 @@
+[Unit]
+Description=Oxidation opt-in telemetry send (no-op unless opted in)
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# --if-enabled: with no opt-in config this exits 0, creates no state,
+# and sends nothing. Opt in at install (asked, default no) or with
+# `oxidation-telemetry opt-in --endpoint https://telemetry.oxidation.me`;
+# turn off any time with `oxidation-telemetry opt-out --send-delete`.
+# boot_success=true is literal: this boot reached timers.target.
+ExecStart=/usr/bin/oxidation-telemetry send --apply --if-enabled --boot-success true
+TimeoutStartSec=1min
+StateDirectory=oxidation
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/oxidation
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+NoNewPrivileges=yes

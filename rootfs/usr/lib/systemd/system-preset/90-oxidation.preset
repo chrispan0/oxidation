@@ -22,6 +22,11 @@ disable oxidation-web.service
 # of staging in that file; opt in to windowed auto-reboot there plus
 # enabling the reboot-window timer.
 enable oxidation-update-stage.timer
+# Opt-in telemetry (Chris, 2026-12-23): client + weekly timer ship in
+# the image, but the timer sends nothing and creates no state unless
+# the operator said yes at install (asked, default no) or ran
+# `oxidation-telemetry opt-in`. Turn off: `oxidation-telemetry opt-out`.
+enable oxidation-telemetry.timer
 disable oxidation-reboot-window.timer
 # Live kernel command line only. Never enable on installed systems.
 disable oxidation-installer-gui.service

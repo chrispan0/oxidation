@@ -1,0 +1,15 @@
+[Unit]
+Description=Weekly Oxidation opt-in telemetry send (inert unless opted in)
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md
+
+[Timer]
+# Enabled by the shipped preset; sends nothing unless the operator
+# opted in (installer ask defaults to no). Weekly + jitter so receipt
+# day does not pin a host's schedule; Persistent catches up downtime.
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+Unit=oxidation-telemetry.service
+
+[Install]
+WantedBy=timers.target

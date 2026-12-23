@@ -10,8 +10,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY installer/oxidation.ks.in ./installer/oxidation.ks.in
 COPY installer/gui/index.html ./installer/gui/index.html
-# oxidation-ssh (russh prototype) and oxidation-telemetry (opt-in stub,
-# no endpoint) are deliberately not installed in the image.
+# oxidation-ssh (russh prototype) is deliberately not installed.
+# oxidation-telemetry ships with HTTPS (rustls feature; the workspace
+# build above is the no-TLS default, so rebuild it after) plus a weekly
+# timer that is a no-op unless the operator opted in at install
+# (asked, default no) or via `oxidation-telemetry opt-in`.
 RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxctl /out/usr/bin/oxctl && \
     install -Dm0755 target/release/oxpkg /out/usr/bin/oxpkg && \
@@ -23,7 +26,9 @@ RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxidation-backup /out/usr/libexec/oxidation-backup && \
     install -Dm0755 target/release/oxidation-fw /out/usr/libexec/oxidation-fw && \
     install -Dm0755 target/release/oxidation-log /out/usr/libexec/oxidation-log && \
-    install -Dm0755 target/release/oxidation-update /out/usr/libexec/oxidation-update
+    install -Dm0755 target/release/oxidation-update /out/usr/libexec/oxidation-update && \
+    CARGO_HOME=/tmp/cargo cargo build --release -p oxidation-telemetry --features rustls && \
+    install -Dm0755 target/release/oxidation-telemetry /out/usr/bin/oxidation-telemetry
 
 # Self-built Rust tools missing from EL10/EPEL (see docs/rust-tools.md).
 # Versions pinned; --locked uses each crate's published Cargo.lock.
@@ -143,7 +148,7 @@ RUN sed -i \
          sed -i -e 's/^name=AlmaLinux \$releasever - /name=Oxidation OS 1.0 Azure (EL10 /' \
                 -e '/^name=Oxidation OS 1.0 Azure/ s/$/)/' "$repo_file"; \
        done \
-    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket oxidation-update-stage.timer \
+    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
     && systemctl set-default multi-user.target
 
 # bootc/ostree hygiene: no mutable state baked into /var or /home.
