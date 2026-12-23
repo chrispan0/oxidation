@@ -150,9 +150,9 @@ required evidence and checks.
 Prompts for hostname, timezone, target disk (defaulting to the first
 disk `--check` sees), wipe confirmation, image ref, admin user, SSH key
 or password hash, DHCP vs static networking, and telemetry consent
-(default no; explains the aggregate payload, that yes is consent only
-with no default endpoint, and turn-off via
-`oxidation-telemetry` `opt-out`). The GUI front end is held to the next
+(default no; explains the aggregate payload, that yes opts in to
+`https://telemetry.oxidation.me` via the shipped weekly timer, and
+turn-off via the client's `opt-out --send-delete`). The GUI front end is held to the next
 beta and is not an Azure gate. A password-only answer
 file validates but cannot render a Kickstart. Invalid answers
 re-prompt with a hint; EOF takes defaults and lets final validation

@@ -65,7 +65,7 @@ what exists, not what is planned as if it shipped.
 | ARM64 | Native CI builds; no ARM64 release image published |
 | Secure Boot | Production public certificate in [`brand/secure-boot/`](brand/secure-boot/oxidation-sb.crt); a test UKI signed with the production key booted under QEMU/OVMF via shim with the cert in MokList on 2026-12-23, and unsigned/no-MOK cases were rejected. Interactive MokManager enrollment, physical hardware, and a signed shipped artifact remain untested |
 | Kernel | Stock AlmaLinux 10 kernel, in C. A separate unsigned prototype kernel and Rust module compiled in CI; neither has been booted, loaded, or shipped |
-| Telemetry | Opt-in only; disabled by default, no default endpoint, nothing collected until an operator opts in |
+| Telemetry | Opt-in only; disabled by default, client + weekly timer shipped but inert until an operator opts in (installer ask, default no) |
 
 Detail: [docs/phase2-build-report.md](docs/phase2-build-report.md) and
 [docs/roadmap.md](docs/roadmap.md). Roadmap items are goals, not promises,

@@ -3,27 +3,29 @@
 Oxidation telemetry exists to answer a few aggregate questions - which
 versions and architectures are in use, whether updates succeed, and roughly
 what class of hardware people run - so releases can be prioritized. It is
-**off by default, has no default endpoint, and is not enabled in the image
-or by any timer.** Nothing is collected, queued, or sent until an operator
-explicitly opts in with an endpoint they chose. This crate
-(`crates/oxidation-telemetry`) provides the manual client and example receiver.
-The installer asks during install (default no, payload and turn-off
-explained; answer-file `[telemetry] enabled=false`): yes records
-consent only and still sends nothing until an endpoint is configured
-with `opt-in --endpoint`. There is no timer or first-boot integration,
-and no feedback form.
+**off by default.** The client (`/usr/bin/oxidation-telemetry`, built with
+HTTPS) and a weekly timer (`oxidation-telemetry.timer`) ship in the image,
+but the timer is a no-op that creates no state and sends nothing unless
+the operator opted in. The installer asks during install (default no,
+payload, endpoint, and turn-off explained; answer-file
+`[telemetry] enabled=false`): yes is the opt-in and writes an enabled
+config for `https://telemetry.oxidation.me` into the installed system;
+no writes an explicit disabled config with no endpoint. Operators can
+also opt in later, to that endpoint or their own receiver, with
+`opt-in --endpoint`. There is no feedback form.
 
 ## Principles
 
-1. **Disabled by default, forever.** Fresh installs and upgrades ship with
-   no config file, which means disabled. The installer asks during
-   install (default no) and explains what would be sent and how to
-   turn it off (`oxidation-telemetry` `opt-out`); answering yes records
-   consent in the answer file only. Enabling still requires the
-   explicit `opt-in` command with an endpoint.
-2. **No default endpoint.** Opt-in requires `--endpoint`. Homelab and
-   enterprise operators point it at their own receiver; there is no
-   phone-home destination baked in.
+1. **Disabled by default, forever.** No config file, or `enabled=false`,
+   means disabled: the weekly timer exits 0, creates no state, and sends
+   nothing (`send --apply --if-enabled`). The installer asks during
+   install (default no) and explains what would be sent, where, and how
+   to turn it off (the client's `opt-out --send-delete`).
+2. **Endpoint only after opt-in.** Answering yes at install records
+   `https://telemetry.oxidation.me` in `/etc/oxidation/telemetry.conf`;
+   answering no records no endpoint. The manual `opt-in` command still
+   requires an explicit `--endpoint`, so homelab and enterprise
+   operators can point it at their own receiver instead.
 3. **Allowlist, not blocklist.** The schema v2 payload has exactly ten fields (below); schema v1 payloads with exactly the six v1 fields are still accepted on ingest.
    Client and server both reject anything else - unknown fields are an
    error, never silently dropped or stored.
@@ -81,7 +83,7 @@ duplicate keys.
 ## Client
 
 ```sh
-oxidation-telemetry status                 # disabled, no endpoint
+oxidation-telemetry status                 # disabled unless opted in
 oxidation-telemetry status --json          # machine-readable status
 oxidation-telemetry preview                # exact JSON, sends nothing
 oxidation-telemetry opt-in --endpoint https://telemetry.example.org
@@ -123,10 +125,12 @@ Build the client with HTTPS support using the non-default `rustls` feature.
 cargo build --locked -p oxidation-telemetry --features rustls
 ```
 
-Sending telemetry still requires opting in with an explicit endpoint and
-running `send --apply`. The default build reports a not-wired error for
-HTTPS sends. Plain HTTP is available on loopback for testing the example
-receiver. Telemetry has no default endpoint, timer, or image wiring.
+Sending telemetry requires opting in (installer yes, or `opt-in
+--endpoint`) - then the shipped weekly timer runs
+`send --apply --if-enabled --boot-success true`, or run `send --apply`
+manually. The image builds the client with the `rustls` feature; a
+default-features build reports a not-wired error for HTTPS sends. Plain
+HTTP is available on loopback for testing the example receiver.
 
 HTTPS uses native system trust roots (including the usual
 SSL_CERT_FILE/SSL_CERT_DIR overrides the platform loader honors, so
@@ -155,7 +159,13 @@ client-side timeout.
 ## Server ingest spec
 
 Example receiver: `oxidation-telemetry-receiver` (std-only, same crate).
-It is a reference/example, not a hardened public service.
+It handles connections concurrently (bounded at 32 threads, excess gets
+`429`) so one stalled client cannot time out queued POSTs; the store
+lock is held only for the update plus its persist, never across socket
+reads. The production endpoint `https://telemetry.oxidation.me` runs it
+behind a TLS-terminating proxy; the aggregate dashboard is private,
+Tailscale-only (`100.70.0.1:8798`), and shows crash/boot aggregates
+with no install ids or IPs.
 
 - `POST /v1/telemetry` - strict allowlist validation as above.
   `202` accepted, `400` invalid (including any non-allowlisted field),

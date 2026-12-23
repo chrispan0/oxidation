@@ -33,8 +33,9 @@ What you are running:
 - The kernel, glibc, systemd, and OpenSSH are upstream C from the
   AlmaLinux 10 base. The Oxidation Rust crates contain no `unsafe` code
   (workspace lint `unsafe_code = "deny"`).
-- Telemetry is opt-in only, disabled by default, with no default endpoint
-  ([telemetry.md](telemetry.md)).
+- Telemetry is opt-in only and disabled by default: the shipped weekly
+  timer sends nothing unless you said yes at install or ran
+  `oxidation-telemetry opt-in` ([telemetry.md](telemetry.md)).
 - Oxidation is licensed under Apache-2.0 only; upstream packages keep
   their own licenses.
 

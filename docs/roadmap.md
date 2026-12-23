@@ -179,6 +179,7 @@ advance:
 - Beta win condition: nothing breaks and 10 different users on
   diverse systems experience no errors.
 - Telemetry: asked during install, default no, with payload and
-  turn-off explained; consent only until an endpoint is configured.
+  turn-off explained; yes opts in to telemetry.oxidation.me via the
+  shipped weekly timer, no means nothing is ever sent.
   Schema v2 crash/boot failure enum, private Tailscale-only
   dashboard (see telemetry.md). No feedback form.

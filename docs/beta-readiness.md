@@ -208,10 +208,10 @@ at all, even where that leaves parity incomplete for longer
 3. **Secure Boot**: a production public certificate exists, but nothing is
    signed with it, a backup restore test is not recorded, and enrollment
    through MokManager is untested ([secure-boot.md](secure-boot.md)).
-4. **Telemetry**: no default endpoint is baked in by design. The
-   schema and retention are documented in [telemetry.md](telemetry.md).
-   Telemetry stays disabled by default and opt-in only, with no default
-   endpoint.
+4. **Telemetry**: client and weekly timer ship in the image, inert
+   unless the operator opts in (installer ask, default no; yes records
+   `https://telemetry.oxidation.me`). Schema and retention are
+   documented in [telemetry.md](telemetry.md).
 5. **Upgrade/rollback and VM fidelity**: the
    [local unsigned KVM lab](release-gates.md#local-upgrade-and-rollback-proof)
    passed an upgrade and rollback with SELinux Enforcing. Signed
