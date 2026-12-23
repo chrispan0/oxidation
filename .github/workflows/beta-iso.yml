@@ -167,6 +167,7 @@ jobs:
           python3 - \
             "$RUNNER_TEMP/beta-iso-build/bootiso/install.iso" \
             "$RUNNER_TEMP/beta-iso-logs" \
+            "$RUNNER_TEMP/beta-iso-boot-scratch" \
             "$OX_OVMF_CODE" "$OX_OVMF_VARS_TEMPLATE" <<'PY'
           import json
           import shutil
@@ -176,9 +177,9 @@ jobs:
           import time
           from pathlib import Path
 
-          iso, logs, ovmf_code, ovmf_vars = sys.argv[1:5]
+          iso, logs, scratch, ovmf_code, ovmf_vars = sys.argv[1:6]
           logs = Path(logs)
-          scratch = logs / "boot-scratch"
+          scratch = Path(scratch)
           scratch.mkdir(exist_ok=True)
           target = scratch / "target.raw"
           with open(target, "wb") as fh:
@@ -232,10 +233,11 @@ jobs:
                   ["tesseract", str(png), "stdout"],
                   capture_output=True, text=True, check=False).stdout
               (logs / f"{name}.ocr.txt").write_text(ocr)
+              ppm.unlink(missing_ok=True)
               return ocr
 
           hub = False
-          pressed_continue = False
+          welcome_attempts = 0
           deadline = time.time() + 600
           try:
               while time.time() < deadline:
@@ -250,19 +252,26 @@ jobs:
                       print(f"screendump not ready: {error}", flush=True)
                       continue
                   flat = " ".join(ocr.split()).lower()
-                  print(f"OCR: {flat[:300]}", flush=True)
-                  if "installation destination" in flat and \
-                          "user creation" in flat:
+                  print(f"OCR: {flat[:600]}", flush=True)
+                  if "installation destination" in flat and (
+                          "user creation" in flat or
+                          "root password" in flat):
                       screendump("installer-hub")
                       hub = True
                       break
-                  if not pressed_continue and "continue" in flat:
+                  if "what language would you like" in flat:
                       # Welcome/language screen: accept the default
-                      # language to reach the summary hub.
-                      screendump("installer-welcome")
-                      monitor_cmd("sendkey ret")
-                      pressed_continue = True
-                      print("sent Return on welcome screen", flush=True)
+                      # language to reach the summary hub. Escalate
+                      # through keyboard routes if one does not take.
+                      if welcome_attempts == 0:
+                          screendump("installer-welcome")
+                      keys = ("ret", "alt-c", "tab", "tab", "ret",
+                              "shift-tab", "ret")
+                      if welcome_attempts < len(keys):
+                          key = keys[welcome_attempts]
+                          monitor_cmd(f"sendkey {key}")
+                          print(f"welcome screen: sent {key}", flush=True)
+                      welcome_attempts += 1
           finally:
               if qemu.poll() is None:
                   qemu.terminate()
