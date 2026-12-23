@@ -53,17 +53,20 @@ Current state: `.github/workflows/publish.yml` implements build, SPDX SBOM,
 GHCR push plus a Docker Hub mirror of the same digest, cosign keyless
 signing by digest, SBOM attestation, and provenance in both registries,
 with a dry-run default. A dry run passed on `e0370f7`. No image has been
-published yet, and the Docker Hub settings are maintainer-reported and
-unproven by any run, so there is no signed release. Detail: [supply-chain.md](supply-chain.md).
+published yet. The Docker Hub setting names and namespace were verified
+by name on 2026-12-23 UTC, but authentication is unproven by any run, so
+there is no signed release. Detail: [supply-chain.md](supply-chain.md).
 
 Depends on: P0-1 (do not publish an image that has not booted).
 
 Acceptance criteria:
 
 - [ ] Dry run passes on the release commit.
-- [ ] Docker Hub account/namespace/token configured on the
-      `ghcr-release` environment (see supply-chain.md); no namespace
-      is hardcoded or guessed.
+- [ ] Docker Hub account/namespace/token proven by a publish run. The
+      setting names and namespace `cpan0` were verified by name on the
+      `ghcr-release` environment on 2026-12-23 UTC (see
+      supply-chain.md); token validity and permissions are not proven
+      until a run authenticates.
 - [ ] Real publish pushes `ghcr.io/chrispan0/oxidation` and the
       Docker Hub mirror at the same digest and signs that digest in
       both registries; the workflow's own verify steps pass.

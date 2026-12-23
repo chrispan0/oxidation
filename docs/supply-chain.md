@@ -1,10 +1,11 @@
 # Supply chain: publishing, signing, SBOM, provenance
 
 Status: workflow landed, no image published yet, to GHCR or to its
-Docker Hub mirror (`docker.io/cpan0/oxidation`). The maintainer reports
-(2026-12-22) the Docker Hub token is stored in the `ghcr-release`
-environment; no run has proven it, and required reviewers on that
-environment are not verified. The first real publish is a deliberate act
+Docker Hub mirror (`docker.io/cpan0/oxidation`). Read-only API checks on
+2026-12-23 UTC verified the `ghcr-release` required reviewer and
+deployment restrictions and the Docker Hub setting names plus namespace
+by name only; no run has proven registry authentication or token
+permissions. The first real publish is a deliberate act
 (tag push or manual dispatch) gated by
 [publish-readiness.md](publish-readiness.md); until it happens this
 document describes the mechanism, not a shipped guarantee. It covers
@@ -451,10 +452,10 @@ and [bootc verification behavior](https://bootc.dev/bootc/security.html).
 
 - No image has been published to GHCR or Docker Hub. A dry run passed on
   2026-12-22 on `e0370f7` ([run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347)). The
-  release commit needs its own. The Docker Hub environment configuration is
-  maintainer-reported and unproven by any run; if any of the three
-  values is missing, a publish fails closed at mirror config
-  validation.
+  release commit needs its own. The Docker Hub environment setting names
+  and namespace were verified by name on 2026-12-23 UTC, but
+  authentication is unproven by any run; if any of the three values is
+  missing, a publish fails closed at mirror config validation.
 - Host-side enforcement: `scripts/bootc-policy-check.sh` validates a
   candidate signature policy offline, but no policy is installed in
   the image and no bootc policy keys exist, so a host does not yet
