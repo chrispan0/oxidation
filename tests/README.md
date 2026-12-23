@@ -21,6 +21,10 @@ Fast, no-VM checks (also run in CI, see docs/testing.md):
 - `tests/docs-check.sh` — fixture tests for `scripts/docs-check.sh`
   (broken links, missing script references, overclaim phrases); it also
   runs the checker on the real tree.
+- `tests/rust-swaps-check.sh` — Stage 0 guard for the Rust-swap
+  decisions in `docs/rust-swaps.md`: fallbacks still shipped,
+  replacements still prototype/side-by-side, systemd/Plymouth/RPM-DNF
+  kept. Update it only with the gate evidence for a stage change.
 - `shellcheck scripts/*.sh tests/*.sh` — shell lint gate in CI.
 
 Slow, local-only checks (need a built qcow2, see docs/build.md):

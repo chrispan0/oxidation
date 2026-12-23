@@ -87,6 +87,7 @@ jobs:
           tests/sbom-verify.sh
           tests/reproducibility-check.sh
           tests/docs-check.sh
+          tests/rust-swaps-check.sh
           tests/iso-manifest-guards.sh
           tests/iso-boot-test-check.sh
           tests/iso-install-test-check.sh
