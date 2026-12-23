@@ -38,6 +38,7 @@ for base, _dirs, names in os.walk(os.path.join(root, "docs")):
 files.sort()
 
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+REFDEF = re.compile(r"^\s{0,3}\[(?!\^)([^\]]+)\]:\s*<?([^>\s]+)>?(?:\s+\"[^\"]*\")?\s*$")
 SCRIPT = re.compile(r"(?<![\w./-])((?:scripts|tests)/[A-Za-z0-9._-]+\.sh)\b")
 OVERCLAIM = re.compile(
     r"production[- ]ready|fully reproducible|bit[- ]for[- ]bit|"
@@ -107,7 +108,11 @@ for rel in files:
             continue
         if fence:
             continue
-        for target in LINK.findall(line):
+        targets = LINK.findall(line)
+        refdef = REFDEF.match(line)
+        if refdef:
+            targets.append(refdef.group(2))
+        for target in targets:
             if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("//"):
                 continue
             file_part, _, frag = target.partition("#")

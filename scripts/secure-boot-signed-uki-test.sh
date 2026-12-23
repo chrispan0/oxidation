@@ -351,7 +351,9 @@ done
 
 cp -- "$ovmf_vars_template" vars-enrolled.fd
 read -r db_guid < /proc/sys/kernel/random/uuid
-"$virt_fw_vars" -i vars-enrolled.fd --enroll-cert test.der \
+# Explicitly enable Secure Boot on the positive control; do not inherit
+# whatever SecureBootEnable the template happens to carry.
+"$virt_fw_vars" -i vars-enrolled.fd --set-true SecureBootEnable --enroll-cert test.der \
     --microsoft-kek none --microsoft-db none --no-microsoft \
     -d db --add-db "$db_guid" test.der -o vars-out.fd ||
     die_failure "disposable certificate enrollment failed"

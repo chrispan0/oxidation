@@ -110,6 +110,15 @@ scripts/ghost.sh
 ````'
 expect "tilde and long fences skipped" 0 '0 problem' "$script" "$tmp/tildefence"
 
+tree reflink '[guide][g]
+
+[g]: docs/missing.md'
+expect "broken reference link"   1 'broken link: docs/missing.md' "$script" "$tmp/reflink"
+tree reflinkok '[guide][g]
+
+[g]: docs/other.md#some-heading'
+expect "reference link ok"       0 '0 problem' "$script" "$tmp/reflinkok"
+
 expect "real checkout is clean"    0 'docs-check: [0-9]+ files, 0 problem' "$script"
 
 echo "docs-check: $pass passed, $fail failed"
