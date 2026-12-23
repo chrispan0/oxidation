@@ -196,7 +196,7 @@ impl Wizard {
             (Step::Ssh, "ssh_key") => a.ssh_authorized_keys.push(value),
             (Step::Ssh, "password_hash") => a.password_hash = optional(value),
             (Step::Update, "image") => a.image = value,
-            _ => return Err(format!("Unknown field on {}: {field}", self.step.title())),
+            _ => return Err(format!("Unknown field on {}", self.step.title())),
         }
         Ok(())
     }

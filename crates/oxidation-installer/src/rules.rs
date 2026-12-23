@@ -61,9 +61,8 @@ pub(crate) fn valid_ssh_key(key: &str, example: bool) -> bool {
         && ((example && blob == PLACEHOLDER_KEY_BLOB) || key_blob_ok(kind, blob))
 }
 
-/// EL crypto policies (DEFAULT) make sshd refuse shorter RSA keys, and
-/// Kickstart locks every password, so a short key would install a host
-/// nobody can log in to.
+/// EL crypto policies (DEFAULT) make sshd refuse shorter RSA keys. SSH
+/// remains key-only even when the admin gets a password for sudo.
 pub(crate) const MIN_RSA_BITS: usize = 2048;
 
 /// Standard base64 (OpenSSH key data), padding optional but never more
@@ -182,13 +181,17 @@ pub(crate) fn valid_password_hash(h: &str) -> bool {
     let Some(rest) = h.strip_prefix('$') else {
         return false;
     };
-    let fields: Vec<&str> = rest.split('$').collect();
+    // At most four fields. A fifth always fails, even on a long run of '$'.
+    let fields: Vec<&str> = rest.splitn(5, '$').collect();
     match fields.as_slice() {
         [id @ ("5" | "6"), rest @ ..] => {
             let (salt, digest) = match rest {
                 [rounds, salt, digest]
                     if rounds.strip_prefix("rounds=").is_some_and(|n| {
-                        (1..=9).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+                        // crypt(5): 1000..=999999999, no leading zero or sign.
+                        (4..=9).contains(&n.len())
+                            && !n.starts_with('0')
+                            && n.bytes().all(|b| b.is_ascii_digit())
                     }) =>
                 {
                     (salt, digest)
@@ -204,6 +207,7 @@ pub(crate) fn valid_password_hash(h: &str) -> bool {
         }
         ["2b" | "2y", cost, digest] => {
             cost.len() == 2
+                && cost.bytes().all(|b| b.is_ascii_digit())
                 && cost.parse::<u8>().is_ok_and(|c| (4..=31).contains(&c))
                 && crypt64(digest, 53..=53)
         }
@@ -431,6 +435,52 @@ mod tests {
             "$y$j9T$S30iGSesLzNvUARcq7Z5i0$Si53VGtx1ri3prW4cqDmbA4JRuMN9WJZUkuu30A8Oq",
         ] {
             assert!(!valid_password_hash(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn crypt_parameters_are_canonical_decimal() {
+        for rounds in ["1000", "999999999"] {
+            assert!(valid_password_hash(&HASH.replacen(
+                "$6$",
+                &format!("$6$rounds={rounds}$"),
+                1
+            )));
+        }
+        for rounds in ["0", "999", "01000", "+1000", "1000000000", "1000 --lock"] {
+            assert!(!valid_password_hash(&HASH.replacen(
+                "$6$",
+                &format!("$6$rounds={rounds}$"),
+                1
+            )));
+        }
+        let bcrypt = "$2y$05$K6JGadLmjyXxc3TSqKqTKes7Mq4C3ls.PWbWmvo3pCGABdgMM2G06";
+        assert!(valid_password_hash(bcrypt));
+        assert!(!valid_password_hash(&bcrypt.replace("$05$", "$+5$")));
+    }
+
+    #[test]
+    fn crypt_fields_cannot_carry_kickstart_syntax() {
+        // Keep a real digest and legal field lengths so only the alphabet can reject these.
+        for salt in [
+            "x --lock",
+            "x\t--uid=0",
+            "x\n%post",
+            "x\rrootpw",
+            "x\0",
+            "x\"",
+            "x'",
+            "x\\",
+            "x#",
+            "x;",
+            "x:",
+            "x$",
+            "x@@DISK@@",
+            "x\u{2028}",
+            "x\u{a0}",
+            "x$(id)",
+        ] {
+            assert!(!valid_password_hash(&HASH.replace("saltsalt", salt)));
         }
     }
 

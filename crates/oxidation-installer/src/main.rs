@@ -25,7 +25,9 @@ mod tui;
 
 // ---------------------------------------------------------------- model
 
-#[derive(Debug, Clone, PartialEq)]
+// Neither parsed values nor complete answers are safe to log.
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
 pub struct Answers {
     pub hostname: String,
     pub timezone: String,
@@ -144,7 +146,8 @@ mode = "dhcp"
 
 // ------------------------------------------------------- TOML-ish parse
 
-#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+#[derive(Clone, PartialEq)]
 enum Value {
     Str(String),
     Int(i128),
@@ -176,7 +179,7 @@ fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
                 section.as_str(),
                 "system" | "disk" | "image" | "user" | "network" | "safety"
             ) {
-                return Err(format!("line {line_no}: unknown section [{section}]"));
+                return Err(format!("line {line_no}: unknown section"));
             }
             continue;
         }
@@ -185,10 +188,10 @@ fn parse_answer_file(text: &str) -> Result<BTreeMap<String, Value>, String> {
             .ok_or_else(|| format!("line {line_no}: expected key = value"))?;
         let key = key.trim();
         if section.is_empty() {
-            return Err(format!("line {line_no}: key '{key}' before any [section]"));
+            return Err(format!("line {line_no}: key before any [section]"));
         }
         if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(format!("line {line_no}: bad key '{key}'"));
+            return Err(format!("line {line_no}: bad key"));
         }
         let full = format!("{section}.{key}");
         if out.contains_key(&full) {
@@ -278,7 +281,7 @@ fn parse_quoted(v: &str, line_no: usize) -> Result<String, String> {
                 Some('t') => s.push('\t'),
                 Some('"') => s.push('"'),
                 Some('\\') => s.push('\\'),
-                other => return Err(format!("line {line_no}: bad escape \\{:?}", other)),
+                _ => return Err(format!("line {line_no}: bad escape in string")),
             }
         } else if c == '"' {
             return Err(format!("line {line_no}: unescaped quote in string"));
@@ -2478,6 +2481,8 @@ mod tests {
             "password = hunter2-secret",
             "password = \"hunter2-secret",
             "password_hash = $6$hunter2-secret",
+            "password_hash \"$6$hunter2-secret\" = false",
+            "[$6$hunter2-secret]",
             "ssh_authorized_keys = [hunter2-secret]",
         ] {
             let error = parse_answer_file(&format!("[user]\n{line}\n")).unwrap_err();
