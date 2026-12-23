@@ -169,7 +169,9 @@ Exact blockers, in order:
 3. The publish job names the `ghcr-release` GitHub Environment
    (wave28), but required reviewers on it are not verified; without
    them an eligible tag push publishes with no human approval.
-   Before the first publish, confirm in repo
+   Do not push a release tag or dispatch a publish run until this
+   step is verified; reviewer setup is a pre-publish gate, not
+   post-publish cleanup. Before the first publish, confirm in repo
    Settings > Environments that `ghcr-release` has required reviewers (and optionally
    restrict deployment branches/tags to `main` and `v*`); if the
    environment does not exist when a publish first runs, GitHub

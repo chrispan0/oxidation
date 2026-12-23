@@ -53,9 +53,19 @@ unless marked "today".
 - firewalld default zone `public` allows only `ssh` and `cockpit`
   services, with no intra-zone forwarding
   (`rootfs/etc/firewalld/zones/public.xml`). Cockpit is an admin UI
-  exposed on that zone by default: on untrusted networks remove it
-  (`firewall-cmd --permanent --zone=public --remove-service=cockpit`)
-  or move it to a trusted/VPN zone, and keep SSH key-only.
+  exposed on that zone by default: on untrusted networks remove it from
+  both the running and the saved configuration
+  (`firewall-cmd --zone=public --remove-service=cockpit` and
+  `firewall-cmd --permanent --zone=public --remove-service=cockpit`),
+  then verify the active zone no longer lists it
+  (`firewall-cmd --zone=public --list-services`). `--permanent` alone
+  only saves the change: Cockpit stays reachable through the running
+  zone until a reload. Reloading instead (`firewall-cmd --reload`)
+  applies the saved configuration but normally discards runtime-only
+  changes (see
+  [firewall.md](firewall.md#runtime-and-permanent-changes)), so check
+  for those first. Or move Cockpit to a trusted/VPN zone, and keep SSH
+  key-only.
 - Kernel/network sysctl baseline
   (`rootfs/usr/lib/sysctl.d/50-oxidation.conf`): kptr/dmesg restrict,
   unprivileged BPF off, `ptrace_scope=1`, protected links/fifos, no
