@@ -105,9 +105,9 @@ Two local runs used a rootless proof ISO, not BIB:
 - Real hardware, the Plymouth splash, Cockpit login, and cloud-init first
   boot are unverified end to end.
 - Upgrade to a new image and rollback are unproven on a booted host.
-- The Kickstarts in this repository lock every password, so a host
-  installed from them has SSH access but no `sudo` until you
-  [arrange root access](operator-guide.md#root-access-on-an-installed-host).
+- Proof and default Kickstarts give key-only SSH access without `sudo`.
+  The [private admin password option](operator-guide.md#root-access-on-an-installed-host)
+  still needs an installed VM test.
 - The GUI can check answers and export a file, but it cannot install. It
   has started in the installer environment of a rootless proof ISO only.
 - The installer's destructive path is not implemented. Installs go through

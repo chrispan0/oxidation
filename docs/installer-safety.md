@@ -39,7 +39,8 @@ size_bytes = 68719476736   # exact size in bytes, exact match
 
 `--check` prints each disk's serial and byte size for pinning. The
 safety check probes `/sys/block/<dev>/device/serial` (falling back to
-WWID) and the sector count × logical block size. Refusals:
+WWID) and multiplies the sysfs sector count by 512 bytes, even on a
+disk with 4096-byte logical blocks. Refusals:
 
 - serial or size not pinned in the answer file;
 - probed disk reports no serial (identity unverifiable — this is the
@@ -63,8 +64,8 @@ the target disk:
 
 Detection reads `/proc/mounts` and `/proc/swaps`, maps partition
 devices to their parent disk (`sda2`→`sda`, `nvme0n1p2`→`nvme0n1`,
-`mmcblk0p1`→`mmcblk0`), and resolves one level of device-mapper
-slaves (`/dev/mapper/...` → `dm-N` → underlying disks). Removable
+`mmcblk0p1`→`mmcblk0`), and follows stacked block devices through
+their sysfs dependencies to the underlying disks. Removable
 media and existing partitions are warnings, not blockers: a USB
 target can be legitimate, but the operator is told to check it is
 not the install stick, and how many partitions a wipe would erase.
@@ -95,10 +96,9 @@ rollback_plan = "boot rescue USB and restore the disk image"
 
 Required: `backup_verified = true`, a backup location that is an
 absolute path or URI **and not on the target disk** (a backup the
-wipe would erase is not a backup), and a rollback plan of at least a
-sentence. These are attestations, not proofs — the installer cannot
-verify backup contents — but requiring them in the file forces the
-decision to be made and recorded before, not after, the wipe.
+wipe would erase is not a backup), and a rollback plan of at least 10
+bytes after trimming. These are operator declarations. The safety check
+does not verify backup contents or test the recovery plan.
 
 ### 5. Partition-plan validation
 
@@ -117,13 +117,18 @@ validator (`validate_partition_plan`), not just the built-in builder.
 
 ## Running the gate
 
+Run both commands in a trusted live environment on the target machine,
+not on the build host. The probe reads that machine's `/sys` and `/proc`.
+Populate the pins and safety declarations above before the second command.
+
 ```sh
 oxidation-installer --check                                   # serials + byte sizes
 oxidation-installer --answer-file answers.toml --safety-check # read-only gate
 ```
 
-Exit `0` only when every guard passes; exit `2` with the full
-blocker list otherwise. Passing still executes nothing: destructive
+Exit `0` only when every guard passes. Exit `1` means the answer file
+could not be read and `2` means invalid input, probe failure or a blocked
+gate. Passing still executes nothing: destructive
 install is unimplemented, and the report says so. The dry-run plan
 (`--dry-run`) also prints the gate state (pinned / NOT PINNED,
 phrase set / MISSING) so an unpinned example can never look ready.
@@ -133,7 +138,9 @@ collect safety pins; a destructive install will require an answer
 file that passes `--safety-check`. The Kickstart renderer is the one
 existing path that can erase a disk (via Anaconda `clearpart`); run
 `--safety-check` against the same answer file before using a
-rendered Kickstart, and treat a failed gate as a stop.
+rendered Kickstart, and treat a failed gate as a stop. Neither rendering
+nor Anaconda runs this gate. The Kickstart selects the disk by name, not
+by the pinned serial. Recheck after any disk or configuration change.
 
 ## Kickstart credentials and private media
 
@@ -143,8 +150,9 @@ passwords and omits `[user].password_hash` even if supplied, so stdout
 does not expose it and the admin key alone gives no root access.
 
 Only `--kickstart --answer-file answers.toml --use-password-hash --output NEWFILE`
-uses the hash, for the `wheel` admin only. The supported crypt formats,
-`rootpw --lock` and key-only SSH settings are unchanged. See
+embeds a validated crypt hash for the `wheel` admin. Plaintext is rejected.
+Both modes require an SSH key and keep `rootpw --lock` and key-only SSH.
+Neither grants passwordless sudo. See
 [Password-backed sudo](installer.md#password-backed-sudo).
 
 An exposed hash lets anyone test password guesses offline.
@@ -152,8 +160,9 @@ An exposed hash lets anyone test password guesses offline.
 does not follow copies. Restrict the answer file, Kickstart, builder
 `config.toml` and ISO to the operator.
 Keep them out of Git, logs and published artifacts. Remove unneeded copies.
-**Never pass a private Kickstart to `scripts/build-iso.sh --dry-run --kickstart`.**
-It prints the Kickstart contents, including the hash.
+`scripts/build-iso.sh --dry-run --kickstart` refuses a private Kickstart
+without printing it. A private build needs a fresh `bootiso` directory,
+suppresses builder output and protects `config.toml` and the ISO (0600).
 
 ## Execution-plan dry run
 

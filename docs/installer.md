@@ -128,15 +128,17 @@ network), services to enable, and the update/rollback story afterwards
 `--safety-check` evaluates, read-only, the gate a future destructive
 install must pass: pinned disk serial + exact size matching the
 probed disk, refusal of system/live-media/mounted/swap disks, the
-exact `WIPE <device> SERIAL <serial>` phrase, a verified off-disk
-backup location and rollback plan, and partition-plan validation
-(GPT reserves, alignment, minimum sizes, fits the disk). Exit `0`
-only when every guard passes, `2` with the blocker list otherwise;
-passing still executes nothing. `--check` prints serials and byte
+exact `WIPE <device> SERIAL <serial>` phrase, off-disk backup and
+rollback declarations, and partition-plan validation (GPT reserves,
+alignment, minimum sizes, fits the disk). Exit `0` means every guard
+passed, `1` means an unreadable answer file, and `2` means a failed
+check or invalid input. Passing executes nothing. `--check` prints serials and byte
 sizes for pinning, and the dry-run plan shows the gate state.
 Full design and threat model: [installer-safety.md](installer-safety.md).
-Run the gate before using a rendered Kickstart, whose `clearpart`
-does erase the selected disk.
+Run `oxidation-installer --answer-file answers.toml --safety-check` in a
+trusted live environment on the machine whose disk will be erased, not
+on the build host. Stop if it fails. The renderer does not run this probe
+and Anaconda's `clearpart` does erase the selected disk.
 
 Use `--exec-plan` to review the proposed arguments and gates after the disk
 safety, backup evidence, and preflight checks pass. See the
@@ -186,7 +188,9 @@ untouched and exits with code `2`.
 Use `q` or `quit` to abort. End of input also aborts. Both exit with code
 `1` and write no answer file. The wizard only performs a dry run.
 `--output` saves answers with `--tui` and `--interactive`, or the rendered
-file with `--kickstart --answer-file FILE`.
+file with `--kickstart --answer-file FILE`. Terminal input can echo as
+you type. For private media use the file method below instead of pasting
+credentials into a wizard.
 
 Run `oxidation-installer --tui-frame [STEP]` to print a single frame using
 the built-in example. Omit `STEP` for Disk or supply `disk`, `network`,
@@ -219,9 +223,10 @@ umask 077
 mkdir -p output
 work=$(mktemp -d "$PWD/output/installer.XXXXXXXX") || exit 1
 answers="$work/answers.toml"
-cargo run -p oxidation-installer -- --print-example > "$answers"
+cargo build -p oxidation-installer
+target/debug/oxidation-installer --print-example > "$answers"
 # Edit the answer file with your real SSH public key, target disk, and image.
-cargo run -p oxidation-installer -- --kickstart --answer-file "$answers" --output "$work/locked.ks"
+target/debug/oxidation-installer --kickstart --answer-file "$answers" --output "$work/locked.ks"
 ```
 
 Running `--kickstart` alone emits a labeled example with an unusable
@@ -257,10 +262,11 @@ chmod 600 "$answers" && printf '\n[user]\n' >> "$answers" &&
 ```
 
 Stop on error. Do not pass hashes as CLI arguments, paste them into the
-browser, or commit the file. Opt in only when rendering private media:
+browser, or commit the file. Run the [safety check](#destructive-install-safety-check)
+on the target with the final answer file. Then opt in on the build host:
 
 ```sh
-oxidation-installer --kickstart --answer-file "$answers" --use-password-hash --output "$work/private.ks"
+target/debug/oxidation-installer --kickstart --answer-file "$answers" --use-password-hash --output "$work/private.ks"
 ```
 
 This flag needs both a file and `--output`. The output must not exist,
@@ -272,8 +278,8 @@ required. The image adds no passwordless sudo.
 
 The file embeds the hash, which allows offline guessing. Restrict the
 answer file, Kickstart, builder `config.toml` and ISO to the operator.
-**Never use the private file with `scripts/build-iso.sh --dry-run --kickstart`,**
-which prints all Kickstart contents. See
+`scripts/build-iso.sh --dry-run --kickstart` refuses a private Kickstart
+without printing its contents. See
 [credentials and private media](installer-safety.md#kickstart-credentials-and-private-media).
 Installed behavior is unproven, so run the
 [VM checks](operator-guide.md#root-access-on-an-installed-host).
@@ -299,8 +305,8 @@ instead. See the
 [live GUI guide](installer-live.md#preview-the-iso-live-gui-wiring-dry-run-only).
 
 Dry-run prints the shell-escaped Podman invocation and the TOML
-configuration, including any Kickstart, without invoking Podman or writing
-files. Use it only with a locked Kickstart. It uses the
+configuration, including a locked Kickstart, without invoking Podman or
+writing files. It uses the
 host architecture to choose the default output directory. Kickstart
 embedding uses Python 3 from the host.
 
@@ -313,8 +319,11 @@ x86_64 and `output-arm64/` for aarch64 when unspecified.
 For a rendered Oxidation Kickstart, the script removes its standalone
 `ostreecontainer` directive. Handwritten Kickstarts must omit it. The
 positional image passed to the script determines what the ISO installs.
-A real build writes the Kickstart into `config.toml` and the ISO. The
-default build configuration supplies no login credential. See the
+A real build writes the Kickstart into `config.toml` and the ISO. For a
+private Kickstart use a fresh `--output-dir`. The builder creates a new
+`bootiso` directory (0700), suppresses external builder logs and protects
+the config and ISO (0600). The default build configuration supplies no
+login credential. See the
 [bootc-image-builder Kickstart documentation](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/using_image_mode_for_rhel_to_build_deploy_and_manage_operating_systems/creating-bootc-compatible-base-disk-images-by-using-bootc-image-builder).
 
 The bootc-image-builder (BIB) ISO from `scripts/build-iso.sh` installed and

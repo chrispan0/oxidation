@@ -35,17 +35,17 @@ server (dry run)** on Review. The server checks the values using the CLI
 answer-file validator. Fix any reported errors and validate again.
 On success, the response includes a redacted dry-run plan and an
 answer-file section. **Download answer file** saves that section as
-`oxidation-answers.toml`. If you supplied a password hash, it appears in
-the answer-file section and download, just as it does with
-`--interactive --output`. Keep that file private.
+`oxidation-answers.toml`. The GUI is SSH-key-only. It does not accept or
+download password hashes. For [password-backed sudo](installer.md#password-backed-sudo),
+add a crypt hash offline to a private copy and opt in at render time.
 
 ## Render a Kickstart and preview the ISO build
 
 Review the exported file and make sure it satisfies the
 [Kickstart requirements](installer.md#kickstart). Use a real SSH public
-key and check the target disk and image. The rendered Kickstart locks root
-and admin passwords, omits any answer-file password hash, and ships with
-no known password.
+key and check the target disk and image. The default command below locks
+both passwords and omits any answer-file hash. The admin can log in with
+an SSH key but has no root access.
 
 ```sh
 oxidation-installer --kickstart --answer-file oxidation-answers.toml > oxidation.ks
