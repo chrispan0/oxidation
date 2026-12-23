@@ -320,8 +320,9 @@ passed() {
 
 capture_screen() {
   if [[ -e "$screendump" || -L "$screendump" ]]; then
-    mkdir -p -- "$(dirname -- "$screendump")" &&
+    if mkdir -p -- "$(dirname -- "$screendump")"; then
       mv -fT -- "$screendump" "$screendump.prev-$(date -u +%Y%m%dT%H%M%SZ)" || true
+    fi
   fi
   local image="$scratch/screen.ppm"
   if ! command -v python3 >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
