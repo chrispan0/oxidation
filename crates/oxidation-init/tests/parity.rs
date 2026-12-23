@@ -263,7 +263,8 @@ fn unit_files_override_environment_and_keep_other_services() {
 fn child_accepts_activation_socket_on_fd3() {
     let temp = TempDir::new();
     let path = temp.0.join("activation.sock");
-    drop(bind_listener(&path).unwrap()); // Leave a stale socket for bind to replace.
+    // Stale-inode recovery is covered by the socket_activation unit test.
+    // Keep this descriptor-passing test independent of concurrent fork/exec.
     let listener = bind_listener(&path).unwrap();
     let mut command = Command::new(BIN);
     command.arg("--socket-child");
@@ -791,7 +792,7 @@ fn session_group_sigterm_reaches_grandchild() {
     fs::write(
         &script,
         format!(
-            "trap ':' TERM\n(trap 'echo TERM > {}; exit 0' TERM; : > {}; sleep 10) &\nwait\nwait\n",
+            "trap 'while [ ! -s {0} ]; do sleep 0.01; done; exit 0' TERM\n(trap 'echo TERM > {0}; exit 0' TERM; : > {1}; sleep 10) &\nwait\n",
             received.display(),
             ready.display(),
         ),

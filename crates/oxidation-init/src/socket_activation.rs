@@ -187,6 +187,25 @@ mod tests {
     use crate::test_support::TempDir;
     use std::os::unix::net::UnixDatagram;
 
+    // Concurrent test subprocesses can inherit descriptors between fork and
+    // exec. CLOEXEC closes those copies at exec, so wait for that handoff only
+    // after the test has explicitly dropped the owning listener.
+    fn after_inherited_fds_close<T>(mut operation: impl FnMut() -> io::Result<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match operation() {
+                Ok(value) => return value,
+                Err(error)
+                    if error.kind() == io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("stale socket was not recovered: {error}"),
+            }
+        }
+    }
+
     #[test]
     fn unlink_refuses_live_sockets_and_removes_stale_ones() {
         let temp = TempDir::new();
@@ -199,7 +218,7 @@ mod tests {
         // The owner exited: its leftover file is recovered.
         drop(listener);
         assert!(stream.exists());
-        drop(bind_listener(&stream).unwrap());
+        drop(after_inherited_fds_close(|| bind_listener(&stream)));
 
         let datagram = temp.0.join("dgram.sock");
         let socket = UnixDatagram::bind(&datagram).unwrap();
@@ -208,7 +227,7 @@ mod tests {
             io::ErrorKind::AddrInUse
         );
         drop(socket);
-        unlink_stale_socket(&datagram).unwrap();
+        after_inherited_fds_close(|| unlink_stale_socket(&datagram));
         assert!(!datagram.exists());
     }
 }
