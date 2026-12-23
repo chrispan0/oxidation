@@ -233,6 +233,33 @@ systemd running, SELinux Enforcing, booted deployment
 `ostree-unverified-image:oci:/run/install/repo/container` via
 rpm-ostree status (`bootc status` is root-only).
 
+## Personal interactive graphical ISO (rootless)
+
+`scripts/build-iso-rootless-proof.sh --interactive-gui
+--ssh-pubkey-file <pubkey>` builds the same rootless remaster with a
+graphical Anaconda Kickstart instead of the unattended text proof:
+`graphical` + `inst.graphical` (never `inst.text`), prefilled
+locale/keyboard/timezone/network, root locked, and deliberately
+no `ignoredisk`/`clearpart`/`autopart`/`part`, so no disk is touched
+until the person at the console picks an Installation Destination and
+begins the install. It reboots after install instead of powering off.
+No user is pre-created: a Kickstart user greys out the User Creation
+spoke (verified 2026-12-23), so with root locked Anaconda requires
+creating an admin user with a password in the GUI, giving
+console/Cockpit/sudo access. The given SSH key is installed by a
+`%post` script for every regular user created, so key login works
+whatever username is chosen. There is no `sshkey` directive: it
+crashes Anaconda at "Creating users" when that user was not created
+(verified 2026-12-23). Anaconda enables Begin Installation even with no
+user created and root disabled (verified 2026-12-23), so the `%post`
+fallback also creates a locked `oxidation` wheel admin with the key
+and NOPASSWD sudo in that case; set a password with `passwd` after
+first SSH login if Cockpit/console access is wanted. Because it embeds a named person's public key it is a
+personal VM/machine ISO, never a public download; the public beta ISO
+is `scripts/build-iso.sh --public-beta` (no embedded user or key).
+The manifest records `installer_mode=interactive-graphical` and
+`disk_directives=none-user-selected`.
+
 ## Live GUI gate: kernel append is not enough
 
 `scripts/live-gui-iso-check.sh <iso>` checks both legs: the ISO boot

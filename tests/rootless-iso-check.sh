@@ -37,6 +37,25 @@ else
   bad "live-gui-args dry-run"
 fi
 
+if out=$(scripts/build-iso-rootless-proof.sh --dry-run --interactive-gui --ssh-pubkey-file "$scratch/id.pub" 2>&1) &&
+  [[ "$out" == *"interactive graphical Kickstart"* &&
+     "$out" == *"no clearpart/autopart/part/ignoredisk"* &&
+     "$out" == *"not a public download"* &&
+     "$out" != *"render unattended Kickstart"* ]]; then
+  ok "interactive-gui dry-run plans graphical hub, no disk directives"
+else
+  bad "interactive-gui dry-run"
+fi
+# The interactive Kickstart/grub rendering itself: graphical, never
+# text/clearpart/autopart/poweroff (that is the unattended proof).
+if grep -q '^graphical$' scripts/build-iso-rootless-proof.sh &&
+  grep -q 'inst.graphical' scripts/build-iso-rootless-proof.sh &&
+  grep -q 'disk_directives=none-user-selected' scripts/build-iso-rootless-proof.sh; then
+  ok "interactive-gui renders graphical kickstart + inst.graphical"
+else
+  bad "interactive-gui kickstart rendering"
+fi
+
 scripts/live-gui-iso-check.sh "$scratch/missing.iso" >/dev/null 2>&1; rc=$?
 if [[ $rc -eq 3 ]]; then ok "missing ISO inconclusive (3)"; else bad "missing ISO exit"; fi
 

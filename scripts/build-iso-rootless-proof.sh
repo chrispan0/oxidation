@@ -20,6 +20,21 @@
 # %pre probe marker on the serial console is the boot evidence).
 # The manifest records mode=rootless-proof-not-bib and
 # boot_tested=no; pair it with scripts/iso-install-test.sh.
+#
+# With --interactive-gui the Kickstart is instead a personal graphical
+# installer: Anaconda opens its hub, no disk is selected or erased by
+# the Kickstart (no clearpart/autopart/part/ignoredisk), and the person
+# at the console picks the destination and begins the install. The
+# No user is pre-created (a Kickstart user greys out the User Creation
+# spoke, verified 2026-12-23): root is locked, so Anaconda requires
+# creating an admin user with a password in the GUI, which gives
+# console/Cockpit/sudo access. The given SSH key is installed by a
+# %post script for every regular user created, so key login works
+# whatever username is chosen. There is deliberately no sshkey
+# directive: sshkey for a user who may not be created crashes
+# Anaconda at "Creating users" (verified 2026-12-23). This mode is for
+# a named person's own VM/machine only: it embeds their public key, so
+# it is never a public download (that is build-iso.sh --public-beta).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
@@ -27,8 +42,8 @@ repo=$PWD
 usage() {
   cat <<'USAGE'
 Usage: scripts/build-iso-rootless-proof.sh [--dry-run] [--live-gui-args]
-        [--image IMAGE] [--base-iso FILE] [--output-dir DIR]
-        --ssh-pubkey-file FILE
+        [--interactive-gui] [--image IMAGE] [--base-iso FILE]
+        [--output-dir DIR] --ssh-pubkey-file FILE
   --image            Local rootless Podman image (default localhost/oxidation:dev)
   --base-iso         AlmaLinux boot ISO to remaster (default: download pinned)
   --output-dir       Default output/rootless-proof
@@ -42,18 +57,25 @@ Usage: scripts/build-iso-rootless-proof.sh [--dry-run] [--live-gui-args]
                      fails on the finished ISO. A Kickstart %pre probe
                      logs OXIDATION_LIVE_GUI_HTTP=<code> to the serial
                      console. See scripts/inject-live-gui-install-img.sh.
+  --interactive-gui  Graphical Anaconda hub instead of the unattended
+                     text proof: no clearpart/autopart/part/ignoredisk,
+                     so no disk is touched until the person installing
+                     picks a destination and begins. Personal ISO only
+                     (embeds the given SSH public key); not a public
+                     download. Reboots after install instead of poweroff.
   --dry-run          Validate and print the plan; no network, writes, or Podman.
 Env: OX_ALMA_ISO_URL OX_ALMA_ISO_SHA256 OX_XORRISO_BIN
 Default base: AlmaLinux-10.3-x86_64-boot.iso, SHA-256 pinned below.
 USAGE
 }
 die() { echo "ERROR: $*" >&2; exit "${2:-1}"; }
-dry=0 live_gui_args=0 image=localhost/oxidation:dev base_iso='' outdir='' pubkey_file=''
+dry=0 live_gui_args=0 interactive_gui=0 image=localhost/oxidation:dev base_iso='' outdir='' pubkey_file=''
 while (( $# )); do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --dry-run) dry=1; shift ;;
     --live-gui-args) live_gui_args=1; shift ;;
+    --interactive-gui) interactive_gui=1; shift ;;
     --image|--base-iso|--output-dir|--ssh-pubkey-file)
       [[ $# -ge 2 && -n "$2" && "$2" != -* ]] || die "$1 needs a value" 2
       case "$1" in
@@ -91,7 +113,11 @@ if (( dry )); then
   echo "Dry run: nothing downloaded, written, or built."
   echo "Plan: verify base ISO SHA-256 $alma_sha (${base_iso:-download $alma_url})"
   echo "Plan: skopeo copy containers-storage:$image to OCI layout $outdir/container"
-  echo "Plan: render unattended Kickstart (poweroff, ostreecontainer --transport=oci, key-only oxidation user)"
+  if (( interactive_gui )); then
+    echo "Plan: render interactive graphical Kickstart (graphical hub, no clearpart/autopart/part/ignoredisk, reboot, ostreecontainer --transport=oci, key-only oxidation user; personal ISO, not a public download)"
+  else
+    echo "Plan: render unattended Kickstart (poweroff, ostreecontainer --transport=oci, key-only oxidation user)"
+  fi
   echo "Plan: remaster with $xorriso_bin -boot_image any replay -> $iso_out"
   echo "Plan: live GUI kernel args on ISO boot entry: $([[ $live_gui_args == 1 ]] && echo yes || echo no)"
   if (( live_gui_args )); then
@@ -132,7 +158,65 @@ echo "$alma_sha  $base_iso" | sha256sum -c - >/dev/null ||
 
 echo "Exporting $image ($image_id) as OCI layout"
 skopeo copy "containers-storage:$image" "oci:$outdir/container:proof" >/dev/null
-cat > "$outdir/oxidation.ks" <<KS
+if (( interactive_gui )); then
+  # Personal graphical installer. Deliberately no ignoredisk,
+  # clearpart, autopart or part: Anaconda's hub must appear and the
+  # person installing chooses the destination (automatic partitioning
+  # is the Storage spoke default) and clicks Begin Installation.
+  # Nothing is erased unattended. Prefilled locale/timezone/network
+  # and the locked, key-only oxidation user keep the hub to that one
+  # required decision plus creating an admin user. No user directive:
+  # a pre-created locked user greys out User Creation (verified
+  # 2026-12-23), leaving no password/sudo/Cockpit login. With root
+  # locked Anaconda requires an admin user + password in the GUI.
+  # No sshkey directive (it crashes Anaconda at Creating users when
+  # that user was not created, verified 2026-12-23); the %post
+  # fallback installs the key for every regular user created.
+  cat > "$outdir/oxidation.ks" <<KS
+graphical
+eula --agreed
+lang en_US.UTF-8
+keyboard --xlayouts='us'
+timezone America/Toronto
+network --bootproto=dhcp --device=link --activate --hostname=oxidation
+rootpw --lock
+firewall --enabled --service=ssh --service=cockpit
+selinux --enforcing
+services --enabled=sshd,firewalld,cockpit.socket
+ostreecontainer --url=/run/install/repo/container --transport=oci --no-signature-verification
+bootloader --append="console=tty0 console=ttyS0,115200"
+reboot
+%post --log=/root/oxidation-sshkey-post.log
+# Personal ISO: install the embedded public key for every regular
+# user created in the GUI, whatever username was chosen.
+# Footgun guard (verified 2026-12-23): Anaconda enables Begin
+# Installation with no user created and root disabled. If that
+# happened, create the locked oxidation admin here so SSH key login
+# and sudo still work; set a password with passwd for Cockpit/console.
+if ! awk -F: '\$3 >= 1000 && \$3 < 60000 {found=1} END {exit !found}' /etc/passwd; then
+  useradd -m -G wheel oxidation || true
+  printf 'oxidation ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/oxidation-fallback
+  chmod 440 /etc/sudoers.d/oxidation-fallback
+  restorecon /etc/sudoers.d/oxidation-fallback 2>/dev/null || true
+fi
+pubkey='$pubkey'
+for home in /var/home/* /home/*; do
+  [ -d "\$home" ] || continue
+  user=\$(basename "\$home")
+  id "\$user" >/dev/null 2>&1 || continue
+  [ "\$(id -u "\$user")" -ge 1000 ] || continue
+  install -d -m 700 -o "\$user" -g "\$(id -gn "\$user")" "\$home/.ssh"
+  touch "\$home/.ssh/authorized_keys"
+  grep -qxF "\$pubkey" "\$home/.ssh/authorized_keys" ||
+    echo "\$pubkey" >> "\$home/.ssh/authorized_keys"
+  chown "\$user:\$(id -gn "\$user")" "\$home/.ssh/authorized_keys"
+  chmod 600 "\$home/.ssh/authorized_keys"
+  restorecon -R "\$home/.ssh" 2>/dev/null || true
+done
+%end
+KS
+else
+  cat > "$outdir/oxidation.ks" <<KS
 text
 eula --agreed
 lang en_US.UTF-8
@@ -153,6 +237,7 @@ part /boot --fstype=ext4 --size=1024 --ondisk=vda
 part / --fstype=xfs --size=1024 --grow --ondisk=vda
 poweroff
 KS
+fi
 if (( live_gui_args )); then
   # Boot evidence probe: %pre runs in the installer environment, where
   # the injected GUI should already be answering on loopback. Log the
@@ -178,11 +263,15 @@ mkdir -p -- "$extract"
 "$xorriso_bin" -osirrox on -indev "$base_iso" \
   -extract /EFI/BOOT/grub.cfg "$extract/grub.cfg" >/dev/null 2>&1 ||
   die "could not extract /EFI/BOOT/grub.cfg from base ISO"
-LIVE_GUI_ARGS=$live_gui_args python3 - "$extract/grub.cfg" <<'PY'
+LIVE_GUI_ARGS=$live_gui_args INTERACTIVE_GUI=$interactive_gui python3 - "$extract/grub.cfg" <<'PY'
 import os, sys
 from pathlib import Path
 p = Path(sys.argv[1])
-extra = " inst.ks=cdrom:/oxidation.ks inst.text console=tty0 console=ttyS0,115200"
+if os.environ.get("INTERACTIVE_GUI") == "1":
+    # No inst.text: Anaconda must come up graphical on the console.
+    extra = " inst.ks=cdrom:/oxidation.ks inst.graphical console=tty0 console=ttyS0,115200"
+else:
+    extra = " inst.ks=cdrom:/oxidation.ks inst.text console=tty0 console=ttyS0,115200"
 if os.environ.get("LIVE_GUI_ARGS") == "1":
     extra += " oxidation.live=1 systemd.wants=oxidation-installer-gui.service"
 lines = []
@@ -253,6 +342,11 @@ git_rev=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
   echo "ssh_key_embedded=yes"
   echo "ssh_key_fingerprint=$ssh_key_fingerprint"
   echo "live_gui_args=$([[ $live_gui_args == 1 ]] && echo yes || echo no)"
+  echo "installer_mode=$([[ $interactive_gui == 1 ]] && echo interactive-graphical || echo unattended-text)"
+  if (( interactive_gui )); then
+    echo "disk_directives=none-user-selected"
+    echo "public_download=no-personal-ssh-key-embedded"
+  fi
   if (( live_gui_args )); then
     echo "live_gui_install_img=injected-from-payload-image"
     echo "live_gui_gate=pass"
@@ -260,5 +354,5 @@ git_rev=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
   echo "boot_tested=no"
 } > "$outdir/manifest.txt"
 ls -lh -- "$iso_out"
-echo "Wrote $iso_out (rootless proof ISO, not BIB; boot_tested=no)"
+echo "Wrote $iso_out (rootless ISO, not BIB; boot_tested=no; installer_mode=$([[ $interactive_gui == 1 ]] && echo interactive-graphical || echo unattended-text))"
 echo "Next: scripts/iso-install-test.sh --key <private-key> $iso_out"
