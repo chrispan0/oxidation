@@ -51,8 +51,20 @@ p.write_text(s.replace("    environment: ghcr-release\n", ""))'
 mutate "per-ref concurrency group fails" '
 import os, pathlib, re
 p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
-s2 = re.sub(r"^  group: .*$", "  group: publish-${{ github.ref }}", s, flags=re.M)
+s2 = re.sub(r"^      group: .*$", "      group: publish-${{ github.ref }}", s, flags=re.M)
 assert s2 != s; p.write_text(s2)'
+mutate "single pending publish slot fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+assert "queue: max" in s; p.write_text(s.replace("queue: max", "queue: single"))'
+mutate "dry run joining the publish queue fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+p.write_text(s.replace("  dry-run:\n", "  dry-run:\n    concurrency: publish-release\n"))'
+mutate "extra publish write scope fails" '
+import os, pathlib
+p = pathlib.Path(os.environ["FIXTURE"]); s = p.read_text()
+p.write_text(s.replace("      packages: write", "      issues: write\n      packages: write"))'
 mutate "os-release ID assert removal fails" '
 import os, pathlib
 p = pathlib.Path(os.environ["FIXTURE"]); lines = p.read_text().splitlines(True)

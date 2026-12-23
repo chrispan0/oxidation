@@ -70,18 +70,6 @@ name: Publish image (GHCR, Docker Hub, cosign, SBOM)
 permissions:
   contents: read
 
-# Never cancel a publish halfway through push/sign. Every run that can
-# publish (any push event, since this workflow only triggers on v* tags,
-# or a dispatch with dry_run unchecked) shares ONE group, so two
-# publishes never overlap. Dry runs get a group unique to the run, so
-# they never wait on, cancel, or replace a pending publish. On push
-# events inputs.dry_run is null, so the event name decides; on dispatch
-# it is a boolean. GitHub keeps one pending run per group: a third
-# publish queued behind a running one replaces the second pending one.
-concurrency:
-  group: ${{ (github.event_name == 'push' || inputs.dry_run == false) && 'publish-release' || format('publish-dry-{0}', github.run_id) }}
-  cancel-in-progress: false
-
 env:
   IMAGE: ghcr.io/chrispan0/oxidation
   LOCAL_IMAGE: localhost/oxidation:publish
@@ -239,6 +227,12 @@ jobs:
     name: Build, SBOM, push, sign, attest GHCR + Docker Hub (publish only)
     needs: gate
     if: needs.gate.outputs.publish == 'true'
+    # Serialize only real publishes. The gate handles absent push inputs
+    # vs boolean dispatch inputs. Dry runs never enter this queue.
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+      queue: max
     # Human gate: create this environment in repo Settings with
     # required reviewers BEFORE the first publish; if it does not
     # exist yet, GitHub auto-creates it unprotected on first use.

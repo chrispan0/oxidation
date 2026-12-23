@@ -155,16 +155,16 @@ if grep -Eq '^    environment: ghcr-release$' <<<"$pub" && [ "$env_all" -eq 1 ];
 else
   bad "ghcr-release environment missing from publish job or present elsewhere ($env_all)"
 fi
-# Concurrency: every publish shares one constant group (no overlap),
-# and each dry run gets a run-unique group, so a dry run can never
-# cancel or replace a pending publish. GitHub keeps one pending run
-# per group.
-# shellcheck disable=SC2016 # literal ${{ }} in the workflow
-if grep -Fqx "  group: \${{ (github.event_name == 'push' || inputs.dry_run == false) && 'publish-release' || format('publish-dry-{0}', github.run_id) }}" "$workflow" \
-   && grep -Eq '^  cancel-in-progress: false$' "$workflow"; then
-  ok "one shared publish concurrency group; dry runs run-unique"
+# Only publish jobs queue. The default single pending slot replaces a
+# waiting publish when a third arrives, even with cancellation off.
+if [ "$(count '^[[:space:]]*concurrency:' "$all_nc")" -eq 1 ] \
+   && grep -Fxq '    concurrency:' <<<"$pub" \
+   && grep -Fxq '      group: publish-release' <<<"$pub" \
+   && grep -Fxq '      cancel-in-progress: false' <<<"$pub" \
+   && grep -Fxq '      queue: max' <<<"$pub"; then
+  ok "publish jobs share the max queue; dry runs do not participate"
 else
-  bad "concurrency group is not the shared publish group with run-unique dry runs"
+  bad "expected a single non-cancelling max queue on publish only"
 fi
 # OS identity smoke asserts ID, not just prints os-release (both jobs).
 id_asserts=$(count "grep -qx 'ID=\"oxidation\"' /usr/lib/os-release" "$all_nc")
@@ -184,10 +184,10 @@ fi
 write_re=':[[:space:]]*write([[:space:]]|$)|write-all'
 w_all=$(count "$write_re" "$all_nc")
 w_pub=$(count "$write_re" "$pub")
-if [ "$w_all" -eq "$w_pub" ]; then
-  ok "write scopes appear only in the publish job ($w_pub)"
+if [ "$w_all" -eq 3 ] && [ "$w_all" -eq "$w_pub" ]; then
+  ok "only the three required write scopes appear, in publish only"
 else
-  bad "write scopes outside the publish job ($w_all in file, $w_pub in publish)"
+  bad "expected exactly three publish-only write scopes ($w_all in file, $w_pub in publish)"
 fi
 for scope in packages id-token attestations; do
   if grep -Eq "^      $scope: write([[:space:]]|$)" <<<"$pub"; then
@@ -197,7 +197,7 @@ for scope in packages id-token attestations; do
   fi
 done
 # Every registry/signing command lives in the publish job only.
-reg_re='podman[[:space:]]+(login|push)|docker[[:space:]]+(login|push)|login-action|skopeo[[:space:]]+copy|cosign[[:space:]]+(sign|attest|verify)|attest-build-provenance|crane[[:space:]]|oras[[:space:]]+push'
+reg_re='scripts/publish-registry\.sh|gh attestation verify|podman[[:space:]]+(login|push)|docker[[:space:]]+(login|push)|login-action|skopeo[[:space:]]+copy|cosign[[:space:]]+(sign|attest|verify)|attest-build-provenance|crane[[:space:]]|oras[[:space:]]+push'
 r_all=$(count "$reg_re" "$all_nc")
 r_pub=$(count "$reg_re" "$pub")
 if [ "$r_pub" -gt 0 ] && [ "$r_all" -eq "$r_pub" ]; then
