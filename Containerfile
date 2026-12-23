@@ -110,19 +110,39 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
 # Identity: EL10 repos/compat underneath, Oxidation branding on every
 # user-visible surface (os-release drives Cockpit branding selection via
 # ID=oxidation -> /usr/share/cockpit/branding/oxidation). Vendor fields
-# naming the upstream base are deleted, not rewritten.
+# naming the upstream base are deleted, not rewritten. VERSION_ID is
+# the Oxidation version (Cockpit and the Oxidation web UI display it);
+# dnf $releasever stays 10 because it comes from the installed
+# system-release package, verified 2026-12-23, and ID_LIKE/PLATFORM_ID
+# stay for EL10 compatibility detection. The release-file contents and
+# dnf repo display names are Oxidation; repo URLs, GPG keys and package
+# vendor metadata remain the upstream EL10 ones.
 RUN sed -i \
       -e 's/^NAME=.*/NAME="Oxidation OS"/' \
       -e 's/^VERSION=.*/VERSION="1.0.0"/' \
+      -e 's/^VERSION_ID=.*/VERSION_ID="1.0.0"/' \
       -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 1.0.0"/' \
       -e 's/^ID=.*/ID="oxidation"/' \
       -e 's/^ID_LIKE=.*/ID_LIKE="rhel centos fedora"/' \
+      -e 's/^ANSI_COLOR=.*/ANSI_COLOR="0;36"/' \
       -e 's|^HOME_URL=.*|HOME_URL="https://github.com/chrispan0/oxidation"|' \
       -e '/^LOGO=/d; /^CPE_NAME=/d; /^DOCUMENTATION_URL=/d; /^SUPPORT_URL=/d' \
       -e '/^BUG_REPORT_URL=/d; /^VENDOR_NAME=/d; /^VENDOR_URL=/d' \
-      -e '/^ALMALINUX_/d; /^REDHAT_SUPPORT_/d' \
+      -e '/^ALMALINUX_/d; /^REDHAT_SUPPORT_/d; /^SUPPORT_END=/d; /^RELEASE_TYPE=/d' \
       /usr/lib/os-release \
-    && echo 'LOGO="oxidation"' >> /usr/lib/os-release \
+    && printf '%s\n' 'LOGO="oxidation"' 'VARIANT="Azure"' 'VARIANT_ID="azure"' \
+         'CPE_NAME="cpe:/o:oxidation:oxidation:1.0.0"' \
+         'DOCUMENTATION_URL="https://github.com/chrispan0/oxidation/tree/main/docs"' \
+         'BUG_REPORT_URL="https://github.com/chrispan0/oxidation/issues"' \
+         'VENDOR_NAME="Oxidation OS"' 'VENDOR_URL="https://oxidation.me/"' \
+         >> /usr/lib/os-release \
+    && printf 'Oxidation OS release 1.0.0 (Azure)\n' > /etc/almalinux-release \
+    && printf 'cpe:/o:oxidation:oxidation:1.0.0\n' > /etc/system-release-cpe \
+    && for repo_file in /etc/yum.repos.d/almalinux-*.repo; do \
+         [ -e "$repo_file" ] || continue; \
+         sed -i -e 's/^name=AlmaLinux \$releasever - /name=Oxidation OS 1.0 Azure (EL10 /' \
+                -e '/^name=Oxidation OS 1.0 Azure/ s/$/)/' "$repo_file"; \
+       done \
     && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket oxidation-update-stage.timer \
     && systemctl set-default multi-user.target
 

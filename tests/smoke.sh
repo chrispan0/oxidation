@@ -44,6 +44,12 @@ if [[ -z "$version" || $(<rootfs/etc/issue) != "Oxidation OS $version" ]]; then
 fi
 check "os-release VERSION" "VERSION=\"$version\"" grep -F 's/^VERSION=' Containerfile
 check "os-release PRETTY_NAME" "PRETTY_NAME=\"Oxidation OS $version\"" grep -F 's/^PRETTY_NAME=' Containerfile
+check "os-release VERSION_ID" "VERSION_ID=\"$version\"" grep -F 's/^VERSION_ID=' Containerfile
+if [[ $(<rootfs/etc/hostname) != "oxidation" || $(<rootfs/etc/issue.net) != "Oxidation OS $version" ]]; then
+  echo "FAIL default hostname/issue.net branding drifted" >&2
+  exit 1
+fi
+echo "ok   default hostname and issue.net branding"
 check "installer image tag" "ref = \"ghcr.io/chrispan0/oxidation:v$version\"" "$bin_dir/oxidation-installer" --print-example
 for b in "${versioned[@]}"; do
   actual=$("$bin_dir/$b" --version)

@@ -110,7 +110,7 @@ is a test artifact with a throwaway key. The run did not publish it.
 
 Earlier runs failed. The first dispatch (run 51127348707, 2026-12-22)
 failed in the Build Anaconda ISO step: bootc-image-builder derives the distro from
-os-release `ID`+`VERSION_ID` (`oxidation-10.3`), which has no entry in
+os-release `ID`+`VERSION_ID` (`oxidation-1.0.0`), which has no entry in
 its repository registry, and `ID_LIKE` is not consulted
 (osbuild/bootc-image-builder#690). `scripts/build-iso.sh` now passes
 the AlmaLinux 10 BaseOS/AppStream/CRB repos via `--force-repo`
