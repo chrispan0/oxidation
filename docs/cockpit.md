@@ -94,10 +94,13 @@ OXIDATION_WEB_ADDR=127.0.0.1:8080 oxidation-web
 | `GET /healthz` | HTTP liveness, returning `ok`. |
 
 HEAD is supported. A HEAD request to the update-check route skips the
-registry probe. Other methods return 405 JSON and `Allow: GET, HEAD`, except the
-opt-in mutation POSTs (`/api/services/<unit>/<action>`,
-`POST /api/update/check`, plus `GET /api/mutations` for policy
-state), which return 403 while mutations are disabled. Unknown routes return 404. Invalid known parameters
+registry probe. Other methods return 405 JSON and `Allow: GET, HEAD`, except
+`POST /api/login`, `POST /api/logout`, and the opt-in mutation POSTs
+(`POST /api/services/<unit>/<action>` and `POST /api/update/check`). The
+mutation POSTs return 403 while mutations are disabled. `GET /api/mutations`
+is not a mutation: it reports the effective policy to authenticated clients,
+including `"enabled":false` while mutations are disabled, rather than
+returning 403. Unknown routes return 404. Invalid known parameters
 return 400 and unknown query parameters are ignored. Unit names are
 percent-decoded before validation. They must end in `.service`, contain
 at most 128 characters from `[A-Za-z0-9@._:-]`, and may contain neither
