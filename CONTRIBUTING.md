@@ -20,8 +20,8 @@ details. Participation is covered by the
   [docs/rust-everywhere.md](docs/rust-everywhere.md) for the layered plan and
   what remains C, and why.
 - Do not describe planned, stubbed, or scripted-but-unrun work as shipped.
-  Known examples at the time of writing: the bootc-image-builder qcow2 has
-  no passing boot proof, upgrade and rollback are unproven on a booted host,
+  Known examples at the time of writing: upgrade and rollback are
+  unproven on a booted host,
   no image has been published or signed yet (the publish workflow exists;
   see [docs/supply-chain.md](docs/supply-chain.md)), `sudo-rs` ships for
   evaluation only and is not `/usr/bin/sudo`, and the installer does not
@@ -52,7 +52,7 @@ rootless podman. These two scripts never call sudo themselves:
 
 ```sh
 podman save localhost/oxidation:dev | sudo podman load
-sudo scripts/build-qcow2.sh   # qcow2 disk image (no passing boot proof yet)
+sudo scripts/build-qcow2.sh   # qcow2 disk image
 scripts/boot-test.sh          # QEMU boot test of that image
 ```
 

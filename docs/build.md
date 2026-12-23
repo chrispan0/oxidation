@@ -47,8 +47,9 @@ The proof record carries the result, and the build manifest keeps
 `boot_tested=no`. The script moves an earlier proof record aside
 before replacing its artifact.
 
-The BIB qcow2 boot is unproven until this command passes, here or in the
-CI qcow2 proof ([gate record](release-gates.md#qcow2-boot-proof)). A plain-ext4 virt-manager VM can show that systemd runs as
+This proof passed in CI on commit `4250336`
+([gate record](release-gates.md#qcow2-boot-proof)). A pass covers only the
+commit and artifact it names. A plain-ext4 virt-manager VM can show that systemd runs as
 PID 1. A bootc proof also requires an authenticated guest session and
 a booted image reported by bootc.
 

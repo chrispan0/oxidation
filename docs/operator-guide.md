@@ -14,7 +14,7 @@ staging / pre-alpha and not for production. Open gates are tracked in
 | Rootless proof ISO install | 2026-12-22, QEMU: unattended Anaconda install in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing |
 | Rootless qcow2 install | 2026-12-22, QEMU: install in 135s, qcow2 booted standalone, `qemu-img check` clean |
 | bootc-image-builder (BIB) ISO | Passed in CI on 2026-12-22 on commit `c217443` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)): unattended install in QEMU, then key-only SSH and systemd `running` on the installed disk. Needs a passing run on the release commit |
-| BIB qcow2 | **No passing boot proof** |
+| BIB qcow2 | Passed in CI on 2026-12-23 UTC on commit `4250336` ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)): booted in QEMU with key-only SSH and a booted image in `bootc status`. Needs a passing run on the release commit |
 | Upgrade and rollback on a booted host | **Unproven** |
 | Recovery steps below | **Unproven**; written from the code and the mechanism, not from a drill |
 | GUI installer | **Cannot install.** It checks answers and exports a file. On 2026-12-22 it started inside the installer environment of a rootless proof ISO, but real `--live-gui` BIB builds stay refused |
@@ -204,8 +204,9 @@ release tag. You need [cosign](https://docs.sigstore.dev/cosign/system_config/in
 ### Paths that are not ready
 
 - **BIB qcow2** (`scripts/build-qcow2.sh`, or `scripts/boot-proof.sh` for
-  the whole sequence): needs rootful Podman and has no passing boot proof.
-  Procedure: [build.md](build.md) and
+  the whole sequence): boots in the CI proof, but that disk embeds a
+  throwaway key. A default build has no password or key, so you can only log
+  in if cloud-init supplies a key, which is unproven. Procedure: [build.md](build.md) and
   [release-gates.md](release-gates.md#qcow2-boot-proof).
 - **`oxidation-installer`**: dry-run only; it cannot install to a disk.
   A Kickstart it renders can erase a disk through Anaconda. Read

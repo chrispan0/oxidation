@@ -7,8 +7,8 @@ is done until its criteria are met with evidence; a script existing is not
 acceptance. No dates are promised.
 
 Status baseline (2026-12-22): the bootc image builds and passes
-`bootc container lint`; the CI ISO proof passed on `c217443`; no qcow2
-proof run has passed; no image has been published or signed; the kernel, glibc, systemd, and OpenSSH are upstream C components,
+`bootc container lint`; the CI ISO proof passed on `c217443` and the CI
+qcow2 proof on `4250336`; no image has been published or signed; the kernel, glibc, systemd, and OpenSSH are upstream C components,
 with Rust in the Oxidation management layer, tools, and services. See
 [rust-everywhere.md](rust-everywhere.md). A plain-ext4 VM runs in
 virt-manager (permissive SELinux, not bootc) for tool verification;
@@ -25,9 +25,10 @@ filing.
 
 Labels: `boot`, `blocker`, `help wanted`
 
-Current state: `scripts/build-qcow2.sh` and `scripts/boot-test.sh` exist;
-neither has produced a verified boot. bootc-image-builder needs rootful
-podman, so the proof runs in CI (`qcow2-proof.yml`) or locally with sudo.
+Current state: `scripts/build-qcow2.sh` and `scripts/boot-test.sh` exist.
+The CI qcow2 proof (`qcow2-proof.yml`) built and booted the disk on
+`4250336`. The boxes below stay open until someone attaches the evidence
+each one asks for.
 Detail: [release-gates.md](release-gates.md#qcow2-boot-proof),
 [testing.md](testing.md).
 

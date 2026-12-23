@@ -75,11 +75,11 @@
         care about.</p>
       </article>
       <article class="card card-rust">
-        <h3>CI installer ISO booted; qcow2 unproven</h3>
+        <h3>CI installer ISO and qcow2 booted</h3>
         <p>On 2026-12-22 a bootc-image-builder ISO built in CI installed
-        the image unattended in QEMU, and the installed disk booted. It is
-        a test artifact, not a download. The qcow2 has no passing boot
-        proof.</p>
+        the image unattended in QEMU, and the installed disk booted. A
+        qcow2 built the same way also booted. Both are test artifacts,
+        not downloads.</p>
       </article>
     </div>
     <p class="status"><strong>Not for production.</strong> SELinux is set to
@@ -160,7 +160,7 @@ release:    none yet, wait for a release</code></pre>
           <tr><th scope="row">Local VM</th><td>Booted to login on 2026-12-21; agent and Cockpit socket up</td></tr>
           <tr><th scope="row">Rootless proof install</th><td>2026-12-22 in QEMU: unattended ISO install in 115s, then key-only SSH, systemd running, 0 failed units. A qcow2 installed the same way in 135s also booted standalone. Test artifacts, not official images</td></tr>
           <tr><th scope="row">CI installer ISO</th><td>Installed and booted in QEMU on 2026-12-22, commit <code>c217443</code>; must pass again on the release commit</td></tr>
-          <tr><th scope="row">qcow2</th><td>No passing bootc-image-builder boot proof</td></tr>
+          <tr><th scope="row">qcow2</th><td>Built and booted in QEMU in CI, commit <code>4250336</code>; must pass again on the release commit</td></tr>
           <tr><th scope="row">Upgrade and rollback</th><td>Unproven on a booted host</td></tr>
           <tr><th scope="row">Installer</th><td>Answer file, validation, dry-run only. The GUI cannot install</td></tr>
           <tr><th scope="row">SELinux</th><td>Enforcing on the proof installs; permissive on the separate local VM</td></tr>

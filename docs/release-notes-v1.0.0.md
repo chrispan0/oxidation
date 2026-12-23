@@ -83,7 +83,9 @@ and upgrade and rollback are unproven.
   unattended in QEMU. The installed disk booted with key-only SSH and
   systemd `running` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)). The release
   commit needs its own passing run.
-- The BIB qcow2 has no passing boot proof.
+- A BIB qcow2 built in CI from `4250336` booted in QEMU with key-only SSH
+  and a booted image in `bootc status` ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)). The release commit needs its
+  own passing run.
 
 Two local runs used a rootless proof ISO, not BIB:
 
@@ -100,8 +102,6 @@ Two local runs used a rootless proof ISO, not BIB:
 
 ## Known blockers
 
-- The BIB qcow2 has no passing boot proof
-  ([release-gates.md](release-gates.md#qcow2-boot-proof)).
 - Real hardware, the Plymouth splash, Cockpit login, and cloud-init first
   boot are unverified end to end.
 - Upgrade to a new image and rollback are unproven on a booted host.

@@ -6,7 +6,7 @@ release is `v1.0.0`.
 | Gate | State | Evidence |
 |---|---|---|
 | CI ISO build, install, first boot | Passed on `c217443`; re-run needed on the release commit | [run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866) |
-| CI qcow2 build and boot | **Not passed** | [below](#qcow2-boot-proof) |
+| CI qcow2 build and boot | Passed on `4250336`; re-run needed on the release commit | [run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833) |
 | Upgrade and rollback on a booted host | **Not proven** | none |
 | Publish dry run | Passed on `e0370f7`; re-run needed on the release commit | [run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) |
 | GHCR and Docker Hub publish | **Not done** | nothing is published |
@@ -64,9 +64,15 @@ the AlmaLinux 10 BaseOS/AppStream/CRB repos via `--force-repo`
 
 ## qcow2 boot proof
 
-Status: **not boot-proven.** No `qcow2-proof.yml` run has passed.
-[Run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833) on `4250336` was still in progress when
-this was written, and the runs before it failed. The x86_64 builder has
+Status: **passed in CI, not yet on the release commit.**
+[Run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833) on `4250336` passed on 2026-12-23 UTC. The
+runs before it failed. The proof builds the image and the BIB qcow2, boots a
+snapshot in QEMU, and requires key-only SSH as `oxidation`, systemd as PID 1,
+and a booted image in `bootc status --json`. systemd must be `running`
+unless the run was dispatched with `allow_degraded`, so check
+`boot-proof.txt` in the `qcow2-proof-evidence` artifact for the state. The
+proof does not check SELinux mode, Cockpit, cloud-init, or a download. **A
+passing run on the exact release commit is still required.** The x86_64 builder has
 dry-run and SSH key validation coverage in `tests/qcow2-guards.sh`.
 Conversion needs rootful Podman, in CI or locally.
 

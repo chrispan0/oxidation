@@ -71,7 +71,7 @@ The [operator guide](operator-guide.md) lists the tools you need, the other
 install routes, the checks to run after first boot, and what to do when
 something fails.
 
-### The BIB qcow2 (no passing proof yet)
+### The BIB qcow2 (needs sudo)
 
 ```sh
 OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh --dry-run
@@ -80,9 +80,8 @@ OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh
 
 This builds a fresh image, loads it into rootful Podman, converts it with
 bootc-image-builder, boots a snapshot, and authenticates over SSH. It asks
-for sudo. The dry run checks prerequisites without sudo. No run of this
-path has passed yet, so treat a pass as something to report, not as a
-given. See [build.md](build.md) and
+for sudo. The dry run checks prerequisites without sudo. This proof has
+passed in CI. The disk embeds a throwaway key, so do not deploy it. See [build.md](build.md) and
 [release-gates.md](release-gates.md#qcow2-boot-proof).
 
 ## What to expect when it boots

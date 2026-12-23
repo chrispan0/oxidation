@@ -165,7 +165,7 @@ says **PUBLISH INCOMPLETE**. See
       recorded. [Run 51127286347](https://github.com/chrispan0/oxidation/actions/runs/51127286347) passed on
       2026-12-22 on `e0370f7`, which is not the release commit.
 - [ ] ISO proof on the release commit. It last passed on `c217443`.
-- [ ] qcow2 proof. No run has passed yet.
+- [ ] qcow2 proof on the release commit. It last passed on `4250336`.
 - [ ] Private vulnerability reporting is off.
 - [ ] Release version strings in the image still say 0.1.
 - [ ] `ghcr-release` required reviewers are not verified.

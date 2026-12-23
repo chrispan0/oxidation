@@ -172,7 +172,7 @@ proof runs described below the table).
 | Preview an install | `oxidation-installer --print-example`, then `oxidation-installer --answer-file FILE --dry-run` ([installer.md](installer.md)) | Dry run only. |
 | Rootless proof qcow2 (no sudo) | `scripts/build-qcow2-rootless.sh --dry-run`, then without `--dry-run` | Installed and booted in QEMU on 2026-12-22. Test artifact, not BIB. |
 | Rootless proof ISO (no sudo) | `scripts/build-iso-rootless-proof.sh --ssh-pubkey-file KEY.pub --dry-run`, then without `--dry-run`; install and boot it with `scripts/iso-install-test.sh --key KEY ISO` | Installed and booted in QEMU on 2026-12-22. Test artifact, not BIB. |
-| BIB qcow2 and QEMU boot | `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh` | **No passing run yet**; needs rootful Podman. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
+| BIB qcow2 and QEMU boot | `OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh` | Passed in CI on `4250336`; needs rootful Podman. Steps in [build.md](build.md) and [release-gates.md](release-gates.md#qcow2-boot-proof). |
 | BIB ISO with your own Kickstart | [Operator guide, option C](operator-guide.md#option-c-installer-iso-with-your-own-settings) | The builder passed the CI install proof on `c217443` with the workflow's Kickstart. A Kickstart from `oxidation-installer` has no recorded install. |
 | Plain-ext4 VM | none documented | The maintainer's VM exists (SSH and Cockpit verified, SELinux permissive, not bootc/OSTree), but no reproducible procedure for it is in the tree, so none is given here. |
 
@@ -186,15 +186,14 @@ booted standalone
 **What they do not prove.**
 
 - They are installer-produced test artifacts with a throwaway SSH key,
-  not bootc-image-builder (BIB) output. The BIB ISO has its own CI proof.
-  The BIB qcow2 has no passing boot proof.
-- `bootc status` was not read: it needs root and the proof user's
+  not bootc-image-builder (BIB) output. The BIB ISO and qcow2
+  have their own CI proofs ([release-gates.md](release-gates.md)).
+- `bootc status` was not read in these runs: it needs root and the proof user's
   password is locked. The deployment came from `rpm-ostree status`.
 - Upgrade and rollback have not run on any booted host.
 - No AVC comparison against the base image is recorded.
 
-**Does not exist:** a published GHCR or Docker Hub image or any signed release, a
-boot-proven BIB qcow2, a destructive installer (the Kickstart output
+**Does not exist:** a published GHCR or Docker Hub image or any signed release, a destructive installer (the Kickstart output
 can erase a disk when fed to Anaconda; `oxidation-installer` itself
 cannot), a passed upgrade-and-rollback test on a booted host (the harness
 exists, see [section 8](#8-update-and-rollback-what-exists-and-what-is-proven)),

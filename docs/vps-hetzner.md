@@ -1,8 +1,8 @@
 # Oxidation on Hetzner Cloud
 
 Read [vps.md](vps.md) first: no Oxidation image exists for Hetzner, and the
-bootc-image-builder (BIB) qcow2 used below is not yet boot-proven (it needs
-rootful podman via sudo or CI). The rootless proof qcow2 that booted locally
+bootc-image-builder (BIB) qcow2 used below has booted only in QEMU, in CI,
+with a test key ([gate record](release-gates.md#qcow2-boot-proof)). The rootless proof qcow2 that booted locally
 on 2026-12-22 is a test artifact; do not deploy it. This is the intended
 route, untested on Hetzner.
 
@@ -14,7 +14,7 @@ Hetzner's rescue system, write your raw disk image onto its disk with `dd`,
 reboot, and snapshot the result if you want a reusable image. Hetzner
 community tutorial: <https://community.hetzner.com/tutorials/deploy-img-to-cloud-server/>
 
-## Steps (once the BIB qcow2 boots locally)
+## Steps (untested on Hetzner)
 
 1. Build and convert. qcow2 cannot be `dd`'d directly; convert to raw and
    checksum both files:

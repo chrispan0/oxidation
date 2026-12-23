@@ -5,9 +5,10 @@ Status, stated plainly first, because everything below depends on it:
 - **No Oxidation provider image exists.** There is no Hetzner, DigitalOcean,
   or Vultr marketplace/catalogue image, no published qcow2/raw/ISO download,
   and no signed release to upload. Anyone offering one is not us.
-- **The uploadable qcow2 is not yet boot-proven.** `scripts/build-qcow2.sh`
-  (bootc-image-builder, BIB) needs rootful podman via sudo or CI, and no
-  build-and-boot run has passed. See
+- **The qcow2 has booted only in QEMU, with a test key.** The
+  `scripts/build-qcow2.sh` (bootc-image-builder, BIB) proof passed in CI on
+  commit `4250336`. Your upload must not embed that key, so login depends on
+  cloud-init, which is unproven. See
   [release-gates.md](release-gates.md#qcow2-boot-proof) and
   [build.md](build.md).
 - **ISO installs have booted in QEMU, on no provider.** A BIB ISO passed in
@@ -24,7 +25,7 @@ Status, stated plainly first, because everything below depends on it:
   as a throwaway/rescue host) works as the staging point described in the
   Hetzner guide. That plain VM is not Oxidation.
 
-These guides are therefore **the intended path once the BIB qcow2 boots**, written
+These guides are therefore **the intended path, not a tested one**, written
 now so the first real deployment is a checklist, not improvisation. Treat
 every provider step as untested against Oxidation until a boot on that
 provider is recorded.

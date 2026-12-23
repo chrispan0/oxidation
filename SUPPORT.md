@@ -50,8 +50,8 @@ exist yet and that is documented, not a bug:
 
 Known non-features today, so nobody has to file them to learn them: no
 published GHCR/Docker Hub release image, no signed release, no ISO or
-qcow2 download (the ISO that passed the CI install test on 2026-12-22 is a
-test artifact), no passing bootc-image-builder qcow2 boot proof, no tested
+qcow2 download (the ones that passed the CI boot tests are test
+artifacts), no tested
 upgrade or rollback, no GUI-driven install, no destructive
 `oxidation-installer`, nothing signed for Secure Boot with the Oxidation
 key, and no telemetry endpoint. systemd is PID 1. The Rust init is a

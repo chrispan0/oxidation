@@ -42,8 +42,9 @@ key-only SSH, systemd `running`, and SELinux Enforcing. A qcow2 produced
 by the same route also booted standalone. The same day a CI-built
 bootc-image-builder ISO passed an unattended install-and-boot check in QEMU
 ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)).
-All of these are test artifacts. The bootc-image-builder qcow2 has no
-passing boot proof, and upgrade and rollback are unproven.
+The bootc-image-builder qcow2 passed its CI boot check on 2026-12-23 UTC
+([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)).
+All of these are test artifacts. Upgrade and rollback are unproven.
 See [release-gates.md](release-gates.md). The Oxidation tools are small and mostly
 read-only, and the installer is dry-run only. There is no release and no
 update channel yet; a publish workflow (GHCR + Docker Hub mirror, cosign,

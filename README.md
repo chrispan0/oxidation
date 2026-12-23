@@ -9,10 +9,10 @@ RHEL-compatible server Linux in staging.
 
 **Status: staging / pre-alpha. Not for production, and nothing to download
 yet.** The first public release will be `v1.0.0`. The bootc container image
-builds and passes `bootc container lint`. On 2026-12-22 a CI-built installer
-ISO installed it unattended in QEMU and the installed disk booted. The
-bootc-image-builder (BIB) qcow2 has no passing boot proof, and upgrade and
-rollback are unproven (see [docs/release-gates.md](docs/release-gates.md)).
+builds and passes `bootc container lint`. In CI, an installer ISO installed
+it unattended in QEMU and the installed disk booted, and a
+bootc-image-builder (BIB) qcow2 booted too. Both proofs must pass again on
+the release commit. Upgrade and rollback are unproven (see [docs/release-gates.md](docs/release-gates.md)).
 The Oxidation tools are small and mostly read-only today. This README says
 what exists, not what is planned as if it shipped.
 
@@ -51,7 +51,7 @@ what exists, not what is planned as if it shipped.
 |---|---|
 | bootc image (`scripts/build-image.sh`) | Builds, about 1.9 GB, `bootc container lint` clean in CI; **not published** to GHCR or Docker Hub, no signed release |
 | BIB installer ISO | CI proof passed 2026-12-22 on commit `c217443` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)): built, installed unattended in QEMU, and the installed disk passed the SSH and systemd checks. Must be re-run on the release commit |
-| BIB qcow2 | No passing build-and-boot proof yet; needs rootful Podman (sudo or CI) |
+| BIB qcow2 | CI proof passed 2026-12-23 UTC on commit `4250336` ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)): built, booted in QEMU, key-only SSH, booted image reported by `bootc status`. Must be re-run on the release commit |
 | Upgrade and rollback | Scripted, unproven on a booted host |
 | Rootless proof install (not BIB) | 2026-12-22, QEMU: proof ISO installed unattended in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing. A second run installed to a qcow2 in 135s, which also booted standalone. Test artifacts only ([evidence](docs/beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)) |
 | VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |

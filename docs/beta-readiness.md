@@ -26,7 +26,8 @@ in [release-gates.md](release-gates.md).
   outputs are local test artifacts with a throwaway SSH key.
 - The bootc-image-builder (BIB) ISO built, installed, and booted in CI on
   2026-12-22 ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866), commit `c217443`). The
-  BIB qcow2 has **no passing boot proof**.
+  BIB qcow2 built and booted in CI on 2026-12-23 UTC ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833), commit
+  `4250336`).
 - The virt-manager VM is a separate plain-ext4 rootfs with SSH and
   Cockpit verified. It is **not bootc/OSTree**, SELinux runs permissive
   there, and it proves nothing about atomic update or rollback.
@@ -43,8 +44,9 @@ in [release-gates.md](release-gates.md).
 
 ### 1. bootc qcow2/ISO proof
 
-- [ ] Real qcow2 built from the bootc image (not a dry-run), booted in
-      QEMU, SSH reachable, `bootc status` sane on the booted host.
+- [x] Real qcow2 built from the bootc image (not a dry-run), booted in
+      QEMU, SSH reachable, `bootc status` sane on the booted host (CI,
+      2026-12-23 UTC, commit `4250336`). The release commit needs its own run.
 - [x] ISO image built the same way and boot-tested (CI, 2026-12-22,
       commit `c217443`). The release commit needs its own run.
 - [ ] Upgrade to a new image and rollback to the previous deployment,
@@ -61,11 +63,8 @@ second run installed to a qcow2 in 135s, which also booted standalone
 
 Why the other boxes stay open:
 
-- BIB refuses rootless Podman, so the BIB qcow2 needs a rootful build
-  (sudo locally, or CI) and a boot test. No qcow2 proof run has passed
-  ([qcow2 gate](release-gates.md#qcow2-boot-proof)).
-- `bootc status` needs root and the proof user has a locked password, so
-  the proofs read the deployment from `rpm-ostree status` instead.
+- `bootc status` needs root and the rootless proof user has a locked
+  password, so the rootless proofs read the deployment from `rpm-ostree status` instead.
 - Upgrade and rollback have not been run on any booted host.
 - SELinux was Enforcing on the proof boots, but no AVC comparison
   against the base is recorded.
@@ -182,8 +181,8 @@ at all, even where that leaves parity incomplete for longer
 
 ## Current blockers, in one list
 
-1. **BIB boot proof**: the qcow2 has no passing run. The ISO passed in CI
-   on `c217443` and needs a passing run on the release commit. The
+1. **BIB boot proof on the release commit**: the ISO passed in CI on
+   `c217443` and the qcow2 on `4250336`. Both must pass again. The
    rootless proof ISO and qcow2 are test artifacts and close neither.
 2. **GHCR + Docker Hub publish**: workflow exists, nothing
    published. A publish dry run passed on 2026-12-22 on `e0370f7`, but a
