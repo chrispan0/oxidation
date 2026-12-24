@@ -99,12 +99,68 @@ are features, and udisks2/fwupd are D-Bus/timer activated,
 not idle residents. The idle-RAM win at 4 GiB remains the
 crashkernel change in perf-boot.md (+256 MiB back).
 
-## A/B boot verification
+## A/B boot verification (run 2026-12-24)
 
-Appended after the run; same harness and shape as the
-baseline (benchmarks/vm-compare, 2 vCPU / 4 GiB, 5 boots,
-medians, host load recorded). The new disk is necessarily the
-rootless ISO-install route (no sudo on the laptop for BIB),
-which is also how the empty-CA bug above was found; the
-baseline disk is the BIB 1.1.0 qcow2. Route difference is
-stated with the numbers, not hidden.
+Same harness and shape as the baseline (benchmarks/vm-compare,
+2 vCPU / 4 GiB, OVMF, NoCloud seed, 5 boots, medians; port
+changed to 22242 because a sibling run held 22241). New disk:
+rootless ISO-install qcow2 from `localhost/oxidation:perf-slim`
+(git 584062b, includes perf/boot-speed 30e2925), 2,231,894,016
+bytes with an embedded throwaway key (test artifact, not
+publishable; the BIB 1.1.0 qcow2 is 1,304,887,296 bytes keyless,
+so disk-file sizes are not comparable across routes). Baseline:
+BIB 1.1.0 qcow2 numbers from
+benchmarks/vm-compare/results/2026-12-24, plus a same-day
+baseline rerun. Host load at new-run start: 1.60/3.78/5.73,
+falling to 0.54/1.46/3.98; a hung sibling VM shared the host
+for part of the run. Raw JSON/logs:
+benchmarks/vm-compare/results/2026-12-24-perf-slim/.
+
+| Metric | 1.1.0 baseline | perf-slim | |
+|---|---|---|---|
+| Boot finished (systemd-analyze) | 33.710 s | 14.929 s | -18.8 s |
+| Userspace portion | 30.538 s | 9.930 s | kdump/cockpit off path |
+| Kernel + initrd | 0.858 + 2.313 s | 1.764 + 3.233 s | slower, load/route |
+| SSH true, median of 5 | 15.026 s (Dec 24) / 12.123 s (rerun) | 15.126 s | no SSH win shown |
+| MemTotal at 4 GiB | 3648 MiB | 3904 MiB | +256 MiB crashkernel back |
+| Idle used / available | 442 / 3206 MiB | 462 / 3442 MiB | available +236 MiB |
+| Idle RSS sum / processes | 259 MiB / 145 | 265 MiB / 139 | noise |
+| Failed units | 0 | 0 | |
+| Sysroot used | 2.7 GiB | 2.7 GiB | unchanged |
+
+Honest read: boot-finished is fixed (multi-user.target at
+6.302 s in userspace on a check boot; critical chain is now
+cloud-init-local 1.571 s -> NetworkManager-wait-online ->
+cloud-init 782 ms, with ~3.5 s of serial-device activation in
+blame, same as AlmaLinux on this q35 shape). SSH banner did
+not get faster in this run: firmware + kernel + initrd
+(~5 s) and device settle dominate it, and the baseline rerun
+under different load beat both. cockpit-issue still shows
+3.7-3.9 s in blame because blame records the timer-run at
+45 s; it is no longer on the boot path (boot finished at
+14.9 s). Workload numbers in the JSON (sha256 1991 MiB/s vs
+690 baseline) track host load, not the OS, and are not
+claimed. Debian 13 still finishes in 9.8 s and idles at
+272 MiB; Oxidation is closer, not ahead.
+
+Guest checks on the same disk: CA bundle 182,304 bytes,
+oxidation-ca-trust skipped by ExecCondition when healthy
+(5 ms CPU), bluetooth disabled/inactive, kexec_crash_size 0
+at 4 GiB with kdump disabled and its timer enabled, agent
+/healthz 33.6 ms first then 0.56-0.88 ms.
+
+## Crash dump proof (>= 8 GiB, run 2026-12-24)
+
+Throwaway overlay of the same disk at 8 GiB RAM: cmdline
+carries crashkernel=8G-64G:256M,64G-:512M,
+/sys/kernel/kexec_crash_size = 268,435,456, MemTotal
+7675 MiB. kdump.service was inactive at SSH, activating
+after the 60 s timer, then active. `echo c >
+/proc/sysrq-trigger` panicked (Kdump: loaded), the capture
+kernel booted and saved
+/var/crash/127.0.0.1-2026-12-24-19:39:52/vmcore
+(122,813,156 bytes) plus vmcore-dmesg.txt and kexec-dmesg.log.
+The host rebooted into the normal deployment, SSH back in
+16.4 s, no failed units. Not verified: opening the vmcore
+with crash(8). Below 8 GiB there is still no dump by default;
+opt-in is in perf-boot.md.

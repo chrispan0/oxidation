@@ -1,0 +1,32 @@
+KV os_pretty=Oxidation OS 1.1.0
+KV kernel=6.12.0-264.28.1.el10_3.x86_64
+KV systemd_analyze=Startup finished in 1.764s (kernel) + 3.233s (initrd) + 9.930s (userspace) = 14.929s 
+KV mem_total_mib=3904
+KV mem_used_mib=462
+KV mem_available_mib=3442
+KV rss_sum_mib=265
+KV processes=139
+KV services_running=16
+KV units_failed=0
+KV rootfs_used=8.5M/8.5M (100%)
+KV rootfs_used_bytes=8814592
+KV sysroot_used=2.7G/39G (7%)
+KV sysroot_used_bytes=2882994176
+KV var_used=2.7G/39G (7%)
+KV is_system_running=running
+KV packages=569
+KV selinux=Enforcing
+KV apparmor=n/a-or-off
+3.909s cockpit-issue.service
+3.705s dev-ttyS1.device
+3.705s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+3.700s dev-ttyS3.device
+3.700s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+3.678s dev-ttyS2.device
+3.678s sys-devices-platform-serial8250-serial8250:0-serial8250:0.2-tty-ttyS2.device
+3.563s sys-module-configfs.device
+3.548s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device
+3.547s dev-ttyS0.device
+
+[exit 0]
+STDERR:
