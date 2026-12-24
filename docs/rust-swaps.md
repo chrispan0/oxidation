@@ -113,3 +113,18 @@ Measured Dec 24, 2026 on the laptop build
   not enforcing-SELinux proof; matrix rows 6-12 still pending a VM.
 - Boot A/B was not run for this branch; no boot-time claim is made.
   The VM harness (benchmarks/vm-compare) is the way to measure it.
+
+Integration note (Dec 24, 2026, feat/rust-swaps-integrated): this
+branch merges feat/russh-beta-2222 (docs/ssh-russh-beta.md) so the
+swaps and the opt-in russh beta ship in one image: OpenSSH default
+on 22, russh disabled until oxidation-ssh-beta-enable, web UI
+socket-activated, Cockpit backup disabled. Verified on the merged
+tree: oxidation-ssh 27 tests, oxidation-web 97 tests, live
+ssh-beta-itest pass, rust-swaps-check/security-config green.
+Found and fixed while proving time sync in-image: ntpd-rs with a
+single source and default minimum-agreeing-sources logs "Fewer
+sources configured than are required to agree on the current time.
+Daemon will not change system time." and never disciplines the
+clock; ntp.toml now sets minimum-agreeing-sources = 1 (warning
+gone in-image; actual clock discipline still needs a booted VM,
+the container lacks CAP_SYS_TIME).

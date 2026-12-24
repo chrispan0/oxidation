@@ -14,3 +14,8 @@ address = "time.nrc.ca"
 [synchronization]
 single-step-panic-threshold = 1800
 startup-step-panic-threshold = { forward = "inf", backward = 86400 }
+# ntpd-rs default requires 3 agreeing sources before it will change
+# system time; with the single deliberate source above it would log
+# "Fewer sources configured than are required" and never discipline
+# the clock (verified in-image Dec 24, 2026). One source, one vote.
+minimum-agreeing-sources = 1
