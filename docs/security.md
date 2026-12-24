@@ -65,7 +65,12 @@ unless marked "today".
   `/etc/machine-id` (emptied), and the systemd random seed are removed
   in `Containerfile`, so clones generate fresh identities on first
   boot (sshd-keygen / cloud-init / systemd). Updates keep the deployed
-  identity; only fresh installs regenerate.
+  identity; only fresh installs regenerate. NetworkManager
+  connection profiles are purged at build too (a profile bound to a
+  build/proof NIC is dead weight on any other hardware; NM
+  auto-creates a DHCP wired profile and cloud-init renders its
+  own), and the shipped default hostname is `oxidation` until
+  kickstart/cloud-init/the operator sets one -- never a proof name.
 - firewalld default zone `public` allows only `ssh` and `cockpit`
   services, with no intra-zone forwarding
   (`rootfs/etc/firewalld/zones/public.xml`). Cockpit is an admin UI

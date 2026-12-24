@@ -225,7 +225,7 @@ text
 eula --agreed
 lang en_US.UTF-8
 timezone UTC
-network --bootproto=dhcp --device=link --activate --hostname=oxidation-proof
+network --bootproto=dhcp --device=link --activate --hostname=oxidation
 rootpw --lock
 user --name=oxidation --groups=wheel --lock
 sshkey --username=oxidation "$pubkey"
@@ -240,6 +240,21 @@ part /boot/efi --fstype=efi --size=512 --ondisk=vda
 part /boot --fstype=ext4 --size=1024 --ondisk=vda
 part / --fstype=xfs --size=1024 --grow --ondisk=vda
 poweroff
+%post
+# The locked key-only oxidation user needs a sudo path: wheel's
+# password-required sudo can never authenticate (root is locked
+# too). NOPASSWD makes the embedded key root-equivalent, as in the
+# cloud-init and kickstart defaults.
+install -d -m 0755 /etc/sudoers.d
+printf 'oxidation ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/oxidation-admin
+chmod 0440 /etc/sudoers.d/oxidation-admin
+restorecon /etc/sudoers.d/oxidation-admin 2>/dev/null || true
+# Do not bake the installer's NIC profile into the installed disk:
+# it is bound to the proof VM's link and would not match another
+# NIC. NetworkManager auto-creates a DHCP wired profile on boot,
+# and cloud-init renders its own where a datasource provides one.
+rm -f /etc/NetworkManager/system-connections/*.nmconnection
+%end
 KS
 fi
 if (( live_gui_args )); then

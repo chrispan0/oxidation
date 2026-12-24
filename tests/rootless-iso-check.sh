@@ -28,6 +28,16 @@ if scripts/build-iso-rootless-proof.sh --dry-run --ssh-pubkey-file "$scratch/bad
 else
   ok "bad pubkey refused"
 fi
+# Unattended proof install must not bake a proof hostname/NIC profile
+# or a sudo dead-end into the installed disk.
+if grep -q -- '--hostname=oxidation$' scripts/build-iso-rootless-proof.sh &&
+  ! grep -q -- '--hostname=oxidation-proof' scripts/build-iso-rootless-proof.sh &&
+  grep -q 'rm -f /etc/NetworkManager/system-connections/\*.nmconnection' scripts/build-iso-rootless-proof.sh &&
+  grep -q "oxidation ALL=(ALL) NOPASSWD: ALL" scripts/build-iso-rootless-proof.sh; then
+  ok "proof kickstart: hostname oxidation, NIC profile purged, sudo path"
+else
+  bad "proof kickstart baked hostname/NIC/sudo dead-end"
+fi
 if out=$(scripts/build-iso-rootless-proof.sh --dry-run --live-gui-args --ssh-pubkey-file "$scratch/id.pub" 2>&1) &&
   [[ "$out" == *"live GUI kernel args on ISO boot entry: yes"* &&
      "$out" == *"inject GUI unit/binary"* &&
