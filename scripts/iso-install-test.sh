@@ -251,7 +251,7 @@ if (( seed_first_boot )); then
   command -v ssh-keygen >/dev/null 2>&1 || die 1 "--seed-first-boot needs ssh-keygen to derive the public key"
   pubkey=$(ssh-keygen -y -f "$key" 2>/dev/null) ||
     die 1 "cannot derive a public key from $key (passphrase-protected keys are not supported here)"
-  [[ "$pubkey" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[A-Za-z0-9-]+)[[:space:]][A-Za-z0-9+/=]+$ ]] ||
+  [[ "$pubkey" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[A-Za-z0-9-]+)[[:space:]][A-Za-z0-9+/=]+([[:space:]][A-Za-z0-9@._-]+)?$ ]] ||
     die 1 "derived public key does not look like an OpenSSH public key"
   mkdir -p -- "$scratch/seed"
   printf 'instance-id: oxidation-install-proof-1\nlocal-hostname: oxidation-proof\n' > "$scratch/seed/meta-data"
@@ -425,7 +425,7 @@ REMOTE
 if (( seed_first_boot )); then
   # cloud-init must have finished consuming the seed before probes are
   # judged; prepend its wait so a slow first boot retries as one probe.
-  remote='timeout 180 cloud-init status --wait >/dev/null 2>&1; echo "cloud_init_rc=$?"
+  remote='timeout 180 cloud-init status --wait >/dev/null 2>&1; echo "cloud_init_rc=$?"; echo "cloud_status=$(cloud-init status --long 2>/dev/null | tr "\n" ";" | cut -c1-300)"
 '"$remote"
 fi
 command -v timeout >/dev/null 2>&1 || die 1 "timeout(1) required to bound SSH probes"
@@ -461,7 +461,7 @@ if [[ "$state" != running ]] && ! [[ "$state" == degraded && $allow_degraded -eq
   fail "systemd state is '$state' (need running; --allow-degraded accepts degraded)"
 fi
 if (( seed_first_boot )); then
-  [[ "$(field cloud_init_rc)" == 0 ]] || fail "cloud-init status --wait rc='$(field cloud_init_rc)', seed was not consumed cleanly"
+  [[ "$(field cloud_init_rc)" == 0 ]] || fail "cloud-init status --wait rc='$(field cloud_init_rc)' ($(field cloud_status)), seed was not consumed cleanly"
   [[ "$(field hostname)" == oxidation-proof ]] || fail "hostname is '$(field hostname)', not oxidation-proof (seed hostname not applied)"
   [[ "$(field seed_marker)" == yes ]] || fail "seed write_files marker /etc/oxidation/install-proof-seed missing"
   [[ "$(field sudo_nopasswd)" == yes ]] || fail "sudo -n failed for $user (NOPASSWD sudo not working)"
