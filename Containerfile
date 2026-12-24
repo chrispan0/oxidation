@@ -57,6 +57,15 @@ RUN dnf install -y --setopt=install_weak_deps=False pam-devel && dnf clean all &
 
 # --- Oxidation OS image ---
 FROM ${BASE_IMAGE}
+# Firmware variant: "full" (default, bare-metal GPU/Wi-Fi firmware
+# kept) or "cloud" (GPU + Wi-Fi firmware packages removed in the
+# same dnf layer: measured 256 MiB deployed, docs/perf-round4.md).
+# Removing files in a later layer does not shrink the plain OCI
+# download (base layers still carry them); the saving is deployed
+# disk immediately and OCI download only after a rechunked publish.
+# linux-firmware (wired NICs) stays in both variants. Cloud is not
+# a published variant yet: no workflow builds it by default.
+ARG OX_FIRMWARE_VARIANT=full
 LABEL org.opencontainers.image.title="Oxidation OS" \
       org.opencontainers.image.description="Rust-first server Linux, RHEL-compatible, atomic, SELinux enforcing" \
       org.opencontainers.image.source="https://github.com/chrispan0/oxidation" \
@@ -131,6 +140,14 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
          && grep -q 'usr/share/fonts/Plymouth.ttf' /tmp/initrd.lst \
          && grep -Eq 'usr/bin/fc-match$' /tmp/initrd.lst \
          || { echo 'initramfs lacks Plymouth text support (label-freetype, Plymouth.ttf, fc-match shim)' >&2; exit 1; }; } \
+    && { if [ "$OX_FIRMWARE_VARIANT" = "cloud" ]; then \
+           dnf remove -y nvidia-gpu-firmware amd-gpu-firmware \
+             intel-gpu-firmware atheros-firmware mt7xxx-firmware \
+             brcmfmac-firmware realtek-firmware tiwilink-firmware \
+             nxpwireless-firmware; \
+         elif [ "$OX_FIRMWARE_VARIANT" != "full" ]; then \
+           echo "OX_FIRMWARE_VARIANT must be full or cloud" >&2; exit 1; \
+         fi; } \
     && dnf remove -y selinux-policy-devel \
     && dnf clean all \
     && rm -rf /tmp/oxidation-rootfs /tmp/oxidation-selinux /tmp/initrd.lst \

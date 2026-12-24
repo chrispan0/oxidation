@@ -259,13 +259,19 @@ if [ "$n_subj_digest" -eq 2 ]; then
 else
   bad "provenance subject-digest count is $n_subj_digest, want 2 (GHCR + Docker Hub)"
 fi
-if [ "$(count 'podman (tag|push) ' "$pub")" -eq 0 ] \
+# One local retag is allowed: the rechunk apply step points
+# LOCAL_IMAGE at the rechunked localhost ref before SBOM. Any other
+# inline tag, and any inline push, still fails.
+n_tag=$(count 'podman tag ' "$pub")
+n_local_retag=$(count 'podman tag localhost/oxidation:rechunked "\$LOCAL_IMAGE"' "$pub")
+if [ "$(count 'podman push ' "$pub")" -eq 0 ] \
+   && [ "$n_tag" -eq "$n_local_retag" ] && [ "$n_tag" -le 1 ] \
    && grep -Fq 'STAGE_TAG: stage-${{ github.run_id }}-${{ github.run_attempt }}' <<<"$pub" \
    && grep -q 'IMAGE_ID: \${{ steps\.sbom\.outputs\.image_id }}' <<<"$pub" \
    && grep -qF 'OX_IMAGE_ID="$IMAGE_ID"' <<<"$pub"; then
   ok "the only push is the tested script's, of the SBOM'd image ID"
 else
-  bad "inline podman tag/push in publish job, or prepare not fed the SBOM image ID"
+  bad "inline podman tag (other than the local rechunk retag)/push in publish job, or prepare not fed the SBOM image ID"
 fi
 # @sigstore/oci (provenance push-to-registry) reads only this file.
 auth='--authfile "\$HOME/\.docker/config\.json"'
@@ -439,12 +445,16 @@ if [ -n "$l_rechunk" ]; then
     fi
   else
     state=WIRED-DRY-RUN
-    # Audit steps share the build phase, so require the resolved dry-run
-    # mode as well as the manual opt-in on the step that runs the audit.
+  fi
+  # Audit steps share the build phase, so require the resolved dry-run
+  # mode as well as the manual opt-in on the step that runs the audit.
+  # Checked in every state: WIRED-APPLY must not let the audit step
+  # become runnable on a manual publish.
+  if grep -Eq '^[[:space:]]+scripts/rechunk-image\.sh --dry-run' <<<"$pub"; then
     if awk -v guard="        if: needs.gate.outputs.publish == 'false' && github.event_name == 'workflow_dispatch' && inputs.rechunk_dry_run" '
       /^      - / { gated = 0 }
       $0 == guard { gated = 1 }
-      /^          scripts\/rechunk-image\.sh / { found = 1; if (!gated) exit 1 }
+      /^          scripts\/rechunk-image\.sh --dry-run/ { found = 1; if (!gated) exit 1 }
       END { if (!found) exit 1 }
     ' <<<"$pub"; then
       ok "rechunk audit requires dry-run mode and manual opt-in"
@@ -466,11 +476,12 @@ Integration plan (not executed here; each step a separate change):
      changes nothing about the published digest.)
   2. Re-measure on the current main image (wave 9 numbers are the
      w5-size image): size/layers, rpm -qa diff, bootc lint, oxctl.
-  3. Apply wiring: rechunk --apply --in-image into a local ref, then
-     point LOCAL_IMAGE at the rechunked ref BEFORE SBOM so SBOM,
-     cosign signature, and provenance bind to the rechunked digest.
-     Keep dry-run/publish gating byte-identical; gate --apply so a
-     plain dry run still SBOMs the plain build it claims to.
+  3. Apply wiring: WIRED opt-in (rechunk_apply dispatch input,
+     default off, publish=true gate; tag pushes stay plain).
+     Rechunk --apply --in-image into a local ref, retag LOCAL_IMAGE
+     BEFORE SBOM so SBOM, cosign signature, and provenance bind to
+     the rechunked digest; a plain dry run still SBOMs the plain
+     build it claims to.
   4. bootc upgrade test from a non-rechunked deployment to the
      rechunked image + rollback, amd64 and arm64; record the first
      real update-delta number. Only then a v* tag.

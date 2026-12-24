@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tests for scripts/rechunk-publish-check.sh: real publish.yml must be
-# WIRED-DRY-RUN with gating/order intact; mutated fixtures that break
+# WIRED-APPLY (opt-in rechunk_apply, publish-gated) with
+# gating/order intact; mutated fixtures that break
 # publish gating or step order must FAIL. Static only: no push, sign,
 # login, dispatch, or rechunk.
 set -euo pipefail
@@ -11,16 +12,16 @@ trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 out="$(scripts/rechunk-publish-check.sh)" || fail "real publish check failed: $out"
-case "$out" in *"integration state: WIRED-DRY-RUN"*)
-  echo "ok   real state WIRED-DRY-RUN (published image unchanged)" ;;
-  *) fail "real state not WIRED-DRY-RUN: $out" ;; esac
+case "$out" in *"integration state: WIRED-APPLY"*)
+  echo "ok   real state WIRED-APPLY (opt-in, publish-gated)" ;;
+  *) fail "real state not WIRED-APPLY: $out" ;; esac
 case "$out" in *"0 fail"*) echo "ok   real publish gating/order intact" ;;
   *) fail "real publish check has FAILs: $out" ;; esac
 
-if scripts/rechunk-publish-check.sh --require-wired >"$tmp/out" 2>&1; then
-  fail "--require-wired passed while only dry-run wired"
+if ! scripts/rechunk-publish-check.sh --require-wired >"$tmp/out" 2>&1; then
+  fail "--require-wired failed while apply wiring present: $(cat "$tmp/out")"
 fi
-echo "ok   --require-wired fails until apply wiring lands"
+echo "ok   --require-wired passes with opt-in apply wiring"
 
 for flag in --apply --push --publish --sign --dispatch; do
   if scripts/rechunk-publish-check.sh "$flag" >"$tmp/out" 2>&1; then
