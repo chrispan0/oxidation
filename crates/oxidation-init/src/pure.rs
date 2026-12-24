@@ -1,0 +1,1341 @@
+//! Oxidation Pure host profile: `oxidation-init` as host PID 1.
+//!
+//! Pure is the final Oxidation direction (Chris, 2026-12-24): a fully
+//! Rust userspace on a well-kept Linux kernel, replacing the
+//! AlmaLinux/bootc/systemd appliance, which is frozen donor/reference
+//! code only. This module is milestone 1: boot a VM kernel with an
+//! initramfs whose `/init` is this binary, mount the pseudo
+//! filesystems, load the listed kernel modules, configure networking
+//! (DHCP attempt, documented static fallback), supervise the Rust
+//! services with the existing [`Supervisor`], offer a console getty
+//! running the built-in Rust shell (`oxsh`), reap orphans, and shut
+//! down or reboot cleanly. No `unsafe` anywhere: mounts, module
+//! loading, hostname, reboot, and netlink all go through rustix's
+//! safe API (workspace `unsafe_code = "deny"`, no exceptions).
+//!
+//! Honest limits of milestone 1 (see `docs/pure.md` for the full
+//! inventory): the root filesystem is the initramfs itself (no
+//! persistent root, installer, or A/B update yet), the console login
+//! is passwordless root on a local console only (SSH is key-only and
+//! runs as a non-root admin), there is no device manager beyond the
+//! static module list plus devtmpfs, no udev-style coldplug, no
+//! SELinux policy load, and DHCP is a minimal one-shot client with a
+//! static fallback rather than a lease-renewing daemon (track B owns
+//! the production network stack).
+
+use crate::{
+    cgroup::CgroupManager,
+    journal::JournalSink,
+    orphans::become_child_subreaper,
+    signals::{Signal, SignalCatcher},
+    spec,
+    supervisor::Supervisor,
+};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, UdpSocket},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Default Pure configuration path inside the image.
+pub const PURE_CONFIG_PATH: &str = "/etc/oxidation/pure.conf";
+/// Where the shell records a requested shutdown action for PID 1.
+const SHUTDOWN_REQUEST_PATH: &str = "/run/oxidation/shutdown";
+/// Append-only PID 1 log (also mirrored to the console).
+const PURE_LOG_PATH: &str = "/var/log/oxidation-init.log";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpMode {
+    /// Try DHCP first, fall back to the static address below.
+    Dhcp,
+    /// Configure the static address only.
+    Static,
+    /// Loopback only.
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PureConfig {
+    pub hostname: String,
+    pub ip_mode: IpMode,
+    pub static_addr: Ipv4Addr,
+    pub static_prefix: u8,
+    pub gateway: Option<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+    pub dhcp_timeout: Duration,
+    pub shell: PathBuf,
+    pub console: PathBuf,
+    pub getty: bool,
+    /// Kernel module paths, loaded in order with `finit_module`.
+    pub modules: Vec<PathBuf>,
+    /// `name[attrs]:argv...` service entries (see `spec::parse`),
+    /// plus `name@uid:gid:argv...` for a privilege-dropped service.
+    pub services: Vec<String>,
+}
+
+impl Default for PureConfig {
+    fn default() -> Self {
+        Self {
+            hostname: "oxidation".into(),
+            ip_mode: IpMode::Dhcp,
+            // QEMU user-networking defaults; the documented static
+            // fallback when DHCP does not answer.
+            static_addr: Ipv4Addr::new(10, 0, 2, 15),
+            static_prefix: 24,
+            gateway: Some(Ipv4Addr::new(10, 0, 2, 2)),
+            dns: vec![Ipv4Addr::new(10, 0, 2, 3)],
+            dhcp_timeout: Duration::from_millis(2500),
+            shell: PathBuf::from("/bin/oxsh"),
+            console: PathBuf::from("/dev/console"),
+            getty: true,
+            modules: Vec::new(),
+            services: Vec::new(),
+        }
+    }
+}
+
+impl PureConfig {
+    /// Parse the line-based `key=value` Pure config. Unknown keys are
+    /// an error, never silently ignored: a typo'd `ip_mode` must not
+    /// boot a machine with the wrong network posture.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut config = Self::default();
+        for (index, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| format!("pure.conf line {}: expected key=value", index + 1))?;
+            let (key, value) = (key.trim(), value.trim());
+            match key {
+                "hostname" => config.hostname = value.into(),
+                "ip_mode" => {
+                    config.ip_mode = match value {
+                        "dhcp" => IpMode::Dhcp,
+                        "static" => IpMode::Static,
+                        "none" => IpMode::None,
+                        other => return Err(format!("pure.conf: unknown ip_mode {other:?}")),
+                    }
+                }
+                "static_addr" => {
+                    let (addr, prefix) = value
+                        .split_once('/')
+                        .ok_or("pure.conf: static_addr needs CIDR form a.b.c.d/nn")?;
+                    config.static_addr = addr
+                        .parse()
+                        .map_err(|_| format!("pure.conf: bad static_addr {addr:?}"))?;
+                    config.static_prefix = prefix
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|prefix| *prefix <= 32)
+                        .ok_or("pure.conf: static prefix out of range")?;
+                }
+                "gateway" => {
+                    config.gateway = if value.is_empty() || value == "none" {
+                        None
+                    } else {
+                        Some(
+                            value
+                                .parse()
+                                .map_err(|_| format!("pure.conf: bad gateway {value:?}"))?,
+                        )
+                    }
+                }
+                "dns" => {
+                    config.dns = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|entry| !entry.is_empty())
+                        .map(|entry| {
+                            entry
+                                .parse()
+                                .map_err(|_| format!("pure.conf: bad dns {entry:?}"))
+                        })
+                        .collect::<Result<_, _>>()?;
+                }
+                "dhcp_timeout_ms" => {
+                    config.dhcp_timeout = Duration::from_millis(
+                        value
+                            .parse()
+                            .map_err(|_| "pure.conf: bad dhcp_timeout_ms".to_string())?,
+                    )
+                }
+                "shell" => config.shell = value.into(),
+                "console" => config.console = value.into(),
+                "getty" => {
+                    config.getty = value
+                        .parse()
+                        .map_err(|_| "pure.conf: getty must be true or false".to_string())?
+                }
+                "module" => config.modules.push(value.into()),
+                "service" => config.services.push(value.into()),
+                other => return Err(format!("pure.conf: unknown key {other:?}")),
+            }
+        }
+        Ok(config)
+    }
+
+    /// Kernel command-line overrides: `ox.hostname=`, `ox.ip=dhcp`,
+    /// `ox.ip=static`, `ox.ip=none`, `ox.ip=a.b.c.d/nn[,gw[,dns]]`
+    /// (the documented static fallback, in the spirit of `ip=`),
+    /// `ox.getty=0`.
+    pub fn apply_cmdline(&mut self, cmdline: &str) {
+        for token in cmdline.split_whitespace() {
+            let Some((key, value)) = token.split_once('=') else {
+                continue;
+            };
+            match key {
+                "ox.hostname" => self.hostname = value.into(),
+                "ox.getty" => self.getty = value != "0",
+                "ox.ip" => match value {
+                    "dhcp" => self.ip_mode = IpMode::Dhcp,
+                    "static" => self.ip_mode = IpMode::Static,
+                    "none" => self.ip_mode = IpMode::None,
+                    other => {
+                        let mut parts = other.split(',');
+                        if let Some(cidr) = parts.next() {
+                            if let Some((addr, prefix)) = cidr.split_once('/') {
+                                if let (Ok(addr), Ok(prefix)) = (addr.parse(), prefix.parse::<u8>())
+                                {
+                                    self.static_addr = addr;
+                                    self.static_prefix = prefix;
+                                    self.ip_mode = IpMode::Static;
+                                }
+                            }
+                        }
+                        if let Some(gateway) = parts.next() {
+                            self.gateway = gateway.parse().ok();
+                        }
+                        if let Some(dns) = parts.next() {
+                            if let Ok(dns) = dns.parse() {
+                                self.dns = vec![dns];
+                            }
+                        }
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+fn log(message: &str) {
+    let line = format!("oxidation-init[pure]: {message}");
+    eprintln!("{line}");
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(PURE_LOG_PATH)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn mount_one(source: &str, target: &str, fstype: &str, data: Option<&str>) {
+    if let Err(error) = fs::create_dir_all(target) {
+        log(&format!("mkdir {target} failed: {error}"));
+        return;
+    }
+    // Already-mounted targets (devtmpfs auto-mounted by the kernel
+    // with CONFIG_DEVTMPFS_MOUNT) report EBUSY; that is fine.
+    let data_cstr = data
+        .map(|text| std::ffi::CString::new(text).unwrap_or_else(|_| std::ffi::CString::default()));
+    match rustix::mount::mount(
+        source,
+        target,
+        fstype,
+        rustix::mount::MountFlags::empty(),
+        data_cstr.as_deref(),
+    ) {
+        Ok(()) => log(&format!("mounted {fstype} on {target}")),
+        Err(error) => log(&format!("mount {fstype} on {target}: {error} (continuing)")),
+    }
+}
+
+fn mount_pseudo_filesystems() {
+    mount_one("proc", "/proc", "proc", None);
+    mount_one("sysfs", "/sys", "sysfs", None);
+    mount_one("devtmpfs", "/dev", "devtmpfs", Some("mode=0755"));
+    mount_one("devpts", "/dev/pts", "devpts", Some("gid=5,mode=0620"));
+    mount_one("tmpfs", "/run", "tmpfs", Some("mode=0755"));
+    mount_one("tmpfs", "/tmp", "tmpfs", Some("mode=1777"));
+    mount_one("cgroup2", "/sys/fs/cgroup", "cgroup2", None);
+    for dir in [
+        "/run/oxidation",
+        "/run/oxidation-init",
+        "/var/log",
+        "/var/tmp",
+        "/root",
+    ] {
+        let _ = fs::create_dir_all(dir);
+    }
+    // /dev/shm and the stdio symlinks every Unix program expects.
+    let _ = fs::create_dir_all("/dev/shm");
+    mount_one("tmpfs", "/dev/shm", "tmpfs", Some("mode=1777"));
+    for (link, target) in [
+        ("/dev/fd", "/proc/self/fd"),
+        ("/dev/stdin", "/proc/self/fd/0"),
+        ("/dev/stdout", "/proc/self/fd/1"),
+        ("/dev/stderr", "/proc/self/fd/2"),
+    ] {
+        let _ = std::os::unix::fs::symlink(target, link);
+    }
+}
+
+fn load_modules(modules: &[PathBuf]) {
+    for path in modules {
+        match File::open(path) {
+            Ok(file) => match rustix::system::finit_module(&file, c"", 0) {
+                Ok(()) => log(&format!("loaded module {}", path.display())),
+                // EEXIST: already built in or loaded; not a failure.
+                Err(rustix::io::Errno::EXIST) => {
+                    log(&format!("module {} already present", path.display()))
+                }
+                Err(error) => log(&format!(
+                    "module {} failed to load: {error} (continuing)",
+                    path.display()
+                )),
+            },
+            Err(error) => log(&format!("module {} unreadable: {error}", path.display())),
+        }
+    }
+}
+
+/// Non-loopback interface names from sysfs, sorted for determinism.
+fn interfaces() -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir("/sys/class/net")
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name != "lo")
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn ifindex(name: &str) -> Option<u32> {
+    fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn mac_address(name: &str) -> Option<[u8; 6]> {
+    let text = fs::read_to_string(format!("/sys/class/net/{name}/address")).ok()?;
+    let mut mac = [0u8; 6];
+    for (slot, part) in mac.iter_mut().zip(text.trim().split(':')) {
+        *slot = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(mac)
+}
+
+// --- Minimal RTNETLINK (safe byte construction, rustix socket) ---
+
+const NLMSG_ERROR: u16 = 2;
+const RTM_NEWLINK: u16 = 16;
+const RTM_NEWADDR: u16 = 20;
+const RTM_NEWROUTE: u16 = 24;
+const NLM_F_REQUEST: u16 = 0x1;
+const NLM_F_ACK: u16 = 0x4;
+const NLM_F_EXCL: u16 = 0x200;
+const NLM_F_CREATE: u16 = 0x400;
+
+fn nl_header(message: &mut Vec<u8>, kind: u16, flags: u16, seq: u32) {
+    // Length patched in by `nl_finish`.
+    message.extend_from_slice(&0u32.to_ne_bytes());
+    message.extend_from_slice(&kind.to_ne_bytes());
+    message.extend_from_slice(&flags.to_ne_bytes());
+    message.extend_from_slice(&seq.to_ne_bytes());
+    message.extend_from_slice(&0u32.to_ne_bytes());
+}
+
+fn nl_attr(message: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    let length = (4 + payload.len()) as u16;
+    message.extend_from_slice(&length.to_ne_bytes());
+    message.extend_from_slice(&kind.to_ne_bytes());
+    message.extend_from_slice(payload);
+    while !message.len().is_multiple_of(4) {
+        message.push(0);
+    }
+}
+
+fn nl_finish(mut message: Vec<u8>) -> Vec<u8> {
+    let length = message.len() as u32;
+    message[0..4].copy_from_slice(&length.to_ne_bytes());
+    message
+}
+
+/// Send one netlink request and wait for its ACK. `EEXIST` counts as
+/// success (address/route already configured).
+fn netlink_request(message: &[u8]) -> io::Result<()> {
+    use rustix::net::{
+        bind, netlink::SocketAddrNetlink, recv, send, socket_with, AddressFamily, RecvFlags,
+        SendFlags, SocketFlags, SocketType,
+    };
+    let fd = socket_with(
+        AddressFamily::NETLINK,
+        SocketType::RAW,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(io::Error::from)?;
+    bind(&fd, &SocketAddrNetlink::new(0, 0)).map_err(io::Error::from)?;
+    send(&fd, message, SendFlags::empty()).map_err(io::Error::from)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut buffer = [0u8; 4096];
+    loop {
+        match recv(&fd, &mut buffer[..], RecvFlags::empty()) {
+            Ok((received, _)) if received >= 20 => {
+                let kind = u16::from_ne_bytes([buffer[4], buffer[5]]);
+                if kind == NLMSG_ERROR {
+                    let error =
+                        i32::from_ne_bytes([buffer[16], buffer[17], buffer[18], buffer[19]]);
+                    return if error == 0 || error == -17 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::from_raw_os_error(-error))
+                    };
+                }
+                return Ok(());
+            }
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::AGAIN) => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "netlink ACK"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
+}
+
+fn link_up(index: u32) -> io::Result<()> {
+    let mut message = Vec::new();
+    nl_header(&mut message, RTM_NEWLINK, NLM_F_REQUEST | NLM_F_ACK, 1);
+    // struct ifinfomsg { u8 family; u8 pad; u16 type; i32 index;
+    // u32 flags; u32 change; }
+    message.push(0);
+    message.push(0);
+    message.extend_from_slice(&0u16.to_ne_bytes());
+    message.extend_from_slice(&(index as i32).to_ne_bytes());
+    message.extend_from_slice(&1u32.to_ne_bytes()); // IFF_UP
+    message.extend_from_slice(&1u32.to_ne_bytes()); // change mask
+    netlink_request(&nl_finish(message))
+}
+
+fn addr_add(index: u32, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
+    let mut message = Vec::new();
+    nl_header(
+        &mut message,
+        RTM_NEWADDR,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        2,
+    );
+    // struct ifaddrmsg { u8 family; u8 prefixlen; u8 flags; u8 scope;
+    // u32 index; }
+    message.push(2); // AF_INET
+    message.push(prefix);
+    message.push(0);
+    message.push(0); // RT_SCOPE_UNIVERSE
+    message.extend_from_slice(&index.to_ne_bytes());
+    nl_attr(&mut message, 2, &addr.octets()); // IFA_LOCAL
+    nl_attr(&mut message, 1, &addr.octets()); // IFA_ADDRESS
+    netlink_request(&nl_finish(message))
+}
+
+fn addr_del(index: u32, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
+    let mut message = Vec::new();
+    nl_header(&mut message, 21, NLM_F_REQUEST | NLM_F_ACK, 4); // RTM_DELADDR
+    message.push(2);
+    message.push(prefix);
+    message.push(0);
+    message.push(0);
+    message.extend_from_slice(&index.to_ne_bytes());
+    nl_attr(&mut message, 2, &addr.octets());
+    nl_attr(&mut message, 1, &addr.octets());
+    netlink_request(&nl_finish(message))
+}
+
+/// Temporary host route so the DHCP limited broadcast has a device
+/// route before any address/default route exists.
+fn route_broadcast(index: u32, add: bool) -> io::Result<()> {
+    let mut message = Vec::new();
+    let kind = if add { RTM_NEWROUTE } else { 25 }; // RTM_DELROUTE
+    nl_header(
+        &mut message,
+        kind,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        5,
+    );
+    message.extend_from_slice(&[2, 32, 0, 0, 254, 3, 253, 1]);
+    message.extend_from_slice(&0u32.to_ne_bytes());
+    nl_attr(&mut message, 1, &Ipv4Addr::BROADCAST.octets()); // RTA_DST
+    nl_attr(&mut message, 4, &index.to_ne_bytes()); // RTA_OIF
+    netlink_request(&nl_finish(message))
+}
+
+fn route_default(index: u32, gateway: Ipv4Addr) -> io::Result<()> {
+    let mut message = Vec::new();
+    nl_header(
+        &mut message,
+        RTM_NEWROUTE,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        3,
+    );
+    // struct rtmsg { u8 family; u8 dst_len; u8 src_len; u8 tos;
+    // u8 table; u8 protocol; u8 scope; u8 type; u32 flags; }
+    message.extend_from_slice(&[2, 0, 0, 0, 254, 3, 0, 1]);
+    message.extend_from_slice(&0u32.to_ne_bytes());
+    nl_attr(&mut message, 5, &gateway.octets()); // RTA_GATEWAY
+    nl_attr(&mut message, 4, &index.to_ne_bytes()); // RTA_OIF
+    netlink_request(&nl_finish(message))
+}
+
+fn write_resolv_conf(dns: &[Ipv4Addr]) {
+    if dns.is_empty() {
+        return;
+    }
+    let mut text = String::from("# Written by oxidation-init (Pure)\n");
+    for server in dns {
+        text.push_str(&format!("nameserver {server}\n"));
+    }
+    match fs::write("/etc/resolv.conf", text) {
+        Ok(()) => log(&format!("resolv.conf: {} nameserver(s)", dns.len())),
+        Err(error) => log(&format!("resolv.conf write failed: {error}")),
+    }
+}
+
+struct Lease {
+    addr: Ipv4Addr,
+    prefix: u8,
+    gateway: Option<Ipv4Addr>,
+    dns: Vec<Ipv4Addr>,
+}
+
+/// Minimal one-shot DHCPv4 client (DISCOVER/OFFER/REQUEST/ACK over
+/// UDP broadcast). No renewal, no NAK handling beyond retry: track B
+/// owns the production client. Returns `None` on timeout so the
+/// caller can apply the documented static fallback.
+fn dhcp_once(interface: &str, index: u32, timeout: Duration) -> Option<Lease> {
+    let mac = mac_address(interface)?;
+    let xid = (SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u32)
+        .unwrap_or(0x4f58_4944))
+        ^ std::process::id();
+    // A UDP broadcast from an address-less interface has no route.
+    // A temporary link-local address gives the DISCOVER a source and
+    // a device route; it is removed whatever the outcome. (A raw
+    // AF_PACKET client is the production answer; track B owns it.
+    // rustix has no sockaddr_ll, and unsafe is denied here.)
+    let temporary = Ipv4Addr::new(169, 254, 1, 1);
+    let _ = addr_add(index, temporary, 16);
+    let _ = route_broadcast(index, true);
+    let lease = dhcp_exchange(interface, timeout, mac, xid);
+    let _ = route_broadcast(index, false);
+    let _ = addr_del(index, temporary, 16);
+    lease
+}
+
+fn dhcp_exchange(interface: &str, timeout: Duration, mac: [u8; 6], xid: u32) -> Option<Lease> {
+    let _ = interface;
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 68)).ok()?;
+    socket.set_broadcast(true).ok()?;
+    socket.set_read_timeout(Some(timeout)).ok()?;
+
+    let build = |message_type: u8, requested: Option<Ipv4Addr>, server: Option<Ipv4Addr>| {
+        let mut packet = vec![0u8; 300];
+        packet[0] = 1; // BOOTREQUEST
+        packet[1] = 1; // Ethernet
+        packet[2] = 6; // hlen
+        packet[4..8].copy_from_slice(&xid.to_be_bytes());
+        packet[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
+        packet[28..34].copy_from_slice(&mac);
+        packet[236..240].copy_from_slice(&[99, 130, 83, 99]); // magic cookie
+        let mut at = 240;
+        let mut option = |packet: &mut Vec<u8>, code: u8, payload: &[u8]| {
+            packet[at] = code;
+            packet[at + 1] = payload.len() as u8;
+            packet[at + 2..at + 2 + payload.len()].copy_from_slice(payload);
+            at += 2 + payload.len();
+        };
+        option(&mut packet, 53, &[message_type]);
+        option(
+            &mut packet,
+            61,
+            &[1, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]],
+        );
+        if let Some(requested) = requested {
+            option(&mut packet, 50, &requested.octets());
+        }
+        if let Some(server) = server {
+            option(&mut packet, 54, &server.octets());
+        }
+        option(&mut packet, 55, &[1, 3, 6, 51]);
+        packet[at] = 255;
+        packet.truncate(at + 1);
+        packet
+    };
+
+    let parse = |packet: &[u8]| -> Option<(u8, Ipv4Addr, BTreeMap<u8, Vec<u8>>)> {
+        if packet.len() < 240 || packet[4..8] != xid.to_be_bytes() {
+            return None;
+        }
+        let yiaddr = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+        let mut options = BTreeMap::new();
+        let mut at = 240;
+        while at + 1 < packet.len() {
+            let code = packet[at];
+            if code == 255 {
+                break;
+            }
+            if code == 0 {
+                at += 1;
+                continue;
+            }
+            let length = packet[at + 1] as usize;
+            if at + 2 + length > packet.len() {
+                break;
+            }
+            options.insert(code, packet[at + 2..at + 2 + length].to_vec());
+            at += 2 + length;
+        }
+        let message_type = *options.get(&53)?.first()?;
+        Some((message_type, yiaddr, options))
+    };
+
+    let broadcast = (Ipv4Addr::BROADCAST, 67);
+    socket.send_to(&build(1, None, None), broadcast).ok()?;
+    let mut buffer = [0u8; 1500];
+    let (received, _) = socket.recv_from(&mut buffer).ok()?;
+    let (kind, offered, options) = parse(&buffer[..received])?;
+    if kind != 2 {
+        return None;
+    }
+    let server = options
+        .get(&54)
+        .filter(|value| value.len() == 4)
+        .map(|value| Ipv4Addr::new(value[0], value[1], value[2], value[3]));
+    socket
+        .send_to(&build(3, Some(offered), server), broadcast)
+        .ok()?;
+    let (received, _) = socket.recv_from(&mut buffer).ok()?;
+    let (kind, addr, options) = parse(&buffer[..received])?;
+    if kind != 5 {
+        return None;
+    }
+    let prefix = options
+        .get(&1)
+        .filter(|value| value.len() == 4)
+        .map(|value| {
+            u32::from_be_bytes([value[0], value[1], value[2], value[3]]).count_ones() as u8
+        })
+        .unwrap_or(24);
+    let gateway = options
+        .get(&3)
+        .filter(|value| value.len() >= 4)
+        .map(|value| Ipv4Addr::new(value[0], value[1], value[2], value[3]));
+    let dns = options
+        .get(&6)
+        .map(|value| {
+            value
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| Ipv4Addr::new(chunk[0], chunk[1], chunk[2], chunk[3]))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Lease {
+        addr,
+        prefix,
+        gateway,
+        dns,
+    })
+}
+
+fn configure_network(config: &PureConfig) {
+    if let Some(index) = ifindex("lo") {
+        match link_up(index).and_then(|()| addr_add(index, Ipv4Addr::LOCALHOST, 8)) {
+            Ok(()) => log("lo up 127.0.0.1/8"),
+            Err(error) => log(&format!("loopback setup failed: {error}")),
+        }
+    }
+    if config.ip_mode == IpMode::None {
+        log("network: ip_mode=none, loopback only");
+        return;
+    }
+    let names = interfaces();
+    let Some(interface) = names.first() else {
+        log("network: no non-loopback interface found (module missing?)");
+        return;
+    };
+    let Some(index) = ifindex(interface) else {
+        log(&format!("network: no ifindex for {interface}"));
+        return;
+    };
+    if let Err(error) = link_up(index) {
+        log(&format!("network: link up {interface} failed: {error}"));
+        return;
+    }
+    log(&format!(
+        "network: {interface} up (mac {})",
+        fs::read_to_string(format!("/sys/class/net/{interface}/address"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_else(|_| "unknown".into())
+    ));
+
+    let lease = if config.ip_mode == IpMode::Dhcp {
+        match dhcp_once(interface, index, config.dhcp_timeout) {
+            Some(lease) => {
+                log(&format!(
+                    "network: DHCP lease {}/{} via {interface}",
+                    lease.addr, lease.prefix
+                ));
+                Some(lease)
+            }
+            None => {
+                log(&format!(
+                    "network: DHCP no answer in {:?}; static fallback {}/{}",
+                    config.dhcp_timeout, config.static_addr, config.static_prefix
+                ));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (addr, prefix, gateway, dns) = match lease {
+        Some(lease) => (
+            lease.addr,
+            lease.prefix,
+            lease.gateway.or(config.gateway),
+            if lease.dns.is_empty() {
+                config.dns.clone()
+            } else {
+                lease.dns
+            },
+        ),
+        None => (
+            config.static_addr,
+            config.static_prefix,
+            config.gateway,
+            config.dns.clone(),
+        ),
+    };
+    match addr_add(index, addr, prefix) {
+        Ok(()) => log(&format!("network: {interface} {addr}/{prefix}")),
+        Err(error) => log(&format!("network: addr add failed: {error}")),
+    }
+    if let Some(gateway) = gateway {
+        match route_default(index, gateway) {
+            Ok(()) => log(&format!("network: default via {gateway} dev {interface}")),
+            Err(error) => log(&format!("network: default route failed: {error}")),
+        }
+    }
+    write_resolv_conf(&dns);
+    // Record the address for the shell, web UI, and proof scripts.
+    let _ = fs::write("/run/oxidation/address", format!("{addr}\n"));
+}
+
+fn build_services(config: &PureConfig) -> Result<Vec<spec::ServiceSpec>, String> {
+    let mut services = Vec::new();
+    for entry in &config.services {
+        // `name@uid:gid:argv...` drops privileges; plain entries go
+        // through the shared spec parser unchanged.
+        if let Some((head, rest)) = entry.split_once('@') {
+            if !head.contains(':') && !head.contains('[') {
+                let mut parts = rest.splitn(3, ':');
+                let (Some(uid), Some(gid), Some(argv)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(format!(
+                        "pure service {entry:?}: expected name@uid:gid:argv"
+                    ));
+                };
+                let mut parsed = spec::parse(&format!("{head}:{argv}"))?;
+                for service in &mut parsed {
+                    service.user = Some(
+                        uid.parse()
+                            .map_err(|_| format!("pure service {entry:?}: bad uid"))?,
+                    );
+                    service.group = Some(
+                        gid.parse()
+                            .map_err(|_| format!("pure service {entry:?}: bad gid"))?,
+                    );
+                    service.environment.set("HOME".into(), "/root".into());
+                    service
+                        .environment
+                        .set("PATH".into(), "/bin:/usr/bin".into());
+                }
+                services.extend(parsed);
+                continue;
+            }
+        }
+        let mut parsed = spec::parse(entry)?;
+        for service in &mut parsed {
+            service.environment.set("HOME".into(), "/root".into());
+            service
+                .environment
+                .set("PATH".into(), "/bin:/usr/bin".into());
+        }
+        services.extend(parsed);
+    }
+    Ok(services)
+}
+
+fn spawn_getty(config: &PureConfig) -> io::Result<Child> {
+    let console_in = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&config.console)?;
+    let console_out = console_in.try_clone()?;
+    let console_err = console_in.try_clone()?;
+    // Session-launch through our own binary so the shell gets its
+    // own session (setsid) without any unsafe pre_exec hook. It does
+    // not acquire a controlling tty yet (no TIOCSCTTY in safe API
+    // use here), so job control is a documented gap; console I/O
+    // works through the inherited descriptors.
+    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("/init"));
+    Command::new(exe)
+        .arg("--session-launch")
+        .arg("--")
+        .arg(&config.shell)
+        .env("OX_GETTY", "1")
+        .env("HOME", "/root")
+        .env("PATH", "/bin:/usr/bin")
+        .env("TERM", "linux")
+        .stdin(Stdio::from(console_in))
+        .stdout(Stdio::from(console_out))
+        .stderr(Stdio::from(console_err))
+        .spawn()
+}
+
+fn shutdown(action: &str) -> ! {
+    log(&format!("{action}: syncing filesystems"));
+    rustix::fs::sync();
+    let command = if action == "reboot" {
+        rustix::system::RebootCommand::Restart
+    } else {
+        rustix::system::RebootCommand::PowerOff
+    };
+    match rustix::system::reboot(command) {
+        Ok(()) => loop {
+            thread::sleep(Duration::from_secs(3600));
+        },
+        Err(error) => {
+            // Not PID 1 / no permission (host-side test): exit so the
+            // caller sees the request was honoured as far as possible.
+            log(&format!(
+                "{action}: reboot syscall failed: {error}; exiting"
+            ));
+            std::process::exit(0);
+        }
+    }
+}
+
+/// Host PID 1 entry point (`--pure`, or `/init` in the Pure image).
+pub fn run_pure() -> io::Result<()> {
+    let boot_start = Instant::now();
+    let pid = std::process::id();
+    eprintln!("oxidation-init[pure]: Oxidation Pure host PID 1 starting (pid {pid})");
+
+    let mut config = match fs::read_to_string(PURE_CONFIG_PATH) {
+        Ok(text) => PureConfig::parse(&text).unwrap_or_else(|error| {
+            eprintln!("oxidation-init[pure]: {error}; using defaults");
+            PureConfig::default()
+        }),
+        Err(_) => PureConfig::default(),
+    };
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
+        config.apply_cmdline(&cmdline);
+    }
+
+    mount_pseudo_filesystems();
+    // Re-read config/cmdline now that /proc exists (first read above
+    // covers the initramfs case where /etc is already present).
+    if let Ok(text) = fs::read_to_string(PURE_CONFIG_PATH) {
+        if let Ok(parsed) = PureConfig::parse(&text) {
+            config = parsed;
+        }
+    }
+    if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
+        config.apply_cmdline(&cmdline);
+    }
+
+    match rustix::system::sethostname(config.hostname.as_bytes()) {
+        Ok(()) => log(&format!("hostname {}", config.hostname)),
+        Err(error) => log(&format!("sethostname failed: {error}")),
+    }
+    if let Ok(uname) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        log(&format!("kernel {}", uname.trim()));
+    }
+
+    load_modules(&config.modules);
+    configure_network(&config);
+
+    if let Err(error) = become_child_subreaper() {
+        log(&format!("child-subreaper setup failed: {error}"));
+    }
+    let mut catcher = SignalCatcher::new()?;
+    // Ctrl-Alt-Del delivers SIGINT to PID 1 instead of rebooting.
+    let _ = rustix::system::reboot(rustix::system::RebootCommand::CadOff);
+
+    let services = build_services(&config).map_err(io::Error::other)?;
+    let names: Vec<String> = services
+        .iter()
+        .map(|service| service.name.clone())
+        .collect();
+    let journal = JournalSink::append_file(Path::new(PURE_LOG_PATH)).unwrap_or(JournalSink::Stderr);
+    let mut supervisor = Supervisor::new(
+        services,
+        CgroupManager::default(),
+        journal,
+        Some(PathBuf::from("/run/oxidation-init")),
+    )
+    .map_err(io::Error::other)?;
+    if let Ok(exe) = env::current_exe() {
+        supervisor.set_launcher(exe);
+    }
+    let _ = supervisor.enable_control_socket(Path::new("/run/oxidation-init/control.sock"));
+    supervisor.spawn_all();
+    log(&format!("services started: {}", names.join(", ")));
+    log(&format!(
+        "boot to services in {:?} (PID 1 start to spawn complete)",
+        boot_start.elapsed()
+    ));
+    // Machine-readable readiness marker for proof scripts.
+    let _ = fs::write(
+        "/run/oxidation/ready",
+        format!("ready pid={pid} services={}\n", names.join(",")),
+    );
+    eprintln!("oxidation-init[pure]: OXIDATION_PURE_READY pid={pid}");
+
+    let mut getty: Option<Child> = None;
+    let mut getty_respawn_at = Instant::now();
+    loop {
+        for signal in catcher.poll() {
+            match signal {
+                Signal::Term | Signal::Quit | Signal::Int => {
+                    let requested = fs::read_to_string(SHUTDOWN_REQUEST_PATH)
+                        .map(|text| text.trim().to_owned())
+                        .unwrap_or_default();
+                    let action = if requested == "reboot" || signal != Signal::Term {
+                        "reboot"
+                    } else {
+                        "poweroff"
+                    };
+                    log(&format!("{signal:?} received; stopping services"));
+                    supervisor.stop_all();
+                    if let Some(mut child) = getty.take() {
+                        let _ = child.kill();
+                    }
+                    shutdown(action);
+                }
+                Signal::Child => {
+                    supervisor.reap_orphans();
+                }
+                other => {
+                    supervisor.forward_signal(other);
+                }
+            }
+        }
+        supervisor.tick(Instant::now());
+
+        if config.getty {
+            let exited = match getty.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        log(&format!("console shell exited ({status}); respawning"));
+                        true
+                    }
+                    Ok(None) => false,
+                    // Reaped by the orphan scanner first.
+                    Err(_) => true,
+                },
+                None => false,
+            };
+            if exited {
+                getty = None;
+                getty_respawn_at = Instant::now() + Duration::from_secs(1);
+            }
+            if getty.is_none() && Instant::now() >= getty_respawn_at {
+                match spawn_getty(&config) {
+                    Ok(child) => getty = Some(child),
+                    Err(error) => {
+                        log(&format!("getty spawn failed: {error}"));
+                        getty_respawn_at = Instant::now() + Duration::from_secs(5);
+                    }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// --- oxsh: the built-in Rust shell ---
+
+fn shell_help() {
+    println!("oxsh - Oxidation Pure shell (built into oxidation-init)");
+    println!("  help                 this text");
+    println!("  uname / hostname     kernel and host identity");
+    println!("  id / whoami          current user");
+    println!("  ls [path]            list a directory");
+    println!("  cat <path>           print a file");
+    println!("  ps                   processes from /proc");
+    println!("  ip                   interfaces and addresses");
+    println!("  free                 memory from /proc/meminfo");
+    println!("  uptime               seconds since boot");
+    println!("  services             Pure service readiness");
+    println!("  echo <text>          print text");
+    println!("  cd <path> / pwd      working directory");
+    println!("  env                  environment");
+    println!("  run <program> [..]   execute a program");
+    println!("  get <host:port/path> plain HTTP GET (proof/health checks)");
+    println!("  reboot / poweroff    ask PID 1 to restart or stop");
+    println!("  exit / logout        leave the shell");
+}
+
+fn shell_ps() {
+    let mut rows: Vec<(u32, String)> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(pid) = name.parse::<u32>() {
+                let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .map(|text| text.trim().to_owned())
+                    .unwrap_or_else(|_| "?".into());
+                let rss = fs::read_to_string(format!("/proc/{pid}/status"))
+                    .ok()
+                    .and_then(|status| {
+                        status
+                            .lines()
+                            .find(|line| line.starts_with("VmRSS:"))
+                            .map(|line| line.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                rows.push((pid, format!("{pid:>6}  {comm:<24} {rss}")));
+            }
+        }
+    }
+    rows.sort();
+    println!("   PID  COMMAND                  RSS");
+    for (_, row) in rows {
+        println!("{row}");
+    }
+}
+
+fn shell_ip() {
+    for name in std::iter::once("lo".to_string()).chain(interfaces()) {
+        let mac = fs::read_to_string(format!("/sys/class/net/{name}/address"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        let state = fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+        println!("{name}: state {state} mac {mac}");
+    }
+    if let Ok(address) = fs::read_to_string("/run/oxidation/address") {
+        println!("primary address: {}", address.trim());
+    }
+    if let Ok(routes) = fs::read_to_string("/proc/net/route") {
+        for line in routes.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 3 && fields[1] == "00000000" {
+                if let Ok(gateway) = u32::from_str_radix(fields[2], 16) {
+                    println!(
+                        "default via {} dev {}",
+                        Ipv4Addr::from(gateway.to_be()),
+                        fields[0]
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn shell_http_get(target: &str) {
+    let (authority, path) = match target.split_once('/') {
+        Some((authority, rest)) => (authority, format!("/{rest}")),
+        None => (target, "/".to_string()),
+    };
+    match std::net::TcpStream::connect(authority) {
+        Ok(mut stream) => {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let request =
+                format!("GET {path} HTTP/1.0\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+            if let Err(error) = stream.write_all(request.as_bytes()) {
+                println!("get: {error}");
+                return;
+            }
+            let mut response = String::new();
+            match stream.read_to_string(&mut response) {
+                Ok(_) => print!("{response}"),
+                Err(error) => println!("get: {error}"),
+            }
+        }
+        Err(error) => println!("get: connect {authority}: {error}"),
+    }
+}
+
+fn request_shutdown(action: &str) {
+    let uid = rustix::process::getuid().as_raw();
+    if uid != 0 {
+        println!("{action}: only root on the console may do this in Pure milestone 1");
+        return;
+    }
+    let _ = fs::create_dir_all("/run/oxidation");
+    let _ = fs::write(SHUTDOWN_REQUEST_PATH, format!("{action}\n"));
+    println!("{action}: asking PID 1 to stop services");
+    let signal = if action == "reboot" {
+        rustix::process::Signal::QUIT
+    } else {
+        rustix::process::Signal::TERM
+    };
+    match rustix::process::kill_process(rustix::process::Pid::INIT, signal) {
+        Ok(()) => thread::sleep(Duration::from_secs(30)),
+        Err(error) => println!("{action}: cannot signal PID 1: {error}"),
+    }
+}
+
+/// `oxsh` entry point. With `OX_GETTY=1` it first runs the console
+/// login prompt (root, passwordless local console only in milestone
+/// 1; SSH remains key-only). A `-c <command>` argument runs one
+/// command, which is what the SSH daemon's exec channel uses.
+pub fn run_shell(args: &[String]) -> io::Result<()> {
+    if args.first().map(String::as_str) == Some("-c") {
+        if let Some(command) = args.get(1) {
+            shell_command(command);
+        }
+        return Ok(());
+    }
+    let stdin = io::stdin();
+    let mut lines = BufReader::new(stdin.lock()).lines();
+    if env::var_os("OX_GETTY").is_some() {
+        println!();
+        println!("Oxidation Pure (milestone 1, experimental)");
+        println!("Console login is passwordless root in this milestone;");
+        println!("SSH is key-only. See docs/pure.md.");
+        loop {
+            print!("oxidation login: ");
+            io::stdout().flush()?;
+            match lines.next() {
+                Some(Ok(user)) if user.trim() == "root" || user.trim().is_empty() => break,
+                Some(Ok(_)) => println!("only root exists on the console in milestone 1"),
+                _ => return Ok(()),
+            }
+        }
+    }
+    println!("oxsh: type `help` for commands");
+    loop {
+        let cwd = env::current_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "?".into());
+        print!("oxsh:{cwd}# ");
+        io::stdout().flush()?;
+        match lines.next() {
+            Some(Ok(line)) => {
+                if !shell_command(line.trim()) {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// Run one shell command. Returns `false` when the shell should exit.
+fn shell_command(line: &str) -> bool {
+    let mut parts = line.split_whitespace();
+    let Some(command) = parts.next() else {
+        return true;
+    };
+    let args: Vec<&str> = parts.collect();
+    match command {
+        "help" => shell_help(),
+        "exit" | "logout" | "quit" => return false,
+        "echo" => println!("{}", args.join(" ")),
+        "pwd" => println!(
+            "{}",
+            env::current_dir()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "?".into())
+        ),
+        "cd" => {
+            let target = args.first().copied().unwrap_or("/root");
+            if let Err(error) = env::set_current_dir(target) {
+                println!("cd: {error}");
+            }
+        }
+        "ls" => {
+            let target = args.first().copied().unwrap_or(".");
+            match fs::read_dir(target) {
+                Ok(entries) => {
+                    let mut names: Vec<String> = entries
+                        .flatten()
+                        .map(|entry| {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if entry.path().is_dir() {
+                                format!("{name}/")
+                            } else {
+                                name
+                            }
+                        })
+                        .collect();
+                    names.sort();
+                    for name in names {
+                        println!("{name}");
+                    }
+                }
+                Err(error) => println!("ls: {error}"),
+            }
+        }
+        "cat" => match args.first() {
+            Some(path) => match fs::read_to_string(path) {
+                Ok(text) => print!("{text}"),
+                Err(error) => println!("cat: {error}"),
+            },
+            None => println!("cat: needs a path"),
+        },
+        "ps" => shell_ps(),
+        "ip" => shell_ip(),
+        "free" => {
+            if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+                for line in meminfo.lines().take(4) {
+                    println!("{line}");
+                }
+            }
+        }
+        "uptime" => {
+            if let Ok(text) = fs::read_to_string("/proc/uptime") {
+                println!(
+                    "up {} seconds",
+                    text.split_whitespace().next().unwrap_or("?")
+                );
+            }
+        }
+        "uname" => {
+            let release = fs::read_to_string("/proc/sys/kernel/osrelease")
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_else(|_| "?".into());
+            println!("Linux oxidation {release} x86_64 Oxidation/Pure");
+        }
+        "hostname" => println!(
+            "{}",
+            fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_else(|_| "oxidation".into())
+        ),
+        "id" | "whoami" => {
+            let uid = rustix::process::getuid().as_raw();
+            let gid = rustix::process::getgid().as_raw();
+            println!("uid={uid} gid={gid}");
+        }
+        "env" => {
+            for (key, value) in env::vars() {
+                println!("{key}={value}");
+            }
+        }
+        "services" => match fs::read_to_string("/run/oxidation/ready") {
+            Ok(text) => print!("{text}"),
+            Err(_) => println!("services: readiness marker not present"),
+        },
+        "run" => match args.split_first() {
+            Some((program, rest)) => match Command::new(program).args(rest).status() {
+                Ok(status) => println!("[{status}]"),
+                Err(error) => println!("run: {error}"),
+            },
+            None => println!("run: needs a program"),
+        },
+        "get" | "wget" => match args.first() {
+            Some(target) => shell_http_get(target),
+            None => println!("get: needs host:port/path"),
+        },
+        "reboot" => request_shutdown("reboot"),
+        "poweroff" | "shutdown" | "halt" => request_shutdown("poweroff"),
+        other => {
+            // Fall through to executing a program of that name, like
+            // a real shell, so /bin tools work without `run`.
+            match Command::new(other).args(&args).status() {
+                Ok(_) => {}
+                Err(error) => println!("oxsh: {other}: {error} (try `help`)"),
+            }
+        }
+    }
+    true
+}
+
+/// Read a whole file to a string; small helper for tests and shell.
+pub fn read_trimmed(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    File::open(path).ok()?.read_to_string(&mut text).ok()?;
+    Some(text.trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn config_parse_and_cmdline_override() {
+        let mut config = PureConfig::parse(
+            "hostname=pure-test\nip_mode=static\nstatic_addr=192.168.1.50/24\ngateway=192.168.1.1\ndns=1.1.1.1, 9.9.9.9\nmodule=/lib/modules/virtio_net.ko\nservice=agent:/bin/oxidation-agent\nservice=ssh@1000:1000:/bin/oxidation-ssh-beta serve --listen 0.0.0.0:2222\n",
+        )
+        .unwrap();
+        assert_eq!(config.hostname, "pure-test");
+        assert_eq!(config.ip_mode, IpMode::Static);
+        assert_eq!(config.dns.len(), 2);
+        assert_eq!(config.modules.len(), 1);
+        let services = build_services(&config).unwrap();
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[1].user, Some(1000));
+        assert_eq!(services[1].group, Some(1000));
+
+        config.apply_cmdline("console=ttyS0 ox.ip=10.0.2.15/24,10.0.2.2,10.0.2.3 ox.hostname=vm1");
+        assert_eq!(config.hostname, "vm1");
+        assert_eq!(config.static_addr, Ipv4Addr::new(10, 0, 2, 15));
+        assert_eq!(config.gateway, Some(Ipv4Addr::new(10, 0, 2, 2)));
+    }
+
+    #[test]
+    fn config_rejects_unknown_keys() {
+        assert!(PureConfig::parse("ipmode=dhcp\n").is_err());
+        assert!(PureConfig::parse("ip_mode=bogus\n").is_err());
+    }
+
+    #[test]
+    fn netlink_messages_are_well_formed() {
+        let mut message = Vec::new();
+        nl_header(&mut message, RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK, 7);
+        message.extend_from_slice(&[2, 24, 0, 0]);
+        message.extend_from_slice(&2u32.to_ne_bytes());
+        nl_attr(&mut message, 2, &[10, 0, 2, 15]);
+        let message = nl_finish(message);
+        assert_eq!(
+            u32::from_ne_bytes([message[0], message[1], message[2], message[3]]) as usize,
+            message.len()
+        );
+        assert!(message.len().is_multiple_of(4));
+    }
+
+    #[test]
+    fn permissions_helper_is_used() {
+        // Guards against an unused-import regression if the shell
+        // grows mode-aware listing later.
+        let mode = fs::metadata(".").unwrap().permissions().mode();
+        assert!(mode > 0);
+    }
+}

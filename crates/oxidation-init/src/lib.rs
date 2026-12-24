@@ -24,6 +24,7 @@ pub mod journal;
 pub mod notify;
 pub mod order;
 pub mod orphans;
+pub mod pure;
 pub mod signals;
 pub mod socket_activation;
 pub mod spec;

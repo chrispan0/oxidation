@@ -37,6 +37,26 @@ use std::{
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
+    // Pure image: /init and /bin/oxsh are this binary (argv0 dispatch),
+    // and --pure / --pure-shell select the same modes explicitly.
+    let argv0 = env::args().next().unwrap_or_default();
+    let argv0_name = Path::new(&argv0)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if argv0_name == "oxsh" || args.first().map(String::as_str) == Some("--pure-shell") {
+        let shell_args: Vec<String> = if argv0_name == "oxsh" {
+            args.clone()
+        } else {
+            args[1..].to_vec()
+        };
+        return oxidation_init::pure::run_shell(&shell_args).map_err(Into::into);
+    }
+    if argv0_name == "init" && std::process::id() == 1
+        || args.first().map(String::as_str) == Some("--pure")
+    {
+        return oxidation_init::pure::run_pure().map_err(Into::into);
+    }
     match args.first().map(String::as_str) {
         Some("--check-units") => {
             if let Err(error) = check_units(&args[1..]) {
