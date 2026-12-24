@@ -40,6 +40,15 @@ pub struct Status {
 /// whether the write succeeded.
 pub(crate) fn stderr_line(line: &str) -> bool {
     use std::io::Write;
+    // One physical line, always: escape CR/LF and other controls so a
+    // client-controlled value can never forge a second log line
+    // (log injection), whatever the caller formatted in.
+    let line = line
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect::<String>();
     writeln!(std::io::stderr().lock(), "{line}").is_ok()
 }
 

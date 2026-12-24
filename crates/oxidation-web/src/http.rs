@@ -3002,7 +3002,7 @@ mod tests {
             .unwrap();
         let mut body = String::new();
         client.read_to_string(&mut body).unwrap();
-        assert!(body.contains("200"), "{body}");
+        assert!(body.contains("200"), "healthz response missing 200");
         // No further connections: the accept loop must return on its
         // own (socket unit re-activates on the next hit), not hang.
         let start = Instant::now();

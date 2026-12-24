@@ -46,13 +46,22 @@ matching preset file wins; a 90- file could not disable it.
   Known limitation: sudo-rs has no SELinux support of its own, so
   sudoers `ROLE=`/`TYPE=` options are not honoured by it (C sudo-c
   honours them). Do not ship sudoers drop-ins relying on them.
-- oxidation-web and ntpd-rs get labelled exec types and daemon
-  domains (`oxidation_web_t`, `oxidation_ntpd_t`) that are
-  **permissive** until an enforcing-VM AVC sweep passes: transitions
-  and labels are correct now, violations log instead of denying.
-  Promotion = collect AVCs on a booted enforcing system, grant
-  narrowly, delete the `permissive` lines. Port 9091/tcp is labelled
-  `oxidation_web_port_t` at image build.
+- oxidation-web runs in its own **enforcing** domain
+  (`oxidation_web_t`, no permissive staging): loopback bind on the
+  labelled 9091/tcp port, `/proc` + `/sys/class/net` status reads,
+  in-domain exec of the read-only systemctl/journalctl/bootc/df
+  probes, journal read, and its `/var/lib/oxidation-web` state type.
+  No outbound network/DNS and no systemd control are granted, so the
+  opt-in mutations stay fail-closed until separately designed.
+  Probes needing deeper state (bootc/ostree, df mount types) degrade
+  gracefully in the UI. An enforcing-VM AVC sweep
+  (`tests/avc-sweep.sh`) is still owed as verification; any AVCs get
+  narrow grants, never a permissive line.
+- ntpd-rs reuses the base policy `chronyd_t` domain
+  (`/usr/bin/ntp-daemon` labelled `chronyd_exec_t`,
+  `/run/ntpd-rs` labelled `chronyd_var_run_t`): the confined domain
+  built for exactly this job, same reuse pattern as sudo-rs keeping
+  `sudo_exec_t`. No hand-rolled NTP domain, nothing permissive.
 
 ## sudo-rs test matrix
 

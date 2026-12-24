@@ -45,8 +45,9 @@ cmd_enable() {
     fi
 
     # Refuse to open a port nobody can log in through.
-    if ! grep -qs '^ssh-ed25519 ' "$home/.ssh/authorized_keys" \
-        && ! grep -qs '^[a-z,-]*ssh-ed25519 ' "$home/.ssh/authorized_keys" \
+    # Options-prefixed keys count too, including standalone
+    # `restrict`/`pty` (space-separated, no `=`/`,` in the token).
+    if ! grep -qsE '(^|[[:space:]])ssh-ed25519[[:space:]]' "$home/.ssh/authorized_keys" \
         && [ ! -f "$CONF_DIR/trusted_user_ca_keys" ]; then
         die "no ssh-ed25519 key in $home/.ssh/authorized_keys and no $CONF_DIR/trusted_user_ca_keys; add a key (OpenSSH on port 22 works today) before enabling the beta"
     fi

@@ -140,15 +140,15 @@ path touches OpenSSH, port 22, or `sshd_config`.
    `authorized_keys`, `trusted_user_ca_keys`, `allow_pty`,
    `auth_timeout_secs`, `max_auth_attempts`, `idle_timeout_secs`,
    `max_session_secs`). Unknown keys refuse startup.
-9. **Silent systemd-accepted clients linger.** With socket
-   activation (`Accept=yes`) the connection arrives on stdin, and
-   Tokio stdin reads are blocking-pool work the auth deadline
-   cannot cancel. A client that connects and sends nothing is
-   logged at `auth_timeout` but its process/socket can outlive
-   the deadline; `RuntimeMaxSec=7d` is the backstop, and each
-   connection is its own service instance, so other logins are
-   unaffected. Cancellable socket input (safe-fd route, zero
-   `unsafe` rule) is a gate item before any default-on talk.
+9. **Silent systemd-accepted clients are dropped at the auth
+   deadline.** The accepted socket (stdin/stdout under `Accept=yes`)
+   is duplicated through the safe fd API and driven as a real
+   `tokio::net::TcpStream`, so pre-auth reads are cancellable: a
+   client that connects and sends nothing is disconnected at
+   `auth_timeout_secs`, process and socket included. Stdin/stdout
+   that are not the same accepted connection fail closed at startup.
+   Regression-covered by the silent-client case in
+   `scripts/ssh-beta-itest.sh`.
 
 ## Measured (laptop loopback, 2026-12-24, publish whatever it shows)
 

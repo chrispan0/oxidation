@@ -11,7 +11,7 @@
 ## </p>
 ## </desc>
 
-policy_module(oxidation, 0.3.0)
+policy_module(oxidation, 0.4.0)
 
 ########################################
 #
@@ -110,35 +110,86 @@ optional_policy(`
 
 ########################################
 #
-# oxidation_web_t / oxidation_ntpd_t: staged (permissive) domains
+# oxidation_web_t: Rust web dashboard (127.0.0.1:9091, socket-activated)
 #
-# Both daemons get a labelled exec type and a domain transition now,
-# so file contexts and AVC collection are correct from day one, but
-# the domains are permissive until an enforcing VM AVC sweep passes
-# (docs/rust-swaps.md test matrix). Permissive = violations logged,
-# not denied; removing the permissive line is the promotion step.
-# Do not add broad allow rules blind: collect AVCs on a booted
-# enforcing system, review with audit2allow, then grant narrowly.
+# Enforcing domain, no permissive staging (CodeRabbit PR #15 major:
+# permissive domains must not ship; selinux/README.md rule). Grants
+# track the default read-only code paths; probes that need more
+# (bootc/ostree state, df across every mount type) fail gracefully in
+# the UI instead of earning broad grants blind. Expand only from real
+# AVCs on a booted enforcing system (tests/avc-sweep.sh).
 #
-# sudo-rs needs no new domain: /usr/bin/sudo and /usr/bin/su keep the
-# base policy sudo_exec_t/su_exec_t labels (oxidation.fc), so confined
-# users transition exactly as with C sudo. sudo-rs itself has no
-# SELinux role/type support (sudoers ROLE=/TYPE= options are ignored
+# ntpd-rs needs no Oxidation domain: /usr/bin/ntp-daemon is labelled
+# chronyd_exec_t in oxidation.fc, so it transitions into the base
+# policy chronyd_t domain -- the confined domain built for exactly
+# this job (UDP 123, DNS, CAP_SYS_TIME, /run state), the same reuse
+# pattern as sudo-rs keeping sudo_exec_t. Its runtime dir is labelled
+# chronyd_var_run_t. A hand-rolled oxidation_ntpd_t would either
+# duplicate chronyd_t or ship permissive; neither is acceptable.
+#
+# sudo-rs likewise needs no new domain: /usr/bin/sudo and /usr/bin/su
+# keep the base policy sudo_exec_t/su_exec_t labels (oxidation.fc), so
+# confined users transition exactly as with C sudo. sudo-rs itself has
+# no SELinux role/type support (sudoers ROLE=/TYPE= options are ignored
 # by it); that limitation is documented, not papered over in policy.
 
 type oxidation_web_t;
 type oxidation_web_exec_t;
 init_daemon_domain(oxidation_web_t, oxidation_web_exec_t)
-permissive oxidation_web_t;
 
 type oxidation_web_port_t;
 corenet_port(oxidation_web_port_t)
 # Containerfile labels the port: semanage port -a -t oxidation_web_port_t -p tcp 9091
 
-type oxidation_ntpd_t;
-type oxidation_ntpd_exec_t;
-init_daemon_domain(oxidation_ntpd_t, oxidation_ntpd_exec_t)
-permissive oxidation_ntpd_t;
+# Mutation audit log / state: /var/lib/oxidation-web (StateDirectory in
+# the opt-in mutations drop-in; unused in the default read-only mode)
+type oxidation_web_var_lib_t;
+files_type(oxidation_web_var_lib_t)
+manage_dirs_pattern(oxidation_web_t, oxidation_web_var_lib_t, oxidation_web_var_lib_t)
+manage_files_pattern(oxidation_web_t, oxidation_web_var_lib_t, oxidation_web_var_lib_t)
+files_var_lib_filetrans(oxidation_web_t, oxidation_web_var_lib_t, dir, "oxidation-web")
+
+# Loopback listener: socket-activated fd or direct bind on the
+# labelled port only. No outbound connections are granted; the unit
+# also sets IPAddressDeny=any / IPAddressAllow=localhost.
+allow oxidation_web_t self:tcp_socket create_stream_socket_perms;
+allow oxidation_web_t oxidation_web_port_t:tcp_socket name_bind;
+corenet_tcp_bind_generic_node(oxidation_web_t)
+corenet_tcp_sendrecv_generic_if(oxidation_web_t)
+corenet_tcp_sendrecv_generic_node(oxidation_web_t)
+
+# Host status reads: /proc (uptime, meminfo, loadavg, net/dev,
+# mounts, sys/kernel/hostname+osrelease), /sys/class/net, os-release
+# and other /etc files, token/allowlist files under /etc/oxidation.
+kernel_read_system_state(oxidation_web_t)
+kernel_read_network_state(oxidation_web_t)
+kernel_read_kernel_sysctls(oxidation_web_t)
+dev_read_sysfs(oxidation_web_t)
+files_read_etc_files(oxidation_web_t)
+read_files_pattern(oxidation_web_t, oxidation_conf_t, oxidation_conf_t)
+search_dirs_pattern(oxidation_web_t, oxidation_conf_t, oxidation_conf_t)
+
+# Read-only probes exec in-domain: systemctl show/list-units (system
+# bus chat), journalctl (journal read; the unit still gates journal
+# access on SupplementaryGroups=systemd-journal by DAC), bootc/df
+# (bin exec only -- their deeper state reads are not granted).
+corecmd_exec_bin(oxidation_web_t)
+dbus_system_bus_client(oxidation_web_t)
+init_dbus_chat(oxidation_web_t)
+journalctl_exec(oxidation_web_t)
+logging_read_generic_logs(oxidation_web_t)
+
+logging_send_syslog_msg(oxidation_web_t)
+selinux_get_enforce_mode(oxidation_web_t)
+dev_read_urand(oxidation_web_t)
+miscfiles_read_localization(oxidation_web_t)
+
+# Deliberately NOT granted:
+# - outbound TCP/UDP or DNS (update-check mutation stays fail-closed
+#   at both the unit IP filter and here until separately designed)
+# - dbus/systemd control beyond the read-only status chat (mutation
+#   start/stop needs its own polkit + policy design, not a broad allow)
+# - home directory, shadow, ptrace, capability, or unconfined access
 
 ########################################
 #

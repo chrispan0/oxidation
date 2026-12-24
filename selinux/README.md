@@ -21,6 +21,11 @@ with the agent running (see Testing).
   `systemctl --failed` / `bootc status` probes with system-bus chat.
   Outbound network, D-Bus/systemd control, and bootc administration
   are deliberately not granted.
+- `oxidation_web_t` - enforcing domain for the Rust web dashboard
+  (loopback 9091, status reads, read-only probes; no outbound, no
+  systemd control). ntpd-rs reuses base `chronyd_t` via
+  `chronyd_exec_t` file context, like sudo-rs reusing `sudo_exec_t`.
+  No domain in this module is permissive.
 - `oxidation.fc` - file contexts for `/usr/libexec/oxidation-agent`,
   `/usr/bin/oxctl`, `/etc/oxidation`, `/var/lib/oxidation`,
   `/var/log/oxidation`, plus the russh beta SSH daemon
