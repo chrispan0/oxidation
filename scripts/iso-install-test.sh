@@ -9,6 +9,14 @@
 # Split OVMF uses read-only CODE pflash and shares one scratch VARS copy
 # across install and boot to preserve UEFI boot entries. The ISO, manifest
 # and boot_tested are never modified.
+# With --seed-first-boot the installed disk's FIRST boot also carries a
+# NoCloud (cidata) seed: the exact shape that broke when Anaconda left
+# 0-byte CA bundle / SSH host keys in /etc (cloud-init crashed importing
+# requests, sshd had no host keys). That mode additionally proves
+# cloud-init consumed the seed, key-only SSH, NOPASSWD sudo, SELinux
+# enforcing, zero failed units, non-empty CA bundle and host keys,
+# telemetry disabled, then powers off and boots again WITHOUT the seed
+# to prove the hostname and host key persist.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # shellcheck source=scripts/artifact-lib.sh
@@ -19,7 +27,7 @@ usage() {
 Usage: scripts/iso-install-test.sh [--dry-run] [--timeout N] [--boot-timeout N]
         [--target FILE] [--target-size-gb N] --key FILE [--user NAME]
         [--log-dir DIR] [--keep-target] [--verify-manifest] [--allow-degraded]
-        [install.iso]
+        [--seed-first-boot] [install.iso]
   --dry-run            Validate and print both QEMU commands; start and write nothing.
   --timeout N          Seconds to wait for the install to power off (default: 1800).
   --boot-timeout N     Seconds to wait for authenticated SSH on the installed disk (default: 300).
@@ -33,6 +41,11 @@ Usage: scripts/iso-install-test.sh [--dry-run] [--timeout N] [--boot-timeout N]
   --keep-target        Keep the temp scratch disk and print its path.
   --verify-manifest    Require matching sibling manifest.txt and install.iso.sha256.
   --allow-degraded     Accept systemd state "degraded" (default: require "running").
+  --seed-first-boot    First boot of the installed disk carries a NoCloud seed
+                       (hostname oxidation-proof, key from --key); prove cloud-init,
+                       key-only SSH, NOPASSWD sudo, SELinux enforcing, 0 failed
+                       units, CA bundle + host keys non-empty, telemetry off, then
+                       reboot without the seed and prove persistence. Needs xorriso.
   -h, --help           Show this help.
 
 Default ISO: output/bootiso/install.iso
@@ -51,7 +64,7 @@ warn() { echo "WARNING: $*" >&2; }
 posint() { [[ "$2" =~ ^[1-9][0-9]{0,8}$ ]] || die 2 "$1 must be a positive integer: $2"; }
 print_cmd() { printf '%s:' "$1"; shift; printf ' %q' "$@"; printf '\n'; }
 
-dry_run=0 verify=0 keep_target=0 allow_degraded=0
+dry_run=0 verify=0 keep_target=0 allow_degraded=0 seed_first_boot=0
 iso_arg="" key="" target_arg="" user=oxidation
 timeout_s=1800 boot_timeout=300 target_size=20
 log_dir=output/iso-install-test
@@ -62,6 +75,7 @@ while (( $# )); do
     --verify-manifest) verify=1; shift ;;
     --keep-target) keep_target=1; shift ;;
     --allow-degraded) allow_degraded=1; shift ;;
+    --seed-first-boot) seed_first_boot=1; shift ;;
     --timeout|--boot-timeout|--target|--target-size-gb|--key|--user|--log-dir)
       [[ -z "${seen[$1]:-}" ]] || die 2 "$1 may only be given once"
       seen[$1]=1
@@ -177,12 +191,15 @@ target_format=raw
 if command -v qemu-img >/dev/null 2>&1; then target_format=qcow2; fi
 
 net="user,id=net0,hostfwd=tcp:127.0.0.1:$ssh_port-:22,hostfwd=tcp:127.0.0.1:$cockpit_port-:9090"
-# qemu_args install|boot TARGET MONITOR SERIAL_LOG
+seed_iso=""
+# qemu_args install|seedboot|boot TARGET MONITOR SERIAL_LOG
 qemu_args() {
   local phase=$1 target=$2 monitor=$3 serial=$4
   args=(-m "$mem" -smp "$cpus" "${machine[@]}" "${art_firmware_args[@]}" -no-reboot)
   if [[ "$phase" == install ]]; then
     args+=(-drive "file=${iso//,/,,},format=raw,media=cdrom,readonly=on" -boot order=d)
+  elif [[ "$phase" == seedboot ]]; then
+    args+=(-drive "file=${seed_iso//,/,,},format=raw,media=cdrom,readonly=on")
   fi
   args+=(-drive "file=${target//,/,,},format=$target_format,if=virtio"
     -netdev "$net" -device "virtio-net-pci,netdev=net0"
@@ -197,11 +214,24 @@ if (( dry_run )); then
   echo "Dry run: no VM started, nothing written."
   qemu_args install "$t" '<scratch>/monitor.sock' "$log_dir/serial-install.log"
   print_cmd "Phase 1 install QEMU" "$qemu_bin" "${args[@]}"
-  qemu_args boot "$t" '<scratch>/monitor.sock' "$log_dir/serial-boot.log"
-  print_cmd "Phase 2 boot QEMU" "$qemu_bin" "${args[@]}"
+  if (( seed_first_boot )); then
+    seed_iso='<scratch>/seed.iso'
+    qemu_args seedboot "$t" '<scratch>/monitor.sock' "$log_dir/serial-boot.log"
+    print_cmd "Phase 2 seed first-boot QEMU" "$qemu_bin" "${args[@]}"
+    qemu_args boot "$t" '<scratch>/monitor.sock' "$log_dir/serial-reboot.log"
+    print_cmd "Phase 3 reboot-without-seed QEMU" "$qemu_bin" "${args[@]}"
+  else
+    qemu_args boot "$t" '<scratch>/monitor.sock' "$log_dir/serial-boot.log"
+    print_cmd "Phase 2 boot QEMU" "$qemu_bin" "${args[@]}"
+  fi
   echo "Plan: create a ${target_size} GiB $target_format target ($t); install up to ${timeout_s}s until QEMU exits (min ${min_install}s);"
   echo "then boot the target alone and poll SSH as $user with $key for up to ${boot_timeout}s."
   echo "Probes: id -un == $user, PID 1 systemd, booted deployment via bootc status --json (root-only) or rpm-ostree status --json, /run/ostree-booted, getenforce, systemctl is-system-running."
+  if (( seed_first_boot )); then
+    echo "Seed plan: NoCloud cidata seed (instance-id oxidation-install-proof-1, hostname oxidation-proof, public half of $key);"
+    echo "extra probes: cloud-init done + seed marker + hostname, sudo -n, sshd passwordauth no, SELinux Enforcing, 0 failed units,"
+    echo "CA bundle and host keys non-empty, telemetry disabled; then guest poweroff and a seedless reboot proving hostname/host-key persistence."
+  fi
   for p in "$ssh_port" "$cockpit_port"; do
     if port_busy "$p"; then warn "port $p already accepts connections; a real run would refuse"; fi
   done
@@ -216,6 +246,25 @@ scratch=$(realpath -- "$(mktemp -d "${TMPDIR:-/tmp}/iso-install-test.XXXXXXXX")"
 if [[ -n "$target_arg" ]]; then target="$target_arg"; else target="$scratch/target.$target_format"; fi
 monitor="$scratch/monitor.sock"
 qpid=""
+if (( seed_first_boot )); then
+  command -v xorriso >/dev/null 2>&1 || die 1 "--seed-first-boot needs xorriso to build the NoCloud seed ISO"
+  command -v ssh-keygen >/dev/null 2>&1 || die 1 "--seed-first-boot needs ssh-keygen to derive the public key"
+  pubkey=$(ssh-keygen -y -f "$key" 2>/dev/null) ||
+    die 1 "cannot derive a public key from $key (passphrase-protected keys are not supported here)"
+  [[ "$pubkey" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-[A-Za-z0-9-]+)[[:space:]][A-Za-z0-9+/=]+$ ]] ||
+    die 1 "derived public key does not look like an OpenSSH public key"
+  mkdir -p -- "$scratch/seed"
+  printf 'instance-id: oxidation-install-proof-1\nlocal-hostname: oxidation-proof\n' > "$scratch/seed/meta-data"
+  {
+    printf '#cloud-config\nhostname: oxidation-proof\nmanage_etc_hosts: true\n'
+    printf 'ssh_pwauth: false\ndisable_root: true\nssh_authorized_keys:\n  - %s\n' "$pubkey"
+    printf 'write_files:\n  - path: /etc/oxidation/install-proof-seed\n    permissions: "0644"\n    content: |\n      oxidation-install-proof-1\n'
+  } > "$scratch/seed/user-data"
+  seed_iso="$scratch/seed.iso"
+  xorriso -as mkisofs -output "$seed_iso" -volid cidata -joliet -rock "$scratch/seed" >/dev/null 2>&1 ||
+    die 1 "xorriso failed to build the NoCloud seed ISO"
+  [[ -s "$seed_iso" ]] || die 1 "NoCloud seed ISO is empty: $seed_iso"
+fi
 # shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
   local rc=$?
@@ -264,6 +313,7 @@ if [[ -e "$log_dir/screendump.ppm" || -L "$log_dir/screendump.ppm" ]]; then
 fi
 : > "$log_dir/serial-install.log"
 : > "$log_dir/serial-boot.log"
+if (( seed_first_boot )); then : > "$log_dir/serial-reboot.log"; fi
 
 capture_screen() {
   local image="$scratch/screen.ppm" shot="$log_dir/screendump.ppm"
@@ -327,9 +377,16 @@ if (( install_s < min_install )); then
 fi
 echo "Phase 1 done: QEMU exited cleanly after ${install_s}s"
 
-# ---- Phase 2: boot the installed disk alone and probe over SSH ----
-qemu_args boot "$target" "$monitor" "$log_dir/serial-boot.log"
-echo "Phase 2: booting installed disk (timeout ${boot_timeout}s, SSH localhost:$ssh_port as $user)"
+# ---- Phase 2: boot the installed disk and probe over SSH ----
+# With --seed-first-boot this first boot carries the NoCloud seed; without
+# it the disk boots alone.
+if (( seed_first_boot )); then
+  qemu_args seedboot "$target" "$monitor" "$log_dir/serial-boot.log"
+  echo "Phase 2: first boot of installed disk WITH NoCloud seed (timeout ${boot_timeout}s, SSH localhost:$ssh_port as $user)"
+else
+  qemu_args boot "$target" "$monitor" "$log_dir/serial-boot.log"
+  echo "Phase 2: booting installed disk (timeout ${boot_timeout}s, SSH localhost:$ssh_port as $user)"
+fi
 "$qemu_bin" "${args[@]}" &
 qpid=$!
 sshopts=(-F /dev/null -i "$key" -o IdentitiesOnly=yes -o IdentityAgent=none
@@ -348,11 +405,29 @@ if b=$(bootc status --json 2>/dev/null); then echo deployment_source=bootc; echo
 elif b=$(rpm-ostree status --json 2>/dev/null); then echo deployment_source=rpm-ostree; echo bootc_rc=0
 else b=; echo deployment_source=none; echo bootc_rc=1; fi
 if [ -e /run/ostree-booted ]; then echo ostree_booted=yes; else echo ostree_booted=no; fi
+echo "hostname=$(hostname 2>/dev/null)"
+if [ -f /etc/oxidation/install-proof-seed ]; then echo seed_marker=yes; else echo seed_marker=no; fi
+if sudo -n true 2>/dev/null; then echo sudo_nopasswd=yes; else echo sudo_nopasswd=no; fi
+echo "sshd_passwordauth=$(sudo -n /usr/sbin/sshd -T 2>/dev/null | sed -n 's/^passwordauthentication //p' | head -n 1)"
+echo "ca_bundle_bytes=$(stat -c %s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem 2>/dev/null || echo 0)"
+echo "hostkey_bytes=$(sudo -n stat -c %s /etc/ssh/ssh_host_ed25519_key 2>/dev/null || echo 0)"
+echo "hostkey_fp=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $2}')"
+echo "failed_units=$(systemctl --failed --no-legend --plain 2>/dev/null | wc -l | tr -d ' ')"
+tel=$(oxidation-telemetry status --json 2>/dev/null || true)
+case "$tel" in *'"enabled":true'*) echo telemetry_enabled=true ;;
+  *'"enabled":false'*) echo telemetry_enabled=false ;;
+  *) echo telemetry_enabled=unknown ;; esac
 echo "state=$(timeout 90 systemctl is-system-running --wait 2>&1)"
 printf 'BOOTC_BEGIN\n%s\nBOOTC_END\n' "$b"
 exit 0
 REMOTE
 )
+if (( seed_first_boot )); then
+  # cloud-init must have finished consuming the seed before probes are
+  # judged; prepend its wait so a slow first boot retries as one probe.
+  remote='timeout 180 cloud-init status --wait >/dev/null 2>&1; echo "cloud_init_rc=$?"
+'"$remote"
+fi
 command -v timeout >/dev/null 2>&1 || die 1 "timeout(1) required to bound SSH probes"
 deadline=$((SECONDS + boot_timeout))
 while :; do
@@ -385,6 +460,21 @@ state=$(field state)
 if [[ "$state" != running ]] && ! [[ "$state" == degraded && $allow_degraded -eq 1 ]]; then
   fail "systemd state is '$state' (need running; --allow-degraded accepts degraded)"
 fi
+if (( seed_first_boot )); then
+  [[ "$(field cloud_init_rc)" == 0 ]] || fail "cloud-init status --wait rc='$(field cloud_init_rc)', seed was not consumed cleanly"
+  [[ "$(field hostname)" == oxidation-proof ]] || fail "hostname is '$(field hostname)', not oxidation-proof (seed hostname not applied)"
+  [[ "$(field seed_marker)" == yes ]] || fail "seed write_files marker /etc/oxidation/install-proof-seed missing"
+  [[ "$(field sudo_nopasswd)" == yes ]] || fail "sudo -n failed for $user (NOPASSWD sudo not working)"
+  [[ "$(field sshd_passwordauth)" == no ]] || fail "sshd passwordauthentication is '$(field sshd_passwordauth)', not no"
+  [[ "$(field selinux)" == Enforcing ]] || fail "SELinux is '$(field selinux)', not Enforcing"
+  [[ "$(field failed_units)" == 0 ]] || fail "$(field failed_units) failed systemd units on first boot"
+  ca_bytes=$(field ca_bundle_bytes); [[ "$ca_bytes" =~ ^[0-9]+$ ]] && (( ca_bytes > 0 )) ||
+    fail "CA bundle is $ca_bytes bytes (0-byte Anaconda placeholder not repaired)"
+  hk_bytes=$(field hostkey_bytes); [[ "$hk_bytes" =~ ^[0-9]+$ ]] && (( hk_bytes > 0 )) ||
+    fail "SSH host key is $hk_bytes bytes (0-byte Anaconda placeholder not repaired)"
+  [[ -n "$(field hostkey_fp)" ]] || fail "no SSH host key fingerprint reported"
+  [[ "$(field telemetry_enabled)" == false ]] || fail "telemetry_enabled is '$(field telemetry_enabled)', not false"
+fi
 status=$(sed -n '/^BOOTC_BEGIN$/,/^BOOTC_END$/p' <<< "$out" | sed '1d;$d')
 booted_image=$(python3 -I -c '
 import json
@@ -412,6 +502,72 @@ print(image)
 ' <<< "$status") || fail "bootc status did not report a booted image"
 selinux=$(field selinux)
 [[ -n "$selinux" ]] || selinux=unknown
+first_hostkey_fp=$(field hostkey_fp)
+deployment_source=$(field deployment_source)
+
+if (( seed_first_boot )); then
+  # ---- Phase 3: power off, reboot WITHOUT the seed, prove persistence ----
+  echo "Phase 3: powering guest off, then rebooting without the seed"
+  timeout --signal=TERM --kill-after=2 30s ssh "${sshopts[@]}" 'sudo -n systemctl poweroff' >/dev/null 2>&1 || true
+  deadline=$((SECONDS + 120))
+  while kill -0 "$qpid" 2>/dev/null && (( SECONDS < deadline )); do sleep "$poll"; done
+  if kill -0 "$qpid" 2>/dev/null; then
+    capture_screen
+    die 1 "guest did not power off within 120s for the seedless reboot"
+  fi
+  wait "$qpid" 2>/dev/null || true
+  qpid=""
+  qemu_args boot "$target" "$monitor" "$log_dir/serial-reboot.log"
+  "$qemu_bin" "${args[@]}" &
+  qpid=$!
+  remote3=$(cat <<'REMOTE3'
+echo "user=$(id -un)"
+echo "hostname=$(hostname 2>/dev/null)"
+if [ -f /etc/oxidation/install-proof-seed ]; then echo seed_marker=yes; else echo seed_marker=no; fi
+echo "hostkey_fp=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $2}')"
+echo "selinux=$(getenforce 2>&1)"
+echo "failed_units=$(systemctl --failed --no-legend --plain 2>/dev/null | wc -l | tr -d ' ')"
+echo "state=$(timeout 90 systemctl is-system-running --wait 2>&1)"
+exit 0
+REMOTE3
+)
+  deadline=$((SECONDS + boot_timeout))
+  while :; do
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      tail -n 20 -- "$log_dir/serial-reboot.log" >&2 || true
+      die 1 "seedless reboot failed: key-only SSH as $user did not succeed within ${boot_timeout}s"
+    fi
+    attempt=$(( remaining < 150 ? remaining : 150 ))
+    if out=$(timeout --signal=TERM --kill-after=2 "${attempt}s" ssh "${sshopts[@]}" 'sh -s' <<< "$remote3" 2> "$scratch/ssh.err") &&
+       (( SECONDS < deadline )); then
+      break
+    fi
+    if ! kill -0 "$qpid" 2>/dev/null; then
+      tail -n 40 -- "$log_dir/serial-reboot.log" >&2 || true
+      die 1 "seedless reboot failed: QEMU exited before SSH succeeded"
+    fi
+    remaining=$((deadline - SECONDS))
+    (( remaining > 0 )) || continue
+    sleep "$(( poll < remaining ? poll : remaining ))"
+  done
+  fail3() { tail -n 20 -- "$log_dir/serial-reboot.log" >&2 || true; die 1 "seedless reboot probe failed: $*"; }
+  [[ "$(field user)" == "$user" ]] || fail3 "logged in as '$(field user)', not $user"
+  [[ "$(field hostname)" == oxidation-proof ]] || fail3 "hostname reverted to '$(field hostname)' without the seed"
+  [[ "$(field seed_marker)" == yes ]] || fail3 "seed marker missing after seedless reboot"
+  [[ "$(field hostkey_fp)" == "$first_hostkey_fp" ]] ||
+    fail3 "host key changed across reboot ('$(field hostkey_fp)' != '$first_hostkey_fp')"
+  [[ "$(field selinux)" == Enforcing ]] || fail3 "SELinux is '$(field selinux)', not Enforcing"
+  [[ "$(field failed_units)" == 0 ]] || fail3 "$(field failed_units) failed systemd units after seedless reboot"
+  state3=$(field state)
+  [[ "$state3" == running ]] || fail3 "systemd state is '$state3', not running"
+  timeout --signal=TERM --kill-after=2 30s ssh "${sshopts[@]}" 'sudo -n systemctl poweroff' >/dev/null 2>&1 || true
+  deadline=$((SECONDS + 120))
+  while kill -0 "$qpid" 2>/dev/null && (( SECONDS < deadline )); do sleep "$poll"; done
+  if kill -0 "$qpid" 2>/dev/null; then die 1 "guest did not power off after seedless reboot probes"; fi
+  wait "$qpid" 2>/dev/null || true
+  qpid=""
+fi
 
 echo "ISO install test PASSED (scratch disk only; not Secure Boot, live GUI, or BIB provenance)"
 echo "  iso:          $iso"
@@ -421,5 +577,15 @@ echo "  ssh user:     $user (key-only, key $key)"
 echo "  pid1:         systemd"
 echo "  systemd:      $state"
 echo "  selinux:      $selinux"
-echo "  booted image: $booted_image (via $(field deployment_source))"
+echo "  booted image: $booted_image (via $deployment_source)"
 echo "  logs:         $log_dir"
+if (( seed_first_boot )); then
+  echo "  seed:         NoCloud cidata consumed on first boot (hostname oxidation-proof, marker present)"
+  echo "  cloud-init:   done (status --wait rc 0)"
+  echo "  sudo:         NOPASSWD (sudo -n true)"
+  echo "  sshd:         passwordauthentication no"
+  echo "  failed units: 0 (first boot and seedless reboot)"
+  echo "  ca bundle:    $ca_bytes bytes"
+  echo "  host key:     $hk_bytes bytes, $first_hostkey_fp (unchanged across seedless reboot)"
+  echo "  telemetry:    disabled"
+fi

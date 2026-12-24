@@ -88,6 +88,9 @@ chk "dry-run writes and starts nothing" bash -c "[[ ! -e '$logs' && ! -e '$FAKE_
 : > "$tmp/empty-target"
 t "dry-run accepts an empty existing target" 0 'Dry run' -- "$s" --dry-run --key "$key" --target "$tmp/empty-target" --log-dir "$logs" "$iso"
 
+t "seed dry-run prints three phases" 0 'Phase 2 seed first-boot QEMU.*seed.iso.*media=cdrom' -- "$s" --dry-run --seed-first-boot --key "$key" --log-dir "$logs" "$iso"
+chk "seed dry-run phase 3 has no cdrom" bash -c "grep '^Phase 3 reboot-without-seed QEMU' '$tmp/out' | grep -vq cdrom"
+chk "seed dry-run names probes" grep -q "telemetry disabled" "$tmp/out"
 t "QEMU exiting too fast fails" 1 'too fast to be an install' -- "$s" --key "$key" --log-dir "$logs" "$iso"
 chk "install QEMU got readonly cdrom and -no-reboot" grep -Fxq -- '-no-reboot' "$FAKE_QEMU_ARGS"
 chk "temp scratch removed after failure" test -z "$(find "$TMPDIR" -mindepth 1 -print -quit)"
