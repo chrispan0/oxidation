@@ -1,0 +1,266 @@
+//! Pure-Rust GPT partition table writer for the Pure installer.
+//!
+//! Replaces `sgdisk`/`parted` (C) on the product path. Writes a
+//! protective MBR, primary + backup GPT headers and partition entry
+//! arrays with correct CRC-32s. The installer builds a disk *image*
+//! rootlessly; on real hardware the same code writes to the block
+//! device (that path needs the installer's privilege story, see docs).
+
+/// CRC-32 (IEEE, as used by GPT). Table-free bitwise version: partition
+/// tables are tiny, clarity beats speed here.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Well-known GPT partition type GUIDs (stored little-endian on disk).
+pub mod type_guid {
+    /// EFI System Partition.
+    pub const ESP: [u8; 16] = guid(
+        0xC12A_7328,
+        0xF81F,
+        0x11D2,
+        [0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B],
+    );
+    /// Linux filesystem data.
+    pub const LINUX_FS: [u8; 16] = guid(
+        0x0FC6_3DAF,
+        0x8483,
+        0x4772,
+        [0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4],
+    );
+    /// Linux /var or generic data partition reuse: Linux filesystem data.
+    pub const DATA: [u8; 16] = LINUX_FS;
+
+    const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
+        let a = d1.to_le_bytes();
+        let b = d2.to_le_bytes();
+        let c = d3.to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4],
+            d4[5], d4[6], d4[7],
+        ]
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Partition {
+    pub type_guid: [u8; 16],
+    pub unique_guid: [u8; 16],
+    pub first_lba: u64,
+    pub last_lba: u64, // inclusive
+    pub name: String,
+}
+
+impl Partition {
+    pub fn size_bytes(&self, sector_size: u64) -> u64 {
+        (self.last_lba - self.first_lba + 1) * sector_size
+    }
+    pub fn offset_bytes(&self, sector_size: u64) -> u64 {
+        self.first_lba * sector_size
+    }
+}
+
+pub const SECTOR: u64 = 512;
+const ENTRIES: u32 = 128;
+const ENTRY_SIZE: u32 = 128;
+/// First usable LBA: protective MBR (0), header (1), entries (2..34),
+/// aligned up to 1 MiB for flash/VM friendliness.
+pub const FIRST_USABLE_LBA: u64 = 2048;
+
+fn entries_bytes(partitions: &[Partition]) -> Vec<u8> {
+    let mut out = vec![0u8; (ENTRIES * ENTRY_SIZE) as usize];
+    for (i, part) in partitions.iter().enumerate() {
+        let base = i * ENTRY_SIZE as usize;
+        out[base..base + 16].copy_from_slice(&part.type_guid);
+        out[base + 16..base + 32].copy_from_slice(&part.unique_guid);
+        out[base + 32..base + 40].copy_from_slice(&part.first_lba.to_le_bytes());
+        out[base + 40..base + 48].copy_from_slice(&part.last_lba.to_le_bytes());
+        // attributes at +48 stay zero; name is UTF-16LE, 36 code units.
+        for (j, unit) in part.name.encode_utf16().take(36).enumerate() {
+            out[base + 56 + j * 2..base + 58 + j * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn header_bytes(
+    current_lba: u64,
+    backup_lba: u64,
+    first_usable: u64,
+    last_usable: u64,
+    disk_guid: [u8; 16],
+    entries_lba: u64,
+    entries_crc: u32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; SECTOR as usize];
+    out[0..8].copy_from_slice(b"EFI PART");
+    out[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // revision 1.0
+    out[12..16].copy_from_slice(&92u32.to_le_bytes()); // header size
+    out[24..32].copy_from_slice(&current_lba.to_le_bytes());
+    out[32..40].copy_from_slice(&backup_lba.to_le_bytes());
+    out[40..48].copy_from_slice(&first_usable.to_le_bytes());
+    out[48..56].copy_from_slice(&last_usable.to_le_bytes());
+    out[56..72].copy_from_slice(&disk_guid);
+    out[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    out[80..84].copy_from_slice(&ENTRIES.to_le_bytes());
+    out[84..88].copy_from_slice(&ENTRY_SIZE.to_le_bytes());
+    out[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    let crc = crc32(&out[..92]);
+    out[16..20].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+fn protective_mbr(total_lbas: u64) -> Vec<u8> {
+    let mut out = vec![0u8; SECTOR as usize];
+    // One partition entry at 446: type 0xEE, covering the whole disk.
+    out[446 + 4] = 0xEE;
+    out[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    let size = u32::try_from(total_lbas.saturating_sub(1)).unwrap_or(0xFFFF_FFFF);
+    out[446 + 12..446 + 16].copy_from_slice(&size.to_le_bytes());
+    out[510] = 0x55;
+    out[511] = 0xAA;
+    out
+}
+
+/// A complete GPT layout for a disk of `total_bytes`, ready to write at
+/// the start and end of the image.
+pub struct GptLayout {
+    pub partitions: Vec<Partition>,
+    pub total_lbas: u64,
+}
+
+impl GptLayout {
+    /// Pure layout: ESP, root-a, root-b, data (data takes the rest).
+    /// Sizes in MiB; `guid_seed` makes unique GUIDs deterministic for
+    /// reproducible images (installer passes random bytes on hardware).
+    pub fn pure_layout(
+        total_bytes: u64,
+        esp_mib: u64,
+        root_mib: u64,
+        guid_seed: &[u8; 16],
+    ) -> Result<GptLayout, String> {
+        let mib = 1024 * 1024 / SECTOR; // LBAs per MiB
+        let total_lbas = total_bytes / SECTOR;
+        let mut next = FIRST_USABLE_LBA;
+        let mut make = |name: &str, type_guid: [u8; 16], size_mib: u64, idx: u8| {
+            let first = next;
+            let last = first + size_mib * mib - 1;
+            next = last + 1;
+            let mut unique = *guid_seed;
+            unique[0] ^= idx;
+            unique[15] ^= idx.wrapping_mul(0x5A);
+            Partition {
+                type_guid,
+                unique_guid: unique,
+                first_lba: first,
+                last_lba: last,
+                name: name.to_string(),
+            }
+        };
+        let esp = make("ESP", type_guid::ESP, esp_mib, 1);
+        let root_a = make("root-a", type_guid::LINUX_FS, root_mib, 2);
+        let root_b = make("root-b", type_guid::LINUX_FS, root_mib, 3);
+        // Data partition: everything up to the backup GPT (33 LBAs + align).
+        let last_usable = total_lbas - 34;
+        if next >= last_usable {
+            return Err(format!(
+                "disk too small: need more than {} MiB for ESP+2 roots+data",
+                esp_mib + root_mib * 2
+            ));
+        }
+        let mut unique = *guid_seed;
+        unique[0] ^= 4;
+        let data = Partition {
+            type_guid: type_guid::DATA,
+            unique_guid: unique,
+            first_lba: next,
+            last_lba: last_usable,
+            name: "data".to_string(),
+        };
+        Ok(GptLayout {
+            partitions: vec![esp, root_a, root_b, data],
+            total_lbas,
+        })
+    }
+
+    /// Bytes to write at offset 0 (protective MBR + header + entries),
+    /// padded to FIRST_USABLE_LBA.
+    pub fn head_bytes(&self, disk_guid: [u8; 16]) -> Vec<u8> {
+        let entries = entries_bytes(&self.partitions);
+        let entries_crc = crc32(&entries);
+        let last_usable = self.total_lbas - 34;
+        let mut out = vec![0u8; (FIRST_USABLE_LBA * SECTOR) as usize];
+        out[0..SECTOR as usize].copy_from_slice(&protective_mbr(self.total_lbas));
+        let header = header_bytes(
+            1,
+            self.total_lbas - 1,
+            FIRST_USABLE_LBA,
+            last_usable,
+            disk_guid,
+            2,
+            entries_crc,
+        );
+        out[SECTOR as usize..2 * SECTOR as usize].copy_from_slice(&header);
+        out[2 * SECTOR as usize..2 * SECTOR as usize + entries.len()].copy_from_slice(&entries);
+        out
+    }
+
+    /// Bytes to write at the end of the disk (backup entries + header),
+    /// and the byte offset to write them at.
+    pub fn tail_bytes(&self, disk_guid: [u8; 16]) -> (u64, Vec<u8>) {
+        let entries = entries_bytes(&self.partitions);
+        let entries_crc = crc32(&entries);
+        let last_usable = self.total_lbas - 34;
+        let backup_entries_lba = self.total_lbas - 33;
+        let header = header_bytes(
+            self.total_lbas - 1,
+            1,
+            FIRST_USABLE_LBA,
+            last_usable,
+            disk_guid,
+            backup_entries_lba,
+            entries_crc,
+        );
+        let mut out = entries;
+        out.extend_from_slice(&header);
+        (backup_entries_lba * SECTOR, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32_known_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn pure_layout_partitions_are_ordered_and_disjoint() {
+        let layout = GptLayout::pure_layout(4 * 1024 * 1024 * 1024, 512, 1024, &[7u8; 16]).unwrap();
+        assert_eq!(layout.partitions.len(), 4);
+        for pair in layout.partitions.windows(2) {
+            assert!(pair[0].last_lba < pair[1].first_lba);
+        }
+        assert_eq!(layout.partitions[0].type_guid, type_guid::ESP);
+        let head = layout.head_bytes([9u8; 16]);
+        assert_eq!(&head[512..520], b"EFI PART");
+        assert_eq!(head[510], 0x55);
+        let (offset, tail) = layout.tail_bytes([9u8; 16]);
+        assert_eq!(offset + tail.len() as u64, layout.total_lbas * SECTOR);
+    }
+
+    #[test]
+    fn too_small_disk_is_rejected() {
+        assert!(GptLayout::pure_layout(600 * 1024 * 1024, 512, 1024, &[0u8; 16]).is_err());
+    }
+}
