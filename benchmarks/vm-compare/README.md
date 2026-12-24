@@ -134,3 +134,14 @@ does not write the claim; a human does, after reading the samples.
 If the two images differ by more than the named change, the result
 proves nothing, so the `--change` text is recorded verbatim for the
 reader to judge.
+
+## Open phases (specified, not run)
+
+ISO-install wall-clock and update/rollback timing are specified
+in [docs/benchmarks.md](../../docs/benchmarks.md) under "Open
+phases". They are not implemented in `run.py` yet: ISO installs
+need per-distro unattended configs, and update/rollback needs a
+registry-served target image per cycle (the lab in
+`scripts/upgrade-rollback-lab.sh` proves the mechanism; timing
+it 5x is the remaining work). No numbers exist for either phase,
+so no claim uses them.

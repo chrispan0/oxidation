@@ -149,3 +149,37 @@ logs published with the result. Under 10% is parity. Size is
 reported as image file, rootfs, and package bytes separately, never
 merged into one "smaller" number. Until an A/B result exists for a
 fix, the fix is a plan, not an improvement.
+
+## Open phases: ISO install and update/rollback timing
+
+Two measurements the table above does not have, specified here so
+they are run the same way when they are run. Until then, no
+install-speed or update-speed claim.
+
+**ISO install wall-clock.** Same VM shape as the comparison
+(2 vCPU, 4 GiB, 40 GiB virtio, UEFI), unattended install
+(kickstart/preseed/autoinstall equivalent per distro), 5 runs
+each, median plus every sample. Start: qemu launch. Stop:
+installed system answers SSH after its first reboot. Installer
+download time is reported separately from install time, because
+mirror speed is not distro speed. The physical Ventoy run in
+[bare-metal.md](bare-metal.md) records the hardware version.
+
+**Update and rollback.** This is Oxidation's actual update path,
+so it gets timed on its own terms instead of pretending
+`dnf upgrade` is comparable: time to stage a new image
+(`bootc upgrade`, download included, reported with image delta
+size), reboot-to-SSH into the new deployment, then
+`bootc rollback` reboot-to-SSH back. 5 cycles, median plus
+samples, same VM. The honest competitor number is a full
+package upgrade plus reboot on Debian/Fedora/Ubuntu/Alma from
+the same image age, with pending-update counts published, as
+the package phase already does. Rollback has no apt/dnf
+equivalent; that asymmetry is the point, and it is stated, not
+hidden in a blended score.
+
+CI note: the VM comparison needs KVM and published cloud images,
+so it runs locally and publishes raw results; it is not a CI
+gate. The cheap parts are gated: `tests/bench-smoke.sh` and
+`tests/bench-ab-check.sh` cover the harness scripts, and
+`scripts/bench.sh` is the documented local micro-benchmark.

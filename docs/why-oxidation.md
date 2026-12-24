@@ -62,7 +62,8 @@ Records are deleted after 90 days. Full policy:
 Oxidation is server-only. A VM, a cloud image, or a spare machine.
 No desktop, and none planned. It is a beta, built by one person,
 with a lot of AI help. Bare-metal testing is thin and Secure Boot
-is proven in QEMU only.
+is proven in QEMU only. The hardware checklist and driver
+audit are in [bare-metal.md](bare-metal.md).
 
 Use it if you want atomic updates with rollback, an RHEL-compatible
 base, and a small Rust tooling layer, and you can live with a bigger
