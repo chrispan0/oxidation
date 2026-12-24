@@ -1,0 +1,17 @@
+[package]
+name = "oxidation-pure"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Oxidation Pure core path: TUI installer, A/B signed updates, cloud-init subset, initramfs init"
+
+[dependencies]
+ed25519-dalek = "3"
+sha2 = "0.10"
+# Pure-Rust FAT formatting/population for the ESP (replaces mkfs.vfat+mtools).
+fatfs = { version = "0.3", features = ["alloc"] }
+# Safe syscall wrappers for the initramfs init (mount/reboot), zero unsafe.
+rustix = { version = "1", features = ["mount", "system", "fs", "process"] }
+
+[lints]
+workspace = true
