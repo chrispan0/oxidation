@@ -77,3 +77,43 @@ Plan (not run yet; also printed by scripts/bench.sh):
 3. Host-side time to first SSH + GET :9109/healthz as the
    user-visible "ready" number.
 Until then: no boot-speed claim. Kernel is AlmaLinux's; expect parity.
+
+## Debian comparison: asked on Reddit, not run yet
+
+The r/selfhosted 1.1 thread asked for benchmarks against Debian.
+Fair question, and the honest answer today is: there are none.
+Nothing on the website or in release notes should claim Oxidation is
+faster or smaller than Debian until this runs. The kernel is upstream
+Linux either way, so expect parity on most raw performance; the
+interesting differences are install/update behaviour, footprint, and
+idle resource use.
+
+Plan, same hardware for both, five runs each, medians reported:
+
+1. **Systems.** Oxidation 1.1 Azure ISO vs Debian 13 netinst with a
+   minimal server install (SSH server, standard utilities, no
+   desktop), plus AlmaLinux 10 as the base-parity control. Same VM
+   shape for all three: 2 vCPU, 4 GiB RAM, 40 GiB virtio disk, UEFI,
+   virtio network, fresh disk per run.
+2. **Install.** Wall-clock from boot of install media to first SSH
+   login, and clicks/keystrokes needed. Oxidation offline from ISO;
+   Debian both offline-minimal and with network, labelled separately.
+3. **Footprint.** Disk used after install and after first update,
+   package count, idle RAM (`free -m` after 5 minutes idle), running
+   service count.
+4. **Boot.** Cold boot to SSH answering and to `systemctl
+   is-system-running` reporting running; `systemd-analyze time`,
+   `blame`, and `critical-chain` in the guest.
+5. **Update.** Time and download size for a full system update, and
+   rollback time (Oxidation bootc rollback vs Debian having no
+   equivalent without snapshots; say so, do not score it as zero).
+6. **Workload sanity.** One boring server task on both, same
+   container: Podman running nginx serving a static file, `wrk` or
+   `ab` from the host. This mostly proves the kernel/network path is
+   at parity, which is the expected result.
+7. **Publish raw numbers.** Script, VM definitions, versions, and
+   every run, not just medians, in this file. If Debian wins a
+   category, it stays in the table.
+
+Until then: no boot-speed claim, no smaller-than-Debian claim, no
+faster-than-Debian claim.

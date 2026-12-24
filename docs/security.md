@@ -1,8 +1,11 @@
 # Security architecture and hardening baseline
 
-Status: pre-alpha. This document separates what the image does today from
+Status: beta. This document separates what the image does today from
 what is planned, so nothing below should be read as a shipped guarantee
-unless marked "today".
+unless marked "today". Vulnerability and code scanning (CodeQL,
+cargo-audit, Trivy, Grype, OpenSSF Scorecard) is documented in
+[security-scans.md](security-scans.md), including what is report-first
+and what is not claimed.
 
 ## Principles
 
@@ -16,8 +19,10 @@ unless marked "today".
 3. Least privilege by default: SELinux enforcing, firewall closed except
    SSH and Cockpit, key-only SSH as the intended default, no default
    passwords in shipped images.
-4. Verifiable supply chain: pinned base digest today; signed images,
-   SBOM, and provenance as release blockers (planned, see below).
+4. Verifiable supply chain: pinned base digest, cosign-signed images
+   with SBOM and provenance attested per digest today
+   ([supply-chain.md](supply-chain.md)); host-side enforcement of
+   update signatures is still planned (see below).
 5. Honest status: stubs are labelled stubs (`oxctl update`, agent health
    checks). Security features are not claimed before they are tested.
 
@@ -123,10 +128,11 @@ unless marked "today".
 
 ## Planned (release blockers, not yet implemented)
 
-- Image signing with cosign and verification on update (`bootc` signature
-  policy), so a host only stages updates signed by the Oxidation key.
-- SBOM per image (Syft, SPDX) and SLSA-style provenance from CI, attached
-  to the signed digest, not to a mutable tag.
+- Verification on update (`bootc` signature policy), so a host only
+  stages updates signed by the Oxidation key. Signing itself ships:
+  cosign keyless signatures, SPDX SBOM and SLSA-style provenance are
+  attested to the signed digest in both registries
+  ([supply-chain.md](supply-chain.md)).
 - Background staging is on by default (staging timer, shipped
   `auto_update=true`/`auto_reboot=false`, reboot user-chosen), but two
   gaps remain release blockers: there is no post-boot watchdog, so a
