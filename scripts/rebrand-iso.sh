@@ -121,8 +121,13 @@ for name in sys.argv[1:]:
     # the EL platform version, "1.0.0" in display strings); normalize
     # every Oxidation title to the release name so no base version
     # leaks. The bare-integer form is what shipped in 1.0 Azure.
-    text = re.sub(r"Oxidation OS [0-9]+(\.[0-9]+)*",
+    # Negative lookahead keeps rebranding idempotent: an already
+    # branded "Oxidation OS 1.0 Azure" title must not become
+    # "Oxidation OS 1.0 Azure Azure" on a second pass.
+    text = re.sub(r"Oxidation OS [0-9]+(\.[0-9]+)*(?! Azure)",
                   "Oxidation OS 1.0 Azure", text)
+    text = text.replace("Oxidation OS 1.0 Azure Azure",
+                        "Oxidation OS 1.0 Azure")
     text = text.replace("Rescue a Oxidation OS system",
                         "Rescue an Oxidation OS system")
     # GRUB theme icon class for the base distro; Oxidation has no

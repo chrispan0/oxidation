@@ -203,6 +203,10 @@ menuentry 'Test this media & install Oxidation OS 10.3' --class fedora {
 	linuxefi /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=AlmaLinux-10-3-x86_64-dvd rd.live.check
 	initrdefi /images/pxeboot/initrd.img
 }
+menuentry 'Install Oxidation OS 1.0 Azure' --class oxidation {
+\tlinuxefi /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=AlmaLinux-10-3-x86_64-dvd
+\tinitrdefi /images/pxeboot/initrd.img
+}
 menuentry 'Rescue an AlmaLinux system' --class fedora {
 	linuxefi /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=AlmaLinux-10-3-x86_64-dvd inst.rescue
 	initrdefi /images/pxeboot/initrd.img
@@ -234,6 +238,7 @@ GRUB
        grep -q "Install Oxidation OS 1.0 Azure" "$scratch/rebrand-grub.cfg" &&
        grep -q "Rescue an Oxidation OS system" "$scratch/rebrand-grub.cfg" &&
        grep -q "Test this media & install Oxidation OS 1.0 Azure" "$scratch/rebrand-grub.cfg" &&
+       ! grep -q "Azure Azure" "$scratch/rebrand-grub.cfg" &&
        ! grep -q "10\.3" "$scratch/rebrand-grub.cfg" &&
        grep -q "LABEL=OXIDATION_1_0_AZURE" "$scratch/rebrand-grub.cfg" &&
        ! grep -qi alma "$scratch/rebrand-grub.cfg" &&
