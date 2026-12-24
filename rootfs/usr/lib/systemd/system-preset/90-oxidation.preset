@@ -38,3 +38,6 @@ enable oxidation-telemetry.timer
 disable oxidation-reboot-window.timer
 # Live kernel command line only. Never enable on installed systems.
 disable oxidation-installer-gui.service
+# russh beta SSH (port 2222): opt-in only, side-by-side with OpenSSH
+# on port 22. Enable via oxidation-ssh-beta-enable, never by preset.
+disable oxidation-ssh-beta.socket

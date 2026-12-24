@@ -10,7 +10,10 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY installer/oxidation.ks.in ./installer/oxidation.ks.in
 COPY installer/gui/index.html ./installer/gui/index.html
-# oxidation-ssh (russh prototype) is deliberately not installed.
+# oxidation-ssh-beta (russh, port 2222) ships installed but disabled:
+# preset off, no User= drop-in, no host key, no firewall opening until
+# an operator runs oxidation-ssh-beta-enable. OpenSSH on port 22 is
+# the supported login path and the rollback (docs/ssh-russh-beta.md).
 # oxidation-telemetry ships with HTTPS (rustls feature; the workspace
 # build above is the no-TLS default, so rebuild it after) plus a weekly
 # timer that is a no-op unless the operator opted in at install
@@ -27,6 +30,7 @@ RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxidation-fw /out/usr/libexec/oxidation-fw && \
     install -Dm0755 target/release/oxidation-log /out/usr/libexec/oxidation-log && \
     install -Dm0755 target/release/oxidation-update /out/usr/libexec/oxidation-update && \
+    install -Dm0755 target/release/oxidation-ssh-beta /out/usr/libexec/oxidation-ssh-beta && \
     CARGO_HOME=/tmp/cargo cargo build --release -p oxidation-telemetry --features rustls && \
     install -Dm0755 target/release/oxidation-telemetry /out/usr/bin/oxidation-telemetry
 
@@ -122,6 +126,7 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
     && make -C /tmp/oxidation-selinux \
     && semodule -i /tmp/oxidation-selinux/oxidation.pp \
     && semanage port -a -t oxidation_agent_port_t -p tcp 9109 \
+    && semanage port -a -t oxidation_ssh_port_t -p tcp 2222 \
     && mkdir -p /usr/lib/bootc/kargs.d \
     && printf 'kargs = ["rhgb", "quiet"]\n' > /usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml \
     && kver="$(basename /usr/lib/modules/*)" \

@@ -11,7 +11,7 @@
 ## </p>
 ## </desc>
 
-policy_module(oxidation, 0.2.0)
+policy_module(oxidation, 0.3.0)
 
 ########################################
 #
@@ -107,3 +107,95 @@ optional_policy(`
 #   (staged reboot, service restart)
 # - bootc/ostree administration (update staging, rollback writes)
 # - any capability, ptrace, or unconfined transition
+
+
+########################################
+#
+# oxidation_ssh_t: russh beta SSH daemon (port 2222, opt-in)
+#
+# Own domain, own exec type, own port type — never sshd_t, never
+# unconfined_t. Honest limit: the beta has no PAM session and no
+# SELinux user-session transition, so the login shell it spawns stays
+# in oxidation_ssh_t. The grants below therefore cover a working
+# admin shell (home, tmp, exec bin/shell, PTY, outbound TCP) while
+# still denying shadow reads, module loading, ptrace, binding other
+# ports and system-config writes. That is narrower than unconfined
+# and wider than sshd_t; closing the gap (privsep helper + pam_selinux
+# transition to the user domain) is a default-gate item in
+# docs/ssh-russh-beta.md. Expand only from real AVCs.
+#
+
+type oxidation_ssh_t;
+type oxidation_ssh_exec_t;
+init_daemon_domain(oxidation_ssh_t, oxidation_ssh_exec_t)
+
+# Beta config + host key: /etc/oxidation/ssh-beta (admin-owned 0700/0600
+# by DAC; this type keeps other domains out even if DAC is loosened).
+type oxidation_ssh_conf_t;
+files_config_file(oxidation_ssh_conf_t)
+
+# Trial port 2222. portcon is not allowed in a loadable module; the
+# Containerfile labels it after semodule -i:
+#   semanage port -a -t oxidation_ssh_port_t -p tcp 2222
+type oxidation_ssh_port_t;
+corenet_port(oxidation_ssh_port_t)
+
+# Config/host-key read (daemon refuses symlinks and loose modes itself)
+read_files_pattern(oxidation_ssh_t, oxidation_ssh_conf_t, oxidation_ssh_conf_t)
+search_dirs_pattern(oxidation_ssh_t, oxidation_ssh_conf_t, oxidation_ssh_conf_t)
+
+# Accepted socket inherited from systemd (Accept=yes) plus bind for
+# the --listen test mode on the labelled port only.
+allow oxidation_ssh_t self:tcp_socket create_stream_socket_perms;
+allow oxidation_ssh_t oxidation_ssh_port_t:tcp_socket name_bind;
+corenet_tcp_bind_generic_node(oxidation_ssh_t)
+corenet_tcp_sendrecv_generic_if(oxidation_ssh_t)
+corenet_tcp_sendrecv_generic_node(oxidation_ssh_t)
+
+# Login shell session basics: home content (incl. ~/.ssh/authorized_keys
+# read at auth time), tmp, PTY allocation, exec of shell and binaries
+# (incl. OpenSSH sftp-server for the sftp subsystem).
+userdom_manage_user_home_content_dirs(oxidation_ssh_t)
+userdom_manage_user_home_content_files(oxidation_ssh_t)
+userdom_manage_user_home_content_symlinks(oxidation_ssh_t)
+userdom_manage_user_tmp_dirs(oxidation_ssh_t)
+userdom_manage_user_tmp_files(oxidation_ssh_t)
+term_use_ptmx(oxidation_ssh_t)
+term_use_all_ptys(oxidation_ssh_t)
+corecmd_exec_bin(oxidation_ssh_t)
+corecmd_exec_shell(oxidation_ssh_t)
+
+# Outbound connections from the shell (git/curl/ssh out) and DNS.
+corenet_tcp_connect_all_ports(oxidation_ssh_t)
+corenet_udp_bind_generic_node(oxidation_ssh_t)
+sysnet_read_config(oxidation_ssh_t)
+
+# System reads a shell and the daemon legitimately need.
+files_read_etc_files(oxidation_ssh_t)
+miscfiles_read_localization(oxidation_ssh_t)
+dev_read_urand(oxidation_ssh_t)
+dev_read_rand(oxidation_ssh_t)
+kernel_read_system_state(oxidation_ssh_t)
+kernel_read_network_state(oxidation_ssh_t)
+logging_send_syslog_msg(oxidation_ssh_t)
+selinux_get_enforce_mode(oxidation_ssh_t)
+
+# `oxidation-ssh-beta check` run by an admin stays in the admin domain.
+optional_policy(`
+	gen_require(` type unconfined_t; ')
+	can_exec(unconfined_t, oxidation_ssh_exec_t)
+')
+optional_policy(`
+	gen_require(` type sysadm_t; ')
+	can_exec(sysadm_t, oxidation_ssh_exec_t)
+')
+optional_policy(`
+	gen_require(` type staff_t; ')
+	can_exec(staff_t, oxidation_ssh_exec_t)
+')
+
+# Deliberately NOT granted:
+# - auth_read_shadow / any password database access (key-only daemon)
+# - transition to unconfined_t or any user domain on shell exec
+# - ptrace, module load, capability use, system config writes
+# - binding any port but oxidation_ssh_port_t (2222)

@@ -1,0 +1,40 @@
+[Unit]
+Description=Oxidation russh beta SSH session (per-connection, port 2222)
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/ssh-russh-beta.md
+After=network.target
+
+[Service]
+ExecStart=/usr/libexec/oxidation-ssh-beta serve --systemd-accept
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# User= is deliberately absent here: oxidation-ssh-beta-enable writes
+# /etc/systemd/system/oxidation-ssh-beta@.service.d/admin.conf with
+# User=<admin>. The daemon refuses root and any uid but the configured
+# admin, so enabling the socket without opting in serves nobody.
+#
+# Caps bound a pre-auth flood and a runaway session. The sandbox is
+# intentionally lighter than oxidation-agent: this process spawns the
+# admin login shell, so NoNewPrivileges/ProtectSystem/ProtectHome
+# would break sudo and normal session writes. That tradeoff is a
+# documented beta limit, not an oversight (docs/ssh-russh-beta.md).
+MemoryMax=2G
+MemorySwapMax=0
+TasksMax=512
+CPUWeight=100
+LimitNOFILE=4096
+LimitCORE=0
+RuntimeMaxSec=7d
+TimeoutStopSec=10s
+KillMode=control-group
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0022
