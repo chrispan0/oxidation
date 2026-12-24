@@ -183,6 +183,25 @@ class VM:
         r = self.guest("packages", script, timeout=1800)
         self.result["packages"] = parse_kv(r.stdout)
 
+    def packages_only(self):
+        """Boot the existing overlay from a --skip-packages run and do
+        only the package phase, merging into the existing JSON. Lets
+        package timings run back-to-back for all distros in one quiet
+        network window instead of whenever each distro happened to run."""
+        self.work.mkdir(parents=True, exist_ok=True)
+        self.key = self.work / "id"
+        self.overlay = self.work / "overlay.qcow2"
+        existing = self.out / f"{self.name}.json"
+        if existing.exists():
+            self.result = json.loads(existing.read_text())
+        print(f"[{self.name}] packages-only boot...", flush=True)
+        self.boot("packages")
+        self.packages()
+        print(f"[{self.name}] packages {self.result['packages']}", flush=True)
+        self.poweroff()
+        existing.write_text(json.dumps(self.result, indent=2) + "\n")
+        print(f"[{self.name}] updated {existing}", flush=True)
+
     # ---------- whole run ----------
     def run(self, boots, skip_packages):
         self.prepare()
@@ -336,6 +355,7 @@ def main():
     ap.add_argument("--boots", type=int, default=5)
     ap.add_argument("--only", default="")
     ap.add_argument("--skip-packages", action="store_true")
+    ap.add_argument("--packages-only", action="store_true")
     args = ap.parse_args()
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     host = {"date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -354,7 +374,11 @@ def main():
             sys.exit(f"unknown distro {name} (known: {', '.join(DISTROS)})")
         if args.only and name != args.only:
             continue
-        VM(name, path, args.workdir, out).run(args.boots, args.skip_packages)
+        vm = VM(name, path, args.workdir, out)
+        if args.packages_only:
+            vm.packages_only()
+        else:
+            vm.run(args.boots, args.skip_packages)
 
 
 if __name__ == "__main__":
