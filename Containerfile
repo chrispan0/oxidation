@@ -178,7 +178,7 @@ RUN sed -i \
          sed -i -e 's/^name=AlmaLinux \$releasever - /name=Oxidation OS 1.1 Azure (EL10 /' \
                 -e '/^name=Oxidation OS 1.1 Azure/ s/$/)/' "$repo_file"; \
        done \
-    && systemctl disable kdump.service bluetooth.service \
+    && systemctl disable kdump.service bluetooth.service sssd.service irqbalance.service bootc-fetch-apply-updates.timer \
     && systemctl enable oxidation-agent oxidation-ca-trust sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent chronyd NetworkManager oxidation-kdump.timer oxidation-cockpit-issue.timer podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
     && systemctl set-default multi-user.target
 

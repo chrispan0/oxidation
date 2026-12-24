@@ -51,6 +51,20 @@ disable oxidation-installer-gui.service
 # idle. bluez stays installed; `systemctl enable --now bluetooth`
 # turns it on where an adapter actually exists.
 disable bluetooth.service
+# Idle-daemon strip (docs/perf-strip.md, measured 2026-12-24 from
+# the built image): sssd ships with no sssd.conf, no pam_sss and no
+# sss in nsswitch, so the daemon only idles in front of
+# systemd-user-sessions; domain join (realmd/Cockpit) enables it
+# when there is a domain to talk to. irqbalance is a wakeup daemon
+# that earns its keep on multi-NIC bare metal, not on the VM/cloud
+# default; enable it there. The upstream bootc timer runs
+# `bootc upgrade --apply` (stage AND reboot) 1h after boot and
+# every 8h, which bypasses the update policy above (stage daily,
+# reboot is the user's choice) and duplicates the staging download;
+# oxidation-update-stage.timer is the one update path.
+disable sssd.service
+disable irqbalance.service
+disable bootc-fetch-apply-updates.timer
 # Empty-CA-bundle self-heal before cloud-init/sshd (Anaconda
 # ostreecontainer installs measured with a 0-byte bundle,
 # 2026-12-24; no-op when the bundle is healthy).
