@@ -1,0 +1,33 @@
+[Unit]
+Description=Oxidation Pure nftables guard (default deny, no resident daemon)
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/pure-guard.md
+# Policy must land before anything listens: run in early boot, before
+# the network is configured and before sshd. DefaultDependencies=no
+# keeps it out of the sysinit ordering web; journald socket is the
+# only thing it needs for logging.
+DefaultDependencies=no
+After=systemd-journald.socket local-fs.target
+Before=network-pre.target sshd.service multi-user.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/oxidation-guard apply
+ExecStop=/usr/libexec/oxidation-guard remove
+# The guard needs netlink admin and nothing else: no network access
+# of its own, no writable filesystem, no new privileges.
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

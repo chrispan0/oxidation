@@ -9,6 +9,12 @@ enable oxidation-agent.service
 enable oxidation-etc-repair.service
 enable sshd.service
 enable firewalld.service
+# Pure nftables guard (docs/pure-guard.md): shipped, not yet the
+# default. It replaces the resident firewalld daemon with a oneshot
+# (measured 2026-12-24: -43 MiB idle RSS sum in the same VM). Enable
+# instead of firewalld, never both as policy owners:
+#   systemctl mask firewalld && systemctl enable --now oxidation-guard
+disable oxidation-guard.service
 # Rust web UI is the default admin surface: socket-activated on
 # loopback 9091, zero idle RAM, exits when idle. Cockpit stays
 # installed as backup but disabled (docs/rust-swaps.md):
