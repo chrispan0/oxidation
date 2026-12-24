@@ -30,6 +30,18 @@ part /boot/efi --fstype=efi --size=@@EFI_SIZE@@ --ondisk=@@DISK@@
 part /boot --fstype=ext4 --size=@@BOOT_SIZE@@ --ondisk=@@DISK@@
 part / --fstype=xfs --size=1024 --grow --ondisk=@@DISK@@
 
+%post --log=/root/oxidation-ca-trust-post.log
+# Anaconda ostreecontainer installs measured with a 0-byte
+# /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem, which broke
+# cloud-init TLS import and cost ~2.4 s of first-boot regeneration
+# in sysinit (docs/perf-round4.md). Regenerate in the installer so
+# the installed disk ships a healthy bundle; oxidation-ca-trust
+# remains as the boot-time self-heal for other routes.
+if [ ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem ]; then
+  update-ca-trust extract || true
+fi
+%end
+
 @@ADMIN_POST@@
 
 @@TELEMETRY_POST@@

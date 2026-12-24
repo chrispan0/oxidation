@@ -219,6 +219,15 @@ for home in /var/home/* /home/*; do
   chmod 600 "\$home/.ssh/authorized_keys"
   restorecon -R "\$home/.ssh" 2>/dev/null || true
 done
+# Anaconda ostreecontainer installs measured with a 0-byte
+# /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem, which broke
+# cloud-init TLS import and cost ~2.4 s of first-boot regeneration
+# in sysinit (docs/perf-round4.md). Regenerate in the installer so
+# the installed disk ships a healthy bundle; oxidation-ca-trust
+# remains as the boot-time self-heal for other routes.
+if [ ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem ]; then
+  update-ca-trust extract || true
+fi
 %end
 KS
 else
@@ -258,6 +267,15 @@ restorecon /etc/sudoers.d/oxidation-admin 2>/dev/null || true
 # NIC. NetworkManager auto-creates a DHCP wired profile on boot,
 # and cloud-init renders its own where a datasource provides one.
 rm -f /etc/NetworkManager/system-connections/*.nmconnection
+# Anaconda ostreecontainer installs measured with a 0-byte
+# /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem, which broke
+# cloud-init TLS import and cost ~2.4 s of first-boot regeneration
+# in sysinit (docs/perf-round4.md). Regenerate in the installer so
+# the installed disk ships a healthy bundle; oxidation-ca-trust
+# remains as the boot-time self-heal for other routes.
+if [ ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem ]; then
+  update-ca-trust extract || true
+fi
 %end
 KS
 fi

@@ -14,7 +14,10 @@
 Description=Regenerate CA trust bundle if it is empty (installer truncation)
 DefaultDependencies=no
 After=local-fs.target
-Before=sysinit.target cloud-init-local.service sshd.service
+# Only cloud-init-local must wait for the bundle (its Python
+# import loads TLS trust); sysinit/sshd do not, so they are not
+# ordered after a first-boot regeneration.
+Before=cloud-init-local.service
 ConditionPathExists=/usr/bin/update-ca-trust
 
 [Service]

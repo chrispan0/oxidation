@@ -55,3 +55,12 @@ disable bluetooth.service
 # ostreecontainer installs measured with a 0-byte bundle,
 # 2026-12-24; no-op when the bundle is healthy).
 enable oxidation-ca-trust.service
+
+# Server default: no NFS client stack resident. The base preset
+# enables nfs-client.target, which pulls rpc_pipefs + gssproxy
+# (measured resident 2026-12-24, docs/perf-round4.md) even with no
+# NFS mount configured. An operator who adds an NFS mount enables
+# nfs-client.target; fstab NFS entries still order after
+# remote-fs.target.
+disable nfs-client.target
+disable gssproxy.service
