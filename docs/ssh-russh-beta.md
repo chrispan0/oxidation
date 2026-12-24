@@ -100,8 +100,8 @@ path touches OpenSSH, port 22, or `sshd_config`.
 - **SELinux.** Own domain `oxidation_ssh_t`, exec type, config type
   for `/etc/oxidation/ssh-beta`, port type for 2222 (labelled in the
   Containerfile). Never `sshd_t`, never unconfined. Policy compiles
-  against EL10 headers; enforcing soak with AVC collection is a gate
-  item, not yet done.
+  against EL10 headers; enforcing soak done 2026-12-24 (exec/SFTP/wrong-key/silent-client
+  on an enforcing VM; AVCs collected and granted narrowly).
 - **Zero unsafe** in Oxidation code (workspace lint denies it).
   Unsafe lives inside dependencies (`russh-cryptovec`, tokio,
   `portable-pty`), same as every other Oxidation daemon's stack.
@@ -119,7 +119,10 @@ path touches OpenSSH, port 22, or `sshd_config`.
    reason the beta is opt-in on 2222 and OpenSSH stays on 22.
 3. **Shell stays in `oxidation_ssh_t`** under SELinux (no
    `pam_selinux` transition to the user domain). The domain grants a
-   working admin shell; exotic operations may hit AVCs. Collect them
+   working admin shell, including in-domain sudo exec; shadow reads
+   stay denied to the domain, so password sudo from a russh session
+   fails closed and only NOPASSWD sudoers entries work there.
+   Exotic operations may hit AVCs. Collect them
    (`ausearch -m avc -ts recent`) instead of loosening blindly.
 4. **Ed25519 only.** RSA/ECDSA/FIDO (`sk-*`) keys cannot log in here.
    They keep working on port 22. FIDO support is a gate item.

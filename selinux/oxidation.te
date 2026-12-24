@@ -93,8 +93,8 @@ corecmd_exec_bin(oxidation_agent_t)
 # log AVCs on every health check (2026-12-24 re-soak).
 optional_policy(`
 	gen_require(` type systemd_systemctl_exec_t; type install_exec_t; ')
-	allow oxidation_agent_t systemd_systemctl_exec_t:file { getattr open read execute execute_no_trans };
-	allow oxidation_agent_t install_exec_t:file { getattr open read execute execute_no_trans };
+	allow oxidation_agent_t systemd_systemctl_exec_t:file { getattr open read map execute execute_no_trans };
+	allow oxidation_agent_t install_exec_t:file { getattr open read map execute execute_no_trans };
 ')
 dbus_system_bus_client(oxidation_agent_t)
 init_dbus_chat(oxidation_agent_t)
@@ -191,8 +191,8 @@ search_dirs_pattern(oxidation_web_t, oxidation_conf_t, oxidation_conf_t)
 corecmd_exec_bin(oxidation_web_t)
 optional_policy(`
 	gen_require(` type systemd_systemctl_exec_t; type install_exec_t; type install_var_run_t; type cgroup_t; ')
-	allow oxidation_web_t systemd_systemctl_exec_t:file { getattr open read execute execute_no_trans };
-	allow oxidation_web_t install_exec_t:file { getattr open read execute execute_no_trans };
+	allow oxidation_web_t systemd_systemctl_exec_t:file { getattr open read map execute execute_no_trans };
+	allow oxidation_web_t install_exec_t:file { getattr open read map execute execute_no_trans };
 	# /run/ostree-booted marker + cgroup root stat for host status
 	allow oxidation_web_t install_var_run_t:file { getattr open read };
 	allow oxidation_web_t cgroup_t:dir { getattr search };
@@ -276,6 +276,20 @@ optional_policy(`
 userdom_manage_user_home_content_dirs(oxidation_ssh_t)
 userdom_manage_user_home_content_files(oxidation_ssh_t)
 userdom_manage_user_home_content_symlinks(oxidation_ssh_t)
+# Generic /tmp itself is tmp_t (the user_tmp types cover per-user
+# tmp content): SFTP/shell file creation in /tmp needs add_name on
+# it, and sftp-server statfs needs fs_t getattr (2026-12-24 re-soak
+# AVCs, SFTP put denied). sudo_exec_t exec lets the admin shell run
+# sudo in-domain; shadow stays denied, so password sudo from russh
+# fails closed and only NOPASSWD sudoers entries work -- documented
+# beta limit, never grant the pre-auth daemon shadow reads.
+optional_policy(`
+	gen_require(` type tmp_t; type fs_t; type sudo_exec_t; ')
+	allow oxidation_ssh_t tmp_t:dir { getattr search write add_name remove_name };
+	allow oxidation_ssh_t tmp_t:file { getattr open read write create unlink rename };
+	allow oxidation_ssh_t fs_t:filesystem getattr;
+	allow oxidation_ssh_t sudo_exec_t:file { getattr open read map execute execute_no_trans };
+')
 userdom_manage_user_tmp_dirs(oxidation_ssh_t)
 userdom_manage_user_tmp_files(oxidation_ssh_t)
 term_use_ptmx(oxidation_ssh_t)
