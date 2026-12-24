@@ -50,7 +50,7 @@ boot delay, not a smaller-than-Debian claim.
    only). This is safe because the shipped sshd policy is already
    key-only before cloud-init runs; on first boot, authentication
    still succeeds only once cloud-init creates the user and key.
-   `RestartSec` drops from upstream 42s to 2s so one transient
+   `RestartSec` drops from upstream 42s to 5s so one transient
    early-boot failure is not most of a minute without SSH.
 4. **1s boot-menu timeout** in the installer kickstart
    (`bootloader --timeout=1`). The BIB qcow2 path generates its

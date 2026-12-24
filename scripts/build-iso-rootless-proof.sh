@@ -219,6 +219,20 @@ for home in /var/home/* /home/*; do
   chmod 600 "\$home/.ssh/authorized_keys"
   restorecon -R "\$home/.ssh" 2>/dev/null || true
 done
+# Anaconda ostreecontainer deployment leaves 0-byte placeholders for
+# SSH host keys and the CA bundle in the installed /etc (measured
+# 2026-12-24: ssh_host_*_key and tls-ca-bundle.pem both size 0 in
+# the deployment, while the BIB qcow2 deployment has real files).
+# With a cloud-init seed present that is fatal: sshd-keygen is
+# conditioned out when cloud-init will run, cloud-init crashes
+# importing requests against the empty CA bundle, and sshd exits
+# with "no hostkeys available". Delete empty host keys so keygen /
+# cloud-init generate real ones, and rebuild the CA bundle.
+find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key' -size 0 -delete
+find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key.pub' -size 0 -delete
+if [ ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem ]; then
+  update-ca-trust extract
+fi
 %end
 KS
 else
@@ -258,6 +272,20 @@ restorecon /etc/sudoers.d/oxidation-admin 2>/dev/null || true
 # NIC. NetworkManager auto-creates a DHCP wired profile on boot,
 # and cloud-init renders its own where a datasource provides one.
 rm -f /etc/NetworkManager/system-connections/*.nmconnection
+# Anaconda ostreecontainer deployment leaves 0-byte placeholders for
+# SSH host keys and the CA bundle in the installed /etc (measured
+# 2026-12-24: ssh_host_*_key and tls-ca-bundle.pem both size 0 in
+# the deployment, while the BIB qcow2 deployment has real files).
+# With a cloud-init seed present that is fatal: sshd-keygen is
+# conditioned out when cloud-init will run, cloud-init crashes
+# importing requests against the empty CA bundle, and sshd exits
+# with "no hostkeys available". Delete empty host keys so keygen /
+# cloud-init generate real ones, and rebuild the CA bundle.
+find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key' -size 0 -delete
+find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key.pub' -size 0 -delete
+if [ ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem ]; then
+  update-ca-trust extract
+fi
 %end
 KS
 fi

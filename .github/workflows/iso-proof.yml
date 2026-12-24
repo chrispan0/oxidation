@@ -114,6 +114,22 @@ jobs:
           part /boot --fstype=ext4 --size=1024 --ondisk=vda
           part / --fstype=xfs --size=4096 --grow --ondisk=vda
           poweroff
+          %post --log=/root/oxidation-etc-repair.log
+          # Anaconda ostreecontainer deployment leaves 0-byte placeholders for
+          # SSH host keys and the CA bundle in the installed /etc (measured
+          # 2026-12-24: ssh_host_*_key and tls-ca-bundle.pem both size 0 in
+          # the deployment, while the BIB qcow2 deployment has real files).
+          # With a cloud-init seed present that is fatal: sshd-keygen is
+          # conditioned out when cloud-init will run, cloud-init crashes
+          # importing requests against the empty CA bundle, and sshd exits
+          # with "no hostkeys available". Delete empty host keys so keygen /
+          # cloud-init generate real ones, and rebuild the CA bundle.
+          find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key' -size 0 -delete
+          find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key.pub' -size 0 -delete
+          if [ ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem ]; then
+            update-ca-trust extract
+          fi
+          %end
           KICKSTART
 
       - name: Build Anaconda ISO
