@@ -1,0 +1,329 @@
+# Oxidation Pure: bootloader, installer, A/B updates, containers, cloud-init
+
+**Status: staged proof, feature-flagged off.** Nothing here is wired into
+a shipped image yet. The new `oxidation-pure` crate and the standalone
+`boot/oxidation-boot` UEFI crate build and pass their VM proof
+(`scripts/pure-boot-update-proof.sh`, 14 assertions, QEMU/OVMF, rootless)
+without changing the existing appliance build. Integration into the
+2.0 Bronze trunk happens through the Track A integration queue in small
+signed commits; this document is the contract those commits implement.
+
+## Why this exists
+
+Pure replaces the AlmaLinux/bootc/systemd appliance as the final
+Oxidation: fully Rust userspace on a well-kept Linux kernel. That means
+the pieces the appliance borrowed from C projects become core product
+path, not experiments:
+
+| Appliance (frozen donor) | Pure replacement | Where |
+| --- | --- | --- |
+| systemd-boot / GRUB | `oxidation-boot` Rust UEFI bootloader | `boot/oxidation-boot/` |
+| Anaconda + kickstart | `oxidation-pure-install` TUI installer | `crates/oxidation-pure/` |
+| bootc / OSTree atomic updates | A/B slots + ed25519-signed manifests | `oxidation-abupdate` |
+| Python cloud-init | Rust cloud-init subset (NoCloud + OCI) | `oxidation-cloudinit` |
+| podman/runc (C/Go) | youki (Rust OCI runtime) | external, pinned 0.9.0 |
+| dracut initramfs | Rust init + pure-Rust newc cpio builder | `oxidation-pure-init`, `oxidation-pure-mkinitrd` |
+
+The existing crates (`oxidation-installer`, `oxidation-update`,
+`oxpkg`, `oxidation-firstboot`, `oxidation-backup`) are donor code:
+their validation, safety and policy logic carries over; their
+Anaconda/bootc/systemd assumptions do not.
+
+## Disk layout and boot contract
+
+```text
+p1  ESP     FAT32   \EFI\BOOT\BOOTX64.EFI          (oxidation-boot)
+                    \EFI\oxidation\slot.conf       (A/B state, 27 bytes)
+                    \EFI\oxidation\slot-{a,b}\vmlinuz
+                    \EFI\oxidation\slot-{a,b}\initrd.img
+p2  root-a  ext4    slot A root filesystem (read-only at runtime)
+p3  root-b  ext4    slot B root filesystem
+p4  data    ext4    persistent data, survives updates and rollback
+```
+
+`slot.conf` is fixed width so it can be updated without changing file
+length:
+
+```text
+active=a
+pending=b
+tries=2
+```
+
+Boot flow: firmware loads `oxidation-boot` from the ESP. It reads
+`slot.conf`, decrements `tries` when booting a pending slot, persists
+the state, then chainloads that slot's kernel by full device path
+(ESP device path + file-path node) with load options
+`console=ttyS0,115200 initrd=\EFI\oxidation\slot-<x>\initrd.img oxidation.slot=<x>`.
+Loading by device path matters twice: the Linux EFI stub resolves
+`initrd=` relative to the volume in the loaded image's device path,
+and firmware Secure Boot verification applies to the on-disk image.
+If the pending slot's kernel cannot start, the bootloader falls back
+to the active slot in the same boot. If `tries` reaches zero without
+the running system marking the slot good, the next boot rolls back.
+
+There is no boot menu, no shell, no config language. Rescue is a
+signed rescue slot or reinstall media, not an editable command line.
+
+## Atomic update and rollback (no bootc, no systemd)
+
+An update bundle is a directory: `manifest.txt` (canonical line
+format, ed25519 signature over every byte before the signature line)
+plus payloads (`vmlinuz`, `initrd.img`, optionally `rootfs.img`), each
+pinned by SHA-256 and size. `oxidation-abupdate apply`:
+
+1. Verifies the signature against the installed release public key
+   (`/etc/oxidation/update.pub`) and every payload hash/size **before
+   touching the disk**. Tampered bundles are rejected untouched
+   (proven).
+2. Writes payloads into the **inactive** slot (ESP slot dir + root
+   partition), fsyncs.
+3. Flips `slot.conf` to `pending=<inactive> tries=3` last. This is
+   the atomic commit point: crash before it, old slot boots; crash
+   after it, bootloader try-count covers you.
+4. The new system health-checks itself and runs `mark-good`, which
+   promotes pending to active. No mark-good within the try budget
+   means automatic rollback (proven with a deliberately failing
+   slot).
+
+Transport is untrusted by design (HTTPS/rustls fetch, OCI registry,
+USB stick): the ed25519 manifest signature is the trust, exactly as
+the OCI signature was for bootc, minus bootc. `oxpkg`'s staged-reboot
+window policy and health gates carry over as the scheduling layer
+above this mechanism.
+
+## Installer
+
+`oxidation-pure-install` is a TUI (interactive prompts with a typed
+`INSTALL` confirmation) and fully scriptable for image builds. It:
+
+- writes the GPT itself, pure Rust (`src/gpt.rs`: protective MBR,
+  primary+backup headers/entries, CRC-32) — no `sgdisk`/`parted`;
+- formats the ESP as FAT32 and populates it in pure Rust via the
+  `fatfs` crate — no `mkfs.vfat`, no `mtools`;
+- installs bootloader, slot A kernel/initramfs/rootfs, hostname, SSH
+  key, update public key, initial `slot.conf`;
+- formats ext4 root-a/root-b/data via `mke2fs -d` (**C gap**, below).
+
+VM-first: the proven target is a disk image, built rootlessly. The
+same layout code writes a real block device; that path additionally
+needs the destructive-action/privilege story (device enumeration,
+removable-media checks, typed confirmation naming the device) and is
+an alpha gate, not a proof claim.
+
+### ext4 formatting gap, evaluated
+
+- **Keep `mke2fs -d` (current):** mature, rootless population from a
+  directory, but a C tool in the installer and image builder.
+- **Own ext4 formatter in Rust:** feasible subset (no journal replay
+  complexity if we format fresh), but ext4 correctness bugs eat data;
+  this is a beta-scale project with `e2fsck` as the test oracle.
+- **Change root filesystem:** erofs/squashfs are read-only by design
+  and fit A/B slots well, but their formatters are also C today and
+  kernel config must guarantee them built-in.
+- **fatfs-style crate:** no mature pure-Rust ext4 formatter exists to
+  adopt today (read-only viewers only).
+
+Decision for alpha: keep `mke2fs -d`, labelled as a C gap everywhere
+it runs. Revisit own-formatter vs erofs before beta; do not let this
+block the boot/update path, which is already Rust.
+
+## Cloud-init subset
+
+`oxidation-cloudinit` implements the declarative subset a server image
+needs, with cloud-init's own inputs so seed media and cloud metadata
+keep working:
+
+- **NoCloud seed** directory/`cidata` volume: `meta-data`
+  (`instance-id`, `local-hostname`), `user-data` `#cloud-config`
+  subset (`hostname`, `ssh_authorized_keys`, `users[].name` +
+  per-user keys). Per-instance idempotence via instance-id marker,
+  same semantics as cloud-init.
+- **Oracle Cloud (OCI)** instance metadata JSON
+  (`hostname`, `metadata.ssh_authorized_keys`), parsed from a file or
+  fetched from `http://169.254.169.254/opc/v2/instance/` with the
+  required `Authorization: Bearer Oracle` header via a hand-rolled
+  HTTP/1.0 client (link-local, no TLS by OCI design). Other clouds
+  follow the same pattern; HTTPS metadata endpoints wait on the
+  rustls client already planned for updates.
+- Applied output: `/etc/hostname`, per-user
+  `~/.ssh/authorized_keys` (`0700`/`0600`, validated key syntax,
+  deduplicated).
+
+Deliberately rejected, loudly: shell user-data, `runcmd`, `packages`,
+`write_files`. Pure first boot is declarative; imperative provisioning
+belongs in the image/update pipeline. Proven: seed applied inside the
+VM during first boot, OCI-shaped metadata applied on host. Live OCI
+fetch is unproven until a Pure qcow2 boots on Oracle (the 1.1 Oracle
+instance is still sudo-bricked; fresh import needed).
+
+## Containers: youki
+
+youki 0.9.0 (Rust OCI runtime) runs a Pure-like rootfs rootlessly:
+static musl Rust payload as PID 1 in pid/network/mount/uts/ipc/user
+namespaces, read-only root, no capabilities, `noNewPrivileges`
+(proven: `OXIDATION_YOUKI_OK uid=0 pid=1`). Notes:
+
+- Host proof build used `--no-default-features --features v2,systemd`
+  because the Fedora proof host uses systemd cgroups. Pure has no
+  systemd: the shipped build is cgroupfs (`v2` only). Do not ship the
+  systemd feature in Pure.
+- Seccomp feature was off in the proof build (no libseccomp headers
+  on the proof host). Shipping youki without seccomp profile support
+  is not acceptable for beta; the Pure rootfs build must provide
+  libseccomp (or the pure-Rust seccomp backend work) and enable it.
+- youki is an external pinned dependency, vendored/pinned like the
+  kernel, with its own update cadence in the release process.
+
+## Secure Boot and artifact signing
+
+Two separate signing purposes, two separate keys, same custody rules
+(`docs/key-custody-runbook.md`):
+
+1. **UEFI Secure Boot** (bootloader + kernel): the production public
+   certificate already exists (`brand/secure-boot/oxidation-sb.crt`,
+   private key offline, nothing signed yet). Pure signs
+   `BOOTX64.EFI` and the kernel with it; enrollment via MOK (shim
+   first) or firmware `db` for controlled fleets, per
+   `docs/secure-boot.md`. Signing happens in the offline ceremony,
+   never in CI with a plaintext key. Proven so far: unsigned
+   bootloader is rejected under Secure Boot OVMF (no boot marker).
+   Not yet proven: a signed Pure bootloader booting under Secure
+   Boot — that needs a disposable-key test (scriptable with
+   `sbsign`/`pesign`, absent on the proof host) and then the real
+   ceremony with Chris present. No private key material was touched
+   for this proof.
+2. **Update manifests** (ed25519): release public key baked into the
+   installed system; private key offline. `oxidation-abupdate keygen`
+   exists for tests/forks only.
+
+Known integrity gap: under Secure Boot the kernel is verified but the
+separate `initrd.img` loaded via `initrd=` is not. Alpha must close
+this, either by moving to a signed UKI (stub+kernel+initramfs+cmdline
+as one PE image, which also removes the editable-cmdline surface) or
+by having `oxidation-boot` verify an ed25519 slot manifest over
+kernel+initramfs before chainloading. UKI is the cleaner end state;
+manifest verification is the smaller step and reuses the update trust
+root. Decide at alpha planning; do not claim Secure Boot integrity
+for the initramfs until one of them lands.
+
+## Unsafe audit
+
+Workspace rule: zero `unsafe` in Oxidation code. This track has
+exactly one exception, explicitly confined:
+
+- `boot/oxidation-boot/src/main.rs`: one `unsafe` call,
+  `LoadedImage::set_load_options`, which the `uefi` crate exposes
+  only as `unsafe fn`. The options buffer is intentionally leaked
+  before `start_image`, so the pointer outlives the kernel image;
+  the size is the exact byte length. The crate is `#![deny(unsafe_code)]`
+  with a single `#[allow(unsafe_code)]` at that call site and a
+  SAFETY comment. The `#[entry]` macro, global allocator and panic
+  handler come from the `uefi` crate; their internal unsafe is
+  upstream audit surface, pinned at uefi 0.35.
+- `crates/oxidation-pure`: zero unsafe (workspace lint denies it);
+  syscalls go through safe `rustix` wrappers.
+
+## Migrating 1.1 appliance users to Pure
+
+There is **no in-place bootc-to-Pure conversion**, and pretending
+otherwise would strand people. The appliance and Pure have different
+boot chains, partition layouts and update systems. Migration is a
+reinstall with data carry-over:
+
+1. **Export from 1.1:** `oxidation-backup` snapshot of `/var` and
+   service data, plus `/etc` config inventory (hostname, SSH keys,
+   users, firewall, update policy). The backup crate is donor code
+   for exactly this.
+2. **Install Pure** from ISO/qcow2 onto the target (same disk after
+   export, or new disk/VM side by side — side by side is the
+   recommended path while Pure is beta).
+3. **Import:** first boot applies hostname/SSH keys via the
+   cloud-init subset seed generated from the export; service data
+   restores onto the Pure `data` partition; config is re-applied
+   declaratively, not copied wholesale from a systemd `/etc`.
+4. **Verify, then retire:** health checks + `mark-good` semantics on
+   the Pure side; keep the 1.1 disk/VM untouched until Pure has
+   survived one signed A/B update cycle. Rollback from Pure to 1.1
+   is "boot the old disk", which is why side-by-side is recommended.
+5. **Support window:** 1.1 Azure stays frozen (security fixes only,
+   no new appliance releases) until Pure beta; the migration guide
+   ships with the first Pure beta image, not before there is
+   something to migrate to.
+
+## Release process: Pure ISO and qcow2
+
+- **Pure ISO** (installer media): ESP image containing
+  `oxidation-boot`, installer kernel+initramfs (Rust init running
+  `oxidation-pure-install` TUI), and the slot payloads to install.
+  Built by the same Rust tooling that builds disk images; no
+  Anaconda, no lorax. ISO9660/El Torito wrapping is the one place a
+  C tool (`xorriso`) remains in the release pipeline until a Rust
+  ISO writer is adopted — pipeline tool, not shipped code.
+- **Pure qcow2** (cloud/VM): preinstalled A/B disk image from
+  `oxidation-pure-install`, converted raw→qcow2 (`qemu-img`, pipeline
+  C tool), cloud-init subset enabled for NoCloud/OCI first boot.
+- **Signing:** bootloader+kernel signed in the offline Secure Boot
+  ceremony; update bundles signed with the offline ed25519 release
+  key; ISO/qcow2 artifacts get cosign keyless signatures, SBOM and
+  provenance in CI as today. Public artifacts remain keyless: no
+  personal keys in images, ever.
+- **Gates:** proof script green in QEMU/OVMF (install, boot, update,
+  rollback, tamper rejection, seed injection), Secure Boot signed
+  boot test, one full A/B update cycle on the previous beta, and
+  bare-metal/Ventoy mileage before calling any image final.
+
+## Timeline: alpha / beta / final
+
+Estimates from 2026-12-24, assuming the other Pure tracks (rootfs,
+init/services, SSH/network) land on similar cadence; this track's
+proofs are done, integration is the long pole.
+
+| Milestone | Target | Contents | Blockers |
+| --- | --- | --- | --- |
+| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk behind flag; signed-manifest or UKI initrd integrity; installer writes real block devices in VM; youki with seccomp in rootfs | Pure rootfs/init tracks; initrd integrity decision; libseccomp in rootfs build; Chris's class schedule from Jan 11 |
+| **Beta (2.0 Bronze)** | Mar 2027 | Secure Boot signed images (ceremony with Chris), Pure ISO + qcow2 published, 1.1 migration guide + export/import tooling, OCI live boot test, bare-metal/Ventoy tests, ext4-gap decision implemented or formally accepted | Signing ceremony scheduling; Oracle instance for live metadata test; physical hardware mileage; migration tooling |
+| **Final 2.0** | May 2027 | Beta soak with real A/B update cycles, rollback drills, docs/support window for 1.1, reproducible release pipeline | Beta feedback volume; graduation/May schedule; no new blockers may be introduced after beta |
+
+Anything that slips alpha (rootfs/init integration, initrd integrity)
+slips beta day-for-day; final is gated on beta soak time, not on
+features, so compressing beta to hit May is the failure mode to avoid.
+
+## Proof record (2026-12-24)
+
+`scripts/pure-boot-update-proof.sh` on the Fedora laptop (KVM, OVMF),
+14/14 assertions passed:
+
+- install slot A (GPT+ESP pure Rust, ext4 via `mke2fs`), boot A,
+  NoCloud seed key injection inside the VM;
+- signed bundle update to slot B (kernel+initramfs+rootfs), boot B,
+  `mark-good` promotion;
+- tampered bundle rejected before touching slots;
+- bad update with `tries=1` attempted, failed, rolled back to B via
+  bootloader try-count, pending cleared;
+- cloud-init subset on host: NoCloud seed and Oracle-shaped metadata,
+  hostname + SSH key injection;
+- youki 0.9.0 rootless run of the Pure payload;
+- unsigned bootloader rejected under Secure Boot OVMF.
+
+Unit tests: 14 in `oxidation-pure` (slot lifecycle, GPT/CRC, manifest
+sign/verify/tamper, ESP format/write/read in image region, cloud-init
+seed/OCI/rejection, cpio). Bootloader builds for
+`x86_64-unknown-uefi` (53 KB EFI binary).
+
+## Open gaps, honestly
+
+- ext4 formatting is `mke2fs -d` (C) until the alpha/beta decision.
+- Initramfs integrity under Secure Boot (UKI vs manifest verify).
+- `slot.conf` update via fatfs delete/recreate has a power-loss
+  window; fixed-width in-place overwrite is the beta fix.
+- Installer real-device path, device enumeration, destructive-action
+  UX: alpha.
+- Live OCI metadata fetch, cidata volume discovery on real cloud
+  images: beta (needs Oracle boot).
+- youki seccomp feature in the shipped rootfs build: alpha.
+- aarch64 bootloader/installer: not started; x86_64 first.
+- Fallback if `oxidation-boot` cannot ship on some firmware:
+  systemd-boot (C) loading the same slot layout is the documented
+  escape hatch, at the cost of the try-count logic moving into
+  boot-entry naming. Not planned, not built.
