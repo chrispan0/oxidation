@@ -86,6 +86,8 @@ need rootfs/usr/lib/systemd/system/qemu-guest-agent.service.d/10-oxidation.conf 
 need_substr installer/oxidation.ks.in "bootloader --boot-drive=@@DISK@@ --timeout=1" "installer: 1s boot-menu timeout"
 need_substr installer/oxidation.ks.in "crashkernel=8G-64G:256M,64G-:512M" "installer: crashkernel only >= 8 GiB"
 need_substr installer/oxidation.ks.in "%addon com_redhat_kdump --disable" "installer: Anaconda kdump addon cannot re-add crashkernel=auto"
+need "$preset" "enable oxidation-ca-trust.service" "preset: empty CA bundle self-heal on"
+need "$preset" "disable bluetooth.service" "preset: bluetooth off on server default"
 need "$preset" "disable oxidation-web.service" "preset: web opt-in only"
 need "$preset" "enable oxidation-update-stage.timer" "preset: update staging timer on"
 need "$preset" "disable oxidation-reboot-window.timer" "preset: reboot user-chosen, timer off"

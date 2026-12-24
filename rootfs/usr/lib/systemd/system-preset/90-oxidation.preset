@@ -47,3 +47,11 @@ enable oxidation-telemetry.timer
 disable oxidation-reboot-window.timer
 # Live kernel command line only. Never enable on installed systems.
 disable oxidation-installer-gui.service
+# Server default: no Bluetooth stack in the boot transaction or at
+# idle. bluez stays installed; `systemctl enable --now bluetooth`
+# turns it on where an adapter actually exists.
+disable bluetooth.service
+# Empty-CA-bundle self-heal before cloud-init/sshd (Anaconda
+# ostreecontainer installs measured with a 0-byte bundle,
+# 2026-12-24; no-op when the bundle is healthy).
+enable oxidation-ca-trust.service

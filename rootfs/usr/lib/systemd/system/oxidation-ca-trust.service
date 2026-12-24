@@ -1,0 +1,27 @@
+# Self-heal an empty CA bundle before anything does TLS.
+# Measured 2026-12-24: a rootless-proof ISO (Anaconda
+# ostreecontainer) install produced a deployed /etc with
+# tls-ca-bundle.pem at 0 bytes (image and BIB qcow2: 182,304
+# bytes). cloud-init then died at import time in every stage
+# (ssl.SSLError NO_CERTIFICATE_OR_CRL_FOUND via requests), so a
+# NoCloud seed never provisioned the user/key and SSH never came
+# up; every other TLS client on the installed system was broken
+# the same way. Regenerating from /usr/share/pki/ca-trust-source
+# restores the byte-identical bundle (verified in-image).
+# ExecCondition makes this a no-op on healthy systems: the only
+# boot cost normally is one test(1) fork in sysinit.
+[Unit]
+Description=Regenerate CA trust bundle if it is empty (installer truncation)
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target cloud-init-local.service sshd.service
+ConditionPathExists=/usr/bin/update-ca-trust
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/bin/test ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+ExecStart=/usr/bin/update-ca-trust extract
+
+[Install]
+WantedBy=sysinit.target
