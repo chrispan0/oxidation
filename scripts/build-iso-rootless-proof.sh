@@ -187,6 +187,12 @@ rootpw --lock
 firewall --enabled --service=ssh
 selinux --enforcing
 services --enabled=sshd,firewalld,oxidation-web.socket
+# ISO profile: Anaconda already provisioned user/key/hostname, so
+# cloud-init (4 Python stages + metadata probing every boot) is
+# off on ISO installs. The cloud/qcow2 image keeps it enabled;
+# that is the seed-provisioning path. Re-enable on an ISO install
+# with: systemctl enable cloud-init-local cloud-init cloud-config cloud-final
+services --disabled=cloud-init,cloud-init-local,cloud-config,cloud-final
 ostreecontainer --url=/run/install/repo/container --transport=oci --no-signature-verification
 bootloader --timeout=1 --append="console=tty0 console=ttyS0,115200 crashkernel=8G-64G:256M,64G-:512M"
 %addon com_redhat_kdump --disable
@@ -248,6 +254,12 @@ sshkey --username=oxidation "$pubkey"
 firewall --enabled --service=ssh
 selinux --enforcing
 services --enabled=sshd,firewalld,oxidation-web.socket
+# ISO profile: Anaconda already provisioned user/key/hostname, so
+# cloud-init (4 Python stages + metadata probing every boot) is
+# off on ISO installs. The cloud/qcow2 image keeps it enabled;
+# that is the seed-provisioning path. Re-enable on an ISO install
+# with: systemctl enable cloud-init-local cloud-init cloud-config cloud-final
+services --disabled=cloud-init,cloud-init-local,cloud-config,cloud-final
 ostreecontainer --url=/run/install/repo/container --transport=oci --no-signature-verification
 ignoredisk --only-use=vda
 clearpart --all --initlabel --disklabel=gpt --drives=vda
