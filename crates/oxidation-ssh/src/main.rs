@@ -528,7 +528,11 @@ impl Handler {
         }
         Ok(AuthInfo {
             restrictions,
-            identity: format!("cert:serial={}", cert.serial()),
+            identity: format!(
+                "cert:serial={},ca={}",
+                cert.serial(),
+                PublicKey::new(cert.signature_key().clone(), "").fingerprint(HashAlg::Sha256)
+            ),
             method: "certificate",
         })
     }
@@ -1492,9 +1496,27 @@ fn print_check(state: &State) -> Result<(), String> {
     println!("host_key=configured");
     println!("host_key_fingerprint={}", state.host_fingerprint);
     println!("authorized_keys=configured");
+    // Expired keys cannot log in, so they do not count toward
+    // "somebody can use this port" (enable relies on this check).
+    let usable_keys = match &authorized {
+        Ok(keys) => keys
+            .keys
+            .iter()
+            .filter(|key| {
+                key.restrictions
+                    .expiry_unix
+                    .is_none_or(|expiry| now_unix() < expiry)
+            })
+            .count(),
+        Err(_) => 0,
+    };
     match &authorized {
         Ok(keys) => {
-            println!("authorized_ed25519_keys={}", keys.keys.len());
+            println!("authorized_ed25519_keys={usable_keys}");
+            println!(
+                "authorized_ed25519_keys_expired={}",
+                keys.keys.len() - usable_keys
+            );
             println!(
                 "authorized_skipped_unsupported={}",
                 keys.skipped_unsupported
@@ -1510,7 +1532,7 @@ fn print_check(state: &State) -> Result<(), String> {
     println!("password_auth=no keyboard_interactive=no forwarding=no agent=no x11=no");
     println!("pam_session=no auditd_login_record=no (beta limits, see docs/ssh-russh-beta.md)");
     match authorized {
-        Ok(keys) if !keys.keys.is_empty() || !ca.is_empty() => Ok(()),
+        Ok(_) if usable_keys > 0 || !ca.is_empty() => Ok(()),
         Ok(_) => Err("no authorized Ed25519 keys and no trusted CA: nobody could log in".into()),
         Err(error) if ca.is_empty() => Err(error),
         Err(_) => Ok(()),
