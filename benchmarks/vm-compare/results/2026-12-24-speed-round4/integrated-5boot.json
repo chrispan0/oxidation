@@ -1,0 +1,62 @@
+[
+ {
+  "tag": "boot1",
+  "load": [
+   "5.88",
+   "6.09",
+   "6.79"
+  ],
+  "banner_s": 36.246,
+  "ssh_s": 37.321,
+  "analyze": "running\nStartup finished in 3.958s (kernel) + 6.959s (initrd) + 20.763s (userspace) = 31.681s \nmulti-user.target reached after 12.454s in userspace.",
+  "probe": "analyze=Startup finished in 3.958s (kernel) + 6.959s (initrd) + 20.763s (userspace) = 31.681s \nmulti=multi-user.target reached after 12.454s in userspace.\nsshd_active_mono=26155290\nusersess_mono=23261399\nci_done_mono=26444151\nmem=3905 495 3409\nsvc_running=17\nfailed=0\ngssproxy=inactive\nbundle=182304\n    Process: 915 ExecCondition=/usr/bin/test ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (code=exited, status=0/SUCCESS)\n    Process: 920 ExecStart=/usr/libexec/oxidation-ca-trust (code=exited, status=0/SUCCESS)\n        CPU: 347ms\nIDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n  0 b49c38bef1dd46828285d62d5e0b84c6 Thu 2026-12-24 21:31:48 UTC Thu 2026-12-24 21:32:16 UTC\n[   17.101144] oxidation systemd[1]: Starting oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation)...\n[   17.847049] oxidation systemd[1]: Finished oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation).\nmemcur chronyd.service 6692864\nmemcur dbus-broker.service 2740224\nmemcur firewalld.service 43089920\nmemcur getty@tty1.service 364544\nmemcur irqbalance.service 950272\nmemcur NetworkManager-dispatcher.service 3612672\nmemcur NetworkManager.service 7954432\nmemcur oxidation-agent.service 1126400\nmemcur polkit.service 5525504\nmemcur serial-getty@ttyS0.service 368640\nmemcur sshd.service 6737920\nmemcur systemd-hostnamed.service 3727360\nmemcur systemd-journald.service 27738112\nmemcur systemd-logind.service 3244032\nmemcur systemd-udevd.service 25227264\nmemcur systemd-userdbd.service 5156864\nmemcur user@1000.service 5435392\n"
+ },
+ {
+  "tag": "boot2",
+  "load": [
+   "6.12",
+   "6.11",
+   "6.76"
+  ],
+  "banner_s": 33.397,
+  "ssh_s": 34.462,
+  "analyze": "running\nStartup finished in 4.209s (kernel) + 7.071s (initrd) + 20.055s (userspace) = 31.335s \nmulti-user.target reached after 12.206s in userspace.",
+  "probe": "analyze=Startup finished in 4.209s (kernel) + 7.071s (initrd) + 20.055s (userspace) = 31.335s \nmulti=multi-user.target reached after 12.206s in userspace.\nsshd_active_mono=23311806\nusersess_mono=23316185\nci_done_mono=26695996\nmem=3904 465 3439\nsvc_running=17\nfailed=0\ngssproxy=inactive\nbundle=182304\n    Process: 914 ExecCondition=/usr/bin/test ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (code=exited, status=1/FAILURE)\n        CPU: 16ms\nIDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n -1 b49c38bef1dd46828285d62d5e0b84c6 Thu 2026-12-24 21:31:48 UTC Thu 2026-12-24 21:32:19 UTC\n  0 bb8efb6fe7c04959a7ecb684a0b036b2 Thu 2026-12-24 21:32:35 UTC Thu 2026-12-24 21:33:04 UTC\n[   17.101144] oxidation systemd[1]: Starting oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation)...\n[   17.847049] oxidation systemd[1]: Finished oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation).\n-- Boot bb8efb6fe7c04959a7ecb684a0b036b2 --\n[   17.349871] bench-oxidation systemd[1]: Starting oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation)...\n[   17.420193] bench-oxidation systemd[1]: oxidation-ca-trust.service: Skipped due to 'exec-condition'.\n[   17.421293] bench-oxidation systemd[1]: Condition check resulted in oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation) being skipped.\nmemcur chronyd.service 6701056\nmemcur dbus-broker.service 2519040\nmemcur firewalld.service 42942464\nmemcur getty@tty1.service 348160\nmemcur irqbalance.service 962560\nmemcur NetworkManager-dispatcher.service 2117632\nmemcur NetworkManager.service 7737344\nmemcur oxidation-agent.service 1130496\nmemcur polkit.service 5267456\nmemcur serial-getty@ttyS0.service 360448\nmemcur sshd.service 7065600\nmemcur systemd-hostnamed.service 2682880\nmemcur systemd-journald.service 19320832\nmemcur systemd-logind.service 3506176\nmemcur systemd-udevd.service 25296896\nmemcur systemd-userdbd.service 5406720\nmemcur user@1000.service 5439488\n"
+ },
+ {
+  "tag": "boot3",
+  "load": [
+   "3.85",
+   "5.29",
+   "6.37"
+  ],
+  "banner_s": 26.754,
+  "ssh_s": 27.624,
+  "analyze": "running\nStartup finished in 2.191s (kernel) + 5.683s (initrd) + 18.069s (userspace) = 25.943s \nmulti-user.target reached after 10.416s in userspace.",
+  "probe": "analyze=Startup finished in 2.191s (kernel) + 5.683s (initrd) + 18.069s (userspace) = 25.943s \nmulti=multi-user.target reached after 10.416s in userspace.\nsshd_active_mono=18167623\nusersess_mono=18127388\nci_done_mono=21430866\nmem=3905 485 3419\nsvc_running=17\nfailed=0\ngssproxy=inactive\nbundle=182304\n    Process: 902 ExecCondition=/usr/bin/test ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (code=exited, status=1/FAILURE)\n        CPU: 14ms\nIDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n -2 b49c38bef1dd46828285d62d5e0b84c6 Thu 2026-12-24 21:31:48 UTC Thu 2026-12-24 21:32:19 UTC\n -1 bb8efb6fe7c04959a7ecb684a0b036b2 Thu 2026-12-24 21:32:35 UTC Thu 2026-12-24 21:33:34 UTC\n  0 fe5f72f4cfdd4d43b53431120076abe2 Thu 2026-12-24 21:34:47 UTC Thu 2026-12-24 21:35:13 UTC\n[   17.420193] bench-oxidation systemd[1]: oxidation-ca-trust.service: Skipped due to 'exec-condition'.\n[   17.421293] bench-oxidation systemd[1]: Condition check resulted in oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation) being skipped.\n-- Boot fe5f72f4cfdd4d43b53431120076abe2 --\n[   12.059958] bench-oxidation systemd[1]: Starting oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation)...\n[   12.095300] bench-oxidation systemd[1]: oxidation-ca-trust.service: Skipped due to 'exec-condition'.\n[   12.095956] bench-oxidation systemd[1]: Condition check resulted in oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation) being skipped.\nmemcur chronyd.service 6705152\nmemcur dbus-broker.service 2777088\nmemcur firewalld.service 43122688\nmemcur getty@tty1.service 360448\nmemcur irqbalance.service 950272\nmemcur NetworkManager-dispatcher.service [not set]\nmemcur NetworkManager.service 7446528\nmemcur oxidation-agent.service 1130496\nmemcur polkit.service 5283840\nmemcur serial-getty@ttyS0.service 368640\nmemcur sshd.service 7163904\nmemcur systemd-hostnamed.service 2686976\nmemcur systemd-journald.service 35811328\nmemcur systemd-logind.service 3244032\nmemcur systemd-udevd.service 25174016\nmemcur systemd-userdbd.service 5160960\nmemcur user@1000.service 5435392\n"
+ },
+ {
+  "tag": "boot4",
+  "load": [
+   "4.27",
+   "5.24",
+   "6.31"
+  ],
+  "banner_s": 25.734,
+  "ssh_s": 26.851,
+  "analyze": "running\nStartup finished in 2.056s (kernel) + 6.080s (initrd) + 21.229s (userspace) = 29.366s \nmulti-user.target reached after 10.199s in userspace.",
+  "probe": "analyze=Startup finished in 2.056s (kernel) + 6.080s (initrd) + 21.229s (userspace) = 29.366s \nmulti=multi-user.target reached after 10.199s in userspace.\nsshd_active_mono=18179595\nusersess_mono=18233213\nci_done_mono=21357900\nmem=3905 460 3444\nsvc_running=16\nfailed=0\ngssproxy=inactive\nbundle=182304\n    Process: 904 ExecCondition=/usr/bin/test ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (code=exited, status=1/FAILURE)\n        CPU: 20ms\n -3 b49c38bef1dd46828285d62d5e0b84c6 Thu 2026-12-24 21:31:48 UTC Thu 2026-12-24 21:32:19 UTC\n -2 bb8efb6fe7c04959a7ecb684a0b036b2 Thu 2026-12-24 21:32:35 UTC Thu 2026-12-24 21:33:34 UTC\n -1 fe5f72f4cfdd4d43b53431120076abe2 Thu 2026-12-24 21:34:47 UTC Thu 2026-12-24 21:35:16 UTC\n  0 7141867c9de4466abb889e8bf37221d1 Thu 2026-12-24 21:35:26 UTC Thu 2026-12-24 21:35:58 UTC\n[   12.095300] bench-oxidation systemd[1]: oxidation-ca-trust.service: Skipped due to 'exec-condition'.\n[   12.095956] bench-oxidation systemd[1]: Condition check resulted in oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation) being skipped.\n-- Boot 7141867c9de4466abb889e8bf37221d1 --\n[   12.786665] bench-oxidation systemd[1]: Starting oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation)...\n[   12.906462] bench-oxidation systemd[1]: oxidation-ca-trust.service: Skipped due to 'exec-condition'.\n[   12.907746] bench-oxidation systemd[1]: Condition check resulted in oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation) being skipped.\nmemcur chronyd.service 6696960\nmemcur dbus-broker.service 2699264\nmemcur firewalld.service 42958848\nmemcur getty@tty1.service 360448\nmemcur irqbalance.service 950272\nmemcur NetworkManager.service 7712768\nmemcur oxidation-agent.service 1134592\nmemcur polkit.service 5267456\nmemcur serial-getty@ttyS0.service 372736\nmemcur sshd.service 7122944\nmemcur systemd-hostnamed.service 2682880\nmemcur systemd-journald.service 19034112\nmemcur systemd-logind.service 3502080\nmemcur systemd-udevd.service 25305088\nmemcur systemd-userdbd.service 5685248\nmemcur user@1000.service 5443584\n"
+ },
+ {
+  "tag": "boot5",
+  "load": [
+   "5.98",
+   "5.50",
+   "6.35"
+  ],
+  "banner_s": 26.771,
+  "ssh_s": 27.687,
+  "analyze": "running\nStartup finished in 1.847s (kernel) + 6.296s (initrd) + 18.424s (userspace) = 26.568s \nmulti-user.target reached after 10.558s in userspace.",
+  "probe": "analyze=Startup finished in 1.847s (kernel) + 6.296s (initrd) + 18.424s (userspace) = 26.568s \nmulti=multi-user.target reached after 10.558s in userspace.\nsshd_active_mono=18565269\nusersess_mono=18598659\nci_done_mono=21899174\nmem=3905 486 3418\nsvc_running=17\nfailed=0\ngssproxy=inactive\nbundle=182304\n    Process: 912 ExecCondition=/usr/bin/test ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem (code=exited, status=1/FAILURE)\n        CPU: 14ms\n -3 bb8efb6fe7c04959a7ecb684a0b036b2 Thu 2026-12-24 21:32:35 UTC Thu 2026-12-24 21:33:34 UTC\n -2 fe5f72f4cfdd4d43b53431120076abe2 Thu 2026-12-24 21:34:47 UTC Thu 2026-12-24 21:35:16 UTC\n -1 7141867c9de4466abb889e8bf37221d1 Thu 2026-12-24 21:35:26 UTC Thu 2026-12-24 21:36:00 UTC\n  0 78b4f3c109734069a518622c20b15b08 Thu 2026-12-24 21:36:11 UTC Thu 2026-12-24 21:36:38 UTC\n[   12.906462] bench-oxidation systemd[1]: oxidation-ca-trust.service: Skipped due to 'exec-condition'.\n[   12.907746] bench-oxidation systemd[1]: Condition check resulted in oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation) being skipped.\n-- Boot 78b4f3c109734069a518622c20b15b08 --\n[   13.039140] bench-oxidation systemd[1]: Starting oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation)...\n[   13.168834] bench-oxidation systemd[1]: oxidation-ca-trust.service: Skipped due to 'exec-condition'.\n[   13.170274] bench-oxidation systemd[1]: Condition check resulted in oxidation-ca-trust.service - Regenerate CA trust bundle if it is empty (installer truncation) being skipped.\nmemcur chronyd.service 6692864\nmemcur dbus-broker.service 2748416\nmemcur firewalld.service 45031424\nmemcur getty@tty1.service 356352\nmemcur irqbalance.service 946176\nmemcur NetworkManager-dispatcher.service 3661824\nmemcur NetworkManager.service 7471104\nmemcur oxidation-agent.service 1122304\nmemcur polkit.service 5275648\nmemcur serial-getty@ttyS0.service 364544\nmemcur sshd.service 7237632\nmemcur systemd-hostnamed.service 2678784\nmemcur systemd-journald.service 19038208\nmemcur systemd-logind.service 3493888\nmemcur systemd-udevd.service 25346048\nmemcur systemd-userdbd.service 5660672\nmemcur user@1000.service 5435392\n"
+ }
+]

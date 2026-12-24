@@ -96,12 +96,15 @@ this. Both orderings must go together.
    digest. Checker state is now WIRED-APPLY
    (scripts/rechunk-publish-check.sh, tests pass): apply step
    gated publish=true in-step, one local retag allowed, audit
-   guard checked in every state. Measured saving on the
-   2026-12-21 image: -119.5 MB uncompressed / -114.7 MB
-   compressed (docs/image-size.md). Still owed before any tag
-   ships rechunked: re-measure on the current image and the
-   bootc upgrade-from-non-rechunked + rollback test
-   (image-size.md blockers 2 and 4). First use must be a
+   guard checked in every state. Re-measured 2026-12-24 on the
+   integrated speed4 image (local only, not published):
+   2,004,134,737 -> 1,833,740,655 bytes uncompressed
+   (-170.4 MB, -8.5%), oci-dir gzip 1,141,296,760 ->
+   1,004,701,093 bytes (-136.6 MB, -12.0%), 129 layers,
+   rpm -qa identical (569 packages), bootc container lint
+   14 passed / 1 skipped. Still owed before any tag ships
+   rechunked: the bootc upgrade-from-non-rechunked + rollback
+   test (image-size.md blocker 4). First use must be a
    deliberate dispatch publish.
 5. **Cloud firmware variant build-arg** (default full, not
    published): OX_FIRMWARE_VARIANT=cloud removes GPU + Wi-Fi
@@ -262,12 +265,37 @@ the cloud-init network stage (~1.1 s of guest time on a quiet
 host), auth succeeds during that stage, and the penalty trap is
 gone. External SSH wall-clock seconds await a clean rerun.
 
+## Integrated image + install-route disk (shipped candidate)
+
+Built localhost/oxidation:speed4 from this branch (throttled:
+nice 15 / ionice idle, serial, per swarm throttle; image
+2,004,134,737 bytes vs perf-slim 2,001,940,397, +2.19 MB for the
+CA copy; bootc container lint 14 passed / 1 skipped; cloud-init
+override present, stale drop-in absent, nfs/gssproxy disabled).
+Rootless ISO install to qcow2 passed (install + standalone boot
+check, SELinux enforcing; test artifact with embedded throwaway
+key, not publishable). 5 boots of a fresh overlay, 2 vCPU /
+4 GiB, NoCloud seed, raw:
+benchmarks/vm-compare/results/2026-12-24-speed-round4/integrated-5boot.json.
+
+Validity: QEMU ran nice 15 / ionice idle under host load1
+3.9-6.1, so wall medians (banner 26.771 s, SSH 27.687 s,
+boot-finished median 29.366 s) are throttled-host numbers, NOT
+comparable to perf-slim's 15.126 s SSH / 14.929 s boot-finished
+and not quotable externally. Guest-internal evidence: sshd and
+user-sessions active before cloud-init network stage finished
+in 5/5 boots; failed units 0; gssproxy inactive; running
+services 16-17; MemAvailable at probe median 3419 MiB,
+MemUsed 485 MiB. First overlay boot: bundle was 0 bytes in the
+installed disk, fast restore ran in 0.746 s wall / 347 ms CPU
+(throttled guest) and restored 182,304 bytes; second boot
+skipped by ExecCondition (16 ms CPU).
+
 ## Still owed
 
-- Integrated image build + install-route disk + 5-boot numbers
-  for the shipped candidate, including first-boot CA bundle
-  check (bundle non-empty before first boot, ca-trust skipped).
-- Clean-host serial A/B rerun for quotable SSH wall seconds.
-- Rechunk re-measure on the current image; bootc upgrade test.
+- Clean-host serial A/B rerun (no renice, quiet host or
+  off-laptop) for quotable SSH/boot wall seconds.
+- bootc upgrade-from-non-rechunked + rollback test before any
+  tag ships rechunked.
 - Cloud firmware variant build + rechunked size measurement
   before any variant is published.
