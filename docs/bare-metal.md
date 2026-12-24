@@ -145,9 +145,17 @@ There is no Oxidation-branded rescue mode. The rescue story is:
 QEMU proof status: the 1.1 ISO boots to the installer
 environment under UEFI and legacy BIOS in QEMU (see
 [beta-readiness.md](beta-readiness.md) and
-`scripts/iso-boot-test.sh`). That proves the image layout and
-installer start. It does not prove the rescue shell flow
-end-to-end, and it says nothing about physical firmware quirks.
+`scripts/iso-boot-test.sh`). Re-run 2026-12-24 on
+`oxidation-1.1.0-x86_64.iso` (SHA-256
+`a076fbffd4d367cd9f172c7af0f4d675dae8feb80a959535e01506e19769085a`):
+GRUB shows "Install Oxidation OS 1.1 Azure", and the timeout
+screendump shows the graphical installer at its language screen
+with Oxidation branding. The script still reports INCONCLUSIVE
+because a GUI installer emits no serial or SSH marker; the
+screendump, not the exit code, is the evidence. That proves the
+image layout and installer start. It does not prove the rescue
+shell flow end-to-end, and it says nothing about physical
+firmware quirks.
 A scripted QEMU rescue proof (boot ISO, get shell, mount an
 installed disk, read os-release) is still owed; the Ventoy
 checklist above is the hardware version of the same drill.
