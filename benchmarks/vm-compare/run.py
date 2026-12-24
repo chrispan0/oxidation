@@ -25,13 +25,13 @@ import argparse, hashlib, json, os, shutil, socket, statistics, subprocess, sys,
 from pathlib import Path
 
 DISTROS = {
-    "oxidation": {"label": "Oxidation OS 1.1.0 Azure", "user": "oxidation", "pkg": "dnf"},
+    "oxidation": {"label": os.environ.get("OX_BENCH_OXIDATION_LABEL", "Oxidation OS 1.1.0 Azure"), "user": "oxidation", "pkg": "dnf"},
     "debian":    {"label": "Debian 13 (trixie) genericcloud", "user": "debian", "pkg": "apt"},
     "fedora":    {"label": "Fedora Cloud Base 45", "user": "fedora", "pkg": "dnf"},
     "ubuntu":    {"label": "Ubuntu Server 26.04 LTS cloudimg", "user": "ubuntu", "pkg": "apt"},
     "alma":      {"label": "AlmaLinux 10 GenericCloud (base control)", "user": "almalinux", "pkg": "dnf"},
 }
-PORT = 22241
+PORT = int(os.environ.get("OX_BENCH_PORT", "22241"))  # override when another bench VM holds 22241
 VCPUS, RAM_MIB, DISK = 2, 4096, "40G"
 
 
@@ -257,7 +257,7 @@ class VM:
         existing.write_text(json.dumps(self.result, indent=2) + "\n")
 
     # ---------- whole run ----------
-    def run(self, boots, skip_packages):
+    def run(self, boots, skip_packages, skip_workloads=False):
         self.prepare()
         print(f"[{self.name}] first boot (provisioning)...", flush=True)
         first = self.boot("first")
@@ -294,8 +294,11 @@ class VM:
         self.ssh_latency()
         print(f"[{self.name}] ssh latency median {self.result['ssh_true_latency_s']['median']}s", flush=True)
         self.probe_idle()
-        self.workloads()
-        print(f"[{self.name}] workloads {self.result['workloads']}", flush=True)
+        if skip_workloads:
+            self.result["workloads"] = {"skipped": "yes"}
+        else:
+            self.workloads()
+            print(f"[{self.name}] workloads {self.result['workloads']}", flush=True)
         if not skip_packages:
             self.packages()
             print(f"[{self.name}] packages {self.result['packages']}", flush=True)
@@ -399,6 +402,7 @@ def main():
     ap.add_argument("--boots", type=int, default=5)
     ap.add_argument("--only", default="")
     ap.add_argument("--skip-packages", action="store_true")
+    ap.add_argument("--skip-workloads", action="store_true")
     ap.add_argument("--packages-only", action="store_true")
     ap.add_argument("--workloads-only", action="store_true")
     args = ap.parse_args()
@@ -425,7 +429,7 @@ def main():
         elif args.workloads_only:
             vm.workloads_only()
         else:
-            vm.run(args.boots, args.skip_packages)
+            vm.run(args.boots, args.skip_packages, args.skip_workloads)
 
 
 if __name__ == "__main__":
