@@ -3,7 +3,7 @@
 //! on a homelab LAN. It never logs or stores the peer address.
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -334,21 +334,30 @@ fn main() -> ExitCode {
         },
         None => Store::new(opts.retention_days),
     };
-    let listener = match TcpListener::bind(&opts.listen) {
+    // Parse before printing: the log line shows the parsed address,
+    // never the raw --listen string (CodeQL rust/log-injection).
+    let listen_addr: SocketAddr = match opts.listen.parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            eprintln!("listen: expected an IP:port address");
+            return ExitCode::FAILURE;
+        }
+    };
+    let listener = match TcpListener::bind(listen_addr) {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("listen {}: {e}", opts.listen);
+            eprintln!("listen {listen_addr}: {e}");
             return ExitCode::FAILURE;
         }
     };
     // Non-blocking accept so the retention schedule runs while idle.
     if let Err(e) = listener.set_nonblocking(true) {
-        eprintln!("listen {}: {e}", opts.listen);
+        eprintln!("listen {listen_addr}: {e}");
         return ExitCode::FAILURE;
     }
     eprintln!(
-        "oxidation-telemetry-receiver listening on {} (retention {}d, per-id {}/day, global {}/day; peer addresses are not logged)",
-        opts.listen, opts.retention_days, opts.per_id_per_day, opts.global_per_day
+        "oxidation-telemetry-receiver listening on {listen_addr} (retention {}d, per-id {}/day, global {}/day; peer addresses are not logged)",
+        opts.retention_days, opts.per_id_per_day, opts.global_per_day
     );
     let shared = Arc::new(Shared {
         store: Mutex::new(store),

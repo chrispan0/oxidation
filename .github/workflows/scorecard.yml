@@ -1,31 +1,34 @@
 name: OpenSSF Scorecard
 
 # Separate file on purpose: publishing Scorecard results restricts
-# what else may run in the workflow. Results publish to the Scorecard
-# API (badge/viewer) and upload SARIF to the Security tab.
+# what else may run in the workflow (permissions, steps, runner).
+# This follows ossf/scorecard-action examples/scorecard.yml.
+# Results publish to the Scorecard API (badge/viewer) and upload
+# SARIF to the Security tab. A rejected publish fails the run:
+# a green run with no published score is a false claim.
 # Viewer: https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation
 
 "on":
+  branch_protection_rule:
   push:
     branches: [main]
   schedule:
     - cron: "23 6 * * 1"
 
-permissions:
-  contents: read
+permissions: {}
+cache-mode: none
 
 jobs:
   analysis:
     name: Scorecard analysis
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    if: ${{ github.event.repository.default_branch == github.ref_name }}
     permissions:
-      contents: read
       security-events: write
       id-token: write
-      actions: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Run OpenSSF Scorecard
@@ -34,14 +37,16 @@ jobs:
           results_file: scorecard-results.sarif
           results_format: sarif
           publish_results: true
-      - name: Upload Scorecard SARIF
-        uses: github/codeql-action/upload-sarif@1ae25a2e63a270ed588caaa7e9f2d4e9e29179c2 # v4
-        with:
-          sarif_file: scorecard-results.sarif
-          category: openssf-scorecard
+          fail_on_publish_error: true
       - name: Upload Scorecard artifact
+        if: ${{ always() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: openssf-scorecard-${{ github.sha }}
           path: scorecard-results.sarif
-          if-no-files-found: error
+          retention-days: 30
+      - name: Upload Scorecard SARIF
+        if: ${{ always() }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+        with:
+          sarif_file: scorecard-results.sarif
