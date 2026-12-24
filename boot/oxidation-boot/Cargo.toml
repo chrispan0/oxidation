@@ -1,0 +1,17 @@
+[package]
+name = "oxidation-boot"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Oxidation Pure UEFI bootloader: A/B slot selection, Linux EFI-stub chainload"
+
+# Standalone workspace: this crate builds for x86_64-unknown-uefi only and
+# must not be pulled into the host workspace build (crates/*).
+[workspace]
+
+[dependencies]
+uefi = { version = "0.35", features = ["alloc", "global_allocator", "panic_handler", "logger"] }
+
+[profile.release]
+strip = true
+lto = "thin"
