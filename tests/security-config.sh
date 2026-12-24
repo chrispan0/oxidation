@@ -30,6 +30,7 @@ need "$sshd" "AuthenticationMethods publickey" "sshd: publickey only"
 
 cloud=rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg
 need "$cloud" "ssh_pwauth: false" "cloud-init: ssh_pwauth off"
+need "$cloud" "resize_rootfs: false" "cloud-init: no cc_resizefs on composefs root (degraded first boot)"
 need "$cloud" "disable_root: true" "cloud-init: root disabled"
 need "$cloud" "ssh_deletekeys: true" "cloud-init: host keys regenerated"
 need "$cloud" "lock_passwd: true" "cloud-init: default user locked"
