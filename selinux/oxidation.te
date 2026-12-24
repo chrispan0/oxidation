@@ -11,7 +11,7 @@
 ## </p>
 ## </desc>
 
-policy_module(oxidation, 0.4.0)
+policy_module(oxidation, 0.5.0)
 
 ########################################
 #
@@ -21,6 +21,10 @@ policy_module(oxidation, 0.4.0)
 type oxidation_agent_t;
 type oxidation_agent_exec_t;
 init_daemon_domain(oxidation_agent_t, oxidation_agent_exec_t)
+# The unit sets NoNewPrivileges=yes; without this the enforcing
+# transition is denied (nnp_transition AVC, 2026-12-24 proof VM) and
+# the agent silently stays in init_t. Same for oxidation_web_t below.
+allow init_t oxidation_agent_t:process2 nnp_transition;
 
 type oxidation_conf_t;
 files_config_file(oxidation_conf_t)
@@ -136,6 +140,8 @@ optional_policy(`
 type oxidation_web_t;
 type oxidation_web_exec_t;
 init_daemon_domain(oxidation_web_t, oxidation_web_exec_t)
+# NoNewPrivileges=yes in the unit; see oxidation_agent_t note above.
+allow init_t oxidation_web_t:process2 nnp_transition;
 
 type oxidation_web_port_t;
 corenet_port(oxidation_web_port_t)
@@ -257,6 +263,12 @@ sysnet_read_config(oxidation_ssh_t)
 
 # System reads a shell and the daemon legitimately need.
 files_read_etc_files(oxidation_ssh_t)
+# /etc/passwd + /etc/group are passwd_file_t, not etc_t: the daemon
+# resolves the admin account/home/shell at auth time and the shell
+# resolves uids/gids. Denied read AVCs on the 2026-12-24 enforcing
+# proof VM killed every russh session before auth. This is the
+# public account database only -- shadow stays denied (below).
+auth_read_passwd(oxidation_ssh_t)
 miscfiles_read_localization(oxidation_ssh_t)
 dev_read_urand(oxidation_ssh_t)
 dev_read_rand(oxidation_ssh_t)
