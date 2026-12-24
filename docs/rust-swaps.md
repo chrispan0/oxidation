@@ -87,10 +87,29 @@ zone SSH-only. `tests/rust-swaps-check.sh` guards the source tree
 
 ## Measurements
 
-Recorded in the branch PR/commit messages from the actual image
-build (image size, package payload deltas, oxidation-web active RSS
-vs Cockpit, idle RAM). Boot A/B needs the VM harness; until that
-runs, no boot-time claim is made for these swaps. Socket-activated
-idle RAM is zero for both UIs by construction; the win claimed is
-only that oxidation-web also exits after idle instead of staying
-resident after first use, unlike a started Cockpit session.
+Measured Dec 24, 2026 on the laptop build
+(`localhost/oxidation:rust-swaps-speed`, bootc lint 13 passed,
+`scripts/check-rust-tools.sh` all assertions green):
+
+- Image 2,018,256,372 bytes, 568 packages. The same-day
+  `perf-boot` image (different branch/revision, so not a clean A/B)
+  was 2,001,929,096 bytes / 569 packages: these swaps do **not**
+  shrink the image; fallbacks are kept on purpose. No size claim.
+- oxidation-web active RSS 2.7 MiB in-image (3.3 MiB on laptop),
+  idle 0 (socket-activated + idle exit, smoke-verified with
+  systemd-socket-activate). cockpit-ws alone was 6.1 MiB RSS
+  serving its login page, before per-session cockpit-bridge.
+  Socket-activated idle RAM is zero for both UIs by construction;
+  oxidation-web additionally exits after idle instead of staying
+  resident after first use.
+- uutils is **slower** to start than GNU here, measured in-image,
+  200 runs each: `ls /usr/bin` 1.17 s vs GNU 0.60 s;
+  `cat /etc/os-release` 0.67 s vs GNU 0.18 s. The coreutils swap is
+  a Rust/memory-safety identity choice, not a speed win. If startup
+  latency matters more, reverting the symlink farm is one
+  Containerfile block.
+- sudo-rs PAM password auth verified in container (wheel user,
+  correct password reaches uid 0, wrong password rejected). That is
+  not enforcing-SELinux proof; matrix rows 6-12 still pending a VM.
+- Boot A/B was not run for this branch; no boot-time claim is made.
+  The VM harness (benchmarks/vm-compare) is the way to measure it.

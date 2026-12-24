@@ -8,15 +8,15 @@ podman run --rm "$IMAGE" sh -eu -c '
 fail=0
 for b in sudo-rs su-rs visudo-rs starship zoxide btm; do
   if [ -x "/usr/bin/$b" ]; then
-    printf "%-10s %s bytes  mode %s\n" "$b" "$(stat -c%s "/usr/bin/$b")" "$(stat -c%a "/usr/bin/$b")"
+    printf "%-10s %s bytes  mode %s\n" "$b" "$(stat -Lc%s "/usr/bin/$b")" "$(stat -Lc%a "/usr/bin/$b")"
   else
     echo "MISSING /usr/bin/$b"; fail=1
   fi
 done
 # sudo-rs/su-rs must be setuid-root to do anything; visudo-rs must not need it.
 for b in sudo-rs su-rs; do
-  [ "$(stat -c%a "/usr/bin/$b")" = "4755" ] || { echo "BAD MODE $b (want 4755)"; fail=1; }
-  [ "$(stat -c%u "/usr/bin/$b")" = "0" ] || { echo "BAD OWNER $b (want uid 0 for setuid-root)"; fail=1; }
+  [ "$(stat -Lc%a "/usr/bin/$b")" = "4755" ] || { echo "BAD MODE $b (want 4755)"; fail=1; }
+  [ "$(stat -Lc%u "/usr/bin/$b")" = "0" ] || { echo "BAD OWNER $b (want uid 0 for setuid-root)"; fail=1; }
 done
 # /usr/bin/sudo IS sudo-rs now (docs/rust-swaps.md); the EL10 C
 # original must survive as sudo-c and the sudo package (PAM/sudoers)
