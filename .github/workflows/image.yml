@@ -1,9 +1,21 @@
 name: Bootc image
 
 # Build-only gate for the bootc OCI image: podman build + lint + smoke.
-# Nothing is pushed and no registry credentials are used; publishing a
-# signed image (cosign + SBOM) is a separate, deliberate release step.
+# The image itself is never pushed; the only registry write is the
+# layer-cache tag on main (below). Publishing a signed image (cosign
+# + SBOM) is a separate, deliberate release step.
 # Path-filtered so docs/test-only pushes do not burn a full image build.
+# PRs only build the image when the image definition itself changes
+# (Containerfile, rootfs, selinux, installer): a crates-only PR is
+# gated by CI/fuzz/security in under 5 minutes, and the full two-arch
+# image build runs on the push to main and nightly. That is the
+# trunk-based trade: an image-smoke break from a crates change is
+# caught on main minutes after landing, not on the PR after 12.5m.
+# Layer cache: main pushes publish a buildcache tag per arch to GHCR
+# (only main writes it, so a PR cannot poison the cache); PR and
+# nightly builds read it. Feature-detected because the ubuntu-24.04
+# runner podman (4.9.3) may lack --cache-from/--cache-to; where it is
+# missing the build is exactly the old uncached build.
 # Matrix builds amd64 and arm64 natively (ubuntu-24.04-arm runner):
 # cross-building arm64 on x86_64 needs qemu-user binfmt registration
 # (admin once), so CI is the no-sudo ARM64 proof. Base digest is a
@@ -28,9 +40,6 @@ name: Bootc image
   pull_request:
     paths:
       - Containerfile
-      - Cargo.toml
-      - Cargo.lock
-      - "crates/**"
       - "rootfs/**"
       - "selinux/**"
       - installer/oxidation.ks.in
@@ -39,6 +48,9 @@ name: Bootc image
       - scripts/build-image.sh
       - scripts/build-arm64.sh
       - .github/workflows/image.yml
+  schedule:
+    # Nightly two-arch proof even on a quiet day (Pure milestone gate).
+    - cron: "23 7 * * *"
   workflow_dispatch:
 
 permissions:
@@ -61,8 +73,14 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    permissions:
+      contents: read
+      # Only used to publish the layer-cache tag on push to main
+      # (step condition below); PR builds never log in or push.
+      packages: write
     env:
       IMAGE: localhost/oxidation:ci-${{ matrix.arch }}
+      CACHE_IMAGE: ghcr.io/chrispan0/oxidation:buildcache-${{ matrix.arch }}
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -77,8 +95,30 @@ jobs:
             sudo apt-get install -y podman
           }
           podman --version
+      - name: Log in to GHCR for layer cache (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "$GH_TOKEN" | podman login ghcr.io -u "${{ github.actor }}" --password-stdin
       - name: Build bootc image
-        run: podman build --platform "linux/$ARCH" --pull=newer -t "$IMAGE" -f Containerfile .
+        run: |
+          cache_args=()
+          if podman build --help | grep -q -- --cache-from; then
+            if podman pull -q "$CACHE_IMAGE" >/dev/null 2>&1; then
+              cache_args+=(--cache-from "$CACHE_IMAGE")
+              echo "layer cache: reading $CACHE_IMAGE"
+            else
+              echo "layer cache: $CACHE_IMAGE not pullable yet, cold build"
+            fi
+            if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              cache_args+=(--cache-to "$CACHE_IMAGE")
+              echo "layer cache: publishing $CACHE_IMAGE"
+            fi
+          else
+            echo "layer cache: this podman has no --cache-from, cold build"
+          fi
+          podman build --platform "linux/$ARCH" --pull=newer \
+            "${cache_args[@]}" -t "$IMAGE" -f Containerfile .
       - name: Image is a bootc image
         run: |
           label="$(podman image inspect "$IMAGE" \
