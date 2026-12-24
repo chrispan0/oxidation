@@ -1,0 +1,79 @@
+Startup finished in 4.740s (kernel) + 8.824s (userspace) = 13.565s 
+graphical.target reached after 8.579s in userspace.
+
+2.157s cloud-init-main.service
+1.997s dev-vda1.device
+1.992s systemd-networkd-wait-online.service
+1.025s apparmor.service
+ 936ms cloud-init-local.service
+ 470ms dev-hugepages.mount
+ 462ms dev-mqueue.mount
+ 445ms run-lock.mount
+ 442ms systemd-resolved.service
+ 437ms sys-kernel-debug.mount
+ 427ms sys-kernel-tracing.mount
+ 417ms user@1000.service
+ 416ms tmp.mount
+ 398ms kmod-static-nodes.service
+ 388ms grub-common.service
+ 386ms modprobe@configfs.service
+ 385ms cloud-init-network.service
+ 378ms modprobe@drm.service
+ 367ms modprobe@efi_pstore.service
+ 352ms modprobe@fuse.service
+ 330ms systemd-fsck-root.service
+ 315ms systemd-udev-trigger.service
+ 313ms systemd-binfmt.service
+ 309ms boot-efi.mount
+ 272ms systemd-modules-load.service
+ 261ms ssh.service
+ 248ms systemd-logind.service
+ 245ms cloud-config.service
+ 244ms systemd-network-generator.service
+ 239ms systemd-timesyncd.service
+ 222ms systemd-udevd.service
+ 208ms cloud-final.service
+ 202ms systemd-udev-load-credentials.service
+ 196ms e2scrub_reap.service
+ 193ms systemd-tmpfiles-setup.service
+ 190ms systemd-journal-flush.service
+ 189ms systemd-journald.service
+ 184ms systemd-random-seed.service
+ 178ms dbus.service
+ 176ms systemd-networkd.service
+ 154ms proc-sys-fs-binfmt_misc.mount
+ 151ms systemd-growfs-root.service
+ 145ms systemd-fsck@dev-disk-by\x2dpartuuid-6f55c1f0\x2d70d5\x2d4bfb\x2dad3f\x2d748a9e0cb793.service
+ 142ms systemd-tmpfiles-setup-dev.service
+ 141ms sys-fs-fuse-connections.mount
+ 136ms systemd-remount-fs.service
+ 133ms sys-kernel-config.mount
+ 114ms systemd-tmpfiles-setup-dev-early.service
+ 104ms systemd-user-sessions.service
+  96ms systemd-sysctl.service
+  72ms systemd-networkd-persistent-storage.service
+  68ms user-runtime-dir@1000.service
+
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+graphical.target @8.579s
+└─multi-user.target @8.573s
+  └─unattended-upgrades.service @8.539s
+    └─systemd-logind.service @8.267s +248ms
+      └─basic.target @8.108s
+        └─sockets.target @8.102s
+          └─uuidd.socket @8.096s
+            └─sysinit.target @8.008s
+              └─cloud-init-network.service @7.603s +385ms
+                └─systemd-networkd-wait-online.service @5.600s +1.992s
+                  └─systemd-networkd.service @5.396s +176ms
+                    └─network-pre.target @5.385s
+                      └─cloud-init-local.service @4.437s +936ms
+                        └─cloud-init-main.service @2.247s +2.157s
+                          └─systemd-remount-fs.service @2.092s +136ms
+                            └─systemd-fsck-root.service @1.642s +330ms
+                              └─systemd-journald.socket @1.354s
+                                └─-.mount @1.097s
+                                  └─-.slice @1.097s
+

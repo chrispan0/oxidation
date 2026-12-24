@@ -1,0 +1,303 @@
+== identity ==
+KV os_pretty=Debian GNU/Linux 13 (trixie)
+KV kernel=6.12.122+deb13-cloud-amd64
+KV arch=x86_64
+
+== boot ==
+KV systemd_analyze=Startup finished in 4.765s (kernel) + 8.557s (userspace) = 13.322s 
+KV is_system_running=running
+-- systemd-analyze blame (full) --
+2.145s dev-vda1.device
+2.070s cloud-init-main.service
+1.455s systemd-networkd-wait-online.service
+1.000s cloud-init-local.service
+ 927ms apparmor.service
+ 531ms cloud-init-network.service
+ 475ms dev-hugepages.mount
+ 472ms dev-mqueue.mount
+ 460ms sys-kernel-debug.mount
+ 455ms kmod-static-nodes.service
+ 453ms run-lock.mount
+ 447ms modprobe@configfs.service
+ 438ms systemd-udev-trigger.service
+ 436ms sys-kernel-tracing.mount
+ 436ms tmp.mount
+ 423ms modprobe@drm.service
+ 422ms systemd-resolved.service
+ 411ms modprobe@efi_pstore.service
+ 405ms grub-common.service
+ 390ms modprobe@fuse.service
+ 354ms systemd-fsck-root.service
+ 320ms systemd-tmpfiles-setup.service
+ 310ms boot-efi.mount
+ 295ms systemd-binfmt.service
+ 293ms systemd-modules-load.service
+ 292ms systemd-udevd.service
+ 291ms systemd-timesyncd.service
+ 283ms cloud-final.service
+ 274ms systemd-network-generator.service
+ 273ms systemd-journal-flush.service
+ 266ms ssh.service
+ 249ms systemd-udev-load-credentials.service
+ 245ms systemd-journald.service
+ 235ms systemd-logind.service
+ 220ms cloud-config.service
+ 205ms systemd-tmpfiles-setup-dev-early.service
+ 202ms e2scrub_reap.service
+ 187ms dbus.service
+ 172ms systemd-networkd.service
+ 158ms proc-sys-fs-binfmt_misc.mount
+ 155ms systemd-growfs-root.service
+ 141ms systemd-random-seed.service
+ 138ms sys-kernel-config.mount
+ 138ms systemd-sysctl.service
+ 123ms systemd-fsck@dev-disk-by\x2dpartuuid-6f55c1f0\x2d70d5\x2d4bfb\x2dad3f\x2d748a9e0cb793.service
+ 111ms user@1000.service
+ 107ms systemd-tmpfiles-setup-dev.service
+ 104ms systemd-remount-fs.service
+  99ms sys-fs-fuse-connections.mount
+  90ms systemd-user-sessions.service
+  55ms systemd-networkd-persistent-storage.service
+  37ms user-runtime-dir@1000.service
+-- systemd-analyze critical-chain (full) --
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+graphical.target @8.234s
+└─multi-user.target @8.228s
+  └─unattended-upgrades.service @8.172s
+    └─systemd-logind.service @7.911s +235ms
+      └─basic.target @7.747s
+        └─sockets.target @7.741s
+          └─uuidd.socket @7.735s
+            └─sysinit.target @7.639s
+              └─cloud-init-network.service @7.086s +531ms
+                └─systemd-networkd-wait-online.service @5.620s +1.455s
+                  └─systemd-networkd.service @5.426s +172ms
+                    └─network-pre.target @5.416s
+                      └─cloud-init-local.service @4.407s +1.000s
+                        └─cloud-init-main.service @2.319s +2.070s
+                          └─systemd-remount-fs.service @2.144s +104ms
+                            └─systemd-fsck-root.service @1.701s +354ms
+                              └─systemd-journald.socket @1.350s
+                                └─system.slice @1.073s
+                                  └─-.slice @1.079s
+-- failed units --
+KV units_failed=0
+KV services_running=12
+
+== memory ==
+KV mem_total_mib=3917
+KV mem_used_mib=276
+KV mem_available_mib=3641
+KV crashkernel=none
+MemTotal:        4011556 kB
+MemFree:         3796348 kB
+MemAvailable:    3728868 kB
+Buffers:           11904 kB
+Cached:            88804 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+KV rss_sum_mib=161
+KV processes=112
+-- top processes by RSS (KiB, pid, comm) --
+21372     688 unattended-upgr
+14720     350 systemd-resolve
+14164       1 systemd
+14148     306 systemd-journal
+12004     993 systemd
+11488     611 systemd-network
+11084     988 sshd-session
+ 9656     361 systemd-udevd
+ 9048     664 systemd-logind
+ 8540     351 systemd-timesyn
+ 7776     677 sshd
+ 6964    1008 sshd-session
+ 4740     656 dbus-daemon
+ 3844    1041 ps
+ 3688     996 (sd-pam)
+ 3260    1009 bash
+ 2732     685 agetty
+ 2632     683 agetty
+ 1892    1042 head
+    0       2 kthreadd
+    0       3 pool_workqueue_release
+    0       4 kworker/R-kvfree_rcu_reclaim
+    0       5 kworker/R-rcu_gp
+    0       6 kworker/R-sync_wq
+    0       7 kworker/R-slub_flushwq
+-- RSS by command name, summed (KiB, comm) --
+26168 systemd
+21372 unattended-upgr
+18048 sshd-session
+14720 systemd-resolve
+14148 systemd-journal
+11488 systemd-network
+9656 systemd-udevd
+9048 systemd-logind
+8540 systemd-timesyn
+7776 sshd
+5364 agetty
+4740 dbus-daemon
+3844 ps
+3688 (sd-pam)
+3260 bash
+2220 awk
+1908 sort
+1824 head
+0 scsi_eh_5
+0 scsi_eh_4
+0 scsi_eh_3
+0 scsi_eh_2
+0 scsi_eh_1
+0 scsi_eh_0
+0 rcu_tasks_trace_kthread
+
+== disk ==
+KV rootfs_used=600M/40G (2%)
+KV rootfs_used_bytes=628113408
+KV var_used=600M/40G (2%)
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        40G  600M   37G   2% /
+/dev/vda1        40G  600M   37G   2% /
+-- du: top level of / (MiB, one filesystem) --
+595	/
+517	/usr
+43	/boot
+32	/var
+5	/etc
+1	/srv
+1	/root
+1	/opt
+1	/mnt
+1	/media
+1	/lost+found
+1	/home
+-- du: /usr (MiB, one filesystem) --
+517	/usr
+242	/usr/lib
+182	/usr/share
+75	/usr/bin
+18	/usr/sbin
+2	/usr/libexec
+1	/usr/src
+1	/usr/local
+1	/usr/lib64
+1	/usr/include
+1	/usr/games
+-- du: /usr/lib (MiB, one filesystem) --
+242	/usr/lib
+87	/usr/lib/x86_64-linux-gnu
+29	/usr/lib/python3
+28	/usr/lib/python3.13
+26	/usr/lib/grub
+25	/usr/lib/modules
+23	/usr/lib/udev
+10	/usr/lib/file
+7	/usr/lib/systemd
+4	/usr/lib/shim
+4	/usr/lib/openssh
+2	/usr/lib/apt
+1	/usr/lib/valgrind
+1	/usr/lib/tmpfiles.d
+1	/usr/lib/sysusers.d
+-- du: /usr/share (MiB, one filesystem) --
+182	/usr/share
+61	/usr/share/locale
+44	/usr/share/vim
+29	/usr/share/doc
+17	/usr/share/i18n
+15	/usr/share/man
+4	/usr/share/bash-completion
+3	/usr/share/grub
+2	/usr/share/zoneinfo
+2	/usr/share/misc
+2	/usr/share/groff
+1	/usr/share/zsh
+1	/usr/share/xml-core
+1	/usr/share/xml
+1	/usr/share/util-linux
+-- du: /usr/bin (MiB, one filesystem) --
+75	/usr/bin
+-- du: /var (MiB, one filesystem) --
+32	/var
+17	/var/log
+12	/var/lib
+4	/var/cache
+1	/var/tmp
+1	/var/spool
+1	/var/opt
+1	/var/mail
+1	/var/local
+1	/var/backups
+-- du: /etc (MiB, one filesystem) --
+5	/etc
+2	/etc/apparmor.d
+1	/etc/xml
+1	/etc/xdg
+1	/etc/vim
+1	/etc/update-motd.d
+1	/etc/ufw
+1	/etc/udev
+1	/etc/tmpfiles.d
+1	/etc/terminfo
+1	/etc/systemd
+1	/etc/sysctl.d
+1	/etc/sv
+1	/etc/sudoers.d
+1	/etc/ssl
+-- du: /boot (MiB, one filesystem) --
+43	/boot
+14	/boot/grub
+
+== packages ==
+KV packages=322
+KV package_kib_total=479533
+-- largest packages by installed size (KiB, name) --
+38426 vim-runtime
+35078 linux-image-6.12.122+deb13-cloud-amd64
+18457 coreutils
+17640 grub-common
+15776 locales
+13225 libc6
+12510 qemu-utils
+10236 udev
+10154 libmagic-mgc
+9944 systemd
+9500 grub-efi-amd64-signed
+9495 grub-efi-amd64-unsigned
+8898 libpython3.13-stdlib
+8132 libssl3t64
+7815 perl-base
+7196 bash
+6825 libsystemd-shared
+6768 python3.13-minimal
+6709 sudo
+6587 dpkg
+5452 libpython3.13-minimal
+5011 openssh-client
+4986 util-linux
+4756 passwd
+4740 libc-l10n
+4481 apt
+4449 libglib2.0-0t64
+4184 groff-base
+3930 vim
+3866 python3-cryptography
+3856 libapt-pkg7.0
+3784 wget
+3774 iproute2
+3649 bind9-libs
+3504 libgnutls30t64
+3429 openssh-server
+3306 grub-efi-amd64-bin
+3171 grub-pc-bin
+3153 man-db
+3141 cloud-init
+
+== security posture (as shipped, not tuned) ==
+KV selinux=n/a
+KV apparmor=n/a-or-off
+
+[exit 0]
+STDERR:
