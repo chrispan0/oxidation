@@ -61,10 +61,9 @@ def run_side_first_boot(vm):
     print(f"[{vm.name}] first boot (provisioning)...", flush=True)
     first = vm.boot("first")
     t0 = time.monotonic()
-    r = vm.ssh("cloud-init status --wait", timeout=900)
+    first["cloud_init_status"] = vm.cloud_init_status(timeout=900)
     first["cloud_init_done_s_from_qemu_start"] = round(
         first["ssh_true_s"] + (time.monotonic() - t0), 3)
-    first["cloud_init_status"] = (r.stdout + r.stderr).strip()
     finished_s, state = vm.wait_boot_finished(vm._boot_t0)
     first["boot_finished_s"] = finished_s
     first["system_state_at_finish"] = state

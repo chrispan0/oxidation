@@ -121,3 +121,46 @@ and `run.py --skip-packages --skip-workloads` with
 installs, so the seed key is not injected). Raw JSON and full
 blame/critical-chain/serial logs sit next to this file and in
 `../2026-12-24-integrated-ab/`.
+
+## Addendum 2026-12-24 evening: the two warts root-caused
+
+Numbers above are unchanged; this records what the two recorded
+failures actually were, after reconciling this PR against main.
+
+- **`PermissionError: /run/cloud-init/cloud.cfg`**: harness wart,
+  not a guest failure. Cloud-init is disabled on ISO installs by
+  design, so its stages never run, but the systemd generator still
+  runs `ds-identify` as root, which writes
+  `/run/cloud-init/cloud.cfg` under a `0700` root-owned
+  `/run/cloud-init` (upstream cloud-init tmpfiles, verified in the
+  candidate image). The harness ran `cloud-init status --wait` as
+  the non-root bench user, which cannot read that file. On cloud
+  images (baseline, Alma, Debian) the stages run and non-root
+  status works. Fix in the harness (`VM.cloud_init_status` in
+  `run.py`, used by `ab.py` too): retry with passwordless sudo and
+  record that the retry happened. Deliberately not fixed by
+  loosening `/run/cloud-init` permissions in the image; the
+  runtime config can carry user-data. The install proof
+  (`scripts/iso-install-test.sh --seed-first-boot`, cloud-init
+  enabled) passes `cloud-init status --wait` rc 0 as the same
+  non-root user, which confirms the enabled path is fine.
+- **Candidate SSH latency burst 0/20**: cause unproven, and now
+  unprovable for this run, because `ssh_latency` discarded each
+  failure's rc/stderr/elapsed. Leading suspect: OpenSSH
+  `PerSourcePenalties` (default on in the candidate's OpenSSH
+  9.9p1, verified with `sshd -T` in the image:
+  `authfail:5 noauth:1 grace-exceeded:10 refuseconnection:10
+  min:15 max:600`). Every harness connection arrives from the
+  single QEMU user-net source address, the boot loop retried
+  `ssh true` every 0.1 s after the banner (candidate banner-to-SSH
+  gap on boot5 was 2.8 s, vs 0.3 s Alma / 0.8 s Debian, so several
+  failed attempts while the session layer came up), and four
+  failed-auth disconnects accumulate past the 15 s refusal
+  threshold. That fits a bounded refusal window right after boot5
+  with SSH working again for the idle probe minutes later, and
+  fits Oxidation-only. It is a suspect, not a verdict: a session/
+  PAM failure under load would look the same in the kept data.
+  Harness fixes so the next run can tell: `ssh_latency` records
+  every failure (rc, elapsed, stderr), and boot-loop SSH attempts
+  are spaced 1 s apart so the harness cannot penalize itself.
+  No latency claim stands until a rerun records 20/20 or a reason.

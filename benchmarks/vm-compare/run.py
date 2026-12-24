@@ -110,6 +110,29 @@ class VM:
         return subprocess.run(self.ssh_cmd() + [remote], capture_output=True,
                               text=True, timeout=timeout, input=stdin)
 
+    def cloud_init_status(self, timeout=900):
+        """`cloud-init status --wait`, with a sudo retry.
+
+        On ISO installs cloud-init is disabled by design, so its
+        stages never run; but the systemd generator still runs
+        ds-identify as root, which writes /run/cloud-init/cloud.cfg
+        under a 0700 root-owned /run/cloud-init (upstream tmpfiles).
+        A non-root `cloud-init status` then dies with PermissionError
+        reading that file (recorded verbatim in the 2026-12-24
+        integrated A/B candidate JSON). That is a harness wart, not a
+        guest failure: retry with passwordless sudo, which every
+        bench user here has, and record that the retry happened.
+        Do not loosen /run/cloud-init permissions in the image to
+        fix this; the runtime config can carry user-data.
+        """
+        r = self.ssh("cloud-init status --wait", timeout=timeout)
+        out = (r.stdout + r.stderr).strip()
+        if "PermissionError" in out and "/run/cloud-init/" in out:
+            r = self.ssh("sudo -n cloud-init status --wait", timeout=timeout)
+            out = (r.stdout + r.stderr).strip()
+            out += " [via sudo: non-root status hit /run/cloud-init perms]"
+        return out
+
     # ---------- boot ----------
     def boot(self, tag):
         """Start qemu; return seconds to sshd banner and to ssh-true success."""
@@ -148,6 +171,16 @@ class VM:
                 if r.returncode == 0:
                     ssh_t = time.monotonic() - t0
                     break
+                # Space failed attempts: each failed auth adds to
+                # sshd PerSourcePenalties for the one QEMU-NAT source
+                # address (authfail 5s, refusal once over the 15s
+                # minimum), so retrying every 0.1s while the session
+                # layer is still coming up can penalize the harness
+                # itself. Leading suspect for the 2026-12-24
+                # candidate latency burst 0/20 (unproven: that run
+                # discarded the failure stderr).
+                time.sleep(1.0)
+                continue
             time.sleep(0.1)
         if ssh_t is None:
             raise RuntimeError(f"SSH never came up ({tag})")
@@ -217,14 +250,29 @@ class VM:
         self.result["workloads"] = parse_kv(r.stdout)
 
     def ssh_latency(self, n=20):
-        times = []
-        for _ in range(n):
+        # Record every failure (rc, elapsed, stderr). The 2026-12-24
+        # integrated compare recorded 0/20 for the Oxidation candidate
+        # with no reason kept, which made the burst unrootcausable
+        # after the fact; never discard the evidence again.
+        times, failures = [], []
+        for attempt in range(n):
             t0 = time.monotonic()
-            r = self.ssh("true", timeout=30)
-            if r.returncode == 0:
-                times.append(round(time.monotonic() - t0, 3))
+            try:
+                r = self.ssh("true", timeout=30)
+                elapsed = round(time.monotonic() - t0, 3)
+                if r.returncode == 0:
+                    times.append(elapsed)
+                else:
+                    failures.append({"attempt": attempt, "rc": r.returncode,
+                                     "elapsed_s": elapsed,
+                                     "stderr": (r.stderr or r.stdout).strip()[:300]})
+            except subprocess.TimeoutExpired:
+                failures.append({"attempt": attempt, "rc": "timeout",
+                                 "elapsed_s": round(time.monotonic() - t0, 3),
+                                 "stderr": "ssh true exceeded 30s"})
         self.result["ssh_true_latency_s"] = {"n": len(times), "samples": times,
-                                             "median": median(times)}
+                                             "median": median(times),
+                                             "failures": failures}
 
     def packages(self):
         script = PKG_APT if self.meta["pkg"] == "apt" else PKG_DNF
@@ -276,10 +324,9 @@ class VM:
         print(f"[{self.name}] first boot (provisioning)...", flush=True)
         first = self.boot("first")
         t0 = time.monotonic()
-        r = self.ssh("cloud-init status --wait", timeout=900)
+        first["cloud_init_status"] = self.cloud_init_status(timeout=900)
         first["cloud_init_done_s_from_qemu_start"] = round(
             first["ssh_true_s"] + (time.monotonic() - t0), 3)
-        first["cloud_init_status"] = (r.stdout + r.stderr).strip()
         self.result["first_boot"] = first
         print(f"[{self.name}] first ssh {first['ssh_true_s']}s cloud-init done "
               f"{first['cloud_init_done_s_from_qemu_start']}s", flush=True)
