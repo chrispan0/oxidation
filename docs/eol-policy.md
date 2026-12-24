@@ -1,7 +1,9 @@
 # End-of-life and supported versions
 
-**Approved by Chris on 2026-12-22.** This policy applies starting with
-the first public release, `v1.0.0`. No supported stream has started yet.
+**Approved by Chris on 2026-12-22.** The Azure releases (`v1.0.0`,
+`v1.1.0`) are betas, not stable releases, so no supported stream and
+no two-year clock has started yet. The clock starts at the first
+public stable release of a minor stream.
 [SECURITY.md](../SECURITY.md) lists supported streams and their EOL dates.
 
 ## Upstream dates this depends on

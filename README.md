@@ -6,20 +6,43 @@
 [![Security scans](https://github.com/chrispan0/oxidation/actions/workflows/security.yml/badge.svg)](https://github.com/chrispan0/oxidation/actions/workflows/security.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/chrispan0/oxidation/badge)](https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation)
 
-A Rust-first layer on an AlmaLinux 10 bootc base: an image-mode,
-RHEL-compatible server Linux in staging.
+**A server Linux you install once and mostly leave alone.** Oxidation
+updates as one whole image: the new version downloads beside the running
+one, nothing changes until you reboot, and if the new version breaks
+something you roll back to the previous deployment. That is the problem
+it exists to solve: boring server updates that half-finish, packages
+that fight, defaults that start unsafe.
 
-**Status: beta. Not for production.** The current public download is
-`v1.1.0` (Azure, a point release of the 1.0 Azure stream): an
-interactive installer ISO plus a keyless cloud qcow2. Physical-hardware
-Secure Boot and MokManager enrollment testing are still open. The
-bootc container image builds and passes `bootc container lint`. In CI, an installer ISO installed
-it unattended in QEMU and the installed disk booted, and a
-bootc-image-builder (BIB) qcow2 booted too. Both proofs must pass again on
-the release commit. An unsigned local KVM lab proved upgrade and rollback
-on older commits, not the signed release path (see [docs/release-gates.md](docs/release-gates.md)).
-The Oxidation tools are small and mostly read-only today. This README says
-what exists, not what is planned as if it shipped. Security scanning
+**Status: beta (1.1 Azure). Not for production.** Try it in a VM or on a
+machine you can reinstall.
+
+| Try it | |
+|---|---|
+| Download | [v1.1.0 release](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0): installer ISO (BIOS + UEFI, Ventoy-ready) and a keyless cloud qcow2, both with `.sha256` sidecars. Check the hash before you boot anything |
+| Container image | `ghcr.io/chrispan0/oxidation:v1.1.0` (mirror `docker.io/cpan0/oxidation:v1.1.0`), cosign-signed with SBOM and provenance; [verify it](docs/supply-chain.md#verifying-a-published-image) |
+| Install guide | [Operator guide](docs/operator-guide.md) for VM, cloud and bare metal; [getting started](docs/getting-started.md) to build from source |
+| Website | [oxidation.me](https://oxidation.me), including the benchmark table where Oxidation loses |
+
+**What is Rust, and what is not.** The tools written for Oxidation
+(`oxctl`, `oxpkg`, the agent, installer and first-boot logic, the
+telemetry client, a web UI) are Rust with zero `unsafe` code
+(workspace lint `unsafe_code = "deny"`). The kernel, glibc, systemd
+(PID 1) and OpenSSH are upstream C from the AlmaLinux 10 bootc base,
+pinned by digest. This is not a kernel rewritten in Rust, and
+"Rust-first" describes the layer on top, not the whole system.
+
+**Limits, up front.** x86_64 only in the release (ARM64 builds in CI).
+Secure Boot is proven in QEMU only; physical hardware and MokManager
+enrollment are untested. Upgrade and rollback worked in an unsigned
+local test; the signed release path end to end is still unproven
+([release gates](docs/release-gates.md)). Benchmarks published
+2026-12-24 do not show Oxidation faster or smaller than Debian, and no
+such claim is made here ([benchmarks](docs/benchmarks.md)). Security
+scans run in public CI and their first results, ugly parts included,
+are in [docs/security-scans.md](docs/security-scans.md). Telemetry is
+off unless you opt in at install (default no;
+[policy](docs/telemetry.md)). One maintainer, best effort
+([support](SUPPORT.md)). Security scanning
 (CodeQL, cargo-audit, Trivy, Grype, OpenSSF Scorecard) and its limits
 are in [docs/security-scans.md](docs/security-scans.md); there are no
 Debian benchmarks yet, and the plan for them is in
@@ -54,11 +77,11 @@ Debian benchmarks yet, and the plan for them is in
   RPM-compatible wrapper around the image model, not a new package format
   (decided 2026-12-21, see [docs/decisions.md](docs/decisions.md)).
 
-## Current state (2026-12-23 UTC)
+## Current state (2026-12-24 UTC)
 
 | Piece | State |
 |---|---|
-| bootc image (`scripts/build-image.sh`) | Builds, about 1.9 GB, `bootc container lint` clean in CI; **not published** to GHCR or Docker Hub, no signed release |
+| bootc image | Published for v1.1.0 to GHCR and Docker Hub, cosign-signed with SBOM and provenance ([verify](docs/supply-chain.md#verifying-a-published-image)); local builds via `scripts/build-image.sh`, `bootc container lint` clean in CI |
 | BIB installer ISO | CI proof passed 2026-12-22 on commit `c217443` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)): built, installed unattended in QEMU, and the installed disk passed the SSH and systemd checks. Must be re-run on the release commit |
 | BIB qcow2 | CI proof passed 2026-12-23 UTC on commit `4250336` ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)): built, booted in QEMU, key-only SSH, booted image reported by `bootc status`. Must be re-run on the release commit |
 | Upgrade and rollback | Unsigned local KVM lab passed on older commits; signed release-path proof remains open ([scope](docs/release-gates.md#local-upgrade-and-rollback-proof)) |
@@ -94,15 +117,22 @@ See [docs/build.md](docs/build.md) and
 
 | I want to | Read |
 |---|---|
-| Build it and look around, without a VM | [Getting started](docs/getting-started.md) |
-| Install it in a test VM and check it | [Operator guide: install](docs/operator-guide.md#install) |
-| Verify a published image (once one exists) | [Operator guide: release image](docs/operator-guide.md#install-from-the-release-image-not-available-yet) |
-| Upgrade or roll back | [Upgrade](docs/operator-guide.md#upgrade), [roll back](docs/operator-guide.md#roll-back) |
+| Download the beta and check its hash | [v1.1.0 release](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0), [release notes](docs/release-notes-v1.1.0.md) |
+| Install in a VM, in the cloud, or on bare metal | [Operator guide: install](docs/operator-guide.md#install), [cloud/VPS notes](docs/vps.md) |
+| Build it from source and look around | [Getting started](docs/getting-started.md) |
+| Verify the published image signature and SBOM | [Supply chain](docs/supply-chain.md#verifying-a-published-image) |
+| Upgrade or roll back | [Upgrade](docs/operator-guide.md#upgrade), [roll back](docs/operator-guide.md#roll-back), [automatic updates](docs/update.md) |
+| See the security scan results | [Security scans](docs/security-scans.md), [SECURITY.md](SECURITY.md) |
+| See how it benchmarks, including where it loses | [Benchmarks](docs/benchmarks.md) |
+| Turn telemetry off, or check it is off | [Telemetry](docs/telemetry.md) (opt-in only, default no) |
 | Fix a host that will not boot or lets nobody in | [Recovery](docs/operator-guide.md#recovery) |
 | Report a bug or ask a question | [SUPPORT.md](SUPPORT.md) |
 | Report a vulnerability | [SECURITY.md](SECURITY.md) |
+| Browse all documentation | [Docs index](docs/README.md) |
 
 ## Docs
+
+Start at the [docs index](docs/README.md). The short list:
 
 - [Getting started](docs/getting-started.md): build, and what to expect
 - [Operator guide](docs/operator-guide.md): test install, first-boot

@@ -1,8 +1,10 @@
 # Contributing to Oxidation OS
 
-Oxidation is a pre-alpha, Rust-first, RHEL-compatible server distribution:
+Oxidation is a beta, Rust-first, RHEL-compatible server distribution:
 an image-mode (bootc) layer on an AlmaLinux 10 bootc base, pinned by digest.
-It is not production-ready and has no signed release yet. Contributions are
+It is not for production. The 1.1 Azure beta is published and signed;
+the signed upgrade/rollback path is still unproven end to end.
+Contributions are
 welcome; honest status reporting matters more than impressive claims.
 
 Start with the [README](README.md), [getting started](docs/getting-started.md),
@@ -23,8 +25,7 @@ details. Participation is covered by the
   Known examples at the time of writing: an unsigned local KVM lab proved
   upgrade and rollback on older commits, but signed release-path proof
   remains open (see [release gates](docs/release-gates.md)),
-  no image has been published or signed yet (the publish workflow exists;
-  see [docs/supply-chain.md](docs/supply-chain.md)), `sudo-rs` ships for
+  `sudo-rs` ships for
   evaluation only and is not `/usr/bin/sudo`, and the installer does not
   write to disks yet.
 - Every claim in a commit, PR, or doc should name its evidence: the command

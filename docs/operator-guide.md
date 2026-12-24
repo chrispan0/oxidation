@@ -1,8 +1,8 @@
 # Operator guide
 
-How to build Oxidation, install it in a test VM, check the first boot,
-and what upgrade, rollback, and recovery look like. Oxidation is
-staging / pre-alpha and not for production. Open gates are tracked in
+How to install Oxidation (VM, cloud, or bare metal), check the first
+boot, and what upgrade, rollback, and recovery look like. Oxidation
+1.1 Azure is a beta and not for production. Open gates are tracked in
 [beta-readiness.md](beta-readiness.md); tool-level troubleshooting is in
 [beta-runbook.md](beta-runbook.md#9-troubleshooting).
 
@@ -18,7 +18,7 @@ staging / pre-alpha and not for production. Open gates are tracked in
 | Upgrade and rollback on a booted host | Unsigned local KVM lab passed on older commits ([scope](release-gates.md#local-upgrade-and-rollback-proof)); signed release path **unproven** |
 | Recovery steps below | **Unproven**; written from the code and the mechanism, not from a drill |
 | GUI installer | **Cannot install.** It checks answers and exports a file. On 2026-12-22 it started inside the installer environment of a rootless proof ISO, but real `--live-gui` BIB builds stay refused |
-| Published image | **None.** Nothing is on GHCR or Docker Hub, and there is no signed release |
+| Published image | v1.1.0 on GHCR and Docker Hub, cosign-signed with SBOM and provenance; ISO and keyless qcow2 on the [release page](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0) with `.sha256` sidecars |
 | Real hardware, Secure Boot | Not tested with these installs |
 
 The rootless proofs are installer-produced test artifacts, not BIB
@@ -70,6 +70,20 @@ This produces `localhost/oxidation:dev`. It stays in your local Podman
 storage; nothing is pushed.
 
 ## Install
+
+Pick the path that matches where the machine is:
+
+| Where | Use | Notes |
+|---|---|---|
+| Test VM, fastest | Release ISO attached to a VM, or the release qcow2 as its disk | Check the `.sha256` first. ISO in a VM wants 4 GiB RAM or more; the qcow2 is tested at 1 GiB. The qcow2 has no key or password baked in: cloud-init injects your key, so a plain VM needs a NoCloud seed or provider metadata |
+| Cloud / VPS | Release qcow2 imported as a custom image | Keyless; cloud-init (including the Oracle datasource) injects your key on first boot. Provider notes: [vps.md](vps.md) |
+| Bare metal | Release ISO on a Ventoy stick | BIOS + UEFI. The installer never picks or erases a disk by itself; you choose the disk and create the first account. Bare-metal testing is thin and Secure Boot is QEMU-proven only, so use a machine you can reinstall |
+| Build it yourself | Options A-C below | Proof builds embed a throwaway SSH key. Test artifacts only, never publish or deploy them |
+
+Release downloads and hashes: [v1.1.0 release](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0)
+and [release notes](release-notes-v1.1.0.md). An ISO install starts
+from a local image, so it stages no updates until you point it at the
+registry once; see [Upgrade](#upgrade).
 
 Options A and B install to a disk file in QEMU, need no sudo, and have been
 run end to end. The Kickstart they use erases its target disk (`/dev/vda`)
@@ -234,29 +248,29 @@ The image does not grant passwordless sudo. Separately supplied
 [VPS user-data](vps.md) can override that policy and make an SSH key
 as powerful as root.
 
-### Install from the release image (not available yet)
+### Install from the release image
 
-**Nothing is published today, so these commands fail until `v1.0.0` ships.**
-They have not been run against a real release. The release is a container
-image. You turn it into an installer yourself, from a checkout of the
-release tag. You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
+The published container image is `ghcr.io/chrispan0/oxidation:v1.1.0`
+(mirror `docker.io/cpan0/oxidation:v1.1.0`), cosign-signed with an
+SBOM and provenance. Most people should use the release ISO or qcow2
+above. This route is for turning the image into your own installer, or
+verifying what you downloaded. You need
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/).
 
 1. Fetch the image and note its digest:
 
    ```sh
-   git clone --branch v1.0.0 https://github.com/chrispan0/oxidation.git
-   cd oxidation
-   sudo podman pull ghcr.io/chrispan0/oxidation:v1.0.0
-   digest=$(sudo podman image inspect ghcr.io/chrispan0/oxidation:v1.0.0 --format '{{ .Digest }}')
+   sudo podman pull ghcr.io/chrispan0/oxidation:v1.1.0
+   digest=$(sudo podman image inspect ghcr.io/chrispan0/oxidation:v1.1.0 --format '{{ .Digest }}')
    echo "$digest"
    ```
 
-   The mirror `docker.io/cpan0/oxidation:v1.0.0` should show the same digest.
+   The mirror `docker.io/cpan0/oxidation:v1.1.0` should show the same digest.
 2. Verify who built it. **Stop if this fails:**
 
    ```sh
    cosign verify \
-     --certificate-identity 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@refs/tags/v1.0.0' \
+     --certificate-identity 'https://github.com/chrispan0/oxidation/.github/workflows/publish.yml@refs/tags/v1.1.0' \
      --certificate-oidc-issuer https://token.actions.githubusercontent.com \
      "ghcr.io/chrispan0/oxidation@$digest"
    ```
@@ -268,15 +282,15 @@ release tag. You need [cosign](https://docs.sigstore.dev/cosign/system_config/in
 
    ```sh
    sudo scripts/build-iso.sh --allow-stale --kickstart "$ks" --output-dir "$work/iso" \
-     ghcr.io/chrispan0/oxidation:v1.0.0
+     ghcr.io/chrispan0/oxidation:v1.1.0
    ```
 
 ### Paths that are not ready
 
-- **BIB qcow2** (`scripts/build-qcow2.sh`, or `scripts/boot-proof.sh` for
-  the whole sequence): boots in the CI proof, but that disk embeds a
-  throwaway key. A default build has no password or key, so you can only log
-  in if cloud-init supplies a key, which is unproven. Procedure: [build.md](build.md) and
+- **Self-built BIB qcow2** (`scripts/build-qcow2.sh`): proof builds
+  embed a throwaway key and must never be published. For a real disk,
+  use the keyless release qcow2, which cloud-init provisions with your
+  key. Procedure: [build.md](build.md) and
   [release-gates.md](release-gates.md#qcow2-boot-proof).
 - **`oxidation-installer`**: dry-run only; it cannot install to a disk.
   A Kickstart it renders can erase a disk through Anaconda. Read
@@ -341,11 +355,12 @@ installs. See [first-boot.md](first-boot.md).
 
 ## Upgrade
 
-**Not possible on a proof install as built, and unproven from a signed
-release image.** The proof login has no root access. The installed
-deployment also records its source as a path on the install media
-(`/run/install/repo/container`), not a registry, and no published image
-exists to upgrade to. An unsigned local KVM lab used `bootc switch` to a
+**Unproven end to end from the signed release image.** An ISO install
+records its source as a path on the install media
+(`/run/install/repo/container`), not a registry, so it stages no
+updates until you `bootc switch` it to the registry once (below). A
+proof install cannot upgrade at all: its login has no root access. An
+unsigned local KVM lab used `bootc switch` to a
 loopback registry on older commits
 ([scope](release-gates.md#local-upgrade-and-rollback-proof)); it did not
 prove `bootc upgrade` following a published reference or
@@ -359,14 +374,15 @@ registry. Apart from that lab, the tools are tested against fake
 Run `sudo bootc status` first and read the image reference. `bootc upgrade`
 follows that reference. If it is a local path or a `localhost/` name, there
 is nothing to follow. Once a release exists, verify it as
-[above](#install-from-the-release-image-not-available-yet), then point the
+[above](#install-from-the-release-image), then point the
 host at it. This stages the image for the next reboot:
 
 ```sh
-sudo bootc switch ghcr.io/chrispan0/oxidation:v1.0
+sudo bootc switch ghcr.io/chrispan0/oxidation:v1.1
 ```
 
-The `v1.0` tag moves with patch releases. An exact tag such as `v1.0.0` or
+The `v1.1` tag moves with patch releases in that stream (`latest` moves
+across streams). An exact tag such as `v1.1.0` or
 a digest does not, so a host that tracks one sees no updates.
 
 For a host that already follows the right image:

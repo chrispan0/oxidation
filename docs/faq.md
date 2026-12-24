@@ -36,48 +36,44 @@ and require `--apply`.
 
 ## Is it ready for production?
 
-No. The container image builds and is linted in CI, and on 2026-12-22 it
-installed unattended from a rootless proof ISO and booted in QEMU with
-key-only SSH, systemd `running`, and SELinux Enforcing. A qcow2 produced
-by the same route also booted standalone. The same day a CI-built
-bootc-image-builder ISO passed an unattended install-and-boot check in QEMU
-([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)).
-The bootc-image-builder qcow2 passed its CI boot check on 2026-12-23 UTC
-([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)).
-All of these are test artifacts. An unsigned local KVM lab proved
-upgrade and rollback on older commits; the signed release path is
-unproven. See
-[release gates](release-gates.md#local-upgrade-and-rollback-proof). The Oxidation tools are small and mostly
-read-only, and the installer is dry-run only. There is no release and no
-update channel yet; a publish workflow (GHCR + Docker Hub mirror, cosign,
-SBOM) exists, but no
-signed release is claimed. See
-[v1.0.0 draft release notes](release-notes-v1.0.0.md).
+No. The 1.1 Azure beta is published (installer ISO, keyless qcow2, and
+a cosign-signed container image), installs are proven in QEMU, and the
+security scans run in public CI. But bare-metal testing is thin,
+Secure Boot is proven in QEMU only, the signed upgrade/rollback path
+is unproven end to end, and there has been no independent security
+audit. Use a VM or a machine you can reinstall. Open gates:
+[release gates](release-gates.md); scan results:
+[security scans](security-scans.md).
 
 ## Where can I download it?
 
-Nowhere yet. The first public release will be `v1.0.0`, as a container image
-at `ghcr.io/chrispan0/oxidation` with a mirror at `docker.io/cpan0/oxidation`.
-The publish workflow pushes only that image, not an ISO or qcow2. Until this
-page says otherwise, treat any download that claims to be Oxidation as not
-ours. The [operator guide](operator-guide.md#install-from-the-release-image-not-available-yet)
-shows how to verify and install the image once it exists.
+From the [v1.1.0 release](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0):
+the installer ISO and the keyless qcow2, each with a `.sha256`
+sidecar to check before booting, plus the container image
+`ghcr.io/chrispan0/oxidation:v1.1.0` (mirror
+`docker.io/cpan0/oxidation:v1.1.0`). Verify the image signature and
+SBOM as in [supply chain](supply-chain.md#verifying-a-published-image).
+Anything claiming to be Oxidation from somewhere else is not ours.
+Install paths (VM, cloud, bare metal) are in the
+[operator guide](operator-guide.md#install).
 
 ## Does it support Secure Boot?
 
-Not with an Oxidation key. A production signing certificate is
-[published](../brand/secure-boot/oxidation-sb.crt), but nothing is signed
-with it yet, so there is no reason to enroll it. The image uses the upstream
-AlmaLinux boot chain. No Oxidation install has a recorded test with Secure
-Boot on. See [secure-boot.md](secure-boot.md).
+Partly, and only proven in QEMU. A test UKI signed with the production
+key booted under QEMU/OVMF via shim with the certificate in MokList,
+and unsigned/no-MOK cases were rejected. Physical hardware, interactive
+MokManager enrollment, and a signed shipped artifact remain untested,
+so do not rely on it on real hardware yet. Evidence:
+[secure boot](secure-boot.md).
 
-## How fast does it boot?
+## How fast does it boot? Is it faster or smaller than Debian?
 
-Unmeasured. A target of under 5 seconds to SSH on a reference VPS exists in
-the architecture notes as something to measure, not a claim. No boot-time
-number should be quoted until a QEMU/VPS boot test measures one. The
-2026-12-22 proof runs recorded install durations (115s and 135s), not
-boot times.
+Measured 2026-12-24 in the same VM against Debian 13, Fedora 45,
+Ubuntu 26.04 and AlmaLinux 10: no. Debian is smaller and lighter,
+Fedora boots fastest, and Oxidation finishes booting slowest (kdump
+is most of that gap; SSH answers much earlier). The full table,
+method, caveats and raw data are in [benchmarks](benchmarks.md). No
+faster-or-smaller claim is made until numbers back one.
 
 ## Which architectures?
 
@@ -95,7 +91,7 @@ base when checked. Fedora bootc is dev/reference only.
 
 ## Can I script against the tools?
 
-Yes, within pre-alpha limits. `oxctl status|doctor|metrics|disk|net|user
+Yes, within beta limits. `oxctl status|doctor|metrics|disk|net|user
 --json`, `oxpkg list|info|history --json`, `oxidation-update check-config
 --json`, `oxidation-telemetry status --json`, `oxidation-firstboot --status
 --json`, and `oxidation-log --stats --output json` emit machine-readable
