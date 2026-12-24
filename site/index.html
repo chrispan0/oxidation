@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Oxidation 1.0 Azure — a simple server Linux</title>
-<meta name="description" content="Oxidation 1.0 Azure is a simple server Linux. Install it from a USB stick, a VM, or a cloud image. Updates are atomic, and you can roll back if one breaks.">
+<title>Oxidation 1.1 Azure — a simple server Linux</title>
+<meta name="description" content="Oxidation 1.1 Azure is a simple server Linux. Install it from a USB stick, a VM, or a cloud image. Updates are atomic, and you can roll back if one breaks.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <style>
 :root{--ink:#0E1514;--bone:#F4E9DC;--rust:#C75124;--verd:#2E8B7A}
@@ -176,7 +176,7 @@ footer a{text-decoration:none}
 <div class="plate">
   <svg class="ring" viewBox="0 0 512 512" aria-hidden="true"><polygon fill="#C75124" points="309.7,137.0 256.0,168.0 202.3,137.0 202.3,75.0 256.0,44.0 309.7,75.0"/><polygon fill="#2E8B7A" points="415.8,180.9 362.1,211.9 308.4,180.9 308.4,118.9 362.1,87.9 415.8,118.9"/><polygon fill="#C75124" points="459.7,287.0 406.0,318.0 352.3,287.0 352.3,225.0 406.0,194.0 459.7,225.0"/><polygon fill="#C75124" points="415.8,393.1 362.1,424.1 308.4,393.1 308.4,331.1 362.1,300.1 415.8,331.1"/><polygon fill="#C75124" points="309.7,437.0 256.0,468.0 202.3,437.0 202.3,375.0 256.0,344.0 309.7,375.0"/><polygon fill="#C75124" points="203.6,393.1 149.9,424.1 96.2,393.1 96.2,331.1 149.9,300.1 203.6,331.1"/><polygon fill="#C75124" points="159.7,287.0 106.0,318.0 52.3,287.0 52.3,225.0 106.0,194.0 159.7,225.0"/><polygon fill="#C75124" points="203.6,180.9 149.9,211.9 96.2,180.9 96.2,118.9 149.9,87.9 203.6,118.9"/></svg>
   <p class="lbl" style="color:var(--rust)">Server Linux · x86_64 · beta</p>
-  <h1>Oxidation<span class="thin">1.0 <span class="az">Azure</span></span></h1>
+  <h1>Oxidation<span class="thin">1.1 <span class="az">Azure</span></span></h1>
   <div class="sub">
     <div>
       <p class="lede">I wanted a server I could install anywhere and then forget about. Put Oxidation on a Ventoy stick and install it on an old desktop, a rack server, or a VM. It is a beta, so test it somewhere you can reinstall. Updates download in the background. You pick when to reboot. If an update breaks something, you roll back.</p>
@@ -206,7 +206,7 @@ footer a{text-decoration:none}
     <div class="row"><span class="k">USB stick</span><h3>Install from Ventoy</h3><p>Copy the ISO to a Ventoy stick, boot it, and install. You do not need a network connection. Everything is on the ISO.</p></div>
     <div class="row"><span class="k">Old hardware</span><h3>Bare metal</h3><p>Mini PCs, old desktops, and rack servers. After install it runs headless. You manage it over SSH or the web UI.</p></div>
     <div class="row"><span class="k">VM</span><h3>Virtual machines</h3><p>Works with UEFI and virtio. Try it in virt-manager first. That is the safest way to test a beta.</p></div>
-    <div class="row"><span class="k">Cloud</span><h3>Cloud VPS</h3><p>Not yet for 1.0. There is no public cloud disk image right now. A keyless qcow2 is planned for 1.1, after the cloud-init and sudo fixes are proven. Signed container images are on GHCR and Docker Hub.</p></div>
+    <div class="row"><span class="k">Cloud</span><h3>Cloud VPS</h3><p>Download the keyless qcow2 from the v1.1.0 release and import it. It embeds no SSH key: cloud-init injects yours from provider metadata, Oracle included. Signed container images are on GHCR and Docker Hub.</p></div>
   </div>
 </section>
 
@@ -223,7 +223,7 @@ footer a{text-decoration:none}
   <div class="term"><span class="c"># most days, this is all you do</span>
 <span class="p">$</span> ssh oxidation@server
 <span class="p">$</span> oxctl status
-oxidation 1.0 azure · selinux enforcing
+oxidation 1.1 azure · selinux enforcing
 update ready — reboot when <span class="r">you</span> choose
 <span class="p">$</span> sudo bootc status   <span class="c"># check the deployment</span>
 <span class="p">$</span> oxctl rollback          <span class="c"># go back if an update breaks</span></div>
@@ -235,7 +235,7 @@ update ready — reboot when <span class="r">you</span> choose
   <p class="intro">Three simple pictures. Install, update, and telemetry. No magic.</p>
 
   <div class="diagram">
-    <h3>Install</h3><p>One ISO works for a USB stick and a VM. The cloud disk image is separate and comes later.</p>
+    <h3>Install</h3><p>One ISO works for a USB stick and a VM. The cloud disk image is a separate keyless qcow2.</p>
     <svg viewBox="0 0 900 190" role="img" aria-label="Install diagram: ISO to installer to server">
       <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#0E1514"/></marker></defs>
       <rect class="box" x="10" y="55" width="170" height="80"/><text x="30" y="90">ISO</text><text class="small" x="30" y="112">Ventoy / VM</text>
@@ -327,18 +327,21 @@ update ready — reboot when <span class="r">you</span> choose
 
 <section id="download">
   <div class="sec-head"><span class="n">§6</span><h2>Download</h2></div>
-  <p class="intro">Azure is public now. Download the ISO or pull the container image. Please test it in a VM first. It is a beta. There is no public qcow2 for 1.0; a keyless one is planned for 1.1.</p>
+  <p class="intro">Azure 1.1 is public now. Download the ISO, import the keyless qcow2, or pull the container image. Please test it in a VM first. It is a beta.</p>
   <div class="ticket">
     <div>
       <p class="lbl" style="color:var(--rust)">Beta ISO · x86_64</p>
-      <p class="file">oxidation-1.0.0-x86_64.iso</p>
-      <p class="sha">2.0 GiB · SHA-256 06ac318afc3419c21a8f142a81ef43f3fb87d5534fcd2652cb82bf15798550dc · Ventoy-ready · BIOS + UEFI install</p>
-      <a class="biglink" href="https://github.com/chrispan0/oxidation/releases/download/v1.0.0/oxidation-1.0.0-x86_64.iso">Download the ISO ↓</a> <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.0.0">Release notes ↗</a>
+      <p class="file">oxidation-1.1.0-x86_64.iso</p>
+      <p class="sha">1.9 GiB · SHA-256 a076fbffd4d367cd9f172c7af0f4d675dae8feb80a959535e01506e19769085a · Ventoy-ready · BIOS + UEFI install</p>
+      <a class="biglink" href="https://github.com/chrispan0/oxidation/releases/download/v1.1.0/oxidation-1.1.0-x86_64.iso">Download the ISO ↓</a> <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.1.0">Release notes ↗</a>
+      <p class="file" style="margin-top:18px">oxidation-1.1.0-azure-x86_64.qcow2</p>
+      <p class="sha">Keyless cloud image · SHA-256 1c4b44e11454e8582bf45619143d1802dfd977c9540e25c3121729716eebcbe4 · cloud-init injects your SSH key</p>
+      <a class="biglink" href="https://github.com/chrispan0/oxidation/releases/download/v1.1.0/oxidation-1.1.0-azure-x86_64.qcow2">Download the qcow2 ↓</a>
     </div>
     <div class="side">
       <p class="lbl">Or pull the image</p>
       <p class="mono" style="font-size:13.5px;word-break:break-all">ghcr.io/chrispan0/oxidation:latest<br>docker.io/cpan0/oxidation:latest</p>
-      <p style="margin:0">Tags: <span class="mono">latest</span>, <span class="mono">v1.0.0</span>, <span class="mono">main</span>, and one per commit. All signed.</p>
+      <p style="margin:0">Tags: <span class="mono">latest</span>, <span class="mono">v1.1.0</span>, <span class="mono">main</span>, and one per commit. All signed.</p>
       <p class="lbl" style="margin-top:20px">Requirements</p>
       <p style="margin:0">x86_64. UEFI is best. For a VM, use 8 GiB RAM, 4 CPUs, and a 40 GiB disk, like the release notes say. ARM64 comes later.</p>
     </div>
@@ -361,7 +364,7 @@ update ready — reboot when <span class="r">you</span> choose
   <p class="intro">Each release gets the next colour in alphabetical order. Azure is first. I will call the beta a success when ten people run it on ten different systems without errors.</p>
   <div class="swatches">
     <div class="sw"><span class="yr">A</span><span>Amber</span></div>
-    <div class="sw now"><span class="yr">A</span><span>Azure — 1.0, now</span></div>
+    <div class="sw now"><span class="yr">A</span><span>Azure — 1.1, now</span></div>
     <div class="sw"><span class="yr">B</span><span>Bronze</span></div>
     <div class="sw"><span class="yr">C</span><span>Cobalt</span></div>
     <div class="sw"><span class="yr">C</span><span>Crimson</span></div>
@@ -380,13 +383,13 @@ update ready — reboot when <span class="r">you</span> choose
   <details><summary>Is this a desktop Linux?</summary><p>No. It is for servers only: VMs, bare metal, and cloud VPS. The installer is the only graphical part.</p></details>
   <details><summary>What package manager does it use?</summary><p>DNF and RPM for packages. bootc handles system updates and rollback. There is no second package manager.</p></details>
   <details><summary>Is the kernel written in Rust?</summary><p>No. The kernel, glibc, systemd, and OpenSSH are upstream C. The parts I wrote for Oxidation are Rust with zero unsafe code.</p></details>
-  <details><summary>When can I download the ISO?</summary><p>Now. The ISO and container image are in the <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.0.0">v1.0.0 release</a>.</p></details>
+  <details><summary>When can I download the ISO?</summary><p>Now. The ISO and container image are in the <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.1.0">v1.1.0 release</a>.</p></details>
   <details><summary>Does it phone home?</summary><p>Only if you say yes during install. The default is no, and you can turn it off later. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Telemetry policy ↗</a></p></details>
   <details><summary>What about Secure Boot?</summary><p>The signing key exists and the public certificate is in the repo. Signed boot works in QEMU, and unsigned images are rejected. Testing on real hardware is still on my list. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">Evidence ↗</a></p></details>
 </section>
 
 <footer class="colophon">
-  <span>Oxidation OS · 1.0 Azure (beta) · Apache-2.0</span>
+  <span>Oxidation OS · 1.1 Azure (beta) · Apache-2.0</span>
   <span><a href="https://github.com/chrispan0/oxidation">GitHub</a> · <a href="https://github.com/chrispan0/oxidation/tree/main/docs">Docs</a> · <a href="https://github.com/chrispan0/oxidation/issues">Issues</a> · <a href="https://github.com/chrispan0/oxidation/blob/main/SECURITY.md">Security</a></span>
   <span>Made by Chris Panetta · No gradients were used</span>
 </footer>

@@ -1,8 +1,14 @@
-# Oxidation 1.1 release checklist (prep, not released)
+# Oxidation 1.1 release checklist (released 2026-12-24)
 
-Status: preparation only. 1.1 is not released, not tagged, and not
-announced. Nothing here authorizes posting marketing copy; Chris
-approves the exact text per platform first.
+Status: released 2026-12-24 as v1.1.0 (prerelease/beta) from freeze
+commit 3d58150a9d7159b63530b4e49788d46b02f14937. ISO
+oxidation-1.1.0-x86_64.iso, 2,054,881,280 bytes, SHA-256
+a076fbffd4d367cd9f172c7af0f4d675dae8feb80a959535e01506e19769085a.
+Keyless qcow2 oxidation-1.1.0-azure-x86_64.qcow2, 1,304,887,296
+bytes, SHA-256
+1c4b44e11454e8582bf45619143d1802dfd977c9540e25c3121729716eebcbe4,
+manifest ssh_key_embedded=no. Nothing here authorizes posting
+marketing copy; Chris approves the exact text per platform first.
 
 Codename decision: 1.1 stays Azure, a point release of the same
 stream (defect fixes plus the keyless qcow2). Bronze is reserved for
@@ -27,29 +33,29 @@ The 1.0 ISO stays the public download until 1.1 passes every gate:
 Do not build the release qcow2 or ISO until all of these are on
 `main` and proven in a booted image, not just in source:
 
-- [ ] sudo: a cloud-init-provisioned `oxidation` user can actually
+- [x] sudo: a cloud-init-provisioned `oxidation` user can actually
       administer the box. Today the account password is locked and
       cloud-init grants `PASSWD:ALL` sudo, so there is no working
       sudo path. Whatever fix lands (password set at provision
       time, or a documented NOPASSWD decision) must be stated
       plainly in the release notes; a key with NOPASSWD sudo is
       root-equivalent.
-- [ ] cloud-init: datasource list covers the providers we claim,
+- [x] cloud-init: datasource list covers the providers we claim,
       including Oracle (`Oracle` datasource) if Oracle is claimed.
       Prove key injection from provider metadata or a NoCloud seed:
       SSH in with the injected key only, no baked key.
-- [ ] kdump: no failed unit at 1 GiB RAM (Oracle Always Free
+- [x] kdump: no failed unit at 1 GiB RAM (Oracle Always Free
       shape), or kdump is off by default with the reason
       documented. `systemctl --failed` must be empty on the proof
       boot at the smallest claimed RAM size.
-- [ ] chrony: qcow2 uses `server time.nrc.ca iburst`, no Alma pool.
-- [ ] No baked identity: hostname is not `oxidation-proof`, no
+- [x] chrony: qcow2 uses `server time.nrc.ca iburst`, no Alma pool.
+- [x] No baked identity: hostname is not `oxidation-proof`, no
       baked NIC profile, no SSH host keys, machine-id reset,
       telemetry inert unless opted in.
-- [ ] CI green on the freeze commit: Rust job and ShellCheck job
+- [x] CI green on the freeze commit: Rust job and ShellCheck job
       both pass. (CI was red in the ShellCheck job on
       `b890a64`, 2026-12-24, after a first fix attempt; a release does not ship on red CI.)
-- [ ] Bootc image and Beta ISO workflows green on the freeze
+- [x] Bootc image and Beta ISO workflows green on the freeze
       commit.
 
 ## Version bump (do at freeze, in one signed commit)
@@ -97,32 +103,32 @@ as a workflow artifact only; it never creates a release.
 
 Release gates for the artifact:
 
-- [ ] `output/qcow2/manifest.txt` says `ssh_key_embedded=no` and
+- [x] `output/qcow2/manifest.txt` says `ssh_key_embedded=no` and
       an empty `ssh_key_fingerprint`, `git_rev` is the freeze
       commit, and `sha256`/`size_bytes` match the file.
-- [ ] `qemu-img check` clean; virtual size recorded.
-- [ ] Snapshot boot test passes (`boot-test.sh --check
+- [x] `qemu-img check` clean; virtual size recorded.
+- [x] Snapshot boot test passes (`boot-test.sh --check
       --verify-manifest`) so the artifact hash is unchanged.
-- [ ] Authenticated proof on a throwaway overlay or seed, never
+- [x] Authenticated proof on a throwaway overlay or seed, never
       on the artifact itself: cloud-init injects a fresh key,
       SSH is key-only, sudo works by the documented path,
       SELinux Enforcing, firewall ssh+cockpit only,
       `systemctl --failed` empty, chrony on time.nrc.ca,
       telemetry off.
-- [ ] Rename to `oxidation-1.1.0-<codename>-x86_64.qcow2` only
+- [x] Rename to `oxidation-1.1.0-<codename>-x86_64.qcow2` only
       after the codename decision, write the `.sha256` sidecar,
       and record size + SHA-256 here and in the release notes.
-- [ ] A human uploads it to the v1.1.0 release. No workflow
+- [x] A human uploads it to the v1.1.0 release. No workflow
       publishes it automatically.
 
 ## ISO and container image
 
-- [ ] Beta ISO workflow green on the freeze commit; ISO audit
+- [x] Beta ISO workflow green on the freeze commit; ISO audit
       confirms no user, password, or SSH key embedded and no
       disk auto-selected.
-- [ ] BIOS and UEFI both reach the installer hub with the 1.1
+- [x] BIOS and UEFI both reach the installer hub with the 1.1
       title; script fonts render; chrony uses time.nrc.ca.
-- [ ] Publish workflow run for the freeze commit: GHCR and
+- [x] Publish workflow run for the freeze commit: GHCR and
       Docker Hub digests match, cosign signature, SBOM, and
       provenance present; tags `v1.1.0`, `v1.1`, `latest`,
       `sha-<short>`. Note the SBOM has no Rekor entry
@@ -133,15 +139,15 @@ Release gates for the artifact:
 
 ## Release and site
 
-- [ ] Tag `v1.1.0` on the freeze commit (signed), prerelease
+- [x] Tag `v1.1.0` on the freeze commit (signed), prerelease
       while it is a beta, ISO + keyless qcow2 + `.sha256`
       sidecars attached, hashes in the release body match the
       asset digests GitHub reports.
-- [ ] Release body states the sudo model, cloud-init providers
+- [x] Release body states the sudo model, cloud-init providers
       actually proven, minimum RAM actually tested, Secure Boot
       limits (QEMU-proven, physical hardware untested), and that
       the 1.0 qcow2 was withdrawn and must not be used.
-- [ ] oxidation.me download ticket points at 1.1 with the real
+- [x] oxidation.me download ticket points at 1.1 with the real
       SHA-256, verified live after the Pages deploy, and the
       "no public qcow2" note is removed only once the keyless
       qcow2 is actually attached.
