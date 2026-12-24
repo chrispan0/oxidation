@@ -15,3 +15,4 @@
 /usr/libexec/oxidation-ssh-beta	--	gen_context(system_u:object_r:oxidation_ssh_exec_t,s0)
 /usr/libexec/oxidation-ssh-beta-enable	--	gen_context(system_u:object_r:bin_t,s0)
 /etc/oxidation/ssh-beta(/.*)?		gen_context(system_u:object_r:oxidation_ssh_conf_t,s0)
+/usr/bin/oxidation-ssh-beta-enable	--	gen_context(system_u:object_r:bin_t,s0)
