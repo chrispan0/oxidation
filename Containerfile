@@ -1,6 +1,6 @@
 # Oxidation OS - bootable container (bootc) image definition
 # Base pinned by digest; bump deliberately, see docs/base-image.md
-ARG BASE_IMAGE=quay.io/almalinuxorg/almalinux-bootc:10@sha256:b4d7a7f3d3d7a5f655f6b7b0e699f0cf5a707985c95c74f970ecc3f4c3a7ca3e
+ARG BASE_IMAGE=quay.io/almalinuxorg/almalinux-bootc:10@sha256:1006130a05d9cee08e07d25bebeacdd708d1f94281f09f7a1211436fe520cfcf
 
 # --- Rust builder: compile Oxidation userspace against EL10 glibc ---
 FROM ${BASE_IMAGE} AS builder
