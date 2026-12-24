@@ -367,6 +367,12 @@ pub struct State {
     pub install_id: String,
     /// Local only; never sent. Day granularity is enough for rotation.
     pub created_day: u64,
+    /// Rotated-away ids with their rotation day, kept locally (never
+    /// sent as telemetry) only so opt-out/delete can erase records
+    /// filed under earlier ids too, not just the current one. Entries
+    /// are pruned once the server retention window has passed, after
+    /// which those records are gone anyway.
+    pub previous_ids: Vec<(String, u64)>,
 }
 
 impl State {
@@ -378,20 +384,41 @@ impl State {
         };
         let mut id = None;
         let mut day = None;
+        let mut previous_ids: Vec<(String, u64)> = Vec::new();
         for line in text.lines() {
             if let Some((k, v)) = line.trim().split_once('=') {
                 match k.trim() {
                     "install_id" => id = Some(v.trim().to_owned()),
                     "created_day" => day = v.trim().parse::<u64>().ok(),
+                    // Older state files have no previous_ids line; that
+                    // simply means no rotated ids are known locally.
+                    "previous_ids" => {
+                        for entry in v.trim().split(',').filter(|e| !e.is_empty()) {
+                            let Some((pid, pday)) = entry.split_once(':') else {
+                                return invalid("corrupt telemetry state");
+                            };
+                            let Ok(pday) = pday.parse::<u64>() else {
+                                return invalid("corrupt telemetry state");
+                            };
+                            if !valid_install_id(pid) || previous_ids.len() >= 16 {
+                                return invalid("corrupt telemetry state");
+                            }
+                            if !previous_ids.iter().any(|(existing, _)| existing == pid) {
+                                previous_ids.push((pid.to_owned(), pday));
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
         match (id, day) {
             (Some(install_id), Some(created_day)) if valid_install_id(&install_id) => {
+                previous_ids.retain(|(pid, _)| pid != &install_id);
                 Ok(Some(Self {
                     install_id,
                     created_day,
+                    previous_ids,
                 }))
             }
             _ => invalid("corrupt telemetry state"),
@@ -399,14 +426,36 @@ impl State {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        let previous: Vec<String> = self
+            .previous_ids
+            .iter()
+            .map(|(id, day)| format!("{id}:{day}"))
+            .collect();
         write_private(
             path,
             format!(
-                "install_id={}\ncreated_day={}\n",
-                self.install_id, self.created_day
+                "install_id={}\ncreated_day={}\nprevious_ids={}\n",
+                self.install_id,
+                self.created_day,
+                previous.join(",")
             )
             .as_bytes(),
         )
+    }
+
+    /// Current id first, then rotated-away ids still inside the server
+    /// retention window. This is the deletion set for opt-out/delete.
+    pub fn all_ids(&self, today: u64) -> Vec<String> {
+        let mut ids = vec![self.install_id.clone()];
+        for (id, rotated_day) in &self.previous_ids {
+            if *rotated_day <= today
+                && today - rotated_day < DEFAULT_RETENTION_DAYS
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
     }
 
     pub fn rotation_due(&self, today: u64, rotation_days: u64) -> bool {
@@ -454,14 +503,60 @@ pub fn ensure_state(cfg: &Config, path: &Path, day: u64) -> Result<Option<State>
     if !cfg.enabled || cfg.policy_locked_off {
         return Ok(None);
     }
-    if let Some(state) = State::load(path)? {
-        if !state.rotation_due(day, cfg.rotation_days) {
+    let previous = match State::load(path)? {
+        Some(state) if !state.rotation_due(day, cfg.rotation_days) => {
             return Ok(Some(state));
         }
-    }
-    let state = State {
+        Some(state) => state,
+        None => {
+            let state = State {
+                install_id: new_install_id()?,
+                created_day: day,
+                previous_ids: Vec::new(),
+            };
+            state.save(path)?;
+            return Ok(Some(state));
+        }
+    };
+    let state = rotated_state(previous, day)?;
+    state.save(path)?;
+    Ok(Some(state))
+}
+
+/// New current id, with the outgoing id kept in local history so a
+/// later opt-out can still delete its records. History entries older
+/// than the server retention window are pruned: their records have
+/// already expired server-side.
+fn rotated_state(previous: State, day: u64) -> Result<State> {
+    let mut previous_ids: Vec<(String, u64)> = previous
+        .previous_ids
+        .into_iter()
+        .filter(|(_, rotated_day)| {
+            *rotated_day <= day && day - rotated_day < DEFAULT_RETENTION_DAYS
+        })
+        .collect();
+    previous_ids.push((previous.install_id, day));
+    previous_ids.truncate(16);
+    Ok(State {
         install_id: new_install_id()?,
         created_day: day,
+        previous_ids,
+    })
+}
+
+/// Explicit rotation (`rotate` command): same history preservation as
+/// the scheduled rotation in `ensure_state`, never a bare state clear.
+pub fn rotate_state(cfg: &Config, path: &Path, day: u64) -> Result<Option<State>> {
+    if !cfg.enabled || cfg.policy_locked_off {
+        return Ok(None);
+    }
+    let state = match State::load(path)? {
+        Some(previous) => rotated_state(previous, day)?,
+        None => State {
+            install_id: new_install_id()?,
+            created_day: day,
+            previous_ids: Vec::new(),
+        },
     };
     state.save(path)?;
     Ok(Some(state))
@@ -483,6 +578,8 @@ pub fn clear_state(path: &Path) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDelete {
     pub install_id: String,
+    /// Further ids (rotated-away) whose deletion is also still owed.
+    pub extra_ids: Vec<String>,
     pub endpoint: String,
     pub tls_pins: tls::PinSet,
 }
@@ -494,16 +591,31 @@ pub fn pending_delete_path(state_path: &Path) -> PathBuf {
 }
 
 impl PendingDelete {
+    /// Every id whose deletion is owed, current first, de-duplicated.
+    pub fn all_ids(&self) -> Vec<String> {
+        let mut ids = vec![self.install_id.clone()];
+        for id in &self.extra_ids {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
     pub fn save(&self, state_path: &Path) -> Result<()> {
-        if !valid_install_id(&self.install_id) {
+        if !valid_install_id(&self.install_id)
+            || self.extra_ids.iter().any(|id| !valid_install_id(id))
+            || self.extra_ids.len() > 16
+        {
             return invalid("install_id must be 32 lowercase hex chars");
         }
         validate_endpoint(&self.endpoint)?;
         write_private(
             &pending_delete_path(state_path),
             format!(
-                "install_id={}\nendpoint={}\ntls_pins={}\n",
+                "install_id={}\nextra_ids={}\nendpoint={}\ntls_pins={}\n",
                 self.install_id,
+                self.extra_ids.join(","),
                 self.endpoint,
                 self.tls_pins.to_config_value()
             )
@@ -517,13 +629,15 @@ impl PendingDelete {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::Io(e)),
         };
-        let (mut id, mut endpoint, mut pins) = (None, None, None);
+        let (mut id, mut endpoint, mut pins, mut extra) = (None, None, None, None);
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let Some((k, v)) = line.trim().split_once('=') else {
                 return invalid("corrupt pending-delete record");
             };
             let slot = match k.trim() {
                 "install_id" => &mut id,
+                // Absent in records written before multi-id deletion.
+                "extra_ids" => &mut extra,
                 "endpoint" => &mut endpoint,
                 "tls_pins" => &mut pins,
                 _ => return invalid("corrupt pending-delete record"),
@@ -533,11 +647,23 @@ impl PendingDelete {
             }
             *slot = Some(v.trim().to_owned());
         }
+        let extra_ids: Vec<String> = extra
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .filter(|e| !e.is_empty())
+            .map(str::to_owned)
+            .collect();
         match (id, endpoint) {
-            (Some(install_id), Some(endpoint)) if valid_install_id(&install_id) => {
+            (Some(install_id), Some(endpoint))
+                if valid_install_id(&install_id)
+                    && extra_ids.len() <= 16
+                    && extra_ids.iter().all(|id| valid_install_id(id)) =>
+            {
                 validate_endpoint(&endpoint)?;
                 Ok(Some(Self {
                     install_id,
+                    extra_ids,
                     endpoint,
                     tls_pins: tls::PinSet::parse_config_value(pins.as_deref().unwrap_or(""))?,
                 }))
@@ -1214,16 +1340,39 @@ impl Store {
                 && today - t.deleted_day < self.retention_days
         })
     }
+    /// True when this exact payload is already stored for the day: a
+    /// retransmission (timer retry, manual resend) is idempotent and
+    /// must neither create a second record nor burn rate-limit budget.
+    pub fn has_exact(&self, payload: &Payload, receipt_day: u64) -> bool {
+        self.records
+            .iter()
+            .any(|r| r.receipt_day == receipt_day && &r.payload == payload)
+    }
+    /// One record per install id per receipt day: a changed payload
+    /// from the same id on the same day replaces that day's record
+    /// (latest boot/update outcome wins) instead of stacking duplicates
+    /// that overcount installs in aggregates.
+    fn upsert(&mut self, payload: Payload, receipt_day: u64) {
+        if let Some(existing) = self
+            .records
+            .iter_mut()
+            .find(|r| r.receipt_day == receipt_day && r.payload.install_id == payload.install_id)
+        {
+            existing.payload = payload;
+        } else {
+            self.records.push(Record {
+                receipt_day,
+                payload,
+            });
+        }
+    }
     /// Returns false when the payload's id was deleted within the
     /// retention window: the record is dropped, never recreated.
     pub fn ingest(&mut self, payload: Payload, receipt_day: u64) -> bool {
         if self.is_tombstoned(&payload.install_id, receipt_day) {
             return false;
         }
-        self.records.push(Record {
-            receipt_day,
-            payload,
-        });
+        self.upsert(payload, receipt_day);
         self.purge(receipt_day);
         true
     }
@@ -1283,10 +1432,14 @@ impl Store {
                 if !valid_install_id(hash) {
                     return invalid("corrupt store tombstone hash");
                 }
-                store.tombstones.push(Tombstone {
-                    deleted_day,
-                    id_hash: hash.to_owned(),
-                });
+                if let Some(existing) = store.tombstones.iter_mut().find(|t| t.id_hash == hash) {
+                    existing.deleted_day = existing.deleted_day.max(deleted_day);
+                } else {
+                    store.tombstones.push(Tombstone {
+                        deleted_day,
+                        id_hash: hash.to_owned(),
+                    });
+                }
                 continue;
             }
             let (day, json) = line
@@ -1295,10 +1448,9 @@ impl Store {
             let receipt_day = day
                 .parse::<u64>()
                 .map_err(|_| Error::Invalid("corrupt store day".into()))?;
-            store.records.push(Record {
-                receipt_day,
-                payload: Payload::from_json(json)?,
-            });
+            // Collapse legacy duplicate lines (same id, same day) on
+            // load so a pre-dedup store stops overcounting at restart.
+            store.upsert(Payload::from_json(json)?, receipt_day);
         }
         Ok(store)
     }
@@ -1363,20 +1515,65 @@ pub fn detect_arch() -> &'static str {
     }
 }
 
-pub fn detect_os_version() -> String {
-    if let Ok(text) = fs::read_to_string("/etc/os-release") {
-        // VERSION is the Oxidation version; VERSION_ID is the EL
-        // platform version ("10") bootc-image-builder requires.
-        for key in ["VERSION=", "VERSION_ID="] {
-            for line in text.lines() {
-                if let Some(v) = line.strip_prefix(key) {
-                    let v = v.trim().trim_matches('"');
-                    if valid_os_version(v) {
-                        return v.to_owned();
-                    }
-                }
+fn os_release_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        line.strip_prefix(key)
+            .map(|v| v.trim().trim_matches('"').trim_matches('\''))
+    })
+}
+
+/// Parse (os_version, codename) from os-release text.
+///
+/// Oxidation's VERSION is the release version ("1.0.0", or
+/// "1.0.0 (Azure)" in installer branding); VERSION_ID is the EL
+/// platform version ("10") bootc-image-builder requires and must
+/// never be reported as the Oxidation version. An earlier client
+/// rejected the parenthesised VERSION as malformed and fell back to
+/// VERSION_ID, so installs reported os_version "10". Take the leading
+/// version token of VERSION, and on Oxidation (ID=oxidation) report
+/// "unknown" rather than the platform version when VERSION is absent
+/// or unparseable. Codename comes from VARIANT_ID, else the
+/// parenthesised VERSION suffix, else the current default.
+pub fn parse_os_release(text: &str) -> (String, String) {
+    let version_field = os_release_value(text, "VERSION=");
+    let version = version_field
+        .and_then(|v| v.split_whitespace().next())
+        .filter(|v| valid_os_version(v))
+        .map(str::to_owned)
+        .or_else(|| {
+            if os_release_value(text, "ID=") == Some("oxidation") {
+                None
+            } else {
+                os_release_value(text, "VERSION_ID=")
+                    .and_then(|v| v.split_whitespace().next())
+                    .filter(|v| valid_os_version(v))
+                    .map(str::to_owned)
             }
-        }
-    }
-    "unknown".to_owned()
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let codename = os_release_value(text, "VARIANT_ID=")
+        .filter(|v| valid_codename(v))
+        .map(str::to_owned)
+        .or_else(|| {
+            version_field.and_then(|v| {
+                let start = v.find('(')?;
+                let end = v[start..].find(')')? + start;
+                let name = v[start + 1..end].trim().to_ascii_lowercase();
+                valid_codename(&name).then_some(name)
+            })
+        })
+        .unwrap_or_else(|| DEFAULT_CODENAME.to_owned());
+    (version, codename)
+}
+
+pub fn detect_os_version() -> String {
+    fs::read_to_string("/etc/os-release")
+        .map(|text| parse_os_release(&text).0)
+        .unwrap_or_else(|_| "unknown".to_owned())
+}
+
+pub fn detect_codename() -> String {
+    fs::read_to_string("/etc/os-release")
+        .map(|text| parse_os_release(&text).1)
+        .unwrap_or_else(|_| DEFAULT_CODENAME.to_owned())
 }

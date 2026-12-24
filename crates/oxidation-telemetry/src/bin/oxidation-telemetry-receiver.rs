@@ -211,6 +211,14 @@ fn handle(stream: &mut std::net::TcpStream, shared: &Shared) {
                     respond(stream, 202, "{\"accepted\":false,\"deleted\":true}");
                     return;
                 }
+                // Idempotent retransmission: the exact payload already
+                // stored for today is accepted again without a second
+                // record and without consuming rate-limit budget, so
+                // retries never turn into 429s or duplicate aggregates.
+                if store.has_exact(&payload, day) {
+                    respond(stream, 202, "{\"accepted\":true,\"duplicate\":true}");
+                    return;
+                }
                 if !lock(&shared.limiter).allow(&payload.install_id, day) {
                     respond(stream, 429, "{\"error\":\"rate limited\"}");
                     return;

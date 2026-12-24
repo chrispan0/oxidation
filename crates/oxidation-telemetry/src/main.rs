@@ -3,10 +3,10 @@ use std::process::ExitCode;
 
 use oxidation_telemetry::tls::{select_transport, PinSet, TlsPolicy, TlsTransport, TransportKind};
 use oxidation_telemetry::{
-    clear_pending_delete, clear_state, delete_payload_json, detect_arch, detect_os_version,
-    ensure_state, send_delete, send_payload, today, Config, HttpTransport, Payload, PendingDelete,
-    SendOutcome, State, Transport, UpdateSuccess, DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH,
-    PREVIEW_INSTALL_ID, SCHEMA,
+    clear_pending_delete, clear_state, delete_payload_json, detect_arch, detect_codename,
+    detect_os_version, ensure_state, rotate_state, send_delete, send_payload, today, Config,
+    HttpTransport, Payload, PendingDelete, SendOutcome, State, Transport, UpdateSuccess,
+    DEFAULT_CONFIG_PATH, DEFAULT_STATE_PATH, PREVIEW_INSTALL_ID, SCHEMA,
 };
 
 const USAGE: &str = "\
@@ -42,7 +42,7 @@ struct Args {
     arch: Option<String>,
     update_success: UpdateSuccess,
     hardware_class: String,
-    codename: String,
+    codename: Option<String>,
     update_channel: String,
     boot_success: UpdateSuccess,
     failure_reason: String,
@@ -73,7 +73,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         arch: None,
         update_success: UpdateSuccess::Unknown,
         hardware_class: "unknown".into(),
-        codename: oxidation_telemetry::DEFAULT_CODENAME.into(),
+        codename: None,
         update_channel: oxidation_telemetry::DEFAULT_UPDATE_CHANNEL.into(),
         boot_success: UpdateSuccess::Unknown,
         failure_reason: "none".into(),
@@ -95,7 +95,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 args.update_success =
                     UpdateSuccess::parse(&value("--update-success")?).map_err(|e| e.to_string())?
             }
-            "--codename" => args.codename = value("--codename")?,
+            "--codename" => args.codename = Some(value("--codename")?),
             "--update-channel" => args.update_channel = value("--update-channel")?,
             "--failure-reason" => args.failure_reason = value("--failure-reason")?,
             "--boot-success" => {
@@ -188,7 +188,7 @@ fn build_payload(args: &Args, install_id: &str) -> Result<Payload, String> {
     )
     .and_then(|p| {
         p.with_v2(
-            &args.codename,
+            args.codename.as_deref().unwrap_or(&detect_codename()),
             &args.update_channel,
             args.boot_success,
             &args.failure_reason,
@@ -211,6 +211,26 @@ impl Transport for ConfiguredTransport<'_> {
             TransportKind::LoopbackHttp => HttpTransport.post(endpoint, path, body),
         }
     }
+}
+
+/// Send one deletion per id (current + rotated-away). Returns the ids
+/// whose deletion failed, so the caller can keep exactly those for
+/// retry; successes are not re-owed.
+fn send_deletions(snapshot: &PendingDelete) -> Vec<String> {
+    let delete_cfg = snapshot.delete_config();
+    snapshot
+        .all_ids()
+        .into_iter()
+        .filter(|id| {
+            send_delete(
+                &delete_cfg,
+                id,
+                false,
+                &ConfiguredTransport(&snapshot.tls_pins),
+            )
+            .is_err()
+        })
+        .collect()
 }
 
 fn run(args: &Args) -> Result<(), String> {
@@ -315,6 +335,9 @@ fn run(args: &Args) -> Result<(), String> {
             let snapshot: Option<PendingDelete> = match (&state, &cfg.endpoint) {
                 (Ok(Some(state)), Some(endpoint)) => Some(PendingDelete {
                     install_id: state.install_id.clone(),
+                    // Rotated-away ids too: their records must be
+                    // erased on opt-out, not only the current id's.
+                    extra_ids: state.all_ids(today()).into_iter().skip(1).collect(),
                     endpoint: endpoint.clone(),
                     tls_pins: cfg.tls_pins.clone(),
                 }),
@@ -347,35 +370,38 @@ fn run(args: &Args) -> Result<(), String> {
             if args.send_delete {
                 match &snapshot {
                     Some(snapshot) => {
-                        let delete_cfg = snapshot.delete_config();
-                        match send_delete(
-                            &delete_cfg,
-                            &snapshot.install_id,
-                            false,
-                            &ConfiguredTransport(&snapshot.tls_pins),
-                        ) {
-                            Ok(SendOutcome::Sent(code)) => {
-                                println!("deletion sent (HTTP {code})");
-                                if let Err(e) = clear_pending_delete(&args.state) {
-                                    delete_err = Some(format!(
-                                        "deletion sent but retry record not cleared: {e}"
-                                    ));
-                                }
+                        let failed = send_deletions(snapshot);
+                        if failed.is_empty() {
+                            println!(
+                                "deletion sent for {} install id(s)",
+                                snapshot.all_ids().len()
+                            );
+                            if let Err(e) = clear_pending_delete(&args.state) {
+                                delete_err = Some(format!(
+                                    "deletion sent but retry record not cleared: {e}"
+                                ));
                             }
-                            Ok(SendOutcome::DryRun) => unreachable!(),
-                            Err(e) => {
-                                // Keep a deletion-only retry record (no
-                                // send permission) so the deletion can
-                                // still be completed later.
-                                delete_err = Some(match snapshot.save(&args.state) {
-                                    Ok(()) => format!(
-                                        "{e}; deletion kept for retry (oxidation-telemetry delete --apply)"
-                                    ),
-                                    Err(save_err) => format!(
-                                        "{e}; retry record could not be saved: {save_err}"
-                                    ),
-                                });
-                            }
+                        } else {
+                            // Keep a deletion-only retry record (no send
+                            // permission) holding exactly the ids whose
+                            // deletion failed, so it can still be
+                            // completed later.
+                            let retry = PendingDelete {
+                                install_id: failed[0].clone(),
+                                extra_ids: failed[1..].to_vec(),
+                                endpoint: snapshot.endpoint.clone(),
+                                tls_pins: snapshot.tls_pins.clone(),
+                            };
+                            delete_err = Some(match retry.save(&args.state) {
+                                Ok(()) => format!(
+                                    "deletion failed for {} install id(s); kept for retry (oxidation-telemetry delete --apply)",
+                                    failed.len()
+                                ),
+                                Err(save_err) => format!(
+                                    "deletion failed for {} install id(s); retry record could not be saved: {save_err}",
+                                    failed.len()
+                                ),
+                            });
                         }
                     }
                     None if delete_err.is_none() => {
@@ -399,8 +425,10 @@ fn run(args: &Args) -> Result<(), String> {
             if !cfg.enabled {
                 return Err("telemetry is disabled; nothing to rotate".into());
             }
-            clear_state(&args.state).map_err(|e| e.to_string())?;
-            let state = ensure_state(&cfg, &args.state, today())
+            // rotate_state keeps the outgoing id in local history so
+            // opt-out can still delete its records; a bare clear would
+            // orphan them server-side until retention expiry.
+            let state = rotate_state(&cfg, &args.state, today())
                 .map_err(|e| e.to_string())?
                 .ok_or("rotation did not create state")?;
             println!("new install_id: {}", state.install_id);
@@ -439,55 +467,82 @@ fn run(args: &Args) -> Result<(), String> {
             }
         }
         "delete" => {
-            // Source of the deletion credential: the live install id, or
-            // a kept retry record from a failed opt-out deletion (which
-            // grants no send permission; consent stays revoked).
+            // Deletion set: the live id, rotated-away ids still inside
+            // retention, and any ids a kept retry record still owes.
+            // The retry record grants no send permission; consent stays
+            // whatever the config says.
             let state = State::load(&args.state).map_err(|e| e.to_string())?;
             let pending = PendingDelete::load(&args.state).map_err(|e| e.to_string())?;
-            let (install_id, delete_cfg) = match (&state, &cfg.endpoint, &pending) {
-                (Some(state), Some(_), _) => (state.install_id.clone(), cfg.clone()),
-                (_, _, Some(pending)) => (pending.install_id.clone(), pending.delete_config()),
-                (Some(_), None, None) => return Err("no endpoint configured for delete".into()),
-                _ => return Err("no install id; nothing to delete".into()),
+            let mut ids: Vec<String> = Vec::new();
+            if let Some(state) = &state {
+                ids.extend(state.all_ids(today()));
+            }
+            if let Some(pending) = &pending {
+                for id in pending.all_ids() {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            if ids.is_empty() {
+                return Err("no install id; nothing to delete".into());
+            }
+            let snapshot = if cfg.endpoint.is_some() {
+                PendingDelete {
+                    install_id: ids[0].clone(),
+                    extra_ids: ids[1..].to_vec(),
+                    endpoint: cfg.endpoint.clone().unwrap_or_default(),
+                    tls_pins: cfg.tls_pins.clone(),
+                }
+            } else if let Some(pending) = &pending {
+                PendingDelete {
+                    install_id: ids[0].clone(),
+                    extra_ids: ids[1..].to_vec(),
+                    endpoint: pending.endpoint.clone(),
+                    tls_pins: pending.tls_pins.clone(),
+                }
+            } else {
+                return Err("no endpoint configured for delete".into());
             };
             if !args.apply {
-                println!(
-                    "dry-run, would send: {}",
-                    delete_payload_json(&install_id).map_err(|e| e.to_string())?
-                );
+                for id in &ids {
+                    println!(
+                        "dry-run, would send: {}",
+                        delete_payload_json(id).map_err(|e| e.to_string())?
+                    );
+                }
                 println!("dry-run: nothing was sent. Use --apply to send deletion.");
                 return Ok(());
             }
-            let snapshot = PendingDelete {
-                install_id: install_id.clone(),
-                endpoint: delete_cfg.endpoint.clone().unwrap_or_default(),
-                tls_pins: delete_cfg.tls_pins.clone(),
-            };
-            match send_delete(
-                &delete_cfg,
-                &install_id,
-                false,
-                &ConfiguredTransport(&delete_cfg.tls_pins),
-            ) {
-                Ok(SendOutcome::Sent(code)) => println!("deletion sent (HTTP {code})"),
-                Ok(SendOutcome::DryRun) => unreachable!(),
-                Err(e) => {
-                    // Preserve the retry record; do not rotate/clear the
-                    // id, which is the deletion credential.
-                    return Err(match snapshot.save(&args.state) {
-                        Ok(()) => format!(
-                            "deletion request failed: {e}; kept for retry (oxidation-telemetry delete --apply)"
-                        ),
-                        Err(save_err) => format!(
-                            "deletion request failed: {e}; retry record could not be saved: {save_err}"
-                        ),
-                    });
-                }
+            let failed = send_deletions(&snapshot);
+            if !failed.is_empty() {
+                // Preserve the retry record with exactly the failed
+                // ids; do not rotate/clear, the ids are the deletion
+                // credential.
+                let retry = PendingDelete {
+                    install_id: failed[0].clone(),
+                    extra_ids: failed[1..].to_vec(),
+                    endpoint: snapshot.endpoint.clone(),
+                    tls_pins: snapshot.tls_pins.clone(),
+                };
+                return Err(match retry.save(&args.state) {
+                    Ok(()) => format!(
+                        "deletion request failed for {} install id(s); kept for retry (oxidation-telemetry delete --apply)",
+                        failed.len()
+                    ),
+                    Err(save_err) => format!(
+                        "deletion request failed for {} install id(s); retry record could not be saved: {save_err}",
+                        failed.len()
+                    ),
+                });
             }
+            println!("deletion sent for {} install id(s)", ids.len());
             clear_pending_delete(&args.state).map_err(|e| e.to_string())?;
-            // Rotate so future payloads cannot be linked to deleted records.
-            // Only when the deleted id was the live one.
-            if state.as_ref().is_some_and(|s| s.install_id == install_id) {
+            // Rotate so future payloads cannot be linked to deleted
+            // records. Only when a live id was among those deleted;
+            // history is cleared with the state because every known
+            // id has now been erased server-side.
+            if state.is_some() {
                 clear_state(&args.state).map_err(|e| e.to_string())?;
                 if cfg.enabled {
                     let _ = ensure_state(&cfg, &args.state, today()).map_err(|e| e.to_string())?;

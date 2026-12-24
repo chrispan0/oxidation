@@ -38,6 +38,7 @@ fn json_status_reports_configuration_without_secrets() {
     State {
         install_id: install_id.into(),
         created_day: 1,
+        previous_ids: Vec::new(),
     }
     .save(&state_path)
     .unwrap();

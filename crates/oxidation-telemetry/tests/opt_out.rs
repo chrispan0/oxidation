@@ -27,6 +27,7 @@ fn opt_out_completes_when_delete_fails_or_config_is_broken() {
     State {
         install_id: "0123456789abcdef0123456789abcdef".into(),
         created_day: 1,
+        previous_ids: Vec::new(),
     }
     .save(&st_p)
     .unwrap();
@@ -89,6 +90,7 @@ fn opt_out_keeps_failed_deletion_for_retry() {
     State {
         install_id: "0123456789abcdef0123456789abcdef".into(),
         created_day: 1,
+        previous_ids: Vec::new(),
     }
     .save(&st_p)
     .unwrap();

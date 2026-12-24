@@ -16,7 +16,7 @@ impl Transport for CountingTransport {
 fn payload() -> Payload {
     Payload::new(
         "0123456789abcdef0123456789abcdef",
-        "10.0",
+        "1.0.0",
         "x86_64",
         UpdateSuccess::Yes,
         "vm-medium",
@@ -380,6 +380,7 @@ fn private_files_are_0600_and_planted_tmp_symlink_is_not_followed() {
     State {
         install_id: PREVIEW_INSTALL_ID.into(),
         created_day: 1,
+        previous_ids: Vec::new(),
     }
     .save(&path)
     .unwrap();
@@ -461,6 +462,7 @@ fn rotation_bounds_and_clock_edges() {
     let s = State {
         install_id: PREVIEW_INSTALL_ID.into(),
         created_day: 100,
+        previous_ids: Vec::new(),
     };
     assert!(!s.rotation_due(129, 30));
     assert!(s.rotation_due(130, 30));
@@ -676,6 +678,7 @@ fn pending_delete_roundtrip_grants_no_send_permission() {
     assert!(PendingDelete::load(&state_path).unwrap().is_none());
     let pending = PendingDelete {
         install_id: payload().install_id.clone(),
+        extra_ids: Vec::new(),
         endpoint: "http://127.0.0.1:8797/ingest".into(),
         tls_pins: tls::PinSet::default(),
     };
@@ -778,4 +781,119 @@ fn delete_accepts_v1_and_v2() {
     );
     let v1 = format!(r#"{{"schema":1,"action":"delete","install_id":"{id}"}}"#);
     assert_eq!(parse_delete_json(&v1).unwrap(), id);
+}
+
+#[test]
+fn duplicate_sends_are_idempotent_per_id_per_day() {
+    // Audit regression: 4 sends from one id used to file 4 records
+    // (and the 5th hit the rate limit), overcounting installs.
+    let mut store = Store::new(90);
+    for _ in 0..4 {
+        assert!(store.ingest(payload(), 100));
+    }
+    assert_eq!(store.records.len(), 1, "same id + day = one record");
+    assert!(store.has_exact(&payload(), 100));
+    assert!(!store.has_exact(&payload(), 101));
+    // A changed payload same id/day replaces, latest outcome wins.
+    let mut changed = payload();
+    changed.boot_success = BootSuccess::No;
+    changed.failure_reason = "kernel-panic".into();
+    assert!(store.ingest(changed.clone(), 100));
+    assert_eq!(store.records.len(), 1);
+    assert_eq!(store.records[0].payload, changed);
+    // Next day is a new record; another id same day is a new record.
+    assert!(store.ingest(payload(), 101));
+    let mut other = payload();
+    other.install_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
+    assert!(store.ingest(other, 101));
+    assert_eq!(store.records.len(), 3);
+    // Legacy store lines with duplicates collapse on load, last wins.
+    let lines = format!(
+        "100 {0}\n100 {0}\n100 {1}\n",
+        payload().to_json(),
+        changed.to_json()
+    );
+    let loaded = Store::from_lines(&lines, 90).unwrap();
+    assert_eq!(loaded.records.len(), 1);
+    assert_eq!(loaded.records[0].payload, changed);
+}
+
+#[test]
+fn os_release_version_never_reports_el_platform() {
+    // Shipped image: VERSION is the Oxidation version, VERSION_ID=10
+    // is the EL platform version for bootc-image-builder.
+    let shipped = "NAME=\"Oxidation OS\"\nVERSION=\"1.0.0\"\nID=\"oxidation\"\nVERSION_ID=\"10\"\nVARIANT=\"Azure\"\nVARIANT_ID=\"azure\"\n";
+    assert_eq!(
+        parse_os_release(shipped),
+        ("1.0.0".to_owned(), "azure".to_owned())
+    );
+    // Installer branding form that used to fall back to "10".
+    let branding = "VERSION=\"1.0.0 (Azure)\"\nID=oxidation\nVERSION_ID=\"1.0\"\n";
+    assert_eq!(
+        parse_os_release(branding),
+        ("1.0.0".to_owned(), "azure".to_owned())
+    );
+    // Oxidation with no usable VERSION reports unknown, never "10".
+    let bare = "ID=oxidation\nVERSION_ID=\"10\"\n";
+    assert_eq!(parse_os_release(bare).0, "unknown");
+    // Non-Oxidation dev host preview may still use VERSION_ID.
+    let dev = "ID=fedora\nVERSION_ID=43\n";
+    assert_eq!(parse_os_release(dev).0, "43");
+    assert_eq!(parse_os_release("").0, "unknown");
+}
+
+#[test]
+fn rotation_keeps_previous_ids_for_opt_out_deletion() {
+    let cfg = enabled_cfg();
+    let path = temp_path("state-history");
+    let _ = fs::remove_file(&path);
+    let first = ensure_state(&cfg, &path, 100).unwrap().unwrap();
+    let rotated = ensure_state(&cfg, &path, 100 + DEFAULT_ROTATION_DAYS)
+        .unwrap()
+        .unwrap();
+    assert_ne!(rotated.install_id, first.install_id);
+    // Opt-out deletion set covers the rotated-away id too.
+    assert_eq!(
+        rotated.all_ids(100 + DEFAULT_ROTATION_DAYS),
+        vec![rotated.install_id.clone(), first.install_id.clone()]
+    );
+    // History survives a save/load roundtrip (0600 state file).
+    let loaded = State::load(&path).unwrap().unwrap();
+    assert_eq!(loaded, rotated);
+    // Explicit rotate preserves history the same way.
+    let again = rotate_state(&cfg, &path, 100 + DEFAULT_ROTATION_DAYS + 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.all_ids(100 + DEFAULT_ROTATION_DAYS + 1).len(), 3);
+    // Past the 90-day server retention window, old ids drop out of
+    // the deletion set (their records have expired server-side).
+    let later = again.all_ids(100 + DEFAULT_RETENTION_DAYS + DEFAULT_ROTATION_DAYS + 2);
+    assert_eq!(later, vec![again.install_id.clone()]);
+    clear_state(&path).unwrap();
+}
+
+#[test]
+fn pending_delete_carries_multiple_ids_and_old_format_loads() {
+    let state_path = temp_path("state-pending-multi");
+    let _ = fs::remove_file(&state_path);
+    let _ = clear_pending_delete(&state_path);
+    let pending = PendingDelete {
+        install_id: "0123456789abcdef0123456789abcdef".into(),
+        extra_ids: vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()],
+        endpoint: "http://127.0.0.1:8797".into(),
+        tls_pins: tls::PinSet::default(),
+    };
+    pending.save(&state_path).unwrap();
+    let loaded = PendingDelete::load(&state_path).unwrap().unwrap();
+    assert_eq!(loaded, pending);
+    assert_eq!(loaded.all_ids().len(), 2);
+    // Records written before multi-id deletion (no extra_ids line).
+    fs::write(
+        pending_delete_path(&state_path),
+        "install_id=0123456789abcdef0123456789abcdef\nendpoint=http://127.0.0.1:8797\ntls_pins=\n",
+    )
+    .unwrap();
+    let loaded = PendingDelete::load(&state_path).unwrap().unwrap();
+    assert_eq!(loaded.all_ids(), vec![pending.install_id.clone()]);
+    clear_pending_delete(&state_path).unwrap();
 }
