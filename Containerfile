@@ -1,5 +1,9 @@
 # Oxidation OS - bootable container (bootc) image definition
 # Base pinned by digest; bump deliberately, see docs/base-image.md
+ARG SUDO_RS_VERSION=0.2.16
+ARG STARSHIP_VERSION=1.28.1
+ARG ZOXIDE_VERSION=0.11.0
+ARG BOTTOM_VERSION=0.15.0
 ARG BASE_IMAGE=quay.io/almalinuxorg/almalinux-bootc:10@sha256:1006130a05d9cee08e07d25bebeacdd708d1f94281f09f7a1211436fe520cfcf
 
 # --- Rust builder: compile Oxidation userspace against EL10 glibc ---
@@ -18,7 +22,15 @@ COPY installer/gui/index.html ./installer/gui/index.html
 # build above is the no-TLS default, so rebuild it after) plus a weekly
 # timer that is a no-op unless the operator opted in at install
 # (asked, default no) or via `oxidation-telemetry opt-in`.
-RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
+# Cache mounts (never in a layer): on a persistent builder (laptop,
+# BITSoc, self-hosted) the registry and target dir survive between
+# builds, so a crates-only change recompiles only what changed. On an
+# ephemeral GitHub runner they start empty and cost nothing. Cargo
+# fingerprint checks decide reuse; --no-cache still forces a clean build.
+RUN --mount=type=cache,id=oxidation-cargo-registry,target=/tmp/cargo/registry \
+    --mount=type=cache,id=oxidation-cargo-git,target=/tmp/cargo/git \
+    --mount=type=cache,id=oxidation-cargo-target,target=/src/target,sharing=locked \
+    CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     install -Dm0755 target/release/oxctl /out/usr/bin/oxctl && \
     install -Dm0755 target/release/oxpkg /out/usr/bin/oxpkg && \
     install -Dm0755 target/release/oxidation-agent /out/usr/libexec/oxidation-agent && \
@@ -34,6 +46,13 @@ RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
     CARGO_HOME=/tmp/cargo cargo build --release -p oxidation-telemetry --features rustls && \
     install -Dm0755 target/release/oxidation-telemetry /out/usr/bin/oxidation-telemetry
 
+# --- Self-built Rust tools: own stage, independent of crates/ ---
+# This used to be a second RUN in the builder stage, so every crates/
+# change invalidated the layer chain and rebuilt sudo-rs, starship,
+# zoxide and bottom from source on every image build. As its own stage
+# it only rebuilds when a pinned version below changes (with a layer
+# cache) and can build in parallel with the workspace stage
+# (podman build --jobs 2 on many-core hosts).
 # Self-built Rust tools missing from EL10/EPEL (see docs/rust-tools.md).
 # Versions pinned; --locked uses each crate's published Cargo.lock.
 # sudo-rs is staged in /usr/libexec/oxidation-rust and swapped onto
@@ -41,11 +60,16 @@ RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
 # so no package transaction can overwrite it. The EL10 C originals are
 # preserved as sudo-c/su-c/visudo-c (fallback, docs/rust-swaps.md);
 # sudo-rs/su-rs/visudo-rs remain as compat symlinks.
-ARG SUDO_RS_VERSION=0.2.16
-ARG STARSHIP_VERSION=1.28.1
-ARG ZOXIDE_VERSION=0.11.0
-ARG BOTTOM_VERSION=0.15.0
-RUN dnf install -y --setopt=install_weak_deps=False pam-devel && dnf clean all && \
+FROM ${BASE_IMAGE} AS rust-tools
+ARG SUDO_RS_VERSION
+ARG STARSHIP_VERSION
+ARG ZOXIDE_VERSION
+ARG BOTTOM_VERSION
+RUN dnf install -y --setopt=install_weak_deps=False cargo rust gcc pam-devel && dnf clean all
+RUN --mount=type=cache,id=oxidation-cargo-registry,target=/tmp/cargo/registry \
+    --mount=type=cache,id=oxidation-cargo-git,target=/tmp/cargo/git \
+    --mount=type=cache,id=oxidation-rust-tools-target,target=/tmp/rust-tools-target,sharing=locked \
+    export CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/rust-tools-target && \
     export CARGO_HOME=/tmp/cargo CARGO_TARGET_DIR=/tmp/rust-tools-target && \
     cargo install --locked --root /tmp/rust-tools --version "${SUDO_RS_VERSION}" sudo-rs --features pam-login && \
     cargo install --locked --root /tmp/rust-tools --version "${STARSHIP_VERSION}" starship && \
@@ -102,7 +126,11 @@ LABEL org.opencontainers.image.title="Oxidation OS" \
 # inert on the 2026-12-24 enforcing proof VM until enabled in-VM);
 # rootfs/etc/security/faillock.conf pins deny/unlock explicitly.
 # fallback binaries (sudo-c) must not depend on base-image contents.
-COPY --from=builder /out/ /
+# Builder outputs are copied AFTER the dnf layer below, not before:
+# copying them first invalidated the whole package/overlay/SELinux/
+# dracut layer on every crates/ change. The overlay and package set do
+# not depend on the Oxidation binaries (no path overlap), so the dnf
+# layer now only rebuilds when packages, rootfs/ or selinux/ change.
 COPY rootfs/ /tmp/oxidation-rootfs/
 COPY selinux/ /tmp/oxidation-selinux/
 RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
@@ -152,7 +180,17 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
          && grep -Eq 'usr/bin/fc-match$' /tmp/initrd.lst \
          || { echo 'initramfs lacks Plymouth text support (label-freetype, Plymouth.ttf, fc-match shim)' >&2; exit 1; }; } \
     && dnf remove -y selinux-policy-devel chrony python-unversioned-command \
-    && cp -a /usr/bin/sudo /usr/bin/sudo-c \
+    && dnf clean all \
+    && rm -rf /tmp/oxidation-rootfs /tmp/oxidation-selinux /tmp/initrd.lst \
+              /var/cache/* /var/log/* /var/lib/dnf /var/lib/selinux \
+              /var/lib/plymouth /var/spool/plymouth
+
+COPY --from=builder /out/ /
+COPY --from=rust-tools /out/ /
+# sudo-rs swap and uutils links: after dnf (no package transaction can
+# overwrite them) and after the builder copies they depend on. Small
+# layer: only the swapped/linked paths are recopied.
+RUN cp -a /usr/bin/sudo /usr/bin/sudo-c \
     && cp -a /usr/bin/su /usr/bin/su-c \
     && cp -a /usr/sbin/visudo /usr/sbin/visudo-c \
     && install -m 4755 -o root -g root /usr/libexec/oxidation-rust/sudo /usr/bin/sudo \
@@ -169,11 +207,7 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
          [ -e "/usr/bin/$name" ] || continue; \
          ln -f "/usr/bin/$name" "/usr/libexec/gnu-coreutils/$name"; \
          ln -sf "uu_$name" "/usr/bin/$name"; \
-       done \
-    && dnf clean all \
-    && rm -rf /tmp/oxidation-rootfs /tmp/oxidation-selinux /tmp/initrd.lst \
-              /var/cache/* /var/log/* /var/lib/dnf /var/lib/selinux \
-              /var/lib/plymouth /var/spool/plymouth
+       done
 
 # Identity: EL10 repos/compat underneath, Oxidation branding on every
 # user-visible surface (os-release drives Cockpit branding selection via
