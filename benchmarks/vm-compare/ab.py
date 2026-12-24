@@ -100,6 +100,9 @@ def main():
     ap.add_argument("--boots", type=int, default=5)
     ap.add_argument("--user", default=DISTROS["oxidation"]["user"],
                     help="guest SSH user (default: oxidation)")
+    ap.add_argument("--candidate-key-file", default="",
+                    help="pre-authorized SSH key for candidate (ISO "
+                         "installs with cloud-init off)")
     args = ap.parse_args()
 
     specs = {}
@@ -116,6 +119,8 @@ def main():
     vms = {}
     for name in ("baseline", "candidate"):
         meta = {"label": f"{name} ({args.change})", "user": args.user, "pkg": "dnf"}
+        if name == "candidate" and args.candidate_key_file:
+            meta["key_file"] = args.candidate_key_file
         vms[name] = VM(name, specs[name], args.workdir, out, meta=meta)
 
     for name in ("baseline", "candidate"):
