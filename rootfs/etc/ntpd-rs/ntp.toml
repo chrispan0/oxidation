@@ -1,0 +1,21 @@
+# Oxidation OS time synchronization: ntpd-rs (Rust) replacing chrony.
+# Canada's national NTP service, operated by the National Research
+# Council (NRC): time.nrc.ca. No base-distro NTP pool is used, same
+# policy as the chrony config this replaces. Single source is a
+# deliberate policy choice; add [[source]] blocks for redundancy.
+[observability]
+log-level = "info"
+observation-path = "/run/ntpd-rs/observe"
+
+[[source]]
+mode = "server"
+address = "time.nrc.ca"
+
+[synchronization]
+single-step-panic-threshold = 1800
+startup-step-panic-threshold = { forward = "inf", backward = 86400 }
+# ntpd-rs default requires 3 agreeing sources before it will change
+# system time; with the single deliberate source above it would log
+# "Fewer sources configured than are required" and never discipline
+# the clock (verified in-image Dec 24, 2026). One source, one vote.
+minimum-agreeing-sources = 1

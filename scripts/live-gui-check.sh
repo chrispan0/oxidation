@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 unit=oxidation-installer-gui.service
 unit_file="rootfs/usr/lib/systemd/system/$unit"
-preset=rootfs/usr/lib/systemd/system-preset/90-oxidation.preset
+preset=rootfs/usr/lib/systemd/system-preset/80-oxidation.preset
 gui=crates/oxidation-installer/src/gui.rs
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }

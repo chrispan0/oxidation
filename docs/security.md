@@ -66,11 +66,11 @@ and what is not claimed.
   cleanly instead of failing. The installer kickstart appends the
   same range and disables Anaconda's kdump addon so
   `crashkernel=auto` cannot re-reserve memory on small installs.
-  Opt-in and crash-dump proof plan: [perf-boot.md](perf-boot.md). Chronyd and
-  NetworkManager are enabled explicitly in the preset/Containerfile,
-  not inherited from base presets; chrony points at `time.nrc.ca`
-  only, in image and installer alike (checked in
-  `tests/security-config.sh`).
+  Opt-in and crash-dump proof plan: [perf-boot.md](perf-boot.md). ntpd-rs (Rust, replacing
+  chrony) and NetworkManager are enabled explicitly in the
+  preset/Containerfile, not inherited from base presets; time sync
+  points at `time.nrc.ca` only (checked in
+  `tests/security-config.sh`; installer env still uses chrony).
 - Per-instance identity is purged at image build: SSH host keys,
   `/etc/machine-id` (emptied), and the systemd random seed are removed
   in `Containerfile`, so clones generate fresh identities on first
@@ -106,11 +106,14 @@ and what is not claimed.
   deliberately untouched; Podman/cloud routing and firewalld own that.
 - `oxidation-agent` runs sandboxed (`DynamicUser`, `ProtectSystem=
   strict`, no capabilities, loopback-only via `IPAddressAllow`).
-  `oxidation-web` (unauthenticated status page) ships disabled by
-  preset, loopback-only and sandboxed; enabling it is opt-in behind an
-  SSH tunnel or authenticating proxy.
+  `oxidation-web` is the default admin UI: socket-activated,
+  loopback-only (127.0.0.1:9091), sandboxed, exits after 600 s idle.
+  Without a token it is open to local users; reach it via SSH tunnel
+  or authenticating proxy, never by widening the bind unauthenticated.
+  Cockpit stays installed as backup with `cockpit.socket` disabled
+  and no firewall opening (docs/rust-swaps.md).
 - Services enabled: `oxidation-agent`, `sshd`, `firewalld`,
-  `cockpit.socket`, cloud-init (all stages), `qemu-guest-agent`, the
+  `oxidation-web.socket`, cloud-init (all stages), `qemu-guest-agent`, the
   rootful `podman.socket` (root-owned, socket-activated; Cockpit's
   Podman page uses it. Disable it if you do not run root containers),
   and the background staging timer (`oxidation-update-stage.timer`;
@@ -121,7 +124,7 @@ and what is not claimed.
   runs as root because `bootc upgrade` must, and is gated by the
   root-owned config, local-origin no-op, and health checks in
   [update.md](update.md).
-  Preset (`90-oxidation.preset`) and the Containerfile enable list are
+  Preset (`80-oxidation.preset`) and the Containerfile enable list are
   kept in sync. Anything added needs a justification in its commit.
 - No baked-in credentials: the qcow2 build config creates an `oxidation`
   user with no password or key; provisioning (cloud-init/Ignition or

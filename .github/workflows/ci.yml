@@ -71,6 +71,7 @@ jobs:
           tests/boot-test-check.sh
           tests/boot-proof-check.sh
           tests/security-config.sh
+          tests/rust-swaps-check.sh
           tests/rechunk-image.sh
           tests/rechunk-publish-check.sh
           tests/publish-gate-check.sh

@@ -1,0 +1,17 @@
+[Unit]
+Description=Oxidation russh beta SSH socket (opt-in, port 2222; OpenSSH keeps port 22)
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/ssh-russh-beta.md
+
+[Socket]
+ListenStream=2222
+# One sandboxed daemon process per connection, as the admin user
+# (User= drop-in written by oxidation-ssh-beta-enable). Without that
+# drop-in the daemon would run as root and refuses to start: fail closed.
+Accept=yes
+MaxConnections=32
+MaxConnectionsPerSource=4
+NoDelay=true
+KeepAlive=true
+
+[Install]
+WantedBy=sockets.target

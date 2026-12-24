@@ -2,20 +2,22 @@
 
 December 2026
 
-OpenSSH remains the shipped SSH daemon. The [evaluation crate](../crates/oxidation-ssh)
-validates configuration values and publishes candidate algorithm allowlists. It
-is not installed or enabled in the shipped image and binds nothing. The image's build stage
-compiles all workspace members, and the final image copies only selected binaries.
-The prototype's loopback address,
-`127.0.0.1:2222`, is reserved in the configuration for a future side-by-side trial.
-Port 22 remains assigned to OpenSSH.
+OpenSSH remains the shipped SSH daemon on port 22. Update (beta
+track): the side-by-side trial now exists as an opt-in daemon —
+`oxidation-ssh-beta` on port 2222, installed but preset-disabled,
+enabled only via `oxidation-ssh-beta-enable`. See
+[ssh-russh-beta.md](ssh-russh-beta.md) for design, exact limits
+(no PAM session, no privsep yet), measured numbers and the gates
+that still block any default discussion. The evaluation below is
+the record that led there; where it says "prototype", read it as
+history.
 
 ## Library and build profile
 
 russh is an Apache-2.0 asynchronous SSH2 client and server library for Tokio.
 Its protocol implementation uses safe Rust, with some unsafe code in its
 `russh-cryptovec` dependency. Production adopters include the Warpgate bastion
-and Devolutions Gateway. [russh project documentation](https://docs.rs/crate/russh/0.66.2)
+and Devolutions Gateway. [russh project documentation](https://docs.rs/crate/russh/0.67.1)
 and [CryptoVec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0153.html).
 
 Upstream requires exactly one crypto backend. It recommends the default
@@ -23,14 +25,14 @@ Upstream requires exactly one crypto backend. It recommends the default
 Ed25519, Curve25519, and ChaCha20-Poly1305 profile. russh 0.66 puts optional
 algorithms behind Cargo features, including the post-quantum hybrid
 `mlkem768x25519-sha256` behind `kex-mlkem`. Legacy algorithms are opt-in.
-[Upstream algorithm and backend documentation](https://docs.rs/crate/russh/0.66.2/source/README.md).
+[Upstream algorithm and backend documentation](https://docs.rs/crate/russh/0.67.1/source/README.md).
 
-The prototype defaults to a std-only build. Its optional `russh` feature
-declares `default-features = false` and `features = ["ring"]` for dependency
-build evaluation. The module exposes policy data without calling russh APIs.
-The allowlists describe a candidate policy and include algorithms beyond that
-minimal build profile. The policy excludes SHA-1 `ssh-rsa` signatures, CBC,
-and 3DES.
+The beta daemon pins russh `=0.67.1` with `default-features = false`
+and features `ring`, `kex-mlkem`, `cipher-aes-gcm`: Ed25519-only
+host/user/CA keys, ML-KEM + Curve25519 KEX, ChaCha20-Poly1305 /
+AES-256-GCM. RSA, ECDSA, DH, CBC, 3DES and SHA-1 code is not
+compiled in. The allowlists in the crate are the enforced profile,
+not a candidate.
 
 ## Security history
 
@@ -84,8 +86,10 @@ and [Red Hat backporting practice](https://access.redhat.com/security/updates/ba
 - Run a side-by-side trial on port 2222 while OpenSSH serves port 22. Verify
   client interoperability, operational behavior, and rollback.
 
-**Verdict** - prototype only. OpenSSH remains the shipped sshd. Re-evaluate
-replacement after the parity gates and side-by-side trial pass.
+**Verdict** - OpenSSH remains the shipped sshd on port 22; russh
+runs as an opt-in beta on port 2222 for the side-by-side soak.
+Re-evaluate replacement only after the parity gates in
+[ssh-russh-beta.md](ssh-russh-beta.md) pass.
 
 ## sshd_config render and audit (prototype)
 

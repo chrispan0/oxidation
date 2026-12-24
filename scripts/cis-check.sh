@@ -259,8 +259,8 @@ if [ -e "$prefix/usr/sbin/aide" ] || [ -e "$prefix/usr/bin/aide" ]; then
 else
   note "1.3 AIDE not found (known gap: no file-integrity monitoring)"
 fi
-if [ -e "$prefix/usr/sbin/chronyd" ] || [ -e "$prefix/usr/sbin/ntpd" ]; then
-  ok "2.1 time-sync daemon installed (chrony/ntp)"
+if [ -e "$prefix/usr/sbin/chronyd" ] || [ -e "$prefix/usr/sbin/ntpd" ] || [ -e "$prefix/usr/bin/ntp-daemon" ]; then
+  ok "2.1 time-sync daemon installed (chrony/ntp/ntpd-rs)"
 else
   note "2.1 no chronyd/ntpd found (verify base image time sync)"
 fi

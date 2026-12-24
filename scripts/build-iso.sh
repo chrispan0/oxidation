@@ -151,8 +151,8 @@ graphical
 eula --agreed
 rootpw --lock
 selinux --enforcing
-firewall --enabled --service=ssh --service=cockpit
-services --enabled=sshd,firewalld,cockpit.socket
+firewall --enabled --service=ssh
+services --enabled=sshd,firewalld,oxidation-web.socket
 reboot
 """
 TOML

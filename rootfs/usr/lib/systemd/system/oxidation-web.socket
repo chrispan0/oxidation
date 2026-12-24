@@ -1,0 +1,14 @@
+[Unit]
+Description=Oxidation web dashboard socket (Rust, loopback)
+Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/rust-swaps.md
+
+[Socket]
+# Loopback only by design: no TLS termination and, without a token,
+# no auth. Reach it via SSH tunnel (ssh -L 9091:127.0.0.1:9091) or a
+# TLS reverse proxy; see docs/web-ui-auth-tls.md. Cockpit on 9090 is
+# the installed-but-disabled backup admin UI.
+ListenStream=127.0.0.1:9091
+Accept=no
+
+[Install]
+WantedBy=sockets.target

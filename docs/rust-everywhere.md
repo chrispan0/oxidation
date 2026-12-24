@@ -13,11 +13,14 @@ oxidation-init (PID 1 supervisor, container-proven, host parity pending).
 uutils coreutils, sudo-rs, ripgrep, fd, bat, eza, starship, zellij, bottom,
 dust, duf, procs, hyperfine, zoxide, tealdeer, xh, delta - exact set is whatever
 installs cleanly in the image build; Containerfile is source of truth.
-GNU coreutils/sudo remain as fallback until parity tests pass (SELinux contexts,
-scriptlets, POSIX edge cases). Default PATH prefers Rust tools.
+Dec 24, 2026: sudo-rs is /usr/bin/sudo and uutils is the default for most
+coreutils (GNU cp/mv/rm/df/stdbuf kept), ntpd-rs replaces chrony, and
+socket-activated oxidation-web replaces Cockpit as default admin UI.
+GNU/C fallbacks remain installed; matrix and rollback in rust-swaps.md.
+dnf5 does not exist in EL10 repos yet, so dnf4/Python stay for now.
 
 ## Layer 3 - system services (roadmap)
-- SSH: [russh evaluation](ssh-russh-evaluation.md) and [`crates/oxidation-ssh`](../crates/oxidation-ssh) (prototype, not shipped). OpenSSH remains the shipped sshd.
+- SSH: OpenSSH remains the shipped sshd on port 22. russh runs as an opt-in beta on port 2222 ([design + limits](ssh-russh-beta.md), [evaluation](ssh-russh-evaluation.md), [`crates/oxidation-ssh`](../crates/oxidation-ssh)); installed but preset-disabled until `oxidation-ssh-beta-enable`.
 - Firewall: Rust agent over nftables netlink; firewalld stays as compat API.
 - Updates: `oxpkg auto-update` stages via bootc with pre/post-stage
   health checks and compensating rollback (no post-boot watchdog);

@@ -1,0 +1,145 @@
+#!/bin/sh
+# Opt-in / rollback for the russh beta SSH daemon (port 2222).
+# OpenSSH on port 22 is untouched by every path in this script and
+# remains the supported login path and the rollback.
+set -eu
+
+CONF_DIR=/etc/oxidation/ssh-beta
+CONFIG=$CONF_DIR/config
+HOST_KEY=$CONF_DIR/host_key
+DROPIN_DIR=/etc/systemd/system/oxidation-ssh-beta@.service.d
+DROPIN=$DROPIN_DIR/admin.conf
+BIN=/usr/libexec/oxidation-ssh-beta
+SOCKET=oxidation-ssh-beta.socket
+FW_SERVICE=oxidation-ssh-beta
+
+die() { echo "oxidation-ssh-beta-enable: $*" >&2; exit 1; }
+
+require_root() {
+    [ "$(id -u)" = "0" ] || die "run as root (sudo $0 ...)"
+}
+
+configured_admin() {
+    [ -f "$CONFIG" ] || return 0
+    sed -n 's/^admin_user=//p' "$CONFIG" | head -n 1
+}
+
+cmd_enable() {
+    require_root
+    user=${1:-}
+    [ -n "$user" ] || die "usage: $0 enable <admin-user>"
+    case "$user" in
+        *[!a-z0-9_-]*|[0-9-]*|root) die "invalid admin user: $user" ;;
+    esac
+    entry=$(getent passwd "$user") || die "user $user does not exist"
+    uid=$(echo "$entry" | cut -d: -f3)
+    home=$(echo "$entry" | cut -d: -f6)
+    shell=$(echo "$entry" | cut -d: -f7)
+    [ "$uid" -ge 1000 ] || die "$user is a system account (uid $uid)"
+    grep -qx "$shell" /etc/shells || die "$user shell $shell is not in /etc/shells"
+    [ -d "$home" ] || die "$user home $home does not exist"
+
+    existing=$(configured_admin)
+    if [ -n "$existing" ] && [ "$existing" != "$user" ]; then
+        die "beta is already configured for admin $existing (single-admin); run '$0 disable --purge' first"
+    fi
+
+    # Refuse to open a port nobody can log in through.
+    if ! grep -qs '^ssh-ed25519 ' "$home/.ssh/authorized_keys" \
+        && ! grep -qs '^[a-z,-]*ssh-ed25519 ' "$home/.ssh/authorized_keys" \
+        && [ ! -f "$CONF_DIR/trusted_user_ca_keys" ]; then
+        die "no ssh-ed25519 key in $home/.ssh/authorized_keys and no $CONF_DIR/trusted_user_ca_keys; add a key (OpenSSH on port 22 works today) before enabling the beta"
+    fi
+
+    install -d -m 0700 -o "$user" -g "$user" "$CONF_DIR"
+    if [ ! -f "$HOST_KEY" ]; then
+        ssh-keygen -q -t ed25519 -N '' -C oxidation-ssh-beta -f "$HOST_KEY"
+        echo "generated Ed25519 host key $HOST_KEY"
+    fi
+    chown "$user:$user" "$HOST_KEY" "$HOST_KEY.pub"
+    chmod 0600 "$HOST_KEY"
+    chmod 0644 "$HOST_KEY.pub"
+
+    if [ ! -f "$CONFIG" ]; then
+        {
+            echo "# Oxidation russh beta (port 2222). OpenSSH keeps port 22."
+            echo "# See /usr/share/doc or docs/ssh-russh-beta.md in the repo."
+            echo "admin_user=$user"
+            echo "host_key=$HOST_KEY"
+            if [ -f "$CONF_DIR/trusted_user_ca_keys" ]; then
+                echo "trusted_user_ca_keys=$CONF_DIR/trusted_user_ca_keys"
+            fi
+        } > "$CONFIG"
+    fi
+    chown "$user:$user" "$CONFIG"
+    chmod 0600 "$CONFIG"
+    command -v restorecon >/dev/null 2>&1 && restorecon -R "$CONF_DIR" || true
+
+    # Prove the daemon accepts this exact setup as the admin user
+    # before any firewall or socket change.
+    runuser -u "$user" -- "$BIN" check --config "$CONFIG"
+
+    install -d -m 0755 "$DROPIN_DIR"
+    printf '[Service]\nUser=%s\n' "$user" > "$DROPIN"
+    chmod 0644 "$DROPIN"
+    systemctl daemon-reload
+
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --permanent --add-service="$FW_SERVICE" >/dev/null
+        firewall-cmd --add-service="$FW_SERVICE" >/dev/null
+        echo "firewalld: service $FW_SERVICE (2222/tcp) added to the default zone"
+    else
+        echo "warning: firewalld is not running; open 2222/tcp yourself if a firewall is in the way" >&2
+    fi
+
+    systemctl enable --now "$SOCKET"
+    echo
+    echo "russh beta enabled for $user on port 2222. OpenSSH on port 22 is unchanged."
+    echo "host key fingerprint: $(ssh-keygen -lf "$HOST_KEY.pub" | awk '{print $2}')"
+    echo "test from another machine:  ssh -p 2222 $user@<this-host>"
+    echo "rollback at any time:       sudo $0 disable"
+}
+
+cmd_disable() {
+    require_root
+    purge=0
+    [ "${1:-}" = "--purge" ] && purge=1
+    systemctl disable --now "$SOCKET" 2>/dev/null || true
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --permanent --remove-service="$FW_SERVICE" >/dev/null 2>&1 || true
+        firewall-cmd --remove-service="$FW_SERVICE" >/dev/null 2>&1 || true
+        echo "firewalld: service $FW_SERVICE removed"
+    fi
+    if [ "$purge" = "1" ]; then
+        rm -f "$DROPIN"
+        rmdir "$DROPIN_DIR" 2>/dev/null || true
+        rm -rf "$CONF_DIR"
+        systemctl daemon-reload
+        echo "purged $CONF_DIR and the User= drop-in (host key deleted; re-enabling generates a new one and clients will see a changed host key)"
+    else
+        echo "beta socket disabled; config and host key kept in $CONF_DIR (re-enable with: sudo $0 enable <admin-user>)"
+    fi
+    echo "OpenSSH on port 22 was not touched."
+}
+
+cmd_status() {
+    systemctl status "$SOCKET" --no-pager || true
+    admin=$(configured_admin)
+    if [ -n "$admin" ]; then
+        echo "configured admin: $admin"
+        runuser -u "$admin" -- "$BIN" check --config "$CONFIG" || true
+    else
+        echo "not configured (no $CONFIG); enable with: sudo $0 enable <admin-user>"
+    fi
+}
+
+case "${1:-}" in
+    enable) shift; cmd_enable "$@" ;;
+    disable) shift; cmd_disable "$@" ;;
+    status) cmd_status ;;
+    *)
+        echo "usage: $0 enable <admin-user> | disable [--purge] | status" >&2
+        echo "Opt-in russh beta SSH on port 2222. OpenSSH on port 22 stays the supported login path." >&2
+        exit 2
+        ;;
+esac

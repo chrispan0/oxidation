@@ -1,2 +1,2 @@
 Oxidation OS (Rust-first server Linux, image mode)
-Admin: oxctl status | Web UI: Cockpit on :9090 | Updates: bootc upgrade
+Admin: oxctl status | Web UI: oxidation-web on 127.0.0.1:9091 (SSH tunnel) | Updates: bootc upgrade
