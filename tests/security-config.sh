@@ -85,8 +85,15 @@ need rootfs/usr/lib/systemd/system/oxidation-kdump.timer "Unit=kdump.service" "k
 need rootfs/usr/lib/systemd/system/oxidation-cockpit-issue.timer "Unit=cockpit-issue.service" "cockpit-issue timer: starts cockpit-issue.service"
 need rootfs/usr/lib/systemd/system/cockpit.socket.d/10-oxidation.conf "Wants=" "cockpit.socket: boot-time cockpit-issue pull reset"
 need rootfs/usr/lib/systemd/system/cockpit-issue.service.d/10-oxidation.conf "ConditionPathExists=/run/cockpit/active.issue" "cockpit-issue: only if cockpit.socket started"
-need rootfs/usr/lib/systemd/system/cloud-init.service.d/10-oxidation-early-sshd.conf "Before=" "cloud-init: Before list reset for early sshd"
-need rootfs/usr/lib/systemd/system/cloud-init.service.d/10-oxidation-early-sshd.conf "Before=network-online.target sshd-keygen.service systemd-user-sessions.service" "cloud-init: other Before ordering kept, sshd dropped"
+# Early sshd needs a full unit override: systemd does not reset
+# Before=/After= ordering via an empty drop-in assignment (measured
+# in-guest 2026-12-24, docs/perf-round4.md).
+forbid rootfs/usr/lib/systemd/system/cloud-init.service "Before=sshd.service" "cloud-init: sshd not ordered after network stage"
+need rootfs/usr/lib/systemd/system/cloud-init.service "Before=network-online.target" "cloud-init: network-online ordering kept"
+need rootfs/usr/lib/systemd/system/cloud-init.service "Before=systemd-user-sessions.service" "cloud-init: user-sessions ordering kept"
+need rootfs/usr/lib/systemd/system/cloud-init.service "ExecStart=/usr/bin/cloud-init init" "cloud-init: upstream ExecStart pinned"
+need rootfs/usr/lib/systemd/system/cloud-init.service "Wants=sshd.service" "cloud-init: sshd still pulled into boot transaction"
+need rootfs/usr/lib/systemd/system/cloud-init.service "ConditionPathExists=!/etc/cloud/cloud-init.disabled" "cloud-init: upstream disable condition pinned"
 need rootfs/usr/lib/systemd/system/sshd.service.d/10-oxidation.conf "After=firewalld.service" "sshd: ordered after firewalld when present"
 need rootfs/usr/lib/systemd/system/sshd.service.d/10-oxidation.conf "RestartSec=5s" "sshd: prompt retry, not upstream 42s"
 need rootfs/usr/lib/systemd/system/qemu-guest-agent.service.d/10-oxidation.conf "ConditionVirtualization=|kvm" "qemu-guest-agent: KVM only"

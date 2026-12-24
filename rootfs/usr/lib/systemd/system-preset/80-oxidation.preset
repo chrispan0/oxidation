@@ -91,3 +91,12 @@ enable oxidation-ca-trust.service
 # russh beta SSH (port 2222): opt-in only, side-by-side with OpenSSH
 # on port 22. Enable via oxidation-ssh-beta-enable, never by preset.
 disable oxidation-ssh-beta.socket
+
+# Server default: no NFS client stack resident. The base preset
+# enables nfs-client.target, which pulls rpc_pipefs + gssproxy
+# (measured resident 2026-12-24, docs/perf-round4.md) even with no
+# NFS mount configured. An operator who adds an NFS mount enables
+# nfs-client.target; fstab NFS entries still order after
+# remote-fs.target.
+disable nfs-client.target
+disable gssproxy.service

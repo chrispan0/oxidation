@@ -1,0 +1,60 @@
+# Oxidation override of the EL10 cloud-init package unit
+# (cloud-init 24.4-7.el10_2.1.alma.1, /usr/lib/systemd/system/
+# cloud-init.service in the base image). This file replaces the
+# package unit in the image layer; it is byte-identical to upstream
+# except for the one ordering line removed below, marked OXIDATION.
+#
+# Why a full override instead of a drop-in: the previous
+# cloud-init.service.d/10-oxidation-early-sshd.conf tried to reset
+# the Before= list with an empty assignment. systemd does not reset
+# ordering dependencies that way (systemd.unit(5): the empty-string
+# reset is documented for Documentation=/Wants=/conditions, not for
+# Before=/After=). Measured in a booted perf-slim guest 2026-12-24:
+# `systemctl show cloud-init.service -p Before` still listed
+# sshd.service and sshd only started after the cloud-init network
+# stage finished, so "early sshd" never took effect and SSH paid
+# the full cloud-init network stage (~1.0 s) plus wait-online.
+#
+# Removed: the Before ordering on sshd.service. sshd keeps its own ordering
+# (After=network.target sshd-keygen.target, plus the Oxidation
+# drop-in After=firewalld.service), the shipped sshd policy is
+# already key-only before cloud-init runs, and on first boot
+# authentication still succeeds only once cloud-init has created
+# the user and installed its key. Wants=sshd.service is kept so
+# sshd is in the boot transaction early.
+#
+# Drift risk: if a cloud-init package update changes the upstream
+# unit, this copy will not pick it up. tests/security-config.sh
+# pins ExecStart/conditions/Wants so a silent semantic change in
+# this file fails CI; re-diff against the package unit on every
+# cloud-init version bump.
+[Unit]
+# https://docs.cloud-init.io/en/latest/explanation/boot.html
+Description=Cloud-init: Network Stage
+Wants=cloud-init-local.service
+Wants=sshd-keygen.service
+Wants=sshd.service
+After=cloud-init-local.service
+After=systemd-networkd-wait-online.service
+
+After=NetworkManager.service
+After=NetworkManager-wait-online.service
+Before=network-online.target
+Before=sshd-keygen.service
+# OXIDATION: upstream Before ordering on sshd removed (see header).
+Before=systemd-user-sessions.service
+ConditionPathExists=!/etc/cloud/cloud-init.disabled
+ConditionKernelCommandLine=!cloud-init=disabled
+ConditionEnvironment=!KERNEL_CMDLINE=cloud-init=disabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/cloud-init init
+RemainAfterExit=yes
+TimeoutSec=0
+
+# Output needs to appear in instance console output
+StandardOutput=journal+console
+
+[Install]
+WantedBy=cloud-init.target
