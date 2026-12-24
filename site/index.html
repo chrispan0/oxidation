@@ -179,7 +179,7 @@ footer a{text-decoration:none}
   <h1>Oxidation<span class="thin">1.1 <span class="az">Azure</span></span></h1>
   <div class="sub">
     <div>
-      <p class="lede">I wanted a server I could install anywhere and then forget about. Put Oxidation on a Ventoy stick and install it on an old desktop, a rack server, or a VM. It is a beta, so test it somewhere you can reinstall. Updates download in the background. You pick when to reboot. If an update breaks something, you roll back.</p>
+      <p class="lede">I wanted a server that is boring to look after. Put Oxidation on a Ventoy stick and install it on a spare desktop or in a VM. It is a beta, so test it somewhere you can reinstall, not on a machine you depend on. Updates download in the background. You pick when to reboot. If an update breaks something, you roll back.</p>
       <span class="stamp">Beta — public download</span>
     </div>
     <div class="spec" aria-label="Specification">
@@ -204,7 +204,7 @@ footer a{text-decoration:none}
   <p class="intro">The install is the same everywhere. Same system, same tools, same updates.</p>
   <div class="ledger">
     <div class="row"><span class="k">USB stick</span><h3>Install from Ventoy</h3><p>Copy the ISO to a Ventoy stick, boot it, and install. You do not need a network connection. Everything is on the ISO.</p></div>
-    <div class="row"><span class="k">Old hardware</span><h3>Bare metal</h3><p>Mini PCs, old desktops, and rack servers. After install it runs headless. You manage it over SSH or the web UI.</p></div>
+    <div class="row"><span class="k">Old hardware</span><h3>Bare metal (beta)</h3><p>Mini PCs, old desktops, and rack servers are the target, but physical-hardware testing is still thin: installs are proven in VMs, and Secure Boot is proven in QEMU only. Use a spare machine you can reinstall, and please report what hardware you tried.</p></div>
     <div class="row"><span class="k">VM</span><h3>Virtual machines</h3><p>Works with UEFI and virtio. Try it in virt-manager first. That is the safest way to test a beta.</p></div>
     <div class="row"><span class="k">Cloud</span><h3>Cloud VPS</h3><p>Download the keyless qcow2 from the v1.1.0 release and import it. It embeds no SSH key: cloud-init injects yours from provider metadata, Oracle included. Signed container images are on GHCR and Docker Hub.</p></div>
   </div>
@@ -216,7 +216,7 @@ footer a{text-decoration:none}
   <div class="ledger">
     <div class="row"><span class="k">Updates</span><h3>Updates you can undo</h3><p>The system updates as <b>one signed image</b>. It downloads in the background and waits. You choose when to reboot. If something breaks, <b>roll back</b> to the version that worked.</p></div>
     <div class="row"><span class="k">Packages</span><h3>One package manager</h3><p>DNF and RPM. That is it. If software needs something unusual, run it in a container instead of adding another package manager.</p></div>
-    <div class="row"><span class="k">Defaults</span><h3>Safe defaults</h3><p>SELinux is on. SSH needs a key. The firewall only opens SSH and the web UI. You should not need a hardening guide on day one.</p></div>
+    <div class="row"><span class="k">Defaults</span><h3>Defaults, not guarantees</h3><p>SELinux is enforcing, SSH is key-only, and the firewall opens only SSH and Cockpit. That is a starting point, not a hardening audit. If the machine faces the internet, consider closing Cockpit or putting it behind a VPN.</p></div>
     <div class="row"><span class="k">Signing</span><h3>Signed images</h3><p>Images are signed with cosign and include an SBOM and provenance. You can check what you downloaded before you boot it.</p></div>
     <div class="row"><span class="k">Telemetry</span><h3>Off unless you say yes</h3><p>The installer asks. The default is no. If you say yes, it sends ten basic fields with a rotating ID. No IP address, hostname, or files. Records are deleted after 90 days.</p></div>
   </div>
@@ -286,11 +286,11 @@ update ready — reboot when <span class="r">you</span> choose
     <tr><td>Pace</td><td class="ox">Slow pace, 2 years of security fixes</td><td>New packages, frequent releases</td><td>LTS, some paid add-ons</td><td>Stable, packages can be old</td></tr>
     <tr><td>Updates</td><td class="ox">Atomic image, rollback</td><td>DNF updates</td><td>APT + Snap</td><td>APT updates</td></tr>
     <tr><td>Packages</td><td class="ox">DNF / RPM only</td><td>DNF / RPM</td><td>APT / deb + Snap</td><td>APT / deb</td></tr>
-    <tr><td>Footprint</td><td class="ox">Server only, nothing extra</td><td>Server version of a desktop distro</td><td>Bigger default install</td><td>Small, more manual setup</td></tr>
+    <tr><td>Footprint</td><td class="ox">Server only, no desktop</td><td>Server version of a desktop distro</td><td>General-purpose default install</td><td>Small, more manual setup</td></tr>
     <tr><td>Tooling</td><td class="ox">Rust layer, zero unsafe</td><td>Upstream mix</td><td>Upstream mix</td><td>Upstream mix</td></tr>
     <tr><td>Install</td><td class="ox">USB stick, VM, or cloud image</td><td>Anaconda</td><td>Subiquity</td><td>Debian installer</td></tr>
   </table></div>
-  <p class="footnote">One honest note: Azure still uses an Anaconda-based installer. I am replacing it with a Rust installer in the next beta.</p>
+  <p class="footnote">One honest note: Azure still uses an Anaconda-based installer. A Rust installer is planned, with no date promised.</p>
 </section>
 
 <section id="rust">
@@ -302,8 +302,8 @@ update ready — reboot when <span class="r">you</span> choose
       <h3>Rust, zero unsafe</h3>
       <ul>
         <li>oxctl and the system tools</li>
-        <li>The web UI replacing Cockpit</li>
-        <li>Installer logic, with a GUI installer next beta</li>
+        <li>A Rust web UI, not the default yet (Cockpit is)</li>
+        <li>Installer and first-boot logic</li>
         <li>uutils and sudo-rs, included but not the defaults yet</li>
         <li>Telemetry client — opt-in only</li>
         <li>Not yet: Rust NTP, a Rust SSH server, musl-everything. Those are staged work, not in Azure.</li>
@@ -317,7 +317,7 @@ update ready — reboot when <span class="r">you</span> choose
         <li>glibc and systemd as PID 1</li>
         <li>OpenSSH, shipped and supported</li>
         <li>AlmaLinux 10 base, RPM and DNF</li>
-        <li>Anaconda in Azure; replaced next beta</li>
+        <li>Anaconda installer in Azure</li>
         <li>Plymouth splash, shim/GRUB Secure Boot chain</li>
         <li>Plans to replace some of this later, where it makes sense</li>
       </ul>
@@ -331,9 +331,9 @@ update ready — reboot when <span class="r">you</span> choose
   <div class="ledger">
     <div class="row"><span class="k">Scans</span><h3>Code and image, scanned in CI</h3><p>CodeQL reads the Rust, Actions, JavaScript and Python. cargo-audit checks the Rust dependencies and fails the build on a known-vulnerable crate. Trivy and Grype scan the built image and its SBOM every week. Results go to the GitHub Security tab, not a private dashboard. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">How scanning works ↗</a></p></div>
     <div class="row"><span class="k">Signing</span><h3>Signed, with an SBOM</h3><p>Images are cosign-signed with an SPDX SBOM and build provenance attached to the exact digest. That proves the image is the one CI built. It does not prove every package inside is patched, which is why the scans above exist.</p></div>
-    <div class="row"><span class="k">Scorecard</span><h3>OpenSSF Scorecard</h3><p>The repo publishes an OpenSSF Scorecard result for supply-chain basics like pinned actions and signed releases. Whatever score it gives, it stays public. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score ↗</a></p></div>
+    <div class="row"><span class="k">Scorecard</span><h3>OpenSSF Scorecard</h3><p>OpenSSF Scorecard runs in CI for supply-chain basics like pinned actions and signed releases. The public score appears once the first published run lands; whatever it gives, it stays public. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score ↗</a></p></div>
     <div class="row"><span class="k">Benchmarks</span><h3>No Debian numbers yet</h3><p>I have small tool benchmarks, not a Debian comparison. The kernel is upstream Linux either way, so expect parity on raw speed. The plan compares install time, disk and idle RAM, boot to SSH, and update/rollback on the same VM shape, five runs each, raw numbers published. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">Benchmark plan ↗</a></p></div>
-    <div class="row"><span class="k">AI</span><h3>Built with a lot of AI help</h3><p>I said this on Reddit and it belongs here too: AI helped build this, heavily. So do not trust it because I say so. The code, tests, scans, signatures and hashes are public. It is a beta. Test it in a VM first.</p></div>
+    <div class="row"><span class="k">AI</span><h3>Built with a lot of AI help</h3><p>I said this on Reddit and it belongs here too: AI helped build this, heavily. So do not trust it because I say so. The code, tests, scans, signatures and hashes are public. It is a beta, and it has had no independent security audit. Test it in a VM first.</p></div>
   </div>
 </section>
 
@@ -353,9 +353,9 @@ update ready — reboot when <span class="r">you</span> choose
     <div class="side">
       <p class="lbl">Or pull the image</p>
       <p class="mono" style="font-size:13.5px;word-break:break-all">ghcr.io/chrispan0/oxidation:latest<br>docker.io/cpan0/oxidation:latest</p>
-      <p style="margin:0">Tags: <span class="mono">latest</span>, <span class="mono">v1.1.0</span>, <span class="mono">main</span>, and one per commit. All signed.</p>
+      <p style="margin:0">Tags: <span class="mono">latest</span>, <span class="mono">v1.1.0</span>, <span class="mono">main</span>, and one per commit. Release tags are signed.</p>
       <p class="lbl" style="margin-top:20px">Requirements</p>
-      <p style="margin:0">x86_64. UEFI is best. For a VM, use 8 GiB RAM, 4 CPUs, and a 40 GiB disk, like the release notes say. ARM64 comes later.</p>
+      <p style="margin:0">x86_64 only; ARM64 comes later. The qcow2 is tested at 1 GiB RAM. For the installer ISO in a VM, 4 GiB or more is comfortable.</p>
     </div>
   </div>
 </section>
@@ -367,7 +367,7 @@ update ready — reboot when <span class="r">you</span> choose
     <div class="note"><h3>Copy the ISO</h3><p>Put it on a Ventoy stick or attach it to a VM. Check the SHA-256 first. It takes thirty seconds.</p></div>
     <div class="note"><h3>Answer a few questions</h3><p>Pick a disk, add your SSH key, and answer the telemetry question. The default is no.</p></div>
     <div class="note"><h3>Reboot</h3><p>You get SSH and a web UI. There is no desktop to log into.</p></div>
-    <div class="note"><h3>Update when ready</h3><p>Updates download in the background. Reboot when it suits you. Roll back if you need to.</p></div>
+    <div class="note"><h3>Update when ready</h3><p>Updates download in the background once the host follows a registry image; an ISO install needs a one-time <span class="mono">bootc switch</span> to that image first. Reboot when it suits you. Roll back if you need to.</p></div>
   </div>
 </section>
 
