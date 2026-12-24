@@ -1,0 +1,20 @@
+# Run the bootc bootloader update after boot instead of during it,
+# same pattern as oxidation-kdump.timer / oxidation-cockpit-issue.timer.
+# bootloader-update.service is a oneshot in multi-user.target, so
+# boot-finished waits for bootupctl to inspect (and usually not
+# change) the ESP on every boot. The update still runs every boot,
+# two minutes in; a crash or reboot inside that window simply runs
+# it on the next boot instead, with the previous bootloader, exactly
+# as a crash during the boot-time run would. Operators who want it
+# in the boot transaction: systemctl enable bootloader-update.service
+# (docs/perf-next.md).
+[Unit]
+Description=Update bootloader after boot (off the boot critical path)
+
+[Timer]
+OnBootSec=120s
+AccuracySec=10s
+Unit=bootloader-update.service
+
+[Install]
+WantedBy=timers.target

@@ -27,6 +27,8 @@ echo "-- systemd-analyze blame (full) --"
 systemd-analyze blame 2>/dev/null
 echo "-- systemd-analyze critical-chain (full) --"
 systemd-analyze critical-chain 2>/dev/null
+echo "-- cloud-init analyze (per-module blame, if cloud-init ran) --"
+cloud-init analyze show 2>/dev/null || echo "cloud-init analyze unavailable"
 echo "-- failed units --"
 systemctl --failed --no-legend 2>/dev/null
 echo "KV units_failed=$(systemctl --failed --no-legend 2>/dev/null | wc -l)"

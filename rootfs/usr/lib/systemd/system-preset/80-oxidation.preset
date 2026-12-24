@@ -88,6 +88,20 @@ disable bootc-fetch-apply-updates.timer
 # ostreecontainer installs measured with a 0-byte bundle,
 # 2026-12-24; no-op when the bundle is healthy).
 enable oxidation-ca-trust.service
+# NFS client stack off by default: the base image enables
+# nfs-client.target in multi-user, which pulls rpc-statd-notify
+# (Wants=network-online.target) and gssproxy (idle Kerberos proxy
+# daemon) into every boot of a server that may never mount NFS.
+# fstab NFS mounts still pull remote-fs.target; Kerberized NFS
+# operators enable the stack explicitly:
+#   systemctl enable --now nfs-client.target gssproxy.service
+disable nfs-client.target
+disable gssproxy.service
+# Bootloader update deferred to a post-boot timer (see
+# oxidation-bootloader-update.timer): bootupctl inspection is not
+# work boot-finished should wait on.
+disable bootloader-update.service
+enable oxidation-bootloader-update.timer
 # russh beta SSH (port 2222): opt-in only, side-by-side with OpenSSH
 # on port 22. Enable via oxidation-ssh-beta-enable, never by preset.
 disable oxidation-ssh-beta.socket

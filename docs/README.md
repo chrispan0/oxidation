@@ -49,6 +49,8 @@ a bug.
   [QEMU test](secure-boot-qemu-test.md): proven in QEMU only.
 - [Benchmarks](benchmarks.md): same-VM numbers against Debian, Fedora,
   Ubuntu and AlmaLinux, including where Oxidation loses.
+  Boot-speed rounds: [perf-boot.md](perf-boot.md),
+  [perf-slim.md](perf-slim.md), [perf-next.md](perf-next.md).
 - [Release gates](release-gates.md): what must be proven before a
   stable release. [Beta readiness](beta-readiness.md) ·
   [Beta runbook](beta-runbook.md)

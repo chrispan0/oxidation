@@ -1,6 +1,8 @@
 [Unit]
 Description=Oxidation agent (Rust health/metrics)
-After=network.target
+# Loopback-only (IPAddressAllow=localhost below): no network ordering.
+# After=network.target only serialized this behind NetworkManager
+# startup for a socket that never leaves the host.
 Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/security.md
 
 [Service]
