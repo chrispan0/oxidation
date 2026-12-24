@@ -89,6 +89,7 @@ need_substr installer/oxidation.ks.in "%addon com_redhat_kdump --disable" "insta
 need_substr installer/oxidation.ks.in "services --disabled=cloud-init,cloud-init-local,cloud-config,cloud-final" "installer: cloud-init off on ISO profile, cloud image keeps it"
 need_substr scripts/build-iso.sh "services --disabled=cloud-init,cloud-init-local,cloud-config,cloud-final" "public ISO: cloud-init off on ISO profile"
 need_substr scripts/build-iso-rootless-proof.sh "services --disabled=cloud-init,cloud-init-local,cloud-config,cloud-final" "proof ISO: cloud-init off on ISO profile"
+need rootfs/usr/lib/systemd/system/NetworkManager-wait-online.service.d/10-oxidation.conf "Environment=NM_ONLINE_TIMEOUT=20" "NM wait-online capped at 20s, not upstream 60s"
 need "$preset" "enable oxidation-ca-trust.service" "preset: empty CA bundle self-heal on"
 need "$preset" "disable bluetooth.service" "preset: bluetooth off on server default"
 need "$preset" "disable sssd.service" "preset: sssd off until domain join (no config shipped)"
