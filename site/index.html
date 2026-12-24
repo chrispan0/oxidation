@@ -179,7 +179,7 @@ footer a{text-decoration:none}
   <h1>Oxidation<span class="thin">1.0 <span class="az">Azure</span></span></h1>
   <div class="sub">
     <div>
-      <p class="lede">I wanted a server I could install anywhere and then forget about. Put Oxidation on a Ventoy stick, install it on an old desktop, a rack server, a VM, or a cheap VPS, and <b>leave it alone.</b> Updates download in the background. You pick when to reboot. If an update breaks something, you roll back.</p>
+      <p class="lede">I wanted a server I could install anywhere and then forget about. Put Oxidation on a Ventoy stick and install it on an old desktop, a rack server, or a VM. It is a beta, so test it somewhere you can reinstall. Updates download in the background. You pick when to reboot. If an update breaks something, you roll back.</p>
       <span class="stamp">Beta — public download</span>
     </div>
     <div class="spec" aria-label="Specification">
@@ -206,7 +206,7 @@ footer a{text-decoration:none}
     <div class="row"><span class="k">USB stick</span><h3>Install from Ventoy</h3><p>Copy the ISO to a Ventoy stick, boot it, and install. You do not need a network connection. Everything is on the ISO.</p></div>
     <div class="row"><span class="k">Old hardware</span><h3>Bare metal</h3><p>Mini PCs, old desktops, and rack servers. After install it runs headless. You manage it over SSH or the web UI.</p></div>
     <div class="row"><span class="k">VM</span><h3>Virtual machines</h3><p>Works with UEFI and virtio. Try it in virt-manager first. That is the safest way to test a beta.</p></div>
-    <div class="row"><span class="k">Cloud</span><h3>Cloud VPS</h3><p>Signed images are on GHCR and Docker Hub. SSH is key-only. Updates work the same way they do on bare metal.</p></div>
+    <div class="row"><span class="k">Cloud</span><h3>Cloud VPS</h3><p>Not yet for 1.0. There is no public cloud disk image right now. A keyless qcow2 is planned for 1.1, after the cloud-init and sudo fixes are proven. Signed container images are on GHCR and Docker Hub.</p></div>
   </div>
 </section>
 
@@ -218,14 +218,14 @@ footer a{text-decoration:none}
     <div class="row"><span class="k">Packages</span><h3>One package manager</h3><p>DNF and RPM. That is it. If software needs something unusual, run it in a container instead of adding another package manager.</p></div>
     <div class="row"><span class="k">Defaults</span><h3>Safe defaults</h3><p>SELinux is on. SSH needs a key. The firewall only opens SSH and the web UI. You should not need a hardening guide on day one.</p></div>
     <div class="row"><span class="k">Signing</span><h3>Signed images</h3><p>Images are signed with cosign and include an SBOM and provenance. You can check what you downloaded before you boot it.</p></div>
-    <div class="row"><span class="k">Telemetry</span><h3>Off unless you say yes</h3><p>The installer asks. The default is no. If you say yes, it sends six basic fields with a rotating ID. No IP address, hostname, or files. Records are deleted after 90 days.</p></div>
+    <div class="row"><span class="k">Telemetry</span><h3>Off unless you say yes</h3><p>The installer asks. The default is no. If you say yes, it sends ten basic fields with a rotating ID. No IP address, hostname, or files. Records are deleted after 90 days.</p></div>
   </div>
   <div class="term"><span class="c"># most days, this is all you do</span>
 <span class="p">$</span> ssh oxidation@server
 <span class="p">$</span> oxctl status
 oxidation 1.0 azure · selinux enforcing
 update ready — reboot when <span class="r">you</span> choose
-<span class="p">$</span> sudo dnf install nginx   <span class="c"># RPM packages</span>
+<span class="p">$</span> sudo bootc status   <span class="c"># check the deployment</span>
 <span class="p">$</span> oxctl rollback          <span class="c"># go back if an update breaks</span></div>
 </section>
 
@@ -235,10 +235,10 @@ update ready — reboot when <span class="r">you</span> choose
   <p class="intro">Three simple pictures. Install, update, and telemetry. No magic.</p>
 
   <div class="diagram">
-    <h3>Install</h3><p>One ISO works for a USB stick, a VM, and a cloud image.</p>
+    <h3>Install</h3><p>One ISO works for a USB stick and a VM. The cloud disk image is separate and comes later.</p>
     <svg viewBox="0 0 900 190" role="img" aria-label="Install diagram: ISO to installer to server">
       <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#0E1514"/></marker></defs>
-      <rect class="box" x="10" y="55" width="170" height="80"/><text x="30" y="90">ISO</text><text class="small" x="30" y="112">Ventoy / VM / cloud</text>
+      <rect class="box" x="10" y="55" width="170" height="80"/><text x="30" y="90">ISO</text><text class="small" x="30" y="112">Ventoy / VM</text>
       <path class="arrow" d="M185 95 H255"/>
       <rect class="box fill-v" x="260" y="55" width="190" height="80"/><text class="on-dark" x="282" y="90">Installer</text><text class="small on-dark" x="282" y="112">disk · key · telemetry?</text>
       <path class="arrow" d="M455 95 H525"/>
@@ -267,10 +267,10 @@ update ready — reboot when <span class="r">you</span> choose
 
   <div class="diagram">
     <h3>Telemetry</h3><p>Off by default. If you turn it on, this is all that happens.</p>
-    <svg viewBox="0 0 900 210" role="img" aria-label="Telemetry diagram: opt in, six fields, deleted after 90 days">
+    <svg viewBox="0 0 900 210" role="img" aria-label="Telemetry diagram: opt in, ten fields, deleted after 90 days">
       <rect class="box fill-r" x="10" y="55" width="180" height="80"/><text class="on-dark" x="32" y="90">You say yes</text><text class="small on-dark" x="32" y="112">default is no</text>
       <path class="arrow" d="M195 95 H265"/>
-      <rect class="box" x="270" y="35" width="260" height="120"/><text x="292" y="65">Six basic fields</text><text class="small" x="292" y="90">version · arch · channel</text><text class="small" x="292" y="112">boot ok? · update ok?</text><text class="small" x="292" y="134">rotating ID, no IP</text>
+      <rect class="box" x="270" y="35" width="260" height="120"/><text x="292" y="65">Ten basic fields</text><text class="small" x="292" y="90">version · arch · channel</text><text class="small" x="292" y="112">boot ok? · update ok?</text><text class="small" x="292" y="134">rotating ID, no IP</text>
       <path class="arrow" d="M535 95 H605"/>
       <rect class="box" x="610" y="55" width="280" height="80"/><text x="632" y="90">Counts only</text><text class="small" x="632" y="112">deleted after 90 days</text>
       <text class="small" x="270" y="190">No hostname. No files. No logs. Turn it off any time.</text>
@@ -304,10 +304,9 @@ update ready — reboot when <span class="r">you</span> choose
         <li>oxctl and the system tools</li>
         <li>The web UI replacing Cockpit</li>
         <li>Installer logic, with a GUI installer next beta</li>
-        <li>musl static binaries, uutils, sudo-rs</li>
-        <li>Rust NTP, lean network tooling</li>
+        <li>uutils and sudo-rs, included but not the defaults yet</li>
         <li>Telemetry client — opt-in only</li>
-        <li>SSH choice at install, OpenSSH as backup</li>
+        <li>Not yet: Rust NTP, a Rust SSH server, musl-everything. Those are staged work, not in Azure.</li>
       </ul>
     </div>
     <div>
@@ -328,7 +327,7 @@ update ready — reboot when <span class="r">you</span> choose
 
 <section id="download">
   <div class="sec-head"><span class="n">§6</span><h2>Download</h2></div>
-  <p class="intro">Azure is public now. Download the ISO or pull the container image. Please test it in a VM first. It is a beta.</p>
+  <p class="intro">Azure is public now. Download the ISO or pull the container image. Please test it in a VM first. It is a beta. There is no public qcow2 for 1.0; a keyless one is planned for 1.1.</p>
   <div class="ticket">
     <div>
       <p class="lbl" style="color:var(--rust)">Beta ISO · x86_64</p>
@@ -341,7 +340,7 @@ update ready — reboot when <span class="r">you</span> choose
       <p class="mono" style="font-size:13.5px;word-break:break-all">ghcr.io/chrispan0/oxidation:latest<br>docker.io/cpan0/oxidation:latest</p>
       <p style="margin:0">Tags: <span class="mono">latest</span>, <span class="mono">v1.0.0</span>, <span class="mono">main</span>, and one per commit. All signed.</p>
       <p class="lbl" style="margin-top:20px">Requirements</p>
-      <p style="margin:0">x86_64. UEFI is best. For a VM, use at least 4 GiB RAM, 2 CPUs, and a 20 GiB disk. ARM64 comes later.</p>
+      <p style="margin:0">x86_64. UEFI is best. For a VM, use 8 GiB RAM, 4 CPUs, and a 40 GiB disk, like the release notes say. ARM64 comes later.</p>
     </div>
   </div>
 </section>
