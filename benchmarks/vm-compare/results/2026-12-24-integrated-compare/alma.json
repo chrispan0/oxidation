@@ -1,0 +1,210 @@
+{
+  "distro": "alma",
+  "label": "AlmaLinux 10 GenericCloud (base control)",
+  "image": "/home/chris/bench-track-b/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2",
+  "vm": {
+    "vcpus": 2,
+    "ram_mib": 4096,
+    "disk": "40G",
+    "firmware": "OVMF UEFI",
+    "machine": "q35 KVM cpu=host",
+    "net": "virtio-net user hostfwd",
+    "disk_bus": "virtio-blk qcow2 overlay"
+  },
+  "key_source": "harness-generated, cloud-init seed",
+  "image_bytes": 520749056,
+  "image_sha256": "b8efabfc602bc911b9345a004906b4bcc42e8ef164f9f207076ccd3305020c78",
+  "image_qemu_info": {
+    "children": [
+      {
+        "name": "file",
+        "info": {
+          "children": [],
+          "virtual-size": 520749056,
+          "filename": "/home/chris/bench-track-b/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2",
+          "format": "file",
+          "actual-size": 520749056,
+          "format-specific": {
+            "type": "file",
+            "data": {}
+          },
+          "dirty-flag": false
+        }
+      }
+    ],
+    "virtual-size": 10737418240,
+    "filename": "/home/chris/bench-track-b/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2",
+    "cluster-size": 65536,
+    "format": "qcow2",
+    "actual-size": 520749056,
+    "format-specific": {
+      "type": "qcow2",
+      "data": {
+        "compat": "1.1",
+        "compression-type": "zlib",
+        "lazy-refcounts": false,
+        "refcount-bits": 16,
+        "corrupt": false,
+        "extended-l2": false
+      }
+    },
+    "dirty-flag": false
+  },
+  "first_boot": {
+    "tag": "first",
+    "host_loadavg_before": [
+      "1.76",
+      "3.79",
+      "5.45"
+    ],
+    "sshd_banner_s": 13.941,
+    "ssh_true_s": 15.967,
+    "cloud_init_done_s_from_qemu_start": 22.771,
+    "cloud_init_status": "........................status: done"
+  },
+  "probe_fresh": {
+    "os_pretty": "AlmaLinux 10.3 (Mauve Lion)",
+    "kernel": "6.12.0-264.24.1.el10_3.x86_64",
+    "arch": "x86_64",
+    "systemd_analyze": "Startup finished in 1.188s (kernel) + 2.862s (initrd) + 15.468s (userspace) = 19.520s",
+    "is_system_running": "running",
+    "units_failed": "0",
+    "services_running": "19",
+    "mem_total_mib": "3905",
+    "mem_used_mib": "444",
+    "mem_available_mib": "3460",
+    "crashkernel": "none",
+    "rss_sum_mib": "248",
+    "processes": "147",
+    "rootfs_used": "1.5G/39G (4%)",
+    "rootfs_used_bytes": "1557237760",
+    "var_used": "1.5G/39G (4%)",
+    "packages": "380",
+    "package_bytes_total": "750578180",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "boots": [
+    {
+      "tag": "boot1",
+      "host_loadavg_before": [
+        "2.17",
+        "3.71",
+        "5.37"
+      ],
+      "sshd_banner_s": 10.631,
+      "ssh_true_s": 11.002,
+      "boot_finished_s": 15.434,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 1.310s (kernel) + 2.490s (initrd) + 8.153s (userspace) = 11.955s "
+    },
+    {
+      "tag": "boot2",
+      "host_loadavg_before": [
+        "2.35",
+        "3.64",
+        "5.31"
+      ],
+      "sshd_banner_s": 10.12,
+      "ssh_true_s": 10.458,
+      "boot_finished_s": 14.858,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 1.254s (kernel) + 2.293s (initrd) + 8.304s (userspace) = 11.853s "
+    },
+    {
+      "tag": "boot3",
+      "host_loadavg_before": [
+        "2.56",
+        "3.61",
+        "5.25"
+      ],
+      "sshd_banner_s": 11.124,
+      "ssh_true_s": 11.444,
+      "boot_finished_s": 15.86,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 1.448s (kernel) + 2.653s (initrd) + 8.630s (userspace) = 12.732s "
+    },
+    {
+      "tag": "boot4",
+      "host_loadavg_before": [
+        "2.26",
+        "3.47",
+        "5.17"
+      ],
+      "sshd_banner_s": 11.125,
+      "ssh_true_s": 11.446,
+      "boot_finished_s": 15.845,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 1.485s (kernel) + 2.524s (initrd) + 8.374s (userspace) = 12.384s "
+    },
+    {
+      "tag": "boot5",
+      "host_loadavg_before": [
+        "1.94",
+        "3.30",
+        "5.07"
+      ],
+      "sshd_banner_s": 10.526,
+      "ssh_true_s": 10.868,
+      "boot_finished_s": 15.261,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 1.217s (kernel) + 2.287s (initrd) + 8.490s (userspace) = 11.995s "
+    }
+  ],
+  "boot_median": {
+    "sshd_banner_s": 10.631,
+    "ssh_true_s": 11.002,
+    "boot_finished_s": 15.434
+  },
+  "ssh_true_latency_s": {
+    "n": 20,
+    "samples": [
+      0.127,
+      0.124,
+      0.123,
+      0.126,
+      0.126,
+      0.12,
+      0.123,
+      0.121,
+      0.131,
+      0.114,
+      0.118,
+      0.117,
+      0.126,
+      0.117,
+      0.122,
+      0.117,
+      0.122,
+      0.127,
+      0.119,
+      0.123
+    ],
+    "median": 0.122
+  },
+  "probe_idle_5min": {
+    "os_pretty": "AlmaLinux 10.3 (Mauve Lion)",
+    "kernel": "6.12.0-264.24.1.el10_3.x86_64",
+    "arch": "x86_64",
+    "systemd_analyze": "Startup finished in 1.217s (kernel) + 2.287s (initrd) + 8.490s (userspace) = 11.995s",
+    "is_system_running": "running",
+    "units_failed": "0",
+    "services_running": "18",
+    "mem_total_mib": "3905",
+    "mem_used_mib": "409",
+    "mem_available_mib": "3495",
+    "crashkernel": "none",
+    "rss_sum_mib": "240",
+    "processes": "144",
+    "rootfs_used": "1.5G/39G (4%)",
+    "rootfs_used_bytes": "1558286336",
+    "var_used": "1.5G/39G (4%)",
+    "packages": "380",
+    "package_bytes_total": "750578180",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "workloads": {
+    "skipped": "yes"
+  }
+}

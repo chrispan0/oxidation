@@ -1,0 +1,193 @@
+{
+  "distro": "oxidation",
+  "label": "Oxidation integrated a68e83e (ISO-install qcow2, cloud-init off)",
+  "image": "/home/chris/Oxidation/output/bench-integrated-20261224/qcow2/disk.qcow2",
+  "vm": {
+    "vcpus": 2,
+    "ram_mib": 4096,
+    "disk": "40G",
+    "firmware": "OVMF UEFI",
+    "machine": "q35 KVM cpu=host",
+    "net": "virtio-net user hostfwd",
+    "disk_bus": "virtio-blk qcow2 overlay"
+  },
+  "key_source": "pre-authorized key file",
+  "image_bytes": 2201288704,
+  "image_sha256": "6d266337a1e0036aa5b77ae6f27b6fbda2a39e16b97f7c3cf98fb1db55fb285c",
+  "image_qemu_info": {
+    "children": [
+      {
+        "name": "file",
+        "info": {
+          "children": [],
+          "virtual-size": 2201288704,
+          "filename": "/home/chris/Oxidation/output/bench-integrated-20261224/qcow2/disk.qcow2",
+          "format": "file",
+          "actual-size": 2201227264,
+          "format-specific": {
+            "type": "file",
+            "data": {}
+          },
+          "dirty-flag": false
+        }
+      }
+    ],
+    "virtual-size": 21474836480,
+    "filename": "/home/chris/Oxidation/output/bench-integrated-20261224/qcow2/disk.qcow2",
+    "cluster-size": 65536,
+    "format": "qcow2",
+    "actual-size": 2201227264,
+    "format-specific": {
+      "type": "qcow2",
+      "data": {
+        "compat": "1.1",
+        "compression-type": "zlib",
+        "lazy-refcounts": false,
+        "refcount-bits": 16,
+        "corrupt": false,
+        "extended-l2": false
+      }
+    },
+    "dirty-flag": false
+  },
+  "first_boot": {
+    "tag": "first",
+    "host_loadavg_before": [
+      "4.32",
+      "5.15",
+      "6.16"
+    ],
+    "sshd_banner_s": 38.83,
+    "ssh_true_s": 40.046,
+    "cloud_init_done_s_from_qemu_start": 43.232,
+    "cloud_init_status": "Traceback (most recent call last):\n  File \"/usr/bin/cloud-init\", line 33, in <module>\n    sys.exit(load_entry_point('cloud-init==24.4', 'console_scripts', 'cloud-init')())\n             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/cmd/main.py\", line 1263, in main\n    return sub_main(args)\n           ^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/cmd/main.py\", line 1384, in sub_main\n    retval = functor(name, args)\n             ^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/cmd/status.py\", line 234, in handle_status_args\n    paths = read_cfg_paths()\n            ^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/cmd/devel/__init__.py\", line 22, in read_cfg_paths\n    init.read_cfg()\n  File \"/usr/lib/python3.12/site-packages/cloudinit/stages.py\", line 278, in read_cfg\n    self._cfg = self._read_cfg(extra_fns)\n                ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/stages.py\", line 288, in _read_cfg\n    initial_config = self._read_bootstrap_cfg(extra_fns, {})\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/stages.py\", line 308, in _read_bootstrap_cfg\n    base_cfg=fetch_base_config(\n             ^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/stages.py\", line 1154, in fetch_base_config\n    read_runtime_config(run_dir),\n    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/stages.py\", line 1141, in read_runtime_config\n    return util.read_conf(os.path.join(run_dir, \"cloud.cfg\"))\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/util.py\", line 323, in read_conf\n    config_file = load_text_file(fname)\n                  ^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/util.py\", line 1582, in load_text_file\n    return decode_binary(load_binary_file(fname, read_cb=read_cb, quiet=quiet))\n                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/site-packages/cloudinit/util.py\", line 1566, in load_binary_file\n    with open(fname, \"rb\") as ifh:\n         ^^^^^^^^^^^^^^^^^\nPermissionError: [Errno 13] Permission denied: '/run/cloud-init/cloud.cfg'"
+  },
+  "probe_fresh": {
+    "os_pretty": "Oxidation OS 1.1.0",
+    "kernel": "6.12.0-264.29.1.el10_3.x86_64",
+    "arch": "x86_64",
+    "systemd_analyze": "Startup finished in 2.697s (kernel) + 6.459s (initrd) + 20.851s (userspace) = 30.008s",
+    "is_system_running": "running",
+    "units_failed": "0",
+    "services_running": "16",
+    "mem_total_mib": "3904",
+    "mem_used_mib": "472",
+    "mem_available_mib": "3432",
+    "crashkernel": "crashkernel=8G-64G:256M,64G-:512M",
+    "rss_sum_mib": "271",
+    "processes": "142",
+    "rootfs_used": "8.5M/8.5M (100%)",
+    "rootfs_used_bytes": "8851456",
+    "sysroot_used": "2.7G/39G (7%)",
+    "sysroot_used_bytes": "2850885632",
+    "var_used": "2.7G/39G (7%)",
+    "packages": "573",
+    "package_bytes_total": "1520516842",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "boots": [
+    {
+      "tag": "boot1",
+      "host_loadavg_before": [
+        "7.81",
+        "5.87",
+        "6.32"
+      ],
+      "sshd_banner_s": 31.209,
+      "ssh_true_s": 32.588,
+      "boot_finished_s": 32.974,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 4.028s (kernel) + 7.728s (initrd) + 11.008s (userspace) = 22.765s "
+    },
+    {
+      "tag": "boot2",
+      "host_loadavg_before": [
+        "6.47",
+        "6.77",
+        "6.63"
+      ],
+      "sshd_banner_s": 27.773,
+      "ssh_true_s": 28.993,
+      "boot_finished_s": 29.423,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 3.844s (kernel) + 6.721s (initrd) + 9.019s (userspace) = 19.585s "
+    },
+    {
+      "tag": "boot3",
+      "host_loadavg_before": [
+        "5.91",
+        "6.59",
+        "6.58"
+      ],
+      "sshd_banner_s": 25.68,
+      "ssh_true_s": 27.179,
+      "boot_finished_s": 27.551,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 3.266s (kernel) + 6.654s (initrd) + 8.551s (userspace) = 18.472s "
+    },
+    {
+      "tag": "boot4",
+      "host_loadavg_before": [
+        "6.77",
+        "6.70",
+        "6.62"
+      ],
+      "sshd_banner_s": 30.032,
+      "ssh_true_s": 31.456,
+      "boot_finished_s": 31.912,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 4.013s (kernel) + 7.868s (initrd) + 8.792s (userspace) = 20.674s "
+    },
+    {
+      "tag": "boot5",
+      "host_loadavg_before": [
+        "6.69",
+        "6.91",
+        "6.73"
+      ],
+      "sshd_banner_s": 32.939,
+      "ssh_true_s": 35.766,
+      "boot_finished_s": 36.36,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 4.198s (kernel) + 7.311s (initrd) + 13.010s (userspace) = 24.520s "
+    }
+  ],
+  "boot_median": {
+    "sshd_banner_s": 30.032,
+    "ssh_true_s": 31.456,
+    "boot_finished_s": 31.912
+  },
+  "ssh_true_latency_s": {
+    "n": 0,
+    "samples": [],
+    "median": null
+  },
+  "probe_idle_5min": {
+    "os_pretty": "Oxidation OS 1.1.0",
+    "kernel": "6.12.0-264.29.1.el10_3.x86_64",
+    "arch": "x86_64",
+    "systemd_analyze": "Startup finished in 4.198s (kernel) + 7.311s (initrd) + 13.010s (userspace) = 24.520s",
+    "is_system_running": "running",
+    "units_failed": "0",
+    "services_running": "15",
+    "mem_total_mib": "3905",
+    "mem_used_mib": "443",
+    "mem_available_mib": "3461",
+    "crashkernel": "crashkernel=8G-64G:256M,64G-:512M",
+    "rss_sum_mib": "255",
+    "processes": "137",
+    "rootfs_used": "8.5M/8.5M (100%)",
+    "rootfs_used_bytes": "8851456",
+    "sysroot_used": "2.7G/39G (7%)",
+    "sysroot_used_bytes": "2876239872",
+    "var_used": "2.7G/39G (7%)",
+    "packages": "573",
+    "package_bytes_total": "1520516842",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "workloads": {
+    "skipped": "yes"
+  }
+}

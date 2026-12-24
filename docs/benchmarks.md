@@ -134,6 +134,44 @@ this table is narrow: same kernel-class performance, atomic
 updates, bigger footprint, slower boot finish until kdump is fixed.
 Why use it anyway, in plain words: [why-oxidation.md](why-oxidation.md).
 
+## Integrated A/B: main a68e83e vs 1.1.0 (2026-12-24 afternoon)
+
+After speed-slim, boot-speed, rust-swaps, Wi-Fi, boot-strip
+(cloud-init off on ISO installs), and the AlmaLinux base digest
+bump landed, integrated `origin/main` a68e83e was built and
+measured against the 1.1.0 qcow2 with the same harness, same VM
+(2 vCPU, 4 GiB), 5 boots per side alternating order, plus a
+sequential Debian 13 / AlmaLinux 10 compare. Raw JSON, full
+logs, method, and caveats (host load 2–8 across the session,
+swap full, candidate qcow2 is the rootless ISO-install route
+with a throwaway key, not BIB):
+[`benchmarks/vm-compare/results/2026-12-24-integrated-compare/SUMMARY.md`](../benchmarks/vm-compare/results/2026-12-24-integrated-compare/SUMMARY.md)
+and [`2026-12-24-integrated-ab/AB.md`](../benchmarks/vm-compare/results/2026-12-24-integrated-ab/AB.md).
+
+A/B medians (same session; absolutes ~2.5x the morning run
+because the laptop was loaded, so only the relative deltas
+are claimed): sshd banner -22.0%, SSH works -21.7%
+(38.713s to 30.311s), boot finished -33.7% (46.226s to
+30.662s), probe mem used -11.0% (508 to 452 MiB), MemTotal
+3649 to 3905 MiB (crashkernel no longer reserved below
+8 GiB). RSS sum, disk used, and mem available deltas are
+under 10%: parity. Failed units 0 both sides; packages
+569 to 573.
+
+It still loses the compare: Debian 13 SSH/finished medians
+20.382s/20.624s and AlmaLinux 10 11.002s/15.434s vs candidate
+31.456s/31.912s in sequential runs under differing load
+(candidate ran first at load 6–8, Alma last at load ~2, so
+exact competitor deltas are indicative, direction matches
+the morning table). Idle RAM ~5 min: candidate 443 MiB,
+Debian 276 MiB, Alma 409 MiB. Disk fresh 2.7G vs 0.6G vs
+1.5G; packages 573 vs 322 vs 380. Candidate SSH latency
+burst failed 0/20 after boot5 (Debian 0.214s, Alma 0.122s;
+candidate SSH worked again for the idle probe) — recorded,
+no latency claim, cause unproven. No image-size claim: the
+candidate qcow2 route is uncompressed ISO-install, not the
+BIB cloud image.
+
 ## Proving a fix: one change at a time
 
 No fix gets claimed from a single boot or a hunch. Each candidate
