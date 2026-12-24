@@ -34,7 +34,8 @@ Exit codes: `0` ok, `1` I/O error, `2` invalid answer file / usage.
 Warnings (tag-only image pin, permissive SELinux, `wipe = false`,
 missing SSH key for Kickstart) print but do not fail validation.
 Dry-run, validation, preflight and Kickstart output state that the
-default Kickstart gives the admin no root access.
+default Kickstart gives the locked, key-only admin NOPASSWD sudo
+(the key is root-equivalent).
 
 ## Answer file
 
@@ -246,9 +247,13 @@ Static IPv6 uses an address with a prefix length and disables IPv4.
 The directive includes the gateway and any configured DNS servers.
 The renderer emits a UEFI/GPT
 layout. By default it locks the root and admin passwords and omits any
-answer-file hash, so stdout and the Kickstart contain no password. The
-admin can log in over SSH but has no root access through `sudo`. stderr
-and a comment in the Kickstart say so. `--output NEWFILE` writes the same
+answer-file hash, so stdout and the Kickstart contain no password.
+Because a locked password can never satisfy wheel's
+password-required `sudo` (and root is locked too), a `%post` drop-in
+(`/etc/sudoers.d/oxidation-admin`) grants the admin NOPASSWD sudo:
+the SSH key is root-equivalent. stderr and a comment in the
+Kickstart say so. Set a password and remove that file to require
+one for sudo, or use password-backed sudo below. `--output NEWFILE` writes the same
 locked content to a new 0600 file.
 
 ### Password-backed sudo
@@ -278,7 +283,8 @@ including as a symlink, and is created as 0600. Output and errors never
 print the hash. Only the admin line becomes
 `user --name=ADMIN --groups=wheel --iscrypted --password=HASH`. Root stays
 `rootpw --lock`. Key-only SSH is unchanged and an SSH key is still
-required. The image adds no passwordless sudo.
+required. This mode adds no passwordless sudo; sudo uses the
+embedded password.
 
 The file embeds the hash, which allows offline guessing. Restrict the
 answer file, Kickstart, builder `config.toml` and ISO to the operator.

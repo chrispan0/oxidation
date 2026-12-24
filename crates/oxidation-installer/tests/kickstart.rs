@@ -79,7 +79,7 @@ fn only_explicit_private_output_can_contain_the_admin_hash() {
     for credential in [String::new(), format!("password_hash = \"{hash}\"")] {
         f.answers(&credential);
         let (ks, warning) = f.run(&["--kickstart"], 0);
-        assert!(ks.contains("no root access") && warning.contains("no root access"));
+        assert!(ks.contains("NOPASSWD sudo") && warning.contains("NOPASSWD sudo"));
         assert!(ks.contains("rootpw --lock\nuser --name=operator --groups=wheel --lock\n"));
         assert!(!ks.contains("--password="));
         for args in [
@@ -87,16 +87,20 @@ fn only_explicit_private_output_can_contain_the_admin_hash() {
             &["--validate-only"],
             &["--validate-only", "--json"],
         ] {
-            assert!(f.run(args, 0).0.contains("no root access"));
+            assert!(f.run(args, 0).0.contains("NOPASSWD sudo"));
         }
         // Missing disk pins block the non-destructive preflight, not the renderer.
         let report = f.run(&["--preflight"], 2).1;
-        assert!(report.contains("[ok] kickstart renders") && report.contains("no root access"));
+        assert!(report.contains("[ok] kickstart renders") && report.contains("NOPASSWD sudo"));
     }
 
     f.run(&["--kickstart", "--output", "locked.ks"], 0);
     let locked = fs::read_to_string(f.0.join("locked.ks")).unwrap();
     assert!(!locked.contains(SECRET) && locked.contains("--groups=wheel --lock"));
+    // Locked key-only admin gets a sudo path (NOPASSWD drop-in);
+    // without it sudo could never authenticate.
+    assert!(locked.contains("'operator' > /etc/sudoers.d/oxidation-admin"));
+    assert!(locked.contains("NOPASSWD: ALL"));
     let (out, warning) = f.run(PRIVATE, 0);
     assert!(!out.contains("--password="));
     assert!(warning.contains("password hash") && warning.contains("ISO"));

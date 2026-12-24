@@ -23,4 +23,6 @@ part /boot/efi --fstype=efi --size=@@EFI_SIZE@@ --ondisk=@@DISK@@
 part /boot --fstype=ext4 --size=@@BOOT_SIZE@@ --ondisk=@@DISK@@
 part / --fstype=xfs --size=1024 --grow --ondisk=@@DISK@@
 
+@@ADMIN_POST@@
+
 @@TELEMETRY_POST@@

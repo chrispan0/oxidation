@@ -149,8 +149,9 @@ ref = "ghcr.io/chrispan0/oxidation:v1.0.0"
 [user]
 name = "admin"
 ssh_authorized_keys = ["ssh-ed25519 AAAA...REPLACE-ME admin@example"]
-# Default Kickstart: no root access, even with a hash here.
-# For sudo use --kickstart --answer-file FILE --use-password-hash --output NEWFILE.
+# Default Kickstart: locked admin with NOPASSWD sudo (key is root-equivalent).
+# For password-backed sudo instead use --kickstart --answer-file FILE
+# --use-password-hash --output NEWFILE.
 # password_hash = "$6$..."   # complete crypt hash only; keep this file private
 
 [telemetry]
@@ -960,7 +961,7 @@ pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
     }
 }
 
-const LOCKED_NOTICE: &str = "Default Kickstart: SSH key login only. The admin has no root access because sudo cannot authenticate.";
+const LOCKED_NOTICE: &str = "Default Kickstart: SSH key login only. The locked admin has NOPASSWD sudo, so the key is root-equivalent.";
 const PRIVATE_NOTICE: &str = "This Kickstart contains the admin password hash for sudo. Keep the answer file, Kickstart, builder config and ISO private.";
 
 fn warnings(a: &Answers) -> Vec<String> {
@@ -1570,6 +1571,32 @@ impl KickstartMode {
     }
 }
 
+/// Kickstart %post granting the locked, key-only admin a sudo path.
+/// Root and the admin password are both locked and SSH is key-only,
+/// so wheel's password-required sudo could never authenticate: the
+/// install would have no path to root at all. The drop-in makes the
+/// SSH key root-equivalent (the cloud-image model); set a password
+/// and remove /etc/sudoers.d/oxidation-admin to require one instead.
+/// AdminPassword mode needs no drop-in: sudo uses that password.
+/// The username is validated (valid_username) before rendering, so
+/// no user input can break out of the sudoers line.
+fn admin_post(mode: KickstartMode, username: &str) -> String {
+    match mode {
+        KickstartMode::AdminPassword => String::new(),
+        KickstartMode::Example | KickstartMode::Locked => format!(
+            "%post\n\
+             # Locked key-only admin: NOPASSWD sudo, or sudo can never\n\
+             # authenticate. Key is root-equivalent; remove this file\n\
+             # after setting a password to require one for sudo.\n\
+             install -d -m 0755 /etc/sudoers.d\n\
+             printf '%s ALL=(ALL) NOPASSWD: ALL\\n' '{username}' > /etc/sudoers.d/oxidation-admin\n\
+             chmod 0440 /etc/sudoers.d/oxidation-admin\n\
+             restorecon /etc/sudoers.d/oxidation-admin 2>/dev/null || true\n\
+             %end"
+        ),
+    }
+}
+
 /// Kickstart %post that records the install-time telemetry answer in
 /// the installed system. Yes writes an enabled config with the opt-in
 /// endpoint; no writes an explicit disabled config, so the shipped
@@ -1683,6 +1710,7 @@ fn render_kickstart(a: &Answers, mode: KickstartMode) -> Result<String, String> 
         ("SSH_KEYS", &keys.join("\n")),
         ("ACCESS_NOTICE", mode.notice()),
         ("ADMIN_AUTH", &admin_auth),
+        ("ADMIN_POST", &admin_post(mode, &a.username)),
         ("TELEMETRY_POST", &telemetry_post(a.telemetry)),
     ] {
         output = output.replace(&format!("@@{name}@@"), value);
@@ -1999,8 +2027,10 @@ USAGE:
   oxidation-installer --dry-run            (labelled EXAMPLE plan; use --answer-file for a real one)
   oxidation-installer                      (interactive on a TTY, else this help)
 
-The default Kickstart locks both passwords: no root access via sudo.
---use-password-hash embeds user.password_hash for the wheel admin only.
+The default Kickstart locks both passwords and grants the key-only
+admin NOPASSWD sudo (the key is root-equivalent).
+--use-password-hash embeds user.password_hash for the wheel admin only,
+and sudo then requires that password instead.
 Keep the answer file, 0600 Kickstart and ISO private. SSH stays key-only.
 
 A real (destructive) install is not implemented yet: --dry-run prints the
@@ -2359,6 +2389,10 @@ mod tests {
         assert!(rendered.contains("clearpart --all --initlabel --disklabel=gpt --drives=vda"));
         assert!(rendered.contains("rootpw --lock"));
         assert!(rendered.contains("user --name=admin --groups=wheel --lock"));
+        // Locked admin must still reach root: NOPASSWD drop-in, or
+        // password-required sudo can never authenticate.
+        assert!(rendered.contains("'admin' > /etc/sudoers.d/oxidation-admin"));
+        assert!(rendered.contains("NOPASSWD: ALL"));
         assert!(rendered.contains(&format!("ostreecontainer --url={} ", shipped.image)));
         assert_eq!(
             rendered
@@ -3032,7 +3066,7 @@ mod tests {
         assert!(out.contains("\"valid\":true"), "{out}");
         assert!(out.contains("\"network_mode\":\"dhcp\""), "{out}");
         assert!(!out.contains("ssh-ed25519"), "keys must not leak: {out}");
-        assert!(out.contains("no root access"));
+        assert!(out.contains("NOPASSWD sudo"));
         assert!(!out.to_lowercase().contains("password"), "{out}");
         let bad = dir.join("bad.toml");
         std::fs::write(&bad, "[system]\nhostname = \"bad host!\"\n").unwrap();

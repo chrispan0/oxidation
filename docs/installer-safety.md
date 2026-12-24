@@ -147,7 +147,9 @@ by the pinned serial. Recheck after any disk or configuration change.
 A known default password would give anyone with it the same access on
 every install. The GUI is SSH-key-only. The default Kickstart locks both
 passwords and omits `[user].password_hash` even if supplied, so stdout
-does not expose it and the admin key alone gives no root access.
+does not expose it. The locked admin gets NOPASSWD sudo via a
+`%post` drop-in, since password-required sudo could never
+authenticate; the admin key is therefore root-equivalent.
 
 Only `--kickstart --answer-file answers.toml --use-password-hash --output NEWFILE`
 embeds a validated crypt hash for the `wheel` admin. Plaintext is rejected.

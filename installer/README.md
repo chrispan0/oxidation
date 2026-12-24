@@ -35,8 +35,9 @@ than `oxidation-firstboot` (quotes, backslashes and `@@` are also refused).
 `--interactive --output` refuses to write (exit 2) when answers are invalid.
 
 Replace all placeholders and supply a real admin SSH public key.
-By default both passwords are locked and the admin has no root access.
-For sudo, follow [password-backed sudo](../docs/installer.md#password-backed-sudo)
+By default both passwords are locked and the key-only admin has
+NOPASSWD sudo (the key is root-equivalent).
+For password-backed sudo instead, follow [password-backed sudo](../docs/installer.md#password-backed-sudo)
 and keep the private Kickstart out of build-iso dry runs. Root stays locked
 and SSH stays key-only. **Anaconda's `clearpart` erases the selected disk.**
 The Rust installer renders configuration and plans. Its destructive
