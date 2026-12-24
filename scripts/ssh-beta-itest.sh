@@ -29,50 +29,50 @@ printf 'admin_user=%s\nhost_key=%s\nauthorized_keys=%s\ntrusted_user_ca_keys=%s\
 chmod 600 "$D/config"
 
 "$BIN" check --config "$D/config" >/dev/null || fail "check"
-"$BIN" serve --listen 127.0.0.1:$PORT --config "$D/config" >"$D/log" 2>&1 &
+"$BIN" serve --listen 127.0.0.1:"$PORT" --config "$D/config" >"$D/log" 2>&1 &
 SRV=$!
 sleep 1
-SSH="ssh -p $PORT -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+SSH=(ssh -p "$PORT" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
-out=$($SSH -i "$D/user_key" "$USER_NAME@127.0.0.1" 'echo hello-beta' 2>/dev/null) \
+out=$("${SSH[@]}" -i "$D/user_key" "$USER_NAME@127.0.0.1" 'echo hello-beta' 2>/dev/null) \
     || fail "exec"
 [ "$out" = "hello-beta" ] || fail "exec output: $out"
-$SSH -i "$D/user_key" "$USER_NAME@127.0.0.1" 'exit 7' 2>/dev/null
+"${SSH[@]}" -i "$D/user_key" "$USER_NAME@127.0.0.1" 'exit 7' 2>/dev/null
 [ $? -eq 7 ] || fail "exit code propagation"
 
-out=$(printf 'echo pty-works; tty; exit\n' | timeout 10 ssh -tt -p $PORT -i "$D/user_key" \
+out=$(printf 'echo pty-works; tty; exit\n' | timeout 10 ssh -tt -p "$PORT" -i "$D/user_key" \
     -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR "$USER_NAME@127.0.0.1" 2>/dev/null | tr -d '\r')
 echo "$out" | grep -q 'pty-works' || fail "pty shell output"
 echo "$out" | grep -q '/dev/pts/' || fail "pty allocation"
 
-echo "put /etc/hostname $D/uploaded" | timeout 10 sftp -P $PORT -i "$D/user_key" \
+echo "put /etc/hostname $D/uploaded" | timeout 10 sftp -P "$PORT" -i "$D/user_key" \
     -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR -b - "$USER_NAME@127.0.0.1" >/dev/null 2>&1 \
     || fail "sftp upload"
 [ -f "$D/uploaded" ] || fail "sftp uploaded file missing"
 
 # Forwarding must be refused (remote immediately, local on connect).
-timeout 8 $SSH -i "$D/user_key" -o ExitOnForwardFailure=yes \
+timeout 8 "${SSH[@]}" -i "$D/user_key" -o ExitOnForwardFailure=yes \
     -R 18099:127.0.0.1:22 -N "$USER_NAME@127.0.0.1" 2>/dev/null \
     && fail "remote forwarding was allowed"
 
-$SSH -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+"${SSH[@]}" -o PreferredAuthentications=password -o PubkeyAuthentication=no \
     "$USER_NAME@127.0.0.1" true 2>/dev/null && fail "password auth was allowed"
-$SSH -i "$D/other_key" "$USER_NAME@127.0.0.1" true 2>/dev/null \
+"${SSH[@]}" -i "$D/other_key" "$USER_NAME@127.0.0.1" true 2>/dev/null \
     && fail "unauthorized key was allowed"
 
-out=$($SSH -i "$D/cert_key" "$USER_NAME@127.0.0.1" 'echo cert-works' 2>/dev/null) \
+out=$("${SSH[@]}" -i "$D/cert_key" "$USER_NAME@127.0.0.1" 'echo cert-works' 2>/dev/null) \
     || fail "certificate auth"
 [ "$out" = "cert-works" ] || fail "certificate output: $out"
 
-out=$($SSH -i "$D/forced_key" "$USER_NAME@127.0.0.1" 'echo client-command' 2>/dev/null) \
+out=$("${SSH[@]}" -i "$D/forced_key" "$USER_NAME@127.0.0.1" 'echo client-command' 2>/dev/null) \
     || fail "forced command"
 [ "$out" = "forced-ran" ] || fail "forced command output: $out"
 
 # Unknown authorized_keys option poisons the whole file (fail closed).
 printf 'environment="X=1" %s\n' "$(cat "$D/user_key.pub")" >> "$D/authorized_keys"
-$SSH -i "$D/user_key" "$USER_NAME@127.0.0.1" true 2>/dev/null \
+"${SSH[@]}" -i "$D/user_key" "$USER_NAME@127.0.0.1" true 2>/dev/null \
     && fail "poisoned authorized_keys still authenticated"
 
 echo "ssh-beta-itest: all checks passed"

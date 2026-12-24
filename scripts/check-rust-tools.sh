@@ -41,13 +41,13 @@ done
 # ntpd-rs replaces chrony; python leaf removed; web default, cockpit backup.
 rpm -q ntpd-rs >/dev/null || { echo "FAIL ntpd-rs not installed"; fail=1; }
 rpm -q chrony >/dev/null 2>&1 && { echo "FAIL chrony still installed"; fail=1; }
-grep -q 'time.nrc.ca' /etc/ntpd-rs/ntp.toml || { echo "FAIL ntpd-rs config not time.nrc.ca"; fail=1; }
+grep -q "time.nrc.ca" /etc/ntpd-rs/ntp.toml || { echo "FAIL ntpd-rs config not time.nrc.ca"; fail=1; }
 [ ! -e /usr/bin/python ] || { echo "FAIL /usr/bin/python still present"; fail=1; }
 [ -x /usr/bin/python3 ] || { echo "FAIL python3 missing"; fail=1; }
 [ "$(systemctl is-enabled oxidation-web.socket 2>/dev/null)" = "enabled" ] || { echo "FAIL oxidation-web.socket not enabled"; fail=1; }
 [ "$(systemctl is-enabled cockpit.socket 2>/dev/null)" = "disabled" ] || { echo "FAIL cockpit.socket not disabled (backup)"; fail=1; }
 rpm -q cockpit >/dev/null || { echo "FAIL cockpit backup not installed"; fail=1; }
-grep -q 'name="cockpit"' /etc/firewalld/zones/public.xml && { echo "FAIL cockpit open in firewall zone"; fail=1; }
+grep -q "name=.cockpit." /etc/firewalld/zones/public.xml && { echo "FAIL cockpit open in firewall zone"; fail=1; }
 echo "rust-swaps image assertions done (fail=$fail)"
 echo "--- versions ---"
 sudo-rs --version | head -1
