@@ -196,6 +196,8 @@ class VM:
             self.result = json.loads(existing.read_text())
         print(f"[{self.name}] packages-only boot...", flush=True)
         self.boot("packages")
+        r = self.guest("probe-packages-phase", PROBE)
+        self.result["probe_packages_phase"] = parse_kv(r.stdout)
         self.packages()
         print(f"[{self.name}] packages {self.result['packages']}", flush=True)
         self.poweroff()
@@ -221,13 +223,14 @@ class VM:
         boot_runs = []
         for i in range(1, boots + 1):
             b = self.boot(f"boot{i}")
-            a = self.ssh("systemd-analyze time 2>/dev/null; systemd-analyze blame 2>/dev/null | head -10",
+            a = self.ssh("systemd-analyze time; systemd-analyze blame 2>/dev/null | head -10",
                          timeout=120)
             (self.logs / f"{self.name}-boot{i}-analyze.log").write_text(a.stdout + a.stderr)
-            b["systemd_analyze_time"] = a.stdout.splitlines()[0] if a.stdout else ""
+            b["systemd_analyze_at_ssh"] = next((l for l in (a.stdout+a.stderr).splitlines() if "Startup finished" in l or "not yet finished" in l), "")
+            b["blame_top_at_ssh"] = next((l.strip() for l in a.stdout.splitlines() if l.strip() and "Startup" not in l), "")
             boot_runs.append(b)
             print(f"[{self.name}] boot{i} banner {b['sshd_banner_s']}s ssh {b['ssh_true_s']}s "
-                  f"| {b['systemd_analyze_time']}", flush=True)
+                  f"| {b.get('systemd_analyze_at_ssh','') or b.get('blame_top_at_ssh','')}", flush=True)
             if i < boots:
                 self.poweroff()
         self.result["boots"] = boot_runs
@@ -273,6 +276,10 @@ echo "KV services_running=$(systemctl list-units --type=service --state=running 
 echo "KV units_failed=$(systemctl --failed --no-legend 2>/dev/null | wc -l)"
 echo "KV rootfs_used=$(df -h / | awk 'NR==2{print $3"/"$2" ("$5")"}')"
 echo "KV rootfs_used_bytes=$(df -B1 / | awk 'NR==2{print $3}')"
+# bootc/composefs root reports a tiny overlay; the real deployment is /sysroot
+if [ -d /sysroot/ostree ]; then echo "KV sysroot_used=$(df -h /sysroot | awk 'NR==2{print $3"/"$2" ("$5")"}')"; echo "KV sysroot_used_bytes=$(df -B1 /sysroot | awk 'NR==2{print $3}')"; fi
+echo "KV var_used=$(df -h /var | awk 'NR==2{print $3"/"$2" ("$5")"}')"
+echo "KV is_system_running=$(systemctl is-system-running 2>/dev/null)"
 if command -v rpm >/dev/null; then echo "KV packages=$(rpm -qa | wc -l)"; fi
 if command -v dpkg >/dev/null; then echo "KV packages=$(dpkg -l | grep -c '^ii')"; fi
 echo "KV selinux=$(getenforce 2>/dev/null || echo n/a)"
