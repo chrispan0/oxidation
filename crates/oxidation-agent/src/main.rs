@@ -178,7 +178,10 @@ struct ProbeCache<T> {
 
 impl<T: Clone> ProbeCache<T> {
     const fn new(ttl: Duration) -> Self {
-        Self { ttl, slot: Mutex::new(None) }
+        Self {
+            ttl,
+            slot: Mutex::new(None),
+        }
     }
 
     fn get(&self, probe: impl FnOnce() -> Option<T>) -> Option<T> {
@@ -363,9 +366,7 @@ fn metrics() -> String {
     if std::path::Path::new("/boot").exists() {
         df_args.push("/boot");
     }
-    let df = DF_CACHE
-        .get(|| cmd("df", &df_args))
-        .unwrap_or_default();
+    let df = DF_CACHE.get(|| cmd("df", &df_args)).unwrap_or_default();
     let disk_used = disk_used_percent(&df, "/").unwrap_or(f64::NAN);
     let failed = failed_units().map_or_else(|| "NaN".to_owned(), |count| count.to_string());
     let mut output = String::new();
@@ -1041,7 +1042,7 @@ fn spawn_reboot_reporter(secs: u64) {
 mod tests {
     use super::*;
 
-#[test]
+    #[test]
     fn probe_cache_serves_ttl_then_refreshes() {
         use std::sync::atomic::AtomicUsize;
         let calls = AtomicUsize::new(0);
