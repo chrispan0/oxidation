@@ -92,9 +92,11 @@ corecmd_exec_bin(oxidation_agent_t)
 # Without this the probes fail closed (failed_units/bootc null) and
 # log AVCs on every health check (2026-12-24 re-soak).
 optional_policy(`
-	gen_require(` type systemd_systemctl_exec_t; type install_exec_t; ')
+	gen_require(` type systemd_systemctl_exec_t; type install_exec_t; type install_var_run_t; ')
+	allow oxidation_agent_t install_var_run_t:file { getattr open read };
 	allow oxidation_agent_t systemd_systemctl_exec_t:file { getattr open read map execute execute_no_trans };
 	allow oxidation_agent_t install_exec_t:file { getattr open read map execute execute_no_trans };
+	allow oxidation_agent_t init_t:system status;
 ')
 dbus_system_bus_client(oxidation_agent_t)
 init_dbus_chat(oxidation_agent_t)
@@ -197,6 +199,7 @@ optional_policy(`
 	allow oxidation_web_t install_var_run_t:file { getattr open read };
 	allow oxidation_web_t cgroup_t:dir { getattr search };
 	allow oxidation_web_t cgroup_t:file { getattr open read };
+	allow oxidation_web_t init_t:system status;
 ')
 dbus_system_bus_client(oxidation_web_t)
 init_dbus_chat(oxidation_web_t)
@@ -284,11 +287,13 @@ userdom_manage_user_home_content_symlinks(oxidation_ssh_t)
 # fails closed and only NOPASSWD sudoers entries work -- documented
 # beta limit, never grant the pre-auth daemon shadow reads.
 optional_policy(`
-	gen_require(` type tmp_t; type fs_t; type sudo_exec_t; ')
+	gen_require(` type tmp_t; type fs_t; type sudo_exec_t; type systemd_userdbd_runtime_t; ')
 	allow oxidation_ssh_t tmp_t:dir { getattr search write add_name remove_name };
 	allow oxidation_ssh_t tmp_t:file { getattr open read write create unlink rename };
 	allow oxidation_ssh_t fs_t:filesystem getattr;
 	allow oxidation_ssh_t sudo_exec_t:file { getattr open read map execute execute_no_trans };
+	allow oxidation_ssh_t self:capability { setuid setgid };
+	allow oxidation_ssh_t systemd_userdbd_runtime_t:dir { getattr search read };
 ')
 userdom_manage_user_tmp_dirs(oxidation_ssh_t)
 userdom_manage_user_tmp_files(oxidation_ssh_t)
