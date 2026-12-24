@@ -54,6 +54,14 @@ const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 fn log(event: &str, detail: &str) {
     // Journald timestamps stderr; keep one greppable line per event.
     // Never log key material, passwords (none exist) or command text.
+    // Control characters are escaped so a client-controlled value can
+    // never forge a second log line (log injection).
+    let detail = detail
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect::<String>();
     eprintln!("oxidation-ssh-beta event={event} {detail}");
 }
 
@@ -96,7 +104,7 @@ fn lookup_account(name: &str) -> Result<Account, String> {
         if fields.len() == 7 && fields[0] == name {
             let uid: u32 = fields[2]
                 .parse()
-                .map_err(|_| format!("bad uid for {name} in /etc/passwd"))?;
+                .map_err(|_| "bad uid in /etc/passwd".to_string())?;
             return Ok(Account {
                 name: name.to_string(),
                 uid,
@@ -105,57 +113,41 @@ fn lookup_account(name: &str) -> Result<Account, String> {
             });
         }
     }
-    Err(format!("admin user {name:?} not found in /etc/passwd"))
+    Err("admin user not found in /etc/passwd".into())
 }
 
 fn check_file(path: &Path, owner_uid: u32, max_mode: u32, what: &str) -> Result<Vec<u8>, String> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("{what} {}: {error}", path.display()))?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| format!("{what}: {error}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(format!(
-            "{what} {} must be a regular file, not a symlink",
-            path.display()
-        ));
+        return Err(format!("{what} must be a regular file, not a symlink"));
     }
     if metadata.uid() != owner_uid {
-        return Err(format!(
-            "{what} {} is not owned by the expected account",
-            path.display()
-        ));
+        return Err(format!("{what} is not owned by the expected account"));
     }
     let mode = metadata.permissions().mode() & 0o777;
     if mode & !max_mode != 0 {
         return Err(format!(
-            "{what} {} has mode {mode:04o}, stricter than {max_mode:04o} required",
-            path.display()
+            "{what} has mode {mode:04o}, stricter than {max_mode:04o} required"
         ));
     }
     if metadata.len() > MAX_KEY_FILE_BYTES {
-        return Err(format!("{what} {} is too large", path.display()));
+        return Err(format!("{what} is too large"));
     }
-    std::fs::read(path).map_err(|error| format!("{what} {}: {error}", path.display()))
+    std::fs::read(path).map_err(|error| format!("{what}: {error}"))
 }
 
 fn check_dir(path: &Path, owner_uid: u32, what: &str) -> Result<(), String> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| format!("{what} {}: {error}", path.display()))?;
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| format!("{what}: {error}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(format!(
-            "{what} {} must be a directory, not a symlink",
-            path.display()
-        ));
+        return Err(format!("{what} must be a directory, not a symlink"));
     }
     if metadata.uid() != owner_uid {
-        return Err(format!(
-            "{what} {} is not owned by the expected account",
-            path.display()
-        ));
+        return Err(format!("{what} is not owned by the expected account"));
     }
     let mode = metadata.permissions().mode() & 0o777;
     if mode & 0o022 != 0 {
         return Err(format!(
-            "{what} {} is group/world writable (mode {mode:04o}); StrictModes refuses it",
-            path.display()
+            "{what} is group/world writable (mode {mode:04o}); StrictModes refuses it"
         ));
     }
     Ok(())
@@ -202,8 +194,8 @@ fn load_state(config_path: &Path) -> Result<State, String> {
         return Err("admin shell is not listed in /etc/shells".into());
     }
     let host_key_bytes = check_file(&config.host_key, euid, 0o600, "host key")?;
-    let host_key = PrivateKey::from_openssh(&host_key_bytes)
-        .map_err(|error| format!("host key {}: {error}", config.host_key.display()))?;
+    let host_key =
+        PrivateKey::from_openssh(&host_key_bytes).map_err(|error| format!("host key: {error}"))?;
     if host_key.is_encrypted() {
         return Err("host key is passphrase-encrypted; the beta needs an unencrypted Ed25519 host key (mode 0600)".into());
     }
@@ -254,8 +246,8 @@ impl State {
         };
         // CA file may be root-owned (operator-provisioned) or admin-owned,
         // but never group/world writable.
-        let metadata = std::fs::symlink_metadata(path)
-            .map_err(|error| format!("trusted CA keys {}: {error}", path.display()))?;
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|error| format!("trusted CA keys: {error}"))?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err("trusted CA keys must be a regular file, not a symlink".into());
         }
@@ -265,8 +257,7 @@ impl State {
         if metadata.permissions().mode() & 0o022 != 0 {
             return Err("trusted CA keys are group/world writable".into());
         }
-        let bytes = std::fs::read(path)
-            .map_err(|error| format!("trusted CA keys {}: {error}", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|error| format!("trusted CA keys: {error}"))?;
         if bytes.len() as u64 > MAX_KEY_FILE_BYTES {
             return Err("trusted CA keys file too large".into());
         }
@@ -517,7 +508,7 @@ impl Handler {
                             .push(Cidr::parse(pattern).map_err(|_| "bad-source-address")?);
                     }
                 }
-                other => return Err(format!("unknown-critical-option:{other}")),
+                _ => return Err("unknown-critical-option".into()),
             }
         }
         for name in cert.extensions().0.keys() {
@@ -529,7 +520,7 @@ impl Handler {
                 | "permit-agent-forwarding"
                 | "permit-X11-forwarding"
                 | "permit-user-rc" => {}
-                other => return Err(format!("unknown-extension:{other}")),
+                _ => return Err("unknown-extension".into()),
             }
         }
         if !restrictions.permits(self.peer_ip(), now_unix()) {
@@ -537,7 +528,7 @@ impl Handler {
         }
         Ok(AuthInfo {
             restrictions,
-            identity: format!("cert:key_id={:?},serial={}", cert.key_id(), cert.serial()),
+            identity: format!("cert:serial={}", cert.serial()),
             method: "certificate",
         })
     }
@@ -1498,9 +1489,9 @@ where
 fn print_check(state: &State) -> Result<(), String> {
     let authorized = state.load_authorized_keys();
     let ca = state.load_ca_fingerprints()?;
-    println!("host_key={}", state.config.host_key.display());
+    println!("host_key=configured");
     println!("host_key_fingerprint={}", state.host_fingerprint);
-    println!("authorized_keys={}", state.authorized_keys_path.display());
+    println!("authorized_keys=configured");
     match &authorized {
         Ok(keys) => {
             println!("authorized_ed25519_keys={}", keys.keys.len());
