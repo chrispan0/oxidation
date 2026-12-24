@@ -49,14 +49,22 @@ permissions:
 
 concurrency:
   group: security-${{ github.ref }}
-  # False on purpose: the image build+scan takes long enough that a
-  # follow-up push would cancel it every time (observed 2026-12-24,
-  # first main run). A queued stale run is cheaper than no result.
-  cancel-in-progress: false
+  # Push/schedule: false on purpose, the image build+scan takes long
+  # enough that a follow-up push would cancel it every time (observed
+  # 2026-12-24, first main run). A queued stale run is cheaper than no
+  # result. PRs: cancel superseded runs, they only gate that PR and
+  # queueing stale 4.6m runs behind each push helps nobody.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   codeql:
     name: CodeQL (${{ matrix.language }})
+    # Not on PRs: CodeQL rust analyze alone was 235s and set the 4.6m
+    # median PR security wall. Trunk-based: PRs gate on cargo-audit
+    # (hard gate, ~10s) plus CI/fuzz; CodeQL runs on the push to main,
+    # weekly and on dispatch, minutes after landing. Findings are
+    # fix-forward on main, same as the image build.
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -127,7 +135,17 @@ jobs:
           podman --version
           df -h /
       - name: Build bootc image
-        run: podman build --pull=newer -t "$IMAGE" -f Containerfile .
+        # Read the layer cache image.yml publishes from main; this job
+        # never writes it. Feature-detected like image.yml.
+        run: |
+          cache_args=()
+          if podman build --help | grep -q -- --cache-from; then
+            if podman pull -q ghcr.io/chrispan0/oxidation:buildcache-amd64 >/dev/null 2>&1; then
+              cache_args+=(--cache-from ghcr.io/chrispan0/oxidation:buildcache-amd64)
+              echo "layer cache: reading buildcache-amd64"
+            fi
+          fi
+          podman build --pull=newer "${cache_args[@]}" -t "$IMAGE" -f Containerfile .
       - name: Export OCI archive
         # docker-archive, not oci-archive: trivy-action input expects a
         # Docker tar (manifest.json); OCI archive failed 2026-12-24.

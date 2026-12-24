@@ -46,7 +46,7 @@ permissions:
 
 concurrency:
   group: secure-boot-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true # 10s dry-run checks; superseded runs are waste
 
 jobs:
   check:
