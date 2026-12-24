@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Oxidation — a server operating system. 1.0 Azure, beta.</title>
-<meta name="description" content="Oxidation 1.0 Azure: RHEL-compatible, Rust-plastered server Linux for bare metal, VMs and cloud VPS. Install it from a Ventoy stick, update it atomically, roll it back if it breaks. Never a desktop.">
+<title>Oxidation 1.0 Azure — a simple server Linux</title>
+<meta name="description" content="Oxidation 1.0 Azure is a simple server Linux. Install it from a USB stick, a VM, or a cloud image. Updates are atomic, and you can roll back if one breaks.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <style>
 :root{--ink:#0E1514;--bone:#F4E9DC;--rust:#C75124;--verd:#2E8B7A}
@@ -134,6 +134,19 @@ tr:last-child td{border-bottom:0}
  font-family:ui-monospace,monospace;letter-spacing:.14em;text-transform:uppercase;font-size:13px;padding:14px 20px;margin-top:16px}
 .biglink:hover{background:var(--ink);color:var(--bone)}
 
+/* diagrams */
+.diagram{border:2px solid var(--ink);background:var(--bone);padding:22px;margin:22px 0}
+.dark .diagram{background:var(--bone);color:var(--ink)}
+.diagram h3{margin:0 0 4px;font-family:Helvetica,Arial,sans-serif;text-transform:uppercase;font-size:20px}
+.diagram p{margin:0 0 14px;color:#2b3533;max-width:44em}
+.diagram svg{width:100%;height:auto;display:block}
+.diagram text{font-family:ui-monospace,monospace;font-size:13px;fill:var(--ink)}
+.diagram .small{font-size:11px;fill:#2b3533}
+.diagram .box{fill:var(--bone);stroke:var(--ink);stroke-width:2}
+.diagram .fill-v{fill:var(--verd)} .diagram .fill-r{fill:var(--rust)} .diagram .fill-i{fill:var(--ink)}
+.diagram .on-dark{fill:var(--bone)}
+.diagram .arrow{stroke:var(--ink);stroke-width:2;fill:none;marker-end:url(#arr)}
+.diagram .dash{stroke-dasharray:5 4}
 /* faq */
 details{border-top:1px solid var(--ink);padding:14px 0}
 details:last-of-type{border-bottom:1px solid var(--ink)}
@@ -154,7 +167,7 @@ footer a{text-decoration:none}
 <header class="mast">
   <span class="no">Field manual № 01 · Oxidation OS</span>
   <nav>
-    <a href="#where">Where it runs</a><a href="#why">Why</a><a href="#compare">Compare</a>
+    <a href="#where">Where it runs</a><a href="#why">Why</a><a href="#how">How it works</a><a href="#compare">Compare</a>
     <a href="#rust">Rust, honestly</a><a href="#install">Install</a>
     <a href="https://github.com/chrispan0/oxidation">GitHub ↗</a>
   </nav>
@@ -162,20 +175,20 @@ footer a{text-decoration:none}
 
 <div class="plate">
   <svg class="ring" viewBox="0 0 512 512" aria-hidden="true"><polygon fill="#C75124" points="309.7,137.0 256.0,168.0 202.3,137.0 202.3,75.0 256.0,44.0 309.7,75.0"/><polygon fill="#2E8B7A" points="415.8,180.9 362.1,211.9 308.4,180.9 308.4,118.9 362.1,87.9 415.8,118.9"/><polygon fill="#C75124" points="459.7,287.0 406.0,318.0 352.3,287.0 352.3,225.0 406.0,194.0 459.7,225.0"/><polygon fill="#C75124" points="415.8,393.1 362.1,424.1 308.4,393.1 308.4,331.1 362.1,300.1 415.8,331.1"/><polygon fill="#C75124" points="309.7,437.0 256.0,468.0 202.3,437.0 202.3,375.0 256.0,344.0 309.7,375.0"/><polygon fill="#C75124" points="203.6,393.1 149.9,424.1 96.2,393.1 96.2,331.1 149.9,300.1 203.6,331.1"/><polygon fill="#C75124" points="159.7,287.0 106.0,318.0 52.3,287.0 52.3,225.0 106.0,194.0 159.7,225.0"/><polygon fill="#C75124" points="203.6,180.9 149.9,211.9 96.2,180.9 96.2,118.9 149.9,87.9 203.6,118.9"/></svg>
-  <p class="lbl" style="color:var(--rust)">Specimen — server operating system, x86_64</p>
+  <p class="lbl" style="color:var(--rust)">Server Linux · x86_64 · beta</p>
   <h1>Oxidation<span class="thin">1.0 <span class="az">Azure</span></span></h1>
   <div class="sub">
     <div>
-      <p class="lede">Carry it on a Ventoy stick. Install it on whatever box is in front of you — a retired desktop, a rack server, a VM, a five-dollar VPS. Then <b>leave it alone.</b> It updates itself atomically, and if an update ever breaks, it rolls back. That is the entire idea.</p>
+      <p class="lede">I wanted a server I could install anywhere and then forget about. Put Oxidation on a Ventoy stick, install it on an old desktop, a rack server, a VM, or a cheap VPS, and <b>leave it alone.</b> Updates download in the background. You pick when to reboot. If an update breaks something, you roll back.</p>
       <span class="stamp">Beta — public download</span>
     </div>
     <div class="spec" aria-label="Specification">
-      <div><span>Family</span><span>RHEL-compatible Linux</span></div>
+      <div><span>Base</span><span>RHEL-compatible Linux</span></div>
       <div><span>Packages</span><span>DNF / RPM — only</span></div>
-      <div><span>Updates</span><span>bootc image, rollback</span></div>
+      <div><span>Updates</span><span>One image, with rollback</span></div>
       <div><span>Security</span><span>SELinux enforcing</span></div>
       <div><span>Support</span><span>2 years, security only</span></div>
-      <div><span>Desktop</span><span>Never. Server only.</span></div>
+      <div><span>Desktop</span><span>None. Servers only.</span></div>
       <div><span>Licence</span><span>Apache-2.0</span></div>
     </div>
   </div>
@@ -188,60 +201,109 @@ footer a{text-decoration:none}
 
 <section id="where">
   <div class="sec-head"><span class="n">§1</span><h2>Where it runs</h2></div>
-  <p class="intro">Four habitats, one install. Nothing about Oxidation changes between them — same image, same tools, same update path.</p>
+  <p class="intro">The install is the same everywhere. Same system, same tools, same updates.</p>
   <div class="ledger">
-    <div class="row"><span class="k">Habitat A</span><h3>A Ventoy USB stick</h3><p>Walk up to a machine, boot the stick, install, reboot into SSH and a web UI. <b>No network required</b> — everything is on the ISO.</p></div>
-    <div class="row"><span class="k">Habitat B</span><h3>Bare metal</h3><p>Mini PCs, old desktops, rack iron. Lean footprint, fast boot, boot splash kept, then headless forever. Old hardware gets a second job.</p></div>
-    <div class="row"><span class="k">Habitat C</span><h3>Virtual machines</h3><p>UEFI/OVMF, virtio disk and network, guest agent included. The recommended first install: break it in virt-manager, not on hardware you need.</p></div>
-    <div class="row"><span class="k">Habitat D</span><h3>Cloud VPS</h3><p>Signed bootc images on GHCR and Docker Hub, cloud-init key-only access, atomic updates with rollback on every instance.</p></div>
+    <div class="row"><span class="k">USB stick</span><h3>Install from Ventoy</h3><p>Copy the ISO to a Ventoy stick, boot it, and install. You do not need a network connection. Everything is on the ISO.</p></div>
+    <div class="row"><span class="k">Old hardware</span><h3>Bare metal</h3><p>Mini PCs, old desktops, and rack servers. After install it runs headless. You manage it over SSH or the web UI.</p></div>
+    <div class="row"><span class="k">VM</span><h3>Virtual machines</h3><p>Works with UEFI and virtio. Try it in virt-manager first. That is the safest way to test a beta.</p></div>
+    <div class="row"><span class="k">Cloud</span><h3>Cloud VPS</h3><p>Signed images are on GHCR and Docker Hub. SSH is key-only. Updates work the same way they do on bare metal.</p></div>
   </div>
 </section>
 
 <section class="dark" id="why">
-  <div class="sec-head"><span class="n">§2</span><h2>Why it won't ruin a weekend</h2></div>
-  <p class="intro">Servers fail in boring ways: a half-applied update, a package fight, a default that needed homework. Oxidation is built to remove those three.</p>
+  <div class="sec-head"><span class="n">§2</span><h2>Why I built it this way</h2></div>
+  <p class="intro">Most server problems are boring. An update half-finishes. Packages conflict. A default setting is unsafe. Oxidation tries to avoid all three.</p>
   <div class="ledger">
-    <div class="row"><span class="k">Updates</span><h3>Atomic, with a way back</h3><p>The whole system updates as <b>one signed image</b>, staged in the background. You choose when to reboot. If the new image misbehaves, <b>roll back</b> to the last one that worked.</p></div>
-    <div class="row"><span class="k">Packages</span><h3>One package manager</h3><p>DNF and RPM, the enterprise server language. Anything weird runs in a container instead of a second package manager fighting the OS.</p></div>
-    <div class="row"><span class="k">Defaults</span><h3>Locked down at first boot</h3><p>SELinux enforcing, key-only SSH, firewall open for SSH and the web UI and nothing else. Secure is the default, not a tutorial.</p></div>
-    <div class="row"><span class="k">Provenance</span><h3>Signed, with receipts</h3><p>Cosign-signed images, SBOM and provenance attestations in both registries. You can verify exactly what you booted.</p></div>
-    <div class="row"><span class="k">Telemetry</span><h3>Off, unless you say yes</h3><p>Asked during install, default no, turn-off explained on the spot. Six coarse fields, rotating ID, no IP, no hostname, no files, 90-day retention.</p></div>
+    <div class="row"><span class="k">Updates</span><h3>Updates you can undo</h3><p>The system updates as <b>one signed image</b>. It downloads in the background and waits. You choose when to reboot. If something breaks, <b>roll back</b> to the version that worked.</p></div>
+    <div class="row"><span class="k">Packages</span><h3>One package manager</h3><p>DNF and RPM. That is it. If software needs something unusual, run it in a container instead of adding another package manager.</p></div>
+    <div class="row"><span class="k">Defaults</span><h3>Safe defaults</h3><p>SELinux is on. SSH needs a key. The firewall only opens SSH and the web UI. You should not need a hardening guide on day one.</p></div>
+    <div class="row"><span class="k">Signing</span><h3>Signed images</h3><p>Images are signed with cosign and include an SBOM and provenance. You can check what you downloaded before you boot it.</p></div>
+    <div class="row"><span class="k">Telemetry</span><h3>Off unless you say yes</h3><p>The installer asks. The default is no. If you say yes, it sends six basic fields with a rotating ID. No IP address, hostname, or files. Records are deleted after 90 days.</p></div>
   </div>
-  <div class="term"><span class="c"># the whole operating experience, roughly</span>
+  <div class="term"><span class="c"># most days, this is all you do</span>
 <span class="p">$</span> ssh oxidation@server
 <span class="p">$</span> oxctl status
 oxidation 1.0 azure · selinux enforcing
-bootc: update staged — reboot when <span class="r">you</span> choose
-<span class="p">$</span> sudo dnf install nginx   <span class="c"># RPM. one manager. no fighting.</span>
-<span class="p">$</span> oxctl rollback          <span class="c"># if an update ever breaks</span></div>
+update ready — reboot when <span class="r">you</span> choose
+<span class="p">$</span> sudo dnf install nginx   <span class="c"># RPM packages</span>
+<span class="p">$</span> oxctl rollback          <span class="c"># go back if an update breaks</span></div>
+</section>
+
+
+<section id="how">
+  <div class="sec-head"><span class="n">§3</span><h2>How it works</h2></div>
+  <p class="intro">Three simple pictures. Install, update, and telemetry. No magic.</p>
+
+  <div class="diagram">
+    <h3>Install</h3><p>One ISO works for a USB stick, a VM, and a cloud image.</p>
+    <svg viewBox="0 0 900 190" role="img" aria-label="Install diagram: ISO to installer to server">
+      <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#0E1514"/></marker></defs>
+      <rect class="box" x="10" y="55" width="170" height="80"/><text x="30" y="90">ISO</text><text class="small" x="30" y="112">Ventoy / VM / cloud</text>
+      <path class="arrow" d="M185 95 H255"/>
+      <rect class="box fill-v" x="260" y="55" width="190" height="80"/><text class="on-dark" x="282" y="90">Installer</text><text class="small on-dark" x="282" y="112">disk · key · telemetry?</text>
+      <path class="arrow" d="M455 95 H525"/>
+      <rect class="box" x="530" y="55" width="170" height="80"/><text x="552" y="90">Server</text><text class="small" x="552" y="112">SSH + web UI</text>
+      <path class="arrow" d="M705 95 H775"/>
+      <rect class="box fill-i" x="780" y="55" width="110" height="80"/><text class="on-dark" x="800" y="90">You</text><text class="small on-dark" x="800" y="112">log in</text>
+      <text class="small" x="260" y="165">No network needed for a USB install.</text>
+    </svg>
+  </div>
+
+  <div class="diagram">
+    <h3>Update and rollback</h3><p>The new system downloads beside the old one. Nothing changes until you reboot. The old one stays there if you need it.</p>
+    <svg viewBox="0 0 900 240" role="img" aria-label="Update diagram: current system, staged update, reboot, rollback">
+      <rect class="box" x="10" y="35" width="190" height="75"/><text x="30" y="68">Running now</text><text class="small" x="30" y="90">version A</text>
+      <path class="arrow" d="M205 72 H275"/>
+      <rect class="box fill-v" x="280" y="35" width="210" height="75"/><text class="on-dark" x="302" y="68">Update downloads</text><text class="small on-dark" x="302" y="90">version B, signed image</text>
+      <path class="arrow" d="M495 72 H565"/>
+      <rect class="box" x="570" y="35" width="150" height="75"/><text x="592" y="68">You reboot</text><text class="small" x="592" y="90">when ready</text>
+      <path class="arrow" d="M725 72 H795"/>
+      <rect class="box fill-i" x="800" y="35" width="90" height="75"/><text class="on-dark" x="818" y="68">B runs</text>
+      <path class="arrow dash" d="M845 115 V175 H110 V115"/>
+      <text x="330" y="200">Something breaks? Roll back to A.</text>
+      <text class="small" x="330" y="222">A stays on disk so you can go back.</text>
+    </svg>
+  </div>
+
+  <div class="diagram">
+    <h3>Telemetry</h3><p>Off by default. If you turn it on, this is all that happens.</p>
+    <svg viewBox="0 0 900 210" role="img" aria-label="Telemetry diagram: opt in, six fields, deleted after 90 days">
+      <rect class="box fill-r" x="10" y="55" width="180" height="80"/><text class="on-dark" x="32" y="90">You say yes</text><text class="small on-dark" x="32" y="112">default is no</text>
+      <path class="arrow" d="M195 95 H265"/>
+      <rect class="box" x="270" y="35" width="260" height="120"/><text x="292" y="65">Six basic fields</text><text class="small" x="292" y="90">version · arch · channel</text><text class="small" x="292" y="112">boot ok? · update ok?</text><text class="small" x="292" y="134">rotating ID, no IP</text>
+      <path class="arrow" d="M535 95 H605"/>
+      <rect class="box" x="610" y="55" width="280" height="80"/><text x="632" y="90">Counts only</text><text class="small" x="632" y="112">deleted after 90 days</text>
+      <text class="small" x="270" y="190">No hostname. No files. No logs. Turn it off any time.</text>
+    </svg>
+  </div>
 </section>
 
 <section id="compare">
-  <div class="sec-head"><span class="n">§3</span><h2>Against the usual servers</h2></div>
-  <p class="intro">Fedora Server, Ubuntu Server and Debian Server are all fine. This sheet is for operators who want leaner, atomic and calmer.</p>
+  <div class="sec-head"><span class="n">§4</span><h2>How it compares</h2></div>
+  <p class="intro">Fedora Server, Ubuntu Server, and Debian are all good. Oxidation is smaller, updates as one image, and only does servers.</p>
   <div class="sheet"><table>
     <tr><th></th><th>Oxidation Azure</th><th>Fedora Server</th><th>Ubuntu Server</th><th>Debian Server</th></tr>
-    <tr><td>Pace</td><td class="ox">Enterprise-paced, 2-yr security EOL</td><td>Bleeding edge, fast churn</td><td>LTS, with Canonical upsell</td><td>Stable, often old</td></tr>
-    <tr><td>Updates</td><td class="ox">Atomic image, rollback</td><td>DNF transactions</td><td>APT + Snap</td><td>APT, manual care</td></tr>
+    <tr><td>Pace</td><td class="ox">Slow pace, 2 years of security fixes</td><td>New packages, frequent releases</td><td>LTS, some paid add-ons</td><td>Stable, packages can be old</td></tr>
+    <tr><td>Updates</td><td class="ox">Atomic image, rollback</td><td>DNF updates</td><td>APT + Snap</td><td>APT updates</td></tr>
     <tr><td>Packages</td><td class="ox">DNF / RPM only</td><td>DNF / RPM</td><td>APT / deb + Snap</td><td>APT / deb</td></tr>
-    <tr><td>Footprint</td><td class="ox">Server-only, no desktop baggage</td><td>Server spin of a desktop distro</td><td>Heavy default install</td><td>Lean, do-it-yourself</td></tr>
+    <tr><td>Footprint</td><td class="ox">Server only, nothing extra</td><td>Server version of a desktop distro</td><td>Bigger default install</td><td>Small, more manual setup</td></tr>
     <tr><td>Tooling</td><td class="ox">Rust layer, zero unsafe</td><td>Upstream mix</td><td>Upstream mix</td><td>Upstream mix</td></tr>
-    <tr><td>Install</td><td class="ox">Ventoy walk-up, VM, VPS image</td><td>Anaconda</td><td>Subiquity</td><td>Debian installer</td></tr>
+    <tr><td>Install</td><td class="ox">USB stick, VM, or cloud image</td><td>Anaconda</td><td>Subiquity</td><td>Debian installer</td></tr>
   </table></div>
-  <p class="footnote">Honest footnote: Azure's installer is Anaconda-based and its GUI replacement lands next beta. The comparison above is about the installed system, not installer polish.</p>
+  <p class="footnote">One honest note: Azure still uses an Anaconda-based installer. I am replacing it with a Rust installer in the next beta.</p>
 </section>
 
 <section id="rust">
-  <div class="sec-head"><span class="n">§4</span><h2>Rust, honestly</h2></div>
-  <p class="intro">Oxidation is <em>Rust-plastered</em>, not a Rust operating system written from scratch. Anyone claiming a Rust kernel here would be lying to you. This is the actual split.</p>
+  <div class="sec-head"><span class="n">§5</span><h2>Rust, honestly</h2></div>
+  <p class="intro">Oxidation has a lot of Rust in it, but it is not a Rust operating system from scratch. The kernel is still Linux. Here is what is Rust and what is not.</p>
   <div class="notebook">
     <div>
-      <p class="lbl">Column one — ours</p>
+      <p class="lbl">Written for Oxidation</p>
       <h3>Rust, zero unsafe</h3>
       <ul>
         <li>oxctl and the system tools</li>
         <li>The web UI replacing Cockpit</li>
-        <li>Installer logic; GUI installer next beta</li>
+        <li>Installer logic, with a GUI installer next beta</li>
         <li>musl static binaries, uutils, sudo-rs</li>
         <li>Rust NTP, lean network tooling</li>
         <li>Telemetry client — opt-in only</li>
@@ -249,27 +311,27 @@ bootc: update staged — reboot when <span class="r">you</span> choose
       </ul>
     </div>
     <div>
-      <p class="lbl">Column two — upstream, on purpose</p>
-      <h3>Still C, documented</h3>
+      <p class="lbl">Upstream, kept on purpose</p>
+      <h3>Still C</h3>
       <ul>
-        <li>Linux kernel — stock kernels can't load Rust modules</li>
+        <li>Linux kernel</li>
         <li>glibc and systemd as PID 1</li>
         <li>OpenSSH, shipped and supported</li>
-        <li>AlmaLinux 10 bootc base, RPM/DNF kept</li>
+        <li>AlmaLinux 10 base, RPM and DNF</li>
         <li>Anaconda in Azure; replaced next beta</li>
         <li>Plymouth splash, shim/GRUB Secure Boot chain</li>
-        <li>Replacement paths written down, not rushed</li>
+        <li>Plans to replace some of this later, where it makes sense</li>
       </ul>
     </div>
   </div>
 </section>
 
 <section id="download">
-  <div class="sec-head"><span class="n">§5</span><h2>Take a copy</h2></div>
-  <p class="intro">Azure is built, install-tested and public. Download the ISO below or pull the signed container image. Test in a VM first; that's what VMs are for.</p>
+  <div class="sec-head"><span class="n">§6</span><h2>Download</h2></div>
+  <p class="intro">Azure is public now. Download the ISO or pull the container image. Please test it in a VM first. It is a beta.</p>
   <div class="ticket">
     <div>
-      <p class="lbl" style="color:var(--rust)">Admit one server — beta ISO, x86_64</p>
+      <p class="lbl" style="color:var(--rust)">Beta ISO · x86_64</p>
       <p class="file">oxidation-1.0.0-x86_64.iso</p>
       <p class="sha">2.0 GiB · SHA-256 77d967da388974f5f84e602b126595071ee108ab75d47e3eb501eced6a96761b · Ventoy-ready · UEFI install</p>
       <a class="biglink" href="https://github.com/chrispan0/oxidation/releases/download/v1.0.0/oxidation-1.0.0-x86_64.iso">Download the ISO ↓</a> <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.0.0">Release notes ↗</a>
@@ -277,27 +339,27 @@ bootc: update staged — reboot when <span class="r">you</span> choose
     <div class="side">
       <p class="lbl">Or pull the image</p>
       <p class="mono" style="font-size:13.5px;word-break:break-all">ghcr.io/chrispan0/oxidation:latest<br>docker.io/cpan0/oxidation:latest</p>
-      <p style="margin:0">Tags <span class="mono">latest</span>, <span class="mono">v1.0.0</span>, <span class="mono">main</span> and per-commit. Signed, with SBOM and provenance.</p>
+      <p style="margin:0">Tags: <span class="mono">latest</span>, <span class="mono">v1.0.0</span>, <span class="mono">main</span>, and one per commit. All signed.</p>
       <p class="lbl" style="margin-top:20px">Requirements</p>
-      <p style="margin:0">x86_64, UEFI preferred. VM minimum 4 GiB RAM, 2 vCPU, 20 GiB disk; 8 / 4 / 40 is comfortable. ARM64 comes after the bare-metal beta goals.</p>
+      <p style="margin:0">x86_64. UEFI is best. For a VM, use at least 4 GiB RAM, 2 CPUs, and a 20 GiB disk. ARM64 comes later.</p>
     </div>
   </div>
 </section>
 
 <section id="install">
-  <div class="sec-head"><span class="n">§6</span><h2>Install notes</h2></div>
-  <p class="intro">Four steps, written the way they'd be taped to the side of the machine.</p>
+  <div class="sec-head"><span class="n">§7</span><h2>Install notes</h2></div>
+  <p class="intro">Four steps. That is the whole install.</p>
   <div class="notes">
-    <div class="note"><h3>Copy it to the stick</h3><p>Drop the ISO on your Ventoy USB, or attach it to a VM. Check the SHA-256 first — thirty seconds, every time.</p></div>
-    <div class="note"><h3>Boot and answer</h3><p>Pick the disk, add your SSH key, choose your SSH server when offered, answer the telemetry question. Default is no.</p></div>
-    <div class="note"><h3>Reboot into a server</h3><p>Boot splash, then headless: SSH plus the Rust web UI. No desktop appears. No desktop exists.</p></div>
-    <div class="note"><h3>Update without fear</h3><p>Updates stage themselves in the background. You pick the reboot moment. Rollback stays one command away.</p></div>
+    <div class="note"><h3>Copy the ISO</h3><p>Put it on a Ventoy stick or attach it to a VM. Check the SHA-256 first. It takes thirty seconds.</p></div>
+    <div class="note"><h3>Answer a few questions</h3><p>Pick a disk, add your SSH key, and answer the telemetry question. The default is no.</p></div>
+    <div class="note"><h3>Reboot</h3><p>You get SSH and a web UI. There is no desktop to log into.</p></div>
+    <div class="note"><h3>Update when ready</h3><p>Updates download in the background. Reboot when it suits you. Roll back if you need to.</p></div>
   </div>
 </section>
 
 <section>
-  <div class="sec-head"><span class="n">§7</span><h2>Colours, in order</h2></div>
-  <p class="intro">Every release takes the next alphabetical colour. Azure is first. The beta counts as a win when nothing breaks and ten different people run it on ten different systems with no errors.</p>
+  <div class="sec-head"><span class="n">§8</span><h2>Release names</h2></div>
+  <p class="intro">Each release gets the next colour in alphabetical order. Azure is first. I will call the beta a success when ten people run it on ten different systems without errors.</p>
   <div class="swatches">
     <div class="sw"><span class="yr">A</span><span>Amber</span></div>
     <div class="sw now"><span class="yr">A</span><span>Azure — 1.0, now</span></div>
@@ -315,19 +377,19 @@ bootc: update staged — reboot when <span class="r">you</span> choose
 </section>
 
 <section>
-  <div class="sec-head"><span class="n">§8</span><h2>Questions, answered plainly</h2></div>
-  <details><summary>Is this a desktop Linux?</summary><p>No. Never. Oxidation is server enterprise only — VMs, bare metal, cloud VPS. The only GUI anywhere near it is the installer.</p></details>
-  <details><summary>What package manager does it use?</summary><p>DNF with RPM packages, plus bootc for atomic system-image updates and rollback. There is no second package manager; containers cover compatibility.</p></details>
-  <details><summary>Is the kernel written in Rust?</summary><p>No. The kernel, glibc, systemd and OpenSSH are upstream C. Oxidation's own layer is Rust with zero unsafe, and the replacement paths are documented in the repo.</p></details>
-  <details><summary>When can I download the ISO?</summary><p>Now. The 1.0 Azure beta ISO and the signed container image are public in the <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.0.0">v1.0.0 release</a>.</p></details>
-  <details><summary>Does it phone home?</summary><p>Only if you opt in during install. The default is no, and the installer explains where to turn it off. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Telemetry policy ↗</a></p></details>
-  <details><summary>What about Secure Boot?</summary><p>Production signing key generated, public certificate in the repo, signed-UKI boot proven in QEMU with MOK trust; unsigned images are rejected. Interactive MokManager and physical hardware are the remaining beta gaps, stated plainly. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">Evidence ↗</a></p></details>
+  <div class="sec-head"><span class="n">§9</span><h2>Questions</h2></div>
+  <details><summary>Is this a desktop Linux?</summary><p>No. It is for servers only: VMs, bare metal, and cloud VPS. The installer is the only graphical part.</p></details>
+  <details><summary>What package manager does it use?</summary><p>DNF and RPM for packages. bootc handles system updates and rollback. There is no second package manager.</p></details>
+  <details><summary>Is the kernel written in Rust?</summary><p>No. The kernel, glibc, systemd, and OpenSSH are upstream C. The parts I wrote for Oxidation are Rust with zero unsafe code.</p></details>
+  <details><summary>When can I download the ISO?</summary><p>Now. The ISO and container image are in the <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.0.0">v1.0.0 release</a>.</p></details>
+  <details><summary>Does it phone home?</summary><p>Only if you say yes during install. The default is no, and you can turn it off later. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Telemetry policy ↗</a></p></details>
+  <details><summary>What about Secure Boot?</summary><p>The signing key exists and the public certificate is in the repo. Signed boot works in QEMU, and unsigned images are rejected. Testing on real hardware is still on my list. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">Evidence ↗</a></p></details>
 </section>
 
 <footer class="colophon">
   <span>Oxidation OS · 1.0 Azure (beta) · Apache-2.0</span>
   <span><a href="https://github.com/chrispan0/oxidation">GitHub</a> · <a href="https://github.com/chrispan0/oxidation/tree/main/docs">Docs</a> · <a href="https://github.com/chrispan0/oxidation/issues">Issues</a> · <a href="https://github.com/chrispan0/oxidation/blob/main/SECURITY.md">Security</a></span>
-  <span>Set in Georgia &amp; Helvetica · No gradients were used</span>
+  <span>Made by Chris Panetta · No gradients were used</span>
 </footer>
 
 </div>
