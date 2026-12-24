@@ -335,9 +335,9 @@ jobs:
         if: ${{ always() && inputs.upload_iso && steps.audit.outcome == 'success' }}
         run: |
           cd "$RUNNER_TEMP/beta-iso-build/bootiso"
-          cp install.iso oxidation-1.0-azure-x86_64.iso
-          sha256sum oxidation-1.0-azure-x86_64.iso > oxidation-1.0-azure-x86_64.iso.sha256
-          sha256sum -c oxidation-1.0-azure-x86_64.iso.sha256
+          cp install.iso oxidation-1.1.0-x86_64.iso
+          sha256sum oxidation-1.1.0-x86_64.iso > oxidation-1.1.0-x86_64.iso.sha256
+          sha256sum -c oxidation-1.1.0-x86_64.iso.sha256
 
       - name: Upload beta ISO
         if: ${{ always() && inputs.upload_iso && steps.audit.outcome == 'success' }}
@@ -345,8 +345,8 @@ jobs:
         with:
           name: oxidation-beta-iso
           path: |
-            ${{ runner.temp }}/beta-iso-build/bootiso/oxidation-1.0-azure-x86_64.iso
-            ${{ runner.temp }}/beta-iso-build/bootiso/oxidation-1.0-azure-x86_64.iso.sha256
+            ${{ runner.temp }}/beta-iso-build/bootiso/oxidation-1.1.0-x86_64.iso
+            ${{ runner.temp }}/beta-iso-build/bootiso/oxidation-1.1.0-x86_64.iso.sha256
             ${{ runner.temp }}/beta-iso-build/bootiso/manifest.txt
           compression-level: 0
           if-no-files-found: error

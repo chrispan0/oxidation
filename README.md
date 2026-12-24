@@ -7,11 +7,11 @@
 A Rust-first layer on an AlmaLinux 10 bootc base: an image-mode,
 RHEL-compatible server Linux in staging.
 
-**Status: beta. Not for production.** The first public download is a
-beta ISO (`v0.9.0-beta`); `v1.0.0` remains the future stable release,
-gated on the release checklist including physical-hardware Secure Boot
-and MokManager enrollment testing. The bootc container image
-builds and passes `bootc container lint`. In CI, an installer ISO installed
+**Status: beta. Not for production.** The current public download is
+`v1.1.0` (Azure, a point release of the 1.0 Azure stream): an
+interactive installer ISO plus a keyless cloud qcow2. Physical-hardware
+Secure Boot and MokManager enrollment testing are still open. The
+bootc container image builds and passes `bootc container lint`. In CI, an installer ISO installed
 it unattended in QEMU and the installed disk booted, and a
 bootc-image-builder (BIB) qcow2 booted too. Both proofs must pass again on
 the release commit. An unsigned local KVM lab proved upgrade and rollback
@@ -102,8 +102,8 @@ See [docs/build.md](docs/build.md) and
 - [Operator guide](docs/operator-guide.md): test install, first-boot
   checks, upgrade, rollback, recovery, and what is unproven
 - [Beta release notes](docs/release-notes-beta.md): what the beta ISO
-  is and is not · [v1.0.0 release notes (draft)](docs/release-notes-v1.0.0.md)
-- [Release gates](docs/release-gates.md): what must be proven before `v1.0.0`
+  is and is not · [v1.1.0 release notes](docs/release-notes-v1.1.0.md)
+- [Release gates](docs/release-gates.md): what must be proven before a stable release
 - [Publish readiness](docs/publish-readiness.md): the first-publish
   checklist, separate from the beta checklist
 - [End-of-life policy](docs/eol-policy.md): two years of security support

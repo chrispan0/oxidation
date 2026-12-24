@@ -4,10 +4,9 @@ Status: preparation only. 1.1 is not released, not tagged, and not
 announced. Nothing here authorizes posting marketing copy; Chris
 approves the exact text per platform first.
 
-Codename decision needed from Chris: 1.1 as an Azure point release
-(recommended: same stream, defect fixes) or Bronze as the next
-alphabetical colour. Do not assume Bronze in artifacts or copy
-until he picks.
+Codename decision: 1.1 stays Azure, a point release of the same
+stream (defect fixes plus the keyless qcow2). Bronze is reserved for
+the next stream.
 
 ## Why 1.1 exists
 

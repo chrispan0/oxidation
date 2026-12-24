@@ -1,5 +1,5 @@
 [baseos]
-name=Oxidation OS 1.0 Azure (EL10 BaseOS)
+name=Oxidation OS 1.1 Azure (EL10 BaseOS)
 mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/baseos
 # baseurl=https://repo.almalinux.org/almalinux/10/BaseOS/$basearch/os/
 enabled=1
@@ -10,7 +10,7 @@ metadata_expire=86400
 enabled_metadata=1
 
 [baseos-debuginfo]
-name=Oxidation OS 1.0 Azure (EL10 BaseOS - Debug)
+name=Oxidation OS 1.1 Azure (EL10 BaseOS - Debug)
 mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/baseos-debug
 # baseurl=https://vault.almalinux.org/10/BaseOS/debug/$basearch/
 enabled=0
@@ -20,7 +20,7 @@ metadata_expire=86400
 enabled_metadata=0
 
 [baseos-source]
-name=Oxidation OS 1.0 Azure (EL10 BaseOS - Source)
+name=Oxidation OS 1.1 Azure (EL10 BaseOS - Source)
 mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/baseos-source
 # baseurl=https://vault.almalinux.org/10/BaseOS/Source/
 enabled=0

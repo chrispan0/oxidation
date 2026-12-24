@@ -30,8 +30,8 @@ repo=$PWD
 usage() {
   cat <<'USAGE'
 Usage: scripts/rebrand-iso.sh IN.iso OUT.iso
-Rebrands IN.iso to Oxidation OS 1.0 Azure: ISO volume label
-OXIDATION_1_0_AZURE, GRUB/isolinux menu titles, and
+Rebrands IN.iso to Oxidation OS 1.1 Azure: ISO volume label
+OXIDATION_1_1_AZURE, GRUB/isolinux menu titles, and
 /images/product.img (Anaconda branding overlay). OUT.iso must not
 exist and must differ from IN.iso. Boot image layout is replayed
 unchanged. Env: OX_XORRISO_BIN OX_ISO_VOLUME_ID
@@ -50,7 +50,7 @@ in_iso=$1 out_iso=$2
 [[ ! -e "$out_iso" ]] || die "refusing to overwrite existing $out_iso"
 [[ -d "$(dirname -- "$out_iso")" ]] || die "output directory does not exist: $(dirname -- "$out_iso")"
 xorriso_bin=${OX_XORRISO_BIN:-xorriso}
-volume_id=${OX_ISO_VOLUME_ID:-OXIDATION_1_0_AZURE}
+volume_id=${OX_ISO_VOLUME_ID:-OXIDATION_1_1_AZURE}
 # ISO9660 volume ids: at most 32 chars; keep to the portable set so
 # LABEL= lookups and Ventoy display behave everywhere.
 [[ "$volume_id" =~ ^[A-Z0-9_]{1,32}$ ]] ||
@@ -112,8 +112,8 @@ for name in sys.argv[1:]:
     if old_label != new_label:
         text = text.replace(old_label, new_label)
     # Visible menu titles (GRUB menuentry/submenu, isolinux menu label).
-    text = re.sub(r"Install AlmaLinux [0-9.]+", "Install Oxidation OS 1.0 Azure", text)
-    text = re.sub(r"install AlmaLinux [0-9.]+", "install Oxidation OS 1.0 Azure", text)
+    text = re.sub(r"Install AlmaLinux [0-9.]+", "Install Oxidation OS 1.1 Azure", text)
+    text = re.sub(r"install AlmaLinux [0-9.]+", "install Oxidation OS 1.1 Azure", text)
     text = text.replace("Rescue an AlmaLinux system", "Rescue an Oxidation OS system")
     text = text.replace("AlmaLinux", "Oxidation OS")
     # BIB titles carry the payload VERSION_ID ("Install Oxidation OS
@@ -122,12 +122,14 @@ for name in sys.argv[1:]:
     # every Oxidation title to the release name so no base version
     # leaks. The bare-integer form is what shipped in 1.0 Azure.
     # Negative lookahead keeps rebranding idempotent: an already
-    # branded "Oxidation OS 1.0 Azure" title must not become
-    # "Oxidation OS 1.0 Azure Azure" on a second pass.
+    # branded "Oxidation OS 1.1 Azure" title must not become
+    # "Oxidation OS 1.1 Azure Azure" on a second pass.
+    text = re.sub(r"Oxidation OS [0-9]+(\.[0-9]+)* Azure",
+                  "Oxidation OS 1.1 Azure", text)
     text = re.sub(r"Oxidation OS [0-9]+(\.[0-9]+)*(?! Azure)",
-                  "Oxidation OS 1.0 Azure", text)
-    text = text.replace("Oxidation OS 1.0 Azure Azure",
-                        "Oxidation OS 1.0 Azure")
+                  "Oxidation OS 1.1 Azure", text)
+    text = text.replace("Oxidation OS 1.1 Azure Azure",
+                        "Oxidation OS 1.1 Azure")
     text = text.replace("Rescue a Oxidation OS system",
                         "Rescue an Oxidation OS system")
     # GRUB theme icon class for the base distro; Oxidation has no
@@ -183,8 +185,8 @@ for cfg in "${verify_configs[@]}"; do
      grep -qF "$old_volume_id" "$scratch/verify.cfg"; then
     die "rebranded $cfg still references old volume label $old_volume_id"
   fi
-  grep -q "Install Oxidation OS 1.0 Azure" "$scratch/verify.cfg" ||
-    die "rebranded $cfg has no 'Install Oxidation OS 1.0 Azure' entry"
+  grep -q "Install Oxidation OS 1.1 Azure" "$scratch/verify.cfg" ||
+    die "rebranded $cfg has no 'Install Oxidation OS 1.1 Azure' entry"
   if grep -q 'LABEL=' "$scratch/verify.cfg" &&
      ! grep -q "LABEL=$volume_id" "$scratch/verify.cfg"; then
     die "$cfg LABEL= does not match the new volume id $volume_id"

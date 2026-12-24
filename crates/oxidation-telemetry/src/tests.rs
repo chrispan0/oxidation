@@ -822,16 +822,16 @@ fn duplicate_sends_are_idempotent_per_id_per_day() {
 fn os_release_version_never_reports_el_platform() {
     // Shipped image: VERSION is the Oxidation version, VERSION_ID=10
     // is the EL platform version for bootc-image-builder.
-    let shipped = "NAME=\"Oxidation OS\"\nVERSION=\"1.0.0\"\nID=\"oxidation\"\nVERSION_ID=\"10\"\nVARIANT=\"Azure\"\nVARIANT_ID=\"azure\"\n";
+    let shipped = "NAME=\"Oxidation OS\"\nVERSION=\"1.1.0\"\nID=\"oxidation\"\nVERSION_ID=\"10\"\nVARIANT=\"Azure\"\nVARIANT_ID=\"azure\"\n";
     assert_eq!(
         parse_os_release(shipped),
-        ("1.0.0".to_owned(), "azure".to_owned())
+        ("1.1.0".to_owned(), "azure".to_owned())
     );
     // Installer branding form that used to fall back to "10".
-    let branding = "VERSION=\"1.0.0 (Azure)\"\nID=oxidation\nVERSION_ID=\"1.0\"\n";
+    let branding = "VERSION=\"1.1.0 (Azure)\"\nID=oxidation\nVERSION_ID=\"1.1\"\n";
     assert_eq!(
         parse_os_release(branding),
-        ("1.0.0".to_owned(), "azure".to_owned())
+        ("1.1.0".to_owned(), "azure".to_owned())
     );
     // Oxidation with no usable VERSION reports unknown, never "10".
     let bare = "ID=oxidation\nVERSION_ID=\"10\"\n";

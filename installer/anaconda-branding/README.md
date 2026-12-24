@@ -12,7 +12,7 @@ the base `install.img`.
 What it rebrands, and why each file exists:
 
 - `.buildstamp` — Anaconda product name/version. Drives the hub
-  header ("OXIDATION 1.0 INSTALLATION"). `Product=Oxidation` is one
+  header ("OXIDATION 1.1 INSTALLATION"). `Product=Oxidation` is one
   word on purpose: Anaconda shortens multi-word product names to
   initials for device names, so "Oxidation OS" would name the default
   volume group `oo`.

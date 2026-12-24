@@ -194,7 +194,7 @@ image; it does not prove the BIB ISO or Secure Boot.
 
 Both ISO routes rebrand before checksum/manifest
 (`scripts/rebrand-iso.sh`, fail-closed): ISO volume label
-`OXIDATION_1_0_AZURE` (the name Ventoy and firmware show), GRUB menu
+`OXIDATION_1_1_AZURE` (the name Ventoy and firmware show), GRUB menu
 titles with the stage2 `LABEL=` rewritten in lockstep, and
 `/images/product.img`, Anaconda's supported branding overlay
 (`installer/anaconda-branding/`), which replaces the installer
@@ -202,7 +202,7 @@ titles with the stage2 `LABEL=` rewritten in lockstep, and
 sidebar/topbar artwork and stylesheet in the installer environment.
 The BIB route (`scripts/build-iso.sh`) applies the same rebrand to
 the builder's `install.iso`; the beta workflow stages the download
-as `oxidation-1.0-azure-x86_64.iso`. Upstream mirror URLs, GPG key
+as `oxidation-1.1.0-x86_64.iso`. Upstream mirror URLs, GPG key
 paths and package vendor metadata are unchanged, and the honest base
 attribution stays in these docs.
 

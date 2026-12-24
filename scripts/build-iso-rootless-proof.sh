@@ -122,7 +122,7 @@ if (( dry )); then
     echo "Plan: render unattended Kickstart (poweroff, ostreecontainer --transport=oci, key-only oxidation user)"
   fi
   echo "Plan: remaster with $xorriso_bin -boot_image any replay -> $iso_out"
-  echo "Plan: rebrand ISO (scripts/rebrand-iso.sh): volume label OXIDATION_1_0_AZURE, Oxidation GRUB titles, /images/product.img Anaconda branding overlay"
+  echo "Plan: rebrand ISO (scripts/rebrand-iso.sh): volume label OXIDATION_1_1_AZURE, Oxidation GRUB titles, /images/product.img Anaconda branding overlay"
   echo "Plan: live GUI kernel args on ISO boot entry: $([[ $live_gui_args == 1 ]] && echo yes || echo no)"
   if (( live_gui_args )); then
     echo "Plan: inject GUI unit/binary from $image into Anaconda install.img (scripts/inject-live-gui-install-img.sh)"
@@ -377,7 +377,7 @@ git_rev=$(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)
     echo "live_gui_install_img=injected-from-payload-image"
     echo "live_gui_gate=pass"
   fi
-  echo "iso_volume_id=OXIDATION_1_0_AZURE"
+  echo "iso_volume_id=OXIDATION_1_1_AZURE"
   echo "anaconda_branding=product.img"
   echo "boot_tested=no"
 } > "$outdir/manifest.txt"

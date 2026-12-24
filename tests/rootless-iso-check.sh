@@ -67,7 +67,7 @@ else
 fi
 
 if out=$(scripts/build-iso-rootless-proof.sh --dry-run --interactive-gui --ssh-pubkey-file "$scratch/id.pub" 2>&1) &&
-  [[ "$out" == *"rebrand ISO (scripts/rebrand-iso.sh): volume label OXIDATION_1_0_AZURE"* &&
+  [[ "$out" == *"rebrand ISO (scripts/rebrand-iso.sh): volume label OXIDATION_1_1_AZURE"* &&
      "$out" == *"/images/product.img Anaconda branding overlay"* ]]; then
   ok "dry-run plans ISO rebrand (volume label, GRUB titles, product.img)"
 else
@@ -242,21 +242,21 @@ GRUB
       "/images=$scratch/rebrand/images" >/dev/null 2>&1
     if scripts/rebrand-iso.sh "$scratch/rebrand-in.iso" "$scratch/rebrand-out.iso" >/dev/null 2>&1 &&
        xorriso -indev "$scratch/rebrand-out.iso" -pvd_info 2>/dev/null |
-         grep -q 'Volume Id.*OXIDATION_1_0_AZURE' &&
+         grep -q 'Volume Id.*OXIDATION_1_1_AZURE' &&
        xorriso -osirrox on -indev "$scratch/rebrand-out.iso" \
          -extract /EFI/BOOT/grub.cfg "$scratch/rebrand-grub.cfg" >/dev/null 2>&1 &&
-       grep -q "Install Oxidation OS 1.0 Azure" "$scratch/rebrand-grub.cfg" &&
+       grep -q "Install Oxidation OS 1.1 Azure" "$scratch/rebrand-grub.cfg" &&
        grep -q "Rescue an Oxidation OS system" "$scratch/rebrand-grub.cfg" &&
-       grep -q "Test this media & install Oxidation OS 1.0 Azure" "$scratch/rebrand-grub.cfg" &&
+       grep -q "Test this media & install Oxidation OS 1.1 Azure" "$scratch/rebrand-grub.cfg" &&
        ! grep -q "Azure Azure" "$scratch/rebrand-grub.cfg" &&
        ! grep -q "10\.3" "$scratch/rebrand-grub.cfg" &&
-       grep -q "LABEL=OXIDATION_1_0_AZURE" "$scratch/rebrand-grub.cfg" &&
+       grep -q "LABEL=OXIDATION_1_1_AZURE" "$scratch/rebrand-grub.cfg" &&
        ! grep -qi alma "$scratch/rebrand-grub.cfg" &&
        xorriso -osirrox on -indev "$scratch/rebrand-out.iso" \
          -extract /boot/grub2/grub.cfg "$scratch/rebrand-bios-grub.cfg" >/dev/null 2>&1 &&
-       grep -q "Install Oxidation OS 1.0 Azure" "$scratch/rebrand-bios-grub.cfg" &&
+       grep -q "Install Oxidation OS 1.1 Azure" "$scratch/rebrand-bios-grub.cfg" &&
        grep -q "Rescue an Oxidation OS system" "$scratch/rebrand-bios-grub.cfg" &&
-       grep -q "inst.stage2=hd:LABEL=OXIDATION_1_0_AZURE" "$scratch/rebrand-bios-grub.cfg" &&
+       grep -q "inst.stage2=hd:LABEL=OXIDATION_1_1_AZURE" "$scratch/rebrand-bios-grub.cfg" &&
        ! grep -q "AlmaLinux-10-3" "$scratch/rebrand-bios-grub.cfg" &&
        ! grep -q "Oxidation OS 10" "$scratch/rebrand-bios-grub.cfg" &&
        xorriso -osirrox on -indev "$scratch/rebrand-out.iso" -find /images -maxdepth 1 -type f 2>/dev/null |

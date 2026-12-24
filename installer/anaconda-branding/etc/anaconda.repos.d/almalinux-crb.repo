@@ -1,5 +1,5 @@
 [crb]
-name=Oxidation OS 1.0 Azure (EL10 CRB)
+name=Oxidation OS 1.1 Azure (EL10 CRB)
 mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/crb
 # baseurl=https://repo.almalinux.org/almalinux/10/CRB/$basearch/os/
 enabled=1
@@ -10,7 +10,7 @@ metadata_expire=86400
 enabled_metadata=0
 
 [crb-debuginfo]
-name=Oxidation OS 1.0 Azure (EL10 CRB - Debug)
+name=Oxidation OS 1.1 Azure (EL10 CRB - Debug)
 mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/crb-debug
 # baseurl=https://vault.almalinux.org/10/CRB/debug/$basearch/
 enabled=0
@@ -20,7 +20,7 @@ metadata_expire=86400
 enabled_metadata=0
 
 [crb-source]
-name=Oxidation OS 1.0 Azure (EL10 CRB - Source)
+name=Oxidation OS 1.1 Azure (EL10 CRB - Source)
 mirrorlist=https://mirrors.almalinux.org/mirrorlist/10/crb-source
 # baseurl=https://vault.almalinux.org/10/CRB/Source/
 enabled=0

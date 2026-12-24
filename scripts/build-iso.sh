@@ -27,7 +27,7 @@ release builds; unpinned warns).
 A real build writes install.iso.sha256 and manifest.txt next to the ISO
 (boot_tested=no; no Kickstart contents or keys). The built ISO is
 rebranded before hashing (scripts/rebrand-iso.sh: volume label
-OXIDATION_1_0_AZURE, Oxidation GRUB titles, /images/product.img
+OXIDATION_1_1_AZURE, Oxidation GRUB titles, /images/product.img
 Anaconda branding overlay) and the build fails closed if rebranding
 or its verification fails. While a build runs,
 BUILD-INCOMPLETE.txt marks any older ISO in that directory as untrusted;
@@ -395,7 +395,7 @@ built_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ) ||
   echo "sha256=$iso_sha256"
   echo "size_bytes=$iso_size"
   echo "mode=$mode"
-  echo "iso_volume_id=OXIDATION_1_0_AZURE"
+  echo "iso_volume_id=OXIDATION_1_1_AZURE"
   echo "anaconda_branding=product.img"
   echo "boot_tested=no"
 } > "$iso_dir/manifest.txt"

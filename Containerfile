@@ -60,7 +60,7 @@ FROM ${BASE_IMAGE}
 LABEL org.opencontainers.image.title="Oxidation OS" \
       org.opencontainers.image.description="Rust-first server Linux, RHEL-compatible, atomic, SELinux enforcing" \
       org.opencontainers.image.source="https://github.com/chrispan0/oxidation" \
-      org.opencontainers.image.version="1.0.0" \
+      org.opencontainers.image.version="1.1.0" \
       containers.bootc=1
 
 # Server packages, rootfs overlay, Plymouth splash and SELinux module in
@@ -154,9 +154,9 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
 # vendor metadata remain the upstream EL10 ones.
 RUN sed -i \
       -e 's/^NAME=.*/NAME="Oxidation OS"/' \
-      -e 's/^VERSION=.*/VERSION="1.0.0"/' \
+      -e 's/^VERSION=.*/VERSION="1.1.0"/' \
       -e 's/^VERSION_ID=.*/VERSION_ID="10"/' \
-      -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 1.0.0"/' \
+      -e 's/^PRETTY_NAME=.*/PRETTY_NAME="Oxidation OS 1.1.0"/' \
       -e 's/^ID=.*/ID="oxidation"/' \
       -e 's/^ID_LIKE=.*/ID_LIKE="rhel centos fedora"/' \
       -e 's/^ANSI_COLOR=.*/ANSI_COLOR="0;36"/' \
@@ -166,17 +166,17 @@ RUN sed -i \
       -e '/^ALMALINUX_/d; /^REDHAT_SUPPORT_/d; /^SUPPORT_END=/d; /^RELEASE_TYPE=/d' \
       /usr/lib/os-release \
     && printf '%s\n' 'LOGO="oxidation"' 'VARIANT="Azure"' 'VARIANT_ID="azure"' \
-         'CPE_NAME="cpe:/o:oxidation:oxidation:1.0.0"' \
+         'CPE_NAME="cpe:/o:oxidation:oxidation:1.1.0"' \
          'DOCUMENTATION_URL="https://github.com/chrispan0/oxidation/tree/main/docs"' \
          'BUG_REPORT_URL="https://github.com/chrispan0/oxidation/issues"' \
          'VENDOR_NAME="Oxidation OS"' 'VENDOR_URL="https://oxidation.me/"' \
          >> /usr/lib/os-release \
-    && printf 'Oxidation OS release 1.0.0 (Azure)\n' > /etc/almalinux-release \
-    && printf 'cpe:/o:oxidation:oxidation:1.0.0\n' > /etc/system-release-cpe \
+    && printf 'Oxidation OS release 1.1.0 (Azure)\n' > /etc/almalinux-release \
+    && printf 'cpe:/o:oxidation:oxidation:1.1.0\n' > /etc/system-release-cpe \
     && for repo_file in /etc/yum.repos.d/almalinux-*.repo; do \
          [ -e "$repo_file" ] || continue; \
-         sed -i -e 's/^name=AlmaLinux \$releasever - /name=Oxidation OS 1.0 Azure (EL10 /' \
-                -e '/^name=Oxidation OS 1.0 Azure/ s/$/)/' "$repo_file"; \
+         sed -i -e 's/^name=AlmaLinux \$releasever - /name=Oxidation OS 1.1 Azure (EL10 /' \
+                -e '/^name=Oxidation OS 1.1 Azure/ s/$/)/' "$repo_file"; \
        done \
     && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent chronyd NetworkManager kdump.service podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
     && systemctl set-default multi-user.target
