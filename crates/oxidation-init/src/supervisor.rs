@@ -8,7 +8,10 @@ use crate::{
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
     order::{dependency_edges, start_order},
-    orphans::{reap_adopted_zombies, scan_adopted_zombies, OrphanEvent, OrphanRegistry},
+    orphans::{
+        is_orphan_adopter, reap_adopted_zombies, reap_specific_zombies, scan_adopted_zombies,
+        scan_process_group_members, OrphanEvent, OrphanRegistry,
+    },
     signals::{
         forwarded_signal, process_group_exists, signal_child_group, signal_process_group,
         RustixSender, Signal, StopAction, StopPhase, StopPolicy,
@@ -846,6 +849,12 @@ impl Supervisor {
     /// Requires PID 1 or child-subreaper status to see adoptees at all;
     /// without it this is a no-op scan.
     pub fn reap_orphans(&mut self) -> Vec<SupervisorEvent> {
+        if !is_orphan_adopter() {
+            // Not PID 1 and not a child subreaper: orphans are adopted
+            // elsewhere, and scanning would only risk reaping direct
+            // children owned by other `Child` handles.
+            return Vec::new();
+        }
         let tracked: HashSet<u32> = self
             .services
             .iter()
@@ -1171,14 +1180,23 @@ impl Supervisor {
         // members that ignored the stop signal and cgroup members that
         // escaped the group (setsid) are SIGKILLed both ways, cgroup
         // first (authoritative), group by the leader's PID.
-        let mut killed_leftovers = false;
+        let mut leftover_pids: HashSet<u32> = HashSet::new();
         for entry in &pending {
             let service = &mut self.services[entry.index];
             let group_remains = process_group_exists(entry.pid);
             let cgroup_remains =
                 service.cgroup_placed && self.cgroup.populated(&service.spec.name) == Some(true);
             if group_remains || cgroup_remains {
-                killed_leftovers = true;
+                // Name the leftovers before killing them so phase 4
+                // reaps exactly these PIDs, never a general scan.
+                if group_remains {
+                    leftover_pids.extend(scan_process_group_members(Path::new("/proc"), entry.pid));
+                }
+                if cgroup_remains {
+                    leftover_pids.extend(self.cgroup.procs(&service.spec.name));
+                }
+                leftover_pids.remove(&entry.pid);
+                leftover_pids.remove(&std::process::id());
                 if !entry.escalated {
                     events.push(SupervisorEvent::StopEscalated {
                         name: service.spec.name.clone(),
@@ -1221,7 +1239,8 @@ impl Supervisor {
                 && service.cgroup_placed
                 && self.cgroup.populated(&service.spec.name) == Some(true)
             {
-                killed_leftovers = true;
+                leftover_pids.extend(self.cgroup.procs(&service.spec.name));
+                leftover_pids.remove(&std::process::id());
                 events.extend(kill_service_cgroup(
                     &service.spec.name,
                     service.cgroup_placed,
@@ -1232,19 +1251,36 @@ impl Supervisor {
             service.release_sockets();
         }
 
-        // Phase 4: reap adopted orphans so shutdown leaves no zombies.
-        // Leftovers SIGKILLed above need a moment to become zombies and
-        // be reparented here (PID 1 / child subreaper), so poll briefly
-        // when we killed any; otherwise one pass is enough.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        loop {
-            let reaped = self.reap_orphans();
-            let any = !reaped.is_empty();
-            events.extend(reaped);
-            if !killed_leftovers || Instant::now() >= deadline {
-                break;
-            }
-            if !any {
+        // Phase 4: reap the leftover descendants SIGKILLed above so
+        // shutdown leaves no zombies. They need a moment to die and be
+        // reparented here (PID 1 / child subreaper), so poll briefly.
+        // Targeted at the named PIDs only: a general adopted-zombie
+        // scan here could reap unrelated direct children of the
+        // embedding process and steal their exit status (this bit in
+        // CI, where parallel tests share one process). Orphans from
+        // earlier in the run are reaped by tick/SIGCHLD as before.
+        if !leftover_pids.is_empty() && is_orphan_adopter() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let reaped =
+                    reap_specific_zombies(Path::new("/proc"), std::process::id(), &leftover_pids)
+                        .unwrap_or_default();
+                for orphan in &reaped {
+                    leftover_pids.remove(&orphan.pid);
+                    let _ = self.journal.log(
+                        6,
+                        "oxidation-init",
+                        None,
+                        &format!(
+                            "reaped orphan pid={} comm={} exit={:?} signal={:?}",
+                            orphan.pid, orphan.comm, orphan.exit_status, orphan.terminating_signal
+                        ),
+                    );
+                    events.push(SupervisorEvent::OrphanReaped { pid: orphan.pid });
+                }
+                if leftover_pids.is_empty() || Instant::now() >= deadline {
+                    break;
+                }
                 thread::sleep(Duration::from_millis(10));
             }
         }
