@@ -184,8 +184,9 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
       <li><code>oxctl</code> and the system tools</li>
       <li>Installer and first-boot logic</li>
       <li>Telemetry client, opt-in only</li>
-      <li>A Rust web UI — Cockpit is still the default</li>
-      <li>uutils and sudo-rs, shipped but not yet default</li>
+      <li>A Rust web UI, the default admin surface on loopback; Cockpit ships as a disabled backup</li>
+      <li>uutils and sudo-rs as defaults, GNU coreutils and C sudo kept as fallbacks</li>
+      <li>ntpd-rs for time sync, and a russh beta SSH on port 2222, opt-in only</li>
     </ul>
   </div>
   <div>
@@ -193,7 +194,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
     <ul>
       <li>Linux kernel</li>
       <li>glibc, systemd as PID 1</li>
-      <li>OpenSSH</li>
+      <li>OpenSSH, still the default SSH on port 22</li>
       <li>AlmaLinux 10 base, DNF, RPM</li>
       <li>Anaconda, Plymouth, shim/GRUB Secure Boot chain</li>
     </ul>
@@ -208,9 +209,9 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 
 <ul>
   <li><strong>cargo-audit: clean.</strong> No known-vulnerable Rust dependencies. A new one fails the build.</li>
-  <li><strong>CodeQL: 32 alerts.</strong> 31 flagged a username shown back to the person who typed it, password hash redacted — dismissed as false positives, reason recorded on each alert. One was real: a log injection in the telemetry receiver. Fixed.</li>
-  <li><strong>OpenSSF Scorecard: 6.1 / 10.</strong> Zeros for branch protection, code review, fuzzing, signed releases as Scorecard counts them, a best-practices badge, and a repo under 90 days old. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score.</a></li>
-  <li><strong>Grype: 202 matches</strong> after removing 10,932 EL10 kernel matches that ignored AlmaLinux backports; kernel CVEs are tracked through AlmaLinux errata instead. Of the 202, 5 are critical and 117 high, mostly Go and Python libraries inside upstream base packages. That exposure is real and under triage, which is why the image is never described as CVE-clean.</li>
+  <li><strong>CodeQL: 32 alerts.</strong> 31 flagged a username shown back to the person who typed it, password hash redacted — dismissed as false positives, reason recorded on each alert. One was a log injection shape in a telemetry receiver test printing a network response. Fixed 24 December; the alert closes when the next scan on main confirms it.</li>
+  <li><strong>OpenSSF Scorecard: 6.1 / 10.</strong> Zeros for branch protection, code review, signed releases as Scorecard counts them, a best-practices badge, and a repo under 90 days old. Fuzzing scored zero too, so the parsers that handle untrusted input now have cargo-fuzz targets in CI; the score moves only when Scorecard rescans. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score.</a></li>
+  <li><strong>Grype: 202 matches</strong> after removing 10,932 EL10 kernel matches that ignored AlmaLinux backports; kernel CVEs are tracked through AlmaLinux errata instead. Of the 202, 5 are critical and 117 high, mostly Go and Python libraries inside upstream base packages. That exposure is real and under triage in the open — 249 open alerts in total on 24 December, counted by tool in the repo — which is why the image is never described as CVE-clean. None are dismissed as backport false positives without AlmaLinux errata evidence per CVE, and that cross-check is not done yet.</li>
   <li><strong>Trivy: 41 matches</strong> — 20 high, 18 medium, 3 low, none critical, nearly all Go modules inside upstream EL10 binaries such as podman. Trivy and Grype count differently, so both sets of results stay public.</li>
 </ul>
 

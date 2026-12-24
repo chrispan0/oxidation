@@ -83,8 +83,9 @@ safety; it is one check among the ones in
   ([security.md](security.md)).
 - Secure Boot on physical hardware and MokManager enrollment are
   untested.
-- No fuzzing of the Rust daemons yet; that is a candidate next step
-  after scan triage is routine.
+- Fuzzing was missing until 2026-12-24; cargo-fuzz targets for the
+  untrusted-input parsers now run in CI (see triage update below).
+  Short smoke budgets, not a safety proof.
 
 ## First results (2026-12-24)
 
@@ -102,7 +103,10 @@ First completed runs on `main`, published warts and all:
   `rust/log-injection` in the telemetry receiver: the raw `--listen`
   string was printed in the startup log line. Fixed by parsing it as
   a socket address before printing; a bad value now logs a fixed
-  string.
+  string. A second instance of the same rule, in a receiver test
+  printing the raw network response on assert failure, was still
+  open on 2026-12-24 and is fixed in the security branch (static
+  assert message); it closes on the next CodeQL rescan of `main`.
 - **OpenSSF Scorecard: 6.1/10**, published at
   <https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation>.
   Perfect 10s include pinned dependencies, token permissions, SAST,
@@ -135,3 +139,69 @@ First completed runs on `main`, published warts and all:
   two scanners disagree in count because Grype also matches Go
   stdlib and Python libraries that Trivy reports differently; both
   result sets are in the Security tab, and neither is hidden.
+
+
+## Triage update (2026-12-24, security branch)
+
+Open code-scanning alerts counted from the GitHub API on 2026-12-24:
+**249 total** - Grype 202, Trivy 41, Scorecard 5, CodeQL 1.
+Dependabot: 0 open. Secret scanning: 0 open, push protection on.
+The image is not CVE-clean and is not claimed to be.
+
+Deduped, Grype 202 alerts are 98 unique rules and Trivy 41 are 26:
+the same Go module embedded in six EL10 binaries is six alerts, and
+Trivy additionally counts the same binary once per OSTree object
+copy. By package, Grype is 122 Go stdlib matches, most of the rest
+Go modules in upstream binaries (x/net, gRPC, go-jose, podman, otel,
+docker/distribution), and 17 Python library matches (urllib3,
+setuptools, oauthlib, requests, idna, configobj). None are in
+Oxidation Rust code; all of it ships and runs, so it is real
+exposure until the base packages are fixed.
+
+EL backports, honestly: Grype matches embedded Go module versions
+against upstream fixed versions. AlmaLinux backports fixes into RPMs
+without bumping the embedded module version, so a match can be a
+false positive for a CVE already patched in the RPM, or a true
+positive for one that is not. Only the AlmaLinux errata / RPM
+changelog can tell, per CVE. That cross-check has **not** been done
+for all 98 rules yet, so none of these alerts are dismissed as
+backport false positives. Bulk-dismissing without errata evidence
+would be scan theatre. The kernel rule in `.grype.yaml` remains the
+one documented exception, for the reasons in that file.
+
+Burn-down levers, in order: (1) base image bump - the pin is from
+2026-12-19 and a newer `almalinux-bootc:10` digest existed on
+2026-12-24 (`sha256:1006130a...`); bumping needs its own signed
+commit with a boot-test result per [base-image.md](base-image.md),
+and no reduction is claimed until it lands and rescans;
+(2) per-CVE errata cross-check, dismissing only with the errata ID
+recorded on the alert; (3) package-surface review (extra Python
+tooling first), removal only with a boot test; (4) hard gate once
+the report-first rule above is met.
+
+Scorecard zero checks and what raises each: Branch-Protection -
+maintainer decision; recommended start is a `main` ruleset blocking
+force pushes and branch deletion and requiring signed commits, which
+does not break the signed direct-push workflow, while required PR
+approvals need a second reviewer to mean anything. Code-Review -
+0/28 approved changesets, solo maintainer; a second reviewer or an
+honest zero. Fuzzing - addressed 2026-12-24 with five libFuzzer
+targets in `fuzz/` (telemetry ingest JSON with round-trip assert,
+web mutation/allowlist, init unit/notify/control, journal
+export/JSON, firewall export) running short fixed CI budgets in
+`.github/workflows/fuzz.yml`; score moves on rescan. CII-Best-
+Practices - maintainer registers at bestpractices.dev and works the
+checklist; not claimed before it is earned. Maintained - repo under
+90 days old; time. Signed-Releases also scored zero in the first
+run (cosign-signed images, but no signature/provenance files on
+release assets that Scorecard recognizes).
+
+Secrets: secret scanning + push protection enabled, 0 open alerts;
+`tests/security-config.sh` tripwire green in CI, and a 2026-12-24
+history pickaxe for private-key headers and `.pem`/`.key`/`.env`
+paths found nothing. Tripwire plus platform scanning, not a
+guarantee about every historical blob.
+
+Recount rule: counts here and on oxidation.me refresh when a scan
+on `main` completes after a change that should move them, and at
+least weekly. If a count gets worse, the worse number is published.
