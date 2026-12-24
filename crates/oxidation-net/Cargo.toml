@@ -1,0 +1,20 @@
+[package]
+name = "oxidation-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Oxidation Pure network stack: Rust DHCPv4 client, DNS stub resolver, link manager (zero unsafe)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "oxidation-netd"
+path = "src/main.rs"
+
+[dependencies]
+# Safe syscall wrappers for the AF_NETLINK socket. Already in the
+# workspace tree via portable-pty; contains unsafe internally (every
+# syscall layer does) — Oxidation code itself is zero-unsafe. Pinned
+# exactly, bump deliberately like russh.
+nix = { version = "=0.31.4", default-features = false, features = ["net", "socket"] }
