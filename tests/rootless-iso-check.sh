@@ -190,7 +190,8 @@ if command -v xorriso >/dev/null && command -v mksquashfs >/dev/null && command 
   # ISO rebrand: volume label, GRUB titles and stage2 LABEL change
   # together, product.img lands in /images, refusals fail closed.
   if command -v cpio >/dev/null; then
-    mkdir -p "$scratch/rebrand/EFI/BOOT" "$scratch/rebrand/images"
+    mkdir -p "$scratch/rebrand/EFI/BOOT" "$scratch/rebrand/boot/grub2" \
+      "$scratch/rebrand/images"
     cat > "$scratch/rebrand/EFI/BOOT/grub.cfg" <<'GRUB'
 set default="0"
 search --no-floppy --set=root -l 'AlmaLinux-10-3-x86_64-dvd'
@@ -207,9 +208,24 @@ menuentry 'Rescue an AlmaLinux system' --class fedora {
 	initrdefi /images/pxeboot/initrd.img
 }
 GRUB
+    # Legacy BIOS config, as BIB writes it: same old volume label,
+    # bare platform-version title ("Oxidation OS 10"). This is the
+    # config whose omission broke BIOS/Ventoy-BIOS boots in 1.0 Azure.
+    cat > "$scratch/rebrand/boot/grub2/grub.cfg" <<'GRUB'
+search --no-floppy --set=root -l 'AlmaLinux-10-3-x86_64-dvd'
+menuentry 'Install Oxidation OS 10' --class fedora --class gnu-linux {
+	linux /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=AlmaLinux-10-3-x86_64-dvd inst.ks=hd:LABEL=AlmaLinux-10-3-x86_64-dvd:/osbuild.ks quiet
+	initrd /images/pxeboot/initrd.img
+}
+menuentry 'Rescue a Oxidation OS system' --class fedora {
+	linux /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=AlmaLinux-10-3-x86_64-dvd inst.rescue
+	initrd /images/pxeboot/initrd.img
+}
+GRUB
     : > "$scratch/rebrand/images/install.img"
     xorriso -as mkisofs -o "$scratch/rebrand-in.iso" -V AlmaLinux-10-3-x86_64-dvd \
-      -graft-points "/EFI=$scratch/rebrand/EFI" "/images=$scratch/rebrand/images" >/dev/null 2>&1
+      -graft-points "/EFI=$scratch/rebrand/EFI" "/boot=$scratch/rebrand/boot" \
+      "/images=$scratch/rebrand/images" >/dev/null 2>&1
     if scripts/rebrand-iso.sh "$scratch/rebrand-in.iso" "$scratch/rebrand-out.iso" >/dev/null 2>&1 &&
        xorriso -indev "$scratch/rebrand-out.iso" -pvd_info 2>/dev/null |
          grep -q 'Volume Id.*OXIDATION_1_0_AZURE' &&
@@ -221,9 +237,16 @@ GRUB
        ! grep -q "10\.3" "$scratch/rebrand-grub.cfg" &&
        grep -q "LABEL=OXIDATION_1_0_AZURE" "$scratch/rebrand-grub.cfg" &&
        ! grep -qi alma "$scratch/rebrand-grub.cfg" &&
+       xorriso -osirrox on -indev "$scratch/rebrand-out.iso" \
+         -extract /boot/grub2/grub.cfg "$scratch/rebrand-bios-grub.cfg" >/dev/null 2>&1 &&
+       grep -q "Install Oxidation OS 1.0 Azure" "$scratch/rebrand-bios-grub.cfg" &&
+       grep -q "Rescue an Oxidation OS system" "$scratch/rebrand-bios-grub.cfg" &&
+       grep -q "inst.stage2=hd:LABEL=OXIDATION_1_0_AZURE" "$scratch/rebrand-bios-grub.cfg" &&
+       ! grep -q "AlmaLinux-10-3" "$scratch/rebrand-bios-grub.cfg" &&
+       ! grep -q "Oxidation OS 10" "$scratch/rebrand-bios-grub.cfg" &&
        xorriso -osirrox on -indev "$scratch/rebrand-out.iso" -find /images -maxdepth 1 -type f 2>/dev/null |
          grep -qx "'/images/product.img'"; then
-      ok "rebrand-iso: volume label, GRUB titles, LABEL sync, product.img"
+      ok "rebrand-iso: volume label, EFI+BIOS GRUB titles, LABEL sync, product.img"
     else
       bad "rebrand-iso fixture"
     fi

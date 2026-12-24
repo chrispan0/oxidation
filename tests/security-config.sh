@@ -92,3 +92,19 @@ else echo "ok   secrets scan: no matches"; fi
 
 [ "$fail" -eq 0 ] && echo "security-config: all checks passed"
 exit "$fail"
+
+# Time sync: Canada's national NTP service only, no base-distro pool,
+# in both the installed image and the installer overlay.
+need rootfs/etc/chrony.conf "server time.nrc.ca iburst" "chrony: time.nrc.ca (image)"
+need installer/anaconda-branding/etc/chrony.conf "server time.nrc.ca iburst" "chrony: time.nrc.ca (installer)"
+forbid rootfs/etc/chrony.conf "pool.ntp.org" "chrony: no NTP pool (image)"
+forbid installer/anaconda-branding/etc/chrony.conf "pool.ntp.org" "chrony: no NTP pool (installer)"
+need_substr Containerfile "chrony" "image: chrony installed explicitly"
+# Installer language fonts: scripts Anaconda lists must not render as
+# missing-glyph boxes (Amharic/Ethiopic was the reported case).
+for font_pkg in google-noto-sans-ethiopic-vf-fonts \
+    google-noto-sans-arabic-vf-fonts google-noto-sans-hebrew-vf-fonts \
+    google-noto-sans-thai-vf-fonts google-noto-sans-bengali-vf-fonts \
+    google-noto-sans-tamil-vf-fonts google-noto-sans-khmer-vf-fonts; do
+  need_substr Containerfile "$font_pkg" "image: installer font $font_pkg"
+done

@@ -3,7 +3,10 @@
 # GRUB menu titles, and the Anaconda product.img branding overlay
 # (installer/anaconda-branding/). Works on the rootless remastered ISO
 # and on a bootc-image-builder ISO; both are Anaconda ISOs with
-# /EFI/BOOT/grub.cfg and /images/install.img.
+# /EFI/BOOT/grub.cfg, /boot/grub2/grub.cfg (legacy BIOS) and
+# /images/install.img. Every boot config must be rewritten: the
+# 1.0 Azure ISO shipped with only the EFI config rebranded, so BIOS
+# boots searched the old volume label and died missing inst.stage2.
 #
 # The volume label, the GRUB search label and inst.stage2=hd:LABEL=
 # must change together or Anaconda cannot find its stage2. This
@@ -80,11 +83,20 @@ if "$xorriso_bin" -osirrox on -indev "$in_iso" \
      -extract /isolinux/isolinux.cfg "$scratch/isolinux.cfg" >/dev/null 2>&1; then
   have_isolinux=1
 fi
+# Legacy BIOS GRUB config. BIB ISOs carry it next to the EFI one and
+# it references the same volume label for inst.stage2/inst.ks, so it
+# must be rewritten and verified exactly like the EFI config.
+have_bios_grub=0
+if "$xorriso_bin" -osirrox on -indev "$in_iso" \
+     -extract /boot/grub2/grub.cfg "$scratch/bios-grub.cfg" >/dev/null 2>&1; then
+  have_bios_grub=1
+fi
 
 # Rewrite titles and label references. Menu entries are renamed by
 # pattern, not by exact base-distro string, so a base version bump
 # does not silently leak its name back into the boot menu.
 boot_configs=("$scratch/grub.cfg")
+[[ $have_bios_grub == 1 ]] && boot_configs+=("$scratch/bios-grub.cfg")
 [[ $have_isolinux == 1 ]] && boot_configs+=("$scratch/isolinux.cfg")
 OLD_VOLUME_ID=$old_volume_id NEW_VOLUME_ID=$volume_id python3 - \
   "${boot_configs[@]}" <<'PY'
@@ -105,10 +117,14 @@ for name in sys.argv[1:]:
     text = text.replace("Rescue an AlmaLinux system", "Rescue an Oxidation OS system")
     text = text.replace("AlmaLinux", "Oxidation OS")
     # BIB titles carry the payload VERSION_ID ("Install Oxidation OS
-    # 10.3" on pre-branding payloads, "1.0.0" now); normalize every
-    # Oxidation title to the release name so no base version leaks.
-    text = re.sub(r"Oxidation OS [0-9]+\.[0-9]+(\.[0-9]+)?",
+    # 10.3" on pre-branding payloads, bare "10" once VERSION_ID became
+    # the EL platform version, "1.0.0" in display strings); normalize
+    # every Oxidation title to the release name so no base version
+    # leaks. The bare-integer form is what shipped in 1.0 Azure.
+    text = re.sub(r"Oxidation OS [0-9]+(\.[0-9]+)*",
                   "Oxidation OS 1.0 Azure", text)
+    text = text.replace("Rescue a Oxidation OS system",
+                        "Rescue an Oxidation OS system")
     # GRUB theme icon class for the base distro; Oxidation has no
     # theme icons, the class name is the only visible trace in config.
     text = text.replace("--class fedora", "--class oxidation")
@@ -127,6 +143,9 @@ map_args=(
   -map "$scratch/grub.cfg" /EFI/BOOT/grub.cfg
   -map "$scratch/product.img" /images/product.img
 )
+if (( have_bios_grub )); then
+  map_args+=(-map "$scratch/bios-grub.cfg" /boot/grub2/grub.cfg)
+fi
 if (( have_isolinux )); then
   map_args+=(-map "$scratch/isolinux.cfg" /isolinux/isolinux.cfg)
 fi
@@ -138,24 +157,34 @@ fi
   die "xorriso remaster failed; no output written"
 [[ -s "$tmp_out" ]] || die "xorriso produced no ISO"
 
-# Verify before publishing OUT: volume label, grub titles/label refs,
-# and the branding overlay present. Fail closed, partial deleted.
+# Verify before publishing OUT: volume label, every boot config's
+# titles/label refs, and the branding overlay present. Fail closed,
+# partial deleted.
 new_volume_id=$("$xorriso_bin" -indev "$tmp_out" -pvd_info 2>/dev/null |
   sed -n 's/^Volume Id[[:space:]]*:[[:space:]]*//p' | head -n 1)
 [[ "$new_volume_id" == "$volume_id" ]] ||
   die "rebranded ISO volume id is ${new_volume_id:-unknown}, expected $volume_id"
-"$xorriso_bin" -osirrox on -indev "$tmp_out" \
-  -extract /EFI/BOOT/grub.cfg "$scratch/grub-verify.cfg" >/dev/null 2>&1 ||
-  die "cannot re-read grub.cfg from rebranded ISO"
-if grep -qi 'alma' "$scratch/grub-verify.cfg"; then
-  die "rebranded grub.cfg still contains a base-distro reference"
-fi
-grep -q "Install Oxidation OS" "$scratch/grub-verify.cfg" ||
-  die "rebranded grub.cfg has no Oxidation install entry"
-if grep -q 'LABEL=' "$scratch/grub-verify.cfg" &&
-   ! grep -q "LABEL=$volume_id" "$scratch/grub-verify.cfg"; then
-  die "grub.cfg LABEL= does not match the new volume id $volume_id"
-fi
+verify_configs=("/EFI/BOOT/grub.cfg")
+(( have_bios_grub )) && verify_configs+=("/boot/grub2/grub.cfg")
+(( have_isolinux )) && verify_configs+=("/isolinux/isolinux.cfg")
+for cfg in "${verify_configs[@]}"; do
+  "$xorriso_bin" -osirrox on -indev "$tmp_out" \
+    -extract "$cfg" "$scratch/verify.cfg" >/dev/null 2>&1 ||
+    die "cannot re-read $cfg from rebranded ISO"
+  if grep -qi 'alma' "$scratch/verify.cfg"; then
+    die "rebranded $cfg still contains a base-distro reference"
+  fi
+  if [[ "$old_volume_id" != "$volume_id" ]] &&
+     grep -qF "$old_volume_id" "$scratch/verify.cfg"; then
+    die "rebranded $cfg still references old volume label $old_volume_id"
+  fi
+  grep -q "Install Oxidation OS 1.0 Azure" "$scratch/verify.cfg" ||
+    die "rebranded $cfg has no 'Install Oxidation OS 1.0 Azure' entry"
+  if grep -q 'LABEL=' "$scratch/verify.cfg" &&
+     ! grep -q "LABEL=$volume_id" "$scratch/verify.cfg"; then
+    die "$cfg LABEL= does not match the new volume id $volume_id"
+  fi
+done
 "$xorriso_bin" -osirrox on -indev "$tmp_out" -find /images -maxdepth 1 -type f 2>/dev/null |
   grep -qx "'/images/product.img'" ||
   die "rebranded ISO is missing /images/product.img"

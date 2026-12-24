@@ -76,6 +76,15 @@ LABEL org.opencontainers.image.title="Oxidation OS" \
 # selinux-policy-targeted-extra are named explicitly: they used to arrive
 # as side effects of the old split transactions (epel-release weak deps /
 # selinux-policy-devel) and must not silently drop out of the image.
+# The google-noto-sans-*-vf-fonts set covers the scripts Anaconda's
+# language list offers (Ethiopic/Amharic, Arabic, Hebrew, Indic, Thai,
+# Lao, Khmer, Myanmar, Armenian, Georgian, Cherokee, Canadian
+# Aboriginal, Thaana, Syriac); without them those entries render as
+# missing-glyph boxes in the installer, whose rootfs is built from
+# this image. Latin/Greek/Cyrillic (Noto Sans VF) and CJK come from
+# the base/installer already. chrony is named explicitly so time sync
+# never silently depends on the base image; rootfs/etc/chrony.conf
+# points it at Canada's national NTP service (time.nrc.ca).
 COPY --from=builder /out/ /
 COPY rootfs/ /tmp/oxidation-rootfs/
 COPY selinux/ /tmp/oxidation-selinux/
@@ -83,7 +92,20 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
     dnf install -y --setopt=install_weak_deps=False \
       uutils-coreutils fish ripgrep fd-find bat duf git-delta helix lsd atuin \
       cockpit cockpit-podman cockpit-selinux \
-      cloud-init firewalld openssh-server \
+      cloud-init firewalld openssh-server chrony \
+      google-noto-sans-ethiopic-vf-fonts google-noto-sans-arabic-vf-fonts \
+      google-noto-sans-hebrew-vf-fonts google-noto-sans-armenian-vf-fonts \
+      google-noto-sans-georgian-vf-fonts google-noto-sans-bengali-vf-fonts \
+      google-noto-sans-devanagari-vf-fonts google-noto-sans-gujarati-vf-fonts \
+      google-noto-sans-gurmukhi-vf-fonts google-noto-sans-kannada-vf-fonts \
+      google-noto-sans-malayalam-vf-fonts google-noto-sans-oriya-vf-fonts \
+      google-noto-sans-sinhala-vf-fonts google-noto-sans-tamil-vf-fonts \
+      google-noto-sans-telugu-vf-fonts google-noto-sans-thai-vf-fonts \
+      google-noto-sans-lao-vf-fonts google-noto-sans-khmer-vf-fonts \
+      google-noto-sans-myanmar-vf-fonts google-noto-sans-cherokee-vf-fonts \
+      google-noto-sans-canadian-aboriginal-vf-fonts \
+      google-noto-sans-thaana-vf-fonts google-noto-sans-syriac-vf-fonts \
+      google-noto-sans-symbols-vf-fonts \
       podman qemu-guest-agent \
       selinux-policy-targeted selinux-policy-extra policycoreutils \
       dnf-plugins-core \

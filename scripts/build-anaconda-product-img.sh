@@ -43,6 +43,7 @@ required=(
   .buildstamp
   etc/almalinux-release
   etc/anaconda/profile.d/oxidation.conf
+  etc/chrony.conf
   etc/issue
   etc/motd
   usr/lib/os-release
@@ -62,6 +63,11 @@ grep -qx 'ID="oxidation"' "$src/usr/lib/os-release" ||
   die "installer os-release ID is not oxidation"
 grep -qx 'efi_dir = oxidation' "$src/etc/anaconda/profile.d/oxidation.conf" ||
   die "Anaconda profile efi_dir is not oxidation"
+grep -qx 'server time.nrc.ca iburst' "$src/etc/chrony.conf" ||
+  die "installer chrony.conf does not use time.nrc.ca"
+if grep -qi 'almalinux\|pool.ntp.org' "$src/etc/chrony.conf"; then
+  die "installer chrony.conf still references a base-distro NTP pool"
+fi
 # No base-distro name in visible text. Upstream mirror URLs and the
 # GPG key path in the repo definitions are the only allowed mentions:
 # they are not installer UI, and rewriting them would break the repos.
