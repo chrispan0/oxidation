@@ -1,7 +1,9 @@
 //! Command-line wiring for the oxidation-init supervisor prototype.
 //! Systemd remains PID 1 in the shipped image. Signals delivered to the
 //! supervisor are caught via signal-hook (safe API, no unsafe in this
-//! crate): termination signals graceful-stop children and exit, others
+//! crate): termination signals (SIGTERM/SIGINT/SIGQUIT, SIGPWR, and the
+//! systemd halt/poweroff/reboot SIGRTMIN+3/+4/+5 a container runtime
+//! sends to a systemd PID 1) graceful-stop children and exit, others
 //! forward. `--signal-child` is a parity-test mode proving the catcher.
 
 use oxidation_init::{
@@ -73,14 +75,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("--exit-child") => return Ok(()),
         Some("--signal-child") => {
-            // Parity-test mode: prove SignalCatcher observes SIGTERM.
+            // Parity-test mode: prove SignalCatcher observes every
+            // termination signal (SIGTERM, SIGRTMIN+3, ...). Forwarded
+            // signals such as SIGHUP are ignored here, as they do not
+            // stop the supervisor.
             let mut catcher = SignalCatcher::new()?;
             println!("ready");
             std::io::stdout().flush()?;
             loop {
                 for signal in catcher.poll() {
-                    if signal == Signal::Term {
-                        println!("got SIGTERM");
+                    if signal.is_termination() {
+                        println!("got {}", signal.name());
                         std::process::exit(42);
                     }
                 }
@@ -373,12 +378,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     loop {
         for signal in catcher.poll() {
             if signal.is_termination() {
+                eprintln!(
+                    "oxidation-init: {} received, stopping services",
+                    signal.name()
+                );
                 if let Some(path) = &notify_socket {
                     let _ = send_notify(Path::new(path), b"STOPPING=1");
                 }
                 // Forward the received signal (SIGINT stays SIGINT for
-                // services without KillSignal=); a second termination
-                // signal during the grace wait escalates to SIGKILL.
+                // services without KillSignal=); the shutdown-only
+                // signals (SIGPWR, SIGRTMIN+3/+4/+5) are mapped to the
+                // policy SIGTERM inside stop_all_received, never sent
+                // to services. A second termination signal during the
+                // grace wait escalates to SIGKILL.
                 supervisor.stop_all_received(Some(signal), &mut || {
                     catcher
                         .poll()

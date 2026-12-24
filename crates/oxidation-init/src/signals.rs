@@ -24,8 +24,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Signals the supervisor forwards or escalates with. Numbers are the Linux
-/// values shared by x86_64 and aarch64 for these signals.
+/// Signals the supervisor catches, forwards, or escalates with. Numbers
+/// are the Linux values shared by x86_64 and aarch64 for these signals.
+/// The realtime variants use glibc numbering (`SIGRTMIN` = 34), which is
+/// what systemd and container runtimes use on the wire: `podman stop`
+/// with a systemd-style stop signal sends 37 (`SIGRTMIN+3`) regardless of
+/// the libc inside the container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Signal {
     Hup,
@@ -37,6 +41,20 @@ pub enum Signal {
     Term,
     Kill,
     Child,
+    /// `SIGPWR`: systemd starts `sigpwr.target`; here it is a shutdown
+    /// request (see `is_termination`).
+    Pwr,
+    /// `SIGRTMIN+3`: systemd halt. This is the stop signal container
+    /// runtimes send to a systemd PID 1, so a container-profile init
+    /// that does not catch it ignores `podman stop` until SIGKILL
+    /// (as PID 1 the kernel only delivers signals with a handler).
+    Halt,
+    /// `SIGRTMIN+4`: systemd poweroff; shutdown request here.
+    Poweroff,
+    /// `SIGRTMIN+5`: systemd reboot; shutdown request here. Exiting is
+    /// the whole effect in a container, and no reboot syscall is made
+    /// on a host (that would need a safe API plus CAP_SYS_BOOT).
+    Reboot,
 }
 
 impl Signal {
@@ -51,6 +69,10 @@ impl Signal {
             Self::Term => 15,
             Self::Kill => 9,
             Self::Child => 17,
+            Self::Pwr => 30,
+            Self::Halt => 37,
+            Self::Poweroff => 38,
+            Self::Reboot => 39,
         }
     }
 
@@ -65,6 +87,10 @@ impl Signal {
             Self::Term => "SIGTERM",
             Self::Kill => "SIGKILL",
             Self::Child => "SIGCHLD",
+            Self::Pwr => "SIGPWR",
+            Self::Halt => "SIGRTMIN+3",
+            Self::Poweroff => "SIGRTMIN+4",
+            Self::Reboot => "SIGRTMIN+5",
         }
     }
 
@@ -79,6 +105,10 @@ impl Signal {
             12 => Some(Self::Usr2),
             15 => Some(Self::Term),
             17 => Some(Self::Child),
+            30 => Some(Self::Pwr),
+            37 => Some(Self::Halt),
+            38 => Some(Self::Poweroff),
+            39 => Some(Self::Reboot),
             _ => None,
         }
     }
@@ -112,23 +142,55 @@ impl Signal {
         )
     }
 
-    /// Whether a well-behaved service is expected to exit on this signal,
-    /// i.e. whether a grace period before SIGKILL makes sense.
+    /// Whether receiving this signal means the supervisor itself should
+    /// graceful-stop every service (SIGTERM to the groups, grace, then
+    /// SIGKILL) and exit.
+    ///
+    /// Container/appliance profile, deliberately not host-systemd
+    /// semantics: SIGTERM/SIGINT stop (the runtime default; host systemd
+    /// reexecs on SIGTERM and starts ctrl-alt-del.target on SIGINT),
+    /// SIGPWR stops (host systemd starts sigpwr.target), and
+    /// SIGRTMIN+3/+4/+5 stop (host systemd halt/poweroff/reboot
+    /// targets). SIGHUP is not termination: it forwards to services,
+    /// like SIGUSR1/SIGUSR2 (host systemd reloads its config on SIGHUP;
+    /// there is no config reload here yet, and forwarding matches
+    /// tini/dumb-init container behaviour). SIGRTMIN+0/+1/+2 (default/
+    /// rescue/emergency), +6/+7 (kexec/soft-reboot) and the immediate
+    /// +13..+17 variants are not caught: as PID 1 the kernel drops
+    /// them, which is documented rather than silently half-emulated.
     pub const fn is_termination(self) -> bool {
-        matches!(self, Self::Int | Self::Quit | Self::Term)
+        matches!(
+            self,
+            Self::Int
+                | Self::Quit
+                | Self::Term
+                | Self::Pwr
+                | Self::Halt
+                | Self::Poweroff
+                | Self::Reboot
+        )
     }
 }
 
-/// Forwarding policy: what a signal received by the supervisor (once a real
-/// handler exists) or requested through the control path means for children.
-/// SIGKILL is never forwarded as-is; it is the escalation step, so a stray
-/// request cannot skip the grace period.
+/// Forwarding policy: what a signal received by the supervisor means for
+/// children when it is forwarded rather than acted on. SIGKILL is never
+/// forwarded as-is; it is the escalation step, so a stray request cannot
+/// skip the grace period. The shutdown requests (SIGPWR, SIGRTMIN+3/+4/+5)
+/// are never forwarded either: services get the graceful-stop SIGTERM
+/// from `stop_all`, not a realtime signal most daemons have no handler
+/// for (and would ignore as a non-PID-1 default only by luck).
 pub const fn forwarded_signal(received: Signal) -> Option<Signal> {
     match received {
         Signal::Term | Signal::Int | Signal::Quit | Signal::Hup | Signal::Usr1 | Signal::Usr2 => {
             Some(received)
         }
-        Signal::Abrt | Signal::Kill | Signal::Child => None,
+        Signal::Abrt
+        | Signal::Kill
+        | Signal::Child
+        | Signal::Pwr
+        | Signal::Halt
+        | Signal::Poweroff
+        | Signal::Reboot => None,
     }
 }
 
@@ -222,8 +284,14 @@ impl SignalSender for KillCommandSender {
 }
 
 impl Signal {
-    fn to_rustix(self) -> rustix::process::Signal {
-        match self {
+    /// The rustix equivalent, where rustix has a safe constructor.
+    /// Realtime signals have none (`Signal::from_raw_unchecked` is
+    /// `unsafe`, and this crate allows none), so they are receive-only
+    /// here: caught and acted on, never sent. That matches the policy
+    /// above (shutdown requests are not forwarded); the kill-command
+    /// sender can still send them by number if ever needed.
+    fn to_rustix(self) -> Option<rustix::process::Signal> {
+        Some(match self {
             Self::Hup => rustix::process::Signal::HUP,
             Self::Int => rustix::process::Signal::INT,
             Self::Quit => rustix::process::Signal::QUIT,
@@ -233,8 +301,22 @@ impl Signal {
             Self::Term => rustix::process::Signal::TERM,
             Self::Kill => rustix::process::Signal::KILL,
             Self::Child => rustix::process::Signal::CHILD,
-        }
+            Self::Pwr => rustix::process::Signal::POWER,
+            Self::Halt | Self::Poweroff | Self::Reboot => return None,
+        })
     }
+}
+
+fn rustix_signal(signal: Signal) -> io::Result<rustix::process::Signal> {
+    signal.to_rustix().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is receive-only: rustix has no safe realtime-signal constructor",
+                signal.name()
+            ),
+        )
+    })
 }
 
 /// Sender backed by `kill(2)` through rustix's safe API. No fork/exec.
@@ -244,12 +326,13 @@ pub struct RustixSender;
 impl SignalSender for RustixSender {
     fn send(&self, pid: u32, signal: Signal) -> io::Result<()> {
         check_target(pid)?;
-        rustix::process::kill_process(rustix_pid(pid)?, signal.to_rustix()).map_err(io::Error::from)
+        rustix::process::kill_process(rustix_pid(pid)?, rustix_signal(signal)?)
+            .map_err(io::Error::from)
     }
 
     fn send_group(&self, pgid: u32, signal: Signal) -> io::Result<()> {
         check_group_target(pgid)?;
-        rustix::process::kill_process_group(rustix_pid(pgid)?, signal.to_rustix())
+        rustix::process::kill_process_group(rustix_pid(pgid)?, rustix_signal(signal)?)
             .map_err(io::Error::from)
     }
 }
@@ -311,6 +394,10 @@ impl SignalCatcher {
             Signal::Usr2,
             Signal::Term,
             Signal::Child,
+            Signal::Pwr,
+            Signal::Halt,
+            Signal::Poweroff,
+            Signal::Reboot,
         ]
         .map(Signal::number);
         Ok(Self {
@@ -468,15 +555,26 @@ mod tests {
             Signal::Term,
             Signal::Kill,
             Signal::Child,
+            Signal::Pwr,
+            Signal::Halt,
+            Signal::Poweroff,
+            Signal::Reboot,
         ] {
             assert_eq!(Signal::from_number(signal.number()), Some(signal));
             assert!(signal.name().starts_with("SIG"));
         }
         assert_eq!(Signal::from_number(0), None);
         assert_eq!(Signal::from_number(17), Some(Signal::Child));
+        // Wire numbers a runtime/systemd actually sends (glibc RTMIN=34).
+        assert_eq!(Signal::Pwr.number(), 30);
+        assert_eq!(Signal::Halt.number(), 37);
+        assert_eq!(Signal::Poweroff.number(), 38);
+        assert_eq!(Signal::Reboot.number(), 39);
+        assert_eq!(Signal::Halt.name(), "SIGRTMIN+3");
         assert_eq!(Signal::from_number(99), None);
-        assert!(Signal::Term.is_termination());
-        assert!(!Signal::Kill.is_termination());
+        // Uncaught systemd RT signals stay uncaught, not half-emulated.
+        assert_eq!(Signal::from_number(34), None);
+        assert_eq!(Signal::from_number(40), None);
     }
 
     #[test]
@@ -487,6 +585,49 @@ mod tests {
         assert_eq!(forwarded_signal(Signal::Abrt), None);
         assert_eq!(forwarded_signal(Signal::Kill), None);
         assert_eq!(forwarded_signal(Signal::Child), None);
+    }
+
+    #[test]
+    fn shutdown_requests_terminate_supervisor_and_are_never_forwarded() {
+        // SIGTERM/SIGINT (runtime stop), SIGPWR, and the systemd
+        // halt/poweroff/reboot realtime signals all mean: graceful-stop
+        // services with SIGTERM, then exit. None is forwarded as-is.
+        for signal in [
+            Signal::Term,
+            Signal::Int,
+            Signal::Quit,
+            Signal::Pwr,
+            Signal::Halt,
+            Signal::Poweroff,
+            Signal::Reboot,
+        ] {
+            assert!(signal.is_termination(), "{signal:?}");
+        }
+        for signal in [Signal::Pwr, Signal::Halt, Signal::Poweroff, Signal::Reboot] {
+            assert_eq!(forwarded_signal(signal), None, "{signal:?}");
+        }
+        // SIGHUP forwards (container-init behaviour), it does not stop
+        // the supervisor; USR1/USR2 likewise.
+        for signal in [Signal::Hup, Signal::Usr1, Signal::Usr2] {
+            assert!(!signal.is_termination(), "{signal:?}");
+            assert_eq!(forwarded_signal(signal), Some(signal));
+        }
+        assert!(!Signal::Kill.is_termination());
+        assert!(!Signal::Child.is_termination());
+    }
+
+    #[test]
+    fn realtime_signals_are_receive_only_for_rustix_sender() {
+        // Zero unsafe: rustix cannot construct a realtime Signal safely,
+        // so sending one is a clean error, never a panic or a wrong
+        // signal. (Target is a live child so the guard passes first.)
+        let mut child = ProcCommand::new("/bin/sleep").arg("30").spawn().unwrap();
+        for signal in [Signal::Halt, Signal::Poweroff, Signal::Reboot] {
+            let error = RustixSender.send(child.id(), signal).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

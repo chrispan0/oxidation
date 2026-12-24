@@ -953,7 +953,10 @@ impl Supervisor {
     /// itself: services without an explicit `KillSignal=` are stopped
     /// with that signal, so `docker stop --signal=SIGINT` (or Ctrl-C)
     /// reaches applications as SIGINT, not a rewritten SIGTERM. An
-    /// explicit `KillSignal=` always wins, as in systemd.
+    /// explicit `KillSignal=` always wins, as in systemd. The
+    /// shutdown-only signals (SIGPWR, SIGRTMIN+3/+4/+5, the systemd
+    /// container stop signals) are never forwarded: services get the
+    /// policy SIGTERM (or their KillSignal=) with full grace.
     ///
     /// `interrupt` is polled during the grace wait; returning true (a
     /// second termination signal) escalates every service still in its
@@ -981,7 +984,14 @@ impl Supervisor {
             }
         }
         let policy = self.stop_policy;
-        let received = received.filter(|signal| signal.is_termination());
+        // Only forwardable termination signals (SIGTERM/SIGINT/SIGQUIT)
+        // are passed to services. The shutdown-only requests (SIGPWR,
+        // SIGRTMIN+3/+4/+5) mean "stop now" for the supervisor, not a
+        // signal services should receive: they map to the policy
+        // signal (SIGTERM default) or the unit KillSignal=, with the
+        // full grace period. Sending a realtime signal would also
+        // fail in the sender and escalate straight to SIGKILL.
+        let received = received.filter(|signal| forwarded_signal(*signal).is_some());
         let mut events = Vec::new();
 
         struct Pending {
