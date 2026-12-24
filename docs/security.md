@@ -54,14 +54,19 @@ and what is not claimed.
   in `/etc/sudoers.d/90-cloud-init-users` if that is not acceptable. Trim
   `datasource_list` per deployment so only the metadata source you use
   can provision the host.
-- kdump: `kexec-tools` is installed and `kdump.service` enabled,
-  with a bootc kargs range reservation
-  (`crashkernel=2G-64G:256M,64G-:512M`,
-  `rootfs/usr/lib/bootc/kargs.d/20-oxidation-kdump.toml`). Below
-  2 GiB RAM nothing is reserved (a 1 GiB host cannot spare it) and
-  a unit drop-in conditions on `/sys/kernel/kexec_crash_size`, so
-  the unit skips cleanly instead of failing; Anaconda's
-  `crashkernel=auto` behaves the same way. Chronyd and
+- kdump: `kexec-tools` is installed, but arming is off the boot
+  critical path and the reservation is large-host only
+  (`crashkernel=8G-64G:256M,64G-:512M`,
+  `rootfs/usr/lib/bootc/kargs.d/20-oxidation-kdump.toml`): measured
+  2026-12-24, kdump took 23.894s of a 33.7s boot at 4 GiB and the
+  reservation hid 256 MiB from the guest. Below 8 GiB RAM nothing
+  is reserved; `kdump.service` is disabled and
+  `oxidation-kdump.timer` arms it 60s after boot, where a unit
+  drop-in conditions on `/sys/kernel/kexec_crash_size` so it skips
+  cleanly instead of failing. The installer kickstart appends the
+  same range and disables Anaconda's kdump addon so
+  `crashkernel=auto` cannot re-reserve memory on small installs.
+  Opt-in and crash-dump proof plan: [perf-boot.md](perf-boot.md). Chronyd and
   NetworkManager are enabled explicitly in the preset/Containerfile,
   not inherited from base presets; chrony points at `time.nrc.ca`
   only, in image and installer alike (checked in

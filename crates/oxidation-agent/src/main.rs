@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -160,16 +160,60 @@ fn run_probe(program: &str, args: &[&str]) -> Option<String> {
     None
 }
 
+/// TTL cache for subprocess probes. Measured 2026-12-20
+/// (docs/benchmarks.md): /healthz cost 130-400 ms because every
+/// request forked `systemctl --failed` and `bootc status --json`,
+/// while /metrics (mostly /proc) cost ~11 ms including curl.
+/// bootc deployment state changes on update/stage/reboot, not per
+/// second, so 30 s staleness is invisible to operators; failed-unit
+/// count feeds /readyz, so its TTL stays at 2 s (readiness can lag
+/// a unit failure/recovery by at most that). Failures are cached
+/// too: a broken systemctl must not turn health polling into a
+/// fork storm. The lock is held across the probe so concurrent
+/// requests share one subprocess instead of stampeding.
+struct ProbeCache<T> {
+    ttl: Duration,
+    slot: Mutex<Option<(Instant, Option<T>)>>,
+}
+
+impl<T: Clone> ProbeCache<T> {
+    const fn new(ttl: Duration) -> Self {
+        Self { ttl, slot: Mutex::new(None) }
+    }
+
+    fn get(&self, probe: impl FnOnce() -> Option<T>) -> Option<T> {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, value)) = &*slot {
+            if at.elapsed() < self.ttl {
+                return value.clone();
+            }
+        }
+        let value = probe();
+        *slot = Some((Instant::now(), value.clone()));
+        value
+    }
+}
+
+static BOOTC_CACHE: ProbeCache<String> = ProbeCache::new(Duration::from_secs(30));
+static FAILED_CACHE: ProbeCache<usize> = ProbeCache::new(Duration::from_secs(2));
+static DF_CACHE: ProbeCache<String> = ProbeCache::new(Duration::from_secs(5));
+
+fn bootc_status_json() -> Option<String> {
+    BOOTC_CACHE.get(|| cmd("bootc", &["status", "--json"]))
+}
+
 fn failed_units() -> Option<usize> {
-    cmd(
-        "systemctl",
-        &["--failed", "--no-legend", "--plain", "--no-pager"],
-    )
-    .map(|output| {
-        output
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .count()
+    FAILED_CACHE.get(|| {
+        cmd(
+            "systemctl",
+            &["--failed", "--no-legend", "--plain", "--no-pager"],
+        )
+        .map(|output| {
+            output
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        })
     })
 }
 
@@ -319,7 +363,9 @@ fn metrics() -> String {
     if std::path::Path::new("/boot").exists() {
         df_args.push("/boot");
     }
-    let df = cmd("df", &df_args).unwrap_or_default();
+    let df = DF_CACHE
+        .get(|| cmd("df", &df_args))
+        .unwrap_or_default();
     let disk_used = disk_used_percent(&df, "/").unwrap_or(f64::NAN);
     let failed = failed_units().map_or_else(|| "NaN".to_owned(), |count| count.to_string());
     let mut output = String::new();
@@ -612,7 +658,7 @@ fn health() -> String {
     // null (not 0) when systemd cannot be queried, so liveness JSON never
     // claims a clean unit state it did not observe.
     let failed = failed_json(failed_units());
-    let bootc = cmd("bootc", &["status", "--json"])
+    let bootc = bootc_status_json()
         .filter(|output| !output.is_empty())
         .unwrap_or_else(|| "null".into());
     // Unreadable host/SELinux state is null, not "" or false.
@@ -994,6 +1040,25 @@ fn spawn_reboot_reporter(secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+#[test]
+    fn probe_cache_serves_ttl_then_refreshes() {
+        use std::sync::atomic::AtomicUsize;
+        let calls = AtomicUsize::new(0);
+        let cache = ProbeCache::new(Duration::from_millis(30));
+        let probe = || {
+            calls.fetch_add(1, Relaxed);
+            Some(calls.load(Relaxed))
+        };
+        assert_eq!(cache.get(probe), Some(1));
+        assert_eq!(cache.get(probe), Some(1), "within TTL: no new probe");
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(cache.get(probe), Some(2), "after TTL: probe again");
+        // Failures are cached too (no fork storm on broken systemctl).
+        let failing: ProbeCache<usize> = ProbeCache::new(Duration::from_secs(60));
+        assert_eq!(failing.get(|| None), None);
+        assert_eq!(failing.get(|| Some(9)), None);
+    }
 
     #[test]
     fn routes_only_by_method_and_request_target() {

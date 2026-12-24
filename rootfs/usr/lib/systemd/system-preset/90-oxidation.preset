@@ -14,10 +14,19 @@ enable qemu-guest-agent.service
 # not silently depend on base-image presets.
 enable chronyd.service
 enable NetworkManager.service
-# Crash dumps where RAM allows: the crashkernel range reserves
-# nothing below 2 GiB and the unit skips cleanly there
-# (kdump.service.d/10-oxidation.conf).
-enable kdump.service
+# Crash dumps off the boot critical path (measured 2026-12-24:
+# kdump.service 23.894s of a 33.7s boot at 4 GiB, and the 256 MiB
+# crashkernel reservation hid RAM on small shapes). The service is
+# disabled; oxidation-kdump.timer arms it 60s after boot, where it
+# skips cleanly unless crashkernel memory is reserved (>= 8 GiB by
+# default). Opt in to immediate arming / small-RAM dumps:
+# docs/perf-boot.md.
+disable kdump.service
+enable oxidation-kdump.timer
+# Cockpit console banner refresh after boot, not during it
+# (cockpit-issue.service measured 3.820s; cockpit.socket writes a
+# localhost banner immediately, the timer adds the real address).
+enable oxidation-cockpit-issue.timer
 # Rootful Podman API socket (root-owned, socket-activated). Cockpit's
 # Podman page uses it; disable if you do not run containers as root.
 enable podman.socket
@@ -38,3 +47,11 @@ enable oxidation-telemetry.timer
 disable oxidation-reboot-window.timer
 # Live kernel command line only. Never enable on installed systems.
 disable oxidation-installer-gui.service
+# Server default: no Bluetooth stack in the boot transaction or at
+# idle. bluez stays installed; `systemctl enable --now bluetooth`
+# turns it on where an adapter actually exists.
+disable bluetooth.service
+# Empty-CA-bundle self-heal before cloud-init/sshd (Anaconda
+# ostreecontainer installs measured with a 0-byte bundle,
+# 2026-12-24; no-op when the bundle is healthy).
+enable oxidation-ca-trust.service

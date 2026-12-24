@@ -1,0 +1,210 @@
+{
+  "distro": "oxidation",
+  "label": "Oxidation OS 1.1.0 Azure",
+  "image": "/home/chris/Oxidation-perf-slim/output/perf-slim-qcow2/disk.qcow2",
+  "vm": {
+    "vcpus": 2,
+    "ram_mib": 4096,
+    "disk": "40G",
+    "firmware": "OVMF UEFI",
+    "machine": "q35 KVM cpu=host",
+    "net": "virtio-net user hostfwd",
+    "disk_bus": "virtio-blk qcow2 overlay"
+  },
+  "image_bytes": 2231894016,
+  "image_qemu_info": {
+    "children": [
+      {
+        "name": "file",
+        "info": {
+          "children": [],
+          "virtual-size": 2231894016,
+          "filename": "/home/chris/Oxidation-perf-slim/output/perf-slim-qcow2/disk.qcow2",
+          "format": "file",
+          "actual-size": 2231832576,
+          "format-specific": {
+            "type": "file",
+            "data": {}
+          },
+          "dirty-flag": false
+        }
+      }
+    ],
+    "virtual-size": 21474836480,
+    "filename": "/home/chris/Oxidation-perf-slim/output/perf-slim-qcow2/disk.qcow2",
+    "cluster-size": 65536,
+    "format": "qcow2",
+    "actual-size": 2231832576,
+    "format-specific": {
+      "type": "qcow2",
+      "data": {
+        "compat": "1.1",
+        "compression-type": "zlib",
+        "lazy-refcounts": false,
+        "refcount-bits": 16,
+        "corrupt": false,
+        "extended-l2": false
+      }
+    },
+    "dirty-flag": false
+  },
+  "first_boot": {
+    "tag": "first",
+    "host_loadavg_before": [
+      "1.60",
+      "3.78",
+      "5.73"
+    ],
+    "sshd_banner_s": 18.661,
+    "ssh_true_s": 19.167,
+    "cloud_init_done_s_from_qemu_start": 20.909,
+    "cloud_init_status": "...status: done"
+  },
+  "probe_fresh": {
+    "os_pretty": "Oxidation OS 1.1.0",
+    "kernel": "6.12.0-264.28.1.el10_3.x86_64",
+    "systemd_analyze": "",
+    "mem_total_mib": "3905",
+    "mem_used_mib": "562",
+    "mem_available_mib": "3342",
+    "rss_sum_mib": "469",
+    "processes": "164",
+    "services_running": "18",
+    "units_failed": "0",
+    "rootfs_used": "8.5M/8.5M (100%)",
+    "rootfs_used_bytes": "8814592",
+    "sysroot_used": "2.7G/39G (7%)",
+    "sysroot_used_bytes": "2875326464",
+    "var_used": "2.7G/39G (7%)",
+    "is_system_running": "starting",
+    "packages": "569",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "boots": [
+    {
+      "tag": "boot1",
+      "host_loadavg_before": [
+        "1.56",
+        "3.56",
+        "5.59"
+      ],
+      "sshd_banner_s": 14.136,
+      "ssh_true_s": 14.543,
+      "systemd_analyze_at_ssh": "Bootup is not yet finished (org.freedesktop.systemd1.Manager.FinishTimestampMonotonic=0).",
+      "blame_top_at_ssh": "3.061s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device"
+    },
+    {
+      "tag": "boot2",
+      "host_loadavg_before": [
+        "1.46",
+        "3.41",
+        "5.50"
+      ],
+      "sshd_banner_s": 15.043,
+      "ssh_true_s": 15.403,
+      "systemd_analyze_at_ssh": "Bootup is not yet finished (org.freedesktop.systemd1.Manager.FinishTimestampMonotonic=0).",
+      "blame_top_at_ssh": "3.716s dev-ttyS2.device"
+    },
+    {
+      "tag": "boot3",
+      "host_loadavg_before": [
+        "1.46",
+        "3.29",
+        "5.41"
+      ],
+      "sshd_banner_s": 14.748,
+      "ssh_true_s": 15.126,
+      "systemd_analyze_at_ssh": "Bootup is not yet finished (org.freedesktop.systemd1.Manager.FinishTimestampMonotonic=0).",
+      "blame_top_at_ssh": "3.683s dev-ttyS2.device"
+    },
+    {
+      "tag": "boot4",
+      "host_loadavg_before": [
+        "1.44",
+        "3.13",
+        "5.30"
+      ],
+      "sshd_banner_s": 14.354,
+      "ssh_true_s": 14.837,
+      "systemd_analyze_at_ssh": "Bootup is not yet finished (org.freedesktop.systemd1.Manager.FinishTimestampMonotonic=0).",
+      "blame_top_at_ssh": "3.164s sys-module-configfs.device"
+    },
+    {
+      "tag": "boot5",
+      "host_loadavg_before": [
+        "1.45",
+        "3.03",
+        "5.22"
+      ],
+      "sshd_banner_s": 14.83,
+      "ssh_true_s": 15.282,
+      "systemd_analyze_at_ssh": "Bootup is not yet finished (org.freedesktop.systemd1.Manager.FinishTimestampMonotonic=0).",
+      "blame_top_at_ssh": "3.705s dev-ttyS1.device"
+    }
+  ],
+  "boot_median": {
+    "sshd_banner_s": 14.748,
+    "ssh_true_s": 15.126
+  },
+  "ssh_true_latency_s": {
+    "n": 20,
+    "samples": [
+      0.143,
+      0.142,
+      0.138,
+      0.142,
+      0.146,
+      0.142,
+      0.137,
+      0.136,
+      0.136,
+      0.139,
+      0.142,
+      0.148,
+      0.138,
+      0.147,
+      0.147,
+      0.137,
+      0.129,
+      0.127,
+      0.127,
+      0.129
+    ],
+    "median": 0.139
+  },
+  "probe_idle_5min": {
+    "os_pretty": "Oxidation OS 1.1.0",
+    "kernel": "6.12.0-264.28.1.el10_3.x86_64",
+    "systemd_analyze": "Startup finished in 1.764s (kernel) + 3.233s (initrd) + 9.930s (userspace) = 14.929s",
+    "mem_total_mib": "3904",
+    "mem_used_mib": "462",
+    "mem_available_mib": "3442",
+    "rss_sum_mib": "265",
+    "processes": "139",
+    "services_running": "16",
+    "units_failed": "0",
+    "rootfs_used": "8.5M/8.5M (100%)",
+    "rootfs_used_bytes": "8814592",
+    "sysroot_used": "2.7G/39G (7%)",
+    "sysroot_used_bytes": "2882994176",
+    "var_used": "2.7G/39G (7%)",
+    "is_system_running": "running",
+    "packages": "569",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "workloads_host_loadavg_before": [
+    "0.47",
+    "1.47",
+    "4.01"
+  ],
+  "workloads": {
+    "sha256_512mib_s": "0.257",
+    "sha256_mib_s": "1990.9",
+    "zlib6_128mib_s": "0.220",
+    "exec_true_2000_s": "1.286",
+    "disk_write_512mib_s": "0.338",
+    "disk_read_512mib_s": "0.139"
+  }
+}

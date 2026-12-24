@@ -1,0 +1,9 @@
+KV sha256_512mib_s=0.257
+KV sha256_mib_s=1990.9
+KV zlib6_128mib_s=0.220
+KV exec_true_2000_s=1.286
+KV disk_write_512mib_s=0.338
+KV disk_read_512mib_s=0.139
+
+[exit 0]
+STDERR:

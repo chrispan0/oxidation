@@ -188,7 +188,9 @@ firewall --enabled --service=ssh --service=cockpit
 selinux --enforcing
 services --enabled=sshd,firewalld,cockpit.socket
 ostreecontainer --url=/run/install/repo/container --transport=oci --no-signature-verification
-bootloader --append="console=tty0 console=ttyS0,115200"
+bootloader --timeout=1 --append="console=tty0 console=ttyS0,115200 crashkernel=8G-64G:256M,64G-:512M"
+%addon com_redhat_kdump --disable
+%end
 reboot
 %post --log=/root/oxidation-sshkey-post.log
 # Personal ISO: install the embedded public key for every regular
@@ -235,7 +237,9 @@ services --enabled=sshd,firewalld,cockpit.socket
 ostreecontainer --url=/run/install/repo/container --transport=oci --no-signature-verification
 ignoredisk --only-use=vda
 clearpart --all --initlabel --disklabel=gpt --drives=vda
-bootloader --boot-drive=vda --append="console=tty0 console=ttyS0,115200"
+bootloader --boot-drive=vda --timeout=1 --append="console=tty0 console=ttyS0,115200 crashkernel=8G-64G:256M,64G-:512M"
+%addon com_redhat_kdump --disable
+%end
 part /boot/efi --fstype=efi --size=512 --ondisk=vda
 part /boot --fstype=ext4 --size=1024 --ondisk=vda
 part / --fstype=xfs --size=1024 --grow --ondisk=vda

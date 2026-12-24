@@ -18,7 +18,14 @@ ostreecontainer --url=@@IMAGE@@ --transport=registry
 # Use only after replacing every placeholder and verifying the whole UEFI disk.
 ignoredisk --only-use=@@DISK@@
 clearpart --all --initlabel --disklabel=gpt --drives=@@DISK@@
-bootloader --boot-drive=@@DISK@@
+# 1s boot-menu timeout (server, not a dual-boot desktop) and the
+# same crashkernel range as the image kargs (>= 8 GiB only; small
+# shapes keep their RAM, docs/perf-boot.md). The kdump addon is
+# disabled below so Anaconda does not append crashkernel=auto and
+# silently reserve memory on small installs.
+bootloader --boot-drive=@@DISK@@ --timeout=1 --append="crashkernel=8G-64G:256M,64G-:512M"
+%addon com_redhat_kdump --disable
+%end
 part /boot/efi --fstype=efi --size=@@EFI_SIZE@@ --ondisk=@@DISK@@
 part /boot --fstype=ext4 --size=@@BOOT_SIZE@@ --ondisk=@@DISK@@
 part / --fstype=xfs --size=1024 --grow --ondisk=@@DISK@@
