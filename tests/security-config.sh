@@ -90,9 +90,6 @@ if [ -n "$hits" ]; then
   echo "FAIL possible secrets in: $hits" >&2; fail=1
 else echo "ok   secrets scan: no matches"; fi
 
-[ "$fail" -eq 0 ] && echo "security-config: all checks passed"
-exit "$fail"
-
 # Time sync: Canada's national NTP service only, no base-distro pool,
 # in both the installed image and the installer overlay.
 need rootfs/etc/chrony.conf "server time.nrc.ca iburst" "chrony: time.nrc.ca (image)"
@@ -108,3 +105,6 @@ for font_pkg in google-noto-sans-ethiopic-vf-fonts \
     google-noto-sans-tamil-vf-fonts google-noto-sans-khmer-vf-fonts; do
   need_substr Containerfile "$font_pkg" "image: installer font $font_pkg"
 done
+
+[ "$fail" -eq 0 ] && echo "security-config: all checks passed"
+exit "$fail"
