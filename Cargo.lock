@@ -937,6 +937,10 @@ name = "oxidation-fw"
 version = "2.0.0-beta"
 
 [[package]]
+name = "oxidation-guard"
+version = "2.0.0-beta"
+
+[[package]]
 name = "oxidation-init"
 version = "0.1.0"
 dependencies = [
