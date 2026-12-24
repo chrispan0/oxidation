@@ -425,6 +425,7 @@ REMOTE
 if (( seed_first_boot )); then
   # cloud-init must have finished consuming the seed before probes are
   # judged; prepend its wait so a slow first boot retries as one probe.
+  # shellcheck disable=SC2016 # $?, $() expand in the guest, not here
   remote='timeout 180 cloud-init status --wait >/dev/null 2>&1; echo "cloud_init_rc=$?"; echo "cloud_status=$(cloud-init status --long 2>/dev/null | tr "\n" ";" | cut -c1-300)"
 '"$remote"
 fi
@@ -468,10 +469,14 @@ if (( seed_first_boot )); then
   [[ "$(field sshd_passwordauth)" == no ]] || fail "sshd passwordauthentication is '$(field sshd_passwordauth)', not no"
   [[ "$(field selinux)" == Enforcing ]] || fail "SELinux is '$(field selinux)', not Enforcing"
   [[ "$(field failed_units)" == 0 ]] || fail "$(field failed_units) failed systemd units on first boot"
-  ca_bytes=$(field ca_bundle_bytes); [[ "$ca_bytes" =~ ^[0-9]+$ ]] && (( ca_bytes > 0 )) ||
+  ca_bytes=$(field ca_bundle_bytes)
+  if ! [[ "$ca_bytes" =~ ^[0-9]+$ ]] || (( ca_bytes == 0 )); then
     fail "CA bundle is $ca_bytes bytes (0-byte Anaconda placeholder not repaired)"
-  hk_bytes=$(field hostkey_bytes); [[ "$hk_bytes" =~ ^[0-9]+$ ]] && (( hk_bytes > 0 )) ||
+  fi
+  hk_bytes=$(field hostkey_bytes)
+  if ! [[ "$hk_bytes" =~ ^[0-9]+$ ]] || (( hk_bytes == 0 )); then
     fail "SSH host key is $hk_bytes bytes (0-byte Anaconda placeholder not repaired)"
+  fi
   [[ -n "$(field hostkey_fp)" ]] || fail "no SSH host key fingerprint reported"
   [[ "$(field telemetry_enabled)" == false ]] || fail "telemetry_enabled is '$(field telemetry_enabled)', not false"
 fi
