@@ -1,6 +1,6 @@
 # Security policy
 
-Oxidation OS is a pre-alpha, image-mode (bootc) server distribution built on
+Oxidation OS is a beta, image-mode (bootc) server distribution built on
 an EL10-family base (currently AlmaLinux 10 bootc, pinned by digest; see
 `docs/base-image.md`). It is not yet suitable for production use, and no
 release is currently supported with security updates. This policy describes
@@ -30,7 +30,7 @@ how to report issues now, and the process that applies once releases exist.
 
 ## What to expect
 
-Targets, not guarantees, while the project is pre-alpha and single-maintainer:
+Targets, not guarantees, while the project is in beta and single-maintainer:
 
 | Step | Target |
 | --- | --- |
@@ -48,7 +48,7 @@ to the right tracker. Upstream CVEs are handled per `docs/cve-process.md`.
 | Version | Supported |
 | --- | --- |
 | `main` / `localhost/oxidation:dev` builds | Best effort only |
-| Any tagged release | None yet; none exist |
+| Azure beta tags (`v1.0.0`, `v1.1.0`) | No; beta, best effort, no support window has started |
 
 The Azure beta is not a supported release and no support window has
 started; automatic updates being on by default does not create one.

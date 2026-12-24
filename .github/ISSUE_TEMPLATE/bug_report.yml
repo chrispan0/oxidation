@@ -6,13 +6,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Oxidation is pre-alpha. No signed release exists yet. Earlier CI runs
-        tested bootc-image-builder artifacts in QEMU: the ISO installed unattended
-        and the installed disk booted (run 51201791866, `c217443`), and the
-        qcow2 booted (run 51230267833, `4250336`). Both tests must be rerun
-        on the release commit. Upgrade and rollback remain unproven.
-        Reports with exact commands and output are the most
-        useful. Security issues go through SECURITY.md instead.
+        Oxidation 1.1 Azure is a beta, not for production. Tell us the
+        exact version, commit or image digest, and whether you ran the
+        release ISO, the keyless qcow2, the container image, or a local
+        build, and on what hardware or VM. Known limits (QEMU-only
+        Secure Boot proof, signed upgrade/rollback unproven, x86_64
+        only) are listed in SUPPORT.md. Reports with exact commands
+        and output are the most useful. Security issues go through
+        SECURITY.md instead.
   - type: textarea
     id: what-happened
     attributes:

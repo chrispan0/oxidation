@@ -1,6 +1,6 @@
 # Support
 
-Oxidation OS is staging / pre-alpha. There is no supported release yet,
+Oxidation OS is a beta (1.1 Azure). There is no supported stable release yet,
 no support contract, no service-level agreement, and no response-time
 promise for general support. (Security reports have timing targets,
 not guarantees, in [SECURITY.md](SECURITY.md).) This file says where questions and bug reports
@@ -48,15 +48,16 @@ exist yet and that is documented, not a bug:
 - [docs/roadmap.md](docs/roadmap.md): goals and gates; roadmap items are
   not shipped until the README table and a test say so.
 
-Known non-features today, so nobody has to file them to learn them: no
-published GHCR/Docker Hub release image, no signed release, no ISO or
-qcow2 download (the ones that passed the CI boot tests are test
-artifacts), no signed-release upgrade or rollback proof (an
-unsigned local KVM lab passed on older commits; see
+Known limits today, so nobody has to file them to learn them: the beta
+is not for production, x86_64 only in the release (ARM64 builds in CI
+with no release image), Secure Boot proven in QEMU only (physical
+hardware and MokManager enrollment untested), signed-release upgrade
+and rollback unproven end to end (an unsigned local KVM lab passed on
+older commits; see
 [release gates](docs/release-gates.md#local-upgrade-and-rollback-proof)),
-no GUI-driven install, no destructive `oxidation-installer`, nothing
-signed for Secure Boot with the Oxidation key, and no default telemetry
-endpoint (telemetry is disabled and opt-in only). systemd is PID 1. The Rust init is a
+no destructive `oxidation-installer` (real installs go through the
+Anaconda installer ISO or the keyless qcow2), and telemetry off unless
+you opted in at install. systemd is PID 1; the Rust init is a
 prototype, not the shipped init. The kernel, glibc, systemd, and
 OpenSSH are the upstream C components from the AlmaLinux 10 bootc base.
 
@@ -81,7 +82,7 @@ and logs can contain public hostnames and IP addresses.
 
 ## What to expect
 
-Best effort from a small, pre-alpha project. An issue may be answered
+Best effort from a small, single-maintainer beta project. An issue may be answered
 with a pointer to a blocker in
 [docs/beta-readiness.md](docs/beta-readiness.md), deferred until a
 production phase lands, or closed as an upstream issue (AlmaLinux/RHEL

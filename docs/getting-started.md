@@ -1,7 +1,10 @@
 # Getting started
 
-Oxidation OS is in staging. There is no release and nothing to download
-yet. What you can do today is build the bootc container image from source,
+Oxidation OS is a beta (1.1 Azure). If you just want to try it, download
+the ISO or qcow2 from the
+[v1.1.0 release](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0)
+and follow the [operator guide](operator-guide.md#install). This page
+is the build-from-source route: build the bootc container image,
 inspect it, and install it in a throwaway VM. Do not install it on a
 machine you care about.
 
@@ -100,7 +103,7 @@ passed in CI. The disk embeds a throwaway key, so do not deploy it. See [build.m
 ## Next steps
 
 - [Operator guide](operator-guide.md) to install, upgrade, and recover.
-- [v1.0.0 draft release notes](release-notes-v1.0.0.md) for the current
+- [v1.1.0 release notes](release-notes-v1.1.0.md) for the current
   feature/blocker list, [FAQ](faq.md) for scope questions,
   [architecture.md](architecture.md)
   for the design, [roadmap.md](roadmap.md) for what is planned and in

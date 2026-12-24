@@ -62,6 +62,9 @@ li{margin-bottom:9px}
 .download{border:2px solid var(--ink);padding:20px 22px;margin:20px 0;background:#fbf7ec}
 .download p{margin-bottom:10px}
 .sha{font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all;color:var(--faint)}
+figure{margin:28px 0}
+figure svg{width:100%;height:auto;display:block}
+figcaption{font-size:14.5px;color:var(--faint);margin-top:8px}
 footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
  display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap;font-size:14.5px;
  font-family:ui-monospace,Menlo,monospace}
@@ -122,6 +125,35 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
   <li><strong>Closed by default.</strong> SELinux enforcing. SSH accepts keys only. The firewall opens SSH and Cockpit, nothing else. Cockpit still belongs behind a VPN on an internet-facing box.</li>
   <li><strong>Telemetry off.</strong> The installer asks once; the default answer is no. Opting in sends ten coarse fields under a rotating ID — no IP address, no hostname, no files — and records are deleted after 90 days. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Full policy.</a></li>
 </ul>
+
+<figure>
+<svg viewBox="0 0 760 150" role="img" aria-labelledby="upd-title upd-desc">
+<title id="upd-title">How an Oxidation update works</title>
+<desc id="upd-desc">Four steps: the new image downloads beside the running system, nothing changes until you reboot, the new version runs, and you can roll back to the previous deployment by hand. Your data in /var is not rolled back.</desc>
+<g font-family="ui-monospace,Menlo,monospace" font-size="15" fill="#1a211e">
+<rect x="2" y="30" width="168" height="84" fill="none" stroke="#1a211e" stroke-width="2"/>
+<text x="16" y="58" font-weight="700">1. Download</text>
+<text x="16" y="82">New image lands</text>
+<text x="16" y="102">beside the old one</text>
+<path d="M176 72h34M202 62l10 10-10 10" fill="none" stroke="#b94a20" stroke-width="3"/>
+<rect x="216" y="30" width="168" height="84" fill="none" stroke="#1a211e" stroke-width="2"/>
+<text x="230" y="58" font-weight="700">2. You reboot</text>
+<text x="230" y="82">Nothing changes</text>
+<text x="230" y="102">until you say so</text>
+<path d="M390 72h34M416 62l10 10-10 10" fill="none" stroke="#b94a20" stroke-width="3"/>
+<rect x="430" y="30" width="168" height="84" fill="#1f6f5e"/>
+<text x="444" y="58" font-weight="700" fill="#ffffff">3. New version</text>
+<text x="444" y="82" fill="#ffffff">Runs as one whole</text>
+<text x="444" y="102" fill="#ffffff">system image</text>
+<path d="M604 72h34M630 62l10 10-10 10" fill="none" stroke="#b94a20" stroke-width="3"/>
+<rect x="644" y="30" width="114" height="84" fill="none" stroke="#b94a20" stroke-width="2"/>
+<text x="656" y="58" font-weight="700">4. Roll back</text>
+<text x="656" y="82">By hand, if it</text>
+<text x="656" y="102">breaks</text>
+</g>
+</svg>
+<figcaption>How an update works. The previous deployment stays on disk, so rolling back is a reboot, not a reinstall. It does not undo your data in <code>/var</code>, and there is no automatic rollback if a new version fails to boot.</figcaption>
+</figure>
 
 <h2 id="download"><span class="no">§ 02</span>Install</h2>
 
@@ -201,7 +233,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
   <span>Oxidation OS 1.1 Azure (beta) · Apache-2.0</span>
   <span>
     <a href="https://github.com/chrispan0/oxidation">GitHub</a> ·
-    <a href="https://github.com/chrispan0/oxidation/tree/main/docs">Docs</a> ·
+    <a href="https://github.com/chrispan0/oxidation/blob/main/docs/README.md">Docs</a> ·
     <a href="https://github.com/chrispan0/oxidation/issues">Issues</a> ·
     <a href="https://github.com/chrispan0/oxidation/blob/main/SECURITY.md">Security</a>
   </span>
