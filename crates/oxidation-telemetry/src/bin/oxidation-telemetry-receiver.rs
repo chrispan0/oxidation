@@ -454,7 +454,8 @@ mod tests {
         // Static message on purpose: resp is network input, and echoing
         // it into a log/assert is the log-injection shape CodeQL flags
         // (rust/log-injection, the one open CodeQL alert 2026-12-24).
-        assert!(resp.contains("200"), "healthz did not return 200");
+        let healthz_ok = resp.contains("200");
+        assert!(healthz_ok, "healthz did not return 200");
         drop(slow);
     }
 
