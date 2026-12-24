@@ -3,7 +3,11 @@ name: CI
 "on":
   push:
     branches: [main]
+    # Site-only changes deploy via pages.yml; they need no Rust or
+    # shell gate. Docs still run: the ShellCheck job checks them.
+    paths-ignore: ["site/**"]
   pull_request:
+    paths-ignore: ["site/**"]
   workflow_dispatch:
 
 permissions:
@@ -66,8 +70,14 @@ jobs:
       - name: shellcheck scripts and tests
         run: shellcheck scripts/*.sh tests/*.sh
       - name: bash syntax + boot-test argument checks
+        # The guard tests are independent offline checks (each uses its
+        # own mktemp tree); running them serially was the CI wall clock
+        # (117s of the 2.2m median run, 2026-12-24) while the Rust job
+        # finished in ~50s. Run them in parallel, one log per test, and
+        # fail the step if any test fails (xargs exits 123).
         run: |
           for script in scripts/*.sh tests/*.sh; do bash -n "$script" || exit; done
+          cat > /tmp/ci-shell-tests.txt <<'TESTS'
           tests/boot-test-check.sh
           tests/boot-proof-check.sh
           tests/security-config.sh
@@ -99,3 +109,17 @@ jobs:
           tests/bootc-policy-check.sh
           tests/upgrade-rollback-check.sh
           scripts/docs-check.sh
+          TESTS
+          # shellcheck disable=SC2016 # $1 is the inner sh argument
+          xargs -P "$(nproc)" -I{} sh -c '
+            log=$(mktemp)
+            if "$1" >"$log" 2>&1; then
+              echo "PASS $1"
+            else
+              echo "FAIL $1"
+              cat "$log"
+              rm -f "$log"
+              exit 1
+            fi
+            rm -f "$log"
+          ' _ {} < /tmp/ci-shell-tests.txt
