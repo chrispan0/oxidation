@@ -79,9 +79,12 @@ LABEL org.opencontainers.image.title="Oxidation OS" \
 # The google-noto-sans-*-vf-fonts set covers the scripts Anaconda's
 # language list offers (Ethiopic/Amharic, Arabic, Hebrew, Indic, Thai,
 # Lao, Khmer, Myanmar, Armenian, Georgian, Cherokee, Canadian
-# Aboriginal, Thaana, Syriac); without them those entries render as
-# missing-glyph boxes in the installer, whose rootfs is built from
-# this image. Latin/Greek/Cyrillic (Noto Sans VF) and CJK come from
+# Aboriginal, Thaana, Syriac) for the installed system. The installer
+# rootfs is a separate package set and does not inherit payload
+# fonts (verified in the 1.0 Azure install.img), so copies of these
+# fonts also ride the product.img overlay
+# (installer/anaconda-branding/usr/share/fonts/). Latin/Greek/
+# Cyrillic (Noto Sans VF) and CJK come from
 # the base/installer already. chrony is named explicitly so time sync
 # never silently depends on the base image; rootfs/etc/chrony.conf
 # points it at Canada's national NTP service (time.nrc.ca).

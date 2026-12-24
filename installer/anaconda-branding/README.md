@@ -37,6 +37,22 @@ What it rebrands, and why each file exists:
   pinned to `10` because the installer `VERSION_ID` is now the
   Oxidation version.
 - `usr/share/oxidation/EULA` — license text for the profile.
+- `etc/chrony.conf` — installer time sync points at Canada's
+  national NTP service (`server time.nrc.ca iburst`, NRC), replacing
+  the base installer's AlmaLinux NTP pool. The installed image ships
+  the same config from `rootfs/etc/chrony.conf`.
+- `usr/share/fonts/google-noto-vf/NotoSans*` + `etc/fonts/conf.d/` —
+  Noto Sans script fonts (Ethiopic/Amharic, Arabic, Hebrew, Armenian,
+  Georgian, Bengali, Devanagari, Gujarati, Gurmukhi, Kannada,
+  Malayalam, Oriya, Sinhala, Tamil, Telugu, Thai, Lao, Khmer,
+  Myanmar, Cherokee, Canadian Aboriginal, Thaana, Syriac, Symbols)
+  so every language Anaconda lists renders instead of showing
+  missing-glyph boxes. The installer rootfs (`install.img`) is a
+  separate package set from the payload image, so payload fonts do
+  not reach it; these copies (from the EL10
+  `google-noto-sans-*-vf-fonts` packages, SIL Open Font License 1.1)
+  ride the overlay instead. The payload image installs the same
+  packages for the installed system.
 
 Not hidden, by design: upstream mirror URLs and signing-key paths in
 the repo files, package vendor metadata in the payload, and the

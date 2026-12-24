@@ -53,6 +53,12 @@ required=(
   usr/share/anaconda/pixmaps/sidebar-logo.png
   usr/share/anaconda/pixmaps/topbar-bg.png
   usr/share/oxidation/EULA
+  usr/share/fonts/google-noto-vf/NotoSansEthiopic[wght].ttf
+  usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf
+  usr/share/fonts/google-noto-vf/NotoSansHebrew[wght].ttf
+  usr/share/fonts/google-noto-vf/NotoSansThai[wght].ttf
+  usr/share/fonts/google-noto-vf/NotoSansBengali[wght].ttf
+  usr/share/fonts/google-noto-vf/NotoSansTamil[wght].ttf
 )
 for f in "${required[@]}"; do
   [[ -s "$src/$f" ]] || die "branding file missing or empty: installer/anaconda-branding/$f"
@@ -91,8 +97,9 @@ trap 'rm -f -- "$tmp_out"' EXIT
 listing=$(gzip -dc -- "$tmp_out" | cpio -it --quiet 2>/dev/null) ||
   die "built product.img does not list as a cpio archive"
 for f in "${required[@]}"; do
-  # cpio strips the leading ./ from archive member names.
-  grep -qxE "(\./)?$f" <<<"$listing" ||
+  # cpio strips the leading ./ from archive member names. Fixed-string
+  # match: font filenames contain [wght], which is regex syntax.
+  grep -qxF "$f" <<<"$listing" || grep -qxF "./$f" <<<"$listing" ||
     die "product.img is missing $f"
 done
 if grep -qxE '(\./)?README\.md' <<<"$listing"; then
