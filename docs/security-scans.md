@@ -32,7 +32,7 @@ and on demand:
 |---|---|---|
 | CodeQL (security-extended) | Rust, GitHub Actions, JavaScript/TypeScript, Python source | Report to Security tab |
 | cargo-audit (RustSec) | `Cargo.lock` dependency tree | **Fails** on known-vulnerable crates |
-| Grype | SPDX SBOM of the built bootc image | Report-first |
+| Grype | Built bootc image, fixable findings only | Report-first |
 | Trivy | The built image archive, HIGH/CRITICAL | Report-first |
 
 `.github/workflows/scorecard.yml`, on push to main and weekly:
@@ -70,8 +70,18 @@ So the rule is:
    Trivy/Grype become a hard gate (`exit-code: 1` / `fail-build: true`)
    and this page gets updated in the same commit.
 
-Until the first runs complete and triage, **no claim is made that the
-image is CVE-clean**. A scanner finding nothing is also not proof of
+First runs, 2026-12-24: cargo-audit passed; CodeQL raised 32 Rust
+alerts, 31 of them cleartext-logging on usernames written to
+installer/first-boot config (not passwords; triage pending, alerts
+left open rather than bulk-dismissed) and one log-injection alert
+since fixed. OpenSSF Scorecard published 6.1; the zero scores are
+branch protection, code review, fuzzing, best-practices badge, and
+repo age under 90 days. Grype against the SBOM produced 11,134
+alerts, mostly kernel CVEs already backported in EL, so Grype now
+scans the image distro-aware with fixable findings only; Trivy
+initially failed on the OCI archive format and now scans the loaded
+image. **No claim is made that the image is CVE-clean** until the
+image-scan results triage under the rule above. A scanner finding nothing is also not proof of
 safety; it is one check among the ones in
 [security.md](security.md).
 

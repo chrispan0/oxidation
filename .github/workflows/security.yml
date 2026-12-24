@@ -103,7 +103,7 @@ jobs:
         run: cargo audit
 
   image-scan:
-    name: Image scan (Trivy + Grype on SBOM)
+    name: Image scan (Trivy + Grype)
     # Building the full bootc image on every PR is too heavy; PRs get
     # CodeQL + cargo-audit, main/schedule/dispatch get the image scan.
     if: github.event_name != 'pull_request'
@@ -134,17 +134,19 @@ jobs:
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
       - name: Generate SPDX SBOM
         run: scripts/sbom.sh "$IMAGE" sbom.spdx.json
-      # Grype scans the SBOM (same inventory that gets attested at
-      # publish time), Trivy scans the image archive directly. Two
-      # scanners, two CVE databases; disagreement is information.
+      # Both scanners read the built image (distro-aware fix state);
+      # the SBOM is still generated and uploaded as the inventory
+      # that gets attested at publish time. Two scanners, two CVE
+      # databases; disagreement is information.
       # Both report-only for now: see docs/security-scans.md for the
       # triage rule and when this becomes a gate.
-      - name: Grype scan of SBOM
+      - name: Grype scan of image
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
-          sbom: sbom.spdx.json
+          image: localhost/oxidation:scan
           fail-build: false
-          severity-cutoff: medium
+          severity-cutoff: high
+          only-fixed: true
           output-format: sarif
           output-file: grype-results.sarif
       - name: Upload Grype SARIF
@@ -157,8 +159,9 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          input: image.tar
+          image-ref: localhost/oxidation:scan
           format: sarif
+          limit-severities-for-sarif: true
           output: trivy-results.sarif
           severity: HIGH,CRITICAL
           exit-code: "0"
