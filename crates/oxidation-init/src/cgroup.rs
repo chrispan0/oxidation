@@ -195,6 +195,27 @@ impl CgroupManager {
         Some(procs.split_whitespace().next().is_some())
     }
 
+    /// PIDs currently in the service's cgroup (`cgroup.procs`).
+    /// Empty when inaccessible. Callers must only use this for a
+    /// cgroup they placed the service into.
+    pub fn procs(&self, service: &str) -> Vec<u32> {
+        if !valid_service_name(service) || !self.probe() {
+            return Vec::new();
+        }
+        let path = self
+            .root
+            .join("oxidation.slice")
+            .join(format!("{service}.service"))
+            .join("cgroup.procs");
+        fs::read_to_string(path)
+            .map(|text| {
+                text.split_whitespace()
+                    .filter_map(|pid| pid.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn with_service_dir(
         &self,
         service: &str,

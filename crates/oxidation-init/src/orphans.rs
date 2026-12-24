@@ -27,6 +27,7 @@ pub struct ProcStat {
     pub comm: String,
     pub state: char,
     pub ppid: u32,
+    pub pgrp: u32,
 }
 
 pub fn parse_stat(contents: &str) -> Option<ProcStat> {
@@ -36,11 +37,13 @@ pub fn parse_stat(contents: &str) -> Option<ProcStat> {
     let comm = comm.to_owned();
     let state = fields.next()?.chars().next()?;
     let ppid: u32 = fields.next()?.parse().ok()?;
+    let pgrp: u32 = fields.next()?.parse().ok()?;
     Some(ProcStat {
         pid,
         comm,
         state,
         ppid,
+        pgrp,
     })
 }
 
@@ -64,8 +67,8 @@ impl ProcStat {
 /// Scans `proc_root` (normally `/proc`) for zombies adopted by
 /// `adopter_pid`. Unreadable or vanished entries are skipped: processes exit
 /// during scans as a matter of course. Sorted by PID for stable reporting.
-pub fn scan_adopted_zombies(proc_root: &Path, adopter_pid: u32) -> io::Result<Vec<ProcStat>> {
-    let mut zombies = Vec::new();
+fn scan_proc_stats(proc_root: &Path) -> io::Result<Vec<ProcStat>> {
+    let mut stats = Vec::new();
     for entry in fs::read_dir(proc_root)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -79,19 +82,51 @@ pub fn scan_adopted_zombies(proc_root: &Path, adopter_pid: u32) -> io::Result<Ve
         // comm may hold any bytes; the numeric fields are ASCII, so a lossy
         // decode only alters comm and the zombie is still reaped.
         if let Some(stat) = parse_stat(&String::from_utf8_lossy(&contents)) {
-            if stat.is_zombie() && stat.is_adopted_by(adopter_pid) {
-                zombies.push(stat);
-            }
+            stats.push(stat);
         }
     }
-    zombies.sort_by_key(|stat| stat.pid);
-    Ok(zombies)
+    stats.sort_by_key(|stat| stat.pid);
+    Ok(stats)
+}
+
+pub fn scan_adopted_zombies(proc_root: &Path, adopter_pid: u32) -> io::Result<Vec<ProcStat>> {
+    Ok(scan_proc_stats(proc_root)?
+        .into_iter()
+        .filter(|stat| stat.is_zombie() && stat.is_adopted_by(adopter_pid))
+        .collect())
+}
+
+/// PIDs currently in process group `pgid`. Used at shutdown to name
+/// exactly the leftover descendants about to be SIGKILLed, so the
+/// following reap can be targeted at those PIDs only.
+pub fn scan_process_group_members(proc_root: &Path, pgid: u32) -> Vec<u32> {
+    scan_proc_stats(proc_root)
+        .map(|stats| {
+            stats
+                .into_iter()
+                .filter(|stat| stat.pgrp == pgid)
+                .map(|stat| stat.pid)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Become the child subreaper for this process tree so orphaned
 /// descendants are adopted here instead of by PID 1. Call before spawning
 /// services. Any non-zero prctl argument enables it; rustix models that
 /// as `Some(pid)`.
+/// Whether orphaned descendants are adopted by this process at all:
+/// PID 1 adopts by default, others only as child subreaper. When
+/// false, a zombie scan for `ppid == us` can only find our own direct
+/// children, and reaping those would steal their exit status from
+/// their `Child` handles, so callers must skip orphan reaping.
+pub fn is_orphan_adopter() -> bool {
+    std::process::id() == 1
+        || rustix::process::child_subreaper()
+            .map(|subreaper| subreaper.is_some())
+            .unwrap_or(false)
+}
+
 pub fn become_child_subreaper() -> io::Result<()> {
     rustix::process::set_child_subreaper(Some(rustix::process::getpid())).map_err(io::Error::from)
 }
@@ -117,23 +152,47 @@ pub fn reap_adopted_zombies(
         if zombie.pid <= 1 || zombie.pid == adopter_pid || tracked.contains(&zombie.pid) {
             continue;
         }
-        let Some(pid) = i32::try_from(zombie.pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        else {
+        if let Some(orphan) = try_reap(zombie.pid, &zombie.comm) {
+            reaped.push(orphan);
+        }
+    }
+    Ok(reaped)
+}
+
+fn try_reap(pid: u32, comm: &str) -> Option<ReapedOrphan> {
+    let pid_raw = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)?;
+    // Still running (should not happen for a zombie) or raced with
+    // another reaper: leave it for the next scan.
+    let (_, status) =
+        rustix::process::waitpid(Some(pid_raw), rustix::process::WaitOptions::NOHANG).ok()??;
+    Some(ReapedOrphan {
+        pid,
+        comm: comm.to_owned(),
+        exit_status: status.exit_status(),
+        terminating_signal: status.terminating_signal(),
+    })
+}
+
+/// Reap only the named PIDs, and only while they are zombies adopted
+/// by `adopter_pid`. Shutdown uses this for the leftover descendants
+/// it just SIGKILLed: a general adopted-zombie scan at that point
+/// could also reap unrelated direct children of the embedding
+/// process (in tests, other tests' children) and steal their exit
+/// status from their `Child` handles.
+pub fn reap_specific_zombies(
+    proc_root: &Path,
+    adopter_pid: u32,
+    pids: &HashSet<u32>,
+) -> io::Result<Vec<ReapedOrphan>> {
+    let mut reaped = Vec::new();
+    for zombie in scan_adopted_zombies(proc_root, adopter_pid)? {
+        if zombie.pid <= 1 || zombie.pid == adopter_pid || !pids.contains(&zombie.pid) {
             continue;
-        };
-        // Still running (should not happen for a zombie) or raced with
-        // another reaper: leave it for the next scan.
-        if let Ok(Some((_, status))) =
-            rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG)
-        {
-            reaped.push(ReapedOrphan {
-                pid: zombie.pid,
-                comm: zombie.comm,
-                exit_status: status.exit_status(),
-                terminating_signal: status.terminating_signal(),
-            });
+        }
+        if let Some(orphan) = try_reap(zombie.pid, &zombie.comm) {
+            reaped.push(orphan);
         }
     }
     Ok(reaped)
@@ -233,6 +292,7 @@ mod tests {
         assert_eq!(stat.comm, "my (weird) proc");
         assert_eq!(stat.state, 'Z');
         assert_eq!(stat.ppid, 1);
+        assert_eq!(stat.pgrp, 4242);
         assert!(stat.is_zombie());
         assert!(stat.is_adopted_by(1));
     }
@@ -279,6 +339,7 @@ mod tests {
             comm: "orphan".to_owned(),
             state: 'Z',
             ppid: 1,
+            pgrp: pid,
         };
         let mut registry = OrphanRegistry::new();
         assert_eq!(

@@ -8,7 +8,10 @@ use crate::{
     journal::JournalSink,
     notify::{NotifyEvent, NotifyServer, NotifyState},
     order::{dependency_edges, start_order},
-    orphans::{reap_adopted_zombies, scan_adopted_zombies, OrphanEvent, OrphanRegistry},
+    orphans::{
+        is_orphan_adopter, reap_adopted_zombies, reap_specific_zombies, scan_adopted_zombies,
+        scan_process_group_members, OrphanEvent, OrphanRegistry,
+    },
     signals::{
         forwarded_signal, process_group_exists, signal_child_group, signal_process_group,
         RustixSender, Signal, StopAction, StopPhase, StopPolicy,
@@ -846,6 +849,12 @@ impl Supervisor {
     /// Requires PID 1 or child-subreaper status to see adoptees at all;
     /// without it this is a no-op scan.
     pub fn reap_orphans(&mut self) -> Vec<SupervisorEvent> {
+        if !is_orphan_adopter() {
+            // Not PID 1 and not a child subreaper: orphans are adopted
+            // elsewhere, and scanning would only risk reaping direct
+            // children owned by other `Child` handles.
+            return Vec::new();
+        }
         let tracked: HashSet<u32> = self
             .services
             .iter()
@@ -922,17 +931,44 @@ impl Supervisor {
         self.stop_policy = policy;
     }
 
-    /// Graceful stop, reverse order: send the stop signal (SIGTERM by
-    /// default, to the service's process group via rustix; see
-    /// `signals`), poll through the grace period, then escalate to
-    /// SIGKILL for the group and, when placement succeeded, the whole
-    /// service cgroup via `cgroup.kill`, including members left after
-    /// the leader exits and descendants that escaped the group. A failed signal
-    /// send (e.g. no `kill` command) escalates immediately rather than
-    /// waiting out the grace period. Signals delivered to the supervisor
-    /// itself are caught via `signals::SignalCatcher` and forwarded with
-    /// `forward_signal`; systemd remains PID 1 in the shipped image.
+    /// Graceful stop with no received signal: every service gets its
+    /// `KillSignal=` or the supervisor policy signal (SIGTERM default).
     pub fn stop_all(&mut self) -> Vec<SupervisorEvent> {
+        self.stop_all_received(None, &mut || false)
+    }
+
+    /// Graceful stop, reverse order, in parallel.
+    ///
+    /// The stop signal is sent to every running service first (reverse
+    /// start order), then all grace periods run concurrently and each
+    /// service escalates to SIGKILL (process group, plus `cgroup.kill`
+    /// when placement succeeded) at its own deadline. The previous
+    /// sequential stop waited out each grace period before signalling
+    /// the next service, so N stubborn services took N grace periods
+    /// and a container runtime's stop timeout (10 s by default) would
+    /// SIGKILL the supervisor mid-shutdown. Parallel stop bounds the
+    /// whole shutdown by the longest single grace period.
+    ///
+    /// `received` is the termination signal delivered to the supervisor
+    /// itself: services without an explicit `KillSignal=` are stopped
+    /// with that signal, so `docker stop --signal=SIGINT` (or Ctrl-C)
+    /// reaches applications as SIGINT, not a rewritten SIGTERM. An
+    /// explicit `KillSignal=` always wins, as in systemd.
+    ///
+    /// `interrupt` is polled during the grace wait; returning true (a
+    /// second termination signal) escalates every service still in its
+    /// grace period to SIGKILL immediately instead of waiting it out.
+    ///
+    /// After leaders are reaped, descendants left in the process group
+    /// or service cgroup are SIGKILLed, and adopted orphans are reaped
+    /// before returning so shutdown leaves no zombies behind.
+    /// Systemd remains PID 1 in the shipped image; this is the
+    /// container/supervisor profile behaviour.
+    pub fn stop_all_received(
+        &mut self,
+        received: Option<Signal>,
+        interrupt: &mut dyn FnMut() -> bool,
+    ) -> Vec<SupervisorEvent> {
         self.started = false;
         if let Some(control) = &mut self.control {
             let names: Vec<String> = self
@@ -944,144 +980,267 @@ impl Supervisor {
                 control.unregister(name);
             }
         }
+        let policy = self.stop_policy;
+        let received = received.filter(|signal| signal.is_termination());
         let mut events = Vec::new();
-        for service in self.services.iter_mut().rev() {
+
+        struct Pending {
+            index: usize,
+            pid: u32,
+            escalated: bool,
+            cgroup_killed: bool,
+            escalated_at: Option<Instant>,
+            done: bool,
+        }
+        let mut pending: Vec<Pending> = Vec::new();
+
+        // Phase 1: signal everyone, reverse order, before waiting on
+        // anyone. A failed send escalates that service immediately
+        // rather than waiting out its grace period.
+        for index in (0..self.services.len()).rev() {
+            let service = &mut self.services[index];
             service.next_restart = None;
-            if let Some(child) = &mut service.child {
-                let pid = child.id();
-                let mut escalated = false;
-                let mut cgroup_killed = false;
-                let alive = matches!(child.try_wait(), Ok(None) | Err(_));
-                if alive {
-                    let policy = StopPolicy {
-                        grace: service.spec.stop_timeout.unwrap_or(self.stop_policy.grace),
-                        ..self.stop_policy
-                    };
-                    let (phase, action) = service.stop_phase.begin(policy, Instant::now());
-                    service.stop_phase = phase;
-                    if let StopAction::SendSignal(signal) = action {
-                        match signal_child_group(child, &self.sender, signal) {
-                            Ok(()) => events.push(SupervisorEvent::SignalForwarded {
+            let Some(child) = &mut service.child else {
+                continue;
+            };
+            let pid = child.id();
+            let mut entry = Pending {
+                index,
+                pid,
+                escalated: false,
+                cgroup_killed: false,
+                escalated_at: None,
+                done: false,
+            };
+            let alive = matches!(child.try_wait(), Ok(None) | Err(_));
+            if !alive {
+                entry.done = true;
+                pending.push(entry);
+                continue;
+            }
+            let stop_policy = StopPolicy {
+                signal: service
+                    .spec
+                    .stop_signal
+                    .or(received)
+                    .unwrap_or(policy.signal),
+                grace: service.spec.stop_timeout.unwrap_or(policy.grace),
+            };
+            let (phase, action) = service.stop_phase.begin(stop_policy, Instant::now());
+            service.stop_phase = phase;
+            match action {
+                StopAction::SendSignal(signal) => {
+                    match signal_child_group(child, &self.sender, signal) {
+                        Ok(()) => events.push(SupervisorEvent::SignalForwarded {
+                            name: service.spec.name.clone(),
+                            signal,
+                        }),
+                        Err(error) => {
+                            let _ = self.journal.log(
+                                4,
+                                "oxidation-init",
+                                Some(&service.spec.name),
+                                &format!("stop signal failed, escalating: {error}"),
+                            );
+                            service.stop_phase = StopPhase::Escalated;
+                            entry.escalated = true;
+                            entry.escalated_at = Some(Instant::now());
+                            events.push(SupervisorEvent::StopEscalated {
                                 name: service.spec.name.clone(),
-                                signal,
-                            }),
-                            Err(error) => {
+                            });
+                            if let Some(event) = kill_service_cgroup(
+                                &service.spec.name,
+                                service.cgroup_placed,
+                                &self.cgroup,
+                                &self.journal,
+                            ) {
+                                entry.cgroup_killed = true;
+                                events.push(event);
+                            }
+                            let _ = child.kill();
+                        }
+                    }
+                }
+                StopAction::SendKill => {
+                    // KillSignal=SIGKILL: no grace period.
+                    entry.escalated = true;
+                    entry.escalated_at = Some(Instant::now());
+                    events.push(SupervisorEvent::StopEscalated {
+                        name: service.spec.name.clone(),
+                    });
+                    if let Some(event) = kill_service_cgroup(
+                        &service.spec.name,
+                        service.cgroup_placed,
+                        &self.cgroup,
+                        &self.journal,
+                    ) {
+                        entry.cgroup_killed = true;
+                        events.push(event);
+                    }
+                    if let Err(error) = signal_child_group(child, &self.sender, Signal::Kill) {
+                        let _ = self.journal.log(
+                            4,
+                            "oxidation-init",
+                            Some(&service.spec.name),
+                            &format!("child kill failed: {error}"),
+                        );
+                        let _ = child.kill();
+                    }
+                }
+                StopAction::None => {}
+            }
+            pending.push(entry);
+        }
+
+        // Phase 2: wait concurrently. Each service escalates at its own
+        // deadline, or immediately when a second termination signal
+        // interrupts the shutdown. A leader still alive 5 s after
+        // SIGKILL (uninterruptible sleep) is reported and abandoned
+        // rather than hanging shutdown forever.
+        let mut interrupted = false;
+        while pending.iter().any(|entry| !entry.done) {
+            if !interrupted && interrupt() {
+                interrupted = true;
+                let _ = self.journal.log(
+                    4,
+                    "oxidation-init",
+                    None,
+                    "second termination signal during shutdown; escalating to SIGKILL now",
+                );
+            }
+            for entry in &mut pending {
+                if entry.done {
+                    continue;
+                }
+                let service = &mut self.services[entry.index];
+                let Some(child) = &mut service.child else {
+                    entry.done = true;
+                    continue;
+                };
+                match child.try_wait() {
+                    Ok(Some(_)) => entry.done = true,
+                    Ok(None) => {
+                        let (phase, action) = if interrupted {
+                            service.stop_phase.escalate_now()
+                        } else {
+                            service.stop_phase.tick(Instant::now(), true)
+                        };
+                        service.stop_phase = phase;
+                        if action == StopAction::SendKill {
+                            entry.escalated = true;
+                            entry.escalated_at = Some(Instant::now());
+                            events.push(SupervisorEvent::StopEscalated {
+                                name: service.spec.name.clone(),
+                            });
+                            if let Some(event) = kill_service_cgroup(
+                                &service.spec.name,
+                                service.cgroup_placed,
+                                &self.cgroup,
+                                &self.journal,
+                            ) {
+                                entry.cgroup_killed = true;
+                                events.push(event);
+                            }
+                            if let Err(error) =
+                                signal_child_group(child, &self.sender, Signal::Kill)
+                            {
                                 let _ = self.journal.log(
                                     4,
                                     "oxidation-init",
                                     Some(&service.spec.name),
-                                    &format!("stop signal failed, escalating: {error}"),
+                                    &format!("child kill failed: {error}"),
                                 );
-                                service.stop_phase = StopPhase::Escalated;
-                                escalated = true;
-                                events.push(SupervisorEvent::StopEscalated {
-                                    name: service.spec.name.clone(),
-                                });
-                                if let Some(event) = kill_service_cgroup(
-                                    &service.spec.name,
-                                    service.cgroup_placed,
-                                    &self.cgroup,
-                                    &self.journal,
-                                ) {
-                                    cgroup_killed = true;
-                                    events.push(event);
-                                }
                                 let _ = child.kill();
                             }
-                        }
-                    }
-                    // Bounded wait: grace period, then SIGKILL + reap.
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) => {
-                                let (phase, action) = service.stop_phase.tick(Instant::now(), true);
-                                service.stop_phase = phase;
-                                if action == StopAction::SendKill {
-                                    escalated = true;
-                                    events.push(SupervisorEvent::StopEscalated {
-                                        name: service.spec.name.clone(),
-                                    });
-                                    if let Some(event) = kill_service_cgroup(
-                                        &service.spec.name,
-                                        service.cgroup_placed,
-                                        &self.cgroup,
-                                        &self.journal,
-                                    ) {
-                                        cgroup_killed = true;
-                                        events.push(event);
-                                    }
-                                    if let Err(error) =
-                                        signal_child_group(child, &self.sender, Signal::Kill)
-                                    {
-                                        let _ = self.journal.log(
-                                            4,
-                                            "oxidation-init",
-                                            Some(&service.spec.name),
-                                            &format!("child kill failed: {error}"),
-                                        );
-                                    }
-                                    let _ = child.wait();
-                                    break;
-                                }
-                                thread::sleep(Duration::from_millis(10));
-                            }
-                            Err(error) => {
-                                service.log(
-                                    &self.journal,
-                                    4,
-                                    &format!("child stop failed: {error}"),
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-                // Leader reaped; descendants that ignored the stop
-                // signal may still hold the group, and descendants
-                // that left the group (setsid) are only visible via
-                // the cgroup. Kill the remainder both ways: cgroup
-                // first (authoritative), then the group by the
-                // child's PID, never by an inherited group ID.
-                let group_remains = process_group_exists(pid);
-                let cgroup_remains = service.cgroup_placed
-                    && self.cgroup.populated(&service.spec.name) == Some(true);
-                if group_remains || cgroup_remains {
-                    if !escalated {
-                        events.push(SupervisorEvent::StopEscalated {
-                            name: service.spec.name.clone(),
-                        });
-                    }
-                    if !cgroup_killed {
-                        if let Some(event) = kill_service_cgroup(
-                            &service.spec.name,
-                            service.cgroup_placed,
-                            &self.cgroup,
-                            &self.journal,
-                        ) {
-                            events.push(event);
-                        }
-                    }
-                    if group_remains {
-                        if let Err(error) = signal_process_group(pid, Signal::Kill) {
-                            service.log(
-                                &self.journal,
-                                4,
-                                &format!("process-group cleanup kill failed: {error}"),
+                        } else if entry
+                            .escalated_at
+                            .is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
+                        {
+                            let _ = self.journal.log(
+                                3,
+                                "oxidation-init",
+                                Some(&service.spec.name),
+                                "leader still alive 5s after SIGKILL; abandoning wait",
                             );
+                            entry.done = true;
                         }
                     }
+                    Err(error) => {
+                        service.log(&self.journal, 4, &format!("child stop failed: {error}"));
+                        entry.done = true;
+                    }
                 }
-                service.stop_phase = StopPhase::Stopped;
-                service.child = None;
-                events.push(SupervisorEvent::Stopped {
-                    name: service.spec.name.clone(),
-                });
-            } else if service.cgroup_placed
+            }
+            if pending.iter().any(|entry| !entry.done) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        // Phase 3: leftover descendants. The leader is reaped; group
+        // members that ignored the stop signal and cgroup members that
+        // escaped the group (setsid) are SIGKILLed both ways, cgroup
+        // first (authoritative), group by the leader's PID.
+        let mut leftover_pids: HashSet<u32> = HashSet::new();
+        for entry in &pending {
+            let service = &mut self.services[entry.index];
+            let group_remains = process_group_exists(entry.pid);
+            let cgroup_remains =
+                service.cgroup_placed && self.cgroup.populated(&service.spec.name) == Some(true);
+            if group_remains || cgroup_remains {
+                // Name the leftovers before killing them so phase 4
+                // reaps exactly these PIDs, never a general scan.
+                if group_remains {
+                    leftover_pids.extend(scan_process_group_members(Path::new("/proc"), entry.pid));
+                }
+                if cgroup_remains {
+                    leftover_pids.extend(self.cgroup.procs(&service.spec.name));
+                }
+                leftover_pids.remove(&entry.pid);
+                leftover_pids.remove(&std::process::id());
+                if !entry.escalated {
+                    events.push(SupervisorEvent::StopEscalated {
+                        name: service.spec.name.clone(),
+                    });
+                }
+                if !entry.cgroup_killed {
+                    if let Some(event) = kill_service_cgroup(
+                        &service.spec.name,
+                        service.cgroup_placed,
+                        &self.cgroup,
+                        &self.journal,
+                    ) {
+                        events.push(event);
+                    }
+                }
+                if group_remains {
+                    if let Err(error) = signal_process_group(entry.pid, Signal::Kill) {
+                        service.log(
+                            &self.journal,
+                            4,
+                            &format!("process-group cleanup kill failed: {error}"),
+                        );
+                    }
+                }
+            }
+            service.stop_phase = StopPhase::Stopped;
+            service.child = None;
+            events.push(SupervisorEvent::Stopped {
+                name: service.spec.name.clone(),
+            });
+        }
+        // Services with no leader left but a populated owned cgroup
+        // (e.g. an earlier exit-time kill failed) still get cleaned up,
+        // and every service releases its sockets.
+        let pending_indices: HashSet<usize> = pending.iter().map(|entry| entry.index).collect();
+        for index in 0..self.services.len() {
+            let service = &mut self.services[index];
+            if service.child.is_none()
+                && !pending_indices.contains(&index)
+                && service.cgroup_placed
                 && self.cgroup.populated(&service.spec.name) == Some(true)
             {
-                // No leader left, but an owned cgroup still holds
-                // descendants (e.g. an earlier exit-time kill failed).
+                leftover_pids.extend(self.cgroup.procs(&service.spec.name));
+                leftover_pids.remove(&std::process::id());
                 events.extend(kill_service_cgroup(
                     &service.spec.name,
                     service.cgroup_placed,
@@ -1090,6 +1249,40 @@ impl Supervisor {
                 ));
             }
             service.release_sockets();
+        }
+
+        // Phase 4: reap the leftover descendants SIGKILLed above so
+        // shutdown leaves no zombies. They need a moment to die and be
+        // reparented here (PID 1 / child subreaper), so poll briefly.
+        // Targeted at the named PIDs only: a general adopted-zombie
+        // scan here could reap unrelated direct children of the
+        // embedding process and steal their exit status (this bit in
+        // CI, where parallel tests share one process). Orphans from
+        // earlier in the run are reaped by tick/SIGCHLD as before.
+        if !leftover_pids.is_empty() && is_orphan_adopter() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                let reaped =
+                    reap_specific_zombies(Path::new("/proc"), std::process::id(), &leftover_pids)
+                        .unwrap_or_default();
+                for orphan in &reaped {
+                    leftover_pids.remove(&orphan.pid);
+                    let _ = self.journal.log(
+                        6,
+                        "oxidation-init",
+                        None,
+                        &format!(
+                            "reaped orphan pid={} comm={} exit={:?} signal={:?}",
+                            orphan.pid, orphan.comm, orphan.exit_status, orphan.terminating_signal
+                        ),
+                    );
+                    events.push(SupervisorEvent::OrphanReaped { pid: orphan.pid });
+                }
+                if leftover_pids.is_empty() || Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
         }
         events
     }

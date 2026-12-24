@@ -450,6 +450,9 @@ fn starts_and_stops_in_dependency_order() {
         SupervisorEvent::Spawned { name: a, .. },
         SupervisorEvent::Spawned { name: b, .. },
     ] if a == "a" && b == "b"));
+    // Stop signals go out in reverse dependency order, but shutdown is
+    // parallel: both services are signalled before either is awaited,
+    // so total stop time is bounded by the longest grace period.
     assert_eq!(
         supervisor.stop_all(),
         [
@@ -457,11 +460,11 @@ fn starts_and_stops_in_dependency_order() {
                 name: "b".into(),
                 signal: Signal::Term
             },
-            SupervisorEvent::Stopped { name: "b".into() },
             SupervisorEvent::SignalForwarded {
                 name: "a".into(),
                 signal: Signal::Term
             },
+            SupervisorEvent::Stopped { name: "b".into() },
             SupervisorEvent::Stopped { name: "a".into() },
         ]
     );
@@ -827,7 +830,10 @@ fn session_group_sigterm_reaches_grandchild() {
     );
     supervisor.set_stop_policy(StopPolicy {
         signal: Signal::Term,
-        grace: Duration::from_secs(1),
+        // Generous grace: the leader waits for the grandchild's trap to
+        // write its marker, which can lag under parallel test load; a
+        // 1 s grace flaked by escalating to SIGKILL first.
+        grace: Duration::from_secs(5),
     });
     let events = supervisor.spawn_all();
     let [SupervisorEvent::Spawned { pid, .. }] = events.as_slice() else {
@@ -1753,4 +1759,201 @@ fn cli_gates_dependents_on_notify_ready_end_to_end() {
         assert!(Instant::now() < deadline, "supervisor ignored SIGTERM");
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn received_sigint_is_forwarded_not_rewritten_to_sigterm() {
+    // Container stop with SIGINT (docker stop --signal=SIGINT, Ctrl-C)
+    // must reach the service as SIGINT when no KillSignal= is set.
+    let temp = TempDir::new();
+    let marker = temp.0.join("got");
+    let script = temp.0.join("service.sh");
+    fs::write(
+        &script,
+        format!(
+            "trap 'echo int > {}; exit 0' INT\ntrap 'echo term > {}; exit 0' TERM\nwhile true; do sleep 1; done\n",
+            marker.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let mut supervisor = supervisor(
+        &format!("worker:/bin/sh {}", script.display()),
+        &temp,
+        false,
+    );
+    supervisor.spawn_all();
+    thread::sleep(Duration::from_millis(300));
+    let events = supervisor.stop_all_received(Some(Signal::Int), &mut || false);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SupervisorEvent::SignalForwarded { name, signal: Signal::Int } if name == "worker"
+        )),
+        "{events:?}"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "int");
+}
+
+#[test]
+fn explicit_kill_signal_wins_over_received_signal() {
+    let temp = TempDir::new();
+    let marker = temp.0.join("got");
+    let script = temp.0.join("service.sh");
+    fs::write(
+        &script,
+        format!(
+            "trap 'echo usr1 > {}; exit 0' USR1\ntrap 'echo int > {}; exit 0' INT\nwhile true; do sleep 1; done\n",
+            marker.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let mut supervisor = supervisor(
+        &format!("worker[stop_signal=SIGUSR1]:/bin/sh {}", script.display()),
+        &temp,
+        false,
+    );
+    supervisor.spawn_all();
+    thread::sleep(Duration::from_millis(300));
+    supervisor.stop_all_received(Some(Signal::Int), &mut || false);
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "usr1");
+}
+
+#[test]
+fn parallel_stop_bounds_shutdown_by_longest_grace_not_sum() {
+    // Three services ignore SIGTERM with a 600 ms grace each.
+    // Sequential stop would take >= 1.8 s; parallel stop must finish
+    // in roughly one grace period, inside a container stop timeout.
+    let temp = TempDir::new();
+    let script = temp.0.join("stubborn.sh");
+    fs::write(&script, "trap '' TERM\nwhile true; do sleep 1; done\n").unwrap();
+    let input = format!(
+        "a[stop_timeout_ms=600]:/bin/sh {0};b[stop_timeout_ms=600]:/bin/sh {0};c[stop_timeout_ms=600]:/bin/sh {0}",
+        script.display()
+    );
+    let mut supervisor = supervisor(&input, &temp, false);
+    supervisor.spawn_all();
+    thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    let events = supervisor.stop_all();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(600),
+        "escalated before grace expired: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(1400),
+        "stop was not parallel: {elapsed:?}"
+    );
+    for name in ["a", "b", "c"] {
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SupervisorEvent::StopEscalated { name: escalated } if escalated == name
+            )),
+            "no escalation for {name}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn second_termination_signal_escalates_without_waiting_out_grace() {
+    let temp = TempDir::new();
+    let script = temp.0.join("stubborn.sh");
+    fs::write(&script, "trap '' TERM\nwhile true; do sleep 1; done\n").unwrap();
+    let mut supervisor = supervisor(
+        &format!("worker:/bin/sh {}", script.display()),
+        &temp,
+        false,
+    );
+    // 30 s grace: only the interrupt can end this quickly.
+    supervisor.set_stop_policy(StopPolicy {
+        signal: Signal::Term,
+        grace: Duration::from_secs(30),
+    });
+    supervisor.spawn_all();
+    thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    let events = supervisor.stop_all_received(Some(Signal::Term), &mut || {
+        started.elapsed() >= Duration::from_millis(200)
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "second signal did not escalate: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            SupervisorEvent::StopEscalated { name } if name == "worker"
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn kill_signal_sigkill_skips_grace_period() {
+    let temp = TempDir::new();
+    let mut supervisor = supervisor(
+        &format!("worker[stop_signal=SIGKILL]:{BIN} --sleep-child 30000"),
+        &temp,
+        false,
+    );
+    supervisor.spawn_all();
+    thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    supervisor.stop_all();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "SIGKILL stop waited out a grace period: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn cli_sigint_stops_service_with_sigint_and_exits_clean() {
+    // End to end through the real binary: SIGINT to the supervisor is
+    // forwarded as SIGINT and the supervisor exits 0 (container PID 1
+    // stop path).
+    let temp = TempDir::new();
+    let marker = temp.0.join("got");
+    let ready = temp.0.join("ready");
+    let script = temp.0.join("service.sh");
+    fs::write(
+        &script,
+        format!(
+            "trap 'echo int > {}; exit 0' INT\ntrap 'echo term > {}; exit 0' TERM\ntouch {}\nwhile true; do sleep 1; done\n",
+            marker.display(),
+            marker.display(),
+            ready.display()
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(BIN)
+        .env(
+            "OX_INIT_SERVICES",
+            format!("worker:/bin/sh {}", script.display()),
+        )
+        .env("OX_INIT_CGROUP_ROOT", &temp.0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for_file(&ready);
+    thread::sleep(Duration::from_millis(200));
+    RustixSender.send(child.id(), Signal::Int).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "supervisor did not exit on SIGINT"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status}");
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "int");
 }

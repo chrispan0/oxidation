@@ -151,6 +151,12 @@ pub struct ServiceSpec {
     /// SIGTERM-to-SIGKILL grace for this service; `None` uses the
     /// supervisor's stop policy (default 10 s).
     pub stop_timeout: Option<Duration>,
+    /// `KillSignal=`: signal sent to stop this service. `None` uses the
+    /// signal the supervisor itself received (SIGTERM/SIGINT/SIGQUIT
+    /// forwarding) or the supervisor policy default (SIGTERM). An
+    /// explicit value always wins over the received signal, as in
+    /// systemd where the unit's KillSignal is authoritative.
+    pub stop_signal: Option<Signal>,
     /// Exits counted as clean in addition to 0/SIGHUP/SIGINT/SIGTERM/SIGPIPE.
     pub success_exit_status: ExitStatusSet,
     /// Exits that never restart, whatever `restart` says.
@@ -227,6 +233,7 @@ impl ServiceSpec {
             socket: None,
             socket_name: None,
             stop_timeout: None,
+            stop_signal: None,
             success_exit_status: ExitStatusSet::default(),
             restart_prevent_exit_status: ExitStatusSet::default(),
             environment: Environment::default(),
@@ -354,6 +361,27 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
                     })?;
                     service.start_limit_interval = Duration::from_millis(milliseconds);
                 }
+                "stop_signal" => {
+                    let signal = Signal::from_name(value)
+                        .filter(|signal| signal.is_stop_signal())
+                        .ok_or_else(|| {
+                            format!("service {name:?} has invalid stop_signal {value:?}")
+                        })?;
+                    service.stop_signal = Some(signal);
+                }
+                "stop_timeout_ms" => {
+                    let milliseconds = value.parse::<u64>().map_err(|_| {
+                        format!("service {name:?} has invalid stop_timeout_ms {value:?}")
+                    })?;
+                    service.stop_timeout =
+                        Some(validate_stop_timeout(Duration::from_millis(milliseconds)).map_err(
+                            |error| {
+                                format!(
+                                    "service {name:?} has invalid stop_timeout_ms {value:?}: {error}"
+                                )
+                            },
+                        )?);
+                }
                 "socket" if !value.is_empty() => service.socket = Some(value.into()),
                 "socket" => return Err(format!("service {name:?} has an empty socket path")),
                 "fdname" => {
@@ -447,6 +475,27 @@ mod tests {
         assert!(parse("broken[session=yes]:cmd")
             .unwrap_err()
             .contains("service \"broken\" has invalid session \"yes\""));
+    }
+
+    #[test]
+    fn stop_signal_and_stop_timeout_attributes() {
+        let services =
+            parse("a[stop_signal=SIGINT,stop_timeout_ms=250]:cmd;b:cmd;c[stop_signal=KILL]:cmd")
+                .unwrap();
+        assert_eq!(services[0].stop_signal, Some(Signal::Int));
+        assert_eq!(services[0].stop_timeout, Some(Duration::from_millis(250)));
+        assert_eq!(services[1].stop_signal, None);
+        assert_eq!(services[1].stop_timeout, None);
+        assert_eq!(services[2].stop_signal, Some(Signal::Kill));
+        for input in [
+            "x[stop_signal=SIGCHLD]:cmd",
+            "x[stop_signal=SIGABRT]:cmd",
+            "x[stop_signal=nope]:cmd",
+            "x[stop_timeout_ms=0]:cmd",
+            "x[stop_timeout_ms=3600001]:cmd",
+        ] {
+            assert!(parse(input).is_err(), "{input}");
+        }
     }
 
     #[test]

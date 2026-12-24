@@ -129,6 +129,19 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
             ("Service", "TimeoutStopSec") => {
                 spec.stop_timeout = Some(timeout(validate_stop_timeout)?)
             }
+            ("Service", "KillSignal") => {
+                // Empty value resets to the default, as in systemd.
+                spec.stop_signal = if value.is_empty() {
+                    None
+                } else {
+                    Some(
+                        Signal::from_name(value)
+                            .filter(|signal| signal.is_stop_signal())
+                            .ok_or_else(|| format!("unsupported KillSignal={value}"))?,
+                    )
+                };
+            }
+            (_, "KillSignal") => return Err("KillSignal requires [Service]".into()),
             ("Service", "TimeoutSec") => {
                 spec.start_timeout = timeout(validate_start_timeout)?;
                 spec.stop_timeout = Some(timeout(validate_stop_timeout)?);
@@ -630,6 +643,28 @@ WantedBy=multi-user.target
         .unwrap()
         .spec;
         assert_eq!(spec.stop_timeout, Some(Duration::from_millis(250)));
+        let kill = parse_unit(
+            "worker",
+            "[Service]\nExecStart=cmd\nKillSignal=SIGINT\nKillSignal=",
+        )
+        .unwrap()
+        .spec;
+        assert_eq!(kill.stop_signal, None, "empty KillSignal= resets");
+        let kill = parse_unit("worker", "[Service]\nExecStart=cmd\nKillSignal=SIGUSR1")
+            .unwrap()
+            .spec;
+        assert_eq!(kill.stop_signal, Some(Signal::Usr1));
+        for directive in ["KillSignal=SIGCHLD", "KillSignal=nope", "KillSignal=15"] {
+            assert!(
+                unit_error(directive).contains("unsupported KillSignal="),
+                "{directive}"
+            );
+        }
+        let misplaced = parse_unit(
+            "worker",
+            "[Unit]\nKillSignal=SIGINT\n[Service]\nExecStart=cmd",
+        );
+        assert!(misplaced.unwrap_err().contains("KillSignal requires"));
         assert_eq!(spec.success_exit_status.codes, [3, 4]);
         assert_eq!(spec.success_exit_status.signals.len(), 1);
         assert_eq!(spec.restart_prevent_exit_status.codes, [7]);

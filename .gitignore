@@ -14,3 +14,4 @@ id_ed25519*
 *.p12
 *.pfx
 signing-keys/
+container/oxidation-init.bin

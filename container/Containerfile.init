@@ -1,0 +1,31 @@
+# oxidation-init container profile: Rust supervisor as container PID 1.
+#
+# This is the container profile only. Systemd remains PID 1 in the
+# shipped Oxidation OS image until the host parity gates in
+# docs/init-parity.md pass; nothing here changes the OS image.
+#
+# Build the binary first (against a glibc no newer than the base;
+# target/ is containerignored, so stage the binary beside this file):
+#   cargo build --release -p oxidation-init
+#   cp target/release/oxidation-init container/oxidation-init.bin
+#   podman build -f container/Containerfile.init -t oxidation-init .
+# scripts/init-container-test.sh does all of this and tests the image.
+# Run (services via OX_INIT_SERVICES, see docs/init-container.md):
+#   podman run -e OX_INIT_SERVICES="worker:/usr/bin/sleep 3600" oxidation-init
+# Stop: SIGTERM (STOPSIGNAL below) or SIGINT; both are forwarded to
+# services without an explicit KillSignal=. A second stop signal
+# escalates to SIGKILL immediately. Keep OX_INIT_STOP_TIMEOUT_MS
+# inside the runtime stop timeout (podman/docker default 10 s).
+ARG BASE_IMAGE=quay.io/almalinuxorg/almalinux-bootc:10@sha256:b4d7a7f3d3d7a5f655f6b7b0e699f0cf5a707985c95c74f970ecc3f4c3a7ca3e
+FROM ${BASE_IMAGE}
+
+COPY container/oxidation-init.bin /usr/libexec/oxidation-init
+
+# Per-service sd_notify sockets live here (Type=notify services);
+# cgroup placement is best-effort against the container cgroup.
+ENV OX_INIT_RUNTIME_DIR=/run/oxidation-init \
+    OX_INIT_CGROUP_ROOT=/sys/fs/cgroup \
+    OX_INIT_STOP_TIMEOUT_MS=8000
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/libexec/oxidation-init"]

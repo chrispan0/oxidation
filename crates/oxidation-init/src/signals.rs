@@ -83,6 +83,35 @@ impl Signal {
         }
     }
 
+    /// Parse a signal name as written in `KillSignal=` / `stop_signal=`:
+    /// `SIGTERM` or bare `TERM`, case-sensitive like systemd unit files.
+    /// Only signals this supervisor can send are accepted; anything else
+    /// is a configuration error, never a silent fallback.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.strip_prefix("SIG").unwrap_or(name) {
+            "HUP" => Some(Self::Hup),
+            "INT" => Some(Self::Int),
+            "QUIT" => Some(Self::Quit),
+            "ABRT" => Some(Self::Abrt),
+            "USR1" => Some(Self::Usr1),
+            "USR2" => Some(Self::Usr2),
+            "TERM" => Some(Self::Term),
+            "KILL" => Some(Self::Kill),
+            "CHLD" => Some(Self::Child),
+            _ => None,
+        }
+    }
+
+    /// Whether this signal may be configured as a service stop signal
+    /// (`KillSignal=`). SIGCHLD/SIGABRT are not stop requests; SIGKILL is
+    /// allowed and means "no grace period" (see `StopPhase::begin`).
+    pub const fn is_stop_signal(self) -> bool {
+        matches!(
+            self,
+            Self::Hup | Self::Int | Self::Quit | Self::Usr1 | Self::Usr2 | Self::Term | Self::Kill
+        )
+    }
+
     /// Whether a well-behaved service is expected to exit on this signal,
     /// i.e. whether a grace period before SIGKILL makes sense.
     pub const fn is_termination(self) -> bool {
@@ -381,14 +410,31 @@ pub enum StopAction {
 
 impl StopPhase {
     /// Begin stopping. Returns the action the caller must perform.
+    /// A SIGKILL stop signal (`KillSignal=SIGKILL`) skips the grace
+    /// period entirely, matching systemd.
     pub fn begin(self, policy: StopPolicy, now: Instant) -> (Self, StopAction) {
         match self {
+            Self::Running if policy.signal == Signal::Kill => {
+                (Self::Escalated, StopAction::SendKill)
+            }
             Self::Running => (
                 Self::GracePeriod {
                     deadline: now + policy.grace,
                 },
                 StopAction::SendSignal(policy.signal),
             ),
+            other => (other, StopAction::None),
+        }
+    }
+
+    /// Escalate immediately, skipping any remaining grace. Used when a
+    /// second termination signal reaches the supervisor during shutdown:
+    /// the operator (or container runtime) has asked twice, so waiting
+    /// out the full grace period would only risk the runtime's own
+    /// SIGKILL landing mid-cleanup.
+    pub fn escalate_now(self) -> (Self, StopAction) {
+        match self {
+            Self::GracePeriod { .. } => (Self::Escalated, StopAction::SendKill),
             other => (other, StopAction::None),
         }
     }
@@ -564,5 +610,39 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         signal_child_group(&mut child, &RustixSender, Signal::Term).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(44));
+    }
+
+    #[test]
+    fn signal_names_parse_for_kill_signal() {
+        assert_eq!(Signal::from_name("SIGTERM"), Some(Signal::Term));
+        assert_eq!(Signal::from_name("INT"), Some(Signal::Int));
+        assert_eq!(Signal::from_name("SIGKILL"), Some(Signal::Kill));
+        assert_eq!(Signal::from_name("sigterm"), None);
+        assert_eq!(Signal::from_name("SIGPIPE"), None);
+        assert_eq!(Signal::from_name("15"), None);
+        assert!(Signal::Int.is_stop_signal());
+        assert!(Signal::Kill.is_stop_signal());
+        assert!(!Signal::Child.is_stop_signal());
+        assert!(!Signal::Abrt.is_stop_signal());
+    }
+
+    #[test]
+    fn kill_stop_signal_and_second_signal_skip_grace() {
+        let now = Instant::now();
+        let kill_policy = StopPolicy {
+            signal: Signal::Kill,
+            grace: Duration::from_secs(10),
+        };
+        let (phase, action) = StopPhase::Running.begin(kill_policy, now);
+        assert_eq!(phase, StopPhase::Escalated);
+        assert_eq!(action, StopAction::SendKill);
+
+        let (phase, _) = StopPhase::Running.begin(StopPolicy::default(), now);
+        let (phase, action) = phase.escalate_now();
+        assert_eq!(phase, StopPhase::Escalated);
+        assert_eq!(action, StopAction::SendKill);
+        // Escalating twice or while running is a no-op.
+        assert_eq!(phase.escalate_now().1, StopAction::None);
+        assert_eq!(StopPhase::Running.escalate_now().1, StopAction::None);
     }
 }
