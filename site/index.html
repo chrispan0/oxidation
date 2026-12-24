@@ -69,29 +69,29 @@ footer{margin-top:60px;padding-top:20px;border-top:2px solid var(--ink);
 
 <h1>A server Linux I can install and mostly leave alone.</h1>
 
-<p class="lede">I am Chris Panetta, and I am building Oxidation. The current release is 1.1 Azure. It is a beta for servers only: a VM, a spare machine, or a cloud image. There is no desktop.</p>
+<p class="lede">I am Chris Panetta. I am building Oxidation, a beta Linux for servers only. Put it on a VM, a cloud image, or a spare machine. There is no desktop.</p>
 
-<p>Install it from a Ventoy stick or a qcow2 image, log in over SSH, and stop thinking about the operating system. Updates download in the background, you reboot when it suits you, and if one breaks something you roll back.</p>
+<p>Log in over SSH. Updates download in the background. You reboot when it suits you. If an update breaks something, you boot the old version again.</p>
 
 <div class="note">
-<p><strong>I built this with a lot of AI help.</strong> So do not take my word for any of it. The code, tests, security scans and download hashes are public, and the system has had no independent security audit. Try it in a VM first, not on a machine you depend on.</p>
+<p><strong>I built this with a lot of AI help.</strong> Do not take my word for any of it. The code, tests, scans, and download hashes are public. There has been no independent security audit. Try it in a VM first.</p>
 </div>
 
 <div class="actions">
   <a class="go" href="#download">Download 1.1 Azure</a>
   <a href="https://github.com/chrispan0/oxidation">Read the source</a>
 </div>
-<p class="small">x86_64 only for now. Apache-2.0. Two years of security fixes per release is the support plan.</p>
+<p class="small">x86_64 only for now. Apache-2.0. The plan is two years of security fixes per release.</p>
 
-<h2>The problem I am trying to solve</h2>
+<h2>The problem</h2>
 
-<p>Most of my server headaches have been boring ones. An update half-finishes. Two packages fight. A default setting turns out to be unsafe. Oxidation is my attempt to make those harder to get wrong:</p>
+<p>My server problems are usually boring. An update half-finishes. Two packages fight. A default setting is unsafe. Oxidation is my attempt to make those harder:</p>
 
 <ul>
-  <li><strong>Updates you can undo.</strong> The system updates as one signed image using bootc. The new version downloads beside the running one and nothing changes until you reboot. If it breaks, you roll back by hand to the previous deployment. There is no automatic rollback if a new version fails to boot, and rollback does not undo your data in <code>/var</code>.</li>
-  <li><strong>One package system.</strong> DNF and RPM, and that is it. The running system is immutable, so you do not <code>dnf install</code> into it. Extra software goes in a container, or into a new image you build.</li>
-  <li><strong>Defaults that start safe.</strong> SELinux is enforcing, SSH is key-only, and the firewall opens only SSH and Cockpit. That is a starting point, not a hardening audit. If the machine faces the internet, close Cockpit or put it behind a VPN.</li>
-  <li><strong>Telemetry off unless you say yes.</strong> The installer asks, default no. Opt in and it sends ten basic fields with a rotating ID. No IP address, hostname or files. Records are deleted after 90 days. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Full policy.</a></li>
+  <li><strong>Updates you can undo.</strong> The system is one signed image. The new version sits next to the old one until you reboot. Rollback is manual, and it does not undo your data in <code>/var</code>.</li>
+  <li><strong>One package system.</strong> DNF and RPM. You do not install packages into the running system. Extra software goes in a container, or in a new image you build.</li>
+  <li><strong>Safe defaults.</strong> SELinux enforcing, SSH key-only, firewall open only for SSH and Cockpit. That is a start, not an audit. On the internet, close Cockpit or put it behind a VPN.</li>
+  <li><strong>Telemetry off unless you say yes.</strong> The installer asks, default no. Opt in and it sends ten basic fields, no IP address, hostname, or files. Deleted after 90 days. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Full policy.</a></li>
 </ul>
 
 <h2 id="download">Try it</h2>
@@ -106,15 +106,15 @@ footer{margin-top:60px;padding-top:20px;border-top:2px solid var(--ink);
 </div>
 
 <ol>
-  <li>Check the SHA-256, then put the ISO on a Ventoy stick or attach it to a VM. No network is needed for the install.</li>
-  <li>Pick a disk, create your account and SSH key, and answer the telemetry question. The installer never picks or erases a disk by itself.</li>
-  <li>Reboot. You get SSH and Cockpit. There is nothing graphical to log into.</li>
-  <li>One catch: an ISO install starts from a local image, so it stages no updates until you point it at the registry once with <code>bootc switch</code>. Follow a moving tag like <code>latest</code> for updates. An exact version tag does not move, so it receives none.</li>
+  <li>Check the SHA-256. Put the ISO on a Ventoy stick, or attach it to a VM. No network needed.</li>
+  <li>Pick a disk, create your account and SSH key, answer the telemetry question. The installer never picks or erases a disk by itself.</li>
+  <li>Reboot. You get SSH and Cockpit. Nothing graphical.</li>
+  <li>One catch: an ISO install stages no updates until you point it at the registry once with <code>bootc switch</code>, following a moving tag like <code>latest</code>.</li>
 </ol>
 
 <h2>What is Rust, and what is not</h2>
 
-<p>This is not a Rust operating system written from scratch. It is an AlmaLinux 10 base with a Rust layer I wrote on top.</p>
+<p>This is not a Rust operating system from scratch. It is an AlmaLinux 10 base with a Rust layer I wrote on top.</p>
 
 <div class="split">
   <div class="rust">
@@ -124,84 +124,76 @@ footer{margin-top:60px;padding-top:20px;border-top:2px solid var(--ink);
       <li>Installer and first-boot logic</li>
       <li>The telemetry client (opt-in only)</li>
       <li>A Rust web UI, though Cockpit is still the default</li>
-      <li>uutils and sudo-rs, included but not the defaults yet</li>
+      <li>uutils and sudo-rs, included but not defaults yet</li>
     </ul>
   </div>
   <div>
     <h3>Upstream, still C</h3>
     <ul>
       <li>The Linux kernel</li>
-      <li>glibc and systemd as PID 1</li>
+      <li>glibc and systemd</li>
       <li>OpenSSH</li>
-      <li>The AlmaLinux 10 base, DNF and RPM</li>
-      <li>The Anaconda installer, Plymouth, and the shim/GRUB Secure Boot chain</li>
+      <li>The AlmaLinux 10 base, DNF, and RPM</li>
+      <li>Anaconda, Plymouth, GRUB, and the Secure Boot shim</li>
     </ul>
   </div>
 </div>
 
-<p>I want to move more of the right-hand list to Rust over time, where the replacement is actually better, not just newer. A Rust installer is planned, with no date.</p>
+<p>Rust removes one class of bugs from my code. It does not make the whole system fast or safe. A bad config is still a bad config.</p>
 
 <h2 id="benchmarks">Is it faster?</h2>
 
-<p>That is the goal: faster installs, boots, updates and everyday tools. I have numbers now, and they do not say Oxidation is faster. On December 24, 2026 I ran Oxidation 1.1, Debian 13, Fedora 45, Ubuntu 26.04 and AlmaLinux 10 in the same VM (2 vCPU, 4 GiB RAM, 40 GiB disk, published cloud images, five boots each, my laptop also doing other work). Debian is smaller and lighter. Fedora boots fastest. Oxidation finishes booting slowest. Here is the table:</p>
+<p>No. Not yet, and I have the numbers to prove that.</p>
+
+<p>On December 24, 2026 I ran Oxidation, Debian, Fedora, Ubuntu, and AlmaLinux in the same VM: 2 vCPU, 4 GiB RAM, five boots each, my laptop also doing other work. Debian is smaller and lighter. Fedora boots fastest. Oxidation finishes booting slowest.</p>
 
 <table>
   <tr><th>Measured</th><th>Oxidation 1.1</th><th>Debian 13</th><th>Fedora 45</th><th>Ubuntu 26.04</th></tr>
   <tr><td>Image size</td><td>1.22 GiB</td><td>0.32 GiB</td><td>0.57 GiB</td><td>0.79 GiB</td></tr>
-  <tr><td>First boot to provisioned</td><td>23.1s</td><td>18.2s</td><td>13.8s</td><td>31.2s</td></tr>
   <tr><td>Boot to SSH, median of 5</td><td>15.0s</td><td>13.6s</td><td>11.6s</td><td>24.1s</td></tr>
-  <tr><td>Boot finished, systemd-analyze</td><td>33.7s</td><td>9.8s</td><td>8.5s</td><td>20.6s</td></tr>
+  <tr><td>Boot finished</td><td>33.7s</td><td>9.8s</td><td>8.5s</td><td>20.6s</td></tr>
   <tr><td>Idle RAM</td><td>442 MiB</td><td>272 MiB</td><td>506 MiB</td><td>465 MiB</td></tr>
   <tr><td>Disk used, fresh</td><td>2.9G</td><td>0.6G</td><td>0.7G</td><td>1.9G</td></tr>
-  <tr><td>SSH latency, median of 20</td><td>0.136s</td><td>0.154s</td><td>0.295s</td><td>0.407s</td></tr>
 </table>
 
-<p>Boot finished is my worst number, and I know why: kdump takes 23.9s at 4 GiB of RAM. SSH answers at about 15s, long before boot finishes. Fixing that is the biggest boot win available and it is not fixed yet. CPU and disk microbenchmarks disagreed with themselves across two passes under laptop load, which is what upstream-kernel parity looks like; I am not ranking anyone by them. The script, raw JSON and every log are in the repo at <a href="https://github.com/chrispan0/oxidation/tree/main/benchmarks/vm-compare">benchmarks/vm-compare</a>, AlmaLinux control included. ISO install timing is still not measured, so no install-speed claim either.</p>
+<p>The worst number is boot finished. SSH answers at about 15 seconds, but one service, kdump, runs for 23.9 seconds after that. That is the first thing to fix. It is not fixed yet.</p>
 
-<p>Smaller tool numbers from a container on my laptop on December 20, 2026, while it was under load. Treat these as rough:</p>
+<p>Two small tool results, measured on my laptop under load, so treat them as rough: ripgrep and fd beat grep and find. uutils was about even with GNU, sometimes slower. Install time is not measured yet, so I make no claim about it.</p>
 
-<table>
-  <tr><th>Task</th><th>Result</th></tr>
-  <tr><td><code>oxctl status</code></td><td>about 3 ms</td></tr>
-  <tr><td>ripgrep vs grep, recursive search</td><td>17 ms vs 44 ms, roughly 2.6x</td></tr>
-  <tr><td>fd vs find, by filename</td><td>25 ms vs 120 ms, roughly 4.8x</td></tr>
-  <tr><td>uutils ls, cat, wc vs GNU</td><td>about even, sometimes slower</td></tr>
-  <tr><td>Container image size</td><td>1.8 GB</td></tr>
-</table>
+<p>So why use it? For updates you can undo, an RHEL-compatible base, and the Rust layer. Not for speed. If small and fast matters most, use Debian. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/why-oxidation.md">The longer answer.</a> Scripts, raw data, and every log: <a href="https://github.com/chrispan0/oxidation/tree/main/benchmarks/vm-compare">benchmarks/vm-compare</a>.</p>
 
-<p>So: no faster-or-smaller-than-Debian claim from me, because the numbers say the opposite. What Oxidation offers instead is atomic image updates with rollback. Full method, caveats and the categories Debian wins: <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">benchmark notes</a>.</p>
+<p>Each fix now has to prove itself first: one change, two images, same VM, alternating boots. Until that result exists, faster is a goal, not a claim.</p>
 
 <h2 id="security">Security</h2>
 
-<p>People asked where the security scans are. Fair question. They run in public CI now, and the first results from December 24, 2026 are below, including the ugly parts.</p>
+<p>People asked where the scans are. Fair. They run in public now. First results, December 24, 2026, ugly parts included:</p>
 
 <ul>
-  <li><strong>cargo-audit is clean.</strong> No known-vulnerable Rust dependencies, and it fails the build if that changes.</li>
-  <li><strong>CodeQL found 32 alerts.</strong> 31 were the username in installer output shown to the person who typed it, password hash redacted. Dismissed as false positives, reason on each alert. One was real, a log injection in the telemetry receiver. Fixed.</li>
-  <li><strong>OpenSSF Scorecard: 6.1 out of 10.</strong> Zeros for branch protection, code review (just me, pushing signed commits), fuzzing, signed releases as Scorecard counts them, a best-practices badge, and the repo being under 90 days old. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score.</a></li>
-  <li><strong>Grype flagged 11,134 matches</strong> in the image. 10,932 were the EL10 kernel matched to upstream CVEs by version number, ignoring AlmaLinux backports. That rule is ignored now, reasoning in the repo, and kernel CVEs are tracked through AlmaLinux errata. The other 202, 5 critical and 117 high, are mostly Go and Python libraries in upstream base packages. Real exposure, being triaged, and why I will not call the image CVE-clean.</li>
-  <li><strong>Trivy failed its first run</strong> because I fed it the wrong archive format. Fixed. Its first real scan found 41 matches: 20 high, 18 medium, 3 low, none critical, almost all Go modules inside upstream EL10 binaries like podman. Trivy and Grype count differently, so both result sets stay public.</li>
+  <li><strong>cargo-audit: clean.</strong> No known-vulnerable Rust dependencies. It fails the build if that changes.</li>
+  <li><strong>CodeQL: 32 alerts.</strong> 31 were false positives, reason written on each. One was real, a log injection. Fixed.</li>
+  <li><strong>OpenSSF Scorecard: 6.1 out of 10.</strong> Zeros for branch protection, code review (just me), and fuzzing, among others. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score.</a></li>
+  <li><strong>Image scans found real exposure.</strong> Trivy found 41 matches, 20 high, none critical. Grype counts differently and found more. Both stay public. I will not call the image CVE-clean.</li>
 </ul>
 
-<p>Images are cosign-signed with an SBOM and provenance. That proves CI built them, not that every package inside is patched. Image CVEs are report-first while triage becomes routine, update signature policy is not enforced on the host yet, and there has been no independent audit. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">How scanning works.</a></p>
+<p>Images are signed, with an SBOM and provenance. That proves CI built them. It does not prove every package inside is patched. No independent audit yet. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">How scanning works.</a></p>
 
 <h2>Limits, right now</h2>
 
 <ul>
-  <li><strong>It is a beta.</strong> Not for production. Use a VM or a machine you can reinstall.</li>
-  <li><strong>Bare metal is the target, but testing there is thin.</strong> Installs are proven in VMs, not yet on the mini PCs, old desktops and rack servers I want this running on. If you try real hardware, tell me what it was.</li>
-  <li><strong>Secure Boot is proven in QEMU only.</strong> Signed boot works there and unsigned images are rejected. Real hardware and MokManager enrollment are untested. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">The evidence is in the repo.</a></li>
-  <li><strong>x86_64 only.</strong> ARM64 builds in CI but has no release image yet.</li>
-  <li><strong>The signed update path is unproven.</strong> Upgrade and rollback worked in a local unsigned test. Doing the same thing end to end with the signed release image still needs a proper test.</li>
+  <li><strong>Beta.</strong> Not for production. Use a VM or a machine you can reinstall.</li>
+  <li><strong>Bare metal testing is thin.</strong> Installs are proven in VMs. If you try real hardware, tell me what it was.</li>
+  <li><strong>Secure Boot is proven in QEMU only.</strong> Real hardware is untested.</li>
+  <li><strong>x86_64 only.</strong> ARM64 builds in CI, no release image yet.</li>
   <li><strong>One maintainer.</strong> Me. Fixes land when I get to them.</li>
 </ul>
 
-<p>I will call the beta a success when ten people run it on ten different systems without errors. If you try it and something breaks, <a href="https://github.com/chrispan0/oxidation/issues">open an issue</a> and tell me the hardware. That helps more than anything else right now.</p>
+<p>I will call the beta a success when ten people run it on ten different systems without errors. If something breaks, <a href="https://github.com/chrispan0/oxidation/issues">open an issue</a> and tell me the hardware.</p>
 
 <footer>
   <span>Oxidation OS 1.1 Azure (beta), by Chris Panetta. Apache-2.0.</span>
   <span>
     <a href="https://github.com/chrispan0/oxidation">GitHub</a> ·
+    <a href="https://github.com/chrispan0/oxidation/blob/main/docs/why-oxidation.md">Why</a> ·
     <a href="https://github.com/chrispan0/oxidation/tree/main/docs">Docs</a> ·
     <a href="https://github.com/chrispan0/oxidation/issues">Issues</a> ·
     <a href="https://github.com/chrispan0/oxidation/blob/main/SECURITY.md">Security</a>
