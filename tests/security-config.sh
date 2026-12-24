@@ -34,7 +34,7 @@ need "$cloud" "disable_root: true" "cloud-init: root disabled"
 need "$cloud" "ssh_deletekeys: true" "cloud-init: host keys regenerated"
 need "$cloud" "lock_passwd: true" "cloud-init: default user locked"
 need "$cloud" 'sudo: ["ALL=(ALL) NOPASSWD:ALL"]' "cloud-init: locked key-only user can sudo (no password dead-end)"
-forbid "$cloud" "PASSWD:ALL" "cloud-init: no unsatisfiable password-required sudo for locked user"
+forbid "$cloud" '"ALL=(ALL) PASSWD:ALL"' "cloud-init: no unsatisfiable password-required sudo for locked user"
 need "$cloud" "datasource_list: [ ConfigDrive, DigitalOcean, Hetzner, Vultr, Oracle, OpenStack, Ec2, GCE, Azure, NoCloud, None ]" "cloud-init: Oracle datasource before OpenStack"
 
 zone=rootfs/etc/firewalld/zones/public.xml
