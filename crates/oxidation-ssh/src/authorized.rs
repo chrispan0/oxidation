@@ -363,20 +363,14 @@ pub fn parse_authorized_keys(text: &str) -> Result<AuthorizedKeys, String> {
         let (first, rest) = split_first_field(line);
         let (restrictions, key_field) = if KNOWN_KEY_TYPES.contains(&first) {
             (Restrictions::default(), line)
-        } else if first.contains('-')
-            || first.contains('@')
-            || first.contains('=')
-            || first.contains(',')
-        {
-            // Could be an options field; parse_options fails closed on
-            // anything unknown, which also covers a bogus key type here.
+        } else {
+            // Any non-key first field is an options field. parse_options
+            // fails closed on anything unknown, which also covers a
+            // bogus key type here; standalone `restrict`/`pty` (no
+            // `-`, `=`, `,` or `@`) must reach it too.
             let restrictions = parse_options(first)
                 .map_err(|error| format!("authorized_keys line {line_number}: {error}"))?;
             (restrictions, rest)
-        } else {
-            return Err(format!(
-                "authorized_keys line {line_number}: unrecognized key type or options {first:?}"
-            ));
         };
         let mut fields = key_field.split_whitespace();
         let key_type = fields
@@ -480,6 +474,14 @@ mod tests {
         assert!(restrictions.permits(Some("10.1.2.3".parse().unwrap()), 0));
         assert!(!restrictions.permits(Some("11.0.0.1".parse().unwrap()), 0));
         assert!(!restrictions.permits(None, 0), "unknown peer fails closed");
+    }
+
+    #[test]
+    fn standalone_restrict_and_pty_options_parse() {
+        let parsed = parse_authorized_keys(&format!("restrict ssh-ed25519 {BLOB}\n")).unwrap();
+        assert!(!parsed.keys[0].restrictions.allow_pty);
+        let parsed = parse_authorized_keys(&format!("pty ssh-ed25519 {BLOB}\n")).unwrap();
+        assert!(parsed.keys[0].restrictions.allow_pty);
     }
 
     #[test]

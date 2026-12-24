@@ -174,6 +174,9 @@ corenet_port(oxidation_ssh_port_t)
 # Config/host-key read (daemon refuses symlinks and loose modes itself)
 read_files_pattern(oxidation_ssh_t, oxidation_ssh_conf_t, oxidation_ssh_conf_t)
 search_dirs_pattern(oxidation_ssh_t, oxidation_ssh_conf_t, oxidation_ssh_conf_t)
+# Search (not read) on the /etc/oxidation parent, without which the
+# daemon cannot reach /etc/oxidation/ssh-beta on an enforcing image.
+search_dirs_pattern(oxidation_ssh_t, oxidation_conf_t, oxidation_conf_t)
 
 # Accepted socket inherited from systemd (Accept=yes) plus bind for
 # the --listen test mode on the labelled port only.
