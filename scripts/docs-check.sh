@@ -10,7 +10,10 @@
 #      not exist (a documented command that is not real);
 #   4. overclaim phrases on lines without negation, covering production
 #      readiness, reproducibility, default-on or opt-out telemetry,
-#      production signing, and Secure Boot readiness or enforcement.
+#      production signing, Secure Boot readiness or enforcement, and
+#      unproven speed or size comparisons (faster/smaller than, fast
+#      boot). Measured comparisons belong in docs/benchmarks.md with
+#      the numbers on the same line or a negation.
 # It checks that references resolve, not that prose is true. Exit: 0
 # clean, 1 problems found, 2 usage / python3 missing.
 set -euo pipefail
@@ -44,7 +47,8 @@ OVERCLAIM = re.compile(
     r"production[- ]ready|fully reproducible|bit[- ]for[- ]bit|"
     r"\btelemetry(?: is)?[- ](?:enabled[- ]by[- ]default|opt[- ]out)\b|"
     r"\bopt[- ]out[- ]telemetry\b|\bproduction[- ]signed\b|"
-    r"\bsecure[- ]boot(?: is)?[- ](?:ready|enforced)\b", re.I)
+    r"\bsecure[- ]boot(?: is)?[- ](?:ready|enforced)\b|"
+    r"\b(?:faster|smaller) than\b|\bfast boot\b", re.I)
 NEGATION = re.compile(
     r"\b(not|no|never|without|until|yet|before|cannot|nothing|isn't|aren't|"
     r"doesn't|don't|won't)\b|n't", re.I)
@@ -134,7 +138,8 @@ for rel in files:
         for ref in SCRIPT.findall(line):
             if ref not in EXTERNAL and not os.path.isfile(os.path.join(root, ref)):
                 problems.append(f"{rel}:{n}: references missing file {ref}")
-        if OVERCLAIM.search(line) and not NEGATION.search(line):
+        # A question ("Is it faster than Debian?") claims nothing.
+        if OVERCLAIM.search(line) and not NEGATION.search(line) and not line.rstrip().endswith("?"):
             problems.append(f"{rel}:{n}: unqualified overclaim: {line.strip()[:100]}")
 
 for p in problems:

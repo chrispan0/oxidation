@@ -61,6 +61,12 @@ tree overclaim2 'Builds are fully reproducible.'
 expect "reproducible overclaim"    1 'unqualified overclaim' "$script" "$tmp/overclaim2"
 tree negated 'Oxidation is not production-ready; builds are not bit-for-bit reproducible.'
 expect "negated claim ok"          0 '0 problem' "$script" "$tmp/negated"
+tree speedclaim 'Oxidation is faster than Debian with a fast boot.'
+expect "speed overclaim"           1 'unqualified overclaim' "$script" "$tmp/speedclaim"
+tree speednegated 'Oxidation is not faster or smaller than Debian.'
+expect "negated speed claim ok"    0 '0 problem' "$script" "$tmp/speednegated"
+tree speedquestion '## Is it faster or smaller than Debian?'
+expect "speed question ok"         0 '0 problem' "$script" "$tmp/speedquestion"
 
 tree readiness_claims 'Telemetry is enabled by default.
 The image ships opt-out telemetry.
