@@ -20,7 +20,7 @@ require_root() {
 }
 
 configured_admin() {
-    [ -f "$CONFIG" ] || return 0
+    [ -f "$CONFIG" ] && [ ! -L "$CONFIG" ] || return 0
     sed -n 's/^admin_user=//p' "$CONFIG" | head -n 1
 }
 
@@ -51,7 +51,18 @@ cmd_enable() {
         die "no ssh-ed25519 key in $home/.ssh/authorized_keys and no $CONF_DIR/trusted_user_ca_keys; add a key (OpenSSH on port 22 works today) before enabling the beta"
     fi
 
-    install -d -m 0700 -o "$user" -g "$user" "$CONF_DIR"
+    # CONF_DIR is root-owned with admin-group traversal only (0710):
+    # the admin-run daemon can read its 0600 files, but the admin
+    # cannot create, delete or symlink entries in the directory, so
+    # the privileged chown/chmod below can never be redirected at a
+    # root-owned file through a planted symlink. Migrate ownership
+    # first, then reject any pre-existing symlink entries (planted
+    # while an older version left the directory admin-owned).
+    [ ! -L "$CONF_DIR" ] || die "$CONF_DIR is a symlink; remove it and rerun"
+    install -d -m 0710 -o root -g "$user" "$CONF_DIR"
+    for entry in "$HOST_KEY" "$HOST_KEY.pub" "$CONFIG" "$CONF_DIR/trusted_user_ca_keys"; do
+        [ ! -L "$entry" ] || die "$entry is a symlink; remove it and rerun (refusing privileged file operations through symlinks)"
+    done
     if [ ! -f "$HOST_KEY" ]; then
         ssh-keygen -q -t ed25519 -N '' -C oxidation-ssh-beta -f "$HOST_KEY"
         echo "generated Ed25519 host key $HOST_KEY"

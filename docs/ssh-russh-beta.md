@@ -21,7 +21,12 @@ sudo oxidation-ssh-beta-enable disable --purge       # rollback + delete key/con
 Enable refuses to proceed unless the admin has an `ssh-ed25519` key in
 `~/.ssh/authorized_keys` (or a trusted CA file is provisioned), then:
 generates an Ed25519 host key at `/etc/oxidation/ssh-beta/host_key`
-(0600, admin-owned, never overwritten), writes the config (0600),
+(0600, admin-owned, never overwritten), writes the config (0600).
+The directory itself is root-owned, mode 0710 with admin-group
+traversal: the admin-run daemon reads its files, but the admin
+cannot plant symlinks for the root enable script to follow, and
+the script refuses pre-existing symlink entries. Provisioning a
+`trusted_user_ca_keys` file is therefore a root operation too.
 runs `oxidation-ssh-beta check` **as the admin user** and aborts
 before any network change if it fails, writes the systemd `User=`
 drop-in, adds the firewalld service `oxidation-ssh-beta` (2222/tcp)

@@ -57,8 +57,21 @@ timeout 8 "${SSH[@]}" -i "$D/user_key" -o ExitOnForwardFailure=yes \
     -R 18099:127.0.0.1:22 -N "$USER_NAME@127.0.0.1" 2>/dev/null \
     && fail "remote forwarding was allowed"
 
-"${SSH[@]}" -o PreferredAuthentications=password -o PubkeyAuthentication=no \
-    "$USER_NAME@127.0.0.1" true 2>/dev/null && fail "password auth was allowed"
+# Password auth must not even be advertised. BatchMode would disable
+# the client method and prove nothing, so ask without it and inspect
+# the server-advertised method list in the denial.
+out=$(ssh -p "$PORT" -o IdentitiesOnly=yes -o BatchMode=no \
+    -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+    -o NumberOfPasswordPrompts=0 -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    "$USER_NAME@127.0.0.1" true 2>&1) && fail "password auth was allowed"
+case "$out" in
+    *"Permission denied (publickey"*) ;;
+    *) fail "password check: unexpected denial: $out" ;;
+esac
+case "$out" in
+    *password*) fail "server advertises password auth: $out" ;;
+esac
 "${SSH[@]}" -i "$D/other_key" "$USER_NAME@127.0.0.1" true 2>/dev/null \
     && fail "unauthorized key was allowed"
 
