@@ -119,9 +119,10 @@ path touches OpenSSH, port 22, or `sshd_config`.
    reason the beta is opt-in on 2222 and OpenSSH stays on 22.
 3. **Shell stays in `oxidation_ssh_t`** under SELinux (no
    `pam_selinux` transition to the user domain). The domain grants a
-   working admin shell, including in-domain sudo exec; shadow reads
-   stay denied to the domain, so password sudo from a russh session
-   fails closed and only NOPASSWD sudoers entries work there.
+   working admin shell; shadow reads stay denied to the domain, so
+   sudo from a russh session fails closed at PAM account checks
+   (even NOPASSWD entries) -- use OpenSSH on 22 for sudo. Granting
+   the pre-auth daemon domain shadow access is not an option.
    Exotic operations may hit AVCs. Collect them
    (`ausearch -m avc -ts recent`) instead of loosening blindly.
 4. **Ed25519 only.** RSA/ECDSA/FIDO (`sk-*`) keys cannot log in here.
