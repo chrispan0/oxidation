@@ -12,6 +12,7 @@ use oxidation_init::{
     notify::send_notify,
     order::start_order,
     orphans::{become_child_subreaper, reap_adopted_zombies},
+    signals::StopPolicy,
     signals::{Signal, SignalCatcher},
     socket_activation::{listener_from_activation, listener_from_stdin},
     spec::{self, ServiceSpec},
@@ -318,6 +319,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("oxidation-init: child-subreaper setup failed: {error}");
     }
     let mut supervisor = Supervisor::new(services, cgroup, journal, runtime)?;
+    // Container profile: bound the whole shutdown inside the runtime's
+    // stop timeout (docker/podman default 10 s, matching the built-in
+    // grace). OX_INIT_STOP_TIMEOUT_MS overrides the per-service grace
+    // for services without their own TimeoutStopSec=/stop_timeout_ms=.
+    if let Some(value) = env::var_os("OX_INIT_STOP_TIMEOUT_MS") {
+        let milliseconds: u64 = value
+            .to_str()
+            .and_then(|text| text.parse().ok())
+            .ok_or("OX_INIT_STOP_TIMEOUT_MS must be a positive integer")?;
+        let grace = spec::validate_stop_timeout(Duration::from_millis(milliseconds))
+            .map_err(|error| format!("OX_INIT_STOP_TIMEOUT_MS: {error}"))?;
+        supervisor.set_stop_policy(StopPolicy {
+            grace,
+            ..StopPolicy::default()
+        });
+    }
     if let Ok(exe) = env::current_exe() {
         supervisor.set_launcher(exe);
     }
@@ -325,10 +342,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         supervisor.enable_control_socket(Path::new(&path))?;
     }
     supervisor.spawn_all();
+    // sd_notify for the supervisor itself (Type=notify container /
+    // systemd unit): READY once services are spawned, STOPPING when a
+    // termination signal starts shutdown. Services never see this
+    // socket; spawn removes or replaces NOTIFY_SOCKET per service.
+    let notify_socket = env::var_os("NOTIFY_SOCKET");
+    if let Some(path) = &notify_socket {
+        let _ = send_notify(Path::new(path), b"READY=1");
+    }
     loop {
         for signal in catcher.poll() {
             if signal.is_termination() {
-                supervisor.stop_all();
+                if let Some(path) = &notify_socket {
+                    let _ = send_notify(Path::new(path), b"STOPPING=1");
+                }
+                // Forward the received signal (SIGINT stays SIGINT for
+                // services without KillSignal=); a second termination
+                // signal during the grace wait escalates to SIGKILL.
+                supervisor.stop_all_received(Some(signal), &mut || {
+                    catcher
+                        .poll()
+                        .iter()
+                        .any(|pending| pending.is_termination())
+                });
                 return Ok(());
             }
             if signal == Signal::Child {
