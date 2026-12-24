@@ -1,0 +1,203 @@
+# Pure nftables guard and RSS budget
+
+Oxidation 2.0 BETA direction (2026-12-24): fully Rust userspace on a
+well-kept Linux kernel. The appliance stack (systemd, firewalld,
+NetworkManager) is donor material and a measured baseline, not the
+product. This page covers the firewall piece, the resident-memory
+budget it sits in, and every appliance function Pure still has to own.
+
+## The guard
+
+`oxidation-guard` (`crates/oxidation-guard`, std-only, zero unsafe)
+owns host packet-filter policy with no resident daemon:
+
+- Config `/etc/oxidation/guard.conf`: `allow_tcp`, `allow_udp`,
+  `icmp`, `forward`, `allow_no_ssh`. Unknown or duplicate keys,
+  port ranges, duplicates and port 0 are refused. A config with no
+  port 22 is refused unless `allow_no_ssh=yes` is set explicitly,
+  so a typo cannot lock an operator out of a remote host.
+- Default policy: inbound and forwarded default-deny, loopback and
+  established/related flows pass, invalid conntrack dropped,
+  ICMP/ICMPv6 accepted (PMTU and IPv6 neighbour discovery need it),
+  new connections only to configured ports (default TCP 22; the web
+  UI stays loopback-only behind an SSH tunnel unless 9091 is added
+  deliberately), everything else rejected `admin-prohibited`.
+- `render` prints the ruleset, `check` validates it, `apply`
+  atomically replaces only table `inet oxidation_guard` (other
+  tables, including podman/netavark and a legacy firewalld during
+  rollback, are never touched), `status` shows the live table,
+  `remove` deletes it. A missing config file means the default
+  ssh-only policy, so an unconfigured Pure image still boots guarded.
+- The systemd unit is a hardened oneshot (`CAP_NET_ADMIN` only,
+  `ProtectSystem=strict`, `NoNewPrivileges`, address families limited
+  to netlink/unix) ordered before `network-pre.target` and sshd.
+  It ships disabled in the preset while firewalld is still the
+  appliance default; enable one policy owner, never both:
+
+```bash
+systemctl mask firewalld
+systemctl enable --now oxidation-guard
+```
+
+### Staged backend, stated plainly
+
+Policy, rendering and validation are pure Rust today. Applying the
+ruleset still runs the `nft` command for milliseconds at boot; that
+parser binary is the remaining C in the path. The Pure-final step is
+a direct nfnetlink backend: hand-encoded `NFT_MSG_NEWTABLE`,
+`NFT_MSG_NEWCHAIN` and `NFT_MSG_NEWRULE` batches over a netlink
+socket, with the message encoder unit-tested against captured
+kernel-bound bytes and no unsafe code in this crate. That work is
+tracked here, not hidden: until it lands, the guard removes the
+resident daemon (where the RAM was) but not the `nft` binary.
+
+SELinux: the guard runs under the init domain from `/usr/libexec`
+with the unit sandbox above; it needs no policy exception in the
+appliance image. A dedicated `oxidation_guard_t` domain is part of
+the Pure policy work, alongside domains for init and russh.
+
+### Legacy rollback (appliance only)
+
+firewalld stays installed in the appliance image as the rollback
+path. Verified live in the test VM on 2026-12-24, SSH session
+surviving the switch in both directions:
+
+```bash
+systemctl disable --now oxidation-guard
+systemctl unmask firewalld
+systemctl enable --now firewalld
+firewall-cmd --list-all
+```
+
+## Measured: same VM, guard vs firewalld (2026-12-24)
+
+Method: published 1.1.0 Azure qcow2, one QEMU/KVM guest on the
+BITSoc server (2 vCPU, 4 GiB, OVMF, user networking, NoCloud seed),
+variants toggled in the same guest across reboots, probe after
+`is-system-running=running` plus settle. Caveats: the 1.1.0 image
+predates the ntpd-rs and idle-strip merges (chronyd and irqbalance
+still run), and boot wall-times across these reboots were dominated
+by cloud-init and kdump arming, so no boot-time claim is made from
+this run. Idle RSS is the measured quantity.
+
+| Variant | Idle RSS sum | Mem used | Services running | Failed |
+|---|---:|---:|---:|---:|
+| Stock (firewalld) | 254 MiB | 452 MiB | 16 | 0 |
+| Guard (firewalld masked) | 211 MiB | 441 MiB | 15 | 0 |
+| Guard + trim masks | 175 MiB | 516 MiB | 13 | 0 |
+
+- firewalld idle RSS measured 45.0 MiB, the largest single daemon
+  after systemd itself (50.0 MiB). Removing it cut idle RSS sum by
+  43 MiB (17 percent of the stock sum) in the same guest. The guard
+  binary is 410 KiB, peak RSS 2.5 MiB while applying, zero at idle,
+  unit start measured 162 ms in the guest.
+- Trim masks in row 3: `gssproxy` + `auth-rpcgss-module` (7.1 MiB,
+  NFS GSS only; wanted by `nfs-client.target`, nothing else) and
+  `systemd-userdbd` socket/service (6.0 MiB; nsswitch has `systemd`
+  but no homed users, `getent` and `id` verified working masked).
+  Expected saving is about 13 MiB; the larger observed delta
+  includes user-manager variance between probes, and mem-used rose
+  on page cache, so only the per-daemon figures are claimed.
+- Security tests in the guest, SELinux enforcing throughout: from a
+  separate network namespace over a veth pair (real input-hook
+  traffic, not loopback-routed), TCP 22 accepted and 8080, 9090
+  (live cockpit listener), 9091 and 9109 blocked; loopback service
+  reachable; lockout config refused; `oxidation-guard check` valid;
+  rollback to firewalld verified as above. Not yet tested: podman
+  container egress under `forward=drop` (netavark owns its own
+  table; the guard forward chain must be proven against a real
+  container network before the guard becomes default), IPv6-only
+  hosts, and bare metal.
+
+## Pure resident RSS budget (measured 2026-12-24)
+
+Component idle RSS, release builds. Laptop loopback unless noted;
+guest figures from the VM run above.
+
+| Pure component | Idle RSS | Notes |
+|---|---:|---|
+| oxidation-init (supervising 1 service) | 3.0 MiB | container profile today |
+| oxidation-ssh-beta (russh listener) | 3.7 MiB | per-session cost extra |
+| oxidation-web | 3.3 MiB | socket-activated; 0 when idle-exited |
+| oxidation-agent | 2.9 MiB | 2.3 MiB measured in guest |
+| ntpd-rs (`ntp-daemon`, guest) | 4.5 MiB | EPEL 1.7.2 |
+| oxidation-guard | 0 | oneshot; 2.5 MiB peak applying |
+| sudo-rs / uutils | 0 | transient peaks about 1 MiB |
+| **Resident total** | **about 17 MiB** | web excluded when exited: about 14 MiB |
+
+Appliance stack measured in the same guest for comparison, idle
+RSS: systemd 50.0, firewalld 45.0, NetworkManager 18.4, journald
+15.7, udevd 11.4, logind 10.0, polkitd 9.1, gssproxy 7.1, sshd 6.3,
+systemd-userdbd 6.0, chronyd 5.4, agetty 5.0, dbus-broker about
+7.2, irqbalance 3.6 MiB; idle RSS sum 254 MiB, mem used 452 MiB.
+The 2026-12-24 VM comparison recorded Debian 13 at 161 MiB idle
+RSS sum and 272 MiB mem used in the same VM shape
+(`benchmarks/vm-compare/results/2026-12-24/SUMMARY.md`).
+
+Read the budget honestly: 17 MiB is the components that exist, not
+a finished Pure system. The checklist below is the missing mass.
+Kernel, page cache, shell sessions and whatever logging, DHCP, DNS
+and device management Pure grows will add to it. The claim that
+survives measurement today is narrow: the named Pure components
+idle at about 17 MiB combined, and the guard removes a 45 MiB
+resident daemon for zero idle cost.
+
+## Replacement checklist: what Pure must own
+
+Every function the appliance gets from systemd, firewalld and
+NetworkManager, with the Pure owner or the open gap. Nothing here
+is optional by default; each row needs an owner, a measured RSS,
+or an explicit decision to drop the function.
+
+### From systemd (PID 1 and friends)
+
+| Function | Appliance provider | Pure status |
+|---|---|---|
+| PID 1, service supervision, restart policy | systemd | oxidation-init, container profile; host profile open |
+| Boot ordering, targets, dependencies | systemd units | init service graph; parity gates open |
+| Socket activation (web, russh, podman) | systemd sockets | init must own; web/russh designed for it |
+| Timers (update, telemetry, kdump arm) | systemd timers | gap: scheduler in init or agent |
+| Logging, journal, log rotation | journald 15.7 MiB | gap: oxidation-log is a tool, not a daemon |
+| Device events, /dev population | udevd 11.4 MiB | gap: kernel devtmpfs plus a Rust uevent listener |
+| Login sessions, seats, inhibitors | logind 10.0 MiB | gap: decide scope for a server |
+| User/group database | userdbd 6.0 MiB, nss-systemd | files only is viable; decide |
+| Hostname, machine-id, random seed | hostnamed, systemd | small; init/firstboot own |
+| tmpfiles, sysusers, sysctl, modules | systemd-* oneshots | firstboot/init oneshots |
+| Getty/console login | agetty 5.0 MiB | gap: console login path |
+| cgroups, resource limits | systemd slices | init cgroup placement exists |
+| D-Bus system bus | dbus-broker about 7.2 MiB | gap: drop or replace; NM/polkit depend on it |
+| Authorization prompts | polkitd 9.1 MiB | gap: drop with cockpit, or Rust policy check |
+| Time sync | chronyd/ntpd-rs | ntpd-rs measured, keep |
+| Crash dumps | kdump | keep opt-in; arming logic is ours already |
+| Update staging/rollback | bootc + our timers | Pure boot/update track owns |
+
+### From firewalld
+
+| Function | Pure status |
+|---|---|
+| Default-deny host policy | oxidation-guard, measured above |
+| Zones, rich rules, service definitions | dropped by design; named ports only |
+| Runtime vs permanent config, reload | config file + re-apply; no daemon state |
+| D-Bus API for cockpit/VM tools | dropped; CLI is the API |
+| Forwarding/masquerade for containers | open: prove netavark under forward=drop |
+| Lockout protection | guard refuses no-SSH policy by default |
+
+### From NetworkManager
+
+| Function | Appliance cost | Pure status |
+|---|---|---|
+| DHCPv4/DHCPv6, SLAAC, static config | NM 18.4 MiB | gap: Rust DHCP client or kernel ip= for static |
+| DNS resolver config, resolv.conf | NM + glibc | gap: own resolv.conf writer |
+| Wi-Fi association | NM + wpa_supplicant | gap: supplicant is C; decide scope |
+| Bonding, VLAN, bridges | NM | gap: netlink config tool |
+| VPN | NM plugins | dropped unless demanded |
+| Connectivity checks, dispatcher hooks | NM | dropped or agent-owned |
+| Cockpit network page backend | NM D-Bus | dropped with cockpit |
+
+### Also in the appliance idle set
+
+gssproxy (NFS GSS, mask candidate measured above), irqbalance
+(already off by default on main), cloud-init (Python; Pure needs a
+Rust seed-provisioning path or installer-only provisioning),
+qemu-guest-agent, and the update/telemetry timers. Each needs the
+same treatment: Rust owner, measured cost, or explicit drop.
