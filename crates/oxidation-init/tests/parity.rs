@@ -890,6 +890,135 @@ fn supervisor_catches_sigterm_delivered_to_itself() {
     assert!(rest.contains("got SIGTERM"), "{rest}");
 }
 
+/// Send a raw signal number with /bin/kill. Needed for the realtime
+/// shutdown signals: the rustix sender is receive-only for those by
+/// design (no safe constructor, zero unsafe), exactly like a container
+/// runtime signalling PID 1 from outside.
+fn kill_number(pid: u32, number: i32) {
+    let status = Command::new("/bin/kill")
+        .arg(format!("-{number}"))
+        .arg(pid.to_string())
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill -{number} {pid} failed");
+}
+
+#[test]
+fn catcher_observes_every_termination_signal() {
+    // Regression: SIGRTMIN+3 (37) is what `podman stop` sends to a
+    // systemd PID 1. Uncaught, a PID 1 supervisor ignores it (the
+    // kernel only delivers handled signals to PID 1) and the runtime
+    // resorts to SIGKILL after its stop timeout.
+    for signal in [
+        Signal::Term,
+        Signal::Int,
+        Signal::Pwr,
+        Signal::Halt,
+        Signal::Poweroff,
+        Signal::Reboot,
+    ] {
+        let mut child = Command::new(BIN)
+            .arg("--signal-child")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        kill_number(child.id(), signal.number());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "catcher ignored {} ({})",
+                signal.name(),
+                signal.number()
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.code(), Some(42), "{}", signal.name());
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).unwrap();
+        assert!(
+            rest.contains(&format!("got {}", signal.name())),
+            "{}: {rest}",
+            signal.name()
+        );
+    }
+}
+
+#[test]
+fn sighup_does_not_stop_the_catcher() {
+    // SIGHUP forwards to services; it must not terminate the
+    // supervisor. Prove the catcher survives it, then stops on
+    // SIGRTMIN+3.
+    let mut child = Command::new(BIN)
+        .arg("--signal-child")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+    kill_number(child.id(), Signal::Hup.number());
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "SIGHUP stopped the supervisor"
+    );
+    kill_number(child.id(), Signal::Halt.number());
+    assert_eq!(child.wait().unwrap().code(), Some(42));
+}
+
+#[test]
+fn supervisor_graceful_stops_on_sigrtmin_plus_3() {
+    // End to end through the real CLI loop: a running service, then
+    // the container-runtime stop signal. The supervisor must stop the
+    // service and exit 0 promptly, not wait for SIGKILL.
+    let temp = TempDir::new();
+    let mut child = Command::new(BIN)
+        .env(
+            "OX_INIT_SERVICES",
+            format!("worker:{BIN} --sleep-child 30000"),
+        )
+        .env("OX_INIT_CGROUP_ROOT", &temp.0)
+        .env("OX_INIT_JOURNAL_FILE", temp.0.join("journal"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    kill_number(child.id(), Signal::Halt.number());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "supervisor ignored SIGRTMIN+3");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{status}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stop took {:?}",
+        started.elapsed()
+    );
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(stderr.contains("SIGRTMIN+3 received"), "{stderr}");
+}
+
 #[test]
 fn forward_signal_reaches_running_child_and_never_forwards_kill() {
     let temp = TempDir::new();
@@ -897,6 +1026,8 @@ fn forward_signal_reaches_running_child_and_never_forwards_kill() {
     supervisor.spawn_all();
     assert!(supervisor.forward_signal(Signal::Kill).is_empty());
     assert!(supervisor.forward_signal(Signal::Child).is_empty());
+    assert!(supervisor.forward_signal(Signal::Halt).is_empty());
+    assert!(supervisor.forward_signal(Signal::Pwr).is_empty());
     assert_eq!(
         supervisor.forward_signal(Signal::Usr1),
         [SupervisorEvent::SignalForwarded {
