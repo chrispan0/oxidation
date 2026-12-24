@@ -1,0 +1,187 @@
+name: Security scans
+
+# Reddit asked the right questions on the 1.1 post: where are the
+# security scans, and where are the Debian benchmarks? This workflow is
+# the scan half. It is report-first for image CVEs (upstream EL10
+# packages will sometimes carry known CVEs with no fix yet, and a red
+# X nobody can act on teaches people to ignore red Xs), and a hard
+# gate for RustSec advisories in our own dependency tree.
+#
+# Results land in the GitHub Security tab (CodeQL, Trivy, Grype SARIF)
+# and as workflow artifacts (SBOM + SARIF). Nothing here publishes,
+# signs, or pushes an image. OpenSSF Scorecard lives in its own
+# workflow (scorecard.yml) because publishing Scorecard results
+# restricts what else may run in that file.
+
+"on":
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - "crates/**"
+      - Containerfile
+      - "rootfs/**"
+      - "selinux/**"
+      - "installer/**"
+      - "site/**"
+      - "scripts/**"
+      - ".github/workflows/**"
+  pull_request:
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - "crates/**"
+      - Containerfile
+      - "rootfs/**"
+      - "selinux/**"
+      - "installer/**"
+      - "site/**"
+      - "scripts/**"
+      - ".github/workflows/**"
+  schedule:
+    # Weekly, so a new CVE against an unchanged tree still surfaces.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, actions, javascript-typescript, python]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@1ae25a2e63a270ed588caaa7e9f2d4e9e29179c2 # v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+      - name: Analyze
+        uses: github/codeql-action/analyze@1ae25a2e63a270ed588caaa7e9f2d4e9e29179c2 # v4
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  cargo-audit:
+    name: cargo audit (RustSec)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: cargo-audit
+      # Hard gate: a known-vulnerable crate in Cargo.lock fails here.
+      # Warnings (unmaintained/unsound notices) are printed, not gated,
+      # until the tree is clean enough to gate them honestly.
+      - name: cargo audit
+        run: cargo audit
+
+  image-scan:
+    name: Image scan (Trivy + Grype on SBOM)
+    # Building the full bootc image on every PR is too heavy; PRs get
+    # CodeQL + cargo-audit, main/schedule/dispatch get the image scan.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      security-events: write
+    env:
+      IMAGE: localhost/oxidation:scan
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install podman if missing
+        run: |
+          command -v podman >/dev/null || {
+            sudo apt-get update
+            sudo apt-get install -y podman
+          }
+          podman --version
+          df -h /
+      - name: Build bootc image
+        run: podman build --pull=newer -t "$IMAGE" -f Containerfile .
+      - name: Export OCI archive
+        run: podman save --format oci-archive -o image.tar "$IMAGE"
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+      - name: Generate SPDX SBOM
+        run: scripts/sbom.sh "$IMAGE" sbom.spdx.json
+      # Grype scans the SBOM (same inventory that gets attested at
+      # publish time), Trivy scans the image archive directly. Two
+      # scanners, two CVE databases; disagreement is information.
+      # Both report-only for now: see docs/security-scans.md for the
+      # triage rule and when this becomes a gate.
+      - name: Grype scan of SBOM
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          sbom: sbom.spdx.json
+          fail-build: false
+          severity-cutoff: medium
+          output-format: sarif
+          output-file: grype-results.sarif
+      - name: Upload Grype SARIF
+        if: always() && hashFiles('grype-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@1ae25a2e63a270ed588caaa7e9f2d4e9e29179c2 # v4
+        with:
+          sarif_file: grype-results.sarif
+          category: grype-sbom
+      - name: Trivy scan of image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: image.tar
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+      - name: Upload Trivy SARIF
+        if: always() && hashFiles('trivy-results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@1ae25a2e63a270ed588caaa7e9f2d4e9e29179c2 # v4
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-image
+      - name: Upload SBOM and SARIF artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-security-scan-${{ github.sha }}
+          path: |
+            sbom.spdx.json
+            grype-results.sarif
+            trivy-results.sarif
+          if-no-files-found: warn
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Security scan (report-first)"
+            echo ""
+            echo "- CodeQL, cargo-audit, Trivy and Grype results: Security tab"
+            echo "- SBOM + SARIF: workflow artifact \`oxidation-security-scan-$GITHUB_SHA\`"
+            echo "- Image CVEs do not fail this workflow yet; triage rule in docs/security-scans.md"
+          } >> "$GITHUB_STEP_SUMMARY"

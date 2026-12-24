@@ -1,0 +1,47 @@
+name: OpenSSF Scorecard
+
+# Separate file on purpose: publishing Scorecard results restricts
+# what else may run in the workflow. Results publish to the Scorecard
+# API (badge/viewer) and upload SARIF to the Security tab.
+# Viewer: https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation
+
+"on":
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  analysis:
+    name: Scorecard analysis
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run OpenSSF Scorecard
+        uses: ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0
+        with:
+          results_file: scorecard-results.sarif
+          results_format: sarif
+          publish_results: true
+      - name: Upload Scorecard SARIF
+        uses: github/codeql-action/upload-sarif@1ae25a2e63a270ed588caaa7e9f2d4e9e29179c2 # v4
+        with:
+          sarif_file: scorecard-results.sarif
+          category: openssf-scorecard
+      - name: Upload Scorecard artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: openssf-scorecard-${{ github.sha }}
+          path: scorecard-results.sarif
+          if-no-files-found: error
