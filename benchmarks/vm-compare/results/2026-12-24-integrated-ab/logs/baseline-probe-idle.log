@@ -1,0 +1,409 @@
+== identity ==
+KV os_pretty=Oxidation OS 1.1.0
+KV kernel=6.12.0-264.28.1.el10_3.x86_64
+KV arch=x86_64
+
+== boot ==
+KV systemd_analyze=Startup finished in 2.246s (kernel) + 5.916s (initrd) + 23.815s (userspace) = 31.979s 
+KV is_system_running=running
+-- systemd-analyze blame (full) --
+8.099s cockpit-issue.service
+7.706s sys-devices-platform-serial8250-serial8250:0-serial8250:0.2-tty-ttyS2.device
+7.706s dev-ttyS2.device
+7.687s dev-ttyS0.device
+7.686s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device
+7.614s dev-ttyS3.device
+7.614s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+7.607s dev-ttyS1.device
+7.607s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+7.533s kdump.service
+7.254s sys-module-configfs.device
+7.183s dev-disk-by\x2duuid-78b5e37a\x2df587\x2d43fd\x2d8cd3\x2d056f6912ee6f.device
+7.183s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-78b5e37a\x2df587\x2d43fd\x2d8cd3\x2d056f6912ee6f.device
+7.183s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart4.device
+7.183s dev-disk-by\x2dpartuuid-093c9574\x2d6280\x2d408f\x2d99c2\x2d4605234825a0.device
+7.183s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-093c9574\x2d6280\x2d408f\x2d99c2\x2d4605234825a0.device
+7.183s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda4.device
+7.183s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-4.device
+7.183s dev-vda4.device
+7.183s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dlabel-root.device
+7.183s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart4.device
+7.183s dev-disk-by\x2dlabel-root.device
+7.183s dev-disk-by\x2ddiskseq-1\x2dpart4.device
+7.134s dev-disk-by\x2duuid-f21a8645\x2dd18e\x2d4334\x2d9436\x2dc5461ddb4490.device
+7.134s dev-disk-by\x2dpartuuid-8eda311c\x2d7c3c\x2d4dad\x2dbc72\x2d39d1eb88e483.device
+7.134s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart3.device
+7.134s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dlabel-boot.device
+7.134s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-8eda311c\x2d7c3c\x2d4dad\x2dbc72\x2d39d1eb88e483.device
+7.134s dev-vda3.device
+7.134s dev-disk-by\x2ddiskseq-1\x2dpart3.device
+7.134s dev-disk-by\x2dlabel-boot.device
+7.134s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-3.device
+7.134s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-f21a8645\x2dd18e\x2d4334\x2d9436\x2dc5461ddb4490.device
+7.134s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart3.device
+7.134s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda3.device
+7.104s sys-devices-pci0000:00-0000:00:02.0-virtio0-net-enp0s2.device
+7.104s sys-subsystem-net-devices-enp0s2.device
+7.086s dev-vda.device
+7.086s dev-disk-by\x2ddiskseq-1.device
+7.086s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0.device
+7.086s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda.device
+7.086s dev-disk-by\x2dpath-pci\x2d0000:00:03.0.device
+7.068s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart1.device
+7.068s dev-disk-by\x2dpartuuid-cfc9c025\x2d97c6\x2d4cd3\x2dbf7e\x2d3029b3d2afb9.device
+7.068s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda1.device
+7.068s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-cfc9c025\x2d97c6\x2d4cd3\x2dbf7e\x2d3029b3d2afb9.device
+7.068s dev-vda1.device
+7.068s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart1.device
+7.068s dev-disk-by\x2ddiskseq-1\x2dpart1.device
+7.068s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-1.device
+7.041s dev-disk-by\x2dlabel-EFI\x2dSYSTEM.device
+7.041s dev-vda2.device
+7.041s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-2.device
+7.041s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dlabel-EFI\x2dSYSTEM.device
+7.041s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart2.device
+7.041s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-DE4F\x2d907C.device
+7.041s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda2.device
+7.041s dev-disk-by\x2dpartuuid-bbca9be6\x2d04e0\x2d41d4\x2d831d\x2d6fcbe13df3a2.device
+7.041s dev-disk-by\x2duuid-DE4F\x2d907C.device
+7.041s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-bbca9be6\x2d04e0\x2d41d4\x2d831d\x2d6fcbe13df3a2.device
+7.041s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart2.device
+7.041s dev-disk-by\x2ddiskseq-1\x2dpart2.device
+7.038s sys-devices-pci0000:00-0000:00:1f.2-ata1-host0-target0:0:0-0:0:0:0-block-sr0.device
+7.038s dev-sr0.device
+7.038s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d1.0.device
+7.038s dev-cdrom.device
+7.038s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d1.device
+7.038s dev-disk-by\x2did-ata\x2dQEMU_DVD\x2dROM_QM00001.device
+6.958s dev-disk-by\x2ddiskseq-3.device
+6.958s dev-disk-by\x2dlabel-cidata.device
+6.958s dev-disk-by\x2duuid-2026\x2d12\x2d24\x2d21\x2d19\x2d35\x2d00.device
+5.277s cloud-init-local.service
+3.294s cloud-config.service
+2.994s initrd-switch-root.service
+2.966s cloud-init.service
+2.762s cloud-final.service
+ 955ms dracut-pre-udev.service
+ 863ms dracut-initqueue.service
+ 821ms systemd-logind.service
+ 821ms bootloader-update.service
+ 732ms systemd-journald.service
+ 730ms systemd-udev-trigger.service
+ 648ms chronyd.service
+ 644ms NetworkManager-wait-online.service
+ 615ms systemd-tmpfiles-setup.service
+ 594ms polkit.service
+ 586ms user@1000.service
+ 544ms modprobe@fuse.service
+ 489ms systemd-vconsole-setup.service
+ 463ms modprobe@efi_pstore.service
+ 437ms NetworkManager.service
+ 414ms modprobe@loop.service
+ 402ms systemd-journal-flush.service
+ 389ms dracut-cmdline.service
+ 372ms systemd-tmpfiles-setup-dev-early.service
+ 339ms modprobe@drm.service
+ 307ms systemd-userdbd.service
+ 304ms systemd-udev-load-credentials.service
+ 296ms systemd-network-generator.service
+ 295ms cockpit.socket
+ 294ms systemd-random-seed.service
+ 267ms dev-hugepages.mount
+ 265ms plymouth-switch-root.service
+ 256ms dev-mqueue.mount
+ 253ms lvm2-monitor.service
+ 249ms dbus-broker.service
+ 243ms sys-kernel-debug.mount
+ 242ms gssproxy.service
+ 237ms systemd-udevd.service
+ 225ms sys-kernel-tracing.mount
+ 217ms systemd-sysctl.service
+ 214ms systemd-modules-load.service
+ 214ms tmp.mount
+ 209ms initrd-cleanup.service
+ 205ms systemd-hostnamed.service
+ 201ms kmod-static-nodes.service
+ 199ms modprobe@dm_mod.service
+ 173ms sshd.service
+ 171ms systemd-remount-fs.service
+ 158ms systemd-user-sessions.service
+ 157ms boot.mount
+ 140ms boot-efi.mount
+ 135ms dracut-pre-trigger.service
+ 130ms dracut-pre-pivot.service
+ 120ms systemd-update-utmp.service
+ 108ms systemd-tmpfiles-setup-dev.service
+ 106ms dracut-shutdown.service
+ 105ms plymouth-start.service
+  97ms bootc-sysusers-shadow-sync.service
+  91ms systemd-update-utmp-runlevel.service
+  83ms rpc-statd-notify.service
+  78ms systemd-fsck-root.service
+  77ms dracut-pre-mount.service
+  77ms plymouth-read-write.service
+  76ms user-runtime-dir@1000.service
+  73ms plymouth-quit-wait.service
+  71ms plymouth-quit.service
+  71ms var-lib-nfs-rpc_pipefs.mount
+  70ms modprobe@configfs.service
+  66ms systemd-sysusers.service
+  63ms initrd-parse-etc.service
+  49ms ostree-remount.service
+  43ms var.mount
+  36ms initrd-udevadm-cleanup-db.service
+  32ms sys-fs-fuse-connections.mount
+-- systemd-analyze critical-chain (full) --
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+multi-user.target @16.062s
+└─getty.target @16.062s
+  └─serial-getty@ttyS0.service @16.060s
+    └─plymouth-quit-wait.service @15.967s +73ms
+      └─systemd-user-sessions.service @15.789s +158ms
+        └─cloud-init.service @12.696s +2.966s
+          └─NetworkManager-wait-online.service @12.031s +644ms
+            └─NetworkManager.service @11.538s +437ms
+              └─network-pre.target @11.520s
+                └─cloud-init-local.service @6.240s +5.277s
+                  └─dbus.socket @6.194s
+                    └─sysinit.target @6.139s
+                      └─systemd-userdbd.service @10.216s +307ms
+                        └─systemd-userdbd.socket @2.764s
+                          └─system.slice
+                            └─-.slice
+-- failed units --
+KV units_failed=0
+KV services_running=17
+
+== memory ==
+KV mem_total_mib=3649
+KV mem_used_mib=508
+KV mem_available_mib=3140
+KV crashkernel=crashkernel=2G-64G:256M,64G-:512M
+MemTotal:        3736576 kB
+MemFree:         3171960 kB
+MemAvailable:    3216468 kB
+Buffers:            3972 kB
+Cached:           241580 kB
+SwapTotal:             0 kB
+SwapFree:              0 kB
+KV rss_sum_mib=270
+KV processes=147
+-- top processes by RSS (KiB, pid, comm) --
+46944     956 firewalld
+37328       1 systemd
+21808     789 systemd-journal
+18908    1071 NetworkManager
+13672    1332 systemd
+11524     831 systemd-udevd
+10292    2157 sshd-session
+10184     959 systemd-logind
+ 9296    1040 polkitd
+ 9228    1076 systemd-hostnam
+ 7820    2160 sshd-session
+ 7760    1080 gssproxy
+ 7336    1045 systemd-userwor
+ 7332    1046 systemd-userwor
+ 7284    1044 systemd-userwor
+ 6408    1187 sshd
+ 6276    1041 systemd-userdbd
+ 5556     952 chronyd
+ 4232     926 dbus-broker-lau
+ 3436     957 irqbalance
+ 3436    2193 ps
+ 3060     947 dbus-broker
+ 2956    2161 bash
+ 2940    1344 (sd-pam)
+ 2544    1211 agetty
+-- RSS by command name, summed (KiB, comm) --
+51000 systemd
+46944 firewalld
+21952 systemd-userwor
+21808 systemd-journal
+18908 NetworkManager
+18112 sshd-session
+11524 systemd-udevd
+10184 systemd-logind
+9296 polkitd
+9228 systemd-hostnam
+7760 gssproxy
+6408 sshd
+6276 systemd-userdbd
+5556 chronyd
+5044 agetty
+4232 dbus-broker-lau
+3436 irqbalance
+3404 ps
+3248 awk
+3060 dbus-broker
+2956 bash
+2940 (sd-pam)
+2352 oxidation-agent
+1612 sort
+1560 head
+
+== disk ==
+KV rootfs_used=8.5M/8.5M (100%)
+KV rootfs_used_bytes=8814592
+KV sysroot_used=2.8G/39G (8%)
+KV sysroot_used_bytes=2924036096
+KV var_used=2.8G/39G (8%)
+Filesystem      Size  Used Avail Use% Mounted on
+composefs       8.5M  8.5M     0 100% /
+/dev/vda4        39G  2.8G   36G   8% /var
+/dev/vda4        39G  2.8G   36G   8% /sysroot
+-- du: top level of / (MiB, one filesystem) --
+1752	/usr
+1752	/
+1	/opt
+-- du: /usr (MiB, one filesystem) --
+1752	/usr
+697	/usr/lib
+355	/usr/share
+320	/usr/bin
+268	/usr/lib64
+47	/usr/sbin
+42	/usr/libexec
+26	/usr/etc
+1	/usr/src
+1	/usr/local
+1	/usr/include
+1	/usr/games
+-- du: /usr/lib (MiB, one filesystem) --
+697	/usr/lib
+355	/usr/lib/firmware
+201	/usr/lib/modules
+60	/usr/lib/python3.12
+39	/usr/lib/sysimage
+10	/usr/lib/udev
+10	/usr/lib/.build-id
+9	/usr/lib/systemd
+5	/usr/lib/kbd
+5	/usr/lib/grub
+3	/usr/lib/dracut
+2	/usr/lib/firewalld
+2	/usr/lib/bootc
+1	/usr/lib/tmpfiles.d
+1	/usr/lib/sysusers.d
+-- du: /usr/share (MiB, one filesystem) --
+355	/usr/share
+107	/usr/share/locale
+44	/usr/share/rpm
+40	/usr/share/doc
+23	/usr/share/man
+19	/usr/share/microcode_ctl
+12	/usr/share/terminfo
+12	/usr/share/licenses
+11	/usr/share/hwdata
+11	/usr/share/fish
+10	/usr/share/misc
+10	/usr/share/cracklib
+10	/usr/share/cockpit
+8	/usr/share/zoneinfo
+7	/usr/share/mime
+-- du: /usr/bin (MiB, one filesystem) --
+320	/usr/bin
+-- du: /var (MiB, one filesystem) --
+65	/var
+40	/var/lib
+25	/var/log
+1	/var/tmp
+1	/var/home
+0	/var/yp
+0	/var/usrlocal
+0	/var/srv
+0	/var/spool
+0	/var/roothome
+0	/var/preserve
+0	/var/opt
+0	/var/nis
+0	/var/mnt
+0	/var/local
+-- du: /etc (MiB, one filesystem) --
+23	/etc
+14	/etc/udev
+5	/etc/selinux
+3	/etc/pki
+1	/etc/yum.repos.d
+1	/etc/xml
+1	/etc/udisks2
+1	/etc/tpm2-tss
+1	/etc/tmpfiles.d
+1	/etc/systemd
+1	/etc/sysconfig
+1	/etc/ssl
+1	/etc/ssh
+1	/etc/sos
+1	/etc/skel
+-- du: /boot (MiB, one filesystem) --
+121	/boot
+109	/boot/ostree
+12	/boot/grub2
+1	/boot/loader.1
+-- du: /sysroot/ostree (MiB, one filesystem) --
+1982	/sysroot/ostree
+1881	/sysroot/ostree/repo/objects
+1881	/sysroot/ostree/repo
+101	/sysroot/ostree/deploy/default
+101	/sysroot/ostree/deploy
+1	/sysroot/ostree/repo/refs
+1	/sysroot/ostree/bootc/storage
+1	/sysroot/ostree/bootc
+0	/sysroot/ostree/repo/tmp
+0	/sysroot/ostree/repo/state
+0	/sysroot/ostree/repo/extensions
+0	/sysroot/ostree/boot.1.1/default
+0	/sysroot/ostree/boot.1.1
+
+== packages ==
+KV packages=569
+KV package_bytes_total=1505309855
+-- largest packages by installed size (bytes, name) --
+105955521 nvidia-gpu-firmware
+74756388 linux-firmware
+74151567 kernel-core
+54053753 atheros-firmware
+53057307 podman
+43815781 python3-libs
+42854440 kernel-modules
+41084943 fish
+38735372 amd-gpu-firmware
+36679919 libicu
+35074400 mt7xxx-firmware
+29642017 kernel-modules-core
+27379044 skopeo
+20819694 helix
+19923249 sequoia-sq
+19876065 microcode_ctl
+19819070 bootc
+18728255 selinux-policy-targeted
+17683896 systemd
+15927559 atuin
+15305223 glib2
+14294854 uutils-coreutils
+13260949 rpm-ostree
+13065639 NetworkManager-libnm
+12967330 netavark
+12857734 toolbox
+12699432 systemd-udev
+12659197 fwupd
+12293946 samba-client-libs
+11696319 coreutils-common
+10550068 hwdata
+10416323 file-libs
+9990882 gnupg2
+9978097 brcmfmac-firmware
+9815811 cracklib-dicts
+9494051 intel-gpu-firmware
+8654555 grub2-tools
+8546555 bash
+8162062 glibc-gconv-extra
+8115388 realtek-firmware
+
+== security posture (as shipped, not tuned) ==
+KV selinux=Enforcing
+KV apparmor=n/a-or-off
+
+[exit 0]
+STDERR:

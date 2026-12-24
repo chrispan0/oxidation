@@ -1,0 +1,158 @@
+{
+  "distro": "baseline",
+  "label": "baseline (integrated origin/main a68e83e (speed-slim, boot-speed, rust-swaps, Wi-Fi, boot-strip incl cloud-init off on ISO installs, Alma base digest bump) vs Oxidation 1.1.0 Azure; bundle, not one change; candidate qcow2 rootless ISO-install route vs baseline BIB cloud qcow2)",
+  "image": "/home/chris/Downloads/oxidation-1.1.0-azure-x86_64.qcow2",
+  "vm": {
+    "vcpus": 2,
+    "ram_mib": 4096,
+    "disk": "40G",
+    "firmware": "OVMF UEFI",
+    "machine": "q35 KVM cpu=host",
+    "net": "virtio-net user hostfwd",
+    "disk_bus": "virtio-blk qcow2 overlay"
+  },
+  "key_source": "harness-generated, cloud-init seed",
+  "image_bytes": 1304887296,
+  "image_sha256": "1c4b44e11454e8582bf45619143d1802dfd977c9540e25c3121729716eebcbe4",
+  "image_qemu_info": {
+    "children": [
+      {
+        "name": "file",
+        "info": {
+          "children": [],
+          "virtual-size": 1304887296,
+          "filename": "/home/chris/Downloads/oxidation-1.1.0-azure-x86_64.qcow2",
+          "format": "file",
+          "actual-size": 1304887296,
+          "format-specific": {
+            "type": "file",
+            "data": {}
+          },
+          "dirty-flag": false
+        }
+      }
+    ],
+    "virtual-size": 10737418240,
+    "filename": "/home/chris/Downloads/oxidation-1.1.0-azure-x86_64.qcow2",
+    "cluster-size": 65536,
+    "format": "qcow2",
+    "actual-size": 1304887296,
+    "format-specific": {
+      "type": "qcow2",
+      "data": {
+        "compat": "1.1",
+        "compression-type": "zlib",
+        "lazy-refcounts": false,
+        "refcount-bits": 16,
+        "corrupt": false,
+        "extended-l2": false
+      }
+    },
+    "dirty-flag": false
+  },
+  "first_boot": {
+    "tag": "first",
+    "host_loadavg_before": [
+      "3.52",
+      "5.23",
+      "7.59"
+    ],
+    "sshd_banner_s": 51.522,
+    "ssh_true_s": 52.901,
+    "cloud_init_done_s_from_qemu_start": 59.925,
+    "cloud_init_status": "...........status: done",
+    "boot_finished_s": 92.231,
+    "system_state_at_finish": "running"
+  },
+  "probe_idle": {
+    "os_pretty": "Oxidation OS 1.1.0",
+    "kernel": "6.12.0-264.28.1.el10_3.x86_64",
+    "arch": "x86_64",
+    "systemd_analyze": "Startup finished in 2.246s (kernel) + 5.916s (initrd) + 23.815s (userspace) = 31.979s",
+    "is_system_running": "running",
+    "units_failed": "0",
+    "services_running": "17",
+    "mem_total_mib": "3649",
+    "mem_used_mib": "508",
+    "mem_available_mib": "3140",
+    "crashkernel": "crashkernel=2G-64G:256M,64G-:512M",
+    "rss_sum_mib": "270",
+    "processes": "147",
+    "rootfs_used": "8.5M/8.5M (100%)",
+    "rootfs_used_bytes": "8814592",
+    "sysroot_used": "2.8G/39G (8%)",
+    "sysroot_used_bytes": "2924036096",
+    "var_used": "2.8G/39G (8%)",
+    "packages": "569",
+    "package_bytes_total": "1505309855",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "boots": [
+    {
+      "tag": "boot1",
+      "host_loadavg_before": [
+        "4.33",
+        "5.10",
+        "7.20"
+      ],
+      "sshd_banner_s": 38.502,
+      "ssh_true_s": 39.802,
+      "boot_finished_s": 47.059,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 5.017s (kernel) + 7.384s (initrd) + 25.620s (userspace) = 38.022s "
+    },
+    {
+      "tag": "boot2",
+      "host_loadavg_before": [
+        "5.40",
+        "5.49",
+        "7.05"
+      ],
+      "sshd_banner_s": 31.462,
+      "ssh_true_s": 32.509,
+      "boot_finished_s": 39.682,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 3.235s (kernel) + 6.308s (initrd) + 20.885s (userspace) = 30.429s "
+    },
+    {
+      "tag": "boot3",
+      "host_loadavg_before": [
+        "4.63",
+        "5.27",
+        "6.89"
+      ],
+      "sshd_banner_s": 37.355,
+      "ssh_true_s": 38.88,
+      "boot_finished_s": 46.394,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 4.099s (kernel) + 7.024s (initrd) + 25.681s (userspace) = 36.805s "
+    },
+    {
+      "tag": "boot4",
+      "host_loadavg_before": [
+        "6.31",
+        "6.08",
+        "6.86"
+      ],
+      "sshd_banner_s": 37.419,
+      "ssh_true_s": 38.713,
+      "boot_finished_s": 46.226,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 4.359s (kernel) + 6.651s (initrd) + 26.152s (userspace) = 37.163s "
+    },
+    {
+      "tag": "boot5",
+      "host_loadavg_before": [
+        "6.96",
+        "6.29",
+        "6.88"
+      ],
+      "sshd_banner_s": 31.779,
+      "ssh_true_s": 33.072,
+      "boot_finished_s": 40.422,
+      "system_state_at_finish": "running",
+      "systemd_analyze": "Startup finished in 2.246s (kernel) + 5.916s (initrd) + 23.815s (userspace) = 31.979s "
+    }
+  ]
+}
