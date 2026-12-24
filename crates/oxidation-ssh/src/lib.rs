@@ -1,23 +1,36 @@
-//! Oxidation OS russh beta SSH daemon support library.
+//! Oxidation SSH daemon support library.
 //!
-//! OpenSSH on port 22 remains the shipped, supported login path. This
-//! crate builds `oxidation-ssh-beta`, an opt-in side-by-side daemon on
-//! port 2222 (systemd socket activation, disabled by preset) used to
-//! soak russh under hard caps before any default decision. It is
-//! single-admin, Ed25519 key/certificate-only, and refuses password,
-//! keyboard-interactive, agent, X11 and all forwarding. See
-//! docs/ssh-russh-beta.md for the exact limits and rollback.
+//! Two profiles share this code. The appliance *beta* profile is the
+//! opt-in russh daemon on port 2222 beside OpenSSH on 22
+//! (docs/ssh-russh-beta.md). The *Pure* profile is the product:
+//! Oxidation Pure is a fully Rust userspace with no OpenSSH, so this
+//! daemon is the default (and only) SSH server on port 22, with
+//! per-source penalties, a hash-chained audit log and native SFTP.
+//! Both are single-admin, Ed25519 key/certificate-only, and refuse
+//! password, keyboard-interactive, agent, X11 and all forwarding.
+//! See docs/pure-network-ssh.md for Pure gates and gaps.
 
 use std::{error::Error, fmt};
 
+pub mod audit;
 pub mod authorized;
 pub mod beta_config;
 pub mod caps;
+pub mod penalty;
+pub mod sftp;
 mod sshd_config;
 pub use sshd_config::{audit_sshd_config, render_sshd_config, AuditFinding};
 
 pub const BANNER: &str =
     "Oxidation OS russh beta on port 2222. OpenSSH on port 22 is the supported login path.";
+
+/// Pure profile banner: this daemon *is* the SSH server.
+pub const PURE_BANNER: &str = "Oxidation Pure SSH. Key authentication only.";
+
+/// Pure profile default port. Port 22 is only bindable in the Pure
+/// profile; the beta profile keeps refusing it so the appliance
+/// rollback path can never be shadowed by accident.
+pub const PURE_PORT: u16 = 22;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthPolicy {

@@ -1,20 +1,28 @@
-//! `oxidation-ssh-beta`: opt-in russh SSH daemon on port 2222.
+//! Oxidation SSH daemon (russh), two profiles:
 //!
-//! OpenSSH on port 22 is the supported login path and the rollback.
-//! This daemon is single-admin, Ed25519 key/certificate-only, and
-//! refuses password, keyboard-interactive, agent, X11 and every kind
-//! of forwarding. Production runs under systemd socket activation
-//! (`Accept=yes`: one sandboxed process per connection, per-IP caps at
-//! the socket layer); `--listen` exists for tests and benchmarks and
-//! enforces the same caps in-process.
+//! * `beta`: opt-in side-by-side daemon on port 2222 for appliance
+//!   Oxidation; OpenSSH on port 22 is the supported login path and
+//!   the rollback (docs/ssh-russh-beta.md).
+//! * `pure`: the default and only SSH server of Oxidation Pure on
+//!   port 22. Pure is a fully Rust userspace — there is no OpenSSH —
+//!   so this profile carries the production gates: per-source
+//!   penalties, hash-chained audit log, native SFTP
+//!   (docs/pure-network-ssh.md).
 //!
-//! Session model, honestly: the daemon runs *as* the admin user
-//! (systemd `User=` drop-in written by the opt-in script) and spawns
-//! the shell directly. It refuses to run as root or as any other uid,
-//! so there is no setuid path to get wrong — but there is also no PAM
-//! session, no auditd login record, no pam_systemd user session, and
-//! a pre-auth parser compromise is an admin-account compromise. Those
-//! are the gates in docs/ssh-russh-beta.md, not hidden limitations.
+//! Both profiles are single-admin, Ed25519 key/certificate-only, and
+//! refuse password, keyboard-interactive, agent, X11 and every kind
+//! of forwarding. `--listen` enforces connection caps and penalties
+//! in-process; socket activation (`--systemd-accept`, appliance) or
+//! Pure init's per-connection spawn is the production shape.
+//!
+//! Session model, honestly: the daemon runs *as* the admin user and
+//! spawns the shell directly. It refuses to run as root or as any
+//! other uid, so there is no setuid path to get wrong — but there is
+//! also no PAM session and no pam_systemd user session, and a
+//! pre-auth parser compromise is an admin-account compromise. The
+//! audit chain replaces the auditd login record; privilege
+//! separation (monitor/worker split) is designed in
+//! docs/pure-network-ssh.md and is the top remaining gate.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -25,14 +33,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use oxidation_ssh::audit::{verify_chain, AuditChain, AuditEvent};
 use oxidation_ssh::authorized::{
     parse_authorized_keys, parse_trusted_ca_keys, AuthorizedKeys, Cidr, Restrictions,
 };
-use oxidation_ssh::beta_config::{BetaConfig, BETA_PORT, DEFAULT_CONFIG_PATH};
+use oxidation_ssh::beta_config::{BetaConfig, Profile, BETA_PORT, DEFAULT_CONFIG_PATH};
 use oxidation_ssh::caps::{
     ConnectionCaps, InputBudget, CHANNEL_WINDOW_BYTES, MAX_CHANNELS_PER_CONNECTION,
     MAX_PACKET_BYTES,
 };
+use oxidation_ssh::penalty::{Penalties, PenaltyConfig, PenaltyOutcome};
+use oxidation_ssh::sftp::SftpServer;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use russh::keys::ssh_key::Fingerprint;
 use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
@@ -45,10 +56,13 @@ use tokio::sync::mpsc;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_KEY_FILE_BYTES: u64 = 256 * 1024;
-const SFTP_SERVER_PATHS: &[&str] = &[
-    "/usr/libexec/openssh/sftp-server",
-    "/usr/lib/openssh/sftp-server",
-];
+/// Port reported in SSH_CLIENT/SSH_CONNECTION, by profile.
+fn profile_port(config: &BetaConfig) -> u16 {
+    match config.profile {
+        Profile::Pure => oxidation_ssh::PURE_PORT,
+        Profile::Beta => BETA_PORT,
+    }
+}
 const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn log(event: &str, detail: &str) {
@@ -159,6 +173,47 @@ struct State {
     host_key: PrivateKey,
     host_fingerprint: String,
     authorized_keys_path: PathBuf,
+    penalties: Arc<Penalties>,
+    audit: Arc<AuditChain>,
+    audit_file: Option<Mutex<std::fs::File>>,
+}
+
+impl State {
+    /// Append one hash-chained audit record (file if configured,
+    /// always mirrored to stderr/journal via `log`). Audit write
+    /// failure is loud but does not kill live sessions; a daemon
+    /// that cannot open its audit log at startup refuses to start
+    /// (see load_state), so this only fires on disk-full class
+    /// errors mid-run.
+    fn audit(&self, event: &str, peer: &str, user: &str, method: &str, detail: &str) {
+        let mut record = AuditEvent::new(now_unix(), leak_event_name(event));
+        record.peer = peer.to_string();
+        record.user = user.to_string();
+        record.method = method.to_string();
+        record.detail = detail.to_string();
+        let line = self.audit.record(&record);
+        if let Some(file) = &self.audit_file {
+            if let Ok(mut file) = file.lock() {
+                if writeln!(file, "{line}").and_then(|_| file.flush()).is_err() {
+                    log("audit_write_failed", &format!("event={event}"));
+                }
+            }
+        }
+        log(
+            event,
+            &format!("peer={peer} user={user:?} method={method} {detail}"),
+        );
+    }
+}
+
+/// Audit event names are a fixed table (audit::KNOWN_EVENTS);
+/// map the caller's literal to the table entry.
+fn leak_event_name(event: &str) -> &'static str {
+    oxidation_ssh::audit::KNOWN_EVENTS
+        .iter()
+        .copied()
+        .find(|known| *known == event)
+        .unwrap_or("session_reject")
 }
 
 fn load_state(config_path: &Path) -> Result<State, String> {
@@ -210,12 +265,53 @@ fn load_state(config_path: &Path) -> Result<State, String> {
         .authorized_keys
         .clone()
         .unwrap_or_else(|| account.home.join(".ssh/authorized_keys"));
+    let penalties = Arc::new(Penalties::new(PenaltyConfig {
+        threshold: config.penalty_threshold,
+        subnet_threshold: config.penalty_subnet_threshold,
+        base_ban_secs: config.penalty_base_ban_secs,
+        max_ban_secs: config.penalty_max_ban_secs,
+        ..PenaltyConfig::default()
+    }));
+    // Audit chain: resume from a verified existing log, refuse to
+    // start on a broken one (fail closed — a tampered audit log is
+    // exactly when the daemon must not quietly fork the chain).
+    let (audit, audit_file) = match &config.audit_log {
+        Some(path) => {
+            let mut chain = AuditChain::new();
+            if let Ok(existing) = std::fs::read_to_string(path) {
+                let lines: Vec<&str> = existing.lines().collect();
+                if !lines.is_empty() {
+                    let count = verify_chain(lines.iter().copied()).map_err(|line| {
+                        format!("audit log {path:?} chain broken at line {line}; refusing to start")
+                    })?;
+                    let tail = lines[lines.len() - 1];
+                    let hash = tail
+                        .split("\"hash\":\"")
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').next())
+                        .ok_or("audit log tail has no hash")?;
+                    chain = AuditChain::resume(count, hash)
+                        .ok_or("audit log tail hash is malformed")?;
+                }
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|error| format!("cannot open audit log {path:?}: {error}"))?;
+            (Arc::new(chain), Some(Mutex::new(file)))
+        }
+        None => (Arc::new(AuditChain::new()), None),
+    };
     Ok(State {
         config,
         account,
         host_key,
         host_fingerprint,
         authorized_keys_path,
+        penalties,
+        audit,
+        audit_file,
     })
 }
 
@@ -276,7 +372,10 @@ fn fingerprint_of_blob(key_b64: &str) -> Result<Fingerprint, String> {
 fn russh_config(state: &State) -> Config {
     let mut config = Config::default();
     config.server_id =
-        russh::SshId::Standard(std::borrow::Cow::Borrowed("SSH-2.0-Oxidation_russh_beta"));
+        russh::SshId::Standard(std::borrow::Cow::Borrowed(match state.config.profile {
+            Profile::Pure => "SSH-2.0-Oxidation_Pure",
+            Profile::Beta => "SSH-2.0-Oxidation_russh_beta",
+        }));
     // Publickey is the only method ever offered. Password and
     // keyboard-interactive are not in the method set at all.
     config.methods = MethodSet::from(&[MethodKind::PublicKey][..]);
@@ -354,6 +453,8 @@ struct Handler {
     peer: Option<SocketAddr>,
     auth: Option<AuthInfo>,
     authed: Arc<AtomicBool>,
+    auth_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    signed_failures_shared: Arc<std::sync::atomic::AtomicUsize>,
     channel: Option<ChannelState>,
     pty: Option<PtyRequest>,
     env: HashMap<String, String>,
@@ -391,7 +492,30 @@ impl Handler {
         reason: &str,
     ) -> Result<Auth, russh::Error> {
         self.signed_failures += 1;
+        self.auth_attempts.fetch_add(1, Ordering::SeqCst);
+        self.signed_failures_shared.fetch_add(1, Ordering::SeqCst);
         let auth = self.reject(user, method, reason);
+        self.state.audit(
+            "auth_reject",
+            &self.peer_text(),
+            user,
+            method,
+            &format!("reason={reason}"),
+        );
+        if let Some(ip) = self.peer_ip() {
+            match self.state.penalties.record_failure(ip, now_unix()) {
+                PenaltyOutcome::IpBanned { secs } | PenaltyOutcome::SubnetBanned { secs } => {
+                    self.state.audit(
+                        "penalty_ban",
+                        &self.peer_text(),
+                        user,
+                        method,
+                        &format!("ban_secs={secs}"),
+                    );
+                }
+                _ => {}
+            }
+        }
         if self.signed_failures >= self.state.config.max_auth_attempts {
             log(
                 "auth_disconnect",
@@ -409,6 +533,7 @@ impl Handler {
     /// Unsigned key probe failure: generous cap, does not burn the
     /// signed-attempt budget (agent key enumeration stays usable).
     fn reject_probe(&mut self, user: &str, reason: &str) -> Result<Auth, russh::Error> {
+        self.auth_attempts.fetch_add(1, Ordering::SeqCst);
         self.probe_failures += 1;
         let auth = self.reject(user, "publickey-offered", reason);
         if self.probe_failures > 32 {
@@ -426,14 +551,16 @@ impl Handler {
     }
 
     fn accept(&mut self, info: AuthInfo) -> Auth {
-        log(
+        self.auth_attempts.fetch_add(1, Ordering::SeqCst);
+        if let Some(ip) = self.peer_ip() {
+            self.state.penalties.record_success(ip, now_unix());
+        }
+        self.state.audit(
             "auth_accept",
-            &format!(
-                "peer={} method={} identity={}",
-                self.peer_text(),
-                info.method,
-                info.identity
-            ),
+            &self.peer_text(),
+            &self.state.account.name.clone(),
+            info.method,
+            &format!("identity={}", info.identity),
         );
         self.auth = Some(info);
         Auth::Accept
@@ -541,7 +668,6 @@ impl Handler {
 enum ProcessKind {
     Shell,
     Exec(String),
-    Sftp(PathBuf),
 }
 
 impl Handler {
@@ -570,13 +696,14 @@ impl Handler {
             env.push(("TERM".into(), pty.term.clone()));
         }
         if let Some(peer) = self.peer {
+            let port = profile_port(&self.state.config);
             env.push((
                 "SSH_CLIENT".into(),
-                format!("{} {} {}", peer.ip(), peer.port(), BETA_PORT),
+                format!("{} {} {}", peer.ip(), peer.port(), port),
             ));
             env.push((
                 "SSH_CONNECTION".into(),
-                format!("{} {} 0.0.0.0 {}", peer.ip(), peer.port(), BETA_PORT),
+                format!("{} {} 0.0.0.0 {}", peer.ip(), peer.port(), port),
             ));
         }
         if let Some(command) = original_command {
@@ -628,7 +755,6 @@ impl Handler {
                             None,
                         )
                     }
-                    ProcessKind::Sftp(path) => (path, Vec::new(), None),
                 }
             };
         let env = self.session_env(original_command.as_deref());
@@ -944,7 +1070,13 @@ impl russh::server::Handler for Handler {
     }
 
     async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
-        Ok(Some(format!("{}\n", oxidation_ssh::BANNER)))
+        Ok(Some(format!(
+            "{}\n",
+            match self.state.config.profile {
+                Profile::Pure => oxidation_ssh::PURE_BANNER,
+                Profile::Beta => oxidation_ssh::BANNER,
+            }
+        )))
     }
 
     async fn channel_open_session(
@@ -1231,30 +1363,48 @@ impl russh::server::Handler for Handler {
         name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // SFTP is served by OpenSSH's sftp-server binary at a fixed
-        // absolute path (no shell, no client-chosen program). That
-        // dependency is documented; a native SFTP implementation is a
-        // gate item, and forced-command keys get no subsystem at all.
+        // Native SFTP (oxidation_ssh::sftp), confined to the admin
+        // home. Pure has no OpenSSH sftp-server binary; the beta
+        // profile uses the same native server so the soak covers it.
+        // Forced-command keys get no subsystem at all.
         let forced = self
             .auth
             .as_ref()
             .is_some_and(|auth| auth.restrictions.forced_command.is_some());
-        if name != "sftp" || forced {
+        if name != "sftp" || forced || !self.state.config.sftp_enabled {
+            self.state.audit(
+                "subsystem_reject",
+                &self.peer_text(),
+                &self.state.account.name.clone(),
+                "sftp",
+                &format!(
+                    "name={name} forced={forced} enabled={}",
+                    self.state.config.sftp_enabled
+                ),
+            );
             let _ = session.channel_failure(channel);
             return Ok(());
         }
-        let Some(path) = SFTP_SERVER_PATHS
-            .iter()
-            .map(PathBuf::from)
-            .find(|path| path.exists())
-        else {
-            log("subsystem_reject", "reason=sftp-server-binary-missing");
-            let _ = session.channel_failure(channel);
-            return Ok(());
-        };
         // SFTP must never inherit a PTY.
         self.pty = None;
-        self.start(channel, ProcessKind::Sftp(path), session, "sftp")
+        let handle = session.handle();
+        match self.spawn_sftp(channel, handle) {
+            Ok(()) => {
+                self.state.audit(
+                    "subsystem_sftp",
+                    &self.peer_text(),
+                    &self.state.account.name.clone(),
+                    "sftp",
+                    "root=home",
+                );
+                let _ = session.channel_success(channel);
+            }
+            Err(error) => {
+                log("subsystem_reject", &format!("reason={error}"));
+                let _ = session.channel_failure(channel);
+            }
+        }
+        Ok(())
     }
 
     async fn data(
@@ -1343,6 +1493,77 @@ impl russh::server::Handler for Handler {
 }
 
 impl Handler {
+    /// Native SFTP session: channel bytes feed the SftpServer core,
+    /// responses go back on the channel. Same bounded input budget
+    /// as process sessions.
+    fn spawn_sftp(&mut self, channel_id: ChannelId, handle: Handle) -> Result<(), String> {
+        if self.auth.is_none() {
+            return Err("not authenticated".into());
+        }
+        if self
+            .channel
+            .as_ref()
+            .is_some_and(|channel| channel.process_started)
+        {
+            return Err("process already started on this connection".into());
+        }
+        let mut server = SftpServer::new(&self.state.account.home)
+            .map_err(|error| format!("sftp root: {error}"))?;
+        let budget = InputBudget::default();
+        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
+        let input_budget = budget.clone();
+        let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    chunk = input_rx.recv() => {
+                        let Some(chunk) = chunk else { break };
+                        let length = chunk.len();
+                        let response = server.feed(&chunk);
+                        input_budget.release(length);
+                        if !response.is_empty()
+                            && handle.data(channel_id, response).await.is_err()
+                        {
+                            break;
+                        }
+                        if server.broken {
+                            break;
+                        }
+                    }
+                    _ = &mut kill_rx => break,
+                }
+            }
+            let _ = handle.eof(channel_id).await;
+            let _ = handle.close(channel_id).await;
+        });
+        struct OneshotKiller(Option<tokio::sync::oneshot::Sender<()>>);
+        impl std::fmt::Debug for OneshotKiller {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("OneshotKiller")
+            }
+        }
+        impl portable_pty::ChildKiller for OneshotKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(OneshotKiller(None))
+            }
+        }
+        self.channel = Some(ChannelState {
+            id: channel_id,
+            input_tx,
+            budget,
+            kill: Box::new(OneshotKiller(Some(kill_tx))),
+            master_pty: None,
+            process_started: true,
+        });
+        Ok(())
+    }
+
     fn start(
         &mut self,
         channel: ChannelId,
@@ -1438,12 +1659,29 @@ async fn run_connection<S>(state: Arc<State>, stream: S, peer: Option<SocketAddr
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    // Penalty gate before any banner/key-exchange work is spent.
+    if let Some(peer_addr) = peer {
+        if let Err(retry_after) = state.penalties.check(peer_addr.ip(), now_unix()) {
+            state.audit(
+                "penalty_refused",
+                &peer_addr.to_string(),
+                "",
+                "",
+                &format!("retry_after_secs={retry_after}"),
+            );
+            return;
+        }
+    }
     let authed = Arc::new(AtomicBool::new(false));
+    let auth_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let signed_failures_shared = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handler = Handler {
         state: Arc::clone(&state),
         peer,
         auth: None,
         authed: Arc::clone(&authed),
+        auth_attempts: Arc::clone(&auth_attempts),
+        signed_failures_shared: Arc::clone(&signed_failures_shared),
         channel: None,
         pty: None,
         env: HashMap::new(),
@@ -1481,12 +1719,44 @@ where
             "max-session".to_string()
         }
     };
+    let was_authed = authed.load(Ordering::SeqCst);
+    // Session-level penalty accounting for unauthenticated endings:
+    // * no auth interaction at all (scanner / protocol garbage):
+    //   pre-auth drop, counted double (OpenSSH crash analogue);
+    // * probe-only failures (client offered keys, none accepted,
+    //   never signed): one authfail for the session, so repeated
+    //   bad-key connections still throttle without punishing a
+    //   single agent enumeration inside one connection.
+    // Signed failures were already recorded per attempt.
+    if !was_authed {
+        if let Some(peer_addr) = peer {
+            let outcome = if auth_attempts.load(Ordering::SeqCst) == 0 {
+                Some(
+                    state
+                        .penalties
+                        .record_pre_auth_drop(peer_addr.ip(), now_unix()),
+                )
+            } else if signed_failures_shared.load(Ordering::SeqCst) == 0 {
+                Some(state.penalties.record_failure(peer_addr.ip(), now_unix()))
+            } else {
+                None
+            };
+            if let Some(PenaltyOutcome::IpBanned { secs } | PenaltyOutcome::SubnetBanned { secs }) =
+                outcome
+            {
+                state.audit(
+                    "penalty_ban",
+                    &peer_addr.to_string(),
+                    "",
+                    "session-failure",
+                    &format!("ban_secs={secs}"),
+                );
+            }
+        }
+    }
     log(
         "session_end",
-        &format!(
-            "peer={peer:?} authed={} outcome={outcome}",
-            authed.load(Ordering::SeqCst)
-        ),
+        &format!("peer={peer:?} authed={was_authed} outcome={outcome}"),
     );
 }
 
@@ -1528,9 +1798,41 @@ fn print_check(state: &State) -> Result<(), String> {
     println!("allow_pty={}", state.config.allow_pty);
     println!("max_auth_attempts={}", state.config.max_auth_attempts);
     println!("auth_timeout_secs={}", state.config.auth_timeout_secs);
-    println!("port={BETA_PORT} (systemd socket; OpenSSH keeps port 22)");
+    match state.config.profile {
+        Profile::Pure => {
+            println!("profile=pure");
+            println!(
+                "port={} (default SSH server; no OpenSSH in Pure)",
+                oxidation_ssh::PURE_PORT
+            );
+        }
+        Profile::Beta => {
+            println!("profile=beta");
+            println!("port={BETA_PORT} (systemd socket; OpenSSH keeps port 22)");
+        }
+    }
     println!("password_auth=no keyboard_interactive=no forwarding=no agent=no x11=no");
-    println!("pam_session=no auditd_login_record=no (beta limits, see docs/ssh-russh-beta.md)");
+    println!(
+        "sftp=native enabled={} root=home",
+        state.config.sftp_enabled
+    );
+    println!(
+        "penalties=threshold:{} subnet:{} base_ban:{}s max_ban:{}s",
+        state.config.penalty_threshold,
+        state.config.penalty_subnet_threshold,
+        state.config.penalty_base_ban_secs,
+        state.config.penalty_max_ban_secs
+    );
+    println!(
+        "audit_log={}",
+        state
+            .config
+            .audit_log
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "stderr-only".into())
+    );
+    println!("pam_session=no (gap, see docs/pure-network-ssh.md)");
     match authorized {
         Ok(_) if usable_keys > 0 || !ca.is_empty() => Ok(()),
         Ok(_) => Err("no authorized Ed25519 keys and no trusted CA: nobody could log in".into()),
@@ -1540,17 +1842,19 @@ fn print_check(state: &State) -> Result<(), String> {
 }
 
 const USAGE: &str = "\
-oxidation-ssh-beta — opt-in russh SSH daemon (port 2222; OpenSSH keeps 22)
+oxidation-ssh — russh SSH daemon (beta profile: opt-in 2222 beside
+OpenSSH; pure profile: default SSH server on port 22, no OpenSSH)
 
 USAGE:
   oxidation-ssh-beta check [--config PATH]
   oxidation-ssh-beta serve --systemd-accept [--config PATH]
   oxidation-ssh-beta serve --listen ADDR [--config PATH]
+  oxidation-ssh-beta verify-audit PATH
   oxidation-ssh-beta --version
 
-Production is `serve --systemd-accept` from oxidation-ssh-beta@.service
-(socket activation, disabled by default; see docs/ssh-russh-beta.md).
-`--listen` is for tests/benchmarks and refuses port 22.
+Profile comes from the config file (profile=beta|pure). `--listen`
+refuses port 22 unless the profile is pure. See
+docs/ssh-russh-beta.md and docs/pure-network-ssh.md.
 ";
 
 fn main() -> std::process::ExitCode {
@@ -1594,7 +1898,29 @@ fn main() -> std::process::ExitCode {
                 listen = Some(value);
             }
             "--systemd-accept" => systemd_accept = true,
-            "check" | "serve" if mode.is_none() => mode = Some(args[index].clone()),
+            "check" | "serve" | "verify-audit" if mode.is_none() => {
+                mode = Some(args[index].clone())
+            }
+            path if mode.as_deref() == Some("verify-audit") => {
+                // verify-audit PATH: check the hash chain, no daemon state.
+                let text = match std::fs::read_to_string(path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        eprintln!("verify-audit: cannot read {path}: {error}");
+                        return std::process::ExitCode::FAILURE;
+                    }
+                };
+                return match verify_chain(text.lines()) {
+                    Ok(count) => {
+                        println!("audit chain OK: {count} records");
+                        std::process::ExitCode::SUCCESS
+                    }
+                    Err(line) => {
+                        eprintln!("audit chain BROKEN at line {line}");
+                        std::process::ExitCode::FAILURE
+                    }
+                };
+            }
             other => {
                 eprintln!("unknown argument {other:?}\n{USAGE}");
                 return std::process::ExitCode::from(2);
@@ -1627,8 +1953,11 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::from(2);
     }
     if let Some(address) = listen {
-        if address.port() == 22 {
-            eprintln!("oxidation-ssh-beta: port 22 belongs to OpenSSH; refusing to bind it");
+        if address.port() == 22 && state.config.profile != Profile::Pure {
+            eprintln!(
+                "oxidation-ssh-beta: port 22 belongs to OpenSSH in the beta profile; \
+                 refusing to bind it (profile=pure makes this daemon the SSH server)"
+            );
             return std::process::ExitCode::FAILURE;
         }
     }
