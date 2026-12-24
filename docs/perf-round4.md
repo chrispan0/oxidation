@@ -60,16 +60,23 @@ this. Both orderings must go together.
    will not pick it up; tests/security-config.sh pins
    ExecStart/Wants/conditions and forbids the removed orderings,
    and the file header says to re-diff on version bumps.
-2. **CA bundle regenerated at install, not first boot.** Anaconda
+2. **CA bundle restored by copy, not regenerated.** Anaconda
    ostreecontainer installs ship a 0-byte tls-ca-bundle.pem; the
    perf-slim self-heal regenerated it in sysinit on first boot,
-   measured 2.09-2.40 s wall / 2.31 s CPU blocking
-   cloud-init-local -> network-pre -> NetworkManager -> SSH on
-   every fresh ISO install. Installer %post (kickstart template
-   and both rootless-proof variants) now regenerates it in the
-   installer when empty. oxidation-ca-trust remains as boot-time
-   self-heal for other routes, but now orders only before
-   cloud-init-local, not sysinit/sshd.
+   measured 2.09-2.40 s wall / 2.31 s CPU on a quiet host and
+   8.37 s wall under load, blocking cloud-init-local ->
+   network-pre -> NetworkManager -> SSH on every fresh ISO
+   install. Installer %post regeneration (kickstart template and
+   both rootless-proof variants, kept) was measured NOT effective
+   on the rootless ISO route: the integrated disk still booted
+   with a 0-byte bundle and paid the full extract. The fix that
+   counts: the image ships a pre-generated copy of the extracted
+   tree in /usr/share/oxidation/ca-trust-extracted (2.7 MB,
+   copied from /etc at build time) and oxidation-ca-trust
+   restores it by file copy -- measured 0.184 s in-container
+   including restorecon -- with update-ca-trust extract as
+   fallback. It now orders only before cloud-init-local, not
+   sysinit/sshd.
 3. **nfs-client.target + gssproxy off by default** (preset +
    Containerfile disable list). The base preset enabled
    nfs-client.target, pulling rpc_pipefs + gssproxy resident with

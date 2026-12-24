@@ -160,6 +160,9 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
          elif [ "$OX_FIRMWARE_VARIANT" != "full" ]; then \
            echo "OX_FIRMWARE_VARIANT must be full or cloud" >&2; exit 1; \
          fi; } \
+    && mkdir -p /usr/share/oxidation/ca-trust-extracted \
+    && cp -a /etc/pki/ca-trust/extracted/. /usr/share/oxidation/ca-trust-extracted/ \
+    && test -s /usr/share/oxidation/ca-trust-extracted/pem/tls-ca-bundle.pem \
     && dnf remove -y selinux-policy-devel \
     && dnf remove -y selinux-policy-devel chrony python-unversioned-command \
     && cp -a /usr/bin/sudo /usr/bin/sudo-c \
