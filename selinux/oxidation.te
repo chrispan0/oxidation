@@ -87,6 +87,15 @@ corenet_tcp_bind_generic_node(oxidation_agent_t)
 # answer; bootc status is a plain file read. Neither probe may
 # administer anything: no dbus service control, no bootc writes.
 corecmd_exec_bin(oxidation_agent_t)
+# systemctl/bootc carry their own exec types, not bin_t: exec them
+# in-domain (execute_no_trans) for the read-only status probes.
+# Without this the probes fail closed (failed_units/bootc null) and
+# log AVCs on every health check (2026-12-24 re-soak).
+optional_policy(`
+	gen_require(` type systemd_systemctl_exec_t; type install_exec_t; ')
+	allow oxidation_agent_t systemd_systemctl_exec_t:file { getattr open read execute execute_no_trans };
+	allow oxidation_agent_t install_exec_t:file { getattr open read execute execute_no_trans };
+')
 dbus_system_bus_client(oxidation_agent_t)
 init_dbus_chat(oxidation_agent_t)
 
@@ -180,6 +189,15 @@ search_dirs_pattern(oxidation_web_t, oxidation_conf_t, oxidation_conf_t)
 # access on SupplementaryGroups=systemd-journal by DAC), bootc/df
 # (bin exec only -- their deeper state reads are not granted).
 corecmd_exec_bin(oxidation_web_t)
+optional_policy(`
+	gen_require(` type systemd_systemctl_exec_t; type install_exec_t; type install_var_run_t; type cgroup_t; ')
+	allow oxidation_web_t systemd_systemctl_exec_t:file { getattr open read execute execute_no_trans };
+	allow oxidation_web_t install_exec_t:file { getattr open read execute execute_no_trans };
+	# /run/ostree-booted marker + cgroup root stat for host status
+	allow oxidation_web_t install_var_run_t:file { getattr open read };
+	allow oxidation_web_t cgroup_t:dir { getattr search };
+	allow oxidation_web_t cgroup_t:file { getattr open read };
+')
 dbus_system_bus_client(oxidation_web_t)
 init_dbus_chat(oxidation_web_t)
 journalctl_exec(oxidation_web_t)
@@ -246,6 +264,15 @@ corenet_tcp_sendrecv_generic_node(oxidation_ssh_t)
 # Login shell session basics: home content (incl. ~/.ssh/authorized_keys
 # read at auth time), tmp, PTY allocation, exec of shell and binaries
 # (incl. OpenSSH sftp-server for the sftp subsystem).
+# ~/.ssh is ssh_home_t, outside the home-content types below: the
+# daemon must stat/search it and read authorized_keys at auth time
+# (getattr AVCs killed auth on the 2026-12-24 re-soak). Read-only:
+# the beta never writes keys.
+optional_policy(`
+	gen_require(` type ssh_home_t; ')
+	allow oxidation_ssh_t ssh_home_t:dir { getattr search };
+	allow oxidation_ssh_t ssh_home_t:file { getattr open read };
+')
 userdom_manage_user_home_content_dirs(oxidation_ssh_t)
 userdom_manage_user_home_content_files(oxidation_ssh_t)
 userdom_manage_user_home_content_symlinks(oxidation_ssh_t)

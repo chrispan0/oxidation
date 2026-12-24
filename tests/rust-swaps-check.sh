@@ -44,6 +44,9 @@ need Containerfile "semanage port -a -t oxidation_web_port_t -p tcp 9091" "image
 need selinux/oxidation.fc "oxidation_ssh_exec_t" "selinux: ssh beta exec label"
 need selinux/oxidation.te "type oxidation_ssh_t;" "selinux: ssh beta own domain"
 if [ "$(readlink rootfs/usr/bin/oxidation-ssh-beta-enable 2>/dev/null)" = "../libexec/oxidation-ssh-beta-enable" ]; then echo "ok   ssh beta enable helper on PATH (/usr/bin symlink)"; else echo "FAIL ssh beta enable helper not on PATH" >&2; fail=1; fi
+need selinux/oxidation.te "allow oxidation_ssh_t ssh_home_t:dir" "selinux: ssh beta can stat ~/.ssh (ssh_home_t)"
+need selinux/oxidation.te "allow oxidation_agent_t systemd_systemctl_exec_t:file" "selinux: agent systemctl probe exec"
+need selinux/oxidation.te "allow oxidation_web_t systemd_systemctl_exec_t:file" "selinux: web systemctl probe exec"
 need selinux/oxidation.te "auth_read_passwd(oxidation_ssh_t)" "selinux: ssh beta reads passwd/group (passwd_file_t)"
 need selinux/oxidation.te "search_dirs_pattern(oxidation_ssh_t, oxidation_conf_t, oxidation_conf_t)" "selinux: ssh beta searches /etc/oxidation parent"
 need selinux/oxidation.te "allow init_t oxidation_agent_t:process2 nnp_transition" "selinux: agent NNP transition (not init_t)"
