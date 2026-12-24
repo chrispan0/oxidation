@@ -5,6 +5,7 @@ use std::process::Command;
 mod check;
 mod export;
 mod listing;
+pub mod nft;
 
 pub use export::{parse_export, ZoneExport};
 
@@ -18,8 +19,15 @@ Usage:
   oxidation-fw remove-port <port>/<proto> [--zone <zone>] [--permanent] [--apply]
   oxidation-fw add-service <service> [--zone <zone>] [--permanent] [--apply]
   oxidation-fw remove-service <service> [--zone <zone>] [--permanent] [--apply]
+  oxidation-fw nft-render [--ssh-port N] [--ssh-source CIDR]... [--open-tcp PORT]...
+  oxidation-fw nft-check  [same flags]   (kernel dry-run, no commit)
+  oxidation-fw nft-apply  [same flags]   (dry-run unless --apply)
   oxidation-fw --help | -h | help
   oxidation-fw --version
+
+The nft-* commands are the Oxidation Pure firewall: default-deny
+nftables, SSH + web only. The firewalld commands above are the
+appliance donor path.
 
 Port ranges use <low>-<high>/<proto>. Protocols: tcp, udp, sctp, dccp.
 add-port refuses ranges wider than 1024 ports unless --allow-wide-range is given,
@@ -285,7 +293,90 @@ pub fn parse(args: &[OsString]) -> Result<Action, String> {
     Ok(action)
 }
 
+fn nft_policy(args: &[String]) -> Result<nft::NftPolicy, String> {
+    let mut policy = nft::NftPolicy::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let value = |index: &mut usize| -> Result<String, String> {
+            *index += 1;
+            args.get(*index)
+                .cloned()
+                .ok_or_else(|| format!("{arg} needs a value"))
+        };
+        match arg.as_str() {
+            "--ssh-port" => {
+                policy.ssh_port = value(&mut index)?
+                    .parse()
+                    .map_err(|_| "--ssh-port must be a port number".to_string())?;
+            }
+            "--ssh-source" => policy.ssh_sources.push(value(&mut index)?),
+            "--open-tcp" => {
+                let port: u16 = value(&mut index)?
+                    .parse()
+                    .map_err(|_| "--open-tcp must be a port number".to_string())?;
+                policy.extra_tcp_ports.push(port);
+            }
+            "--no-web" => policy.web_ports.clear(),
+            "--apply" => {}
+            other => return Err(format!("unexpected argument {other:?} for nft command")),
+        }
+        index += 1;
+    }
+    policy.validate()?;
+    Ok(policy)
+}
+
+fn run_nft_cli(command: &str, args: &[String]) -> CliOutput {
+    let mut result = CliOutput::default();
+    let policy = match nft_policy(args) {
+        Ok(policy) => policy,
+        Err(error) => {
+            result.exit_code = 2;
+            result.stderr = format!("error: {error}\n\n{USAGE}").into_bytes();
+            return result;
+        }
+    };
+    let rendered = policy.render();
+    match command {
+        "nft-render" => result.stdout = rendered.into_bytes(),
+        "nft-check" => match nft::run_nft(&rendered, true) {
+            Ok(_) => result.stdout = b"nft check: ruleset accepted by kernel dry-run\n".to_vec(),
+            Err(error) => {
+                result.exit_code = 1;
+                result.stderr = format!("error: {error}\n").into_bytes();
+            }
+        },
+        "nft-apply" => {
+            if args.iter().any(|arg| arg == "--apply") {
+                match nft::check_and_apply(&policy) {
+                    Ok(_) => {
+                        result.stdout = b"nft apply: default-deny ruleset committed\n".to_vec()
+                    }
+                    Err(error) => {
+                        result.exit_code = 1;
+                        result.stderr = format!("error: {error}\n").into_bytes();
+                    }
+                }
+            } else {
+                result.stdout = format!("dry-run: would apply:\n{rendered}").into_bytes();
+            }
+        }
+        _ => unreachable!(),
+    }
+    result
+}
+
 pub fn run_cli(args: &[OsString], runner: &impl Runner) -> CliOutput {
+    if let Some(command) = args.first().and_then(|arg| arg.to_str()) {
+        if matches!(command, "nft-render" | "nft-check" | "nft-apply") {
+            let rest: Vec<String> = args[1..]
+                .iter()
+                .map(|arg| arg.to_string_lossy().to_string())
+                .collect();
+            return run_nft_cli(command, &rest);
+        }
+    }
     match parse(args) {
         Ok(action) => execute(action, runner),
         Err(err) => CliOutput {
