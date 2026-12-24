@@ -40,6 +40,7 @@ RUN --mount=type=cache,id=oxidation-cargo-registry,target=/tmp/cargo/registry \
     install -Dm0755 target/release/oxidation-init /out/usr/libexec/oxidation-init && \
     install -Dm0755 target/release/oxidation-backup /out/usr/libexec/oxidation-backup && \
     install -Dm0755 target/release/oxidation-fw /out/usr/libexec/oxidation-fw && \
+    install -Dm0755 target/release/oxidation-guard /out/usr/libexec/oxidation-guard && \
     install -Dm0755 target/release/oxidation-log /out/usr/libexec/oxidation-log && \
     install -Dm0755 target/release/oxidation-update /out/usr/libexec/oxidation-update && \
     install -Dm0755 target/release/oxidation-ssh-beta /out/usr/libexec/oxidation-ssh-beta && \

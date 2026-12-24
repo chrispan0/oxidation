@@ -42,6 +42,15 @@ zone=rootfs/etc/firewalld/zones/public.xml
 need "$zone" '<service name="ssh"/>' "firewall: ssh allowed"
 forbid "$zone" "<forward" "firewall: no intra-zone forwarding"
 
+guard_conf=rootfs/etc/oxidation/guard.conf
+need "$guard_conf" "allow_tcp=22" "guard: ssh only by default"
+need "$guard_conf" "forward=drop" "guard: forwarding dropped by default"
+guard_unit=rootfs/usr/lib/systemd/system/oxidation-guard.service
+need "$guard_unit" "Type=oneshot" "guard: oneshot, no resident daemon"
+need "$guard_unit" "CapabilityBoundingSet=CAP_NET_ADMIN" "guard: net admin only"
+need "$guard_unit" "NoNewPrivileges=yes" "guard: NoNewPrivileges"
+need "$guard_unit" "ProtectSystem=strict" "guard: ProtectSystem=strict"
+
 sysctl=rootfs/usr/lib/sysctl.d/50-oxidation.conf
 need "$sysctl" "kernel.kptr_restrict = 2" "sysctl: kptr_restrict"
 need "$sysctl" "kernel.dmesg_restrict = 1" "sysctl: dmesg_restrict"
