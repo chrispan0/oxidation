@@ -1,0 +1,21 @@
+# Arm kdump after boot instead of during it. Measured 2026-12-24:
+# kdump.service took 23.894s at 4 GiB RAM and boot did not finish
+# until 33.7s, long after SSH answered at 15.0s
+# (benchmarks/vm-compare/results/2026-12-24). The service itself is
+# disabled in the preset; this timer starts it once, 60s after boot,
+# where its ExecCondition skips cleanly when no crashkernel memory
+# is reserved (< 8 GiB by default, see
+# /usr/lib/bootc/kargs.d/20-oxidation-kdump.toml).
+# Trade-off, plainly: a crash in roughly the first minute after boot
+# produces no dump. Operators who cannot accept that window can
+# systemctl enable --now kdump.service (docs/perf-boot.md).
+[Unit]
+Description=Arm kdump crash dumps after boot (off the boot critical path)
+
+[Timer]
+OnBootSec=60s
+AccuracySec=5s
+Unit=kdump.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+# Refresh the Cockpit console banner (real hostname/IP) after boot.
+# Measured 2026-12-24: cockpit-issue.service took 3.820s during boot
+# (benchmarks/vm-compare/results/2026-12-24); its update-issue script
+# is trivial, the time is hostname/DNS lookup stalls. cockpit.socket
+# no longer Wants it during boot (cockpit.socket.d/10-oxidation.conf)
+# and its ExecStartPost already writes a localhost banner immediately;
+# this timer replaces it with the real address 45s after boot, off
+# the boot critical path. cockpit-issue.service.d/10-oxidation.conf
+# skips the refresh entirely if cockpit.socket never started.
+[Unit]
+Description=Refresh Cockpit console banner after boot (off the boot critical path)
+
+[Timer]
+OnBootSec=45s
+AccuracySec=5s
+Unit=cockpit-issue.service
+
+[Install]
+WantedBy=timers.target
