@@ -64,6 +64,10 @@ name: Publish image (GHCR, Docker Hub, cosign, SBOM)
         description: "Also audit rechunk publish prep (dry-run only; published image unchanged)"
         type: boolean
         default: false
+      rechunk_apply:
+        description: "Rechunk before SBOM/push (publish runs only; tag pushes never set it, so tags stay plain until deliberately enabled)"
+        type: boolean
+        default: false
   push:
     tags: ["v*"]
 
@@ -168,6 +172,31 @@ jobs:
           scripts/rechunk-image.sh --dry-run \
             --source "$LOCAL_IMAGE" \
             --output localhost/oxidation:rechunked
+
+      # Rechunk apply (opt-in dispatch input, default off; tag pushes
+      # never set it): rebuild layers from the final filesystem
+      # (measured -119.5 MB uncompressed / -114.7 MB compressed on the
+      # 2026-12-21 image, docs/image-size.md) and retag the result as
+      # LOCAL_IMAGE BEFORE SBOM generation, so the SBOM, cosign
+      # signature, provenance, and push all bind to the rechunked
+      # digest. Gated to publish=true so a dry run still SBOMs the
+      # plain build it claims to; the step text is byte-identical in
+      # both jobs (scripts/rechunk-publish-check.sh enforces it).
+      # First use must be a deliberate dispatch publish, not a tag:
+      # bootc upgrade from a non-rechunked deployment is still owed
+      # (docs/image-size.md blocker 4).
+      - name: Rechunk image for publish (opt-in)
+        if: needs.gate.outputs.publish == 'true' && inputs.rechunk_apply
+        run: |
+          scripts/rechunk-image.sh --apply --in-image \
+            --source "$LOCAL_IMAGE" \
+            --output localhost/oxidation:rechunked
+          podman tag localhost/oxidation:rechunked "$LOCAL_IMAGE"
+          label="$(podman image inspect "$LOCAL_IMAGE" \
+            --format '{{ index .Labels "containers.bootc" }}')"
+          [ "$label" = "1" ]
+          podman run --rm "$LOCAL_IMAGE" bootc container lint
+          podman run --rm "$LOCAL_IMAGE" /usr/bin/oxctl status
 
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
@@ -345,6 +374,31 @@ jobs:
           scripts/rechunk-image.sh --dry-run \
             --source "$LOCAL_IMAGE" \
             --output localhost/oxidation:rechunked
+
+      # Rechunk apply (opt-in dispatch input, default off; tag pushes
+      # never set it): rebuild layers from the final filesystem
+      # (measured -119.5 MB uncompressed / -114.7 MB compressed on the
+      # 2026-12-21 image, docs/image-size.md) and retag the result as
+      # LOCAL_IMAGE BEFORE SBOM generation, so the SBOM, cosign
+      # signature, provenance, and push all bind to the rechunked
+      # digest. Gated to publish=true so a dry run still SBOMs the
+      # plain build it claims to; the step text is byte-identical in
+      # both jobs (scripts/rechunk-publish-check.sh enforces it).
+      # First use must be a deliberate dispatch publish, not a tag:
+      # bootc upgrade from a non-rechunked deployment is still owed
+      # (docs/image-size.md blocker 4).
+      - name: Rechunk image for publish (opt-in)
+        if: needs.gate.outputs.publish == 'true' && inputs.rechunk_apply
+        run: |
+          scripts/rechunk-image.sh --apply --in-image \
+            --source "$LOCAL_IMAGE" \
+            --output localhost/oxidation:rechunked
+          podman tag localhost/oxidation:rechunked "$LOCAL_IMAGE"
+          label="$(podman image inspect "$LOCAL_IMAGE" \
+            --format '{{ index .Labels "containers.bootc" }}')"
+          [ "$label" = "1" ]
+          podman run --rm "$LOCAL_IMAGE" bootc container lint
+          podman run --rm "$LOCAL_IMAGE" /usr/bin/oxctl status
 
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
