@@ -94,7 +94,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 <p>Updates arrive as one signed image. The new system downloads next to the running one and takes over at the next reboot, whenever that reboot happens. A bad update rolls back to the previous deployment by hand. Rollback does not touch data in <code>/var</code>, and there is no automatic rollback if a new version fails to boot.</p>
 
 <div class="plate" id="measured">
-  <div class="cap"><span>Spec plate — measured, not promised</span><span>24 Dec 2026</span></div>
+  <div class="cap"><span>Spec plate — released 1.1, measured, not promised</span><span>24 Dec 2026</span></div>
   <dl>
     <div class="cell"><dt>Idle RAM</dt><dd>442 <span>MiB</span></dd></div>
     <div class="cell"><dt>qcow2 tested at</dt><dd>1 <span>GiB RAM</span></dd></div>
@@ -103,6 +103,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
     <div class="cell"><dt>Cloud image</dt><dd>1.22 <span>GiB</span></dd></div>
     <div class="cell"><dt>Architecture</dt><dd>x86_64</dd></div>
   </dl>
+  <p class="foot"><strong>In testing, not in 1.1:</strong> the current development branch returns the 256 MiB crash-kernel reservation to the system on machines under 8 GiB RAM. Measured against 1.1 on the same VM class, idle available memory is up 236 MiB and boot-finished time is 14.929 s against 33.710 s for 1.1. SSH latency showed no improvement and is not claimed. These are branch numbers, not a release: the plate above stays the 1.1 numbers until a release is re-measured end to end. Method and raw results: <a href="https://github.com/chrispan0/oxidation/tree/main/benchmarks/vm-compare">benchmarks/vm-compare</a>.</p>
   <p class="foot">Same VM for every system in the run: 2 vCPU, 4 GiB RAM, 40 GiB disk, published cloud images. Idle RAM came in under Fedora 45 (506 MiB) and Ubuntu 26.04 (465 MiB) in that run. Full method, raw JSON and logs: <a href="https://github.com/chrispan0/oxidation/tree/main/benchmarks/vm-compare">benchmarks/vm-compare</a> and <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">benchmark notes</a>.</p>
 </div>
 
