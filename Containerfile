@@ -97,6 +97,10 @@ LABEL org.opencontainers.image.title="Oxidation OS" \
 # national NTP service (time.nrc.ca) and chrony is removed below so
 # two daemons never discipline the clock. sudo is named explicitly:
 # its PAM services (/etc/pam.d/sudo, sudo-i), /etc/sudoers and the C
+# faillock: authselect local with-faillock is selected in the RUN below
+# (the base profile ships without it, so wrong-password lockout was
+# inert on the 2026-12-24 enforcing proof VM until enabled in-VM);
+# rootfs/etc/security/faillock.conf pins deny/unlock explicitly.
 # fallback binaries (sudo-c) must not depend on base-image contents.
 COPY --from=builder /out/ /
 COPY rootfs/ /tmp/oxidation-rootfs/
@@ -134,6 +138,9 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
     && semanage port -a -t oxidation_agent_port_t -p tcp 9109 \
     && semanage port -a -t oxidation_web_port_t -p tcp 9091 \
     && semanage port -a -t oxidation_ssh_port_t -p tcp 2222 \
+    && authselect select local with-faillock --force \
+    && grep -q pam_faillock.so /etc/pam.d/system-auth \
+    && grep -q pam_faillock.so /etc/pam.d/password-auth \
     && mkdir -p /usr/lib/bootc/kargs.d \
     && printf 'kargs = ["rhgb", "quiet"]\n' > /usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml \
     && kver="$(basename /usr/lib/modules/*)" \

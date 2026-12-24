@@ -169,5 +169,12 @@ for font_pkg in google-noto-sans-ethiopic-vf-fonts \
   need_substr Containerfile "$font_pkg" "image: installer font $font_pkg"
 done
 
+need_substr Containerfile "authselect select local with-faillock --force" "image: faillock PAM profile shipped, not inert"
+need rootfs/etc/security/faillock.conf "deny = 3" "faillock: lock after 3 failures"
+need rootfs/etc/security/faillock.conf "unlock_time = 600" "faillock: unlock after 600s"
+forbid rootfs/etc/security/faillock.conf "even_deny_root" "faillock: root break-glass not locked"
+need rootfs/usr/lib/tmpfiles.d/oxidation-sudo.conf "d /run/sudo/ts 0700 root root -" "tmpfiles: /run/sudo/ts pre-created with pam_var_run_t label"
+need rootfs/usr/lib/tmpfiles.d/oxidation-sudo.conf "d /run/faillock 0755 root root -" "tmpfiles: /run/faillock pre-created"
+
 [ "$fail" -eq 0 ] && echo "security-config: all checks passed"
 exit "$fail"
