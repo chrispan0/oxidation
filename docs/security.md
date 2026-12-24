@@ -49,6 +49,18 @@ unless marked "today".
   in `/etc/sudoers.d/90-cloud-init-users` if that is not acceptable. Trim
   `datasource_list` per deployment so only the metadata source you use
   can provision the host.
+- kdump: `kexec-tools` is installed and `kdump.service` enabled,
+  with a bootc kargs range reservation
+  (`crashkernel=2G-64G:256M,64G-:512M`,
+  `rootfs/usr/lib/bootc/kargs.d/20-oxidation-kdump.toml`). Below
+  2 GiB RAM nothing is reserved (a 1 GiB host cannot spare it) and
+  a unit drop-in conditions on `/sys/kernel/kexec_crash_size`, so
+  the unit skips cleanly instead of failing; Anaconda's
+  `crashkernel=auto` behaves the same way. Chronyd and
+  NetworkManager are enabled explicitly in the preset/Containerfile,
+  not inherited from base presets; chrony points at `time.nrc.ca`
+  only, in image and installer alike (checked in
+  `tests/security-config.sh`).
 - Per-instance identity is purged at image build: SSH host keys,
   `/etc/machine-id` (emptied), and the systemd random seed are removed
   in `Containerfile`, so clones generate fresh identities on first

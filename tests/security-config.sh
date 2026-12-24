@@ -59,6 +59,12 @@ done
 
 preset=rootfs/usr/lib/systemd/system-preset/90-oxidation.preset
 need "$preset" "enable oxidation-agent.service" "preset: agent enabled"
+need "$preset" "enable chronyd.service" "preset: chronyd enabled explicitly"
+need "$preset" "enable NetworkManager.service" "preset: NetworkManager enabled explicitly"
+need "$preset" "enable kdump.service" "preset: kdump enabled (skips cleanly under 2 GiB)"
+need rootfs/usr/lib/bootc/kargs.d/20-oxidation-kdump.toml 'kargs = ["crashkernel=2G-64G:256M,64G-:512M"]' "kdump: no reservation below 2 GiB RAM"
+need_substr rootfs/usr/lib/systemd/system/kdump.service.d/10-oxidation.conf "kexec_crash_size" "kdump: unit conditions on reserved memory, not cmdline"
+need_substr Containerfile "kexec-tools" "image: kexec-tools installed explicitly"
 need "$preset" "disable oxidation-web.service" "preset: web opt-in only"
 need "$preset" "enable oxidation-update-stage.timer" "preset: update staging timer on"
 need "$preset" "disable oxidation-reboot-window.timer" "preset: reboot user-chosen, timer off"
@@ -97,6 +103,12 @@ need rootfs/etc/chrony.conf "server time.nrc.ca iburst" "chrony: time.nrc.ca (im
 need installer/anaconda-branding/etc/chrony.conf "server time.nrc.ca iburst" "chrony: time.nrc.ca (installer)"
 forbid rootfs/etc/chrony.conf "pool.ntp.org" "chrony: no NTP pool (image)"
 forbid installer/anaconda-branding/etc/chrony.conf "pool.ntp.org" "chrony: no NTP pool (installer)"
+forbid rootfs/etc/chrony.conf "almalinux" "chrony: no base-distro pool (image)"
+forbid installer/anaconda-branding/etc/chrony.conf "almalinux" "chrony: no base-distro pool (installer)"
+if cmp -s rootfs/etc/chrony.conf installer/anaconda-branding/etc/chrony.conf; then
+  echo "ok   chrony: image and installer configs identical"
+else echo "FAIL chrony: image/installer configs drifted" >&2; fail=1; fi
+need_substr Containerfile "chronyd" "image: chronyd enabled explicitly"
 need_substr Containerfile "chrony" "image: chrony installed explicitly"
 # Installer language fonts: scripts Anaconda lists must not render as
 # missing-glyph boxes (Amharic/Ethiopic was the reported case).

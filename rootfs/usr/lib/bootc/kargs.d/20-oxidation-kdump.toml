@@ -1,0 +1,9 @@
+# kdump crash-kernel reservation, RHEL 10 x86_64 defaults.
+# Below 2 GiB total RAM nothing is reserved: a 1 GiB host cannot
+# spare 256 MiB for a capture kernel, and RHEL 10 automatic
+# reservation also starts at 2 GiB. kdump.service then skips
+# cleanly (see kdump.service.d/10-oxidation.conf) instead of
+# failing on "no memory reserved". ARM64 minimums differ slightly
+# (256 MiB at 1-4 GiB); the same range is safe there, it only
+# defers kdump to >=2 GiB hosts.
+kargs = ["crashkernel=2G-64G:256M,64G-:512M"]

@@ -95,7 +95,7 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
     dnf install -y --setopt=install_weak_deps=False \
       uutils-coreutils fish ripgrep fd-find bat duf git-delta helix lsd atuin \
       cockpit cockpit-podman cockpit-selinux \
-      cloud-init firewalld openssh-server chrony \
+      cloud-init firewalld openssh-server chrony kexec-tools \
       google-noto-sans-ethiopic-vf-fonts google-noto-sans-arabic-vf-fonts \
       google-noto-sans-hebrew-vf-fonts google-noto-sans-armenian-vf-fonts \
       google-noto-sans-georgian-vf-fonts google-noto-sans-bengali-vf-fonts \
@@ -178,7 +178,7 @@ RUN sed -i \
          sed -i -e 's/^name=AlmaLinux \$releasever - /name=Oxidation OS 1.0 Azure (EL10 /' \
                 -e '/^name=Oxidation OS 1.0 Azure/ s/$/)/' "$repo_file"; \
        done \
-    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
+    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent chronyd NetworkManager kdump.service podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
     && systemctl set-default multi-user.target
 
 # bootc/ostree hygiene: no mutable state baked into /var or /home.

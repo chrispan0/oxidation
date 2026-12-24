@@ -10,6 +10,14 @@ enable cloud-init.service
 enable cloud-config.service
 enable cloud-final.service
 enable qemu-guest-agent.service
+# Time sync (time.nrc.ca, rootfs/etc/chrony.conf) and networking must
+# not silently depend on base-image presets.
+enable chronyd.service
+enable NetworkManager.service
+# Crash dumps where RAM allows: the crashkernel range reserves
+# nothing below 2 GiB and the unit skips cleanly there
+# (kdump.service.d/10-oxidation.conf).
+enable kdump.service
 # Rootful Podman API socket (root-owned, socket-activated). Cockpit's
 # Podman page uses it; disable if you do not run containers as root.
 enable podman.socket
