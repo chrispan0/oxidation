@@ -83,22 +83,27 @@ and what is not claimed.
   `/etc/hostname`; verified in the built layers 2026-12-24): the
   booted name comes from kickstart/cloud-init/the operator, with
   `oxidation` as the installer-side default -- never a proof name.
-- firewalld default zone `public` allows only `ssh` and `cockpit`
-  services, with no intra-zone forwarding
-  (`rootfs/etc/firewalld/zones/public.xml`). Cockpit is an admin UI
-  exposed on that zone by default: on untrusted networks remove it from
-  both the running and the saved configuration
-  (`firewall-cmd --zone=public --remove-service=cockpit` and
-  `firewall-cmd --permanent --zone=public --remove-service=cockpit`),
-  then verify the active zone no longer lists it
-  (`firewall-cmd --zone=public --list-services`). `--permanent` alone
-  only saves the change: Cockpit stays reachable through the running
-  zone until a reload. Reloading instead (`firewall-cmd --reload`)
-  applies the saved configuration but normally discards runtime-only
-  changes (see
-  [firewall.md](firewall.md#runtime-and-permanent-changes)), so check
-  for those first. Or move Cockpit to a trusted/VPN zone, and keep SSH
+- firewalld default zone `public` allows only the `ssh` service,
+  with no intra-zone forwarding
+  (`rootfs/etc/firewalld/zones/public.xml`). Cockpit is installed
+  as a disabled backup with no firewall opening; enabling it is
+  two explicit steps (`systemctl enable --now cockpit.socket`
+  plus `firewall-cmd --permanent --add-service=cockpit` and a
+  reload), and on untrusted networks it belongs behind a VPN or
+  in a trusted zone. The Rust web UI is loopback-only. Keep SSH
   key-only.
+- Wi-Fi: `wpa_supplicant` and `NetworkManager-wifi` ship (7.2 MiB
+  installed with dependencies, measured 2026-12-24) so spare
+  laptops/mini-PCs can associate after first boot. The
+  supplicant is D-Bus activated by NetworkManager and preset
+  disabled, so nothing Wi-Fi runs on wired/cloud installs. It
+  carries the EL10 targeted-policy type `NetworkManager_exec_t`
+  (verified with `matchpathcon`); no Oxidation SELinux module
+  change was needed, and association adds no listening service,
+  so the firewall zone is unchanged. Wi-Fi credentials live in
+  NetworkManager system-connections (root-owned, purged from
+  the image at build like wired profiles). Association on real
+  hardware is untested.
 - Kernel/network sysctl baseline
   (`rootfs/usr/lib/sysctl.d/50-oxidation.conf`): kptr/dmesg restrict,
   unprivileged BPF off, `ptrace_scope=1`, protected links/fifos, no

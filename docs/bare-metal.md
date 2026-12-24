@@ -27,23 +27,26 @@ Present, inherited from the AlmaLinux 10 bootc base:
 | Boot | `shim-x64`, `grub2-efi-x64`, `grub2-pc` (legacy BIOS), `efibootmgr`, `mokutil` |
 | Storage | `lvm2`, `mdadm`, `cryptsetup`, `nvme-cli`, `libblockdev-nvme`, `cloud-utils-growpart` |
 | Firmware updates | `fwupd` + `fwupd-efi` |
-| Network | `NetworkManager`, `ethtool`, `iproute`, `bluez`, `dracut-network` |
+| Network | `NetworkManager` + `NetworkManager-wifi`, `wpa_supplicant` (D-Bus activated by NetworkManager, not boot-enabled), `iw`, `wireless-regdb`, `ethtool`, `iproute`, `bluez`, `dracut-network` |
 | Recovery bits | `kexec-tools` (kdump), `ostree`, `rpm-ostree`, `bootc`, `dnf-bootc` |
 
 Missing, and what that means on real hardware:
 
 | Missing | Consequence |
 |---|---|
-| `wpa_supplicant`, `NetworkManager-wifi` | **Wi-Fi cannot associate.** Firmware for common cards ships, the supplicant does not. Wired Ethernet is the install path until this is added. |
 | `pciutils`, `usbutils`, `dmidecode` | No `lspci`/`lsusb`/`dmidecode` for debugging. [scripts/hw-report.sh](../scripts/hw-report.sh) reads `/sys` and `/proc` instead, which is why it exists. |
 | `smartmontools` | No `smartctl` disk-health checks. `nvme-cli` covers NVMe only. |
 | `mesa-dri-drivers`, `libinput`, `alsa-utils` | Console only. Fine for a server; a GPU is a display adapter here, not an accelerator. No NVIDIA proprietary driver. |
 | `tuned`, `thermald`, `bolt`, `ModemManager` | No power-profile tuning, no Thunderbolt authorization tool, no cellular modems. Defaults are whatever the kernel and systemd choose. |
 
 None of these are hidden: the image is a server image and some
-omissions are deliberate size choices. Wi-Fi is the one that will
-surprise people on a spare laptop or mini-PC, so it is named here
-and in the hardware report output.
+omissions are deliberate size choices. Wi-Fi association ships as
+of 2026-12-24 (`wpa_supplicant` + `NetworkManager-wifi`, 7.2 MiB
+installed with `iw`/`wireless-regdb`/`pkcs11-provider`): connect
+with `nmcli device wifi connect <ssid> --ask` after first boot.
+The supplicant is D-Bus activated by NetworkManager, never
+enabled at boot, and association on real hardware is still
+untested. The installer itself remains a wired/offline path.
 
 EL10 also needs an x86-64-v3 CPU (`avx2 bmi2 fma movbe popcnt`).
 Pre-2013-ish CPUs will not boot the payload. The preflight in

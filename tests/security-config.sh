@@ -64,6 +64,8 @@ need "$preset" "disable chronyd.service" "preset: chronyd off (ntpd-rs replaces 
 need "$preset" "enable oxidation-web.socket" "preset: Rust web UI socket is default admin surface"
 need "$preset" "disable cockpit.socket" "preset: Cockpit backup, disabled by default"
 need "$preset" "enable NetworkManager.service" "preset: NetworkManager enabled explicitly"
+need "$preset" "disable wpa_supplicant.service" "preset: wpa_supplicant D-Bus activated only, not boot-enabled"
+need_substr Containerfile "NetworkManager-wifi wpa_supplicant" "image: Wi-Fi supplicant + NM wifi plugin installed"
 # Boot speed (docs/perf-boot.md; measured 2026-12-24: kdump.service
 # 23.894s, cockpit-issue.service 3.820s, boot finished 33.7s).
 need "$preset" "disable kdump.service" "preset: kdump off boot critical path"

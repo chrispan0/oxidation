@@ -27,6 +27,11 @@ enable qemu-guest-agent.service
 enable ntpd-rs.service
 disable chronyd.service
 enable NetworkManager.service
+# Wi-Fi: wpa_supplicant + NetworkManager-wifi ship so spare laptops/
+# mini-PCs can associate (docs/bare-metal.md). The supplicant is
+# D-Bus activated by NetworkManager when a Wi-Fi device appears;
+# never enabled at boot on wired/cloud installs.
+disable wpa_supplicant.service
 # Crash dumps off the boot critical path (measured 2026-12-24:
 # kdump.service 23.894s of a 33.7s boot at 4 GiB, and the 256 MiB
 # crashkernel reservation hid RAM on small shapes). The service is

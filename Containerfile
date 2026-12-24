@@ -122,7 +122,7 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
       podman qemu-guest-agent \
       selinux-policy-targeted selinux-policy-extra policycoreutils \
       dnf-plugins-core \
-      NetworkManager \
+      NetworkManager NetworkManager-wifi wpa_supplicant \
       plymouth plymouth-plugin-script plymouth-plugin-label \
       policycoreutils-python-utils selinux-policy-devel \
     && { test -n "$(find /usr/lib64/plymouth -maxdepth 1 -type f -name 'label*.so' -print -quit)" \
