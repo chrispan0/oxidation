@@ -10,7 +10,7 @@ rollback stay on the CLI (`oxctl update --apply`,
 | Surface | Where | Backend |
 |---|---|---|
 | Cockpit plugin | `cockpit/oxidation/` | `cockpit.spawn(["oxctl", "status"/"doctor", "--json"])` |
-| Standalone server | `crates/oxidation-web` | std-only Rust HTTP, host files, systemctl, journalctl, and bootc |
+| Standalone server (default admin UI, socket-activated loopback; Cockpit backup) | `crates/oxidation-web` | std-only Rust HTTP, host files, systemctl, journalctl, and bootc |
 
 Brand for both is flat two-tone only (brand/BRAND.md): Rust `#C75124`
 + Verdigris `#2E8B7A` on Charcoal `#0E1514`, Bone `#F4E9DC` text, no

@@ -57,15 +57,18 @@ for unit in oxidation-agent oxidation-web; do
   need "$f" "IPAddressAllow=localhost" "$unit: loopback only"
 done
 
-preset=rootfs/usr/lib/systemd/system-preset/90-oxidation.preset
+preset=rootfs/usr/lib/systemd/system-preset/80-oxidation.preset
 need "$preset" "enable oxidation-agent.service" "preset: agent enabled"
-need "$preset" "enable chronyd.service" "preset: chronyd enabled explicitly"
+need "$preset" "enable ntpd-rs.service" "preset: ntpd-rs enabled explicitly"
+need "$preset" "disable chronyd.service" "preset: chronyd off (ntpd-rs replaces it)"
+need "$preset" "enable oxidation-web.socket" "preset: Rust web UI socket is default admin surface"
+need "$preset" "disable cockpit.socket" "preset: Cockpit backup, disabled by default"
 need "$preset" "enable NetworkManager.service" "preset: NetworkManager enabled explicitly"
 need "$preset" "enable kdump.service" "preset: kdump enabled (skips cleanly under 2 GiB)"
 need rootfs/usr/lib/bootc/kargs.d/20-oxidation-kdump.toml 'kargs = ["crashkernel=2G-64G:256M,64G-:512M"]' "kdump: no reservation below 2 GiB RAM"
 need_substr rootfs/usr/lib/systemd/system/kdump.service.d/10-oxidation.conf "kexec_crash_size" "kdump: unit conditions on reserved memory, not cmdline"
 need_substr Containerfile "kexec-tools" "image: kexec-tools installed explicitly"
-need "$preset" "disable oxidation-web.service" "preset: web opt-in only"
+need "$preset" "disable oxidation-web.service" "preset: web service socket-activated, not boot-started"
 need "$preset" "enable oxidation-update-stage.timer" "preset: update staging timer on"
 need "$preset" "disable oxidation-reboot-window.timer" "preset: reboot user-chosen, timer off"
 need "$preset" "enable oxidation-telemetry.timer" "preset: telemetry timer on, inert unless opt-in"
@@ -103,19 +106,16 @@ if [ -n "$hits" ]; then
   echo "FAIL possible secrets in: $hits" >&2; fail=1
 else echo "ok   secrets scan: no matches"; fi
 
-# Time sync: Canada's national NTP service only, no base-distro pool,
-# in both the installed image and the installer overlay.
-need rootfs/etc/chrony.conf "server time.nrc.ca iburst" "chrony: time.nrc.ca (image)"
+# Time sync: Canada's national NTP service only, no base-distro pool.
+# Installed image runs ntpd-rs (Rust); the Anaconda installer overlay
+# still uses chrony inside the installer environment only.
+need rootfs/etc/ntpd-rs/ntp.toml 'address = "time.nrc.ca"' "ntpd-rs: time.nrc.ca (image)"
 need installer/anaconda-branding/etc/chrony.conf "server time.nrc.ca iburst" "chrony: time.nrc.ca (installer)"
-forbid rootfs/etc/chrony.conf "pool.ntp.org" "chrony: no NTP pool (image)"
+forbid rootfs/etc/ntpd-rs/ntp.toml "pool.ntp.org" "ntpd-rs: no NTP pool (image)"
 forbid installer/anaconda-branding/etc/chrony.conf "pool.ntp.org" "chrony: no NTP pool (installer)"
-forbid rootfs/etc/chrony.conf "almalinux" "chrony: no base-distro pool (image)"
-forbid installer/anaconda-branding/etc/chrony.conf "almalinux" "chrony: no base-distro pool (installer)"
-if cmp -s rootfs/etc/chrony.conf installer/anaconda-branding/etc/chrony.conf; then
-  echo "ok   chrony: image and installer configs identical"
-else echo "FAIL chrony: image/installer configs drifted" >&2; fail=1; fi
-need_substr Containerfile "chronyd" "image: chronyd enabled explicitly"
-need_substr Containerfile "chrony" "image: chrony installed explicitly"
+forbid rootfs/etc/ntpd-rs/ntp.toml "almalinux" "ntpd-rs: no base-distro pool (image)"
+need_substr Containerfile "ntpd-rs" "image: ntpd-rs installed and enabled explicitly"
+need_substr Containerfile "dnf remove -y selinux-policy-devel chrony" "image: chrony removed, one clock daemon"
 # Installer language fonts: scripts Anaconda lists must not render as
 # missing-glyph boxes (Amharic/Ethiopic was the reported case).
 for font_pkg in google-noto-sans-ethiopic-vf-fonts \

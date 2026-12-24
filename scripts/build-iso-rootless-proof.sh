@@ -184,9 +184,9 @@ keyboard --xlayouts='us'
 timezone America/Toronto
 network --bootproto=dhcp --device=link --activate --hostname=oxidation
 rootpw --lock
-firewall --enabled --service=ssh --service=cockpit
+firewall --enabled --service=ssh
 selinux --enforcing
-services --enabled=sshd,firewalld,cockpit.socket
+services --enabled=sshd,firewalld,oxidation-web.socket
 ostreecontainer --url=/run/install/repo/container --transport=oci --no-signature-verification
 bootloader --append="console=tty0 console=ttyS0,115200"
 reboot
@@ -229,9 +229,9 @@ network --bootproto=dhcp --device=link --activate --hostname=oxidation
 rootpw --lock
 user --name=oxidation --groups=wheel --lock
 sshkey --username=oxidation "$pubkey"
-firewall --enabled --service=ssh --service=cockpit
+firewall --enabled --service=ssh
 selinux --enforcing
-services --enabled=sshd,firewalld,cockpit.socket
+services --enabled=sshd,firewalld,oxidation-web.socket
 ostreecontainer --url=/run/install/repo/container --transport=oci --no-signature-verification
 ignoredisk --only-use=vda
 clearpart --all --initlabel --disklabel=gpt --drives=vda

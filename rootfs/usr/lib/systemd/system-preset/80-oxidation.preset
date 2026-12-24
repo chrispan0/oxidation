@@ -1,18 +1,28 @@
-# Oxidation OS default enablement. Keep in sync with the systemctl
-# enable list in Containerfile; anything added needs a justification
-# in the commit that adds it (docs/security.md).
+# Oxidation OS default enablement. Numbered 80- so it beats the EL10
+# 90-default.preset (which enables cockpit.socket) on first match.
+# Keep in sync with the systemctl enable list in Containerfile;
+# anything added needs a justification in the commit that adds it
+# (docs/security.md, docs/rust-swaps.md).
 enable oxidation-agent.service
 enable sshd.service
 enable firewalld.service
-enable cockpit.socket
+# Rust web UI is the default admin surface: socket-activated on
+# loopback 9091, zero idle RAM, exits when idle. Cockpit stays
+# installed as backup but disabled (docs/rust-swaps.md):
+#   systemctl enable --now cockpit.socket
+#   firewall-cmd --permanent --add-service=cockpit && firewall-cmd --reload
+enable oxidation-web.socket
+disable cockpit.socket
 enable cloud-init-local.service
 enable cloud-init.service
 enable cloud-config.service
 enable cloud-final.service
 enable qemu-guest-agent.service
-# Time sync (time.nrc.ca, rootfs/etc/chrony.conf) and networking must
-# not silently depend on base-image presets.
-enable chronyd.service
+# Time sync: ntpd-rs (Rust, EPEL) against time.nrc.ca
+# (rootfs/etc/ntpd-rs/ntp.toml) replaces chrony. Networking must not
+# silently depend on base-image presets.
+enable ntpd-rs.service
+disable chronyd.service
 enable NetworkManager.service
 # Crash dumps where RAM allows: the crashkernel range reserves
 # nothing below 2 GiB and the unit skips cleanly there
@@ -21,7 +31,8 @@ enable kdump.service
 # Rootful Podman API socket (root-owned, socket-activated). Cockpit's
 # Podman page uses it; disable if you do not run containers as root.
 enable podman.socket
-# Unauthenticated status page: opt-in only, loopback bind.
+# The web service itself is socket-activated (above), never started
+# at boot; disabling the service only removes its boot symlink.
 disable oxidation-web.service
 # Background staging on by default (Chris, 2026-12-23): stage daily,
 # reboot is the user's choice. Gated by /etc/oxidation/update.conf

@@ -102,9 +102,9 @@ jobs:
           rootpw --lock
           user --name=oxidation --groups=wheel --lock
           sshkey --username=oxidation "$ssh_public_key"
-          firewall --enabled --service=ssh --service=cockpit
+          firewall --enabled --service=ssh
           selinux --enforcing
-          services --enabled=sshd,firewalld,cockpit.socket
+          services --enabled=sshd,firewalld,oxidation-web.socket
           ignoredisk --only-use=vda
           clearpart --all --initlabel --disklabel=gpt --drives=vda
           bootloader --boot-drive=vda --append="console=tty0 console=ttyS0,115200"

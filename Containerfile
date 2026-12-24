@@ -32,8 +32,11 @@ RUN CARGO_HOME=/tmp/cargo cargo build --release --workspace && \
 
 # Self-built Rust tools missing from EL10/EPEL (see docs/rust-tools.md).
 # Versions pinned; --locked uses each crate's published Cargo.lock.
-# sudo-rs ships ONLY as sudo-rs/su-rs/visudo-rs: /usr/bin/sudo stays the
-# EL10 original until SELinux label/transition + PAM are tested enforcing.
+# sudo-rs is staged in /usr/libexec/oxidation-rust and swapped onto
+# /usr/bin/sudo (+su, /usr/sbin/visudo) in the final stage AFTER dnf,
+# so no package transaction can overwrite it. The EL10 C originals are
+# preserved as sudo-c/su-c/visudo-c (fallback, docs/rust-swaps.md);
+# sudo-rs/su-rs/visudo-rs remain as compat symlinks.
 ARG SUDO_RS_VERSION=0.2.16
 ARG STARSHIP_VERSION=1.28.1
 ARG ZOXIDE_VERSION=0.11.0
@@ -46,13 +49,13 @@ RUN dnf install -y --setopt=install_weak_deps=False pam-devel && dnf clean all &
     cargo install --locked --root /tmp/rust-tools --version "${BOTTOM_VERSION}" bottom && \
     strip /tmp/rust-tools/bin/sudo /tmp/rust-tools/bin/su /tmp/rust-tools/bin/visudo \
           /tmp/rust-tools/bin/starship /tmp/rust-tools/bin/zoxide /tmp/rust-tools/bin/btm && \
-    install -Dm4755 /tmp/rust-tools/bin/sudo /out/usr/bin/sudo-rs && \
-    install -Dm4755 /tmp/rust-tools/bin/su /out/usr/bin/su-rs && \
-    install -Dm0755 /tmp/rust-tools/bin/visudo /out/usr/bin/visudo-rs && \
+    install -Dm4755 /tmp/rust-tools/bin/sudo /out/usr/libexec/oxidation-rust/sudo && \
+    install -Dm4755 /tmp/rust-tools/bin/su /out/usr/libexec/oxidation-rust/su && \
+    install -Dm0755 /tmp/rust-tools/bin/visudo /out/usr/libexec/oxidation-rust/visudo && \
     install -Dm0755 /tmp/rust-tools/bin/starship /out/usr/bin/starship && \
     install -Dm0755 /tmp/rust-tools/bin/zoxide /out/usr/bin/zoxide && \
     install -Dm0755 /tmp/rust-tools/bin/btm /out/usr/bin/btm && \
-    du -sh /out/usr/bin/sudo-rs /out/usr/bin/su-rs /out/usr/bin/visudo-rs \
+    du -sh /out/usr/libexec/oxidation-rust/sudo /out/usr/libexec/oxidation-rust/su /out/usr/libexec/oxidation-rust/visudo \
            /out/usr/bin/starship /out/usr/bin/zoxide /out/usr/bin/btm
 
 # --- Oxidation OS image ---
@@ -85,9 +88,12 @@ LABEL org.opencontainers.image.title="Oxidation OS" \
 # fonts also ride the product.img overlay
 # (installer/anaconda-branding/usr/share/fonts/). Latin/Greek/
 # Cyrillic (Noto Sans VF) and CJK come from
-# the base/installer already. chrony is named explicitly so time sync
-# never silently depends on the base image; rootfs/etc/chrony.conf
-# points it at Canada's national NTP service (time.nrc.ca).
+# the base/installer already. ntpd-rs (EPEL, Rust) replaces chrony
+# for time sync; rootfs/etc/ntpd-rs/ntp.toml points it at Canada's
+# national NTP service (time.nrc.ca) and chrony is removed below so
+# two daemons never discipline the clock. sudo is named explicitly:
+# its PAM services (/etc/pam.d/sudo, sudo-i), /etc/sudoers and the C
+# fallback binaries (sudo-c) must not depend on base-image contents.
 COPY --from=builder /out/ /
 COPY rootfs/ /tmp/oxidation-rootfs/
 COPY selinux/ /tmp/oxidation-selinux/
@@ -95,7 +101,7 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
     dnf install -y --setopt=install_weak_deps=False \
       uutils-coreutils fish ripgrep fd-find bat duf git-delta helix lsd atuin \
       cockpit cockpit-podman cockpit-selinux \
-      cloud-init firewalld openssh-server chrony kexec-tools \
+      cloud-init firewalld openssh-server ntpd-rs sudo kexec-tools \
       google-noto-sans-ethiopic-vf-fonts google-noto-sans-arabic-vf-fonts \
       google-noto-sans-hebrew-vf-fonts google-noto-sans-armenian-vf-fonts \
       google-noto-sans-georgian-vf-fonts google-noto-sans-bengali-vf-fonts \
@@ -122,6 +128,7 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
     && make -C /tmp/oxidation-selinux \
     && semodule -i /tmp/oxidation-selinux/oxidation.pp \
     && semanage port -a -t oxidation_agent_port_t -p tcp 9109 \
+    && semanage port -a -t oxidation_web_port_t -p tcp 9091 \
     && mkdir -p /usr/lib/bootc/kargs.d \
     && printf 'kargs = ["rhgb", "quiet"]\n' > /usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml \
     && kver="$(basename /usr/lib/modules/*)" \
@@ -131,7 +138,25 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
          && grep -q 'usr/share/fonts/Plymouth.ttf' /tmp/initrd.lst \
          && grep -Eq 'usr/bin/fc-match$' /tmp/initrd.lst \
          || { echo 'initramfs lacks Plymouth text support (label-freetype, Plymouth.ttf, fc-match shim)' >&2; exit 1; }; } \
-    && dnf remove -y selinux-policy-devel \
+    && dnf remove -y selinux-policy-devel chrony python-unversioned-command \
+    && cp -a /usr/bin/sudo /usr/bin/sudo-c \
+    && cp -a /usr/bin/su /usr/bin/su-c \
+    && cp -a /usr/sbin/visudo /usr/sbin/visudo-c \
+    && install -m 4755 -o root -g root /usr/libexec/oxidation-rust/sudo /usr/bin/sudo \
+    && install -m 4755 -o root -g root /usr/libexec/oxidation-rust/su /usr/bin/su \
+    && install -m 0755 -o root -g root /usr/libexec/oxidation-rust/visudo /usr/sbin/visudo \
+    && ln -sf sudo /usr/bin/sudo-rs \
+    && ln -sf su /usr/bin/su-rs \
+    && ln -sf ../sbin/visudo /usr/bin/visudo-rs \
+    && rm -rf /usr/libexec/oxidation-rust \
+    && mkdir -p /usr/libexec/gnu-coreutils \
+    && for uu in /usr/bin/uu_*; do \
+         name="${uu#/usr/bin/uu_}"; \
+         case "$name" in cp|mv|rm|df|stdbuf) continue ;; esac; \
+         [ -e "/usr/bin/$name" ] || continue; \
+         ln -f "/usr/bin/$name" "/usr/libexec/gnu-coreutils/$name"; \
+         ln -sf "uu_$name" "/usr/bin/$name"; \
+       done \
     && dnf clean all \
     && rm -rf /tmp/oxidation-rootfs /tmp/oxidation-selinux /tmp/initrd.lst \
               /var/cache/* /var/log/* /var/lib/dnf /var/lib/selinux \
@@ -178,7 +203,8 @@ RUN sed -i \
          sed -i -e 's/^name=AlmaLinux \$releasever - /name=Oxidation OS 1.1 Azure (EL10 /' \
                 -e '/^name=Oxidation OS 1.1 Azure/ s/$/)/' "$repo_file"; \
        done \
-    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent chronyd NetworkManager kdump.service podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
+    && systemctl enable oxidation-agent sshd firewalld oxidation-web.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent ntpd-rs NetworkManager kdump.service podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
+    && systemctl disable cockpit.socket oxidation-web.service \
     && systemctl set-default multi-user.target
 
 # bootc/ostree hygiene: no mutable state baked into /var or /home.

@@ -15,8 +15,8 @@ published Cargo.lock) and stripped before copying into the final image:
 
 | Crate | Version | Binary in image | Mode | Stripped size |
 |---|---|---|---|---|
-| sudo-rs | 0.2.16 | `/usr/bin/sudo-rs`, `/usr/bin/su-rs` | 4755 (setuid root) | 902,536 / 521,608 B |
-| sudo-rs | 0.2.16 | `/usr/bin/visudo-rs` | 0755 | 660,840 B |
+| sudo-rs | 0.2.16 | `/usr/bin/sudo`, `/usr/bin/su` (+ `-rs` compat symlinks) | 4755 (setuid root) | 902,536 / 521,608 B |
+| sudo-rs | 0.2.16 | `/usr/sbin/visudo` (+ `/usr/bin/visudo-rs` symlink) | 0755 | 660,840 B |
 | starship | 1.28.1 | `/usr/bin/starship` | 0755 | 13,326,368 B |
 | zoxide | 0.11.0 | `/usr/bin/zoxide` | 0755 | 1,201,408 B |
 | bottom | 0.15.0 | `/usr/bin/btm` | 0755 | 5,293,952 B |
@@ -50,37 +50,22 @@ Build notes:
   `starship init fish | source` / `zoxide init fish | source` (or the
   bash equivalents) to your shell config.
 
-## sudo-rs: deliberately NOT /usr/bin/sudo (yet)
+## sudo-rs IS /usr/bin/sudo (Dec 24, 2026)
 
-`/usr/bin/sudo` remains EL10's original sudo 1.9.17 (rpm-owned, setuid,
-SELinux-labelled `sudo_exec_t`). sudo-rs is present for evaluation only.
-Do not replace or symlink over `/usr/bin/sudo` until all of these pass on
-a booted system with SELinux **enforcing**:
-
-1. **SELinux label/transition.** Files copied from the builder stage get
-   a generic label, not `sudo_exec_t`, and sudo-rs has no SELinux
-   support of its own (no role/type transition like original sudo's
-   `ROLE`/`TYPE` sudoers options). Needs an fcontext rule (or custom
-   policy module) plus a test that a confined user transitions as
-   intended and no AVCs fire on login, `sudo -i`, and `sudo -u`.
-2. **PAM end-to-end.** Password auth, account/session modules, limits
-   and faillock behaviour via `sudo`/`sudo-i` services, including a
-   wrong-password and an expired-password case. (Container smoke test
-   only proved root, no-password invocation: `sudo-rs -n id` and
-   `su-rs -c id` succeed, and `visudo-rs -c -f /etc/sudoers` parses the
-   shipped sudoers OK. That is not PAM proof.)
-3. **sudoers parity.** sudo-rs reads `/etc/sudoers-rs` first if present,
-   else `/etc/sudoers`; it intentionally omits some original-sudo
-   features (e.g. LDAP sudoers, `sudo -E`, INTERCEPT). Audit any
-   sudoers drop-ins we ship against that list before promotion.
-4. **Audit/logging.** Confirm authpriv/journal records match what
-   Cockpit and our agent expect from original sudo.
-
-Promotion, when the above pass, is a deliberate separate change:
-install as `/usr/bin/sudo` (+ `su`, `visudo`), add the SELinux fcontext,
-keep the rpm sudo package installed one release as fallback, and note it
-in the changelog. Until then `scripts/check-rust-tools.sh` fails if
-`/usr/bin/sudo` stops being rpm-owned.
+Chris's call: Rust default with a safe way back. The Containerfile
+stages sudo-rs in the builder, then after dnf preserves the EL10 C
+originals as `/usr/bin/sudo-c`, `/usr/bin/su-c`, `/usr/sbin/visudo-c`
+and installs sudo-rs onto `/usr/bin/sudo`, `/usr/bin/su`,
+`/usr/sbin/visudo` (4755/4755/0755). The sudo package stays
+installed for `/etc/pam.d/sudo`, `/etc/pam.d/sudo-i` and
+`/etc/sudoers`. SELinux file contexts reuse the base policy
+`sudo_exec_t`/`su_exec_t` (selinux/oxidation.fc). Known limitation:
+sudo-rs ignores sudoers `ROLE=`/`TYPE=` SELinux options; sudo-c
+honours them. Full test matrix (container-automated vs enforcing-VM
+pending rows: PAM password/faillock, confined-user transition,
+Cockpit escalation, cloud-init NOPASSWD) is in
+[rust-swaps.md](rust-swaps.md). `scripts/check-rust-tools.sh` fails
+if `/usr/bin/sudo` stops being sudo-rs or the C fallback disappears.
 
 ## Updating
 

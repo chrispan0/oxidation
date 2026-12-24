@@ -11,7 +11,7 @@
 ## </p>
 ## </desc>
 
-policy_module(oxidation, 0.2.0)
+policy_module(oxidation, 0.3.0)
 
 ########################################
 #
@@ -107,3 +107,35 @@ optional_policy(`
 #   (staged reboot, service restart)
 # - bootc/ostree administration (update staging, rollback writes)
 # - any capability, ptrace, or unconfined transition
+
+########################################
+#
+# oxidation_web_t / oxidation_ntpd_t: staged (permissive) domains
+#
+# Both daemons get a labelled exec type and a domain transition now,
+# so file contexts and AVC collection are correct from day one, but
+# the domains are permissive until an enforcing VM AVC sweep passes
+# (docs/rust-swaps.md test matrix). Permissive = violations logged,
+# not denied; removing the permissive line is the promotion step.
+# Do not add broad allow rules blind: collect AVCs on a booted
+# enforcing system, review with audit2allow, then grant narrowly.
+#
+# sudo-rs needs no new domain: /usr/bin/sudo and /usr/bin/su keep the
+# base policy sudo_exec_t/su_exec_t labels (oxidation.fc), so confined
+# users transition exactly as with C sudo. sudo-rs itself has no
+# SELinux role/type support (sudoers ROLE=/TYPE= options are ignored
+# by it); that limitation is documented, not papered over in policy.
+
+type oxidation_web_t;
+type oxidation_web_exec_t;
+init_daemon_domain(oxidation_web_t, oxidation_web_exec_t)
+permissive oxidation_web_t;
+
+type oxidation_web_port_t;
+corenet_port(oxidation_web_port_t)
+# Containerfile labels the port: semanage port -a -t oxidation_web_port_t -p tcp 9091
+
+type oxidation_ntpd_t;
+type oxidation_ntpd_exec_t;
+init_daemon_domain(oxidation_ntpd_t, oxidation_ntpd_exec_t)
+permissive oxidation_ntpd_t;

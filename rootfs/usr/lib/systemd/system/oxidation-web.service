@@ -2,7 +2,8 @@
 Description=Oxidation web dashboard (token auth, mutations disabled by default)
 After=network.target
 Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md
-# NOT enabled by default (see 90-oxidation.preset). The server binds
+# Socket-activated by oxidation-web.socket (the shipped default admin
+# UI; Cockpit is backup). The process exits after 600s idle. It binds
 # loopback and does not terminate TLS. Configure a token credential
 # (below) and reach it via an SSH tunnel or a TLS reverse proxy; see
 # docs/web-ui-auth-tls.md.
@@ -10,6 +11,7 @@ Documentation=https://github.com/chrispan0/oxidation/blob/main/docs/cockpit.md
 [Service]
 ExecStart=/usr/libexec/oxidation-web
 Environment=OXIDATION_WEB_ADDR=127.0.0.1:9091
+Environment=OXIDATION_WEB_IDLE_EXIT_SECS=600
 # Token auth via systemd credential (generate with
 # `oxidation-web --generate-token`, store mode 0600). Uncomment in a
 # drop-in; without a token the dashboard is loopback-only and open to
