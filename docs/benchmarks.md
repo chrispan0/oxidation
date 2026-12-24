@@ -3,7 +3,7 @@
 - Image build: ~61-67s cached layers
 - bootc lint: 13 passed, 1 skipped, 1 warning (/var SELinux module state from package installs)
 - oxctl status: ~3ms; agent --once / healthz: ~140-400ms (subprocess-bound, see below); binaries ~380-530KB
-- Boot time: NOT measured yet (see [below](#boot-time-still-not-measured))
+- Boot time: measured 2026-12-24 vs Debian/Fedora/Ubuntu/Alma (see [below](#vm-comparison-oxidation-11-vs-debian--fedora--ubuntu--almalinux-2026-12-24)); Oxidation loses on boot-finish time, kdump is why
 - Kernel speed: AlmaLinux-equal, no claim otherwise
 
 ## Reproducible run: scripts/bench.sh (Dec 20, 2026, 23:11 EST)
@@ -57,63 +57,78 @@ Honest read: ripgrep and fd are real wins; uutils coreutils is at
 parity-to-slightly-slower than GNU on these microbenchmarks. The
 case for uutils is memory safety / Rust userspace, not speed.
 
-### Boot time: still NOT measured
+### Boot time: measured 2026-12-24
 
-The image booted in QEMU on 2026-12-22 from a rootless proof ISO install
-and a rootless proof qcow2 (not bootc-image-builder artifacts; see
-[beta-readiness.md](beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)).
-Those runs recorded unattended install durations of 115s and 135s. They
-are single runs, not benchmarks, and no boot time was measured.
+Superseded by the VM comparison below. Short version: SSH answers in
+15.0s median, but boot does not finish until 33.7s
+(`systemd-analyze`), because `kdump.service` takes 23.9s at 4 GiB RAM.
+It only skips below 2 GiB. That is a real wart the benchmark found,
+not a number to hide.
 
-Earlier static check:
-`podman run --rm IMAGE systemd-analyze verify
-/usr/lib/systemd/system/oxidation-agent.service` → exit 0.
-That proves the unit parses, nothing about boot speed.
-
-Plan (not run yet; also printed by scripts/bench.sh):
-1. qemu/KVM, same vCPU/RAM for Oxidation and an AlmaLinux 10 bootc
-   baseline built the same way; 5 cold boots each, report median.
-2. In-guest `systemd-analyze time|blame|critical-chain|plot`.
-3. Host-side time to first SSH + GET :9109/healthz as the
-   user-visible "ready" number.
-Until then: no boot-speed claim. Kernel is AlmaLinux's; expect parity.
-
-## Debian comparison: asked on Reddit, not run yet
+## VM comparison: Oxidation 1.1 vs Debian / Fedora / Ubuntu / AlmaLinux (2026-12-24)
 
 The r/selfhosted 1.1 thread asked for benchmarks against Debian.
-Fair question, and the honest answer today is: there are none.
-Nothing on the website or in release notes should claim Oxidation is
-faster or smaller than Debian until this runs. The kernel is upstream
-Linux either way, so expect parity on most raw performance; the
-interesting differences are install/update behaviour, footprint, and
-idle resource use.
+They exist now. Harness, methodology, caveats, raw JSON and full logs:
+[`benchmarks/vm-compare/`](../benchmarks/vm-compare/README.md),
+results in
+[`benchmarks/vm-compare/results/2026-12-24/`](../benchmarks/vm-compare/results/2026-12-24/SUMMARY.md).
+Reproduce with `benchmarks/vm-compare/run.py` (see its README).
 
-Plan, same hardware for both, five runs each, medians reported:
+Setup: each distro's published cloud image (Oxidation 1.1.0 keyless
+qcow2, Debian 13 genericcloud, Fedora Cloud Base 45-1.4, Ubuntu
+26.04 server cloudimg, AlmaLinux 10.3 GenericCloud as base control),
+identical QEMU/KVM VM (2 vCPU, 4 GiB RAM, 40 GiB virtio disk, OVMF
+UEFI), one at a time on a Ryzen 9 6900HS laptop that was also doing
+other work (load averages recorded per run). Five boots each, medians.
+Image hashes verified against each distro's published checksums
+(`images.json` in the results dir).
 
-1. **Systems.** Oxidation 1.1 Azure ISO vs Debian 13 netinst with a
-   minimal server install (SSH server, standard utilities, no
-   desktop), plus AlmaLinux 10 as the base-parity control. Same VM
-   shape for all three: 2 vCPU, 4 GiB RAM, 40 GiB virtio disk, UEFI,
-   virtio network, fresh disk per run.
-2. **Install.** Wall-clock from boot of install media to first SSH
-   login, and clicks/keystrokes needed. Oxidation offline from ISO;
-   Debian both offline-minimal and with network, labelled separately.
-3. **Footprint.** Disk used after install and after first update,
-   package count, idle RAM (`free -m` after 5 minutes idle), running
-   service count.
-4. **Boot.** Cold boot to SSH answering and to `systemctl
-   is-system-running` reporting running; `systemd-analyze time`,
-   `blame`, and `critical-chain` in the guest.
-5. **Update.** Time and download size for a full system update, and
-   rollback time (Oxidation bootc rollback vs Debian having no
-   equivalent without snapshots; say so, do not score it as zero).
-6. **Workload sanity.** One boring server task on both, same
-   container: Podman running nginx serving a static file, `wrk` or
-   `ab` from the host. This mostly proves the kernel/network path is
-   at parity, which is the expected result.
-7. **Publish raw numbers.** Script, VM definitions, versions, and
-   every run, not just medians, in this file. If Debian wins a
-   category, it stays in the table.
+| Measurement | Oxidation 1.1 | Debian 13 | Fedora 45 | Ubuntu 26.04 | AlmaLinux 10 |
+|---|---|---|---|---|---|
+| Image file size | 1.22 GiB | 0.32 GiB | 0.57 GiB | 0.79 GiB | 0.48 GiB |
+| First boot to provisioned (cloud-init done) | 23.1s | 18.2s | 13.8s | 31.2s | 19.4s |
+| Boot to SSH works (median of 5) | 15.0s | 13.6s | 11.6s | 24.1s | 13.0s |
+| Boot finished (`systemd-analyze` total) | 33.7s | 9.8s | 8.5s | 20.6s | 13.6s |
+| Idle RAM used (~5 min) | 442 MiB | 272 MiB | 506 MiB | 465 MiB | 402 MiB |
+| Disk used, fresh | 2.9G (`/sysroot`) | 0.6G | 0.7G | 1.9G | 1.5G |
+| Packages, fresh | 569 | 322 | 448 | 674 | 380 |
+| SSH `true` latency (median of 20) | 0.136s | 0.154s | 0.295s | 0.407s | 0.153s |
+| Package metadata refresh | 5.6s (18.6s first try) | 11.1s | 27.1s | 39.6s | 14.1s |
+| Install htop+jq+tree | 10.2s (`dnf --transient`) | 6.4s | 9.0s | 14.6s | failed: no htop in default repos |
+| Pending updates that day | 50 | 1 | 184 | 51 | 55 |
 
-Until then: no boot-speed claim, no smaller-than-Debian claim, no
-faster-than-Debian claim.
+Honest read:
+
+- **Oxidation is not faster or smaller than Debian.** Debian's image
+  is a quarter the size, idles at 272 MiB vs 442 MiB, uses 0.6G of
+  disk vs 2.9G, and finishes booting in 9.8s vs 33.7s. If footprint
+  is the priority, Debian wins and this table says so.
+- **Boot-finish is Oxidation's worst number, and it is kdump.**
+  SSH is up at ~15s, but `kdump.service` runs 23.9s at 4 GiB (it
+  skips only under 2 GiB). AlmaLinux, the base, finishes in 13.6s.
+  Fixing kdump arming (or not arming it by default in a VM) is the
+  single biggest boot win available. Not fixed yet; measured, named.
+- **Fedora boots fastest** (11.6s to SSH, 8.5s finished) and
+  provisions fastest. **Ubuntu is slowest** to SSH (24.1s) and to
+  provision (31.2s) in this shape.
+- **SSH latency is the one row Oxidation leads** (0.136s median),
+  with Alma/Debian close behind. Small numbers, one host; do not
+  build a marketing claim on 18ms.
+- **CPU/disk micro-workloads: parity, noise-dominated.** Two passes
+  of SHA-256/zlib/exec/disk disagreed by up to ~2x on the same distro
+  under laptop load. Both passes are published; neither ranks the
+  distros. The kernel is upstream Linux in all five, as expected.
+- **Packages:** Oxidation's read-only bootc root means plain
+  `dnf install` aborts by design; `dnf --transient` works (10.2s,
+  resets on reboot). EPEL is enabled, so htop installs; AlmaLinux as
+  shipped cannot install htop at all. A full-upgrade race was not
+  timed: image build dates differ (pending counts above), so it
+  would measure image age. Oxidation's real update path is bootc
+  image swap with rollback, which has no apt/dnf equivalent.
+
+Still not measured, still open: ISO installer wall-clock (Anaconda
+vs debian-installer vs Subiquity), bootc upgrade/rollback timing,
+and a container workload (podman nginx + load from host). Until
+those run, no install-speed claim either. The claim that survives
+this table is narrow: same kernel-class performance, atomic
+updates, bigger footprint, slower boot finish until kdump is fixed.

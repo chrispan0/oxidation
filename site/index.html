@@ -143,7 +143,22 @@ footer{margin-top:60px;padding-top:20px;border-top:2px solid var(--ink);
 
 <h2 id="benchmarks">Is it faster?</h2>
 
-<p>That is the goal: faster installs, boots, updates and everyday tools. I do not have the numbers to claim it yet. What I have is small stuff, measured in a container on my laptop on December 20, 2026, while it was under load. Treat these as rough:</p>
+<p>That is the goal: faster installs, boots, updates and everyday tools. I have numbers now, and they do not say Oxidation is faster. On December 24, 2026 I ran Oxidation 1.1, Debian 13, Fedora 45, Ubuntu 26.04 and AlmaLinux 10 in the same VM (2 vCPU, 4 GiB RAM, 40 GiB disk, published cloud images, five boots each, my laptop also doing other work). Debian is smaller and lighter. Fedora boots fastest. Oxidation finishes booting slowest. Here is the table:</p>
+
+<table>
+  <tr><th>Measured</th><th>Oxidation 1.1</th><th>Debian 13</th><th>Fedora 45</th><th>Ubuntu 26.04</th></tr>
+  <tr><td>Image size</td><td>1.22 GiB</td><td>0.32 GiB</td><td>0.57 GiB</td><td>0.79 GiB</td></tr>
+  <tr><td>First boot to provisioned</td><td>23.1s</td><td>18.2s</td><td>13.8s</td><td>31.2s</td></tr>
+  <tr><td>Boot to SSH, median of 5</td><td>15.0s</td><td>13.6s</td><td>11.6s</td><td>24.1s</td></tr>
+  <tr><td>Boot finished, systemd-analyze</td><td>33.7s</td><td>9.8s</td><td>8.5s</td><td>20.6s</td></tr>
+  <tr><td>Idle RAM</td><td>442 MiB</td><td>272 MiB</td><td>506 MiB</td><td>465 MiB</td></tr>
+  <tr><td>Disk used, fresh</td><td>2.9G</td><td>0.6G</td><td>0.7G</td><td>1.9G</td></tr>
+  <tr><td>SSH latency, median of 20</td><td>0.136s</td><td>0.154s</td><td>0.295s</td><td>0.407s</td></tr>
+</table>
+
+<p>Boot finished is my worst number, and I know why: kdump takes 23.9s at 4 GiB of RAM. SSH answers at about 15s, long before boot finishes. Fixing that is the biggest boot win available and it is not fixed yet. CPU and disk microbenchmarks disagreed with themselves across two passes under laptop load, which is what upstream-kernel parity looks like; I am not ranking anyone by them. The script, raw JSON and every log are in the repo at <a href="https://github.com/chrispan0/oxidation/tree/main/benchmarks/vm-compare">benchmarks/vm-compare</a>, AlmaLinux control included. ISO install timing is still not measured, so no install-speed claim either.</p>
+
+<p>Smaller tool numbers from a container on my laptop on December 20, 2026, while it was under load. Treat these as rough:</p>
 
 <table>
   <tr><th>Task</th><th>Result</th></tr>
@@ -154,7 +169,7 @@ footer{margin-top:60px;padding-top:20px;border-top:2px solid var(--ink);
   <tr><td>Container image size</td><td>1.8 GB</td></tr>
 </table>
 
-<p>Boot time is not measured. Neither is Debian, even though people have fairly asked. The kernel is upstream Linux either way, so I expect raw performance to be about even. The plan is Oxidation, Debian and AlmaLinux on the same VM shape, five runs each: install time, disk and idle RAM, boot to SSH, update and rollback. Every raw number gets published, including the categories Debian wins. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">Benchmark notes and plan.</a> Until then, no faster-or-smaller-than-Debian claim from me.</p>
+<p>So: no faster-or-smaller-than-Debian claim from me, because the numbers say the opposite. What Oxidation offers instead is atomic image updates with rollback. Full method, caveats and the categories Debian wins: <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">benchmark notes</a>.</p>
 
 <h2 id="security">Security</h2>
 
