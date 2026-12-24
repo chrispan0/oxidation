@@ -128,6 +128,10 @@ First completed runs on `main`, published warts and all:
   exposure to triage under the rule above, not Oxidation code, and
   they are why this page does not claim the image is CVE-clean.
 - **Trivy: first run failed to scan** (OCI archive where a Docker
-  tar was expected). Fixed to export a Docker archive; its first
-  real result lands in the Security tab under `trivy-image` and will
-  be summarized here once triaged.
+  tar was expected). Fixed to export a Docker archive. Its first
+  real scan of the same image found 41 matches (20 high, 18 medium,
+  3 low, no critical), almost all Go modules inside upstream EL10
+  binaries such as podman (`golang.org/x/net`, gRPC, go-jose). The
+  two scanners disagree in count because Grype also matches Go
+  stdlib and Python libraries that Trivy reports differently; both
+  result sets are in the Security tab, and neither is hidden.
