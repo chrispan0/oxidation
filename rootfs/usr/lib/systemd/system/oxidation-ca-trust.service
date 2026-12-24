@@ -24,7 +24,7 @@ ConditionPathExists=/usr/bin/update-ca-trust
 Type=oneshot
 RemainAfterExit=yes
 ExecCondition=/usr/bin/test ! -s /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
-ExecStart=/usr/bin/update-ca-trust extract
+ExecStart=/usr/libexec/oxidation-ca-trust
 
 [Install]
 WantedBy=sysinit.target

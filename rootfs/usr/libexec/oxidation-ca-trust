@@ -1,0 +1,21 @@
+#!/bin/sh
+# Restore the CA trust bundle Anaconda truncates on ostreecontainer
+# installs. Fast path: copy the pre-generated extracted tree the
+# image ships in /usr/share/oxidation/ca-trust-extracted (copied
+# from /etc at image build time, Containerfile) -- a file copy,
+# milliseconds. Slow path: update-ca-trust extract, measured
+# 2.09-2.40 s wall on a quiet host and 8.37 s under load
+# (2026-12-24), blocking cloud-init-local -> network -> SSH on
+# first boot. Installer %post regeneration was measured NOT
+# effective on the rootless ISO route (bundle still 0 bytes at
+# first boot), so this boot-time restore is the fix that counts.
+set -eu
+src=/usr/share/oxidation/ca-trust-extracted
+dst=/etc/pki/ca-trust/extracted
+if [ -s "$src/pem/tls-ca-bundle.pem" ]; then
+  mkdir -p "$dst"
+  cp -a "$src/." "$dst/"
+  restorecon -R "$dst" 2>/dev/null || true
+else
+  exec /usr/bin/update-ca-trust extract
+fi
