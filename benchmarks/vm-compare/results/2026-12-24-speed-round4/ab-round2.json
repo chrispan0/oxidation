@@ -1,0 +1,126 @@
+{
+ "base": [
+  {
+   "tag": "boot1",
+   "load": [
+    "26.44",
+    "30.85",
+    "19.09"
+   ],
+   "banner_s": 43.833,
+   "ssh_s": 45.065,
+   "analyze": "running\nStartup finished in 5.074s (kernel) + 7.525s (initrd) + 26.646s (userspace) = 39.245s \nmulti-user.target reached after 20.716s in userspace.",
+   "probe": "analyze=Startup finished in 5.074s (kernel) + 7.525s (initrd) + 26.646s (userspace) = 39.245s \nmulti=multi-user.target reached after 20.716s in userspace.\nsshd_active_mono=33155973\nusersess_mono=33145561\nci_done_mono=32935318\nci_before=network-online.target systemd-user-sessions.service cloud-config.target sshd.service cloud-init.target shutdown.target sshd-keygen.service\nmem=3905 449 3455\nsvc_running=17\nfailed=0\ngssproxy=active\nmemcur chronyd.service 6696960\nmemcur dbus-broker.service 2482176\nmemcur firewalld.service 42938368\nmemcur getty@tty1.service 364544\nmemcur gssproxy.service 2363392\nmemcur irqbalance.service 954368\nmemcur NetworkManager.service 7725056\nmemcur oxidation-agent.service 1122304\nmemcur polkit.service 5517312\nmemcur serial-getty@ttyS0.service 606208\nmemcur sshd.service 6664192\nmemcur systemd-hostnamed.service 2682880\nmemcur systemd-journald.service 27172864\nmemcur systemd-logind.service 3497984\nmemcur systemd-udevd.service 25149440\nmemcur systemd-userdbd.service 5156864\nmemcur user@1000.service 5439488\nps   RSS COMMAND\nps 46496 firewalld\nps 37316 systemd\nps 23784 systemd-journal\nps 18888 NetworkManager\nps 13436 systemd\nps 11404 systemd-udevd\nps 10324 sshd-session\nps 10064 systemd-logind\nps  9256 polkitd\nps  8976 systemd-hostnam\nps  7792 sshd-session\nps  7680 gssproxy\nps  7384 systemd-userwor\nps  7280 systemd-userwor\nps  7252 systemd-userwor\n"
+  },
+  {
+   "tag": "boot2",
+   "load": [
+    "28.63",
+    "24.33",
+    "18.83"
+   ],
+   "banner_s": 88.78,
+   "ssh_s": 90.193,
+   "analyze": "running\nStartup finished in 15.126s (kernel) + 14.057s (initrd) + 26.303s (userspace) = 55.487s \nmulti-user.target reached after 22.347s in userspace.",
+   "probe": "analyze=Startup finished in 15.126s (kernel) + 14.057s (initrd) + 26.303s (userspace) = 55.487s \nmulti=multi-user.target reached after 22.347s in userspace.\nsshd_active_mono=51464828\nusersess_mono=51414273\nci_done_mono=51303835\nci_before=cloud-init.target sshd-keygen.service cloud-config.target sshd.service systemd-user-sessions.service shutdown.target network-online.target\nmem=3904 464 3440\nsvc_running=17\nfailed=0\ngssproxy=active\nmemcur chronyd.service 6705152\nmemcur dbus-broker.service 2502656\nmemcur firewalld.service 43999232\nmemcur getty@tty1.service 356352\nmemcur gssproxy.service 2355200\nmemcur irqbalance.service 954368\nmemcur NetworkManager.service 7434240\nmemcur oxidation-agent.service 1126400\nmemcur polkit.service 5758976\nmemcur serial-getty@ttyS0.service 376832\nmemcur sshd.service 6623232\nmemcur systemd-hostnamed.service 2674688\nmemcur systemd-journald.service 35577856\nmemcur systemd-logind.service 3747840\nmemcur systemd-udevd.service 25305088\nmemcur systemd-userdbd.service 5406720\nmemcur user@1000.service 5128192\nps   RSS COMMAND\nps 47304 firewalld\nps 37320 systemd\nps 18812 NetworkManager\nps 16280 systemd-journal\nps 13684 systemd\nps 11580 systemd-udevd\nps 10340 systemd-logind\nps 10300 sshd-session\nps  9360 polkitd\nps  9224 systemd-hostnam\nps  7820 sshd-session\nps  7632 gssproxy\nps  7404 systemd-userwor\nps  7320 systemd-userwor\nps  7308 systemd-userwor\n"
+  },
+  {
+   "tag": "boot3",
+   "load": [
+    "29.11",
+    "25.17",
+    "20.33"
+   ],
+   "banner_s": 94.913,
+   "ssh_s": 95.932,
+   "analyze": "running\nStartup finished in 6.467s (kernel) + 8.084s (initrd) + 26.868s (userspace) = 41.419s \nmulti-user.target reached after 22.940s in userspace.",
+   "probe": "analyze=Startup finished in 6.467s (kernel) + 8.084s (initrd) + 26.868s (userspace) = 41.419s \nmulti=multi-user.target reached after 22.940s in userspace.\nsshd_active_mono=37416733\nusersess_mono=37368719\nci_done_mono=37256271\nci_before=network-online.target sshd-keygen.service systemd-user-sessions.service sshd.service shutdown.target cloud-config.target cloud-init.target\nmem=3904 463 3441\nsvc_running=17\nfailed=0\ngssproxy=active\nmemcur chronyd.service 6696960\nmemcur dbus-broker.service 2494464\nmemcur firewalld.service 43520000\nmemcur getty@tty1.service 364544\nmemcur gssproxy.service 2355200\nmemcur irqbalance.service 966656\nmemcur NetworkManager.service 7700480\nmemcur oxidation-agent.service 1130496\nmemcur polkit.service 5763072\nmemcur serial-getty@ttyS0.service 372736\nmemcur sshd.service 6668288\nmemcur systemd-hostnamed.service 2678784\nmemcur systemd-journald.service 18817024\nmemcur systemd-logind.service 3284992\nmemcur systemd-udevd.service 25219072\nmemcur systemd-userdbd.service 5398528\nmemcur user@1000.service 5124096\nps   RSS COMMAND\nps 46844 firewalld\nps 37240 systemd\nps 19016 NetworkManager\nps 16840 systemd-journal\nps 13484 systemd\nps 11500 systemd-udevd\nps 10368 sshd-session\nps 10152 systemd-logind\nps  9208 polkitd\nps  9188 systemd-hostnam\nps  7752 sshd-session\nps  7400 systemd-userwor\nps  7332 systemd-userwor\nps  7328 systemd-userwor\nps  7288 gssproxy\n"
+  },
+  {
+   "tag": "boot4",
+   "load": [
+    "19.28",
+    "24.07",
+    "21.04"
+   ],
+   "banner_s": 50.808,
+   "ssh_s": 52.056,
+   "analyze": "running\nStartup finished in 5.398s (kernel) + 10.151s (initrd) + 35.232s (userspace) = 50.782s \nmulti-user.target reached after 28.605s in userspace.",
+   "probe": "analyze=Startup finished in 5.398s (kernel) + 10.151s (initrd) + 35.232s (userspace) = 50.782s \nmulti=multi-user.target reached after 28.605s in userspace.\nsshd_active_mono=44084454\nusersess_mono=44010147\nci_done_mono=43868618\nci_before=shutdown.target cloud-config.target network-online.target sshd-keygen.service sshd.service cloud-init.target systemd-user-sessions.service\nmem=3905 461 3443\nsvc_running=16\nfailed=0\ngssproxy=active\nmemcur chronyd.service 6701056\nmemcur dbus-broker.service 2580480\nmemcur firewalld.service 45117440\nmemcur getty@tty1.service 356352\nmemcur gssproxy.service 2625536\nmemcur irqbalance.service 1224704\nmemcur NetworkManager.service 7417856\nmemcur oxidation-agent.service 1118208\nmemcur polkit.service 5496832\nmemcur serial-getty@ttyS0.service 372736\nmemcur sshd.service 6660096\nmemcur systemd-journald.service 19042304\nmemcur systemd-logind.service 3756032\nmemcur systemd-udevd.service 25292800\nmemcur systemd-userdbd.service 5136384\nmemcur user@1000.service 5111808\nps   RSS COMMAND\nps 48448 firewalld\nps 37244 systemd\nps 18924 NetworkManager\nps 17936 systemd-journal\nps 13556 systemd\nps 11576 systemd-udevd\nps 10332 sshd-session\nps 10260 systemd-logind\nps  9448 polkitd\nps  7712 sshd-session\nps  7572 gssproxy\nps  7380 systemd-userwor\nps  7280 systemd-userwor\nps  7092 systemd-userwor\nps  6352 sshd\n"
+  },
+  {
+   "tag": "boot5",
+   "load": [
+    "23.95",
+    "26.47",
+    "22.84"
+   ],
+   "banner_s": 81.826,
+   "ssh_s": 83.365,
+   "analyze": "running\nStartup finished in 5.095s (kernel) + 7.182s (initrd) + 25.418s (userspace) = 37.696s \nmulti-user.target reached after 17.460s in userspace.",
+   "probe": "analyze=Startup finished in 5.095s (kernel) + 7.182s (initrd) + 25.418s (userspace) = 37.696s \nmulti=multi-user.target reached after 17.460s in userspace.\nsshd_active_mono=29623205\nusersess_mono=29540940\nci_done_mono=29320949\nci_before=cloud-config.target sshd-keygen.service sshd.service shutdown.target cloud-init.target network-online.target systemd-user-sessions.service\nmem=3904 471 3433\nsvc_running=16\nfailed=0\ngssproxy=active\nmemcur chronyd.service 6701056\nmemcur dbus-broker.service 2535424\nmemcur firewalld.service 43458560\nmemcur getty@tty1.service 356352\nmemcur gssproxy.service 2359296\nmemcur irqbalance.service 954368\nmemcur NetworkManager.service 7426048\nmemcur oxidation-agent.service 1138688\nmemcur polkit.service 5246976\nmemcur serial-getty@ttyS0.service 360448\nmemcur sshd.service 6676480\nmemcur systemd-journald.service 19062784\nmemcur systemd-logind.service 3268608\nmemcur systemd-udevd.service 25178112\nmemcur systemd-userdbd.service 5156864\nmemcur user@1000.service 5120000\nps   RSS COMMAND\nps 47108 firewalld\nps 37412 systemd\nps 18560 NetworkManager\nps 18528 systemd-journal\nps 13416 systemd\nps 11456 systemd-udevd\nps 10364 systemd-logind\nps 10272 sshd-session\nps  9312 polkitd\nps  7828 sshd-session\nps  7680 gssproxy\nps  7436 systemd-userwor\nps  7168 systemd-userwor\nps  7164 systemd-userwor\nps  6320 sshd\n"
+  }
+ ],
+ "new": [
+  {
+   "tag": "boot1",
+   "load": [
+    "10.00",
+    "22.35",
+    "17.61"
+   ],
+   "banner_s": 43.444,
+   "ssh_s": 54.573,
+   "analyze": "running\nStartup finished in 3.578s (kernel) + 8.551s (initrd) + 1min 10.098s (userspace) = 1min 22.227s \nmulti-user.target reached after 22.595s in userspace.",
+   "probe": "analyze=Startup finished in 3.578s (kernel) + 8.551s (initrd) + 1min 10.098s (userspace) = 1min 22.227s \nmulti=multi-user.target reached after 22.595s in userspace.\nsshd_active_mono=34274226\nusersess_mono=34222765\nci_done_mono=57285959\nci_before=sshd-keygen.service shutdown.target cloud-config.target network-online.target cloud-init.target\nmem=3905 448 3456\nsvc_running=15\nfailed=0\ngssproxy=inactive\nmemcur chronyd.service 6692864\nmemcur dbus-broker.service 2752512\nmemcur firewalld.service 44875776\nmemcur getty@tty1.service 360448\nmemcur irqbalance.service 950272\nmemcur NetworkManager.service 7991296\nmemcur oxidation-agent.service 1126400\nmemcur polkit.service 5492736\nmemcur serial-getty@ttyS0.service 364544\nmemcur sshd.service 7114752\nmemcur systemd-journald.service 27168768\nmemcur systemd-logind.service 3514368\nmemcur systemd-udevd.service 25190400\nmemcur systemd-userdbd.service 5668864\nmemcur user@1000.service 5107712\nps   RSS COMMAND\nps 47216 firewalld\nps 37304 systemd\nps 31780 systemd-journal\nps 18892 NetworkManager\nps 13436 systemd\nps 11540 systemd-udevd\nps 10372 sshd-session\nps 10320 systemd-logind\nps  9260 polkitd\nps  7800 sshd-session\nps  7432 systemd-userwor\nps  7376 systemd-userwor\nps  7132 systemd-userwor\nps  6304 sshd\nps  6168 systemd-userdbd\n"
+  },
+  {
+   "tag": "boot2",
+   "load": [
+    "22.14",
+    "24.57",
+    "19.64"
+   ],
+   "banner_s": 45.392,
+   "ssh_s": 46.725,
+   "analyze": "running\nStartup finished in 5.184s (kernel) + 11.200s (initrd) + 31.368s (userspace) = 47.752s \nmulti-user.target reached after 18.607s in userspace.",
+   "probe": "analyze=Startup finished in 5.184s (kernel) + 11.200s (initrd) + 31.368s (userspace) = 47.752s \nmulti=multi-user.target reached after 18.607s in userspace.\nsshd_active_mono=34851773\nusersess_mono=34795712\nci_done_mono=39205638\nci_before=cloud-init.target network-online.target cloud-config.target shutdown.target sshd-keygen.service\nmem=3905 443 3461\nsvc_running=15\nfailed=0\ngssproxy=inactive\nmemcur chronyd.service 6696960\nmemcur dbus-broker.service 2494464\nmemcur firewalld.service 44724224\nmemcur getty@tty1.service 352256\nmemcur irqbalance.service 1220608\nmemcur NetworkManager.service 7458816\nmemcur oxidation-agent.service 1134592\nmemcur polkit.service 5238784\nmemcur serial-getty@ttyS0.service 364544\nmemcur sshd.service 7118848\nmemcur systemd-journald.service 27160576\nmemcur systemd-logind.service 3276800\nmemcur systemd-udevd.service 25247744\nmemcur systemd-userdbd.service 5156864\nmemcur user@1000.service 5111808\nps   RSS COMMAND\nps 48356 firewalld\nps 37400 systemd\nps 32328 systemd-journal\nps 18984 NetworkManager\nps 13372 systemd\nps 11564 systemd-udevd\nps 10328 systemd-logind\nps 10324 sshd-session\nps  9368 polkitd\nps  7648 sshd-session\nps  7388 systemd-userwor\nps  7364 systemd-userwor\nps  7152 systemd-userwor\nps  6316 sshd\nps  6260 systemd-userdbd\n"
+  },
+  {
+   "tag": "boot3",
+   "load": [
+    "27.16",
+    "26.45",
+    "21.49"
+   ],
+   "banner_s": 45.895,
+   "ssh_s": 46.749,
+   "analyze": "running\nStartup finished in 2.473s (kernel) + 4.795s (initrd) + 17.436s (userspace) = 24.704s \nmulti-user.target reached after 11.146s in userspace.",
+   "probe": "analyze=Startup finished in 2.473s (kernel) + 4.795s (initrd) + 17.436s (userspace) = 24.704s \nmulti=multi-user.target reached after 11.146s in userspace.\nsshd_active_mono=18366074\nusersess_mono=18297646\nci_done_mono=20958162\nci_before=shutdown.target cloud-init.target cloud-config.target sshd-keygen.service network-online.target\nmem=3905 477 3427\nsvc_running=16\nfailed=0\ngssproxy=inactive\nmemcur chronyd.service 6701056\nmemcur dbus-broker.service 2764800\nmemcur firewalld.service 45031424\nmemcur getty@tty1.service 360448\nmemcur irqbalance.service 958464\nmemcur NetworkManager.service 7426048\nmemcur oxidation-agent.service 1122304\nmemcur polkit.service 5754880\nmemcur serial-getty@ttyS0.service 368640\nmemcur sshd.service 7127040\nmemcur systemd-hostnamed.service 2682880\nmemcur systemd-journald.service 27172864\nmemcur systemd-logind.service 3506176\nmemcur systemd-udevd.service 25260032\nmemcur systemd-userdbd.service 5423104\nmemcur user@1000.service 5115904\nps   RSS COMMAND\nps 48584 firewalld\nps 37448 systemd\nps 31696 systemd-journal\nps 18728 NetworkManager\nps 13692 systemd\nps 11604 systemd-udevd\nps 10284 sshd-session\nps 10216 systemd-logind\nps  9316 polkitd\nps  9180 systemd-hostnam\nps  7676 sshd-session\nps  7368 systemd-userwor\nps  7292 systemd-userwor\nps  7276 systemd-userwor\nps  6348 sshd\n"
+  },
+  {
+   "tag": "boot4",
+   "load": [
+    "30.16",
+    "25.62",
+    "21.90"
+   ],
+   "banner_s": 110.167,
+   "ssh_s": 111.902,
+   "analyze": "running\nStartup finished in 29.005s (kernel) + 9.138s (initrd) + 32.748s (userspace) = 1min 10.891s \nmulti-user.target reached after 20.231s in userspace.",
+   "probe": "analyze=Startup finished in 29.005s (kernel) + 9.138s (initrd) + 32.748s (userspace) = 1min 10.891s \nmulti=multi-user.target reached after 20.231s in userspace.\nsshd_active_mono=58048572\nusersess_mono=58197327\nci_done_mono=63055731\nci_before=sshd-keygen.service shutdown.target cloud-config.target cloud-init.target network-online.target\nmem=3904 451 3453\nsvc_running=16\nfailed=0\ngssproxy=inactive\nmemcur chronyd.service 6692864\nmemcur dbus-broker.service 2740224\nmemcur firewalld.service 44060672\nmemcur getty@tty1.service 364544\nmemcur irqbalance.service 958464\nmemcur NetworkManager.service 7688192\nmemcur oxidation-agent.service 1122304\nmemcur polkit.service 5758976\nmemcur serial-getty@ttyS0.service 368640\nmemcur sshd.service 7086080\nmemcur systemd-hostnamed.service 2678784\nmemcur systemd-journald.service 27176960\nmemcur systemd-logind.service 3260416\nmemcur systemd-udevd.service 25194496\nmemcur systemd-userdbd.service 5668864\nmemcur user@1000.service 5115904\nps   RSS COMMAND\nps 47624 firewalld\nps 37244 systemd\nps 31968 systemd-journal\nps 18752 NetworkManager\nps 13416 systemd\nps 11544 systemd-udevd\nps 10304 sshd-session\nps 10152 systemd-logind\nps  9368 polkitd\nps  9048 systemd-hostnam\nps  7832 sshd-session\nps  7436 systemd-userwor\nps  7392 systemd-userwor\nps  7372 systemd-userwor\nps  6316 systemd-userdbd\n"
+  },
+  {
+   "tag": "boot5",
+   "load": [
+    "15.36",
+    "22.58",
+    "21.84"
+   ],
+   "banner_s": 54.546,
+   "ssh_s": 55.486,
+   "analyze": "running\nStartup finished in 4.745s (kernel) + 4.938s (initrd) + 46.417s (userspace) = 56.101s \nmulti-user.target reached after 36.303s in userspace.",
+   "probe": "analyze=Startup finished in 4.745s (kernel) + 4.938s (initrd) + 46.417s (userspace) = 56.101s \nmulti=multi-user.target reached after 36.303s in userspace.\nsshd_active_mono=45932705\nusersess_mono=45860207\nci_done_mono=48491738\nci_before=sshd-keygen.service shutdown.target cloud-config.target network-online.target cloud-init.target\nmem=3904 473 3431\nsvc_running=16\nfailed=0\ngssproxy=inactive\nmemcur chronyd.service 6692864\nmemcur dbus-broker.service 2539520\nmemcur firewalld.service 45211648\nmemcur getty@tty1.service 368640\nmemcur irqbalance.service 962560\nmemcur NetworkManager.service 7692288\nmemcur oxidation-agent.service 1134592\nmemcur polkit.service 5763072\nmemcur serial-getty@ttyS0.service 360448\nmemcur sshd.service 7118848\nmemcur systemd-hostnamed.service 2686976\nmemcur systemd-journald.service 31367168\nmemcur systemd-logind.service 3489792\nmemcur systemd-udevd.service 24702976\nmemcur systemd-userdbd.service 5152768\nmemcur user@1000.service 5132288\nps   RSS COMMAND\nps 48648 firewalld\nps 37320 systemd\nps 33744 systemd-journal\nps 18612 NetworkManager\nps 13540 systemd\nps 11600 systemd-udevd\nps 10332 sshd-session\nps 10028 systemd-logind\nps  9256 polkitd\nps  9020 systemd-hostnam\nps  7896 sshd-session\nps  7492 systemd-userwor\nps  7400 systemd-userwor\nps  7212 systemd-userwor\nps  6344 sshd\n"
+  }
+ ]
+}
