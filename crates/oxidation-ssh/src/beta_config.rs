@@ -11,6 +11,17 @@ use std::path::PathBuf;
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/oxidation/ssh-beta/config";
 pub const DEFAULT_HOST_KEY_PATH: &str = "/etc/oxidation/ssh-beta/host_key";
 pub const BETA_PORT: u16 = 2222;
+pub const PURE_CONFIG_PATH: &str = "/etc/oxidation/ssh/config";
+pub const PURE_HOST_KEY_PATH: &str = "/etc/oxidation/ssh/host_key";
+
+/// Which product this daemon instance serves. `Beta` is the
+/// appliance side-by-side soak on 2222; `Pure` is the default SSH
+/// server of Oxidation Pure on port 22 (no OpenSSH exists there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    Beta,
+    Pure,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BetaConfig {
@@ -30,6 +41,17 @@ pub struct BetaConfig {
     pub max_auth_attempts: usize,
     pub idle_timeout_secs: u64,
     pub max_session_secs: u64,
+    pub profile: Profile,
+    /// Append-only hash-chained audit log path. Unset in beta
+    /// (stderr/journal only); Pure installs set it.
+    pub audit_log: Option<PathBuf>,
+    /// Native SFTP subsystem (Pure default; replaces OpenSSH's
+    /// sftp-server binary). Can be disabled per install.
+    pub sftp_enabled: bool,
+    pub penalty_threshold: u32,
+    pub penalty_subnet_threshold: u32,
+    pub penalty_base_ban_secs: u64,
+    pub penalty_max_ban_secs: u64,
 }
 
 impl Default for BetaConfig {
@@ -44,6 +66,13 @@ impl Default for BetaConfig {
             max_auth_attempts: 3,
             idle_timeout_secs: 600,
             max_session_secs: 86_400,
+            profile: Profile::Beta,
+            audit_log: None,
+            sftp_enabled: true,
+            penalty_threshold: 5,
+            penalty_subnet_threshold: 25,
+            penalty_base_ban_secs: 60,
+            penalty_max_ban_secs: 3600,
         }
     }
 }
@@ -140,12 +169,47 @@ impl BetaConfig {
                 "max_session_secs" => {
                     config.max_session_secs = bounded_u64(value, key, 60..=604_800)?
                 }
+                "profile" => {
+                    config.profile = match value {
+                        "beta" => Profile::Beta,
+                        "pure" => Profile::Pure,
+                        _ => return Err(format!("profile must be beta/pure, got {value:?}")),
+                    }
+                }
+                "audit_log" => config.audit_log = Some(absolute_path(value, key)?),
+                "sftp_enabled" => {
+                    config.sftp_enabled = match value {
+                        "yes" | "true" => true,
+                        "no" | "false" => false,
+                        _ => return Err(format!("sftp_enabled must be yes/no, got {value:?}")),
+                    }
+                }
+                "penalty_threshold" => {
+                    config.penalty_threshold =
+                        u32::try_from(bounded_u64(value, key, 1..=100)?).unwrap_or(5)
+                }
+                "penalty_subnet_threshold" => {
+                    config.penalty_subnet_threshold =
+                        u32::try_from(bounded_u64(value, key, 1..=10_000)?).unwrap_or(25)
+                }
+                "penalty_base_ban_secs" => {
+                    config.penalty_base_ban_secs = bounded_u64(value, key, 1..=86_400)?
+                }
+                "penalty_max_ban_secs" => {
+                    config.penalty_max_ban_secs = bounded_u64(value, key, 1..=604_800)?
+                }
                 other => {
                     return Err(format!(
                         "config line {line_number}: unknown key {other:?} (refusing to start)"
                     ));
                 }
             }
+        }
+        if config.penalty_subnet_threshold < config.penalty_threshold {
+            return Err("penalty_subnet_threshold must be >= penalty_threshold".into());
+        }
+        if config.penalty_base_ban_secs > config.penalty_max_ban_secs {
+            return Err("penalty_base_ban_secs must be <= penalty_max_ban_secs".into());
         }
         if !valid_admin_user(&config.admin_user) {
             return Err(
