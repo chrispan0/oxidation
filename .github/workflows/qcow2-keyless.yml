@@ -1,0 +1,190 @@
+name: qcow2 keyless (release candidate)
+
+# Builds the public, keyless qcow2 from the dispatched ref and
+# attaches it to this workflow run as an artifact. It never
+# creates a release and never publishes anything: a human checks
+# docs/release-1.1-checklist.md and uploads the artifact to the
+# release by hand.
+#
+# Keyless is the whole point. The 1.0 qcow2 embedded a personal
+# SSH key and had to be withdrawn. This workflow refuses to run
+# if a key file is configured, and fails unless the build
+# manifest proves no key was embedded. The keyed boot proof
+# stays in qcow2-proof.yml, whose artifact is never uploaded.
+"on":
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version for the artifact filename (for example 1.1.0)
+        type: string
+        required: true
+        default: '1.1.0'
+      codename:
+        description: Release codename for the artifact filename (lowercase)
+        type: string
+        required: true
+        default: 'azure'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qcow2-keyless-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qcow2-keyless:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      BOOTC_IMAGE_BUILDER_IMAGE: quay.io/centos-bootc/bootc-image-builder@sha256:d4898a27ad6376f2fb813b3600c16813f5765388edbc73e809eb4a61b031932d
+      OX_QEMU_MEMORY: '4096'
+      OX_QEMU_CPUS: '2'
+      OX_SSH_PORT: '2223'
+      OX_COCKPIT_PORT: '9091'
+      OX_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.fd
+      OX_OVMF_VARS_TEMPLATE: /usr/share/OVMF/OVMF_VARS_4M.fd
+      RELEASE_VERSION: ${{ inputs.version }}
+      RELEASE_CODENAME: ${{ inputs.codename }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Refuse a keyed build and validate inputs
+        run: |
+          if [[ -n "${OX_QCOW2_SSH_PUBKEY_FILE:-}" ]]; then
+            echo "::error::OX_QCOW2_SSH_PUBKEY_FILE is set. A keyed qcow2 is a test artifact and must never be the release candidate."
+            exit 1
+          fi
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must look like 1.1.0, got: $RELEASE_VERSION"
+            exit 1
+          fi
+          if [[ ! "$RELEASE_CODENAME" =~ ^[a-z]+$ ]]; then
+            echo "::error::codename must be one lowercase word, got: $RELEASE_CODENAME"
+            exit 1
+          fi
+          echo "Keyless qcow2 candidate: oxidation-${RELEASE_VERSION}-${RELEASE_CODENAME}-x86_64.qcow2 from $GITHUB_SHA"
+
+      - name: Prepare runner
+        timeout-minutes: 10
+        run: |
+          mkdir -p "$RUNNER_TEMP/qcow2-keyless-logs"
+          for toolchain in /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL; do
+            if [[ -e "$toolchain" ]]; then
+              sudo rm -rf -- "$toolchain"
+            fi
+          done
+          for path in "$GITHUB_WORKSPACE" /var/lib "$RUNNER_TEMP"; do
+            free_kib=$(df -Pk -- "$path" | awk 'NR == 2 { print $4 }')
+            if (( free_kib < 30 * 1024 * 1024 )); then
+              echo "::error::Need at least 30 GiB free on the filesystem for $path (available: $free_kib KiB)"
+              exit 1
+            fi
+            echo "$path: $free_kib KiB free"
+          done
+          sudo apt-get update
+          sudo apt-get install -y podman uidmap qemu-system-x86 qemu-utils ovmf
+          test -r "$OX_OVMF_CODE"
+          test -r "$OX_OVMF_VARS_TEMPLATE"
+          if [[ -c /dev/kvm ]]; then
+            sudo chmod a+rw /dev/kvm
+          fi
+          podman --version
+          qemu-system-x86_64 --version | head -1
+
+      - name: Build image (rootful)
+        timeout-minutes: 60
+        run: |
+          set -o pipefail
+          sudo podman build --pull=newer \
+            --build-arg "OX_GIT_REV=$GITHUB_SHA" \
+            -t localhost/oxidation:dev -f Containerfile . 2>&1 |
+            tee "$RUNNER_TEMP/qcow2-keyless-logs/build-image.log"
+          sudo podman image inspect localhost/oxidation:dev --format '{{.Id}}'
+
+      - name: Build keyless qcow2
+        timeout-minutes: 60
+        run: |
+          set -o pipefail
+          # Free build cache first, but never prune --all: that
+          # removes the tagged image just built (see
+          # qcow2-proof.yml, run 51190067499).
+          sudo podman builder prune --force || true
+          sudo podman image prune --force || true
+          sudo podman image inspect localhost/oxidation:dev --format '{{.Id}}'
+          # No OX_QCOW2_SSH_PUBKEY_FILE: build-qcow2.sh then
+          # creates user oxidation in wheel with no password, no
+          # SSH key, and no test sudoers drop-in.
+          sudo --preserve-env=BOOTC_IMAGE_BUILDER_IMAGE \
+            scripts/build-qcow2.sh localhost/oxidation:dev 2>&1 |
+            tee "$RUNNER_TEMP/qcow2-keyless-logs/build-qcow2.log"
+
+      - name: Prove the artifact is keyless
+        run: |
+          manifest=output/qcow2/manifest.txt
+          cat "$manifest"
+          grep -qx 'ssh_key_embedded=no' "$manifest" || {
+            echo "::error::manifest does not prove a keyless build; refusing to upload"
+            exit 1
+          }
+          grep -qx 'ssh_key_fingerprint=' "$manifest" || {
+            echo "::error::manifest carries an SSH key fingerprint; refusing to upload"
+            exit 1
+          }
+          grep -qx "git_rev=$GITHUB_SHA" "$manifest" || {
+            echo "::error::manifest git_rev is not the dispatched commit; refusing to upload"
+            exit 1
+          }
+          qemu-img check output/qcow2/disk.qcow2
+          qemu-img info output/qcow2/disk.qcow2
+
+      - name: Snapshot boot test (artifact unchanged)
+        timeout-minutes: 20
+        run: |
+          set -o pipefail
+          scripts/boot-test.sh --check --verify-manifest \
+            --timeout 600 --log "$RUNNER_TEMP/qcow2-keyless-logs/boot-serial.log" \
+            output/qcow2/disk.qcow2 2>&1 |
+            tee "$RUNNER_TEMP/qcow2-keyless-logs/boot-test.log"
+          # The boot test uses snapshot=on; prove the hash the
+          # manifest recorded is still the artifact's hash.
+          (cd output/qcow2 && sha256sum -c disk.qcow2.sha256)
+
+      - name: Stage release-named artifact
+        id: stage
+        run: |
+          name="oxidation-${RELEASE_VERSION}-${RELEASE_CODENAME}-x86_64.qcow2"
+          mkdir -p "$RUNNER_TEMP/qcow2-keyless-artifact"
+          cp output/qcow2/disk.qcow2 "$RUNNER_TEMP/qcow2-keyless-artifact/$name"
+          cp output/qcow2/manifest.txt "$RUNNER_TEMP/qcow2-keyless-artifact/$name.manifest.txt"
+          (cd "$RUNNER_TEMP/qcow2-keyless-artifact" && sha256sum "$name" > "$name.sha256")
+          cat "$RUNNER_TEMP/qcow2-keyless-artifact/$name.sha256"
+          stat -c '%s bytes' "$RUNNER_TEMP/qcow2-keyless-artifact/$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize
+        if: always()
+        env:
+          ARTIFACT_NAME: ${{ steps.stage.outputs.name }}
+        run: |
+          {
+            echo '## Keyless qcow2 release candidate'
+            echo
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Artifact: ${ARTIFACT_NAME:-not staged}"
+            echo '- Manifest proves ssh_key_embedded=no (checked before upload).'
+            echo '- Workflow artifact only. Nothing was released or published.'
+            echo '- A human uploads it to the release only after docs/release-1.1-checklist.md passes, including the authenticated cloud-init/sudo proof on a throwaway overlay.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload keyless qcow2 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-${{ inputs.version }}-${{ inputs.codename }}-x86_64-qcow2
+          path: ${{ runner.temp }}/qcow2-keyless-artifact/
+          if-no-files-found: error
