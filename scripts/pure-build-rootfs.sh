@@ -53,7 +53,7 @@ check_static() { # path label allow-dynamic(0/1)
     *"static-pie linked"*|*"statically linked"*) ;;
     *)
       if [ "$3" = 1 ]; then
-        echo "  WARNING: $2 is dynamically linked (known gap, see docs/pure.md)"
+        echo "  WARNING: $2 is dynamically linked (known gap, see docs/pure-libc.md)"
       else
         echo "  ERROR: $2 is not static" >&2
         fail=1
@@ -127,7 +127,7 @@ fi
 
 # Minimal account databases. Passwords are locked ("!") in the proof
 # rootfs: firstboot/user management sets real credentials (the Rust
-# passwd/shadow tooling gap is tracked in docs/pure.md). nushell is
+# passwd/shadow tooling gap is tracked in docs/pure-libc.md). nushell is
 # the login shell; there is deliberately no /bin/sh yet (POSIX sh is
 # an open gap, brush is the candidate), so scripts with #!/bin/sh
 # will not run in this rootfs and that failure is meant to be loud.

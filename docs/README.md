@@ -72,6 +72,10 @@ a bug.
   [publish readiness](publish-readiness.md) is the first-publish gate.
 - [Installer](installer.md) · [Live installer GUI](installer-live.md) ·
   [Installer safety](installer-safety.md)
+- [Oxidation Pure](pure.md): 2.0 Bronze direction, fully Rust
+  userspace on a Linux kernel. [Pure libc decision](pure-libc.md):
+  musl static-pie verdict, relibc re-evaluation triggers,
+  base-system inventory and gaps.
 - [Rust everywhere](rust-everywhere.md): the layered plan and what
   stays C. [Init parity](init-parity.md) · [Kernel](kernel.md) ·
   [SSH (russh) evaluation](ssh-russh-evaluation.md)

@@ -59,7 +59,7 @@ smoke "passwd readable" inroot /usr/bin/cat /etc/passwd
 if [ -e "$rootfs/bin/sh" ]; then
   echo "NOTE: /bin/sh exists in rootfs (POSIX sh gap closed?)"
 else
-  echo "KNOWN GAP: no /bin/sh in rootfs (see docs/pure.md)"
+  echo "KNOWN GAP: no /bin/sh in rootfs (see docs/pure-libc.md)"
 fi
 
 echo
