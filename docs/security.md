@@ -69,8 +69,10 @@ unless marked "today".
   connection profiles are purged at build too (a profile bound to a
   build/proof NIC is dead weight on any other hardware; NM
   auto-creates a DHCP wired profile and cloud-init renders its
-  own), and the shipped default hostname is `oxidation` until
-  kickstart/cloud-init/the operator sets one -- never a proof name.
+  own), and no hostname is baked into the image (the builder masks
+  `/etc/hostname`; verified in the built layers 2026-12-24): the
+  booted name comes from kickstart/cloud-init/the operator, with
+  `oxidation` as the installer-side default -- never a proof name.
 - firewalld default zone `public` allows only `ssh` and `cockpit`
   services, with no intra-zone forwarding
   (`rootfs/etc/firewalld/zones/public.xml`). Cockpit is an admin UI

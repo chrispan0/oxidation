@@ -188,8 +188,10 @@ RUN sed -i \
 # the systemd random seed, and any NetworkManager connection profiles
 # (bound to a build/proof NIC; NM auto-creates a DHCP wired profile
 # on boot and cloud-init renders its own), so clones never share an
-# identity or a dead NIC profile. /etc/hostname stays the shipped
-# default "oxidation" until kickstart/cloud-init/user sets one.
+# identity or a dead NIC profile. No hostname is baked in either:
+# the builder masks /etc/hostname, so the booted name comes from
+# kickstart/cloud-init/the operator (rootfs/etc/hostname is the
+# installer-side default, "oxidation").
 RUN rm -rf /var/cache/* /var/log/* /var/lib/dnf /var/lib/cloud /tmp/* /run/* 2>/dev/null; \
     rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub \
           /etc/NetworkManager/system-connections/*.nmconnection \

@@ -89,7 +89,7 @@ forbid Containerfile "oxidation-proof" "image: no proof hostname baked in"
 if [ -n "$(find rootfs -path '*NetworkManager/system-connections*' -type f -print -quit)" ]; then
   echo "FAIL rootfs contains a baked NetworkManager profile" >&2; fail=1
 else echo "ok   rootfs: no baked NetworkManager profile"; fi
-need rootfs/etc/hostname "oxidation" "image: default hostname is oxidation, not a proof name"
+need rootfs/etc/hostname "oxidation" "image: installer-side default hostname is oxidation, not a proof name"
 need_substr scripts/boot-test.sh "hostfwd=tcp:127.0.0.1:" "boot-test: forwards loopback"
 
 # No baked-in host keys or private keys anywhere in the overlay/tree.
