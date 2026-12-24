@@ -129,7 +129,9 @@ jobs:
       - name: Build bootc image
         run: podman build --pull=newer -t "$IMAGE" -f Containerfile .
       - name: Export OCI archive
-        run: podman save --format oci-archive -o image.tar "$IMAGE"
+        # docker-archive, not oci-archive: trivy-action input expects a
+        # Docker tar (manifest.json); OCI archive failed 2026-12-24.
+        run: podman save --format docker-archive -o image.tar "$IMAGE"
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
       - name: Generate SPDX SBOM
@@ -143,6 +145,7 @@ jobs:
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           sbom: sbom.spdx.json
+          config: .grype.yaml
           fail-build: false
           severity-cutoff: medium
           output-format: sarif

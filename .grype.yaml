@@ -1,0 +1,14 @@
+# Grype config for the image SBOM scan (.github/workflows/security.yml).
+#
+# linux-kernel is ignored here, loudly, not silently: Syft catalogs the
+# EL10 kernel as "linux-kernel 6.12.0-264..." and Grype then matches it
+# against upstream kernel CVEs by version, ignoring RHEL/AlmaLinux
+# backported fixes. First run (2026-12-24) produced 10,932 such
+# matches, which drowns every real finding. Kernel CVEs for this image
+# are tracked through AlmaLinux errata per docs/cve-process.md, and
+# Trivy (which understands RHEL-family advisories) still scans the
+# whole image including the kernel. If Grype gains proper EL kernel
+# handling, delete this rule.
+ignore:
+  - package:
+      name: linux-kernel

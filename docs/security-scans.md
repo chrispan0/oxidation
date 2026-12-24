@@ -85,3 +85,49 @@ safety; it is one check among the ones in
   untested.
 - No fuzzing of the Rust daemons yet; that is a candidate next step
   after scan triage is routine.
+
+## First results (2026-12-24)
+
+First completed runs on `main`, published warts and all:
+
+- **cargo-audit: clean.** No RustSec advisories against `Cargo.lock`.
+  Dependabot alerts and automated security fixes were also enabled on
+  the repo the same day (they were off); zero open alerts at enable
+  time.
+- **CodeQL: 32 alerts, triaged.** 31 were `rust/cleartext-logging` of
+  the *username* in installer/firstboot plan output shown to the
+  operator who typed it. The password hash is redacted in that output
+  (there is a test for it), so those were dismissed as false
+  positives with that reason recorded on each alert. One was
+  `rust/log-injection` in the telemetry receiver: the raw `--listen`
+  string was printed in the startup log line. Fixed by parsing it as
+  a socket address before printing; a bad value now logs a fixed
+  string.
+- **OpenSSF Scorecard: 6.1/10**, published at
+  <https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation>.
+  Perfect 10s include pinned dependencies, token permissions, SAST,
+  CI tests, security policy, and vulnerabilities. Zeros, honestly:
+  branch protection (not enabled on `main`), code review (single
+  maintainer, direct signed pushes), fuzzing (none yet), signed
+  releases (images are cosign-signed, but release assets carry no
+  signature/provenance files Scorecard recognizes), CII Best
+  Practices badge (not applied for), and maintained (repo is under
+  90 days old). Contributors scores 3. The first run actually failed
+  to publish (a mispinned CodeQL action) while reporting green; that
+  is fixed and a rejected publish now fails the workflow.
+- **Grype on the image SBOM: 11,134 matches, mostly noise.** 10,932
+  were the EL10 kernel matched against upstream kernel CVEs by
+  version, ignoring AlmaLinux backports. That rule is now ignored in
+  `.grype.yaml` with the reasoning written in the file; kernel CVEs
+  are tracked via AlmaLinux errata ([cve-process.md](cve-process.md))
+  and Trivy still scans the kernel with RHEL-family data. The
+  remaining 202 matches (5 critical, 117 high, 62 medium, 18 low by
+  CVSS band) are mostly Go stdlib/modules inside upstream EL10
+  binaries (podman and friends) and Python libraries (urllib3,
+  setuptools, oauthlib) from the base. Those are real upstream
+  exposure to triage under the rule above, not Oxidation code, and
+  they are why this page does not claim the image is CVE-clean.
+- **Trivy: first run failed to scan** (OCI archive where a Docker
+  tar was expected). Fixed to export a Docker archive; its first
+  real result lands in the Security tab under `trivy-image` and will
+  be summarized here once triaged.
