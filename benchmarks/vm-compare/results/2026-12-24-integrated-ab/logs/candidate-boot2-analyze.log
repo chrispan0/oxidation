@@ -1,0 +1,158 @@
+Startup finished in 2.749s (kernel) + 5.453s (initrd) + 7.197s (userspace) = 15.400s 
+multi-user.target reached after 7.066s in userspace.
+
+6.435s sys-devices-platform-serial8250-serial8250:0-serial8250:0.2-tty-ttyS2.device
+6.435s dev-ttyS2.device
+6.431s dev-ttyS0.device
+6.431s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device
+6.423s dev-ttyS1.device
+6.423s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+6.416s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+6.416s dev-ttyS3.device
+6.322s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d1.device
+6.322s dev-sr0.device
+6.322s dev-disk-by\x2did-ata\x2dQEMU_DVD\x2dROM_QM00001.device
+6.322s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d1.0.device
+6.322s sys-devices-pci0000:00-0000:00:1f.2-ata1-host0-target0:0:0-0:0:0:0-block-sr0.device
+6.322s dev-cdrom.device
+6.300s sys-module-configfs.device
+6.270s dev-disk-by\x2ddiskseq-3.device
+6.270s dev-disk-by\x2duuid-2026\x2d12\x2d24\x2d21\x2d21\x2d16\x2d00.device
+6.269s dev-disk-by\x2dlabel-cidata.device
+6.018s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda3.device
+6.017s dev-disk-by\x2duuid-189efd89\x2da873\x2d4e65\x2d8a58\x2d9697cb733ed3.device
+6.015s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-3.device
+6.015s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-7f7c7fa6\x2d2cfc\x2d4ff1\x2da5d6\x2d345d0f5ae23c.device
+6.015s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart3.device
+6.015s dev-vda3.device
+6.015s dev-disk-by\x2dpartuuid-7f7c7fa6\x2d2cfc\x2d4ff1\x2da5d6\x2d345d0f5ae23c.device
+6.015s dev-disk-by\x2ddiskseq-1\x2dpart3.device
+6.015s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-189efd89\x2da873\x2d4e65\x2d8a58\x2d9697cb733ed3.device
+6.015s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart3.device
+5.996s dev-disk-by\x2ddiskseq-1\x2dpart2.device
+5.996s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-8fda8255\x2da173\x2d4968\x2dbc96\x2d682c86e6ccf5.device
+5.996s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-2.device
+5.996s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-0410a308\x2d0b9f\x2d42aa\x2d993b\x2d10580cc3e6da.device
+5.996s dev-disk-by\x2dpartuuid-0410a308\x2d0b9f\x2d42aa\x2d993b\x2d10580cc3e6da.device
+5.996s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda2.device
+5.996s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart2.device
+5.992s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartlabel-EFI\x5cx20System\x5cx20Partition.device
+5.992s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-0e70d231\x2dc291\x2d4b1a\x2d8b8f\x2ddd591bd6c584.device
+5.992s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart1.device
+5.992s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart1.device
+5.992s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-1.device
+5.992s dev-disk-by\x2dpartuuid-0e70d231\x2dc291\x2d4b1a\x2d8b8f\x2ddd591bd6c584.device
+5.992s dev-disk-by\x2dpartlabel-EFI\x5cx20System\x5cx20Partition.device
+5.992s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda1.device
+5.992s dev-vda1.device
+5.991s dev-disk-by\x2duuid-97EA\x2d6308.device
+5.991s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-97EA\x2d6308.device
+5.991s dev-disk-by\x2ddiskseq-1\x2dpart1.device
+5.984s dev-disk-by\x2duuid-8fda8255\x2da173\x2d4968\x2dbc96\x2d682c86e6ccf5.device
+5.984s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart2.device
+5.984s dev-vda2.device
+5.943s dev-disk-by\x2ddiskseq-1.device
+5.943s dev-vda.device
+5.943s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda.device
+5.943s dev-disk-by\x2dpath-pci\x2d0000:00:03.0.device
+5.943s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0.device
+5.654s sys-subsystem-net-devices-enp0s2.device
+5.654s sys-devices-pci0000:00-0000:00:02.0-virtio0-net-enp0s2.device
+2.435s initrd-switch-root.service
+ 791ms NetworkManager.service
+ 753ms dracut-initqueue.service
+ 716ms dracut-pre-udev.service
+ 700ms systemd-udev-trigger.service
+ 686ms systemd-journald.service
+ 610ms bootloader-update.service
+ 539ms systemd-tmpfiles-setup.service
+ 513ms modprobe@fuse.service
+ 479ms user@1000.service
+ 451ms systemd-vconsole-setup.service
+ 447ms systemd-logind.service
+ 443ms NetworkManager-wait-online.service
+ 427ms modprobe@loop.service
+ 425ms systemd-userdbd.service
+ 400ms boot.mount
+ 390ms systemd-tmpfiles-setup-dev-early.service
+ 388ms modprobe@dm_mod.service
+ 374ms dracut-pre-trigger.service
+ 367ms lvm2-monitor.service
+ 366ms dracut-cmdline.service
+ 345ms modprobe@efi_pstore.service
+ 337ms modprobe@drm.service
+ 329ms gssproxy.service
+ 323ms dev-hugepages.mount
+ 315ms dev-mqueue.mount
+ 309ms sys-kernel-debug.mount
+ 294ms sys-kernel-tracing.mount
+ 275ms tmp.mount
+ 265ms systemd-udev-load-credentials.service
+ 258ms systemd-network-generator.service
+ 256ms systemd-modules-load.service
+ 255ms kmod-static-nodes.service
+ 227ms systemd-sysctl.service
+ 208ms systemd-remount-fs.service
+ 198ms systemd-hostnamed.service
+ 196ms plymouth-switch-root.service
+ 179ms NetworkManager-dispatcher.service
+ 172ms systemd-fsck@dev-disk-by\x2duuid-97EA\x2d6308.service
+ 161ms sshd.service
+ 159ms polkit.service
+ 156ms systemd-udevd.service
+ 153ms systemd-journal-flush.service
+ 138ms systemd-user-sessions.service
+ 137ms oxidation-ca-trust.service
+ 137ms initrd-udevadm-cleanup-db.service
+ 133ms systemd-fsck@dev-disk-by\x2duuid-8fda8255\x2da173\x2d4968\x2dbc96\x2d682c86e6ccf5.service
+ 131ms dracut-pre-pivot.service
+ 120ms initrd-cleanup.service
+ 117ms oxidation-etc-repair.service
+ 112ms systemd-update-utmp-runlevel.service
+ 104ms plymouth-start.service
+ 103ms plymouth-quit-wait.service
+  99ms rpc-statd-notify.service
+  99ms plymouth-quit.service
+  94ms plymouth-read-write.service
+  92ms boot-efi.mount
+  90ms bootc-sysusers-shadow-sync.service
+  88ms initrd-parse-etc.service
+  87ms dracut-shutdown.service
+  86ms dbus-broker.service
+  77ms systemd-tmpfiles-setup-dev.service
+  73ms user-runtime-dir@1000.service
+  72ms systemd-update-utmp.service
+  70ms modprobe@configfs.service
+  66ms ostree-remount.service
+  62ms systemd-fsck-root.service
+  61ms dracut-pre-mount.service
+  59ms systemd-random-seed.service
+  49ms systemd-sysusers.service
+  39ms sys-fs-fuse-connections.mount
+  35ms var.mount
+
+The time when unit became active or started is printed after the "@" character.
+The time the unit took to start is printed after the "+" character.
+
+multi-user.target @7.066s
+└─getty.target @7.065s
+  └─serial-getty@ttyS0.service @7.065s
+    └─plymouth-quit-wait.service @6.897s +103ms
+      └─systemd-user-sessions.service @6.737s +138ms
+        └─remote-fs.target @6.715s
+          └─remote-fs-pre.target @6.713s
+            └─nfs-client.target @6.713s
+              └─gssproxy.service @6.379s +329ms
+                └─network.target @6.346s
+                  └─NetworkManager.service @5.545s +791ms
+                    └─network-pre.target @5.521s
+                      └─firewalld.service @5.521s
+                        └─basic.target @5.470s
+                          └─dbus-broker.service @5.358s +86ms
+                            └─dbus.socket @5.235s
+                              └─sysinit.target @5.223s
+                                └─systemd-userdbd.service @6.439s +425ms
+                                  └─systemd-userdbd.socket @2.171s
+                                    └─system.slice
+                                      └─-.slice
+
