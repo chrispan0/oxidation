@@ -144,7 +144,7 @@ boot_size_mib = 1024
 # backup_restore_tested = true
 
 [image]
-ref = "ghcr.io/chrispan0/oxidation:v1.1.0"
+ref = "ghcr.io/chrispan0/oxidation:v2.0.0-beta"
 
 [user]
 name = "admin"
@@ -1421,7 +1421,7 @@ fn interactive<R: BufRead, W: Write>(input: &mut R, out: &mut W) -> Answers {
         "Image ref (tag or @sha256: digest)",
         "",
         |v| rules::valid_image_chars(v) && rules::image_has_pin(v),
-        "e.g. ghcr.io/chrispan0/oxidation:v1.1.0",
+        "e.g. ghcr.io/chrispan0/oxidation:v2.0.0-beta",
     );
     a.username = prompt_until(
         input,
