@@ -343,7 +343,7 @@ fn parse_options(field: &str) -> Result<Restrictions, String> {
 fn valid_b64(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 16_384
-        && text.len() % 4 == 0
+        && text.len().is_multiple_of(4)
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
@@ -463,9 +463,9 @@ mod tests {
 
     #[test]
     fn restrictions_are_enforced_not_dropped() {
-        let parsed = parse_authorized_keys(&format!(
-            "restrict,pty,command=\"echo hi there\",from=\"10.0.0.0/8,192.168.1.5\"\n"
-        ));
+        let parsed = parse_authorized_keys(
+            "restrict,pty,command=\"echo hi there\",from=\"10.0.0.0/8,192.168.1.5\"\n",
+        );
         assert!(parsed.is_err(), "missing key after options must fail");
         let parsed = parse_authorized_keys(&format!(
             "restrict,command=\"echo hi there\",from=\"10.0.0.0/8\" ssh-ed25519 {BLOB}\n"
@@ -492,7 +492,7 @@ mod tests {
             format!("from=\"*.example.com\" ssh-ed25519 {BLOB}"),
             format!("from=\"!10.0.0.0/8\" ssh-ed25519 {BLOB}"),
             format!("bogus-option ssh-ed25519 {BLOB}"),
-            format!("ssh-ed25519 not!base64"),
+            "ssh-ed25519 not!base64".to_string(),
             "ssh-unknowntype AAAA".to_string(),
             format!("command=\"unterminated ssh-ed25519 {BLOB}"),
         ] {

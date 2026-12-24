@@ -355,12 +355,15 @@ struct PtyRequest {
     rows: u32,
 }
 
+type KillHandle = Box<dyn portable_pty::ChildKiller + Send + Sync>;
+type MasterPtyHandle = Arc<Mutex<Box<dyn MasterPty + Send>>>;
+
 struct ChannelState {
     id: ChannelId,
     input_tx: mpsc::Sender<Vec<u8>>,
     budget: InputBudget,
-    kill: Box<dyn portable_pty::ChildKiller + Send + Sync>,
-    master_pty: Option<Arc<Mutex<Box<dyn MasterPty + Send>>>>,
+    kill: KillHandle,
+    master_pty: Option<MasterPtyHandle>,
     process_started: bool,
 }
 
@@ -647,10 +650,8 @@ impl Handler {
         let budget = InputBudget::default();
         let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>(64);
 
-        let (kill, master_pty): (
-            Box<dyn portable_pty::ChildKiller + Send + Sync>,
-            Option<Arc<Mutex<Box<dyn MasterPty + Send>>>>,
-        ) = if let Some(pty) = &self.pty {
+        let (kill, master_pty): (KillHandle, Option<MasterPtyHandle>) = if let Some(pty) = &self.pty
+        {
             if !self.state.config.allow_pty || !auth.restrictions.allow_pty {
                 return Err("pty not permitted for this key".into());
             }
@@ -1514,41 +1515,36 @@ where
         probe_failures: 0,
     };
     let config = Arc::new(russh_config(&state));
-    let mut session = match russh::server::run_stream(config, stream, handler).await {
-        Ok(session) => session,
-        Err(error) => {
-            log("session_error", &format!("peer={peer:?} error={error}"));
-            return;
-        }
-    };
-    let handle = session.handle();
-    let auth_deadline = tokio::time::sleep(Duration::from_secs(state.config.auth_timeout_secs));
-    let max_deadline = tokio::time::sleep(Duration::from_secs(state.config.max_session_secs));
-    tokio::pin!(auth_deadline);
-    tokio::pin!(max_deadline);
-    let outcome = loop {
-        tokio::select! {
-            result = &mut session => break format!("{result:?}"),
-            _ = &mut auth_deadline, if !authed.load(Ordering::SeqCst) => {
-                log("auth_timeout", &format!("peer={peer:?} limit_secs={}", state.config.auth_timeout_secs));
-                break "auth-timeout".to_string();
+    // Spawn the whole session (including banner/kex establishment,
+    // which blocks on a silent client) so the auth deadline can abort
+    // it. A queued disconnect message alone never reaches a client
+    // that sends nothing — caught by live pre-auth idle test.
+    let mut join = tokio::spawn(async move {
+        let (_handle, session) = russh::server::start_stream(config, stream, handler).await?;
+        session.await
+    });
+    let abort = join.abort_handle();
+    {
+        let authed = Arc::clone(&authed);
+        let limit = state.config.auth_timeout_secs;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(limit)).await;
+            if !authed.load(Ordering::SeqCst) {
+                log("auth_timeout", &format!("peer={peer:?} limit_secs={limit}"));
+                abort.abort();
             }
-            _ = &mut max_deadline => {
-                log("session_timeout", &format!("peer={peer:?} limit_secs={}", state.config.max_session_secs));
-                break "max-session".to_string();
-            }
-        }
-    };
-    if outcome == "auth-timeout" || outcome == "max-session" {
-        let _ = handle
-            .disconnect(
-                russh::Disconnect::ByApplication,
-                "Oxidation russh beta: time limit".into(),
-                "en".into(),
-            )
-            .await;
-        let _ = tokio::time::timeout(Duration::from_secs(5), &mut session).await;
+        });
     }
+    let max_deadline = tokio::time::sleep(Duration::from_secs(state.config.max_session_secs));
+    tokio::pin!(max_deadline);
+    let outcome = tokio::select! {
+        result = &mut join => format!("{result:?}"),
+        _ = &mut max_deadline => {
+            log("session_timeout", &format!("peer={peer:?} limit_secs={}", state.config.max_session_secs));
+            join.abort();
+            "max-session".to_string()
+        }
+    };
     log(
         "session_end",
         &format!(

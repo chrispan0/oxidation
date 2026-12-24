@@ -17,7 +17,7 @@ GNU coreutils/sudo remain as fallback until parity tests pass (SELinux contexts,
 scriptlets, POSIX edge cases). Default PATH prefers Rust tools.
 
 ## Layer 3 - system services (roadmap)
-- SSH: [russh evaluation](ssh-russh-evaluation.md) and [`crates/oxidation-ssh`](../crates/oxidation-ssh) (prototype, not shipped). OpenSSH remains the shipped sshd.
+- SSH: OpenSSH remains the shipped sshd on port 22. russh runs as an opt-in beta on port 2222 ([design + limits](ssh-russh-beta.md), [evaluation](ssh-russh-evaluation.md), [`crates/oxidation-ssh`](../crates/oxidation-ssh)); installed but preset-disabled until `oxidation-ssh-beta-enable`.
 - Firewall: Rust agent over nftables netlink; firewalld stays as compat API.
 - Updates: `oxpkg auto-update` stages via bootc with pre/post-stage
   health checks and compensating rollback (no post-boot watchdog);
