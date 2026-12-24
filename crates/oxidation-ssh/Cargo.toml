@@ -20,7 +20,7 @@ path = "src/main.rs"
 # ML-KEM hybrid kex, AES-GCM. No RSA/ECDSA/DSA/DH/CBC/3DES/SHA-1 code
 # is compiled in at all.
 russh = { version = "=0.67.1", default-features = false, features = ["ring", "kex-mlkem", "cipher-aes-gcm"] }
-tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "io-std", "process", "time", "sync", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "process", "time", "sync", "macros"] }
 # Safe-API PTY allocation. Oxidation code contains zero `unsafe`
 # (workspace lint denies it), so openpty/fork plumbing lives in this
 # dependency, exactly like russh-cryptovec and tokio internals.

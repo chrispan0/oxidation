@@ -1397,95 +1397,46 @@ impl Drop for Handler {
 }
 
 /// systemd `Accept=yes` passes the accepted socket as stdin/stdout.
-/// Wrapping tokio's stdio keeps Oxidation code free of `unsafe` fd
-/// conversion; the process serves exactly one connection and exits.
-struct StdioStream {
-    stdin: tokio::io::Stdin,
-    stdout: tokio::io::Stdout,
+///
+/// The socket is duplicated with the safe `try_clone_to_owned` fd API
+/// (zero `unsafe` in Oxidation code) and wrapped as a real
+/// `tokio::net::TcpStream`, so reads are epoll-driven and cancellable:
+/// a silent pre-auth client is dropped at `auth_timeout_secs` instead
+/// of lingering in Tokio's blocking stdin pool past the deadline
+/// (CodeRabbit PR #15 major). Stdin and stdout must be the two ends
+/// of the same connection (same local/peer tuple); anything else --
+/// a pipe, a file, two different sockets -- fails closed.
+fn socket_from_fd(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::net::TcpStream> {
+    let stream = std::net::TcpStream::from(fd.try_clone_to_owned()?);
+    // Fail closed on non-sockets and unconnected sockets: both
+    // address queries must succeed on a live accepted connection.
+    stream.peer_addr()?;
+    stream.local_addr()?;
+    Ok(stream)
 }
 
-impl tokio::io::AsyncRead for StdioStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdin).poll_read(cx, buf)
+fn accepted_socket() -> Result<(tokio::net::TcpStream, SocketAddr), String> {
+    use std::os::fd::AsFd;
+    let stdin_socket = socket_from_fd(std::io::stdin().as_fd())
+        .map_err(|error| format!("stdin is not an accepted TCP socket: {error}"))?;
+    let stdout_socket = socket_from_fd(std::io::stdout().as_fd())
+        .map_err(|error| format!("stdout is not an accepted TCP socket: {error}"))?;
+    let peer = stdin_socket
+        .peer_addr()
+        .map_err(|error| error.to_string())?;
+    let same_connection = stdout_socket.peer_addr().ok() == Some(peer)
+        && stdout_socket.local_addr().ok() == stdin_socket.local_addr().ok();
+    if !same_connection {
+        return Err("stdin and stdout are not the same accepted connection".into());
     }
-}
-
-impl tokio::io::AsyncWrite for StdioStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stdout).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdout).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdout).poll_shutdown(cx)
-    }
-}
-
-/// Peer address for a socket-activation connection, recovered from
-/// /proc without unsafe fd handling. Failure means "unknown peer":
-/// source-restricted keys/certificates then fail closed, and systemd's
-/// MaxConnectionsPerSource still caps per-IP connections.
-fn peer_from_proc() -> Option<SocketAddr> {
-    let link = std::fs::read_link("/proc/self/fd/0").ok()?;
-    let inode = link
-        .to_string_lossy()
-        .strip_prefix("socket:[")?
-        .strip_suffix(']')?
-        .to_string();
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(text) = std::fs::read_to_string(table) {
-            if let Some(peer) = parse_proc_net_tcp(&text, &inode) {
-                return Some(peer);
-            }
-        }
-    }
-    None
-}
-
-fn parse_proc_net_tcp(text: &str, inode: &str) -> Option<SocketAddr> {
-    for line in text.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 10 || fields[9] != inode {
-            continue;
-        }
-        let (addr_hex, port_hex) = fields[2].split_once(':')?;
-        let port = u16::from_str_radix(port_hex, 16).ok()?;
-        let ip: IpAddr = match addr_hex.len() {
-            8 => {
-                let raw = u32::from_str_radix(addr_hex, 16).ok()?;
-                IpAddr::V4(std::net::Ipv4Addr::from(raw.to_le_bytes()))
-            }
-            32 => {
-                let mut bytes = [0u8; 16];
-                for word in 0..4 {
-                    let chunk = addr_hex.get(word * 8..word * 8 + 8)?;
-                    let raw = u32::from_str_radix(chunk, 16).ok()?;
-                    bytes[word * 4..word * 4 + 4].copy_from_slice(&raw.to_le_bytes());
-                }
-                IpAddr::V6(std::net::Ipv6Addr::from(bytes))
-            }
-            _ => return None,
-        };
-        return Some(SocketAddr::new(ip, port));
-    }
-    None
+    drop(stdout_socket);
+    stdin_socket
+        .set_nonblocking(true)
+        .map_err(|error| format!("cannot set accepted socket nonblocking: {error}"))?;
+    let _ = stdin_socket.set_nodelay(true);
+    let stream = tokio::net::TcpStream::from_std(stdin_socket)
+        .map_err(|error| format!("cannot register accepted socket: {error}"))?;
+    Ok((stream, peer))
 }
 
 async fn run_connection<S>(state: Arc<State>, stream: S, peer: Option<SocketAddr>)
@@ -1680,17 +1631,15 @@ fn main() -> std::process::ExitCode {
     };
     runtime.block_on(async move {
         if systemd_accept {
-            let peer = peer_from_proc();
-            log("connection", &format!("peer={peer:?} mode=systemd-accept"));
-            run_connection(
-                state,
-                StdioStream {
-                    stdin: tokio::io::stdin(),
-                    stdout: tokio::io::stdout(),
-                },
-                peer,
-            )
-            .await;
+            let (stream, peer) = match accepted_socket() {
+                Ok(pair) => pair,
+                Err(error) => {
+                    eprintln!("oxidation-ssh-beta: {error}");
+                    std::process::exit(1);
+                }
+            };
+            log("connection", &format!("peer={peer} mode=systemd-accept"));
+            run_connection(state, stream, Some(peer)).await;
             return;
         }
         let address = listen.expect("checked above");
@@ -1736,17 +1685,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proc_net_tcp_peer_parsing() {
-        // 10.0.0.5:51000 little-endian hex, inode 424242.
-        let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
-                    0: 0100007F:08AE 0500000A:C738 01 00000000:00000000 00:00000000 00000000  1000        0 424242 1 0000 100 0 0 10 0\n";
-        assert_eq!(
-            parse_proc_net_tcp(text, "424242"),
-            Some("10.0.0.5:51000".parse().unwrap())
-        );
-        assert_eq!(parse_proc_net_tcp(text, "999"), None);
-        assert_eq!(parse_proc_net_tcp("", "424242"), None);
-        assert_eq!(parse_proc_net_tcp("garbage\n", "424242"), None);
+    fn accepted_socket_conversion_is_cancellable() {
+        use std::os::fd::AsFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        let dup = socket_from_fd(server.as_fd()).unwrap();
+        assert_eq!(dup.peer_addr().unwrap(), peer);
+        dup.set_nonblocking(true).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let mut stream = tokio::net::TcpStream::from_std(dup).unwrap();
+            // Silent peer: the read must be cancellable by timeout,
+            // which Tokio's blocking stdin read was not.
+            let mut byte = [0u8; 1];
+            let silent = tokio::time::timeout(
+                Duration::from_millis(100),
+                tokio::io::AsyncReadExt::read(&mut stream, &mut byte),
+            )
+            .await;
+            assert!(silent.is_err(), "silent read should time out, not hang");
+            client.write_all(b"x").unwrap();
+            let read = tokio::io::AsyncReadExt::read(&mut stream, &mut byte)
+                .await
+                .unwrap();
+            assert_eq!((read, byte[0]), (1, b'x'));
+            tokio::io::AsyncWriteExt::write_all(&mut stream, b"y")
+                .await
+                .unwrap();
+            let mut reply = [0u8; 1];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(reply[0], b'y');
+        });
+    }
+
+    #[test]
+    fn accepted_socket_rejects_non_socket_fd() {
+        use std::os::fd::AsFd;
+        let file = std::fs::File::open("/etc/hostname").unwrap();
+        assert!(socket_from_fd(file.as_fd()).is_err());
     }
 
     #[test]
