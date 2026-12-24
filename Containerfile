@@ -179,7 +179,7 @@ RUN sed -i \
                 -e '/^name=Oxidation OS 1.1 Azure/ s/$/)/' "$repo_file"; \
        done \
     && systemctl disable kdump.service \
-    && systemctl enable oxidation-agent sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent chronyd NetworkManager oxidation-kdump.timer oxidation-cockpit-issue.timer podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
+    && systemctl enable oxidation-agent oxidation-etc-repair sshd firewalld cockpit.socket cloud-init-local cloud-init cloud-config cloud-final qemu-guest-agent chronyd NetworkManager oxidation-kdump.timer oxidation-cockpit-issue.timer podman.socket oxidation-update-stage.timer oxidation-telemetry.timer \
     && systemctl set-default multi-user.target
 
 # bootc/ostree hygiene: no mutable state baked into /var or /home.

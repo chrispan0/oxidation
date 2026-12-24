@@ -1,0 +1,31 @@
+#!/bin/sh
+# Repair 0-byte /etc placeholders an Anaconda ostreecontainer
+# install leaves behind (measured 2026-12-24: ssh_host_*_key and
+# /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem both size 0 in
+# the deployment; the BIB qcow2 deployment has real files, and
+# kickstart %post writes are overwritten by deployment
+# finalization, so this runs on the installed system instead).
+# With a cloud-init seed present the placeholders are fatal:
+# sshd-keygen is conditioned out when cloud-init will run,
+# cloud-init crashes importing requests against the empty CA
+# bundle, and sshd exits "no hostkeys available" in a restart
+# loop. No-op (two test -s checks) on healthy installs.
+set -u
+bundle=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
+if [ ! -s "$bundle" ]; then
+  echo "oxidation-etc-repair: CA bundle empty/missing, rebuilding"
+  update-ca-trust extract || echo "oxidation-etc-repair: update-ca-trust failed" >&2
+  restorecon -R /etc/pki/ca-trust/extracted 2>/dev/null || true
+fi
+# Delete empty host keys, then generate any missing types so sshd
+# can start even before cloud-init provisions. cloud-init still
+# deletes and regenerates host keys per instance where configured
+# (ssh_deletekeys), so these are not a shared identity.
+find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key' -size 0 -delete 2>/dev/null
+find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key.pub' -size 0 -delete 2>/dev/null
+if [ ! -s /etc/ssh/ssh_host_ed25519_key ] || [ ! -s /etc/ssh/ssh_host_rsa_key ] || [ ! -s /etc/ssh/ssh_host_ecdsa_key ]; then
+  echo "oxidation-etc-repair: generating missing SSH host keys"
+  ssh-keygen -A >/dev/null 2>&1 || echo "oxidation-etc-repair: ssh-keygen failed" >&2
+  restorecon -R /etc/ssh 2>/dev/null || true
+fi
+exit 0
