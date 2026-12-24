@@ -114,10 +114,14 @@ fn only_explicit_private_output_can_contain_the_admin_hash() {
     for forbidden in ["@@", "--plaintext", "--allow-ssh", "NOPASSWD"] {
         assert!(!ks.contains(forbidden));
     }
-    // Exactly one %post: the fixed telemetry-answer block (no user input
-    // reaches it). Default answer is no, so it must be disabled with no
+    // Exactly two %post blocks, both fixed text with no user input:
+    // the etc-repair block (0-byte host keys/CA bundle Anaconda leaves
+    // in ostreecontainer deployments) and the telemetry-answer block.
+    // Default telemetry answer is no, so it must be disabled with no
     // endpoint recorded.
-    assert_eq!(ks.matches("%post").count(), 1);
+    assert_eq!(ks.matches("%post").count(), 2);
+    assert!(ks.contains("%post --log=/root/oxidation-etc-repair.log"));
+    assert!(ks.contains("update-ca-trust extract"));
     assert!(ks.contains("enabled=false\nendpoint=\n"));
     assert!(!ks.contains("telemetry.oxidation.me"));
     for file in ["locked.ks", "private.ks"] {
