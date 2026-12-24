@@ -1,16 +1,27 @@
 [package]
 name = "oxidation-ssh"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 license.workspace = true
-description = "SSH policy evaluation prototype, not shipped in Oxidation OS"
+description = "Oxidation OS russh beta SSH daemon (opt-in, port 2222; OpenSSH on port 22 stays the supported login path)"
 
 [lints]
 workspace = true
 
-[features]
-default = []
-russh = ["dep:russh"]
+[[bin]]
+name = "oxidation-ssh-beta"
+path = "src/main.rs"
 
 [dependencies]
-russh = { version = "0.66", optional = true, default-features = false, features = ["ring"] }
+# Pinned exactly: russh had a heavy 2026 advisory cadence, so the beta
+# never floats to an unevaluated release. Bump deliberately, re-run the
+# regression suite in docs/ssh-russh-beta.md, and record the new pin.
+# Minimal profile: ring backend (Ed25519/Curve25519/ChaCha20-Poly1305),
+# ML-KEM hybrid kex, AES-GCM. No RSA/ECDSA/DSA/DH/CBC/3DES/SHA-1 code
+# is compiled in at all.
+russh = { version = "=0.67.1", default-features = false, features = ["ring", "kex-mlkem", "cipher-aes-gcm"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "io-util", "io-std", "process", "time", "sync", "macros"] }
+# Safe-API PTY allocation. Oxidation code contains zero `unsafe`
+# (workspace lint denies it), so openpty/fork plumbing lives in this
+# dependency, exactly like russh-cryptovec and tokio internals.
+portable-pty = "=0.9.0"

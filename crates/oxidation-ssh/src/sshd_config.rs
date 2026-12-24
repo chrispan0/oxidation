@@ -19,7 +19,7 @@ pub fn render_sshd_config(
 ) -> String {
     let yes_no = |enabled| if enabled { "yes" } else { "no" };
     let mut snippet = format!(
-        "# Generated reference for the Oxidation OS SSH evaluation. Not applied automatically.\n\
+        "# Generated OpenSSH reference for the Oxidation russh beta policy. Not applied automatically.\n\
          PasswordAuthentication {}\n\
          KbdInteractiveAuthentication {}\n\
          PubkeyAuthentication yes\n\
@@ -145,17 +145,17 @@ mod tests {
         );
         assert_eq!(
             snippet,
-            "# Generated reference for the Oxidation OS SSH evaluation. Not applied automatically.\n\
+            "# Generated OpenSSH reference for the Oxidation russh beta policy. Not applied automatically.\n\
              PasswordAuthentication no\n\
              KbdInteractiveAuthentication no\n\
              PubkeyAuthentication yes\n\
              MaxAuthTries 3\n\
              LoginGraceTime 30\n\
              MaxSessions 8\n\
-             KexAlgorithms curve25519-sha256,mlkem768x25519-sha256\n\
+             KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n\
              Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com\n\
-             HostKeyAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256\n\
-             PubkeyAcceptedAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256\n"
+             HostKeyAlgorithms ssh-ed25519\n\
+             PubkeyAcceptedAlgorithms ssh-ed25519\n"
         );
     }
 
@@ -203,7 +203,7 @@ mod tests {
             MaxAuthTries 9
             KexAlgorithms curve25519-sha256
             Ciphers   aes256-gcm@openssh.com
-            HostKeyAlgorithms rsa-sha2-256,ssh-ed25519
+            HostKeyAlgorithms ssh-ed25519
             PubkeyAcceptedKeyTypes ssh-ed25519
             PubkeyAcceptedAlgorithms ssh-rsa
             PermitRootLogin prohibit-password
@@ -270,7 +270,7 @@ mod tests {
                 ("MaxAuthTries", "<= 3", "300"),
                 (
                     "KexAlgorithms",
-                    "curve25519-sha256,mlkem768x25519-sha256",
+                    "mlkem768x25519-sha256,curve25519-sha256",
                     "+curve25519-sha256"
                 ),
                 (
@@ -278,16 +278,8 @@ mod tests {
                     "chacha20-poly1305@openssh.com,aes256-gcm@openssh.com",
                     "aes256-gcm@openssh.com,3des-cbc"
                 ),
-                (
-                    "HostKeyAlgorithms",
-                    "ssh-ed25519,rsa-sha2-512,rsa-sha2-256",
-                    ""
-                ),
-                (
-                    "PubkeyAcceptedAlgorithms",
-                    "ssh-ed25519,rsa-sha2-512,rsa-sha2-256",
-                    "<missing>"
-                ),
+                ("HostKeyAlgorithms", "ssh-ed25519", ""),
+                ("PubkeyAcceptedAlgorithms", "ssh-ed25519", "<missing>"),
                 ("PermitRootLogin", "a value other than yes", "yes"),
             ]
         );

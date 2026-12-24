@@ -1,12 +1,23 @@
-//! SSH policy prototype for evaluation only. This crate is not an SSH server,
-//! binds no sockets, and is not installed or enabled in the Oxidation OS image.
+//! Oxidation OS russh beta SSH daemon support library.
+//!
+//! OpenSSH on port 22 remains the shipped, supported login path. This
+//! crate builds `oxidation-ssh-beta`, an opt-in side-by-side daemon on
+//! port 2222 (systemd socket activation, disabled by preset) used to
+//! soak russh under hard caps before any default decision. It is
+//! single-admin, Ed25519 key/certificate-only, and refuses password,
+//! keyboard-interactive, agent, X11 and all forwarding. See
+//! docs/ssh-russh-beta.md for the exact limits and rollback.
 
 use std::{error::Error, fmt};
 
+pub mod authorized;
+pub mod beta_config;
+pub mod caps;
 mod sshd_config;
 pub use sshd_config::{audit_sshd_config, render_sshd_config, AuditFinding};
 
-pub const BANNER: &str = "Oxidation OS SSH evaluation prototype";
+pub const BANNER: &str =
+    "Oxidation OS russh beta on port 2222. OpenSSH on port 22 is the supported login path.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuthPolicy {
@@ -55,11 +66,12 @@ pub struct AlgorithmPolicy {
 }
 
 impl AlgorithmPolicy {
-    pub const KEX: &'static [&'static str] = &["curve25519-sha256", "mlkem768x25519-sha256"];
+    pub const KEX: &'static [&'static str] = &["mlkem768x25519-sha256", "curve25519-sha256"];
     pub const CIPHERS: &'static [&'static str] =
         &["chacha20-poly1305@openssh.com", "aes256-gcm@openssh.com"];
-    /// SHA-2 RSA signatures are allowed. The SHA-1 `ssh-rsa` signature is excluded.
-    pub const KEYS: &'static [&'static str] = &["ssh-ed25519", "rsa-sha2-512", "rsa-sha2-256"];
+    /// Ed25519 only in the beta: host key, user keys and CA keys. RSA /
+    /// ECDSA code is not even compiled in (see Cargo.toml features).
+    pub const KEYS: &'static [&'static str] = &["ssh-ed25519"];
 }
 
 impl Default for AlgorithmPolicy {
@@ -75,7 +87,8 @@ impl Default for AlgorithmPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshPrototypeConfig {
-    /// Reserved for a future trial. The prototype must not bind port 22 while OpenSSH owns it.
+    /// Beta bind address for `--listen` test mode. Port 22 is refused:
+    /// OpenSSH owns it. Production binds via the systemd socket unit.
     pub bind_addr: String,
     pub auth: AuthPolicy,
     pub limits: Limits,
@@ -145,7 +158,7 @@ impl SshPrototypeConfig {
             if configured.is_empty() {
                 return Err(ConfigError::EmptyAllowlist(name));
             }
-            // Accept only the evaluation profile, excluding SHA-1, CBC, and 3DES.
+            // Accept only the beta profile, excluding SHA-1, CBC, and 3DES.
             for &algorithm in configured {
                 if !allowed.contains(&algorithm) {
                     return Err(ConfigError::UnsupportedAlgorithm(name, algorithm));
@@ -187,14 +200,15 @@ impl fmt::Display for ConfigError {
 
 impl Error for ConfigError {}
 
-#[cfg(feature = "russh")]
 pub mod russh {
     use super::AlgorithmPolicy;
 
-    /// Re-exported for the dependency build evaluation; no server is started.
+    /// The pinned upstream library the beta daemon is built on.
     pub use ::russh as upstream;
 
     pub const BACKEND: &str = "russh";
+    /// Exact pin; see Cargo.toml. Never float this.
+    pub const PINNED_VERSION: &str = "0.67.1";
 
     pub fn preferred_algorithms() -> AlgorithmPolicy {
         AlgorithmPolicy::default()
@@ -309,10 +323,13 @@ mod tests {
             Err(ConfigError::UnsupportedAlgorithm("cipher", "3des-cbc"))
         );
         config.algorithms.ciphers = AlgorithmPolicy::CIPHERS;
-        config.algorithms.host_keys = &["ssh-rsa"];
+        config.algorithms.host_keys = &["rsa-sha2-512"];
         assert_eq!(
             config.validate(),
-            Err(ConfigError::UnsupportedAlgorithm("host key", "ssh-rsa"))
+            Err(ConfigError::UnsupportedAlgorithm(
+                "host key",
+                "rsa-sha2-512"
+            ))
         );
         config.algorithms.host_keys = AlgorithmPolicy::KEYS;
         config.algorithms.public_keys = &["ssh-rsa"];

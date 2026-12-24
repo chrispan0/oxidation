@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>Oxidation russh beta SSH</short>
+  <description>Opt-in russh beta SSH daemon on port 2222. OpenSSH on port 22 remains the supported login path; this service is only added to a zone by oxidation-ssh-beta-enable.</description>
+  <port protocol="tcp" port="2222"/>
+</service>

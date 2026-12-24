@@ -23,7 +23,10 @@ with the agent running (see Testing).
   are deliberately not granted.
 - `oxidation.fc` - file contexts for `/usr/libexec/oxidation-agent`,
   `/usr/bin/oxctl`, `/etc/oxidation`, `/var/lib/oxidation`,
-  `/var/log/oxidation`.
+  `/var/log/oxidation`, plus the russh beta SSH daemon
+  (`oxidation_ssh_t` domain, exec type, `/etc/oxidation/ssh-beta`
+  config type, port type for 2222; see docs/ssh-russh-beta.md for
+  why the shell stays in-domain in the beta).
 - `oxidation.if` - interfaces for other modules (`oxidation_agent_domtrans`,
   `oxidation_agent_connect`, `oxidation_read_state`, `oxidation_read_logs`,
   `oxctl_exec`).
