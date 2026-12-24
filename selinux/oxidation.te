@@ -117,6 +117,9 @@ optional_policy(`
 # the domains are permissive until an enforcing VM AVC sweep passes
 # (docs/rust-swaps.md test matrix). Permissive = violations logged,
 # not denied; removing the permissive line is the promotion step.
+# Bounded exception to selinux/README.md "never ship permissive",
+# recorded there and in docs/security.md (2026-12-24): exactly these
+# two domains, promotion gate before the next stable release.
 # Do not add broad allow rules blind: collect AVCs on a booted
 # enforcing system, review with audit2allow, then grant narrowly.
 #

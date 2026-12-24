@@ -66,6 +66,17 @@ today the daemon keeps no files.
 3. For development only, `semanage permissive -a oxidation_agent_t`
    lets the daemon run while logging what it would be denied. Never
    ship a permissive domain, and remove it before release testing.
+   Bounded exception (2026-12-24, CodeRabbit PR #15 major):
+   `oxidation_web_t` and `oxidation_ntpd_t` ship permissive while
+   staged, because removing the lines without an enforcing-VM AVC
+   sweep would deny operations the daemons legitimately need and
+   break the default web UI / time sync untested. This exception
+   covers exactly those two domains, no others
+   (`tests/rust-swaps-check.sh` asserts the count), neither daemon
+   may be claimed SELinux-confined while it stands, and promotion
+   (AVC sweep on a booted enforcing image, narrow grants, delete
+   the `permissive` lines) is a gate before the next stable
+   release.
 4. Turn AVCs into policy by hand where possible; `audit2allow` output
    is a starting point to review line by line, not to paste wholesale.
    Every new grant (especially network, D-Bus, capabilities) needs a

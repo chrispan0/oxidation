@@ -29,6 +29,12 @@ need selinux/oxidation.fc "oxidation_web_exec_t" "selinux: web exec label"
 need selinux/oxidation.fc "oxidation_ntpd_exec_t" "selinux: ntpd exec label"
 need selinux/oxidation.te "permissive oxidation_web_t" "selinux: web domain staged permissive (documented)"
 need selinux/oxidation.te "permissive oxidation_ntpd_t" "selinux: ntpd domain staged permissive (documented)"
+# Bounded exception covers exactly two domains; a third permissive
+# domain must fail here, not slip in under the same excuse.
+permissive_count=$(grep -c '^permissive ' selinux/oxidation.te)
+if [ "$permissive_count" -eq 2 ]; then echo "ok   selinux: exactly two permissive domains (bounded exception)";
+else echo "FAIL selinux: $permissive_count permissive domains, exception allows 2" >&2; fail=1; fi
+need selinux/README.md "Bounded exception (2026-12-24" "selinux: permissive exception recorded with gate"
 need rootfs/usr/lib/systemd/system/oxidation-web.socket "ListenStream=127.0.0.1:9091" "web socket: loopback only"
 need rootfs/etc/ntpd-rs/ntp.toml 'address = "time.nrc.ca"' "ntpd-rs: time.nrc.ca"
 need rootfs/etc/ntpd-rs/ntp.toml "minimum-agreeing-sources = 1" "ntpd-rs: single source may discipline clock"

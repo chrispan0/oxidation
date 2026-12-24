@@ -34,7 +34,11 @@ and what is not claimed.
 - SELinux enforcing with the targeted policy
   (`rootfs/etc/selinux/config`: `SELINUX=enforcing`). Do not ship
   permissive or disabled. The Oxidation policy module in `selinux/` is
-  compiled and installed by the image build.
+  compiled and installed by the image build. One bounded exception:
+  the staged `oxidation_web_t` / `oxidation_ntpd_t` domains are
+  permissive until an enforcing-VM AVC sweep passes (see
+  `selinux/README.md`); they are not claimed confined meanwhile, and
+  no other domain may ship permissive.
 - Key-only SSH shipped in the image
   (`rootfs/etc/ssh/sshd_config.d/01-oxidation.conf`, first-obtained
   value wins): no root login, no password or keyboard-interactive
