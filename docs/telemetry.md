@@ -42,7 +42,10 @@ also opt in later, to that endpoint or their own receiver, with
    network, and preview before opt-in creates no state file.
 6. **Opt-out and delete are first-class.** `opt-out` disables and clears
    the id; `--send-delete` (or `delete --apply`) asks the server to erase
-   records for the current id. Deletion is never sent automatically.
+   records for the current id and for rotated-away ids still inside the
+   retention window (kept only in the local 0600 state file, never sent
+   as telemetry, pruned after 90 days). Deletion is never sent
+   automatically.
    Opt-out always completes locally: a failed deletion request, an
    invalid config (reset to disabled, a `policy=disabled` line is kept),
    or a corrupt state file is reported but never blocks revoking consent.
@@ -57,14 +60,14 @@ also opt in later, to that endpoint or their own receiver, with
 Exactly these fields, nothing else:
 
 ```json
-{"schema":2,"install_id":"0123456789abcdef0123456789abcdef","os_version":"10.0","codename":"azure","arch":"x86_64","update_channel":"beta","update_success":true,"boot_success":true,"failure_reason":"none","hardware_class":"vm-medium"}
+{"schema":2,"install_id":"0123456789abcdef0123456789abcdef","os_version":"1.0.0","codename":"azure","arch":"x86_64","update_channel":"beta","update_success":true,"boot_success":true,"failure_reason":"none","hardware_class":"vm-medium"}
 ```
 
 | Field | Values | Why |
 |---|---|---|
 | `schema` | `2` (clients emit v2; receiver also accepts exact v1) | Versioning |
 | `install_id` | 32 lowercase hex, rotates ≤30 days | Count installs / dedupe; rotation limits direct id linkage, not a guarantee of unlinkability |
-| `os_version` | e.g. `10.0` | Version adoption, EOL planning |
+| `os_version` | e.g. `1.0.0` (Oxidation release from os-release `VERSION`, never the EL platform `VERSION_ID=10`) | Version adoption, EOL planning |
 | `arch` | `x86_64`, `aarch64`, `arm`, `riscv64`, `ppc64le`, `s390x` | Build/target priorities |
 | `update_success` | `true`, `false`, `"unknown"` | Catch broken updates early |
 | `hardware_class` | `unknown`, `vm-small/medium/large`, `bare-small/medium/large`, `sbc`, `laptop`, `server` | Coarse sizing; exact CPU/RAM would fingerprint a host |
@@ -170,7 +173,13 @@ with no install ids or IPs.
 - `POST /v1/telemetry` - strict allowlist validation as above.
   `202` accepted, `400` invalid (including any non-allowlisted field),
   `413` over 1024 bytes, `429` rate-limited, `500` if the store file could
-  not be written (never reported as accepted/deleted).
+  not be written (never reported as accepted/deleted). Sends are
+  idempotent per install id per receipt day: an exact retransmission
+  returns `202 {"accepted":true,"duplicate":true}` without a second
+  record or rate-limit charge, and a changed payload the same day
+  replaces that day's record (latest outcome wins), so aggregates
+  count installs, not sends. The dashboard deduplicates the same way
+  and maps legacy `os_version` `10`/`10.0` records to `1.0.0 (Azure)`.
 - `POST /v1/delete` - `{"schema":2,"action":"delete","install_id":"…"}` (schema 1 also accepted);
   possession of the anonymous id is the credential. Returns count deleted.
 - `GET /healthz` - `200`.
@@ -179,7 +188,8 @@ with no install ids or IPs.
   deployment must keep that property end-to-end: TLS-terminating proxy
   access logs, load balancer logs, and error traces must not record source
   IPs or raw payloads, or the anonymity design is void.
-- **Rate limiting without IPs:** per-install-id cap (default 4/day) plus a
+- **Rate limiting without IPs:** per-install-id cap (default 4/day,
+  exact duplicates exempt as above) plus a
   global cap (default 100k/day). Tradeoff: an attacker can mint ids, so
   the global cap and aggregate-only analysis are the backstop; do not
   "fix" this by retaining IPs.
