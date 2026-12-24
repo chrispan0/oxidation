@@ -65,8 +65,22 @@ class VM:
         if self.work.exists():
             shutil.rmtree(self.work)
         self.work.mkdir(parents=True)
-        sh(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(self.key)], check=True)
-        pub = Path(str(self.key) + ".pub").read_text().strip()
+        key_file = self.meta.get("key_file")
+        if key_file:
+            # Pre-authorized key (e.g. ISO-installed Oxidation, where
+            # cloud-init is off by design and the NoCloud seed is
+            # ignored; the installer-embedded throwaway key is the
+            # login path). Seed ISO is still attached, unchanged.
+            shutil.copyfile(key_file, self.key)
+            self.key.chmod(0o600)
+            pub = sh(["ssh-keygen", "-y", "-f", str(self.key)],
+                     check=True).stdout.strip()
+            Path(str(self.key) + ".pub").write_text(pub + "\n")
+            self.result["key_source"] = "pre-authorized key file"
+        else:
+            sh(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(self.key)], check=True)
+            pub = Path(str(self.key) + ".pub").read_text().strip()
+            self.result["key_source"] = "harness-generated, cloud-init seed" 
         seed = self.work / "seed"; seed.mkdir()
         (seed / "meta-data").write_text(f"instance-id: bench-{self.name}-1\nlocal-hostname: bench-{self.name}\n")
         (seed / "user-data").write_text("#cloud-config\nssh_authorized_keys:\n  - " + pub + "\n")
@@ -423,7 +437,11 @@ def main():
             sys.exit(f"unknown distro {name} (known: {', '.join(DISTROS)})")
         if args.only and name != args.only:
             continue
-        vm = VM(name, path, args.workdir, out)
+        meta = None
+        if name == "oxidation" and os.environ.get("OX_BENCH_OXIDATION_KEY_FILE"):
+            meta = dict(DISTROS[name],
+                        key_file=os.environ["OX_BENCH_OXIDATION_KEY_FILE"])
+        vm = VM(name, path, args.workdir, out, meta=meta)
         if args.packages_only:
             vm.packages_only()
         elif args.workloads_only:
