@@ -1,0 +1,64 @@
+Oxidation OS 1.1 Azure (EL10 AppStream)          15 kB/s | 3.8 kB     00:00    
+Oxidation OS 1.1 Azure (EL10 BaseOS)            2.2 kB/s | 3.8 kB     00:01    
+Oxidation OS 1.1 Azure (EL10 CRB)                23 kB/s | 3.8 kB     00:00    
+Oxidation OS 1.1 Azure (EL10 Extras)             18 kB/s | 3.3 kB     00:00    
+Extra Packages for Enterprise Linux 10 - x86_64  71 kB/s |  29 kB     00:00    
+Metadata cache created.
+KV pkg_metadata_refresh_s=5.607
+KV pkg_metadata_rc=0
+KV pkg_pending_updates=50
+KV pkg_install_mode=transient-bootc
+Last metadata expiration check: 0:00:12 ago on Thu Dec 24 17:52:41 2026.
+Package jq-1.7.1-13.el10_3.x86_64 is already installed.
+Dependencies resolved.
+================================================================================
+ Package            Architecture   Version                 Repository      Size
+================================================================================
+Installing:
+ htop               x86_64         3.3.0-5.el10_0          epel           196 k
+ tree               x86_64         2.1.0-8.el10            baseos          56 k
+Installing dependencies:
+ hwloc-libs         x86_64         2.11.1-4.el10           baseos         2.1 M
+ ocl-icd            x86_64         2.3.2-8.el10            baseos          65 k
+
+Transaction Summary
+================================================================================
+Install  4 Packages
+
+Total download size: 2.4 M
+Installed size: 3.6 M
+A transient overlay will be created on /usr that will be discarded on reboot. Keep in mind that changes to /etc and /var will still persist, and packages commonly modify these directories.
+A writable overlayfs is prepared for /usr, but is mounted read-only by default.
+All changes there will be discarded on reboot.
+Downloading Packages:
+(1/4): tree-2.1.0-8.el10.x86_64.rpm             686 kB/s |  56 kB     00:00    
+(2/4): ocl-icd-2.3.2-8.el10.x86_64.rpm          254 kB/s |  65 kB     00:00    
+(3/4): hwloc-libs-2.11.1-4.el10.x86_64.rpm      4.0 MB/s | 2.1 MB     00:00    
+(4/4): htop-3.3.0-5.el10_0.x86_64.rpm           435 kB/s | 196 kB     00:00    
+--------------------------------------------------------------------------------
+Total                                           2.3 MB/s | 2.4 MB     00:01     
+Running transaction check
+Transaction check succeeded.
+Running transaction test
+Transaction test succeeded.
+Running transaction
+  Preparing        :                                                        1/1 
+  Installing       : ocl-icd-2.3.2-8.el10.x86_64                            1/4 
+  Installing       : hwloc-libs-2.11.1-4.el10.x86_64                        2/4 
+  Installing       : htop-3.3.0-5.el10_0.x86_64                             3/4 
+  Installing       : tree-2.1.0-8.el10.x86_64                               4/4 
+  Running scriptlet: tree-2.1.0-8.el10.x86_64                               4/4 
+
+Installed:
+  htop-3.3.0-5.el10_0.x86_64           hwloc-libs-2.11.1-4.el10.x86_64         
+  ocl-icd-2.3.2-8.el10.x86_64          tree-2.1.0-8.el10.x86_64                
+
+Complete!
+KV pkg_install_s=10.237
+KV pkg_install_rc=0
+KV have_htop=yes
+KV have_jq=yes
+KV have_tree=yes
+
+[exit 0]
+STDERR:

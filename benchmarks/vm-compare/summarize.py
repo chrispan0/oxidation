@@ -60,7 +60,7 @@ def main(results_dir):
         ("Disk read 512 MiB (caches dropped)", lambda d: f"{g(d,'workloads','disk_read_512mib_s')} s"),
         ("Package metadata refresh", lambda d: f"{g(d,'packages','pkg_metadata_refresh_s')} s"),
         ("Pending updates at test time", lambda d: g(d, "packages", "pkg_pending_updates")),
-        ("Install htop+jq+tree", lambda d: f"{g(d,'packages','pkg_install_s')} s"),
+        ("Install htop+jq+tree", lambda d: f"{g(d,'packages','pkg_install_s')} s (rc={g(d,'packages','pkg_install_rc')}, {g(d,'packages','pkg_install_mode',default='normal')})"),
     ]
     L.append("| Measurement | " + " | ".join(data[n]["label"] for n in names) + " |")
     L.append("|---|" + "---|" * len(names))
@@ -70,6 +70,22 @@ def main(results_dir):
     L.append("Boot samples (SSH-works seconds, in run order): " + "; ".join(
         f"{data[n]['label']}: " + ", ".join(str(b["ssh_true_s"]) for b in data[n].get("boots", []))
         for n in names) + ".")
+    L.append("")
+    L.append("Workload rows above are the back-to-back rerun pass. First-pass "
+             "SHA-256 MiB/s for comparison: " + "; ".join(
+        f"{data[n]['label']}: {g(data[n],'workloads_first_pass','sha256_mib_s')}"
+        for n in names) + ". The two passes disagree by up to ~2x on the same "
+             "distro: host noise (other work on the laptop, load averages in "
+             "the JSON) dominates these micro-workloads. Read them as "
+             "kernel/KVM parity, not a ranking.")
+    L.append("")
+    L.append("Package notes: Oxidation is bootc/read-only, so its install used "
+             "`dnf --transient` (overlay, resets on reboot); plain "
+             "`dnf install` aborts there by design "
+             "(logs/oxidation-packages-nontransient.log). AlmaLinux failed "
+             "the same install as shipped: htop is not in its default repos "
+             "(EPEL not enabled), while Oxidation ships EPEL enabled. "
+             "Metadata-refresh times ride each distro's mirrors.")
     L.append("")
     out = rd / "SUMMARY.md"
     out.write_text("\n".join(L) + "\n")

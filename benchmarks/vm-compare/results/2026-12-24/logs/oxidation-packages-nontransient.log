@@ -1,0 +1,38 @@
+Oxidation OS 1.1 Azure (EL10 AppStream)         6.9 MB/s | 3.1 MB     00:00    
+Oxidation OS 1.1 Azure (EL10 BaseOS)             13 MB/s |  18 MB     00:01    
+Oxidation OS 1.1 Azure (EL10 CRB)               3.4 MB/s | 818 kB     00:00    
+Oxidation OS 1.1 Azure (EL10 Extras)            100 kB/s |  16 kB     00:00    
+Extra Packages for Enterprise Linux 10 - x86_64 7.8 MB/s | 7.4 MB     00:00    
+Metadata cache created.
+KV pkg_metadata_refresh_s=18.591
+KV pkg_metadata_rc=0
+KV pkg_pending_updates=50
+Last metadata expiration check: 0:00:28 ago on Thu Dec 24 17:45:09 2026.
+Package jq-1.7.1-13.el10_3.x86_64 is already installed.
+Dependencies resolved.
+================================================================================
+ Package            Architecture   Version                 Repository      Size
+================================================================================
+Installing:
+ htop               x86_64         3.3.0-5.el10_0          epel           196 k
+ tree               x86_64         2.1.0-8.el10            baseos          56 k
+Installing dependencies:
+ hwloc-libs         x86_64         2.11.1-4.el10           baseos         2.1 M
+ ocl-icd            x86_64         2.3.2-8.el10            baseos          65 k
+
+Transaction Summary
+================================================================================
+Install  4 Packages
+
+Total download size: 2.4 M
+Installed size: 3.6 M
+This bootc system is configured to be read-only. Pass --transient to perform this transaction in a transient overlay which will reset when the system reboots.
+KV pkg_install_s=6.827
+KV pkg_install_rc=1
+KV have_htop=no
+KV have_jq=yes
+KV have_tree=no
+
+[exit 0]
+STDERR:
+Operation aborted.

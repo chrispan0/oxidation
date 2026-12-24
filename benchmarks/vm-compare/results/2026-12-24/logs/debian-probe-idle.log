@@ -1,0 +1,30 @@
+KV os_pretty=Debian GNU/Linux 13 (trixie)
+KV kernel=6.12.122+deb13-cloud-amd64
+KV systemd_analyze=Startup finished in 3.284s (kernel) + 6.497s (userspace) = 9.781s 
+KV mem_total_mib=3917
+KV mem_used_mib=272
+KV mem_available_mib=3644
+KV rss_sum_mib=161
+KV processes=113
+KV services_running=12
+KV units_failed=0
+KV rootfs_used=600M/40G (2%)
+KV rootfs_used_bytes=628105216
+KV var_used=600M/40G (2%)
+KV is_system_running=running
+KV packages=322
+KV selinux=n/a
+KV apparmor=n/a-or-off
+1.828s systemd-networkd-wait-online.service
+1.586s cloud-init-main.service
+1.215s dev-vda1.device
+ 734ms cloud-init-local.service
+ 707ms apparmor.service
+ 375ms systemd-binfmt.service
+ 325ms systemd-resolved.service
+ 271ms systemd-tmpfiles-setup.service
+ 252ms cloud-init-network.service
+ 237ms dev-hugepages.mount
+
+[exit 0]
+STDERR:

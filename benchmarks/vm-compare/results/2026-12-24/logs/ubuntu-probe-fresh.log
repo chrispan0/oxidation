@@ -1,0 +1,30 @@
+KV os_pretty=Ubuntu 26.04.1 LTS
+KV kernel=7.0.0-48-generic
+KV systemd_analyze=Startup finished in 2.149s (kernel) + 4.135s (initrd) + 19.973s (userspace) = 26.257s 
+KV mem_total_mib=3905
+KV mem_used_mib=529
+KV mem_available_mib=3376
+KV rss_sum_mib=329
+KV processes=139
+KV services_running=21
+KV units_failed=0
+KV rootfs_used=1.9G/38G (5%)
+KV rootfs_used_bytes=2017087488
+KV var_used=1.9G/38G (5%)
+KV is_system_running=running
+KV packages=674
+KV selinux=n/a
+KV apparmor=enabled
+6.197s cloud-init-network.service
+6.070s dev-rfkill.device
+6.070s sys-devices-virtual-misc-rfkill.device
+5.754s apparmor.service
+5.374s snapd.seeded.service
+5.355s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda1.device
+5.355s dev-disk-by\x2dpartlabel-cloudimg\x2drootfs.device
+5.355s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-d49dc942\x2d4b60\x2d458f\x2d8636\x2d2d5210309304.device
+5.355s dev-disk-by\x2dpartuuid-d1e9e36d\x2d79ab\x2d420f\x2daf76\x2d991117fdea6a.device
+5.355s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartlabel-cloudimg\x2drootfs.device
+
+[exit 0]
+STDERR:

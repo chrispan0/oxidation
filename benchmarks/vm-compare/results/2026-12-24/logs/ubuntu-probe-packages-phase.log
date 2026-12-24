@@ -1,0 +1,30 @@
+KV os_pretty=Ubuntu 26.04.1 LTS
+KV kernel=7.0.0-48-generic
+KV systemd_analyze=Startup finished in 2.926s (kernel) + 5.586s (initrd) + 11.978s (userspace) = 20.491s 
+KV mem_total_mib=3905
+KV mem_used_mib=537
+KV mem_available_mib=3367
+KV rss_sum_mib=497
+KV processes=158
+KV services_running=21
+KV units_failed=0
+KV rootfs_used=1.9G/38G (5%)
+KV rootfs_used_bytes=2019491840
+KV var_used=1.9G/38G (5%)
+KV is_system_running=running
+KV packages=674
+KV selinux=n/a
+KV apparmor=enabled
+8.468s sys-devices-virtual-misc-rfkill.device
+8.468s dev-rfkill.device
+7.119s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-1.device
+7.119s dev-disk-by\x2dpartlabel-cloudimg\x2drootfs.device
+7.119s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dlabel-cloudimg\x2drootfs.device
+7.119s dev-vda1.device
+7.119s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart1.device
+7.119s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart1.device
+7.119s dev-disk-by\x2duuid-d49dc942\x2d4b60\x2d458f\x2d8636\x2d2d5210309304.device
+7.119s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda1.device
+
+[exit 0]
+STDERR:

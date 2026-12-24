@@ -1,0 +1,50 @@
+Metadata cache created.
+KV pkg_metadata_refresh_s=27.130
+KV pkg_metadata_rc=0
+KV pkg_pending_updates=184
+Package     Arch   Version         Repository      Size
+Installing:
+ htop       x86_64 0:3.5.3-1.fc45  fedora     520.8 KiB
+ tree       x86_64 0:2.3.1-2.fc45  fedora     120.9 KiB
+Installing dependencies:
+ hwloc-libs x86_64 0:2.16.0-1.fc45 updates      2.9 MiB
+
+Transaction Summary:
+ Installing:         3 packages
+
+KV pkg_install_s=8.981
+KV pkg_install_rc=0
+KV have_htop=yes
+KV have_jq=yes
+KV have_tree=yes
+
+[exit 0]
+STDERR:
+Updating and loading repositories:
+ Fedora 45 openh264 (From Cisco) - x86_ 100% |   3.0 KiB/s |   5.3 KiB |  00m02s
+ Fedora 45 - x86_64                     100% |   6.1 MiB/s |  71.8 MiB |  00m12s
+ Fedora 45 - x86_64 - Updates           100% | 435.7 KiB/s |   9.0 MiB |  00m21s
+Repositories loaded.
+Updating and loading repositories:
+Repositories loaded.
+Package "jq-1.8.2-5.fc45.x86_64" is already installed.
+
+Total size of inbound packages is 2 MiB. Need to download 2 MiB.
+After this operation, 4 MiB extra will be used (install 4 MiB, remove 0 B).
+[1/3] tree-0:2.3.1-2.fc45.x86_64        100% | 302.3 KiB/s |  65.9 KiB |  00m00s
+[2/3] htop-0:3.5.3-1.fc45.x86_64        100% | 952.0 KiB/s | 225.6 KiB |  00m00s
+[3/3] hwloc-libs-0:2.16.0-1.fc45.x86_64 100% |   1.2 MiB/s |   2.1 MiB |  00m02s
+--------------------------------------------------------------------------------
+[3/3] Total                             100% | 886.0 KiB/s |   2.4 MiB |  00m03s
+Running transaction
+Importing OpenPGP key 0xF577861E:
+ UserID     : "Fedora (45) <fedora-45-primary@fedoraproject.org>"
+ Fingerprint: 4F50A6114CD5C6976A7F1179655A4B02F577861E
+ From       : file:///usr/share/pki/rpm-gpg/RPM-GPG-KEY-fedora-45-x86_64
+The key was successfully imported.
+[1/5] Verify package files              100% | 130.0   B/s |   3.0   B |  00m00s
+[2/5] Prepare transaction               100% |  24.0   B/s |   3.0   B |  00m00s
+[3/5] Installing hwloc-libs-0:2.16.0-1. 100% |  40.7 MiB/s |   2.9 MiB |  00m00s
+[4/5] Installing htop-0:3.5.3-1.fc45.x8 100% |   6.4 MiB/s | 522.8 KiB |  00m00s
+[5/5] Installing tree-0:2.3.1-2.fc45.x8 100% | 126.9 KiB/s | 122.2 KiB |  00m01s
+Complete!

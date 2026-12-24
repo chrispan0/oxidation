@@ -1,0 +1,28 @@
+KV os_pretty=Oxidation OS 1.1.0
+KV kernel=6.12.0-264.28.1.el10_3.x86_64
+KV systemd_analyze=
+KV mem_total_mib=3649
+KV mem_used_mib=550
+KV mem_available_mib=3098
+KV rss_sum_mib=305
+KV processes=189
+KV services_running=18
+KV units_failed=0
+KV rootfs_used=8.5M/8.5M (100%)
+KV rootfs_used_bytes=8814592
+KV packages=569
+KV selinux=Enforcing
+KV apparmor=n/a-or-off
+4.695s dev-ttyS3.device
+4.695s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+4.692s dev-ttyS1.device
+4.692s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+4.690s sys-devices-platform-serial8250-serial8250:0-serial8250:0.2-tty-ttyS2.device
+4.690s dev-ttyS2.device
+4.681s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device
+4.681s dev-ttyS0.device
+4.621s sys-module-configfs.device
+4.391s sys-subsystem-net-devices-enp0s2.device
+
+[exit 0]
+STDERR:

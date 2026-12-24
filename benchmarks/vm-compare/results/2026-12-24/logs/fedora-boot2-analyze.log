@@ -1,0 +1,12 @@
+Startup finished in 1.200s (kernel) + 2.593s (initrd) + 4.940s (userspace) = 8.734s 
+multi-user.target reached after 4.841s in userspace.
+3.680s dev-disk-by\x2did-ata\x2dQEMU_DVD\x2dROM_QM00005.device
+3.680s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d3.device
+3.680s dev-sr1.device
+3.680s sys-devices-pci0000:00-0000:00:1f.2-ata3-host2-target2:0:0-2:0:0:0-block-sr1.device
+3.680s dev-disk-by\x2ddiskseq-5.device
+3.680s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d3.0.device
+3.613s dev-ttyS1.device
+3.613s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+3.593s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+3.593s dev-ttyS3.device

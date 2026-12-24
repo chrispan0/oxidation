@@ -1,0 +1,103 @@
+Get:1 file:/etc/apt/mirrors/debian.list Mirrorlist [30 B]
+Get:2 file:/etc/apt/mirrors/debian-security.list Mirrorlist [39 B]
+Get:3 https://deb.debian.org/debian trixie InRelease [140 kB]
+Get:4 https://deb.debian.org/debian trixie-updates InRelease [47.3 kB]
+Get:5 https://deb.debian.org/debian trixie-backports InRelease [54.0 kB]
+Get:6 https://deb.debian.org/debian-security trixie-security InRelease [43.4 kB]
+Get:7 https://deb.debian.org/debian trixie/main Sources [10.5 MB]
+Get:8 https://deb.debian.org/debian trixie/main amd64 Packages [9679 kB]
+Get:9 https://deb.debian.org/debian trixie/main Translation-en [6486 kB]
+Get:10 https://deb.debian.org/debian trixie-updates/main Sources [1400 B]
+Get:11 https://deb.debian.org/debian trixie-updates/main amd64 Packages [1108 B]
+Get:12 https://deb.debian.org/debian trixie-updates/main Translation-en [1032 B]
+Get:13 https://deb.debian.org/debian trixie-backports/main Sources [371 kB]
+Get:14 https://deb.debian.org/debian trixie-backports/main amd64 Packages [337 kB]
+Get:15 https://deb.debian.org/debian trixie-backports/main Translation-en [261 kB]
+Get:16 https://deb.debian.org/debian-security trixie-security/main Sources [282 kB]
+Get:17 https://deb.debian.org/debian-security trixie-security/main amd64 Packages [322 kB]
+Get:18 https://deb.debian.org/debian-security trixie-security/main Translation-en [190 kB]
+Fetched 28.8 MB in 9s (3332 kB/s)
+Reading package lists...
+KV pkg_metadata_refresh_s=11.053
+KV pkg_metadata_rc=0
+KV pkg_pending_updates=1
+Reading package lists...
+Building dependency tree...
+Reading state information...
+The following additional packages will be installed:
+  libjq1 libonig5
+Suggested packages:
+  lm-sensors lsof strace
+The following NEW packages will be installed:
+  htop jq libjq1 libonig5 tree
+0 upgraded, 5 newly installed, 0 to remove and 1 not upgraded.
+Need to get 667 kB of archives.
+After this operation, 1837 kB of additional disk space will be used.
+Get:1 file:/etc/apt/mirrors/debian.list Mirrorlist [30 B]
+Get:2 https://deb.debian.org/debian trixie/main amd64 htop amd64 3.4.1-5 [171 kB]
+Get:3 https://deb.debian.org/debian trixie/main amd64 libonig5 amd64 6.9.9-1+b1 [189 kB]
+Get:4 https://deb.debian.org/debian trixie/main amd64 libjq1 amd64 1.7.1-6+deb13u4 [168 kB]
+Get:5 https://deb.debian.org/debian trixie/main amd64 jq amd64 1.7.1-6+deb13u4 [78.9 kB]
+Get:6 https://deb.debian.org/debian trixie/main amd64 tree amd64 2.2.1-1 [59.4 kB]
+Fetched 667 kB in 0s (1684 kB/s)
+Selecting previously unselected package htop.
+(Reading database ... 
+(Reading database ... 5%
+(Reading database ... 10%
+(Reading database ... 15%
+(Reading database ... 20%
+(Reading database ... 25%
+(Reading database ... 30%
+(Reading database ... 35%
+(Reading database ... 40%
+(Reading database ... 45%
+(Reading database ... 50%
+(Reading database ... 55%
+(Reading database ... 60%
+(Reading database ... 65%
+(Reading database ... 70%
+(Reading database ... 75%
+(Reading database ... 80%
+(Reading database ... 85%
+(Reading database ... 90%
+(Reading database ... 95%
+(Reading database ... 100%
+(Reading database ... 20627 files and directories currently installed.)
+Preparing to unpack .../htop_3.4.1-5_amd64.deb ...
+Unpacking htop (3.4.1-5) ...
+Selecting previously unselected package libonig5:amd64.
+Preparing to unpack .../libonig5_6.9.9-1+b1_amd64.deb ...
+Unpacking libonig5:amd64 (6.9.9-1+b1) ...
+Selecting previously unselected package libjq1:amd64.
+Preparing to unpack .../libjq1_1.7.1-6+deb13u4_amd64.deb ...
+Unpacking libjq1:amd64 (1.7.1-6+deb13u4) ...
+Selecting previously unselected package jq.
+Preparing to unpack .../jq_1.7.1-6+deb13u4_amd64.deb ...
+Unpacking jq (1.7.1-6+deb13u4) ...
+Selecting previously unselected package tree.
+Preparing to unpack .../tree_2.2.1-1_amd64.deb ...
+Unpacking tree (2.2.1-1) ...
+Setting up htop (3.4.1-5) ...
+Setting up tree (2.2.1-1) ...
+Setting up libonig5:amd64 (6.9.9-1+b1) ...
+Setting up libjq1:amd64 (1.7.1-6+deb13u4) ...
+Setting up jq (1.7.1-6+deb13u4) ...
+Processing triggers for man-db (2.13.1-1) ...
+Processing triggers for libc-bin (2.41-12+deb13u6) ...
+KV pkg_install_s=6.413
+KV pkg_install_rc=0
+KV have_htop=yes
+KV have_jq=yes
+KV have_tree=yes
+
+[exit 0]
+STDERR:
+debconf: unable to initialize frontend: Dialog
+debconf: (Dialog frontend will not work on a dumb terminal, an emacs shell buffer, or without a controlling terminal.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (Can't locate Term/ReadLine.pm in @INC (you may need to install the Term::ReadLine module) (@INC entries checked: /etc/perl /usr/local/lib/x86_64-linux-gnu/perl/5.40.1 /usr/local/share/perl/5.40.1 /usr/lib/x86_64-linux-gnu/perl5/5.40 /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl-base /usr/lib/x86_64-linux-gnu/perl/5.40 /usr/share/perl/5.40 /usr/local/lib/site_perl) at /usr/share/perl5/Debconf/FrontEnd/Readline.pm line 8, <STDIN> line 5.)
+debconf: falling back to frontend: Teletype
+debconf: unable to initialize frontend: Teletype
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Noninteractive

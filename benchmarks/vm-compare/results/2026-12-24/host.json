@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-24",
+  "hostname": "fedora (laptop)",
+  "cpu": "AMD Ryzen 9 6900HS Creator Edition",
+  "nproc": 16,
+  "kernel": "7.3.7-300.fc45.x86_64",
+  "qemu": "QEMU emulator version 11.1.3 (qemu-11.1.3-1.fc45)",
+  "phases": {
+    "batch1_oxidation_alma_fedora": "2026-12-24T12:03:38-0500 loadavg 1.00/1.08/1.16",
+    "batch2_debian_ubuntu": "2026-12-24T12:24:10-0500 loadavg 1.70/1.82/1.74",
+    "workloads_rerun_all": "2026-12-24T12:40:10-0500 loadavg 1.39/2.04/2.13",
+    "packages_all": "2026-12-24T12:44:23-0500 loadavg 3.10/2.66/2.36",
+    "packages_oxidation_transient_rerun": "2026-12-24T12:52:01-0500 loadavg 2.41/3.03/2.71"
+  },
+  "notes": "Laptop also running other work; loadavg before each boot/workload is in the per-distro JSON. Workload rows in SUMMARY.md are the rerun pass; first-pass values are in each JSON under workloads_first_pass and differ a lot - host noise dominates micro-workloads, do not rank distros by them."
+}

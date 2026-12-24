@@ -1,0 +1,12 @@
+Startup finished in 2.753s (kernel) + 5.126s (initrd) + 10.598s (userspace) = 18.478s 
+graphical.target reached after 10.332s in userspace.
+7.634s sys-devices-virtual-misc-rfkill.device
+7.634s dev-rfkill.device
+6.318s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-d49dc942\x2d4b60\x2d458f\x2d8636\x2d2d5210309304.device
+6.318s dev-vda1.device
+6.318s dev-disk-by\x2dlabel-cloudimg\x2drootfs.device
+6.318s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-1.device
+6.318s dev-disk-by\x2ddiskseq-9\x2dpart1.device
+6.318s dev-disk-by\x2duuid-d49dc942\x2d4b60\x2d458f\x2d8636\x2d2d5210309304.device
+6.318s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dlabel-cloudimg\x2drootfs.device
+6.311s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartlabel-cloudimg\x2drootfs.device

@@ -1,0 +1,30 @@
+KV os_pretty=Fedora Linux 45 (Cloud Edition)
+KV kernel=7.2.11-300.fc45.x86_64
+KV systemd_analyze=Startup finished in 2.899s (kernel) + 4.454s (initrd) + 10.949s (userspace) = 18.303s 
+KV mem_total_mib=3897
+KV mem_used_mib=561
+KV mem_available_mib=3335
+KV rss_sum_mib=486
+KV processes=158
+KV services_running=18
+KV units_failed=0
+KV rootfs_used=708M/40G (2%)
+KV rootfs_used_bytes=742256640
+KV var_used=708M/40G (2%)
+KV is_system_running=running
+KV packages=448
+KV selinux=Enforcing
+KV apparmor=n/a-or-off
+6.711s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-1.device
+6.711s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartlabel-p.legacy.device
+6.711s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda1.device
+6.711s dev-vda1.device
+6.711s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-4eb11b1f\x2db3ff\x2d47c1\x2dad71\x2d8c7329ed9309.device
+6.711s dev-disk-by\x2dpartuuid-4eb11b1f\x2db3ff\x2d47c1\x2dad71\x2d8c7329ed9309.device
+6.711s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart1.device
+6.711s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart1.device
+6.711s dev-disk-by\x2dpartlabel-p.legacy.device
+6.711s dev-disk-by\x2ddiskseq-1\x2dpart1.device
+
+[exit 0]
+STDERR:

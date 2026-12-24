@@ -1,0 +1,30 @@
+KV os_pretty=Ubuntu 26.04.1 LTS
+KV kernel=7.0.0-48-generic
+KV systemd_analyze=Startup finished in 2.818s (kernel) + 5.495s (initrd) + 12.331s (userspace) = 20.645s 
+KV mem_total_mib=3905
+KV mem_used_mib=465
+KV mem_available_mib=3440
+KV rss_sum_mib=282
+KV processes=136
+KV services_running=19
+KV units_failed=0
+KV rootfs_used=1.9G/38G (5%)
+KV rootfs_used_bytes=2018840576
+KV var_used=1.9G/38G (5%)
+KV is_system_running=running
+KV packages=674
+KV selinux=n/a
+KV apparmor=enabled
+8.660s sys-devices-virtual-misc-rfkill.device
+8.660s dev-rfkill.device
+6.941s dev-disk-by\x2ddiskseq-9\x2dpart15.device
+6.941s dev-vda15.device
+6.941s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart15.device
+6.941s dev-disk-by\x2dlabel-UEFI.device
+6.941s dev-disk-by\x2duuid-623A\x2dB480.device
+6.941s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda15.device
+6.941s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-15.device
+6.941s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-623A\x2dB480.device
+
+[exit 0]
+STDERR:

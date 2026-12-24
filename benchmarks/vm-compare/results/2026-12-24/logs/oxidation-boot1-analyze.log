@@ -1,0 +1,10 @@
+3.229s dev-ttyS2.device
+3.229s sys-devices-platform-serial8250-serial8250:0-serial8250:0.2-tty-ttyS2.device
+3.226s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+3.226s dev-ttyS1.device
+3.207s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device
+3.207s dev-ttyS0.device
+3.203s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+3.203s dev-ttyS3.device
+3.188s sys-module-configfs.device
+3.075s dev-disk-by\x2dlabel-EFI\x2dSYSTEM.device

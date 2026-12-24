@@ -368,7 +368,10 @@ t0=$(date +%s.%N); sudo -n dnf -y makecache --refresh; rc=$?; t1=$(date +%s.%N)
 echo "KV pkg_metadata_refresh_s=$(echo "$t1 $t0" | awk '{printf "%.3f", $1-$2}')"
 echo "KV pkg_metadata_rc=$rc"
 echo "KV pkg_pending_updates=$(dnf -q check-update 2>/dev/null | grep -cE '^[a-zA-Z0-9]')"
-t0=$(date +%s.%N); sudo -n dnf -y install htop jq tree; INSTALL_RC=$?; t1=$(date +%s.%N)
+# bootc systems are read-only: dnf needs --transient (overlay, reset on
+# reboot). That is the as-shipped package path on Oxidation; record it.
+if [ -e /run/ostree-booted ]; then DNFI="dnf -y --transient install"; echo "KV pkg_install_mode=transient-bootc"; else DNFI="dnf -y install"; echo "KV pkg_install_mode=normal"; fi
+t0=$(date +%s.%N); sudo -n $DNFI htop jq tree; INSTALL_RC=$?; t1=$(date +%s.%N)
 INSTALL_S=$(echo "$t1 $t0" | awk '{printf "%.3f", $1-$2}')
 """ + PKG_COMMON_TAIL
 

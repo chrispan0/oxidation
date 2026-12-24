@@ -1,0 +1,243 @@
+{
+  "distro": "ubuntu",
+  "label": "Ubuntu Server 26.04 LTS cloudimg",
+  "image": "/home/chris/bench-track-b/images/ubuntu-26.04-server-cloudimg-amd64.img",
+  "vm": {
+    "vcpus": 2,
+    "ram_mib": 4096,
+    "disk": "40G",
+    "firmware": "OVMF UEFI",
+    "machine": "q35 KVM cpu=host",
+    "net": "virtio-net user hostfwd",
+    "disk_bus": "virtio-blk qcow2 overlay"
+  },
+  "image_bytes": 846237696,
+  "image_qemu_info": {
+    "children": [
+      {
+        "name": "file",
+        "info": {
+          "children": [],
+          "virtual-size": 846237696,
+          "filename": "/home/chris/bench-track-b/images/ubuntu-26.04-server-cloudimg-amd64.img",
+          "format": "file",
+          "actual-size": 846237696,
+          "format-specific": {
+            "type": "file",
+            "data": {}
+          },
+          "dirty-flag": false
+        }
+      }
+    ],
+    "virtual-size": 3758096384,
+    "filename": "/home/chris/bench-track-b/images/ubuntu-26.04-server-cloudimg-amd64.img",
+    "cluster-size": 65536,
+    "format": "qcow2",
+    "actual-size": 846237696,
+    "format-specific": {
+      "type": "qcow2",
+      "data": {
+        "compat": "1.1",
+        "compression-type": "zlib",
+        "lazy-refcounts": false,
+        "refcount-bits": 16,
+        "corrupt": false,
+        "extended-l2": false
+      }
+    },
+    "dirty-flag": false
+  },
+  "first_boot": {
+    "tag": "first",
+    "host_loadavg_before": [
+      "2.45",
+      "2.35",
+      "2.07"
+    ],
+    "sshd_banner_s": 25.593,
+    "ssh_true_s": 28.801,
+    "cloud_init_done_s_from_qemu_start": 31.154,
+    "cloud_init_status": "....status: done"
+  },
+  "probe_fresh": {
+    "os_pretty": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-48-generic",
+    "systemd_analyze": "Startup finished in 2.149s (kernel) + 4.135s (initrd) + 19.973s (userspace) = 26.257s",
+    "mem_total_mib": "3905",
+    "mem_used_mib": "529",
+    "mem_available_mib": "3376",
+    "rss_sum_mib": "329",
+    "processes": "139",
+    "services_running": "21",
+    "units_failed": "0",
+    "rootfs_used": "1.9G/38G (5%)",
+    "rootfs_used_bytes": "2017087488",
+    "var_used": "1.9G/38G (5%)",
+    "is_system_running": "running",
+    "packages": "674",
+    "selinux": "n/a",
+    "apparmor": "enabled"
+  },
+  "boots": [
+    {
+      "tag": "boot1",
+      "host_loadavg_before": [
+        "3.01",
+        "2.54",
+        "2.15"
+      ],
+      "sshd_banner_s": 22.584,
+      "ssh_true_s": 24.461,
+      "systemd_analyze_at_ssh": "Startup finished in 3.957s (kernel) + 4.938s (initrd) + 10.681s (userspace) = 19.577s ",
+      "blame_top_at_ssh": "graphical.target reached after 10.417s in userspace."
+    },
+    {
+      "tag": "boot2",
+      "host_loadavg_before": [
+        "3.11",
+        "2.64",
+        "2.19"
+      ],
+      "sshd_banner_s": 22.237,
+      "ssh_true_s": 25.352,
+      "systemd_analyze_at_ssh": "Startup finished in 3.300s (kernel) + 5.181s (initrd) + 11.575s (userspace) = 20.057s ",
+      "blame_top_at_ssh": "graphical.target reached after 11.290s in userspace."
+    },
+    {
+      "tag": "boot3",
+      "host_loadavg_before": [
+        "3.20",
+        "2.71",
+        "2.23"
+      ],
+      "sshd_banner_s": 20.072,
+      "ssh_true_s": 21.806,
+      "systemd_analyze_at_ssh": "Startup finished in 2.823s (kernel) + 5.184s (initrd) + 10.456s (userspace) = 18.465s ",
+      "blame_top_at_ssh": "graphical.target reached after 10.185s in userspace."
+    },
+    {
+      "tag": "boot4",
+      "host_loadavg_before": [
+        "3.03",
+        "2.73",
+        "2.26"
+      ],
+      "sshd_banner_s": 19.866,
+      "ssh_true_s": 22.074,
+      "systemd_analyze_at_ssh": "Startup finished in 2.753s (kernel) + 5.126s (initrd) + 10.598s (userspace) = 18.478s ",
+      "blame_top_at_ssh": "graphical.target reached after 10.332s in userspace."
+    },
+    {
+      "tag": "boot5",
+      "host_loadavg_before": [
+        "2.68",
+        "2.68",
+        "2.26"
+      ],
+      "sshd_banner_s": 22.23,
+      "ssh_true_s": 24.137,
+      "systemd_analyze_at_ssh": "Bootup is not yet finished (org.freedesktop.systemd1.Manager.FinishTimestampMonotonic=0).",
+      "blame_top_at_ssh": "8.660s sys-devices-virtual-misc-rfkill.device"
+    }
+  ],
+  "boot_median": {
+    "sshd_banner_s": 22.23,
+    "ssh_true_s": 24.137
+  },
+  "ssh_true_latency_s": {
+    "n": 20,
+    "samples": [
+      0.391,
+      0.383,
+      0.381,
+      0.433,
+      0.424,
+      0.399,
+      0.436,
+      0.387,
+      0.361,
+      0.398,
+      0.42,
+      0.427,
+      0.406,
+      0.423,
+      0.432,
+      0.429,
+      0.426,
+      0.39,
+      0.408,
+      0.401
+    ],
+    "median": 0.407
+  },
+  "probe_idle_5min": {
+    "os_pretty": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-48-generic",
+    "systemd_analyze": "Startup finished in 2.818s (kernel) + 5.495s (initrd) + 12.331s (userspace) = 20.645s",
+    "mem_total_mib": "3905",
+    "mem_used_mib": "465",
+    "mem_available_mib": "3440",
+    "rss_sum_mib": "282",
+    "processes": "136",
+    "services_running": "19",
+    "units_failed": "0",
+    "rootfs_used": "1.9G/38G (5%)",
+    "rootfs_used_bytes": "2018840576",
+    "var_used": "1.9G/38G (5%)",
+    "is_system_running": "running",
+    "packages": "674",
+    "selinux": "n/a",
+    "apparmor": "enabled"
+  },
+  "workloads_host_loadavg_before": [
+    "3.14",
+    "2.47",
+    "2.28"
+  ],
+  "workloads": {
+    "sha256_512mib_s": "0.595",
+    "sha256_mib_s": "860.6",
+    "zlib6_128mib_s": "1.036",
+    "exec_true_2000_s": "2.891",
+    "disk_write_512mib_s": "2.088",
+    "disk_read_512mib_s": "0.588"
+  },
+  "workloads_first_pass": {
+    "sha256_512mib_s": "0.572",
+    "sha256_mib_s": "895.0",
+    "zlib6_128mib_s": "0.998",
+    "exec_true_2000_s": "2.638",
+    "disk_write_512mib_s": "1.704",
+    "disk_read_512mib_s": "0.969"
+  },
+  "probe_packages_phase": {
+    "os_pretty": "Ubuntu 26.04.1 LTS",
+    "kernel": "7.0.0-48-generic",
+    "systemd_analyze": "Startup finished in 2.926s (kernel) + 5.586s (initrd) + 11.978s (userspace) = 20.491s",
+    "mem_total_mib": "3905",
+    "mem_used_mib": "537",
+    "mem_available_mib": "3367",
+    "rss_sum_mib": "497",
+    "processes": "158",
+    "services_running": "21",
+    "units_failed": "0",
+    "rootfs_used": "1.9G/38G (5%)",
+    "rootfs_used_bytes": "2019491840",
+    "var_used": "1.9G/38G (5%)",
+    "is_system_running": "running",
+    "packages": "674",
+    "selinux": "n/a",
+    "apparmor": "enabled"
+  },
+  "packages": {
+    "pkg_metadata_refresh_s": "39.611",
+    "pkg_metadata_rc": "0",
+    "pkg_pending_updates": "51",
+    "pkg_install_s": "14.588",
+    "pkg_install_rc": "0",
+    "have_htop": "yes",
+    "have_jq": "yes",
+    "have_tree": "yes"
+  }
+}

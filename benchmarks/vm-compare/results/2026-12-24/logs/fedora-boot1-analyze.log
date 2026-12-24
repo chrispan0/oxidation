@@ -1,0 +1,12 @@
+Startup finished in 1.118s (kernel) + 2.653s (initrd) + 4.867s (userspace) = 8.639s 
+multi-user.target reached after 4.724s in userspace.
+3.837s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart3.device
+3.837s dev-disk-by\x2dpartlabel-p.lxroot.device
+3.837s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-89f8a76e\x2dbfd7\x2d4e60\x2d89f8\x2db1769a33429a.device
+3.837s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartlabel-p.lxroot.device
+3.837s dev-disk-by\x2dpartuuid-655fd253\x2d3315\x2d4e85\x2d9c5a\x2dac62905d1b51.device
+3.837s dev-vda3.device
+3.834s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dlabel-fedora.device
+3.833s dev-disk-by\x2ddesignator-root.device
+3.833s dev-disk-by\x2ddiskseq-1\x2dpart3.device
+3.833s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart3.device

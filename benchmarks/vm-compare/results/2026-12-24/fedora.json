@@ -1,0 +1,234 @@
+{
+  "distro": "fedora",
+  "label": "Fedora Cloud Base 45",
+  "image": "/home/chris/bench-track-b/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2",
+  "vm": {
+    "vcpus": 2,
+    "ram_mib": 4096,
+    "disk": "40G",
+    "firmware": "OVMF UEFI",
+    "machine": "q35 KVM cpu=host",
+    "net": "virtio-net user hostfwd",
+    "disk_bus": "virtio-blk qcow2 overlay"
+  },
+  "image_bytes": 606732288,
+  "image_qemu_info": {
+    "children": [
+      {
+        "name": "file",
+        "info": {
+          "children": [],
+          "virtual-size": 606732288,
+          "filename": "/home/chris/bench-track-b/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2",
+          "format": "file",
+          "actual-size": 606732288,
+          "format-specific": {
+            "type": "file",
+            "data": {}
+          },
+          "dirty-flag": false
+        }
+      }
+    ],
+    "virtual-size": 5368709120,
+    "filename": "/home/chris/bench-track-b/images/Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2",
+    "cluster-size": 65536,
+    "format": "qcow2",
+    "actual-size": 606732288,
+    "format-specific": {
+      "type": "qcow2",
+      "data": {
+        "compat": "1.1",
+        "compression-type": "zlib",
+        "lazy-refcounts": false,
+        "refcount-bits": 16,
+        "corrupt": false,
+        "extended-l2": false
+      }
+    },
+    "dirty-flag": false
+  },
+  "first_boot": {
+    "tag": "first",
+    "host_loadavg_before": [
+      "2.46",
+      "2.08",
+      "1.69"
+    ],
+    "sshd_banner_s": 12.874,
+    "ssh_true_s": 13.403,
+    "cloud_init_done_s_from_qemu_start": 13.842,
+    "cloud_init_status": "status: done"
+  },
+  "probe_fresh": {
+    "os_pretty": "Fedora Linux 45 (Cloud Edition)",
+    "kernel": "7.2.11-300.fc45.x86_64",
+    "systemd_analyze": "Startup finished in 1.215s (kernel) + 2.586s (initrd) + 6.577s (userspace) = 10.379s",
+    "mem_total_mib": "3897",
+    "mem_used_mib": "555",
+    "mem_available_mib": "3341",
+    "rss_sum_mib": "477",
+    "processes": "157",
+    "services_running": "18",
+    "units_failed": "0",
+    "rootfs_used": "677M/40G (2%)",
+    "rootfs_used_bytes": "709267456",
+    "packages": "448",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "boots": [
+    {
+      "tag": "boot1",
+      "host_loadavg_before": [
+        "2.40",
+        "2.09",
+        "1.70"
+      ],
+      "sshd_banner_s": 11.129,
+      "ssh_true_s": 11.738,
+      "systemd_analyze_at_ssh": "Startup finished in 1.118s (kernel) + 2.653s (initrd) + 4.867s (userspace) = 8.639s "
+    },
+    {
+      "tag": "boot2",
+      "host_loadavg_before": [
+        "2.12",
+        "2.05",
+        "1.70"
+      ],
+      "sshd_banner_s": 11.127,
+      "ssh_true_s": 11.613,
+      "systemd_analyze_at_ssh": "Startup finished in 1.200s (kernel) + 2.593s (initrd) + 4.940s (userspace) = 8.734s "
+    },
+    {
+      "tag": "boot3",
+      "host_loadavg_before": [
+        "2.26",
+        "2.08",
+        "1.71"
+      ],
+      "sshd_banner_s": 11.342,
+      "ssh_true_s": 11.911,
+      "systemd_analyze_at_ssh": "Startup finished in 1.343s (kernel) + 2.729s (initrd) + 5.119s (userspace) = 9.192s "
+    },
+    {
+      "tag": "boot4",
+      "host_loadavg_before": [
+        "2.11",
+        "2.06",
+        "1.71"
+      ],
+      "sshd_banner_s": 10.345,
+      "ssh_true_s": 10.857,
+      "systemd_analyze_at_ssh": "Startup finished in 1.122s (kernel) + 2.635s (initrd) + 4.717s (userspace) = 8.475s "
+    },
+    {
+      "tag": "boot5",
+      "host_loadavg_before": [
+        "2.16",
+        "2.07",
+        "1.72"
+      ],
+      "sshd_banner_s": 10.239,
+      "ssh_true_s": 10.842,
+      "systemd_analyze_at_ssh": "Startup finished in 1.165s (kernel) + 2.707s (initrd) + 4.611s (userspace) = 8.484s "
+    }
+  ],
+  "boot_median": {
+    "sshd_banner_s": 11.127,
+    "ssh_true_s": 11.613
+  },
+  "ssh_true_latency_s": {
+    "n": 20,
+    "samples": [
+      0.294,
+      0.301,
+      0.309,
+      0.297,
+      0.313,
+      0.317,
+      0.311,
+      0.339,
+      0.298,
+      0.304,
+      0.311,
+      0.218,
+      0.207,
+      0.222,
+      0.222,
+      0.213,
+      0.219,
+      0.23,
+      0.217,
+      0.229
+    ],
+    "median": 0.295
+  },
+  "probe_idle_5min": {
+    "os_pretty": "Fedora Linux 45 (Cloud Edition)",
+    "kernel": "7.2.11-300.fc45.x86_64",
+    "systemd_analyze": "Startup finished in 1.165s (kernel) + 2.707s (initrd) + 4.611s (userspace) = 8.484s",
+    "mem_total_mib": "3897",
+    "mem_used_mib": "506",
+    "mem_available_mib": "3390",
+    "rss_sum_mib": "225",
+    "processes": "134",
+    "services_running": "15",
+    "units_failed": "0",
+    "rootfs_used": "693M/40G (2%)",
+    "rootfs_used_bytes": "726630400",
+    "packages": "448",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "workloads": {
+    "sha256_512mib_s": "0.587",
+    "sha256_mib_s": "872.3",
+    "zlib6_128mib_s": "0.445",
+    "exec_true_2000_s": "2.723",
+    "disk_write_512mib_s": "1.114",
+    "disk_read_512mib_s": "0.420"
+  },
+  "workloads_first_pass": {
+    "sha256_512mib_s": "0.279",
+    "sha256_mib_s": "1833.9",
+    "zlib6_128mib_s": "0.217",
+    "exec_true_2000_s": "1.179",
+    "disk_write_512mib_s": "0.607",
+    "disk_read_512mib_s": "0.220"
+  },
+  "workloads_host_loadavg_before": [
+    "2.70",
+    "2.30",
+    "2.22"
+  ],
+  "probe_packages_phase": {
+    "os_pretty": "Fedora Linux 45 (Cloud Edition)",
+    "kernel": "7.2.11-300.fc45.x86_64",
+    "systemd_analyze": "Startup finished in 2.899s (kernel) + 4.454s (initrd) + 10.949s (userspace) = 18.303s",
+    "mem_total_mib": "3897",
+    "mem_used_mib": "561",
+    "mem_available_mib": "3335",
+    "rss_sum_mib": "486",
+    "processes": "158",
+    "services_running": "18",
+    "units_failed": "0",
+    "rootfs_used": "708M/40G (2%)",
+    "rootfs_used_bytes": "742256640",
+    "var_used": "708M/40G (2%)",
+    "is_system_running": "running",
+    "packages": "448",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "packages": {
+    "pkg_metadata_refresh_s": "27.130",
+    "pkg_metadata_rc": "0",
+    "pkg_pending_updates": "184",
+    "pkg_install_s": "8.981",
+    "pkg_install_rc": "0",
+    "have_htop": "yes",
+    "have_jq": "yes",
+    "have_tree": "yes"
+  }
+}

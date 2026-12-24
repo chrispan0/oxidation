@@ -1,0 +1,10 @@
+3.937s dev-ttyS2.device
+3.937s sys-devices-platform-serial8250-serial8250:0-serial8250:0.2-tty-ttyS2.device
+3.934s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device
+3.934s dev-ttyS0.device
+3.931s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+3.931s dev-ttyS3.device
+3.911s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+3.911s dev-ttyS1.device
+3.896s sys-module-configfs.device
+3.702s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart3.device

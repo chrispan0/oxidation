@@ -1,0 +1,28 @@
+KV os_pretty=Fedora Linux 45 (Cloud Edition)
+KV kernel=7.2.11-300.fc45.x86_64
+KV systemd_analyze=Startup finished in 1.165s (kernel) + 2.707s (initrd) + 4.611s (userspace) = 8.484s 
+KV mem_total_mib=3897
+KV mem_used_mib=506
+KV mem_available_mib=3390
+KV rss_sum_mib=225
+KV processes=134
+KV services_running=15
+KV units_failed=0
+KV rootfs_used=693M/40G (2%)
+KV rootfs_used_bytes=726630400
+KV packages=448
+KV selinux=Enforcing
+KV apparmor=n/a-or-off
+3.517s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d3.0.device
+3.517s dev-disk-by\x2ddiskseq-5.device
+3.517s dev-sr1.device
+3.517s sys-devices-pci0000:00-0000:00:1f.2-ata3-host2-target2:0:0-2:0:0:0-block-sr1.device
+3.517s dev-disk-by\x2did-ata\x2dQEMU_DVD\x2dROM_QM00005.device
+3.517s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d3.device
+3.428s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-a3fd97d1\x2d5a12\x2d4188\x2db651\x2d7c979fa2f0fa.device
+3.428s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-2.device
+3.428s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2duuid-9767\x2d0BCD.device
+3.428s dev-disk-by\x2dpartuuid-a3fd97d1\x2d5a12\x2d4188\x2db651\x2d7c979fa2f0fa.device
+
+[exit 0]
+STDERR:

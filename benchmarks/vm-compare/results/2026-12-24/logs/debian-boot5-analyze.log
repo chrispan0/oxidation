@@ -1,0 +1,12 @@
+Startup finished in 3.284s (kernel) + 6.497s (userspace) = 9.781s 
+graphical.target reached after 6.282s in userspace.
+1.828s systemd-networkd-wait-online.service
+1.586s cloud-init-main.service
+1.215s dev-vda1.device
+ 734ms cloud-init-local.service
+ 707ms apparmor.service
+ 375ms systemd-binfmt.service
+ 325ms systemd-resolved.service
+ 271ms systemd-tmpfiles-setup.service
+ 252ms cloud-init-network.service
+ 237ms dev-hugepages.mount

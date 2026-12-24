@@ -1,0 +1,30 @@
+KV os_pretty=AlmaLinux 10.3 (Mauve Lion)
+KV kernel=6.12.0-264.24.1.el10_3.x86_64
+KV systemd_analyze=
+KV mem_total_mib=3905
+KV mem_used_mib=485
+KV mem_available_mib=3419
+KV rss_sum_mib=440
+KV processes=162
+KV services_running=19
+KV units_failed=0
+KV rootfs_used=1.5G/39G (4%)
+KV rootfs_used_bytes=1557823488
+KV var_used=1.5G/39G (4%)
+KV is_system_running=starting
+KV packages=380
+KV selinux=Enforcing
+KV apparmor=n/a-or-off
+6.532s dev-ttyS2.device
+6.532s sys-devices-platform-serial8250-serial8250:0-serial8250:0.2-tty-ttyS2.device
+6.526s dev-ttyS1.device
+6.526s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+6.476s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+6.476s dev-ttyS3.device
+6.458s dev-ttyS0.device
+6.458s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device
+6.408s sys-module-configfs.device
+6.177s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartlabel-boot.device
+
+[exit 0]
+STDERR:

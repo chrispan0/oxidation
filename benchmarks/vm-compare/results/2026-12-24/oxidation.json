@@ -1,0 +1,237 @@
+{
+  "distro": "oxidation",
+  "label": "Oxidation OS 1.1.0 Azure",
+  "image": "/home/chris/Downloads/oxidation-1.1.0-azure-x86_64.qcow2",
+  "vm": {
+    "vcpus": 2,
+    "ram_mib": 4096,
+    "disk": "40G",
+    "firmware": "OVMF UEFI",
+    "machine": "q35 KVM cpu=host",
+    "net": "virtio-net user hostfwd",
+    "disk_bus": "virtio-blk qcow2 overlay"
+  },
+  "image_bytes": 1304887296,
+  "image_qemu_info": {
+    "children": [
+      {
+        "name": "file",
+        "info": {
+          "children": [],
+          "virtual-size": 1304887296,
+          "filename": "/home/chris/Downloads/oxidation-1.1.0-azure-x86_64.qcow2",
+          "format": "file",
+          "actual-size": 1304887296,
+          "format-specific": {
+            "type": "file",
+            "data": {}
+          },
+          "dirty-flag": false
+        }
+      }
+    ],
+    "virtual-size": 10737418240,
+    "filename": "/home/chris/Downloads/oxidation-1.1.0-azure-x86_64.qcow2",
+    "cluster-size": 65536,
+    "format": "qcow2",
+    "actual-size": 1304887296,
+    "format-specific": {
+      "type": "qcow2",
+      "data": {
+        "compat": "1.1",
+        "compression-type": "zlib",
+        "lazy-refcounts": false,
+        "refcount-bits": 16,
+        "corrupt": false,
+        "extended-l2": false
+      }
+    },
+    "dirty-flag": false
+  },
+  "first_boot": {
+    "tag": "first",
+    "host_loadavg_before": [
+      "1.00",
+      "1.08",
+      "1.16"
+    ],
+    "sshd_banner_s": 20.024,
+    "ssh_true_s": 20.547,
+    "cloud_init_done_s_from_qemu_start": 23.09,
+    "cloud_init_status": ".....status: done"
+  },
+  "probe_fresh": {
+    "os_pretty": "Oxidation OS 1.1.0",
+    "kernel": "6.12.0-264.28.1.el10_3.x86_64",
+    "systemd_analyze": "",
+    "mem_total_mib": "3649",
+    "mem_used_mib": "550",
+    "mem_available_mib": "3098",
+    "rss_sum_mib": "305",
+    "processes": "189",
+    "services_running": "18",
+    "units_failed": "0",
+    "rootfs_used": "8.5M/8.5M (100%)",
+    "rootfs_used_bytes": "8814592",
+    "packages": "569",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "boots": [
+    {
+      "tag": "boot1",
+      "host_loadavg_before": [
+        "1.60",
+        "1.22",
+        "1.20"
+      ],
+      "sshd_banner_s": 14.345,
+      "ssh_true_s": 15.026,
+      "blame_top_at_ssh": "3.229s dev-ttyS2.device"
+    },
+    {
+      "tag": "boot2",
+      "host_loadavg_before": [
+        "1.43",
+        "1.20",
+        "1.20"
+      ],
+      "sshd_banner_s": 14.199,
+      "ssh_true_s": 14.7,
+      "blame_top_at_ssh": "4.130s dev-ttyS1.device"
+    },
+    {
+      "tag": "boot3",
+      "host_loadavg_before": [
+        "2.39",
+        "1.45",
+        "1.28"
+      ],
+      "sshd_banner_s": 14.657,
+      "ssh_true_s": 15.174,
+      "blame_top_at_ssh": "3.937s dev-ttyS2.device"
+    },
+    {
+      "tag": "boot4",
+      "host_loadavg_before": [
+        "2.38",
+        "1.50",
+        "1.30"
+      ],
+      "sshd_banner_s": 15.352,
+      "ssh_true_s": 15.965,
+      "blame_top_at_ssh": "4.006s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device"
+    },
+    {
+      "tag": "boot5",
+      "host_loadavg_before": [
+        "2.35",
+        "1.56",
+        "1.32"
+      ],
+      "sshd_banner_s": 14.058,
+      "ssh_true_s": 14.583,
+      "blame_top_at_ssh": "3.358s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device"
+    }
+  ],
+  "boot_median": {
+    "sshd_banner_s": 14.345,
+    "ssh_true_s": 15.026
+  },
+  "ssh_true_latency_s": {
+    "n": 20,
+    "samples": [
+      0.148,
+      0.146,
+      0.14,
+      0.133,
+      0.128,
+      0.127,
+      0.134,
+      0.135,
+      0.153,
+      0.14,
+      0.139,
+      0.13,
+      0.129,
+      0.133,
+      0.151,
+      0.136,
+      0.136,
+      0.141,
+      0.141,
+      0.135
+    ],
+    "median": 0.136
+  },
+  "probe_idle_5min": {
+    "os_pretty": "Oxidation OS 1.1.0",
+    "kernel": "6.12.0-264.28.1.el10_3.x86_64",
+    "systemd_analyze": "Startup finished in 858ms (kernel) + 2.313s (initrd) + 30.538s (userspace) = 33.710s",
+    "mem_total_mib": "3648",
+    "mem_used_mib": "442",
+    "mem_available_mib": "3206",
+    "rss_sum_mib": "259",
+    "processes": "145",
+    "services_running": "16",
+    "units_failed": "0",
+    "rootfs_used": "8.5M/8.5M (100%)",
+    "rootfs_used_bytes": "8814592",
+    "packages": "569",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "workloads": {
+    "sha256_512mib_s": "0.742",
+    "sha256_mib_s": "690.1",
+    "zlib6_128mib_s": "0.508",
+    "exec_true_2000_s": "2.234",
+    "disk_write_512mib_s": "0.886",
+    "disk_read_512mib_s": "0.240"
+  },
+  "workloads_first_pass": {
+    "sha256_512mib_s": "0.348",
+    "sha256_mib_s": "1472.8",
+    "zlib6_128mib_s": "0.293",
+    "exec_true_2000_s": "1.334",
+    "disk_write_512mib_s": "0.599",
+    "disk_read_512mib_s": "0.189"
+  },
+  "workloads_host_loadavg_before": [
+    "1.98",
+    "2.11",
+    "2.16"
+  ],
+  "probe_packages_phase": {
+    "os_pretty": "Oxidation OS 1.1.0",
+    "kernel": "6.12.0-264.28.1.el10_3.x86_64",
+    "systemd_analyze": "",
+    "mem_total_mib": "3649",
+    "mem_used_mib": "506",
+    "mem_available_mib": "3142",
+    "rss_sum_mib": "350",
+    "processes": "155",
+    "services_running": "18",
+    "units_failed": "0",
+    "rootfs_used": "8.5M/8.5M (100%)",
+    "rootfs_used_bytes": "8814592",
+    "sysroot_used": "2.9G/39G (8%)",
+    "sysroot_used_bytes": "3075227648",
+    "var_used": "2.9G/39G (8%)",
+    "is_system_running": "starting",
+    "packages": "569",
+    "selinux": "Enforcing",
+    "apparmor": "n/a-or-off"
+  },
+  "packages": {
+    "pkg_metadata_refresh_s": "5.607",
+    "pkg_metadata_rc": "0",
+    "pkg_pending_updates": "50",
+    "pkg_install_mode": "transient-bootc",
+    "pkg_install_s": "10.237",
+    "pkg_install_rc": "0",
+    "have_htop": "yes",
+    "have_jq": "yes",
+    "have_tree": "yes"
+  }
+}

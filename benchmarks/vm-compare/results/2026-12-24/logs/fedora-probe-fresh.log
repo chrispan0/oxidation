@@ -1,0 +1,28 @@
+KV os_pretty=Fedora Linux 45 (Cloud Edition)
+KV kernel=7.2.11-300.fc45.x86_64
+KV systemd_analyze=Startup finished in 1.215s (kernel) + 2.586s (initrd) + 6.577s (userspace) = 10.379s 
+KV mem_total_mib=3897
+KV mem_used_mib=555
+KV mem_available_mib=3341
+KV rss_sum_mib=477
+KV processes=157
+KV services_running=18
+KV units_failed=0
+KV rootfs_used=677M/40G (2%)
+KV rootfs_used_bytes=709267456
+KV packages=448
+KV selinux=Enforcing
+KV apparmor=n/a-or-off
+3.981s sys-devices-pci0000:00-0000:00:1f.2-ata1-host0-target0:0:0-0:0:0:0-block-sr0.device
+3.981s dev-sr0.device
+3.981s dev-disk-by\x2did-ata\x2dQEMU_DVD\x2dROM_QM00001.device
+3.981s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d1.0.device
+3.981s dev-disk-by\x2duuid-2026\x2d12\x2d24\x2d17\x2d16\x2d24\x2d00.device
+3.981s dev-disk-by\x2dlabel-cidata.device
+3.981s dev-cdrom.device
+3.981s dev-disk-by\x2ddiskseq-3.device
+3.981s dev-disk-by\x2dpath-pci\x2d0000:00:1f.2\x2data\x2d1.device
+3.967s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dlabel-fedora.device
+
+[exit 0]
+STDERR:

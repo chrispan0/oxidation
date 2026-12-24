@@ -1,0 +1,20 @@
+AlmaLinux 10 - AppStream                        2.4 MB/s | 3.1 MB     00:01    
+AlmaLinux 10 - BaseOS                           5.3 MB/s |  18 MB     00:03    
+AlmaLinux 10 - CRB                              1.8 MB/s | 818 kB     00:00    
+AlmaLinux 10 - Extras                            50 kB/s |  16 kB     00:00    
+Metadata cache created.
+KV pkg_metadata_refresh_s=14.131
+KV pkg_metadata_rc=0
+KV pkg_pending_updates=55
+Last metadata expiration check: 0:00:21 ago on Thu 24 Dec 2026 05:49:59 PM UTC.
+No match for argument: htop
+Package jq-1.7.1-13.el10_3.x86_64 is already installed.
+KV pkg_install_s=4.983
+KV pkg_install_rc=1
+KV have_htop=no
+KV have_jq=yes
+KV have_tree=no
+
+[exit 0]
+STDERR:
+Error: Unable to find a match: htop

@@ -1,0 +1,12 @@
+Startup finished in 2.823s (kernel) + 5.184s (initrd) + 10.456s (userspace) = 18.465s 
+graphical.target reached after 10.185s in userspace.
+7.448s sys-devices-virtual-misc-rfkill.device
+7.447s dev-rfkill.device
+6.169s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dlabel-UEFI.device
+6.169s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartnum-15.device
+6.169s sys-devices-pci0000:00-0000:00:03.0-virtio1-block-vda-vda15.device
+6.169s dev-disk-by\x2dlabel-UEFI.device
+6.169s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart15.device
+6.169s dev-disk-by\x2dpartuuid-2b70c503\x2d1b41\x2d4c33\x2dac07\x2d47f9fc0ed466.device
+6.169s dev-disk-by\x2dpath-virtio\x2dpci\x2d0000:00:03.0\x2dpart15.device
+6.169s dev-disk-by\x2dpath-pci\x2d0000:00:03.0\x2dpart-by\x2dpartuuid-2b70c503\x2d1b41\x2d4c33\x2dac07\x2d47f9fc0ed466.device

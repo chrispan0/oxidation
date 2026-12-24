@@ -1,0 +1,10 @@
+3.589s dev-ttyS3.device
+3.589s sys-devices-platform-serial8250-serial8250:0-serial8250:0.3-tty-ttyS3.device
+3.535s dev-ttyS1.device
+3.535s sys-devices-platform-serial8250-serial8250:0-serial8250:0.1-tty-ttyS1.device
+3.529s dev-ttyS2.device
+3.529s sys-devices-platform-serial8250-serial8250:0-serial8250:0.2-tty-ttyS2.device
+3.503s sys-module-configfs.device
+3.497s sys-devices-pnp0-00:03-00:03:0-00:03:0.0-tty-ttyS0.device
+3.497s dev-ttyS0.device
+3.310s dev-disk-by\x2dpartuuid-b065b91a\x2d80a7\x2d4f65\x2d972f\x2d7872a4bbb5eb.device
