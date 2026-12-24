@@ -153,6 +153,12 @@ rootpw --lock
 selinux --enforcing
 firewall --enabled --service=ssh --service=cockpit
 services --enabled=sshd,firewalld,cockpit.socket
+# ISO profile: Anaconda already provisioned user/key/hostname, so
+# cloud-init (4 Python stages + metadata probing every boot) is
+# off on ISO installs. The cloud/qcow2 image keeps it enabled;
+# that is the seed-provisioning path. Re-enable on an ISO install
+# with: systemctl enable cloud-init-local cloud-init cloud-config cloud-final
+services --disabled=cloud-init,cloud-init-local,cloud-config,cloud-final
 reboot
 """
 TOML

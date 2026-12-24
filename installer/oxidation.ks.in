@@ -12,6 +12,12 @@ user --name=@@USERNAME@@ --groups=wheel @@ADMIN_AUTH@@
 firewall --enabled --service=ssh --service=cockpit
 selinux --enforcing
 services --enabled=sshd,firewalld,cockpit.socket
+# ISO profile: Anaconda already provisioned user/key/hostname, so
+# cloud-init (4 Python stages + metadata probing every boot) is
+# off on ISO installs. The cloud/qcow2 image keeps it enabled;
+# that is the seed-provisioning path. Re-enable on an ISO install
+# with: systemctl enable cloud-init-local cloud-init cloud-config cloud-final
+services --disabled=cloud-init,cloud-init-local,cloud-config,cloud-final
 ostreecontainer --url=@@IMAGE@@ --transport=registry
 
 # DESTRUCTIVE: the following directives erase and repartition the selected disk.
