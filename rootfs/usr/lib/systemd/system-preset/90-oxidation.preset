@@ -2,6 +2,9 @@
 # enable list in Containerfile; anything added needs a justification
 # in the commit that adds it (docs/security.md).
 enable oxidation-agent.service
+# First-boot repair of 0-byte CA bundle/host keys Anaconda leaves
+# in /etc; no-op when healthy (docs/perf-boot.md).
+enable oxidation-etc-repair.service
 enable sshd.service
 enable firewalld.service
 enable cockpit.socket

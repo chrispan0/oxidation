@@ -1,0 +1,19 @@
+# Repair empty CA bundle / SSH host keys left by Anaconda
+# ostreecontainer installs before cloud-init or sshd can trip on
+# them (see /usr/libexec/oxidation-etc-repair). No-op on healthy
+# installs; ordered before cloud-init-local so cloud-init imports
+# against a real CA bundle.
+[Unit]
+Description=Repair empty CA bundle and SSH host keys left by installer
+DefaultDependencies=no
+After=systemd-remount-fs.service local-fs.target oxidation-ca-trust.service
+Before=cloud-init-local.service cloud-init.service sshd.service sysinit.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/oxidation-etc-repair
+RemainAfterExit=yes
+
+[Install]
+WantedBy=sysinit.target
