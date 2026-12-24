@@ -141,6 +141,7 @@ RUN dnf install -y --setopt=install_weak_deps=False epel-release && \
     && authselect select local with-faillock --force \
     && grep -q pam_faillock.so /etc/pam.d/system-auth \
     && grep -q pam_faillock.so /etc/pam.d/password-auth \
+    && rm -rf /var/lib/authselect/backups \
     && mkdir -p /usr/lib/bootc/kargs.d \
     && printf 'kargs = ["rhgb", "quiet"]\n' > /usr/lib/bootc/kargs.d/10-oxidation-plymouth.toml \
     && kver="$(basename /usr/lib/modules/*)" \

@@ -170,6 +170,7 @@ for font_pkg in google-noto-sans-ethiopic-vf-fonts \
 done
 
 need_substr Containerfile "authselect select local with-faillock --force" "image: faillock PAM profile shipped, not inert"
+need_substr Containerfile "rm -rf /var/lib/authselect/backups" "image: authselect build backups not baked into /var"
 need rootfs/etc/security/faillock.conf "deny = 3" "faillock: lock after 3 failures"
 need rootfs/etc/security/faillock.conf "unlock_time = 600" "faillock: unlock after 600s"
 forbid rootfs/etc/security/faillock.conf "even_deny_root" "faillock: root break-glass not locked"
