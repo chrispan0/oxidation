@@ -119,9 +119,8 @@ fn check_file(path: &Path, owner_uid: u32, max_mode: u32, what: &str) -> Result<
     }
     if metadata.uid() != owner_uid {
         return Err(format!(
-            "{what} {} must be owned by uid {owner_uid}, is owned by {}",
-            path.display(),
-            metadata.uid()
+            "{what} {} is not owned by the expected account",
+            path.display()
         ));
     }
     let mode = metadata.permissions().mode() & 0o777;
@@ -148,7 +147,7 @@ fn check_dir(path: &Path, owner_uid: u32, what: &str) -> Result<(), String> {
     }
     if metadata.uid() != owner_uid {
         return Err(format!(
-            "{what} {} must be owned by uid {owner_uid}",
+            "{what} {} is not owned by the expected account",
             path.display()
         ));
     }
@@ -187,16 +186,10 @@ fn load_state(config_path: &Path) -> Result<State, String> {
     let config = BetaConfig::parse(&config_text)?;
     let account = lookup_account(&config.admin_user)?;
     if account.uid != euid {
-        return Err(format!(
-            "daemon uid {euid} does not match admin_user {} (uid {}): refusing to start",
-            account.name, account.uid
-        ));
+        return Err("daemon account does not match admin_user: refusing to start".into());
     }
     if account.uid < 1000 {
-        return Err(format!(
-            "admin_user {} is a system account (uid {})",
-            account.name, account.uid
-        ));
+        return Err("admin_user is a system account".into());
     }
     check_dir(&account.home, account.uid, "home directory")?;
     // Shell must be a real login shell listed in /etc/shells.
@@ -206,9 +199,7 @@ fn load_state(config_path: &Path) -> Result<State, String> {
         || !shells.lines().any(|line| line.trim() == shell_text)
         || !account.shell.exists()
     {
-        return Err(format!(
-            "admin shell {shell_text} is not listed in /etc/shells"
-        ));
+        return Err("admin shell is not listed in /etc/shells".into());
     }
     let host_key_bytes = check_file(&config.host_key, euid, 0o600, "host key")?;
     let host_key = PrivateKey::from_openssh(&host_key_bytes)
@@ -447,9 +438,8 @@ impl Handler {
         log(
             "auth_accept",
             &format!(
-                "peer={} user={} method={} identity={}",
+                "peer={} method={} identity={}",
                 self.peer_text(),
-                self.state.account.name,
                 info.method,
                 info.identity
             ),
@@ -1557,10 +1547,6 @@ where
 fn print_check(state: &State) -> Result<(), String> {
     let authorized = state.load_authorized_keys();
     let ca = state.load_ca_fingerprints()?;
-    println!("admin_user={}", state.account.name);
-    println!("uid={}", state.account.uid);
-    println!("home={}", state.account.home.display());
-    println!("shell={}", state.account.shell.display());
     println!("host_key={}", state.config.host_key.display());
     println!("host_key_fingerprint={}", state.host_fingerprint);
     println!("authorized_keys={}", state.authorized_keys_path.display());
@@ -1695,13 +1681,7 @@ fn main() -> std::process::ExitCode {
     runtime.block_on(async move {
         if systemd_accept {
             let peer = peer_from_proc();
-            log(
-                "connection",
-                &format!(
-                    "peer={peer:?} mode=systemd-accept admin={}",
-                    state.account.name
-                ),
-            );
+            log("connection", &format!("peer={peer:?} mode=systemd-accept"));
             run_connection(
                 state,
                 StdioStream {
@@ -1721,10 +1701,7 @@ fn main() -> std::process::ExitCode {
                 std::process::exit(1);
             }
         };
-        log(
-            "listening",
-            &format!("address={address} admin={} mode=listen", state.account.name),
-        );
+        log("listening", &format!("address={address} mode=listen"));
         let caps = ConnectionCaps::default();
         loop {
             let (stream, peer) = match listener.accept().await {
