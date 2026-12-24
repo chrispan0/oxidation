@@ -88,4 +88,42 @@ printf 'environment="X=1" %s\n' "$(cat "$D/user_key.pub")" >> "$D/authorized_key
 "${SSH[@]}" -i "$D/user_key" "$USER_NAME@127.0.0.1" true 2>/dev/null \
     && fail "poisoned authorized_keys still authenticated"
 
+# Silent systemd-accepted client must be cut at the auth deadline:
+# fd 0 is dup'd into a cancellable Tokio TcpStream, so the process
+# exits instead of lingering on a blocking stdin read (PR #15 major).
+cp "$D/config" "$D/config-silent"
+printf 'auth_timeout_secs=5\n' >> "$D/config-silent"
+python3 - "$BIN" "$D/config-silent" <<'PYEOF' || fail "silent systemd-accept client not cut at auth deadline"
+import socket, subprocess, sys, time
+bin_path, config = sys.argv[1], sys.argv[2]
+listener = socket.socket()
+listener.bind(("127.0.0.1", 0))
+listener.listen(1)
+client = socket.create_connection(listener.getsockname())
+accepted, _ = listener.accept()
+proc = subprocess.Popen(
+    [bin_path, "serve", "--systemd-accept", "--config", config],
+    stdin=accepted, stdout=accepted, stderr=subprocess.PIPE,
+)
+accepted.close()
+client.settimeout(12)
+start = time.monotonic()
+try:
+    while client.recv(4096):
+        pass
+except socket.timeout:
+    proc.kill()
+    sys.exit("socket still open 12s after connect (deadline was 5s)")
+elapsed = time.monotonic() - start
+try:
+    rc = proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    sys.exit("daemon process lingered after auth deadline")
+if not 4 <= elapsed < 11:
+    sys.exit(f"disconnect at {elapsed:.1f}s, expected about 5s")
+if rc != 0:
+    sys.exit(f"daemon exit {rc}: {proc.stderr.read().decode(errors='replace')}")
+PYEOF
+
 echo "ssh-beta-itest: all checks passed"

@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1397,45 +1398,25 @@ impl Drop for Handler {
 }
 
 /// systemd `Accept=yes` passes the accepted socket as stdin/stdout.
-/// Wrapping tokio's stdio keeps Oxidation code free of `unsafe` fd
-/// conversion; the process serves exactly one connection and exits.
-struct StdioStream {
-    stdin: tokio::io::Stdin,
-    stdout: tokio::io::Stdout,
-}
-
-impl tokio::io::AsyncRead for StdioStream {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdin).poll_read(cx, buf)
+/// Dup fd 0 through the safe `AsFd` API (zero `unsafe` in Oxidation
+/// code) and hand Tokio a real nonblocking `TcpStream`: reads are
+/// then cancellable socket I/O, so the auth deadline abort actually
+/// closes a silent client's socket and the process exits, instead of
+/// Tokio's blocking-pool stdin read outliving the deadline
+/// (CodeRabbit PR #15 major). Refuses a non-socket stdin.
+fn accepted_socket() -> std::io::Result<tokio::net::TcpStream> {
+    let link = std::fs::read_link("/proc/self/fd/0")?;
+    if !link.to_string_lossy().starts_with("socket:[") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--systemd-accept needs the accepted socket on stdin",
+        ));
     }
-}
-
-impl tokio::io::AsyncWrite for StdioStream {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stdout).poll_write(cx, buf)
-    }
-
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdout).poll_flush(cx)
-    }
-
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stdout).poll_shutdown(cx)
-    }
+    let owned = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let stream = std::net::TcpStream::from(owned);
+    stream.set_nonblocking(true)?;
+    let _ = stream.set_nodelay(true);
+    tokio::net::TcpStream::from_std(stream)
 }
 
 /// Peer address for a socket-activation connection, recovered from
@@ -1682,15 +1663,13 @@ fn main() -> std::process::ExitCode {
         if systemd_accept {
             let peer = peer_from_proc();
             log("connection", &format!("peer={peer:?} mode=systemd-accept"));
-            run_connection(
-                state,
-                StdioStream {
-                    stdin: tokio::io::stdin(),
-                    stdout: tokio::io::stdout(),
-                },
-                peer,
-            )
-            .await;
+            match accepted_socket() {
+                Ok(stream) => run_connection(state, stream, peer).await,
+                Err(error) => {
+                    eprintln!("oxidation-ssh-beta: cannot take accepted socket: {error}");
+                    std::process::exit(1);
+                }
+            }
             return;
         }
         let address = listen.expect("checked above");
