@@ -2,7 +2,7 @@
 # (cloud-init 24.4-7.el10_2.1.alma.1, /usr/lib/systemd/system/
 # cloud-init.service in the base image). This file replaces the
 # package unit in the image layer; it is byte-identical to upstream
-# except for the one ordering line removed below, marked OXIDATION.
+# except for the ordering lines removed below, marked OXIDATION.
 #
 # Why a full override instead of a drop-in: the previous
 # cloud-init.service.d/10-oxidation-early-sshd.conf tried to reset
@@ -15,7 +15,21 @@
 # stage finished, so "early sshd" never took effect and SSH paid
 # the full cloud-init network stage (~1.0 s) plus wait-online.
 #
-# Removed: the Before ordering on sshd.service. sshd keeps its own ordering
+# Removed: the Before ordering on sshd.service and on
+# systemd-user-sessions.service. The second removal is load-bearing:
+# pam_nologin blocks sshd auth until user-sessions removes
+# /run/nologin, and user-sessions itself only orders after
+# network.target. With sshd early but user-sessions still gated on
+# cloud-init, early auth attempts fail in PAM account checks and
+# OpenSSH PerSourcePenalties (authfail, min 15 s) then drops the
+# client's connections for ~16 s -- measured in-guest 2026-12-24,
+# which made SSH slower, not faster. With both orderings removed,
+# sshd and user-sessions start at network.target and auth succeeds
+# while the cloud-init network stage is still running. Trade-off:
+# logins are permitted before cloud-init config/final stages; on
+# first boot the user/key may not exist yet, so provisioning
+# clients must retry with backoff (repeated failed attempts can
+# still trigger the penalty). sshd keeps its own ordering
 # (After=network.target sshd-keygen.target, plus the Oxidation
 # drop-in After=firewalld.service), the shipped sshd policy is
 # already key-only before cloud-init runs, and on first boot
@@ -41,8 +55,8 @@ After=NetworkManager.service
 After=NetworkManager-wait-online.service
 Before=network-online.target
 Before=sshd-keygen.service
-# OXIDATION: upstream Before ordering on sshd removed (see header).
-Before=systemd-user-sessions.service
+# OXIDATION: upstream Before ordering on sshd and on
+# systemd-user-sessions removed (see header).
 ConditionPathExists=!/etc/cloud/cloud-init.disabled
 ConditionKernelCommandLine=!cloud-init=disabled
 ConditionEnvironment=!KERNEL_CMDLINE=cloud-init=disabled

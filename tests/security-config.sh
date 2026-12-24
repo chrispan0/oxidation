@@ -82,7 +82,7 @@ need rootfs/usr/lib/systemd/system/cockpit-issue.service.d/10-oxidation.conf "Co
 # in-guest 2026-12-24, docs/perf-round4.md).
 forbid rootfs/usr/lib/systemd/system/cloud-init.service "Before=sshd.service" "cloud-init: sshd not ordered after network stage"
 need rootfs/usr/lib/systemd/system/cloud-init.service "Before=network-online.target" "cloud-init: network-online ordering kept"
-need rootfs/usr/lib/systemd/system/cloud-init.service "Before=systemd-user-sessions.service" "cloud-init: user-sessions ordering kept"
+forbid rootfs/usr/lib/systemd/system/cloud-init.service "Before=systemd-user-sessions.service" "cloud-init: user-sessions not gated on network stage (pam_nologin/penalty)"
 need rootfs/usr/lib/systemd/system/cloud-init.service "ExecStart=/usr/bin/cloud-init init" "cloud-init: upstream ExecStart pinned"
 need rootfs/usr/lib/systemd/system/cloud-init.service "Wants=sshd.service" "cloud-init: sshd still pulled into boot transaction"
 need rootfs/usr/lib/systemd/system/cloud-init.service "ConditionPathExists=!/etc/cloud/cloud-init.disabled" "cloud-init: upstream disable condition pinned"
