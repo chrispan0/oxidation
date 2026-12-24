@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Oxidation telemetry dashboard. Tailscale-only, aggregate-only, no IPs stored/shown."""
-import json, os, collections, datetime
+import json, os, collections, datetime, hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -12,26 +12,48 @@ STORE = os.environ.get("OX_TELEMETRY_STORE", "/home/ubuntu/oxidation-telemetry/d
 FAILURE_REASONS = ["none","bootloader","kernel-panic","init-failed","disk-full","network",
  "update-rollback","secure-boot","installer","driver","unknown"]
 
+# Legacy clients reported the EL platform version (VERSION_ID=10) as
+# os_version instead of the Oxidation release. Map those records to
+# the release they actually were; the receiver now dedupes by
+# install_id/day and current clients report 1.0.0 directly.
+LEGACY_VERSION = {"10": "1.0.0", "10.0": "1.0.0"}
+
+def version_label(r):
+    v = LEGACY_VERSION.get(str(r.get("os_version", "unknown")),
+                           str(r.get("os_version", "unknown")))
+    codename = str(r.get("codename") or "azure")
+    return f"{v} ({codename.title()})" if v != "unknown" else v
+
 def load():
-    recs=[]
+    # One record per install id per receipt day, last write wins:
+    # collapse duplicates from pre-dedup receivers so aggregates
+    # never overcount installs. The id itself is hashed in memory
+    # only (distinct-install estimate) and never stored or shown.
+    by_key = {}
+    order = []
     try:
         with open(STORE) as f:
             for line in f:
                 line=line.strip()
                 if not line: continue
                 day,_,payload=line.partition(" ")
+                if day == "deleted": continue  # tombstone, not a record
                 try: r=json.loads(payload)
                 except Exception: continue
                 # store day is epoch-days; show an ISO date, never a timestamp
                 try: r["_day"]=datetime.date(1970,1,1).fromordinal(
                         datetime.date(1970,1,1).toordinal()+int(day)).isoformat()
                 except Exception: r["_day"]=day
-                # never surface identifiers
-                r.pop("install_id",None)
-                recs.append(r)
+                install_id = r.pop("install_id", None)  # never surface identifiers
+                r["_install"] = (hashlib.sha256(install_id.encode()).hexdigest()[:16]
+                                 if install_id else None)
+                r["os_version"] = version_label(r)
+                key = (r["_day"], r["_install"], len(order) if not install_id else 0)
+                if key not in by_key: order.append(key)
+                by_key[key] = r
     except FileNotFoundError:
         pass
-    return recs
+    return [by_key[k] for k in order]
 
 def agg(recs):
     def cnt(key, default="unknown"):
@@ -40,9 +62,12 @@ def agg(recs):
     days=collections.Counter(r["_day"] for r in recs)
     boot=[r for r in recs if r.get("boot_success") in (True,False)]  # "unknown" is not a failure
     upd=[r for r in recs if r.get("update_success") in (True,False)]
+    # Distinct installs in the window, from in-memory id hashes only;
+    # records without an id each count once. Ids are never output.
+    installs = len({r.get("_install") or id(r) for r in recs})
     return {
       "total_records": len(recs),
-      "opt_in_installs_estimate": len(recs),  # ids never read; records are the opt-in signal
+      "opt_in_installs_estimate": installs,
       "by_day": dict(sorted(days.items())),
       "by_version": cnt("os_version"), "by_codename": cnt("codename","azure"),
       "by_arch": cnt("arch"), "by_channel": cnt("update_channel","beta"),
@@ -101,7 +126,7 @@ async function load(){
    const cur=$(id).value;$(id).innerHTML='<option value="">all</option>'+
      Object.keys(obj).map(k=>`<option ${k===cur?'selected':''}>${k}</option>`).join('');}
  $('grid').innerHTML=
-  card('Opt-in records',`<div class=big>${d.total_records}</div>`)+
+  card('Opt-in installs (est.)',`<div class=big>${d.opt_in_installs_estimate}</div>${d.total_records} deduped records`)+
   card('Installs by day',bars(d.by_day))+card('Version',bars(d.by_version))+
   card('Codename',bars(d.by_codename))+card('Architecture',bars(d.by_arch))+
   card('Update channel',bars(d.by_channel))+card('Hardware class',bars(d.by_hardware))+
