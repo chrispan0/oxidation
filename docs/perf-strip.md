@@ -6,9 +6,14 @@ early sshd, CA-bundle self-heal; see perf-boot.md, perf-slim.md).
 Measured 2026-12-24 from the built `localhost/oxidation:perf-slim`
 image (rpm sizes, enabled-unit list, unit files) and the
 2026-12-24 VM comparison. No boot-time claim is made for this round
-until the A/B run; the other perf branches had A/B VMs running on
-the laptop while this was written, and a third competing VM would
-have polluted all three measurements.
+until the A/B run. The perf-slim A/B (same day, 2 vCPU / 4 GiB,
+5 boots) landed while this round was written: boot-finished
+33.710s to 14.929s, MemTotal 3648 to 3904 MiB (+256 MiB
+crashkernel back), idle available 3206 to 3442 MiB, SSH median
+unchanged at ~15.1s, kdump dump proven at 8 GiB (perf-slim.md).
+Its critical chain is now cloud-init-local 1.571s ->
+NetworkManager-wait-online -> cloud-init 782ms, which is exactly
+what items 2 and 3 below target on the ISO route.
 
 ## Changed
 
@@ -35,9 +40,10 @@ have polluted all three measurements.
    seed-provisioning path. Compromise: an ISO-installed VM no
    longer provisions from a NoCloud seed by default; re-enable
    with `systemctl enable cloud-init-local cloud-init
-   cloud-config cloud-final`. Median win not claimed: in the
-   2026-12-24 blame the cloud-init stages sat below the 3.3s
-   device units. This is predictability and attack surface.
+   cloud-config cloud-final`. On the ISO route this also removes
+   cloud-init-local/cloud-init (~2.35s of the perf-slim critical
+   chain) from every boot; the qcow2 route keeps that cost
+   because seed provisioning is the point there.
 3. **NetworkManager-wait-online capped at 20s** (upstream 60s).
    sshd and multi-user.target do not wait on it; cloud-init
    config/final do. Broken DHCP should not hold those for a
