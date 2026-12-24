@@ -37,7 +37,7 @@ ROOTFS="$OUT/rootfs"
 
 echo "== building Rust userspace (release, crt-static attempt) =="
 # Cap parallelism: the laptop is a shared dashboard host.
-export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 # --target keeps crt-static off host proc-macros, which cannot be
 # static. Static glibc is interim (musl/relibc is the named gap).
 if [ "${OX_PURE_STATIC:-0}" = "1" ] && RUSTFLAGS="-C target-feature=+crt-static" nice -n 15 cargo build --release \
