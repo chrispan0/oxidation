@@ -165,6 +165,7 @@ class VM:
         self.result["probe_idle_5min"] = parse_kv(r.stdout)
 
     def workloads(self):
+        self.result["workloads_host_loadavg_before"] = Path("/proc/loadavg").read_text().split()[:3]
         r = self.guest("workloads", WORKLOADS, timeout=900)
         self.result["workloads"] = parse_kv(r.stdout)
 
@@ -203,6 +204,24 @@ class VM:
         self.poweroff()
         existing.write_text(json.dumps(self.result, indent=2) + "\n")
         print(f"[{self.name}] updated {existing}", flush=True)
+
+    def workloads_only(self):
+        """Rerun only workloads on the existing overlay, back-to-back
+        across distros in a quiet window. First-pass values are kept
+        under workloads_first_pass so nothing is hidden."""
+        self.key = self.work / "id"
+        self.overlay = self.work / "overlay.qcow2"
+        existing = self.out / f"{self.name}.json"
+        if existing.exists():
+            self.result = json.loads(existing.read_text())
+        if "workloads" in self.result and "workloads_first_pass" not in self.result:
+            self.result["workloads_first_pass"] = self.result["workloads"]
+        print(f"[{self.name}] workloads-only boot...", flush=True)
+        self.boot("workloads")
+        self.workloads()
+        print(f"[{self.name}] workloads {self.result['workloads']}", flush=True)
+        self.poweroff()
+        existing.write_text(json.dumps(self.result, indent=2) + "\n")
 
     # ---------- whole run ----------
     def run(self, boots, skip_packages):
@@ -363,6 +382,7 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--skip-packages", action="store_true")
     ap.add_argument("--packages-only", action="store_true")
+    ap.add_argument("--workloads-only", action="store_true")
     args = ap.parse_args()
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     host = {"date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -384,6 +404,8 @@ def main():
         vm = VM(name, path, args.workdir, out)
         if args.packages_only:
             vm.packages_only()
+        elif args.workloads_only:
+            vm.workloads_only()
         else:
             vm.run(args.boots, args.skip_packages)
 
