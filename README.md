@@ -6,8 +6,11 @@
 [![Security scans](https://github.com/chrispan0/oxidation/actions/workflows/security.yml/badge.svg)](https://github.com/chrispan0/oxidation/actions/workflows/security.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/chrispan0/oxidation/badge)](https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation)
 
-A Rust-first layer on an AlmaLinux 10 bootc base: an image-mode,
-RHEL-compatible server Linux in staging.
+A server Linux I am building. It updates as one image you can roll
+back, it has a Rust tooling layer on an AlmaLinux 10 base, and it is
+server-only: no desktop. Debian is smaller and finishes booting
+faster; that is measured, not hidden. Why use it anyway:
+[docs/why-oxidation.md](docs/why-oxidation.md).
 
 **Status: beta. Not for production.** The current public download is
 `v1.1.0` (Azure, a point release of the 1.0 Azure stream): an
@@ -21,9 +24,11 @@ on older commits, not the signed release path (see [docs/release-gates.md](docs/
 The Oxidation tools are small and mostly read-only today. This README says
 what exists, not what is planned as if it shipped. Security scanning
 (CodeQL, cargo-audit, Trivy, Grype, OpenSSF Scorecard) and its limits
-are in [docs/security-scans.md](docs/security-scans.md); there are no
-Debian benchmarks yet, and the plan for them is in
-[docs/benchmarks.md](docs/benchmarks.md).
+are in [docs/security-scans.md](docs/security-scans.md). Benchmarks against
+Debian, Fedora, Ubuntu, and AlmaLinux were run on 2026-12-24 and
+Oxidation loses on size, idle RAM, and boot-finish time; the table,
+method, and raw data are in [docs/benchmarks.md](docs/benchmarks.md)
+and [`benchmarks/vm-compare/`](benchmarks/vm-compare/README.md).
 
 ## What Oxidation is
 
@@ -115,13 +120,15 @@ See [docs/build.md](docs/build.md) and
 - [End-of-life policy](docs/eol-policy.md): two years of security support
   per stable minor stream from `v1.0.0`; [Support](SUPPORT.md) and
   [Security](SECURITY.md) say where reports go today
+- [Why Oxidation](docs/why-oxidation.md): the plain reason to use it, and when to use Debian instead
+- [Benchmarks](docs/benchmarks.md): measured numbers, including where Oxidation loses
 - [FAQ](docs/faq.md): the honest answers, including the kernel question
 - [Architecture](docs/architecture.md) · [Base image](docs/base-image.md) ·
   [Build](docs/build.md) · [Image size](docs/image-size.md) ·
   [Roadmap](docs/roadmap.md) ·
   [Decisions](docs/decisions.md)
 - [Brand kit](brand/BRAND.md) · [Brand exports](brand/README.md) ·
-  [Static site source](docs/site/index.html)
+  [Static site source](site/index.html) (deployed by `.github/workflows/pages.yml`; `docs/site/` is an older copy, not the live site)
 - [Installer](docs/installer.md) · [Live installer GUI](docs/installer-live.md) ·
   [First boot](docs/first-boot.md) · [Init parity](docs/init-parity.md)
 - [Roadmap issues](docs/roadmap-issues.md): prioritised, issue-ready work

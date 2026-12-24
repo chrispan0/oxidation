@@ -21,7 +21,7 @@ Usage:
 
 Requires: qemu-system-x86_64, qemu-img, xorriso, ssh, ssh-keygen, KVM.
 """
-import argparse, json, os, shutil, socket, statistics, subprocess, sys, time
+import argparse, hashlib, json, os, shutil, socket, statistics, subprocess, sys, time
 from pathlib import Path
 
 DISTROS = {
@@ -44,9 +44,11 @@ def median(xs):
 
 
 class VM:
-    def __init__(self, name, image, workdir, outdir):
+    def __init__(self, name, image, workdir, outdir, meta=None):
         self.name, self.image = name, Path(image).resolve()
-        self.meta = DISTROS[name]
+        # meta override lets ab.py run two images of the same distro
+        # (baseline/candidate) through the identical code path.
+        self.meta = meta or DISTROS[name]
         self.work = Path(workdir) / name
         self.out = Path(outdir)
         self.logs = self.out / "logs"
@@ -76,6 +78,11 @@ class VM:
         sh(["qemu-img", "resize", str(overlay), DISK], check=True)
         info = sh(["qemu-img", "info", "--output=json", str(self.image)])
         self.result["image_bytes"] = self.image.stat().st_size
+        h = hashlib.sha256()
+        with open(self.image, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        self.result["image_sha256"] = h.hexdigest()
         self.result["image_qemu_info"] = json.loads(info.stdout) if info.returncode == 0 else info.stdout
         self.overlay = overlay
 
@@ -107,6 +114,7 @@ class VM:
                "-display", "none", "-serial", f"file:{serial}"]
         load = Path("/proc/loadavg").read_text().split()[:3]
         t0 = time.monotonic()
+        self._boot_t0 = t0
         self.qemu = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         banner_t = ssh_t = None
         deadline = t0 + 900
@@ -131,6 +139,31 @@ class VM:
             raise RuntimeError(f"SSH never came up ({tag})")
         return {"tag": tag, "host_loadavg_before": load,
                 "sshd_banner_s": round(banner_t, 3), "ssh_true_s": round(ssh_t, 3)}
+
+    def wait_boot_finished(self, t0, timeout=300):
+        """Seconds from qemu start (t0, monotonic) until systemd says
+        boot finished (running or degraded). SSH answers long before
+        this on Oxidation (kdump), so the two numbers are reported
+        separately and never merged into one "boot time"."""
+        deadline = time.monotonic() + timeout
+        state = ""
+        while time.monotonic() < deadline:
+            r = self.ssh("systemctl is-system-running", timeout=30)
+            state = (r.stdout + r.stderr).strip()
+            if state in ("running", "degraded"):
+                return round(time.monotonic() - t0, 3), state
+            time.sleep(2)
+        return None, state or "timeout"
+
+    def boot_detail(self, tag):
+        """Full blame + critical-chain for one boot, kept as a raw log.
+        Truncated blame hid slow units before; this does not truncate."""
+        r = self.ssh("systemd-analyze time; echo; systemd-analyze blame; "
+                     "echo; systemd-analyze critical-chain; echo; "
+                     "systemctl --failed --no-legend", timeout=120)
+        (self.logs / f"{self.name}-{tag}-analyze.log").write_text(r.stdout + r.stderr)
+        return next((l for l in (r.stdout + r.stderr).splitlines()
+                     if "Startup finished" in l), "")
 
     def poweroff(self):
         try:
@@ -242,20 +275,21 @@ class VM:
         boot_runs = []
         for i in range(1, boots + 1):
             b = self.boot(f"boot{i}")
-            a = self.ssh("systemd-analyze time; systemd-analyze blame 2>/dev/null | head -10",
-                         timeout=120)
-            (self.logs / f"{self.name}-boot{i}-analyze.log").write_text(a.stdout + a.stderr)
-            b["systemd_analyze_at_ssh"] = next((l for l in (a.stdout+a.stderr).splitlines() if "Startup finished" in l or "not yet finished" in l), "")
-            b["blame_top_at_ssh"] = next((l.strip() for l in a.stdout.splitlines() if l.strip() and "Startup" not in l), "")
+            finished_s, state = self.wait_boot_finished(self._boot_t0)
+            b["boot_finished_s"] = finished_s
+            b["system_state_at_finish"] = state
+            b["systemd_analyze"] = self.boot_detail(f"boot{i}")
             boot_runs.append(b)
             print(f"[{self.name}] boot{i} banner {b['sshd_banner_s']}s ssh {b['ssh_true_s']}s "
-                  f"| {b.get('systemd_analyze_at_ssh','') or b.get('blame_top_at_ssh','')}", flush=True)
+                  f"finished {finished_s}s ({state}) | {b['systemd_analyze']}", flush=True)
             if i < boots:
                 self.poweroff()
         self.result["boots"] = boot_runs
         self.result["boot_median"] = {
             "sshd_banner_s": median([b["sshd_banner_s"] for b in boot_runs]),
-            "ssh_true_s": median([b["ssh_true_s"] for b in boot_runs])}
+            "ssh_true_s": median([b["ssh_true_s"] for b in boot_runs]),
+            "boot_finished_s": median([b["boot_finished_s"] for b in boot_runs
+                                       if b.get("boot_finished_s") is not None])}
 
         self.ssh_latency()
         print(f"[{self.name}] ssh latency median {self.result['ssh_true_latency_s']['median']}s", flush=True)
@@ -281,30 +315,11 @@ def parse_kv(text):
     return d
 
 
-PROBE = r"""
-set +e
-echo "KV os_pretty=$(. /etc/os-release; echo "$PRETTY_NAME")"
-echo "KV kernel=$(uname -r)"
-echo "KV systemd_analyze=$(systemd-analyze time 2>/dev/null | head -1)"
-echo "KV mem_total_mib=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)"
-echo "KV mem_used_mib=$(free -m | awk '/^Mem:/{print $3}')"
-echo "KV mem_available_mib=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)"
-echo "KV rss_sum_mib=$(ps -eo rss= | awk '{s+=$1} END{print int(s/1024)}')"
-echo "KV processes=$(ps -e --no-headers | wc -l)"
-echo "KV services_running=$(systemctl list-units --type=service --state=running --no-legend 2>/dev/null | wc -l)"
-echo "KV units_failed=$(systemctl --failed --no-legend 2>/dev/null | wc -l)"
-echo "KV rootfs_used=$(df -h / | awk 'NR==2{print $3"/"$2" ("$5")"}')"
-echo "KV rootfs_used_bytes=$(df -B1 / | awk 'NR==2{print $3}')"
-# bootc/composefs root reports a tiny overlay; the real deployment is /sysroot
-if [ -d /sysroot/ostree ]; then echo "KV sysroot_used=$(df -h /sysroot | awk 'NR==2{print $3"/"$2" ("$5")"}')"; echo "KV sysroot_used_bytes=$(df -B1 /sysroot | awk 'NR==2{print $3}')"; fi
-echo "KV var_used=$(df -h /var | awk 'NR==2{print $3"/"$2" ("$5")"}')"
-echo "KV is_system_running=$(systemctl is-system-running 2>/dev/null)"
-if command -v rpm >/dev/null; then echo "KV packages=$(rpm -qa | wc -l)"; fi
-if command -v dpkg >/dev/null; then echo "KV packages=$(dpkg -l | grep -c '^ii')"; fi
-echo "KV selinux=$(getenforce 2>/dev/null || echo n/a)"
-echo "KV apparmor=$(aa-status --enabled 2>/dev/null && echo enabled || echo n/a-or-off)"
-systemd-analyze blame 2>/dev/null | head -10
-"""
+# The probe lives in probe.sh next to this file so anyone can run the
+# exact same script by hand inside a guest. Do not inline a copy here:
+# two copies drift, and then the published numbers stop matching the
+# published method.
+PROBE = (Path(__file__).parent / "probe.sh").read_text()
 
 WORKLOADS = r"""
 set +e

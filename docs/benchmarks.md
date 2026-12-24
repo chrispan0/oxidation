@@ -132,3 +132,20 @@ and a container workload (podman nginx + load from host). Until
 those run, no install-speed claim either. The claim that survives
 this table is narrow: same kernel-class performance, atomic
 updates, bigger footprint, slower boot finish until kdump is fixed.
+Why use it anyway, in plain words: [why-oxidation.md](why-oxidation.md).
+
+## Proving a fix: one change at a time
+
+No fix gets claimed from a single boot or a hunch. Each candidate
+change (kdump arming, cockpit-issue, sshd ordering, dropped
+packages) is measured with
+[`benchmarks/vm-compare/ab.py`](../benchmarks/vm-compare/README.md):
+baseline and candidate images that differ by that one change, same
+VM shape, 5 boots each with alternating order, banner / SSH /
+cloud-init-done / boot-finished reported separately, full blame and
+critical-chain per boot, and `probe.sh` for idle RAM, per-process
+RSS, `du`, and package sizes. Median plus every sample, raw JSON and
+logs published with the result. Under 10% is parity. Size is
+reported as image file, rootfs, and package bytes separately, never
+merged into one "smaller" number. Until an A/B result exists for a
+fix, the fix is a plan, not an improvement.
