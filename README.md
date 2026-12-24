@@ -3,6 +3,8 @@
 # Oxidation OS
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-2E8B7A?style=flat)](LICENSE)
+[![Security scans](https://github.com/chrispan0/oxidation/actions/workflows/security.yml/badge.svg)](https://github.com/chrispan0/oxidation/actions/workflows/security.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/chrispan0/oxidation/badge)](https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation)
 
 A Rust-first layer on an AlmaLinux 10 bootc base: an image-mode,
 RHEL-compatible server Linux in staging.
@@ -17,7 +19,11 @@ bootc-image-builder (BIB) qcow2 booted too. Both proofs must pass again on
 the release commit. An unsigned local KVM lab proved upgrade and rollback
 on older commits, not the signed release path (see [docs/release-gates.md](docs/release-gates.md)).
 The Oxidation tools are small and mostly read-only today. This README says
-what exists, not what is planned as if it shipped.
+what exists, not what is planned as if it shipped. Security scanning
+(CodeQL, cargo-audit, Trivy, Grype, OpenSSF Scorecard) and its limits
+are in [docs/security-scans.md](docs/security-scans.md); there are no
+Debian benchmarks yet, and the plan for them is in
+[docs/benchmarks.md](docs/benchmarks.md).
 
 ## What Oxidation is
 

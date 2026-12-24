@@ -168,7 +168,7 @@ footer a{text-decoration:none}
   <span class="no">Field manual № 01 · Oxidation OS</span>
   <nav>
     <a href="#where">Where it runs</a><a href="#why">Why</a><a href="#how">How it works</a><a href="#compare">Compare</a>
-    <a href="#rust">Rust, honestly</a><a href="#install">Install</a>
+    <a href="#rust">Rust, honestly</a><a href="#security">Security</a><a href="#install">Install</a>
     <a href="https://github.com/chrispan0/oxidation">GitHub ↗</a>
   </nav>
 </header>
@@ -280,7 +280,7 @@ update ready — reboot when <span class="r">you</span> choose
 
 <section id="compare">
   <div class="sec-head"><span class="n">§4</span><h2>How it compares</h2></div>
-  <p class="intro">Fedora Server, Ubuntu Server, and Debian are all good. Oxidation is smaller, updates as one image, and only does servers.</p>
+  <p class="intro">Fedora Server, Ubuntu Server, and Debian are all good. Oxidation updates as one image and only does servers. I do not have Debian benchmarks yet, so I am not claiming it is faster or smaller. The benchmark plan is public.</p>
   <div class="sheet"><table>
     <tr><th></th><th>Oxidation Azure</th><th>Fedora Server</th><th>Ubuntu Server</th><th>Debian Server</th></tr>
     <tr><td>Pace</td><td class="ox">Slow pace, 2 years of security fixes</td><td>New packages, frequent releases</td><td>LTS, some paid add-ons</td><td>Stable, packages can be old</td></tr>
@@ -325,8 +325,20 @@ update ready — reboot when <span class="r">you</span> choose
   </div>
 </section>
 
+<section id="security">
+  <div class="sec-head"><span class="n">§6</span><h2>Security, checked in public</h2></div>
+  <p class="intro">People on Reddit asked where the security scans and benchmarks are. Fair. Here is the honest state of both.</p>
+  <div class="ledger">
+    <div class="row"><span class="k">Scans</span><h3>Code and image, scanned in CI</h3><p>CodeQL reads the Rust, Actions, JavaScript and Python. cargo-audit checks the Rust dependencies and fails the build on a known-vulnerable crate. Trivy and Grype scan the built image and its SBOM every week. Results go to the GitHub Security tab, not a private dashboard. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">How scanning works ↗</a></p></div>
+    <div class="row"><span class="k">Signing</span><h3>Signed, with an SBOM</h3><p>Images are cosign-signed with an SPDX SBOM and build provenance attached to the exact digest. That proves the image is the one CI built. It does not prove every package inside is patched, which is why the scans above exist.</p></div>
+    <div class="row"><span class="k">Scorecard</span><h3>OpenSSF Scorecard</h3><p>The repo publishes an OpenSSF Scorecard result for supply-chain basics like pinned actions and signed releases. Whatever score it gives, it stays public. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score ↗</a></p></div>
+    <div class="row"><span class="k">Benchmarks</span><h3>No Debian numbers yet</h3><p>I have small tool benchmarks, not a Debian comparison. The kernel is upstream Linux either way, so expect parity on raw speed. The plan compares install time, disk and idle RAM, boot to SSH, and update/rollback on the same VM shape, five runs each, raw numbers published. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">Benchmark plan ↗</a></p></div>
+    <div class="row"><span class="k">AI</span><h3>Built with a lot of AI help</h3><p>I said this on Reddit and it belongs here too: AI helped build this, heavily. So do not trust it because I say so. The code, tests, scans, signatures and hashes are public. It is a beta. Test it in a VM first.</p></div>
+  </div>
+</section>
+
 <section id="download">
-  <div class="sec-head"><span class="n">§6</span><h2>Download</h2></div>
+  <div class="sec-head"><span class="n">§7</span><h2>Download</h2></div>
   <p class="intro">Azure 1.1 is public now. Download the ISO, import the keyless qcow2, or pull the container image. Please test it in a VM first. It is a beta.</p>
   <div class="ticket">
     <div>
@@ -349,7 +361,7 @@ update ready — reboot when <span class="r">you</span> choose
 </section>
 
 <section id="install">
-  <div class="sec-head"><span class="n">§7</span><h2>Install notes</h2></div>
+  <div class="sec-head"><span class="n">§8</span><h2>Install notes</h2></div>
   <p class="intro">Four steps. That is the whole install.</p>
   <div class="notes">
     <div class="note"><h3>Copy the ISO</h3><p>Put it on a Ventoy stick or attach it to a VM. Check the SHA-256 first. It takes thirty seconds.</p></div>
@@ -360,7 +372,7 @@ update ready — reboot when <span class="r">you</span> choose
 </section>
 
 <section>
-  <div class="sec-head"><span class="n">§8</span><h2>Release names</h2></div>
+  <div class="sec-head"><span class="n">§9</span><h2>Release names</h2></div>
   <p class="intro">Each release gets the next colour in alphabetical order. Azure is first. I will call the beta a success when ten people run it on ten different systems without errors.</p>
   <div class="swatches">
     <div class="sw"><span class="yr">A</span><span>Amber</span></div>
@@ -379,12 +391,14 @@ update ready — reboot when <span class="r">you</span> choose
 </section>
 
 <section>
-  <div class="sec-head"><span class="n">§9</span><h2>Questions</h2></div>
+  <div class="sec-head"><span class="n">§10</span><h2>Questions</h2></div>
   <details><summary>Is this a desktop Linux?</summary><p>No. It is for servers only: VMs, bare metal, and cloud VPS. The installer is the only graphical part.</p></details>
   <details><summary>What package manager does it use?</summary><p>DNF and RPM for packages. bootc handles system updates and rollback. There is no second package manager.</p></details>
   <details><summary>Is the kernel written in Rust?</summary><p>No. The kernel, glibc, systemd, and OpenSSH are upstream C. The parts I wrote for Oxidation are Rust with zero unsafe code.</p></details>
   <details><summary>When can I download the ISO?</summary><p>Now. The ISO and container image are in the <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.1.0">v1.1.0 release</a>.</p></details>
   <details><summary>Does it phone home?</summary><p>Only if you say yes during install. The default is no, and you can turn it off later. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Telemetry policy ↗</a></p></details>
+  <details><summary>Do you have security scans?</summary><p>Yes, in public CI: CodeQL, cargo-audit, Trivy, Grype and OpenSSF Scorecard. Image CVEs are report-first while triage becomes routine, and I am not claiming the image is CVE-clean. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">Details ↗</a></p></details>
+  <details><summary>Is it faster than Debian?</summary><p>Nobody knows yet, including me. There are no Debian benchmarks so far. The comparison plan is public and the raw numbers will be published either way. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">Benchmark plan ↗</a></p></details>
   <details><summary>What about Secure Boot?</summary><p>The signing key exists and the public certificate is in the repo. Signed boot works in QEMU, and unsigned images are rejected. Testing on real hardware is still on my list. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">Evidence ↗</a></p></details>
 </section>
 
