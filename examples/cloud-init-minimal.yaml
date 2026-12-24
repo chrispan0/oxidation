@@ -1,6 +1,7 @@
 #cloud-config
-# Minimal VPS user-data: hostname and one SSH key with passwordless sudo.
-# This overrides the image default. Protect the key as a root credential.
+# Minimal VPS user-data: hostname and one SSH key with passwordless sudo
+# (the image default for the locked key-only user). Protect the key as
+# a root credential.
 # Relies on image defaults (key-only sshd, firewalld ssh+cockpit,
 # SELinux enforcing, updates staged daily in the background,
 # reboot is your choice; opt out of staging in

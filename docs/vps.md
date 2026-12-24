@@ -61,10 +61,14 @@ provider is recorded.
   `AuthenticationMethods publickey`. There is no password fallback over SSH;
   if cloud-init does not inject your key, you are locked out and must use
   the provider console/rescue or rebuild. The cloud-init default user is
-  `oxidation` (wheel, locked password). The image requires a password for
-  sudo, so a key alone does not grant root. **Both example user-data files
-  above explicitly grant passwordless sudo.** With either example, protect
-  the injected key like root. See [security.md](security.md).
+  `oxidation` (wheel, locked password). Because the password is locked
+  and root login is disabled, sudo is passwordless for this user:
+  a password-required rule could never authenticate and would leave
+  no path to root. **The injected key is therefore root-equivalent**
+  (the example user-data files restate the same grant). Protect it
+  like root. To require a password, set one first
+  (`passwd oxidation`), then change `NOPASSWD` to `PASSWD` in
+  `/etc/sudoers.d/90-cloud-init-users`. See [security.md](security.md).
 - **Firewall: SSH + Cockpit only.** The shipped firewalld public zone allows
   the `ssh` and `cockpit` (TCP 9090) services and nothing else. Cockpit is
   an admin web UI: also restrict 9090 at the provider firewall to your own
@@ -85,13 +89,16 @@ provider is recorded.
 ## Cloud-init datasources
 
 The shipped datasource list is
-`[ ConfigDrive, DigitalOcean, Hetzner, Vultr, OpenStack, Ec2, GCE, Azure, NoCloud, None ]`
+`[ ConfigDrive, DigitalOcean, Hetzner, Vultr, Oracle, OpenStack, Ec2, GCE, Azure, NoCloud, None ]`
 (`rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg`). It includes the
-`DigitalOcean`, `Hetzner`, and `Vultr` datasources, and `ConfigDrive`
-precedes `NoCloud` as DigitalOcean requires for Droplets from custom
-images. Trim the list per deployment to the one metadata source you
-use. Provider user-data/SSH-key injection is still unverified on all
-three providers: plan for console/rescue access on first boot, and do
+`DigitalOcean`, `Hetzner`, `Vultr`, and `Oracle` (OCI) datasources,
+and `ConfigDrive` precedes `NoCloud` as DigitalOcean requires for
+Droplets from custom images. `Oracle` precedes `OpenStack` because
+OCI's metadata service mimics OpenStack's; without that order an OCI
+instance is claimed by the OpenStack datasource. OCI boot/key
+injection is still unverified, like the other providers. Trim the
+list per deployment to the one metadata source you use. Provider
+user-data/SSH-key injection is still unverified on all providers: plan for console/rescue access on first boot, and do
 not report a provider as "working" until key injection is seen
 working there.
 

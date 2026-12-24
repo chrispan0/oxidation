@@ -41,9 +41,12 @@ unless marked "today".
   relying on it remotely.
 - cloud-init defaults (`rootfs/etc/cloud/cloud.cfg.d/99-oxidation.cfg`):
   `disable_root`, `ssh_pwauth: false`, locked default user in `wheel`
-  with password-required sudo, host keys deleted and regenerated per
-  instance. The optional [VPS examples](vps.md) override this and make
-  the injected key root-equivalent. Trim
+  with passwordless sudo, host keys deleted and regenerated per
+  instance. Passwordless is deliberate: with a locked password and
+  root disabled, password-required sudo can never authenticate and
+  the key-only admin has no path to root. The injected key is
+  root-equivalent; set a password and flip `NOPASSWD` to `PASSWD`
+  in `/etc/sudoers.d/90-cloud-init-users` if that is not acceptable. Trim
   `datasource_list` per deployment so only the metadata source you use
   can provision the host.
 - Per-instance identity is purged at image build: SSH host keys,
