@@ -1,0 +1,52 @@
+[package]
+name = "oxidation-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Detached from the main workspace on purpose: fuzz targets need
+# libfuzzer-sys and a nightly toolchain (cargo-fuzz), and neither may
+# leak into the shipped workspace build or its cargo-audit gate.
+# The fuzz crate itself is audited in the fuzz workflow.
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxidation-telemetry = { path = "../crates/oxidation-telemetry" }
+oxidation-web = { path = "../crates/oxidation-web" }
+oxidation-init = { path = "../crates/oxidation-init" }
+oxidation-log = { path = "../crates/oxidation-log" }
+oxidation-fw = { path = "../crates/oxidation-fw" }
+
+[[bin]]
+name = "telemetry_payload"
+path = "fuzz_targets/telemetry_payload.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "web_mutation"
+path = "fuzz_targets/web_mutation.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "init_parsers"
+path = "fuzz_targets/init_parsers.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "log_parsers"
+path = "fuzz_targets/log_parsers.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fw_export"
+path = "fuzz_targets/fw_export.rs"
+test = false
+doc = false

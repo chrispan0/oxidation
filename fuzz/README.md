@@ -1,0 +1,28 @@
+# Fuzzing
+
+cargo-fuzz (libFuzzer) targets for the parsers that eat untrusted or
+operator-supplied input. Added 2026-12-24 after the OpenSSF Scorecard
+fuzzing check scored 0 and Reddit asked, fairly, where the evidence is.
+
+Targets:
+
+- `telemetry_payload` - public telemetry ingest JSON, delete JSON,
+  config, and store lines, with a serialize/re-parse round-trip assert.
+- `web_mutation` - oxidation-web mutation body and allowlist parsers.
+- `init_parsers` - unit/spec/timer/condition parsers, sd_notify
+  payloads, and the supervisor control-socket line protocol.
+- `log_parsers` - journal export and JSON log parsers.
+- `fw_export` - firewall zone export parser.
+
+Run one (nightly required by cargo-fuzz):
+
+```sh
+cargo install cargo-fuzz
+cargo +nightly fuzz run telemetry_payload -- -max_total_time=60
+```
+
+CI (`.github/workflows/fuzz.yml`) runs every target for a short,
+fixed budget on push/PR touching crates or fuzz, and longer weekly.
+A crash fails the run and uploads the reproducer as an artifact.
+Short CI runs are a smoke gate, not proof of parser safety; the seed
+corpus in `corpus/` is committed, generated corpus is not.
