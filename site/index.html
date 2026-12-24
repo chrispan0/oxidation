@@ -3,411 +3,196 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Oxidation 1.1 Azure — a simple server Linux</title>
-<meta name="description" content="Oxidation 1.1 Azure is a simple server Linux. Install it from a USB stick, a VM, or a cloud image. Updates are atomic, and you can roll back if one breaks.">
+<title>Oxidation OS: a server Linux I am building</title>
+<meta name="description" content="Oxidation 1.1 Azure is a beta server Linux by Chris Panetta. Atomic updates with rollback, DNF/RPM only, a Rust layer on an upstream kernel, public security scans, and no speed claims I cannot back up.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <style>
-:root{--ink:#0E1514;--bone:#F4E9DC;--rust:#C75124;--verd:#2E8B7A}
+:root{--ink:#17201e;--paper:#f7f1e5;--rust:#b94a20;--verd:#247a68;--line:#c9bda6}
 *{box-sizing:border-box}
-html{scroll-behavior:smooth}
-body{margin:0;background:var(--bone);color:var(--ink);
- font:17px/1.5 Georgia,"Times New Roman",serif}
-.mono,code,pre,.lbl{font-family:ui-monospace,"DejaVu Sans Mono",Menlo,monospace}
-.lbl{font-size:11px;letter-spacing:.22em;text-transform:uppercase}
-a{color:var(--ink);text-decoration-color:var(--rust);text-decoration-thickness:2px;text-underline-offset:3px}
-a:hover{background:var(--verd);color:var(--bone);text-decoration:none}
-::selection{background:var(--rust);color:var(--bone)}
-
-/* frame */
-.frame{max-width:1180px;margin:0 auto;border-left:2px solid var(--ink);border-right:2px solid var(--ink)}
-@media(max-width:1220px){.frame{border:0}}
-
-/* masthead */
-.mast{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;
- padding:14px 28px 10px;border-bottom:6px double var(--ink);flex-wrap:wrap}
-.mast .no{font-size:11px;letter-spacing:.22em;text-transform:uppercase}
-.mast nav{display:flex;gap:20px;flex-wrap:wrap}
-.mast nav a{font-family:ui-monospace,monospace;font-size:12px;letter-spacing:.14em;text-transform:uppercase;text-decoration:none}
-.mast nav a:hover{background:var(--ink);color:var(--bone)}
-
-/* hero: specimen plate */
-.plate{position:relative;overflow:hidden;border-bottom:2px solid var(--ink);padding:34px 28px 0}
-.plate .ring{position:absolute;right:-150px;top:-90px;width:560px;height:560px;opacity:1;pointer-events:none}
-@media(max-width:760px){.plate .ring{width:300px;right:-205px;top:-30px}}
-h1{margin:0;font-family:Helvetica,Arial,sans-serif;font-weight:900;
- font-size:clamp(58px,11.5vw,138px);line-height:.88;letter-spacing:-.035em;text-transform:uppercase}
-h1 .thin{display:block;font-weight:300;letter-spacing:-.01em}
-h1 .az{color:var(--verd)}
-.plate .sub{display:grid;grid-template-columns:1.15fr .85fr;gap:36px;margin:30px 0 0;position:relative}
-@media(max-width:820px){.plate .sub{grid-template-columns:1fr}}
-.plate .lede{font-size:21px;line-height:1.45;max-width:30em;margin:0;background:var(--bone);position:relative;z-index:2}
-.plate .lede b{background:var(--ink);color:var(--bone);padding:0 6px;font-weight:400}
-.spec{border-top:2px solid var(--ink);font-family:ui-monospace,monospace;font-size:13px;background:var(--bone);position:relative;z-index:2;padding:0 2px}
-.spec div{display:flex;justify-content:space-between;gap:18px;padding:7px 0;border-bottom:1px solid var(--ink)}
-.spec div span:first-child{text-transform:uppercase;letter-spacing:.14em;font-size:11px;padding-top:2px}
-.spec div span:last-child{text-align:right}
-.stamp{display:inline-block;border:3px solid var(--rust);color:var(--rust);
- font-family:ui-monospace,monospace;font-weight:700;letter-spacing:.18em;text-transform:uppercase;
- font-size:13px;padding:8px 14px;transform:rotate(-2deg);margin:26px 0 30px;background:var(--bone)}
-.plate .actions{display:flex;gap:0;flex-wrap:wrap;margin:0 -28px;border-top:2px solid var(--ink)}
-.plate .actions a{flex:1 1 200px;text-align:center;padding:16px 10px;text-decoration:none;
- font-family:ui-monospace,monospace;font-size:13px;letter-spacing:.16em;text-transform:uppercase;
- border-right:2px solid var(--ink)}
-.plate .actions a:last-child{border-right:0}
-.plate .actions a.go{background:var(--rust);color:var(--bone)}
-.plate .actions a:hover{background:var(--ink);color:var(--bone)}
-
-/* ledger sections */
-section{padding:44px 28px;border-bottom:2px solid var(--ink)}
-.sec-head{display:flex;align-items:baseline;gap:18px;margin-bottom:8px;flex-wrap:wrap}
-.sec-head .n{font-family:ui-monospace,monospace;color:var(--rust);font-weight:700;font-size:15px}
-h2{margin:0;font-family:Helvetica,Arial,sans-serif;font-weight:900;text-transform:uppercase;
- letter-spacing:-.02em;font-size:clamp(28px,4.4vw,44px);line-height:1}
-.intro{max-width:44em;font-size:18px;margin:10px 0 26px}
-.ledger{border-top:2px solid var(--ink)}
-.row{display:grid;grid-template-columns:190px 1fr 1.4fr;gap:24px;padding:16px 0;border-bottom:1px solid var(--ink);align-items:baseline}
-@media(max-width:820px){.row{grid-template-columns:1fr;gap:4px}}
-.row .k{font-family:ui-monospace,monospace;font-size:11px;letter-spacing:.2em;text-transform:uppercase;color:var(--rust)}
-.row h3{margin:0;font-size:21px;font-weight:400}
-.row p{margin:0;color:#2b3533}
-.row p b{color:var(--ink)}
-
-/* dark plate */
-.dark{background:var(--ink);color:var(--bone)}
-.dark .intro{color:#cfc4b2}
-.dark .ledger{border-top-color:var(--bone)}
-.dark .row{border-bottom-color:#3a4542}
-.dark .row p{color:#cfc4b2}.dark .row p b{color:var(--bone)}
-.dark a{color:var(--bone);text-decoration-color:var(--verd)}
-.term{font-family:ui-monospace,monospace;font-size:14px;line-height:1.75;white-space:pre-wrap;
- border:1px solid #3a4542;padding:20px 22px;margin-top:26px}
-.term .p{color:var(--verd)}.term .c{color:#8d9a96}.term .r{color:var(--rust)}
-
-/* comparison sheet */
-.sheet{overflow-x:auto;border:2px solid var(--ink)}
-table{border-collapse:collapse;width:100%;min-width:760px;font-size:15.5px;background:var(--bone)}
-th,td{padding:12px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--ink)}
-th{font-family:ui-monospace,monospace;font-size:11px;letter-spacing:.16em;text-transform:uppercase;
- border-bottom:2px solid var(--ink)}
-td:first-child{font-family:ui-monospace,monospace;font-size:11px;letter-spacing:.16em;text-transform:uppercase;padding-top:16px}
-td.ox{background:var(--verd);color:var(--bone);font-weight:700}
-tr:last-child td{border-bottom:0}
-.footnote{font-size:14px;font-style:italic;margin-top:12px;max-width:52em}
-
-/* rust split as two columns of a lab notebook */
-.notebook{display:grid;grid-template-columns:1fr 1fr;border:2px solid var(--ink)}
-@media(max-width:820px){.notebook{grid-template-columns:1fr}}
-.notebook>div{padding:24px}
-.notebook>div:first-child{border-right:2px solid var(--ink);background:var(--verd);color:var(--bone)}
-@media(max-width:820px){.notebook>div:first-child{border-right:0;border-bottom:2px solid var(--ink)}}
-.notebook h3{margin:0 0 4px;font-family:Helvetica,Arial,sans-serif;text-transform:uppercase;font-size:24px}
-.notebook .lbl{opacity:.85}
-.notebook ul{margin:16px 0 0;padding:0;list-style:none}
-.notebook li{padding:9px 0;border-top:1px solid currentColor;font-size:16px}
-.notebook li:first-child{border-top:2px solid currentColor}
-
-/* swatches */
-.swatches{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));border:2px solid var(--ink)}
-.sw{padding:14px 12px 34px;border-right:1px solid var(--ink);font-family:ui-monospace,monospace;
- font-size:11px;letter-spacing:.14em;text-transform:uppercase;min-height:104px;display:flex;flex-direction:column;justify-content:space-between}
-.sw:last-child{border-right:0}
-.sw.now{background:var(--verd);color:var(--bone);font-weight:700}
-.sw .yr{font-size:20px;letter-spacing:0}
-
-/* install steps as numbered field notes */
-.notes{counter-reset:step;border-top:2px solid var(--ink)}
-.note{display:grid;grid-template-columns:90px 1fr 1.6fr;gap:22px;padding:18px 0;border-bottom:1px solid var(--ink);align-items:baseline}
-@media(max-width:820px){.note{grid-template-columns:54px 1fr}.note p{grid-column:2}}
-.note::before{counter-increment:step;content:"0" counter(step);
- font-family:Helvetica,Arial,sans-serif;font-weight:900;font-size:40px;color:var(--rust);line-height:1}
-.note h3{margin:0;font-size:21px;font-weight:400}
-.note p{margin:0;color:#2b3533}
-
-/* download ticket */
-.ticket{border:2px dashed var(--ink);padding:26px;display:grid;grid-template-columns:1.3fr .7fr;gap:30px}
-@media(max-width:820px){.ticket{grid-template-columns:1fr}}
-.ticket .file{font-family:ui-monospace,monospace;font-size:clamp(16px,2.6vw,23px);word-break:break-all}
-.ticket .sha{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all;color:#2b3533;margin-top:8px}
-.ticket .side{border-left:1px solid var(--ink);padding-left:26px}
-@media(max-width:820px){.ticket .side{border-left:0;border-top:1px solid var(--ink);padding:18px 0 0}}
-.biglink{display:inline-block;background:var(--rust);color:var(--bone);text-decoration:none;
- font-family:ui-monospace,monospace;letter-spacing:.14em;text-transform:uppercase;font-size:13px;padding:14px 20px;margin-top:16px}
-.biglink:hover{background:var(--ink);color:var(--bone)}
-
-/* diagrams */
-.diagram{border:2px solid var(--ink);background:var(--bone);padding:22px;margin:22px 0}
-.dark .diagram{background:var(--bone);color:var(--ink)}
-.diagram h3{margin:0 0 4px;font-family:Helvetica,Arial,sans-serif;text-transform:uppercase;font-size:20px}
-.diagram p{margin:0 0 14px;color:#2b3533;max-width:44em}
-.diagram svg{width:100%;height:auto;display:block}
-.diagram text{font-family:ui-monospace,monospace;font-size:13px;fill:var(--ink)}
-.diagram .small{font-size:11px;fill:#2b3533}
-.diagram .box{fill:var(--bone);stroke:var(--ink);stroke-width:2}
-.diagram .fill-v{fill:var(--verd)} .diagram .fill-r{fill:var(--rust)} .diagram .fill-i{fill:var(--ink)}
-.diagram .on-dark{fill:var(--bone)}
-.diagram .arrow{stroke:var(--ink);stroke-width:2;fill:none;marker-end:url(#arr)}
-.diagram .dash{stroke-dasharray:5 4}
-/* faq */
-details{border-top:1px solid var(--ink);padding:14px 0}
-details:last-of-type{border-bottom:1px solid var(--ink)}
-summary{cursor:pointer;font-size:19px;list-style:none}
-summary::before{content:"+ ";font-family:ui-monospace,monospace;color:var(--rust);font-weight:700}
-details[open] summary::before{content:"– "}
-details p{margin:8px 0 4px 22px;max-width:46em;color:#2b3533}
-
-footer{padding:30px 28px 54px;display:flex;justify-content:space-between;gap:28px;flex-wrap:wrap;
- font-family:ui-monospace,monospace;font-size:12px;letter-spacing:.1em;text-transform:uppercase}
-footer a{text-decoration:none}
-.colophon{border-top:6px double var(--ink)}
+body{margin:0;background:var(--paper);color:var(--ink);
+ font:17px/1.6 -apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+main{max-width:780px;margin:0 auto;padding:0 22px 70px}
+a{color:var(--rust);text-underline-offset:3px}
+a:hover{color:var(--verd)}
+code,.mono{font-family:ui-monospace,Menlo,"DejaVu Sans Mono",monospace;font-size:.92em}
+header{display:flex;justify-content:space-between;align-items:center;gap:16px;
+ padding:18px 0;border-bottom:2px solid var(--ink);flex-wrap:wrap}
+header .name{font-weight:800;letter-spacing:.02em;display:flex;align-items:center;gap:10px}
+header nav{display:flex;gap:18px;flex-wrap:wrap;font-size:15px}
+header nav a{color:var(--ink);text-decoration:none}
+header nav a:hover{color:var(--rust);text-decoration:underline}
+h1{font-size:clamp(34px,6vw,52px);line-height:1.08;letter-spacing:-.02em;margin:44px 0 18px}
+h2{font-size:27px;line-height:1.2;letter-spacing:-.01em;margin:52px 0 12px;
+ padding-top:26px;border-top:1px solid var(--line)}
+h3{font-size:18px;margin:26px 0 8px}
+p{margin:0 0 16px}
+.lede{font-size:20px;line-height:1.55}
+.small{font-size:14.5px;color:#4a554f}
+.note{border-left:4px solid var(--rust);padding:4px 0 4px 16px;margin:24px 0}
+.actions{display:flex;gap:12px;flex-wrap:wrap;margin:26px 0 10px}
+.actions a{border:2px solid var(--ink);padding:10px 18px;text-decoration:none;
+ color:var(--ink);font-weight:700;background:transparent}
+.actions a.go{background:var(--rust);border-color:var(--rust);color:#fff}
+.actions a:hover{background:var(--ink);color:var(--paper)}
+ul,ol{margin:0 0 16px;padding-left:22px}
+li{margin-bottom:8px}
+table{border-collapse:collapse;width:100%;margin:16px 0 8px;font-size:15.5px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{border-bottom:2px solid var(--ink)}
+td:first-child{font-weight:600}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:28px}
+@media(max-width:640px){.split{grid-template-columns:1fr}}
+.split h3{margin-top:6px}
+.split .rust h3{color:var(--verd)}
+.download{border:2px solid var(--ink);padding:20px 22px;margin:20px 0}
+.download p{margin-bottom:10px}
+.sha{font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all;color:#4a554f}
+footer{margin-top:60px;padding-top:20px;border-top:2px solid var(--ink);
+ display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap;font-size:14.5px}
 </style>
 </head>
 <body>
-<div class="frame">
+<main>
 
-<header class="mast">
-  <span class="no">Field manual № 01 · Oxidation OS</span>
+<header>
+  <span class="name">
+    <svg width="26" height="26" viewBox="0 0 512 512" aria-hidden="true"><polygon fill="#b94a20" points="309.7,137.0 256.0,168.0 202.3,137.0 202.3,75.0 256.0,44.0 309.7,75.0"/><polygon fill="#247a68" points="415.8,180.9 362.1,211.9 308.4,180.9 308.4,118.9 362.1,87.9 415.8,118.9"/><polygon fill="#b94a20" points="459.7,287.0 406.0,318.0 352.3,287.0 352.3,225.0 406.0,194.0 459.7,225.0"/><polygon fill="#b94a20" points="415.8,393.1 362.1,424.1 308.4,393.1 308.4,331.1 362.1,300.1 415.8,331.1"/><polygon fill="#b94a20" points="309.7,437.0 256.0,468.0 202.3,437.0 202.3,375.0 256.0,344.0 309.7,375.0"/><polygon fill="#b94a20" points="203.6,393.1 149.9,424.1 96.2,393.1 96.2,331.1 149.9,300.1 203.6,331.1"/><polygon fill="#b94a20" points="159.7,287.0 106.0,318.0 52.3,287.0 52.3,225.0 106.0,194.0 159.7,225.0"/><polygon fill="#b94a20" points="203.6,180.9 149.9,211.9 96.2,180.9 96.2,118.9 149.9,87.9 203.6,118.9"/></svg>
+    Oxidation OS
+  </span>
   <nav>
-    <a href="#where">Where it runs</a><a href="#why">Why</a><a href="#how">How it works</a><a href="#compare">Compare</a>
-    <a href="#rust">Rust, honestly</a><a href="#security">Security</a><a href="#install">Install</a>
-    <a href="https://github.com/chrispan0/oxidation">GitHub ↗</a>
+    <a href="#download">Download</a>
+    <a href="#benchmarks">Benchmarks</a>
+    <a href="#security">Security</a>
+    <a href="https://github.com/chrispan0/oxidation">GitHub</a>
   </nav>
 </header>
 
-<div class="plate">
-  <svg class="ring" viewBox="0 0 512 512" aria-hidden="true"><polygon fill="#C75124" points="309.7,137.0 256.0,168.0 202.3,137.0 202.3,75.0 256.0,44.0 309.7,75.0"/><polygon fill="#2E8B7A" points="415.8,180.9 362.1,211.9 308.4,180.9 308.4,118.9 362.1,87.9 415.8,118.9"/><polygon fill="#C75124" points="459.7,287.0 406.0,318.0 352.3,287.0 352.3,225.0 406.0,194.0 459.7,225.0"/><polygon fill="#C75124" points="415.8,393.1 362.1,424.1 308.4,393.1 308.4,331.1 362.1,300.1 415.8,331.1"/><polygon fill="#C75124" points="309.7,437.0 256.0,468.0 202.3,437.0 202.3,375.0 256.0,344.0 309.7,375.0"/><polygon fill="#C75124" points="203.6,393.1 149.9,424.1 96.2,393.1 96.2,331.1 149.9,300.1 203.6,331.1"/><polygon fill="#C75124" points="159.7,287.0 106.0,318.0 52.3,287.0 52.3,225.0 106.0,194.0 159.7,225.0"/><polygon fill="#C75124" points="203.6,180.9 149.9,211.9 96.2,180.9 96.2,118.9 149.9,87.9 203.6,118.9"/></svg>
-  <p class="lbl" style="color:var(--rust)">Server Linux · x86_64 · beta</p>
-  <h1>Oxidation<span class="thin">1.1 <span class="az">Azure</span></span></h1>
-  <div class="sub">
-    <div>
-      <p class="lede">I wanted a server that is boring to look after. Put Oxidation on a Ventoy stick and install it on a spare desktop or in a VM. It is a beta, so test it somewhere you can reinstall, not on a machine you depend on. Updates download in the background. You pick when to reboot. If an update breaks something, you roll back.</p>
-      <span class="stamp">Beta — public download</span>
-    </div>
-    <div class="spec" aria-label="Specification">
-      <div><span>Base</span><span>RHEL-compatible Linux</span></div>
-      <div><span>Packages</span><span>DNF / RPM — only</span></div>
-      <div><span>Updates</span><span>One image, with rollback</span></div>
-      <div><span>Security</span><span>SELinux enforcing</span></div>
-      <div><span>Support</span><span>2 years, security only</span></div>
-      <div><span>Desktop</span><span>None. Servers only.</span></div>
-      <div><span>Licence</span><span>Apache-2.0</span></div>
-    </div>
+<h1>A server Linux I can install and mostly leave alone.</h1>
+
+<p class="lede">I am Chris Panetta, and I am building Oxidation. The current release is 1.1 Azure. It is a beta for servers only: a VM, a spare machine, or a cloud image. There is no desktop.</p>
+
+<p>Install it from a Ventoy stick or a qcow2 image, log in over SSH, and stop thinking about the operating system. Updates download in the background, you reboot when it suits you, and if one breaks something you roll back.</p>
+
+<div class="note">
+<p><strong>I built this with a lot of AI help.</strong> So do not take my word for any of it. The code, tests, security scans and download hashes are public, and the system has had no independent security audit. Try it in a VM first, not on a machine you depend on.</p>
+</div>
+
+<div class="actions">
+  <a class="go" href="#download">Download 1.1 Azure</a>
+  <a href="https://github.com/chrispan0/oxidation">Read the source</a>
+</div>
+<p class="small">x86_64 only for now. Apache-2.0. Two years of security fixes per release is the support plan.</p>
+
+<h2>The problem I am trying to solve</h2>
+
+<p>Most of my server headaches have been boring ones. An update half-finishes. Two packages fight. A default setting turns out to be unsafe. Oxidation is my attempt to make those harder to get wrong:</p>
+
+<ul>
+  <li><strong>Updates you can undo.</strong> The system updates as one signed image using bootc. The new version downloads beside the running one and nothing changes until you reboot. If it breaks, you roll back by hand to the previous deployment. There is no automatic rollback if a new version fails to boot, and rollback does not undo your data in <code>/var</code>.</li>
+  <li><strong>One package system.</strong> DNF and RPM, and that is it. The running system is immutable, so you do not <code>dnf install</code> into it. Extra software goes in a container, or into a new image you build.</li>
+  <li><strong>Defaults that start safe.</strong> SELinux is enforcing, SSH is key-only, and the firewall opens only SSH and Cockpit. That is a starting point, not a hardening audit. If the machine faces the internet, close Cockpit or put it behind a VPN.</li>
+  <li><strong>Telemetry off unless you say yes.</strong> The installer asks, default no. Opt in and it sends ten basic fields with a rotating ID. No IP address, hostname or files. Records are deleted after 90 days. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Full policy.</a></li>
+</ul>
+
+<h2 id="download">Try it</h2>
+
+<div class="download">
+  <p><strong><a href="https://github.com/chrispan0/oxidation/releases/download/v1.1.0/oxidation-1.1.0-x86_64.iso">oxidation-1.1.0-x86_64.iso</a></strong> (1.9 GiB, BIOS + UEFI, Ventoy-ready)</p>
+  <p class="sha">SHA-256 a076fbffd4d367cd9f172c7af0f4d675dae8feb80a959535e01506e19769085a</p>
+  <p><strong><a href="https://github.com/chrispan0/oxidation/releases/download/v1.1.0/oxidation-1.1.0-azure-x86_64.qcow2">oxidation-1.1.0-azure-x86_64.qcow2</a></strong> for cloud and VM imports. It has no SSH key or password baked in. cloud-init injects your key on first boot.</p>
+  <p class="sha">SHA-256 1c4b44e11454e8582bf45619143d1802dfd977c9540e25c3121729716eebcbe4</p>
+  <p>Container image: <code>ghcr.io/chrispan0/oxidation:v1.1.0</code> or <code>docker.io/cpan0/oxidation:v1.1.0</code>, cosign-signed with an SBOM and provenance.</p>
+  <p class="small" style="margin:0"><a href="https://github.com/chrispan0/oxidation/releases/tag/v1.1.0">Release notes</a>. The qcow2 is tested at 1 GiB of RAM. For the installer ISO in a VM, 4 GiB or more is comfortable.</p>
+</div>
+
+<ol>
+  <li>Check the SHA-256, then put the ISO on a Ventoy stick or attach it to a VM. No network is needed for the install.</li>
+  <li>Pick a disk, create your account and SSH key, and answer the telemetry question. The installer never picks or erases a disk by itself.</li>
+  <li>Reboot. You get SSH and Cockpit. There is nothing graphical to log into.</li>
+  <li>One catch: an ISO install starts from a local image, so it stages no updates until you point it at the registry once with <code>bootc switch</code>. Follow a moving tag like <code>latest</code> for updates. An exact version tag does not move, so it receives none.</li>
+</ol>
+
+<h2>What is Rust, and what is not</h2>
+
+<p>This is not a Rust operating system written from scratch. It is an AlmaLinux 10 base with a Rust layer I wrote on top.</p>
+
+<div class="split">
+  <div class="rust">
+    <h3>Rust, zero unsafe code</h3>
+    <ul>
+      <li><code>oxctl</code> and the system tools</li>
+      <li>Installer and first-boot logic</li>
+      <li>The telemetry client (opt-in only)</li>
+      <li>A Rust web UI, though Cockpit is still the default</li>
+      <li>uutils and sudo-rs, included but not the defaults yet</li>
+    </ul>
   </div>
-  <div class="actions">
-    <a class="go" href="#download">Get the ISO ↓</a>
-    <a href="#install">Install notes</a>
-    <a href="https://github.com/chrispan0/oxidation">Read the source ↗</a>
+  <div>
+    <h3>Upstream, still C</h3>
+    <ul>
+      <li>The Linux kernel</li>
+      <li>glibc and systemd as PID 1</li>
+      <li>OpenSSH</li>
+      <li>The AlmaLinux 10 base, DNF and RPM</li>
+      <li>The Anaconda installer, Plymouth, and the shim/GRUB Secure Boot chain</li>
+    </ul>
   </div>
 </div>
 
-<section id="where">
-  <div class="sec-head"><span class="n">§1</span><h2>Where it runs</h2></div>
-  <p class="intro">The install is the same everywhere. Same system, same tools, same updates.</p>
-  <div class="ledger">
-    <div class="row"><span class="k">USB stick</span><h3>Install from Ventoy</h3><p>Copy the ISO to a Ventoy stick, boot it, and install. You do not need a network connection. Everything is on the ISO.</p></div>
-    <div class="row"><span class="k">Old hardware</span><h3>Bare metal (beta)</h3><p>Mini PCs, old desktops, and rack servers are the target, but physical-hardware testing is still thin: installs are proven in VMs, and Secure Boot is proven in QEMU only. Use a spare machine you can reinstall, and please report what hardware you tried.</p></div>
-    <div class="row"><span class="k">VM</span><h3>Virtual machines</h3><p>Works with UEFI and virtio. Try it in virt-manager first. That is the safest way to test a beta.</p></div>
-    <div class="row"><span class="k">Cloud</span><h3>Cloud VPS</h3><p>Download the keyless qcow2 from the v1.1.0 release and import it. It embeds no SSH key: cloud-init injects yours from provider metadata, Oracle included. Signed container images are on GHCR and Docker Hub.</p></div>
-  </div>
-</section>
+<p>I want to move more of the right-hand list to Rust over time, where the replacement is actually better, not just newer. A Rust installer is planned, with no date.</p>
 
-<section class="dark" id="why">
-  <div class="sec-head"><span class="n">§2</span><h2>Why I built it this way</h2></div>
-  <p class="intro">Most server problems are boring. An update half-finishes. Packages conflict. A default setting is unsafe. Oxidation tries to avoid all three.</p>
-  <div class="ledger">
-    <div class="row"><span class="k">Updates</span><h3>Updates you can undo</h3><p>The system updates as <b>one signed image</b>. It downloads in the background and waits. You choose when to reboot. If something breaks, <b>roll back</b> to the version that worked.</p></div>
-    <div class="row"><span class="k">Packages</span><h3>One package manager</h3><p>DNF and RPM. That is it. If software needs something unusual, run it in a container instead of adding another package manager.</p></div>
-    <div class="row"><span class="k">Defaults</span><h3>Defaults, not guarantees</h3><p>SELinux is enforcing, SSH is key-only, and the firewall opens only SSH and Cockpit. That is a starting point, not a hardening audit. If the machine faces the internet, consider closing Cockpit or putting it behind a VPN.</p></div>
-    <div class="row"><span class="k">Signing</span><h3>Signed images</h3><p>Images are signed with cosign and include an SBOM and provenance. You can check what you downloaded before you boot it.</p></div>
-    <div class="row"><span class="k">Telemetry</span><h3>Off unless you say yes</h3><p>The installer asks. The default is no. If you say yes, it sends ten basic fields with a rotating ID. No IP address, hostname, or files. Records are deleted after 90 days.</p></div>
-  </div>
-  <div class="term"><span class="c"># most days, this is all you do</span>
-<span class="p">$</span> ssh oxidation@server
-<span class="p">$</span> oxctl status
-oxidation 1.1 azure · selinux enforcing
-update ready — reboot when <span class="r">you</span> choose
-<span class="p">$</span> sudo bootc status   <span class="c"># check the deployment</span>
-<span class="p">$</span> oxctl rollback          <span class="c"># go back if an update breaks</span></div>
-</section>
+<h2 id="benchmarks">Is it faster?</h2>
 
+<p>That is the goal: faster installs, boots, updates and everyday tools. I do not have the numbers to claim it yet. What I have is small stuff, measured in a container on my laptop on December 20, 2026, while it was under load. Treat these as rough:</p>
 
-<section id="how">
-  <div class="sec-head"><span class="n">§3</span><h2>How it works</h2></div>
-  <p class="intro">Three simple pictures. Install, update, and telemetry. No magic.</p>
+<table>
+  <tr><th>Task</th><th>Result</th></tr>
+  <tr><td><code>oxctl status</code></td><td>about 3 ms</td></tr>
+  <tr><td>ripgrep vs grep, recursive search</td><td>17 ms vs 44 ms, roughly 2.6x</td></tr>
+  <tr><td>fd vs find, by filename</td><td>25 ms vs 120 ms, roughly 4.8x</td></tr>
+  <tr><td>uutils ls, cat, wc vs GNU</td><td>about even, sometimes slower</td></tr>
+  <tr><td>Container image size</td><td>1.8 GB</td></tr>
+</table>
 
-  <div class="diagram">
-    <h3>Install</h3><p>One ISO works for a USB stick and a VM. The cloud disk image is a separate keyless qcow2.</p>
-    <svg viewBox="0 0 900 190" role="img" aria-label="Install diagram: ISO to installer to server">
-      <defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#0E1514"/></marker></defs>
-      <rect class="box" x="10" y="55" width="170" height="80"/><text x="30" y="90">ISO</text><text class="small" x="30" y="112">Ventoy / VM</text>
-      <path class="arrow" d="M185 95 H255"/>
-      <rect class="box fill-v" x="260" y="55" width="190" height="80"/><text class="on-dark" x="282" y="90">Installer</text><text class="small on-dark" x="282" y="112">disk · key · telemetry?</text>
-      <path class="arrow" d="M455 95 H525"/>
-      <rect class="box" x="530" y="55" width="170" height="80"/><text x="552" y="90">Server</text><text class="small" x="552" y="112">SSH + web UI</text>
-      <path class="arrow" d="M705 95 H775"/>
-      <rect class="box fill-i" x="780" y="55" width="110" height="80"/><text class="on-dark" x="800" y="90">You</text><text class="small on-dark" x="800" y="112">log in</text>
-      <text class="small" x="260" y="165">No network needed for a USB install.</text>
-    </svg>
-  </div>
+<p>Boot time is not measured. Neither is Debian, even though people have fairly asked. The kernel is upstream Linux either way, so I expect raw performance to be about even. The plan is Oxidation, Debian and AlmaLinux on the same VM shape, five runs each: install time, disk and idle RAM, boot to SSH, update and rollback. Every raw number gets published, including the categories Debian wins. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">Benchmark notes and plan.</a> Until then, no faster-or-smaller-than-Debian claim from me.</p>
 
-  <div class="diagram">
-    <h3>Update and rollback</h3><p>The new system downloads beside the old one. Nothing changes until you reboot. The old one stays there if you need it.</p>
-    <svg viewBox="0 0 900 240" role="img" aria-label="Update diagram: current system, staged update, reboot, rollback">
-      <rect class="box" x="10" y="35" width="190" height="75"/><text x="30" y="68">Running now</text><text class="small" x="30" y="90">version A</text>
-      <path class="arrow" d="M205 72 H275"/>
-      <rect class="box fill-v" x="280" y="35" width="210" height="75"/><text class="on-dark" x="302" y="68">Update downloads</text><text class="small on-dark" x="302" y="90">version B, signed image</text>
-      <path class="arrow" d="M495 72 H565"/>
-      <rect class="box" x="570" y="35" width="150" height="75"/><text x="592" y="68">You reboot</text><text class="small" x="592" y="90">when ready</text>
-      <path class="arrow" d="M725 72 H795"/>
-      <rect class="box fill-i" x="800" y="35" width="90" height="75"/><text class="on-dark" x="818" y="68">B runs</text>
-      <path class="arrow dash" d="M845 115 V175 H110 V115"/>
-      <text x="330" y="200">Something breaks? Roll back to A.</text>
-      <text class="small" x="330" y="222">A stays on disk so you can go back.</text>
-    </svg>
-  </div>
+<h2 id="security">Security</h2>
 
-  <div class="diagram">
-    <h3>Telemetry</h3><p>Off by default. If you turn it on, this is all that happens.</p>
-    <svg viewBox="0 0 900 210" role="img" aria-label="Telemetry diagram: opt in, ten fields, deleted after 90 days">
-      <rect class="box fill-r" x="10" y="55" width="180" height="80"/><text class="on-dark" x="32" y="90">You say yes</text><text class="small on-dark" x="32" y="112">default is no</text>
-      <path class="arrow" d="M195 95 H265"/>
-      <rect class="box" x="270" y="35" width="260" height="120"/><text x="292" y="65">Ten basic fields</text><text class="small" x="292" y="90">version · arch · channel</text><text class="small" x="292" y="112">boot ok? · update ok?</text><text class="small" x="292" y="134">rotating ID, no IP</text>
-      <path class="arrow" d="M535 95 H605"/>
-      <rect class="box" x="610" y="55" width="280" height="80"/><text x="632" y="90">Counts only</text><text class="small" x="632" y="112">deleted after 90 days</text>
-      <text class="small" x="270" y="190">No hostname. No files. No logs. Turn it off any time.</text>
-    </svg>
-  </div>
-</section>
+<p>People asked where the security scans are. Fair question. They run in public CI now, and the first results from December 24, 2026 are below, including the ugly parts.</p>
 
-<section id="compare">
-  <div class="sec-head"><span class="n">§4</span><h2>How it compares</h2></div>
-  <p class="intro">Fedora Server, Ubuntu Server, and Debian are all good. Oxidation updates as one image and only does servers. I do not have Debian benchmarks yet, so I am not claiming it is faster or smaller. The benchmark plan is public.</p>
-  <div class="sheet"><table>
-    <tr><th></th><th>Oxidation Azure</th><th>Fedora Server</th><th>Ubuntu Server</th><th>Debian Server</th></tr>
-    <tr><td>Pace</td><td class="ox">Slow pace, 2 years of security fixes</td><td>New packages, frequent releases</td><td>LTS, some paid add-ons</td><td>Stable, packages can be old</td></tr>
-    <tr><td>Updates</td><td class="ox">Atomic image, rollback</td><td>DNF updates</td><td>APT + Snap</td><td>APT updates</td></tr>
-    <tr><td>Packages</td><td class="ox">DNF / RPM only</td><td>DNF / RPM</td><td>APT / deb + Snap</td><td>APT / deb</td></tr>
-    <tr><td>Footprint</td><td class="ox">Server only, no desktop</td><td>Server version of a desktop distro</td><td>General-purpose default install</td><td>Small, more manual setup</td></tr>
-    <tr><td>Tooling</td><td class="ox">Rust layer, zero unsafe</td><td>Upstream mix</td><td>Upstream mix</td><td>Upstream mix</td></tr>
-    <tr><td>Install</td><td class="ox">USB stick, VM, or cloud image</td><td>Anaconda</td><td>Subiquity</td><td>Debian installer</td></tr>
-  </table></div>
-  <p class="footnote">One honest note: Azure still uses an Anaconda-based installer. A Rust installer is planned, with no date promised.</p>
-</section>
+<ul>
+  <li><strong>cargo-audit is clean.</strong> No known-vulnerable Rust dependencies, and it fails the build if that changes.</li>
+  <li><strong>CodeQL found 32 alerts.</strong> 31 were the username in installer output shown to the person who typed it, password hash redacted. Dismissed as false positives, reason on each alert. One was real, a log injection in the telemetry receiver. Fixed.</li>
+  <li><strong>OpenSSF Scorecard: 6.1 out of 10.</strong> Zeros for branch protection, code review (just me, pushing signed commits), fuzzing, signed releases as Scorecard counts them, a best-practices badge, and the repo being under 90 days old. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score.</a></li>
+  <li><strong>Grype flagged 11,134 matches</strong> in the image. 10,932 were the EL10 kernel matched to upstream CVEs by version number, ignoring AlmaLinux backports. That rule is ignored now, reasoning in the repo, and kernel CVEs are tracked through AlmaLinux errata. The other 202, 5 critical and 117 high, are mostly Go and Python libraries in upstream base packages. Real exposure, being triaged, and why I will not call the image CVE-clean.</li>
+  <li><strong>Trivy failed its first run</strong> because I fed it the wrong archive format. That is fixed. Its first real result is still being triaged.</li>
+</ul>
 
-<section id="rust">
-  <div class="sec-head"><span class="n">§5</span><h2>Rust, honestly</h2></div>
-  <p class="intro">Oxidation has a lot of Rust in it, but it is not a Rust operating system from scratch. The kernel is still Linux. Here is what is Rust and what is not.</p>
-  <div class="notebook">
-    <div>
-      <p class="lbl">Written for Oxidation</p>
-      <h3>Rust, zero unsafe</h3>
-      <ul>
-        <li>oxctl and the system tools</li>
-        <li>A Rust web UI, not the default yet (Cockpit is)</li>
-        <li>Installer and first-boot logic</li>
-        <li>uutils and sudo-rs, included but not the defaults yet</li>
-        <li>Telemetry client — opt-in only</li>
-        <li>Not yet: Rust NTP, a Rust SSH server, musl-everything. Those are staged work, not in Azure.</li>
-      </ul>
-    </div>
-    <div>
-      <p class="lbl">Upstream, kept on purpose</p>
-      <h3>Still C</h3>
-      <ul>
-        <li>Linux kernel</li>
-        <li>glibc and systemd as PID 1</li>
-        <li>OpenSSH, shipped and supported</li>
-        <li>AlmaLinux 10 base, RPM and DNF</li>
-        <li>Anaconda installer in Azure</li>
-        <li>Plymouth splash, shim/GRUB Secure Boot chain</li>
-        <li>Plans to replace some of this later, where it makes sense</li>
-      </ul>
-    </div>
-  </div>
-</section>
+<p>Images are cosign-signed with an SBOM and provenance. That proves CI built them, not that every package inside is patched. Image CVEs are report-first while triage becomes routine, update signature policy is not enforced on the host yet, and there has been no independent audit. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">How scanning works.</a></p>
 
-<section id="security">
-  <div class="sec-head"><span class="n">§6</span><h2>Security, checked in public</h2></div>
-  <p class="intro">People on Reddit asked where the security scans and benchmarks are. Fair. Here is the honest state of both.</p>
-  <div class="ledger">
-    <div class="row"><span class="k">Scans</span><h3>Code and image, scanned in CI</h3><p>CodeQL reads the Rust, Actions, JavaScript and Python. cargo-audit checks the Rust dependencies and fails the build on a known-vulnerable crate. Trivy and Grype scan the built image and its SBOM every week. Results go to the GitHub Security tab, not a private dashboard. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">How scanning works ↗</a></p></div>
-    <div class="row"><span class="k">Signing</span><h3>Signed, with an SBOM</h3><p>Images are cosign-signed with an SPDX SBOM and build provenance attached to the exact digest. That proves the image is the one CI built. It does not prove every package inside is patched, which is why the scans above exist.</p></div>
-    <div class="row"><span class="k">Scorecard</span><h3>OpenSSF Scorecard</h3><p>OpenSSF Scorecard runs in CI for supply-chain basics like pinned actions and signed releases. The public score appears once the first published run lands; whatever it gives, it stays public. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score ↗</a></p></div>
-    <div class="row"><span class="k">Benchmarks</span><h3>No Debian numbers yet</h3><p>I have small tool benchmarks, not a Debian comparison. The kernel is upstream Linux either way, so expect parity on raw speed. The plan compares install time, disk and idle RAM, boot to SSH, and update/rollback on the same VM shape, five runs each, raw numbers published. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">Benchmark plan ↗</a></p></div>
-    <div class="row"><span class="k">AI</span><h3>Built with a lot of AI help</h3><p>I said this on Reddit and it belongs here too: AI helped build this, heavily. So do not trust it because I say so. The code, tests, scans, signatures and hashes are public. It is a beta, and it has had no independent security audit. Test it in a VM first.</p></div>
-  </div>
-</section>
+<h2>Limits, right now</h2>
 
-<section id="download">
-  <div class="sec-head"><span class="n">§7</span><h2>Download</h2></div>
-  <p class="intro">Azure 1.1 is public now. Download the ISO, import the keyless qcow2, or pull the container image. Please test it in a VM first. It is a beta.</p>
-  <div class="ticket">
-    <div>
-      <p class="lbl" style="color:var(--rust)">Beta ISO · x86_64</p>
-      <p class="file">oxidation-1.1.0-x86_64.iso</p>
-      <p class="sha">1.9 GiB · SHA-256 a076fbffd4d367cd9f172c7af0f4d675dae8feb80a959535e01506e19769085a · Ventoy-ready · BIOS + UEFI install</p>
-      <a class="biglink" href="https://github.com/chrispan0/oxidation/releases/download/v1.1.0/oxidation-1.1.0-x86_64.iso">Download the ISO ↓</a> <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.1.0">Release notes ↗</a>
-      <p class="file" style="margin-top:18px">oxidation-1.1.0-azure-x86_64.qcow2</p>
-      <p class="sha">Keyless cloud image · SHA-256 1c4b44e11454e8582bf45619143d1802dfd977c9540e25c3121729716eebcbe4 · cloud-init injects your SSH key</p>
-      <a class="biglink" href="https://github.com/chrispan0/oxidation/releases/download/v1.1.0/oxidation-1.1.0-azure-x86_64.qcow2">Download the qcow2 ↓</a>
-    </div>
-    <div class="side">
-      <p class="lbl">Or pull the image</p>
-      <p class="mono" style="font-size:13.5px;word-break:break-all">ghcr.io/chrispan0/oxidation:latest<br>docker.io/cpan0/oxidation:latest</p>
-      <p style="margin:0">Tags: <span class="mono">latest</span>, <span class="mono">v1.1.0</span>, <span class="mono">main</span>, and one per commit. Release tags are signed.</p>
-      <p class="lbl" style="margin-top:20px">Requirements</p>
-      <p style="margin:0">x86_64 only; ARM64 comes later. The qcow2 is tested at 1 GiB RAM. For the installer ISO in a VM, 4 GiB or more is comfortable.</p>
-    </div>
-  </div>
-</section>
+<ul>
+  <li><strong>It is a beta.</strong> Not for production. Use a VM or a machine you can reinstall.</li>
+  <li><strong>Bare metal is the target, but testing there is thin.</strong> Installs are proven in VMs, not yet on the mini PCs, old desktops and rack servers I want this running on. If you try real hardware, tell me what it was.</li>
+  <li><strong>Secure Boot is proven in QEMU only.</strong> Signed boot works there and unsigned images are rejected. Real hardware and MokManager enrollment are untested. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">The evidence is in the repo.</a></li>
+  <li><strong>x86_64 only.</strong> ARM64 builds in CI but has no release image yet.</li>
+  <li><strong>The signed update path is unproven.</strong> Upgrade and rollback worked in a local unsigned test. Doing the same thing end to end with the signed release image still needs a proper test.</li>
+  <li><strong>One maintainer.</strong> Me. Fixes land when I get to them.</li>
+</ul>
 
-<section id="install">
-  <div class="sec-head"><span class="n">§8</span><h2>Install notes</h2></div>
-  <p class="intro">Four steps. That is the whole install.</p>
-  <div class="notes">
-    <div class="note"><h3>Copy the ISO</h3><p>Put it on a Ventoy stick or attach it to a VM. Check the SHA-256 first. It takes thirty seconds.</p></div>
-    <div class="note"><h3>Answer a few questions</h3><p>Pick a disk, add your SSH key, and answer the telemetry question. The default is no.</p></div>
-    <div class="note"><h3>Reboot</h3><p>You get SSH and a web UI. There is no desktop to log into.</p></div>
-    <div class="note"><h3>Update when ready</h3><p>Updates download in the background once the host follows a registry image; an ISO install needs a one-time <span class="mono">bootc switch</span> to that image first. Reboot when it suits you. Roll back if you need to.</p></div>
-  </div>
-</section>
+<p>I will call the beta a success when ten people run it on ten different systems without errors. If you try it and something breaks, <a href="https://github.com/chrispan0/oxidation/issues">open an issue</a> and tell me the hardware. That helps more than anything else right now.</p>
 
-<section>
-  <div class="sec-head"><span class="n">§9</span><h2>Release names</h2></div>
-  <p class="intro">Each release gets the next colour in alphabetical order. Azure is first. I will call the beta a success when ten people run it on ten different systems without errors.</p>
-  <div class="swatches">
-    <div class="sw"><span class="yr">A</span><span>Amber</span></div>
-    <div class="sw now"><span class="yr">A</span><span>Azure — 1.1, now</span></div>
-    <div class="sw"><span class="yr">B</span><span>Bronze</span></div>
-    <div class="sw"><span class="yr">C</span><span>Cobalt</span></div>
-    <div class="sw"><span class="yr">C</span><span>Crimson</span></div>
-    <div class="sw"><span class="yr">D</span><span>Denim</span></div>
-    <div class="sw"><span class="yr">E</span><span>Emerald</span></div>
-    <div class="sw"><span class="yr">F</span><span>Fuchsia</span></div>
-    <div class="sw"><span class="yr">G</span><span>Gold</span></div>
-    <div class="sw"><span class="yr">H</span><span>Hazel</span></div>
-    <div class="sw"><span class="yr">I</span><span>Indigo</span></div>
-    <div class="sw"><span class="yr">J</span><span>Jade</span></div>
-  </div>
-</section>
-
-<section>
-  <div class="sec-head"><span class="n">§10</span><h2>Questions</h2></div>
-  <details><summary>Is this a desktop Linux?</summary><p>No. It is for servers only: VMs, bare metal, and cloud VPS. The installer is the only graphical part.</p></details>
-  <details><summary>What package manager does it use?</summary><p>DNF and RPM for packages. bootc handles system updates and rollback. There is no second package manager.</p></details>
-  <details><summary>Is the kernel written in Rust?</summary><p>No. The kernel, glibc, systemd, and OpenSSH are upstream C. The parts I wrote for Oxidation are Rust with zero unsafe code.</p></details>
-  <details><summary>When can I download the ISO?</summary><p>Now. The ISO and container image are in the <a href="https://github.com/chrispan0/oxidation/releases/tag/v1.1.0">v1.1.0 release</a>.</p></details>
-  <details><summary>Does it phone home?</summary><p>Only if you say yes during install. The default is no, and you can turn it off later. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Telemetry policy ↗</a></p></details>
-  <details><summary>Do you have security scans?</summary><p>Yes, in public CI: CodeQL, cargo-audit, Trivy, Grype and OpenSSF Scorecard. Image CVEs are report-first while triage becomes routine, and I am not claiming the image is CVE-clean. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">Details ↗</a></p></details>
-  <details><summary>Is it faster than Debian?</summary><p>Nobody knows yet, including me. There are no Debian benchmarks so far. The comparison plan is public and the raw numbers will be published either way. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">Benchmark plan ↗</a></p></details>
-  <details><summary>What about Secure Boot?</summary><p>The signing key exists and the public certificate is in the repo. Signed boot works in QEMU, and unsigned images are rejected. Testing on real hardware is still on my list. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">Evidence ↗</a></p></details>
-</section>
-
-<footer class="colophon">
-  <span>Oxidation OS · 1.1 Azure (beta) · Apache-2.0</span>
-  <span><a href="https://github.com/chrispan0/oxidation">GitHub</a> · <a href="https://github.com/chrispan0/oxidation/tree/main/docs">Docs</a> · <a href="https://github.com/chrispan0/oxidation/issues">Issues</a> · <a href="https://github.com/chrispan0/oxidation/blob/main/SECURITY.md">Security</a></span>
-  <span>Made by Chris Panetta · No gradients were used</span>
+<footer>
+  <span>Oxidation OS 1.1 Azure (beta), by Chris Panetta. Apache-2.0.</span>
+  <span>
+    <a href="https://github.com/chrispan0/oxidation">GitHub</a> ·
+    <a href="https://github.com/chrispan0/oxidation/tree/main/docs">Docs</a> ·
+    <a href="https://github.com/chrispan0/oxidation/issues">Issues</a> ·
+    <a href="https://github.com/chrispan0/oxidation/blob/main/SECURITY.md">Security</a>
+  </span>
 </footer>
 
-</div>
+</main>
 </body>
 </html>
