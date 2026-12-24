@@ -1,4 +1,4 @@
-//! Dependency-free Oxidation OS dashboard: read-only by default,
+//! Oxidation OS dashboard: read-only by default,
 //! with opt-in authenticated mutations (see `mutations`).
 
 pub mod auth;
@@ -14,7 +14,7 @@ mod ui;
 
 pub use auth::Token;
 pub use deployments::{parse_deployments, Deployments};
-pub use http::{route, serve, serve_with, Response, ServeConfig};
+pub use http::{route, serve, serve_with, serve_with_listener, Response, ServeConfig};
 pub use net::{Interface, InterfaceCounters};
 pub use probes::*;
 pub use storage::{Mount, MountUsage};

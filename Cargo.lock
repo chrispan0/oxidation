@@ -892,6 +892,9 @@ version = "1.1.0"
 [[package]]
 name = "oxidation-web"
 version = "0.1.0"
+dependencies = [
+ "listenfd",
+]
 
 [[package]]
 name = "oxpkg"

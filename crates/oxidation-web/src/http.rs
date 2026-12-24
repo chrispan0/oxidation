@@ -1289,12 +1289,25 @@ pub fn serve(addr: &str) -> io::Result<()> {
 }
 
 pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
+    let listener = TcpListener::bind(addr)?;
+    serve_with_listener(listener, config, None)
+}
+
+/// Serve on an already-bound listener (systemd socket activation passes
+/// one in on fd 3; see main.rs). `idle_exit` is for socket activation:
+/// after that long with no accepted connection and none in flight, exit
+/// cleanly so idle RAM is zero and the socket unit re-activates on the
+/// next connection. `None` serves forever (direct --bind mode).
+pub fn serve_with_listener(
+    listener: TcpListener,
+    config: ServeConfig,
+    idle_exit: Option<Duration>,
+) -> io::Result<()> {
     const MAX_CONNECTIONS: usize = 32;
     config
         .mutations
         .validate(config.token.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
-    let listener = TcpListener::bind(addr)?;
     let bound = listener.local_addr()?;
     if !bound.ip().is_loopback() && config.token.is_none() {
         if !config.allow_unauthenticated_nonloopback {
@@ -1341,9 +1354,14 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
     let probes = Arc::new(SystemProbes::default());
     let config = Arc::new(config);
     let connections = Arc::new(AtomicUsize::new(0));
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
+    if idle_exit.is_some() {
+        listener.set_nonblocking(true)?;
+    }
+    let mut last_activity = Instant::now();
+    loop {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                last_activity = Instant::now();
                 // Only the accept loop increments the count. Workers can only decrement it.
                 if connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
                     write_response(
@@ -1368,6 +1386,15 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
                     ));
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Some(idle) = idle_exit {
+                    if connections.load(Ordering::Relaxed) == 0 && last_activity.elapsed() >= idle {
+                        eprintln!("oxidation-web: idle for {idle:?}, exiting (socket unit will re-activate)");
+                        return Ok(());
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
             Err(e) => {
                 crate::stderr_line(&format!("oxidation-web: accept failed: {e}"));
                 // EMFILE/ENFILE persist until something closes: back off
@@ -1376,7 +1403,6 @@ pub fn serve_with(addr: &str, config: ServeConfig) -> io::Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2957,6 +2983,32 @@ mod tests {
         write_by_deadline(&mut server, b"hello", Instant::now() + SOCKET_TIMEOUT).unwrap();
         drop(server);
         assert_eq!(reader.join().unwrap(), b"hello");
+    }
+
+    #[test]
+    fn socket_activated_listener_serves_then_exits_when_idle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            serve_with_listener(
+                listener,
+                ServeConfig::default(),
+                Some(Duration::from_millis(400)),
+            )
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut body = String::new();
+        client.read_to_string(&mut body).unwrap();
+        assert!(body.contains("200"), "{body}");
+        // No further connections: the accept loop must return on its
+        // own (socket unit re-activates on the next hit), not hang.
+        let start = Instant::now();
+        let result = server.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

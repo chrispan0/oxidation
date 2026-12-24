@@ -1,5 +1,8 @@
 //! oxidation-web binary: `oxidation-web [--bind ADDR] [--token-file PATH]`
-//! Default 127.0.0.1:9091 (9090 is Cockpit). Override with --bind or
+//! Default 127.0.0.1:9091 (9090 is Cockpit, kept as backup). Under
+//! systemd socket activation (oxidation-web.socket, the shipped
+//! default) the listener arrives on fd 3 and the process exits after
+//! an idle period so idle RAM is zero. Override with --bind or
 //! OXIDATION_WEB_ADDR. Read-only by default. With a token configured
 //! every route except /healthz requires it; without one the server
 //! refuses non-loopback binds and mutations can never run. TLS is
@@ -8,9 +11,10 @@
 //! docs/web-ui-mutations.md.
 
 use oxidation_web::mutations::{parse_allowlist, unit_allowlistable};
-use oxidation_web::{auth, serve_with, ServeConfig};
+use oxidation_web::{auth, serve_with, serve_with_listener, ServeConfig};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 const USAGE: &str = "\
 oxidation-web: host dashboard (std-only, read-only by default)
@@ -18,7 +22,13 @@ oxidation-web: host dashboard (std-only, read-only by default)
 USAGE:
   oxidation-web [--bind ADDR] [--token-file PATH] [MUTATION OPTIONS]
                                 serve (default 127.0.0.1:9091,
-                                or $OXIDATION_WEB_ADDR)
+                                or $OXIDATION_WEB_ADDR; under systemd
+                                socket activation the fd-3 listener
+                                wins and --bind is ignored)
+  --idle-exit-secs N            exit after N idle seconds (socket
+                                activation default 600, direct bind
+                                default never; 0 = never;
+                                or $OXIDATION_WEB_IDLE_EXIT_SECS)
   oxidation-web --generate-token
                                 print a fresh random access token
   oxidation-web --help
@@ -104,6 +114,22 @@ fn main() -> ExitCode {
     let mut addr =
         std::env::var("OXIDATION_WEB_ADDR").unwrap_or_else(|_| "127.0.0.1:9091".to_string());
     let mut token_file: Option<PathBuf> = None;
+    let mut idle_exit_secs: Option<u64> = match std::env::var("OXIDATION_WEB_IDLE_EXIT_SECS") {
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!("oxidation-web: OXIDATION_WEB_IDLE_EXIT_SECS is not valid UTF-8");
+            return ExitCode::from(2);
+        }
+        Ok(value) => {
+            match value.trim().parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    eprintln!("oxidation-web: OXIDATION_WEB_IDLE_EXIT_SECS must be a non-negative integer");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    };
     let mut config = match env_flag("OXIDATION_WEB_COOKIE_SECURE") {
         Ok(cookie_secure) => ServeConfig {
             cookie_secure,
@@ -190,6 +216,16 @@ fn main() -> ExitCode {
                 Ok(v) => token_file = Some(PathBuf::from(v)),
                 Err(code) => return code,
             },
+            "--idle-exit-secs" => match value("--idle-exit-secs") {
+                Ok(v) => match v.trim().parse::<u64>() {
+                    Ok(n) => idle_exit_secs = Some(n),
+                    Err(_) => {
+                        eprintln!("oxidation-web: --idle-exit-secs must be a non-negative integer\n\n{USAGE}");
+                        return ExitCode::from(2);
+                    }
+                },
+                Err(code) => return code,
+            },
             "--cookie-secure" => config.cookie_secure = true,
             "--allow-unauthenticated-nonloopback" => {
                 config.allow_unauthenticated_nonloopback = true;
@@ -270,7 +306,32 @@ fn main() -> ExitCode {
         eprintln!("oxidation-web: {error}");
         return ExitCode::from(2);
     }
-    match serve_with(&addr, config) {
+    // systemd socket activation: LISTEN_FDS set means fd 3 is our
+    // listener. listenfd's safe API keeps this crate free of unsafe
+    // (workspace deny). A set-but-unusable activation env fails closed
+    // instead of silently binding a second socket.
+    let activated = std::env::var_os("LISTEN_FDS").is_some();
+    let result = if activated {
+        match listenfd::ListenFd::from_env().take_tcp_listener(0) {
+            Ok(Some(listener)) => {
+                let idle = match idle_exit_secs {
+                    Some(0) => None,
+                    Some(n) => Some(Duration::from_secs(n)),
+                    None => Some(Duration::from_secs(600)),
+                };
+                serve_with_listener(listener, config, idle)
+            }
+            Ok(None) => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "LISTEN_FDS set but no TCP listener on fd 3",
+            )),
+            Err(e) => Err(e),
+        }
+    } else {
+        let _ = idle_exit_secs; // direct bind serves until stopped
+        serve_with(&addr, config)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("oxidation-web: cannot serve on {addr}: {e}");
