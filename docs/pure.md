@@ -1,0 +1,224 @@
+# Oxidation Pure: 2.0 Bronze
+
+Decision (Chris, 2026-12-24): **Pure is Oxidation.** Version
+**2.0.0-beta, codename Bronze**, is a fully Rust userspace on a
+well-kept Linux kernel. It replaces the AlmaLinux/bootc/systemd
+appliance (1.x Azure), which is frozen: donor code and reference
+only, no new appliance release. Unstable is allowed in the beta;
+the kernel is not rewritten and no such claim is made.
+
+Work is trunk-based: Pure lands on `main` in small signed commits,
+short-lived local worktrees are staging only, branches are deleted
+after merge, `main` stays buildable, incomplete work is
+feature-flagged or clearly marked experimental, and a breaking
+change is reverted rather than left red. The tag `v2.0.0-beta`
+marks the milestone-1 VM boot proof. There is no public
+announcement and no published Pure release artifact yet.
+
+## Milestone 1: VM boot proof (2026-12-24)
+
+`scripts/pure-build-vm.sh` builds the bundle and
+`scripts/pure-boot-test.py` boots and proves it in QEMU (KVM,
+512 MiB, 2 vCPU, virtio-net, QEMU user networking):
+
+- EL10 kernel 6.12.0-264.28.1.el10_3 extracted from the donor
+  appliance image. Kernel donor only; no Alma userspace enters Pure.
+- Initramfs rootfs (11 MiB uncompressed, 4.4 MiB gzipped) whose
+  `/init` is `oxidation-init` running as host PID 1
+  (`crates/oxidation-init/src/pure.rs`): mounts proc/sys/devtmpfs/
+  devpts/tmpfs/cgroup2, sets hostname, loads the listed modules
+  with `finit_module` (failover, net_failover, virtio_net, e1000e),
+  brings up loopback and eth0 over RTNETLINK, takes a DHCP lease
+  (minimal one-shot client; static fallback documented below),
+  supervises the Rust services, respawns a console getty, reaps
+  orphans, and powers off/reboots through the reboot syscall after
+  stopping services.
+- Services: `oxidation-agent` (127.0.0.1:9109), `oxidation-web`
+  (0.0.0.0:9091, explicitly unauthenticated in the proof image:
+  a named gap, not a default to ship), `oxidation-ssh-beta`
+  (russh, 0.0.0.0:2222, key-only, runs as uid 1000 admin, refuses
+  root).
+- Console: passwordless root login on the local console only in
+  this milestone, into `oxsh`, the Rust shell built into
+  oxidation-init (help, ls, cat, ps, ip, free, uptime, services,
+  get, run, reboot, poweroff). Nushell is not packaged in the
+  image yet; `oxsh` is the interim shell and the gap is tracked
+  below. SSH exec/shell lands in the same `oxsh` as the admin user.
+
+Measured on the development laptop under swarm load (noisy, not
+marketing numbers; scope differs from the appliance, which boots a
+full systemd target with far more services):
+
+| | Pure milestone 1 | Appliance 1.1 (for scale) |
+| --- | --- | --- |
+| QEMU start to PID 1 ready | 1.08 s | boot-finished 14.9 s |
+| PID 1 start to services spawned | 66 ms | n/a |
+| Login prompt | 1.08 s | n/a |
+| Image | kernel 16 MiB + initramfs 4.4 MiB; ESP qcow2 34 MiB | container image ~1.98 GB |
+| Guest RAM | 512 MiB guest, ~408 MiB free after boot | idle 443 MiB used |
+
+The ESP qcow2 (GRUB EFI, interim C bootloader, see inventory) was
+also booted under OVMF to the login prompt with a DHCP lease.
+Static addressing (`ox.ip=static`, or
+`ox.ip=a.b.c.d/nn[,gateway[,dns]]` on the kernel command line) was
+boot-proven as the fallback when DHCP does not answer. The proof
+SSH key is ephemeral, generated under `output/pure/`, never
+committed; real images inject the operator key with
+`OX_PURE_AUTHORIZED_KEYS`. The image host key is generated at build
+time and must move to first-boot generation before any release.
+
+Honest limits of milestone 1: the root filesystem is the initramfs
+itself (nothing persists across reboot), there is no installer, no
+A/B update, no persistent user database, no SELinux policy load, no
+device manager beyond devtmpfs plus a static module list, no WiFi,
+no firewall rules loaded, no containers, and the web UI proof bind
+is unauthenticated. Pure is not installable on a machine you care
+about yet.
+
+## Architecture
+
+```
+UEFI/BIOS -> bootloader (GRUB interim; Rust/UKI decision pending)
+  -> Linux kernel (EL10 donor now; own kernel build/config track)
+  -> initramfs: /init = oxidation-init (host PID 1)
+       mounts, modules, hostname, RTNETLINK + DHCP/static, DNS file
+       supervisor: agent, web, ssh (restart/backoff, cgroups,
+                   notify, socket activation, orphan reaping)
+       console getty -> oxsh (nushell later)
+  -> persistent root (alpha: A/B slots + data partition; design open)
+```
+
+Configuration is `/etc/oxidation/pure.conf` (line-based
+`key=value`, unknown keys are an error) with kernel command-line
+overrides (`ox.hostname=`, `ox.ip=`, `ox.getty=`). Services are
+declared in the same file, optionally privilege-dropped as
+`service=name@uid:gid:argv...`.
+
+Zero `unsafe` in Oxidation code remains a hard rule (workspace lint
+`unsafe_code = "deny"`, no exceptions added for Pure). Syscalls go
+through rustix's safe API. Dependencies (rustix, tokio, russh,
+portable-pty, ring) contain their own unsafe internally; that is
+not counted as Oxidation code and is not yet audited line by line.
+
+## Component inventory
+
+Status: **done** = working in the milestone-1 image or donor-proven
+and carried over; **in-progress** = code exists, not yet Pure-host
+proven; **gap** = missing or interim non-Rust. Unsafe counts are
+Oxidation-code counts (all zero by lint); dependency unsafe is
+unaudited everywhere.
+
+| Component | Pure implementation | Language | Unsafe (ours) | Status | Owner |
+| --- | --- | --- | --- | --- | --- |
+| Kernel | EL10 6.12 donor kernel + modules | C (+ upstream Rust) | n/a | in-progress: own config/build, update cadence | kernel track |
+| PID 1 / service manager | oxidation-init `--pure` host mode + supervisor | Rust | 0 | done (milestone 1); parity gaps in docs/init-parity.md | track A |
+| libc | glibc dynamic + copied loader/libs | C | n/a | gap: static musl or relibc decision | track A |
+| Coreutils | oxsh builtins only in image; uutils in donor | Rust | 0 | gap: package uutils into Pure rootfs | unassigned |
+| Shell | oxsh built-in; nushell target | Rust | 0 | in-progress | track A |
+| sudo / privilege escalation | none in image; sudo-rs in donor | Rust (donor) | 0 | gap: sudo-rs + policy in Pure | unassigned |
+| NTP / time sync | none in image; ntpd-rs in donor | Rust (donor) | 0 | gap | unassigned |
+| SSH | oxidation-ssh-beta (russh), key-only, non-root | Rust | 0 | done (milestone 1); PAM/audit/privsep gaps | track B |
+| Network config | RTNETLINK link/addr/route in PID 1 | Rust | 0 | done (basic); no bonding/VLAN/IPv6 SLAAC | track B |
+| DHCP client | one-shot DISCOVER/REQUEST in PID 1, static fallback | Rust | 0 | in-progress: no renewal/NAK, raw-socket client needed | track B |
+| DNS | resolv.conf written by PID 1; glibc resolver | Rust + C | 0 | gap: Rust resolver/cache decision | track B |
+| WiFi | none (NetworkManager/wpa_supplicant in donor) | C (donor) | n/a | gap: wpa control in Rust is a research item | unassigned |
+| Firewall | oxidation-fw CLI (firewalld-shaped, donor); no rules loaded in Pure | Rust | 0 | gap: nftables netlink loader in PID 1/agent | unassigned |
+| Containers | none in Pure; podman in donor | Go (donor) | n/a | gap: Rust OCI runtime decision (youki evaluation) | unassigned |
+| Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
+| OS update / rollback | oxidation-update policy + oxpkg staging (donor) | Rust | 0 | gap: A/B slots, signed images, health-gated rollback on Pure | unassigned |
+| Installer | oxidation-installer (answer-file, donor-shaped) | Rust | 0 | in-progress: retarget to Pure disk layout | unassigned |
+| Bootloader | GRUB EFI interim in qcow2 | C | n/a | gap: systemd-boot vs UKI vs Rust bootloader; Secure Boot chain | unassigned |
+| Web UI | oxidation-web | Rust | 0 | done; auth/TLS defaults must harden before release | web track |
+| Agent / metrics | oxidation-agent | Rust | 0 | done (health/metrics); bootc probes to remove | agent track |
+| Telemetry | oxidation-telemetry, opt-in, off by default | Rust | 0 | in-progress: not in milestone-1 image | telemetry track |
+| Cloud-init / first boot | oxidation-firstboot (donor); NoCloud seed proof on appliance | Rust | 0 | gap: Pure first-boot (host key, admin key, hostname) | unassigned |
+| Logging | PID 1 console + /var/log file; oxidation-log viewer (donor) | Rust | 0 | in-progress: structured journal, rotation, persistence | track A |
+| Timers / cron | oxidation-init timer units (parser + supervisor) | Rust | 0 | in-progress: not exercised on Pure host yet | track A |
+| User management | static /etc/passwd in image | n/a | 0 | gap: useradd/passwd, password hashing (argon2), PAM replacement | unassigned |
+| Auth / PAM | key-only SSH, passwordless console (milestone only) | Rust | 0 | gap: console password, sudo auth, lockout policy | unassigned |
+| TLS / crypto | russh/ring for SSH; web is plain HTTP in proof | Rust | 0 | gap: rustls for web/agent, CA bundle management | web track |
+| Device manager | devtmpfs + static module list in PID 1 | Rust | 0 | gap: modalias coldplug, firmware loading, hotplug events | track A |
+| SELinux | policy exists for appliance; not loaded in Pure | policy | n/a | gap: policy load in PID 1, relabel, enforcing soak | unassigned |
+| Firmware | kernel firmware blobs not in image | binary | n/a | gap: linux-firmware subset + licensing inventory | kernel track |
+| Persistent rootfs | initramfs only | n/a | 0 | gap: disk layout, fs choice (ext4/xfs/btrfs), encryption | alpha blocker |
+| Backup / restore | oxidation-backup prototype (donor) | Rust | 0 | in-progress | unassigned |
+| Crash handling | kernel panic reboot only | n/a | n/a | gap: kdump equivalent, watchdog | unassigned |
+| Entropy / RNG | kernel CRNG | C | n/a | done via kernel; seed persistence gap | track A |
+
+## Transition plan
+
+1. **Now (2.0.0-beta, milestone 1):** Pure lands on `main` trunk-
+   based. Appliance code (Containerfile, bootc scripts, systemd
+   units) stays in tree as donor/reference, frozen: bugfixes only
+   if they unblock Pure, no appliance release prep.
+2. **Archive point:** when the alpha boots from disk, tag the last
+   appliance state (`appliance-final-1.1` or similar) and move
+   appliance-only paths under `archive/appliance/` or a long-lived
+   `appliance-1.x` branch, whichever keeps history readable.
+   Containerfile/bootc removal from the build path happens then,
+   not before, so donor extraction (kernel, modules) keeps working.
+3. **README/website:** README carries the Pure direction from
+   2.0.0-beta; full rewrite (download = Pure ISO/qcow2, appliance
+   marked legacy) at alpha, when there is an artifact a stranger
+   can boot from disk. oxidation.me follows the same gate. No
+   public announcement before alpha evidence.
+4. **Release artifacts:** alpha = ISO + qcow2 (UEFI first, BIOS if
+   cheap), sha256 sidecars, keyless signing/SBOM/provenance carried
+   over from the appliance pipeline. Beta adds signed update images
+   and a rollback proof. Nothing is published from a dirty tree.
+5. **Migration for 1.1 users:** there is no in-place upgrade from
+   the appliance to Pure and none is promised. Path is: back up
+   data and SSH host keys, install Pure fresh, restore. The 1.1
+   qcow2/ISO stay downloadable; security fixes for 1.1 are
+   best-effort only and stop at Pure beta. Anyone running 1.1 in
+   anger should treat it as a beta that will be replaced, which is
+   what its release notes already say.
+6. **Integration queue:** track A owns main landing order during
+   the transition. Tracks stage in short-lived worktrees, land
+   small signed commits on `main` in the same pass, delete staging
+   branches after merge, and keep CI fast and green before push.
+
+## Risks
+
+- **Scope:** a userspace is dozens of subsystems (inventory above).
+  The beta will be missing things people expect; saying so plainly
+  is the mitigation, plus VM-first positioning.
+- **Hardware diversity:** virtio and e1000e are proven; real NICs,
+  WiFi, storage controllers, and firmware blobs are not. Bare-metal
+  mileage is the long pole for beta.
+- **Security posture:** passwordless console, unauthenticated web
+  proof bind, build-time host key, no SELinux, no firewall rules.
+  All are milestone-only and gated before alpha/beta, but a leaked
+  proof image would be a bad look; proof keys are ephemeral and
+  images are not published.
+- **Kernel supply:** donor EL10 kernel extraction is a bridge, not
+  a supply chain. Own kernel build/config/CVE cadence is required
+  before beta, with module signing and Secure Boot.
+- **Dependency unsafe and advisories:** russh had a heavy advisory
+  cadence in 2026; pins are exact and bumps are deliberate.
+  Dependency unsafe is unaudited.
+- **Capacity:** one maintainer, graduation May 2027, NYC move June
+  2027. Dates below assume swarm-assisted parallel tracks and slip
+  if Chris's time does.
+- **Data loss:** no persistent root yet means no upgrade story;
+  alpha disk layout decisions (A/B, encryption) are hard to reverse
+  and need care before anyone installs.
+
+## Timeline (realistic, not fantasy)
+
+Assumptions: parallel swarm tracks land on `main` daily, Chris
+reviews and decides quickly, free/subscription compute only, VM
+first, x86_64 UEFI first, no WiFi in alpha.
+
+| Milestone | Target | What moves it |
+| --- | --- | --- |
+| M1 VM boot proof, 2.0.0-beta tag | done 2026-12-24 | - |
+| Alpha ISO/qcow2: persistent root, installer, first-boot keys, console password, firewall default-deny, signed artifacts | 2-4 weeks: mid to late Jan 2027 | disk layout/A-B design, bootloader + Secure Boot, user/auth model |
+| Beta for ~10 diverse users: bare-metal + cloud boots, WiFi or documented wired-only, containers or documented none, SELinux enforcing, backup/restore, update + rollback proof, docs | 6-10 weeks after alpha: Mar-Apr 2027 | hardware diversity, WiFi, container runtime choice, support load from first users |
+| Pure fully replaces appliance (archive complete, README/site Pure-only, 1.1 EOL notice) | at beta, Apr 2027 | alpha evidence quality |
+| Stable 2.0 (not beta) | 4-7 months from now: Apr-Jul 2027 | beta bug rate, kernel supply chain, Chris's May/Jun 2027 capacity |
+
+Anything faster than this is a demo, not a beta. The dates move
+right if a track stalls on auth, storage, or bootloader work, and
+left only if alpha scope is cut (for example wired-only, no
+containers in beta).

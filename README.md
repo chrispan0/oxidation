@@ -17,8 +17,14 @@ Debian is smaller and finishes booting faster; that is measured,
 not hidden. Why use Oxidation anyway:
 [docs/why-oxidation.md](docs/why-oxidation.md).
 
-**Status: beta (1.1 Azure). Not for production.** Try it in a VM or on a
-machine you can reinstall.
+**Status: 2.0 Bronze beta. Not for production.** Oxidation Pure, a
+fully Rust userspace on a Linux kernel, replaces the 1.x
+AlmaLinux/bootc/systemd appliance, which is frozen donor code.
+Milestone 1 (VM boot: kernel, Rust PID 1, services, console shell,
+key-only SSH) is proven; there is no Pure download yet and the root
+filesystem does not persist across reboot. Plan, inventory, honest
+gaps, and timeline: [docs/pure.md](docs/pure.md). The 1.1 Azure
+appliance below remains downloadable as the legacy beta.
 
 | Try it | |
 |---|---|
