@@ -8,7 +8,9 @@
 //! filesystems, load the listed kernel modules, configure networking
 //! (DHCP attempt, documented static fallback), supervise the Rust
 //! services with the existing [`Supervisor`], offer a console getty
-//! running the built-in Rust shell (`oxsh`), reap orphans, and shut
+//! (the built-in `oxsh` authenticates, then execs the configured
+//! login shell -- brush as `/bin/sh` by default, `oxsh` itself the
+//! documented fallback), reap orphans, and shut
 //! down or reboot cleanly. No `unsafe` anywhere: mounts, module
 //! loading, hostname, reboot, and netlink all go through rustix's
 //! safe API (workspace `unsafe_code = "deny"`, no exceptions).
@@ -165,7 +167,7 @@ impl Default for PureConfig {
             gateway: Some(Ipv4Addr::new(10, 0, 2, 2)),
             dns: vec![Ipv4Addr::new(10, 0, 2, 3)],
             dhcp_timeout: Duration::from_millis(2500),
-            shell: PathBuf::from("/bin/oxsh"),
+            shell: PathBuf::from("/bin/sh"),
             console: PathBuf::from("/dev/console"),
             getty: true,
             modules: Vec::new(),
@@ -1434,11 +1436,20 @@ fn spawn_getty(config: &PureConfig) -> io::Result<Child> {
     // use here), so job control is a documented gap; console I/O
     // works through the inherited descriptors.
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("/init"));
+    // The getty program is always oxsh: it is the only component
+    // that understands OX_GETTY console authentication. The
+    // configured login shell (brush as /bin/sh by default) is
+    // exec'd by oxsh only after authentication succeeds and the
+    // process has dropped to the admin uid; exec'ing the login
+    // shell directly here would hand an unauthenticated root
+    // shell to anyone at the console.
     Command::new(exe)
         .arg("--session-launch")
         .arg("--")
-        .arg(&config.shell)
+        .arg("/bin/oxsh")
         .env("OX_GETTY", "1")
+        .env("OX_LOGIN_SHELL", &config.shell)
+        .env("SHELL", &config.shell)
         .env("OX_ADMIN_USER", &config.admin_user)
         .env("OX_ADMIN_UID", config.admin_uid.to_string())
         .env("OX_ADMIN_GID", config.admin_gid.to_string())
@@ -2025,6 +2036,14 @@ fn shell_http_get(target: &str) {
     }
 }
 
+/// `poweroff` / `reboot` argv0 entry point (symlinks to this
+/// binary in the Pure rootfs), so a brush login shell -- which has
+/// no shutdown builtin, unlike oxsh -- can still ask PID 1 to stop
+/// through the same authenticated-console channel.
+pub fn request_shutdown_command(action: &str) {
+    request_shutdown(action);
+}
+
 fn request_shutdown(action: &str) {
     let uid = rustix::process::getuid().as_raw();
     // Root, or the authenticated console admin (physical presence
@@ -2101,12 +2120,119 @@ fn shell_repl() -> io::Result<()> {
     }
 }
 
-/// Console getty: authenticate, then exec the shell dropped to the
-/// admin uid (std applies setgroups/setgid/setuid before exec; a
-/// failure to drop fails the spawn rather than running as root).
+/// The login shell the getty execs after authentication:
+/// `OX_LOGIN_SHELL` from pure.conf `shell=` (brush as `/bin/sh`
+/// in shipped images). Anything that is not an absolute path
+/// falls back to the built-in oxsh, which is also the fallback
+/// when the configured shell cannot be exec'd at all (missing or
+/// corrupt brush must not lock the operator out of the console).
+fn login_shell() -> PathBuf {
+    match env::var_os("OX_LOGIN_SHELL") {
+        Some(value) if Path::new(&value).is_absolute() => PathBuf::from(value),
+        _ => PathBuf::from("/bin/sh"),
+    }
+}
+
+/// Arguments for exec'ing the login shell. oxsh is this binary and
+/// needs its mode flag; a real shell (brush) is invoked as a login
+/// shell with `-l`, the same convention the SSH daemon uses.
+fn login_shell_args(shell: &Path) -> Vec<&'static str> {
+    if shell == Path::new("/bin/oxsh") {
+        vec!["--pure-shell"]
+    } else {
+        vec!["-l"]
+    }
+}
+
+/// Exec the configured login shell for an authenticated console
+/// user, dropped to `uid`/`gid` when given. On exec failure, fall
+/// back to a spawned oxsh (same uid drop) so a broken brush still
+/// leaves a rescue shell; the fallback is announced, never silent.
+fn exec_login_shell(
+    user: &str,
+    home: &str,
+    uid_gid: Option<(u32, u32)>,
+    admin_user: &str,
+    admin_uid: u32,
+    admin_gid: u32,
+) -> io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let shell = login_shell();
+    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("/bin/oxsh"));
+    let program = if shell == Path::new("/bin/oxsh") {
+        exe.clone()
+    } else {
+        shell.clone()
+    };
+    let mut command = Command::new(&program);
+    command
+        .args(login_shell_args(&shell))
+        .env_remove("OX_GETTY")
+        .env("OX_CONSOLE_USER", user)
+        .env("OX_ADMIN_USER", admin_user)
+        .env("OX_ADMIN_UID", admin_uid.to_string())
+        .env("OX_ADMIN_GID", admin_gid.to_string())
+        .env("HOME", home)
+        .env("USER", user)
+        .env("LOGNAME", user)
+        .env("SHELL", &shell)
+        .env("PATH", "/bin:/usr/bin")
+        .env("TERM", "linux")
+        .current_dir(home);
+    if let Some((uid, gid)) = uid_gid {
+        command.gid(gid).uid(uid);
+    }
+    // Exec, not spawn+wait: the root getty (and its Argon2 working
+    // memory) is replaced by the login shell, and PID 1 respawns a
+    // fresh getty when the shell exits. Exec only returns on
+    // failure, still as the root getty process.
+    let error = command.exec();
+    println!(
+        "console login shell {} failed to start: {error}; falling back to oxsh",
+        shell.display()
+    );
+    crate::console_auth::audit(user, "shell-fallback-oxsh");
+    if shell == Path::new("/bin/oxsh") {
+        // Even oxsh would not exec (broken rootfs); a REPL in this
+        // process would run as root, so refuse rather than widen
+        // privilege. PID 1 respawns the getty.
+        thread::sleep(Duration::from_secs(5));
+        return Ok(());
+    }
+    let mut fallback = Command::new(&exe);
+    fallback
+        .arg("--pure-shell")
+        .env_remove("OX_GETTY")
+        .env("OX_CONSOLE_USER", user)
+        .env("OX_ADMIN_USER", admin_user)
+        .env("OX_ADMIN_UID", admin_uid.to_string())
+        .env("OX_ADMIN_GID", admin_gid.to_string())
+        .env("HOME", home)
+        .env("USER", user)
+        .env("SHELL", "/bin/oxsh")
+        .env("PATH", "/bin:/usr/bin")
+        .env("TERM", "linux")
+        .current_dir(home);
+    if let Some((uid, gid)) = uid_gid {
+        fallback.gid(gid).uid(uid);
+    }
+    match fallback.status() {
+        Ok(_) => Ok(()),
+        Err(spawn_error) => {
+            println!("console fallback shell failed to start: {spawn_error}");
+            thread::sleep(Duration::from_secs(5));
+            Ok(())
+        }
+    }
+}
+
+/// Console getty: authenticate, then exec the configured login
+/// shell (brush as `/bin/sh` by default) dropped to the admin uid
+/// (std applies setgroups/setgid/setuid before exec; a failure to
+/// drop fails the spawn rather than running as root). oxsh is the
+/// authenticator and the documented fallback shell.
 fn run_console_login() -> io::Result<()> {
     use crate::console_auth::{audit, failure_delay, read_password, shadow_path, ConsoleShadow};
-    use std::os::unix::process::CommandExt as _;
 
     let admin_user = env::var("OX_ADMIN_USER").unwrap_or_else(|_| "oxidation".into());
     let admin_uid: u32 = env::var("OX_ADMIN_UID")
@@ -2155,36 +2281,24 @@ fn run_console_login() -> io::Result<()> {
             audit(&user, "success");
             println!("Welcome, {user}.");
             if user == "root" {
-                env::set_var("OX_CONSOLE_USER", "root");
-                env::set_var("HOME", "/root");
-                let _ = env::set_current_dir("/root");
-                return shell_repl();
+                return exec_login_shell(
+                    "root",
+                    "/root",
+                    None,
+                    &admin_user,
+                    admin_uid,
+                    admin_gid,
+                );
             }
             let home = format!("/var/home/{admin_user}");
-            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("/bin/oxsh"));
-            let mut command = Command::new(exe);
-            command
-                .arg("--pure-shell")
-                .env_remove("OX_GETTY")
-                .env("OX_CONSOLE_USER", &admin_user)
-                .env("OX_ADMIN_USER", &admin_user)
-                .env("OX_ADMIN_UID", admin_uid.to_string())
-                .env("OX_ADMIN_GID", admin_gid.to_string())
-                .env("HOME", &home)
-                .env("USER", &admin_user)
-                .env("PATH", "/bin:/usr/bin")
-                .env("TERM", "linux")
-                .current_dir(&home)
-                .gid(admin_gid)
-                .uid(admin_uid);
-            // Exec, not spawn+wait: the root getty (and its Argon2
-            // working memory) is replaced by the admin shell, and
-            // PID 1 respawns a fresh getty when the shell exits.
-            let error = command.exec();
-            println!("console shell failed to start as {admin_user}: {error}");
-            audit(&user, "shell-spawn-failed");
-            thread::sleep(Duration::from_secs(5));
-            return Ok(());
+            return exec_login_shell(
+                &admin_user,
+                &home,
+                Some((admin_uid, admin_gid)),
+                &admin_user,
+                admin_uid,
+                admin_gid,
+            );
         }
         failures += 1;
         audit(&user, "failure");
@@ -2375,6 +2489,22 @@ mod tests {
             "out-of-range cmdline timeout is ignored, not clamped silently"
         );
         assert!(PureConfig::parse("firstboot_wizard_timeout_secs=1\n").is_err());
+    }
+
+    #[test]
+    fn login_shell_defaults_to_brush_bin_sh_with_oxsh_fallback() {
+        // Shipped default: brush as /bin/sh is the login shell.
+        assert_eq!(PureConfig::default().shell, PathBuf::from("/bin/sh"));
+        assert_eq!(login_shell_args(Path::new("/bin/sh")), vec!["-l"]);
+        assert_eq!(login_shell_args(Path::new("/bin/brush")), vec!["-l"]);
+        // oxsh stays selectable (pure.conf shell=/bin/oxsh) and is
+        // the exec-failure fallback; it needs its mode flag.
+        assert_eq!(
+            login_shell_args(Path::new("/bin/oxsh")),
+            vec!["--pure-shell"]
+        );
+        let config = PureConfig::parse("shell=/bin/oxsh\n").unwrap();
+        assert_eq!(config.shell, PathBuf::from("/bin/oxsh"));
     }
 
     #[test]

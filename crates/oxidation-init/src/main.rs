@@ -46,6 +46,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // Pure rootfs symlinks: a brush login shell has no shutdown
+    // builtin, so poweroff/reboot are argv0 modes of this binary
+    // asking PID 1 through the authenticated-console channel.
+    if matches!(argv0_name.as_str(), "poweroff" | "halt" | "shutdown") {
+        oxidation_init::pure::request_shutdown_command("poweroff");
+        return Ok(());
+    }
+    if argv0_name == "reboot" {
+        oxidation_init::pure::request_shutdown_command("reboot");
+        return Ok(());
+    }
     if argv0_name == "oxsh" || args.first().map(String::as_str) == Some("--pure-shell") {
         let shell_args: Vec<String> = if argv0_name == "oxsh" {
             args.clone()
