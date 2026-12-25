@@ -45,6 +45,16 @@ file; it refuses non-regular-file targets (real block-device
 install needs the destructive-action/privilege story, still an
 alpha gate).
 
+**Live ISO gap (stated in the wizard itself):** booting the Pure
+ISO is live/trial only, there is no Anaconda-style install option
+yet. The first-boot wizard offers Live / trial vs Install to
+disk; choosing Install explains that real-disk install is not
+enabled in alpha, that disks are untouched, and offers to
+continue live. Identity set up live lives on ephemeral var and
+is gone on reboot. Shipping the installer in the live rootfs
+with a disk picker, erase warnings, and payload is the beta
+gate that closes this.
+
 Before touching the output image it validates the hostname and the
 admin public key (plain `ssh-ed25519` only; private key material is
 rejected), checks payloads exist, and refuses a rootfs containing

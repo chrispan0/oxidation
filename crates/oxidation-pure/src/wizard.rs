@@ -163,6 +163,46 @@ pub fn run_wizard(
          cidata seed volume and reboot. Doing nothing (timeout) or\n\
          aborting leaves the machine fail-closed: no network login.\n\n",
     );
+    // Live vs install, stated up front: this ISO is live media,
+    // there is no Anaconda-style install yet. Offering a fake
+    // install would be worse than saying so (E490, 2026-12-25).
+    for attempt in 0..MAX_ATTEMPTS {
+        io.say(
+            "How do you want to run Oxidation Pure?\n\
+             \x20 1) Live / trial: set up now, nothing is installed\n\
+             \x20    to disk; identity lives on ephemeral var and\n\
+             \x20    is gone on reboot\n\
+             \x20 2) Install to disk\n",
+        );
+        let choice = io.prompt("Choose 1 or 2 [1]: ")?;
+        match choice.trim() {
+            "" | "1" => break,
+            "2" => {
+                io.say(
+                    "\nInstall to a real disk is not enabled in this\n\
+                     alpha yet. The installer currently writes disk\n\
+                     images only; installing onto a physical disk\n\
+                     (disk picker, erase warnings, payload) is a\n\
+                     beta gate. Your disks have not been touched.\n\n",
+                );
+                let cont = io.prompt("Continue with live / trial setup? [Y/n]: ")?;
+                if matches!(cont.trim(), "" | "y" | "Y" | "yes" | "YES") {
+                    break;
+                }
+                return Err(WizardError::Aborted(
+                    "install to disk not available in alpha; live setup declined".to_string(),
+                ));
+            }
+            _ => {
+                io.say("  Enter 1 or 2.\n");
+                if attempt == MAX_ATTEMPTS - 1 {
+                    return Err(WizardError::Aborted(
+                        "no live/install choice was made".to_string(),
+                    ));
+                }
+            }
+        }
+    }
     let admin_user = prompt_validated(io, "Admin username", default_admin, |candidate| {
         if valid_admin_user(candidate) {
             Ok(candidate.to_string())
@@ -275,7 +315,7 @@ mod tests {
 
     #[test]
     fn ssh_key_path_with_defaults() {
-        let mut io = MockIo::new(&["", "", "", TEST_PUB, "", "YES"], &[]);
+        let mut io = MockIo::new(&["", "", "", "", TEST_PUB, "", "YES"], &[]);
         let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
         assert_eq!(seed.admin_user.as_deref(), Some("oxidation"));
         assert_eq!(seed.authorized_keys.len(), 1);
@@ -286,7 +326,7 @@ mod tests {
     #[test]
     fn set_password_path_hashes_and_never_echoes() {
         let mut io = MockIo::new(
-            &["chris", "pure-01", "2", "YES"],
+            &["1", "chris", "pure-01", "2", "YES"],
             &["correct horse battery", "correct horse battery"],
         );
         let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
@@ -294,6 +334,25 @@ mod tests {
         assert!(hash.starts_with("$argon2id$"));
         assert!(!io.said.contains("correct horse"));
         assert!(seed.authorized_keys.is_empty());
+    }
+
+    #[test]
+    fn install_choice_states_alpha_gap_then_live() {
+        let mut io = MockIo::new(
+            &["2", "", "", "", "2", "YES"],
+            &["correct horse battery", "correct horse battery"],
+        );
+        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
+        assert!(seed.console_password_hash.is_some());
+        assert!(io.said.contains("Live / trial"));
+        assert!(io.said.contains("not enabled in this"));
+        assert!(io.said.contains("disks have not been touched"));
+
+        let mut io = MockIo::new(&["2", "n"], &[]);
+        assert!(matches!(
+            run_wizard(&mut io, "oxidation", "oxidation"),
+            Err(WizardError::Aborted(_))
+        ));
     }
 
     #[test]
@@ -306,13 +365,13 @@ mod tests {
             Err(WizardError::Timeout)
         );
         // EOF mid-flow.
-        let mut io = MockIo::new(&["chris"], &[]);
+        let mut io = MockIo::new(&["1", "chris"], &[]);
         assert_eq!(
             run_wizard(&mut io, "oxidation", "oxidation"),
             Err(WizardError::Eof)
         );
         // Declined confirmation.
-        let mut io = MockIo::new(&["", "", "1", TEST_PUB, "", "no"], &[]);
+        let mut io = MockIo::new(&["", "", "", "1", TEST_PUB, "", "no"], &[]);
         assert!(matches!(
             run_wizard(&mut io, "oxidation", "oxidation"),
             Err(WizardError::Aborted(_))
@@ -324,6 +383,7 @@ mod tests {
         // Bad username twice, then good; bad key, then good.
         let mut io = MockIo::new(
             &[
+                "1",
                 "root",
                 "Bad Name",
                 "chris",
@@ -339,7 +399,7 @@ mod tests {
         let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
         assert_eq!(seed.admin_user.as_deref(), Some("chris"));
 
-        let mut io = MockIo::new(&["root", "root", "root"], &[]);
+        let mut io = MockIo::new(&["1", "root", "root", "root"], &[]);
         assert!(matches!(
             run_wizard(&mut io, "oxidation", "oxidation"),
             Err(WizardError::Aborted(_))
@@ -347,7 +407,7 @@ mod tests {
 
         // Short / mismatched passwords retry, then succeed.
         let mut io = MockIo::new(
-            &["", "", "2", "YES"],
+            &["", "", "", "2", "YES"],
             &[
                 "short",
                 "long enough password",
