@@ -500,7 +500,7 @@ dependencies = [
  "ed25519",
  "rand_core 0.10.1",
  "serde",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "subtle",
  "zeroize",
@@ -1054,7 +1054,7 @@ dependencies = [
  "ed25519-dalek",
  "fatfs",
  "rustix",
- "sha2 0.10.9",
+ "sha2",
  "ssh-key",
 ]
 
@@ -1074,7 +1074,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-native-certs",
- "sha2 0.10.9",
+ "sha2",
 ]
 
 [[package]]
@@ -1108,7 +1108,7 @@ dependencies = [
  "futures",
  "log",
  "rand",
- "sha2 0.11.3",
+ "sha2",
  "thiserror 2.0.21",
  "tokio",
  "windows",
@@ -1306,7 +1306,7 @@ dependencies = [
  "ring",
  "russh-cryptovec",
  "russh-util",
- "sha2 0.11.3",
+ "sha2",
  "sha3",
  "signature",
  "spki",
@@ -1514,17 +1514,6 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
@@ -1698,7 +1687,7 @@ dependencies = [
  "ml-dsa",
  "rand_core 0.10.1",
  "sec1",
- "sha2 0.11.3",
+ "sha2",
  "signature",
  "ssh-cipher",
  "ssh-encoding",
