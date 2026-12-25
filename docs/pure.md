@@ -127,10 +127,12 @@ commits; each item's gaps stay listed):
   AF_NETLINK transport (scan/connect, control-port EAPOL) and a
   scan/connect CLI (`crates/oxidation-wpa/src/transport.rs`,
   `nl80211.rs`; docs/pure-wifi-wpa2.md). Proof so far is
-  unit/mock plus family resolve only: `mac80211_hwsim` was not
-  present on the laptop or BITSoc kernels checked 2026-12-24, so
-  the hwsim association + 4-way + DHCP proof is still owed and
-  Pure remains wired-only in its claims. No WPA3-SAE, roaming,
+  unit/mock plus the hwsim run of 2026-12-24 (Debian 13 generic
+  VM on BITSoc: association + 4-way + DHCP + SSH over simulated
+  air, scripts/wpa-hwsim-proof.sh; `mac80211_hwsim` was not
+  present on the laptop or BITSoc kernels checked 2026-12-24).
+  Real AP + Intel card proof is still owed and Pure remains
+  wired-only in its claims. No WPA3-SAE, roaming,
   or EAP/802.1X.
 - **Containers (alpha scope):** `oxidation-contain` does OCI
   registry pull with cosign verify-before-unpack (zero-dependency
@@ -178,8 +180,8 @@ from the initramfs (ephemeral var, loudly logged); no SELinux
 policy load (permissive-alpha only); coldplug can only load
 modules actually shipped in the rootfs (the static list remains
 the storage floor, unshipped drivers are logged not loaded); no
-Wi-Fi association (transport landed, hwsim/live-AP proof owed;
-wired-only claim), containers not yet in the shipped rootfs
+Wi-Fi association on hardware (transport + hwsim proof landed,
+live-AP proof owed; wired-only claim), containers not yet in the shipped rootfs
 (pull/cosign core, seccomp proof, and compose subset landed;
 sigstore verifier and LSM profile are gaps), A/B update + rollback
 not yet proven end to end on Pure (design and staged proof in
@@ -238,7 +240,7 @@ unaudited everywhere.
 | Network config | RTNETLINK link/addr/route in PID 1 | Rust | 0 | done (basic); no bonding/VLAN/IPv6 SLAAC | track B |
 | DHCP client | oxidation-net DORA + renewal supervisor (T1 renew/T2 rebind/NAK+expiry re-acquire), static fallback; PID 1 one-shot is the boot bridge | Rust | 0 | done (alpha): netns renewal proof; broadcast-from-unconfigured socket gate remains | track B |
 | DNS | resolv.conf written by PID 1; glibc resolver | Rust + C | 0 | gap: Rust resolver/cache decision | track B |
-| WiFi | oxidation-wpa nl80211 transport + scan/connect CLI, control-port EAPOL | Rust | 0 | in-progress: unit/mock proof only; hwsim association + live AP proof owed, wired-only claim | track F |
+| WiFi | oxidation-wpa nl80211 transport + scan/connect CLI, control-port EAPOL | Rust | 0 | in-progress: hwsim association + 4-way + DHCP + SSH proof done 2026-12-24; live AP proof owed, wired-only claim | track F |
 | Firewall | oxidation-guard default-deny, direct nfnetlink apply (no `nft` binary), applied by PID 1 before networking | Rust | 0 | done (alpha): netns proof vs rendered ruleset + packet tests | track B |
 | Containers | youki + oxidation-contain, alpha scope (Chris, 2026-12-24); OCI pull + cosign verify-before-unpack + rustls HTTPS landed, live busybox pull proven | Rust | 0 | in-progress: seccomp enforced in QEMU proof; compose subset, shipped sigstore verifier, LSM profile, rootfs shipping gaps | containers track |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
@@ -312,8 +314,8 @@ unaudited everywhere.
 - **Wi-Fi: Rust WPA2 supplicant.** No iwd/wpa_supplicant C
   exception. WPA2-PSK first (nl80211 + EAPOL 4-way handshake in
   oxidation-wpa; transport and CLI landed 2026-12-24),
-  WPA3-SAE later. Alpha claims wired-only until the hwsim and
-  live-AP proofs pass; see
+  WPA3-SAE later. Alpha claims wired-only until the live-AP
+  proof passes (hwsim proof done 2026-12-24); see
   [pure-wifi-wpa2.md](pure-wifi-wpa2.md).
 - **brush is `/bin/sh` and the login shell.** brush 0.5.0 is
   pinned, conformance-tested on the build host and in-VM, and

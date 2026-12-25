@@ -55,16 +55,18 @@ failure, replay regression and timeout.
 - Session driver (`transport.rs`, library, zero-dependency):
   family resolve (CTRL_CMD_GETFAMILY incl. multicast group ids),
   scan/mlme group join, TRIGGER_SCAN + GET_SCAN dump with BSS
-  parsing (BSSID/frequency/signal/SSID from IEs), CONNECT,
-  connect-result wait (status code on failure, BSSID on success),
-  then the 4-way handshake applying supplicant actions to
+  parsing (BSSID/frequency/signal/SSID from IEs), then userspace
+  SME -- AUTHENTICATE + ASSOCIATE, not CMD_CONNECT (kernel SME
+  timed out on mac80211_hwsim for every spelling tried, below)
+  -- then the 4-way handshake applying supplicant actions to
   nl80211 (NEW_KEY pairwise+group, SET_KEY default, SET_STATION
   port-authorized) and EAPOL out the control port. Events racing
   ACKs queue instead of dropping; kernel rejections report their
   errno; every failure path disconnects. Mock kernel +
   authenticator tests assert the exact command sequence
-  (resolve, connect, M2, NEW_KEY, SET_KEY, NEW_KEY, M4,
-  SET_STATION) and the EOPNOTSUPP / association-status failures.
+  (resolve, scan, dump, authenticate, associate, M2, NEW_KEY,
+  SET_KEY, NEW_KEY, M4, SET_STATION), M1 racing the associate
+  result, and the EOPNOTSUPP / association-status failures.
 - EAPOL rides **nl80211 control-port frames**
   (`ATTR_CONTROL_PORT_OVER_NL80211` + `CMD_CONTROL_PORT_FRAME`),
   not AF_PACKET. Measured reason: `nix` 0.31.4 has no public
@@ -72,7 +74,7 @@ failure, replay regression and timeout.
   type, so AF_PACKET bind/sendto is not reachable from safe Rust
   and Oxidation code is zero-unsafe. Consequence, stated plainly:
   drivers without control-port-over-nl80211 support reject the
-  CONNECT (loud errno, no silent fallback). mac80211 (hwsim,
+  ASSOCIATE (loud errno, no silent fallback). mac80211 (hwsim,
   Intel iwlwifi) supports it; the AF_PACKET fallback remains a
   gap until a safe sockaddr_ll route exists upstream or a
   reviewed exception is recorded.
@@ -85,54 +87,57 @@ failure, replay regression and timeout.
   [ssid]`, `connect <iface> <ssid> --passphrase-file PATH
   [--bssid MAC]`. Passphrase file must be 0600, never argv.
   Non-wireless interfaces are refused.
-- Proof so far: unit/mock only, plus family resolve against a
-  real kernel via `probe`. **No association, key-install or
-  DHCP-over-Wi-Fi proof yet, and no hardware claim.**
-  `mac80211_hwsim` is not present on the laptop or BITSoc
-  kernels checked 2026-12-24 (`modinfo mac80211_hwsim`:
-  not found on both), so the hwsim run below is still owed.
+- Proof: unit/mock, family resolve via `probe`, and the hwsim
+  run below (2026-12-24). **Still no hardware claim**: one real
+  AP + one Intel card interop run is owed before beta.
 
-### hwsim proof steps (owed, exact)
+### hwsim proof (done 2026-12-24, scripted)
 
-In a VM (or a host whose kernel ships the module; needs root):
+`mac80211_hwsim` is not present on the laptop or BITSoc kernels
+(`modinfo mac80211_hwsim`: not found on both, Fedora ships it in
+kernel-modules-extra, not installed; root disk there is also
+95% full), nor in Debian's genericcloud image (cloud kernel).
+Route that worked: Debian 13 **generic** cloud image
+(`debian-13-generic-amd64.qcow2`, full kernel) in QEMU/KVM on
+BITSoc, cloud-init seed, `apt install hostapd iw dnsmasq
+dhcpcd-base`, oxidation-wpa built in a rust:slim-bookworm
+container. Reproduce with `scripts/wpa-hwsim-proof.sh` inside
+such a VM (station phy in a network namespace, so DHCP/ping/SSH
+must cross the simulated air -- in one namespace the kernel
+local-routes and the station TX counters do not move).
 
-```sh
-modprobe mac80211_hwsim radios=2
-iw dev            # wlan0 (AP) + wlan1 (station), or similar
-# AP side: hostapd with a WPA2-PSK/CCMP config on wlan0
-cat > /tmp/hostapd.conf <<'EOF'
-interface=wlan0
-driver=nl80211
-ssid=OxidationPure
-hw_mode=g
-channel=6
-wpa=2
-wpa_passphrase=correct horse battery staple
-wpa_key_mgmt=WPA-PSK
-rsn_pairwise=CCMP
-EOF
-hostapd /tmp/hostapd.conf &
-ip link set wlan1 up
-printf 'correct horse battery staple\n' > /tmp/psk && chmod 600 /tmp/psk
-cargo build -p oxidation-wpa --features transport
-sudo ./target/debug/oxidation-wpa scan wlan1
-sudo ./target/debug/oxidation-wpa connect wlan1 OxidationPure \
-  --passphrase-file /tmp/psk
-# Expect: scan lists OxidationPure; connect prints
-# "connected: OxidationPure via <bssid> (4-way complete, port
-# authorized)". Then, with the AP side bridged or running a DHCP
-# server, prove DHCP + SSH over wlan1 before claiming beta.
-```
+Recorded run: kernel 6.12.122+deb13-amd64, hostapd v2.10,
+WPA2-PSK/CCMP channel 6, AP wlan1 02:00:00:00:01:00, station
+wlan0 in netns `sta`:
 
-Record: kernel version, hostapd version, scan output, connect
-output, DHCP lease, SSH session. A connect that fails with
-EOPNOTSUPP on hwsim means the control-port assumption is wrong
-for that kernel and AF_PACKET stops being deferrable.
+- scan: `02:00:00:00:01:00 2437 MHz -30.0 dBm OxidationPure`
+- connect: `connected: OxidationPure via 02:00:00:00:01:00
+  (4-way complete, port authorized)`; hostapd log
+  `authenticated`, `associated (aid 1)`, `AP-STA-CONNECTED`,
+  `WPA: pairwise key handshake completed (RSN)`,
+  `EAPOL-4WAY-HS-COMPLETED`
+- DHCP: lease 192.168.50.162/24 from dnsmasq on the AP side
+  (dhcpcd needs `-A` here: the AP host answers the ARP probe
+  for the offered address in this same-host setup)
+- ping AP 3/3 (~0.2 ms), SSH from the station netns to the AP
+  address OK, station counters TX packets 15 -> 43 across the
+  SSH session
+
+Three bugs the run found and fixed, each invisible to the mock:
+CMD_CONNECT kernel SME times out on mac80211 (status 1 +
+TIMED_OUT, no auth frame reaches the AP; `iw connect` and a
+raw-netlink replica fail identically) so the driver does
+userspace SME; NEW_KEY needs the 6-byte CCMP PN, not the
+8-byte EAPOL RSC field (EINVAL); message 4 must set
+CONTROL_PORT_NO_ENCRYPT or mac80211 encrypts it with the
+just-installed TK, hostapd drops it, and the AP deauthenticates
+reason 15 seconds after a locally-"connected" handshake.
 
 ## Not done yet (honest gaps)
 
-1. **Association proof.** hwsim run above, then one real AP +
-   one Intel card. Until then Pure is wired-only and says so.
+1. **Hardware association proof.** hwsim done (above); one real
+   AP + one Intel card still owed. Until then Pure is wired-only
+   in its claims and says so.
 2. **AF_PACKET fallback** for drivers without
    control-port-over-nl80211 (see above).
 3. **Roaming, PMK caching, FT (802.11r), MFP (802.11w),
@@ -154,9 +159,10 @@ for that kernel and AF_PACKET stops being deferrable.
 - **Alpha (this landing):** crate + vectors + codec + probe.
   Wired-only claim unchanged.
 - **Beta:** transport wired; hwsim association + 4-way + DHCP +
-  SSH over Wi-Fi in VM proof; one real AP + one Intel card
-  interop run recorded; passphrase config surface; fuzz targets
-  for EAPOL/nl80211 parsers; external review of the in-tree
+  SSH over Wi-Fi in VM proof (done 2026-12-24); one real AP +
+  one Intel card interop run recorded; passphrase config
+  surface; fuzz targets for EAPOL/nl80211 parsers; external
+  review of the in-tree
   crypto or a swap to an audited RustCrypto stack behind the
   same state machine (decision recorded either way).
 - **Final:** WPA3-SAE decision with evidence, roaming/MFP scope
