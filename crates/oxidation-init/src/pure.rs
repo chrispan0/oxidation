@@ -203,7 +203,7 @@ impl Default for PureConfig {
             guard: true,
             firstboot: true,
             firstboot_wizard: true,
-            firstboot_wizard_timeout_secs: 120,
+            firstboot_wizard_timeout_secs: 600,
             wifi: true,
             admin_user: "oxidation".into(),
             admin_uid: 1000,
@@ -2093,7 +2093,7 @@ pub fn run_pure() -> io::Result<()> {
     let pid = std::process::id();
     install_panic_hook();
     log(&format!(
-        "Oxidation Pure 2.2 Bronze (alpha) host PID 1 starting (pid {pid})"
+        "Oxidation Pure 2.3 Bronze (alpha) host PID 1 starting (pid {pid})"
     ));
 
     let mut config = match fs::read_to_string(PURE_CONFIG_PATH) {
@@ -3377,6 +3377,45 @@ fn exec_login_shell(
     }
 }
 
+/// Exec first-boot setup from the getty when no console identity
+/// exists yet (live ISO, wizard aborted/timed out). Physical
+/// console presence is the authorization, same as the wizard at
+/// boot. Transitions getty_t -> firstboot_t; PID 1 respawns the
+/// getty when setup exits, and the shadow then exists. Network
+/// services withheld by a failed first boot stay withheld until
+/// reboot; setup says so on completion via the normal report.
+fn exec_firstboot_setup(admin_user: &str, admin_uid: u32, admin_gid: u32) -> io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    if let Err(error) = crate::selinux::set_exec_context("system_u:system_r:firstboot_t") {
+        if crate::selinux::is_enforcing() {
+            println!("first-boot setup refused: SELinux transition failed: {error}");
+            thread::sleep(Duration::from_secs(5));
+            return Ok(());
+        }
+        println!("first-boot setup: SELinux transition unavailable ({error}); permissive fallback");
+    }
+    let error = Command::new("/bin/oxidation-pure-firstboot")
+        .args([
+            "--var",
+            "/var",
+            "--admin-user",
+            admin_user,
+            "--admin-uid",
+            &admin_uid.to_string(),
+            "--admin-gid",
+            &admin_gid.to_string(),
+            "--wizard",
+            "--wizard-timeout-secs",
+            "600",
+            "--seed-wait-secs",
+            "0",
+        ])
+        .exec();
+    println!("first-boot setup failed to start: {error}");
+    thread::sleep(Duration::from_secs(5));
+    Ok(())
+}
+
 /// Console getty: authenticate, then exec the configured login
 /// shell (brush as `/bin/sh` by default) dropped to the admin uid
 /// (std applies setgroups/setgid/setuid before exec; a failure to
@@ -3396,11 +3435,33 @@ fn run_console_login() -> io::Result<()> {
         .unwrap_or(1000);
 
     println!();
-    println!("Oxidation Pure 2.2 Bronze (alpha)");
+    println!("Oxidation Pure 2.3 Bronze (alpha)");
     println!("Console login requires the {admin_user} password; root is locked.");
     let stdin = io::stdin();
     let mut failures: u32 = 0;
     loop {
+        // Load the shadow before prompting: with no identity yet
+        // (wizard timed out or was aborted on live media) a
+        // password prompt is a dead end and, if echo suppression
+        // is denied, leaks the typed password on screen. Offer
+        // the physical-console recovery instead: rerun first-boot
+        // setup right here. No shell is offered either way.
+        let shadow = match ConsoleShadow::load(&shadow_path()) {
+            Ok(shadow) => shadow,
+            Err(error) => {
+                println!("Console login unavailable: {error}");
+                println!("First-boot setup did not finish, so no console password exists yet.");
+                print!("Press Enter to run first-boot setup now: ");
+                io::stdout().flush()?;
+                let mut line = String::new();
+                match stdin.lock().read_line(&mut line) {
+                    Ok(0) | Err(_) => return Ok(()),
+                    Ok(_) => {}
+                }
+                audit(&admin_user, "setup-rerun");
+                return exec_firstboot_setup(&admin_user, admin_uid, admin_gid);
+            }
+        };
         print!("oxidation login: ");
         io::stdout().flush()?;
         let mut user_line = String::new();
@@ -3413,18 +3474,6 @@ fn run_console_login() -> io::Result<()> {
             continue;
         }
         let password = read_password("Password: ")?;
-        let shadow = match ConsoleShadow::load(&shadow_path()) {
-            Ok(shadow) => shadow,
-            Err(error) => {
-                // Fail closed: no shadow, no shell. SSH key login
-                // is the recovery path.
-                println!("Console login unavailable: {error}");
-                println!("Set a console password at install time; SSH key login still works.");
-                audit(&user, "unavailable");
-                thread::sleep(Duration::from_secs(5));
-                continue;
-            }
-        };
         // Only the admin account (or root with an explicit hash)
         // may use the console; other names fail like a bad password.
         let allowed = user == admin_user || (user == "root" && shadow.has_password("root"));
@@ -3713,7 +3762,7 @@ mod tests {
     fn wizard_defaults_on_and_cmdline_can_disable() {
         let config = PureConfig::default();
         assert!(config.firstboot_wizard);
-        assert_eq!(config.firstboot_wizard_timeout_secs, 120);
+        assert_eq!(config.firstboot_wizard_timeout_secs, 600);
         assert!(!config.ip_from_cmdline);
 
         let mut config =

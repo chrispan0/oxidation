@@ -203,15 +203,16 @@ credential yet:
 4. **Console wizard.** With no seed, firstboot prompts on the
    local console TTY (`/dev/console` only, never the network;
    networking is still withheld): admin username, hostname, then
-   paste an SSH public key, set a console password (echo off,
-   at least 12 characters, typed twice), or generate one (shown
-   once, retyped to confirm). Nothing is written until the
-   operator confirms the summary with `YES`. The overall
-   deadline is 120 s (`firstboot_wizard_timeout_secs` in
-   pure.conf, `ox.wizard_timeout=` on the cmdline,
-   `ox.wizard=off` disables); timeout, EOF or abort writes
-   nothing and the machine stays fail-closed with the console
-   rescue login offered. A present-but-invalid seed volume is a
+   paste an SSH public key, or set your own console password
+   (echo off, at least 12 characters, typed twice). Nothing is
+   written until the operator confirms the summary with `YES`.
+   The idle deadline is 600 s per answer
+   (`firstboot_wizard_timeout_secs` in pure.conf,
+   `ox.wizard_timeout=` on the cmdline, `ox.wizard=off`
+   disables); timeout, EOF or abort writes nothing and the
+   machine stays fail-closed. The console getty then offers to
+   rerun first-boot setup on Enter instead of a dead login
+   prompt, so live media is recoverable without a reboot. A present-but-invalid seed volume is a
    hard error, not a silent fall-through to the wizard: fix or
    remove it and reboot, the boot log says why.
 

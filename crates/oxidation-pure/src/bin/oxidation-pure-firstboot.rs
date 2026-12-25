@@ -64,7 +64,7 @@ impl Default for Args {
             seed_wipe: true,
             wizard: true,
             wizard_console: PathBuf::from("/dev/console"),
-            wizard_timeout_secs: 120,
+            wizard_timeout_secs: 600,
         }
     }
 }
@@ -264,12 +264,18 @@ fn wipe_seed_file(mounted: &MountedSeed) {
 // ---- Console wizard IO --------------------------------------------
 
 /// Real console IO: prompts on `/dev/console`, answers read by a
-/// thread so the overall deadline can fire while a read blocks.
-/// On timeout this process exits (fail closed), which also ends
-/// the blocked reader thread; nothing was written.
+/// thread so the idle deadline can fire while a read blocks.
+/// The deadline is per-answer idle time, reset after every
+/// answer: a human reading, photographing, or thinking between
+/// prompts must not lose the whole setup (E490, 2026-12-25, the
+/// old overall 120 s deadline aborted mid-password and left a
+/// getty with no shadow to log in against). On timeout this
+/// process exits (fail closed), which also ends the blocked
+/// reader thread; nothing was written.
 struct ConsoleIo {
     writer: File,
     answers: mpsc::Receiver<Option<String>>,
+    timeout: Duration,
     deadline: Instant,
     console: File,
 }
@@ -317,6 +323,7 @@ impl ConsoleIo {
         Some(Self {
             writer,
             answers,
+            timeout,
             deadline: Instant::now() + timeout,
             console,
         })
@@ -328,7 +335,10 @@ impl ConsoleIo {
             .checked_duration_since(Instant::now())
             .ok_or(WizardError::Timeout)?;
         match self.answers.recv_timeout(remaining) {
-            Ok(Some(line)) => Ok(line),
+            Ok(Some(line)) => {
+                self.deadline = Instant::now() + self.timeout;
+                Ok(line)
+            }
             Ok(None) => Err(WizardError::Eof),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(WizardError::Timeout),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(WizardError::Eof),
