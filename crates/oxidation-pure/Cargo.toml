@@ -7,7 +7,7 @@ description = "Oxidation Pure core path: TUI installer, A/B signed updates, clou
 
 [dependencies]
 ed25519-dalek = "3"
-sha2 = "0.10"
+sha2 = "0.11"
 # Pure-Rust FAT formatting/population for the ESP (replaces mkfs.vfat+mtools).
 fatfs = { version = "0.3", features = ["alloc"] }
 # Safe syscall wrappers for the initramfs init (mount/reboot), zero unsafe.
