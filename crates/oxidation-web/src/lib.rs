@@ -1,6 +1,8 @@
 //! Oxidation OS dashboard: read-only by default,
 //! with opt-in authenticated mutations (see `mutations`).
 
+#![forbid(unsafe_code)]
+
 pub mod auth;
 mod deployments;
 mod http;

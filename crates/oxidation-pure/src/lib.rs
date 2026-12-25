@@ -19,6 +19,8 @@
 //! and the Linux kernel itself. Everything else here is Rust with zero
 //! `unsafe` in Oxidation code (workspace lint denies it).
 
+#![forbid(unsafe_code)]
+
 pub mod cloudinit;
 pub mod cpio;
 pub mod esp;
