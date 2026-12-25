@@ -2,12 +2,12 @@
 //! the WPA2-PSK station flow. Constants verified against the
 //! kernel UAPI header `linux/nl80211.h` (2026-12-24).
 //!
-//! This module is bytes-only. Opening the AF_NETLINK socket needs
-//! a syscall layer (the workspace already pins `nix` for
-//! oxidation-net; reusing that pin is the integration step, see
-//! docs/pure-wifi-wpa2.md). Keeping the codec socket-free makes it
-//! unit-testable in a VM with no wireless device, which is exactly
-//! where this was written.
+//! This module is bytes-only. The session driver that speaks it
+//! over a transport lives in `crate::transport`; the real
+//! AF_NETLINK socket (workspace `nix` pin, binary only, behind the
+//! `transport` feature) lives in the binary. Keeping the codec
+//! socket-free makes it unit-testable in a VM with no wireless
+//! device.
 
 // Commands (enum nl80211_commands).
 pub const CMD_TRIGGER_SCAN: u8 = 33;
@@ -20,6 +20,12 @@ pub const CMD_NEW_KEY: u8 = 11;
 pub const CMD_SET_KEY: u8 = 10;
 pub const CMD_DEL_KEY: u8 = 12;
 pub const CMD_SET_STATION: u8 = 18;
+pub const CMD_GET_SCAN: u8 = 32;
+pub const CMD_NEW_SCAN_RESULTS: u8 = 34;
+pub const CMD_SCAN_ABORTED: u8 = 35;
+/// Control-port (EAPOL) frame TX request / RX notification. The
+/// frame attr carries raw EAPOL, no Ethernet/802.11 headers.
+pub const CMD_CONTROL_PORT_FRAME: u8 = 129;
 
 // Attributes (enum nl80211_attrs).
 pub const ATTR_IFINDEX: u16 = 3;
@@ -42,6 +48,27 @@ pub const ATTR_WPA_VERSIONS: u16 = 75;
 pub const ATTR_AKM_SUITES: u16 = 76;
 pub const ATTR_SOCKET_OWNER: u16 = 204;
 pub const ATTR_BSSID: u16 = 245;
+pub const ATTR_BSS: u16 = 47;
+pub const ATTR_FRAME: u16 = 51;
+/// Flag: userspace controls the 802.1X port (STA_FLAG_AUTHORIZED).
+pub const ATTR_CONTROL_PORT: u16 = 68;
+pub const ATTR_STATUS_CODE: u16 = 72;
+pub const ATTR_CONTROL_PORT_ETHERTYPE: u16 = 102;
+pub const ATTR_CONTROL_PORT_NO_ENCRYPT: u16 = 103;
+/// Flag: control-port frames travel over the nl80211 socket
+/// (CMD_CONTROL_PORT_FRAME) instead of the netdev / AF_PACKET.
+pub const ATTR_CONTROL_PORT_OVER_NL80211: u16 = 264;
+/// ETH_P_PAE.
+pub const ETHERTYPE_PAE: u16 = 0x888e;
+
+// Nested BSS attributes (enum nl80211_bss), inside ATTR_BSS.
+pub const BSS_BSSID: u16 = 1;
+pub const BSS_FREQUENCY: u16 = 2;
+pub const BSS_CAPABILITY: u16 = 5;
+pub const BSS_INFORMATION_ELEMENTS: u16 = 6;
+pub const BSS_SIGNAL_MBM: u16 = 7;
+pub const BSS_STATUS: u16 = 9;
+pub const BSS_SEEN_MS_AGO: u16 = 10;
 
 pub const AUTHTYPE_OPEN_SYSTEM: u32 = 0;
 pub const KEYTYPE_GROUP: u32 = 0;
@@ -58,12 +85,19 @@ pub const STA_FLAG_AUTHORIZED_BIT: u32 = 1 << 1;
 
 pub const NLM_F_REQUEST: u16 = 1;
 pub const NLM_F_ACK: u16 = 4;
+/// NLM_F_ROOT | NLM_F_MATCH: dump request (GET_SCAN).
+pub const NLM_F_DUMP: u16 = 0x300;
 pub const NLMSG_ERROR: u16 = 2;
+pub const NLMSG_DONE: u16 = 3;
 /// GENL_ID_CTRL.
 pub const GENL_ID_CTRL: u16 = 16;
 pub const CTRL_CMD_GETFAMILY: u8 = 3;
 pub const CTRL_ATTR_FAMILY_ID: u16 = 1;
 pub const CTRL_ATTR_FAMILY_NAME: u16 = 2;
+pub const CTRL_ATTR_MCAST_GROUPS: u16 = 7;
+// Nested inside CTRL_ATTR_MCAST_GROUPS entries.
+pub const CTRL_ATTR_MCAST_GRP_NAME: u16 = 1;
+pub const CTRL_ATTR_MCAST_GRP_ID: u16 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attr {
@@ -85,6 +119,16 @@ fn push_attr(out: &mut Vec<u8>, kind: u16, value: &[u8]) {
 /// `family_id` is resolved at runtime via CTRL_CMD_GETFAMILY
 /// ("nl80211"); it is not a compile-time constant.
 pub fn build_message(family_id: u16, cmd: u8, seq: u32, attrs: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    build_message_flags(family_id, cmd, seq, NLM_F_REQUEST | NLM_F_ACK, attrs)
+}
+
+pub fn build_message_flags(
+    family_id: u16,
+    cmd: u8,
+    seq: u32,
+    flags: u16,
+    attrs: &[(u16, Vec<u8>)],
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.push(cmd);
     body.push(1); // genl version
@@ -96,7 +140,7 @@ pub fn build_message(family_id: u16, cmd: u8, seq: u32, attrs: &[(u16, Vec<u8>)]
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&(total as u32).to_ne_bytes());
     out.extend_from_slice(&family_id.to_ne_bytes());
-    out.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
+    out.extend_from_slice(&flags.to_ne_bytes());
     out.extend_from_slice(&seq.to_ne_bytes());
     out.extend_from_slice(&0u32.to_ne_bytes()); // pid: kernel assigns
     out.extend_from_slice(&body);
@@ -126,6 +170,37 @@ pub fn build_connect(
     ssid: &[u8],
     bssid: Option<[u8; 6]>,
 ) -> Vec<u8> {
+    build_connect_mode(family_id, seq, ifindex, ssid, bssid, false)
+}
+
+/// CMD_CONNECT asking the driver to deliver EAPOL over the nl80211
+/// socket itself (ATTR_CONTROL_PORT_OVER_NL80211 +
+/// CMD_CONTROL_PORT_FRAME), so the supplicant needs no AF_PACKET
+/// socket. Why this route: neither `nix` 0.31.4 (no public
+/// `LinkAddr` constructor) nor `rustix` 1.1.6 (no sockaddr_ll type)
+/// can bind/sendto AF_PACKET from safe Rust, and Oxidation code is
+/// zero-unsafe. Drivers without control-port-over-nl80211 support
+/// reject this CONNECT; that failure is loud, never a silent
+/// fallback, and AF_PACKET remains the documented gap (see
+/// docs/pure-wifi-wpa2.md).
+pub fn build_connect_control_port(
+    family_id: u16,
+    seq: u32,
+    ifindex: u32,
+    ssid: &[u8],
+    bssid: Option<[u8; 6]>,
+) -> Vec<u8> {
+    build_connect_mode(family_id, seq, ifindex, ssid, bssid, true)
+}
+
+fn build_connect_mode(
+    family_id: u16,
+    seq: u32,
+    ifindex: u32,
+    ssid: &[u8],
+    bssid: Option<[u8; 6]>,
+    control_port_over_nl80211: bool,
+) -> Vec<u8> {
     let mut attrs: Vec<(u16, Vec<u8>)> = vec![
         (ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec()),
         (ATTR_SSID, ssid.to_vec()),
@@ -141,6 +216,14 @@ pub fn build_connect(
         (ATTR_IE, crate::eapol::rsn_ie()),
         (ATTR_SOCKET_OWNER, Vec::new()),
     ];
+    if control_port_over_nl80211 {
+        attrs.push((ATTR_CONTROL_PORT, Vec::new()));
+        attrs.push((
+            ATTR_CONTROL_PORT_ETHERTYPE,
+            ETHERTYPE_PAE.to_ne_bytes().to_vec(),
+        ));
+        attrs.push((ATTR_CONTROL_PORT_OVER_NL80211, Vec::new()));
+    }
     if let Some(mac) = bssid {
         attrs.push((ATTR_MAC, mac.to_vec()));
     }
@@ -153,6 +236,59 @@ pub fn build_disconnect(family_id: u16, seq: u32, ifindex: u32) -> Vec<u8> {
         CMD_DISCONNECT,
         seq,
         &[(ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec())],
+    )
+}
+
+/// CMD_TRIGGER_SCAN. `ssid: None` is a broadcast scan (one empty
+/// SSID entry, which is how nl80211 spells "any"); `Some` probes
+/// for one hidden SSID.
+pub fn build_trigger_scan(family_id: u16, seq: u32, ifindex: u32, ssid: Option<&[u8]>) -> Vec<u8> {
+    let mut nested = Vec::new();
+    push_attr(&mut nested, 0, ssid.unwrap_or(&[]));
+    build_message(
+        family_id,
+        CMD_TRIGGER_SCAN,
+        seq,
+        &[
+            (ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec()),
+            (ATTR_SCAN_SSIDS, nested),
+        ],
+    )
+}
+
+/// CMD_GET_SCAN dump request: one CMD_NEW_SCAN_RESULTS message per
+/// BSS, terminated by NLMSG_DONE. Dump requests carry no ACK flag.
+pub fn build_get_scan(family_id: u16, seq: u32, ifindex: u32) -> Vec<u8> {
+    build_message_flags(
+        family_id,
+        CMD_GET_SCAN,
+        seq,
+        NLM_F_REQUEST | NLM_F_DUMP,
+        &[(ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec())],
+    )
+}
+
+/// CMD_CONTROL_PORT_FRAME TX: raw EAPOL to the authenticator.
+pub fn build_control_port_frame(
+    family_id: u16,
+    seq: u32,
+    ifindex: u32,
+    authenticator: [u8; 6],
+    frame: &[u8],
+) -> Vec<u8> {
+    build_message(
+        family_id,
+        CMD_CONTROL_PORT_FRAME,
+        seq,
+        &[
+            (ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec()),
+            (ATTR_MAC, authenticator.to_vec()),
+            (
+                ATTR_CONTROL_PORT_ETHERTYPE,
+                ETHERTYPE_PAE.to_ne_bytes().to_vec(),
+            ),
+            (ATTR_FRAME, frame.to_vec()),
+        ],
     )
 }
 
@@ -324,6 +460,143 @@ impl ParsedMessage {
     }
 }
 
+impl ParsedMessage {
+    pub fn attr_bytes(&self, kind: u16) -> Option<&[u8]> {
+        self.attrs
+            .iter()
+            .find(|a| a.kind == kind)
+            .map(|a| a.value.as_slice())
+    }
+    pub fn attr_mac(&self, kind: u16) -> Option<[u8; 6]> {
+        let v = self.attr_bytes(kind)?;
+        v.get(..6)?.try_into().ok()
+    }
+}
+
+/// Parse a nested attribute list (the value of one outer attr).
+/// Returns None on any truncated/overrunning entry: kernel data is
+/// trusted more than wire data, but a bad length must never panic
+/// the supplicant.
+pub fn parse_attrs(bytes: &[u8]) -> Option<Vec<Attr>> {
+    let mut attrs = Vec::new();
+    let mut offset = 0;
+    while offset + 4 <= bytes.len() {
+        let attr_len = usize::from(u16::from_ne_bytes(
+            bytes[offset..offset + 2].try_into().expect("2"),
+        ));
+        let kind = u16::from_ne_bytes(bytes[offset + 2..offset + 4].try_into().expect("2"));
+        if attr_len < 4 || offset + attr_len > bytes.len() {
+            return None;
+        }
+        attrs.push(Attr {
+            kind,
+            value: bytes[offset + 4..offset + attr_len].to_vec(),
+        });
+        offset += (attr_len + 3) & !3;
+    }
+    Some(attrs)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilyInfo {
+    pub id: u16,
+    /// (name, group id) e.g. ("scan", 5), ("mlme", 6). The bind
+    /// mask bit for a group is `1 << (id - 1)`.
+    pub mcast_groups: Vec<(String, u32)>,
+}
+
+impl FamilyInfo {
+    pub fn group_mask(&self, names: &[&str]) -> u32 {
+        let mut mask = 0u32;
+        for (name, id) in &self.mcast_groups {
+            if names.contains(&name.as_str()) && *id >= 1 && *id <= 32 {
+                mask |= 1u32 << (id - 1);
+            }
+        }
+        mask
+    }
+}
+
+/// Parse a CTRL_CMD_GETFAMILY reply into family id + multicast
+/// groups. This is how the transport learns which groups to join
+/// for scan/mlme events; group ids are not constants.
+pub fn parse_family_info(msg: &ParsedMessage) -> Option<FamilyInfo> {
+    let id = msg.attr_u16(CTRL_ATTR_FAMILY_ID)?;
+    let mut mcast_groups = Vec::new();
+    if let Some(groups) = msg.attr_bytes(CTRL_ATTR_MCAST_GROUPS) {
+        for entry in parse_attrs(groups)? {
+            let inner = parse_attrs(&entry.value)?;
+            let name = inner
+                .iter()
+                .find(|a| a.kind == CTRL_ATTR_MCAST_GRP_NAME)
+                .map(|a| {
+                    String::from_utf8_lossy(a.value.split(|b| *b == 0).next().unwrap_or(&[]))
+                        .into_owned()
+                });
+            let gid = inner
+                .iter()
+                .find(|a| a.kind == CTRL_ATTR_MCAST_GRP_ID && a.value.len() >= 4)
+                .map(|a| u32::from_ne_bytes(a.value[..4].try_into().expect("4")));
+            if let (Some(name), Some(gid)) = (name, gid) {
+                mcast_groups.push((name, gid));
+            }
+        }
+    }
+    Some(FamilyInfo { id, mcast_groups })
+}
+
+/// One scan result (nested ATTR_BSS of a CMD_NEW_SCAN_RESULTS dump
+/// message). SSID comes from information element 0; a zero-length
+/// SSID element is a hidden network, reported as None.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bss {
+    pub bssid: [u8; 6],
+    pub frequency_mhz: u32,
+    /// Hundredths of a dBm (NL80211_BSS_SIGNAL_MBM), if present.
+    pub signal_mbm: Option<i32>,
+    pub ssid: Option<Vec<u8>>,
+    pub capability: u16,
+}
+
+pub fn parse_bss(msg: &ParsedMessage) -> Option<Bss> {
+    let nested = parse_attrs(msg.attr_bytes(ATTR_BSS)?)?;
+    let get = |kind: u16| nested.iter().find(|a| a.kind == kind).map(|a| &a.value);
+    let bssid: [u8; 6] = get(BSS_BSSID)?.get(..6)?.try_into().ok()?;
+    let frequency_mhz = get(BSS_FREQUENCY)
+        .filter(|v| v.len() >= 4)
+        .map(|v| u32::from_ne_bytes(v[..4].try_into().expect("4")))
+        .unwrap_or(0);
+    let signal_mbm = get(BSS_SIGNAL_MBM)
+        .filter(|v| v.len() >= 4)
+        .map(|v| i32::from_ne_bytes(v[..4].try_into().expect("4")));
+    let capability = get(BSS_CAPABILITY)
+        .filter(|v| v.len() >= 2)
+        .map(|v| u16::from_ne_bytes(v[..2].try_into().expect("2")))
+        .unwrap_or(0);
+    let mut ssid = None;
+    if let Some(ies) = get(BSS_INFORMATION_ELEMENTS) {
+        let mut offset = 0;
+        while offset + 2 <= ies.len() {
+            let (id, len) = (ies[offset], usize::from(ies[offset + 1]));
+            if offset + 2 + len > ies.len() {
+                break;
+            }
+            if id == 0 && len > 0 {
+                ssid = Some(ies[offset + 2..offset + 2 + len].to_vec());
+                break;
+            }
+            offset += 2 + len;
+        }
+    }
+    Some(Bss {
+        bssid,
+        frequency_mhz,
+        signal_mbm,
+        ssid,
+        capability,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +712,85 @@ mod tests {
             .find(|a| a.kind == CTRL_ATTR_FAMILY_NAME)
             .expect("name");
         assert_eq!(name.value, b"nl80211\0");
+    }
+
+    #[test]
+    fn control_port_connect_and_frame_layout() {
+        let aa = [0, 0x13, 0x18, 0x2a, 0x4b, 0x5c];
+        let msg = build_connect_control_port(42, 7, 3, b"OxidationPure", Some(aa));
+        let parsed = parse_message(&msg).expect("parse");
+        assert!(parsed.attr_bytes(ATTR_CONTROL_PORT).is_some());
+        assert!(parsed.attr_bytes(ATTR_CONTROL_PORT_OVER_NL80211).is_some());
+        assert_eq!(parsed.attr_u16(ATTR_CONTROL_PORT_ETHERTYPE), Some(0x888e));
+        // The plain variant must not claim the control port.
+        let plain = parse_message(&build_connect(42, 7, 3, b"x", None)).expect("plain");
+        assert!(plain.attr_bytes(ATTR_CONTROL_PORT_OVER_NL80211).is_none());
+
+        let frame = build_control_port_frame(42, 8, 3, aa, &[1, 3, 0, 95]);
+        let parsed = parse_message(&frame).expect("frame");
+        assert_eq!(parsed.cmd, Some(CMD_CONTROL_PORT_FRAME));
+        assert_eq!(parsed.attr_mac(ATTR_MAC), Some(aa));
+        assert_eq!(parsed.attr_bytes(ATTR_FRAME), Some(&[1, 3, 0, 95][..]));
+    }
+
+    #[test]
+    fn scan_builders_and_bss_parse() {
+        let trig = parse_message(&build_trigger_scan(42, 1, 3, None)).expect("trig");
+        assert_eq!(trig.cmd, Some(CMD_TRIGGER_SCAN));
+        let nested = parse_attrs(trig.attr_bytes(ATTR_SCAN_SSIDS).expect("ssids")).expect("nested");
+        assert_eq!(nested.len(), 1);
+        assert!(nested[0].value.is_empty(), "broadcast scan = empty SSID");
+        let dump = build_get_scan(42, 2, 3);
+        let flags = u16::from_ne_bytes(dump[6..8].try_into().expect("flags"));
+        assert_eq!(flags, NLM_F_REQUEST | NLM_F_DUMP);
+
+        // Synthetic NEW_SCAN_RESULTS with one BSS.
+        let mut bss = Vec::new();
+        push_attr(&mut bss, BSS_BSSID, &[0, 0x13, 0x18, 0x2a, 0x4b, 0x5c]);
+        push_attr(&mut bss, BSS_FREQUENCY, &5180u32.to_ne_bytes());
+        push_attr(&mut bss, BSS_SIGNAL_MBM, &(-4500i32).to_ne_bytes());
+        push_attr(&mut bss, BSS_CAPABILITY, &0x0431u16.to_ne_bytes());
+        let mut ies = vec![0u8, 13];
+        ies.extend_from_slice(b"OxidationPure");
+        ies.extend_from_slice(&[3, 1, 36]); // DS params, must be skipped
+        push_attr(&mut bss, BSS_INFORMATION_ELEMENTS, &ies);
+        let msg = build_message(42, CMD_NEW_SCAN_RESULTS, 2, &[(ATTR_BSS, bss)]);
+        let parsed = parse_message(&msg).expect("scan result");
+        let bss = parse_bss(&parsed).expect("bss");
+        assert_eq!(bss.bssid, [0, 0x13, 0x18, 0x2a, 0x4b, 0x5c]);
+        assert_eq!(bss.frequency_mhz, 5180);
+        assert_eq!(bss.signal_mbm, Some(-4500));
+        assert_eq!(bss.ssid.as_deref(), Some(&b"OxidationPure"[..]));
+        // Truncated nested attrs fail closed, never panic.
+        assert!(parse_attrs(&[8, 0, 1, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn family_info_parses_mcast_groups() {
+        let mut groups = Vec::new();
+        for (idx, (name, gid)) in [("scan", 5u32), ("mlme", 6), ("regulatory", 7)]
+            .iter()
+            .enumerate()
+        {
+            let mut entry = Vec::new();
+            let mut name_z = name.as_bytes().to_vec();
+            name_z.push(0);
+            push_attr(&mut entry, CTRL_ATTR_MCAST_GRP_NAME, &name_z);
+            push_attr(&mut entry, CTRL_ATTR_MCAST_GRP_ID, &gid.to_ne_bytes());
+            push_attr(&mut groups, idx as u16, &entry);
+        }
+        let msg = build_message(
+            GENL_ID_CTRL,
+            CTRL_CMD_GETFAMILY,
+            1,
+            &[
+                (CTRL_ATTR_FAMILY_ID, 42u16.to_ne_bytes().to_vec()),
+                (CTRL_ATTR_MCAST_GROUPS, groups),
+            ],
+        );
+        let info = parse_family_info(&parse_message(&msg).expect("parse")).expect("family");
+        assert_eq!(info.id, 42);
+        assert_eq!(info.group_mask(&["scan", "mlme"]), (1 << 4) | (1 << 5));
+        assert_eq!(info.group_mask(&["nope"]), 0);
     }
 }

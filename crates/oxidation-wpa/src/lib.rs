@@ -11,14 +11,17 @@
 //!
 //! The supplicant is a pure state machine: bytes and a clock in,
 //! actions out. It owns no sockets, so the handshake is unit-tested
-//! against an in-test authenticator and the kernel-facing code
-//! (`nl80211` module + binary) stays thin.
+//! against an in-test authenticator. The kernel-facing session
+//! driver (`transport` module: scan/connect/control-port EAPOL
+//! over a byte transport) is likewise socket-free and mock-tested;
+//! only the binary opens the real AF_NETLINK socket.
 #![forbid(unsafe_code)]
 
 pub mod aes;
 pub mod eapol;
 pub mod nl80211;
 pub mod sha1;
+pub mod transport;
 
 use eapol::{EapolKeyFrame, KeyInfo};
 
