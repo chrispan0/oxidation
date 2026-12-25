@@ -3353,7 +3353,7 @@ fn run_console_login() -> io::Result<()> {
         .unwrap_or(1000);
 
     println!();
-    println!("Oxidation Pure 2.0 Bronze (beta)");
+    println!("Oxidation Pure 2.1 Bronze (alpha)");
     println!("Console login requires the {admin_user} password; root is locked.");
     let stdin = io::stdin();
     let mut failures: u32 = 0;
