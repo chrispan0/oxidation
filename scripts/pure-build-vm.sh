@@ -94,6 +94,35 @@
 #                         image by default (Chris decision
 #                         2026-12-24); copied to lib/firmware with a
 #                         manifest when explicitly provided.
+#   Containers: oxidation-contain-pull (OCI pull, cosign
+#   verify-before-unpack policy, rustls HTTPS) and oxctl compose
+#   (subset, in oxctl) ship in the rootfs by default
+#   (docs/pure-containers.md). The pull binary is behind
+#   oxidation-contain's `https` feature, so the cargo build below
+#   enables it explicitly; a prebuilt OX_PURE_BIN_DIR without it
+#   fails the required-binary check instead of silently shipping
+#   a rootfs that cannot pull.
+#   OX_PURE_YOUKI_BIN     prebuilt static-musl youki binary;
+#                         installed as /bin/youki (the runtime
+#                         oxctl compose drives). When unset, the
+#                         pinned static-musl youki is built with
+#                         packaging/youki/build-youki.sh
+#                         (YOUKI_MUSL=1, static libseccomp) --
+#                         youki ships by default, like brush and
+#                         coreutils. OX_PURE_ALLOW_NO_YOUKI=1 is
+#                         the explicit fallback for
+#                         toolchain-less proof builds; it is
+#                         labelled in the build output and
+#                         compose up cannot run containers in
+#                         such an image. Never copy the dynamic
+#                         glibc youki build in: Pure is musl-only.
+#   OX_PURE_CA_BUNDLE     PEM CA bundle installed as
+#                         /etc/ssl/certs/ca-certificates.crt for
+#                         rustls-native-certs (registry HTTPS).
+#                         When unset, no bundle ships and the
+#                         build says so; pull then fails closed
+#                         on certificate loading. A pinned,
+#                         inventoried bundle is still owed.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -110,7 +139,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 TARGET=x86_64-unknown-linux-musl
 PACKAGES="-p oxidation-init -p oxidation-web -p oxidation-agent \
   -p oxidation-ssh -p oxidation-pure -p oxidation-guard \
-  -p oxidation-net -p oxctl"
+  -p oxidation-net -p oxctl -p oxidation-contain"
 if [ -n "${OX_PURE_BIN_DIR:-}" ]; then
   BIN=$OX_PURE_BIN_DIR
   echo "using prebuilt binaries from $BIN (static check below)"
@@ -137,12 +166,16 @@ else
     exit 1
   fi
   # shellcheck disable=SC2086
-  nice -n 15 cargo build --release --target "$TARGET" $PACKAGES
+  # oxidation-contain/https: the pull binary is required-features
+  # gated; without this the rootfs ships compose with no way to
+  # pull an image into the store.
+  nice -n 15 cargo build --release --target "$TARGET" $PACKAGES \
+    --features oxidation-contain/https
   BIN=target/$TARGET/release
 fi
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
-  oxidation-netd oxctl; do
+  oxidation-netd oxctl oxidation-contain-pull; do
   [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
   desc=$(file -b "$BIN/$bin")
   case "$desc" in
@@ -179,6 +212,21 @@ if [ -z "$COREUTILS_BIN" ] && [ "${OX_PURE_ALLOW_NO_COREUTILS:-0}" != "1" ]; the
   fi
 fi
 
+# youki ships by default (containers alpha): prebuilt wins,
+# otherwise build the pinned static-musl youki. Fail closed if
+# neither works, same rule as brush/coreutils.
+YOUKI_BIN=${OX_PURE_YOUKI_BIN:-}
+if [ -z "$YOUKI_BIN" ] && [ "${OX_PURE_ALLOW_NO_YOUKI:-0}" != "1" ]; then
+  echo "== building pinned youki (static musl, containers alpha) =="
+  if YOUKI_MUSL=1 packaging/youki/build-youki.sh "$OUT/youki-build"; then
+    YOUKI_BIN="$OUT/youki-build/bin/youki"
+  else
+    echo "FAIL: youki musl build failed. Supply OX_PURE_YOUKI_BIN=<static-musl youki>," >&2
+    echo "or set OX_PURE_ALLOW_NO_YOUKI=1 for a containers-less proof build." >&2
+    exit 1
+  fi
+fi
+
 if [ -n "${OX_PURE_KERNEL_DIR:-}" ]; then
   echo "== using pinned kernel donor directory $OX_PURE_KERNEL_DIR =="
   # Exactly one kernel release in the donor dir, or fail closed:
@@ -211,7 +259,8 @@ rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS/bin" "$ROOTFS/etc/oxidation" \
   "$ROOTFS/home" "$ROOTFS/lib/modules" "$ROOTFS/sysroot" \
   "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/run" \
-  "$ROOTFS/tmp" "$ROOTFS/var/log" "$ROOTFS/root"
+  "$ROOTFS/tmp" "$ROOTFS/var/log" "$ROOTFS/root" \
+  "$ROOTFS/var/lib/oxidation/containers"
 chmod 1777 "$ROOTFS/tmp"
 
 # Module closure for: virtio disk + ext4 var/root, nftables guard
@@ -284,6 +333,42 @@ install -m 0755 "$BIN/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-pure-firs
 install -m 0755 "$BIN/oxidation-guard" "$ROOTFS/bin/oxidation-guard"
 install -m 0755 "$BIN/oxidation-netd" "$ROOTFS/bin/oxidation-netd"
 install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
+# Containers (alpha): pull CLI + oxctl compose ship by default.
+# Size budget like brush/coreutils: growth is a reviewed decision.
+install -s -m 0755 "$BIN/oxidation-contain-pull" \
+  "$ROOTFS/bin/oxidation-contain-pull"
+contain_pull_size=$(stat -c%s "$ROOTFS/bin/oxidation-contain-pull")
+echo "containers: oxidation-contain-pull ($contain_pull_size bytes installed, stripped) + oxctl compose"
+if [ "$contain_pull_size" -gt "${OX_PURE_CONTAIN_PULL_BUDGET_BYTES:-3000000}" ]; then
+  echo "FAIL: oxidation-contain-pull $contain_pull_size bytes exceeds budget ${OX_PURE_CONTAIN_PULL_BUDGET_BYTES:-3000000}" >&2
+  exit 1
+fi
+if [ -n "$YOUKI_BIN" ]; then
+  desc=$(file -b "$YOUKI_BIN")
+  case "$desc" in
+    *"static-pie linked"*|*"statically linked"*) : ;;
+    *) echo "FAIL: youki binary is not static musl: $desc" >&2; exit 1 ;;
+  esac
+  install -s -m 0755 "$YOUKI_BIN" "$ROOTFS/bin/youki"
+  youki_size=$(stat -c%s "$ROOTFS/bin/youki")
+  echo "containers: youki ($youki_size bytes installed, stripped)"
+  if [ "$youki_size" -gt "${OX_PURE_YOUKI_BUDGET_BYTES:-12000000}" ]; then
+    echo "FAIL: youki $youki_size bytes exceeds budget ${OX_PURE_YOUKI_BUDGET_BYTES:-12000000}" >&2
+    exit 1
+  fi
+else
+  echo "containers: youki NOT included (EXPLICIT OX_PURE_ALLOW_NO_YOUKI fallback; oxctl compose up cannot run containers - see docs/pure-containers.md)"
+fi
+if [ -n "${OX_PURE_CA_BUNDLE:-}" ]; then
+  [ -f "$OX_PURE_CA_BUNDLE" ] || {
+    echo "FAIL: OX_PURE_CA_BUNDLE is not a file" >&2; exit 1; }
+  mkdir -p "$ROOTFS/etc/ssl/certs"
+  install -m 0644 "$OX_PURE_CA_BUNDLE" \
+    "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
+  echo "containers: CA bundle installed ($(stat -c%s "$ROOTFS/etc/ssl/certs/ca-certificates.crt") bytes)"
+else
+  echo "containers: no CA bundle (OX_PURE_CA_BUNDLE unset; registry HTTPS pull fails closed until a pinned bundle ships)"
+fi
 LOGIN_SHELL=/bin/sh
 if [ -n "$BRUSH_BIN" ]; then
   desc=$(file -b "$BRUSH_BIN")
@@ -385,6 +470,14 @@ oxidation-ssh:x:999:
 nogroup:x:65534:
 EOF
 printf '/bin/sh\n/bin/brush\n/bin/oxsh\n' > "$ROOTFS/etc/shells"
+# Rootless containers: oxctl compose reads subuid/subgid ranges
+# for the user-namespace mapping; without them youki create
+# fails on mount uid mapping (measured in-guest 2026-12-24).
+# One admin range for now; per-user ranges are user-management
+# work. Cgroup delegation for rootless youki is still owed by
+# PID 1 (docs/pure-containers.md).
+printf 'oxidation:100000:65536\n' > "$ROOTFS/etc/subuid"
+printf 'oxidation:100000:65536\n' > "$ROOTFS/etc/subgid"
 printf 'oxidation\n' > "$ROOTFS/etc/hostname"
 # Persistent root is read-only: resolv.conf lives on tmpfs.
 ln -s /run/oxidation/resolv.conf "$ROOTFS/etc/resolv.conf"

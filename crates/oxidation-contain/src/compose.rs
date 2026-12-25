@@ -529,15 +529,24 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
     let caps: Vec<String> = DEFAULT_CAPS.iter().map(|c| c.to_string()).collect();
     let deny: Vec<String> = STRICT_DENY.iter().map(|s| s.to_string()).collect();
 
-    let mut mounts = String::from(
+    // devpts gid must be mapped in the user namespace: rootful
+    // and range-mapped rootless have gid 5 (tty); single-ID
+    // rootless mapping has only gid 0.
+    let devpts_gid = if params.uid != 0 && params.subgid.is_none() {
+        0
+    } else {
+        5
+    };
+    let mounts = String::from(
         r#"[{"destination":"/proc","type":"proc","source":"proc"},
 {"destination":"/dev","type":"tmpfs","source":"tmpfs","options":["nosuid","strictatime","mode=755","size=65536k"]},
-{"destination":"/dev/pts","type":"devpts","source":"devpts","options":["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620","gid=5"]},
+{"destination":"/dev/pts","type":"devpts","source":"devpts","options":["nosuid","noexec","newinstance","ptmxmode=0666","mode=0620","gid=DEVPTS_GID"]},
 {"destination":"/dev/shm","type":"tmpfs","source":"shm","options":["nosuid","noexec","nodev","mode=1777","size=65536k"]},
 {"destination":"/dev/mqueue","type":"mqueue","source":"mqueue","options":["nosuid","noexec","nodev"]},
 {"destination":"/sys","type":"sysfs","source":"sysfs","options":["nosuid","noexec","nodev","ro"]},
 {"destination":"/sys/fs/cgroup","type":"cgroup","source":"cgroup","options":["nosuid","noexec","nodev","relatime","ro"]}"#,
     );
+    let mut mounts = mounts.replace("DEVPTS_GID", &devpts_gid.to_string());
     for (volume, source) in service.volumes.iter().zip(params.resolved_volumes) {
         let mode = if volume.read_only { "ro" } else { "rw" };
         mounts.push_str(&format!(

@@ -163,7 +163,10 @@ fn load_context(options: &Options) -> Result<Context, (String, u8)> {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/root"));
-            home.join(".local/share/oxidation/containers/store")
+            // Must match oxidation-contain-pull's default store
+            // (crates/oxidation-contain/src/bin/oxidation-contain-pull.rs):
+            // pull writes refs/blobs there and compose reads them.
+            home.join(".local/share/oxidation/containers")
         });
     let youki = options
         .youki
@@ -290,8 +293,30 @@ fn current_ids() -> (u32, u32) {
     (field("Uid:"), field("Gid:"))
 }
 
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+        .unwrap_or(false)
+}
+
 fn sub_id_range(file: &str, uid: u32) -> Option<(u32, u32)> {
-    let user = std::env::var("USER").unwrap_or_default();
+    // USER is not guaranteed (SSH exec, service context); fall
+    // back to the passwd name for this uid.
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            fs::read_to_string("/etc/passwd").ok().and_then(|passwd| {
+                passwd.lines().find_map(|line| {
+                    let mut parts = line.split(':');
+                    let name = parts.next()?;
+                    let _passwd = parts.next()?;
+                    let entry_uid: u32 = parts.next()?.parse().ok()?;
+                    (entry_uid == uid).then(|| name.to_string())
+                })
+            })
+        })
+        .unwrap_or_default();
     let text = fs::read_to_string(file).ok()?;
     for line in text.lines() {
         let parts: Vec<&str> = line.split(':').collect();
@@ -430,6 +455,22 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
     }
 
     let (uid, gid) = current_ids();
+    let mut subuid = sub_id_range("/etc/subuid", uid);
+    let mut subgid = sub_id_range("/etc/subgid", gid);
+    if uid != 0
+        && (subuid.is_some() || subgid.is_some())
+        && !(on_path("newuidmap") && on_path("newgidmap"))
+    {
+        // Range mapping is written by the setuid
+        // newuidmap/newgidmap helpers; Pure does not ship them
+        // yet (docs/pure-containers.md). Single-ID mapping
+        // (container root = this user, no other ids) needs no
+        // helper and runs busybox-class images; images needing
+        // non-root file owners wait for the helpers.
+        notes.push("newuidmap/newgidmap not found: single-ID rootless mapping".to_string());
+        subuid = None;
+        subgid = None;
+    }
     // --cgroups-path none: omit linux.cgroupsPath entirely
     // (systemd-manager youki builds create the scope themselves;
     // our no-systemd build needs a delegated subtree path).
@@ -454,8 +495,8 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
         resolved_volumes: &resolved_volumes,
         uid,
         gid,
-        subuid: sub_id_range("/etc/subuid", uid),
-        subgid: sub_id_range("/etc/subgid", gid),
+        subuid,
+        subgid,
         cgroups_path,
     })?;
     fs::write(bundle.join("config.json"), spec)

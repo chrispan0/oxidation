@@ -71,6 +71,33 @@ smoke "uutils cp --version" inroot /usr/bin/cp --version
 smoke "uutils df -h /" inroot /usr/bin/df -h /
 smoke "oxidation-log help" inroot /usr/bin/oxidation-log --help
 smoke "oxctl help" inroot /usr/bin/oxctl help
+# Containers ship in the rootfs: pull CLI present and refusing an
+# unsigned pull before any network (exit 1, named refusal), and
+# oxctl compose answering usage, and youki when shipped
+# (docs/pure-containers.md).
+if out="$(inroot /usr/bin/oxidation-contain-pull busybox:latest 2>&1)"; then
+  echo "FAIL smoke: oxidation-contain-pull accepted unsigned pull"
+  smoke_fail=1
+elif echo "$out" | grep -qi "unsigned"; then
+  echo "PASS smoke: oxidation-contain-pull refuses unsigned pull -- $(echo "$out" | head -1)"
+else
+  echo "FAIL smoke: oxidation-contain-pull refusal unclear -- $(echo "$out" | head -3 | tr '\n' ' ')"
+  smoke_fail=1
+fi
+if out="$(inroot /usr/bin/oxctl compose 2>&1)"; then
+  echo "FAIL smoke: oxctl compose without action succeeded"
+  smoke_fail=1
+elif echo "$out" | grep -q "usage: oxctl compose"; then
+  echo "PASS smoke: oxctl compose usage"
+else
+  echo "FAIL smoke: oxctl compose usage missing -- $(echo "$out" | head -3 | tr '\n' ' ')"
+  smoke_fail=1
+fi
+if [ -x "$rootfs/usr/bin/youki" ]; then
+  smoke "youki version" inroot /usr/bin/youki --version
+else
+  echo "NOTE: youki not in rootfs (compose up cannot run containers in this image)"
+fi
 smoke "passwd readable" inroot /usr/bin/cat /etc/passwd
 # Login shell in passwd must be brush (/bin/sh), service accounts
 # /bin/false; oxsh fallback must be linked.

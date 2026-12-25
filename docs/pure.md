@@ -148,8 +148,21 @@ commits; each item's gaps stay listed):
   BITSoc 2026-12-24 (two busybox services, seccomp deny profile
   mandatory, port publishing and service-name DNS parsed but not
   wired; rootless cgroup placement on systemd hosts is a recorded
-  gap). Containers are not in the benchmark image and not yet in
-  the shipped rootfs.
+  gap). Containers now ship in the rootfs (2026-12-24 night):
+  `oxidation-contain-pull` (2,167,536 bytes stripped, budget
+  3,000,000), static-musl youki 0.9.0 (8,740,376 bytes stripped,
+  budget 12,000,000), `oxctl compose`, `/etc/subuid`+`subgid` for
+  the admin user, and a CA bundle slot for registry HTTPS. Both
+  rootfs builders fail closed without the pull binary. Proven
+  in-guest (QEMU, BITSoc): live busybox pull in 0.799 s with the
+  expected digests, unsigned refusal, compose config. Not yet
+  proven: `compose up` in the guest -- it stops at cgroup
+  delegation (PID 1 does not yet delegate a writable subtree to
+  the admin user, and omitting `cgroupsPath` makes youki look
+  for a systemd manager this build does not have), and range
+  uid mapping needs `newuidmap`/`newgidmap` helpers Pure does
+  not ship yet, so rootless falls back to single-ID mapping.
+  Containers are not in the benchmark image.
 - **Benchmarks vs Debian 13** (serial clean-host run on
   bitsoc-svr, 2026-12-24 evening, 2 vCPU / 4 GiB, 5 alternating
   boots per side; full method, samples, and losses in
@@ -184,11 +197,14 @@ policy load (permissive-alpha only); coldplug can only load
 modules actually shipped in the rootfs (the static list remains
 the storage floor, unshipped drivers are logged not loaded); no
 Wi-Fi association on hardware (transport + hwsim proof landed,
-live-AP proof owed; wired-only claim), containers not yet in the shipped rootfs
-(pull/cosign core, seccomp proof, and compose subset landed;
-sigstore verifier and LSM profile are gaps), A/B update + rollback
-not yet proven end to end on Pure (design and staged proof in
-docs/pure-ab-upgrade-design.md and docs/pure-boot-update.md),
+live-AP proof owed; wired-only claim), containers ship in the
+rootfs (pull + youki + compose; in-guest pull proven, in-guest
+compose up blocked on PID 1 cgroup delegation and
+newuidmap/newgidmap helpers; sigstore verifier and LSM profile
+are gaps), A/B update + rollback proven end to end in the staged
+QEMU proof (stage, reboot, mark-good, tampered payload/manifest
+rejected, bad-slot rollback; docs/pure-boot-update.md) but not
+yet wired into the shipped image,
 SELinux enforcing is a beta gate, the bootloader headless-boot
 proof is still owed, and block-device install / bare-metal and
 Ventoy mileage are still alpha gates. Pure is
@@ -244,7 +260,7 @@ unaudited everywhere.
 | DNS | resolv.conf written by PID 1; glibc resolver | Rust + C | 0 | gap: Rust resolver/cache decision | track B |
 | WiFi | oxidation-wpa nl80211 transport + scan/connect CLI, control-port EAPOL | Rust | 0 | in-progress: hwsim association + 4-way + DHCP + SSH proof done 2026-12-24; live AP proof owed, wired-only claim | track F |
 | Firewall | oxidation-guard default-deny, direct nfnetlink apply (no `nft` binary), applied by PID 1 before networking | Rust | 0 | done (alpha): netns proof vs rendered ruleset + packet tests | track B |
-| Containers | youki + oxidation-contain, alpha scope (Chris, 2026-12-24); OCI pull + cosign verify-before-unpack + rustls HTTPS landed, live busybox pull proven | Rust | 0 | in-progress: seccomp enforced in QEMU proof; compose subset, shipped sigstore verifier, LSM profile, rootfs shipping gaps | containers track |
+| Containers | youki 0.9.0 static-musl + oxidation-contain, alpha scope (Chris, 2026-12-24); OCI pull + cosign verify-before-unpack policy + rustls HTTPS, compose subset, all shipped in rootfs with size budgets | Rust | 0 | in-progress: seccomp enforced in QEMU proof; in-guest pull proven 2026-12-24, in-guest compose up blocked on cgroup delegation + newuidmap helpers; sigstore verifier, LSM profile gaps | containers track |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
 | OS update / rollback | A/B slots in installed layout; oxidation-update policy + oxpkg staging (donor); staged boot/update proof | Rust | 0 | gap: signed A/B update + health-gated rollback proven end to end on Pure | unassigned |
 | Installer | oxidation-pure-install (TUI + scriptable) | Rust | 0 | done (alpha): ESP+root-a+root-b+var disk image, admin key into var, no baked host key | installer track |
@@ -336,13 +352,14 @@ unaudited everywhere.
   any bundle ships.
 - **Containers are in alpha scope** (Chris, 2026-12-24; this
   supersedes the earlier same-day youki proof-only decision).
-  youki + oxidation-contain: OCI pull with cosign
-  verify-before-unpack and rustls HTTPS landed, seccomp
-  enforcement proven in QEMU. Still gaps before a shipped
-  claim: `oxctl compose` subset, the sigstore-crate verifier
-  (cosign CLI is donor proof only), an LSM profile, and
-  shipping in the rootfs. See
-  [pure-containers.md](pure-containers.md).
+  youki + oxidation-contain ship in the rootfs: OCI pull with
+  cosign verify-before-unpack policy and rustls HTTPS, compose
+  subset, seccomp enforcement proven in QEMU, in-guest pull
+  proven. Still gaps: in-guest `compose up` (PID 1 cgroup
+  delegation, `newuidmap`/`newgidmap` helpers), the
+  sigstore-crate verifier (cosign CLI is donor proof only),
+  port publishing / service-name DNS wiring, and an LSM
+  profile. See [pure-containers.md](pure-containers.md).
 
 ## Risks
 

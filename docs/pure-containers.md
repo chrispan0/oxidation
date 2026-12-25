@@ -1,8 +1,82 @@
 # Oxidation Pure 2.0 BETA — containers in alpha
 
-Status: alpha design + measured proof, 2026-12-24 evening. Containers are
-in alpha, not deferred. This doc records what was proven, what the stack
-is, and what is still not true. Nothing here is a marketing claim.
+Status: alpha design + measured proof, 2026-12-24 evening; shipped in
+the rootfs the same night (below). Containers are in alpha, not
+deferred. This doc records what was proven, what the stack is, and
+what is still not true. Nothing here is a marketing claim.
+
+## Shipped in the rootfs (2026-12-24 night, measured)
+
+Both builders now ship containers by default, the same way brush
+and coreutils ship: pinned build, static-musl check, size budget
+that fails the build on growth.
+
+- `oxidation-contain-pull`: 2,167,536 bytes stripped
+  (budget `OX_PURE_CONTAIN_PULL_BUDGET_BYTES`, default
+  3,000,000). It is behind oxidation-contain's `https` feature;
+  `scripts/pure-build-vm.sh` and the alpha-artifacts workflow
+  enable that feature explicitly, and both builders fail closed
+  if the binary is missing instead of shipping a rootfs that
+  cannot pull. The unsigned-pull refusal now runs before TLS
+  transport construction, so a missing CA bundle cannot mask it.
+- `oxctl compose` (up/down/ps/config): already in oxctl
+  (1,143,552 bytes); its default image store now matches the
+  pull CLI's (`~/.local/share/oxidation/containers`; it
+  previously appended `/store`, so pull-then-compose could not
+  find the image by default).
+- youki 0.9.0 static-musl: 8,740,376 bytes stripped (budget
+  `OX_PURE_YOUKI_BUDGET_BYTES`, default 12,000,000), built by
+  `packaging/youki/build-youki.sh` with `YOUKI_MUSL=1`.
+  libseccomp is linked statically from pinned Alpine
+  libseccomp-static/-dev 2.6.2-r0 packages (SHA256-pinned,
+  fail closed) -- an interim pin until libseccomp is built
+  from pinned source. The VM builder builds it by default
+  (`OX_PURE_ALLOW_NO_YOUKI=1` is the labelled fallback); the
+  rootfs assembler takes `--youki`. The dynamic glibc build is
+  dev/donor only and is refused by the static check.
+- `/etc/subuid` + `/etc/subgid`: `oxidation:100000:65536`, so
+  compose can render the range mapping. Range mapping is
+  written by the setuid `newuidmap`/`newgidmap` helpers, which
+  Pure does not ship yet; without them oxctl falls back to
+  single-ID rootless mapping (container root = the admin user,
+  no other ids; devpts gid follows the mapping) and prints
+  that it did. A Rust helper pair is owed.
+- CA bundle: `--ca-bundle` / `OX_PURE_CA_BUNDLE` installs
+  `/etc/ssl/certs/ca-certificates.crt` for rustls-native-certs.
+  CI passes the runner's Mozilla bundle for now; a pinned,
+  inventoried bundle is still owed. Without one, pull fails
+  closed on certificate loading and the build says so.
+
+Rootfs with containers: 46 MiB on disk, tarball 20,475,972
+bytes (laptop proof build, Fedora CA bundle 182,304 bytes).
+VM bundle rootfs 49 MiB uncompressed, initramfs ~20 MiB.
+
+In-guest proof (QEMU on BITSoc, 1 GiB, 2 vCPU, direct kernel,
+boot to services 5.41 s, SSH as `oxidation`): binaries present
+at the sizes above, `youki --version` 0.9.0, unsigned pull
+refused before network, live `busybox:latest --allow-unsigned`
+pull in 0.799 s (manifest `sha256:60b3536c...`, config
+`sha256:62fb3ecf...`, layer `sha256:0fbb9108...`, 2,226,101
+bytes, matching the earlier host proofs), `oxctl compose
+config` resolving the same store pull wrote to.
+
+In-guest `compose up` does not run yet, measured in order:
+(1) no `/etc/subuid` -> youki create failed on mount uid
+mapping (devpts gid=5 unmapped); fixed by shipping subuid/
+subgid and the single-ID devpts gid. (2) range mapping ->
+`newuidmap/newgidmap binaries could not be found in path`;
+fixed as a fallback by single-ID mapping above. (3) cgroup
+placement: default `cgroupsPath` under `/user.slice/...` ->
+permission denied creating `/sys/fs/cgroup/user.slice` (PID 1
+delegates no writable subtree to the admin user; the guest
+session sits in `/oxidation.slice/ssh.service`), and
+`--cgroups-path none` -> youki looks for the systemd cgroup
+manager this build deliberately does not compile. Next step
+is PID 1 delegating e.g. `/oxidation.slice/user-1000.slice`
+(chowned to the admin, controllers enabled) plus compose
+defaulting to that path when it exists. Until then, container
+run is proven on hosts/QEMU proof bundles, not in the shipped
+guest, and no doc should claim otherwise.
 
 ## Stack decision
 
@@ -10,7 +84,7 @@ is, and what is still not true. Nothing here is a marketing claim.
 |---|---|---|
 | Low-level OCI runtime | **youki 0.9.0, built by us** `--no-default-features --features v2,seccomp` | Rust, OCI spec 1.1.0. Release build forces systemd cgroup manager rootless and loads an eBPF device program that fails EPERM unprivileged; our build drops `systemd` + `cgroupsv2_devices` and runs rootless with no systemd (QEMU proof below). |
 | Policy layer | **`oxidation-contain`** (this repo, `#![forbid(unsafe_code)]`) | youki's generated spec has no seccomp profile and youki silently ignores unknown syscall names. Policy must fail closed above the runtime. |
-| Image pull | OCI registry pull + **keyless cosign verify before unpack** | Implemented in `oxidation-contain::pull` (below): zero-dependency core, rustls HTTPS behind the `https` feature, cosign CLI invocation contract behind a verifier trait. Shipped Pure still needs the `sigstore`-crate verifier behind that trait; Podman/cosign CLI are dev/donor proof only, not shipped (Go, not Pure). |
+| Image pull | OCI registry pull + **keyless cosign verify before unpack** | Implemented in `oxidation-contain::pull` (below): zero-dependency core, rustls HTTPS behind the `https` feature, cosign CLI invocation contract behind a verifier trait. The pull CLI ships in the rootfs; shipped Pure still needs the `sigstore`-crate verifier behind that trait, so a cosign-policy pull in the guest fails closed (no cosign binary) and unsigned pulls need the explicit flag. Podman/cosign CLI are dev/donor proof only, not shipped (Go, not Pure). |
 | Storage | overlayfs: image layers = lowerdirs, container writable layer = upperdir, volumes = bind mounts | Proven rootless + rootful; lower layer unchanged after container writes. Rootless uses native overlay in a user namespace (kernel ≥5.11 path), fuse-overlayfs only as fallback. |
 | Networking | bridge + veth per container, nftables guard (forward **and** input chains) | Proven with counters. Rootless: pasta-style user-mode networking or slirp; bridge/veth rootless needs a privileged helper, not in alpha. |
 | Compose-like UX | **`oxctl compose` subset, our own Rust** — see below | No Python/Go compose in a fully-Rust userspace. |
@@ -284,15 +358,24 @@ parsed/recorded, not wired.
 ## Build recipe (alpha)
 
 ```sh
-# youki: no systemd, no eBPF devices, seccomp on. Needs libseccomp.
-cargo install --locked youki --version 0.9.0 \
-  --no-default-features --features v2,seccomp
-# oxidation-contain: zero unsafe, no deps yet
+# youki shipped build: static musl, static libseccomp (pinned
+# Alpine packages, SHA256-verified), no systemd, no eBPF devices.
+YOUKI_MUSL=1 packaging/youki/build-youki.sh output/youki
+# youki dev/donor build: dynamic glibc + libseccomp, never shipped.
+packaging/youki/build-youki.sh output/youki-dev
+# oxidation-contain: zero unsafe
 cargo test -p oxidation-contain
 cargo test -p oxidation-contain --features https
 cargo build -p oxidation-contain --features https  # oxidation-contain-pull
+# Rootfs with containers (assembler form):
+scripts/pure-build-rootfs.sh --oxidation-bin <musl-release-dir> \
+  --coreutils <coreutils> --brush <brush> \
+  --youki output/youki/bin/youki --ca-bundle <ca-bundle.pem> \
+  --out <rootfs> --tarball <rootfs.tar.gz>
 ```
 
-Measured: laptop build (nice 15, 4 jobs) ~75 s; crate tests 18/18 core, 22/22 with `https` (2026-12-24 staging).
+Measured: laptop build (nice 15, 4 jobs) ~75 s; crate tests 44/44 with `https`, oxctl 57/57 (2026-12-24 night).
 youki release tarball sha256 `5b6b60af…`, binary `e9496c6c…`;
-our build sha256 `b263e2ef…` (dynamic glibc+libseccomp).
+dev build sha256 `b263e2ef…` (dynamic glibc+libseccomp);
+shipped musl build static-pie, 11,646,536 bytes unstripped /
+8,740,376 stripped, `libseccomp: unknown` in `--version`.

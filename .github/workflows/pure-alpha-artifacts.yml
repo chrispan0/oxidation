@@ -135,10 +135,15 @@ jobs:
       # (docs/pure-libc.md). The proof used a rust:alpine builder;
       # this runner path (musl-tools + rustup musl std) is staged
       # and unproven until the first dispatch goes green.
+      # oxidation-contain/https: oxidation-contain-pull is
+      # required-features gated and both rootfs builders now
+      # fail closed without it (containers ship in the rootfs,
+      # docs/pure-containers.md).
       - name: Build Oxidation workspace (static musl)
         run: |
           cargo build --workspace --release --locked \
-            --target x86_64-unknown-linux-musl
+            --target x86_64-unknown-linux-musl \
+            --features oxidation-contain/https
 
       # Pinned third-party base-system binaries, built by the same
       # packaging scripts shared with the VM builder: uutils coreutils
@@ -158,6 +163,16 @@ jobs:
           ln -sf "$RUNNER_TEMP/brush-build/brush" "$RUNNER_TEMP/sh"
           sh scripts/brush-sh-conformance.sh "$RUNNER_TEMP/sh"
 
+      # Containers alpha ships in the rootfs: pinned static-musl
+      # youki (static libseccomp, packaging/youki/build-youki.sh)
+      # plus a CA bundle so registry HTTPS pull works. The bundle
+      # is the runner's Mozilla set for now; a pinned, inventoried
+      # bundle is still owed (docs/pure-containers.md).
+      - name: Build youki (pinned, static musl)
+        run: |
+          YOUKI_MUSL=1 packaging/youki/build-youki.sh \
+            "$RUNNER_TEMP/youki-build"
+
       - name: Assemble rootfs tarball
         id: rootfs
         run: |
@@ -168,6 +183,8 @@ jobs:
             --oxidation-bin target/x86_64-unknown-linux-musl/release \
             --coreutils "$RUNNER_TEMP/coreutils-build/coreutils" \
             --brush "$RUNNER_TEMP/brush-build/brush" \
+            --youki "$RUNNER_TEMP/youki-build/bin/youki" \
+            --ca-bundle /etc/ssl/certs/ca-certificates.crt \
             --out "$RUNNER_TEMP/pure-rootfs" \
             --tarball "$tarball"
           echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
@@ -208,6 +225,8 @@ jobs:
           OX_PURE_BIN_DIR="$PWD/target/x86_64-unknown-linux-musl/release" \
           OX_PURE_BRUSH_BIN="$RUNNER_TEMP/brush-build/brush" \
           OX_PURE_COREUTILS_BIN="$RUNNER_TEMP/coreutils-build/coreutils" \
+          OX_PURE_YOUKI_BIN="$RUNNER_TEMP/youki-build/bin/youki" \
+          OX_PURE_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
           OX_PURE_KERNEL_DIR="$RUNNER_TEMP/kernel-donor" \
           OX_PURE_OUT="$RUNNER_TEMP/pure-bundle" \
             scripts/pure-build-vm.sh

@@ -78,6 +78,18 @@ fn main() -> ExitCode {
     if policy.cosign.is_none() && policy.allow_unsigned {
         eprintln!("warning: pulling {image} UNSIGNED (--allow-unsigned); no signature check");
     }
+    // Policy gate before transport construction: in the shipped
+    // rootfs there may be no CA bundle yet, and "TLS root store
+    // empty" must not mask the unsigned-pull refusal (the puller
+    // re-checks this before any network; this is the same gate,
+    // earlier, so the operator sees the real reason).
+    if policy.cosign.is_none() && !policy.allow_unsigned {
+        eprintln!(
+            "pull failed: refusing to pull {image} unsigned: set a cosign \
+             identity policy or pass the explicit allow-unsigned opt-in"
+        );
+        return ExitCode::FAILURE;
+    }
     let transport = match HttpsTransport::new() {
         Ok(t) => t,
         Err(e) => {

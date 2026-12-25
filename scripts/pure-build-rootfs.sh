@@ -20,6 +20,21 @@
 #     [--nu BIN]            # optional nushell (not the login shell)
 #     [--sudo-bin DIR]      # dir with sudo-rs sudo/su/visudo binaries
 #     [--ntpd BIN]          # ntpd-rs binary
+#     [--youki BIN]         # prebuilt static-musl youki (container
+#                           # runtime oxctl compose drives; build
+#                           # with packaging/youki/build-youki.sh
+#                           # YOUKI_MUSL=1). This assembler does not
+#                           # build it; absence is reported, never
+#                           # silent, and compose up then cannot
+#                           # run containers.
+#     [--ca-bundle FILE]    # PEM CA bundle for registry HTTPS
+#                           # (rustls-native-certs). Optional until a
+#                           # pinned bundle is inventoried; absence
+#                           # is reported, never silent.
+# oxidation-contain-pull must be in --oxidation-bin (build
+# oxidation-contain with --features https): containers ship in
+# the rootfs by default (docs/pure-containers.md) and a rootfs
+# that cannot pull fails this build instead of shipping quietly.
 #     --out DIR             # rootfs directory to create (must not exist)
 #     [--tarball FILE]      # also write a .tar.gz of the rootfs
 #
@@ -28,7 +43,7 @@
 # libpam (C) and are flagged in the report instead of silently shipped.
 set -euo pipefail
 
-oxidation_bin="" coreutils="" brush="" nu="" sudo_bin="" ntpd="" out="" tarball=""
+oxidation_bin="" coreutils="" brush="" nu="" sudo_bin="" ntpd="" youki="" ca_bundle="" out="" tarball=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --oxidation-bin) oxidation_bin="$2"; shift 2 ;;
@@ -37,6 +52,8 @@ while [ $# -gt 0 ]; do
     --nu) nu="$2"; shift 2 ;;
     --sudo-bin) sudo_bin="$2"; shift 2 ;;
     --ntpd) ntpd="$2"; shift 2 ;;
+    --youki) youki="$2"; shift 2 ;;
+    --ca-bundle) ca_bundle="$2"; shift 2 ;;
     --out) out="$2"; shift 2 ;;
     --tarball) tarball="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -55,6 +72,8 @@ fi
 # build so size growth is a reviewed decision, not drift.
 brush_budget=${OX_PURE_BRUSH_BUDGET_BYTES:-10000000}
 coreutils_budget=${OX_PURE_COREUTILS_BUDGET_BYTES:-14000000}
+contain_pull_budget=${OX_PURE_CONTAIN_PULL_BUDGET_BYTES:-3000000}
+youki_budget=${OX_PURE_YOUKI_BUDGET_BYTES:-12000000}
 [ ! -e "$out" ] || { echo "refusing to overwrite existing $out" >&2; exit 2; }
 
 fail=0
@@ -75,7 +94,7 @@ check_static() { # path label allow-dynamic(0/1)
   esac
 }
 
-mkdir -p "$out"/{usr/bin,usr/sbin,etc/oxidation,etc/ssl/certs,root,home,proc,sys,dev,run,tmp,var/log,var/tmp}
+mkdir -p "$out"/{usr/bin,usr/sbin,etc/oxidation,etc/ssl/certs,root,home,proc,sys,dev,run,tmp,var/log,var/tmp,var/lib/oxidation/containers}
 chmod 1777 "$out/tmp" "$out/var/tmp"
 chmod 700 "$out/root"
 ln -s usr/bin "$out/bin"
@@ -94,6 +113,41 @@ for b in "$oxidation_bin"/oxidation-* "$oxidation_bin"/oxctl "$oxidation_bin"/ox
 done
 # PID 1 entry point: Track A owns boot; this is the handoff symlink.
 ln -s ../usr/bin/oxidation-init "$out/sbin/init"
+
+# Containers (alpha): the pull CLI ships by default, next to
+# oxctl compose. It is behind oxidation-contain's `https`
+# feature, so a plain workspace build does not produce it;
+# fail closed here rather than ship a rootfs that cannot pull.
+if [ -f "$out/usr/bin/oxidation-contain-pull" ]; then
+  contain_pull_size=$(stat -c%s "$out/usr/bin/oxidation-contain-pull")
+  echo "oxidation-contain-pull installed size: $contain_pull_size bytes (budget $contain_pull_budget)"
+  if [ "$contain_pull_size" -gt "$contain_pull_budget" ]; then
+    echo "ERROR: oxidation-contain-pull $contain_pull_size bytes exceeds budget $contain_pull_budget" >&2
+    fail=1
+  fi
+else
+  echo "ERROR: oxidation-contain-pull missing from $oxidation_bin" >&2
+  echo "Build it with: cargo build -p oxidation-contain --features https" >&2
+  fail=1
+fi
+if [ -n "$youki" ]; then
+  install -s -m 0755 "$youki" "$out/usr/bin/youki"
+  check_static "$youki" "youki" 0
+  youki_size=$(stat -c%s "$out/usr/bin/youki")
+  echo "youki installed size: $youki_size bytes (budget $youki_budget)"
+  if [ "$youki_size" -gt "$youki_budget" ]; then
+    echo "ERROR: youki $youki_size bytes exceeds budget $youki_budget" >&2
+    fail=1
+  fi
+else
+  echo "youki: NOT included (no --youki; oxctl compose up cannot run containers - docs/pure-containers.md)"
+fi
+if [ -n "$ca_bundle" ]; then
+  install -m 0644 "$ca_bundle" "$out/etc/ssl/certs/ca-certificates.crt"
+  echo "CA bundle installed: $(stat -c%s "$out/etc/ssl/certs/ca-certificates.crt") bytes"
+else
+  echo "CA bundle: NOT included (no --ca-bundle; registry HTTPS pull fails closed until a pinned bundle ships)"
+fi
 
 # uutils coreutils multicall + one symlink per applet, including
 # cp/mv/rm/df (the four the appliance held back on GNU in 1.x; in
@@ -197,6 +251,7 @@ fi
 # nushell, when supplied, is an optional interactive shell only.
 cat > "$out/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
+oxidation:x:1000:1000:Oxidation admin:/var/home/oxidation:/bin/sh
 nobody:x:65534:65534:nobody:/nonexistent:/bin/false
 ntpd:x:100:100:ntpd-rs:/nonexistent:/bin/false
 EOF
@@ -204,13 +259,20 @@ cat > "$out/etc/group" <<'EOF'
 root:x:0:
 wheel:x:10:
 ntpd:x:100:
+oxidation:x:1000:
 nogroup:x:65534:
 EOF
 cat > "$out/etc/shadow" <<'EOF'
 root:!:20000:0:99999:7:::
+oxidation:!:20000:0:99999:7:::
 nobody:!:20000:0:99999:7:::
 ntpd:!:20000:0:99999:7:::
 EOF
+# Rootless containers: oxctl compose reads subuid/subgid ranges
+# for the user-namespace mapping; without them youki create
+# fails on mount uid mapping (measured in-guest 2026-12-24).
+printf 'oxidation:100000:65536\n' > "$out/etc/subuid"
+printf 'oxidation:100000:65536\n' > "$out/etc/subgid"
 chmod 0640 "$out/etc/shadow"
 printf '/bin/sh\n/usr/bin/brush\n/usr/bin/oxsh\n' > "$out/etc/shells"
 if [ -n "$nu" ]; then printf '/usr/bin/nu\n' >> "$out/etc/shells"; fi
@@ -231,5 +293,5 @@ if [ -n "$tarball" ]; then
   echo "tarball: $tarball ($(stat -c%s "$tarball") bytes)"
   sha256sum "$tarball"
 fi
-[ "$fail" = 0 ] || { echo "FAIL: non-static binary in rootfs" >&2; exit 1; }
+[ "$fail" = 0 ] || { echo "FAIL: rootfs check failed (see ERROR lines above)" >&2; exit 1; }
 echo "OK"
