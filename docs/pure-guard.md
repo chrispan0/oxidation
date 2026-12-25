@@ -19,7 +19,9 @@ owns host packet-filter policy with no resident daemon:
 - Config `/etc/oxidation/guard.conf`: `allow_tcp`, `allow_udp`,
   `icmp`, `forward`, `allow_no_ssh`, `ssh_sources` (CIDRs allowed
   to reach SSH, empty = anywhere), `ssh_rate` (new SSH connections
-  per minute per source before drop, 0 = off), `dhcp_client`,
+  per minute per source before drop, 0 = off),
+  `ssh_rate_exempt_sources` (CIDRs exempt from `ssh_rate` only,
+  for automation/monitoring; empty by default), `dhcp_client`,
   `log_drops`. Unknown or duplicate keys, port ranges, duplicates,
   port 0 and unparseable CIDRs are refused. A config with no
   port 22 is refused unless `allow_no_ssh=yes` is set explicitly,
@@ -35,6 +37,20 @@ owns host packet-filter policy with no resident daemon:
   behind an SSH tunnel unless 9091 is added deliberately), drops
   logged rate-limited, everything else rejected
   `admin-prohibited`.
+- Automation exemption: the 10/min burst-5 meter bites legitimate
+  automation and monitoring that opens many short SSH sessions
+  (2026-12-24 bench finding). `ssh_rate_exempt_sources=<CIDRs>`
+  accepts those sources before the meter rules — exemption from
+  the rate meter only, nothing else. Default is empty (policy
+  unchanged). Guard rails, all validated fail-closed: a `/0`
+  exemption is refused (disabling the meter is spelled
+  `ssh_rate=0`), an exemption with `ssh_rate=0` or without port
+  22 is refused as dead config, and when `ssh_sources` restricts
+  who may reach SSH every exempt network must be contained in it,
+  so exemption can never widen reachability. Prefer a `/32` (or
+  `/128`) for the monitoring host; the daemon's own auth
+  penalties and key-only auth still apply to exempt sources.
+  Example: `ssh_rate_exempt_sources=198.51.100.10/32`.
 - `render` prints the ruleset for humans, `check` validates the
   config and encodes the nfnetlink batch without sending it,
   `apply` atomically replaces only table

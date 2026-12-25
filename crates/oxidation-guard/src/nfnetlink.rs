@@ -688,6 +688,39 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
         } else {
             families.iter().map(|_| None).collect()
         };
+        // Rate-exempt automation/monitoring sources: one anonymous
+        // set per family, accepted before the meter rules exactly
+        // as render() prints them. Containment in ssh_sources is
+        // validated in Config::validate, so this cannot widen who
+        // reaches SSH.
+        let mut exempt_sets: Vec<(bool, String, u32)> = Vec::new();
+        if config.ssh_rate_per_minute > 0 {
+            for v6 in [false, true] {
+                let mut elements = Vec::new();
+                for source in &config.ssh_rate_exempt_sources {
+                    let (source_v6, start, end) = cidr_element(source)?;
+                    if source_v6 == v6 {
+                        elements.push((start, Some(end)));
+                    }
+                }
+                if !elements.is_empty() {
+                    let (key_type, key_len) = if v6 {
+                        (TYPE_IP6ADDR, 16)
+                    } else {
+                        (TYPE_IPADDR, 4)
+                    };
+                    let (set, id) = add_anon_set(
+                        &mut batch,
+                        &mut next_set_id,
+                        key_type,
+                        key_len,
+                        true,
+                        &elements,
+                    );
+                    exempt_sets.push((v6, set, id));
+                }
+            }
+        }
         let accept_source_sets = make_source_sets(&mut batch, &mut next_set_id);
         let ssh_match = |v6: bool, source_set: &Option<(String, u32)>| -> Vec<Vec<u8>> {
             let mut rule = Vec::new();
@@ -698,6 +731,14 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
             rule.extend(match_tcp_dport(22));
             rule
         };
+        for (v6, set, id) in &exempt_sets {
+            let mut rule = Vec::new();
+            rule.extend(match_saddr(*v6));
+            rule.push(expr_lookup(set, *id));
+            rule.extend(match_tcp_dport(22));
+            rule.push(expr_verdict(NF_ACCEPT));
+            add_rule(&mut batch, "input", &rule);
+        }
         if config.ssh_rate_per_minute > 0 {
             for ((v6, _, meter), source_set) in families.iter().zip(&meter_source_sets) {
                 let mut rule = ssh_match(*v6, source_set);

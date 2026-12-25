@@ -59,7 +59,9 @@ normalize() {
       -e 's/meta l4proto udp th dport/udp dport/g' \
       -e 's/meta l4proto udp @th,0,32 0x430044/udp sport 67 udp dport 68/' \
       -e 's/meta nfproto ipv4 meta l4proto icmp @th,0,8/icmp type/g' \
+      -e 's/icmp type { 0x3, 0xb, 0xc }/icmp type { destination-unreachable, time-exceeded, parameter-problem }/' \
       -e 's/meta nfproto ipv6 meta l4proto ipv6-icmp @th,0,8/icmpv6 type/g' \
+      -e 's/icmpv6 type { 0x1, 0x2, 0x3, 0x4, 0x82, 0x86, 0x87, 0x88 }/icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, mld-listener-query, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }/' \
       -e 's/icmp type 0x8/icmp type echo-request/' \
       -e 's/icmpv6 type 0x80/icmpv6 type echo-request/' \
       -e 's/meta nfproto ipv4 add/add/' \
@@ -120,8 +122,10 @@ EOF
 "$GUARD" apply --config "$WORK/full.conf"
 "$GUARD" apply --config "$WORK/full.conf"
 nft list table inet oxidation_guard > "$WORK/full.txt"
-grep -q "192.0.2.0/24" "$WORK/full.txt" || fail "v4 ssh source missing"
-grep -q "2001:db8::/32" "$WORK/full.txt" || fail "v6 ssh source missing"
+# nft prints nfnetlink-loaded addresses as hex payload matches
+# on some versions (0xc0000200/24), dotted on others.
+grep -qE "192\.0\.2\.0/24|0xc0000200/24" "$WORK/full.txt" || fail "v4 ssh source missing"
+grep -qE "2001:db8::/32|0x20010db8" "$WORK/full.txt" || fail "v6 ssh source missing"
 grep -q "9091" "$WORK/full.txt" || fail "extra tcp port missing"
 "$GUARD" status
 "$GUARD" remove
@@ -130,5 +134,21 @@ if "$GUARD" status 2>/dev/null; then
   fail "status should fail after remove"
 fi
 echo "status after remove correctly reports not-loaded"
+
+say "ssh_rate_exempt_sources accepted before the meter"
+cat > "$WORK/exempt.conf" <<'EOF'
+ssh_sources=10.99.0.0/24
+ssh_rate=10
+ssh_rate_exempt_sources=10.99.0.2/32
+EOF
+"$GUARD" apply --config "$WORK/exempt.conf"
+nft list table inet oxidation_guard > "$WORK/exempt.txt"
+grep -qE "10\.99\.0\.2|0xa630002" "$WORK/exempt.txt" || fail "exempt source missing"
+exempt_line=$(grep -nE "10\.99\.0\.2|0xa630002" "$WORK/exempt.txt" | head -1 | cut -d: -f1)
+meter_line=$(grep -n "ssh_rate4" "$WORK/exempt.txt" | tail -1 | cut -d: -f1)
+[ "$exempt_line" -lt "$meter_line" ] \
+  || fail "exempt accept must precede meter rule"
+"$GUARD" remove
+echo "exempt source accepted before meter (line $exempt_line < $meter_line)"
 
 echo "PASS: oxidation-guard nfnetlink backend (netns proof)"

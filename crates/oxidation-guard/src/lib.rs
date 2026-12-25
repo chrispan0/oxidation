@@ -59,6 +59,9 @@ Config (default /etc/oxidation/guard.conf), key=value lines:
   allow_no_ssh=no       set yes to apply a config with no port 22
   ssh_sources=          CIDRs allowed to reach SSH (default anywhere)
   ssh_rate=10           new SSH conns/min/source before drop (0=off)
+  ssh_rate_exempt_sources=
+                        CIDRs exempt from ssh_rate only (automation/
+                        monitoring); still bound by ssh_sources
   dhcp_client=on        accept DHCPv4 replies udp 67->68 (default on)
   log_drops=on          rate-limited kernel log of dropped input
 ";
@@ -75,6 +78,14 @@ pub struct Config {
     pub ssh_sources: Vec<String>,
     /// New SSH connections per minute per source before drop; 0 = off.
     pub ssh_rate_per_minute: u32,
+    /// Sources exempt from the ssh_rate meter only (automation /
+    /// monitoring that legitimately opens many short SSH sessions).
+    /// Empty = nobody exempt (the default; policy unchanged). An
+    /// exempt source is accepted before the meter rules but gains
+    /// nothing else: when `ssh_sources` restricts who may reach
+    /// SSH at all, every exempt network must be contained in it
+    /// (validated), so exemption can never widen reachability.
+    pub ssh_rate_exempt_sources: Vec<String>,
     pub dhcp_client: bool,
     pub log_drops: bool,
 }
@@ -89,6 +100,7 @@ impl Default for Config {
             allow_no_ssh: false,
             ssh_sources: Vec::new(),
             ssh_rate_per_minute: 10,
+            ssh_rate_exempt_sources: Vec::new(),
             dhcp_client: true,
             log_drops: true,
         }
@@ -145,7 +157,7 @@ fn valid_cidr(text: &str) -> bool {
     }
 }
 
-fn parse_sources(value: &str) -> Result<Vec<String>, String> {
+fn parse_sources(key: &str, value: &str) -> Result<Vec<String>, String> {
     let mut sources = Vec::new();
     if value.trim().is_empty() {
         return Ok(sources);
@@ -155,16 +167,16 @@ fn parse_sources(value: &str) -> Result<Vec<String>, String> {
         // Parsed as an address, never interpolated raw: a config
         // value must not be able to inject ruleset syntax.
         if !valid_cidr(item) {
-            return Err(format!("ssh_sources: invalid CIDR \"{item}\""));
+            return Err(format!("{key}: invalid CIDR \"{item}\""));
         }
         if sources.iter().any(|seen: &String| seen == item) {
-            return Err(format!("ssh_sources: duplicate \"{item}\""));
+            return Err(format!("{key}: duplicate \"{item}\""));
         }
         sources.push(item.to_owned());
     }
     if sources.len() > 64 {
         return Err(format!(
-            "ssh_sources: {} networks is not a guard policy; cap is 64",
+            "{key}: {} networks is not a guard policy; cap is 64",
             sources.len()
         ));
     }
@@ -211,7 +223,10 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
                 }
             }
             "allow_no_ssh" => config.allow_no_ssh = parse_bool(key, value)?,
-            "ssh_sources" => config.ssh_sources = parse_sources(value)?,
+            "ssh_sources" => config.ssh_sources = parse_sources(key, value)?,
+            "ssh_rate_exempt_sources" => {
+                config.ssh_rate_exempt_sources = parse_sources(key, value)?
+            }
             "ssh_rate" => {
                 config.ssh_rate_per_minute = value
                     .trim()
@@ -224,6 +239,61 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         }
     }
     Ok(config)
+}
+
+/// (is_v6, network address as u128, prefix length) for a valid CIDR.
+fn cidr_parts(text: &str) -> Option<(bool, u128, u8)> {
+    let (addr, prefix) = match text.split_once('/') {
+        Some((addr, prefix)) => (addr, prefix.parse::<u8>().ok()?),
+        None => (text, if text.contains(':') { 128 } else { 32 }),
+    };
+    match addr.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => {
+            if prefix > 32 {
+                return None;
+            }
+            let bits = u128::from(u32::from(v4));
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::from(u32::MAX << (32 - prefix))
+            };
+            Some((false, bits & mask, prefix))
+        }
+        IpAddr::V6(v6) => {
+            if prefix > 128 {
+                return None;
+            }
+            let bits = u128::from(v6);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            Some((true, bits & mask, prefix))
+        }
+    }
+}
+
+/// True when `inner` is the same family as `outer` and fully
+/// contained in it.
+fn cidr_contains(outer: &str, inner: &str) -> bool {
+    let (Some((outer_v6, outer_net, outer_prefix)), Some((inner_v6, inner_net, inner_prefix))) =
+        (cidr_parts(outer), cidr_parts(inner))
+    else {
+        return false;
+    };
+    if outer_v6 != inner_v6 || outer_prefix > inner_prefix {
+        return false;
+    }
+    let mask = if outer_prefix == 0 {
+        0
+    } else if outer_v6 {
+        u128::MAX << (128 - outer_prefix)
+    } else {
+        u128::from(u32::MAX << (32 - outer_prefix))
+    };
+    inner_net & mask == outer_net
 }
 
 impl Config {
@@ -246,6 +316,50 @@ impl Config {
             return Err("ssh_sources is set but allow_tcp has no port 22; \
                  refusing a restriction on a port that is not open"
                 .to_owned());
+        }
+        for source in &self.ssh_rate_exempt_sources {
+            if !valid_cidr(source) {
+                return Err(format!(
+                    "ssh_rate_exempt_sources: invalid CIDR \"{source}\""
+                ));
+            }
+            // A /0 exemption silently disables the meter for the
+            // world; that decision is spelled ssh_rate=0.
+            if cidr_parts(source).is_some_and(|(_, _, prefix)| prefix == 0) {
+                return Err(format!(
+                    "ssh_rate_exempt_sources: \"{source}\" exempts everyone; \
+                     use ssh_rate=0 to disable the meter explicitly"
+                ));
+            }
+        }
+        if !self.ssh_rate_exempt_sources.is_empty() {
+            if !self.allow_tcp.contains(&22) {
+                return Err("ssh_rate_exempt_sources is set but allow_tcp has no \
+                     port 22; refusing an exemption on a port that is not open"
+                    .to_owned());
+            }
+            if self.ssh_rate_per_minute == 0 {
+                return Err("ssh_rate_exempt_sources is set but ssh_rate=0; \
+                     refusing a dead exemption (the meter is already off)"
+                    .to_owned());
+            }
+            // Exemption must never widen who can reach SSH: with a
+            // source restriction in force, every exempt network
+            // must already be inside it.
+            if !self.ssh_sources.is_empty() {
+                for exempt in &self.ssh_rate_exempt_sources {
+                    if !self
+                        .ssh_sources
+                        .iter()
+                        .any(|source| cidr_contains(source, exempt))
+                    {
+                        return Err(format!(
+                            "ssh_rate_exempt_sources: \"{exempt}\" is not contained \
+                             in ssh_sources; exemption must not widen SSH reachability"
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -329,6 +443,37 @@ pub fn render(config: &Config) -> String {
             }
         }
         if config.ssh_rate_per_minute > 0 {
+            // Automation/monitoring exemption: accepted before the
+            // meter, bound by ssh_sources containment (validated).
+            for (family, exempt) in [
+                (
+                    "ip",
+                    config
+                        .ssh_rate_exempt_sources
+                        .iter()
+                        .filter(|source| !source.contains(':'))
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    "ip6",
+                    config
+                        .ssh_rate_exempt_sources
+                        .iter()
+                        .filter(|source| source.contains(':'))
+                        .collect::<Vec<_>>(),
+                ),
+            ] {
+                if !exempt.is_empty() {
+                    out.push_str(&format!(
+                        "    {family} saddr {{ {} }} tcp dport 22 accept\n",
+                        exempt
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
             for (rule, meter, key) in &meter_rules {
                 out.push_str(&format!(
                     "    {rule} ct state new meter {meter} {{ {key} limit rate over {}/minute }} drop\n",
@@ -651,6 +796,52 @@ mod tests {
         assert!(!ruleset.contains("meter ssh_rate"));
         let bad_rate = parse_config("ssh_rate=601\n").unwrap();
         assert!(bad_rate.validate().is_err());
+    }
+
+    #[test]
+    fn ssh_rate_exemption_is_meter_only_and_default_off() {
+        // Default unchanged: no exemption, meter present.
+        let ruleset = render(&Config::default());
+        assert!(ruleset.contains("meter ssh_rate4"));
+        assert!(!ruleset.contains("198.51.100.10"));
+
+        let config =
+            parse_config("ssh_rate_exempt_sources=198.51.100.10/32,2001:db8:1::/48\n").unwrap();
+        assert!(config.validate().is_ok());
+        let ruleset = render(&config);
+        let exempt_at = ruleset.find("198.51.100.10/32").unwrap();
+        let meter_at = ruleset.find("meter ssh_rate4").unwrap();
+        assert!(exempt_at < meter_at, "exempt accept must precede meter");
+        assert!(ruleset.contains("ip6 saddr { 2001:db8:1::/48 } tcp dport 22 accept"));
+        // nfnetlink encoding agrees (check path encodes cleanly).
+        assert!(nfnetlink::encode_apply_batch(&config).is_ok());
+
+        // /0 exemption, dead exemption, and widening past
+        // ssh_sources are all refused.
+        for text in [
+            "ssh_rate_exempt_sources=0.0.0.0/0\n",
+            "ssh_rate_exempt_sources=::/0\n",
+            "ssh_rate=0\nssh_rate_exempt_sources=198.51.100.10/32\n",
+            "allow_tcp=9091\nallow_no_ssh=yes\nssh_rate_exempt_sources=198.51.100.10/32\n",
+            "ssh_sources=192.0.2.0/24\nssh_rate_exempt_sources=198.51.100.10/32\n",
+            "ssh_sources=192.0.2.0/24\nssh_rate_exempt_sources=192.0.2.0/23\n",
+            "ssh_rate_exempt_sources=198.51.100.10/32,198.51.100.10/32\n",
+            "ssh_rate_exempt_sources=not-a-cidr\n",
+        ] {
+            let config = parse_config(text);
+            assert!(
+                config.is_err() || config.unwrap().validate().is_err(),
+                "must refuse: {text:?}"
+            );
+        }
+        // Contained exemption under a source restriction is fine.
+        let config = parse_config(
+            "ssh_sources=192.0.2.0/24,2001:db8::/32\n\
+             ssh_rate_exempt_sources=192.0.2.10/32,2001:db8:1::/48\n",
+        )
+        .unwrap();
+        assert!(config.validate().is_ok());
+        assert!(nfnetlink::encode_apply_batch(&config).is_ok());
     }
 
     struct ApplyFailBackend;
