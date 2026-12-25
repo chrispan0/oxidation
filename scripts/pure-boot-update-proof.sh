@@ -57,7 +57,7 @@ printf 'oxidation-pure 1.1.0\n' > rootfs-b/etc/oxidation/slot-release
     --slot-version 1.2.0-bad --fail --out initrd-bad.img | tee logs/mkinitrd-bad.log
 # rootfs-b partition image for the update bundle (C GAP: mke2fs -d).
 truncate -s 1G rootfs-b.img
-mke2fs -q -t ext4 -F -L root-b -d rootfs-b rootfs-b.img
+mke2fs -q -t ext4 -F -L root-b -E no_copy_xattrs -d rootfs-b rootfs-b.img
 
 say "install slot A to disk image (GPT+ESP pure Rust, ext4 via mke2fs)"
 "$BIN/oxidation-pure-install" --out disk.img --bootloader "$BOOT_EFI" \

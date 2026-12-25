@@ -1007,6 +1007,30 @@ fn var_candidates(config: &PureConfig) -> Vec<String> {
     }
 }
 
+/// Mount ext4 with a SELinux defcontext so unlabeled files get
+/// the Pure type for this partition (slot root = rootfs_t, var
+/// = var_t) instead of the ext4 fs_t default, which no domain
+/// may execute (2026-12-25 alpha installed-disk proof: stage 2
+/// exec denied under enforcing). Files with real xattr labels
+/// keep them; crown jewels are relabelled/transitions as
+/// before. If the policy is not loaded (permissive fallback)
+/// the kernel rejects the context, so retry without it.
+fn mount_ext4_defcontext(
+    device: &str,
+    target: &str,
+    flags: rustix::mount::MountFlags,
+    defcontext_type: &str,
+) -> Result<(), rustix::io::Errno> {
+    let data = std::ffi::CString::new(format!(
+        "defcontext=system_u:object_r:{defcontext_type}"
+    ))
+    .expect("static defcontext");
+    match rustix::mount::mount(device, target, "ext4", flags, Some(data.as_c_str())) {
+        Ok(()) => Ok(()),
+        Err(_) => rustix::mount::mount(device, target, "ext4", flags, None::<&std::ffi::CStr>),
+    }
+}
+
 /// Mount the persistent var partition at /var and, on installed
 /// disks, the slot root read-only at /sysroot for verification.
 fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
@@ -1064,12 +1088,11 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
         }
     }
     let _ = fs::create_dir_all("/var");
-    match rustix::mount::mount(
+    match mount_ext4_defcontext(
         device.as_str(),
         "/var",
-        "ext4",
         rustix::mount::MountFlags::NOSUID | rustix::mount::MountFlags::NODEV,
-        None::<&std::ffi::CStr>,
+        "var_t",
     ) {
         Ok(()) => log(&format!(
             "var: mounted {device} ext4 on /var (nosuid,nodev)"
@@ -1097,14 +1120,13 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
         match ext4_label(Path::new(&root_device)).as_deref() {
             Some(label) if label == expected => {
                 let _ = fs::create_dir_all("/sysroot");
-                match rustix::mount::mount(
+                match mount_ext4_defcontext(
                     root_device.as_str(),
                     "/sysroot",
-                    "ext4",
                     rustix::mount::MountFlags::RDONLY
                         | rustix::mount::MountFlags::NOSUID
                         | rustix::mount::MountFlags::NODEV,
-                    None::<&std::ffi::CStr>,
+                    "rootfs_t",
                 ) {
                     Ok(()) => {
                         let release = fs::read_to_string("/sysroot/etc/oxidation/slot-release")

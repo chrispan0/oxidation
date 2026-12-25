@@ -279,6 +279,16 @@ fn make_ext4(
     drop(file);
     let mut cmd = Command::new("mke2fs");
     cmd.args(["-q", "-t", "ext4", "-F", "-L", label]);
+    if populate.is_some() {
+        // Never copy host xattrs into the image: a build host with
+        // SELinux labels staging files (e.g. virt_image_t), which
+        // are unlabeled_t under the Pure policy and make the
+        // installed root/var unusable under enforcing
+        // (2026-12-25 alpha installed-disk proof). Pure labels
+        // come from fs defaults + filename transitions + the
+        // PID 1 relabel map, not from the build host.
+        cmd.args(["-E", "no_copy_xattrs"]);
+    }
     if let Some(dir) = populate {
         cmd.arg("-d").arg(dir);
     }
