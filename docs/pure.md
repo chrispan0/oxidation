@@ -141,9 +141,13 @@ commits; each item's gaps stay listed):
   default profile still allows nested user namespaces and ~479
   syscalls, there is no LSM profile, the shipped sigstore-crate
   verifier behind the cosign trait is not landed (cosign CLI is
-  dev/donor proof only), and the `oxctl compose` subset is a
-  decision, not yet a proven surface. Containers are not in the
-  benchmark image.
+  dev/donor proof only). The `oxctl compose` subset
+  (up/down/ps/config) is implemented and measured rootless on
+  BITSoc 2026-12-24 (two busybox services, seccomp deny profile
+  mandatory, port publishing and service-name DNS parsed but not
+  wired; rootless cgroup placement on systemd hosts is a recorded
+  gap). Containers are not in the benchmark image and not yet in
+  the shipped rootfs.
 - **Benchmarks vs Debian 13** (serial clean-host run on
   bitsoc-svr, 2026-12-24 evening, 2 vCPU / 4 GiB, 5 alternating
   boots per side; full method, samples, and losses in
@@ -158,12 +162,16 @@ commits; each item's gaps stay listed):
   less (6 user processes vs 113, no package manager/coreutils,
   oxsh interim, SELinux permissive, no Wi-Fi/containers in that
   image), so these are measured ratios on one host, not a
-  general faster-than-Debian claim. Findings kept as limits:
-  SFTP large `put` truncates (705 KiB fails, 32 KiB succeeds),
-  oxidation-boot panics if the serial console client is absent
-  (`Failed to write to stdout`, 2/2 attempts with QEMU serial
-  `nowait`), and the guard SSH rate limit (10/min/source,
-  burst 5) drops unpaced automation.
+  general faster-than-Debian claim. Findings from that run:
+  SFTP large `put` truncated (705 KiB failed) and oxidation-boot
+  panicked if the serial console client was absent; both were
+  fixed after the run (SFTP reads the russh channel so the
+  receive window throttles instead of disconnecting, 8 MiB and
+  64 MiB privsep puts byte-identical; bootloader console logging
+  is best-effort, UEFI build verified, headless QEMU proof still
+  owed). The same slow-consumer disconnect class remains open
+  for shell/exec stdin. The guard SSH rate limit (10/min/source,
+  burst 5) still drops unpaced automation.
 
 Honest limits: direct-kernel boots without a slot still run
 from the initramfs (ephemeral var, loudly logged); no SELinux
@@ -172,14 +180,14 @@ modules actually shipped in the rootfs (the static list remains
 the storage floor, unshipped drivers are logged not loaded); no
 Wi-Fi association (transport landed, hwsim/live-AP proof owed;
 wired-only claim), containers not yet in the shipped rootfs
-(pull/cosign core and seccomp proof landed; compose subset,
-sigstore verifier, and LSM profile are gaps), brush only in
-the image when supplied to the builder, A/B update + rollback
+(pull/cosign core, seccomp proof, and compose subset landed;
+sigstore verifier and LSM profile are gaps), A/B update + rollback
 not yet proven end to end on Pure (design and staged proof in
 docs/pure-ab-upgrade-design.md and docs/pure-boot-update.md),
-SELinux enforcing is a beta gate, SFTP large-put truncation,
-bootloader serial-absent panic, and block-device install /
-bare-metal and Ventoy mileage are still alpha gates. Pure is
+SELinux enforcing is a beta gate, shell/exec stdin
+slow-consumer throttling and the bootloader headless-boot proof
+are still owed, and block-device install / bare-metal and
+Ventoy mileage are still alpha gates. Pure is
 not installable on a machine you care about yet.
 
 ## Architecture

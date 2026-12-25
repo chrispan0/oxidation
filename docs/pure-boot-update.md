@@ -193,13 +193,15 @@ VM during first boot, OCI-shaped metadata applied on host. Live OCI
 fetch is unproven until a Pure qcow2 boots on Oracle (the 1.1 Oracle
 instance is still sudo-bricked; fresh import needed).
 
-## Containers: youki (proof only)
+## Containers: youki (alpha scope; proof record below)
 
-Decision (Chris, 2026-12-24): youki is **proof-only**. It is not
-shipped in the alpha rootfs and Pure makes no container-runtime
-claim. The proof below stands as evidence for a future decision;
-shipping youki needs seccomp profile support and a fresh decision
-from Chris.
+Decision (Chris, 2026-12-24, later the same day): containers are
+**in alpha scope** — youki + `oxidation-contain` (OCI pull, cosign
+verify-before-unpack, `oxctl compose` subset), superseding the
+earlier proof-only call recorded in this section's first version.
+Current status and gaps live in docs/pure-containers.md and
+docs/pure.md; containers are not yet in the shipped rootfs. The
+proof below stands as the original runtime evidence.
 
 youki 0.9.0 (Rust OCI runtime) runs a Pure-like rootfs rootlessly:
 static musl Rust payload as PID 1 in pid/network/mount/uts/ipc/user
@@ -210,9 +212,11 @@ namespaces, read-only root, no capabilities, `noNewPrivileges`
   because the Fedora proof host uses systemd cgroups. Pure has no
   systemd: any future shipped build is cgroupfs (`v2` only). Do not
   ship the systemd feature in Pure.
-- Seccomp feature was off in the proof build (no libseccomp headers
-  on the proof host). That is one reason youki stays proof-only:
-  shipping without seccomp profile support is not acceptable.
+- Seccomp feature was off in that first proof build (no libseccomp
+  headers on the proof host). Seccomp enforcement has since been
+  proven in QEMU (rootful deny, `Seccomp: 2`, unshare blocked,
+  with an unconfined control pair); the default profile still
+  allows nested user namespaces and ~479 syscalls.
 - If a future decision ships youki, it is an external pinned
   dependency, vendored/pinned like the kernel, with its own update
   cadence in the release process.
@@ -325,7 +329,7 @@ proofs are done, integration is the long pole.
 
 | Milestone | Target | Contents | Blockers |
 | --- | --- | --- | --- |
-| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk behind flag; signed-manifest or UKI initrd integrity; installer writes real block devices in VM; youki stays proof-only (not in rootfs) | Pure rootfs/init tracks; initrd integrity decision; Chris's class schedule from Jan 11 |
+| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk behind flag; signed-manifest or UKI initrd integrity; installer writes real block devices in VM; containers in alpha scope (not yet in shipped rootfs) | Pure rootfs/init tracks; initrd integrity decision; Chris's class schedule from Jan 11 |
 | **Beta (2.0 Bronze)** | Mar 2027 | Secure Boot signed images (ceremony with Chris), Pure ISO + qcow2 published, 1.1 migration guide + export/import tooling, OCI live boot test, bare-metal/Ventoy tests, ext4-gap decision implemented or formally accepted | Signing ceremony scheduling; Oracle instance for live metadata test; physical hardware mileage; migration tooling |
 | **Final 2.0** | May 2027 | Beta soak with real A/B update cycles, rollback drills, docs/support window for 1.1, reproducible release pipeline | Beta feedback volume; graduation/May schedule; no new blockers may be introduced after beta |
 
