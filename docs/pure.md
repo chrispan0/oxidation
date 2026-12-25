@@ -171,8 +171,11 @@ commits; each item's gaps stay listed):
   receive window throttles instead of disconnecting, 8 MiB and
   64 MiB privsep puts byte-identical; bootloader console logging
   is best-effort, UEFI build verified, headless QEMU proof still
-  owed). The same slow-consumer disconnect class remains open
-  for shell/exec stdin. The guard SSH rate limit (10/min/source,
+  owed). The same slow-consumer disconnect class for shell/exec
+  stdin was fixed the same way later on 2026-12-24 (stdin reads
+  the russh channel so the receive window throttles; 8 MiB to a
+  slow consumer byte-identical, no flood disconnect). The guard
+  SSH rate limit (10/min/source,
   burst 5) still drops unpaced automation.
 
 Honest limits: direct-kernel boots without a slot still run
@@ -186,9 +189,8 @@ live-AP proof owed; wired-only claim), containers not yet in the shipped rootfs
 sigstore verifier and LSM profile are gaps), A/B update + rollback
 not yet proven end to end on Pure (design and staged proof in
 docs/pure-ab-upgrade-design.md and docs/pure-boot-update.md),
-SELinux enforcing is a beta gate, shell/exec stdin
-slow-consumer throttling and the bootloader headless-boot proof
-are still owed, and block-device install / bare-metal and
+SELinux enforcing is a beta gate, the bootloader headless-boot
+proof is still owed, and block-device install / bare-metal and
 Ventoy mileage are still alpha gates. Pure is
 not installable on a machine you care about yet.
 
