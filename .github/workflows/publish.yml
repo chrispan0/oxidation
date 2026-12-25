@@ -170,7 +170,7 @@ jobs:
             --output localhost/oxidation:rechunked
 
       - name: Install Syft
-        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
       # image_id is the immutable ID of exactly what was scanned; the
       # publish job pushes that ID, not the mutable local tag.
@@ -347,7 +347,7 @@ jobs:
             --output localhost/oxidation:rechunked
 
       - name: Install Syft
-        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
       # image_id is the immutable ID of exactly what was scanned; the
       # publish job pushes that ID, not the mutable local tag.
