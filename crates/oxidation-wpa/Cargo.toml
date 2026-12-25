@@ -14,9 +14,10 @@ path = "src/main.rs"
 
 [features]
 default = []
-# Real AF_NETLINK socket in the binary only. The library (codec,
-# supplicant, session driver) stays zero-dependency either way.
-transport = ["dep:nix"]
+# Real AF_NETLINK + AF_PACKET sockets in the binary only. The
+# library (codec, supplicant, session driver, packet framing)
+# stays zero-dependency either way.
+transport = ["dep:nix", "dep:smoltcp"]
 
 # Zero library dependencies on purpose: the handshake crypto
 # (SHA-1, HMAC, PBKDF2, AES-128 key wrap) is implemented in-tree
@@ -31,3 +32,15 @@ transport = ["dep:nix"]
 # itself is zero-unsafe. Optional so the library and its tests
 # build with no dependencies at all.
 nix = { version = "=0.31.4", default-features = false, features = ["net", "socket"], optional = true }
+# AF_PACKET fallback frame socket, binary only. Measured
+# 2026-12-25: nix 0.31.4/0.32.0 (LinkAddr field private,
+# SockaddrLike sealed), rustix 1.1.7 (no sockaddr_ll) and
+# socket2 0.6.7 (no packet address) cannot bind/sendto
+# AF_PACKET from safe Rust; af_packet is GPL-3.0 and
+# unmaintained since 2020. smoltcp's phy::RawSocket is the
+# maintained 0BSD safe API that can (AF_PACKET/SOCK_RAW
+# internally, unsafe inside smoltcp/libc, zero unsafe here).
+# Minimal features: std + raw socket + Ethernet; proto-ipv4 /
+# socket-raw are smoltcp's compile-time minimum, not a stack we
+# run. It binds ETH_P_ALL (see src/packet.rs exposure note).
+smoltcp = { version = "=0.13.0", default-features = false, features = ["std", "phy-raw_socket", "medium-ethernet", "proto-ipv4", "socket-raw"], optional = true }

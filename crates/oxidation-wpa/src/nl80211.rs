@@ -179,13 +179,10 @@ pub fn build_connect(
 /// CMD_CONNECT asking the driver to deliver EAPOL over the nl80211
 /// socket itself (ATTR_CONTROL_PORT_OVER_NL80211 +
 /// CMD_CONTROL_PORT_FRAME), so the supplicant needs no AF_PACKET
-/// socket. Why this route: neither `nix` 0.31.4 (no public
-/// `LinkAddr` constructor) nor `rustix` 1.1.6 (no sockaddr_ll type)
-/// can bind/sendto AF_PACKET from safe Rust, and Oxidation code is
-/// zero-unsafe. Drivers without control-port-over-nl80211 support
-/// reject this CONNECT; that failure is loud, never a silent
-/// fallback, and AF_PACKET remains the documented gap (see
-/// docs/pure-wifi-wpa2.md).
+/// socket. Drivers without control-port-over-nl80211 support
+/// reject this spelling with EOPNOTSUPP; the session driver then
+/// retries with EAPOL on AF_PACKET (see `crate::packet` for the
+/// safe-Rust route and docs/pure-wifi-wpa2.md).
 pub fn build_connect_control_port(
     family_id: u16,
     seq: u32,
@@ -280,33 +277,53 @@ pub fn build_associate(
     ssid: &[u8],
     frequency_mhz: u32,
 ) -> Vec<u8> {
-    build_message(
-        family_id,
-        CMD_ASSOCIATE,
-        seq,
-        &[
-            (ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec()),
-            (ATTR_MAC, bssid.to_vec()),
-            (ATTR_SSID, ssid.to_vec()),
-            (ATTR_WIPHY_FREQ, frequency_mhz.to_ne_bytes().to_vec()),
-            (ATTR_IE, crate::eapol::rsn_ie()),
-            (ATTR_USE_MFP, MFP_NO.to_ne_bytes().to_vec()),
-            (ATTR_WPA_VERSIONS, WPA_VERSION_2.to_ne_bytes().to_vec()),
-            (
-                ATTR_CIPHER_SUITES_PAIRWISE,
-                CIPHER_CCMP.to_ne_bytes().to_vec(),
-            ),
-            (ATTR_CIPHER_SUITE_GROUP, CIPHER_CCMP.to_ne_bytes().to_vec()),
-            (ATTR_AKM_SUITES, AKM_PSK.to_ne_bytes().to_vec()),
-            (ATTR_CONTROL_PORT, Vec::new()),
-            (
-                ATTR_CONTROL_PORT_ETHERTYPE,
-                ETHERTYPE_PAE.to_ne_bytes().to_vec(),
-            ),
-            (ATTR_CONTROL_PORT_OVER_NL80211, Vec::new()),
-            (ATTR_SOCKET_OWNER, Vec::new()),
-        ],
-    )
+    build_associate_mode(family_id, seq, ifindex, bssid, ssid, frequency_mhz, true)
+}
+
+/// CMD_ASSOCIATE with the EAPOL channel spelled out.
+/// `control_port_over_nl80211: true` delivers EAPOL as
+/// CMD_CONTROL_PORT_FRAME events on the netlink socket. `false`
+/// keeps ATTR_CONTROL_PORT + ethertype (so the kernel treats
+/// 0x888e as the control-port protocol: port-unauthorized data
+/// is dropped, EAPOL is not encrypted before authorization) but
+/// delivers EAPOL to an AF_PACKET socket instead -- the fallback
+/// for drivers without control-port-over-nl80211 support, which
+/// reject the `true` spelling with EOPNOTSUPP. See
+/// `crate::packet`.
+pub fn build_associate_mode(
+    family_id: u16,
+    seq: u32,
+    ifindex: u32,
+    bssid: [u8; 6],
+    ssid: &[u8],
+    frequency_mhz: u32,
+    control_port_over_nl80211: bool,
+) -> Vec<u8> {
+    let mut attrs: Vec<(u16, Vec<u8>)> = vec![
+        (ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec()),
+        (ATTR_MAC, bssid.to_vec()),
+        (ATTR_SSID, ssid.to_vec()),
+        (ATTR_WIPHY_FREQ, frequency_mhz.to_ne_bytes().to_vec()),
+        (ATTR_IE, crate::eapol::rsn_ie()),
+        (ATTR_USE_MFP, MFP_NO.to_ne_bytes().to_vec()),
+        (ATTR_WPA_VERSIONS, WPA_VERSION_2.to_ne_bytes().to_vec()),
+        (
+            ATTR_CIPHER_SUITES_PAIRWISE,
+            CIPHER_CCMP.to_ne_bytes().to_vec(),
+        ),
+        (ATTR_CIPHER_SUITE_GROUP, CIPHER_CCMP.to_ne_bytes().to_vec()),
+        (ATTR_AKM_SUITES, AKM_PSK.to_ne_bytes().to_vec()),
+        (ATTR_CONTROL_PORT, Vec::new()),
+        (
+            ATTR_CONTROL_PORT_ETHERTYPE,
+            ETHERTYPE_PAE.to_ne_bytes().to_vec(),
+        ),
+    ];
+    if control_port_over_nl80211 {
+        attrs.push((ATTR_CONTROL_PORT_OVER_NL80211, Vec::new()));
+    }
+    attrs.push((ATTR_SOCKET_OWNER, Vec::new()));
+    build_message(family_id, CMD_ASSOCIATE, seq, &attrs)
 }
 
 pub fn build_disconnect(family_id: u16, seq: u32, ifindex: u32) -> Vec<u8> {
@@ -723,6 +740,31 @@ mod tests {
             .attrs
             .iter()
             .any(|a| a.kind == ATTR_SOCKET_OWNER && a.value.is_empty()));
+    }
+
+    #[test]
+    fn associate_spells_eapol_channel() {
+        let aa = [0, 0x13, 0x18, 0x2a, 0x4b, 0x5c];
+        let has = |msg: &[u8], kind: u16| {
+            parse_message(msg)
+                .expect("parse")
+                .attrs
+                .iter()
+                .any(|a| a.kind == kind)
+        };
+        // Control-port spelling: EAPOL over nl80211.
+        let cp = build_associate(42, 7, 3, aa, b"OxidationPure", 2437);
+        assert!(has(&cp, ATTR_CONTROL_PORT));
+        assert!(has(&cp, ATTR_CONTROL_PORT_ETHERTYPE));
+        assert!(has(&cp, ATTR_CONTROL_PORT_OVER_NL80211));
+        // AF_PACKET spelling: control-port protocol still declared
+        // (port gating + no-encrypt-before-authorized), delivery
+        // to the packet socket instead of netlink.
+        let pkt = build_associate_mode(42, 7, 3, aa, b"OxidationPure", 2437, false);
+        assert!(has(&pkt, ATTR_CONTROL_PORT));
+        assert!(has(&pkt, ATTR_CONTROL_PORT_ETHERTYPE));
+        assert!(!has(&pkt, ATTR_CONTROL_PORT_OVER_NL80211));
+        assert!(has(&pkt, ATTR_SOCKET_OWNER));
     }
 
     #[test]

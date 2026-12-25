@@ -68,16 +68,39 @@ failure, replay regression and timeout.
   SET_KEY, NEW_KEY, M4, SET_STATION), M1 racing the associate
   result, and the EOPNOTSUPP / association-status failures.
 - EAPOL rides **nl80211 control-port frames**
-  (`ATTR_CONTROL_PORT_OVER_NL80211` + `CMD_CONTROL_PORT_FRAME`),
-  not AF_PACKET. Measured reason: `nix` 0.31.4 has no public
-  `LinkAddr` constructor and `rustix` 1.1.6 has no sockaddr_ll
-  type, so AF_PACKET bind/sendto is not reachable from safe Rust
-  and Oxidation code is zero-unsafe. Consequence, stated plainly:
-  drivers without control-port-over-nl80211 support reject the
-  ASSOCIATE (loud errno, no silent fallback). mac80211 (hwsim,
-  Intel iwlwifi) supports it; the AF_PACKET fallback remains a
-  gap until a safe sockaddr_ll route exists upstream or a
-  reviewed exception is recorded.
+  (`ATTR_CONTROL_PORT_OVER_NL80211` + `CMD_CONTROL_PORT_FRAME`)
+  when the driver supports it, with an **AF_PACKET fallback**
+  (`crates/oxidation-wpa/src/packet.rs`, landed 2026-12-25) for
+  drivers that do not: ASSOCIATE keeps `ATTR_CONTROL_PORT` +
+  ethertype 0x888e but drops the over-nl80211 attr, and EAPOL
+  travels as Ethernet frames on a packet socket bound before
+  association. `--eapol auto` (default) tries the control port
+  first and retries the whole authenticate/associate/handshake
+  on AF_PACKET when ASSOCIATE is rejected with EOPNOTSUPP or
+  when association succeeds but no EAPOL is delivered within
+  4 s; `--eapol control-port|af-packet` pins one channel. A
+  wrong passphrase (MIC failure after EAPOL flowed) never
+  falls back. Safe-Rust route, measured 2026-12-25: `nix`
+  0.31.4 and 0.32.0 keep the `LinkAddr` field private
+  (`pub(in super::super)`) with a sealed `SockaddrLike` trait,
+  `rustix` 1.1.7 has no `sockaddr_ll` type and its
+  `SocketAddrArg` is an unsafe trait, `socket2` 0.6.7 has no
+  packet address, and `af_packet` is GPL-3.0/unmaintained since
+  2020 -- so the binary (only, behind `transport`) uses
+  `smoltcp` 0.13.0 `phy::RawSocket` (0BSD, minimal features) as
+  the frame socket. Oxidation code stays zero-unsafe; unsafe
+  lives inside smoltcp/libc, same ledger shape as nix.
+  Exposure, stated plainly: smoltcp binds ETH_P_ALL, so the
+  fallback socket receives every frame on the interface while
+  open (filtered to EAPOL for us from the authenticator before
+  it reaches the supplicant, opened only for the handshake --
+  in auto mode only after the control-port attempt failed --
+  and CAP_NET_RAW is required). A nix `LinkAddr` constructor
+  upstream would let this bind ETH_P_PAE only and drop the
+  smoltcp dependency; that remains the preferred end state.
+  smoltcp also panics on socket errors other than WouldBlock:
+  the supplicant dies, SOCKET_OWNER drops the association,
+  fail-closed if inelegant.
 - Real socket: binary only, `--features transport`, workspace
   `nix =0.31.4` pin (same as oxidation-net/guard, dependency-
   unsafe ledger entry unchanged). Nonblocking AF_NETLINK /
@@ -139,16 +162,20 @@ reason 15 seconds after a locally-"connected" handshake.
    AP + one Intel card still owed. Until then Pure is wired-only
    in its claims and says so.
 2. **AF_PACKET fallback** for drivers without
-   control-port-over-nl80211 (see above).
+   control-port-over-nl80211: implemented (see Transport);
+   hwsim proof of the AF_PACKET spelling is recorded below
+   once run, real-driver proof still rides on item 1.
 3. **Roaming, PMK caching, FT (802.11r), MFP (802.11w),
    WPA3-SAE, EAP/802.1X**: not implemented, not claimed. SAE is
    the known hard part (dragonfly); it is a post-beta decision,
    not an alpha promise. Scan/AP selection beyond "list BSSes,
    connect to named SSID/BSSID" is likewise not done.
-4. **Config surface.** The CLI takes a 0600 passphrase file;
-   wiring into pure.conf / oxidation-netd, raw 64-hex PSK, and
-   reconnect-on-drop are integration work, not done here. The
-   connect CLI holds the connection in the foreground
+4. **Config surface.** The CLI takes a 0600 passphrase file, a
+   0600 64-hex PMK file, or the seed-written 0600 `wifi.conf`
+   (`--wifi-config`, from the seed `[wifi]` table -- see
+   pure-installer.md). Wiring into pure.conf / oxidation-netd
+   and reconnect-on-drop are integration work, not done here.
+   The connect CLI holds the connection in the foreground
    (SOCKET_OWNER); there is no daemon mode yet.
 5. **Regulatory domain** (wireless-regdb) and **firmware**
    (Intel bundle, docs/pure-firmware-intel.md) are separate

@@ -7,6 +7,9 @@
 # a built oxidation-wpa binary:
 #   cargo build --release -p oxidation-wpa --features transport
 #   sudo scripts/wpa-hwsim-proof.sh ./target/release/oxidation-wpa
+# EAPOL_MODE=auto|control-port|af-packet selects the EAPOL
+# channel (default auto); WIFI_CONFIG=/path/wifi.conf connects
+# with the seed-written config instead of the passphrase file.
 # The station phy is moved into a network namespace so DHCP, ping
 # and SSH traffic must cross the simulated air; in one namespace
 # the kernel local-routes between the AP and station addresses and
@@ -56,8 +59,17 @@ printf '%s\n' "$PASS" > /tmp/psk; chmod 600 /tmp/psk
 echo "--- scan (sta netns) ---"
 ip netns exec sta "$BIN" scan "$STA_IF" || exit 1
 echo "--- connect (sta netns, background: SOCKET_OWNER) ---"
-nohup ip netns exec sta "$BIN" connect "$STA_IF" "$SSID" \
-  --passphrase-file /tmp/psk > /tmp/wpa-connect.log 2>&1 &
+EAPOL_MODE=${EAPOL_MODE:-auto}
+echo "eapol mode: $EAPOL_MODE${WIFI_CONFIG:+ wifi-config: $WIFI_CONFIG}"
+if [ -n "${WIFI_CONFIG:-}" ]; then
+  nohup ip netns exec sta "$BIN" connect "$STA_IF" \
+    --wifi-config "$WIFI_CONFIG" --eapol "$EAPOL_MODE" \
+    > /tmp/wpa-connect.log 2>&1 &
+else
+  nohup ip netns exec sta "$BIN" connect "$STA_IF" "$SSID" \
+    --passphrase-file /tmp/psk --eapol "$EAPOL_MODE" \
+    > /tmp/wpa-connect.log 2>&1 &
+fi
 for _ in $(seq 1 30); do
   grep -q "connected:" /tmp/wpa-connect.log && break
   grep -q "connect failed" /tmp/wpa-connect.log && break

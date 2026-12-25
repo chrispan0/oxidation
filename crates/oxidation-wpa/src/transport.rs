@@ -11,12 +11,12 @@
 //! VM with no wireless device.
 //!
 //! EAPOL travels as nl80211 control-port frames
-//! (`CMD_CONTROL_PORT_FRAME`), not AF_PACKET: neither `nix`
-//! 0.31.4 (no public `LinkAddr` constructor) nor `rustix` 1.1.6
-//! (no sockaddr_ll type) can bind/sendto AF_PACKET from safe
-//! Rust. Drivers without control-port-over-nl80211 support reject
-//! the CONNECT; see docs/pure-wifi-wpa2.md for the honest gap and
-//! the hwsim proof steps. No hardware claim is made here.
+//! (`CMD_CONTROL_PORT_FRAME`) when the driver supports it, with
+//! an AF_PACKET fallback channel (`crate::packet`) for drivers
+//! that reject control-port-over-nl80211 with EOPNOTSUPP or
+//! associate but never deliver EAPOL. See docs/pure-wifi-wpa2.md
+//! for the safe-Rust route, the ETH_P_ALL exposure note and the
+//! hwsim proof steps. No hardware claim is made here.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -38,6 +38,92 @@ pub trait Transport {
     /// auto-bound by its first send cannot be re-bound).
     fn join_multicast(&mut self, _mask: u32) -> Result<(), String> {
         Ok(())
+    }
+}
+
+/// One received EAPOL frame: (source MAC, raw EAPOL payload).
+pub type ReceivedEapol = ([u8; 6], Vec<u8>);
+
+/// One EAPOL channel beside the nl80211 socket: the AF_PACKET
+/// fallback. `recv_eapol` returns the source MAC with the raw
+/// EAPOL payload; the session driver still checks the source is
+/// the authenticator it associated with.
+pub trait EapolChannel {
+    fn send_eapol(&mut self, aa: [u8; 6], frame: &[u8]) -> Result<(), String>;
+    fn recv_eapol(&mut self, timeout: Duration) -> Result<Option<ReceivedEapol>, String>;
+}
+
+/// How EAPOL should travel for one connect attempt.
+pub enum EapolMode<'a> {
+    /// nl80211 control-port frames only. Drivers without
+    /// control-port-over-nl80211 support fail loud (EOPNOTSUPP).
+    ControlPort,
+    /// AF_PACKET only: associate without the over-nl80211 attr
+    /// and run the handshake on this channel, which the caller
+    /// must have bound before association so M1 cannot race past.
+    AfPacket(&'a mut (dyn EapolChannel + 'a)),
+    /// Control port first; on EOPNOTSUPP at ASSOCIATE, or on
+    /// association with no EAPOL delivered within
+    /// [`AUTO_FALLBACK_FIRST_FRAME`], disconnect and retry the
+    /// whole authenticate/associate/handshake on a channel from
+    /// this factory. The factory runs only when the fallback is
+    /// actually needed, so a missing CAP_NET_RAW never breaks a
+    /// control-port-capable driver.
+    Auto(&'a mut dyn FnMut() -> Result<Box<dyn EapolChannel>, String>),
+}
+
+/// In auto mode, how long to wait for the first EAPOL frame via
+/// the control port before concluding the driver associates but
+/// does not deliver EAPOL and falling back to AF_PACKET. APs send
+/// M1 immediately after association; 4 s is generous.
+pub const AUTO_FALLBACK_FIRST_FRAME: Duration = Duration::from_secs(4);
+
+/// A kernel ACK rejection, with the errno kept structured so the
+/// auto fallback can key on EOPNOTSUPP instead of matching text.
+struct AckError {
+    message: String,
+    errno: Option<i32>,
+}
+
+impl From<AckError> for String {
+    fn from(e: AckError) -> String {
+        e.message
+    }
+}
+
+impl From<String> for AckError {
+    fn from(message: String) -> AckError {
+        AckError {
+            message,
+            errno: None,
+        }
+    }
+}
+
+/// One connect attempt's failure. `fallback` marks the two
+/// control-port failure shapes auto mode retries on AF_PACKET;
+/// everything else (wrong passphrase MIC failure, association
+/// status, timeout after EAPOL flowed) is fatal in every mode.
+struct AttemptError {
+    message: String,
+    fallback: bool,
+}
+
+impl From<String> for AttemptError {
+    fn from(message: String) -> AttemptError {
+        AttemptError {
+            message,
+            fallback: false,
+        }
+    }
+}
+
+impl From<AckError> for AttemptError {
+    fn from(e: AckError) -> AttemptError {
+        AttemptError {
+            message: e.message,
+            fallback: false,
+        }
     }
 }
 
@@ -155,6 +241,14 @@ impl<T: Transport> Session<T> {
         what: &str,
         build: impl FnOnce(u16, u32) -> Vec<u8>,
     ) -> Result<(), String> {
+        self.request_ack_errno(what, build).map_err(String::from)
+    }
+
+    fn request_ack_errno(
+        &mut self,
+        what: &str,
+        build: impl FnOnce(u16, u32) -> Vec<u8>,
+    ) -> Result<(), AckError> {
         let seq = self.next_seq();
         let family = self.family_id;
         self.transport.send(&build(family, seq))?;
@@ -168,11 +262,14 @@ impl<T: Transport> Session<T> {
                     if error == 0 {
                         return Ok(());
                     }
-                    return Err(format!(
-                        "{what} rejected by kernel: {} (errno {})",
-                        std::io::Error::from_raw_os_error(-error),
-                        -error
-                    ));
+                    return Err(AckError {
+                        message: format!(
+                            "{what} rejected by kernel: {} (errno {})",
+                            std::io::Error::from_raw_os_error(-error),
+                            -error
+                        ),
+                        errno: Some(-error),
+                    });
                 }
             }
             // An event (or a reply to something else): queue it for
@@ -184,7 +281,9 @@ impl<T: Transport> Session<T> {
             // The deadline check in remaining() still bounds us,
             // but yield the slice to the transport.
             if self.pending.len() > 64 {
-                return Err(format!("{what}: event flood while waiting for ACK"));
+                return Err(AckError::from(format!(
+                    "{what}: event flood while waiting for ACK"
+                )));
             }
             std::thread::sleep(Duration::from_millis(1));
             // Re-queue order is preserved; but to actually read the
@@ -199,11 +298,14 @@ impl<T: Transport> Session<T> {
                                     if error == 0 {
                                         return Ok(());
                                     }
-                                    return Err(format!(
-                                        "{what} rejected by kernel: {} (errno {})",
-                                        std::io::Error::from_raw_os_error(-error),
-                                        -error
-                                    ));
+                                    return Err(AckError {
+                                        message: format!(
+                                            "{what} rejected by kernel: {} (errno {})",
+                                            std::io::Error::from_raw_os_error(-error),
+                                            -error
+                                        ),
+                                        errno: Some(-error),
+                                    });
                                 }
                             }
                             self.pending.push_back(m);
@@ -302,21 +404,43 @@ impl<T: Transport> Session<T> {
         })
     }
 
-    /// Full station flow: CONNECT (control-port-over-nl80211),
-    /// wait for the connect result, build the supplicant for the
-    /// authenticator the kernel actually associated with, then run
-    /// the 4-way handshake applying every supplicant action to
-    /// nl80211 (keys, port-authorized) and the control port
-    /// (EAPOL) until Connected or Failed. Any failure disconnects
-    /// before returning: a half-authorized station must not linger.
+    /// Full station flow over the nl80211 control port: scan,
+    /// AUTHENTICATE, ASSOCIATE, then the 4-way handshake applying
+    /// every supplicant action to nl80211 (keys, port-authorized)
+    /// and the control port (EAPOL) until Connected or Failed.
+    /// Any failure disconnects before returning: a
+    /// half-authorized station must not linger.
+    /// `make_supplicant` may be called more than once in auto
+    /// mode (fresh SNonce per call is the caller's job).
     pub fn connect_and_handshake(
         &mut self,
         ssid: &[u8],
         bssid: Option<[u8; 6]>,
         timeout: Duration,
-        make_supplicant: impl FnOnce([u8; 6]) -> Result<Supplicant, String>,
+        make_supplicant: impl FnMut([u8; 6]) -> Result<Supplicant, String>,
     ) -> Result<[u8; 6], String> {
-        match self.connect_inner(ssid, bssid, timeout, make_supplicant) {
+        self.connect_and_handshake_with(
+            ssid,
+            bssid,
+            timeout,
+            make_supplicant,
+            EapolMode::ControlPort,
+        )
+    }
+
+    /// [`Self::connect_and_handshake`] with the EAPOL channel
+    /// spelled out: control port, AF_PACKET, or auto (control
+    /// port, falling back to AF_PACKET on EOPNOTSUPP at ASSOCIATE
+    /// or on association with no EAPOL delivered).
+    pub fn connect_and_handshake_with(
+        &mut self,
+        ssid: &[u8],
+        bssid: Option<[u8; 6]>,
+        timeout: Duration,
+        mut make_supplicant: impl FnMut([u8; 6]) -> Result<Supplicant, String>,
+        mode: EapolMode<'_>,
+    ) -> Result<[u8; 6], String> {
+        match self.connect_inner(ssid, bssid, timeout, &mut make_supplicant, mode) {
             Ok(aa) => Ok(aa),
             Err(e) => {
                 // Best effort: SOCKET_OWNER also drops the
@@ -332,9 +456,9 @@ impl<T: Transport> Session<T> {
         ssid: &[u8],
         bssid: Option<[u8; 6]>,
         timeout: Duration,
-        make_supplicant: impl FnOnce([u8; 6]) -> Result<Supplicant, String>,
+        make_supplicant: &mut dyn FnMut([u8; 6]) -> Result<Supplicant, String>,
+        mode: EapolMode<'_>,
     ) -> Result<[u8; 6], String> {
-        let ifindex = self.ifindex;
         let started = Instant::now();
         let deadline = started + timeout;
         // Userspace SME: scan, pick the BSS, AUTHENTICATE, then
@@ -362,54 +486,187 @@ impl<T: Transport> Session<T> {
         if bss.frequency_mhz == 0 {
             return Err("scan result carried no frequency".into());
         }
+        match mode {
+            EapolMode::ControlPort => self
+                .attempt(ssid, &bss, started, deadline, make_supplicant, None, None)
+                .map_err(|e| e.message),
+            EapolMode::AfPacket(channel) => self
+                .attempt(
+                    ssid,
+                    &bss,
+                    started,
+                    deadline,
+                    make_supplicant,
+                    Some(channel),
+                    None,
+                )
+                .map_err(|e| e.message),
+            EapolMode::Auto(factory) => {
+                match self.attempt(
+                    ssid,
+                    &bss,
+                    started,
+                    deadline,
+                    make_supplicant,
+                    None,
+                    Some(AUTO_FALLBACK_FIRST_FRAME),
+                ) {
+                    Ok(aa) => Ok(aa),
+                    Err(e) if e.fallback => {
+                        // Drop the half-open association before
+                        // retrying on AF_PACKET; the channel is
+                        // opened now, before the second ASSOCIATE,
+                        // so message 1 cannot race past it.
+                        let _ = self.disconnect();
+                        self.pending.clear();
+                        let mut channel = factory().map_err(|open_err| {
+                            format!(
+                                "control-port EAPOL unavailable ({}) and AF_PACKET \
+                                 fallback could not open: {open_err}",
+                                e.message
+                            )
+                        })?;
+                        self.attempt(
+                            ssid,
+                            &bss,
+                            started,
+                            deadline,
+                            make_supplicant,
+                            Some(&mut *channel),
+                            None,
+                        )
+                        .map_err(|retry| {
+                            format!(
+                                "AF_PACKET fallback failed after control-port \
+                                 failure ({}): {}",
+                                e.message, retry.message
+                            )
+                        })
+                    }
+                    Err(e) => Err(e.message),
+                }
+            }
+        }
+    }
+
+    /// One authenticate/associate/handshake attempt. `channel:
+    /// None` is the control-port spelling; `Some` is AF_PACKET.
+    /// `auto_first_frame: Some(d)` marks the control-port
+    /// attempt of auto mode, whose EOPNOTSUPP / silent-EAPOL
+    /// (no frame within `d` of association) failures are
+    /// fallback-eligible instead of fatal.
+    #[allow(clippy::too_many_arguments)]
+    fn attempt(
+        &mut self,
+        ssid: &[u8],
+        bss: &Bss,
+        started: Instant,
+        deadline: Instant,
+        make_supplicant: &mut dyn FnMut([u8; 6]) -> Result<Supplicant, String>,
+        mut channel: Option<&mut (dyn EapolChannel + '_)>,
+        auto_first_frame: Option<Duration>,
+    ) -> Result<[u8; 6], AttemptError> {
+        let ifindex = self.ifindex;
         let aa = bss.bssid;
         self.request_ack("authenticate", |family, seq| {
             nl80211::build_authenticate(family, seq, ifindex, aa, ssid, bss.frequency_mhz)
         })?;
         let status = self.wait_mlme(nl80211::CMD_AUTHENTICATE, aa, deadline, "authenticate")?;
         if status != 0 {
-            return Err(format!(
+            return Err(AttemptError::from(format!(
                 "authentication failed: 802.11 status code {status}"
-            ));
+            )));
         }
-        self.request_ack("associate", |family, seq| {
-            nl80211::build_associate(family, seq, ifindex, aa, ssid, bss.frequency_mhz)
+        let control_port = channel.is_none();
+        self.request_ack_errno("associate", |family, seq| {
+            nl80211::build_associate_mode(
+                family,
+                seq,
+                ifindex,
+                aa,
+                ssid,
+                bss.frequency_mhz,
+                control_port,
+            )
+        })
+        .map_err(|e| AttemptError {
+            fallback: auto_first_frame.is_some() && e.errno == Some(95), // EOPNOTSUPP
+            message: e.message,
         })?;
         let status = self.wait_mlme(nl80211::CMD_ASSOCIATE, aa, deadline, "associate")?;
         if status != 0 {
-            return Err(format!("association failed: 802.11 status code {status}"));
+            return Err(AttemptError::from(format!(
+                "association failed: 802.11 status code {status}"
+            )));
         }
+        let associated_at = Instant::now();
         let mut supplicant = make_supplicant(aa)?;
+        let mut received_eapol = false;
         loop {
             if Instant::now() >= deadline {
-                return Err("handshake timed out".into());
+                return Err(AttemptError::from("handshake timed out".to_string()));
             }
-            let msg = self.next_message(RECV_SLICE)?;
-            match msg {
+            if !received_eapol
+                && auto_first_frame.is_some_and(|limit| associated_at.elapsed() >= limit)
+            {
+                return Err(AttemptError {
+                    message: format!(
+                        "associated but no EAPOL delivered via control port \
+                         within {}s",
+                        auto_first_frame.map_or(0, |d| d.as_secs())
+                    ),
+                    fallback: true,
+                });
+            }
+            // EAPOL in: control-port event, or AF_PACKET frame.
+            // In AF_PACKET mode still drain netlink (nonblocking)
+            // so a disconnect event is not missed while waiting
+            // on the packet socket.
+            let mut eapol: Option<Vec<u8>> = None;
+            let nl_timeout = if channel.is_some() {
+                Duration::ZERO
+            } else {
+                RECV_SLICE
+            };
+            match self.next_message(nl_timeout)? {
                 Some(msg) if msg.cmd == Some(nl80211::CMD_CONTROL_PORT_FRAME) => {
                     // Only the authenticator we associated with may
                     // drive the handshake.
-                    if let Some(peer) = msg.attr_mac(nl80211::ATTR_MAC) {
-                        if peer != aa {
-                            continue;
-                        }
-                    }
-                    let Some(frame) = msg.attr_bytes(nl80211::ATTR_FRAME) else {
-                        continue;
-                    };
-                    let frame = frame.to_vec();
-                    let actions = supplicant.on_eapol(&frame, started.elapsed().as_secs());
-                    if self.apply_actions(aa, actions)? {
-                        return Ok(aa);
+                    let peer_ok = msg
+                        .attr_mac(nl80211::ATTR_MAC)
+                        .is_none_or(|peer| peer == aa);
+                    if peer_ok && channel.is_none() {
+                        eapol = msg.attr_bytes(nl80211::ATTR_FRAME).map(<[u8]>::to_vec);
                     }
                 }
                 Some(msg) if msg.cmd == Some(nl80211::CMD_DISCONNECT) => {
-                    return Err("disconnected during handshake".into());
+                    return Err(AttemptError::from(
+                        "disconnected during handshake".to_string(),
+                    ));
                 }
                 Some(_) => {}
+                None => {}
+            }
+            if eapol.is_none() {
+                if let Some(channel) = channel.as_deref_mut() {
+                    if let Some((src, frame)) = channel.recv_eapol(RECV_SLICE)? {
+                        if src == aa {
+                            eapol = Some(frame);
+                        }
+                    }
+                }
+            }
+            match eapol {
+                Some(frame) => {
+                    received_eapol = true;
+                    let actions = supplicant.on_eapol(&frame, started.elapsed().as_secs());
+                    if self.apply_actions(aa, actions, channel.as_deref_mut())? {
+                        return Ok(aa);
+                    }
+                }
                 None => {
                     let actions = supplicant.tick(started.elapsed().as_secs());
-                    if self.apply_actions(aa, actions)? {
+                    if self.apply_actions(aa, actions, channel.as_deref_mut())? {
                         return Ok(aa);
                     }
                 }
@@ -480,15 +737,23 @@ impl<T: Transport> Session<T> {
     /// Connected. Key material goes straight into the NEW_KEY
     /// message and is never logged (Action Debug is redacted, and
     /// nothing here formats actions at all).
-    fn apply_actions(&mut self, aa: [u8; 6], actions: Vec<Action>) -> Result<bool, String> {
+    fn apply_actions(
+        &mut self,
+        aa: [u8; 6],
+        actions: Vec<Action>,
+        mut channel: Option<&mut (dyn EapolChannel + '_)>,
+    ) -> Result<bool, String> {
         let ifindex = self.ifindex;
         for action in actions {
             match action {
-                Action::SendEapol(frame) => {
-                    self.request_ack("control port frame", |family, seq| {
-                        nl80211::build_control_port_frame(family, seq, ifindex, aa, &frame)
-                    })?;
-                }
+                Action::SendEapol(frame) => match channel.as_deref_mut() {
+                    Some(channel) => channel.send_eapol(aa, &frame)?,
+                    None => {
+                        self.request_ack("control port frame", |family, seq| {
+                            nl80211::build_control_port_frame(family, seq, ifindex, aa, &frame)
+                        })?;
+                    }
+                },
                 Action::InstallPairwiseKey { tk, authenticator } => {
                     self.request_ack("install pairwise key", |family, seq| {
                         nl80211::build_new_key(
@@ -647,6 +912,91 @@ mod tests {
         )
     }
 
+    fn authenticator_m1(replay: u64) -> Vec<u8> {
+        let mut info = KeyInfo::new();
+        info.set_pairwise(true);
+        info.set_ack(true);
+        let mut f = EapolKeyFrame::new(info, replay);
+        f.nonce = [5; 32];
+        f.serialize()
+    }
+
+    /// Verify M2 the way an AP would, return M3 with wrapped GTK.
+    fn authenticator_m3(m2: &[u8], replay: u64, verify_mic: bool) -> Vec<u8> {
+        let f = EapolKeyFrame::parse(m2).expect("m2 parse");
+        let pmk = Supplicant::derive_pmk(b"correct horse battery staple", b"OxidationPure");
+        let mut data = Vec::new();
+        data.extend_from_slice(std::cmp::min(&AA, &SPA));
+        data.extend_from_slice(std::cmp::max(&AA, &SPA));
+        data.extend_from_slice(std::cmp::min(&[5; 32], &f.nonce));
+        data.extend_from_slice(std::cmp::max(&[5; 32], &f.nonce));
+        let mut ptk = [0u8; 48];
+        sha1::prf(&pmk, b"Pairwise key expansion", &data, &mut ptk);
+        if verify_mic {
+            assert!(
+                f.verify_mic(ptk[..16].try_into().expect("kck")),
+                "mock AP must verify M2 MIC"
+            );
+        }
+        let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0];
+        kd.extend_from_slice(&[0x42; 16]);
+        kd.extend_from_slice(&crate::eapol::rsn_ie());
+        while kd.len() % 8 != 0 {
+            kd.push(0xdd);
+        }
+        let wrapped = aes::key_wrap(ptk[16..32].try_into().expect("kek"), &kd).expect("wrap");
+        let mut info = KeyInfo::new();
+        info.set_pairwise(true);
+        info.set_ack(true);
+        info.set_mic(true);
+        info.set_install(true);
+        info.set_secure(true);
+        info.set_encrypted_key_data(true);
+        let mut m3 = EapolKeyFrame::new(info, replay);
+        m3.nonce = [5; 32];
+        m3.key_data = wrapped;
+        m3.mic = m3.compute_mic(ptk[..16].try_into().expect("kck"));
+        m3.serialize()
+    }
+
+    /// Scripted AF_PACKET channel + authenticator, for the
+    /// fallback tests. Records sent EAPOL in shared state so the
+    /// auto-mode factory closure can be inspected afterwards.
+    struct MockChannel {
+        inbox: VecDeque<Vec<u8>>,
+        sent: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+        m1_sent: bool,
+    }
+
+    impl MockChannel {
+        fn new(sent: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>) -> Self {
+            Self {
+                inbox: VecDeque::new(),
+                sent,
+                m1_sent: false,
+            }
+        }
+    }
+
+    impl EapolChannel for MockChannel {
+        fn send_eapol(&mut self, aa: [u8; 6], frame: &[u8]) -> Result<(), String> {
+            assert_eq!(aa, AA);
+            self.sent.borrow_mut().push(frame.to_vec());
+            let parsed = EapolKeyFrame::parse(frame).expect("eapol");
+            if !parsed.key_info.secure() {
+                self.inbox.push_back(authenticator_m3(frame, 2, true));
+            }
+            Ok(())
+        }
+        fn recv_eapol(&mut self, _timeout: Duration) -> Result<Option<ReceivedEapol>, String> {
+            if !self.m1_sent {
+                self.m1_sent = true;
+                return Ok(Some((AA, authenticator_m1(1))));
+            }
+            Ok(self.inbox.pop_front().map(|f| (AA, f)))
+        }
+    }
+
     /// Scripted kernel + authenticator. Records every command the
     /// driver sends so tests assert the exact sequence, and plays
     /// M1/M3 when the driver sends M2.
@@ -654,9 +1004,11 @@ mod tests {
         inbox: VecDeque<Vec<u8>>,
         sent_cmds: Vec<u8>,
         joined_mask: Option<u32>,
-        auth_ptk: Option<[u8; 48]>,
         replay: u64,
         fail_connect_errno: Option<i32>,
+        fail_associate_control_port: bool,
+        suppress_control_port_m1: bool,
+        verify_m2_mic: bool,
         assoc_status: Option<u16>,
         eapol_sent: Vec<Vec<u8>>,
     }
@@ -667,9 +1019,11 @@ mod tests {
                 inbox: VecDeque::new(),
                 sent_cmds: Vec::new(),
                 joined_mask: None,
-                auth_ptk: None,
                 replay: 0,
                 fail_connect_errno: None,
+                fail_associate_control_port: false,
+                suppress_control_port_m1: false,
+                verify_m2_mic: true,
                 assoc_status: None,
                 eapol_sent: Vec::new(),
             }
@@ -693,49 +1047,12 @@ mod tests {
 
         fn message1(&mut self) -> Vec<u8> {
             self.replay += 1;
-            let mut info = KeyInfo::new();
-            info.set_pairwise(true);
-            info.set_ack(true);
-            let mut f = EapolKeyFrame::new(info, self.replay);
-            f.nonce = [5; 32];
-            f.serialize()
+            authenticator_m1(self.replay)
         }
 
         fn accept_m2_make_m3(&mut self, m2: &[u8]) -> Vec<u8> {
-            let f = EapolKeyFrame::parse(m2).expect("m2 parse");
-            let pmk = Supplicant::derive_pmk(b"correct horse battery staple", b"OxidationPure");
-            let mut data = Vec::new();
-            data.extend_from_slice(std::cmp::min(&AA, &SPA));
-            data.extend_from_slice(std::cmp::max(&AA, &SPA));
-            data.extend_from_slice(std::cmp::min(&[5; 32], &f.nonce));
-            data.extend_from_slice(std::cmp::max(&[5; 32], &f.nonce));
-            let mut ptk = [0u8; 48];
-            sha1::prf(&pmk, b"Pairwise key expansion", &data, &mut ptk);
-            assert!(
-                f.verify_mic(ptk[..16].try_into().expect("kck")),
-                "mock AP must verify M2 MIC"
-            );
-            self.auth_ptk = Some(ptk);
             self.replay += 1;
-            let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0];
-            kd.extend_from_slice(&[0x42; 16]);
-            kd.extend_from_slice(&crate::eapol::rsn_ie());
-            while kd.len() % 8 != 0 {
-                kd.push(0xdd);
-            }
-            let wrapped = aes::key_wrap(ptk[16..32].try_into().expect("kek"), &kd).expect("wrap");
-            let mut info = KeyInfo::new();
-            info.set_pairwise(true);
-            info.set_ack(true);
-            info.set_mic(true);
-            info.set_install(true);
-            info.set_secure(true);
-            info.set_encrypted_key_data(true);
-            let mut m3 = EapolKeyFrame::new(info, self.replay);
-            m3.nonce = [5; 32];
-            m3.key_data = wrapped;
-            m3.mic = m3.compute_mic(ptk[..16].try_into().expect("kck"));
-            m3.serialize()
+            authenticator_m3(m2, self.replay, self.verify_m2_mic)
         }
     }
 
@@ -791,8 +1108,18 @@ mod tests {
                     }
                 }
                 nl80211::CMD_ASSOCIATE => {
+                    let over_nl80211 = msg
+                        .attrs
+                        .iter()
+                        .any(|a| a.kind == nl80211::ATTR_CONTROL_PORT_OVER_NL80211);
+                    if over_nl80211 && self.fail_associate_control_port {
+                        // Driver without control-port-over-nl80211.
+                        self.inbox.push_back(ack(msg.seq, -95));
+                        return Ok(());
+                    }
                     self.inbox.push_back(ack(msg.seq, 0));
-                    if self.assoc_status.is_none() {
+                    if self.assoc_status.is_none() && over_nl80211 && !self.suppress_control_port_m1
+                    {
                         // M1 races ahead of the associate result:
                         // driver must queue, not drop, the event.
                         let m1 = self.message1();
@@ -931,5 +1258,153 @@ mod tests {
             })
             .unwrap_err();
         assert!(err.contains("status code 17"), "got: {err}");
+    }
+
+    fn make_supplicant(
+        passphrase: &'static [u8],
+    ) -> impl FnMut([u8; 6]) -> Result<Supplicant, String> {
+        move |aa| {
+            Supplicant::new(b"OxidationPure", passphrase, SPA, aa, [9; 32])
+                .map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    #[test]
+    fn af_packet_connect_end_to_end_over_mock() {
+        let mut session = Session::open(Mock::new(), 3).expect("open");
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut channel = MockChannel::new(sent.clone());
+        let aa = session
+            .connect_and_handshake_with(
+                b"OxidationPure",
+                None,
+                Duration::from_secs(10),
+                make_supplicant(b"correct horse battery staple"),
+                EapolMode::AfPacket(&mut channel),
+            )
+            .expect("af_packet connect+handshake");
+        assert_eq!(aa, AA);
+        // No control-port frames at all: EAPOL rode the channel,
+        // keys/port-authorized still went through nl80211.
+        assert!(
+            !session
+                .transport
+                .sent_cmds
+                .contains(&nl80211::CMD_CONTROL_PORT_FRAME),
+            "sent: {:?}",
+            session.transport.sent_cmds
+        );
+        assert_eq!(
+            session.transport.sent_cmds,
+            vec![
+                nl80211::CTRL_CMD_GETFAMILY,
+                nl80211::CMD_TRIGGER_SCAN,
+                nl80211::CMD_GET_SCAN,
+                nl80211::CMD_AUTHENTICATE,
+                nl80211::CMD_ASSOCIATE,
+                nl80211::CMD_NEW_KEY,
+                nl80211::CMD_SET_KEY,
+                nl80211::CMD_NEW_KEY,
+                nl80211::CMD_SET_STATION,
+            ]
+        );
+        assert_eq!(sent.borrow().len(), 2, "M2 and M4 on AF_PACKET");
+    }
+
+    #[test]
+    fn auto_falls_back_to_af_packet_on_eopnotsupp() {
+        let mut mock = Mock::new();
+        mock.fail_associate_control_port = true;
+        let mut session = Session::open(mock, 3).expect("open");
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let factory_sent = sent.clone();
+        let mut factory = move || -> Result<Box<dyn EapolChannel>, String> {
+            Ok(Box::new(MockChannel::new(factory_sent.clone())))
+        };
+        let aa = session
+            .connect_and_handshake_with(
+                b"OxidationPure",
+                None,
+                Duration::from_secs(10),
+                make_supplicant(b"correct horse battery staple"),
+                EapolMode::Auto(&mut factory),
+            )
+            .expect("auto fallback connect");
+        assert_eq!(aa, AA);
+        assert_eq!(sent.borrow().len(), 2, "M2 and M4 on AF_PACKET");
+        // Two ASSOCIATEs (control-port rejected, AF_PACKET
+        // accepted) with a DISCONNECT between them.
+        let cmds = &session.transport.sent_cmds;
+        assert_eq!(
+            cmds.iter()
+                .filter(|c| **c == nl80211::CMD_ASSOCIATE)
+                .count(),
+            2,
+            "sent: {cmds:?}"
+        );
+        assert!(cmds.contains(&nl80211::CMD_DISCONNECT), "sent: {cmds:?}");
+    }
+
+    #[test]
+    fn auto_silent_control_port_is_fallback_eligible() {
+        // Driver associates but never delivers EAPOL: the
+        // control-port attempt must report fallback-eligible
+        // instead of hanging to the handshake deadline.
+        let mut mock = Mock::new();
+        mock.suppress_control_port_m1 = true;
+        let mut session = Session::open(mock, 3).expect("open");
+        let bss = Bss {
+            bssid: AA,
+            frequency_mhz: 2437,
+            signal_mbm: None,
+            ssid: Some(b"OxidationPure".to_vec()),
+            capability: 0,
+        };
+        let started = Instant::now();
+        let mut make = make_supplicant(b"correct horse battery staple");
+        let err = session
+            .attempt(
+                b"OxidationPure",
+                &bss,
+                started,
+                started + Duration::from_secs(10),
+                &mut make,
+                None,
+                Some(Duration::from_millis(50)),
+            )
+            .unwrap_err();
+        assert!(err.fallback, "got: {}", err.message);
+        assert!(err.message.contains("no EAPOL"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn auto_does_not_fall_back_on_wrong_passphrase() {
+        // EAPOL flowed and MIC failed: that is a credential
+        // problem, not a channel problem. The factory must not
+        // run and the failure must stay loud.
+        let mut mock = Mock::new();
+        // AP that sends M3 anyway; the supplicant must reject
+        // its MIC. (A real AP drops the bad-MIC M2 and the
+        // handshake times out -- also not fallback-eligible,
+        // since EAPOL flowed.)
+        mock.verify_m2_mic = false;
+        let mut session = Session::open(mock, 3).expect("open");
+        let factory_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = factory_ran.clone();
+        let mut factory = move || -> Result<Box<dyn EapolChannel>, String> {
+            flag.set(true);
+            Err("factory must not run".into())
+        };
+        let err = session
+            .connect_and_handshake_with(
+                b"OxidationPure",
+                None,
+                Duration::from_secs(10),
+                make_supplicant(b"wrong passphrase entirely"),
+                EapolMode::Auto(&mut factory),
+            )
+            .unwrap_err();
+        assert!(!factory_ran.get(), "fallback ran on MIC failure: {err}");
+        assert!(err.contains("MicFailure"), "got: {err}");
     }
 }
