@@ -8,6 +8,7 @@ mod deployments;
 mod http;
 pub mod mutations;
 mod net;
+pub mod privsep;
 mod probes;
 mod runner;
 mod storage;

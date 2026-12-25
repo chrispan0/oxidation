@@ -11,7 +11,8 @@
 //! docs/web-ui-mutations.md.
 
 use oxidation_web::mutations::{parse_allowlist, unit_allowlistable};
-use oxidation_web::{auth, serve_with, serve_with_listener, ServeConfig};
+use oxidation_web::privsep;
+use oxidation_web::{auth, serve_with_listener, ServeConfig};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -25,6 +26,13 @@ USAGE:
                                 or $OXIDATION_WEB_ADDR; under systemd
                                 socket activation the fd-3 listener
                                 wins and --bind is ignored)
+  --drop-to-user NAME           after reading the token and binding
+                                the listener, drop to NAME (setgroups/
+                                setgid/setuid + no_new_privs, verified)
+                                before serving; requires root or
+                                already running as NAME. The token
+                                file must then be 0600 and not owned
+                                by NAME (or $OXIDATION_WEB_DROP_USER)
   --idle-exit-secs N            exit after N idle seconds (socket
                                 activation default 600, direct bind
                                 default never; 0 = never;
@@ -114,6 +122,9 @@ fn main() -> ExitCode {
     let mut addr =
         std::env::var("OXIDATION_WEB_ADDR").unwrap_or_else(|_| "127.0.0.1:9091".to_string());
     let mut token_file: Option<PathBuf> = None;
+    let mut drop_user: Option<String> = std::env::var("OXIDATION_WEB_DROP_USER")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
     let mut idle_exit_secs: Option<u64> = match std::env::var("OXIDATION_WEB_IDLE_EXIT_SECS") {
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -226,6 +237,10 @@ fn main() -> ExitCode {
                 },
                 Err(code) => return code,
             },
+            "--drop-to-user" => match value("--drop-to-user") {
+                Ok(v) => drop_user = Some(v),
+                Err(code) => return code,
+            },
             "--cookie-secure" => config.cookie_secure = true,
             "--allow-unauthenticated-nonloopback" => {
                 config.allow_unauthenticated_nonloopback = true;
@@ -306,12 +321,38 @@ fn main() -> ExitCode {
         eprintln!("oxidation-web: {error}");
         return ExitCode::from(2);
     }
+    // Privilege drop staging: resolve the target and enforce the
+    // strict token-file rule while still privileged. The drop
+    // itself happens after the listener is bound, below.
+    let drop_target = match &drop_user {
+        Some(user) => match privsep::load_drop_target(user) {
+            Ok(target) => {
+                if let Some(path) =
+                    privsep::token_file_path(token_file.as_deref(), |k| std::env::var(k).ok())
+                {
+                    if let Err(error) = privsep::check_token_file(&path, target.uid) {
+                        eprintln!("oxidation-web: {error}");
+                        return ExitCode::from(2);
+                    }
+                }
+                Some(target)
+            }
+            Err(error) => {
+                eprintln!("oxidation-web: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
     // systemd socket activation: LISTEN_FDS set means fd 3 is our
     // listener. listenfd's safe API keeps this crate free of unsafe
     // (workspace deny). A set-but-unusable activation env fails closed
     // instead of silently binding a second socket.
     let activated = std::env::var_os("LISTEN_FDS").is_some();
-    let result = if activated {
+    // Bind (or take the socket-activation listener) while still
+    // privileged, then drop, then serve. Without --drop-to-user
+    // this is exactly the historical behaviour.
+    let (listener, idle) = if activated {
         match listenfd::ListenFd::from_env().take_tcp_listener(0) {
             Ok(Some(listener)) => {
                 let idle = match idle_exit_secs {
@@ -319,18 +360,39 @@ fn main() -> ExitCode {
                     Some(n) => Some(Duration::from_secs(n)),
                     None => Some(Duration::from_secs(600)),
                 };
-                serve_with_listener(listener, config, idle)
+                (listener, idle)
             }
-            Ok(None) => Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "LISTEN_FDS set but no TCP listener on fd 3",
-            )),
-            Err(e) => Err(e),
+            Ok(None) => {
+                eprintln!("oxidation-web: LISTEN_FDS set but no TCP listener on fd 3");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => {
+                eprintln!("oxidation-web: cannot take socket-activation listener: {e}");
+                return ExitCode::FAILURE;
+            }
         }
     } else {
-        let _ = idle_exit_secs; // direct bind serves until stopped
-        serve_with(&addr, config)
+        match std::net::TcpListener::bind(&addr) {
+            Ok(listener) => (listener, None),
+            Err(e) => {
+                eprintln!("oxidation-web: cannot serve on {addr}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     };
+    if let Some(target) = &drop_target {
+        match privsep::drop_privileges(target) {
+            Ok(()) => eprintln!(
+                "oxidation-web: dropped privileges to {} (uid {}), no_new_privs set",
+                target.user, target.uid
+            ),
+            Err(error) => {
+                eprintln!("oxidation-web: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let result = serve_with_listener(listener, config, idle);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -6,6 +6,10 @@ license.workspace = true
 description = "Socket-activatable, std-mostly host dashboard for Oxidation (read-only by default, opt-in authenticated mutations)"
 [dependencies]
 listenfd = "1.0.2"
+# Privilege drop after bind (--drop-to-user), safe APIs only
+# (zero `unsafe` in Oxidation code; nix contains `unsafe`
+# internally). Same exact pin oxidation-net/guard/ssh already use.
+nix = { version = "=0.31.4", default-features = false, features = ["user", "process"] }
 
 [lints]
 workspace = true

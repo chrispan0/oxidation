@@ -1100,6 +1100,7 @@ name = "oxidation-web"
 version = "0.1.0"
 dependencies = [
  "listenfd",
+ "nix 0.31.4",
 ]
 
 [[package]]
