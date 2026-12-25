@@ -11,7 +11,7 @@ separate, offline keys. Docs map: [README.md](README.md).
 **Status: staged proof, feature-flagged off.** Nothing here is wired into
 a shipped image yet. The new `oxidation-pure` crate and the standalone
 `boot/oxidation-boot` UEFI crate build and pass their VM proof
-(`scripts/pure-boot-update-proof.sh`, 14 assertions, QEMU/OVMF, rootless)
+(`scripts/pure-boot-update-proof.sh`, 16 assertions, QEMU/OVMF, rootless)
 without changing the existing appliance build. Integration into the
 2.0 Bronze trunk happens through the Track A integration queue in small
 signed commits; this document is the contract those commits implement.
@@ -340,13 +340,17 @@ features, so compressing beta to hit May is the failure mode to avoid.
 ## Proof record (2026-12-24)
 
 `scripts/pure-boot-update-proof.sh` on the Fedora laptop (KVM, OVMF),
-14/14 assertions passed:
+14/14 assertions passed. Re-run 2026-12-25 on BITSoc (KVM, OVMF,
+static-musl host tools) with the tampered-manifest leg added
+(16 assertions): 15 PASS, youki SKIP (not installed on BITSoc):
 
 - install slot A (GPT+ESP pure Rust, ext4 via `mke2fs`), boot A,
   NoCloud seed key injection inside the VM;
 - signed bundle update to slot B (kernel+initramfs+rootfs), boot B,
   `mark-good` promotion;
-- tampered bundle rejected before touching slots;
+- tampered bundle (payload size/hash) and tampered manifest
+  (ed25519 signature over `manifest.txt`) rejected before
+  touching slots, slot state unchanged after each;
 - bad update with `tries=1` attempted, failed, rolled back to B via
   bootloader try-count, pending cleared;
 - cloud-init subset on host: NoCloud seed and Oracle-shaped metadata,

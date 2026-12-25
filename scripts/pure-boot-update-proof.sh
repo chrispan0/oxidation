@@ -108,6 +108,21 @@ fi
 echo 'PASS: tampered bundle rejected'
 cat logs/apply-tampered.log
 
+say "tampered manifest (signature) is rejected, slots untouched"
+cp -r bundle-b bundle-manifest-tampered
+sed -i 's/^version=1.1.0$/version=1.1.1/' bundle-manifest-tampered/manifest.txt
+if "$BIN/oxidation-abupdate" apply --disk disk.img \
+        --bundle bundle-manifest-tampered \
+        --pubkey release.pub > logs/apply-manifest-tampered.log 2>&1; then
+    echo 'FAIL: tampered manifest was accepted'; exit 1
+fi
+assert_grep logs/apply-manifest-tampered.log \
+    'manifest signature verification failed' 'tampered manifest rejected'
+"$BIN/oxidation-abupdate" status --disk disk.img \
+    | tee logs/status-after-manifest-tamper.log
+assert_grep logs/status-after-manifest-tamper.log 'active=b pending=-' \
+    'slots untouched by tampered manifest'
+
 say "bad update (tries=1) rolls back via bootloader try-count"
 "$BIN/oxidation-abupdate" make-bundle --version 1.2.0-bad --kernel "$KERNEL" \
     --initrd initrd-bad.img --signing-key release.key --out bundle-bad \
