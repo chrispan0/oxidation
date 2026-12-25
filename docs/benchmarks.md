@@ -225,8 +225,8 @@ gate. The cheap parts are gated: `tests/bench-smoke.sh` and
 
 ## Pure vs Debian clean-host protocol (2.0 BETA)
 
-No Pure-vs-Debian number exists until the serial clean-host run
-lands with raw data under `benchmarks/pure-vs-debian/<date>/`.
+The serial clean-host run landed 2026-12-24 with raw data under
+`benchmarks/pure-vs-debian/2026-12-24/` (results below).
 Appliance numbers above are labelled appliance and must not be
 carried over as Pure claims; they are the bar Pure has to beat.
 
@@ -254,15 +254,24 @@ asymmetry stated.
 ## Pure vs Debian 13, 2026-12-24 (BITSoc, serial, 5 boots/side)
 
 Full report and raw JSON: `benchmarks/pure-vs-debian/2026-12-24/`.
-2 vCPU / 4 GiB / q35 / OVMF, alternating boots, Pure main 8c90152
-installed-disk alpha vs Debian 13 genericcloud. Scope differs and is
-labelled in the report: Pure ships far less (6 processes vs 113, no
-package manager/coreutils, oxsh interim, SELinux permissive).
+2 vCPU / 4 GiB / q35 / OVMF, five alternating boots per side, Pure
+main 8c90152 installed-disk alpha vs Debian 13 genericcloud (322
+packages). Scope is NOT feature-equivalent and the caveats belong
+next to the table: Pure ships far less (6 processes vs 113, no
+package manager/coreutils in the bench image, oxsh interim shell,
+SELinux permissive in alpha, no Wi-Fi or container workloads).
+One host, one evening, warm cache. These ratios describe that run;
+they are not a general faster-than-Debian claim. Alpha status at
+the time of the run: A/B rollback proof, keyless 35 MB qcow2 /
+99 MB ISO build artifacts, first-boot seed UX, SSH/web privilege
+separation, and container pull had landed on main; no public Pure
+download was published.
 
 | Metric | Pure | Debian 13 |
 |---|---|---|
 | QEMU start to SSH works (median) | 4.260 s | 13.435 s |
 | Idle RAM used | 193.7 MiB | 281.7 MiB |
+| Idle RSS sum / processes | 10.4 MiB / 6 | 157.4 MiB / 113 |
 | SSH latency median of 20, guard-paced | 0.070 s | 0.190 s |
 | SHA-256 / zlib identical binary | parity | parity |
 | Exec loop 2000x | 5043/s | 4121/s |
@@ -270,5 +279,8 @@ package manager/coreutils, oxsh interim, SELinux permissive).
 
 Findings kept as alpha work items: oxidation-boot panics writing to
 an absent serial console; SFTP large put truncates; guard SSH rate
-limit (10/min burst 5) bites automation. One host, one evening,
-warm cache; ratios are the result, not a general faster claim.
+limit (10/min burst 5) bites automation. SHA-256/zlib parity is the
+expected same-kernel-class result; the exec-loop gap and the
+disk-write loss (24.7 vs 27.6 MiB/s) are both published as measured.
+One host, one evening, warm cache; ratios are the result, not a
+general faster claim.
