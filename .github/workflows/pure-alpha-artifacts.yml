@@ -143,7 +143,7 @@ jobs:
         run: |
           cargo build --workspace --release --locked \
             --target x86_64-unknown-linux-musl \
-            --features oxidation-contain/https
+            --features oxidation-contain/https,oxidation-wpa/transport
 
       # Pinned third-party base-system binaries, built by the same
       # packaging scripts shared with the VM builder: uutils coreutils

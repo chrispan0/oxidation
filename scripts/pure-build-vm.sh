@@ -149,7 +149,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 TARGET=x86_64-unknown-linux-musl
 PACKAGES="-p oxidation-init -p oxidation-web -p oxidation-agent \
   -p oxidation-ssh -p oxidation-pure -p oxidation-guard \
-  -p oxidation-net -p oxctl -p oxidation-contain"
+  -p oxidation-net -p oxctl -p oxidation-contain -p oxidation-wpa"
 if [ -n "${OX_PURE_BIN_DIR:-}" ]; then
   BIN=$OX_PURE_BIN_DIR
   echo "using prebuilt binaries from $BIN (static check below)"
@@ -178,14 +178,18 @@ else
   # shellcheck disable=SC2086
   # oxidation-contain/https: the pull binary is required-features
   # gated; without this the rootfs ships compose with no way to
-  # pull an image into the store.
+  # pull an image into the store. oxidation-wpa/transport: PID 1
+  # spawns `oxidation-wpa boot` for boot-time Wi-Fi; without the
+  # feature the binary is a probe/selftest stub that cannot
+  # associate.
   nice -n 15 cargo build --release --target "$TARGET" $PACKAGES \
-    --features oxidation-contain/https
+    --features oxidation-contain/https,oxidation-wpa/transport
   BIN=target/$TARGET/release
 fi
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
-  oxidation-netd oxctl oxidation-contain-pull newuidmap newgidmap; do
+  oxidation-netd oxctl oxidation-contain-pull oxidation-wpa \
+  newuidmap newgidmap; do
   [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
   desc=$(file -b "$BIN/$bin")
   case "$desc" in
