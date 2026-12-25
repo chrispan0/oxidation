@@ -1,29 +1,47 @@
 //! `oxctl compose` alpha subset: up/down/ps/config over
 //! oxidation-contain (parse/plan/spec/unpack) + youki.
 //!
-//! Honest alpha limits, printed rather than hidden: port
-//! publishing is parsed, validated and recorded but not yet
-//! wired (rootless forward / rootful nft publish are follow-ups);
-//! service-name DNS and the bridge network are not created yet,
-//! containers get a private network namespace with no egress,
-//! which matches the alpha no-egress default. Images must
+//! Networking (wired): one project bridge inside a holder
+//! user+network namespace owned by a per-project daemon
+//! (`net-daemon`/`net-holder`/`net-child`, internal actions).
+//! Each service joins its own netns on the bridge with a
+//! deterministic address; service-name DNS is served by the
+//! holder on the gateway (authoritative-only, no upstream, so
+//! no egress and no rebinding) plus generated /etc/hosts and
+//! /etc/resolv.conf binds. Published ports are proxied by the
+//! daemon parent from the exact host address/port to the
+//! declared container port only; the bridge has no external
+//! interface, so egress and host-LAN access are impossible by
+//! construction, not merely filtered. Named volumes live under
+//! the state dir and persist across down (`down --volumes`
+//! removes them). If networking cannot be set up and the file
+//! declares ports or multiple services, up fails closed rather
+//! than silently running unnetworked. Images must
 //! already be in the store (`oxidation-contain-pull`); compose
 //! never pulls silently and never runs an unsigned image it
 //! cannot account for — the ref index records whether pull
 //! verified it, and up prints that state.
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use oxidation_contain::compose::{
-    oci_spec, parse_compose, parse_image_config, ComposeFile, Service, SpecParams,
+    network_plan, oci_spec, parse_compose, parse_image_config, validate_publish, ComposeFile,
+    NetworkPlan, Service, SpecParams, Volume, VolumeKind,
 };
+use oxidation_contain::dns::{answer_query, render_hosts, render_resolv_conf, DnsZone};
+use oxidation_contain::netlink;
 use oxidation_contain::pull::{load_stored_image, verify_stored_blob};
 use oxidation_contain::unpack::{unpack_layer_gzip, unpack_tar, DevicePolicy, UnpackPolicy};
 
 const USAGE: &str = "usage: oxctl compose [--file FILE] [--project NAME] [--state-dir DIR] \
-[--store DIR] [--youki PATH] <up|down|ps|config>";
+[--store DIR] [--youki PATH] <up|down [--volumes]|ps|config>";
 
 struct Options {
     file: Option<PathBuf>,
@@ -32,6 +50,8 @@ struct Options {
     store: Option<PathBuf>,
     youki: Option<String>,
     cgroups_path: Option<String>,
+    down_volumes: bool,
+    service: Option<String>,
     action: String,
 }
 
@@ -50,6 +70,8 @@ fn parse_options(args: &[String]) -> Result<Options, (String, u8)> {
         store: None,
         youki: None,
         cgroups_path: None,
+        down_volumes: false,
+        service: None,
         action: String::new(),
     };
     let mut iter = args.iter();
@@ -66,7 +88,11 @@ fn parse_options(args: &[String]) -> Result<Options, (String, u8)> {
             "--store" => options.store = Some(PathBuf::from(value("--store")?)),
             "--youki" => options.youki = Some(value("--youki")?),
             "--cgroups-path" => options.cgroups_path = Some(value("--cgroups-path")?),
-            "up" | "down" | "ps" | "config" if options.action.is_empty() => {
+            "--volumes" | "-v" => options.down_volumes = true,
+            "--service" => options.service = Some(value("--service")?),
+            "up" | "down" | "ps" | "config" | "net-daemon" | "net-holder" | "net-child"
+                if options.action.is_empty() =>
+            {
                 options.action = arg.clone();
             }
             other => {
@@ -91,6 +117,7 @@ struct Context {
     store: PathBuf,
     youki: String,
     cgroups_path: Option<String>,
+    plan: NetworkPlan,
 }
 
 impl Context {
@@ -173,6 +200,7 @@ fn load_context(options: &Options) -> Result<Context, (String, u8)> {
         .clone()
         .or_else(|| std::env::var("OXCTL_YOUKI").ok())
         .unwrap_or_else(|| "youki".into());
+    let plan = network_plan(&project, &compose).map_err(|e| (e, 1))?;
     Ok(Context {
         compose,
         compose_dir,
@@ -181,6 +209,7 @@ fn load_context(options: &Options) -> Result<Context, (String, u8)> {
         store,
         youki,
         cgroups_path: options.cgroups_path.clone(),
+        plan,
     })
 }
 
@@ -206,11 +235,29 @@ fn sanitise_project(name: &str) -> String {
 
 fn run_inner(args: &[String]) -> Result<String, (String, u8)> {
     let options = parse_options(args)?;
+    // Internal network daemon actions read the plan file from
+    // the state dir; they do not need (or trust) a compose file.
+    match options.action.as_str() {
+        "net-daemon" | "net-holder" | "net-child" => {
+            let state_dir = options
+                .state_dir
+                .clone()
+                .ok_or_else(|| ("net daemon needs --state-dir".to_string(), 2))?;
+            let project = options.project.clone().unwrap_or_default();
+            let result = match options.action.as_str() {
+                "net-daemon" => net_daemon(&state_dir, &project),
+                "net-holder" => net_holder(&state_dir, &project),
+                _ => net_child(&state_dir, options.service.as_deref().unwrap_or_default()),
+            };
+            return result.map_err(|e| (e, 1));
+        }
+        _ => {}
+    }
     let ctx = load_context(&options)?;
     match options.action.as_str() {
         "config" => Ok(config(&ctx)),
         "up" => up(&ctx).map_err(|e| (e, 1)),
-        "down" => down(&ctx).map_err(|e| (e, 1)),
+        "down" => down(&ctx, options.down_volumes).map_err(|e| (e, 1)),
         "ps" => Ok(ps(&ctx)),
         _ => Err((USAGE.to_string(), 2)),
     }
@@ -232,14 +279,47 @@ fn resolve_volume(ctx: &Context, source: &str) -> PathBuf {
     }
 }
 
+/// Resolve a volume source to a host path. Named volumes live
+/// under `<state>/volumes/<name>`; a symlink there is refused
+/// (it would let a previous container redirect the volume
+/// outside the state dir).
+fn resolve_volume_path(ctx: &Context, volume: &Volume) -> Result<PathBuf, String> {
+    match volume.kind {
+        VolumeKind::Bind => Ok(resolve_volume(ctx, &volume.source)),
+        VolumeKind::Named => {
+            let root = ctx.state_dir.join("volumes");
+            let path = root.join(&volume.source);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "named volume {} at {} is a symlink; refusing to follow it",
+                        volume.source,
+                        path.display()
+                    ));
+                }
+            }
+            Ok(path)
+        }
+    }
+}
+
 fn config(ctx: &Context) -> String {
     let mut out = format!(
-        "project: {}\nstate: {}\nstore: {}\nstart order: {}\n",
+        "project: {}\nstate: {}\nstore: {}\nstart order: {}\nnetwork: bridge {} gateway {}/{} (no egress; DNS on gateway)\n",
         ctx.project,
         ctx.state_dir.display(),
         ctx.store.display(),
-        ctx.compose.start_order().unwrap_or_default().join(", ")
+        ctx.compose.start_order().unwrap_or_default().join(", "),
+        ctx.plan.bridge,
+        ctx.plan.gateway,
+        ctx.plan.prefix_len
     );
+    for name in &ctx.compose.volumes {
+        out.push_str(&format!(
+            "named volume: {name} -> {}\n",
+            ctx.state_dir.join("volumes").join(name).display()
+        ));
+    }
     for service in &ctx.compose.services {
         out.push_str(&format!(
             "\n{}:\n  image: {}\n",
@@ -251,22 +331,36 @@ fn config(ctx: &Context) -> String {
         for (key, value) in &service.environment {
             out.push_str(&format!("  environment: {key}={value}\n"));
         }
+        if let Some(ip) = ctx.plan.service_ip(&service.name) {
+            out.push_str(&format!("  ip: {ip} (DNS: {})\n", service.name));
+        }
         for port in &service.ports {
-            out.push_str(&format!(
-                "  port: {}:{}/{} (publish not wired in alpha)\n",
-                port.host
-                    .map(|h| h.to_string())
-                    .unwrap_or_else(|| "-".into()),
-                port.container,
-                port.protocol
-            ));
+            match port.host {
+                Some(host) => out.push_str(&format!(
+                    "  port: {}:{host} -> {}/{} (published)\n",
+                    port.host_ip.as_deref().unwrap_or("0.0.0.0"),
+                    port.container,
+                    port.protocol
+                )),
+                None => out.push_str(&format!(
+                    "  port: {}/{} (project-only, not published)\n",
+                    port.container, port.protocol
+                )),
+            }
         }
         for volume in &service.volumes {
+            let resolved = resolve_volume_path(ctx, volume)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| e);
             out.push_str(&format!(
-                "  volume: {} -> {}{}\n",
-                resolve_volume(ctx, &volume.source).display(),
+                "  volume: {} -> {}{} ({})\n",
+                resolved,
                 volume.target,
-                if volume.read_only { " (ro)" } else { "" }
+                if volume.read_only { " (ro)" } else { "" },
+                match volume.kind {
+                    VolumeKind::Named => "named",
+                    VolumeKind::Bind => "bind",
+                }
             ));
         }
         if !service.depends_on.is_empty() {
@@ -291,6 +385,26 @@ fn current_ids() -> (u32, u32) {
             .unwrap_or(0)
     };
     (field("Uid:"), field("Gid:"))
+}
+
+/// Default rootless `linux.cgroupsPath`. Pure's PID 1 delegates
+/// `/sys/fs/cgroup/oxidation.slice/user-<uid>.slice` to the admin
+/// (docs/pure-containers.md); when that slice exists and is owned
+/// by this user, containers go under it. Otherwise fall back to
+/// the systemd user-session path, which is where a delegated
+/// subtree lives on systemd hosts. Ownership is checked, not just
+/// existence: a root-owned slice would fail at youki create with
+/// a bare permission error instead of this honest fallback.
+fn default_cgroups_path(cgroup_root: &Path, uid: u32, project: &str, service: &str) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let delegated = cgroup_root
+        .join("oxidation.slice")
+        .join(format!("user-{uid}.slice"));
+    if fs::metadata(&delegated).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid) {
+        format!("/oxidation.slice/user-{uid}.slice/app.slice/oxcompose-{project}-{service}")
+    } else {
+        format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/oxcompose-{project}-{service}")
+    }
 }
 
 fn on_path(name: &str) -> bool {
@@ -405,6 +519,8 @@ fn needs_no_pivot(rootfs: &Path) -> bool {
 
 fn up(ctx: &Context) -> Result<String, String> {
     let order = ctx.compose.start_order()?;
+    let (uid, _) = current_ids();
+    validate_publish(&ctx.compose, Some(uid))?;
     fs::create_dir_all(&ctx.state_dir)
         .map_err(|e| format!("create {}: {e}", ctx.state_dir.display()))?;
     #[cfg(unix)]
@@ -412,15 +528,45 @@ fn up(ctx: &Context) -> Result<String, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&ctx.state_dir, fs::Permissions::from_mode(0o700));
     }
+    // Networking is required when the file promises it (ports
+    // or peer services); fail closed instead of the old silent
+    // private-netns behaviour. A single service with no ports
+    // may fall back, loudly.
+    let network_required = ctx.compose.services.len() > 1
+        || ctx
+            .compose
+            .services
+            .iter()
+            .any(|s| s.ports.iter().any(|p| p.host.is_some()));
     let mut out = Vec::new();
+    let net = match ensure_network(ctx) {
+        Ok(net) => {
+            out.push(format!(
+                "network: bridge {} gateway {} DNS {}.internal (no egress)",
+                ctx.plan.bridge, ctx.plan.gateway, ctx.project
+            ));
+            Some(net)
+        }
+        Err(error) if network_required => {
+            return Err(format!(
+                "compose networking failed and this file declares ports/peer services; refusing to run unnetworked: {error}"
+            ));
+        }
+        Err(error) => {
+            out.push(format!(
+                "WARNING: project networking unavailable ({error}); single service in private netns, no DNS/publish"
+            ));
+            None
+        }
+    };
     for name in &order {
         let service = ctx.compose.service(name).expect("from start_order");
-        out.push(up_service(ctx, service)?);
+        out.push(up_service(ctx, service, net.as_ref())?);
     }
     Ok(out.join("\n"))
 }
 
-fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
+fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result<String, String> {
     let id = ctx.container_id(&service.name);
     if let Some(status) = container_status(ctx, &service.name) {
         if status == "running" {
@@ -483,15 +629,44 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
 
     let mut resolved_volumes = Vec::new();
     for volume in &service.volumes {
-        let source = resolve_volume(ctx, &volume.source);
+        let source = resolve_volume_path(ctx, volume)?;
         if !source.exists() {
             fs::create_dir_all(&source)
                 .map_err(|e| format!("create volume source {}: {e}", source.display()))?;
-            notes.push(format!("created volume source {}", source.display()));
+            #[cfg(unix)]
+            if volume.kind == VolumeKind::Named {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&source, fs::Permissions::from_mode(0o700));
+            }
+            notes.push(format!(
+                "created {} volume source {}",
+                match volume.kind {
+                    VolumeKind::Named => "named",
+                    VolumeKind::Bind => "bind",
+                },
+                source.display()
+            ));
         }
         let canonical = source
             .canonicalize()
             .map_err(|e| format!("volume source {}: {e}", source.display()))?;
+        if volume.kind == VolumeKind::Named {
+            // The canonical path must stay under the state
+            // volumes root (symlink escape guard, second layer).
+            let root = ctx
+                .state_dir
+                .join("volumes")
+                .canonicalize()
+                .map_err(|e| format!("named volume root: {e}"))?;
+            if !canonical.starts_with(&root) {
+                return Err(format!(
+                    "named volume {} resolves outside {}: {}",
+                    volume.source,
+                    root.display(),
+                    canonical.display()
+                ));
+            }
+        }
         resolved_volumes.push(canonical.to_string_lossy().into_owned());
     }
 
@@ -503,9 +678,9 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
         && !(on_path("newuidmap") && on_path("newgidmap"))
     {
         // Range mapping is written by the setuid
-        // newuidmap/newgidmap helpers Pure ships
-        // (docs/pure-containers.md); on a host without them,
-        // single-ID mapping
+        // newuidmap/newgidmap helpers (Pure ships its own Rust
+        // pair, docs/pure-containers.md); this fallback is for
+        // hosts/images where they are absent. Single-ID mapping
         // (container root = this user, no other ids) needs no
         // helper and runs busybox-class images; images needing
         // non-root file owners wait for the helpers.
@@ -519,18 +694,15 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
     // Default: Pure's delegated subtree when PID 1 created it
     // (/oxidation.slice/user-<uid>.slice, docs/pure-containers.md),
     // else the systemd user slice for dev hosts.
-    let delegated = format!("/sys/fs/cgroup/oxidation.slice/user-{uid}.slice");
     let cgroups_path = match ctx.cgroups_path.as_deref() {
         Some("none") => None,
         Some(path) => Some(path.to_string()),
-        None if uid != 0 && Path::new(&delegated).is_dir() => Some(format!(
-            "/oxidation.slice/user-{uid}.slice/app.slice/oxcompose-{}-{}",
-            ctx.project, service.name
-        )),
         None => (uid != 0).then(|| {
-            format!(
-                "/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/oxcompose-{}-{}",
-                ctx.project, service.name
+            default_cgroups_path(
+                Path::new("/sys/fs/cgroup"),
+                uid,
+                &ctx.project,
+                &service.name,
             )
         }),
     };
@@ -561,6 +733,48 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
     let rootfs_abs = rootfs
         .canonicalize()
         .map_err(|e| format!("rootfs {}: {e}", rootfs.display()))?;
+    // Generated DNS files + namespace paths when the project
+    // network is up. Containers share the holder user namespace
+    // (see SpecParams::user_path); range subuid mapping does not
+    // apply in that mode.
+    let (network_path, user_path, hosts_path, resolv_path, ip) = match net {
+        Some(net) => {
+            let zone = ctx.plan.dns_zone();
+            let hosts = service_dir.join("hosts");
+            let resolv = service_dir.join("resolv.conf");
+            fs::write(&hosts, render_hosts(&zone))
+                .map_err(|e| format!("write {}: {e}", hosts.display()))?;
+            fs::write(&resolv, render_resolv_conf(&zone))
+                .map_err(|e| format!("write {}: {e}", resolv.display()))?;
+            let child_pid = net
+                .child_pids
+                .get(&service.name)
+                .ok_or_else(|| format!("network daemon has no netns for {}", service.name))?;
+            (
+                Some(format!("/proc/{child_pid}/ns/net")),
+                Some(format!("/proc/{}/ns/user", net.holder_pid)),
+                Some(
+                    hosts
+                        .canonicalize()
+                        .map_err(|e| format!("hosts {}: {e}", hosts.display()))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                Some(
+                    resolv
+                        .canonicalize()
+                        .map_err(|e| format!("resolv {}: {e}", resolv.display()))?
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                ctx.plan.service_ip(&service.name),
+            )
+        }
+        None => (None, None, None, None, None),
+    };
+    if user_path.is_some() && (subuid.is_some() || subgid.is_some()) {
+        notes.push("shared holder user namespace (single-ID mapping)".to_string());
+    }
     let spec = oci_spec(&SpecParams {
         project: &ctx.project,
         service,
@@ -569,9 +783,14 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
         resolved_volumes: &resolved_volumes,
         uid,
         gid,
-        subuid,
-        subgid,
+        subuid: if user_path.is_some() { None } else { subuid },
+        subgid: if user_path.is_some() { None } else { subgid },
         cgroups_path,
+        network_path,
+        user_path,
+        hosts_path,
+        resolv_path,
+        ip,
     })?;
     fs::write(bundle.join("config.json"), spec)
         .map_err(|e| format!("write spec {}: {e}", bundle.display()))?;
@@ -638,8 +857,18 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
         "{}: running ({id}, {}, {trust})",
         service.name, stored.manifest_digest
     );
-    if !service.ports.is_empty() {
-        line.push_str("; ports declared but publish not wired in alpha");
+    if let Some(ip) = ip {
+        line.push_str(&format!("; ip {ip} dns {}", service.name));
+    }
+    for port in &service.ports {
+        if let Some(host) = port.host {
+            line.push_str(&format!(
+                "; published {}:{host}->{}/{}",
+                port.host_ip.as_deref().unwrap_or("0.0.0.0"),
+                port.container,
+                port.protocol
+            ));
+        }
     }
     for note in notes {
         line.push_str(&format!("; {note}"));
@@ -647,7 +876,7 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
     Ok(line)
 }
 
-fn down(ctx: &Context) -> Result<String, String> {
+fn down(ctx: &Context, remove_volumes: bool) -> Result<String, String> {
     let mut order = ctx.compose.start_order()?;
     order.reverse();
     let mut out = Vec::new();
@@ -677,6 +906,37 @@ fn down(ctx: &Context) -> Result<String, String> {
                 }
             }
         }
+    }
+    // Network daemon after containers: published ports and DNS
+    // stop with the project. Named volumes persist unless
+    // --volumes was given explicitly.
+    match stop_network(ctx) {
+        Ok(Some(note)) => out.push(note),
+        Ok(None) => {}
+        Err(error) => out.push(format!("WARNING: network teardown: {error}")),
+    }
+    if remove_volumes {
+        for name in &ctx.compose.volumes {
+            let path = ctx.state_dir.join("volumes").join(name);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "named volume {name} at {} is a symlink; refusing to remove through it",
+                        path.display()
+                    ));
+                }
+                fs::remove_dir_all(&path)
+                    .map_err(|e| format!("remove named volume {}: {e}", path.display()))?;
+                out.push(format!("named volume {name}: removed"));
+            } else {
+                out.push(format!("named volume {name}: absent"));
+            }
+        }
+    } else if !ctx.compose.volumes.is_empty() {
+        out.push(format!(
+            "named volumes kept: {} (down --volumes removes)",
+            ctx.compose.volumes.join(", ")
+        ));
     }
     Ok(out.join("\n"))
 }
@@ -712,6 +972,879 @@ fn ps(ctx: &Context) -> String {
     out.trim_end().to_string()
 }
 
+// --- project network daemon ----------------------------------------------
+//
+// Process tree per project, spawned detached by `up`, stopped by
+// `down`:
+//   net-daemon (host netns): binds published host ports, proxies
+//     each connection/datagram session over a unix socket to the
+//     holder. Nothing else on the host can reach the bridge.
+//   net-holder (new user+net ns): owns the bridge + gateway,
+//     serves DNS on the gateway, accepts proxy requests and
+//     connects to the declared container address/port only.
+//   net-child per service (net ns inside holder userns): holds
+//     the service netns open; the container joins it (and the
+//     holder userns, the only userns a sibling container could
+//     not join from -- measured EPERM with a sibling userns).
+// The bridge has no external interface: egress and host-LAN
+// access are impossible by construction. Guard rules for the
+// rootful-bridge equivalent live in
+// oxidation_contain::render_nft_guard_publish.
+
+#[derive(Clone, Debug)]
+struct PublishEntry {
+    protocol: String,
+    host_ip: Option<Ipv4Addr>,
+    host_port: u16,
+    service: String,
+    container_ip: Ipv4Addr,
+    container_port: u16,
+}
+
+#[derive(Clone, Debug)]
+struct PlanFile {
+    project: String,
+    gateway: Ipv4Addr,
+    prefix_len: u8,
+    bridge: String,
+    services: Vec<(String, Ipv4Addr, String)>, // name, ip, veth
+    publish: Vec<PublishEntry>,
+}
+
+impl PlanFile {
+    fn zone(&self) -> DnsZone {
+        DnsZone {
+            project: self.project.clone(),
+            gateway: self.gateway,
+            services: self
+                .services
+                .iter()
+                .map(|(name, ip, _)| (name.clone(), *ip))
+                .collect(),
+        }
+    }
+    fn render(&self) -> String {
+        let mut out = format!(
+            "project={}\ngateway={}\nprefix={}\nbridge={}\n",
+            self.project, self.gateway, self.prefix_len, self.bridge
+        );
+        for (name, ip, veth) in &self.services {
+            out.push_str(&format!("service {name} {ip} {veth}\n"));
+        }
+        for entry in &self.publish {
+            out.push_str(&format!(
+                "publish {} {} {} {} {} {}\n",
+                entry.protocol,
+                entry
+                    .host_ip
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                entry.host_port,
+                entry.service,
+                entry.container_ip,
+                entry.container_port
+            ));
+        }
+        out
+    }
+    fn parse(text: &str) -> Result<PlanFile, String> {
+        let mut plan = PlanFile {
+            project: String::new(),
+            gateway: Ipv4Addr::UNSPECIFIED,
+            prefix_len: 24,
+            bridge: "oxbr0".into(),
+            services: Vec::new(),
+            publish: Vec::new(),
+        };
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.as_slice() {
+                ["service", name, ip, veth] => plan.services.push((
+                    name.to_string(),
+                    ip.parse().map_err(|_| format!("plan: bad ip {ip}"))?,
+                    veth.to_string(),
+                )),
+                ["publish", proto, host_ip, host_port, service, container_ip, container_port] => {
+                    plan.publish.push(PublishEntry {
+                        protocol: proto.to_string(),
+                        host_ip: if *host_ip == "-" {
+                            None
+                        } else {
+                            Some(host_ip.parse().map_err(|_| "plan: bad host ip")?)
+                        },
+                        host_port: host_port.parse().map_err(|_| "plan: bad host port")?,
+                        service: service.to_string(),
+                        container_ip: container_ip.parse().map_err(|_| "plan: bad container ip")?,
+                        container_port: container_port
+                            .parse()
+                            .map_err(|_| "plan: bad container port")?,
+                    });
+                }
+                _ => {
+                    if let Some((key, value)) = line.split_once('=') {
+                        match key {
+                            "project" => plan.project = value.to_string(),
+                            "gateway" => {
+                                plan.gateway = value.parse().map_err(|_| "plan: bad gateway")?
+                            }
+                            "prefix" => {
+                                plan.prefix_len = value.parse().map_err(|_| "plan: bad prefix")?
+                            }
+                            "bridge" => plan.bridge = value.to_string(),
+                            _ => return Err(format!("plan: unknown key {key:?}")),
+                        }
+                    } else if !line.trim().is_empty() {
+                        return Err(format!("plan: unparsable line {line:?}"));
+                    }
+                }
+            }
+        }
+        if plan.project.is_empty() || plan.services.is_empty() {
+            return Err("plan: missing project/services".into());
+        }
+        Ok(plan)
+    }
+}
+
+fn plan_file_for(ctx: &Context) -> PlanFile {
+    let mut publish = Vec::new();
+    for service in &ctx.compose.services {
+        for port in &service.ports {
+            if let Some(host) = port.host {
+                publish.push(PublishEntry {
+                    protocol: port.protocol.clone(),
+                    host_ip: port.host_ip.as_deref().and_then(|ip| ip.parse().ok()),
+                    host_port: host,
+                    service: service.name.clone(),
+                    container_ip: ctx
+                        .plan
+                        .service_ip(&service.name)
+                        .unwrap_or(Ipv4Addr::UNSPECIFIED),
+                    container_port: port.container,
+                });
+            }
+        }
+    }
+    PlanFile {
+        project: ctx.project.clone(),
+        gateway: ctx.plan.gateway,
+        prefix_len: ctx.plan.prefix_len,
+        bridge: ctx.plan.bridge.clone(),
+        services: ctx
+            .plan
+            .services
+            .iter()
+            .map(|s| (s.service.clone(), s.ip, s.veth.clone()))
+            .collect(),
+        publish,
+    }
+}
+
+struct NetInfo {
+    holder_pid: u32,
+    child_pids: HashMap<String, u32>,
+}
+
+fn pid_alive(pid: u32) -> bool {
+    pid != 0 && Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn read_pid_file(path: &Path) -> Option<u32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn read_ready(state_dir: &Path) -> Option<NetInfo> {
+    let text = fs::read_to_string(state_dir.join("network.ready")).ok()?;
+    let mut holder_pid = 0;
+    let mut child_pids = HashMap::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts.as_slice() {
+            ["holder", pid] => holder_pid = pid.parse().unwrap_or(0),
+            ["service", name, pid] => {
+                if let Ok(pid) = pid.parse() {
+                    child_pids.insert(name.to_string(), pid);
+                }
+            }
+            _ => {}
+        }
+    }
+    if holder_pid == 0 || !pid_alive(holder_pid) {
+        return None;
+    }
+    Some(NetInfo {
+        holder_pid,
+        child_pids,
+    })
+}
+
+/// Start (or reuse) the project network daemon and wait until
+/// the holder reports every service netns ready.
+fn ensure_network(ctx: &Context) -> Result<NetInfo, String> {
+    let plan = plan_file_for(ctx);
+    let plan_path = ctx.state_dir.join("network.plan");
+    let rendered = plan.render();
+    if let Some(info) = read_ready(&ctx.state_dir) {
+        let existing = fs::read_to_string(&plan_path).unwrap_or_default();
+        if existing == rendered
+            && ctx
+                .plan
+                .services
+                .iter()
+                .all(|s| info.child_pids.contains_key(&s.service))
+        {
+            return Ok(info);
+        }
+        return Err(
+            "network daemon is running with a different plan; run `oxctl compose down` first"
+                .into(),
+        );
+    }
+    // Stale files from a dead daemon.
+    for name in ["network.ready", "network.pid", "network.sock"] {
+        let _ = fs::remove_file(ctx.state_dir.join(name));
+    }
+    fs::write(&plan_path, &rendered).map_err(|e| format!("write {}: {e}", plan_path.display()))?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let log = fs::File::create(ctx.state_dir.join("network.log"))
+        .map_err(|e| format!("create network log: {e}"))?;
+    let log_err = log.try_clone().map_err(|e| format!("clone log: {e}"))?;
+    let mut child = Command::new(&exe)
+        .args(["compose", "net-daemon", "--state-dir"])
+        .arg(&ctx.state_dir)
+        .args(["--project", &ctx.project])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err))
+        .spawn()
+        .map_err(|e| format!("spawn network daemon: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(info) = read_ready(&ctx.state_dir) {
+            if ctx
+                .plan
+                .services
+                .iter()
+                .all(|s| info.child_pids.contains_key(&s.service))
+            {
+                return Ok(info);
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let log_text =
+                fs::read_to_string(ctx.state_dir.join("network.log")).unwrap_or_default();
+            let tail: Vec<&str> = log_text.lines().rev().take(4).collect();
+            return Err(format!(
+                "network daemon exited ({status}): {}",
+                tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            ));
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            return Err("network daemon did not become ready in 15s (see network.log)".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn stop_network(ctx: &Context) -> Result<Option<String>, String> {
+    let daemon_pid = read_pid_file(&ctx.state_dir.join("network.pid"));
+    let ready = read_ready(&ctx.state_dir);
+    if daemon_pid.is_none() && ready.is_none() {
+        return Ok(None);
+    }
+    // Kill holder first (bridge/DNS/proxy backend), then daemon
+    // (published listeners). Children exit when their parent
+    // (holder) dies; they also poll for it.
+    let mut killed = Vec::new();
+    if let Some(info) = &ready {
+        kill_pid(info.holder_pid);
+        killed.push(format!("holder {}", info.holder_pid));
+    }
+    if let Some(pid) = daemon_pid {
+        if pid_alive(pid) {
+            kill_pid(pid);
+            killed.push(format!("daemon {pid}"));
+        }
+    }
+    for _ in 0..50 {
+        let holder_gone = ready.as_ref().is_none_or(|i| !pid_alive(i.holder_pid));
+        let daemon_gone = daemon_pid.is_none_or(|pid| !pid_alive(pid));
+        if holder_gone && daemon_gone {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for name in [
+        "network.ready",
+        "network.pid",
+        "network.sock",
+        "network.plan",
+    ] {
+        let _ = fs::remove_file(ctx.state_dir.join(name));
+    }
+    Ok(Some(format!("network: stopped ({})", killed.join(", "))))
+}
+
+fn kill_pid(pid: u32) {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+}
+
+fn load_plan(state_dir: &Path) -> Result<PlanFile, String> {
+    let text = fs::read_to_string(state_dir.join("network.plan"))
+        .map_err(|e| format!("read network plan: {e}"))?;
+    PlanFile::parse(&text)
+}
+
+/// Host-side daemon: published-port listeners + proxy to holder.
+fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
+    let plan = load_plan(state_dir)?;
+    // Bind publishes first: a host port conflict must fail the
+    // whole up before any container starts.
+    let mut tcp_listeners: Vec<(TcpListener, PublishEntry)> = Vec::new();
+    let mut udp_sockets: Vec<(UdpSocket, PublishEntry)> = Vec::new();
+    for entry in &plan.publish {
+        let bind_ip = entry.host_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let addr = SocketAddr::from((bind_ip, entry.host_port));
+        match entry.protocol.as_str() {
+            "tcp" => {
+                let listener = TcpListener::bind(addr).map_err(|e| {
+                    format!(
+                        "publish {}:{} (service {}): {e}",
+                        bind_ip, entry.host_port, entry.service
+                    )
+                })?;
+                tcp_listeners.push((listener, entry.clone()));
+            }
+            "udp" => {
+                let socket = UdpSocket::bind(addr).map_err(|e| {
+                    format!(
+                        "publish {}/udp (service {}): {e}",
+                        entry.host_port, entry.service
+                    )
+                })?;
+                udp_sockets.push((socket, entry.clone()));
+            }
+            other => return Err(format!("plan: publish protocol {other:?} unsupported")),
+        }
+    }
+    fs::write(
+        state_dir.join("network.pid"),
+        format!("{}\n", std::process::id()),
+    )
+    .map_err(|e| format!("write network.pid: {e}"))?;
+
+    // Spawn the holder (bridge/DNS/backend) as a child so its
+    // death is observable and down can kill the tree by pid.
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut holder = Command::new(&exe)
+        .args(["compose", "net-holder", "--state-dir"])
+        .arg(state_dir)
+        .args(["--project", &plan.project])
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn net-holder: {e}"))?;
+
+    let sock_path = state_dir.join("network.sock");
+    for (listener, entry) in tcp_listeners {
+        let sock_path = sock_path.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                let sock_path = sock_path.clone();
+                let entry = entry.clone();
+                std::thread::spawn(move || proxy_tcp(stream, &sock_path, &entry));
+            }
+        });
+    }
+    for (socket, entry) in udp_sockets {
+        let sock_path = sock_path.clone();
+        std::thread::spawn(move || proxy_udp(socket, &sock_path, &entry));
+    }
+
+    // Park until the holder dies (down kills it) or we are killed.
+    loop {
+        match holder.try_wait() {
+            Ok(Some(status)) => {
+                return Err(format!("net-holder exited ({status})"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(e) => return Err(format!("wait net-holder: {e}")),
+        }
+    }
+}
+
+fn proxy_connect(sock_path: &Path, entry: &PublishEntry) -> Option<UnixStream> {
+    let mut stream = UnixStream::connect(sock_path).ok()?;
+    let header = format!(
+        "{} {} {}\n",
+        entry.protocol.to_ascii_uppercase(),
+        entry.container_ip,
+        entry.container_port
+    );
+    stream.write_all(header.as_bytes()).ok()?;
+    Some(stream)
+}
+
+fn proxy_tcp(mut client: TcpStream, sock_path: &Path, entry: &PublishEntry) {
+    let Some(mut backend) = proxy_connect(sock_path, entry) else {
+        return;
+    };
+    let Ok(mut client_read) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut backend_write) = backend.try_clone() else {
+        return;
+    };
+    let up = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut client_read, &mut backend_write);
+        let _ = backend_write.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut backend, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = up.join();
+}
+
+/// UDP publish: one unix-stream session per client address,
+/// datagrams framed as u16 length + payload in both directions.
+/// Session cap is the guard against a client-address flood
+/// exhausting the daemon.
+fn proxy_udp(socket: UdpSocket, sock_path: &Path, entry: &PublishEntry) {
+    let socket = Arc::new(socket);
+    let sessions: Arc<Mutex<HashMap<SocketAddr, UnixStream>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let mut buffer = vec![0u8; 65536];
+    loop {
+        let Ok((len, client)) = socket.recv_from(&mut buffer) else {
+            continue;
+        };
+        let payload = buffer[..len].to_vec();
+        let mut guard = sessions.lock().expect("udp sessions lock");
+        if !guard.contains_key(&client) {
+            if guard.len() >= 256 {
+                continue;
+            }
+            let Some(backend) = proxy_connect(sock_path, entry) else {
+                continue;
+            };
+            let Ok(mut reader) = backend.try_clone() else {
+                continue;
+            };
+            guard.insert(client, backend);
+            let socket_reply = Arc::clone(&socket);
+            let sessions_reply = Arc::clone(&sessions);
+            std::thread::spawn(move || {
+                loop {
+                    let mut header = [0u8; 2];
+                    if reader.read_exact(&mut header).is_err() {
+                        break;
+                    }
+                    let size = u16::from_be_bytes(header) as usize;
+                    let mut data = vec![0u8; size];
+                    if reader.read_exact(&mut data).is_err() {
+                        break;
+                    }
+                    if socket_reply.send_to(&data, client).is_err() {
+                        break;
+                    }
+                }
+                sessions_reply
+                    .lock()
+                    .expect("udp sessions lock")
+                    .remove(&client);
+            });
+        }
+        if let Some(backend) = guard.get_mut(&client) {
+            let frame_len = (payload.len() as u16).to_be_bytes();
+            if backend.write_all(&frame_len).is_err() || backend.write_all(&payload).is_err() {
+                guard.remove(&client);
+            }
+        }
+    }
+}
+
+// --- holder + children ----------------------------------------------------
+
+struct Netlink {
+    fd: std::os::fd::OwnedFd,
+    seq: u32,
+}
+
+impl Netlink {
+    fn new() -> Result<Netlink, String> {
+        use nix::sys::socket::{socket, AddressFamily, SockFlag, SockProtocol, SockType};
+        let fd = socket(
+            AddressFamily::Netlink,
+            SockType::Raw,
+            SockFlag::empty(),
+            Some(SockProtocol::NetlinkRoute),
+        )
+        .map_err(|e| format!("netlink socket: {e}"))?;
+        Ok(Netlink { fd, seq: 0 })
+    }
+    fn apply(&mut self, what: &str, message: Vec<u8>) -> Result<(), String> {
+        use nix::sys::socket::{recv, send, MsgFlags};
+        use std::os::fd::AsRawFd;
+        send(self.fd.as_raw_fd(), &message, MsgFlags::empty())
+            .map_err(|e| format!("{what}: netlink send: {e}"))?;
+        let mut buffer = [0u8; 4096];
+        let len = recv(self.fd.as_raw_fd(), &mut buffer, MsgFlags::empty())
+            .map_err(|e| format!("{what}: netlink recv: {e}"))?;
+        // Sequence was baked into the message by the caller via
+        // next_seq; read it back for ACK matching.
+        let seq = u32::from_ne_bytes([message[8], message[9], message[10], message[11]]);
+        netlink::parse_ack(&buffer[..len], seq).map_err(|e| format!("{what}: {e}"))
+    }
+    fn next_seq(&mut self) -> u32 {
+        self.seq += 1;
+        self.seq
+    }
+}
+
+impl Netlink {
+    /// Interface index in the caller's netns via GETLINK
+    /// (/sys/class/net would show the sysfs mount's netns).
+    fn ifindex(&mut self, name: &str) -> Result<u32, String> {
+        use nix::sys::socket::{recv, send, MsgFlags};
+        use std::os::fd::AsRawFd;
+        let seq = self.next_seq();
+        let message = netlink::get_link(seq, name);
+        send(self.fd.as_raw_fd(), &message, MsgFlags::empty())
+            .map_err(|e| format!("ifindex {name}: netlink send: {e}"))?;
+        let mut buffer = vec![0u8; 8192];
+        let len = recv(self.fd.as_raw_fd(), &mut buffer, MsgFlags::empty())
+            .map_err(|e| format!("ifindex {name}: netlink recv: {e}"))?;
+        netlink::parse_link_index(&buffer[..len], seq)
+            .ok_or_else(|| format!("ifindex {name}: interface not found in this netns"))
+    }
+}
+
+fn wait_for(path: &Path, what: &str, timeout_secs: u64) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    while !path.exists() {
+        if std::time::Instant::now() > deadline {
+            return Err(format!("timed out waiting for {what} ({})", path.display()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn park_until_parent_dies() {
+    let parent = nix::unistd::getppid().as_raw();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if nix::unistd::getppid().as_raw() != parent {
+            std::process::exit(0);
+        }
+    }
+}
+
+/// Holder: new user+net namespace, bridge, veths, DNS, proxy
+/// backend. Runs as root inside its userns (mapped to the admin
+/// user outside); the bridge has no external interface.
+fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
+    use nix::sched::{unshare, CloneFlags};
+    let plan = load_plan(state_dir)?;
+    let (uid, gid) = current_ids();
+    unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET).map_err(|e| {
+        format!("unshare user+net namespace: {e} (unprivileged user namespaces disabled?)")
+    })?;
+    // Single-ID mapping: holder root = admin user. setgroups
+    // must be denied before gid_map is writable.
+    fs::write("/proc/self/setgroups", "deny").map_err(|e| format!("setgroups deny: {e}"))?;
+    fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).map_err(|e| format!("uid_map: {e}"))?;
+    fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).map_err(|e| format!("gid_map: {e}"))?;
+
+    let mut nl = Netlink::new()?;
+    let seq = nl.next_seq();
+    nl.apply("create bridge", netlink::new_bridge(seq, &plan.bridge))?;
+    let bridge_index = nl.ifindex(&plan.bridge)?;
+    let seq = nl.next_seq();
+    nl.apply(
+        "gateway address",
+        netlink::add_addr(seq, bridge_index, plan.gateway, plan.prefix_len),
+    )?;
+    let lo = nl.ifindex("lo")?;
+    let seq = nl.next_seq();
+    nl.apply("loopback up", netlink::link_up(seq, lo))?;
+
+    // Spawn a netns holder child per service, then wire veths.
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut child_pids: Vec<(String, u32)> = Vec::new();
+    for (name, _ip, _veth) in &plan.services {
+        for suffix in ["unshared", "ready"] {
+            let _ = fs::remove_file(state_dir.join(format!("net-{name}.{suffix}")));
+        }
+        let child = Command::new(&exe)
+            .args(["compose", "net-child", "--state-dir"])
+            .arg(state_dir)
+            .args(["--project", &plan.project, "--service", name])
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("spawn net-child {name}: {e}"))?;
+        child_pids.push((name.clone(), child.id()));
+        // The child must have unshared its netns before the veth
+        // peer is moved into it, or the peer lands here instead.
+        wait_for(
+            &state_dir.join(format!("net-{name}.unshared")),
+            &format!("net-child {name} unshare"),
+            10,
+        )?;
+    }
+    for ((name, _ip, veth), (_, child_pid)) in plan.services.iter().zip(&child_pids) {
+        let seq = nl.next_seq();
+        nl.apply(
+            &format!("veth for {name}"),
+            netlink::new_veth(seq, veth, "eth0", *child_pid),
+        )?;
+        let veth_index = nl.ifindex(veth)?;
+        let seq = nl.next_seq();
+        nl.apply(
+            &format!("attach {veth} to bridge"),
+            netlink::set_master_up(seq, veth_index, bridge_index),
+        )?;
+    }
+    for (name, _, _) in &plan.services {
+        wait_for(
+            &state_dir.join(format!("net-{name}.ready")),
+            &format!("net-child {name} configure eth0"),
+            10,
+        )?;
+    }
+
+    // DNS on the gateway: authoritative-only project zone.
+    let zone = plan.zone();
+    {
+        let zone = zone.clone();
+        let gateway = plan.gateway;
+        std::thread::spawn(move || dns_udp(gateway, zone));
+    }
+    {
+        let zone = zone.clone();
+        let gateway = plan.gateway;
+        std::thread::spawn(move || dns_tcp(gateway, zone));
+    }
+
+    // Proxy backend: only declared publish targets are accepted.
+    let sock_path = state_dir.join("network.sock");
+    let _ = fs::remove_file(&sock_path);
+    let listener =
+        UnixListener::bind(&sock_path).map_err(|e| format!("bind {}: {e}", sock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
+    }
+    let publish = plan.publish.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let publish = publish.clone();
+            std::thread::spawn(move || proxy_backend(stream, &publish));
+        }
+    });
+
+    let mut ready = format!("holder {}\n", std::process::id());
+    for (name, pid) in &child_pids {
+        ready.push_str(&format!("service {name} {pid}\n"));
+    }
+    fs::write(state_dir.join("network.ready"), ready)
+        .map_err(|e| format!("write network.ready: {e}"))?;
+    park_until_parent_dies();
+    Ok(String::new())
+}
+
+/// Per-service netns holder: unshare net (same userns as the
+/// holder), configure eth0 once the veth peer appears, hold the
+/// namespace open for the container to join.
+fn net_child(state_dir: &Path, service: &str) -> Result<String, String> {
+    use nix::sched::{unshare, CloneFlags};
+    let plan = load_plan(state_dir)?;
+    let (_, ip, _) = plan
+        .services
+        .iter()
+        .find(|(name, _, _)| name == service)
+        .ok_or_else(|| format!("plan has no service {service:?}"))?
+        .clone();
+    unshare(CloneFlags::CLONE_NEWNET)
+        .map_err(|e| format!("net-child {service} unshare net: {e}"))?;
+    fs::write(state_dir.join(format!("net-{service}.unshared")), "1\n")
+        .map_err(|e| format!("write unshared marker: {e}"))?;
+    // Wait for the holder to move the veth peer in as eth0
+    // (netlink query: sysfs would show the mount's netns).
+    let mut nl = Netlink::new()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while nl.ifindex("eth0").is_err() {
+        if std::time::Instant::now() > deadline {
+            return Err(format!("net-child {service}: eth0 never appeared"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let eth0 = nl.ifindex("eth0")?;
+    let seq = nl.next_seq();
+    nl.apply(
+        "service address",
+        netlink::add_addr(seq, eth0, ip, plan.prefix_len),
+    )?;
+    let seq = nl.next_seq();
+    nl.apply("eth0 up", netlink::link_up(seq, eth0))?;
+    let lo = nl.ifindex("lo")?;
+    let seq = nl.next_seq();
+    nl.apply("loopback up", netlink::link_up(seq, lo))?;
+    let seq = nl.next_seq();
+    nl.apply(
+        "default route via gateway",
+        netlink::add_default_route(seq, eth0, plan.gateway),
+    )?;
+    fs::write(state_dir.join(format!("net-{service}.ready")), "1\n")
+        .map_err(|e| format!("write ready marker: {e}"))?;
+    park_until_parent_dies();
+    Ok(String::new())
+}
+
+fn dns_udp(gateway: Ipv4Addr, zone: DnsZone) {
+    let Ok(socket) = UdpSocket::bind(SocketAddr::from((gateway, 53))) else {
+        return;
+    };
+    let mut buffer = vec![0u8; 2048];
+    loop {
+        let Ok((len, client)) = socket.recv_from(&mut buffer) else {
+            continue;
+        };
+        if let Some(response) = answer_query(&zone, &buffer[..len]) {
+            let _ = socket.send_to(&response, client);
+        }
+    }
+}
+
+fn dns_tcp(gateway: Ipv4Addr, zone: DnsZone) {
+    let Ok(listener) = TcpListener::bind(SocketAddr::from((gateway, 53))) else {
+        return;
+    };
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let zone = zone.clone();
+        std::thread::spawn(move || {
+            let mut header = [0u8; 2];
+            if stream.read_exact(&mut header).is_err() {
+                return;
+            }
+            let size = u16::from_be_bytes(header) as usize;
+            if size > 2048 {
+                return;
+            }
+            let mut packet = vec![0u8; size];
+            if stream.read_exact(&mut packet).is_err() {
+                return;
+            }
+            if let Some(response) = answer_query(&zone, &packet) {
+                let _ = stream.write_all(&(response.len() as u16).to_be_bytes());
+                let _ = stream.write_all(&response);
+            }
+        });
+    }
+}
+
+/// Holder side of a publish proxy: validate the requested target
+/// against the declared publish list (the unix socket must never
+/// become a general bridge SSRF), then splice bytes/datagrams.
+fn proxy_backend(mut stream: UnixStream, publish: &[PublishEntry]) {
+    // Header line, capped.
+    let mut header = Vec::new();
+    let mut byte = [0u8; 1];
+    while header.len() < 128 {
+        match stream.read(&mut byte) {
+            Ok(1) if byte[0] == b'\n' => break,
+            Ok(1) => header.push(byte[0]),
+            _ => return,
+        }
+    }
+    let header = String::from_utf8_lossy(&header).into_owned();
+    let parts: Vec<&str> = header.split_whitespace().collect();
+    let [protocol, ip, port] = parts.as_slice() else {
+        return;
+    };
+    let Ok(ip) = ip.parse::<Ipv4Addr>() else {
+        return;
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        return;
+    };
+    let declared = publish.iter().any(|entry| {
+        entry.protocol.eq_ignore_ascii_case(protocol)
+            && entry.container_ip == ip
+            && entry.container_port == port
+    });
+    if !declared {
+        return;
+    }
+    match protocol.to_ascii_uppercase().as_str() {
+        "TCP" => {
+            let Ok(mut target) = TcpStream::connect_timeout(
+                &SocketAddr::from((ip, port)),
+                std::time::Duration::from_secs(5),
+            ) else {
+                return;
+            };
+            let Ok(mut stream_read) = stream.try_clone() else {
+                return;
+            };
+            let Ok(mut target_write) = target.try_clone() else {
+                return;
+            };
+            let up = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut stream_read, &mut target_write);
+                let _ = target_write.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut target, &mut stream);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = up.join();
+        }
+        "UDP" => {
+            let Ok(socket) = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))) else {
+                return;
+            };
+            if socket.connect(SocketAddr::from((ip, port))).is_err() {
+                return;
+            }
+            let socket = Arc::new(socket);
+            let Ok(mut stream_read) = stream.try_clone() else {
+                return;
+            };
+            let socket_send = Arc::clone(&socket);
+            let up = std::thread::spawn(move || loop {
+                let mut header = [0u8; 2];
+                if stream_read.read_exact(&mut header).is_err() {
+                    break;
+                }
+                let size = u16::from_be_bytes(header) as usize;
+                let mut data = vec![0u8; size];
+                if stream_read.read_exact(&mut data).is_err() {
+                    break;
+                }
+                if socket_send.send(&data).is_err() {
+                    break;
+                }
+            });
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+            let mut buffer = vec![0u8; 65536];
+            while let Ok(len) = socket.recv(&mut buffer) {
+                if stream.write_all(&(len as u16).to_be_bytes()).is_err()
+                    || stream.write_all(&buffer[..len]).is_err()
+                {
+                    break;
+                }
+            }
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            let _ = up.join();
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,6 +1878,67 @@ mod tests {
             Some("ramfs")
         );
         assert_eq!(mount_fstype("", Path::new("/etc")), None);
+    }
+
+    #[test]
+    fn default_cgroups_path_prefers_delegated_slice() {
+        // Our own uid from /proc, like current_ids.
+        let (uid, _) = current_ids();
+        let root = std::env::temp_dir().join(format!("oxctl-cgroup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // No delegated slice: systemd user-session fallback.
+        assert_eq!(
+            default_cgroups_path(&root, uid, "proj", "web"),
+            format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/oxcompose-proj-web")
+        );
+        // Slice owned by someone else (uid+1 never matches us):
+        // still the fallback, not a path that fails at create.
+        let slice = root
+            .join("oxidation.slice")
+            .join(format!("user-{}.slice", uid + 1));
+        fs::create_dir_all(&slice).unwrap();
+        assert!(default_cgroups_path(&root, uid + 1, "proj", "web").starts_with("/user.slice/"));
+        // Our delegated slice: containers go under it.
+        fs::create_dir_all(
+            root.join("oxidation.slice")
+                .join(format!("user-{uid}.slice")),
+        )
+        .unwrap();
+        assert_eq!(
+            default_cgroups_path(&root, uid, "proj", "web"),
+            format!("/oxidation.slice/user-{uid}.slice/app.slice/oxcompose-proj-web")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn down_volumes_flag_and_plan_roundtrip() {
+        let args: Vec<String> = ["down", "--volumes"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let options = parse_options(&args).unwrap();
+        assert_eq!(options.action, "down");
+        assert!(options.down_volumes);
+        let plan = PlanFile {
+            project: "demo".into(),
+            gateway: Ipv4Addr::new(10, 99, 77, 1),
+            prefix_len: 24,
+            bridge: "oxbr0".into(),
+            services: vec![("web".into(), Ipv4Addr::new(10, 99, 77, 2), "veth0".into())],
+            publish: vec![PublishEntry {
+                protocol: "tcp".into(),
+                host_ip: Some(Ipv4Addr::LOCALHOST),
+                host_port: 18080,
+                service: "web".into(),
+                container_ip: Ipv4Addr::new(10, 99, 77, 2),
+                container_port: 8080,
+            }],
+        };
+        let parsed = PlanFile::parse(&plan.render()).unwrap();
+        assert_eq!(parsed.project, "demo");
+        assert_eq!(parsed.publish[0].host_port, 18080);
+        assert_eq!(parsed.zone().services.len(), 1);
     }
 
     #[test]

@@ -6,6 +6,10 @@ license.workspace=true
 description="Admin CLI: status/update/rollback/doctor/observability"
 [dependencies]
 oxidation-contain={path="../oxidation-contain"}
+# Same pinned nix as oxidation-net/guard: safe wrappers for
+# unshare/netlink socket/kill so compose networking needs no
+# `ip`/`nft`/`unshare` binaries and no unsafe in Oxidation code.
+nix={version="=0.31.4",default-features=false,features=["net","socket","sched","signal","process"]}
 
 [lints]
 workspace = true
