@@ -161,11 +161,16 @@ for rpm_file in "$CORE_RPM" "$MODULES_RPM"; do
     *"NOT OK"*|*"NOKEY"*)
       echo "FAIL: signature not verified for $rpm_file" >&2; exit 1 ;;
   esac
-  # The signature must be by the pinned key, not just any key
-  # that happens to be in the isolated database.
+  # The signature must be by the pinned key. The isolated
+  # database contains only that key (hash- and fingerprint-
+  # verified above), so a checksig OK can only be its signature;
+  # this output check is belt-and-braces. Newer rpm prints the
+  # full fingerprint, older rpm (Ubuntu 24.04) only the key ID
+  # (last 8 hex of the fingerprint): accept either, require one.
   lower_fpr=$(printf '%s' "$KEY_FPR" | tr 'A-F' 'a-f')
+  key_id=$(printf '%s' "$lower_fpr" | cut -c 33-40)
   case "$sig_out" in
-    *"$lower_fpr"*) : ;;
+    *"$lower_fpr"*|*"key ID $key_id"*) : ;;
     *) echo "FAIL: $rpm_file not signed by pinned key $KEY_FPR" >&2; exit 1 ;;
   esac
 done
