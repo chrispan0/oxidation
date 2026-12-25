@@ -111,7 +111,21 @@ splits it into three processes with real uid drops:
    RFC 4252 Ed25519 signature itself against the authorized key
    blob, and `privsep_require_signature=yes` makes that
    mandatory (failing closed for every login until the upstream
-   hook exists — the beta gate switch). Certificates fail
+   hook exists — the beta gate switch). Signature-hook
+   assessment (2026-12-25, russh =0.67.1 source): there is no
+   hook to enable — `VerifiedPublicKey`/`PublicKeyOffer` carry
+   only key + algorithm, `Session` exposes no exchange
+   hash/session id, and the certificate callback never sees the
+   auth signature; it needs an upstream additive change (both
+   structs are `#[non_exhaustive]`). The hook alone would not
+   bind evidence to the connection either: the session id would
+   still be worker-asserted and the monitor nonce is not in the
+   signed data, so the monitor now consumes each verified
+   (session id, signature) pair exactly once (bounded,
+   fail-closed) — a pair captured from a legitimate login is
+   dead afterwards. True binding needs the monitor in the KEX
+   transcript (remote signer / exchange-hash verification), the
+   same upstream gate as the host key. Certificates fail
    closed in privsep mode until certificate evidence is
    forwarded to the monitor; the single-process daemon still
    does certificates.
@@ -146,9 +160,31 @@ qualifies). The worker logs `privsep_worker_sandbox
 landlock=fully_enforced seccomp_syscalls=<n>` per connection.
 Unit tests prove the allowlist excludes the dangerous set and,
 in a child process, that exec/open/write/socket are denied
-while inherited fds and threads still work. The session helper
-is not sandboxed yet (it legitimately needs the admin home and
-shell exec; a helper profile is separate work).
+while inherited fds and threads still work.
+
+The session helper is sandboxed per kind (same module, same
+fail-closed rule, logs `privsep_session_sandbox kind=...`):
+SFTP gets Landlock read/write/create/remove/rename/truncate
+beneath the admin home only — no `Execute`, no symlink/device/
+socket/fifo creation — plus a seccomp allowlist with exactly
+the native SFTP file syscalls (still no exec/socket/ptrace/
+privilege), applied before any SFTP byte is read. That is
+kernel enforcement behind the server's own confinement: a
+path-check bug or the known check/open TOCTOU cannot reach
+outside the home, and an uploaded file cannot be executed by
+the helper. Shell/exec cannot be confined that way without
+breaking the admin session (whole system, setuid `sudo`), so
+the helper spawns the shell first and then sandboxes *itself*
+(Landlock deny-all + proxy allowlist; `kill` argument-filtered
+to the session child pid, `wait4` to reap it, `TIOCSWINSZ` for
+PTY resize) before its proxy threads start. Landlock/seccomp
+bind the calling thread and its future children, never the
+already-exec'd shell, so the session is untouched while the
+helper code parsing worker-controlled frames cannot open,
+exec, socket, or signal anything but its child. Sandbox
+failure kills the just-spawned shell and refuses the session.
+The single-process beta daemon has no helper and no such
+sandbox — a stated beta limit, not a Pure one.
 
 Proof: `scripts/ssh-privsep-itest.sh` runs the real root
 monitor in a user namespace (monitor uid 0, worker uid 65534,
