@@ -33,10 +33,21 @@ shipped image, and scripts must not assume them.
   and was spoofable by any admin process, fixed 2026-12-25).
   Refusal exits nonzero.
 - `ps` is an argv0 mode of oxidation-init reading /proc, since
-  brush + coreutils ship no procps. `/usr/bin`, `/usr/sbin` and
-  `/sbin` symlink into `/bin` in the VM-builder rootfs (the
-  tarball assembler already had the inverse layout), so scripts
-  assuming `/usr/bin` work.
+  brush + coreutils ship no procps. It honours `ps`, `ps aux`,
+  `ps -ef`, `ps -p PID[,PID...]` and `ps --help` (one output
+  format: PID, command, RSS); unknown flags exit nonzero with
+  usage instead of being silently ignored. `/usr/bin`,
+  `/usr/sbin` and `/sbin` symlink into `/bin` in the VM-builder
+  rootfs (the tarball assembler already had the inverse layout),
+  so scripts assuming `/usr/bin` work.
+- `services` is an argv0 mode of oxidation-init too (no
+  systemctl in Pure): it prints the `/run/oxidation/ready`
+  marker line, then one row per service PID 1 started with its
+  live state, PID and RSS from /proc, matched to the executable
+  pure.conf names. A started service with no matching process
+  reads `not running`, never a guess. The supervisor control
+  socket stays root-only; this listing does not widen it. The
+  oxsh `ps`/`services` builtins run the same code.
 - **No `/bin/bash`.** Brush's bash compatibility is a bonus for
   scripts that happen to use it, not a contract: Pure scripts
   are POSIX `sh`, and shipping a bash symlink would invite

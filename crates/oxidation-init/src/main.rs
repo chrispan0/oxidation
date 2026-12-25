@@ -57,9 +57,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     // No procps in the shipped shell: `ps` is an argv0 mode of
     // this binary reading /proc (same reader as the oxsh builtin).
+    // `services` likewise: no systemctl in Pure, so the service
+    // listing is an argv0 mode too. Both exit with their own code
+    // (usage errors and no-match are nonzero, like procps).
     if argv0_name == "ps" {
-        oxidation_init::pure::ps_command();
-        return Ok(());
+        std::process::exit(oxidation_init::pure::ps_command(&args));
+    }
+    if argv0_name == "services" {
+        std::process::exit(oxidation_init::pure::services_command(&args));
     }
     if argv0_name == "oxsh" || args.first().map(String::as_str) == Some("--pure-shell") {
         let shell_args: Vec<String> = if argv0_name == "oxsh" {

@@ -435,7 +435,10 @@ ln "$ROOTFS/init" "$ROOTFS/bin/poweroff"
 ln "$ROOTFS/init" "$ROOTFS/bin/reboot"
 # ps: no procps in brush+coreutils, so the /proc reader is an
 # argv0 mode of oxidation-init (bench finding 2026-12-25).
+# services: no systemctl in Pure; the service listing (state,
+# PID, RSS) is the same binary's other argv0 mode.
 ln "$ROOTFS/init" "$ROOTFS/bin/ps"
+ln "$ROOTFS/init" "$ROOTFS/bin/services"
 # Merged-usr layout: /bin is the real directory in this builder,
 # so /usr/bin, /usr/sbin and /sbin are symlinks into it. Scripts
 # and harnesses assuming /usr/bin broke on the /bin-only alpha

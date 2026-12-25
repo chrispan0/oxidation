@@ -246,6 +246,7 @@ if [ -f "$out/usr/bin/oxidation-init" ]; then
   ln -s oxidation-init "$out/usr/bin/poweroff"
   ln -s oxidation-init "$out/usr/bin/reboot"
   ln -s oxidation-init "$out/usr/bin/ps"
+  ln -s oxidation-init "$out/usr/bin/services"
 fi
 echo "shell: /bin/sh -> brush (login shell); oxsh fallback linked"
 mkdir -p "$out/usr/share/oxidation"

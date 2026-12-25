@@ -1268,6 +1268,85 @@ fn switch_root(
 /// oneshot transitions to its domain through the exec launcher
 /// trampoline; without one (alpha permissive fallback) it runs
 /// in init_t and the boot marker already said so.
+/// Whether var already carries a first credential, mirroring
+/// oxidation-pure-firstboot's `identity_exists` closely enough to
+/// decide if seed discovery will run at all: admin authorized_keys
+/// (configured or recorded admin name) or a console shadow. Only
+/// used to skip the seed-label wait on configured machines, so a
+/// false positive here would skip the wait, never the seeding
+/// itself -- firstboot re-checks identity authoritatively.
+fn seed_identity_present(var_dir: &Path, admin_user: &str) -> bool {
+    let mut candidates = vec![admin_user.to_owned()];
+    if let Ok(recorded) = fs::read_to_string(var_dir.join("lib/oxidation/admin-user")) {
+        let recorded = recorded.trim();
+        if valid_admin_user(recorded) && recorded != admin_user {
+            candidates.push(recorded.to_owned());
+        }
+    }
+    candidates.iter().any(|user| {
+        fs::read_to_string(var_dir.join("home").join(user).join(".ssh/authorized_keys"))
+            .is_ok_and(|text| !text.trim().is_empty())
+    }) || fs::read_to_string(var_dir.join("lib/oxidation/console/shadow"))
+        .is_ok_and(|text| !text.trim().is_empty())
+}
+
+/// Give seed media a chance to become discoverable before
+/// firstboot looks for it. firstboot polls
+/// `/dev/disk/by-label/{OXSEED,cidata}` for 5s, but PID 1 only
+/// created those links at coldplug and in the main loop (after
+/// firstboot): a seed disk that enumerated after the coldplug
+/// refresh -- the direct-kernel boot is fast enough for virtio
+/// probe to lag it -- stayed invisible for the whole poll and
+/// the boot fell through to the console wizard with the seed
+/// attached. Drain uevents (loads late drivers) and refresh
+/// by-label links over the same 5s window firstboot would have
+/// waited anyway, stopping as soon as a seed label appears.
+/// Configured machines never reach here (identity check above),
+/// so this adds no delay to a normal boot; a keyless no-seed
+/// boot already spent this window polling in firstboot.
+fn wait_for_seed_labels(devmgr: Option<&mut DeviceManager>) {
+    let labels = ["OXSEED", "cidata", "CIDATA"];
+    let present = |labels: &[&str]| {
+        labels
+            .iter()
+            .find(|label| Path::new("/dev/disk/by-label").join(label).exists())
+            .map(|label| (*label).to_owned())
+    };
+    if let Some(label) = present(&labels) {
+        log(&format!(
+            "seed volume label={label} present before firstboot"
+        ));
+        return;
+    }
+    let Some(manager) = devmgr else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        for event in manager.drain_uevents() {
+            log(&format!(
+                "devmgr: uevent {} subsystem={} devname={} modalias={}",
+                event.action,
+                event.subsystem,
+                event.devname.as_deref().unwrap_or("-"),
+                event.modalias.as_deref().unwrap_or("-"),
+            ));
+        }
+        let _ = manager.refresh_by_label(Path::new("/dev"));
+        if let Some(label) = present(&labels) {
+            log(&format!(
+                "seed volume label={label} enumerated during pre-firstboot wait"
+            ));
+            return;
+        }
+        if Instant::now() >= deadline {
+            log("no seed volume enumerated before firstboot (wizard/fail-closed decides)");
+            return;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 fn run_oneshot(
     name: &str,
     program: &str,
@@ -1725,7 +1804,13 @@ pub fn run_pure() -> io::Result<()> {
         // Seed volumes (OXSEED/cidata) and the console wizard run
         // inside firstboot, before guard/network/services: a
         // keyless machine either gains its first credential here
-        // or stays fail-closed with networking withheld.
+        // or stays fail-closed with networking withheld. Refresh
+        // by-label links first (see wait_for_seed_labels): a seed
+        // disk enumerating after coldplug must not be invisible
+        // to firstboot's poll.
+        if !seed_identity_present(Path::new("/var"), &config.admin_user) {
+            wait_for_seed_labels(devmgr.as_mut());
+        }
         let ok = run_oneshot(
             "firstboot",
             "/bin/oxidation-pure-firstboot",
@@ -2061,11 +2146,11 @@ fn shell_help() {
     println!("  id / whoami          current user");
     println!("  ls [path]            list a directory");
     println!("  cat <path>           print a file");
-    println!("  ps                   processes from /proc");
+    println!("  ps [aux|-ef|-p PID]  processes from /proc");
     println!("  ip                   interfaces and addresses");
     println!("  free                 memory from /proc/meminfo");
     println!("  uptime               seconds since boot");
-    println!("  services             Pure service readiness");
+    println!("  services             Pure services: state, PID, RSS");
     println!("  echo <text>          print text");
     println!("  cd <path> / pwd      working directory");
     println!("  env                  environment");
@@ -2075,33 +2160,391 @@ fn shell_help() {
     println!("  exit / logout        leave the shell");
 }
 
-fn shell_ps() {
+const PS_USAGE: &str = "usage: ps [aux | -ef | -p PID[,PID...] | --help]";
+const SERVICES_USAGE: &str = "usage: services [--help]";
+
+/// Parsed `ps` arguments. The output format never changes with the
+/// flags: `aux`/`-ef` are accepted for muscle memory and list every
+/// process (there is no per-user/session filtering to honour yet),
+/// `-p` restricts to the named PIDs. Anything else is an error, so
+/// a script passing an unsupported flag fails loudly instead of
+/// silently getting the full list.
+#[derive(Debug, PartialEq, Eq)]
+enum PsAction {
+    List(Option<Vec<u32>>),
+    Help,
+}
+
+fn parse_pid_list(text: &str) -> Result<Vec<u32>, String> {
+    let mut pids = Vec::new();
+    for part in text.split(',') {
+        let pid: u32 = part
+            .trim()
+            .parse()
+            .map_err(|_| format!("ps: bad pid {part:?}"))?;
+        if pid == 0 {
+            return Err("ps: pid 0 is not a process".into());
+        }
+        if !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    if pids.is_empty() {
+        return Err("ps: -p needs a pid".into());
+    }
+    Ok(pids)
+}
+
+fn parse_ps_args(args: &[String]) -> Result<PsAction, String> {
+    let mut only: Option<Vec<u32>> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        index += 1;
+        match arg {
+            "--help" | "-h" | "help" => return Ok(PsAction::Help),
+            // BSD-style clusters without a dash, and the common
+            // SysV forms. Only letters whose meaning (list all /
+            // full format) this reader already satisfies.
+            "aux" | "ax" | "a" | "u" | "x" | "ef" | "e" | "f" | "-aux" | "-ax" | "-a" | "-u"
+            | "-x" | "-ef" | "-e" | "-f" => {}
+            "-p" | "--pid" => {
+                let Some(value) = args.get(index) else {
+                    return Err(format!("ps: {arg} needs a pid"));
+                };
+                index += 1;
+                let mut pids = only.take().unwrap_or_default();
+                for pid in parse_pid_list(value)? {
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+                only = Some(pids);
+            }
+            _ if arg.starts_with("--pid=") => {
+                let mut pids = only.take().unwrap_or_default();
+                for pid in parse_pid_list(&arg["--pid=".len()..])? {
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+                only = Some(pids);
+            }
+            _ if arg.starts_with("-p") && arg.len() > 2 => {
+                let mut pids = only.take().unwrap_or_default();
+                for pid in parse_pid_list(&arg[2..])? {
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+                only = Some(pids);
+            }
+            // `ps 123` is long-standing procps behaviour.
+            _ if arg.chars().all(|ch| ch.is_ascii_digit() || ch == ',') && !arg.is_empty() => {
+                let mut pids = only.take().unwrap_or_default();
+                for pid in parse_pid_list(arg)? {
+                    if !pids.contains(&pid) {
+                        pids.push(pid);
+                    }
+                }
+                only = Some(pids);
+            }
+            other => return Err(format!("ps: unsupported argument {other:?}")),
+        }
+    }
+    Ok(PsAction::List(only))
+}
+
+fn proc_rss(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .map(|line| line.trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// Print the process table (stable format, see `parse_ps_args`).
+/// Returns false when a `-p` filter named no live process, so the
+/// argv0 applet can exit nonzero like procps does.
+fn shell_ps(only: Option<&[u32]>) -> bool {
     let mut rows: Vec<(u32, String)> = Vec::new();
     if let Ok(entries) = fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Ok(pid) = name.parse::<u32>() {
+                if only.is_some_and(|pids| !pids.contains(&pid)) {
+                    continue;
+                }
                 let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
                     .map(|text| text.trim().to_owned())
                     .unwrap_or_else(|_| "?".into());
-                let rss = fs::read_to_string(format!("/proc/{pid}/status"))
-                    .ok()
-                    .and_then(|status| {
-                        status
-                            .lines()
-                            .find(|line| line.starts_with("VmRSS:"))
-                            .map(|line| line.trim().to_owned())
-                    })
-                    .unwrap_or_default();
-                rows.push((pid, format!("{pid:>6}  {comm:<24} {rss}")));
+                rows.push((pid, format!("{pid:>6}  {comm:<24} {}", proc_rss(pid))));
             }
         }
     }
     rows.sort();
-    println!("   PID  COMMAND                  RSS");
-    for (_, row) in rows {
-        println!("{row}");
+    // One write, broken pipe ignored: `ps aux | head` must not
+    // panic the way println! does on EPIPE.
+    let mut out = String::from("   PID  COMMAND                  RSS\n");
+    for (_, row) in &rows {
+        out.push_str(row);
+        out.push('\n');
     }
+    let _ = io::stdout().write_all(out.as_bytes());
+    only.is_none() || !rows.is_empty()
+}
+
+/// One row of the `services` listing.
+#[derive(Debug, PartialEq, Eq)]
+struct ServiceRow {
+    name: String,
+    state: String,
+    pid: Option<u32>,
+    rss: String,
+}
+
+/// Service names from the readiness marker (`services=a,b,c`), the
+/// same source the oxsh `services` builtin has always read: it is
+/// the set PID 1 actually started, after fail-closed stripping.
+fn parse_ready_services(ready: &str) -> Vec<String> {
+    for field in ready.split_whitespace() {
+        if let Some(names) = field.strip_prefix("services=") {
+            return names
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+/// `name -> executable basename` from pure.conf `service=` entries
+/// (`name[attrs]:argv...` and `name@uid:gid:argv...`). A lenient
+/// scan, not `PureConfig::parse`: the listing must still work when
+/// some unrelated config key is broken.
+fn parse_service_executables(config: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in config.lines() {
+        let line = line.trim();
+        let Some(entry) = line.strip_prefix("service=") else {
+            continue;
+        };
+        let entry = entry.trim();
+        // Name ends at the first of '[', '@' or ':'.
+        let name_end = entry.find(['[', '@', ':']).unwrap_or(entry.len());
+        let name = &entry[..name_end];
+        if name.is_empty() {
+            continue;
+        }
+        // argv is after the last ':' of the head for the @uid:gid
+        // form, after the first ':' otherwise; attrs may contain
+        // ':' too (cgroup_parent=...), so anchor on "]:" there.
+        let argv = if let Some(rest) = entry[name_end..].strip_prefix('@') {
+            match rest.splitn(3, ':').nth(2) {
+                Some(argv) => argv,
+                None => continue,
+            }
+        } else if entry[name_end..].starts_with('[') {
+            match entry.find("]:") {
+                Some(at) => &entry[at + 2..],
+                None => continue,
+            }
+        } else {
+            match entry[name_end..].strip_prefix(':') {
+                Some(argv) => argv,
+                None => continue,
+            }
+        };
+        let program = argv.split_whitespace().next().unwrap_or_default();
+        let base = Path::new(program)
+            .file_name()
+            .map(|base| base.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !base.is_empty() {
+            out.push((name.to_owned(), base));
+        }
+    }
+    out
+}
+
+/// Snapshot of one /proc process, as much as `services` needs.
+#[derive(Debug, Clone)]
+struct ProcInfo {
+    pid: u32,
+    ppid: u32,
+    state: char,
+    comm: String,
+    exe_base: String,
+    rss: String,
+}
+
+/// `(state, ppid)` from /proc/<pid>/stat. comm is parenthesised
+/// and may itself contain spaces or parens, so anchor on the
+/// last ')'.
+fn parse_proc_stat(stat: &str) -> Option<(char, u32)> {
+    let rest = stat.rsplit_once(')')?.1.trim_start();
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    Some((state, ppid))
+}
+
+fn proc_snapshot() -> Vec<ProcInfo> {
+    let mut procs = Vec::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let (state, ppid) = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| parse_proc_stat(&stat))
+                .unwrap_or(('?', 0));
+            let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_else(|_| "?".into());
+            // exe symlink needs ptrace access to other users'
+            // processes and can fail; comm (15-byte truncated) is
+            // the fallback matcher.
+            let exe_base = fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .and_then(|path| {
+                    path.file_name()
+                        .map(|base| base.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default();
+            procs.push(ProcInfo {
+                pid,
+                ppid,
+                state,
+                comm,
+                exe_base,
+                rss: proc_rss(pid),
+            });
+        }
+    }
+    procs
+}
+
+fn proc_state_word(state: char) -> &'static str {
+    match state {
+        'R' => "running",
+        'S' => "sleeping",
+        'D' => "disk-wait",
+        'Z' => "zombie",
+        'T' | 't' => "stopped",
+        'I' => "idle",
+        'X' | 'x' => "dead",
+        _ => "unknown",
+    }
+}
+
+/// Match started service names to live processes. The supervisor
+/// control socket would be the exact source, but it is root-only
+/// (0600, same-uid peer gate) and widening it for a listing is the
+/// wrong trade; services are PID 1's children running the argv
+/// pure.conf names, so match on executable basename (comm as the
+/// truncated fallback), preferring PID 1 children, never reusing
+/// one process for two services. No match means the service is
+/// not currently running (crashed/restarting/stopped) -- stated
+/// as such, never guessed.
+fn service_rows(
+    names: &[String],
+    executables: &[(String, String)],
+    procs: &[ProcInfo],
+) -> Vec<ServiceRow> {
+    let mut claimed: Vec<u32> = Vec::new();
+    names
+        .iter()
+        .map(|name| {
+            let exe = executables
+                .iter()
+                .find(|(service, _)| service == name)
+                .map(|(_, exe)| exe.as_str());
+            let found = exe.and_then(|exe| {
+                let matches = |proc: &ProcInfo| {
+                    !claimed.contains(&proc.pid)
+                        && (proc.exe_base == exe
+                            || proc.comm == exe
+                            || (exe.len() > 15 && proc.comm == exe[..15]))
+                };
+                procs
+                    .iter()
+                    .filter(|proc| proc.ppid == 1 && matches(proc))
+                    .min_by_key(|proc| proc.pid)
+                    .or_else(|| {
+                        procs
+                            .iter()
+                            .filter(|proc| matches(proc))
+                            .min_by_key(|proc| proc.pid)
+                    })
+            });
+            match found {
+                Some(proc) => {
+                    claimed.push(proc.pid);
+                    ServiceRow {
+                        name: name.clone(),
+                        state: proc_state_word(proc.state).to_owned(),
+                        pid: Some(proc.pid),
+                        rss: proc.rss.clone(),
+                    }
+                }
+                None => ServiceRow {
+                    name: name.clone(),
+                    state: "not running".to_owned(),
+                    pid: None,
+                    rss: String::new(),
+                },
+            }
+        })
+        .collect()
+}
+
+/// The `services` listing shared by the oxsh builtin and the
+/// argv0 applet: the readiness marker line first (unchanged, so
+/// anything grepping it keeps working), then one row per started
+/// service with live state/PID/RSS from /proc. False when the
+/// marker is absent (not booted under Pure PID 1, or not ready).
+fn shell_services() -> bool {
+    let ready = match fs::read_to_string("/run/oxidation/ready") {
+        Ok(text) => text,
+        Err(_) => {
+            println!("services: readiness marker not present");
+            return false;
+        }
+    };
+    let names = parse_ready_services(&ready);
+    let executables = fs::read_to_string(PURE_CONFIG_PATH)
+        .map(|config| parse_service_executables(&config))
+        .unwrap_or_default();
+    // One write, broken pipe ignored (see shell_ps).
+    let mut out = ready.clone();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "{:<24} {:<12} {:>6}  RSS\n",
+        "SERVICE", "STATE", "PID"
+    ));
+    for row in service_rows(&names, &executables, &proc_snapshot()) {
+        let pid = row
+            .pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "-".into());
+        out.push_str(&format!(
+            "{:<24} {:<12} {:>6}  {}\n",
+            row.name, row.state, pid, row.rss
+        ));
+    }
+    let _ = io::stdout().write_all(out.as_bytes());
+    true
 }
 
 fn shell_ip() {
@@ -2172,11 +2615,57 @@ pub fn request_shutdown_command(action: &str) -> i32 {
 
 /// `ps` argv0 entry point: the shipped brush + coreutils shell has
 /// no procps, so process inspection was /proc-only in the alpha
-/// image (bench finding 2026-12-25). Same /proc reader as the oxsh
-/// `ps` builtin; extra args are accepted and ignored for now
-/// (`ps aux` muscle memory must not error).
-pub fn ps_command() {
-    shell_ps();
+/// image (bench finding 2026-12-25). Same /proc reader and flag
+/// parsing as the oxsh `ps` builtin. Returns the exit code: 0
+/// listed (or help), 1 a `-p` pid matched nothing, 2 bad usage.
+pub fn ps_command(args: &[String]) -> i32 {
+    match parse_ps_args(args) {
+        Ok(PsAction::Help) => {
+            println!("{PS_USAGE}");
+            println!("  aux, -ef     list every process (the only format)");
+            println!("  -p PID,...   only the named processes");
+            0
+        }
+        Ok(PsAction::List(only)) => {
+            if shell_ps(only.as_deref()) {
+                0
+            } else {
+                1
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            eprintln!("{PS_USAGE}");
+            2
+        }
+    }
+}
+
+/// `services` argv0 entry point: brush has no service listing and
+/// there is no systemctl in Pure, so the oxsh builtin's listing
+/// (readiness marker + live state/PID/RSS per started service) is
+/// also an argv0 mode of this binary. Returns the exit code: 0
+/// listed (or help), 1 no readiness marker, 2 bad usage.
+pub fn services_command(args: &[String]) -> i32 {
+    match args {
+        [] => {
+            if shell_services() {
+                0
+            } else {
+                1
+            }
+        }
+        [arg] if arg == "--help" || arg == "-h" || arg == "help" => {
+            println!("{SERVICES_USAGE}");
+            println!("  list Pure services with state, PID and RSS");
+            0
+        }
+        _ => {
+            eprintln!("services: unsupported argument {:?}", args[0]);
+            eprintln!("{SERVICES_USAGE}");
+            2
+        }
+    }
 }
 
 /// Who may ask PID 1 to stop: root, or the configured admin uid.
@@ -2526,7 +3015,10 @@ fn shell_command(line: &str) -> bool {
             },
             None => println!("cat: needs a path"),
         },
-        "ps" => shell_ps(),
+        "ps" => {
+            let ps_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let _ = ps_command(&ps_args);
+        }
         "ip" => shell_ip(),
         "free" => {
             if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
@@ -2571,10 +3063,10 @@ fn shell_command(line: &str) -> bool {
                 println!("{key}={value}");
             }
         }
-        "services" => match fs::read_to_string("/run/oxidation/ready") {
-            Ok(text) => print!("{text}"),
-            Err(_) => println!("services: readiness marker not present"),
-        },
+        "services" => {
+            let svc_args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let _ = services_command(&svc_args);
+        }
         "run" => match args.split_first() {
             Some((program, rest)) => match Command::new(program).args(rest).status() {
                 Ok(status) => println!("[{status}]"),
@@ -2770,6 +3262,147 @@ mod tests {
         assert_eq!(config.selinux, "permissive");
         assert!(PureConfig::parse("admin_uid=0\n").is_err());
         assert!(PureConfig::parse("admin_user=root\n").is_err());
+    }
+
+    #[test]
+    fn ps_args_accept_common_forms() {
+        let parse = |args: &[&str]| {
+            parse_ps_args(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(parse(&[]), Ok(PsAction::List(None)));
+        assert_eq!(parse(&["aux"]), Ok(PsAction::List(None)));
+        assert_eq!(parse(&["-ef"]), Ok(PsAction::List(None)));
+        assert_eq!(parse(&["-e", "-f"]), Ok(PsAction::List(None)));
+        assert_eq!(parse(&["--help"]), Ok(PsAction::Help));
+        assert_eq!(parse(&["-p", "1"]), Ok(PsAction::List(Some(vec![1]))));
+        assert_eq!(
+            parse(&["-p", "1,42", "-p", "7"]),
+            Ok(PsAction::List(Some(vec![1, 42, 7])))
+        );
+        assert_eq!(parse(&["-p42"]), Ok(PsAction::List(Some(vec![42]))));
+        assert_eq!(parse(&["--pid=42"]), Ok(PsAction::List(Some(vec![42]))));
+        assert_eq!(parse(&["42"]), Ok(PsAction::List(Some(vec![42]))));
+    }
+
+    #[test]
+    fn ps_args_reject_unknown_flags() {
+        let parse = |args: &[&str]| {
+            parse_ps_args(&args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>())
+        };
+        for args in [
+            vec!["-Z"],
+            vec!["--sort=-pid"],
+            vec!["-o", "pid,comm"],
+            vec!["auxf"],
+            vec!["-p"],
+            vec!["-p", "0"],
+            vec!["-p", "ssh"],
+            vec!["-p", "1,,2"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?} must be rejected");
+        }
+    }
+
+    #[test]
+    fn ready_marker_services_parse() {
+        assert_eq!(
+            parse_ready_services("ready pid=1 services=agent,web,ssh var=persistent guard=on\n"),
+            vec!["agent", "web", "ssh"]
+        );
+        assert_eq!(
+            parse_ready_services("ready pid=1 services= var=x\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(parse_ready_services("nonsense\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn service_executables_parse_all_entry_forms() {
+        let config = "hostname=x\n\
+            service=agent:/bin/oxidation-agent\n\
+            service=ssh@1000:1000:/bin/oxidation-ssh-beta serve --listen 0.0.0.0:22\n\
+            service=web[cgroup_parent=user-1000.slice]:/bin/oxidation-web --bind 127.0.0.1:9091\n\
+            service=broken\n";
+        assert_eq!(
+            parse_service_executables(config),
+            vec![
+                ("agent".to_owned(), "oxidation-agent".to_owned()),
+                ("ssh".to_owned(), "oxidation-ssh-beta".to_owned()),
+                ("web".to_owned(), "oxidation-web".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn proc_stat_parse_handles_parens_in_comm() {
+        assert_eq!(
+            parse_proc_stat("42 (oxidation-ssh-b) S 1 42 42"),
+            Some(('S', 1))
+        );
+        assert_eq!(parse_proc_stat("7 (weird ) name) R 1 7 7"), Some(('R', 1)));
+        assert_eq!(parse_proc_stat("garbage"), None);
+    }
+
+    #[test]
+    fn service_rows_match_pid1_children_and_report_missing() {
+        let proc = |pid, ppid, state, comm: &str, exe: &str| ProcInfo {
+            pid,
+            ppid,
+            state,
+            comm: comm.to_owned(),
+            exe_base: exe.to_owned(),
+            rss: "VmRSS:    1024 kB".to_owned(),
+        };
+        let names = vec!["agent".to_owned(), "ssh".to_owned(), "web".to_owned()];
+        let executables = vec![
+            ("agent".to_owned(), "oxidation-agent".to_owned()),
+            ("ssh".to_owned(), "oxidation-ssh-beta".to_owned()),
+            ("web".to_owned(), "oxidation-web".to_owned()),
+        ];
+        let procs = vec![
+            // A same-named process that is not PID 1's child must
+            // not win over the real service.
+            proc(900, 500, 'S', "oxidation-agent", "oxidation-agent"),
+            proc(10, 1, 'S', "oxidation-agent", "oxidation-agent"),
+            // exe unreadable (other uid): truncated comm matches.
+            proc(11, 1, 'R', "oxidation-ssh-b", ""),
+        ];
+        let rows = service_rows(&names, &executables, &procs);
+        assert_eq!(rows[0].pid, Some(10));
+        assert_eq!(rows[0].state, "sleeping");
+        assert_eq!(rows[1].pid, Some(11));
+        assert_eq!(rows[1].state, "running");
+        assert_eq!(rows[2].pid, None);
+        assert_eq!(rows[2].state, "not running");
+    }
+
+    #[test]
+    fn seed_identity_present_checks_keys_and_shadow() {
+        let var = std::env::temp_dir().join(format!(
+            "oxidation-seed-identity-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&var);
+        fs::create_dir_all(var.join("lib/oxidation")).unwrap();
+        assert!(!seed_identity_present(&var, "oxidation"));
+        // Recorded admin with keys counts, configured name alone
+        // does not.
+        fs::write(var.join("lib/oxidation/admin-user"), "seedadmin\n").unwrap();
+        assert!(!seed_identity_present(&var, "oxidation"));
+        let ssh_dir = var.join("home/seedadmin/.ssh");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::write(ssh_dir.join("authorized_keys"), "ssh-ed25519 AAAA test\n").unwrap();
+        assert!(seed_identity_present(&var, "oxidation"));
+        // Console shadow alone also counts.
+        let _ = fs::remove_dir_all(var.join("home"));
+        fs::create_dir_all(var.join("lib/oxidation/console")).unwrap();
+        fs::write(
+            var.join("lib/oxidation/console/shadow"),
+            "oxidation:$argon2id$hash\n",
+        )
+        .unwrap();
+        assert!(seed_identity_present(&var, "oxidation"));
+        let _ = fs::remove_dir_all(&var);
     }
 
     #[test]
