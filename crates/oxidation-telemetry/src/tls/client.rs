@@ -276,7 +276,12 @@ impl ServerCertVerifier for PinnedVerifier {
 }
 
 fn spki_sha256_hex(cert: &[u8]) -> Option<String> {
-    Some(format!("{:x}", Sha256::digest(leaf_spki(cert)?)))
+    Some(
+        Sha256::digest(leaf_spki(cert)?)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 fn leaf_spki(mut der: &[u8]) -> Option<&[u8]> {
