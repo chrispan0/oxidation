@@ -141,7 +141,7 @@ jobs:
             --target x86_64-unknown-linux-musl
 
       # Pinned third-party base-system binaries, built by the same
-      # packaging scripts the VM builder uses: uutils coreutils
+      # packaging scripts shared with the VM builder: uutils coreutils
       # (full feat_os_unix_musl applet set) and brush as /bin/sh
       # and the login shell. Both are required rootfs inputs; the
       # assembler fails closed without them and enforces the size
