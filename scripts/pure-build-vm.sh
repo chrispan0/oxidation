@@ -43,6 +43,12 @@
 #                         key(s); when unset a throwaway proof key
 #                         is generated under OX_PURE_OUT.
 #   OX_PURE_SKIP_QCOW2=1  skip the ESP qcow2 (direct-kernel bundle only)
+#   OX_PURE_KEYLESS=1     release mode: no admin seed key, no proof
+#                         key, no console password seed. First boot
+#                         generates the host key on var; operator
+#                         keys/password arrive via installer or
+#                         cloud-init seed. Fails closed if
+#                         OX_PURE_AUTHORIZED_KEYS is also set.
 #   OX_PURE_FIRMWARE_DIR  optional firmware bundle (e.g. Intel WiFi
 #                         blobs) copied to /lib/firmware. Never set
 #                         by default: firmware is an optional bundle,
@@ -313,7 +319,13 @@ EOF
 # below is only a first-boot seed; installed systems get the key
 # from the var partition (oxidation-pure-install) and the seed is
 # ignored once var has keys.
-if [ -n "${OX_PURE_AUTHORIZED_KEYS:-}" ]; then
+if [ "${OX_PURE_KEYLESS:-0}" = "1" ]; then
+  if [ -n "${OX_PURE_AUTHORIZED_KEYS:-}" ]; then
+    echo "FAIL: OX_PURE_KEYLESS=1 with OX_PURE_AUTHORIZED_KEYS set" >&2
+    exit 1
+  fi
+  echo "admin seed key: none (keyless release mode; first-boot seed only)"
+elif [ -n "${OX_PURE_AUTHORIZED_KEYS:-}" ]; then
   install -m 0644 "$OX_PURE_AUTHORIZED_KEYS" \
     "$ROOTFS/etc/oxidation/admin-authorized-keys"
   echo "admin seed key: operator key from $OX_PURE_AUTHORIZED_KEYS"
@@ -333,21 +345,23 @@ if [ -n "${OX_PURE_FIRMWARE_DIR:-}" ]; then
 fi
 
 # Console password seed (proof bundle only, same status as the
-# proof SSH key): a random password in $OUT/proof-console-password
-# (0600, never committed), only its Argon2id hash enters the image
-# as a firstboot seed. Installed disks get the operator password
-# via oxidation-pure-install --console-password-file, and the
-# installer strips this seed from the installed root.
-if [ -n "${OX_PURE_CONSOLE_PASSWORD:-}" ]; then
-  printf '%s' "$OX_PURE_CONSOLE_PASSWORD" > "$OUT/proof-console-password"
-elif [ ! -f "$OUT/proof-console-password" ]; then
-  head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$OUT/proof-console-password"
+# proof SSH key). Keyless release mode ships no seed: console is
+# locked until the installer/cloud-init sets a password on var.
+if [ "${OX_PURE_KEYLESS:-0}" = "1" ]; then
+  echo "console seed: none (keyless release mode; console locked until install)"
+else
+  if [ -n "${OX_PURE_CONSOLE_PASSWORD:-}" ]; then
+    printf '%s' "$OX_PURE_CONSOLE_PASSWORD" > "$OUT/proof-console-password"
+  elif [ ! -f "$OUT/proof-console-password" ]; then
+    head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$OUT/proof-console-password"
+  fi
+  chmod 600 "$OUT/proof-console-password"
+  CONSOLE_HASH=$(printf '%s' "$(cat "$OUT/proof-console-password")" | "$BIN/oxidation-init" --hash-console-password)
+  printf 'oxidation:%s\nroot:!\n' "$CONSOLE_HASH" > "$ROOTFS/etc/oxidation/console-shadow.seed"
+  chmod 600 "$ROOTFS/etc/oxidation/console-shadow.seed"
+  echo "console seed: EPHEMERAL proof password ($OUT/proof-console-password) - not for release"
+
 fi
-chmod 600 "$OUT/proof-console-password"
-CONSOLE_HASH=$(printf '%s' "$(cat "$OUT/proof-console-password")" | "$BIN/oxidation-init" --hash-console-password)
-printf 'oxidation:%s\nroot:!\n' "$CONSOLE_HASH" > "$ROOTFS/etc/oxidation/console-shadow.seed"
-chmod 600 "$ROOTFS/etc/oxidation/console-shadow.seed"
-echo "console seed: EPHEMERAL proof password ($OUT/proof-console-password) - not for release"
 
 # Secret-scan gate: no private key material may enter the image.
 if grep -rqs "PRIVATE KEY" "$ROOTFS/etc" "$ROOTFS/home" 2>/dev/null; then
@@ -357,6 +371,15 @@ fi
 if find "$ROOTFS" -name host_key -o -name 'ssh_host_*_key' | grep -q .; then
   echo "FAIL: baked host key in rootfs" >&2
   exit 1
+fi
+if [ "${OX_PURE_KEYLESS:-0}" = "1" ]; then
+  for seed in etc/oxidation/admin-authorized-keys etc/oxidation/console-shadow.seed; do
+    if [ -e "$ROOTFS/$seed" ]; then
+      echo "FAIL: keyless build contains seed $seed" >&2
+      exit 1
+    fi
+  done
+  echo "keyless gate: no seed key, no console seed, no host key"
 fi
 
 echo "== packing initramfs (ownership: root; admin identity is on var) =="
