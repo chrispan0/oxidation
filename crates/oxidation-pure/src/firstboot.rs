@@ -110,9 +110,16 @@ pub struct FirstbootReport {
     /// value itself is never reported or logged.
     pub web_token_generated: bool,
     pub hostname: Option<String>,
+    /// Effective admin user (var record wins over the image
+    /// default when a seed/wizard chose a different name).
+    pub admin_user: String,
+    /// Seed source applied by this run (`oxseed`, `nocloud`,
+    /// `wizard`, `image-seed`), or `None` when var identity
+    /// already existed and every seed was ignored.
+    pub seed_source: Option<String>,
 }
 
-fn valid_admin_user(name: &str) -> bool {
+pub(crate) fn valid_admin_user(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name != "root"
@@ -233,7 +240,7 @@ pub fn hash_console_password(password: &str) -> Result<String, String> {
         .map_err(|e| format!("argon2id hash: {e}"))
 }
 
-fn refuse_symlink(path: &Path) -> Result<(), String> {
+pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(format!("{} is a symlink; refusing", path.display()))
@@ -244,7 +251,7 @@ fn refuse_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn ensure_dir(path: &Path, mode: u32, owner: Option<(u32, u32)>) -> Result<(), String> {
+pub(crate) fn ensure_dir(path: &Path, mode: u32, owner: Option<(u32, u32)>) -> Result<(), String> {
     refuse_symlink(path)?;
     fs::create_dir_all(path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
     refuse_symlink(path)?;
@@ -284,7 +291,7 @@ fn is_root() -> bool {
 /// Atomic write: create_new temp file in the same directory, fsync,
 /// rename, fsync the directory. A crash mid-firstboot leaves either
 /// the old file or the new one, never a truncated host key.
-fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     refuse_symlink(path)?;
     let parent = path.parent().ok_or("path has no parent")?;
     let tmp = parent.join(format!(
@@ -310,7 +317,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn write_if_drifted(path: &Path, bytes: &[u8], mode: u32) -> Result<bool, String> {
+pub(crate) fn write_if_drifted(path: &Path, bytes: &[u8], mode: u32) -> Result<bool, String> {
     refuse_symlink(path)?;
     match fs::read(path) {
         Ok(existing) if existing == bytes => {
@@ -385,6 +392,14 @@ pub fn stage_var_identity(
     write_if_drifted(
         &var_dir.join("lib/oxidation/hostname"),
         format!("{}\n", hostname.trim()).as_bytes(),
+        0o644,
+    )?;
+    // Record which admin this identity belongs to, so firstboot
+    // and PID 1 adopt a seed/wizard/installer-chosen name over
+    // the image default on every later boot.
+    write_if_drifted(
+        &var_dir.join("lib/oxidation/admin-user"),
+        format!("{admin_user}\n").as_bytes(),
         0o644,
     )?;
     match authorized_keys_text {
@@ -492,7 +507,40 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
         config.admin_gid,
     )?;
 
-    // Admin keys: var wins over seed, always.
+    // Console shadow first: a console-password-only identity
+    // (wizard or seed hash, no SSH key) is a valid first login,
+    // so the key decision below needs to know about it. Var wins
+    // over the image seed, same rule as SSH keys.
+    ensure_dir(&config.var_dir.join("lib/oxidation/console"), 0o700, None)?;
+    let shadow_path = config.console_shadow();
+    refuse_symlink(&shadow_path)?;
+    let existing_shadow = fs::read_to_string(&shadow_path).unwrap_or_default();
+    let (console_password, seeded_console_shadow) = if !existing_shadow.trim().is_empty() {
+        (
+            validate_console_shadow(&existing_shadow, &config.admin_user)?,
+            false,
+        )
+    } else if let Some(seed) = &config.seed_console_shadow {
+        match fs::read_to_string(seed) {
+            Ok(text) if !text.trim().is_empty() => {
+                let has = validate_console_shadow(&text, &config.admin_user)?;
+                write_if_drifted(&shadow_path, format!("{}\n", text.trim()).as_bytes(), 0o600)?;
+                (has, true)
+            }
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    if shadow_path.exists() {
+        fs::set_permissions(&shadow_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod console shadow: {e}"))?;
+        enforce_owner(&shadow_path, 0, 0)?;
+    }
+
+    // Admin keys: var wins over seed, always. No keys is only
+    // acceptable when a console password exists; with neither,
+    // nobody could log in and firstboot fails closed.
     let authorized_path = config.authorized_keys();
     refuse_symlink(&authorized_path)?;
     let existing = fs::read_to_string(&authorized_path).unwrap_or_default();
@@ -501,21 +549,28 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
     } else if let Some(seed) = &config.seed_authorized_keys {
         match fs::read_to_string(seed) {
             Ok(text) if !text.trim().is_empty() => (validate_authorized_keys(&text)?, true),
+            _ if console_password => (Vec::new(), false),
             _ => {
                 return Err(
-                    "no admin authorized_keys on var and no seed key; nobody could log in"
+                    "no admin authorized_keys on var, no seed key and no console                      password; nobody could log in"
                         .to_string(),
                 )
             }
         }
+    } else if console_password {
+        (Vec::new(), false)
     } else {
-        return Err("no admin authorized_keys on var; nobody could log in".to_string());
+        return Err(
+            "no admin authorized_keys on var and no console password;              nobody could log in"
+                .to_string(),
+        );
     };
-    write_if_drifted(
-        &authorized_path,
-        format!("{}\n", keys.join("\n")).as_bytes(),
-        0o600,
-    )?;
+    let keys_text = if keys.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", keys.join("\n"))
+    };
+    write_if_drifted(&authorized_path, keys_text.as_bytes(), 0o600)?;
     enforce_owner(&authorized_path, config.admin_uid, config.admin_gid)?;
 
     // Daemon config: system-managed, Pure profile on port 22.
@@ -545,36 +600,6 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
         .map_err(|e| format!("chmod audit log: {e}"))?;
     enforce_owner(&audit_path, config.admin_uid, config.admin_gid)?;
 
-    // Console shadow: var wins over seed, same rule as SSH keys.
-    // Absence is not a firstboot failure (SSH key login remains),
-    // but it is reported so the boot log shows console=locked
-    // instead of silently offering no console.
-    ensure_dir(&config.var_dir.join("lib/oxidation/console"), 0o700, None)?;
-    let shadow_path = config.console_shadow();
-    refuse_symlink(&shadow_path)?;
-    let existing_shadow = fs::read_to_string(&shadow_path).unwrap_or_default();
-    let (console_password, seeded_console_shadow) = if !existing_shadow.trim().is_empty() {
-        (
-            validate_console_shadow(&existing_shadow, &config.admin_user)?,
-            false,
-        )
-    } else if let Some(seed) = &config.seed_console_shadow {
-        match fs::read_to_string(seed) {
-            Ok(text) if !text.trim().is_empty() => {
-                let has = validate_console_shadow(&text, &config.admin_user)?;
-                write_if_drifted(&shadow_path, format!("{}\n", text.trim()).as_bytes(), 0o600)?;
-                (has, true)
-            }
-            _ => (false, false),
-        }
-    } else {
-        (false, false)
-    };
-    if shadow_path.exists() {
-        fs::set_permissions(&shadow_path, fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod console shadow: {e}"))?;
-        enforce_owner(&shadow_path, 0, 0)?;
-    }
     let web_token_generated = ensure_web_token(config)?;
 
     let hostname = fs::read_to_string(config.var_dir.join("lib/oxidation/hostname"))
@@ -591,7 +616,152 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
         seeded_console_shadow,
         web_token_generated,
         hostname,
+        admin_user: config.admin_user.clone(),
+        seed_source: None,
     })
+}
+
+/// Seed sources available to a firstboot run, in precedence
+/// order. Directories are already-mounted seed volumes (the
+/// binary mounts `OXSEED`/`cidata` by label; tests pass temp
+/// dirs). The wizard closure is `Some` only when a local console
+/// TTY is present; it returns a validated identity or an error
+/// that leaves the machine fail-closed.
+pub struct SeedOptions<'a> {
+    pub oxseed_dir: Option<PathBuf>,
+    pub nocloud_dir: Option<PathBuf>,
+    pub wizard: Option<&'a mut dyn FnMut() -> Result<crate::seed::SeedConfig, String>>,
+}
+
+impl SeedOptions<'_> {
+    pub fn none() -> Self {
+        Self {
+            oxseed_dir: None,
+            nocloud_dir: None,
+            wizard: None,
+        }
+    }
+}
+
+/// Firstboot with first-credential seeding. Precedence when var
+/// has no credential yet:
+///
+/// 1. `OXSEED` volume `oxidation-seed.toml`
+/// 2. NoCloud `cidata` volume (`meta-data`/`user-data`)
+/// 3. image seed files (proof bundles; keyless images have none)
+/// 4. console wizard (local TTY only, supplied by the caller)
+/// 5. fail closed, exactly as a keyless image did before seeding
+///
+/// Existing var identity wins over every seed and seeds are not
+/// even parsed then, so a stale or malformed seed volume left
+/// attached cannot brick a configured machine. A seed that was
+/// already applied (marker on var) is ignored on later boots. A
+/// present-but-invalid seed is a hard error, not a silent fall
+/// through to the wizard: the operator fixes or removes it and
+/// reboots, and the boot log says why.
+pub fn run_with_options(
+    config: &FirstbootConfig,
+    options: &mut SeedOptions<'_>,
+) -> Result<FirstbootReport, String> {
+    // A recorded admin (seed/wizard/installer) wins over the
+    // image default, so identity checks look in the right home.
+    let mut effective = config.clone();
+    if let Some(recorded) = crate::seed::recorded_admin_user(&config.var_dir) {
+        effective.admin_user = recorded;
+    }
+    if crate::seed::identity_exists(&effective.var_dir, &effective.admin_user) {
+        return run(&effective);
+    }
+
+    let mut applied_source: Option<String> = None;
+    if !crate::seed::seed_already_applied(&effective.var_dir) {
+        if let Some(dir) = &options.oxseed_dir {
+            let seed_file = dir.join(crate::seed::SEED_FILE);
+            if seed_file.exists() {
+                let bytes = fs::read(&seed_file)
+                    .map_err(|e| format!("read {}: {e}", seed_file.display()))?;
+                if bytes.len() > crate::seed::MAX_SEED_BYTES {
+                    return Err(format!(
+                        "OXSEED seed is {} bytes, over the {} byte cap; refusing",
+                        bytes.len(),
+                        crate::seed::MAX_SEED_BYTES
+                    ));
+                }
+                let text = String::from_utf8(bytes.clone())
+                    .map_err(|_| "OXSEED seed is not valid UTF-8; refusing".to_string())?;
+                let seed = crate::seed::parse_seed_toml(&text)
+                    .map_err(|e| format!("OXSEED seed invalid: {e}"))?;
+                let digest = crate::sha256_hex(&bytes);
+                let applied = crate::seed::apply_seed_to_var(
+                    &effective.var_dir,
+                    &seed,
+                    &effective.admin_user,
+                    Some(&digest),
+                )?;
+                effective.admin_user = applied.admin_user;
+                applied_source = Some(seed.source.as_str().to_string());
+            }
+        }
+        if applied_source.is_none() {
+            if let Some(dir) = &options.nocloud_dir {
+                let has_seed_files =
+                    dir.join("meta-data").exists() || dir.join("user-data").exists();
+                if has_seed_files {
+                    let cloud = crate::cloudinit::load_nocloud_seed(dir)
+                        .map_err(|e| format!("NoCloud seed invalid: {e}"))?;
+                    if let Some(seed) =
+                        crate::seed::seed_from_cloud_config(&cloud, &effective.admin_user)
+                            .map_err(|e| format!("NoCloud seed invalid: {e}"))?
+                    {
+                        let applied = crate::seed::apply_seed_to_var(
+                            &effective.var_dir,
+                            &seed,
+                            &effective.admin_user,
+                            cloud.instance_id.as_deref(),
+                        )?;
+                        effective.admin_user = applied.admin_user;
+                        applied_source = Some(seed.source.as_str().to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if applied_source.is_none() {
+        // Image seed files (proof bundles) count as a seed only
+        // when they actually carry a credential; keyless release
+        // images have neither file and fall through to the wizard.
+        let image_key = effective
+            .seed_authorized_keys
+            .as_ref()
+            .is_some_and(|path| fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty()));
+        let image_shadow = effective.seed_console_shadow.as_ref().is_some_and(|path| {
+            fs::read_to_string(path).is_ok_and(|text| {
+                validate_console_shadow(&text, &effective.admin_user).unwrap_or(false)
+            })
+        });
+        if image_key || image_shadow {
+            applied_source = Some(crate::seed::SeedSource::ImageSeed.as_str().to_string());
+        }
+    }
+
+    if applied_source.is_none() {
+        if let Some(wizard) = options.wizard.as_deref_mut() {
+            let seed = wizard()?;
+            let applied = crate::seed::apply_seed_to_var(
+                &effective.var_dir,
+                &seed,
+                &effective.admin_user,
+                None,
+            )?;
+            effective.admin_user = applied.admin_user;
+            applied_source = Some(seed.source.as_str().to_string());
+        }
+    }
+
+    let mut report = run(&effective)?;
+    report.seed_source = applied_source;
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -779,6 +949,140 @@ mod tests {
         );
         assert!(!valid_web_token("has space in it padding padding"));
         assert!(valid_web_token(&"a".repeat(64)));
+        let _ = fs::remove_dir_all(&var);
+    }
+    #[test]
+    fn oxseed_applies_once_then_existing_identity_wins() {
+        let var = temp_var("oxseed");
+        let seed_dir = temp_var("oxseed-vol");
+        fs::write(
+            seed_dir.join("oxidation-seed.toml"),
+            format!(
+                "admin_user = \"chris\"\nhostname = \"seed-01\"\nssh_authorized_keys = [\"{TEST_PUB}\"]\n"
+            ),
+        )
+        .unwrap();
+        let mut options = SeedOptions {
+            oxseed_dir: Some(seed_dir.clone()),
+            nocloud_dir: None,
+            wizard: None,
+        };
+        let report = run_with_options(&config(var.clone()), &mut options).unwrap();
+        assert_eq!(report.seed_source.as_deref(), Some("oxseed"));
+        assert_eq!(report.admin_user, "chris");
+        assert_eq!(report.hostname.as_deref(), Some("seed-01"));
+        assert_eq!(report.authorized_keys, 1);
+        // Second boot with a different (even invalid) seed left
+        // attached: existing identity wins, seed is not parsed.
+        fs::write(seed_dir.join("oxidation-seed.toml"), "not toml at all").unwrap();
+        let report = run_with_options(&config(var.clone()), &mut options).unwrap();
+        assert_eq!(report.seed_source, None);
+        assert_eq!(report.admin_user, "chris");
+        assert!(!report.host_key_generated);
+        let _ = fs::remove_dir_all(&var);
+        let _ = fs::remove_dir_all(&seed_dir);
+    }
+
+    #[test]
+    fn invalid_seed_fails_closed_without_wizard_fallthrough() {
+        let var = temp_var("badseed");
+        let seed_dir = temp_var("badseed-vol");
+        fs::write(
+            seed_dir.join("oxidation-seed.toml"),
+            "console_password = \"plaintext\"\n",
+        )
+        .unwrap();
+        let mut wizard_called = false;
+        let mut wizard = || {
+            wizard_called = true;
+            Err("wizard should not run".to_string())
+        };
+        let mut options = SeedOptions {
+            oxseed_dir: Some(seed_dir.clone()),
+            nocloud_dir: None,
+            wizard: Some(&mut wizard),
+        };
+        let err = run_with_options(&config(var.clone()), &mut options).unwrap_err();
+        assert!(err.contains("OXSEED seed invalid"), "{err}");
+        assert!(!wizard_called);
+        assert!(!crate::seed::identity_exists(&var, "oxidation"));
+        let _ = fs::remove_dir_all(&var);
+        let _ = fs::remove_dir_all(&seed_dir);
+    }
+
+    #[test]
+    fn nocloud_seed_applies_and_marker_ignores_replay() {
+        let var = temp_var("nocloud");
+        let seed_dir = temp_var("nocloud-vol");
+        fs::write(
+            seed_dir.join("meta-data"),
+            "instance-id: iid-42\nlocal-hostname: cloud-01\n",
+        )
+        .unwrap();
+        fs::write(
+            seed_dir.join("user-data"),
+            format!("#cloud-config\nssh_authorized_keys:\n  - {TEST_PUB}\n"),
+        )
+        .unwrap();
+        let mut options = SeedOptions {
+            oxseed_dir: None,
+            nocloud_dir: Some(seed_dir.clone()),
+            wizard: None,
+        };
+        let report = run_with_options(&config(var.clone()), &mut options).unwrap();
+        assert_eq!(report.seed_source.as_deref(), Some("nocloud"));
+        assert_eq!(report.hostname.as_deref(), Some("cloud-01"));
+        assert!(crate::seed::seed_already_applied(&var));
+        let _ = fs::remove_dir_all(&var);
+        let _ = fs::remove_dir_all(&seed_dir);
+    }
+
+    #[test]
+    fn wizard_password_only_identity_boots() {
+        let var = temp_var("wizard");
+        let hash = hash_console_password("a long console password").unwrap();
+        let mut wizard = || {
+            Ok(crate::seed::SeedConfig {
+                admin_user: Some("chris".to_string()),
+                hostname: Some("wizard-01".to_string()),
+                authorized_keys: Vec::new(),
+                console_password_hash: Some(hash.clone()),
+                static_ipv4: None,
+                source: crate::seed::SeedSource::Wizard,
+            })
+        };
+        let mut options = SeedOptions {
+            oxseed_dir: None,
+            nocloud_dir: None,
+            wizard: Some(&mut wizard),
+        };
+        let report = run_with_options(&config(var.clone()), &mut options).unwrap();
+        assert_eq!(report.seed_source.as_deref(), Some("wizard"));
+        assert_eq!(report.admin_user, "chris");
+        assert_eq!(report.authorized_keys, 0);
+        assert!(report.console_password);
+        // Reboot: identity exists, wizard not needed again.
+        let mut options = SeedOptions::none();
+        let report = run_with_options(&config(var.clone()), &mut options).unwrap();
+        assert_eq!(report.seed_source, None);
+        assert!(report.console_password);
+        let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn no_seed_no_wizard_still_fails_closed() {
+        let var = temp_var("failclosed");
+        let mut options = SeedOptions::none();
+        assert!(run_with_options(&config(var.clone()), &mut options).is_err());
+        // Wizard timeout also fails closed and writes no identity.
+        let mut wizard = || Err("wizard timed out with no completed setup".to_string());
+        let mut options = SeedOptions {
+            oxseed_dir: None,
+            nocloud_dir: None,
+            wizard: Some(&mut wizard),
+        };
+        assert!(run_with_options(&config(var.clone()), &mut options).is_err());
+        assert!(!crate::seed::identity_exists(&var, "oxidation"));
         let _ = fs::remove_dir_all(&var);
     }
 }

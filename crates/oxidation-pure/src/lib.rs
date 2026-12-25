@@ -13,6 +13,11 @@
 //! - [`cpio`]: initramfs (newc cpio) writer.
 //! - [`firstboot`]: persistent-var identity: first-boot host key
 //!   generation (never at build/install time), admin key seeding.
+//! - [`seed`]: first-credential seeding for keyless images:
+//!   `OXSEED` USB volume (`oxidation-seed.toml`), NoCloud mapping,
+//!   applied-once marker, static network config on var.
+//! - [`wizard`]: local-console first-boot wizard state machine
+//!   (timeout/abort leaves the machine fail-closed).
 //!
 //! Remaining documented C gaps on this path: `mke2fs -d` populates ext4
 //! root partitions rootlessly (no mature pure-Rust ext4 formatter yet),
@@ -27,7 +32,9 @@ pub mod esp;
 pub mod firstboot;
 pub mod gpt;
 pub mod manifest;
+pub mod seed;
 pub mod slot;
+pub mod wizard;
 
 /// Lowercase hex encoding (no external hex crate needed).
 pub fn hex_encode(bytes: &[u8]) -> String {

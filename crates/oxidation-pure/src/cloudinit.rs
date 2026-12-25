@@ -138,7 +138,15 @@ pub fn parse_user_data(text: &str, config: &mut CloudConfig) -> Result<(), Strin
                 }
             }
             "user-keys" => {
-                if let Some(key) = line.strip_prefix("- ") {
+                if let Some(rest) = line.strip_prefix("- name:") {
+                    // Next user in the list ends the previous
+                    // user's key block.
+                    current_user = Some(rest.trim().trim_matches('"').to_string());
+                    section = "users";
+                } else if line == "- default" {
+                    current_user = Some("admin".to_string());
+                    section = "users";
+                } else if let Some(key) = line.strip_prefix("- ") {
                     let user = current_user.clone().unwrap_or_else(|| "admin".to_string());
                     add_key(config, &user, key)?;
                 } else if line.starts_with("name:") {
@@ -388,19 +396,39 @@ pub fn fetch_oracle_metadata() -> Result<CloudConfig, String> {
     parse_oracle_metadata(body)
 }
 
+/// Read one seed file with a size cap and symlink refusal: seed
+/// media is operator-supplied removable storage, and a planted
+/// link must not turn first boot into a read of some other file.
+fn read_seed_file(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "{} is a symlink; refusing seed file",
+            path.display()
+        )),
+        Ok(meta) => {
+            if meta.len() > 64 * 1024 {
+                return Err(format!(
+                    "{} is {} bytes, over the 65536 byte seed cap; refusing",
+                    path.display(),
+                    meta.len()
+                ));
+            }
+            std::fs::read_to_string(path)
+                .map(Some)
+                .map_err(|e| format!("read {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Load a NoCloud seed directory (`meta-data` + `user-data`).
 pub fn load_nocloud_seed(seed_dir: &Path) -> Result<CloudConfig, String> {
     let mut config = CloudConfig::default();
-    let meta = seed_dir.join("meta-data");
-    if meta.exists() {
-        let text =
-            std::fs::read_to_string(&meta).map_err(|e| format!("read {}: {e}", meta.display()))?;
+    if let Some(text) = read_seed_file(&seed_dir.join("meta-data"))? {
         parse_meta_data(&text, &mut config);
     }
-    let user = seed_dir.join("user-data");
-    if user.exists() {
-        let text =
-            std::fs::read_to_string(&user).map_err(|e| format!("read {}: {e}", user.display()))?;
+    if let Some(text) = read_seed_file(&seed_dir.join("user-data"))? {
         parse_user_data(&text, &mut config)?;
     }
     Ok(config)
@@ -418,6 +446,35 @@ pub struct ApplyReport {
 /// strict permissions, and an instance marker so re-runs are idempotent
 /// per instance-id (cloud-init semantics).
 pub fn apply(config: &CloudConfig, root: &Path) -> Result<ApplyReport, String> {
+    // Validate everything before writing anything: usernames and
+    // hostnames come from removable seed media and become paths.
+    if let Some(hostname) = &config.hostname {
+        if !crate::seed::valid_hostname(hostname) {
+            return Err(format!("cloud-init: invalid hostname {hostname:?}"));
+        }
+    }
+    if let Some(instance_id) = &config.instance_id {
+        let ok = !instance_id.is_empty()
+            && instance_id.len() <= 128
+            && instance_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'));
+        if !ok {
+            return Err("cloud-init: invalid instance-id".to_string());
+        }
+    }
+    for (user, keys) in &config.ssh_keys {
+        if user != "admin" && !crate::firstboot::valid_admin_user(user) {
+            return Err(format!("cloud-init: invalid user {user:?}"));
+        }
+        if !keys.is_empty() {
+            // Ed25519 only: that is what the Pure SSH daemon can
+            // use, so an RSA-only seed fails loudly here instead
+            // of producing a login nobody can use.
+            crate::firstboot::validate_authorized_keys(&keys.join("\n"))
+                .map_err(|e| format!("cloud-init: {e}"))?;
+        }
+    }
     let mut report = ApplyReport::default();
     let marker_dir = root.join("var/lib/oxidation");
     std::fs::create_dir_all(&marker_dir).map_err(|e| e.to_string())?;
@@ -443,6 +500,9 @@ pub fn apply(config: &CloudConfig, root: &Path) -> Result<ApplyReport, String> {
         std::fs::create_dir_all(&ssh_dir).map_err(|e| e.to_string())?;
         set_mode(&ssh_dir, 0o700)?;
         let authorized = ssh_dir.join("authorized_keys");
+        if std::fs::symlink_metadata(&authorized).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(format!("{} is a symlink; refusing", authorized.display()));
+        }
         let mut existing = std::fs::read_to_string(&authorized).unwrap_or_default();
         for key in keys {
             if !existing.lines().any(|line| line.trim() == key) {
@@ -511,6 +571,42 @@ mod tests {
         let config = parse_oracle_metadata(&json).unwrap();
         assert_eq!(config.hostname.as_deref(), Some("pure-oci"));
         assert_eq!(config.ssh_keys["admin"].len(), 1);
+    }
+
+    #[test]
+    fn multiple_users_parse_as_separate_accounts() {
+        let mut config = CloudConfig::default();
+        parse_user_data(
+            &format!(
+                "#cloud-config\nusers:\n  - name: alice\n    ssh_authorized_keys:\n      - {KEY}\n  - name: bob\n    ssh_authorized_keys:\n      - {KEY}\n"
+            ),
+            &mut config,
+        )
+        .unwrap();
+        assert_eq!(config.ssh_keys.len(), 2);
+        assert!(config.ssh_keys.contains_key("alice"));
+        assert!(config.ssh_keys.contains_key("bob"));
+    }
+
+    #[test]
+    fn apply_rejects_traversal_user_and_rsa_keys() {
+        let root = std::env::temp_dir().join(format!("oxpure-ci-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut config = CloudConfig::default();
+        config
+            .ssh_keys
+            .insert("../evil".to_string(), vec![KEY.to_string()]);
+        assert!(apply(&config, &root).is_err());
+        let mut config = CloudConfig::default();
+        config.ssh_keys.insert(
+            "admin".to_string(),
+            vec![
+                "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7abcdefghijklmnopqrstuvwxyz0123456789"
+                    .to_string(),
+            ],
+        );
+        assert!(apply(&config, &root).is_err());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

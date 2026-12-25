@@ -1,0 +1,874 @@
+//! First-boot seed identity: the `oxidation-seed.toml` USB file and
+//! the NoCloud (`cidata`) mapping, plus the var-side state they
+//! write (admin user, hostname, static network, applied marker).
+//!
+//! Why this exists: a keyless release image has no admin credential
+//! baked in, so first boot used to fail closed with nobody able to
+//! log in (correct security, unusable first run). The seed paths
+//! give the operator three ways to supply the first credential
+//! without weakening that posture (docs/pure-installer.md):
+//!
+//! 1. **OXSEED volume**: a partition/filesystem labelled `OXSEED`
+//!    (FAT32, ext4 or ISO9660) carrying `oxidation-seed.toml` at its
+//!    root. Public keys only; a plaintext password is refused, an
+//!    Argon2id hash is accepted. Applied once: a marker on var
+//!    (`lib/oxidation/seed-applied`, with the seed SHA-256) makes
+//!    later boots ignore the volume, existing var identity always
+//!    wins over any seed, and firstboot best-effort wipes the seed
+//!    file after a successful apply.
+//! 2. **NoCloud `cidata` volume**: the cloud-init subset in
+//!    [`crate::cloudinit`] mapped onto the same [`SeedConfig`], so
+//!    existing seed media keep working. Keys must be Ed25519 (the
+//!    russh daemon's usable type); an RSA-only seed is a loud
+//!    error, not a silent no-login boot.
+//! 3. **Console wizard** ([`crate::wizard`]): local TTY only, when
+//!    no seed volume is present.
+//!
+//! The TOML parser is a deliberately small subset (string values,
+//! string arrays, one `[network]` table): no new dependency, and
+//! unknown keys are rejected so a typo cannot silently drop the
+//! credential the operator thought they seeded. Zero `unsafe`.
+
+use crate::cloudinit::CloudConfig;
+use crate::firstboot::{
+    ensure_dir, refuse_symlink, stage_var_identity, valid_admin_user, validate_authorized_keys,
+    validate_console_shadow, write_atomic, write_if_drifted,
+};
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+/// Seed file name at the root of an `OXSEED` volume.
+pub const SEED_FILE: &str = "oxidation-seed.toml";
+/// Filesystem label of the USB seed volume.
+pub const OXSEED_LABEL: &str = "OXSEED";
+/// Filesystem label of a NoCloud seed volume.
+pub const CIDATA_LABEL: &str = "cidata";
+/// Hard cap on seed file size; a seed is a few lines, anything
+/// bigger is not a seed and is refused before parsing.
+pub const MAX_SEED_BYTES: usize = 64 * 1024;
+
+/// Where a first-boot identity came from, for logs and the marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedSource {
+    Oxseed,
+    NoCloud,
+    Wizard,
+    ImageSeed,
+}
+
+impl SeedSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SeedSource::Oxseed => "oxseed",
+            SeedSource::NoCloud => "nocloud",
+            SeedSource::Wizard => "wizard",
+            SeedSource::ImageSeed => "image-seed",
+        }
+    }
+}
+
+/// Optional static IPv4 configuration from a seed. Written to var
+/// as `lib/oxidation/network.conf` in pure.conf syntax; PID 1
+/// adopts it after firstboot unless `ox.ip=` was given on the
+/// kernel command line (cmdline always wins).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticIpv4 {
+    pub addr: Ipv4Addr,
+    pub prefix: u8,
+    pub gateway: Option<Ipv4Addr>,
+    pub dns: Vec<Ipv4Addr>,
+}
+
+impl StaticIpv4 {
+    /// pure.conf-compatible rendering (parsed back by PID 1 with
+    /// its own config parser, so the format cannot drift).
+    pub fn to_network_conf(&self) -> String {
+        let mut out = format!(
+            "# Written by oxidation-pure-firstboot from the first-boot seed.\n\
+             ip_mode=static\nstatic_addr={}/{}\n",
+            self.addr, self.prefix
+        );
+        if let Some(gateway) = self.gateway {
+            out.push_str(&format!("gateway={gateway}\n"));
+        }
+        if !self.dns.is_empty() {
+            let dns: Vec<String> = self.dns.iter().map(ToString::to_string).collect();
+            out.push_str(&format!("dns={}\n", dns.join(",")));
+        }
+        out
+    }
+}
+
+/// A validated first-boot identity, from any seed source. At least
+/// one credential is always present: SSH keys, a console password
+/// hash, or both (enforced by every constructor path).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeedConfig {
+    pub admin_user: Option<String>,
+    pub hostname: Option<String>,
+    pub authorized_keys: Vec<String>,
+    pub console_password_hash: Option<String>,
+    pub static_ipv4: Option<StaticIpv4>,
+    pub source: SeedSource,
+}
+
+impl SeedConfig {
+    pub fn has_credential(&self) -> bool {
+        !self.authorized_keys.is_empty() || self.console_password_hash.is_some()
+    }
+}
+
+/// Hostname validation shared by seed, NoCloud and wizard: DNS
+/// labels, lowercase, no leading/trailing hyphen, FQDN allowed.
+pub fn valid_hostname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+}
+
+fn validate_static(addr: Ipv4Addr, prefix: u8, gateway: Option<Ipv4Addr>) -> Result<(), String> {
+    if prefix == 0 || prefix > 32 {
+        return Err(format!("seed network: prefix /{prefix} out of range"));
+    }
+    if addr.is_unspecified() || addr.is_loopback() || addr.is_multicast() {
+        return Err(format!(
+            "seed network: address {addr} is not a usable host address"
+        ));
+    }
+    if let Some(gateway) = gateway {
+        if gateway == addr {
+            return Err("seed network: gateway equals the host address".to_string());
+        }
+        if gateway.is_unspecified() || gateway.is_multicast() {
+            return Err(format!("seed network: gateway {gateway} is not usable"));
+        }
+        // A gateway outside the subnet is almost always a typo on a
+        // LAN seed; /31 and /32 point-to-point setups are exempt.
+        if prefix < 31 {
+            let mask = u32::MAX << (32 - u32::from(prefix));
+            if (u32::from(addr) & mask) != (u32::from(gateway) & mask) {
+                return Err(format!(
+                    "seed network: gateway {gateway} is outside {addr}/{prefix}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_cidr(text: &str) -> Result<(Ipv4Addr, u8), String> {
+    let (addr, prefix) = text
+        .split_once('/')
+        .ok_or_else(|| format!("seed network: address {text:?} needs CIDR form a.b.c.d/nn"))?;
+    let addr: Ipv4Addr = addr
+        .trim()
+        .parse()
+        .map_err(|_| format!("seed network: bad address {addr:?}"))?;
+    let prefix: u8 = prefix
+        .trim()
+        .parse()
+        .map_err(|_| format!("seed network: bad prefix in {text:?}"))?;
+    Ok((addr, prefix))
+}
+
+fn parse_ipv4(text: &str, what: &str) -> Result<Ipv4Addr, String> {
+    let addr: Ipv4Addr = text
+        .trim()
+        .parse()
+        .map_err(|_| format!("seed network: bad {what} {text:?}"))?;
+    if addr.is_unspecified() || addr.is_multicast() {
+        return Err(format!("seed network: {what} {addr} is not usable"));
+    }
+    Ok(addr)
+}
+
+// ---- TOML subset parser -------------------------------------------
+//
+// Supported: `key = "string"`, `key = 'string'`,
+// `key = ["a", "b"]` (arrays may span lines), `#` comments, and a
+// single `[network]` table. Everything else is an error naming the
+// line. Values are never echoed in errors beyond the key name, so a
+// mistyped credential field cannot leak into the boot log.
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TomlValue {
+    Str(String),
+    Arr(Vec<String>),
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let mut in_lit = false;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_str => escaped = true,
+            '"' if !in_lit => in_str = !in_str,
+            '\'' if !in_str => in_lit = !in_lit,
+            '#' if !in_str && !in_lit => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_string(text: &str, line_no: usize) -> Result<(String, &str), String> {
+    let text = text.trim_start();
+    if let Some(rest) = text.strip_prefix('\'') {
+        let end = rest
+            .find('\'')
+            .ok_or_else(|| format!("seed line {line_no}: unterminated string"))?;
+        return Ok((rest[..end].to_string(), &rest[end + 1..]));
+    }
+    let rest = text
+        .strip_prefix('"')
+        .ok_or_else(|| format!("seed line {line_no}: expected a quoted string value"))?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => return Ok((out, &rest[index + 1..])),
+            '\\' => {
+                let (_, esc) = chars
+                    .next()
+                    .ok_or_else(|| format!("seed line {line_no}: dangling escape"))?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    other => {
+                        return Err(format!("seed line {line_no}: unsupported escape \\{other}"))
+                    }
+                }
+            }
+            c if c.is_control() => {
+                return Err(format!(
+                    "seed line {line_no}: control character in string value"
+                ))
+            }
+            c => out.push(c),
+        }
+    }
+    Err(format!("seed line {line_no}: unterminated string"))
+}
+
+fn parse_toml_value(text: &str, line_no: usize) -> Result<TomlValue, String> {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('[') {
+        let mut items = Vec::new();
+        let mut rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix(']') {
+            if !after.trim().is_empty() {
+                return Err(format!("seed line {line_no}: trailing content after array"));
+            }
+            return Ok(TomlValue::Arr(items));
+        }
+        loop {
+            let (item, after) = parse_toml_string(rest, line_no)?;
+            items.push(item);
+            let after = after.trim_start();
+            if let Some(next) = after.strip_prefix(',') {
+                rest = next.trim_start();
+                if let Some(done) = rest.strip_prefix(']') {
+                    if !done.trim().is_empty() {
+                        return Err(format!("seed line {line_no}: trailing content after array"));
+                    }
+                    return Ok(TomlValue::Arr(items));
+                }
+            } else if let Some(done) = after.strip_prefix(']') {
+                if !done.trim().is_empty() {
+                    return Err(format!("seed line {line_no}: trailing content after array"));
+                }
+                return Ok(TomlValue::Arr(items));
+            } else {
+                return Err(format!("seed line {line_no}: expected ',' or ']' in array"));
+            }
+        }
+    }
+    let (value, after) = parse_toml_string(text, line_no)?;
+    if !after.trim().is_empty() {
+        return Err(format!("seed line {line_no}: trailing content after value"));
+    }
+    Ok(TomlValue::Str(value))
+}
+
+/// Parse and validate `oxidation-seed.toml` text.
+///
+/// Example:
+/// ```toml
+/// admin_user = "chris"
+/// hostname = "pure-01"
+/// ssh_authorized_keys = ["ssh-ed25519 AAAA... laptop"]
+/// # console_password_hash = "$argon2id$..."  # optional, hash only
+///
+/// [network]
+/// address = "192.168.1.50/24"
+/// gateway = "192.168.1.1"
+/// dns = ["1.1.1.1", "9.9.9.9"]
+/// ```
+pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
+    if text.len() > MAX_SEED_BYTES {
+        return Err(format!(
+            "seed file is {} bytes, over the {MAX_SEED_BYTES} byte cap; refusing",
+            text.len()
+        ));
+    }
+    if text.contains("PRIVATE KEY") {
+        return Err("seed contains private key material; refusing".to_string());
+    }
+    // Join multi-line arrays into one logical line first.
+    let mut logical: Vec<(usize, String)> = Vec::new();
+    let mut pending: Option<(usize, String)> = None;
+    for (index, raw) in text.lines().enumerate() {
+        let line = strip_comment(raw).trim().to_string();
+        match &mut pending {
+            Some((_, buf)) => {
+                buf.push(' ');
+                buf.push_str(&line);
+                if line.contains(']') {
+                    logical.push(pending.take().unwrap());
+                }
+            }
+            None => {
+                if line.is_empty() {
+                    continue;
+                }
+                if line.contains('[')
+                    && !line.starts_with('[')
+                    && !line[line.find('[').unwrap()..].contains(']')
+                {
+                    pending = Some((index + 1, line));
+                } else {
+                    logical.push((index + 1, line));
+                }
+            }
+        }
+    }
+    if let Some((line_no, _)) = pending {
+        return Err(format!("seed line {line_no}: unterminated array"));
+    }
+
+    let mut seed = SeedConfig {
+        admin_user: None,
+        hostname: None,
+        authorized_keys: Vec::new(),
+        console_password_hash: None,
+        static_ipv4: None,
+        source: SeedSource::Oxseed,
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut in_network = false;
+    let mut net_addr: Option<(Ipv4Addr, u8)> = None;
+    let mut net_gateway: Option<Ipv4Addr> = None;
+    let mut net_dns: Vec<Ipv4Addr> = Vec::new();
+
+    for (line_no, line) in &logical {
+        let line_no = *line_no;
+        if let Some(table) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            if table.trim() == "network" && !in_network {
+                in_network = true;
+                continue;
+            }
+            return Err(format!(
+                "seed line {line_no}: unsupported table [{table}] (only [network])"
+            ));
+        }
+        let (key, value_text) = line
+            .split_once('=')
+            .ok_or_else(|| format!("seed line {line_no}: expected key = value"))?;
+        let key = key.trim();
+        let scoped = if in_network {
+            format!("network.{key}")
+        } else {
+            key.to_string()
+        };
+        if seen.contains(&scoped) {
+            return Err(format!("seed line {line_no}: duplicate key {scoped}"));
+        }
+        seen.push(scoped);
+        let value = parse_toml_value(value_text, line_no)?;
+        let as_str = |value: &TomlValue| -> Result<String, String> {
+            match value {
+                TomlValue::Str(s) => Ok(s.clone()),
+                TomlValue::Arr(_) => Err(format!(
+                    "seed line {line_no}: {key} must be a string, not an array"
+                )),
+            }
+        };
+        let as_arr = |value: &TomlValue| -> Result<Vec<String>, String> {
+            match value {
+                TomlValue::Arr(items) => Ok(items.clone()),
+                TomlValue::Str(s) => Ok(vec![s.clone()]),
+            }
+        };
+        if in_network {
+            match key {
+                "address" => net_addr = Some(parse_cidr(&as_str(&value)?)?),
+                "gateway" => net_gateway = Some(parse_ipv4(&as_str(&value)?, "gateway")?),
+                "dns" => {
+                    for entry in as_arr(&value)? {
+                        for part in entry.split(',') {
+                            if !part.trim().is_empty() {
+                                net_dns.push(parse_ipv4(part, "dns server")?);
+                            }
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "seed line {line_no}: unknown network key {other:?} \
+                         (address, gateway, dns)"
+                    ))
+                }
+            }
+            continue;
+        }
+        match key {
+            "admin_user" => {
+                let user = as_str(&value)?;
+                if !valid_admin_user(&user) {
+                    return Err(format!("seed line {line_no}: invalid admin_user"));
+                }
+                seed.admin_user = Some(user);
+            }
+            "hostname" => {
+                let hostname = as_str(&value)?;
+                if !valid_hostname(&hostname) {
+                    return Err(format!("seed line {line_no}: invalid hostname"));
+                }
+                seed.hostname = Some(hostname);
+            }
+            "ssh_authorized_key" | "ssh_authorized_keys" => {
+                let keys = as_arr(&value)?;
+                let validated = validate_authorized_keys(&keys.join("\n"))
+                    .map_err(|e| format!("seed line {line_no}: {e}"))?;
+                seed.authorized_keys = validated;
+            }
+            "console_password_hash" => {
+                let hash = as_str(&value)?;
+                // Validate against a placeholder user now; the real
+                // admin name is checked again when staging shadow.
+                validate_console_shadow(&format!("seedcheck:{hash}"), "seedcheck")
+                    .map_err(|e| format!("seed line {line_no}: {e}"))?;
+                seed.console_password_hash = Some(hash);
+            }
+            "console_password" => {
+                return Err(format!(
+                    "seed line {line_no}: plaintext console_password is refused; \
+                     use console_password_hash (Argon2id) or the console wizard"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "seed line {line_no}: unknown key {other:?} (admin_user, hostname, \
+                     ssh_authorized_keys, console_password_hash, [network])"
+                ));
+            }
+        }
+    }
+    if in_network || net_addr.is_some() {
+        let (addr, prefix) =
+            net_addr.ok_or("seed [network] table needs an address (a.b.c.d/nn)".to_string())?;
+        validate_static(addr, prefix, net_gateway)?;
+        seed.static_ipv4 = Some(StaticIpv4 {
+            addr,
+            prefix,
+            gateway: net_gateway,
+            dns: net_dns,
+        });
+    }
+    if !seed.has_credential() {
+        return Err(
+            "seed has no credential: set ssh_authorized_keys and/or console_password_hash"
+                .to_string(),
+        );
+    }
+    Ok(seed)
+}
+
+/// Map a parsed NoCloud/OCI cloud config onto a seed. Returns
+/// `None` when the volume carries no keys and no hostname (an
+/// empty cidata volume is not a seed; the wizard may still run).
+/// Pure is single-admin: keys for several distinct users are an
+/// error, the cloud-init `admin` placeholder means the configured
+/// default admin.
+pub fn seed_from_cloud_config(
+    config: &CloudConfig,
+    default_admin: &str,
+) -> Result<Option<SeedConfig>, String> {
+    let hostname = match &config.hostname {
+        Some(name) if valid_hostname(name) => Some(name.clone()),
+        Some(name) => return Err(format!("cloud-init seed: invalid hostname {name:?}")),
+        None => None,
+    };
+    let users_with_keys: Vec<(&String, &Vec<String>)> = config
+        .ssh_keys
+        .iter()
+        .filter(|(_, keys)| !keys.is_empty())
+        .collect();
+    if users_with_keys.is_empty() {
+        if hostname.is_none() {
+            return Ok(None);
+        }
+        return Err(
+            "cloud-init seed sets a hostname but no ssh_authorized_keys; \
+             nobody could log in"
+                .to_string(),
+        );
+    }
+    if users_with_keys.len() > 1 {
+        let names: Vec<&str> = users_with_keys.iter().map(|(u, _)| u.as_str()).collect();
+        return Err(format!(
+            "cloud-init seed has keys for multiple users ({}); Pure is single-admin",
+            names.join(", ")
+        ));
+    }
+    let (user, keys) = users_with_keys[0];
+    let admin_user = if user == "admin" {
+        None
+    } else if valid_admin_user(user) {
+        Some(user.clone())
+    } else {
+        return Err(format!("cloud-init seed: invalid user {user:?}"));
+    };
+    let _ = default_admin;
+    // Strict Ed25519 validation (the daemon's usable type). An
+    // RSA/ECDSA-only cloud seed fails here with a clear message
+    // instead of booting to a login nobody can use.
+    let authorized_keys =
+        validate_authorized_keys(&keys.join("\n")).map_err(|e| format!("cloud-init seed: {e}"))?;
+    Ok(Some(SeedConfig {
+        admin_user,
+        hostname,
+        authorized_keys,
+        console_password_hash: None,
+        static_ipv4: None,
+        source: SeedSource::NoCloud,
+    }))
+}
+
+// ---- Var-side state ------------------------------------------------
+
+fn lib_dir(var_dir: &Path) -> PathBuf {
+    var_dir.join("lib/oxidation")
+}
+
+/// The admin user recorded on var by a seed/wizard/installer, if
+/// any. PID 1 and firstboot both adopt it over the image default.
+pub fn recorded_admin_user(var_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(lib_dir(var_dir).join("admin-user")).ok()?;
+    let name = text.trim();
+    valid_admin_user(name).then(|| name.to_string())
+}
+
+/// True when var already carries a usable credential (admin SSH
+/// keys or a console password) for `admin_user` or any recorded
+/// admin. Existing identity always wins: seed volumes are then
+/// ignored entirely, even a malformed one left plugged in.
+pub fn identity_exists(var_dir: &Path, admin_user: &str) -> bool {
+    let mut candidates = vec![admin_user.to_string()];
+    if let Some(recorded) = recorded_admin_user(var_dir) {
+        if recorded != admin_user {
+            candidates.push(recorded);
+        }
+    }
+    for user in &candidates {
+        let keys = var_dir.join("home").join(user).join(".ssh/authorized_keys");
+        if fs::read_to_string(&keys).is_ok_and(|text| !text.trim().is_empty()) {
+            return true;
+        }
+    }
+    let shadow = lib_dir(var_dir).join("console/shadow");
+    if let Ok(text) = fs::read_to_string(&shadow) {
+        for user in &candidates {
+            if validate_console_shadow(&text, user).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// True when a seed was already applied to this var (marker
+/// present). The seed volume is then ignored even if the identity
+/// was later removed; the console wizard remains available.
+pub fn seed_already_applied(var_dir: &Path) -> bool {
+    lib_dir(var_dir).join("seed-applied").exists()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedSeed {
+    pub admin_user: String,
+    pub hostname: String,
+    pub authorized_keys: usize,
+    pub console_password: bool,
+    pub static_ipv4: bool,
+}
+
+/// Write a validated seed identity into var: admin home + keys,
+/// console shadow (hash only, root locked), hostname, admin-user
+/// record, static network config, and the applied marker (source
+/// and seed digest, no secret material).
+///
+/// `seed_digest` is the SHA-256 hex of the seed file bytes when
+/// the source is a file.
+pub fn apply_seed_to_var(
+    var_dir: &Path,
+    seed: &SeedConfig,
+    default_admin: &str,
+    seed_digest: Option<&str>,
+) -> Result<AppliedSeed, String> {
+    if !seed.has_credential() {
+        return Err("refusing to apply a seed with no credential".to_string());
+    }
+    let admin_user = seed
+        .admin_user
+        .clone()
+        .unwrap_or_else(|| default_admin.to_string());
+    if !valid_admin_user(&admin_user) {
+        return Err(format!("invalid admin user {admin_user:?}"));
+    }
+    let hostname = match &seed.hostname {
+        Some(name) => name.clone(),
+        None => fs::read_to_string(lib_dir(var_dir).join("hostname"))
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|name| valid_hostname(name))
+            .unwrap_or_else(|| "oxidation".to_string()),
+    };
+    let keys_text = if seed.authorized_keys.is_empty() {
+        None
+    } else {
+        Some(seed.authorized_keys.join("\n"))
+    };
+    let shadow_text = seed
+        .console_password_hash
+        .as_ref()
+        .map(|hash| format!("{admin_user}:{hash}\nroot:!\n"));
+    let key_count = stage_var_identity(
+        var_dir,
+        &admin_user,
+        &hostname,
+        keys_text.as_deref(),
+        shadow_text.as_deref(),
+    )?;
+    ensure_dir(&lib_dir(var_dir), 0o755, None)?;
+    write_if_drifted(
+        &lib_dir(var_dir).join("admin-user"),
+        format!("{admin_user}\n").as_bytes(),
+        0o644,
+    )?;
+    let network_path = lib_dir(var_dir).join("network.conf");
+    refuse_symlink(&network_path)?;
+    match &seed.static_ipv4 {
+        Some(static_ipv4) => {
+            write_atomic(
+                &network_path,
+                static_ipv4.to_network_conf().as_bytes(),
+                0o644,
+            )?;
+        }
+        None => {
+            // The seed is authoritative for first-boot network
+            // state: no static config in the seed means DHCP, so a
+            // stale file from a crashed earlier attempt must not
+            // silently pin an address.
+            let _ = fs::remove_file(&network_path);
+        }
+    }
+    let marker = format!(
+        "source={}\nadmin_user={admin_user}\nhostname={hostname}\nseed_ref={}\n",
+        seed.source.as_str(),
+        seed_digest.unwrap_or("-")
+    );
+    write_atomic(
+        &lib_dir(var_dir).join("seed-applied"),
+        marker.as_bytes(),
+        0o600,
+    )?;
+    Ok(AppliedSeed {
+        admin_user,
+        hostname,
+        authorized_keys: key_count,
+        console_password: seed.console_password_hash.is_some(),
+        static_ipv4: seed.static_ipv4.is_some(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::firstboot::hash_console_password;
+
+    const TEST_PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example";
+
+    fn temp_var(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("oxpure-seed-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parses_full_seed_with_static_network() {
+        let seed = parse_seed_toml(&format!(
+            "# my seed\nadmin_user = \"chris\"\nhostname = \"pure-01\"\n\
+             ssh_authorized_keys = [\n  \"{TEST_PUB}\",\n]\n\n\
+             [network]\naddress = \"192.168.1.50/24\"\ngateway = \"192.168.1.1\"\n\
+             dns = [\"1.1.1.1\", \"9.9.9.9\"]\n"
+        ))
+        .unwrap();
+        assert_eq!(seed.admin_user.as_deref(), Some("chris"));
+        assert_eq!(seed.hostname.as_deref(), Some("pure-01"));
+        assert_eq!(seed.authorized_keys.len(), 1);
+        let net = seed.static_ipv4.unwrap();
+        assert_eq!(net.addr, Ipv4Addr::new(192, 168, 1, 50));
+        assert_eq!(net.prefix, 24);
+        assert_eq!(net.gateway, Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(net.dns.len(), 2);
+        let conf = net.to_network_conf();
+        assert!(conf.contains("ip_mode=static"));
+        assert!(conf.contains("static_addr=192.168.1.50/24"));
+        assert!(conf.contains("dns=1.1.1.1,9.9.9.9"));
+    }
+
+    #[test]
+    fn rejects_bad_seeds_loudly() {
+        // No credential.
+        assert!(parse_seed_toml("hostname = \"pure-01\"\n").is_err());
+        // Plaintext password, private key, unknown key, duplicates.
+        assert!(parse_seed_toml("console_password = \"hunter2hunter2\"\n").is_err());
+        assert!(parse_seed_toml(
+            "ssh_authorized_keys = [\"-----BEGIN OPENSSH PRIVATE KEY-----\"]\n"
+        )
+        .is_err());
+        assert!(parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"{TEST_PUB}\"]\ntypo_key = \"x\"\n"
+        ))
+        .is_err());
+        assert!(parse_seed_toml(&format!(
+            "hostname = \"a\"\nhostname = \"b\"\nssh_authorized_keys = [\"{TEST_PUB}\"]\n"
+        ))
+        .is_err());
+        // RSA key: daemon cannot use it, fail at seed time.
+        assert!(parse_seed_toml(
+            "ssh_authorized_keys = [\"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 x\"]\n"
+        )
+        .is_err());
+        // Bad admin / hostname / network values.
+        assert!(parse_seed_toml(&format!(
+            "admin_user = \"root\"\nssh_authorized_keys = [\"{TEST_PUB}\"]\n"
+        ))
+        .is_err());
+        assert!(parse_seed_toml(&format!(
+            "hostname = \"-bad-\"\nssh_authorized_keys = [\"{TEST_PUB}\"]\n"
+        ))
+        .is_err());
+        assert!(parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"{TEST_PUB}\"]\n[network]\naddress = \"192.168.1.50/24\"\ngateway = \"10.0.0.1\"\n"
+        ))
+        .is_err());
+        assert!(parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"{TEST_PUB}\"]\n[network]\ngateway = \"192.168.1.1\"\n"
+        ))
+        .is_err());
+        // Oversize.
+        assert!(parse_seed_toml(&"x".repeat(MAX_SEED_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn console_hash_only_seed_is_a_credential() {
+        let hash = hash_console_password("a long console password").unwrap();
+        let seed = parse_seed_toml(&format!(
+            "admin_user = \"chris\"\nconsole_password_hash = \"{hash}\"\n"
+        ))
+        .unwrap();
+        assert!(seed.has_credential());
+        assert!(seed.authorized_keys.is_empty());
+    }
+
+    #[test]
+    fn apply_writes_identity_marker_and_network() {
+        let var = temp_var("apply");
+        let seed = parse_seed_toml(&format!(
+            "admin_user = \"chris\"\nhostname = \"pure-01\"\n\
+             ssh_authorized_keys = [\"{TEST_PUB}\"]\n\
+             [network]\naddress = \"10.0.2.15/24\"\ngateway = \"10.0.2.2\"\n"
+        ))
+        .unwrap();
+        assert!(!identity_exists(&var, "oxidation"));
+        let applied = apply_seed_to_var(&var, &seed, "oxidation", Some("abc123")).unwrap();
+        assert_eq!(applied.admin_user, "chris");
+        assert_eq!(applied.authorized_keys, 1);
+        assert!(identity_exists(&var, "oxidation"));
+        assert_eq!(recorded_admin_user(&var).as_deref(), Some("chris"));
+        assert!(seed_already_applied(&var));
+        let marker = fs::read_to_string(var.join("lib/oxidation/seed-applied")).unwrap();
+        assert!(marker.contains("source=oxseed"));
+        assert!(marker.contains("seed_ref=abc123"));
+        let keys = fs::read_to_string(var.join("home/chris/.ssh/authorized_keys")).unwrap();
+        assert!(keys.contains("ssh-ed25519"));
+        let net = fs::read_to_string(var.join("lib/oxidation/network.conf")).unwrap();
+        assert!(net.contains("static_addr=10.0.2.15/24"));
+        let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn nocloud_mapping_strictness() {
+        let mut config = CloudConfig::default();
+        crate::cloudinit::parse_meta_data(
+            "instance-id: iid-1\nlocal-hostname: pure-01\n",
+            &mut config,
+        );
+        crate::cloudinit::parse_user_data(
+            &format!("#cloud-config\nssh_authorized_keys:\n  - {TEST_PUB}\n"),
+            &mut config,
+        )
+        .unwrap();
+        let seed = seed_from_cloud_config(&config, "oxidation")
+            .unwrap()
+            .unwrap();
+        assert_eq!(seed.source, SeedSource::NoCloud);
+        assert_eq!(seed.admin_user, None, "admin placeholder = image default");
+        assert_eq!(seed.hostname.as_deref(), Some("pure-01"));
+
+        // Empty cidata is not a seed.
+        assert!(seed_from_cloud_config(&CloudConfig::default(), "oxidation")
+            .unwrap()
+            .is_none());
+
+        // RSA-only cloud seed: loud error, not a no-login boot.
+        let mut rsa = CloudConfig::default();
+        crate::cloudinit::parse_user_data(
+            "#cloud-config\nssh_authorized_keys:\n  - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ x\n",
+            &mut rsa,
+        )
+        .unwrap();
+        assert!(seed_from_cloud_config(&rsa, "oxidation").is_err());
+
+        // Multiple users: single-admin error.
+        let mut multi = CloudConfig::default();
+        crate::cloudinit::parse_user_data(
+            &format!(
+                "#cloud-config\nusers:\n  - name: alice\n    ssh_authorized_keys:\n      - {TEST_PUB}\n  - name: bob\n    ssh_authorized_keys:\n      - {TEST_PUB}\n"
+            ),
+            &mut multi,
+        )
+        .unwrap();
+        assert!(seed_from_cloud_config(&multi, "oxidation").is_err());
+    }
+}
