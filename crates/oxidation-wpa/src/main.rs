@@ -93,6 +93,7 @@ fn read_secret_file(path: &str, what: &str) -> Result<Vec<u8>, String> {
 
 /// Parse a 64-hex WPA PMK (the PBKDF2 passphrase hash). Errors
 /// never echo the value.
+#[cfg(feature = "transport")]
 fn parse_pmk_hex(text: &str) -> Result<[u8; 32], String> {
     let text = text.trim();
     if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -113,6 +114,7 @@ fn pmk_hex(pmk: &[u8; 32]) -> String {
 /// The seed-written Wi-Fi config (`lib/oxidation/wifi.conf`,
 /// 0600): `ssid=` + `pmk_hex=` lines. Unknown keys are refused;
 /// values are never echoed in errors.
+#[cfg(feature = "transport")]
 fn parse_wifi_config(text: &str) -> Result<(String, [u8; 32]), String> {
     let mut ssid: Option<String> = None;
     let mut pmk: Option<[u8; 32]> = None;
