@@ -69,7 +69,7 @@ EOF
 diff "$WORK/upload.txt" "$WORK/download.txt" && echo "sftp roundtrip OK"
 
 echo "== ssh: penalty ban after repeated bad keys =="
-for attempt in 1 2 3; do
+for _attempt in 1 2 3; do
     ssh "${SSH_OPTS[@]}" -i "$WORK/bad_key" "$(id -un)@127.0.0.1" true 2>/dev/null || true
 done
 if ssh "${SSH_OPTS[@]}" -i "$WORK/user_key" "$(id -un)@127.0.0.1" true 2>/dev/null; then

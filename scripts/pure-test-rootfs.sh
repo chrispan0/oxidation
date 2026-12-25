@@ -18,7 +18,7 @@
 set -uo pipefail
 
 rootfs="${1:-}"
-[ -n "$rootfs" ] && [ -d "$rootfs/usr/bin" ] || {
+if [ -z "$rootfs" ] || [ ! -d "$rootfs/usr/bin" ]; then
   echo "usage: $0 ROOTFS_DIR" >&2; exit 2;
 }
 rootfs="$(cd "$rootfs" && pwd)"
@@ -40,6 +40,7 @@ echo "== chroot smoke (unshare -rm chroot $rootfs)"
 # A real boot has init mount proc/sys/dev before any shell runs;
 # nushell panics without /proc/self/exe, so mirror that here.
 inroot() {
+  # shellcheck disable=SC2016,SC2317 # inner sh expands its own $1/$@
   unshare -rmpf sh -c '
     mount --bind "$1" "$1" 2>/dev/null
     mount -t proc proc "$1/proc" 2>/dev/null
@@ -48,6 +49,7 @@ inroot() {
     shift; exec chroot "$@"' _ "$rootfs" "$rootfs" "$@"
 }
 smoke "nu version" inroot /usr/bin/nu --version
+# shellcheck disable=SC2016 # nushell expands $env, not sh
 smoke "nu login-shell command" inroot /usr/bin/nu -l -c 'echo $"pure ($env.HOME? | default none)"'
 smoke "nu structured pipeline" inroot /usr/bin/nu -c 'ls /usr/bin | length | to text'
 smoke "uutils cp --version" inroot /usr/bin/cp --version

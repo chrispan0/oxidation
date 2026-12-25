@@ -38,7 +38,7 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-[ -n "$oxidation_bin" ] && [ -n "$coreutils" ] && [ -n "$out" ] || {
+if [ -z "$oxidation_bin" ] || [ -z "$coreutils" ] || [ -z "$out" ]; then
   echo "usage: $0 --oxidation-bin DIR --coreutils BIN --out DIR [--nu BIN] [--sudo-bin DIR] [--ntpd BIN] [--tarball FILE]" >&2
   exit 2
 }
