@@ -1,0 +1,110 @@
+{
+ "comment": "Checked-in baseline for scripts/pure-unsafe-ledger.py --check. Own counts are recounted in CI on every run; upstream totals are the recorded ledger numbers (docs/pure-unsafe-ledger.md) and are recounted only on a pin bump via --check-upstream, because the pinned upstream sources are not in this repo and fetching nine dependency trees per CI run is not a sane cost. Raising any number here is a reviewed change: say why in the commit. Own hard caps in the script (crates 0 blocks/0 allow, boot <=1) cannot be raised by editing this file.",
+ "measured": "2026-12-25",
+ "own": {
+  "crates": {
+   "unsafe_blocks": 0,
+   "unsafe_decls": 1,
+   "allow_unsafe": 0,
+   "c_lines": 0,
+   "note": "unsafe_decls=1 is a doc comment in oxidation-wpa ('an unsafe trait'), not code; the workspace unsafe_code=deny lint is the real zero gate"
+  },
+  "boot": {
+   "unsafe_blocks": 1,
+   "unsafe_decls": 1,
+   "allow_unsafe": 1,
+   "c_lines": 0,
+   "note": "the single documented exception: LoadedImage::set_load_options in boot/oxidation-boot"
+  }
+ },
+ "upstream": {
+  "findutils": {
+   "pin": "0.11.0",
+   "own_blocks": 4,
+   "own_decls": 0,
+   "tree_pkgs": 70,
+   "tree_blocks": 8379,
+   "tree_c_lines": 103283
+  },
+  "uu_grep": {
+   "pin": "0.2.0",
+   "own_blocks": 11,
+   "own_decls": 2,
+   "tree_pkgs": 50,
+   "tree_blocks": 7087,
+   "tree_c_lines": 103257
+  },
+  "sed": {
+   "pin": "0.3.0",
+   "own_blocks": 19,
+   "own_decls": 1,
+   "tree_pkgs": 92,
+   "tree_blocks": 7692,
+   "tree_c_lines": 26
+  },
+  "awk": {
+   "pin": "0.1.2",
+   "own_blocks": 2,
+   "own_decls": 2,
+   "tree_pkgs": 9,
+   "tree_blocks": 326,
+   "tree_c_lines": 0
+  },
+  "tar": {
+   "pin": "git c7d45d2",
+   "own_blocks": 0,
+   "own_decls": 0,
+   "tree_pkgs": 60,
+   "tree_blocks": 7900,
+   "tree_c_lines": 82325
+  },
+  "brush": {
+   "pin": "0.5.0 git c10a4238",
+   "own_blocks": 14,
+   "own_decls": 1,
+   "tree_pkgs": 223,
+   "tree_blocks": 11862,
+   "tree_c_lines": 180
+  },
+  "coreutils": {
+   "pin": "0.13.0 feat_os_unix_musl",
+   "own_blocks": 220,
+   "own_decls": 25,
+   "tree_pkgs": 333,
+   "tree_blocks": 12679,
+   "tree_c_lines": 34199
+  },
+  "youki": {
+   "pin": "0.9.0 v2,seccomp",
+   "own_blocks": 141,
+   "own_decls": 3,
+   "tree_pkgs": 105,
+   "tree_blocks": 8374,
+   "tree_c_lines": 2824
+  },
+  "russh": {
+   "pin": "0.67.1 ring,kex-mlkem,cipher-aes-gcm",
+   "own_blocks": 0,
+   "own_decls": 0,
+   "tree_pkgs": 83,
+   "tree_blocks": 3219,
+   "tree_c_lines": 187542
+  },
+  "sudo-rs": {
+   "pin": "0.2.16 pam-login (donor only, not in Pure image)",
+   "own_blocks": 213,
+   "own_decls": 42,
+   "tree_pkgs": 3,
+   "tree_blocks": 374,
+   "tree_c_lines": 1
+  },
+  "ntpd-rs": {
+   "pin": "1.9.0 (donor only, not in Pure image)",
+   "own_blocks": 0,
+   "own_decls": 0,
+   "tree_pkgs": 152,
+   "tree_blocks": 13795,
+   "tree_c_lines": 1559985
+  }
+ }
+}

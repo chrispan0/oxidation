@@ -110,6 +110,30 @@ rows. Do not sum the Tree column.
 
 Re-run on every pin bump of a component above and update its row
 in the same change. A row that grows own-blocks or adds a C
-exception needs a sentence in the commit saying why. CI wiring
-(fail on unrecorded growth) is still owed; until then this is a
-manual gate, stated as such.
+exception needs a sentence in the commit saying why.
+
+The growth gate landed 2026-12-25, split by what CI can honestly
+check:
+
+- **CI, every run** (`scripts/pure-unsafe-ledger.py --check` in
+  the Rust job, fixture-tested by
+  `tests/pure-unsafe-ledger-check.sh`): recounts Oxidation's own
+  trees (`crates/`, `boot/`) against the checked-in baseline
+  `scripts/pure-unsafe-ledger-baseline.json` and fails on any
+  growth in unsafe blocks, decls, `allow(unsafe_code)` or C
+  lines. Hard caps in the script cannot be raised by editing the
+  baseline: `crates/` stays at 0 blocks / 0 allows (the one
+  recorded decl is a doc comment in oxidation-wpa), `boot/`
+  stays at its single documented exception. The baseline file
+  itself is validated, so gutting it fails instead of passing.
+- **Manual, on a pin bump** (`--check-upstream NAME=DIR`):
+  recounts a component's resolved dependency tree from a local
+  directory and fails if tree unsafe blocks or C lines grew past
+  the baseline row for its recorded pin. CI does not run this:
+  the pinned upstream sources are not in this repo, and fetching
+  nine dependency trees per run to recount mostly-generated
+  bindings is not a sane cost. What CI therefore does **not**
+  check: that upstream rows still match their pins between
+  bumps, or that a pin bump updated its row -- that stays a
+  review duty on the bump change, now with a command that makes
+  the recount one step instead of a manual tally.

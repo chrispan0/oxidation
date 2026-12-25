@@ -32,6 +32,14 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Unsafe-ledger growth gate (docs/pure-unsafe-ledger.md):
+      # cheap lexical recount of Oxidation's own trees against the
+      # checked-in baseline; hard caps keep crates/ at zero unsafe
+      # and boot/ at its one documented exception. Upstream totals
+      # are NOT recounted here (pinned sources are not in the repo;
+      # --check-upstream runs manually on a pin bump).
+      - name: unsafe ledger growth gate (own crates)
+        run: python3 scripts/pure-unsafe-ledger.py --check
       # Strict gates: crates are rustfmt/clippy clean; fmt or clippy
       # regressions fail CI (workspace lints also deny unsafe_code and
       # clippy::all locally).
@@ -100,6 +108,7 @@ jobs:
           tests/docs-check.sh
           tests/pure-artifacts.sh
           tests/pure-alpha-workflow-check.sh
+          tests/pure-unsafe-ledger-check.sh
           tests/iso-manifest-guards.sh
           tests/iso-boot-test-check.sh
           tests/iso-install-test-check.sh
