@@ -28,6 +28,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "https")]
+pub mod https;
 mod json;
 pub mod pull;
 mod sha256;

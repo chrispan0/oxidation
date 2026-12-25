@@ -10,7 +10,7 @@ is, and what is still not true. Nothing here is a marketing claim.
 |---|---|---|
 | Low-level OCI runtime | **youki 0.9.0, built by us** `--no-default-features --features v2,seccomp` | Rust, OCI spec 1.1.0. Release build forces systemd cgroup manager rootless and loads an eBPF device program that fails EPERM unprivileged; our build drops `systemd` + `cgroupsv2_devices` and runs rootless with no systemd (QEMU proof below). |
 | Policy layer | **`oxidation-contain`** (this repo, `#![forbid(unsafe_code)]`) | youki's generated spec has no seccomp profile and youki silently ignores unknown syscall names. Policy must fail closed above the runtime. |
-| Image pull | OCI registry pull + **keyless cosign verify before unpack** | Proven against GHCR (below). Alpha implementation: `oci-client` + `sigstore` Rust crates in `oxidation-contain`; Podman/cosign CLI are dev/donor proof only, not shipped (Go, not Pure). |
+| Image pull | OCI registry pull + **keyless cosign verify before unpack** | Implemented in `oxidation-contain::pull` (below): zero-dependency core, rustls HTTPS behind the `https` feature, cosign CLI invocation contract behind a verifier trait. Shipped Pure still needs the `sigstore`-crate verifier behind that trait; Podman/cosign CLI are dev/donor proof only, not shipped (Go, not Pure). |
 | Storage | overlayfs: image layers = lowerdirs, container writable layer = upperdir, volumes = bind mounts | Proven rootless + rootful; lower layer unchanged after container writes. Rootless uses native overlay in a user namespace (kernel ≥5.11 path), fuse-overlayfs only as fallback. |
 | Networking | bridge + veth per container, nftables guard (forward **and** input chains) | Proven with counters. Rootless: pasta-style user-mode networking or slirp; bridge/veth rootless needs a privileged helper, not in alpha. |
 | Compose-like UX | **`oxctl compose` subset, our own Rust** — see below | No Python/Go compose in a fully-Rust userspace. |
@@ -67,6 +67,49 @@ Measured 2026-12-24, BITSoc (kernel 6.19.14, cgroup v2) and QEMU:
   expected workflow/repo, verify **before** unpack, refuse on failure.
   Unsigned third-party images: allowed only with explicit
   `--allow-unsigned`, warning printed. Never silent.
+
+### Implementation (staging, 2026-12-24)
+
+`oxidation-contain::pull` + `oxidation-contain-pull` CLI
+(`--features https`):
+
+- Reference parsing (Docker Hub shorthand, digest pins; no
+  scheme/credentials/uppercase), manifest + index fetch with
+  platform selection (BuildKit attestation manifests never
+  selected), anonymous Bearer token flow, https-only redirects
+  with `Authorization` stripped cross-host, content-addressed
+  store (`blobs/sha256/<hex>`, manifest written last) verifying
+  size + SHA-256 of config and every layer. Stored blobs are
+  re-verified before reuse, not trusted.
+- Security order: unsigned without explicit `--allow-unsigned`
+  refuses **before any network**; with a cosign policy the
+  manifest digest is resolved first and verified **by digest**
+  (pinned `--certificate-identity-regexp` + `--certificate-oidc-issuer`,
+  Rekor tlog verification on — no `--insecure-ignore-tlog` /
+  `--insecure-ignore-sct` anywhere, argv asserted in tests)
+  **before any config/layer blob is fetched**. Cosign failure
+  stores nothing.
+- Core is zero-dependency (in-tree SHA-256 + bounded JSON) so
+  policy/digest logic tests offline against a mock registry
+  with real fixture digests; HTTPS is rustls (ring, native
+  roots, same pins as oxidation-telemetry) behind the feature.
+  Bodies are in-memory with a 2 GiB cap — streaming large
+  layers to disk is a recorded gap, exceeding the cap errors
+  loud instead of truncating.
+- Live proof (laptop, 2026-12-24): `oxidation-contain-pull
+  busybox:latest --allow-unsigned` pulled in 2.2 s, manifest
+  `sha256:60b3536c…` and config `62fb3ecf…` matching the Podman
+  pull above, layer `sha256:0fbb9108…`, 2,226,101 bytes;
+  stored blobs re-verified with independent `sha256sum`.
+  Unsigned without the flag refused (exit 1, no network).
+  `ghcr.io/chrispan0/oxidation:latest` with the cosign policy
+  fetched the manifest, invoked the verifier, and failed
+  closed with an empty store because no cosign binary exists
+  on the laptop — the keyless pass itself remains the CLI
+  donor proof above until the sigstore-crate verifier lands.
+- Not done: unpacking (tar extraction attacks need the
+  unpacker fuzzed), private-registry credentials, streaming,
+  GC/refcounting, oxctl wiring. Pull stops at verified blobs.
 
 ## Networking: bridge/veth + guard (measured, rootful)
 
@@ -185,8 +228,10 @@ cargo install --locked youki --version 0.9.0 \
   --no-default-features --features v2,seccomp
 # oxidation-contain: zero unsafe, no deps yet
 cargo test -p oxidation-contain
+cargo test -p oxidation-contain --features https
+cargo build -p oxidation-contain --features https  # oxidation-contain-pull
 ```
 
-Measured: laptop build (nice 15, 4 jobs) ~75 s; crate tests 5/5.
+Measured: laptop build (nice 15, 4 jobs) ~75 s; crate tests 18/18 core, 22/22 with `https` (2026-12-24 staging).
 youki release tarball sha256 `5b6b60af…`, binary `e9496c6c…`;
 our build sha256 `b263e2ef…` (dynamic glibc+libseccomp).
