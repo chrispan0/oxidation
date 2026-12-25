@@ -137,20 +137,48 @@ const DUMMY_HASH: &str =
 
 /// Structural PHC check (the argon2 crate does full parsing at
 /// verify time): `$argon2id$v=19$m=...,t=...,p=...$salt$hash`.
+///
+/// The cost parameters are bounded, not just present: verify
+/// allocates `m` KiB and runs `t` passes in the pre-auth getty,
+/// so a shadow line claiming `m=4294967295` is a memory-exhaustion
+/// kill of the login path, not a hash. Bounds are generous around
+/// `hash_password`'s defaults (m=19456 KiB, t=2, p=1) so a
+/// stronger operator-provisioned hash still parses, while an
+/// absurd one fails closed at parse time like plaintext does.
 pub fn valid_argon2id_phc(hash: &str) -> bool {
     let parts: Vec<&str> = hash.split('$').collect();
-    parts.len() == 6
-        && parts[0].is_empty()
-        && parts[1] == "argon2id"
-        && parts[2].starts_with("v=")
-        && parts[3].contains("m=")
-        && parts[3].contains("t=")
-        && parts[3].contains("p=")
-        && !parts[4].is_empty()
-        && !parts[5].is_empty()
-        && hash.chars().all(|c| {
+    if parts.len() != 6
+        || !parts[0].is_empty()
+        || parts[1] != "argon2id"
+        || parts[2] != "v=19"
+        || parts[4].is_empty()
+        || parts[4].len() > 64
+        || parts[5].is_empty()
+        || parts[5].len() > 128
+        || !hash.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, '$' | '=' | ',' | '+' | '/' | '.' | '-' | '_')
         })
+    {
+        return false;
+    }
+    let mut m = None;
+    let mut t = None;
+    let mut p = None;
+    for param in parts[3].split(',') {
+        let Some((key, value)) = param.split_once('=') else {
+            return false;
+        };
+        let Ok(value) = value.parse::<u32>() else {
+            return false;
+        };
+        match key {
+            "m" if m.is_none() => m = Some(value),
+            "t" if t.is_none() => t = Some(value),
+            "p" if p.is_none() => p = Some(value),
+            _ => return false,
+        }
+    }
+    matches!(m, Some(1024..=131_072)) && matches!(t, Some(1..=10)) && matches!(p, Some(1..=8))
 }
 
 /// Hash a console password for the shadow file (installer and
@@ -279,6 +307,25 @@ mod tests {
         assert!(ConsoleShadow::parse(&format!("a:{hash}\na:{hash}\n")).is_err());
         assert!(ConsoleShadow::parse("Bad User:!\n").is_err());
         assert!(ConsoleShadow::parse("# comment\n\nroot:*\n").is_ok());
+    }
+
+    #[test]
+    fn shadow_rejects_absurd_argon2_cost_parameters() {
+        // Verify allocates m KiB in the pre-auth getty: unbounded
+        // cost parameters in a shadow line are a login-path OOM.
+        for hash in [
+            "$argon2id$v=19$m=4294967295,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+            "$argon2id$v=19$m=1048576,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+            "$argon2id$v=19$m=19456,t=4294967295,p=1$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+            "$argon2id$v=19$m=19456,t=2,p=255$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+            "$argon2id$v=999$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG",
+            "$argon2id$v=19$m=8,t=1,p=1$QQ$QQ",
+        ] {
+            assert!(!valid_argon2id_phc(hash), "{hash}");
+            assert!(ConsoleShadow::parse(&format!("oxidation:{hash}\n")).is_err());
+        }
+        // The dummy-hash shape hash_password emits still parses.
+        assert!(valid_argon2id_phc(DUMMY_HASH));
     }
 
     #[test]

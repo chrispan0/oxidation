@@ -479,8 +479,12 @@ fn cidr_element(text: &str) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
                 return Err(format!("ssh_sources: invalid CIDR \"{text}\""));
             }
             let host_bits = 32 - bits;
-            let start = (u32::from(addr) >> host_bits) << host_bits;
-            let end = start | ((1u64 << host_bits) - 1) as u32;
+            // /0: host_bits == 32, shifting a u32 by its width
+            // panics with overflow checks and wraps without them,
+            // giving a wrong interval start. Mask instead.
+            let mask = if bits == 0 { 0 } else { u32::MAX << host_bits };
+            let start = u32::from(addr) & mask;
+            let end = start | !mask;
             Ok((
                 false,
                 Ipv4Addr::from(start).octets().to_vec(),
@@ -493,12 +497,10 @@ fn cidr_element(text: &str) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
                 return Err(format!("ssh_sources: invalid CIDR \"{text}\""));
             }
             let host_bits = 128 - bits;
-            let start = (u128::from(addr) >> host_bits) << host_bits;
-            let end = if host_bits == 128 {
-                u128::MAX
-            } else {
-                start | ((1u128 << host_bits) - 1)
-            };
+            // /0: same width-shift hazard as the v4 arm.
+            let mask = if bits == 0 { 0 } else { u128::MAX << host_bits };
+            let start = u128::from(addr) & mask;
+            let end = start | !mask;
             Ok((
                 true,
                 Ipv6Addr::from(start).octets().to_vec(),
@@ -1205,6 +1207,21 @@ mod tests {
         let (_, start, end) = cidr_element("203.0.113.9").unwrap();
         assert_eq!(start, end);
         assert!(cidr_element("999.0.0.0/24").is_err());
+        // /0 is a valid ssh_sources value (validate allows it;
+        // only rate-exempt and web sources refuse it): the
+        // interval must be the whole space, with the address
+        // masked away, not a width-shift panic/wrap.
+        let (v6, start, end) = cidr_element("192.0.2.77/0").unwrap();
+        assert!(!v6);
+        assert_eq!(start, vec![0, 0, 0, 0]);
+        assert_eq!(end, vec![255, 255, 255, 255]);
+        let (v6, start, end) = cidr_element("2001:db8::1/0").unwrap();
+        assert!(v6);
+        assert!(start.iter().all(|b| *b == 0));
+        assert!(end.iter().all(|b| *b == 0xff));
+        let config = parse_config("allow_tcp=22\nssh_sources=0.0.0.0/0,::/0\n").unwrap();
+        config.validate().unwrap();
+        walk_messages(&encode_apply_batch(&config).unwrap());
     }
 
     #[test]
