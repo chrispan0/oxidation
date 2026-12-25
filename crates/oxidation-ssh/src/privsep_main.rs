@@ -79,7 +79,7 @@ use oxidation_ssh::sftp::SftpServer;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::Handle;
-use russh::ChannelId;
+use russh::{ChannelId, ChannelMsg};
 use tokio::sync::mpsc;
 
 use super::{
@@ -401,18 +401,47 @@ fn bridge_raw(
     handle: Handle,
     socket: UnixStream,
 ) -> Result<(), String> {
-    let budget = InputBudget::default();
-    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
     let mut input_socket = socket
         .try_clone()
         .map_err(|error| format!("session socket clone: {error}"))?;
-    let input_budget = budget.clone();
+    // SFTP input comes from the russh Channel queue, not
+    // Handler::data + the input budget: russh refills the receive
+    // window only as this queue is read, so when the helper (or
+    // the disk under it) is slower than the client, the reader
+    // below blocks on the bounded handoff, stops reading, and
+    // the window throttles the client. The old path refilled the
+    // window on packet arrival and disconnected the client once
+    // 256 KiB was queued faster than the helper drained it,
+    // truncating large puts. Unread data is bounded by the
+    // window plus this handoff (8 chunks of at most the 32 KiB
+    // maximum packet size).
+    let mut channel_handle = handler
+        .channel_handle
+        .take()
+        .ok_or("sftp channel handle missing")?;
+    handler.sftp_via_channel = true;
+    let budget = InputBudget::default();
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
+    let reader_tx = input_tx.clone();
+    tokio::spawn(async move {
+        loop {
+            match channel_handle.wait().await {
+                Some(ChannelMsg::Data { data }) => {
+                    if reader_tx.send(data.to_vec()).await.is_err() {
+                        break;
+                    }
+                }
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        // Dropping reader_tx (with the Handler's stored sender,
+        // dropped on channel EOF) closes the handoff, and the
+        // writer thread then half-closes the helper socket.
+    });
     std::thread::spawn(move || {
         while let Some(chunk) = input_rx.blocking_recv() {
-            let length = chunk.len();
-            let failed = input_socket.write_all(&chunk).is_err();
-            input_budget.release(length);
-            if failed {
+            if input_socket.write_all(&chunk).is_err() {
                 break;
             }
         }

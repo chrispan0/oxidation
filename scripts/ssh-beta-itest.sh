@@ -53,6 +53,18 @@ echo "put /etc/hostname $D/uploaded" | timeout 10 sftp -P "$PORT" -i "$D/user_ke
     || fail "sftp upload"
 [ -f "$D/uploaded" ] || fail "sftp uploaded file missing"
 
+# Large put must not truncate (same window-paced input path as
+# privsep; 705 KiB put regression, 2026-12-24 bench).
+head -c 8388608 /dev/urandom > "$D/big.bin"
+printf 'put %s oxssh-big.bin\nget oxssh-big.bin %s\nrm oxssh-big.bin\n' \
+    "$D/big.bin" "$D/big.roundtrip" \
+    | timeout 30 sftp -P "$PORT" -i "$D/user_key" \
+    -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -b - \
+    "$USER_NAME@127.0.0.1" >/dev/null 2>&1 || fail "sftp large put/get"
+cmp -s "$D/big.bin" "$D/big.roundtrip" || fail "sftp large roundtrip differs"
+grep -q 'input_flood' "$D/log" && fail "sftp large put tripped input_flood"
+
 # Forwarding must be refused (remote immediately, local on connect).
 timeout 8 "${SSH[@]}" -i "$D/user_key" -o ExitOnForwardFailure=yes \
     -R 18099:127.0.0.1:22 -N "$USER_NAME@127.0.0.1" 2>/dev/null \

@@ -127,6 +127,19 @@ echo "put /etc/hostname uploaded" | timeout 10 sftp -P "$PORT" \
     "$ADMIN@127.0.0.1" >/dev/null 2>&1 || fail "sftp upload"
 [ -f "$D/home/uploaded" ] || fail "sftp uploaded file missing"
 
+# Large put must not truncate: input is paced by the SSH receive
+# window, so a client faster than the helper/disk is throttled,
+# not disconnected by the input budget (705 KiB put regression,
+# 2026-12-24 bench). Round-trip 8 MiB and compare bytes.
+head -c 8388608 /dev/urandom > "$D/big.bin"
+printf 'put %s big.bin\nget big.bin %s\n' "$D/big.bin" "$D/big.roundtrip" \
+    | timeout 30 sftp -P "$PORT" \
+    -i "$D/user_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -b - \
+    "$ADMIN@127.0.0.1" >/dev/null 2>&1 || fail "sftp large put/get"
+cmp -s "$D/big.bin" "$D/big.roundtrip" || fail "sftp large roundtrip differs"
+grep -q 'input_flood' "$D/log" && fail "sftp large put tripped input_flood"
+
 # Worker/session uid evidence in the monitor log.
 grep -q 'worker_uid=65534' "$D/log" || fail "worker did not run as nobody"
 grep -q 'privsep_session .*uid=1000' "$D/log" || fail "session helper did not run as admin"

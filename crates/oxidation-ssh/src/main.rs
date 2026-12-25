@@ -52,7 +52,7 @@ use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
 use russh::server::{
     Auth, ChannelOpenHandle, Config, Handle, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
 };
-use russh::{Channel, ChannelId, MethodKind, MethodSet, Preferred};
+use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet, Preferred};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -537,6 +537,21 @@ pub(crate) struct Handler {
     pub(crate) auth_attempts: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) signed_failures_shared: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) channel: Option<ChannelState>,
+    /// The russh `Channel` for the accepted session channel, held
+    /// until the session kind is known. russh 0.67 refills the
+    /// receive window as the application reads this handle, and
+    /// refills on packet arrival only once it is dropped. SFTP
+    /// keeps and reads it (real backpressure: a slow disk closes
+    /// the window instead of tripping the input budget and
+    /// disconnecting mid-put); shell/exec drop it in
+    /// `spawn_process`, keeping the arrival-refill behaviour the
+    /// budget-bounded stdin queue was built for.
+    pub(crate) channel_handle: Option<Channel<Msg>>,
+    /// True once the SFTP reader task owns `channel_handle`:
+    /// russh delivers each packet to both the `Channel` queue and
+    /// `Handler::data`, so the callback must not queue a second
+    /// copy (or charge the input budget for it).
+    pub(crate) sftp_via_channel: bool,
     pub(crate) pty: Option<PtyRequest>,
     pub(crate) env: HashMap<String, String>,
     pub(crate) signed_failures: usize,
@@ -848,6 +863,11 @@ impl Handler {
         {
             return Err("process already started on this connection".into());
         }
+        // Shell/exec stdin stays on the Handler::data + input
+        // budget path; dropping the Channel handle is what makes
+        // russh refill the receive window on packet arrival for
+        // it. SFTP is the opposite: it reads the handle.
+        self.channel_handle = None;
         if self.state.privsep.is_some() {
             return privsep_main::spawn_privsep_session(self, channel_id, kind, handle);
         }
@@ -1241,6 +1261,10 @@ impl russh::server::Handler for Handler {
             return Ok(());
         }
         // Placeholder state; spawn_process replaces it with real IO.
+        // The Channel handle is kept, not dropped: see the field
+        // comment on `channel_handle` (window refill semantics).
+        let channel_id = channel.id();
+        self.channel_handle = Some(channel);
         let (input_tx, _input_rx) = mpsc::channel::<Vec<u8>>(1);
         struct NoopKiller;
         impl std::fmt::Debug for NoopKiller {
@@ -1257,7 +1281,7 @@ impl russh::server::Handler for Handler {
             }
         }
         self.channel = Some(ChannelState {
-            id: channel.id(),
+            id: channel_id,
             input_tx,
             budget: InputBudget::default(),
             kill: Box::new(NoopKiller),
@@ -1566,6 +1590,14 @@ impl russh::server::Handler for Handler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if self.sftp_via_channel {
+            // The SFTP reader task consumes the same bytes from
+            // the russh Channel queue, which is also what paces
+            // the receive window. Queueing them here too would
+            // double-process and reintroduce the budget
+            // disconnect this path exists to avoid.
+            return Ok(());
+        }
         let Some(state) = self.channel.as_ref().filter(|state| state.id == channel) else {
             return Ok(());
         };
@@ -1654,8 +1686,9 @@ impl russh::server::Handler for Handler {
 
 impl Handler {
     /// Native SFTP session: channel bytes feed the SftpServer core,
-    /// responses go back on the channel. Same bounded input budget
-    /// as process sessions.
+    /// responses go back on the channel. Input is paced by the SSH
+    /// receive window via the russh Channel queue (see
+    /// `channel_handle`), not by the process-session input budget.
     fn spawn_sftp(&mut self, channel_id: ChannelId, handle: Handle) -> Result<(), String> {
         if self.auth.is_none() {
             return Err("not authenticated".into());
@@ -1672,25 +1705,39 @@ impl Handler {
         }
         let mut server = SftpServer::new(&self.state.account.home)
             .map_err(|error| format!("sftp root: {error}"))?;
+        // Read SFTP bytes from the russh Channel, not from
+        // Handler::data: russh refills the receive window only as
+        // this queue is read, so a client putting faster than the
+        // disk drains is throttled by the window instead of
+        // filling the fixed input budget and being disconnected
+        // mid-transfer (the 705 KiB put truncation). Queued-but-
+        // unread data is bounded by the window itself.
+        let mut channel_handle = self
+            .channel_handle
+            .take()
+            .ok_or("sftp channel handle missing")?;
+        self.sftp_via_channel = true;
         let budget = InputBudget::default();
-        let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
-        let input_budget = budget.clone();
+        let (input_tx, _input_rx) = mpsc::channel::<Vec<u8>>(1);
         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    chunk = input_rx.recv() => {
-                        let Some(chunk) = chunk else { break };
-                        let length = chunk.len();
-                        let response = server.feed(&chunk);
-                        input_budget.release(length);
-                        if !response.is_empty()
-                            && handle.data(channel_id, response).await.is_err()
-                        {
-                            break;
-                        }
-                        if server.broken {
-                            break;
+                    message = channel_handle.wait() => {
+                        match message {
+                            Some(ChannelMsg::Data { data }) => {
+                                let response = server.feed(&data);
+                                if !response.is_empty()
+                                    && handle.data(channel_id, response).await.is_err()
+                                {
+                                    break;
+                                }
+                                if server.broken {
+                                    break;
+                                }
+                            }
+                            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                            Some(_) => {}
                         }
                     }
                     _ = &mut kill_rx => break,
@@ -1847,6 +1894,8 @@ where
         auth_attempts: Arc::clone(&auth_attempts),
         signed_failures_shared: Arc::clone(&signed_failures_shared),
         channel: None,
+        channel_handle: None,
+        sftp_via_channel: false,
         pty: None,
         env: HashMap::new(),
         signed_failures: 0,
