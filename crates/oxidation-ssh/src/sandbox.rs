@@ -30,6 +30,14 @@
 //! silently unsandboxed worker. That requires a kernel with
 //! Landlock ABI v4 (Linux 6.7+; the Pure EL10 kernel qualifies).
 //!
+//! The allowlist is per-arch where the kernel tables differ:
+//! x86_64 keeps its legacy `poll`/`select`/`epoll_wait`/`dup2`/
+//! `time`/`arch_prctl`, which do not exist on aarch64 — there
+//! the runtime uses `ppoll`/`pselect6`/`epoll_pwait`/`dup3`/
+//! `clock_gettime` (already in the common list) and needs no
+//! `arch_prctl`. Any other arch fails to compile rather than
+//! serving with an unreviewed allowlist: fail closed.
+//!
 //! Zero `unsafe` in Oxidation code: both layers go through safe
 //! wrapper crates (`landlock`, `seccompiler`), which contain
 //! `unsafe` internally like every syscall layer. `libc` is used
@@ -56,7 +64,9 @@ pub struct SandboxReport {
 /// needs them; anything not listed (or conditionally listed
 /// below) returns EPERM.
 fn allowed_syscalls() -> Vec<i64> {
-    vec![
+    // `mut` is only exercised by the x86_64 extend below.
+    #[allow(unused_mut)]
+    let mut syscalls = vec![
         // Inherited-fd I/O: client socket, monitor IPC, session
         // socketpair, stderr log.
         libc::SYS_read,
@@ -71,7 +81,6 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_close_range,
         libc::SYS_lseek,
         libc::SYS_dup,
-        libc::SYS_dup2,
         libc::SYS_dup3,
         libc::SYS_fsync,
         libc::SYS_fdatasync,
@@ -111,7 +120,6 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_sched_yield,
         libc::SYS_sched_getaffinity,
         libc::SYS_getcpu,
-        libc::SYS_arch_prctl,
         // Signals the runtime installs/handles; tgkill so abort
         // and panic paths still terminate the worker. kill/tkill
         // (signalling others) are absent.
@@ -127,19 +135,15 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_clock_gettime,
         libc::SYS_clock_getres,
         libc::SYS_gettimeofday,
-        libc::SYS_time,
         libc::SYS_times,
         libc::SYS_getrusage,
         // Event loop: tokio/mio epoll + waker + timers.
         libc::SYS_epoll_create1,
         libc::SYS_epoll_ctl,
-        libc::SYS_epoll_wait,
         libc::SYS_epoll_pwait,
         libc::SYS_epoll_pwait2,
-        libc::SYS_poll,
         libc::SYS_ppoll,
         libc::SYS_pselect6,
-        libc::SYS_select,
         libc::SYS_eventfd2,
         libc::SYS_timerfd_create,
         libc::SYS_timerfd_settime,
@@ -158,7 +162,27 @@ fn allowed_syscalls() -> Vec<i64> {
         libc::SYS_prlimit64,
         libc::SYS_exit,
         libc::SYS_exit_group,
-    ]
+    ];
+    // x86_64-only legacy syscalls. None of these exist in the
+    // aarch64 table (referencing them breaks the arm64 build);
+    // aarch64 glibc/mio use the common-list equivalents
+    // ppoll/pselect6/epoll_pwait/dup3/clock_gettime instead,
+    // and TLS setup there needs no arch_prctl.
+    #[cfg(target_arch = "x86_64")]
+    syscalls.extend([
+        libc::SYS_dup2,
+        libc::SYS_arch_prctl,
+        libc::SYS_time,
+        libc::SYS_epoll_wait,
+        libc::SYS_poll,
+        libc::SYS_select,
+    ]);
+    // Fail closed: an unreviewed arch gets no allowlist at
+    // all, not a best-effort one. (build_filter also refuses
+    // archs seccompiler does not know, at runtime.)
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    compile_error!("oxidation-ssh sandbox: unsupported target_arch (allowlist reviewed for x86_64 and aarch64 only)");
+    syscalls
 }
 
 /// Argument-filtered syscalls: (syscall, arg index, allowed
@@ -301,10 +325,10 @@ mod tests {
             allowed.len(),
             "duplicate syscall in allowlist"
         );
-        for denied in [
+        #[allow(unused_mut)]
+        let mut denied_syscalls = vec![
             libc::SYS_execve,
             libc::SYS_execveat,
-            libc::SYS_open,
             libc::SYS_openat,
             libc::SYS_openat2,
             libc::SYS_socket,
@@ -358,9 +382,28 @@ mod tests {
             libc::SYS_newfstatat,
             libc::SYS_statx,
             libc::SYS_getcwd,
-            libc::SYS_readlink,
             libc::SYS_readlinkat,
+        ];
+        // open/readlink do not exist on aarch64 (openat/
+        // readlinkat above cover it); assert them where the
+        // constants exist.
+        #[cfg(target_arch = "x86_64")]
+        denied_syscalls.extend([libc::SYS_open, libc::SYS_readlink]);
+        // The aarch64 equivalents of the x86_64 legacy entries
+        // must stay allowed on every arch, or the worker's
+        // event loop breaks there.
+        for required in [
+            libc::SYS_ppoll,
+            libc::SYS_pselect6,
+            libc::SYS_epoll_pwait,
+            libc::SYS_dup3,
         ] {
+            assert!(
+                allowed.contains(&required),
+                "syscall {required} must stay allowed"
+            );
+        }
+        for denied in denied_syscalls {
             assert!(
                 !allowed.contains(&denied),
                 "syscall {denied} must stay denied"
