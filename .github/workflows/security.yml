@@ -148,7 +148,7 @@ jobs:
         # Docker tar (manifest.json); OCI archive failed 2026-12-24.
         run: podman save --format docker-archive -o image.tar "$IMAGE"
       - name: Install Syft
-        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
       - name: Generate SPDX SBOM
         run: scripts/sbom.sh "$IMAGE" sbom.spdx.json
       # Grype scans the SBOM (same inventory that gets attested at
