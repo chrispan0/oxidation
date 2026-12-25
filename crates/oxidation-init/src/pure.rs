@@ -31,10 +31,18 @@
 //! firmware bundle path. The static module list still loads first
 //! so storage never depends on alias data.
 //!
+//! Installed disks switch_root into the slot root partition: stage
+//! 1 (initramfs) mounts and verifies var + slot root, moves
+//! var/dev/proc/sys/run/tmp into the new root, deletes the
+//! initramfs contents, chroots, and execs stage 2 PID 1 from the
+//! persistent read-only root (`OX_PURE_STAGE=2`). A switch failure
+//! before the chroot rolls the mounts back, fails closed for
+//! network services, and leaves the console as rescue;
+//! `ox.switch_root=off` is the explicit rescue escape. Direct
+//! kernel boots without a slot keep running from the initramfs.
+//!
 //! Honest limits (see `docs/pure.md` for the full inventory): the
-//! running root is still the initramfs userspace (the slot root
-//! partition is mounted and verified, switch_root is the next alpha
-//! step), the console login
+//! console login
 //! requires the admin password (Argon2id shadow on var, root locked
 //! by default; see `crate::console_auth`), no
 //! SELinux policy load, and DHCP is a minimal one-shot client with a
@@ -126,6 +134,13 @@ pub struct PureConfig {
     /// Optional firmware bundle directory (never in the base
     /// image; an operator/installer-provided bundle lands here).
     pub firmware_dir: PathBuf,
+    /// switch_root into the slot root on installed disks. On by
+    /// default; `ox.switch_root=off` is the rescue escape.
+    pub switch_root: bool,
+    /// SELinux mode: `permissive` (alpha decision), `off`, or
+    /// `enforcing` (beta; alpha logs and stays permissive rather
+    /// than claiming enforcing without a policy soak).
+    pub selinux: String,
     hostname_from_cmdline: bool,
 }
 
@@ -158,6 +173,8 @@ impl Default for PureConfig {
             devmgr: true,
             module_dir: PathBuf::from("/lib/modules"),
             firmware_dir: PathBuf::from("/lib/firmware"),
+            switch_root: true,
+            selinux: "permissive".into(),
             hostname_from_cmdline: false,
         }
     }
@@ -261,6 +278,15 @@ impl PureConfig {
                 "devmgr" => config.devmgr = parse_on_off(key, value)?,
                 "module_dir" => config.module_dir = value.into(),
                 "firmware_dir" => config.firmware_dir = value.into(),
+                "switch_root" => config.switch_root = parse_on_off(key, value)?,
+                "selinux" => match value {
+                    "permissive" | "off" | "enforcing" => config.selinux = value.into(),
+                    other => {
+                        return Err(format!(
+                            "pure.conf: selinux must be permissive|off|enforcing, got {other:?}"
+                        ))
+                    }
+                },
                 "admin_gid" => {
                     config.admin_gid = value
                         .parse::<u32>()
@@ -300,6 +326,8 @@ impl PureConfig {
                 }
                 "ox.getty" => self.getty = value != "0",
                 "ox.devmgr" => self.devmgr = value != "off" && value != "0",
+                "ox.switch_root" => self.switch_root = value != "off" && value != "0",
+                "ox.selinux" => self.selinux = value.into(),
                 "ox.ip" => match value {
                     "dhcp" => self.ip_mode = IpMode::Dhcp,
                     "static" => self.ip_mode = IpMode::Static,
@@ -344,7 +372,20 @@ fn log(message: &str) {
     }
 }
 
+fn is_mounted(target: &str) -> bool {
+    fs::read_to_string("/proc/mounts")
+        .map(|mounts| {
+            mounts
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some(target))
+        })
+        .unwrap_or(false)
+}
+
 fn mount_one(source: &str, target: &str, fstype: &str, data: Option<&str>) {
+    if is_mounted(target) {
+        return;
+    }
     if let Err(error) = fs::create_dir_all(target) {
         log(&format!("mkdir {target} failed: {error}"));
         return;
@@ -617,7 +658,14 @@ fn write_resolv_conf(dns: &[Ipv4Addr]) {
     for server in dns {
         text.push_str(&format!("nameserver {server}\n"));
     }
-    match fs::write("/etc/resolv.conf", text) {
+    // The persistent root is read-only: /etc/resolv.conf is a
+    // symlink to /run/oxidation/resolv.conf in the rootfs, and we
+    // write the tmpfs target directly so a plain file there (old
+    // rootfs) still works via the fallback.
+    let _ = fs::create_dir_all("/run/oxidation");
+    match fs::write("/run/oxidation/resolv.conf", &text)
+        .or_else(|_| fs::write("/etc/resolv.conf", &text))
+    {
         Ok(()) => log(&format!("resolv.conf: {} nameserver(s)", dns.len())),
         Err(error) => log(&format!("resolv.conf write failed: {error}")),
     }
@@ -832,13 +880,16 @@ fn var_candidates(config: &PureConfig) -> Vec<String> {
 
 /// Mount the persistent var partition at /var and, on installed
 /// disks, the slot root read-only at /sysroot for verification.
-fn mount_persistent_var(config: &PureConfig) -> VarOutcome {
+fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
     if config.var_device == "none" {
-        return if config.var_required {
-            VarOutcome::Failed("var_device=none on an installed disk".into())
-        } else {
-            VarOutcome::Ephemeral("var_device=none".into())
-        };
+        return (
+            if config.var_required {
+                VarOutcome::Failed("var_device=none on an installed disk".into())
+            } else {
+                VarOutcome::Ephemeral("var_device=none".into())
+            },
+            None,
+        );
     }
     // Wait briefly for block devices to appear after module load;
     // skip the wait entirely when no disk exists (direct-kernel
@@ -863,18 +914,24 @@ fn mount_persistent_var(config: &PureConfig) -> VarOutcome {
         thread::sleep(Duration::from_millis(100));
     };
     let Some(device) = device else {
-        return if config.var_required {
-            VarOutcome::Failed("no var partition device found".into())
-        } else {
-            VarOutcome::Ephemeral("no var partition device found".into())
-        };
+        return (
+            if config.var_required {
+                VarOutcome::Failed("no var partition device found".into())
+            } else {
+                VarOutcome::Ephemeral("no var partition device found".into())
+            },
+            None,
+        );
     };
     match ext4_label(Path::new(&device)).as_deref() {
         Some("oxidation-var") => {}
         other => {
-            return VarOutcome::Failed(format!(
-                "{device} label {other:?} is not oxidation-var; refusing to mount"
-            ));
+            return (
+                VarOutcome::Failed(format!(
+                    "{device} label {other:?} is not oxidation-var; refusing to mount"
+                )),
+                None,
+            );
         }
     }
     let _ = fs::create_dir_all("/var");
@@ -889,15 +946,19 @@ fn mount_persistent_var(config: &PureConfig) -> VarOutcome {
             "var: mounted {device} ext4 on /var (nosuid,nodev)"
         )),
         Err(error) => {
-            return VarOutcome::Failed(format!("mount {device} on /var: {error}"));
+            return (
+                VarOutcome::Failed(format!("mount {device} on /var: {error}")),
+                None,
+            );
         }
     }
     for dir in ["/var/log", "/var/tmp"] {
         let _ = fs::create_dir_all(dir);
     }
+    let mut root_device_found: Option<String> = None;
     // Slot root verification: the A/B root partition must be the
     // slot the bootloader chose. Mounted read-only; the running
-    // userspace is still the initramfs (switch_root is next alpha).
+    // userspace switches into it next (see switch_root).
     if let Some(slot) = config.slot {
         let partition = if slot == 'b' { '3' } else { '2' };
         let mut root_device = device.clone();
@@ -923,22 +984,145 @@ fn mount_persistent_var(config: &PureConfig) -> VarOutcome {
                             "root: mounted {root_device} ({expected}) ro on /sysroot release={}",
                             release.trim()
                         ));
+                        root_device_found = Some(root_device.clone());
                     }
                     Err(error) => {
-                        return VarOutcome::Failed(format!(
-                            "mount slot root {root_device}: {error}"
-                        ));
+                        return (
+                            VarOutcome::Failed(format!("mount slot root {root_device}: {error}")),
+                            None,
+                        );
                     }
                 }
             }
             other => {
-                return VarOutcome::Failed(format!(
-                    "slot root {root_device} label {other:?} is not {expected}"
-                ));
+                return (
+                    VarOutcome::Failed(format!(
+                        "slot root {root_device} label {other:?} is not {expected}"
+                    )),
+                    None,
+                );
             }
         }
     }
-    VarOutcome::Mounted(device)
+    (VarOutcome::Mounted(device), root_device_found)
+}
+
+/// SELinux alpha posture (Chris decision 2026-12-24): permissive
+/// in alpha, enforcing in beta. No policy is loaded by Pure yet,
+/// so this only pins the kernel mode when selinuxfs exists and
+/// logs the truth; `enforcing` in config does not claim enforcing.
+fn apply_selinux(config: &PureConfig) {
+    mount_one("selinuxfs", "/sys/fs/selinux", "selinuxfs", None);
+    let enforce = Path::new("/sys/fs/selinux/enforce");
+    if !enforce.exists() {
+        log("OXIDATION_PURE_SELINUX=unavailable (no selinuxfs; no policy loaded)");
+        return;
+    }
+    // Permissive for every alpha mode: policy load + enforcing
+    // soak are the beta gate.
+    match fs::write(enforce, "0\n") {
+        Ok(()) => log(&format!(
+            "OXIDATION_PURE_SELINUX=permissive-alpha config={} policy=none-loaded",
+            config.selinux
+        )),
+        Err(error) => log(&format!(
+            "OXIDATION_PURE_SELINUX=unknown config={} enforce-write-failed={error}",
+            config.selinux
+        )),
+    }
+}
+
+/// switch_root into the verified slot root at /sysroot. On success
+/// this execs stage 2 PID 1 and never returns. On failure before
+/// the chroot, moved mounts are rolled back and the caller fails
+/// closed with the console as rescue. The initramfs contents are
+/// deleted before the chroot (that is what frees the RAM; the
+/// running stage-1 binary's inode survives deletion until exec).
+fn switch_root(
+    config: &PureConfig,
+    var_device: &str,
+    root_device: &str,
+) -> Result<std::convert::Infallible, String> {
+    use std::os::unix::process::CommandExt as _;
+    // Verify the new root can actually run PID 1 before touching
+    // any mount: init binary, parseable config, slot release.
+    let new_init = Path::new("/sysroot/bin/oxidation-init");
+    if !new_init.is_file() {
+        return Err("/sysroot/bin/oxidation-init missing; refusing switch_root".into());
+    }
+    let new_config = fs::read_to_string("/sysroot/etc/oxidation/pure.conf")
+        .map_err(|e| format!("read /sysroot pure.conf: {e}"))?;
+    PureConfig::parse(&new_config).map_err(|e| format!("sysroot pure.conf invalid: {e}"))?;
+    let release = fs::read_to_string("/sysroot/etc/oxidation/slot-release").unwrap_or_default();
+    if release.trim().is_empty() {
+        return Err("/sysroot slot-release missing/empty; refusing switch_root".into());
+    }
+    for dir in ["var", "dev", "proc", "sys", "run", "tmp"] {
+        let target = format!("/sysroot/{dir}");
+        if !Path::new(&target).is_dir() {
+            return Err(format!("{target} mountpoint missing in slot root"));
+        }
+    }
+    // Private propagation so moves do not leak back to peers.
+    let _ = rustix::mount::mount_change("/", rustix::mount::MountPropagationFlags::PRIVATE);
+    let moves: [(&str, &str); 6] = [
+        ("/var", "/sysroot/var"),
+        ("/dev", "/sysroot/dev"),
+        ("/proc", "/sysroot/proc"),
+        ("/sys", "/sysroot/sys"),
+        ("/run", "/sysroot/run"),
+        ("/tmp", "/sysroot/tmp"),
+    ];
+    let mut moved: Vec<(&str, &str)> = Vec::new();
+    for (source, target) in moves {
+        match rustix::mount::mount_move(source, target) {
+            Ok(()) => moved.push((source, target)),
+            Err(error) => {
+                // Roll back in reverse so stage 1 keeps a working
+                // /var, /dev, /proc for the rescue console.
+                for (source, target) in moved.into_iter().rev() {
+                    let _ = rustix::mount::mount_move(target, source);
+                }
+                return Err(format!("move {source} -> {target}: {error}"));
+            }
+        }
+    }
+    log(&format!(
+        "OXIDATION_PURE_SWITCH_ROOT root={root_device} var={var_device} slot={} release={} stage=1->2",
+        config.slot.map(|s| s.to_string()).unwrap_or_else(|| "-".into()),
+        release.trim()
+    ));
+    // Free the initramfs: delete everything except the new root
+    // and the mountpoints whose mounts moved into it.
+    if let Ok(entries) = fs::read_dir("/") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(
+                name.as_str(),
+                "sysroot" | "var" | "dev" | "proc" | "sys" | "run" | "tmp"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() && !path.is_symlink() {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    rustix::fs::sync();
+    env::set_current_dir("/sysroot").map_err(|e| format!("chdir /sysroot: {e}"))?;
+    rustix::process::chroot("/sysroot").map_err(|e| format!("chroot /sysroot: {e}"))?;
+    env::set_current_dir("/").map_err(|e| format!("chdir / after chroot: {e}"))?;
+    // Point of no return: exec stage 2 from the persistent root.
+    let error = Command::new("/bin/oxidation-init")
+        .arg("--pure")
+        .env("OX_PURE_STAGE", "2")
+        .env("OX_PURE_ROOT_DEVICE", root_device)
+        .env("OX_PURE_VAR_DEVICE", var_device)
+        .exec();
+    Err(format!("exec stage2 /bin/oxidation-init: {error}"))
 }
 
 /// Run a boot oneshot, mirroring its output to the console log.
@@ -1184,6 +1368,7 @@ pub fn run_pure() -> io::Result<()> {
         config.apply_cmdline(&cmdline);
     }
 
+    let stage2 = env::var("OX_PURE_STAGE").is_ok_and(|v| v == "2");
     mount_pseudo_filesystems();
     // Re-read config/cmdline now that /proc exists (first read above
     // covers the initramfs case where /etc is already present).
@@ -1195,6 +1380,8 @@ pub fn run_pure() -> io::Result<()> {
     if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
         config.apply_cmdline(&cmdline);
     }
+
+    apply_selinux(&config);
 
     match rustix::system::sethostname(config.hostname.as_bytes()) {
         Ok(()) => log(&format!("hostname {}", config.hostname)),
@@ -1257,7 +1444,19 @@ pub fn run_pure() -> io::Result<()> {
     };
 
     // Persistent identity + firewall before networking/services.
-    let var_outcome = mount_persistent_var(&config);
+    // Stage 2 already runs from the persistent root with var
+    // moved in by stage 1; it must not remount either.
+    let (var_outcome, root_device) = if stage2 {
+        let var_device = env::var("OX_PURE_VAR_DEVICE").unwrap_or_else(|_| "unknown".into());
+        let root_device = env::var("OX_PURE_ROOT_DEVICE").ok();
+        log(&format!(
+            "OXIDATION_PURE_SWITCH_ROOT_OK root={} var={var_device} root_persistent=yes stage=2",
+            root_device.as_deref().unwrap_or("unknown")
+        ));
+        (VarOutcome::Mounted(var_device), root_device)
+    } else {
+        mount_persistent_var(&config)
+    };
     let mut fail_closed: Option<String> = None;
     match &var_outcome {
         VarOutcome::Mounted(device) => {
@@ -1271,6 +1470,27 @@ pub fn run_pure() -> io::Result<()> {
         VarOutcome::Failed(reason) => {
             log(&format!("OXIDATION_PURE_VAR_FAIL {reason}"));
             fail_closed = Some(format!("persistent var unavailable: {reason}"));
+        }
+    }
+    // Installed disk, stage 1: switch into the persistent slot
+    // root before firstboot/guard/network, so everything after
+    // this point runs from the real root, not the initramfs.
+    let mut switch_fail_closed: Option<String> = None;
+    if !stage2 {
+        if let (VarOutcome::Mounted(var_device), Some(root_device)) = (&var_outcome, &root_device) {
+            if config.switch_root {
+                match switch_root(&config, var_device, root_device) {
+                    Ok(never) => match never {},
+                    Err(error) => {
+                        log(&format!(
+                            "OXIDATION_PURE_SWITCH_ROOT_FAIL {error}; staying in initramfs, network services withheld, console is rescue"
+                        ));
+                        switch_fail_closed = Some(format!("switch_root failed: {error}"));
+                    }
+                }
+            } else {
+                log("switch_root: disabled by config (ox.switch_root=off rescue); running from initramfs");
+            }
         }
     }
     if config.firstboot {
@@ -1322,6 +1542,9 @@ pub fn run_pure() -> io::Result<()> {
         }
     } else {
         log("guard: disabled by config (ox.guard=off rescue path)");
+    }
+    if fail_closed.is_none() {
+        fail_closed = switch_fail_closed;
     }
     if let Some(reason) = &fail_closed {
         log(&format!(
@@ -1375,7 +1598,7 @@ pub fn run_pure() -> io::Result<()> {
     let _ = fs::write(
         "/run/oxidation/ready",
         format!(
-            "ready pid={pid} services={} var={} guard={} slot={}\n",
+            "ready pid={pid} services={} var={} guard={} slot={} root={}\n",
             names.join(","),
             match &var_outcome {
                 VarOutcome::Mounted(_) => "persistent",
@@ -1387,6 +1610,7 @@ pub fn run_pure() -> io::Result<()> {
                 .slot
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "-".into()),
+            if stage2 { "persistent" } else { "initramfs" },
         ),
     );
     eprintln!("oxidation-init[pure]: OXIDATION_PURE_READY pid={pid}");
@@ -1924,6 +2148,15 @@ mod tests {
         assert_eq!(parsed.var_device, "/dev/vda4");
         assert_eq!(parsed.admin_user, "chris");
         assert!(PureConfig::parse("guard=maybe\n").is_err());
+        assert!(config.switch_root, "switch_root on by default");
+        assert_eq!(config.selinux, "permissive");
+        let parsed = PureConfig::parse("switch_root=off\nselinux=enforcing\n").unwrap();
+        assert!(!parsed.switch_root);
+        assert_eq!(parsed.selinux, "enforcing");
+        assert!(PureConfig::parse("selinux=bogus\n").is_err());
+        config.apply_cmdline("ox.switch_root=off ox.selinux=off");
+        assert!(!config.switch_root);
+        assert_eq!(config.selinux, "off");
         assert!(PureConfig::parse("admin_uid=0\n").is_err());
         assert!(PureConfig::parse("admin_user=root\n").is_err());
     }

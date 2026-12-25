@@ -118,7 +118,7 @@ def main() -> int:
     # ephemeral var on this direct-kernel boot.
     for marker in (b"OXIDATION_GUARD_OK", b"OXIDATION_FIRSTBOOT_OK",
                    b"host_key=generated", b"console=password",
-                   b"OXIDATION_PURE_DEVMGR",
+                   b"OXIDATION_PURE_DEVMGR", b"OXIDATION_PURE_SELINUX",
                    b"OXIDATION_PURE_VAR_EPHEMERAL"):
         if marker not in transcript:
             print(f"missing boot marker {marker!r}")
@@ -147,7 +147,7 @@ def main() -> int:
         for command, marker in [
             ("uname", b"Oxidation/Pure"),
             ("id", b"uid=1000"),
-            ("services", b"services=agent,web,ssh"),
+            ("services", b"root=initramfs"),
             ("ip", b"primary address:"),
             ("ps", b"oxidation-init"),
             ("free", b"MemTotal:"),

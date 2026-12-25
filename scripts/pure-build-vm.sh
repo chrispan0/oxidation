@@ -167,7 +167,16 @@ oxidation:x:1000:
 EOF
 printf '/bin/oxsh\n' > "$ROOTFS/etc/shells"
 printf 'oxidation\n' > "$ROOTFS/etc/hostname"
-printf 'nameserver 10.0.2.3\n' > "$ROOTFS/etc/resolv.conf"
+# Persistent root is read-only: resolv.conf lives on tmpfs.
+ln -s /run/oxidation/resolv.conf "$ROOTFS/etc/resolv.conf"
+# Traditional shadow stays locked; console auth uses the Argon2id
+# shadow on var (see console seed below), never this file.
+cat > "$ROOTFS/etc/shadow" <<'EOF'
+root:!:20000:0:99999:7:::
+oxidation:!:20000:0:99999:7:::
+EOF
+chmod 600 "$ROOTFS/etc/shadow"
+mkdir -p "$ROOTFS/lib/firmware"
 
 cat > "$ROOTFS/etc/oxidation/pure.conf" <<'EOF'
 # Oxidation Pure. See docs/pure.md and docs/pure-installer.md.
@@ -189,6 +198,8 @@ admin_gid=1000
 devmgr=on
 module_dir=/lib/modules
 firmware_dir=/lib/firmware
+switch_root=on
+selinux=permissive
 module=/lib/modules/virtio_blk.ko
 module=/lib/modules/mbcache.ko
 module=/lib/modules/jbd2.ko

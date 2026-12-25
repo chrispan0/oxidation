@@ -240,6 +240,8 @@ def main():
     for marker in ["OXIDATION_PURE_VAR_OK", "host_key=generated",
                    "OXIDATION_GUARD_OK", "DHCP lease", "console=password",
                    "OXIDATION_PURE_DEVMGR", "by-label",
+                   "OXIDATION_PURE_SWITCH_ROOT_OK", "root_persistent=yes",
+                   "OXIDATION_PURE_SELINUX=permissive-alpha",
                    "hostname pure-01 (from var)",
                    "root: mounted /dev/vda2 (root-a)"]:
         if marker not in text:
@@ -261,6 +263,25 @@ def main():
             time.sleep(1)
         else:
             print("SSH FAILED:", result.stdout, result.stderr)
+            ok = False
+
+    if ok:
+        # Running root is the persistent slot, read-only; var rw.
+        result = ssh(admin_key, "cat /proc/mounts")
+        mounts = result.stdout
+        print("mounts (root/var):",
+              [line for line in mounts.splitlines()
+               if " / " in line or " /var " in line])
+        if not re.search(r" / ext4 ro[, ]", mounts):
+            print("FAIL: / is not the persistent ext4 root mounted ro")
+            ok = False
+        if not re.search(r" /var ext4 rw[, ]", mounts):
+            print("FAIL: /var is not persistent ext4 mounted rw")
+            ok = False
+        result = ssh(admin_key, "cat /run/oxidation/ready")
+        print(f"ready: {result.stdout.strip()}")
+        if "root=persistent" not in result.stdout:
+            print("FAIL: ready marker does not say root=persistent")
             ok = False
 
     seed_key = os.path.join(BUNDLE, "proof-key")
@@ -327,6 +348,7 @@ def main():
             sys.stdout.flush()
         text2 = transcript[boot2_offset:].decode(errors="replace")
         for marker in ["OXIDATION_PURE_VAR_OK", "host_key=existing",
+                       "OXIDATION_PURE_SWITCH_ROOT_OK",
                        "OXIDATION_GUARD_OK", "DHCP lease"]:
             if marker not in text2:
                 print(f"missing boot-2 marker {marker!r}")
