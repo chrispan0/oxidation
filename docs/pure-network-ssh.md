@@ -159,8 +159,17 @@ Unit tests cover forged approvals, signature
 accept/forgery/replay, nonce binding, framing bounds, fd
 passing and sandbox denial probes. `--privsep-allow-unprivileged-monitor` is a test-only
 escape hatch with no uid drops; it is loudly logged and never
-the Pure default. QEMU Pure boot proof of the new service
-lines is still owed by the integrator track.
+the Pure default. QEMU installed-disk proof
+(`scripts/pure-install-proof.py`, PASS 2026-12-24 on
+QEMU/KVM, EL10 6.12 kernel, static-musl bundle): privsep SSH
+on port 22 with monitor uid 0, worker `oxidation-ssh(999)`
+logging `landlock=fully_enforced` + seccomp, session uid
+1000, monitor-approved auth; installer key login, SFTP
+marker write, seed-key and fresh unauthorized-key rejection,
+guard-blocked web, reboot persistence. The proof paces SSH
+sessions for the guard meter and drains the serial console
+continuously (daemon stderr is the console; an undrained
+serial socket wedges guest sessions).
 
 Decisions (Chris, 2026-12-24) encoded here: session shell target
 is brush as `/bin/sh` (oxsh interim in alpha); SELinux permissive

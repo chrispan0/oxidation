@@ -11,9 +11,13 @@ End to end, rootless, QEMU/OVMF:
      boot generates the SSH host key on var, the guard applies
      default-deny (DHCP + SSH allowed) before networking, DHCP
      lease lands through the guard, SSH (russh, port 22) accepts
-     the installer-injected key and rejects the image seed key,
-     external web access is blocked. A marker file is written to
-     the admin home on var over SFTP.
+     the installer-injected key and rejects the image seed key
+     and a fresh unauthorized key, external web access is
+     blocked. A marker file is written to the admin home on var
+     over SFTP. The serial log must show the privsep service
+     lines on port 22: root monitor, sandboxed worker
+     (Landlock fully enforced + seccomp), admin session helper,
+     monitor-approved auth.
   3. Console reboot. Boot 2: host key is the same fingerprint
      (existing, not regenerated), hostname comes from var, the
      marker file is still there over SSH.
@@ -40,6 +44,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure"
@@ -64,7 +69,18 @@ def fail(message):
 
 def run(cmd, **kwargs):
     print("+", " ".join(cmd))
-    return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+    except subprocess.TimeoutExpired as expired:
+        # A hung guest command is a proof failure, not a proof
+        # crash (which would orphan QEMU and lose the serial log).
+        print(f"TIMEOUT after {expired.timeout}s: {' '.join(cmd)}")
+        return subprocess.CompletedProcess(
+            cmd, 124,
+            stdout=(expired.stdout or b"").decode(errors="replace")
+            if isinstance(expired.stdout, bytes) else (expired.stdout or ""),
+            stderr=(expired.stderr or b"").decode(errors="replace")
+            if isinstance(expired.stderr, bytes) else (expired.stderr or ""))
 
 
 def debugfs_ls(image, path):
@@ -89,12 +105,41 @@ def extract_partition(disk, index, out):
     return part
 
 
+_last_ssh_at = 0.0
+
+
 def ssh(key, command):
-    return run(["ssh", "-i", key, "-p", SSH_PORT,
-                "-o", "StrictHostKeyChecking=no",
-                "-o", "UserKnownHostsFile=/dev/null",
-                "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
-                "oxidation@127.0.0.1", command], timeout=30)
+    # The guard SSH meter (10/min, burst 5 per source) bites
+    # automation that opens many short sessions from one address
+    # (2026-12-24 bench finding): this proof is exactly that
+    # automation, so pace/retry on banner timeouts instead of
+    # failing. Operators exempt their monitoring host with
+    # ssh_rate_exempt_sources in guard.conf (docs/pure-guard.md).
+    # Auth rejections are never retried: they are the proof.
+    # Pace before connecting: rapid-fire sessions exhaust the
+    # burst and dropped SYNs then look like pre-auth drops to the
+    # daemon penalty table. One session per meter refill (6s at
+    # 10/min) keeps the proof honest automation, not a ban test.
+    global _last_ssh_at
+    wait = 6.5 - (time.monotonic() - _last_ssh_at)
+    if _last_ssh_at and wait > 0:
+        print(f"pacing {wait:.1f}s for guard SSH meter")
+        time.sleep(wait)
+    _last_ssh_at = time.monotonic()
+    result = None
+    for attempt in range(4):
+        result = run(["ssh", "-i", key, "-p", SSH_PORT,
+                      "-o", "StrictHostKeyChecking=no",
+                      "-o", "UserKnownHostsFile=/dev/null",
+                      "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
+                      "oxidation@127.0.0.1", command], timeout=30)
+        if result.returncode == 0 or "Permission denied" in result.stderr:
+            return result
+        if attempt < 3:
+            print(f"ssh attempt {attempt + 1} rc={result.returncode}; "
+                  "pacing for guard meter, retrying in 7s")
+            time.sleep(7)
+    return result
 
 
 def main():
@@ -192,31 +237,53 @@ def main():
 
     sock = connect_serial()
 
+    # Drain the serial console continuously in the background.
+    # Daemon stderr is the console: if nobody reads the serial
+    # socket while SSH sessions run, the socket buffer fills and
+    # guest processes block writing log lines, wedging sessions
+    # after a few connections. (That failure mode cost a proof
+    # run; the reader thread is the fix, not pacing.)
+    def serial_reader():
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                if proc.poll() is not None:
+                    return
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            transcript.extend(chunk)
+            log.write(chunk)
+            log.flush()
+            sys.stdout.write(chunk.decode(errors="replace"))
+            sys.stdout.flush()
+
+    threading.Thread(target=serial_reader, daemon=True).start()
+
     def pump_until(marker, timeout=90):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if marker in transcript:
                 print(f"saw {marker.decode()!r}")
                 return True
-            try:
-                chunk = sock.recv(65536)
-            except socket.timeout:
-                if proc.poll() is not None:
-                    break
-                continue
-            if not chunk:
+            if proc.poll() is not None:
                 break
-            transcript.extend(chunk)
-            log.write(chunk)
-            log.flush()
-            sys.stdout.write(chunk.decode(errors="replace"))
-            sys.stdout.flush()
+            time.sleep(0.1)
         print(f"TIMEOUT waiting for {marker!r}")
         return False
 
     def send(line):
         sock.sendall(line.encode() + b"\n")
         time.sleep(0.3)
+
+    def drain_serial(seconds=2.0):
+        # The reader thread collects continuously; just give the
+        # guest a moment to log after SSH activity so privsep
+        # service lines are in the transcript before asserting.
+        time.sleep(seconds)
 
     def console_login(reject_first=False):
         # Admin password login; optionally prove root is rejected
@@ -297,6 +364,18 @@ def main():
             print("seed key rejected as expected")
 
     if ok:
+        print("== fresh unauthorized key must be rejected ==")
+        other_key = os.path.join(WORK, "other-key")
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+             "-C", "pure-install-proof-unauthorized", "-f", other_key])
+        result = ssh(other_key, "uname")
+        if result.returncode == 0:
+            print("FAIL: unauthorized key accepted")
+            ok = False
+        else:
+            print("unauthorized key rejected as expected")
+
+    if ok:
         print("== external web must be blocked by guard ==")
         result = run(["curl", "-sS", "-m", "5", "-o", "/dev/null",
                       "-w", "%{http_code}", f"http://127.0.0.1:{WEB_PORT}/"],
@@ -311,6 +390,8 @@ def main():
         marker_file = os.path.join(WORK, "persist.txt")
         with open(marker_file, "w") as handle:
             handle.write(MARKER + "\n")
+        print("pacing 7s for guard SSH meter before SFTP")
+        time.sleep(7)
         result = run(["sftp", "-i", admin_key, "-P", SSH_PORT,
                       "-o", "StrictHostKeyChecking=no",
                       "-o", "UserKnownHostsFile=/dev/null",
@@ -320,6 +401,28 @@ def main():
         print(result.stdout, result.stderr)
         if result.returncode != 0:
             ok = False
+
+    if ok:
+        print("== privsep service lines on serial (port 22) ==")
+        drain_serial(3.0)
+        serial_text = transcript.decode(errors="replace")
+        for marker in [
+            "privsep_monitor",
+            "monitor_uid=0",
+            "worker=oxidation-ssh(999)",
+            "privsep_worker_sandbox",
+            "landlock=fully_enforced",
+            "seccomp_syscalls=",
+            "worker_uid=999",
+            "privsep_session",
+            "uid=1000",
+            "via=privsep-monitor",
+        ]:
+            if marker not in serial_text:
+                print(f"missing privsep marker {marker!r}")
+                ok = False
+            else:
+                print(f"privsep marker OK: {marker}")
 
     if ok:
         print("== console reboot (admin password, root rejected) ==")
@@ -337,17 +440,7 @@ def main():
                 print("TIMEOUT waiting for second OXIDATION_PURE_READY")
                 ok = False
                 break
-            try:
-                chunk = sock.recv(65536)
-            except socket.timeout:
-                continue
-            if not chunk:
-                break
-            transcript.extend(chunk)
-            log.write(chunk)
-            log.flush()
-            sys.stdout.write(chunk.decode(errors="replace"))
-            sys.stdout.flush()
+            time.sleep(0.2)
         text2 = transcript[boot2_offset:].decode(errors="replace")
         for marker in ["OXIDATION_PURE_VAR_OK", "host_key=existing",
                        "OXIDATION_PURE_SWITCH_ROOT_OK",
@@ -374,6 +467,7 @@ def main():
             print("marker FAILED:", result.stdout, result.stderr)
             ok = False
 
+    drain_serial(2.0)
     print("== console poweroff ==")
     if proc.poll() is None:
         console_login()
