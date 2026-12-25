@@ -13,6 +13,13 @@ Targets:
   payloads, and the supervisor control-socket line protocol.
 - `log_parsers` - journal export and JSON log parsers.
 - `fw_export` - firewall zone export parser.
+- `ssh_privsep` - monitor/worker claim wire parser + monitor
+  decision (invariant: approval only for an authorized fingerprint,
+  never root, never on replay).
+- `ssh_authfiles` - authorized_keys / trusted-CA parsers
+  (unknown option rejects the whole file).
+- `web_auth` - session-cookie verification + header credential
+  parsing (unauthenticated input never authorizes).
 
 Run one (nightly required by cargo-fuzz):
 

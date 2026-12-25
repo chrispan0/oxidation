@@ -20,6 +20,7 @@ oxidation-web = { path = "../crates/oxidation-web" }
 oxidation-init = { path = "../crates/oxidation-init" }
 oxidation-log = { path = "../crates/oxidation-log" }
 oxidation-fw = { path = "../crates/oxidation-fw" }
+oxidation-ssh = { path = "../crates/oxidation-ssh" }
 
 [[bin]]
 name = "telemetry_payload"
@@ -48,5 +49,23 @@ doc = false
 [[bin]]
 name = "fw_export"
 path = "fuzz_targets/fw_export.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ssh_privsep"
+path = "fuzz_targets/ssh_privsep.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "ssh_authfiles"
+path = "fuzz_targets/ssh_authfiles.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "web_auth"
+path = "fuzz_targets/web_auth.rs"
 test = false
 doc = false
