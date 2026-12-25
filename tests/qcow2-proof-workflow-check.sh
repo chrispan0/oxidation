@@ -29,7 +29,7 @@ if grep -Eiq 'secrets[[:space:]]*[.[]|ghcr[.]io|docker[.]io|(^|[[:space:]])(publ
 fi
 
 checkout=actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-upload=actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+upload=actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
 actions=$(sed -En 's/^[[:space:]]*(- )?uses:[[:space:]]*([^[:space:]#]+).*/\2/p' "$workflow")
 [[ "$actions" == "$checkout"$'\n'"$upload" ]] ||
   fail 'expected the existing checkout and upload-artifact pins'
