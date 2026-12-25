@@ -1630,7 +1630,10 @@ fn shell_command(line: &str) -> bool {
             let release = fs::read_to_string("/proc/sys/kernel/osrelease")
                 .map(|text| text.trim().to_owned())
                 .unwrap_or_else(|_| "?".into());
-            println!("Linux oxidation {release} x86_64 Oxidation/Pure");
+            let host = fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_else(|_| "oxidation".into());
+            println!("Linux {host} {release} x86_64 Oxidation/Pure");
         }
         "hostname" => println!(
             "{}",
