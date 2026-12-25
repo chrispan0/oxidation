@@ -50,45 +50,69 @@ images).
 
 It writes the GPT and ESP in pure Rust, formats ext4 via
 `mke2fs -d` (documented C gap, see docs/pure-boot-update.md),
-installs slot A kernel/initramfs/rootfs, and injects **only** the
-admin public key and hostname into var. There is no SSH host key
-on the installed disk.
+installs slot A kernel/initramfs/rootfs, and injects the admin
+public key, hostname, and (with `--console-password-file`) the
+Argon2id hash of the console password into var — plaintext never
+touches the disk image. There is no SSH host key on the
+installed disk.
 
 ```sh
 oxidation-pure-install --out disk.img --bootloader BOOTX64.EFI \
   --kernel vmlinuz --initrd-a initrd.img --rootfs-a rootfs/ \
   --hostname pure-01 --admin-user oxidation \
+  --console-password-file ./console-password \
   --ssh-key-file ~/.ssh/id_ed25519.pub
-# OXIDATION_PURE_INSTALL_OK ... admin_keys=1 host_key=firstboot var=ext4
+# OXIDATION_PURE_INSTALL_OK ... admin_keys=1 host_key=firstboot console=password var=ext4
 ```
 
 ## Boot order (PID 1, `oxidation-init --pure`)
 
 1. Mount pseudo-filesystems, load the module list from
    `/etc/oxidation/pure.conf` (storage, ext4, nftables, net).
-2. If the bootloader passed `oxidation.slot=<a|b>` this is an
+2. Device manager coldplug runs after the static module list:
+   sysfs modaliases resolve through `modules.alias`/`modules.dep`
+   (built-ins skipped via `modules.builtin`), `/dev/disk/by-label`
+   links are created, the optional firmware bundle path is set,
+   and the kobject uevent socket opens for hotplug. Unshipped
+   drivers are logged, never fatal (`ox.devmgr=off` rescue).
+3. If the bootloader passed `oxidation.slot=<a|b>` this is an
    installed disk: label-check and mount p4 (`oxidation-var`) on
    `/var` (`nosuid,nodev`), mount the slot root read-only on
    `/sysroot` and verify its label matches the chosen slot.
    Direct-kernel boots with no disk run on ephemeral var and log
    `OXIDATION_PURE_VAR_EPHEMERAL` — identity does not persist.
-3. First boot (`oxidation-pure-firstboot`, on by default):
+4. **switch_root** (installed disks): verify the slot root has a
+   runnable PID 1, parseable config and slot-release, move
+   var/dev/proc/sys/run/tmp into it, delete the initramfs
+   contents, chroot, and exec stage 2 PID 1 from the persistent
+   read-only root (`OX_PURE_STAGE=2`, `OXIDATION_PURE_SWITCH_ROOT_OK`,
+   ready `root=persistent`). Failure before the chroot rolls the
+   mounts back, withholds network services, and leaves the
+   console as rescue; `ox.switch_root=off` is the explicit
+   rescue escape. SELinux is pinned permissive-alpha
+   (`OXIDATION_PURE_SELINUX=permissive-alpha`; enforcing is beta,
+   no policy loaded yet).
+5. First boot (`oxidation-pure-firstboot`, on by default):
    generate the Ed25519 host key from `/dev/urandom` if absent,
    keep it if present, refuse to silently rotate a corrupt one;
    seed admin `authorized_keys` from
    `/etc/oxidation/admin-authorized-keys` only if var has none
-   (var keys always win over the image seed); write the
+   (var keys always win over the image seed); seed the console
+   shadow from `/etc/oxidation/console-shadow.seed` only if var
+   has none (the installer strips both seeds from installed
+   roots, so proof credentials never become installed ones);
+   write the
    system-managed daemon config (Pure profile, port 22, key paths
    and audit log on var); enforce ownership/modes; refuse
    symlinked key paths. Hostname identity comes from var unless
    the kernel command line overrides it.
-4. Guard (`oxidation-guard apply`, on by default): default-deny
+6. Guard (`oxidation-guard apply`, on by default): default-deny
    nftables input/forward, loopback + established + essential
    ICMP allowed, DHCP replies (`udp 67->68`) and SSH (`tcp 22`,
    source rate-limited) allowed. Applied **before** networking so
    the DHCP exchange itself is filtered. `ox.guard=off` is the
    rescue escape.
-5. Networking (DHCP with documented static fallback), then
+7. Networking (DHCP with documented static fallback), then
    services: agent, web (loopback only), SSH (russh, admin uid,
    port 22).
 
@@ -131,19 +155,27 @@ external web blocked.
 
 ## Honest gaps
 
-- Running root is still the initramfs userspace; the slot root
-  partition is mounted read-only and verified, but `switch_root`
-  into it is the next alpha step. A/B update therefore swaps
-  kernel+initramfs on the ESP plus the root partition payload.
+- A/B update swaps kernel+initramfs on the ESP plus the root
+  partition payload; the running root is the slot partition
+  after switch_root. The slot root is mounted `ro,nosuid,nodev`,
+  so setuid helpers (sudo-rs) cannot work from it yet — sudo
+  auth is a named gap, not a silent break.
 - ext4 formatting/population is `mke2fs -d` (C, e2fsprogs) in the
   installer; the guard's kernel handoff is the `nft` binary (C)
   until the nfnetlink backend lands. Both are named gaps with
   Rust replacements tracked in docs/pure-boot-update.md and
   docs/pure-guard.md.
 - Rootfs binaries are dynamically linked glibc with copied libs
-  (static musl rootfs is the base track); module list is static,
-  no device manager/coldplug beyond devtmpfs.
-- Console login is passwordless root (local console only); SSH is
-  key-only admin. Console password, SELinux policy load, and
-  Secure Boot signed artifacts remain alpha gates.
+  (static musl rootfs is the base track). Coldplug only loads
+  shipped modules; there is no udev rules engine and no firmware
+  user-helper (kernel direct load from the optional bundle only).
+- Console login is the admin password (Argon2id shadow on var,
+  root locked by default, lockout + audit log); SSH is key-only
+  admin. Without `--console-password-file` at install the
+  console is locked and SSH is the only login. SELinux policy
+  load/enforcing (beta) and Secure Boot signed artifacts remain
+  gates. Brush is the decided `/bin/sh` (oxsh interim), Rust WPA2
+  supplicant is the decided WiFi path (no iwd), Intel firmware
+  is an optional bundle, and youki containers are proof-only —
+  none of those four are in this alpha.
 - Block-device install, aarch64, and WiFi are not done.

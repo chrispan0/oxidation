@@ -38,12 +38,12 @@ announcement and no published Pure release artifact yet.
   a named gap, not a default to ship), `oxidation-ssh-beta`
   (russh, 0.0.0.0:2222, key-only, runs as uid 1000 admin, refuses
   root).
-- Console: passwordless root login on the local console only in
-  this milestone, into `oxsh`, the Rust shell built into
-  oxidation-init (help, ls, cat, ps, ip, free, uptime, services,
-  get, run, reboot, poweroff). Nushell is not packaged in the
-  image yet; `oxsh` is the interim shell and the gap is tracked
-  below. SSH exec/shell lands in the same `oxsh` as the admin user.
+- Console: admin password login (Argon2id shadow on var, root
+  locked by default; passwordless root is dead), into `oxsh`
+  running as the admin uid. `oxsh` is the interim shell built
+  into oxidation-init; brush is the decided `/bin/sh` target
+  (Chris, 2026-12-24) and is not packaged yet. SSH exec/shell
+  lands in the same `oxsh` as the admin user, key-only.
 
 Measured on the development laptop under swarm load (noisy, not
 marketing numbers; scope differs from the appliance, which boots a
@@ -69,17 +69,32 @@ partition by the installer, and there is no host key in the image
 at all: first boot generates it on var (docs/pure-installer.md).
 
 Installed-disk alpha (proven by `scripts/pure-install-proof.py`):
-ESP + root-a + root-b + ext4 var, admin key injected at install,
-host key generated at first boot and kept across reboot, guard
-default-deny (DHCP + SSH) applied before networking, SSH on
-port 22, marker persistence across reboot verified.
+ESP + root-a + root-b + ext4 var, admin key and console password
+hash injected at install, host key generated at first boot and
+kept across reboot, **switch_root into the persistent slot root**
+(stage 1 initramfs moves var/dev/proc/sys/run/tmp, deletes the
+initramfs, chroots, execs stage 2 PID 1 from the read-only root;
+ready marker `root=persistent`, `/` is ext4 ro and `/var` ext4 rw
+in `/proc/mounts`), guard default-deny (DHCP + SSH) applied
+before networking, SSH on port 22, marker persistence across
+reboot verified, root and wrong-password console logins rejected,
+admin console shell at uid 1000. Device manager beyond devtmpfs
+(`crates/oxidation-init/src/devmgr.rs`): modalias coldplug via
+`modules.alias`/`modules.dep`/`modules.builtin`, kobject uevent
+hotplug (QEMU `device_add` proof), `/dev/disk/by-label` links,
+optional firmware bundle path. SELinux is pinned
+permissive-alpha (enforcing is the beta gate; no policy loaded
+yet).
 
-Honest limits: the running root is still the initramfs userspace
-(the slot root partition is mounted read-only and verified;
-switch_root is next), no SELinux policy load, no device manager
-beyond devtmpfs plus a static module list, no WiFi, no containers
-in the rootfs yet, console login is passwordless root locally,
-and block-device install is still an alpha gate. Pure is not
+Honest limits: direct-kernel boots without a slot still run
+from the initramfs (ephemeral var, loudly logged); no SELinux
+policy load (permissive-alpha only); coldplug can only load
+modules actually shipped in the rootfs (the static list remains
+the storage floor, unshipped drivers are logged not loaded); no
+WiFi (Rust WPA2 supplicant is the decided path, no iwd; not
+built yet), no containers in the rootfs (youki is proof-only, no
+alpha commitment), brush `/bin/sh` not packaged yet, and
+block-device install is still an alpha gate. Pure is not
 installable on a machine you care about yet.
 
 ## Architecture
@@ -91,7 +106,9 @@ UEFI/BIOS -> bootloader (GRUB interim; Rust/UKI decision pending)
        mounts, modules, hostname, RTNETLINK + DHCP/static, DNS file
        supervisor: agent, web, ssh (restart/backoff, cgroups,
                    notify, socket activation, orphan reaping)
-       console getty -> oxsh (nushell later)
+       console getty -> admin password auth -> oxsh as admin uid
+       devmgr: modalias coldplug + uevent hotplug + by-label
+  -> switch_root (installed disks): stage 2 PID 1 from slot root
   -> persistent var (alpha: A/B slots + ext4 var; docs/pure-installer.md)
 ```
 
@@ -121,16 +138,16 @@ unaudited everywhere.
 | PID 1 / service manager | oxidation-init `--pure` host mode + supervisor | Rust | 0 | done (milestone 1); parity gaps in docs/init-parity.md | track A |
 | libc | musl static-pie (decision: [pure-libc.md](pure-libc.md)); milestone-1 image still glibc dynamic + copied loader/libs | C | n/a | in-progress: rebuild image binaries static musl; sudo-rs/PAM dynamic gap | track C |
 | Coreutils | oxsh builtins only in image; uutils in donor | Rust | 0 | gap: package uutils into Pure rootfs | unassigned |
-| Shell | oxsh built-in; nushell target | Rust | 0 | in-progress | track A |
+| Shell | oxsh built-in interim; brush is the decided `/bin/sh` | Rust | 0 | in-progress: package brush | track A |
 | sudo / privilege escalation | none in image; sudo-rs in donor | Rust (donor) | 0 | gap: sudo-rs + policy in Pure | unassigned |
 | NTP / time sync | none in image; ntpd-rs in donor | Rust (donor) | 0 | gap | unassigned |
 | SSH | oxidation-ssh-beta (russh), key-only, non-root | Rust | 0 | done (milestone 1); PAM/audit/privsep gaps | track B |
 | Network config | RTNETLINK link/addr/route in PID 1 | Rust | 0 | done (basic); no bonding/VLAN/IPv6 SLAAC | track B |
 | DHCP client | one-shot DISCOVER/REQUEST in PID 1, static fallback | Rust | 0 | in-progress: no renewal/NAK, raw-socket client needed | track B |
 | DNS | resolv.conf written by PID 1; glibc resolver | Rust + C | 0 | gap: Rust resolver/cache decision | track B |
-| WiFi | none (NetworkManager/wpa_supplicant in donor) | C (donor) | n/a | gap: wpa control in Rust is a research item | unassigned |
+| WiFi | none in Pure | Rust (planned) | 0 | gap: Rust WPA2 supplicant decided (no iwd), not built | unassigned |
 | Firewall | oxidation-fw CLI (firewalld-shaped, donor); no rules loaded in Pure | Rust | 0 | gap: nftables netlink loader in PID 1/agent | unassigned |
-| Containers | none in Pure; podman in donor | Go (donor) | n/a | gap: Rust OCI runtime decision (youki evaluation) | unassigned |
+| Containers | none in Pure; podman in donor | Go (donor) | n/a | youki proof only, no alpha commitment | unassigned |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
 | OS update / rollback | oxidation-update policy + oxpkg staging (donor) | Rust | 0 | gap: A/B slots, signed images, health-gated rollback on Pure | unassigned |
 | Installer | oxidation-pure-install (TUI + scriptable) | Rust | 0 | done (alpha): ESP+root-a+root-b+var disk image, admin key into var, no baked host key | installer track |
@@ -142,12 +159,12 @@ unaudited everywhere.
 | Logging | PID 1 console + /var/log file; oxidation-log viewer (donor) | Rust | 0 | in-progress: structured journal, rotation, persistence | track A |
 | Timers / cron | oxidation-init timer units (parser + supervisor) | Rust | 0 | in-progress: not exercised on Pure host yet | track A |
 | User management | static /etc/passwd in image | n/a | 0 | gap: useradd/passwd, password hashing (argon2), PAM replacement | unassigned |
-| Auth / PAM | key-only SSH, passwordless console (milestone only) | Rust | 0 | gap: console password, sudo auth, lockout policy | unassigned |
+| Auth / PAM | key-only SSH; console admin Argon2id password, root locked, lockout + audit | Rust | 0 | done (alpha); sudo auth / user management still gap | track A |
 | TLS / crypto | russh/ring for SSH; web is plain HTTP in proof | Rust | 0 | gap: rustls for web/agent, CA bundle management | web track |
-| Device manager | devtmpfs + static module list in PID 1 | Rust | 0 | gap: modalias coldplug, firmware loading, hotplug events | track A |
-| SELinux | policy exists for appliance; not loaded in Pure | policy | n/a | gap: policy load in PID 1, relabel, enforcing soak | unassigned |
-| Firmware | kernel firmware blobs not in image | binary | n/a | gap: linux-firmware subset + licensing inventory | kernel track |
-| Persistent rootfs | initramfs only | n/a | 0 | gap: disk layout, fs choice (ext4/xfs/btrfs), encryption | alpha blocker |
+| Device manager | devtmpfs + static list + devmgr coldplug/hotplug/by-label | Rust | 0 | done (alpha); no udev rules, no firmware user-helper | track A |
+| SELinux | permissive-alpha pin, no policy loaded | policy | n/a | gap: policy load + relabel; enforcing is beta | unassigned |
+| Firmware | optional bundle at `/lib/firmware`, absent by default | binary | n/a | Intel bundle optional (decided); licensing inventory gap | kernel track |
+| Persistent rootfs | A/B ext4 slot root ro + ext4 var rw, switch_root stage 2 | Rust | 0 | done (alpha); encryption gap | track A |
 | Backup / restore | oxidation-backup prototype (donor) | Rust | 0 | in-progress | unassigned |
 | Crash handling | kernel panic reboot only | n/a | n/a | gap: kdump equivalent, watchdog | unassigned |
 | Entropy / RNG | kernel CRNG | C | n/a | done via kernel; seed persistence gap | track A |
@@ -198,8 +215,10 @@ unaudited everywhere.
 - **Hardware diversity:** virtio and e1000e are proven; real NICs,
   WiFi, storage controllers, and firmware blobs are not. Bare-metal
   mileage is the long pole for beta.
-- **Security posture:** passwordless console, unauthenticated web
-  console passwordless root, no SELinux policy load, guard nft backend still C.
+- **Security posture:** unauthenticated web UI (loopback only in
+  the alpha profile), no SELinux policy load (permissive-alpha),
+  guard nft backend still C. Console passwordless root is fixed:
+  admin Argon2id password, root locked by default.
   All are milestone-only and gated before alpha/beta, but a leaked
   proof image would be a bad look; proof keys are ephemeral and
   images are not published.
@@ -225,7 +244,7 @@ first, x86_64 UEFI first, no WiFi in alpha.
 | Milestone | Target | What moves it |
 | --- | --- | --- |
 | M1 VM boot proof, 2.0.0-beta tag | done 2026-12-24 | - |
-| Alpha ISO/qcow2: persistent var + installer + first-boot keys + firewall default-deny done (alpha proof); remaining console password, signed artifacts, switch_root, block-device install | 2-4 weeks: mid to late Jan 2027 | Secure Boot signing, user/auth model |
+| Alpha ISO/qcow2: persistent var + installer + first-boot keys + firewall default-deny + console password + switch_root + device manager done (alpha proof); remaining signed artifacts, block-device install | 2-4 weeks: mid to late Jan 2027 | Secure Boot signing, user/auth model |
 | Beta for ~10 diverse users: bare-metal + cloud boots, WiFi or documented wired-only, containers or documented none, SELinux enforcing, backup/restore, update + rollback proof, docs | 6-10 weeks after alpha: Mar-Apr 2027 | hardware diversity, WiFi, container runtime choice, support load from first users |
 | Pure fully replaces appliance (archive complete, README/site Pure-only, 1.1 EOL notice) | at beta, Apr 2027 | alpha evidence quality |
 | Stable 2.0 (not beta) | 4-7 months from now: Apr-Jul 2027 | beta bug rate, kernel supply chain, Chris's May/Jun 2027 capacity |
