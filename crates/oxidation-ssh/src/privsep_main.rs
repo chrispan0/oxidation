@@ -47,6 +47,20 @@
 //! code. Either layer failing refuses to serve (fail closed;
 //! needs Landlock ABI v4, Linux 6.7+).
 //!
+//! The session helper is sandboxed too, per kind: SFTP gets
+//! Landlock home-only (no execute) + the native SFTP file
+//! syscall allowlist before any SFTP byte is read; shell/exec
+//! spawns the shell first, then the helper sandboxes *itself*
+//! (Landlock deny-all + proxy allowlist, `kill` filtered to the
+//! session child pid) before its proxy threads start. The
+//! already-exec'd shell is unaffected — full admin session,
+//! `sudo` included — while the helper code parsing
+//! worker-controlled frames cannot open, exec, socket or signal
+//! anything else. Sandbox failure kills the just-spawned shell
+//! and refuses the session: fail closed, never an unsandboxed
+//! helper. The single-process (non-privsep) daemon has no
+//! helper to sandbox; that remains a beta-daemon limit.
+//!
 //! `--privsep-allow-unprivileged-monitor` is a test-only escape
 //! hatch that runs the monitor as the admin with no uid drops
 //! (worker/session share the uid). It exists so the IPC and
@@ -1437,6 +1451,19 @@ pub(crate) fn run_session_helper() -> Result<(), String> {
 
 fn run_sftp_helper(home: &Path, mut data: UnixStream) -> Result<(), String> {
     let mut server = SftpServer::new(home).map_err(|error| format!("sftp root: {error}"))?;
+    // Kernel confinement behind the server's own path checks,
+    // before any client-controlled SFTP byte is read: Landlock
+    // home-only (no execute) + SFTP file syscall allowlist.
+    // Fail closed: no sandbox, no SFTP session.
+    let sandbox = oxidation_ssh::sandbox::apply_sftp_sandbox(server.root())
+        .map_err(|error| format!("sftp sandbox: {error} (refusing to serve)"))?;
+    log(
+        "privsep_session_sandbox",
+        &format!(
+            "kind=sftp profile={} landlock={} seccomp_syscalls={}",
+            sandbox.profile, sandbox.landlock, sandbox.seccomp_syscalls
+        ),
+    );
     let mut buffer = [0u8; 8192];
     loop {
         match data.read(&mut buffer) {
@@ -1502,23 +1529,69 @@ fn run_pty_helper(
         .spawn_command(builder)
         .map_err(|error| format!("spawn shell: {error}"))?;
     drop(pair.slave);
+    // All fd plumbing before the sandbox; proxy threads after
+    // it, so they inherit both layers. The shell child is
+    // already exec'd and stays fully unconfined.
+    let child_pid = match child.process_id() {
+        Some(pid) if pid != 0 => pid,
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("session child pid unavailable (refusing to serve)".into());
+        }
+    };
     let killer = Arc::new(Mutex::new(child.clone_killer()));
     let master = Arc::new(Mutex::new(pair.master));
     let writer = framed_writer(&data)?;
+    let mut pty_reader = match master.lock() {
+        Ok(master) => match master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("pty reader: {error}"));
+            }
+        },
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("pty master lock poisoned".into());
+        }
+    };
+    let pty_writer = master
+        .lock()
+        .ok()
+        .and_then(|master| master.take_writer().ok());
+    let mut input_reader = match data.try_clone() {
+        Ok(reader) => reader,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("session socket clone: {error}"));
+        }
+    };
+    let sandbox = match oxidation_ssh::sandbox::apply_helper_proxy_sandbox(child_pid) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            // Fail closed: never proxy a session unsandboxed.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("helper sandbox: {error} (refusing to serve)"));
+        }
+    };
+    log(
+        "privsep_session_sandbox",
+        &format!(
+            "kind=pty profile={} landlock={} seccomp_syscalls={} child_pid={child_pid}",
+            sandbox.profile, sandbox.landlock, sandbox.seccomp_syscalls
+        ),
+    );
     // Output: PTY -> framed Data.
     let output_writer = Arc::clone(&writer);
-    let master_reader = Arc::clone(&master);
     let output_thread = std::thread::spawn(move || {
-        let mut reader = match master_reader.lock() {
-            Ok(master) => match master.try_clone_reader() {
-                Ok(reader) => reader,
-                Err(_) => return,
-            },
-            Err(_) => return,
-        };
         let mut buffer = [0u8; 8192];
         loop {
-            match reader.read(&mut buffer) {
+            match pty_reader.read(&mut buffer) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
                     send_frame(&output_writer, &SessionFrame::Data(buffer[..read].to_vec()));
@@ -1526,17 +1599,13 @@ fn run_pty_helper(
             }
         }
     });
-    // Input: framed Data/Resize/Signal/Eof -> PTY.
+    // Input: framed Data/Resize/Signal/Eof -> PTY. Resize is
+    // the TIOCSWINSZ ioctl the helper profile allows; Signal
+    // goes through the pid-filtered kill.
     let input_master = Arc::clone(&master);
     let input_killer = Arc::clone(&killer);
-    let mut input_reader = data
-        .try_clone()
-        .map_err(|error| format!("session socket clone: {error}"))?;
     let input_thread = std::thread::spawn(move || {
-        let mut pty_writer = input_master
-            .lock()
-            .ok()
-            .and_then(|master| master.take_writer().ok());
+        let mut pty_writer = pty_writer;
         loop {
             match read_session_frame(&mut input_reader) {
                 Ok(Some(SessionFrame::Data(bytes))) => {
@@ -1599,10 +1668,42 @@ fn run_piped_helper(
     let mut child = command
         .spawn()
         .map_err(|error| format!("spawn {}: {error}", shell.display()))?;
-    let mut child_stdin = child.stdin.take().ok_or("child stdin unavailable")?;
-    let mut child_stdout = child.stdout.take().ok_or("child stdout unavailable")?;
-    let mut child_stderr = child.stderr.take().ok_or("child stderr unavailable")?;
-    let writer = framed_writer(&data)?;
+    let child_pid = child.id();
+    // All fd plumbing before the sandbox; proxy threads after
+    // it, so they inherit both layers. The shell child is
+    // already exec'd and stays fully unconfined.
+    let (mut child_stdin, mut child_stdout, mut child_stderr, writer, mut input_reader) = match (
+        child.stdin.take(),
+        child.stdout.take(),
+        child.stderr.take(),
+        framed_writer(&data),
+        data.try_clone(),
+    ) {
+        (Some(stdin), Some(stdout), Some(stderr), Ok(writer), Ok(reader)) => {
+            (stdin, stdout, stderr, writer, reader)
+        }
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("session child pipes unavailable (refusing to serve)".into());
+        }
+    };
+    let sandbox = match oxidation_ssh::sandbox::apply_helper_proxy_sandbox(child_pid) {
+        Ok(sandbox) => sandbox,
+        Err(error) => {
+            // Fail closed: never proxy a session unsandboxed.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("helper sandbox: {error} (refusing to serve)"));
+        }
+    };
+    log(
+        "privsep_session_sandbox",
+        &format!(
+            "kind=piped profile={} landlock={} seccomp_syscalls={} child_pid={child_pid}",
+            sandbox.profile, sandbox.landlock, sandbox.seccomp_syscalls
+        ),
+    );
     let stdout_writer = Arc::clone(&writer);
     let stdout_thread = std::thread::spawn(move || {
         let mut buffer = [0u8; 8192];
@@ -1628,10 +1729,6 @@ fn run_piped_helper(
             }
         }
     });
-    let child_pid = child.id();
-    let mut input_reader = data
-        .try_clone()
-        .map_err(|error| format!("session socket clone: {error}"))?;
     let input_thread = std::thread::spawn(move || {
         loop {
             match read_session_frame(&mut input_reader) {
@@ -1642,12 +1739,17 @@ fn run_piped_helper(
                     let _ = child_stdin.flush();
                 }
                 Ok(Some(SessionFrame::Signal(_))) => {
-                    // No safe per-signal delivery without libc in
-                    // our code; INT/TERM/HUP terminate the child
-                    // (same policy as the single-process daemon).
-                    let _ = Command::new("/bin/kill")
-                        .args(["-TERM", &child_pid.to_string()])
-                        .status();
+                    // INT/TERM/HUP terminate the child (same
+                    // policy as the single-process daemon), via
+                    // the pid-filtered kill the sandbox allows —
+                    // no /bin/kill exec, which the sandbox
+                    // rightly denies.
+                    if let Some(pid) = i32::try_from(child_pid)
+                        .ok()
+                        .and_then(rustix::process::Pid::from_raw)
+                    {
+                        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+                    }
                 }
                 Ok(Some(SessionFrame::Eof)) => {
                     // Child stdin EOF; control frames after this

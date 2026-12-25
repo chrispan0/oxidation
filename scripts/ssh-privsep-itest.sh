@@ -155,8 +155,24 @@ grep -q 'input_flood' "$D/log" && fail "slow-consumer exec tripped input_flood"
 grep -q 'worker_uid=65534' "$D/log" || fail "worker did not run as nobody"
 grep -q 'privsep_session .*uid=1000' "$D/log" || fail "session helper did not run as admin"
 grep -q 'auth_accept .*via=privsep-monitor' "$D/log" || fail "monitor auth audit missing"
+# The shell session itself stays unconfined (the helper
+# sandboxes only itself, after spawning the shell): reading a
+# system file and exec'ing outside the home still work.
+out=$("${SSH[@]}" -i "$D/user_key" "$ADMIN@127.0.0.1" \
+    'cat /etc/hostname >/dev/null && echo shell-unconfined' 2>/dev/null) \
+    || fail "shell-unconfined exec"
+[ "$out" = "shell-unconfined" ] || fail "shell appears confined: $out"
+
 # Worker sandbox enforced before serving (Landlock + seccomp).
 grep -q 'privsep_worker_sandbox .*landlock=fully_enforced seccomp_syscalls=' "$D/log" \
     || fail "worker sandbox not enforced"
+# Session helper sandboxes enforced per kind: SFTP home-only,
+# PTY and piped helper-proxy (shell unconfined, helper confined).
+grep -q 'privsep_session_sandbox kind=sftp profile=sftp landlock=fully_enforced seccomp_syscalls=' "$D/log" \
+    || fail "sftp helper sandbox not enforced"
+grep -q 'privsep_session_sandbox kind=pty profile=helper-proxy landlock=fully_enforced seccomp_syscalls=' "$D/log" \
+    || fail "pty helper sandbox not enforced"
+grep -q 'privsep_session_sandbox kind=piped profile=helper-proxy landlock=fully_enforced seccomp_syscalls=' "$D/log" \
+    || fail "piped helper sandbox not enforced"
 
-echo "privsep itest OK: monitor uid 0, worker uid 65534 (landlock+seccomp), session uid 1000"
+echo "privsep itest OK: monitor uid 0, worker uid 65534 (landlock+seccomp), session uid 1000 (helper sandboxed, shell unconfined)"

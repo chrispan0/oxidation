@@ -290,6 +290,13 @@ impl SftpServer {
         })
     }
 
+    /// The canonical confinement root, for the session helper's
+    /// Landlock rule (same path the server confines to, never a
+    /// symlink spelling of it).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Resolve a client path inside the root (chroot semantics).
     /// Returns the filesystem path to operate on. For paths that do
     /// not exist yet, the parent must canonicalize inside the root.
