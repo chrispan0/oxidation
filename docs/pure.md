@@ -138,7 +138,7 @@ unaudited everywhere.
 | PID 1 / service manager | oxidation-init `--pure` host mode + supervisor | Rust | 0 | done (milestone 1); parity gaps in docs/init-parity.md | track A |
 | libc | musl static-pie everywhere in the Pure rootfs (decision: [pure-libc.md](pure-libc.md)); build fails on any dynamic binary, no glibc fallback | C | n/a | done (alpha) for shipped binaries; sudo-rs/PAM dynamic gap remains | track B/C |
 | Coreutils | oxsh builtins only in image; uutils in donor | Rust | 0 | gap: package uutils into Pure rootfs | unassigned |
-| Shell | oxsh built-in interim; brush is the decided `/bin/sh` | Rust | 0 | in-progress: package brush | track A |
+| Shell | brush is /bin/sh (decided 2026-12-24); oxsh interim console, nushell optional | Rust | 0 | in-progress: package static-musl brush in rootfs builders | track A/B |
 | sudo / privilege escalation | none in image; sudo-rs in donor | Rust (donor) | 0 | gap: sudo-rs + policy in Pure | unassigned |
 | NTP / time sync | none in image; ntpd-rs in donor | Rust (donor) | 0 | gap | unassigned |
 | SSH | oxidation-ssh-beta (russh), key-only, non-root | Rust | 0 | done (milestone 1); PAM/audit/privsep gaps | track B |
@@ -206,6 +206,36 @@ unaudited everywhere.
    the transition. Tracks stage in short-lived worktrees, land
    small signed commits on `main` in the same pass, delete staging
    branches after merge, and keep CI fast and green before push.
+
+## Decisions (Chris, 2026-12-24)
+
+- **shim is an approved C exception** for the Secure Boot chain
+  (MOK enrollment path), alongside mke2fs (installer/build-host
+  only). Pure is a fully Rust userspace *with named exceptions*;
+  the exceptions are listed wherever the claim is made, never
+  hidden. The bootloader and kernel signing story is in
+  [pure-boot-update.md](pure-boot-update.md).
+- **Wi-Fi: Rust WPA2 supplicant.** No iwd/wpa_supplicant C
+  exception. WPA2-PSK first (nl80211 + EAPOL 4-way handshake in
+  oxidation-net), WPA3-SAE later. Alpha is wired-only until the
+  supplicant is implemented and proven; see
+  [pure-network-ssh.md](pure-network-ssh.md).
+- **brush is `/bin/sh`.** Rootfs builders accept a static-musl
+  brush binary and install it as `/bin/sh`; oxsh stays the interim
+  console shell and is never presented as POSIX sh. Packaging a
+  pinned brush build in CI is the remaining work.
+- **SELinux permissive in alpha.** No policy load and no enforcing
+  claim; `selinux=enforcing` in pure.conf is rejected by PID 1 so
+  config cannot claim enforcement that does not exist. Enforcing
+  soak is a beta gate.
+- **Intel firmware is an optional bundle**, not in the base image
+  by default. The VM builder copies an explicitly provided bundle
+  with a manifest; licensing inventory is still required before
+  any bundle ships.
+- **youki is proof-only.** The rootless OCI proof stands, but youki
+  is not shipped in the alpha rootfs and Pure makes no container
+  runtime claim. Shipping it needs seccomp support and a fresh
+  decision.
 
 ## Risks
 

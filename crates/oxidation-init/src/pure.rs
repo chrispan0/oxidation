@@ -294,6 +294,18 @@ impl PureConfig {
                         .filter(|gid| *gid >= 1000)
                         .ok_or("pure.conf: admin_gid must be >= 1000")?
                 }
+                "selinux" => match value {
+                    "permissive" => config.selinux_permissive = true,
+                    "enforcing" => {
+                        return Err(
+                            "pure.conf: selinux=enforcing is not available in alpha                              (permissive by decision; policy load is a beta gate)"
+                                .into(),
+                        )
+                    }
+                    other => {
+                        return Err(format!("pure.conf: unknown selinux mode {other:?}"))
+                    }
+                },
                 other => return Err(format!("pure.conf: unknown key {other:?}")),
             }
         }

@@ -171,82 +171,34 @@ final-product acceptance.
   portable-pty internals. Oxidation code itself is zero-`unsafe`
   (workspace lint denies it).
 
-### Wi-Fi gap (honest)
+### Wi-Fi: Rust WPA2 supplicant (decided)
 
-There is no production Rust WPA supplicant. wpa_supplicant and
-iwd are C; the kernel's nl80211 interface is usable from Rust,
-but WPA2/WPA3 supplicant logic (4-way handshake, SAE for WPA3,
-EAP methods, roaming, PMK caching) is a large, security-critical
-protocol implementation that does not exist in the Rust ecosystem
-in maintained form. Options, in order of honesty:
+Decision (Chris, 2026-12-24): Pure Wi-Fi is a **Rust WPA2
+supplicant**, implemented in oxidation-net. No iwd or
+wpa_supplicant C exception. Status: **decided, not implemented** —
+alpha is wired-only and nothing in this section is a working
+feature yet.
 
-1. **Wired-first Pure** (current): server-enterprise installs are
-   overwhelmingly wired; `oxidation-netd` detects wireless
-   interfaces and says so instead of failing obscurely.
-2. Ship iwd as a contained C exception for Wi-Fi installs —
-   breaks "fully Rust userspace" and must be labelled as such.
-3. Write a Rust supplicant: WPA2-PSK first (EAPOL + 4-way
-   handshake is tractable), WPA3-SAE later (dragonfly is the hard
-   part). Multi-month, needs interop testing against real APs.
+Planned shape, WPA2-PSK first:
 
-Recommendation: (1) for alpha/beta, decide (2) vs (3) before
-final based on whether Pure targets any Wi-Fi-first hardware.
-Do not claim Wi-Fi support until one of these is real.
+- nl80211 over generic netlink (same safe-netlink discipline as
+  the guard's nfnetlink backend): scan, authenticate, associate.
+- EAPOL 4-way handshake in Rust: PMK from PBKDF2(passphrase, SSID),
+  PTK derivation, MIC verification, GTK install via
+  NL80211_CMD_NEW_KEY. Crypto from the same pinned RustCrypto/ring
+  family already in the tree; zero unsafe in Oxidation code.
+- After association, the existing DHCP supervisor takes over
+  unchanged; the guard's DHCP-reply accept already covers it.
+- Config: SSID + passphrase in a root-only file on var, never in
+  the image; `oxidation-netd wifi` CLI mirrors the dhcp verbs.
+- WPA3-SAE, enterprise EAP, and roaming are later, harder, and
+  explicitly not alpha. Intel firmware for iwlwifi comes from the
+  optional firmware bundle (not in the base image), with licensing
+  inventory before anything ships.
+- Proof bar before any Wi-Fi claim: mac80211_hwsim or real-hardware
+  association + DHCP lease + guard posture, in a netns/VM proof
+  script like the DHCP renewal proof.
 
-## Firewall (`oxidation-guard`)
+Until then `oxidation-netd` reports wireless interfaces as
+unsupported with this decision named, instead of failing obscurely.
 
-One guard design, reconciled from PR #27 (`oxidation-fw nft-*`)
-and PR #28 (`oxidation-guard`); decision record in
-docs/pure-guard.md. Default-deny `inet oxidation_guard` table
-rendered in Rust, applied over direct nfnetlink as one atomic
-batch (no `nft` binary; docs/pure-guard.md): input drop (loopback,
-established/related, DHCP replies for `oxidation-net`, essential
-ICMP/ICMPv6 incl. NDP with rate-limited echo, SSH with optional
-`ssh_sources` CIDR restriction and a per-source new-connection
-meter, rate-limited drop logging), forward drop, output accept.
-SSH-only by default; web ports open only when the operator adds
-them to `allow_tcp`. `render`/`check` change nothing; `apply` is
-the explicit commit. The hand-rolled NFNL writer landed in track B
-(the `nftables` crate was rejected: it still shells out to `nft`);
-netns proof diffs kernel state against the rendered ruleset.
-
-## Timeline (this track)
-
-Estimates are engineering time on this track only, assuming the
-init track delivers uid transitions + socket handoff; they are
-not calendar promises.
-
-- **Alpha (now, this landing):** russh default SSH on 22 in
-  profile=pure with penalties + audit + native SFTP; DHCP/DNS/link
-  as above with renewal-supervisor proof; nfnetlink default-deny
-  with netns proof.
-  Wired only. Single admin user. No privsep split yet.
-- **Beta gates (~4–8 weeks of track work):** monitor/worker
-  privsep (host key in worker until russh signer hook lands),
-  DHCP broadcast socket path, init session contract
-  (PAM-equivalent), openat2 SFTP confinement, QEMU end-to-end boot
-  proof (DHCP lease → SSH login → SFTP → firewall dump in one VM),
-  soak + fuzzing of DHCP/DNS/SFTP parsers, cargo-audit cadence for
-  russh/nix pins.
-- **Final gates (~3–6 months, Wi-Fi decision dependent):** russh
-  signer-hook privsep (host key never in worker), DoT, multi-user
-  support decision, Rust WPA2 supplicant (decided, see Wi-Fi gap),
-  external security review of the SSH path.
-
-Blockers that can move these numbers: russh upstream signer hook,
-init track session/uid contract, Wi-Fi scope decision, TLS stack
-choice (DoT).
-
-## Dependency / unsafe ledger
-
-- `russh =0.67.1` exact pin (ring backend; ML-KEM hybrid, AES-GCM;
-  no RSA/ECDSA/DH/CBC code compiled in). Contains unsafe internally.
-- `portable-pty =0.9.0` exact pin (PTY allocation). Unsafe inside.
-- `nix =0.31.4` exact pin, `net`+`socket` features only, for the
-  AF_NETLINK socket. Unsafe inside. Already in the tree via
-  portable-pty before this track.
-- `oxidation-net`, `oxidation-ssh`, `oxidation-guard` themselves:
-  zero `unsafe` (workspace `unsafe_code = "deny"`), zero new
-  transitive dependencies beyond the nix pin above.
-- Runtime C binaries still invoked: `nft` (apply time only, gate
-  above). No OpenSSH, no dhclient, no firewalld in Pure.

@@ -47,6 +47,17 @@
 #                         blobs) copied to /lib/firmware. Never set
 #                         by default: firmware is an optional bundle,
 #                         not part of the base image.
+#   OX_PURE_BRUSH_BIN     prebuilt static-musl brush binary; installed
+#                         as /bin/brush and /bin/sh (Chris decision
+#                         2026-12-24: brush is /bin/sh). Without it,
+#                         /bin/sh -> oxsh is an interim alpha state,
+#                         labelled in the build output, not POSIX sh.
+#   OX_PURE_INTEL_FIRMWARE_DIR
+#                         optional Intel firmware bundle directory
+#                         (iwlwifi-*.ucode, intel/*). NOT in the base
+#                         image by default (Chris decision
+#                         2026-12-24); copied to lib/firmware with a
+#                         manifest when explicitly provided.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -178,7 +189,30 @@ install -m 0755 $BIN/oxidation-pure-firstboot "$ROOTFS/bin/oxidation-pure-firstb
 install -m 0755 $BIN/oxidation-guard "$ROOTFS/bin/oxidation-guard"
 install -m 0755 $BIN/oxidation-netd "$ROOTFS/bin/oxidation-netd"
 install -m 0755 $BIN/oxctl "$ROOTFS/bin/oxctl"
-ln -sf oxsh "$ROOTFS/bin/sh"
+if [ -n "${OX_PURE_BRUSH_BIN:-}" ]; then
+  desc=$(file -b "$OX_PURE_BRUSH_BIN")
+  case "$desc" in
+    *"static-pie linked"*|*"statically linked"*) : ;;
+    *) echo "FAIL: brush binary is not static musl: $desc" >&2; exit 1 ;;
+  esac
+  install -m 0755 "$OX_PURE_BRUSH_BIN" "$ROOTFS/bin/brush"
+  ln -sf brush "$ROOTFS/bin/sh"
+  echo "shell: /bin/sh -> brush (static musl)"
+else
+  ln -sf oxsh "$ROOTFS/bin/sh"
+  echo "shell: /bin/sh -> oxsh (INTERIM alpha; brush is the decided /bin/sh, set OX_PURE_BRUSH_BIN)"
+fi
+if [ -n "${OX_PURE_INTEL_FIRMWARE_DIR:-}" ]; then
+  [ -d "$OX_PURE_INTEL_FIRMWARE_DIR" ] || {
+    echo "FAIL: OX_PURE_INTEL_FIRMWARE_DIR is not a directory" >&2; exit 1; }
+  mkdir -p "$ROOTFS/lib/firmware"
+  cp -r "$OX_PURE_INTEL_FIRMWARE_DIR"/. "$ROOTFS/lib/firmware/"
+  (cd "$ROOTFS/lib/firmware" && find . -type f | sort) \
+    > "$OUT/intel-firmware-manifest.txt"
+  echo "intel firmware: optional bundle installed ($(wc -l < "$OUT/intel-firmware-manifest.txt") files, manifest in $OUT)"
+else
+  echo "intel firmware: not included (optional bundle, off by default)"
+fi
 
 # Static musl only: no loader/lib copying. The check above already
 # failed the build on any dynamically linked binary.
@@ -217,6 +251,7 @@ console=/dev/console
 getty=true
 var_device=auto
 guard=on
+selinux=permissive
 firstboot=on
 admin_user=oxidation
 admin_uid=1000

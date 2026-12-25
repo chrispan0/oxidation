@@ -14,7 +14,7 @@
 #   scripts/pure-build-rootfs.sh \
 #     --oxidation-bin DIR   # dir with oxidation-* / oxctl / oxpkg binaries
 #     --coreutils BIN       # uutils multicall binary
-#     [--nu BIN]            # nushell binary (login shell)
+#     [--nu BIN] [--brush BIN]            # nushell binary (login shell)
 #     [--sudo-bin DIR]      # dir with sudo-rs sudo/su/visudo binaries
 #     [--ntpd BIN]          # ntpd-rs binary
 #     --out DIR             # rootfs directory to create (must not exist)
@@ -39,7 +39,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ -z "$oxidation_bin" ] || [ -z "$coreutils" ] || [ -z "$out" ]; then
-  echo "usage: $0 --oxidation-bin DIR --coreutils BIN --out DIR [--nu BIN] [--sudo-bin DIR] [--ntpd BIN] [--tarball FILE]" >&2
+  echo "usage: $0 --oxidation-bin DIR --coreutils BIN --out DIR [--nu BIN] [--brush BIN] [--sudo-bin DIR] [--ntpd BIN] [--tarball FILE]" >&2
   exit 2
 fi
 [ ! -e "$out" ] || { echo "refusing to overwrite existing $out" >&2; exit 2; }
@@ -128,9 +128,9 @@ fi
 # Minimal account databases. Passwords are locked ("!") in the proof
 # rootfs: firstboot/user management sets real credentials (the Rust
 # passwd/shadow tooling gap is tracked in docs/pure-libc.md). nushell is
-# the login shell; there is deliberately no /bin/sh yet (POSIX sh is
-# an open gap, brush is the candidate), so scripts with #!/bin/sh
-# will not run in this rootfs and that failure is meant to be loud.
+# the login shell; /bin/sh is brush when --brush is provided
+# (decided 2026-12-24), otherwise absent and #!/bin/sh scripts fail
+# loudly rather than running under a non-POSIX shell.
 cat > "$out/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/usr/bin/nu
 nobody:x:65534:65534:nobody:/nonexistent:/usr/bin/nu
@@ -148,7 +148,7 @@ nobody:!:20000:0:99999:7:::
 ntpd:!:20000:0:99999:7:::
 EOF
 chmod 0640 "$out/etc/shadow"
-printf '/usr/bin/nu\n' > "$out/etc/shells"
+printf '/usr/bin/nu\n/bin/sh\n/usr/bin/brush\n' > "$out/etc/shells"
 printf 'oxidation-pure\n' > "$out/etc/hostname"
 cat > "$out/etc/os-release" <<'EOF'
 NAME="Oxidation Pure"

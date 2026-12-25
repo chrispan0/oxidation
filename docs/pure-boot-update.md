@@ -193,7 +193,13 @@ VM during first boot, OCI-shaped metadata applied on host. Live OCI
 fetch is unproven until a Pure qcow2 boots on Oracle (the 1.1 Oracle
 instance is still sudo-bricked; fresh import needed).
 
-## Containers: youki
+## Containers: youki (proof only)
+
+Decision (Chris, 2026-12-24): youki is **proof-only**. It is not
+shipped in the alpha rootfs and Pure makes no container-runtime
+claim. The proof below stands as evidence for a future decision;
+shipping youki needs seccomp profile support and a fresh decision
+from Chris.
 
 youki 0.9.0 (Rust OCI runtime) runs a Pure-like rootfs rootlessly:
 static musl Rust payload as PID 1 in pid/network/mount/uts/ipc/user
@@ -202,14 +208,14 @@ namespaces, read-only root, no capabilities, `noNewPrivileges`
 
 - Host proof build used `--no-default-features --features v2,systemd`
   because the Fedora proof host uses systemd cgroups. Pure has no
-  systemd: the shipped build is cgroupfs (`v2` only). Do not ship the
-  systemd feature in Pure.
+  systemd: any future shipped build is cgroupfs (`v2` only). Do not
+  ship the systemd feature in Pure.
 - Seccomp feature was off in the proof build (no libseccomp headers
-  on the proof host). Shipping youki without seccomp profile support
-  is not acceptable for beta; the Pure rootfs build must provide
-  libseccomp (or the pure-Rust seccomp backend work) and enable it.
-- youki is an external pinned dependency, vendored/pinned like the
-  kernel, with its own update cadence in the release process.
+  on the proof host). That is one reason youki stays proof-only:
+  shipping without seccomp profile support is not acceptable.
+- If a future decision ships youki, it is an external pinned
+  dependency, vendored/pinned like the kernel, with its own update
+  cadence in the release process.
 
 ## Secure Boot and artifact signing
 
@@ -220,7 +226,9 @@ Two separate signing purposes, two separate keys, same custody rules
    certificate already exists (`brand/secure-boot/oxidation-sb.crt`,
    private key offline, nothing signed yet). Pure signs
    `BOOTX64.EFI` and the kernel with it; enrollment via MOK (shim
-   first) or firmware `db` for controlled fleets, per
+   first — **shim is an approved C exception**, Chris 2026-12-24,
+   named wherever Pure's Rust claim is made) or firmware `db` for
+   controlled fleets, per
    `docs/secure-boot.md`. Signing happens in the offline ceremony,
    never in CI with a plaintext key. Proven so far: unsigned
    bootloader is rejected under Secure Boot OVMF (no boot marker).
@@ -317,7 +325,7 @@ proofs are done, integration is the long pole.
 
 | Milestone | Target | Contents | Blockers |
 | --- | --- | --- | --- |
-| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk behind flag; signed-manifest or UKI initrd integrity; installer writes real block devices in VM; youki with seccomp in rootfs | Pure rootfs/init tracks; initrd integrity decision; libseccomp in rootfs build; Chris's class schedule from Jan 11 |
+| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk behind flag; signed-manifest or UKI initrd integrity; installer writes real block devices in VM; youki stays proof-only (not in rootfs) | Pure rootfs/init tracks; initrd integrity decision; Chris's class schedule from Jan 11 |
 | **Beta (2.0 Bronze)** | Mar 2027 | Secure Boot signed images (ceremony with Chris), Pure ISO + qcow2 published, 1.1 migration guide + export/import tooling, OCI live boot test, bare-metal/Ventoy tests, ext4-gap decision implemented or formally accepted | Signing ceremony scheduling; Oracle instance for live metadata test; physical hardware mileage; migration tooling |
 | **Final 2.0** | May 2027 | Beta soak with real A/B update cycles, rollback drills, docs/support window for 1.1, reproducible release pipeline | Beta feedback volume; graduation/May schedule; no new blockers may be introduced after beta |
 
