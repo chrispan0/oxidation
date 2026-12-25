@@ -130,7 +130,9 @@ Two layers, both recorded, neither overstated:
   differential case; scripts must key on exit codes, not message
   text — true with GNU too, stated here because it will bite
   someone diffing output.
-- **Upstream unsafe ledger still owed** for this set, same as
-  brush/coreutils. Oxidation code stays zero-unsafe regardless;
-  dependency unsafe (oniguruma/zstd C first) is unaudited and is a
-  beta gate, not an alpha claim.
+- **Upstream unsafe is inventoried, not audited.**
+  [pure-unsafe-ledger.md](pure-unsafe-ledger.md) records own/tree
+  unsafe counts and C lines per pin for this set (oniguruma and
+  zstd sized). Oxidation code stays zero-unsafe regardless; a
+  line-by-line review of the exposed dependency unsafe is a beta
+  gate, not an alpha claim.

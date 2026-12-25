@@ -59,9 +59,10 @@ component:
    at integration time, not copied from memory.)
 2. **Static musl, stripped**, size recorded in the manifest;
    size regression is a review item, shell is on every image.
-3. **Unsafe ledger.** Brush and its dependency tree get the
-   same unsafe inventory as other components before beta;
-   Oxidation code stays zero-unsafe regardless.
+3. **Unsafe ledger.** Done 2026-12-25: brush own 14 unsafe
+   blocks (all brush-core), tree inventoried in
+   [pure-unsafe-ledger.md](pure-unsafe-ledger.md); Oxidation code
+   stays zero-unsafe regardless.
 4. **POSIX mode behaviour is a test, not an assumption.**
    Whether brush enters POSIX mode from `argv[0]=sh`, a
    `--posix` flag, or `POSIXLY_CORRECT` must be verified for

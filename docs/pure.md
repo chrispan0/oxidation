@@ -266,7 +266,8 @@ Status: **done** = working in the milestone-1 image or donor-proven
 and carried over; **in-progress** = code exists, not yet Pure-host
 proven; **gap** = missing or interim non-Rust. Unsafe counts are
 Oxidation-code counts (all zero by lint); dependency unsafe is
-unaudited everywhere.
+inventoried per pin in [pure-unsafe-ledger.md](pure-unsafe-ledger.md)
+(2026-12-25), not yet line-by-line audited.
 
 | Component | Pure implementation | Language | Unsafe (ours) | Status | Owner |
 | --- | --- | --- | --- | --- | --- |
@@ -275,7 +276,7 @@ unaudited everywhere.
 | libc | musl static-pie everywhere in the Pure rootfs (decision: [pure-libc.md](pure-libc.md)); build fails on any dynamic binary, no glibc fallback | C | n/a | done (alpha) for shipped binaries; sudo-rs/PAM dynamic gap remains | track B/C |
 | Coreutils | uutils coreutils 0.13.0 static-musl multicall in image, full feat_os_unix_musl applet set symlinked per applet | Rust | 0 | done (alpha): cp/mv/rm/df included, caveats in pure-libc.md | track A/B |
 | Tools (find/grep/sed/awk/tar) | uutils findutils 0.11.0 (find/xargs), uutils grep 0.2.0, uutils sed 0.3.0, hakuxyz awk 0.1.2, uutils tar git `c7d45d2`; static-musl, shipped by default in both builders + CI, 13,980,680 B total stripped against a 16,000,000 B budget | Rust + oniguruma/zstd C exceptions (named) | 0 | done (alpha): conformance gate in CI/chroot/in-VM, GNU differential 51/55 identical; tar subset (no `-C`/`-J`), sed `\U` broken, no egrep/fgrep/locate — gaps in [pure-tools.md](pure-tools.md) | tools track |
-| Shell | brush 0.5.0 pinned (`c10a4238`) as `/bin/sh` and login shell by default in both builders; oxsh authenticator + explicit fallback, nushell optional | Rust | 0 | done (alpha): conformance PASS build host + in-VM, boot proof asserts brush login; upstream brush unsafe ledger still owed | track A/B |
+| Shell | brush 0.5.0 pinned (`c10a4238`) as `/bin/sh` and login shell by default in both builders; oxsh authenticator + explicit fallback, nushell optional | Rust | 0 | done (alpha): conformance PASS build host + in-VM, boot proof asserts brush login; upstream unsafe in pure-unsafe-ledger.md | track A/B |
 | sudo / privilege escalation | none in image; sudo-rs in donor | Rust (donor) | 0 | gap: sudo-rs + policy in Pure | unassigned |
 | NTP / time sync | none in image; ntpd-rs in donor | Rust (donor) | 0 | gap | unassigned |
 | SSH | oxidation-ssh-beta (russh), key-only, non-root; monitor/worker/session privsep split is the Pure init line | Rust | 0 | done (alpha); host key passed to worker in memory (no russh remote-signer), PAM-equivalent gap; SFTP large-put and shell/exec stdin slow-consumer truncation fixed 2026-12-24 (8/64 MiB puts and 8 MiB slow-consumer exec byte-identical) | track B/C |
@@ -427,7 +428,8 @@ unaudited everywhere.
   required before beta, with module signing and Secure Boot.
 - **Dependency unsafe and advisories:** russh had a heavy advisory
   cadence in 2026; pins are exact and bumps are deliberate.
-  Dependency unsafe is unaudited.
+  Dependency unsafe is inventoried in pure-unsafe-ledger.md;
+  the line-by-line review of exposed unsafe is a beta gate.
 - **Capacity:** one maintainer, graduation May 2027, NYC move June
   2027. Dates below assume swarm-assisted parallel tracks and slip
   if Chris's time does.
