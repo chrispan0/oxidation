@@ -748,7 +748,7 @@ else
   exit 1
 fi
 
-printf 'oxidation-pure 2.2.0-alpha\n' > "$ROOTFS/etc/oxidation/slot-release"
+printf 'oxidation-pure 2.3.0-alpha\n' > "$ROOTFS/etc/oxidation/slot-release"
 cat > "$ROOTFS/etc/os-release" <<'EOF'
 NAME="Oxidation Pure"
 ID=oxidation-pure

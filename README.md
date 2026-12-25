@@ -17,7 +17,7 @@ The kernel is upstream Linux and is not rewritten; no such claim
 is made. Building a kernel is out of scope. No RHEL compatibility
 is claimed for Pure, and Pure is not a desktop distribution.
 
-**Status: 2.2.0-alpha Bronze. Alpha, not for production, and
+**Status: 2.3.0-alpha Bronze. Alpha, not for production, and
 no public Pure release yet.** Signed, keyless alpha artifacts
 (ISO, qcow2, rootfs tarball, cosign signatures, SBOM, provenance)
 build in CI behind a maintainer approval gate; they are not
