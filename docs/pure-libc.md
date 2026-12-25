@@ -42,7 +42,8 @@ smoke-tested standalone in a chroot by `scripts/pure-test-rootfs.sh`
 | oxidation-log | workspace | 607,000 B | static-pie musl |
 | oxctl / oxpkg | workspace | 832,256 / 787,168 B | static-pie musl |
 | all 13 Oxidation binaries | workspace | about 11.2 MB total | static-pie musl |
-| coreutils (uutils multicall, 106 applets) | 0.13.0, `feat_os_unix_musl` | 13,212,728 B | static-pie musl |
+| coreutils (uutils multicall, 105 applets + `[` alias) | 0.13.0, `feat_os_unix_musl` | 13,208,632 B | static-pie musl |
+| brush (`/bin/sh`, login shell) | 0.5.0, commit `c10a4238` | 8,060,840 B | static-pie musl |
 | nu (nushell, default features) | 0.118.0 | 83,625,648 B | static-pie musl |
 | nu (trimmed: no dap/lsp/mcp/sqlite/plugin) | 0.118.0 | 60,571,424 B | static-pie musl |
 | ntp-daemon (ntpd-rs) | 1.9.0 | 9,317,448 B | static-pie musl |
@@ -71,10 +72,31 @@ Build notes that matter for reproducibility:
   CI needs the same pinned builder or a musl cross toolchain.
 - uutils coreutils default features give only 78 applets (no df,
   stat, install, id, timeout...). The full Unix set is
-  `--features feat_os_unix_musl` (106 applets). The plain `unix`
-  feature fails on static musl: stdbuf's cdylib cannot build for
-  the target. stdbuf is therefore absent in Pure, same as the
-  appliance's holdback, for a harder reason.
+  `--features feat_os_unix_musl` (105 applets listed by
+  `coreutils --list`, plus the `[` test alias the builders link:
+  106 applet names). The plain `unix` feature fails on static
+  musl: stdbuf's cdylib cannot build for the target. stdbuf is
+  therefore absent in Pure, same as the appliance's holdback,
+  for a harder reason.
+- **Coreutils scope decision (2026-12-24): ship the full
+  feat_os_unix_musl set as one multicall binary, symlinked per
+  applet, and nothing else from the GNU-tool family yet** (no
+  findutils, grep, sed, awk or tar in the base image; those are
+  documented gaps below, not silent omissions). A reduced
+  67-applet build (script/admin essentials: cp/mv/rm/df, ls, cat,
+  chmod/chown, mkdir, test, sort, date, stat, sha256sum, ...)
+  was measured on the BITSoc builder at 11,586,488 B stripped
+  against 13,208,632 B for the full set: dropping 38 applets
+  saves 1,622,144 B (12%), because clap/uucore dominate the
+  multicall. That is not worth breaking scripts that call
+  chgrp, cksum, expand, fold, link, mkfifo, nice, nohup,
+  printenv, shred, stty, users, who and friends. Size budgets
+  enforced by both rootfs builders (installed, stripped):
+  coreutils 14,000,000 B, brush 10,000,000 B; a breach fails the
+  build. Pinned builds: `packaging/coreutils/build-coreutils.sh`,
+  `packaging/brush/build-brush.sh`; both builders build them by
+  default when no prebuilt binary is supplied, and the CI
+  alpha-artifacts workflow does the same.
 - sudo-rs static-musl link fails: Alpine ships no static libpam.
   The dynamic-musl build above is the proof of the PAM gap: sudo
   is the one base binary that cannot be static today.
@@ -196,8 +218,8 @@ Rust implementation, own crate or upstream work needed.
 | find/grep/diff | uutils findutils, grep, diffutils | exists (beta) | Not in proof rootfs yet; add next. grep may pull oniguruma (C) depending on features; check before shipping. |
 | sed / awk | uutils sed (alpha), uutils awk | gap | Not drop-in ready. Scripts in Pure should be nushell/Rust, not sed/awk, until these mature. |
 | tar | uutils tar | exists | Uses system zstd (C) in some builds; pure-Rust compression crates exist (zstd-safe still binds C; flate2/miniz is Rust). Decide per format. |
-| Login shell | nushell 0.118.0 | proven | Not POSIX: `#!/bin/sh` scripts and POSIX shell idioms do not run. That is a feature for interactive use and a hard break for scripts. |
-| `/bin/sh` (POSIX) | brush (Rust POSIX/bash-compatible shell) | decided 2026-12-24 | Chris chose brush as /bin/sh. Rootfs builders accept a static-musl brush binary (`--brush` / `OX_PURE_BRUSH_BIN`) and install it as /bin/sh; without one the rootfs has no /bin/sh and the break is loud. Remaining: pinned brush build in CI + POSIX test pass. |
+| Login shell | brush 0.5.0 as `/bin/sh` | proven | Console (after oxsh password auth) and SSH login shell, boot-proof asserted. nushell 0.118.0 remains an optional interactive shell, not the login shell: it is not POSIX and costs 60+ MB trimmed. |
+| `/bin/sh` (POSIX) | brush (Rust POSIX/bash-compatible shell) | proven | Chris chose brush as /bin/sh and login shell. Both builders ship it by default (pinned build when no prebuilt binary is supplied; tarball assembler requires `--brush` and fails closed); oxsh is the authenticator and explicit fallback only. Conformance gate PASS on build host, in chroot rootfs, and in the booted VM. Upstream brush/coreutils unsafe ledger still owed; Oxidation code stays zero-unsafe. |
 | sudo / su / visudo | sudo-rs 0.2.16 | proven with C caveat | Builds for musl but links Linux-PAM (C) and its modules are dlopen'ed C. See auth row. |
 | Authentication (PAM) | none | **gap** | The biggest remaining C block after musl/ring. Options: (a) own Rust auth service: shadow verification (sha512crypt/yescrypt via RustCrypto), faillock-style rate limiting, session setup in init; patch sudo-rs/oxidation-ssh to call it instead of libpam. (b) Keep Linux-PAM musl build as a named exception. (a) is the Pure answer; it is a security-critical crate and needs its own design + audit. |
 | User/group management | uutils shadow (beta: useradd/passwd/groupadd) | exists (beta) | passwd/shadow file handling must be atomic, locked, and audited. oxidation-firstboot currently shells out to useradd/passwd; Pure replaces that. Evaluate uutils shadow vs own crate in oxidation-agent. |
@@ -246,9 +268,13 @@ Differences found:
   a libselinux, i.e. the rsguard evaluation.
 - In a chroot where `/` is not a mount-table entry, uutils `df /`
   reports "no file systems processed" (the June 2026 Ubuntu df
-  regression class). With `/` bind-mounted, as on a real boot,
-  df works. Init must ensure the root mount is in the table
-  before services call df.
+  regression class). The same happens on the initramfs root
+  itself (reproduced in the 2026-12-24 QEMU boot proof: `df -P /`
+  fails, `df -P /tmp` works) because uutils filters the dummy
+  rootfs mount. On an installed ext4 slot root df works. Until
+  upstream or init fixes the rootfs case, scripts should df a
+  real mount (`/tmp`, `/var`, the slot root), not `/` on
+  initramfs boots.
 
 Known upstream issue classes to keep testing (from Ubuntu's
 rollout): cross-filesystem `mv` resetting mtime, `cp -a` combined

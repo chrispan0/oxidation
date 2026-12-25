@@ -85,9 +85,12 @@ anything is an alpha measurement, not a README claim.
   ([docs/pure-boot-update.md](docs/pure-boot-update.md)).
   Secure Boot signing and initramfs integrity (UKI vs manifest
   verification) are alpha gates, not done.
-- **Shell / coreutils:** uutils coreutils including cp/mv/rm/df;
-  interim `oxsh` console shell in milestone 1, nushell is the
-  size-expensive candidate and the shell decision is open.
+- **Shell / coreutils:** brush 0.5.0 (pinned) as `/bin/sh` and
+  the console/SSH login shell, `oxsh` as authenticator and
+  documented fallback; uutils coreutils 0.13.0 static-musl
+  multicall including cp/mv/rm/df, symlinked per applet
+  ([docs/pure-shell-brush.md](docs/pure-shell-brush.md),
+  [docs/pure-libc.md](docs/pure-libc.md)).
 - **Telemetry:** opt-in only, off by default, not in the
   milestone-1 image ([docs/telemetry.md](docs/telemetry.md)).
 

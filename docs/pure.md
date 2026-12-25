@@ -42,16 +42,22 @@ announcement and no published Pure release artifact yet.
   (russh, 0.0.0.0:2222, key-only, runs as uid 1000 admin, refuses
   root).
 - Console: admin password login (Argon2id shadow on var, root
-  locked by default; passwordless root is dead), into `oxsh`
-  running as the admin uid. `oxsh` is the interim shell built
-  into oxidation-init. brush is the decided `/bin/sh` (Chris,
-  2026-12-24), pinned at 0.5.0 (commit `c10a4238`, static-musl
-  build 8,060,840 bytes, `scripts/brush-sh-conformance.sh` PASS;
-  docs/pure-shell-brush.md), and the rootfs builders install it
-  as `/bin/sh` when a brush binary is supplied
-  (`OX_PURE_BRUSH_BIN`); without one the image still falls back
-  to interim oxsh, as the benchmark image below did. SSH exec/shell
-  lands in the same `oxsh` as the admin user, key-only.
+  locked by default; passwordless root is dead). `oxsh` (built
+  into oxidation-init) authenticates, then execs brush as
+  `/bin/sh`, the login shell, running as the admin uid. brush is
+  pinned at 0.5.0 (commit `c10a4238`, static-musl build
+  8,060,840 bytes, `scripts/brush-sh-conformance.sh` PASS on the
+  build host and in the booted VM; docs/pure-shell-brush.md) and
+  is the default in both rootfs builders: they build the pinned
+  brush/coreutils themselves when no prebuilt binary is supplied,
+  and only an explicit `OX_PURE_ALLOW_OXSH_SH=1` produces the
+  interim oxsh-`/bin/sh` image the benchmark below used. oxsh
+  remains the announced exec-failure fallback. SSH exec/shell
+  lands in the same brush `/bin/sh` as the admin user, key-only.
+  uutils coreutils 0.13.0 (static-musl multicall, full
+  feat_os_unix_musl applet set including cp/mv/rm/df) ships by
+  default the same way; scope, size budget and the
+  cross-filesystem `mv` mtime caveat are in docs/pure-libc.md.
 
 Measured on the development laptop under swarm load (noisy, not
 marketing numbers; scope differs from the appliance, which boots a
@@ -185,7 +191,7 @@ UEFI/BIOS -> bootloader (GRUB interim; Rust/UKI decision pending)
        mounts, modules, hostname, RTNETLINK + DHCP/static, DNS file
        supervisor: agent, web, ssh (restart/backoff, cgroups,
                    notify, socket activation, orphan reaping)
-       console getty -> admin password auth -> oxsh as admin uid
+       console getty (oxsh) -> admin password auth -> brush /bin/sh as admin uid
        devmgr: modalias coldplug + uevent hotplug + by-label
   -> switch_root (installed disks): stage 2 PID 1 from slot root
   -> persistent var (alpha: A/B slots + ext4 var; docs/pure-installer.md)
@@ -216,8 +222,8 @@ unaudited everywhere.
 | Kernel | EL10 6.12 donor kernel + modules | C (+ upstream Rust) | n/a | in-progress: own config/build, update cadence | kernel track |
 | PID 1 / service manager | oxidation-init `--pure` host mode + supervisor | Rust | 0 | done (milestone 1); parity gaps in docs/init-parity.md | track A |
 | libc | musl static-pie everywhere in the Pure rootfs (decision: [pure-libc.md](pure-libc.md)); build fails on any dynamic binary, no glibc fallback | C | n/a | done (alpha) for shipped binaries; sudo-rs/PAM dynamic gap remains | track B/C |
-| Coreutils | oxsh builtins only in image; uutils in donor | Rust | 0 | gap: package uutils into Pure rootfs | unassigned |
-| Shell | brush 0.5.0 pinned (`c10a4238`) as `/bin/sh` when supplied to builders; oxsh interim console/fallback, nushell optional | Rust | 0 | in-progress: conformance PASS on build host; ship brush by default + in-VM conformance | track A/B |
+| Coreutils | uutils coreutils 0.13.0 static-musl multicall in image, full feat_os_unix_musl applet set symlinked per applet | Rust | 0 | done (alpha): cp/mv/rm/df included, caveats in pure-libc.md; findutils/grep/sed/awk/tar still gaps | track A/B |
+| Shell | brush 0.5.0 pinned (`c10a4238`) as `/bin/sh` and login shell by default in both builders; oxsh authenticator + explicit fallback, nushell optional | Rust | 0 | done (alpha): conformance PASS build host + in-VM, boot proof asserts brush login; upstream brush unsafe ledger still owed | track A/B |
 | sudo / privilege escalation | none in image; sudo-rs in donor | Rust (donor) | 0 | gap: sudo-rs + policy in Pure | unassigned |
 | NTP / time sync | none in image; ntpd-rs in donor | Rust (donor) | 0 | gap | unassigned |
 | SSH | oxidation-ssh-beta (russh), key-only, non-root; monitor/worker/session privsep split is the Pure init line | Rust | 0 | done (alpha); host key passed to worker in memory (no russh remote-signer), PAM-equivalent + SFTP large-put truncation gaps | track B/C |
@@ -301,11 +307,13 @@ unaudited everywhere.
   WPA3-SAE later. Alpha claims wired-only until the hwsim and
   live-AP proofs pass; see
   [pure-wifi-wpa2.md](pure-wifi-wpa2.md).
-- **brush is `/bin/sh`.** brush 0.5.0 is pinned and conformance-
-  tested on the build host; rootfs builders install a supplied
-  static-musl brush as `/bin/sh`. oxsh stays the interim console
-  shell/fallback and is never presented as POSIX sh. Shipping
-  brush by default in CI-built images is the remaining work.
+- **brush is `/bin/sh` and the login shell.** brush 0.5.0 is
+  pinned, conformance-tested on the build host and in-VM, and
+  shipped by default: both rootfs builders and the CI
+  alpha-artifacts workflow build the pinned brush (and uutils
+  coreutils) when no prebuilt binary is supplied. oxsh is the
+  console authenticator and explicit fallback only, never
+  presented as POSIX sh.
 - **SELinux permissive in alpha.** No policy load and no enforcing
   claim; `selinux=enforcing` in pure.conf is rejected by PID 1 so
   config cannot claim enforcement that does not exist. Enforcing

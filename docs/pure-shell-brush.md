@@ -1,27 +1,49 @@
 # Oxidation Pure shell: brush as /bin/sh
 
-Decision (Chris, 2026-12-24): **brush is `/bin/sh`.** This closes
-the `/bin/sh` question in pure-libc.md (brush vs nushell-only):
-POSIX scripts keep working, and the break-nothing path wins for
-alpha. Nushell/oxsh remain the interactive-shell story; they are
-not `/bin/sh` and scripts must not assume them.
+Decision (Chris, 2026-12-24): **brush is `/bin/sh` and the login
+shell.** This closes the `/bin/sh` question in pure-libc.md
+(brush vs nushell-only): POSIX scripts keep working, and the
+break-nothing path wins for alpha. Nushell is an optional
+interactive shell; oxsh is the console authenticator and the
+documented fallback/rescue shell. Neither is `/bin/sh` in a
+shipped image, and scripts must not assume them.
 
 ## Layout contract
 
-- `/usr/bin/brush` — the brush binary (Rust, POSIX + bash
-  compatible), built static-musl like every Pure binary.
-- `/bin/sh` -> `../usr/bin/brush` (symlink, created by the
-  rootfs builder, never a copy, so there is one shell to patch).
-- `/etc/shells` lists `/bin/sh` and `/usr/bin/brush`.
+- The brush binary (Rust, POSIX + bash compatible), built
+  static-musl like every Pure binary: `/bin/brush` in the VM
+  rootfs, `/usr/bin/brush` in the tarball rootfs (where
+  `/bin -> usr/bin`).
+- `/bin/sh` -> `brush` (symlink, created by the rootfs builder,
+  never a copy, so there is one shell to patch).
+- `/etc/shells` lists `/bin/sh`, the brush path, and the oxsh
+  fallback path.
+- `root` and the admin user have `/bin/sh` as their passwd login
+  shell; service accounts get `/bin/false`. pure.conf
+  `shell=/bin/sh` is the console login shell PID 1 execs after
+  oxsh authenticates the admin password (the getty itself always
+  runs oxsh; exec'ing brush before authentication would hand an
+  unauthenticated root shell to anyone at the console). SSH
+  sessions land in the same `/bin/sh` from the passwd entry.
+- `poweroff`/`reboot` are argv0 modes of oxidation-init, since
+  brush has no shutdown builtin; they ask PID 1 through the
+  authenticated-console channel, same as oxsh's builtins did.
 - **No `/bin/bash`.** Brush's bash compatibility is a bonus for
   scripts that happen to use it, not a contract: Pure scripts
   are POSIX `sh`, and shipping a bash symlink would invite
   third-party installers to assume a GNU bash that is not there.
   If a workload truly needs bash semantics, that is a recorded
   exception decision, not a symlink added quietly.
-- Login shell for the admin user stays a separate choice
-  (oxsh/nushell); `/bin/sh` existing does not make it the login
-  shell.
+- **oxsh fallback, explicit only.** If brush cannot be exec'd at
+  console login, oxsh spawns as the rescue shell (announced and
+  audited, never silent). A builder only produces an oxsh
+  `/bin/sh` image when the operator explicitly sets
+  `OX_PURE_ALLOW_OXSH_SH=1` (VM builder; labelled in build
+  output, not a shipped image) or `shell=/bin/oxsh` in pure.conf.
+  The tarball assembler requires `--brush` and fails closed
+  without it. Default builds build the pinned brush themselves
+  (`packaging/brush/build-brush.sh`) when no prebuilt binary is
+  supplied.
 
 ## Packaging
 
@@ -73,4 +95,4 @@ shell. If brush stalls upstream, the exit is another Rust POSIX
 shell behind the same `/bin/sh` contract — the contract, not
 the binary, is the commitment.
 
-Pinned 2026-12-24: brush 0.5.0, commit c10a42388bced8949a905fb784040ca31eb1ae93 (tag brush-shell-v0.5.0). Static musl build 8,060,840 bytes; scripts/brush-sh-conformance.sh PASS.
+Pinned 2026-12-24: brush 0.5.0, commit c10a42388bced8949a905fb784040ca31eb1ae93 (tag brush-shell-v0.5.0). Static musl build 8,060,840 bytes (re-measured 2026-12-24 on the BITSoc builder, static-pie, already stripped by the release profile); scripts/brush-sh-conformance.sh PASS on the build host and in the booted VM (the gate script ships in the rootfs at /etc/oxidation/brush-sh-conformance.sh, resp. /usr/share/oxidation/ in the tarball). Size budget enforced by both rootfs builders: 10,000,000 bytes installed; a breach fails the build.
