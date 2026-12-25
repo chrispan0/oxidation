@@ -1,4 +1,5 @@
 #!/bin/bash
+# shellcheck disable=SC2016 # remote command single-quoted on purpose
 # Live privilege-separation proof for oxidation-ssh-beta --privsep.
 # Builds nothing: point BIN at a built daemon.
 #   cargo build -p oxidation-ssh && scripts/ssh-privsep-itest.sh
