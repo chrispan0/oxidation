@@ -19,8 +19,8 @@
 //! shipped Pure must not depend on the Go cosign CLI; the
 //! contract here is the interface a `sigstore`-crate verifier
 //! has to satisfy, and cosign CLI is donor/dev proof only.
-//! Unpacking layers is a separate, fuzz-owed step and is NOT
-//! done here: pull stops at verified blobs in the store.
+//! Unpacking layers is the `unpack` module's job, not this
+//! one's: pull stops at verified blobs in the store.
 
 use std::path::{Path, PathBuf};
 

@@ -107,9 +107,33 @@ Measured 2026-12-24, BITSoc (kernel 6.19.14, cgroup v2) and QEMU:
   closed with an empty store because no cosign binary exists
   on the laptop — the keyless pass itself remains the CLI
   donor proof above until the sigstore-crate verifier lands.
-- Not done: unpacking (tar extraction attacks need the
-  unpacker fuzzed), private-registry credentials, streaming,
-  GC/refcounting, oxctl wiring. Pull stops at verified blobs.
+- Not done: private-registry credentials, GC/refcounting.
+  Pull stops at verified blobs; unpacking is below.
+
+## Layer unpacking (implemented, fuzz target owed CI time)
+
+`oxidation-contain::unpack` + in-tree `inflate` (gzip/DEFLATE,
+zero-dependency, safe Rust): streaming tar extraction treating
+the layer as hostile even when digest-verified. Relative paths
+only, no `..` anywhere; symlink parents resolve inside the
+destination with container semantics (absolute targets re-root),
+bounded hops, escape is an error; file entries never write
+through a symlink; hardlink targets must be regular files inside
+the destination; device nodes/FIFOs refused by default (skip is
+an explicit, counted policy); setuid/setgid stripped unless
+policy allows; whiteouts and opaque dirs honoured; entry/file/
+total byte caps checked from headers before data lands; header
+checksums and gzip CRC-32/ISIZE verified. GNU longname and pax
+path/linkpath/size honoured; sparse files refused by name.
+Ownership and xattrs are not applied (rootless ID mapping is the
+runtime's job; xattr policy does not exist yet). Residual race:
+path-based std fs calls, so the destination must be private
+during unpack; dirfd-relative opens need std support this crate
+will not fake with unsafe. Fuzz target `contain_unpack`
+(raw tar + tar+gzip validation, tight caps) is wired into the
+fuzz workflow matrix; unit tests cover traversal, symlink and
+hardlink escape, device nodes, setuid, whiteouts, pax/GNU
+longname, caps and corruption.
 
 ## Networking: bridge/veth + guard (measured, rootful)
 
@@ -210,9 +234,10 @@ Fedora hosts, never a Pure dependency or a claim.
 - Kernel is shared. A kernel exploit is a container escape; nothing
   here changes that. No microVM/Kata claim.
 - Image trust: keyless verify proven for our GHCR image only.
-  Third-party unsigned images, tag mutability (pin digests), and
-  layer tar extraction attacks (path traversal, device nodes,
-  setuid) need the unpacker fuzzed before beta claims.
+  Third-party unsigned images and tag mutability (pin digests)
+  remain. Layer tar extraction attacks (path traversal, device
+  nodes, setuid) are handled by the unpacker above; it needs
+  fuzz CI time before beta claims.
 - Networking guard proven for IPv4 bridge; IPv6, DNS rebinding via
   gateway resolver, and port-publish rules are unproven.
 - Resource limits (memory/pids/cpu cgroup values) are settable via

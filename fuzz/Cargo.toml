@@ -21,6 +21,7 @@ oxidation-init = { path = "../crates/oxidation-init" }
 oxidation-log = { path = "../crates/oxidation-log" }
 oxidation-fw = { path = "../crates/oxidation-fw" }
 oxidation-ssh = { path = "../crates/oxidation-ssh" }
+oxidation-contain = { path = "../crates/oxidation-contain" }
 
 [[bin]]
 name = "telemetry_payload"
@@ -67,5 +68,11 @@ doc = false
 [[bin]]
 name = "web_auth"
 path = "fuzz_targets/web_auth.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "contain_unpack"
+path = "fuzz_targets/contain_unpack.rs"
 test = false
 doc = false

@@ -30,9 +30,11 @@
 
 #[cfg(feature = "https")]
 pub mod https;
+mod inflate;
 mod json;
 pub mod pull;
 mod sha256;
+pub mod unpack;
 
 /// Syscalls denied by the `oxidation-strict` profile. The alpha default
 /// is the containers/common allowlist profile (default ERRNO); strict is
