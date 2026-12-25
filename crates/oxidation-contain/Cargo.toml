@@ -3,6 +3,13 @@ name = "oxidation-contain"
 version = "2.0.0-beta.1"
 edition = "2021"
 license = "Apache-2.0"
-description = "Oxidation Pure container policy layer over youki: mandatory seccomp, fail-closed profile validation, network guard and storage layout decisions."
+description = "Oxidation Pure container policy layer over youki: mandatory seccomp, fail-closed profile validation, network guard, storage layout, and OCI image pull with keyless cosign verify-before-unpack."
 
+[lints]
+workspace = true
+
+# Core is zero-dependency on purpose: reference/manifest parsing,
+# digest verification (in-tree SHA-256) and the cosign invocation
+# contract must build and test offline. The HTTPS transport is
+# feature-gated in a follow-up.
 [dependencies]

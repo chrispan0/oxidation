@@ -2,7 +2,10 @@
 //!
 //! youki is the low-level OCI runtime. This crate is the policy layer
 //! above it: it decides the seccomp profile, capabilities, network guard
-//! and storage layout for every container, and it fails closed.
+//! and storage layout for every container, and it fails closed. It also
+//! owns image pull + keyless cosign verify-before-unpack (`pull` module):
+//! verified blobs land in a content-addressed store; unpacking is a
+//! separate step.
 //!
 //! Why this layer exists, measured 2026-12-24 on BITSoc + QEMU:
 //! - `youki spec` generates a config with **no seccomp profile at all**.
@@ -24,6 +27,10 @@
 //!   systemd present. See docs/pure-containers.md.
 
 #![forbid(unsafe_code)]
+
+mod json;
+pub mod pull;
+mod sha256;
 
 /// Syscalls denied by the `oxidation-strict` profile. The alpha default
 /// is the containers/common allowlist profile (default ERRNO); strict is
