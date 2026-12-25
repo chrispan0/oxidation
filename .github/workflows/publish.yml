@@ -455,7 +455,7 @@ jobs:
       # (scripts/rechunk-publish-check.sh fails if they differ).
       - name: Build provenance attestation (GHCR)
         if: steps.push.outputs.mode == 'fresh'
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ghcr.io/chrispan0/oxidation
           subject-digest: ${{ steps.push.outputs.digest }}
@@ -465,7 +465,7 @@ jobs:
       # too, so the mirror gets its own pushed attestation.
       - name: Build provenance attestation (Docker Hub)
         if: steps.push.outputs.mode == 'fresh'
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.mirror-config.outputs.dockerhub_image }}
           subject-digest: ${{ steps.push.outputs.digest }}
