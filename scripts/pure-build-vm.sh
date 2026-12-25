@@ -642,93 +642,17 @@ EOF
 chmod 600 "$ROOTFS/etc/shadow"
 mkdir -p "$ROOTFS/lib/firmware"
 
-cat > "$ROOTFS/etc/oxidation/pure.conf" <<'EOF'
-# Oxidation Pure. See docs/pure.md and docs/pure-installer.md.
-hostname=oxidation
-ip_mode=dhcp
-static_addr=10.0.2.15/24
-gateway=10.0.2.2
-dns=10.0.2.3
-dhcp_timeout_ms=2500
-shell=/bin/oxsh
-console=/dev/tty0
-getty=true
-var_device=auto
-guard=on
-# Alpha tries SELinux enforcing; documented permissive fallback:
-# ox.selinux=permissive on the kernel command line (docs/pure-selinux-gates.md).
-selinux=enforcing
-firstboot=on
-firstboot_wizard=on
-firstboot_wizard_timeout_secs=120
-admin_user=oxidation
-admin_uid=1000
-admin_gid=1000
-devmgr=on
-module_dir=/lib/modules
-firmware_dir=/lib/firmware
-switch_root=on
-module=/lib/modules/virtio_blk.ko
-module=/lib/modules/mbcache.ko
-module=/lib/modules/jbd2.ko
-module=/lib/modules/ext4.ko
-module=/lib/modules/nfnetlink.ko
-module=/lib/modules/nf_defrag_ipv4.ko
-module=/lib/modules/nf_defrag_ipv6.ko
-module=/lib/modules/nf_conntrack.ko
-module=/lib/modules/nf_tables.ko
-module=/lib/modules/nft_ct.ko
-module=/lib/modules/nft_limit.ko
-module=/lib/modules/nf_conncount.ko
-module=/lib/modules/nft_connlimit.ko
-module=/lib/modules/nfnetlink_log.ko
-module=/lib/modules/nf_log_syslog.ko
-module=/lib/modules/nft_log.ko
-module=/lib/modules/nf_reject_ipv4.ko
-module=/lib/modules/nf_reject_ipv6.ko
-module=/lib/modules/nft_reject.ko
-module=/lib/modules/nft_reject_inet.ko
-module=/lib/modules/llc.ko
-module=/lib/modules/stp.ko
-module=/lib/modules/bridge.ko
-module=/lib/modules/veth.ko
-module=/lib/modules/failover.ko
-module=/lib/modules/net_failover.ko
-module=/lib/modules/virtio_net.ko
-module=/lib/modules/e1000e.ko
-module=/lib/modules/nls_iso8859-1.ko
-module=/lib/modules/fat.ko
-module=/lib/modules/vfat.ko
-module=/lib/modules/cdrom.ko
-module=/lib/modules/isofs.ko
-module=/lib/modules/sd_mod.ko
-module=/lib/modules/sr_mod.ko
-module=/lib/modules/usb-storage.ko
-module=/lib/modules/uas.ko
-service=agent:/bin/oxidation-agent
-# Web UI default: loopback + token. Alpha LAN opt-in needs all of
-# --bind 0.0.0.0:9091 --allow-lan here AND allow_tcp=22,9091 +
-# web_sources=<LAN CIDR> in guard.conf (docs/web-ui-auth-tls.md).
-service=web:/bin/oxidation-web --bind 127.0.0.1:9091 --token-file /var/lib/oxidation/web-token --drop-to-user nobody
-service=ssh:/bin/oxidation-ssh-beta serve --privsep --listen 0.0.0.0:22 --config /var/lib/oxidation/ssh/config
-EOF
+# Canonical config (packaging/pure/): shared with the dist
+# rootfs tarball builder so the two rootfses cannot drift.
+install -m 0644 packaging/pure/pure.conf \
+  "$ROOTFS/etc/oxidation/pure.conf"
 # shell= is the console login shell PID 1's getty execs after
 # authentication (brush /bin/sh shipped, oxsh explicit fallback).
 sed -i "s|^shell=.*|shell=$LOGIN_SHELL|" "$ROOTFS/etc/oxidation/pure.conf"
 
-# Guard default policy: default-deny, DHCP replies + SSH allowed.
-# Web UI stays loopback-only; LAN opt-in adds 9091 + web_sources
-# (guard refuses 9091 without LAN-only sources).
-cat > "$ROOTFS/etc/oxidation/guard.conf" <<'EOF'
-allow_tcp=22
-web_sources=
-web_rate=120
-dhcp_client=on
-icmp=on
-forward=drop
-ssh_rate=60
-log_drops=on
-EOF
+# Guard default policy: canonical packaging/pure/guard.conf.
+install -m 0644 packaging/pure/guard.conf \
+  "$ROOTFS/etc/oxidation/guard.conf"
 # SELinux: compile the Pure policy on the build host (checkpolicy
 # never ships) and install it for PID 1 to load. Fail closed when
 # checkpolicy is missing; OX_PURE_ALLOW_NO_SELINUX_POLICY=1 is the
@@ -748,12 +672,23 @@ else
   exit 1
 fi
 
-printf 'oxidation-pure 2.3.0-alpha\n' > "$ROOTFS/etc/oxidation/slot-release"
-cat > "$ROOTFS/etc/os-release" <<'EOF'
+# Version source of truth: [workspace.package] version in the
+# root Cargo.toml. slot-release and os-release derive from it so
+# a version bump cannot leave a stale string behind (the
+# 2.3.0-alpha bundle shipped os-release VERSION_ID=2.2-alpha).
+PURE_VERSION=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n 1)
+[ -n "$PURE_VERSION" ] || { echo "FAIL: no workspace version in Cargo.toml" >&2; exit 1; }
+PURE_MINOR=$(printf '%s' "$PURE_VERSION" | cut -d. -f1,2)
+case "$PURE_VERSION" in
+  *-*) PURE_CHANNEL=${PURE_VERSION#*-} ;;
+  *) PURE_CHANNEL=stable ;;
+esac
+printf 'oxidation-pure %s\n' "$PURE_VERSION" > "$ROOTFS/etc/oxidation/slot-release"
+cat > "$ROOTFS/etc/os-release" <<EOF
 NAME="Oxidation Pure"
 ID=oxidation-pure
-VERSION_ID=2.2-alpha
-PRETTY_NAME="Oxidation Pure 2.2 Bronze (alpha)"
+VERSION_ID=$PURE_VERSION
+PRETTY_NAME="Oxidation Pure $PURE_MINOR Bronze ($PURE_CHANNEL)"
 EOF
 
 # SSH: key-only, non-root admin (the russh daemon refuses root),

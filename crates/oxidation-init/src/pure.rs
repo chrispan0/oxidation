@@ -1505,6 +1505,20 @@ fn service_name(entry: &str) -> &str {
     head.trim()
 }
 
+/// Readiness is a claim about services, not about PID 1 reaching
+/// the end of its boot sequence. A fail-closed boot (switch_root
+/// failure, guard failure, no first-boot credential, ...) withholds
+/// the network services, and a config with no services starts
+/// nothing: neither may print OXIDATION_PURE_READY. The 2.3.0-alpha
+/// boot proof saw READY on a guest whose switch_root had failed
+/// with zero services and no SSH/web/agent, which is exactly the
+/// false signal proof scripts must never be given. Fail-closed
+/// boots log OXIDATION_PURE_NOT_READY instead; the healthy path
+/// marker is unchanged.
+fn boot_ready(fail_closed: Option<&str>, service_count: usize) -> bool {
+    fail_closed.is_none() && service_count > 0
+}
+
 /// Fail closed: when identity or firewall setup fails, network
 /// services do not start. Console/getty is unaffected.
 fn fail_closed_services(services: &[String]) -> Vec<String> {
@@ -2483,11 +2497,16 @@ pub fn run_pure() -> io::Result<()> {
         "boot to services in {:?} (PID 1 start to spawn complete)",
         boot_start.elapsed()
     ));
-    // Machine-readable readiness marker for proof scripts.
+    // Machine-readable readiness marker for proof scripts. Only a
+    // boot that actually started its services is ready; a
+    // fail-closed boot says so in both the file and the log marker
+    // (see boot_ready).
+    let ready = boot_ready(fail_closed.as_deref(), names.len());
     let _ = fs::write(
         "/run/oxidation/ready",
         format!(
-            "ready pid={pid} services={} var={} guard={} slot={} root={} selinux={}\n",
+            "{} pid={pid} services={} var={} guard={} slot={} root={} selinux={}\n",
+            if ready { "ready" } else { "not-ready" },
             names.join(","),
             match &var_outcome {
                 VarOutcome::Mounted(_) => "persistent",
@@ -2503,7 +2522,16 @@ pub fn run_pure() -> io::Result<()> {
             selinux.state,
         ),
     );
-    log(&format!("OXIDATION_PURE_READY pid={pid}"));
+    if ready {
+        log(&format!("OXIDATION_PURE_READY pid={pid}"));
+    } else {
+        log(&format!(
+            "OXIDATION_PURE_NOT_READY pid={pid} reason={}",
+            fail_closed
+                .as_deref()
+                .unwrap_or("no services started")
+        ));
+    }
 
     let mut getty: Option<Child> = None;
     let mut getty_respawn_at = Instant::now();
@@ -4022,6 +4050,30 @@ mod tests {
             fail_closed_services(&services),
             vec!["metrics:/bin/metrics".to_string()]
         );
+    }
+
+    #[test]
+    fn ready_marker_requires_services_and_no_fail_closed() {
+        // Healthy boot: services started, nothing withheld.
+        assert!(boot_ready(None, 3));
+        // Switch-root / guard / credential failure: network
+        // services withheld, never ready even if a non-network
+        // service survived the fail-closed filter.
+        assert!(!boot_ready(Some("switch_root failed: boom"), 0));
+        assert!(!boot_ready(Some("guard apply failed"), 1));
+        // No services configured/started is not ready either.
+        assert!(!boot_ready(None, 0));
+    }
+
+    #[test]
+    fn shipped_pure_conf_parses() {
+        // The canonical config both rootfs builders install
+        // verbatim (packaging/pure/pure.conf) must always parse:
+        // switch_root refuses a slot root whose pure.conf does not.
+        let text = include_str!("../../../packaging/pure/pure.conf");
+        let config = PureConfig::parse(text).expect("shipped pure.conf parses");
+        assert_eq!(config.services.len(), 3);
+        assert!(config.guard);
     }
 
     #[test]

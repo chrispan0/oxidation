@@ -381,6 +381,7 @@ fi
 cat > "$out/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
 oxidation:x:1000:1000:Oxidation admin:/var/home/oxidation:/bin/sh
+oxidation-ssh:x:999:999:Oxidation SSH pre-auth worker:/nonexistent:/bin/false
 nobody:x:65534:65534:nobody:/nonexistent:/bin/false
 ntpd:x:100:100:ntpd-rs:/nonexistent:/bin/false
 EOF
@@ -388,6 +389,7 @@ cat > "$out/etc/group" <<'EOF'
 root:x:0:
 wheel:x:10:
 ntpd:x:100:
+oxidation-ssh:x:999:
 oxidation:x:1000:
 nogroup:x:65534:
 EOF
@@ -406,13 +408,52 @@ printf 'oxidation:100000:65536\n' > "$out/etc/subgid"
 chmod 0640 "$out/etc/shadow"
 printf '/bin/sh\n/usr/bin/brush\n/usr/bin/oxsh\n' > "$out/etc/shells"
 if [ -n "$nu" ]; then printf '/usr/bin/nu\n' >> "$out/etc/shells"; fi
-printf 'oxidation-pure\n' > "$out/etc/hostname"
-cat > "$out/etc/os-release" <<'EOF'
+printf 'oxidation\n' > "$out/etc/hostname"
+# Bootable slot root, not just a binary bundle: PID 1 refuses
+# switch_root without a parseable /etc/oxidation/pure.conf and
+# a non-empty slot-release (crates/oxidation-init/src/pure.rs),
+# and the guard oneshot needs guard.conf. The 2.3.0-alpha dist
+# tarball shipped without all three (only the VM builder wrote
+# them), so an installed disk built from it fail-closed with
+# zero services. Install the same canonical files the VM/ISO
+# builder installs; never a second copy to drift.
+install -m 0644 "$repo_root/packaging/pure/pure.conf" \
+  "$out/etc/oxidation/pure.conf"
+install -m 0644 "$repo_root/packaging/pure/guard.conf" \
+  "$out/etc/oxidation/guard.conf"
+# Version source of truth: [workspace.package] version in the
+# root Cargo.toml (same derivation as pure-build-vm.sh).
+pure_version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' \
+  "$repo_root/Cargo.toml" | head -n 1)
+[ -n "$pure_version" ] || { echo "FAIL: no workspace version in Cargo.toml" >&2; exit 1; }
+pure_minor=$(printf '%s' "$pure_version" | cut -d. -f1,2)
+case "$pure_version" in
+  *-*) pure_channel=${pure_version#*-} ;;
+  *) pure_channel=stable ;;
+esac
+printf 'oxidation-pure %s\n' "$pure_version" > "$out/etc/oxidation/slot-release"
+cat > "$out/etc/os-release" <<EOF
 NAME="Oxidation Pure"
 ID=oxidation-pure
-VERSION_ID=2.2-alpha
-PRETTY_NAME="Oxidation Pure 2.2 Bronze (alpha)"
+VERSION_ID=$pure_version
+PRETTY_NAME="Oxidation Pure $pure_minor Bronze ($pure_channel)"
 EOF
+# Fail loudly instead of shipping a non-bootable tarball: every
+# file switch_root and the service list require must be here.
+for required in etc/oxidation/pure.conf etc/oxidation/guard.conf \
+    etc/oxidation/slot-release etc/os-release \
+    usr/bin/oxidation-init usr/bin/oxidation-agent \
+    usr/bin/oxidation-web usr/bin/oxidation-ssh-beta \
+    usr/bin/oxidation-guard usr/bin/oxidation-pure-firstboot; do
+  [ -s "$out/$required" ] || {
+    echo "ERROR: rootfs is missing $required; refusing to ship a non-bootable rootfs" >&2
+    fail=1
+  }
+done
+grep -qx "VERSION_ID=$pure_version" "$out/etc/os-release" || {
+  echo "ERROR: os-release VERSION_ID does not match workspace version $pure_version" >&2
+  fail=1
+}
 # musl resolver reads /etc/resolv.conf directly (no NSS modules).
 printf 'nameserver 1.1.1.1\n' > "$out/etc/resolv.conf"
 printf '127.0.0.1 localhost\n::1 localhost\n' > "$out/etc/hosts"

@@ -828,6 +828,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shipped_guard_conf_parses() {
+        // Canonical policy both rootfs builders install verbatim.
+        let text = include_str!("../../../packaging/pure/guard.conf");
+        let config = parse_config(text).expect("shipped guard.conf parses");
+        assert!(config.allow_tcp.contains(&22));
+    }
+
+    #[test]
     fn default_policy_is_ssh_only_default_deny() {
         let ruleset = render(&Config::default());
         assert!(ruleset.contains("policy drop;"));
