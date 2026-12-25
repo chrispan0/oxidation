@@ -30,6 +30,7 @@
 
 pub mod compose;
 pub mod dns;
+pub mod guard;
 #[cfg(feature = "https")]
 pub mod https;
 pub mod idmap;
@@ -574,12 +575,15 @@ pub fn render_nft_guard(bridge: &str, gateway: &str, guard: &NetworkGuard) -> St
 }
 
 /// Guard + port publishing for a rootful bridge, in a per-project
-/// table. Rootless/rootful holder networking (oxctl) isolates by
-/// construction and proxies publishes; this rendering is the
-/// rootful-bridge equivalent and the auditable statement of the
-/// same policy: peer + gateway DNS/ICMP only, no egress unless
-/// opted in, unsolicited inbound dropped except declared
-/// published ports, loopback publishes never exposed externally.
+/// table. Compose networking (oxctl) isolates by construction,
+/// proxies publishes, and applies the forward/input part of
+/// this policy inside the holder netns (see `guard` module);
+/// the DNAT chains are the auditable statement of the
+/// equivalent rootful host-bridge policy, which compose does
+/// not use because its bridge is not in the host netns. Policy:
+/// peer + gateway DNS/ICMP only, no egress unless opted in,
+/// unsolicited inbound dropped except declared published
+/// ports, loopback publishes never exposed externally.
 /// Identifiers and addresses are validated so a project or
 /// service name can never inject nft syntax.
 pub fn render_nft_guard_publish(
@@ -643,6 +647,13 @@ pub fn render_nft_guard_publish(
     s.push_str("  }\n");
     s.push_str("  chain input {\n");
     s.push_str("    type filter hook input priority -10; policy accept;\n");
+    // Replies to host/holder-initiated connections (published-
+    // port proxy backend, host-local publish) enter via input,
+    // not forward; without this accept the drop below breaks
+    // them. Unsolicited new traffic still falls to the drop.
+    s.push_str(&format!(
+        "    iifname \"{bridge}\" ct state established,related counter accept\n"
+    ));
     if guard.gateway_dns {
         s.push_str(&format!(
             "    iifname \"{bridge}\" ip daddr {gateway} udp dport 53 counter accept\n"
@@ -741,6 +752,7 @@ mod tests {
         let nft = render_nft_guard("oxbr0", "10.99.77.1", &NetworkGuard::default());
         assert!(nft.contains("iifname \"oxbr0\" oifname != \"oxbr0\" counter drop"));
         assert!(nft.contains("chain input"));
+        assert!(nft.contains("iifname \"oxbr0\" ct state established,related counter accept"));
         assert!(nft.contains("iifname \"oxbr0\" counter drop"));
         let open = NetworkGuard {
             allow_egress: true,
