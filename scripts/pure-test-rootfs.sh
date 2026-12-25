@@ -20,7 +20,7 @@ set -uo pipefail
 rootfs="${1:-}"
 if [ -z "$rootfs" ] || [ ! -d "$rootfs/usr/bin" ]; then
   echo "usage: $0 ROOTFS_DIR" >&2; exit 2;
-}
+fi
 rootfs="$(cd "$rootfs" && pwd)"
 cu="$rootfs/usr/bin/coreutils"
 [ -x "$cu" ] || { echo "no coreutils multicall in $rootfs" >&2; exit 2; }

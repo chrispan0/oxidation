@@ -41,7 +41,7 @@ done
 if [ -z "$oxidation_bin" ] || [ -z "$coreutils" ] || [ -z "$out" ]; then
   echo "usage: $0 --oxidation-bin DIR --coreutils BIN --out DIR [--nu BIN] [--sudo-bin DIR] [--ntpd BIN] [--tarball FILE]" >&2
   exit 2
-}
+fi
 [ ! -e "$out" ] || { echo "refusing to overwrite existing $out" >&2; exit 2; }
 
 fail=0
