@@ -174,6 +174,14 @@ shared Wi-Fi, and prefer the TLS reverse proxy or SSH tunnel
 below whenever the network is not fully trusted. Mutations stay
 a separate opt-in and are not implied by `--allow-lan`.
 
+Proof: `scripts/web-lan-qemu-proof.py` boots a minimal Pure guest
+three times under QEMU user networking — default (external access
+blocked), LAN opt-in (`/healthz` 200, no/wrong token 401, correct
+token 200, cleartext warning in the serial log), and LAN bind with
+`web_sources` naming a different LAN (guard blocks external
+access) — plus host-side refusal checks for a LAN bind without
+`--allow-lan` and without a token.
+
 ### systemd
 
 The packaged unit ships disabled and loopback-only. To enable it
