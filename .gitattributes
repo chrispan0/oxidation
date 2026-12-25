@@ -1,0 +1,8 @@
+# Raw benchmark evidence: keep in tree, out of language stats and diffs.
+benchmarks/**/*.log linguist-generated=true
+# Binary assets.
+*.png binary
+*.ico binary
+*.webp binary
+*.ttf binary
+*.der binary

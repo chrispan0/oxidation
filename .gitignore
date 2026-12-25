@@ -18,3 +18,9 @@ container/oxidation-init.bin
 
 __pycache__/
 *.pyc
+
+# Editor / OS junk
+.DS_Store
+*~
+*.swp
+.idea/
