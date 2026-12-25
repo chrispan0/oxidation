@@ -106,7 +106,7 @@ printf '' | nc -w 3 127.0.0.1 16379 | grep -q cache-ok \
 ok "published TCP 127.0.0.1:16379 -> cache:6379 answers"
 
 # UDP publish echo.
-udp_reply=$((printf 'udp-ping\n'; sleep 1) | nc -u -w 3 127.0.0.1 19999 || true)
+udp_reply=$( (printf 'udp-ping\n'; sleep 1) | nc -u -w 3 127.0.0.1 19999 || true)
 [ "$udp_reply" = "udp-ping" ] || fail "UDP publish echo failed: '$udp_reply'"
 ok "published UDP 127.0.0.1:19999 -> web:9999 echoes"
 
