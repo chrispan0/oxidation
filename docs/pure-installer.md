@@ -224,9 +224,10 @@ external web blocked.
 
 `scripts/pure-seed-proof.py` covers the keyless first-run
 paths: keyless ISO + OXSEED seed disk to SSH login as the seed
-admin (seed file wiped afterwards), keyless ISO with no seed
-staying fail-closed, wizard timeout with no input, and a full
-wizard run over the serial console to SSH login.
+admin (seed file wiped afterwards, static IP adopted), keyless
+ISO with no seed staying fail-closed, wizard timeout with no
+input, a full wizard run over the serial console to SSH login,
+and keyless ISO + NoCloud cidata seed disk to SSH login.
 
 ## Honest gaps
 

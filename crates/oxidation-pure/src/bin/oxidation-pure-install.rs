@@ -514,7 +514,13 @@ fn run(args: Args) -> Result<(), String> {
             "locked"
         }
     );
-    if console_shadow_text.is_none() {
+    if admin_key_count == 0 && console_shadow_text.is_none() {
+        println!(
+            "WARNING: no SSH key and no console password staged; first boot \
+             needs an OXSEED/cidata seed volume or the console wizard, \
+             otherwise it stays fail-closed with no network login"
+        );
+    } else if console_shadow_text.is_none() {
         println!(
             "WARNING: no --console-password-file; console login is locked \
              (SSH key only) until a shadow is staged on var"

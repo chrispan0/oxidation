@@ -17,6 +17,8 @@ Proves the keyless first-run paths end to end under QEMU/OVMF:
   D. Direct-kernel keyless boot answering the wizard on the
      serial console (username, hostname, pasted SSH key, YES):
      identity is written, services start, SSH login works.
+  E. Keyless ISO + NoCloud cidata seed disk (meta-data/user-data
+     with a named user): first boot applies it, SSH login works.
 
 Usage: scripts/pure-seed-proof.py [bundle-dir] [work-dir]
   bundle-dir  keyless bundle with vmlinuz, initramfs.cpio.gz and
@@ -291,6 +293,34 @@ def main():
         print("ssh uname:", result.stdout.strip(), result.stderr.strip())
         ok &= result.returncode == 0 and "Oxidation/Pure" in result.stdout
         guest.stop()
+    finally:
+        guest.stop()
+
+    # ---- E: keyless ISO + NoCloud cidata seed disk ------------
+    print("\n== E: keyless ISO + NoCloud cidata seed disk ==")
+    meta = os.path.join(WORK, "meta-data")
+    user = os.path.join(WORK, "user-data")
+    with open(meta, "w") as handle:
+        handle.write("instance-id: iid-seed-proof\nlocal-hostname: cloud-01\n")
+    with open(user, "w") as handle:
+        handle.write(
+            "#cloud-config\nusers:\n  - name: cloudadmin\n"
+            f"    ssh_authorized_keys:\n      - {pubkey}\n"
+        )
+    cidata_disk = os.path.join(WORK, "cidata.img")
+    with open(cidata_disk, "wb") as handle:
+        handle.truncate(64 * 1024 * 1024)
+    run(["mkfs.vfat", "-n", "CIDATA", cidata_disk])
+    run(["mcopy", "-i", cidata_disk, meta, "::/meta-data"])
+    run(["mcopy", "-i", cidata_disk, user, "::/user-data"])
+    guest = Guest("cidata", iso_args("cidata", cidata_disk))
+    try:
+        ok &= guest.pump_until("seed=nocloud")
+        ok &= guest.pump_until("admin=cloudadmin")
+        ok &= guest.pump_until("OXIDATION_PURE_READY")
+        result = ssh_until(key, "cloudadmin", "uname")
+        print("ssh uname:", result.stdout.strip(), result.stderr.strip())
+        ok &= result.returncode == 0 and "Oxidation/Pure" in result.stdout
     finally:
         guest.stop()
 
