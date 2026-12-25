@@ -680,6 +680,12 @@ pub struct ServeConfig {
     /// server refuses to expose an unauthenticated dashboard. Only for
     /// deployments where an authenticating proxy is the sole client.
     pub allow_unauthenticated_nonloopback: bool,
+    /// Explicit opt-in to serving on a non-loopback (LAN) address.
+    /// Off by default: even with a token, a non-loopback bind is
+    /// refused until the operator passes --allow-lan, so changing
+    /// --bind alone can never quietly expose the dashboard. The
+    /// token stays mandatory; this flag never replaces it.
+    pub allow_lan: bool,
     /// Add `Secure` to the login cookie (TLS reverse-proxy deployments).
     pub cookie_secure: bool,
     /// Opt-in authenticated mutations. Disabled by default; see
@@ -1284,6 +1290,52 @@ impl Drop for Connection {
     }
 }
 
+/// Bind policy, checked before serving (the listener is already
+/// bound, so socket activation gets the same guard as --bind).
+/// Loopback always serves. Non-loopback is an explicit alpha
+/// opt-in with three independent requirements, each fail-closed:
+/// a token, --allow-lan, and (outside this process) a guard rule
+/// restricting sources to the LAN (oxidation-guard web_sources).
+/// Returns the startup warning to print, if any.
+fn validate_bind(bound: std::net::SocketAddr, config: &ServeConfig) -> io::Result<Option<String>> {
+    if bound.ip().is_loopback() {
+        return Ok(None);
+    }
+    if config.token.is_none() {
+        if !config.allow_unauthenticated_nonloopback {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing unauthenticated non-loopback bind {bound}: configure a token \
+                     (--token-file, OXIDATION_WEB_TOKEN_FILE, OXIDATION_WEB_TOKEN, or a \
+                     systemd credential) and pass --allow-lan, bind loopback, or pass \
+                     --allow-unauthenticated-nonloopback behind an authenticating proxy"
+                ),
+            ));
+        }
+        return Ok(Some(format!(
+            "WARNING: oxidation-web is listening on non-loopback address {bound} with NO AUTHENTICATION (explicitly allowed)."
+        )));
+    }
+    if !config.allow_lan {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing non-loopback bind {bound}: LAN serving is opt-in; pass --allow-lan \
+                 (or OXIDATION_WEB_ALLOW_LAN=1) and restrict sources with an oxidation-guard \
+                 web_sources rule, or bind loopback and use a TLS reverse proxy / SSH tunnel \
+                 (docs/web-ui-auth-tls.md)"
+            ),
+        ));
+    }
+    Ok(Some(format!(
+        "WARNING: oxidation-web serves plain HTTP on LAN address {bound} (--allow-lan): the token \
+         and session cookies cross the network in cleartext. Keep it on a trusted LAN behind \
+         an oxidation-guard web_sources rule; prefer a TLS reverse proxy or SSH tunnel for \
+         anything else (docs/web-ui-auth-tls.md)."
+    )))
+}
+
 pub fn serve(addr: &str) -> io::Result<()> {
     serve_with(addr, ServeConfig::default())
 }
@@ -1309,27 +1361,8 @@ pub fn serve_with_listener(
         .validate(config.token.is_some())
         .map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
     let bound = listener.local_addr()?;
-    if !bound.ip().is_loopback() && config.token.is_none() {
-        if !config.allow_unauthenticated_nonloopback {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing unauthenticated non-loopback bind {bound}: configure a token \
-                     (--token-file, OXIDATION_WEB_TOKEN_FILE, OXIDATION_WEB_TOKEN, or a \
-                     systemd credential), bind loopback, or pass \
-                     --allow-unauthenticated-nonloopback behind an authenticating proxy"
-                ),
-            ));
-        }
-        eprintln!(
-            "WARNING: oxidation-web is listening on non-loopback address {bound} with NO AUTHENTICATION (explicitly allowed)."
-        );
-    } else if !bound.ip().is_loopback() {
-        eprintln!(
-            "WARNING: oxidation-web serves plain HTTP on non-loopback address {bound}: the token \
-             and session cookies cross the network in cleartext unless a TLS proxy or tunnel \
-             is the only path to it (docs/web-ui-auth-tls.md)."
-        );
+    if let Some(warning) = validate_bind(bound, &config)? {
+        eprintln!("{warning}");
     }
     let auth_state = if config.token.is_some() {
         "token auth required"
@@ -3065,5 +3098,81 @@ mod tests {
             assert!(!line.contains("203.0.113.99"), "forwarded header ignored");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lan_bind_requires_token_and_explicit_allow_lan() {
+        let lan: std::net::SocketAddr = "192.168.1.50:9091".parse().unwrap();
+        let any: std::net::SocketAddr = "0.0.0.0:9091".parse().unwrap();
+        let v6: std::net::SocketAddr = "[::]:9091".parse().unwrap();
+        let loopback: std::net::SocketAddr = "127.0.0.1:9091".parse().unwrap();
+        let token = || Some(Token::new("0123456789abcdef0123456789abcdef").unwrap());
+        // Default stays loopback-friendly and LAN-closed.
+        assert_eq!(
+            validate_bind(loopback, &ServeConfig::default()).unwrap(),
+            None
+        );
+        for bound in [lan, any, v6] {
+            // No token: refused, --allow-lan does not replace auth.
+            let err = validate_bind(bound, &ServeConfig::default()).unwrap_err();
+            assert!(err.to_string().contains("unauthenticated"), "{err}");
+            let err = validate_bind(
+                bound,
+                &ServeConfig {
+                    allow_lan: true,
+                    ..ServeConfig::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("unauthenticated"), "{err}");
+            // Token alone is not opt-in: changing --bind must not
+            // silently expose the dashboard.
+            let err = validate_bind(
+                bound,
+                &ServeConfig {
+                    token: token(),
+                    ..ServeConfig::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("--allow-lan"), "{err}");
+            assert!(err.to_string().contains("web_sources"), "{err}");
+            // Token + explicit opt-in serves, with the cleartext warning.
+            let warning = validate_bind(
+                bound,
+                &ServeConfig {
+                    token: token(),
+                    allow_lan: true,
+                    ..ServeConfig::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert!(warning.contains("cleartext"), "{warning}");
+            assert!(warning.contains("web_sources"), "{warning}");
+        }
+        // The proxy escape hatch is unchanged and still loud.
+        let warning = validate_bind(
+            lan,
+            &ServeConfig {
+                allow_unauthenticated_nonloopback: true,
+                ..ServeConfig::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(warning.contains("NO AUTHENTICATION"), "{warning}");
+        // End to end: serve_with_listener refuses before accepting.
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let err = serve_with_listener(
+            listener,
+            ServeConfig {
+                token: token(),
+                ..ServeConfig::default()
+            },
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

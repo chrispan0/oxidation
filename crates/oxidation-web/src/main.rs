@@ -5,7 +5,10 @@
 //! an idle period so idle RAM is zero. Override with --bind or
 //! OXIDATION_WEB_ADDR. Read-only by default. With a token configured
 //! every route except /healthz requires it; without one the server
-//! refuses non-loopback binds and mutations can never run. TLS is
+//! refuses non-loopback binds and mutations can never run. A LAN
+//! bind is an explicit alpha opt-in: --allow-lan plus a token plus
+//! an oxidation-guard web_sources rule (docs/web-ui-auth-tls.md).
+//! TLS is
 //! terminated by a reverse proxy; see docs/web-ui-auth-tls.md.
 //! Mutations are a separate explicit opt-in; see
 //! docs/web-ui-mutations.md.
@@ -49,6 +52,13 @@ AUTH:
   --cookie-secure               set Secure on the login cookie
                                 (TLS reverse-proxy deployments;
                                 or $OXIDATION_WEB_COOKIE_SECURE=1)
+  --allow-lan                   permit a non-loopback (LAN) bind.
+                                Requires a token and an oxidation-guard
+                                web_sources rule restricting sources
+                                to the LAN; plain HTTP, so the token
+                                crosses the LAN in cleartext (alpha;
+                                prefer a TLS proxy / SSH tunnel)
+                                (or $OXIDATION_WEB_ALLOW_LAN=1)
   --allow-unauthenticated-nonloopback
                                 permit a non-loopback bind with no
                                 token; only behind an authenticating
@@ -75,7 +85,9 @@ MUTATIONS (disabled by default; see docs/web-ui-mutations.md):
   X-Oxidation-Token); browsers get a login page that sets an HttpOnly
   session cookie with a server-enforced 24-hour expiry. /healthz
   stays open. Without a token, non-loopback binds
-  are refused. The token is never logged.
+  are refused; with one they still need --allow-lan. Failed bearer
+  attempts are rate-limited per source (lockout after repeated
+  failures). The token is never logged.
 
 ROUTES:
   GET  /                        host dashboard (login page when unauthenticated)
@@ -100,9 +112,10 @@ ROUTES:
                                 mutations + --allow-update-check only
   GET  /healthz                 HTTP liveness (no auth)
 
-This server does not terminate TLS. Keep it on loopback and put a TLS
-reverse proxy (or SSH tunnel) in front for remote access; see
-docs/web-ui-auth-tls.md.
+This server does not terminate TLS. Default is loopback: put a TLS
+reverse proxy (or SSH tunnel) in front for remote access. Direct
+LAN serving (--allow-lan + token + guard web_sources) is an alpha
+opt-in for trusted LANs only; see docs/web-ui-auth-tls.md.
 ";
 
 fn env_flag(name: &str) -> Result<bool, String> {
@@ -141,12 +154,16 @@ fn main() -> ExitCode {
             }
         }
     };
-    let mut config = match env_flag("OXIDATION_WEB_COOKIE_SECURE") {
-        Ok(cookie_secure) => ServeConfig {
+    let mut config = match (
+        env_flag("OXIDATION_WEB_COOKIE_SECURE"),
+        env_flag("OXIDATION_WEB_ALLOW_LAN"),
+    ) {
+        (Ok(cookie_secure), Ok(allow_lan)) => ServeConfig {
             cookie_secure,
+            allow_lan,
             ..ServeConfig::default()
         },
-        Err(error) => {
+        (Err(error), _) | (_, Err(error)) => {
             eprintln!("oxidation-web: {error}");
             return ExitCode::from(2);
         }
@@ -242,6 +259,7 @@ fn main() -> ExitCode {
                 Err(code) => return code,
             },
             "--cookie-secure" => config.cookie_secure = true,
+            "--allow-lan" => config.allow_lan = true,
             "--allow-unauthenticated-nonloopback" => {
                 config.allow_unauthenticated_nonloopback = true;
             }
