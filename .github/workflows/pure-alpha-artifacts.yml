@@ -37,10 +37,10 @@ name: Pure alpha artifacts (rootfs, qcow2, ISO, cosign, SBOM, provenance)
   workflow_dispatch:
     inputs:
       version:
-        description: Artifact version (for example 2.3.0-alpha)
+        description: Artifact version (for example 2.4.0-alpha)
         type: string
         required: true
-        default: '2.3.0-alpha'
+        default: '2.4.0-alpha'
       codename:
         description: Release codename (lowercase)
         type: string
@@ -84,7 +84,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]] || {
-            echo "::error::version must look like 2.3.0-alpha, got: $VERSION"; exit 1; }
+            echo "::error::version must look like 2.4.0-alpha, got: $VERSION"; exit 1; }
           [[ "$CODENAME" =~ ^[a-z]+$ ]] || {
             echo "::error::codename must be one lowercase word, got: $CODENAME"; exit 1; }
           if [[ -n "${OX_PURE_AUTHORIZED_KEYS:-}" ]]; then

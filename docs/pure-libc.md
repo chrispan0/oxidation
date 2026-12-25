@@ -4,7 +4,7 @@ Canonical for the libc verdict and base-system inventory.
 Direction and component status: [pure.md](pure.md). Docs map:
 [README.md](README.md).
 
-Status: 2.3.0-alpha Bronze, trunk-based. Pure replaces the appliance as
+Status: 2.4.0-alpha Bronze, trunk-based. Pure replaces the appliance as
 the final Oxidation: a fully Rust userspace on a well-kept Linux
 kernel. The AlmaLinux/bootc appliance is a frozen donor of Rust
 components only; no new appliance release prep. Incomplete Pure work

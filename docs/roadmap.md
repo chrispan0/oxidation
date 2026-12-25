@@ -3,7 +3,7 @@
 > **Superseded for current direction.** This page is the
 > 2026-12-21 roadmap for the 1.1 Azure appliance (AlmaLinux/
 > bootc/systemd), which is now frozen legacy donor code.
-> Oxidation is Pure 2.3.0-alpha Bronze: direction, inventory,
+> Oxidation is Pure 2.4.0-alpha Bronze: direction, inventory,
 > gaps, and timeline live in [pure.md](pure.md) and the
 > [README](../README.md), and they win where this page
 > disagrees (systemd PID 1, Cockpit, bootc, and the installer

@@ -1,6 +1,6 @@
 # Oxidation Pure: beta tester pack
 
-Status: **2.3.0-alpha Bronze. No signed Pure artifact has been published yet.**
+Status: **2.4.0-alpha Bronze. No signed Pure artifact has been published yet.**
 This pack is ready for the first signed alpha; until that exists,
 the only honest way to test is building from source, and the
 install steps below describe the artifact flow that will apply.

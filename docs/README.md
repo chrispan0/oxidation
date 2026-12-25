@@ -1,6 +1,6 @@
 # Oxidation documentation
 
-Oxidation Pure (2.3.0-alpha, codename Bronze) is Oxidation: a
+Oxidation Pure (2.4.0-alpha, codename Bronze) is Oxidation: a
 fully Rust userspace on a well-kept Linux kernel. There is no
 Pure download yet; milestone 1 booted in QEMU, the alpha
 installer writes disk image files only, and the live ISO is

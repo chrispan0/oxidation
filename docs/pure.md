@@ -1,7 +1,7 @@
-# Oxidation Pure: 2.3 Bronze
+# Oxidation Pure: 2.4 Bronze
 
 Decision (Chris, 2026-12-24): **Pure is Oxidation.** Version
-**2.3.0-alpha, codename Bronze** (2.0.0-beta milestone 1, bumped 2.1, 2.2, then 2.3 on 2026-12-25 for the Ventoy ISO, bare-metal console, and first-boot wizard/login fixes), is a fully Rust userspace on a
+**2.4.0-alpha, codename Bronze** (2.0.0-beta milestone 1, bumped 2.1, 2.2, then 2.3 on 2026-12-25 for the Ventoy ISO, bare-metal console, and first-boot wizard/login fixes, then 2.4 on 2026-12-25 for the bootable dist rootfs tarball, READY-on-fail-closed, sibling serial-marker, and docs-accuracy fixes), is a fully Rust userspace on a
 well-kept Linux kernel. It replaces the AlmaLinux/bootc/systemd
 appliance (1.x Azure), which is frozen: donor code and reference
 only, no new appliance release. Unstable is allowed in the alpha;
@@ -315,7 +315,7 @@ inventoried per pin in [pure-unsafe-ledger.md](pure-unsafe-ledger.md)
 
 ## Transition plan
 
-1. **Now (2.3.0-alpha Bronze):** Pure lands on `main` trunk-
+1. **Now (2.4.0-alpha Bronze):** Pure lands on `main` trunk-
    based. Appliance code (Containerfile, bootc scripts, systemd
    units) stays in tree as donor/reference, frozen: bugfixes only
    if they unblock Pure, no appliance release prep.

@@ -2267,7 +2267,8 @@ pub fn run_pure() -> io::Result<()> {
     let pid = std::process::id();
     install_panic_hook();
     log(&format!(
-        "Oxidation Pure 2.3 Bronze (alpha) host PID 1 starting (pid {pid})"
+        "Oxidation Pure {} Bronze host PID 1 starting (pid {pid})",
+        env!("CARGO_PKG_VERSION")
     ));
 
     let mut config = match fs::read_to_string(PURE_CONFIG_PATH) {
@@ -3701,7 +3702,7 @@ fn run_console_login() -> io::Result<()> {
         .unwrap_or(1000);
 
     println!();
-    println!("Oxidation Pure 2.3 Bronze (alpha)");
+    println!("Oxidation Pure {} Bronze", env!("CARGO_PKG_VERSION"));
     println!("Console login requires the {admin_user} password; root is locked.");
     let stdin = io::stdin();
     let mut failures: u32 = 0;

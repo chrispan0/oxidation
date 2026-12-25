@@ -301,7 +301,7 @@ reinstall with data carry-over:
 
 ## Release process: Pure ISO and qcow2
 
-- **Pure ISO**: in 2.3.0-alpha this is live/trial media only
+- **Pure ISO**: in 2.4.0-alpha this is live/trial media only
   (kernel+initramfs rootfs; choosing "Install to disk" in the
   wizard explains real-disk install is not enabled in alpha
   and leaves disks untouched). Installer media carrying

@@ -11,7 +11,7 @@
 > Release-artifact signing is [pure-signed-artifacts.md](pure-signed-artifacts.md).
 
 At design time Pure was called Oxidation 2.0 BETA (Chris,
-2026-12-24 evening); the current version is 2.3.0-alpha
+2026-12-24 evening); the current version is 2.4.0-alpha
 Bronze. It is a fully Rust userspace on a
 well-kept Linux kernel. The AlmaLinux/bootc/systemd appliance is donor
 code only. This note designs Pure's atomic update story without

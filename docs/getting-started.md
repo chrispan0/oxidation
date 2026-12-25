@@ -1,7 +1,7 @@
 # Getting started (legacy 1.1 appliance)
 
 > **This page is the legacy route.** Oxidation is now Pure
-> 2.3.0-alpha Bronze (fully Rust userspace, no public Pure
+> 2.4.0-alpha Bronze (fully Rust userspace, no public Pure
 > download yet, live ISO Live/trial only with real-disk
 > install not enabled in alpha); see [pure.md](pure.md) and
 > [pure-beta-testers.md](pure-beta-testers.md). The build and
