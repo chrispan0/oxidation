@@ -15,6 +15,18 @@ default = []
 # is zero-dependency with or without this feature.
 https = ["dep:rustls", "dep:rustls-native-certs"]
 
+# Setuid-root id-mapping helpers (installed 4755 by the rootfs
+# builders): rootless range mapping for oxctl compose / youki.
+# Safe Rust like the rest of the crate; see src/idmap.rs for the
+# authorization rules.
+[[bin]]
+name = "newuidmap"
+path = "src/bin/newuidmap.rs"
+
+[[bin]]
+name = "newgidmap"
+path = "src/bin/newgidmap.rs"
+
 [[bin]]
 name = "oxidation-contain-pull"
 path = "src/bin/oxidation-contain-pull.rs"

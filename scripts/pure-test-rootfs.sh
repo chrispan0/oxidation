@@ -99,6 +99,27 @@ else
   echo "FAIL smoke: oxctl compose usage missing -- $(echo "$out" | head -3 | tr '\n' ' ')"
   smoke_fail=1
 fi
+# Id-mapping helpers must be present AND setuid: without the bit
+# rootless range mapping silently degrades to single-ID.
+for helper in newuidmap newgidmap; do
+  if [ -u "$rootfs/usr/bin/$helper" ]; then
+    echo "PASS smoke: $helper present and setuid"
+  else
+    echo "FAIL smoke: $helper missing or not setuid in rootfs"
+    smoke_fail=1
+  fi
+  # Refusal smoke: mapping root's id for a bogus pid must fail
+  # closed with a named refusal, never succeed.
+  if out="$(inroot /usr/bin/$helper 999999 0 0 1 2>&1)"; then
+    echo "FAIL smoke: $helper accepted mapping uid 0"
+    smoke_fail=1
+  elif echo "$out" | grep -q "$helper:"; then
+    echo "PASS smoke: $helper refuses uid 0 mapping -- $(echo "$out" | head -1)"
+  else
+    echo "FAIL smoke: $helper refusal unclear -- $(echo "$out" | head -3 | tr '\n' ' ')"
+    smoke_fail=1
+  fi
+done
 if [ -x "$rootfs/usr/bin/youki" ]; then
   smoke "youki version" inroot /usr/bin/youki --version
 else

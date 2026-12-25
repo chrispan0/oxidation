@@ -87,6 +87,7 @@ youki_budget=${OX_PURE_YOUKI_BUDGET_BYTES:-12000000}
 # docs/pure-tools.md). Per-tool plus a total: growth in any one
 # tool, or the set as a whole, is a reviewed decision.
 tools_total_budget=${OX_PURE_TOOLS_TOTAL_BUDGET_BYTES:-16000000}
+idmap_budget=${OX_PURE_IDMAP_BUDGET_BYTES:-1000000}
 [ ! -e "$out" ] || { echo "refusing to overwrite existing $out" >&2; exit 2; }
 
 fail=0
@@ -143,6 +144,25 @@ else
   echo "Build it with: cargo build -p oxidation-contain --features https" >&2
   fail=1
 fi
+# Setuid-root id-mapping helpers (rootless range mapping for
+# oxctl compose / youki). Required like oxidation-contain-pull:
+# a rootfs without them silently degrades to single-ID mapping.
+for helper in newuidmap newgidmap; do
+  if [ -f "$oxidation_bin/$helper" ]; then
+    install -s -m 4755 "$oxidation_bin/$helper" "$out/usr/bin/$helper"
+    check_static "$oxidation_bin/$helper" "$helper" 0
+    helper_size=$(stat -c%s "$out/usr/bin/$helper")
+    echo "$helper installed size: $helper_size bytes (budget $idmap_budget, setuid)"
+    if [ "$helper_size" -gt "$idmap_budget" ]; then
+      echo "ERROR: $helper $helper_size bytes exceeds budget $idmap_budget" >&2
+      fail=1
+    fi
+  else
+    echo "ERROR: $helper missing from $oxidation_bin" >&2
+    echo "Build it with: cargo build -p oxidation-contain" >&2
+    fail=1
+  fi
+done
 if [ -n "$youki" ]; then
   install -s -m 0755 "$youki" "$out/usr/bin/youki"
   check_static "$youki" "youki" 0
@@ -325,6 +345,7 @@ EOF
 # Rootless containers: oxctl compose reads subuid/subgid ranges
 # for the user-namespace mapping; without them youki create
 # fails on mount uid mapping (measured in-guest 2026-12-24).
+# The setuid helpers above authorize exactly this range.
 printf 'oxidation:100000:65536\n' > "$out/etc/subuid"
 printf 'oxidation:100000:65536\n' > "$out/etc/subgid"
 chmod 0640 "$out/etc/shadow"

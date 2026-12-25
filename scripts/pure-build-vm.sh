@@ -185,7 +185,7 @@ else
 fi
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
-  oxidation-netd oxctl oxidation-contain-pull; do
+  oxidation-netd oxctl oxidation-contain-pull newuidmap newgidmap; do
   [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
   desc=$(file -b "$BIN/$bin")
   case "$desc" in
@@ -368,6 +368,20 @@ if [ "$contain_pull_size" -gt "${OX_PURE_CONTAIN_PULL_BUDGET_BYTES:-3000000}" ];
   echo "FAIL: oxidation-contain-pull $contain_pull_size bytes exceeds budget ${OX_PURE_CONTAIN_PULL_BUDGET_BYTES:-3000000}" >&2
   exit 1
 fi
+# Setuid-root id-mapping helpers: rootless range mapping for
+# oxctl compose / youki (crates/oxidation-contain/src/idmap.rs).
+# 4755 + fakeroot root ownership in the cpio below is what makes
+# them setuid root in the guest; without the bit compose falls
+# back to single-ID mapping and says so.
+for helper in newuidmap newgidmap; do
+  install -s -m 4755 "$BIN/$helper" "$ROOTFS/bin/$helper"
+  helper_size=$(stat -c%s "$ROOTFS/bin/$helper")
+  echo "containers: $helper ($helper_size bytes installed, stripped, setuid)"
+  if [ "$helper_size" -gt "${OX_PURE_IDMAP_BUDGET_BYTES:-1000000}" ]; then
+    echo "FAIL: $helper $helper_size bytes exceeds budget ${OX_PURE_IDMAP_BUDGET_BYTES:-1000000}" >&2
+    exit 1
+  fi
+done
 if [ -n "$YOUKI_BIN" ]; then
   desc=$(file -b "$YOUKI_BIN")
   case "$desc" in
@@ -541,8 +555,9 @@ printf '/bin/sh\n/bin/brush\n/bin/oxsh\n' > "$ROOTFS/etc/shells"
 # for the user-namespace mapping; without them youki create
 # fails on mount uid mapping (measured in-guest 2026-12-24).
 # One admin range for now; per-user ranges are user-management
-# work. Cgroup delegation for rootless youki is still owed by
-# PID 1 (docs/pure-containers.md).
+# work. The setuid newuidmap/newgidmap helpers above authorize
+# exactly this range; PID 1 delegates the admin cgroup subtree
+# at boot (docs/pure-containers.md).
 printf 'oxidation:100000:65536\n' > "$ROOTFS/etc/subuid"
 printf 'oxidation:100000:65536\n' > "$ROOTFS/etc/subgid"
 printf 'oxidation\n' > "$ROOTFS/etc/hostname"

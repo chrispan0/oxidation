@@ -31,6 +31,7 @@
 pub mod compose;
 #[cfg(feature = "https")]
 pub mod https;
+pub mod idmap;
 mod inflate;
 mod json;
 pub mod pull;
