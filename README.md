@@ -204,9 +204,7 @@ Start at the [docs index](docs/README.md). Pure first:
   [release gates](docs/release-gates.md) ·
   [supply chain](docs/supply-chain.md)
 - [Brand kit](brand/BRAND.md) · [Static site source](site/index.html)
-  (still the 1.1 page until a Pure artifact exists; Pure copy is
-  drafted in [docs/site/pure-copy-draft.md](docs/site/pure-copy-draft.md),
-  not deployed)
+  (oxidation.me, Pure-first; 1.1 marked legacy)
 
 ## Contributing
 

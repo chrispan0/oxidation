@@ -75,9 +75,8 @@ versions of the same decision:
   [Phase 2 build report](phase2-build-report.md)
 - Key custody: [ceremony checklist](key-ceremony-checklist.md) ·
   [custody runbook](key-custody-runbook.md)
-- Site copy draft (not deployed; oxidation.me stays the 1.1 page
-  until a Pure artifact exists):
-  [pure-copy-draft.md](site/pure-copy-draft.md)
+- Site source: [`site/`](../site/index.html) is oxidation.me,
+  Pure-first, deployed by the Pages workflow.
 - Marketing prep (honest claims only, nothing posted without exact
   approval): [teaser copy](marketing/teaser-copy.md) ·
   [asset checklist](marketing/asset-checklist.md) ·
