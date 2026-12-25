@@ -1,0 +1,3 @@
+#!/bin/sh
+# hello-ox: sample extra tool for oxpkg extra (see docs/oxpkg-extra.md).
+echo "hello-ox 1.0.0: signed extra tool, installed by oxpkg extra"

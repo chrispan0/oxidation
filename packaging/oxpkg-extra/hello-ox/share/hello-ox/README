@@ -1,0 +1,3 @@
+hello-ox is the sample extra tool for `oxpkg extra`.
+Pack it with: oxpkg extra pack --src packaging/oxpkg-extra/hello-ox --name hello-ox --version 1.0.0 --signing-key <key> --repo <repo>
+See docs/oxpkg-extra.md.

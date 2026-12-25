@@ -223,6 +223,10 @@ Oxidation is image-mode: packages belong in the signed OS image, not
 layered onto a read-only `/usr`. oxpkg therefore wraps rpm/dnf
 read-only and refuses mutation on immutable hosts. It does not
 reimplement dnf's solver (docs/decisions.md: RPM-native, oxpkg wraps).
+For Oxidation Pure extra tools there is a separate signed package
+manager, `oxpkg extra install|remove|list|verify|rollback`
+(content-addressed store, generation profiles, unsigned packages
+refused); see [oxpkg-extra.md](oxpkg-extra.md).
 
 ```
 oxpkg status                    host tools, booted/staged/rollback images
