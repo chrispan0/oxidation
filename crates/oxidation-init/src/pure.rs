@@ -523,8 +523,17 @@ fn write_console(line: &str) {
     // console and kmsg directly, best-effort, never panicking on
     // a closed or absent stderr the way eprintln! can.
     let _ = writeln!(io::stderr().lock(), "{line}");
-    for path in ["/dev/tty0", "/dev/kmsg"] {
-        if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+    // Mirror to the physical console only when stderr is not
+    // already it (direct-kernel serial boots), else every line
+    // prints twice on the laptop screen.
+    let stderr_target = fs::read_link("/proc/self/fd/2")
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !matches!(
+        stderr_target.as_str(),
+        "/dev/tty0" | "/dev/console" | "/dev/tty"
+    ) {
+        if let Ok(mut file) = OpenOptions::new().write(true).open("/dev/tty0") {
             let _ = writeln!(file, "{line}");
         }
     }
