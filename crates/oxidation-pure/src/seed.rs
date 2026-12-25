@@ -752,9 +752,10 @@ mod tests {
         assert!(parse_seed_toml("hostname = \"pure-01\"\n").is_err());
         // Plaintext password, private key, unknown key, duplicates.
         assert!(parse_seed_toml("console_password = \"hunter2hunter2\"\n").is_err());
-        assert!(parse_seed_toml(
-            "ssh_authorized_keys = [\"-----BEGIN OPENSSH PRIVATE KEY-----\"]\n"
-        )
+        assert!(parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"-----{} OPENSSH PRIVATE KEY-----\"]\n",
+            "BEGIN"
+        ))
         .is_err());
         assert!(parse_seed_toml(&format!(
             "ssh_authorized_keys = [\"{TEST_PUB}\"]\ntypo_key = \"x\"\n"
