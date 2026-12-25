@@ -116,6 +116,16 @@
 #                         compose up cannot run containers in
 #                         such an image. Never copy the dynamic
 #                         glibc youki build in: Pure is musl-only.
+#   OX_PURE_TOOLS_DIR     prebuilt static-musl alpha tools dir
+#                         (find/xargs/grep/sed/awk/tar; all five
+#                         families ship in alpha, Chris
+#                         2026-12-25, docs/pure-tools.md). When
+#                         unset, the pinned set is built with
+#                         packaging/tools/build-tools.sh.
+#                         OX_PURE_ALLOW_NO_TOOLS=1 is the explicit
+#                         fallback for toolchain-less proof
+#                         builds; it is labelled in the build
+#                         output and is not a shipped image.
 #   OX_PURE_CA_BUNDLE     PEM CA bundle installed as
 #                         /etc/ssl/certs/ca-certificates.crt for
 #                         rustls-native-certs (registry HTTPS).
@@ -223,6 +233,21 @@ if [ -z "$YOUKI_BIN" ] && [ "${OX_PURE_ALLOW_NO_YOUKI:-0}" != "1" ]; then
   else
     echo "FAIL: youki musl build failed. Supply OX_PURE_YOUKI_BIN=<static-musl youki>," >&2
     echo "or set OX_PURE_ALLOW_NO_YOUKI=1 for a containers-less proof build." >&2
+    exit 1
+  fi
+fi
+
+# Alpha tools ship by default, same rule as brush/coreutils/youki:
+# prebuilt wins, otherwise build the pinned set, fail closed.
+TOOLS_DIR=${OX_PURE_TOOLS_DIR:-}
+if [ -z "$TOOLS_DIR" ] && [ "${OX_PURE_ALLOW_NO_TOOLS:-0}" != "1" ]; then
+  echo "== building pinned alpha tools (find/xargs/grep/sed/awk/tar) =="
+  if OUT="$OUT/tools-build" packaging/tools/build-tools.sh; then
+    TOOLS_DIR="$OUT/tools-build/bin"
+  else
+    echo "FAIL: tools build failed. Supply OX_PURE_TOOLS_DIR=<dir with" >&2
+    echo "find/xargs/grep/sed/awk/tar>, or set OX_PURE_ALLOW_NO_TOOLS=1" >&2
+    echo "for a tools-less proof build (not a shipped image)." >&2
     exit 1
   fi
 fi
@@ -438,6 +463,48 @@ if [ -n "$COREUTILS_BIN" ]; then
   done
 else
   echo "coreutils: NONE (EXPLICIT OX_PURE_ALLOW_NO_COREUTILS fallback; not a shipped image)"
+fi
+if [ -n "$TOOLS_DIR" ]; then
+  tools_total=0
+  for tool in find xargs grep sed awk tar; do
+    if [ ! -f "$TOOLS_DIR/$tool" ]; then
+      echo "FAIL: tools dir $TOOLS_DIR is missing $tool" >&2
+      echo "Build the pinned set: packaging/tools/build-tools.sh" >&2
+      exit 1
+    fi
+    desc=$(file -b "$TOOLS_DIR/$tool")
+    case "$desc" in
+      *"static-pie linked"*|*"statically linked"*) : ;;
+      *) echo "FAIL: $tool binary is not static musl: $desc" >&2; exit 1 ;;
+    esac
+    install -s -m 0755 "$TOOLS_DIR/$tool" "$ROOTFS/bin/$tool"
+    tool_size=$(stat -c%s "$ROOTFS/bin/$tool")
+    tools_total=$((tools_total + tool_size))
+    case "$tool" in
+      find) tool_budget=${OX_PURE_FIND_BUDGET_BYTES:-4500000} ;;
+      xargs) tool_budget=${OX_PURE_XARGS_BUDGET_BYTES:-1000000} ;;
+      grep) tool_budget=${OX_PURE_GREP_BUDGET_BYTES:-2750000} ;;
+      sed) tool_budget=${OX_PURE_SED_BUDGET_BYTES:-3500000} ;;
+      awk) tool_budget=${OX_PURE_AWK_BUDGET_BYTES:-3250000} ;;
+      tar) tool_budget=${OX_PURE_TAR_BUDGET_BYTES:-2500000} ;;
+    esac
+    echo "tools: $tool ($tool_size bytes installed, budget $tool_budget)"
+    if [ "$tool_size" -gt "$tool_budget" ]; then
+      echo "FAIL: $tool $tool_size bytes exceeds budget $tool_budget" >&2
+      exit 1
+    fi
+  done
+  echo "tools: total $tools_total bytes installed (budget ${OX_PURE_TOOLS_TOTAL_BUDGET_BYTES:-16000000})"
+  if [ "$tools_total" -gt "${OX_PURE_TOOLS_TOTAL_BUDGET_BYTES:-16000000}" ]; then
+    echo "FAIL: tools total $tools_total bytes exceeds budget ${OX_PURE_TOOLS_TOTAL_BUDGET_BYTES:-16000000}" >&2
+    exit 1
+  fi
+  # No egrep/fgrep symlinks: pinned grep ignores argv0 for them
+  # (measured, docs/pure-tools.md); use grep -E / grep -F.
+  install -m 0644 scripts/pure-tools-conformance.sh \
+    "$ROOTFS/etc/oxidation/pure-tools-conformance.sh"
+else
+  echo "tools: NONE (EXPLICIT OX_PURE_ALLOW_NO_TOOLS fallback; find/grep/sed/awk/tar absent, not a shipped image)"
 fi
 if [ -n "${OX_PURE_INTEL_FIRMWARE_DIR:-}" ]; then
   [ -d "$OX_PURE_INTEL_FIRMWARE_DIR" ] || {

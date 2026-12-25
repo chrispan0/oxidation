@@ -258,7 +258,8 @@ unaudited everywhere.
 | Kernel | EL10 6.12 donor kernel + modules | C (+ upstream Rust) | n/a | in-progress: own config/build, update cadence | kernel track |
 | PID 1 / service manager | oxidation-init `--pure` host mode + supervisor | Rust | 0 | done (milestone 1); parity gaps in docs/init-parity.md | track A |
 | libc | musl static-pie everywhere in the Pure rootfs (decision: [pure-libc.md](pure-libc.md)); build fails on any dynamic binary, no glibc fallback | C | n/a | done (alpha) for shipped binaries; sudo-rs/PAM dynamic gap remains | track B/C |
-| Coreutils | uutils coreutils 0.13.0 static-musl multicall in image, full feat_os_unix_musl applet set symlinked per applet | Rust | 0 | done (alpha): cp/mv/rm/df included, caveats in pure-libc.md; findutils/grep/sed/awk/tar still gaps | track A/B |
+| Coreutils | uutils coreutils 0.13.0 static-musl multicall in image, full feat_os_unix_musl applet set symlinked per applet | Rust | 0 | done (alpha): cp/mv/rm/df included, caveats in pure-libc.md | track A/B |
+| Tools (find/grep/sed/awk/tar) | uutils findutils 0.11.0 (find/xargs), uutils grep 0.2.0, uutils sed 0.3.0, hakuxyz awk 0.1.2, uutils tar git `c7d45d2`; static-musl, shipped by default in both builders + CI, 13,980,680 B total stripped against a 16,000,000 B budget | Rust + oniguruma/zstd C exceptions (named) | 0 | done (alpha): conformance gate in CI/chroot/in-VM, GNU differential 51/55 identical; tar subset (no `-C`/`-J`), sed `\U` broken, no egrep/fgrep/locate — gaps in [pure-tools.md](pure-tools.md) | tools track |
 | Shell | brush 0.5.0 pinned (`c10a4238`) as `/bin/sh` and login shell by default in both builders; oxsh authenticator + explicit fallback, nushell optional | Rust | 0 | done (alpha): conformance PASS build host + in-VM, boot proof asserts brush login; upstream brush unsafe ledger still owed | track A/B |
 | sudo / privilege escalation | none in image; sudo-rs in donor | Rust (donor) | 0 | gap: sudo-rs + policy in Pure | unassigned |
 | NTP / time sync | none in image; ntpd-rs in donor | Rust (donor) | 0 | gap | unassigned |
@@ -350,6 +351,14 @@ unaudited everywhere.
   coreutils) when no prebuilt binary is supplied. oxsh is the
   console authenticator and explicit fallback only, never
   presented as POSIX sh.
+- **find/grep/sed/awk/tar ship in alpha** (Chris, 2026-12-25; all
+  five families, not scope-only). Rust implementations, pinned,
+  static-musl, size-budgeted, conformance-gated in CI, chroot and
+  the booted VM. oniguruma (find/grep) and zstd (tar) are named C
+  exceptions, statically linked. tar is an alpha subset (no
+  `-C`/`-J` yet), sed `\U` is broken upstream, awk is hakuxyz/awk
+  because uutils awk panicked on printf/split/gsub/getline at the
+  evaluated rev. Full record: [pure-tools.md](pure-tools.md).
 - **SELinux permissive in alpha.** No policy load and no enforcing
   claim; `selinux=enforcing` in pure.conf is rejected by PID 1 so
   config cannot claim enforcement that does not exist. Enforcing

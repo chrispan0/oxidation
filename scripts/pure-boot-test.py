@@ -160,6 +160,11 @@ def main() -> int:
             ("mkdir -p /tmp/cu; echo hello-coreutils > /tmp/cu/a; cp /tmp/cu/a /tmp/cu/b; mv /tmp/cu/b /tmp/cu/c; cat /tmp/cu/c", b"hello-coreutils"),
             ("df -P /tmp", b"Filesystem"),
             ("rm -rf /tmp/cu; test ! -e /tmp/cu && echo rm-ok", b"rm-ok"),
+            # Alpha tools in-VM (docs/pure-tools.md): conformance
+            # gate plus a find|grep|sed|awk|tar pipeline.
+            ("sh /etc/oxidation/pure-tools-conformance.sh /bin", b"pure tools conformance: PASS"),
+            ("mkdir -p /tmp/tools; echo hello-tools > /tmp/tools/a.txt; find /tmp/tools -name '*.txt' | xargs grep -l hello | sed 's|.*/||' | awk '{print \"tool-\" $1}'", b"tool-a.txt"),
+            ("tar -czf /tmp/tools.tgz /tmp/tools/a.txt; tar -tzf /tmp/tools.tgz", b"a.txt"),
         ]:
             send(command)
             ok &= pump_until(marker, 15, f"cmd_{command.split()[0]}")

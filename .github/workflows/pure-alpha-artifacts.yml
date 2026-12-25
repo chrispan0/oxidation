@@ -163,6 +163,19 @@ jobs:
           ln -sf "$RUNNER_TEMP/brush-build/brush" "$RUNNER_TEMP/sh"
           sh scripts/brush-sh-conformance.sh "$RUNNER_TEMP/sh"
 
+      # Alpha tools ship in the rootfs (Chris, 2026-12-25):
+      # find/xargs/grep/sed/awk/tar, pinned in
+      # packaging/tools/build-tools.sh, conformance-gated here and
+      # in the booted VM. musl-tools above provides the musl C
+      # compiler oniguruma/zstd need (named C exceptions,
+      # docs/pure-tools.md).
+      - name: Build alpha tools (pinned, static musl) and run conformance
+        run: |
+          OUT="$RUNNER_TEMP/tools-build" \
+            packaging/tools/build-tools.sh
+          sh scripts/pure-tools-conformance.sh \
+            "$RUNNER_TEMP/tools-build/bin"
+
       # Containers alpha ships in the rootfs: pinned static-musl
       # youki (static libseccomp, packaging/youki/build-youki.sh)
       # plus a CA bundle so registry HTTPS pull works. The bundle
@@ -183,6 +196,7 @@ jobs:
             --oxidation-bin target/x86_64-unknown-linux-musl/release \
             --coreutils "$RUNNER_TEMP/coreutils-build/coreutils" \
             --brush "$RUNNER_TEMP/brush-build/brush" \
+            --tools-dir "$RUNNER_TEMP/tools-build/bin" \
             --youki "$RUNNER_TEMP/youki-build/bin/youki" \
             --ca-bundle /etc/ssl/certs/ca-certificates.crt \
             --out "$RUNNER_TEMP/pure-rootfs" \
@@ -226,6 +240,7 @@ jobs:
           OX_PURE_BRUSH_BIN="$RUNNER_TEMP/brush-build/brush" \
           OX_PURE_COREUTILS_BIN="$RUNNER_TEMP/coreutils-build/coreutils" \
           OX_PURE_YOUKI_BIN="$RUNNER_TEMP/youki-build/bin/youki" \
+          OX_PURE_TOOLS_DIR="$RUNNER_TEMP/tools-build/bin" \
           OX_PURE_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
           OX_PURE_KERNEL_DIR="$RUNNER_TEMP/kernel-donor" \
           OX_PURE_OUT="$RUNNER_TEMP/pure-bundle" \

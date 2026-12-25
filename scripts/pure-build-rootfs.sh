@@ -17,6 +17,11 @@
 #     --brush BIN           # brush binary (required: /bin/sh and the
 #                           # login shell; build it with
 #                           # packaging/brush/build-brush.sh)
+#     --tools-dir DIR       # dir with find/xargs/grep/sed/awk/tar
+#                           # (required: all five tool families ship
+#                           # in alpha, Chris 2026-12-25; build with
+#                           # packaging/tools/build-tools.sh, which
+#                           # writes DIR/bin)
 #     [--nu BIN]            # optional nushell (not the login shell)
 #     [--sudo-bin DIR]      # dir with sudo-rs sudo/su/visudo binaries
 #     [--ntpd BIN]          # ntpd-rs binary
@@ -43,12 +48,13 @@
 # libpam (C) and are flagged in the report instead of silently shipped.
 set -euo pipefail
 
-oxidation_bin="" coreutils="" brush="" nu="" sudo_bin="" ntpd="" youki="" ca_bundle="" out="" tarball=""
+oxidation_bin="" coreutils="" brush="" tools_dir="" nu="" sudo_bin="" ntpd="" youki="" ca_bundle="" out="" tarball=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --oxidation-bin) oxidation_bin="$2"; shift 2 ;;
     --coreutils) coreutils="$2"; shift 2 ;;
     --brush) brush="$2"; shift 2 ;;
+    --tools-dir) tools_dir="$2"; shift 2 ;;
     --nu) nu="$2"; shift 2 ;;
     --sudo-bin) sudo_bin="$2"; shift 2 ;;
     --ntpd) ntpd="$2"; shift 2 ;;
@@ -59,8 +65,11 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-if [ -z "$oxidation_bin" ] || [ -z "$coreutils" ] || [ -z "$brush" ] || [ -z "$out" ]; then
-  echo "usage: $0 --oxidation-bin DIR --coreutils BIN --brush BIN --out DIR [--nu BIN] [--sudo-bin DIR] [--ntpd BIN] [--tarball FILE]" >&2
+if [ -z "$oxidation_bin" ] || [ -z "$coreutils" ] || [ -z "$brush" ] || [ -z "$tools_dir" ] || [ -z "$out" ]; then
+  echo "usage: $0 --oxidation-bin DIR --coreutils BIN --brush BIN --tools-dir DIR --out DIR [--nu BIN] [--sudo-bin DIR] [--ntpd BIN] [--tarball FILE]" >&2
+  echo "tools are required: find/xargs/grep/sed/awk/tar ship in alpha" >&2
+  echo "(docs/pure-tools.md). Build the pinned set with" >&2
+  echo "packaging/tools/build-tools.sh and pass its bin dir." >&2
   echo "brush is required: shipped Pure rootfs has brush as /bin/sh and" >&2
   echo "the login shell (docs/pure-shell-brush.md). Build the pinned" >&2
   echo "static-musl brush with packaging/brush/build-brush.sh." >&2
@@ -74,6 +83,10 @@ brush_budget=${OX_PURE_BRUSH_BUDGET_BYTES:-10000000}
 coreutils_budget=${OX_PURE_COREUTILS_BUDGET_BYTES:-14000000}
 contain_pull_budget=${OX_PURE_CONTAIN_PULL_BUDGET_BYTES:-3000000}
 youki_budget=${OX_PURE_YOUKI_BUDGET_BYTES:-12000000}
+# Alpha tools budgets (installed, stripped; measured 2026-12-25,
+# docs/pure-tools.md). Per-tool plus a total: growth in any one
+# tool, or the set as a whole, is a reviewed decision.
+tools_total_budget=${OX_PURE_TOOLS_TOTAL_BUDGET_BYTES:-16000000}
 [ ! -e "$out" ] || { echo "refusing to overwrite existing $out" >&2; exit 2; }
 
 fail=0
@@ -154,8 +167,9 @@ fi
 # Pure there is no GNU fallback, so they ship with the documented
 # caveats in docs/pure-libc.md, cross-filesystem mv mtime first).
 # Scope decision (2026-12-24): the full feat_os_unix_musl applet
-# set of the pinned uutils, one multicall binary, nothing else
-# from the GNU-tool family (no findutils/grep/sed/awk/tar yet).
+# set of the pinned uutils, one multicall binary. The rest of the
+# GNU-tool family (findutils/grep/sed/awk/tar) ships separately
+# below since 2026-12-25 (docs/pure-tools.md).
 install -s -m 0755 "$coreutils" "$out/usr/bin/coreutils"
 check_static "$coreutils" "coreutils (uutils)" 0
 cu_size=$(stat -c%s "$out/usr/bin/coreutils")
@@ -216,6 +230,46 @@ echo "shell: /bin/sh -> brush (login shell); oxsh fallback linked"
 mkdir -p "$out/usr/share/oxidation"
 install -m 0644 "$(dirname "$0")/brush-sh-conformance.sh" \
   "$out/usr/share/oxidation/brush-sh-conformance.sh"
+
+# Alpha tools: find/xargs (uutils findutils), grep (uutils), sed
+# (uutils), awk (hakuxyz), tar (uutils, alpha subset). All five
+# families ship by decision (Chris, 2026-12-25); pins, sizes,
+# conformance and gaps in docs/pure-tools.md. No egrep/fgrep
+# symlinks: the pinned grep does not honour argv0 for them
+# (measured), so a symlink would silently run BRE grep.
+tools_total=0
+for tool in find xargs grep sed awk tar; do
+  if [ ! -f "$tools_dir/$tool" ]; then
+    echo "ERROR: tools dir $tools_dir is missing $tool" >&2
+    echo "Build the pinned set: packaging/tools/build-tools.sh" >&2
+    fail=1
+    continue
+  fi
+  install -s -m 0755 "$tools_dir/$tool" "$out/usr/bin/$tool"
+  check_static "$tools_dir/$tool" "$tool" 0
+  tool_size=$(stat -c%s "$out/usr/bin/$tool")
+  tools_total=$((tools_total + tool_size))
+  case "$tool" in
+    find) tool_budget=${OX_PURE_FIND_BUDGET_BYTES:-4500000} ;;
+    xargs) tool_budget=${OX_PURE_XARGS_BUDGET_BYTES:-1000000} ;;
+    grep) tool_budget=${OX_PURE_GREP_BUDGET_BYTES:-2750000} ;;
+    sed) tool_budget=${OX_PURE_SED_BUDGET_BYTES:-3500000} ;;
+    awk) tool_budget=${OX_PURE_AWK_BUDGET_BYTES:-3250000} ;;
+    tar) tool_budget=${OX_PURE_TAR_BUDGET_BYTES:-2500000} ;;
+  esac
+  echo "$tool installed size: $tool_size bytes (budget $tool_budget)"
+  if [ "$tool_size" -gt "$tool_budget" ]; then
+    echo "ERROR: $tool $tool_size bytes exceeds budget $tool_budget" >&2
+    fail=1
+  fi
+done
+echo "tools total installed size: $tools_total bytes (budget $tools_total_budget)"
+if [ "$tools_total" -gt "$tools_total_budget" ]; then
+  echo "ERROR: tools total $tools_total bytes exceeds budget $tools_total_budget" >&2
+  fail=1
+fi
+install -m 0644 "$(dirname "$0")/pure-tools-conformance.sh" \
+  "$out/usr/share/oxidation/pure-tools-conformance.sh"
 
 if [ -n "$nu" ]; then
   install -s -m 0755 "$nu" "$out/usr/bin/nu"

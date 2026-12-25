@@ -80,9 +80,9 @@ Build notes that matter for reproducibility:
   for a harder reason.
 - **Coreutils scope decision (2026-12-24): ship the full
   feat_os_unix_musl set as one multicall binary, symlinked per
-  applet, and nothing else from the GNU-tool family yet** (no
-  findutils, grep, sed, awk or tar in the base image; those are
-  documented gaps below, not silent omissions). A reduced
+  applet.** The rest of the GNU-tool family (findutils, grep,
+  sed, awk, tar) joined the base image on 2026-12-25 as its own
+  pinned, budgeted set (docs/pure-tools.md). A reduced
   67-applet build (script/admin essentials: cp/mv/rm/df, ls, cat,
   chmod/chown, mkdir, test, sort, date, stat, sha256sum, ...)
   was measured on the BITSoc builder at 11,586,488 B stripped
@@ -215,9 +215,9 @@ Rust implementation, own crate or upstream work needed.
 |---|---|---|---|
 | PID 1 / service supervision | oxidation-init (donor) | exists | Track A owns boot, timers scheduling, device events. Timer units parse/validate today; scheduling is unimplemented. |
 | Core utilities | uutils coreutils 0.13.0 | proven | Including cp/mv/rm/df; differential results below. Ubuntu 26.10 ships uutils for all 105 tools; upstream 0.13 passes ~97% of executed GNU tests. |
-| find/grep/diff | uutils findutils, grep, diffutils | exists (beta) | Not in proof rootfs yet; add next. grep may pull oniguruma (C) depending on features; check before shipping. |
-| sed / awk | uutils sed (alpha), uutils awk | gap | Not drop-in ready. Scripts in Pure should be nushell/Rust, not sed/awk, until these mature. |
-| tar | uutils tar | exists | Uses system zstd (C) in some builds; pure-Rust compression crates exist (zstd-safe still binds C; flate2/miniz is Rust). Decide per format. |
+| find/xargs, grep | uutils findutils 0.11.0, uutils grep 0.2.0 | proven | Shipped in alpha rootfs by default (2026-12-25, docs/pure-tools.md). oniguruma (C) is an unconditional dependency at these pins: named exception, statically linked, needs a musl C compiler to build. diffutils still not shipped. |
+| sed / awk | uutils sed 0.3.0, hakuxyz awk 0.1.2 | proven (alpha) | Shipped 2026-12-25 (docs/pure-tools.md). sed `\U` case conversion broken upstream; awk is hakuxyz, not uutils awk (panicked on printf/split/gsub/getline at the evaluated rev). POSIX surface is the contract, no gawk claim. |
+| tar | uutils tar git `c7d45d2` (no crates.io release) | proven (alpha subset) | Shipped 2026-12-25 (docs/pure-tools.md). zstd (C, zstd-sys) is a named exception; gzip via flate2/zlib-rs (Rust). No `-C`/`-J`/bzip2 yet. |
 | Login shell | brush 0.5.0 as `/bin/sh` | proven | Console (after oxsh password auth) and SSH login shell, boot-proof asserted. nushell 0.118.0 remains an optional interactive shell, not the login shell: it is not POSIX and costs 60+ MB trimmed. |
 | `/bin/sh` (POSIX) | brush (Rust POSIX/bash-compatible shell) | proven | Chris chose brush as /bin/sh and login shell. Both builders ship it by default (pinned build when no prebuilt binary is supplied; tarball assembler requires `--brush` and fails closed); oxsh is the authenticator and explicit fallback only. Conformance gate PASS on build host, in chroot rootfs, and in the booted VM. Upstream brush/coreutils unsafe ledger still owed; Oxidation code stays zero-unsafe. |
 | sudo / su / visudo | sudo-rs 0.2.16 | proven with C caveat | Builds for musl but links Linux-PAM (C) and its modules are dlopen'ed C. See auth row. |

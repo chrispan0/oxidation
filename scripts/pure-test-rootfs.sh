@@ -67,6 +67,12 @@ if [ -x "$rootfs/usr/bin/nu" ]; then
 else
   echo "NOTE: nushell not in rootfs (optional; brush is the login shell)"
 fi
+# Alpha tools ship in the rootfs (docs/pure-tools.md): versions,
+# the conformance gate in-chroot, and a tar round-trip.
+for tool in find xargs grep sed awk tar; do
+  smoke "$tool version" inroot /usr/bin/$tool --version
+done
+smoke "pure tools conformance gate" inroot /bin/sh /usr/share/oxidation/pure-tools-conformance.sh /usr/bin
 smoke "uutils cp --version" inroot /usr/bin/cp --version
 smoke "uutils df -h /" inroot /usr/bin/df -h /
 smoke "oxidation-log help" inroot /usr/bin/oxidation-log --help

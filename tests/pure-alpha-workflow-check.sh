@@ -51,6 +51,10 @@ has 'brush-sh-conformance' "brush sh conformance gate in CI"
 has '--brush' "brush passed to rootfs assembler"
 has 'OX_PURE_BRUSH_BIN' "brush passed to VM bundle builder"
 has 'OX_PURE_COREUTILS_BIN' "coreutils passed to VM bundle builder"
+has 'packaging/tools/build-tools.sh' "pinned alpha tools build step"
+has 'pure-tools-conformance' "alpha tools conformance gate in CI"
+has '--tools-dir' "tools passed to rootfs assembler"
+has 'OX_PURE_TOOLS_DIR' "tools passed to VM bundle builder"
 hasnt 'cosign sign .*--key|COSIGN_PASSWORD|--tlog-upload=false' \
     "no key-based signing, Rekor upload stays on for blobs"
 

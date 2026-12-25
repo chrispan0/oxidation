@@ -7,6 +7,9 @@
 #   - shim: Secure Boot first-stage, C exception approved by Chris
 #     2026-12-24 (docs/pure.md decisions). Bootloader track owns it.
 #   - musl + ring C/asm: the libc/crypto boundary (docs/pure-libc.md).
+#   - oniguruma + zstd C, statically linked into the alpha tools
+#     find/grep/tar (docs/pure-tools.md). Named, budgeted, and the
+#     exit is a pure-Rust regex/zstd when upstream allows it.
 #
 # This gate fails if a C tool leaks onto the Pure path outside its
 # named exception site: nft anywhere in the guard/rootfs build,
@@ -49,6 +52,10 @@ grep -q "C exception" crates/oxidation-pure/src/bin/oxidation-pure-install.rs \
   || { echo "FAIL: installer no longer names the mke2fs exception" >&2; fail=1; }
 grep -q "documented C" docs/pure-boot-update.md \
   || { echo "FAIL: pure-boot-update.md lost the exception record" >&2; fail=1; }
+grep -q "oniguruma" docs/pure-tools.md \
+  || { echo "FAIL: pure-tools.md lost the oniguruma exception record" >&2; fail=1; }
+grep -q "zstd" docs/pure-tools.md \
+  || { echo "FAIL: pure-tools.md lost the zstd exception record" >&2; fail=1; }
 echo "ok: exception sites name themselves"
 
 [ "$fail" = 0 ] || exit 1
