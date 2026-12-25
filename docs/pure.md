@@ -96,9 +96,9 @@ admin console shell at uid 1000. Device manager beyond devtmpfs
 (`crates/oxidation-init/src/devmgr.rs`): modalias coldplug via
 `modules.alias`/`modules.dep`/`modules.builtin`, kobject uevent
 hotplug (QEMU `device_add` proof), `/dev/disk/by-label` links,
-optional firmware bundle path. SELinux is pinned
-permissive-alpha (enforcing is the beta gate; no policy loaded
-yet).
+optional firmware bundle path. SELinux tries enforcing in alpha
+with a documented permissive fallback (Pure's own policy loaded
+by PID 1; docs/pure-selinux-gates.md).
 
 Alpha progress landed later on 2026-12-24 (main, small signed
 commits; each item's gaps stay listed):
@@ -202,8 +202,9 @@ commits; each item's gaps stay listed):
   burst 5) still drops unpaced automation.
 
 Honest limits: direct-kernel boots without a slot still run
-from the initramfs (ephemeral var, loudly logged); no SELinux
-policy load (permissive-alpha only); coldplug can only load
+from the initramfs (ephemeral var, loudly logged); SELinux
+enforcing is alpha-try with permissive fallback, not yet the
+beta gate soak; coldplug can only load
 modules actually shipped in the rootfs (the static list remains
 the storage floor, unshipped drivers are logged not loaded); no
 Wi-Fi association on hardware (transport + hwsim proof landed,
@@ -215,7 +216,7 @@ profile are gaps), A/B update + rollback proven end to end in the staged
 QEMU proof (stage, reboot, mark-good, tampered payload/manifest
 rejected, bad-slot rollback; docs/pure-boot-update.md) but not
 yet wired into the shipped image,
-SELinux enforcing is a beta gate, and block-device install /
+the SELinux zero-AVC enforcing soak is a beta gate, and block-device install /
 bare-metal and Ventoy mileage are still alpha gates. The keyless
 alpha ISO and qcow2 boot under QEMU/OVMF to a login prompt and,
 with an OXSEED seed disk, to SSH (2026-12-25, bitsoc-svr, KVM q35:
@@ -290,7 +291,7 @@ unaudited everywhere.
 | Auth / PAM | key-only SSH; console admin Argon2id password, root locked, lockout + audit | Rust | 0 | done (alpha); sudo auth / user management still gap | track A |
 | TLS / crypto | russh/ring for SSH; rustls HTTPS in oxidation-contain pull; web is plain HTTP loopback in proof | Rust | 0 | gap: rustls for web/agent, CA bundle management | web track |
 | Device manager | devtmpfs + static list + devmgr coldplug/hotplug/by-label | Rust | 0 | done (alpha); no udev rules, no firmware user-helper | track A |
-| SELinux | permissive-alpha pin (decision 2026-12-24), no policy loaded | policy | n/a | gap: policy load + relabel; enforcing soak is a beta gate | unassigned |
+| SELinux | own monolithic policy (selinux/pure), PID 1 load + service domains + known-path relabel; alpha tries enforcing, permissive fallback documented | policy + Rust | 0 | gap: enforcing soak/AVC-clean beta gate, contain/netd/wpa/installer transition wiring | selinux track |
 | Firmware | optional Intel bundle at `/lib/firmware`, absent by default (decided 2026-12-24) | binary | n/a | gap: optional package + licensing inventory | kernel track |
 | Persistent rootfs | A/B ext4 slot root ro + ext4 var rw, switch_root stage 2 (install-proof proven) | Rust | 0 | done (alpha); encryption gap, A/B update wiring into shipped image gap (staged proof passes) | track A |
 | Backup / restore | oxidation-backup prototype (donor) | Rust | 0 | in-progress | unassigned |
@@ -365,10 +366,15 @@ unaudited everywhere.
   `-C`/`-J` yet), sed `\U` is broken upstream, awk is hakuxyz/awk
   because uutils awk panicked on printf/split/gsub/getline at the
   evaluated rev. Full record: [pure-tools.md](pure-tools.md).
-- **SELinux permissive in alpha.** No policy load and no enforcing
-  claim; `selinux=enforcing` in pure.conf is rejected by PID 1 so
-  config cannot claim enforcement that does not exist. Enforcing
-  soak is a beta gate.
+- **SELinux enforcing-try in alpha.** Pure's own policy
+  (`selinux/pure/policy.conf`) is compiled on the build host,
+  loaded by PID 1, and services transition to confined domains
+  (agent/web/SSH monitor+worker/guard/firstboot/getty/admin).
+  `selinux=enforcing` is the shipped default; the documented
+  fallback is `ox.selinux=permissive` on the kernel command line
+  or `selinux=permissive` in pure.conf, and a policy-load failure
+  falls back permissive loudly in alpha. The zero-AVC enforcing
+  soak remains the beta gate (docs/pure-selinux-gates.md).
 - **Intel firmware is an optional bundle**, not in the base image
   by default. The VM builder copies an explicitly provided bundle
   with a manifest; licensing inventory is still required before
@@ -396,7 +402,8 @@ unaudited everywhere.
 - **Security posture:** web UI is loopback-only, token-
   authenticated, and uid-dropped after bind; SSH is key-only
   with the privsep split (host key still passes to the worker
-  in memory). No SELinux policy load (permissive-alpha).
+  in memory). SELinux tries enforcing in alpha with permissive
+  fallback; the beta soak is still owed.
   Console passwordless root is fixed: admin Argon2id password,
   root locked by default. Guard applies over direct nfnetlink,
   no `nft` binary.
