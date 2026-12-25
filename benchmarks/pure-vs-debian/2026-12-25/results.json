@@ -1,0 +1,978 @@
+{
+ "bench": {
+  "meta": {
+   "host": "bitsoc-svr",
+   "host_kernel": "6.19.14-108.fc42.x86_64",
+   "host_cpu": "Intel(R) Xeon(R) CPU E5-2690 v3 @ 2.60GHz",
+   "host_cpus": 24,
+   "qemu": "QEMU emulator version 9.2.4 (qemu-9.2.4-2.fc42)",
+   "vm_shape": "2 vCPU, 4 GiB RAM, 40 GiB virtio disk, q35 KVM cpu=host, OVMF UEFI (Secure Boot off), virtio-net user hostfwd SSH",
+   "pure_commit": "45943be8261fb37ebb9060116711882e7194127a",
+   "started": "2026-12-25T03:54:38-0500",
+   "load_start": [
+    1.41,
+    1.88,
+    3.88
+   ],
+   "finished": "2026-12-25T04:15:43-0500",
+   "load_end": [
+    2.42,
+    5.15,
+    4.46
+   ]
+  },
+  "provisioning": {
+   "pure": {
+    "installer_s": 30.73,
+    "installer_stdout_tail": "ust fatfs)\next4 root-a/root-b/var written (C exception: mke2fs -d, installer only, see docs/pure-boot-update.md)\nOXIDATION_PURE_INSTALL_OK disk=/data/ox-bench-ledger-0255/bench-run/pure-disk.img hostname=pure-bench slot=a admin_user=oxidation admin_keys=1 host_key=firstboot console=password var=ext4",
+    "first_boot": {
+     "banner_s": 5.166,
+     "banner": "SSH-2.0-Oxidation_Pure",
+     "banner_poll_attempts": 13,
+     "ssh_uname": "Linux",
+     "ssh_works_s": 5.31,
+     "ssh_last": [
+      0,
+      "Linux",
+      "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only."
+     ],
+     "markers": {
+      "pid1": 4.215,
+      "switch_root_ok": 4.958,
+      "host_key_generated": 5.028,
+      "guard_ok": 5.062,
+      "dhcp_lease": 5.09,
+      "pure_ready": 5.136,
+      "login_prompt": 5.142
+     },
+     "pure_pid1_to_services_ms": 365.177701,
+     "shutdown": {
+      "clean": true,
+      "rc": 0,
+      "shutdown_s": 4.68
+     }
+    },
+    "disk_after_first_boot": {
+     "file_bytes": 42949672960,
+     "allocated_bytes": 172290048
+    }
+   },
+   "debian": {
+    "first_boot": {
+     "banner_s": 30.486,
+     "banner": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4",
+     "banner_poll_attempts": 228,
+     "ssh_uname": "Linux",
+     "ssh_works_s": 32.769,
+     "ssh_last": [
+      0,
+      "Linux",
+      "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts."
+     ],
+     "markers": {},
+     "cloud_init_wait_s_after_ssh": 1.11,
+     "cloud_init_output": "status: done\n---\nstatus: done\nStartup finished in 4.790s (kernel) + 21.862s (userspace) = 26.653s \ngraphical.target reached after 21.453s in userspace.\nrunning\nLinux debian-bench 6.12.122+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.122-1 (2026-12-15) x86_64 GNU/Linux\nWarning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\n",
+     "shutdown": {
+      "clean": true,
+      "rc": 0,
+      "shutdown_s": 5.92
+     }
+    },
+    "overlay_after_first_boot": {
+     "file_bytes": 31129600,
+     "allocated_bytes": 31395840
+    }
+   }
+  },
+  "boots": [
+   {
+    "side": "pure",
+    "index": 1,
+    "load_before": [
+     3.67,
+     2.37,
+     3.88
+    ],
+    "mem_mib": 4096,
+    "banner_s": 6.031,
+    "banner": "SSH-2.0-Oxidation_Pure",
+    "banner_poll_attempts": 14,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 6.425,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only."
+    ],
+    "markers": {
+     "pid1": 4.002,
+     "switch_root_ok": 5.537,
+     "host_key_existing": 5.552,
+     "guard_ok": 5.581,
+     "dhcp_lease": 5.601,
+     "pure_ready": 5.637,
+     "login_prompt": 5.648
+    },
+    "pure_pid1_to_services_ms": 355.324901,
+    "load_after_boot": [
+     4.21,
+     2.52,
+     3.91
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 4.83
+    }
+   },
+   {
+    "side": "debian",
+    "index": 1,
+    "load_before": [
+     4.36,
+     2.58,
+     3.92
+    ],
+    "mem_mib": 4096,
+    "banner_s": 13.435,
+    "banner": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4",
+    "banner_poll_attempts": 71,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 14.496,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts."
+    ],
+    "markers": {},
+    "boot_finished_observed_s": 14.931,
+    "boot_finished_wait_s": 0.24,
+    "systemd_analyze": "state=running\nStartup finished in 3.251s (kernel) + 7.244s (userspace) = 10.496s \ngraphical.target reached after 7.096s in userspace.",
+    "systemd_analyze_total_s": 10.496,
+    "load_after_boot": [
+     4.55,
+     2.71,
+     3.94
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 3.75
+    }
+   },
+   {
+    "side": "pure",
+    "index": 2,
+    "load_before": [
+     4.55,
+     2.71,
+     3.94
+    ],
+    "mem_mib": 4096,
+    "banner_s": 5.571,
+    "banner": "SSH-2.0-Oxidation_Pure",
+    "banner_poll_attempts": 13,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 6.96,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only."
+    ],
+    "markers": {
+     "pid1": 3.735,
+     "switch_root_ok": 5.043,
+     "host_key_existing": 5.059,
+     "guard_ok": 5.092,
+     "dhcp_lease": 5.109,
+     "pure_ready": 5.14,
+     "login_prompt": 5.144
+    },
+    "pure_pid1_to_services_ms": 763.390766,
+    "load_after_boot": [
+     4.31,
+     2.72,
+     3.93
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 5.23
+    }
+   },
+   {
+    "side": "debian",
+    "index": 2,
+    "load_before": [
+     4.12,
+     2.71,
+     3.92
+    ],
+    "mem_mib": 4096,
+    "banner_s": 12.705,
+    "banner": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4",
+    "banner_poll_attempts": 66,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 14.042,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts."
+    ],
+    "markers": {},
+    "boot_finished_observed_s": 14.461,
+    "boot_finished_wait_s": 0.22,
+    "systemd_analyze": "state=running\nStartup finished in 2.939s (kernel) + 6.792s (userspace) = 9.732s \ngraphical.target reached after 6.638s in userspace.",
+    "systemd_analyze_total_s": 9.732,
+    "load_after_boot": [
+     4.08,
+     2.77,
+     3.92
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 3.06
+    }
+   },
+   {
+    "side": "pure",
+    "index": 3,
+    "load_before": [
+     4.08,
+     2.77,
+     3.92
+    ],
+    "mem_mib": 4096,
+    "banner_s": 5.932,
+    "banner": "SSH-2.0-Oxidation_Pure",
+    "banner_poll_attempts": 13,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 6.076,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only."
+    ],
+    "markers": {
+     "pid1": 3.89,
+     "switch_root_ok": 5.415,
+     "host_key_existing": 5.431,
+     "guard_ok": 5.466,
+     "dhcp_lease": 5.49,
+     "pure_ready": 5.522,
+     "login_prompt": 5.533
+    },
+    "pure_pid1_to_services_ms": 399.773643,
+    "load_after_boot": [
+     3.98,
+     2.79,
+     3.92
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 6.03
+    }
+   },
+   {
+    "side": "debian",
+    "index": 3,
+    "load_before": [
+     3.98,
+     2.81,
+     3.92
+    ],
+    "mem_mib": 4096,
+    "banner_s": 13.244,
+    "banner": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4",
+    "banner_poll_attempts": 76,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 14.408,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts."
+    ],
+    "markers": {},
+    "boot_finished_observed_s": 14.836,
+    "boot_finished_wait_s": 0.23,
+    "systemd_analyze": "state=running\nStartup finished in 3.171s (kernel) + 6.957s (userspace) = 10.128s \ngraphical.target reached after 6.808s in userspace.",
+    "systemd_analyze_total_s": 10.128,
+    "load_after_boot": [
+     4.58,
+     3.0,
+     3.96
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 3.31
+    }
+   },
+   {
+    "side": "pure",
+    "index": 4,
+    "load_before": [
+     4.21,
+     2.95,
+     3.94
+    ],
+    "mem_mib": 4096,
+    "banner_s": 4.679,
+    "banner": "SSH-2.0-Oxidation_Pure",
+    "banner_poll_attempts": 11,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 4.827,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only."
+    ],
+    "markers": {
+     "pid1": 3.427,
+     "switch_root_ok": 4.292,
+     "host_key_existing": 4.305,
+     "dhcp_lease": 4.347,
+     "pure_ready": 4.372,
+     "login_prompt": 4.381
+    },
+    "pure_pid1_to_services_ms": 311.98082,
+    "load_after_boot": [
+     3.95,
+     2.92,
+     3.93
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 4.68
+    }
+   },
+   {
+    "side": "debian",
+    "index": 4,
+    "load_before": [
+     3.95,
+     2.92,
+     3.93
+    ],
+    "mem_mib": 4096,
+    "banner_s": 12.858,
+    "banner": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4",
+    "banner_poll_attempts": 59,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 13.678,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts."
+    ],
+    "markers": {},
+    "boot_finished_observed_s": 14.101,
+    "boot_finished_wait_s": 0.22,
+    "systemd_analyze": "state=running\nStartup finished in 3.141s (kernel) + 6.682s (userspace) = 9.823s \ngraphical.target reached after 6.550s in userspace.",
+    "systemd_analyze_total_s": 9.823,
+    "load_after_boot": [
+     3.29,
+     2.83,
+     3.88
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 3.91
+    }
+   },
+   {
+    "side": "pure",
+    "index": 5,
+    "load_before": [
+     3.19,
+     2.81,
+     3.87
+    ],
+    "mem_mib": 4096,
+    "banner_s": 4.209,
+    "banner": "SSH-2.0-Oxidation_Pure",
+    "banner_poll_attempts": 10,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 4.364,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only."
+    ],
+    "markers": {
+     "pid1": 3.269,
+     "switch_root_ok": 4.077,
+     "host_key_existing": 4.09,
+     "dhcp_lease": 4.129,
+     "pure_ready": 4.154,
+     "login_prompt": 4.168
+    },
+    "pure_pid1_to_services_ms": 301.69951,
+    "load_after_boot": [
+     3.17,
+     2.82,
+     3.86
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 4.68
+    }
+   },
+   {
+    "side": "debian",
+    "index": 5,
+    "load_before": [
+     2.92,
+     2.77,
+     3.84
+    ],
+    "mem_mib": 4096,
+    "banner_s": 12.763,
+    "banner": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4",
+    "banner_poll_attempts": 65,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 13.572,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts."
+    ],
+    "markers": {},
+    "boot_finished_observed_s": 14.008,
+    "boot_finished_wait_s": 0.24,
+    "systemd_analyze": "state=running\nStartup finished in 3.105s (kernel) + 6.734s (userspace) = 9.840s \ngraphical.target reached after 6.585s in userspace.",
+    "systemd_analyze_total_s": 9.84,
+    "load_after_boot": [
+     2.81,
+     2.75,
+     3.82
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 3.77
+    }
+   }
+  ],
+  "idle_workloads": {
+   "pure": {
+    "side": "pure",
+    "load_before": [
+     2.66,
+     2.72,
+     3.8
+    ],
+    "banner_s": 4.656,
+    "banner": "SSH-2.0-Oxidation_Pure",
+    "banner_poll_attempts": 11,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 4.811,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only."
+    ],
+    "markers": {
+     "pid1": 3.502,
+     "switch_root_ok": 4.268,
+     "host_key_existing": 4.282,
+     "guard_ok": 4.319,
+     "dhcp_lease": 4.343,
+     "pure_ready": 4.382,
+     "login_prompt": 4.391
+    },
+    "pure_pid1_to_services_ms": 315.744724,
+    "idle_probe_at_s": 300.1,
+    "load_at_idle": [
+     0.3,
+     1.24,
+     2.85
+    ],
+    "probes": {
+     "meminfo": "MemTotal:        3998720 kB\nMemFree:         3848572 kB\nMemAvailable:    3750320 kB\nBuffers:            3840 kB\nCached:            44408 kB\nSwapCached:            0 kB\nActive:            39300 kB\nInactive:          14140 kB\nActive(anon):       9208 kB\nInactive(anon):        0 kB\nActive(file):      30092 kB\nInactive(file):    14140 kB\nUnevictable:        4000 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:                 0 kB\nWriteback:             0 kB\nAnonPages:          9316 kB\nMapped:            13488 kB\nShmem:              4016 kB\nKReclaimable:       5412 kB\nSlab:              19432 kB\nSReclaimable:       5412 kB\nSUnreclaim:        14020 kB\nKernelStack:        1376 kB\nPageTables:          840 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:     1999360 kB\nCommitted_AS:      24876 kB\nVmallocTotal:   34359738367 kB\nVmallocUsed:        9700 kB\nVmallocChunk:          0 kB\nPercpu:              552 kB\nHardwareCorrupted:     0 kB\nAnonHugePages:      2048 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nCmaTotal:              0 kB\nCmaFree:               0 kB\nUnaccepted:            0 kB\nBalloon:               0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\nDirectMap4k:       38148 kB\nDirectMap2M:     4151296 kB\nDirectMap1G:     2097152 kB\n",
+     "ps": "",
+     "mounts": "proc /proc proc rw,relatime 0 0\nsysfs /sys sysfs rw,seclabel,relatime 0 0\ndevtmpfs /dev devtmpfs rw,relatime,size=1981848k,nr_inodes=495462,mode=755,inode64 0 0\ndevpts /dev/pts devpts rw,seclabel,relatime,gid=5,mode=620,ptmxmode=000 0 0\ntmpfs /run tmpfs rw,seclabel,relatime,mode=755,inode64 0 0\ntmpfs /tmp tmpfs rw,seclabel,relatime,inode64 0 0\ncgroup2 /sys/fs/cgroup cgroup2 rw,seclabel,relatime 0 0\ntmpfs /dev/shm tmpfs rw,seclabel,relatime,inode64 0 0\nselinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n/dev/vda4 /var ext4 rw,seclabel,nosuid,nodev,relatime 0 0\n/dev/vda2 / ext4 ro,seclabel,nosuid,nodev,relatime 0 0\n",
+     "services": "",
+     "uname": "Linux\n",
+     "proc_status": ""
+    },
+    "meminfo_kib": {
+     "MemTotal": 3998720,
+     "MemFree": 3848572,
+     "MemAvailable": 3750320,
+     "Buffers": 3840,
+     "Cached": 44408,
+     "SwapTotal": 0
+    },
+    "idle_ram_used_mib": 242.6,
+    "rss_sum_mib": 0.0,
+    "process_count": 0,
+    "sftp_upload": "sftp> put /data/ox-pure-bench-20261224-tracke/target-oxbench/x86_64-unknown-linux-musl/release/oxbench oxbench\nWarning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only.\ndest open \"/oxbench\": Permission denied\n",
+    "workloads_wall_s": 0.13,
+    "workloads_kv": {},
+    "ssh_latency_samples_s": [
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null,
+     null
+    ],
+    "ssh_latency_median_s": null,
+    "load_after_workloads": [
+     2.65,
+     1.75,
+     2.8
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 7.73
+    }
+   },
+   "debian": {
+    "side": "debian",
+    "load_before": [
+     3.49,
+     1.96,
+     2.86
+    ],
+    "banner_s": 20.494,
+    "banner": "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4",
+    "banner_poll_attempts": 203,
+    "ssh_uname": "Linux",
+    "ssh_works_s": 21.627,
+    "ssh_last": [
+     0,
+     "Linux",
+     "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts."
+    ],
+    "markers": {},
+    "idle_probe_at_s": 300.9,
+    "load_at_idle": [
+     10.89,
+     6.18,
+     4.25
+    ],
+    "probe": "MemTotal:        4011540 kB\nMemFree:         3781432 kB\nMemAvailable:    3713428 kB\nBuffers:           11912 kB\nCached:            88476 kB\nSwapCached:            0 kB\nActive:            95452 kB\nInactive:          35264 kB\nActive(anon):      30792 kB\nInactive(anon):        0 kB\nActive(file):      64660 kB\nInactive(file):    35264 kB\nUnevictable:           0 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nDirty:               596 kB\nWriteback:             0 kB\nAnonPages:         30412 kB\nMapped:            39092 kB\nShmem:               504 kB\nKReclaimable:      10616 kB\nSlab:              39344 kB\nSReclaimable:      10616 kB\nSUnreclaim:        28728 kB\nKernelStack:        1792 kB\nPageTables:         1568 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:     2005768 kB\nCommitted_AS:      68188 kB\nVmallocTotal:   34359738367 kB\nVmallocUsed:       11520 kB\nVmallocChunk:          0 kB\nPercpu:              816 kB\nHardwareCorrupted:     0 kB\nAnonHugePages:      2048 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nUnaccepted:            0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\nDirectMap4k:       68868 kB\nDirectMap2M:     4120576 kB\nDirectMap1G:     2097152 kB\n---PS---\n21424     690 unattended-upgr\n14752     348 systemd-resolve\n14060       1 systemd\n14048     303 systemd-journal\n11904     746 systemd\n11532     589 systemd-network\n11164     741 sshd-session\n 9624     356 systemd-udevd\n 9008     654 systemd-logind\n 8548     349 systemd-timesyn\n 7780     668 sshd\n 7020     763 sshd-session\n 4552     647 dbus-daemon\n 3788     766 ps\n 3688     749 (sd-pam)\n 3096     764 bash\n 2708     676 agetty\n 2616     675 agetty\n    0       2 kthreadd\n    0       3 pool_workqueue_release\n    0       4 kworker/R-kvfree_rcu_reclaim\n    0       5 kworker/R-rcu_gp\n    0       6 kworker/R-sync_wq\n    0       7 kworker/R-slub_flushwq\n    0       8 kworker/R-netns\n    0       9 kworker/R-quota_events_unbound\n    0      10 kworker/0:0-cgwb_release\n    0      11 kworker/0:1-mm_percpu_wq\n    0      12 kworker/0:0H-events_highpri\n    0      13 kworker/u8:0-async\n    0      14 kworker/R-mm_percpu_wq\n    0      15 rcu_tasks_kthread\n    0      16 rcu_tasks_rude_kthread\n    0      17 rcu_tasks_trace_kthread\n    0      18 ksoftirqd/0\n    0      19 rcu_preempt\n    0      20 rcu_exp_par_gp_kthread_worker/0\n    0      21 rcu_exp_gp_kthread_worker\n    0      22 migration/0\n    0      23 idle_inject/0\n    0      24 cpuhp/0\n    0      25 cpuhp/1\n    0      26 idle_inject/1\n    0      27 migration/1\n    0      28 ksoftirqd/1\n    0      29 kworker/1:0-events_power_efficient\n    0      30 kworker/1:0H-events_highpri\n    0      32 kworker/u8:1-kvfree_rcu_reclaim\n    0      33 kdevtmpfs\n    0      34 kworker/R-inet_frag_wq\n    0      35 kauditd\n    0      36 khungtaskd\n    0      37 oom_reaper\n    0      38 kworker/u8:2-events_unbound\n    0      39 kworker/1:1-cgroup_free\n    0      40 kworker/R-writeback\n    0      41 kcompactd0\n    0      42 ksmd\n    0      43 khugepaged\n    0      44 kworker/R-kintegrityd\n    0      45 kworker/R-kblockd\n    0      46 kworker/R-blkcg_punt_bio\n    0      47 irq/9-acpi\n    0      48 kworker/R-tpm_dev_wq\n    0      49 kworker/0:1H-kblockd\n    0      50 kswapd0\n    0      57 kworker/R-kthrotld\n    0      61 kworker/R-acpi_thermal_pm\n    0      62 kworker/1:1H-kblockd\n    0      63 kworker/R-nvme-wq\n    0      64 kworker/R-nvme-reset-wq\n    0      65 kworker/R-nvme-delete-wq\n    0      66 kworker/R-nvme-auth-wq\n    0      67 kworker/R-mld\n    0      68 kworker/R-ipv6_addrconf\n    0      73 kworker/R-kstrp\n    0      75 kworker/u9:0\n    0     106 kworker/u8:3-events_unbound\n    0     109 kworker/u8:4-writeback\n    0     116 kworker/u8:5-kvfree_rcu_reclaim\n    0     191 kworker/1:2-events_power_efficient\n    0     193 kworker/R-ata_sff\n    0     194 kworker/0:2-rcu_gp\n    0     195 scsi_eh_0\n    0     196 kworker/R-scsi_tmf_0\n    0     197 scsi_eh_1\n    0     198 kworker/R-scsi_tmf_1\n    0     199 scsi_eh_2\n    0     200 kworker/R-scsi_tmf_2\n    0     201 scsi_eh_3\n    0     202 kworker/R-scsi_tmf_3\n    0     203 scsi_eh_4\n    0     204 kworker/R-scsi_tmf_4\n    0     205 scsi_eh_5\n    0     206 kworker/R-scsi_tmf_5\n    0     207 kworker/u8:6-scsi_tmf_0\n    0     208 kworker/u8:7-scsi_tmf_1\n    0     209 kworker/u8:8-scsi_tmf_2\n    0     210 kworker/u8:9-scsi_tmf_3\n    0     211 kworker/u8:10-scsi_tmf_4\n    0     212 kworker/u8:11-scsi_tmf_5\n    0     213 kworker/u8:12\n    0     229 jbd2/vda1-8\n    0     230 kworker/R-ext4-rsv-conversion\n    0     342 ext4lazyinit\n    0     357 psimon\n    0     397 kworker/R-cryptd\n    0     445 kworker/1:3-events\n    0     748 psimon\n    0     750 kworker/0:3-cgroup_release\n    0     751 kworker/0:4\n---DF---\nFilesystem       1B-blocks      Used   Available Use% Mounted on\n/dev/vda1      42058584064 628211712 39670202368   2% /\n/dev/vda1      42058584064 628211712 39670202368   2% /\n---UNAME---\nLinux debian-bench 6.12.122+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.122-1 (2026-12-15) x86_64 GNU/Linux\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nVERSION=\"13 (trixie)\"\nVERSION_CODENAME=trixie\nDEBIAN_VERSION_FULL=13.8\nID=debian\nHOME_URL=\"https://www.debian.org/\"\nSUPPORT_URL=\"https://www.debian.org/support\"\nBUG_REPORT_URL=\"https://bugs.debian.org/\"\nStartup finished in 3.259s (kernel) + 15.817s (userspace) = 19.077s \ngraphical.target reached after 15.621s in userspace.\nrunning\n12\n322\n",
+    "meminfo_kib": {
+     "MemTotal": 4011540,
+     "MemFree": 3781432,
+     "MemAvailable": 3713428,
+     "Buffers": 11912,
+     "Cached": 88476,
+     "SwapTotal": 0
+    },
+    "idle_ram_used_mib": 291.1,
+    "rss_sum_mib": 157.5,
+    "process_count": 111,
+    "scp_upload_rc": 0,
+    "workloads_wall_s": 136.86,
+    "workloads_kv": {
+     "sha256_rep0_s": "1.5219",
+     "sha256_rep0_mib_s": "168.2",
+     "sha256_digest": "6759cf09ef238d13",
+     "sha256_rep1_s": "1.3698",
+     "sha256_rep1_mib_s": "186.9",
+     "sha256_rep2_s": "1.4179",
+     "sha256_rep2_mib_s": "180.6",
+     "zlib_rep0_s": "1.3510",
+     "zlib_rep0_mib_s": "94.7",
+     "zlib_out_bytes": "34296660",
+     "zlib_rep1_s": "1.2679",
+     "zlib_rep1_mib_s": "101.0",
+     "zlib_rep2_s": "1.2880",
+     "zlib_rep2_mib_s": "99.4",
+     "exec_rep0_s": "0.5442",
+     "exec_rep0_per_s": "3675.1",
+     "exec_rep1_s": "0.5016",
+     "exec_rep1_per_s": "3987.0",
+     "exec_rep2_s": "0.5046",
+     "exec_rep2_per_s": "3963.4",
+     "diskwrite_rep0_s": "43.6088",
+     "diskwrite_rep0_mib_s": "11.7",
+     "diskwrite_rep1_s": "29.5463",
+     "diskwrite_rep1_mib_s": "17.3",
+     "diskwrite_rep2_s": "19.0330",
+     "diskwrite_rep2_mib_s": "26.9",
+     "oxbench_done": "1"
+    },
+    "ssh_latency_samples_s": [
+     0.1914,
+     0.1821,
+     0.1959,
+     0.1813,
+     0.1846,
+     0.1662,
+     0.1834,
+     0.1671,
+     0.1765,
+     0.1768,
+     0.1771,
+     0.1954,
+     0.1542,
+     0.1993,
+     0.1743,
+     0.1737,
+     0.1807,
+     0.2016,
+     0.1738,
+     0.1851
+    ],
+    "ssh_latency_median_s": 0.181,
+    "load_after_workloads": [
+     2.34,
+     5.28,
+     4.49
+    ],
+    "shutdown": {
+     "clean": true,
+     "rc": 0,
+     "shutdown_s": 3.67
+    }
+   }
+  },
+  "pure_512mib": {
+   "load_before": [
+    2.34,
+    5.28,
+    4.49
+   ],
+   "mem_mib": 512,
+   "banner_s": 5.092,
+   "banner": "SSH-2.0-Oxidation_Pure",
+   "banner_poll_attempts": 12,
+   "ssh_uname": "Linux",
+   "ssh_works_s": 5.433,
+   "ssh_last": [
+    0,
+    "Linux",
+    "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\nOxidation Pure SSH. Key authentication only."
+   ],
+   "markers": {
+    "pid1": 3.553,
+    "switch_root_ok": 4.565,
+    "host_key_existing": 4.579,
+    "guard_ok": 4.614,
+    "dhcp_lease": 4.628,
+    "pure_ready": 4.657,
+    "login_prompt": 4.662
+   },
+   "pure_pid1_to_services_ms": 326.375955,
+   "meminfo": "MemTotal:         457724 kB\nMemFree:          323496 kB\nMemAvailable:     358548 kB\nBuffers:            3040 kB\nCached:            42036 kB\nSwapCached:            0 kB\nActive:            33224 kB\nInactive:          10968 kB\nActive(anon):       3132 kB\nInactive(anon):        0 kB\nActive(file):      30092 kB\nInactive(file):    10968 kB\nUnevictable:        4000 kB\nMlocked:               0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nZswap:                 0 kB\nZswapped:              0 kB\nDirty:                12 kB\nWriteback:             0 kB\nAnonPages:          3176 kB\nMapped:            13532 kB\nShmem:              4016 kB\nKReclaimable:       5284 kB\nSlab:              18592 kB\nSReclaimable:       5284 kB\nSUnreclaim:        13308 kB\nKernelStack:        1392 kB\nPageTables:          852 kB\nSecPageTables:         0 kB\nNFS_Unstable:          0 kB\nBounce:                0 kB\nWritebackTmp:          0 kB\nCommitLimit:      228860 kB\nCommitted_AS:      24868 kB\nVmallocTotal:   34359738367 kB\nVmallocUsed:        9696 kB\nVmallocChunk:          0 kB\nPercpu:              568 kB\nHardwareCorrupted:     0 kB\nAnonHugePages:         0 kB\nShmemHugePages:        0 kB\nShmemPmdMapped:        0 kB\nFileHugePages:         0 kB\nFilePmdMapped:         0 kB\nCmaTotal:              0 kB\nCmaFree:               0 kB\nUnaccepted:            0 kB\nBalloon:               0 kB\nHugePages_Total:       0\nHugePages_Free:        0\nHugePages_Rsvd:        0\nHugePages_Surp:        0\nHugepagesize:       2048 kB\nHugetlb:               0 kB\nDirectMap4k:       42244 kB\nDirectMap2M:      477184 kB\nDirectMap1G:           0 kB\n",
+   "meminfo_kib": {
+    "MemTotal": 457724,
+    "MemFree": 323496,
+    "MemAvailable": 358548
+   },
+   "ram_used_mib": 96.9,
+   "ps": "",
+   "shutdown": {
+    "clean": true,
+    "rc": 0,
+    "shutdown_s": 5.53
+   }
+  },
+  "images": {
+   "debian_pristine": {
+    "file_bytes": 341835776,
+    "allocated_bytes": 341835776
+   },
+   "pure_bundle_vmlinuz": {
+    "file_bytes": 16591024,
+    "allocated_bytes": 16592896
+   },
+   "pure_bundle_initramfs_gz": {
+    "file_bytes": 26575739,
+    "allocated_bytes": 26578944
+   },
+   "oxbench": {
+    "file_bytes": 721816,
+    "allocated_bytes": 724992
+   },
+   "pure_disk_final": {
+    "file_bytes": 42949672960,
+    "allocated_bytes": 172396544
+   },
+   "debian_overlay_final": {
+    "file_bytes": 1919549440,
+    "allocated_bytes": 1919946752
+   }
+  },
+  "summary": {
+   "pure": {
+    "banner_s_samples": [
+     6.031,
+     5.571,
+     5.932,
+     4.679,
+     4.209
+    ],
+    "banner_s_median": 5.571,
+    "ssh_works_s_samples": [
+     6.425,
+     6.96,
+     6.076,
+     4.827,
+     4.364
+    ],
+    "ssh_works_s_median": 6.076,
+    "load_before_samples": [
+     [
+      3.67,
+      2.37,
+      3.88
+     ],
+     [
+      4.55,
+      2.71,
+      3.94
+     ],
+     [
+      4.08,
+      2.77,
+      3.92
+     ],
+     [
+      4.21,
+      2.95,
+      3.94
+     ],
+     [
+      3.19,
+      2.81,
+      3.87
+     ]
+    ],
+    "login_prompt_s_samples": [
+     5.648,
+     5.144,
+     5.533,
+     4.381,
+     4.168
+    ],
+    "login_prompt_s_median": 5.144,
+    "ready_s_samples": [
+     5.637,
+     5.14,
+     5.522,
+     4.372,
+     4.154
+    ],
+    "ready_s_median": 5.14,
+    "pid1_to_services_ms_samples": [
+     355.324901,
+     763.390766,
+     399.773643,
+     311.98082,
+     301.69951
+    ],
+    "pid1_to_services_ms_median": 355.325
+   },
+   "debian": {
+    "banner_s_samples": [
+     13.435,
+     12.705,
+     13.244,
+     12.858,
+     12.763
+    ],
+    "banner_s_median": 12.858,
+    "ssh_works_s_samples": [
+     14.496,
+     14.042,
+     14.408,
+     13.678,
+     13.572
+    ],
+    "ssh_works_s_median": 14.042,
+    "load_before_samples": [
+     [
+      4.36,
+      2.58,
+      3.92
+     ],
+     [
+      4.12,
+      2.71,
+      3.92
+     ],
+     [
+      3.98,
+      2.81,
+      3.92
+     ],
+     [
+      3.95,
+      2.92,
+      3.93
+     ],
+     [
+      2.92,
+      2.77,
+      3.84
+     ]
+    ],
+    "boot_finished_observed_s_samples": [
+     14.931,
+     14.461,
+     14.836,
+     14.101,
+     14.008
+    ],
+    "boot_finished_observed_s_median": 14.461,
+    "systemd_analyze_total_s_samples": [
+     10.496,
+     9.732,
+     10.128,
+     9.823,
+     9.84
+    ],
+    "systemd_analyze_total_s_median": 9.84,
+    "login_prompt_s_samples": [
+     null,
+     null,
+     null,
+     null,
+     null
+    ]
+   }
+  }
+ },
+ "pure_workloads_verify": {
+  "load_before": [
+   3.17041015625,
+   3.59912109375,
+   3.96044921875
+  ],
+  "ssh_works_s": 6.265,
+  "upload": "-rwxr-xr-x 1 oxidation oxidation 721816 Dec 25 09:20 /var/home/oxidation/oxbench\nWarning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\r\nOxidation Pure SSH. Key authentication only.\n",
+  "upload_rc": 0,
+  "workloads_wall_s": 93.17,
+  "workloads_out": "KV sha256_rep0_s=1.5793\nKV sha256_rep0_mib_s=162.1\nKV sha256_digest=6759cf09ef238d13\nKV sha256_rep1_s=1.5072\nKV sha256_rep1_mib_s=169.8\nKV sha256_digest=6759cf09ef238d13\nKV sha256_rep2_s=1.4701\nKV sha256_rep2_mib_s=174.1\nKV sha256_digest=6759cf09ef238d13\nKV zlib_rep0_s=1.4154\nKV zlib_rep0_mib_s=90.4\nKV zlib_out_bytes=34296660\nKV zlib_rep1_s=1.3389\nKV zlib_rep1_mib_s=95.6\nKV zlib_out_bytes=34296660\nKV zlib_rep2_s=1.3674\nKV zlib_rep2_mib_s=93.6\nKV zlib_out_bytes=34296660\nKV exec_rep0_s=0.5129\nKV exec_rep0_per_s=3899.1\nKV exec_rep1_s=0.4634\nKV exec_rep1_per_s=4315.5\nKV exec_rep2_s=0.4414\nKV exec_rep2_per_s=4531.2\nKV diskwrite_rep0_s=21.4961\nKV diskwrite_rep0_mib_s=23.8\nKV diskwrite_rep1_s=24.9040\nKV diskwrite_rep1_mib_s=20.6\nKV diskwrite_rep2_s=26.3624\nKV diskwrite_rep2_mib_s=19.4\nKV oxbench_done=1\n",
+  "workloads_err": "Warning: Permanently added '[127.0.0.1]:12222' (ED25519) to the list of known hosts.\r\nOxidation Pure SSH. Key authentication only.\n",
+  "ssh_latency_samples_s": [
+   0.1217,
+   0.1264,
+   0.1336,
+   0.1239,
+   0.1317,
+   0.1203,
+   0.1157,
+   0.1357,
+   0.127,
+   0.1455,
+   0.1264,
+   0.1297,
+   0.0892,
+   0.1278,
+   0.0964,
+   0.1317,
+   0.136,
+   0.1381,
+   0.1245,
+   0.1247
+  ],
+  "ssh_latency_median_s": 0.1267,
+  "qemu_rc": -9
+ },
+ "tools_vs_gnu": {
+  "grep -c oxidation (63MB corpus)": {
+   "gnu_s": 0.0156,
+   "pure_s": 0.0075,
+   "gnu_out": [
+    "7e0f7e76806c",
+    6
+   ],
+   "pure_out": [
+    "7e0f7e76806c",
+    6
+   ],
+   "ratio_pure_over_gnu": 0.48
+  },
+  "grep -E regex count": {
+   "gnu_s": 0.0364,
+   "pure_s": 0.1377,
+   "gnu_out": [
+    "564372f8572b",
+    6
+   ],
+   "pure_out": [
+    "564372f8572b",
+    6
+   ],
+   "ratio_pure_over_gnu": 3.78
+  },
+  "sed s/oxidation/PURE/g": {
+   "gnu_s": 0.1015,
+   "pure_s": 0.196,
+   "gnu_out": [
+    "6e753c77ecd8",
+    14044440
+   ],
+   "pure_out": [
+    "6e753c77ecd8",
+    14044440
+   ],
+   "ratio_pure_over_gnu": 1.93
+  },
+  "awk sum field": {
+   "gnu_s": 0.1678,
+   "pure_s": 1.605,
+   "gnu_out": [
+    "48ac939b69c4",
+    12
+   ],
+   "pure_out": [
+    "48ac939b69c4",
+    12
+   ],
+   "ratio_pure_over_gnu": 9.57
+  },
+  "find tree -name *.log | wc via -print": {
+   "gnu_s": 0.0092,
+   "pure_s": 0.0159,
+   "gnu_out": [
+    "84de15e601e2",
+    258000
+   ],
+   "pure_out": [
+    "84de15e601e2",
+    258000
+   ],
+   "ratio_pure_over_gnu": 1.73
+  },
+  "tar cf - tree (to /dev/null via stdout)": {
+   "gnu_s": 0.0416,
+   "pure_s": 0.0477,
+   "gnu_out": [
+    "3477776b856f",
+    4311040
+   ],
+   "pure_out": [
+    "3831fa28f26a",
+    4302336
+   ],
+   "ratio_pure_over_gnu": 1.15
+  }
+ }
+}

@@ -284,3 +284,18 @@ expected same-kernel-class result; the exec-loop gap and the
 disk-write loss (24.7 vs 27.6 MiB/s) are both published as measured.
 One host, one evening, warm cache; ratios are the result, not a
 general faster claim.
+
+## Pure vs Debian 13, 2026-12-25 (alpha bundle, main 45943be)
+
+Full report and raw JSON: `benchmarks/pure-vs-debian/2026-12-25/`.
+Same protocol and VM shape as Dec 24, busier host (loadavg
+2.7-4.6), and the first Pure image with brush/coreutils/tools/
+youki actually in it. Boot SSH-works median 6.076 s vs Debian
+14.042 s (2.3x, narrowed from 3.0x); idle RAM 242.6 vs 291.1 MiB;
+SSH latency 0.127 vs 0.181 s; SHA-256/zlib ~6% Pure losses within
+host noise; exec loop +9% Pure. Rust tools vs GNU on host:
+literal grep 2.1x faster, regex grep 3.78x slower, sed 1.93x
+slower, awk 9.57x slower, find 1.73x slower, tar near parity —
+no faster-than-GNU claim for the tools set. Findings: SFTP upload
+path handling broken in the alpha image, no ps in the shipped
+shell, /bin-only layout, admin poweroff over SSH does not work.
