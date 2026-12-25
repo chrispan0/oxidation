@@ -66,8 +66,13 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-user-static >/dev/null
-          qemu-aarch64-static out/arm64/oxctl --help | head -5
-          qemu-aarch64-static out/arm64/oxidation-init --help | head -5 || true
+          # No pipe to head: pipefail + head closing early SIGPIPEs the
+          # Rust binary (broken-pipe panic, exit 101) once help exceeds
+          # five lines. Capture first, then print the head of the file.
+          qemu-aarch64-static out/arm64/oxctl --help > oxctl-help.txt
+          head -5 oxctl-help.txt
+          qemu-aarch64-static out/arm64/oxidation-init --help > init-help.txt || true
+          head -5 init-help.txt || true
       - name: Initramfs bundle dry-run (reproducible pack, twice)
         run: |
           set -euo pipefail
