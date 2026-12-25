@@ -31,7 +31,7 @@ Build the bundle keyless first (docs/pure-signed-artifacts.md):
   scripts/pure-build-iso.sh
 Note: the guest has no grep (documented Pure gap); checks use cat.
 """
-import os, shutil, socket, subprocess, sys, threading, time
+import os, re, shutil, socket, subprocess, sys, threading, time
 
 BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure"
 WORK = sys.argv[2] if len(sys.argv) > 2 else "output/pure-alpha-boot-proof"
@@ -40,6 +40,29 @@ OVMF_VARS = os.environ.get("OVMF_VARS", "/usr/share/edk2/ovmf/OVMF_VARS.fd")
 SSH_PORT = os.environ.get("OX_PURE_SSH_PORT", "12231")
 MEM = os.environ.get("OX_PURE_MEM", "1024")
 RESULTS = []
+
+# Kernel printk records share the serial console with PID 1 (the guest
+# boots loglevel=7) and can land in the middle of a userspace marker
+# line, splitting it across the record:
+#   OXIDATION_PURE_FAIL_CLO[   42.123456] oxidation-guard drop: ...
+#   SED ...; network services withheld
+# (2026-12-25 alpha boot proof: the no-seed leg failed only this
+# string match while the guest behaved fail-closed.) Marker matching
+# therefore also runs on a normalized copy of the transcript with
+# complete timestamped printk records removed, which rejoins a split
+# marker. Only whole kernel records are stripped; every other byte
+# must still match exactly, so a marker split by userspace output, or
+# absent, still does not match. An incomplete record (no newline yet)
+# is left in place; wait_marker polls again once it completes.
+_PRINTK_RECORD = re.compile(rb"(?:<\d+>)?\[\s*\d+\.\d+\][^\r\n]*(?:\r\n|\n)")
+
+def normalize_serial(transcript):
+    """Transcript bytes with complete kernel printk records removed."""
+    return _PRINTK_RECORD.sub(b"", bytes(transcript))
+
+def marker_seen(transcript, marker):
+    if isinstance(marker, str): marker = marker.encode()
+    return marker in transcript or marker in normalize_serial(transcript)
 
 def record(name, ok, detail=""):
     RESULTS.append((name, ok, detail))
@@ -138,7 +161,7 @@ class Guest:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with self.lock:
-                if marker in self.transcript:
+                if marker_seen(self.transcript, marker):
                     print(f"[{self.name} {self.elapsed():6.2f}s] saw {marker!r}", flush=True)
                     return self.elapsed()
             if self.proc.poll() is not None:

@@ -114,6 +114,7 @@ jobs:
           tests/docs-check.sh
           tests/pure-artifacts.sh
           tests/pure-alpha-workflow-check.sh
+          tests/pure-alpha-boot-proof-check.sh
           tests/pure-unsafe-ledger-check.sh
           tests/iso-manifest-guards.sh
           tests/iso-boot-test-check.sh
