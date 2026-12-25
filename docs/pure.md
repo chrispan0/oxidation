@@ -154,7 +154,7 @@ unaudited everywhere.
 | Containers | youki + oxidation-contain (alpha) | Rust | 0 | in-progress: seccomp enforced proof, pull/network/storage | containers track |
 | WiFi | none yet; decision (Chris, 2026-12-24): Rust WPA2 supplicant, no wpa_supplicant/iwd C exception | Rust (planned) | 0 | gap: WPA2-PSK supplicant to write; wired-first until then | unassigned |
 | Firewall | oxidation-fw CLI (firewalld-shaped, donor); no rules loaded in Pure | Rust | 0 | gap: nftables netlink loader in PID 1/agent | unassigned |
-| Containers | none in Pure; decision (Chris, 2026-12-24): youki proof only, not a shipped runtime yet | Rust (proof) | 0 | gap: proof, then decide | unassigned |
+| Containers | youki + oxidation-contain, alpha scope (Chris, 2026-12-24: containers needed in alpha) | Rust | 0 | in-progress: seccomp enforced proof, pull/network/storage, oxctl compose subset | containers track |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
 | OS update / rollback | oxidation-update policy + oxpkg staging (donor) | Rust | 0 | gap: A/B slots, signed images, health-gated rollback on Pure | unassigned |
 | Installer | oxidation-pure-install (TUI + scriptable) | Rust | 0 | done (alpha): ESP+root-a+root-b+var disk image, admin key into var, no baked host key | installer track |

@@ -221,3 +221,32 @@ so it runs locally and publishes raw results; it is not a CI
 gate. The cheap parts are gated: `tests/bench-smoke.sh` and
 `tests/bench-ab-check.sh` cover the harness scripts, and
 `scripts/bench.sh` is the documented local micro-benchmark.
+
+
+## Pure vs Debian clean-host protocol (2.0 BETA)
+
+No Pure-vs-Debian number exists until the serial clean-host run
+lands with raw data under `benchmarks/pure-vs-debian/<date>/`.
+Appliance numbers above are labelled appliance and must not be
+carried over as Pure claims; they are the bar Pure has to beat.
+
+Protocol: BITSoc host preferred, one VM at a time, serial,
+alternating Pure/Debian order, 5 boots per side, medians plus
+every sample, host loadavg recorded per boot. Under 10% delta
+is parity. Losses publish in the same table. Same VM shape both
+sides: 2 vCPU, 4 GiB RAM, 40 GiB virtio disk, OVMF UEFI,
+virtio-net, plus one 512 MiB Pure-only boot. Pure side is the
+installed-disk alpha image; if only an initramfs proof exists,
+the row is labelled as such and disk/RAM rows are not compared.
+Debian side is Debian 13 genericcloud, checksum-verified,
+cloud-init provisioning timed separately.
+
+Metrics: image bytes; QEMU start to SSH banner, SSH works,
+login prompt / boot finished (milestones labelled, not blended);
+idle RAM at ~5 min (MemTotal - MemAvailable plus RSS sum);
+fresh disk used; SSH `true` latency median of 20. Workloads:
+SHA-256 of a fixed 256 MiB file, zlib compress, exec loop,
+sequential write+fsync. Same kernel class, parity is the honest
+expected workload result. Update row only when Pure A/B stage +
+reboot + rollback can be timed against apt upgrade + reboot,
+asymmetry stated.
