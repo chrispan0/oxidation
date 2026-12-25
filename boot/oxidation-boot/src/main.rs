@@ -62,7 +62,22 @@ use uefi::prelude::*;
 use uefi::proto::device_path::{build, DevicePath};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::BootPolicy;
-use uefi::{cstr16, println, CString16};
+use uefi::{cstr16, CString16};
+
+/// Best-effort console log line.
+///
+/// `uefi::println!` panics when the firmware console write fails
+/// (headless boot, or a QEMU serial socket with no client connected
+/// yet), which would strand an otherwise bootable machine over a log
+/// line. Booting must never depend on a console being present or
+/// drained, so write errors are deliberately ignored.
+macro_rules! logln {
+    ($($arg:tt)*) => {
+        uefi::system::with_stdout(|stdout| {
+            let _ = writeln!(stdout, $($arg)*);
+        })
+    };
+}
 
 /// Parsed `slot.conf`. Slots are `b'a'` / `b'b'`; `pending` may be `b'-'`.
 #[derive(Clone, Copy, Debug)]
@@ -173,7 +188,7 @@ fn boot_slot(fs: &mut FileSystem, slot: u8) -> Result<(), Status> {
     let kernel_path = CString16::try_from(format!("\\EFI\\oxidation\\{dir}\\vmlinuz").as_str())
         .map_err(|_| Status::INVALID_PARAMETER)?;
     let kernel_meta = fs.metadata(&*kernel_path).map_err(|_| Status::NOT_FOUND)?;
-    println!(
+    logln!(
         "oxidation-boot: slot {} kernel {} bytes",
         slot as char,
         kernel_meta.file_size()
@@ -244,7 +259,7 @@ fn boot_slot(fs: &mut FileSystem, slot: u8) -> Result<(), Status> {
     // over control; freeing would be a use-after-free.
     core::mem::forget(cmdline_utf16);
 
-    println!("oxidation-boot: starting slot {} kernel", slot as char);
+    logln!("oxidation-boot: starting slot {} kernel", slot as char);
     boot::start_image(image).map_err(|e| e.status())?;
     // start_image only returns if the kernel exits back to firmware.
     Err(Status::ABORTED)
@@ -258,14 +273,12 @@ fn main() -> Status {
     // Firmware watchdog would otherwise reset a slow first boot.
     let _ = boot::set_watchdog_timer(0, 0, None);
 
-    let mut banner = String::new();
-    let _ = writeln!(banner, "oxidation-boot: Oxidation Pure UEFI bootloader");
-    println!("{banner}");
+    logln!("oxidation-boot: Oxidation Pure UEFI bootloader");
 
     let sfs = match boot::get_image_file_system(boot::image_handle()) {
         Ok(sfs) => sfs,
         Err(e) => {
-            println!("oxidation-boot: no ESP file system: {:?}", e.status());
+            logln!("oxidation-boot: no ESP file system: {:?}", e.status());
             return e.status();
         }
     };
@@ -273,7 +286,7 @@ fn main() -> Status {
 
     let state = read_slot_state(&mut fs);
     let (slot, next) = state.decide();
-    println!(
+    logln!(
         "oxidation-boot: active={} pending={} tries={} -> booting {}",
         state.active as char, state.pending as char, state.tries, slot as char
     );
@@ -287,7 +300,7 @@ fn main() -> Status {
             // Same-boot fallback: a pending slot that cannot even start
             // must not strand the machine when the active slot is fine.
             if slot != state.active {
-                println!(
+                logln!(
                     "oxidation-boot: slot {} failed ({status:?}), falling back to {}",
                     slot as char, state.active as char
                 );
@@ -300,7 +313,7 @@ fn main() -> Status {
                     Err(s) => return s,
                 }
             }
-            println!("oxidation-boot: boot failed: {status:?}");
+            logln!("oxidation-boot: boot failed: {status:?}");
             status
         }
     }
