@@ -35,8 +35,8 @@
 //! running root is still the initramfs userspace (the slot root
 //! partition is mounted and verified, switch_root is the next alpha
 //! step), the console login
-//! is passwordless root on a local console only (SSH is key-only and
-//! runs as a non-root admin), no
+//! requires the admin password (Argon2id shadow on var, root locked
+//! by default; see `crate::console_auth`), no
 //! SELinux policy load, and DHCP is a minimal one-shot client with a
 //! static fallback rather than a lease-renewing daemon (track B owns
 //! the production network stack).
@@ -54,7 +54,7 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, Read, Write},
     net::{Ipv4Addr, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -1132,7 +1132,10 @@ fn spawn_getty(config: &PureConfig) -> io::Result<Child> {
         .arg("--")
         .arg(&config.shell)
         .env("OX_GETTY", "1")
-        .env("HOME", "/root")
+        .env("OX_ADMIN_USER", &config.admin_user)
+        .env("OX_ADMIN_UID", config.admin_uid.to_string())
+        .env("OX_ADMIN_GID", config.admin_gid.to_string())
+        .env("HOME", format!("/var/home/{}", config.admin_user))
         .env("PATH", "/bin:/usr/bin")
         .env("TERM", "linux")
         .stdin(Stdio::from(console_in))
@@ -1582,8 +1585,16 @@ fn shell_http_get(target: &str) {
 
 fn request_shutdown(action: &str) {
     let uid = rustix::process::getuid().as_raw();
-    if uid != 0 {
-        println!("{action}: only root on the console may do this in Pure milestone 1");
+    // Root, or the authenticated console admin (physical presence
+    // is the authorization). An SSH session does not get this:
+    // OX_CONSOLE_USER is set only by the getty after password auth.
+    let console_admin = env::var_os("OX_CONSOLE_USER").is_some()
+        && env::var("OX_ADMIN_UID")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            == Some(uid);
+    if uid != 0 && !console_admin {
+        println!("{action}: only root or the authenticated console admin may do this");
         return;
     }
     let _ = fs::create_dir_all("/run/oxidation");
@@ -1600,10 +1611,12 @@ fn request_shutdown(action: &str) {
     }
 }
 
-/// `oxsh` entry point. With `OX_GETTY=1` it first runs the console
-/// login prompt (root, passwordless local console only in milestone
-/// 1; SSH remains key-only). A `-c <command>` argument runs one
-/// command, which is what the SSH daemon's exec channel uses.
+/// `oxsh` entry point. With `OX_GETTY=1` it first runs console
+/// authentication (`crate::console_auth`): admin password required,
+/// root locked unless explicitly given a hash, no passwordless
+/// path. The authenticated shell runs as the admin uid. A
+/// `-c <command>` argument runs one command, which is what the SSH
+/// daemon's exec channel uses (key-only, already authenticated).
 pub fn run_shell(args: &[String]) -> io::Result<()> {
     if args.first().map(String::as_str) == Some("-c") {
         if let Some(command) = args.get(1) {
@@ -1611,38 +1624,128 @@ pub fn run_shell(args: &[String]) -> io::Result<()> {
         }
         return Ok(());
     }
-    let stdin = io::stdin();
-    let mut lines = BufReader::new(stdin.lock()).lines();
     if env::var_os("OX_GETTY").is_some() {
-        println!();
-        println!("Oxidation Pure (milestone 1, experimental)");
-        println!("Console login is passwordless root in this milestone;");
-        println!("SSH is key-only. See docs/pure.md.");
-        loop {
-            print!("oxidation login: ");
-            io::stdout().flush()?;
-            match lines.next() {
-                Some(Ok(user)) if user.trim() == "root" || user.trim().is_empty() => break,
-                Some(Ok(_)) => println!("only root exists on the console in milestone 1"),
-                _ => return Ok(()),
-            }
-        }
+        return run_console_login();
     }
+    shell_repl()
+}
+
+fn shell_repl() -> io::Result<()> {
     println!("oxsh: type `help` for commands");
+    let stdin = io::stdin();
     loop {
         let cwd = env::current_dir()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| "?".into());
-        print!("oxsh:{cwd}# ");
+        let sigil = if rustix::process::getuid().as_raw() == 0 {
+            "#"
+        } else {
+            "$"
+        };
+        print!("oxsh:{cwd}{sigil} ");
         io::stdout().flush()?;
-        match lines.next() {
-            Some(Ok(line)) => {
+        let mut line = String::new();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(_) => {
                 if !shell_command(line.trim()) {
                     return Ok(());
                 }
             }
-            _ => return Ok(()),
         }
+    }
+}
+
+/// Console getty: authenticate, then exec the shell dropped to the
+/// admin uid (std applies setgroups/setgid/setuid before exec; a
+/// failure to drop fails the spawn rather than running as root).
+fn run_console_login() -> io::Result<()> {
+    use crate::console_auth::{audit, failure_delay, read_password, shadow_path, ConsoleShadow};
+    use std::os::unix::process::CommandExt as _;
+
+    let admin_user = env::var("OX_ADMIN_USER").unwrap_or_else(|_| "oxidation".into());
+    let admin_uid: u32 = env::var("OX_ADMIN_UID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let admin_gid: u32 = env::var("OX_ADMIN_GID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+
+    println!();
+    println!("Oxidation Pure 2.0 Bronze (beta)");
+    println!("Console login requires the {admin_user} password; root is locked.");
+    let stdin = io::stdin();
+    let mut failures: u32 = 0;
+    loop {
+        print!("oxidation login: ");
+        io::stdout().flush()?;
+        let mut user_line = String::new();
+        match stdin.lock().read_line(&mut user_line) {
+            Ok(0) | Err(_) => return Ok(()),
+            Ok(_) => {}
+        }
+        let user = user_line.trim().to_string();
+        if user.is_empty() {
+            continue;
+        }
+        let password = read_password("Password: ")?;
+        let shadow = match ConsoleShadow::load(&shadow_path()) {
+            Ok(shadow) => shadow,
+            Err(error) => {
+                // Fail closed: no shadow, no shell. SSH key login
+                // is the recovery path.
+                println!("Console login unavailable: {error}");
+                println!("Set a console password at install time; SSH key login still works.");
+                audit(&user, "unavailable");
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            }
+        };
+        // Only the admin account (or root with an explicit hash)
+        // may use the console; other names fail like a bad password.
+        let allowed = user == admin_user || (user == "root" && shadow.has_password("root"));
+        if allowed && shadow.verify(&user, &password) {
+            audit(&user, "success");
+            println!("Welcome, {user}.");
+            if user == "root" {
+                env::set_var("OX_CONSOLE_USER", "root");
+                env::set_var("HOME", "/root");
+                let _ = env::set_current_dir("/root");
+                return shell_repl();
+            }
+            let home = format!("/var/home/{admin_user}");
+            let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("/bin/oxsh"));
+            let mut command = Command::new(exe);
+            command
+                .arg("--pure-shell")
+                .env_remove("OX_GETTY")
+                .env("OX_CONSOLE_USER", &admin_user)
+                .env("OX_ADMIN_USER", &admin_user)
+                .env("OX_ADMIN_UID", admin_uid.to_string())
+                .env("OX_ADMIN_GID", admin_gid.to_string())
+                .env("HOME", &home)
+                .env("USER", &admin_user)
+                .env("PATH", "/bin:/usr/bin")
+                .env("TERM", "linux")
+                .current_dir(&home)
+                .gid(admin_gid)
+                .uid(admin_uid);
+            match command.status() {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    println!("console shell failed to start as {admin_user}: {error}");
+                    audit(&user, "shell-spawn-failed");
+                    thread::sleep(Duration::from_secs(5));
+                    return Ok(());
+                }
+            }
+        }
+        failures += 1;
+        audit(&user, "failure");
+        println!("Login incorrect");
+        thread::sleep(failure_delay(failures));
     }
 }
 
@@ -1734,7 +1837,10 @@ fn shell_command(line: &str) -> bool {
         "id" | "whoami" => {
             let uid = rustix::process::getuid().as_raw();
             let gid = rustix::process::getgid().as_raw();
-            println!("uid={uid} gid={gid}");
+            let user = env::var("OX_CONSOLE_USER")
+                .or_else(|_| env::var("USER"))
+                .unwrap_or_else(|_| "-".into());
+            println!("uid={uid} gid={gid} user={user}");
         }
         "env" => {
             for (key, value) in env::vars() {

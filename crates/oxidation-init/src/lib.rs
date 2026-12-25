@@ -18,6 +18,7 @@
 pub mod activation;
 pub mod cgroup;
 pub mod condition;
+pub mod console_auth;
 pub mod control;
 pub mod devmgr;
 pub mod environment;

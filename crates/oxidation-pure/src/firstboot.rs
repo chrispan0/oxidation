@@ -35,6 +35,11 @@ pub const GUEST_VAR: &str = "/var";
 /// Seed file the image builder may place in the rootfs (public keys
 /// only). Copied into var on first boot if var has no admin keys.
 pub const SEED_AUTHORIZED_KEYS: &str = "/etc/oxidation/admin-authorized-keys";
+/// Seed console shadow (Argon2id hashes only) a proof/installer
+/// image may carry. Copied to var only when var has no shadow;
+/// the installer strips this seed from installed roots so a proof
+/// credential can never become an installed credential.
+pub const SEED_CONSOLE_SHADOW: &str = "/etc/oxidation/console-shadow.seed";
 
 #[derive(Debug, Clone)]
 pub struct FirstbootConfig {
@@ -48,6 +53,7 @@ pub struct FirstbootConfig {
     pub admin_uid: u32,
     pub admin_gid: u32,
     pub seed_authorized_keys: Option<PathBuf>,
+    pub seed_console_shadow: Option<PathBuf>,
 }
 
 impl FirstbootConfig {
@@ -59,6 +65,7 @@ impl FirstbootConfig {
             admin_uid,
             admin_gid,
             seed_authorized_keys: Some(PathBuf::from(SEED_AUTHORIZED_KEYS)),
+            seed_console_shadow: Some(PathBuf::from(SEED_CONSOLE_SHADOW)),
         }
     }
 
@@ -74,6 +81,9 @@ impl FirstbootConfig {
     fn authorized_keys(&self) -> PathBuf {
         self.home().join(".ssh/authorized_keys")
     }
+    fn console_shadow(&self) -> PathBuf {
+        self.var_dir.join("lib/oxidation/console/shadow")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +92,9 @@ pub struct FirstbootReport {
     pub host_fingerprint: String,
     pub authorized_keys: usize,
     pub seeded_authorized_keys: bool,
+    /// Admin has a console password hash on var.
+    pub console_password: bool,
+    pub seeded_console_shadow: bool,
     pub hostname: Option<String>,
 }
 
@@ -138,6 +151,72 @@ pub fn validate_authorized_keys(text: &str) -> Result<Vec<String>, String> {
         return Err("authorized_keys has no usable ssh-ed25519 keys".to_string());
     }
     Ok(lines)
+}
+
+/// Validate console shadow text: `user:$argon2id$...` lines, or
+/// explicit locks (`user:!` / `user:*`). Plaintext and other hash
+/// formats are refused so a weak credential can never be staged.
+/// Returns true when the admin user has a usable password.
+pub fn validate_console_shadow(text: &str, admin_user: &str) -> Result<bool, String> {
+    if text.contains("PRIVATE KEY") {
+        return Err("console shadow contains private key material; refusing".to_string());
+    }
+    let mut admin_has_password = false;
+    let mut seen: Vec<String> = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (user, hash) = line
+            .split_once(':')
+            .ok_or_else(|| format!("console shadow line {}: expected user:hash", index + 1))?;
+        if seen.iter().any(|s| s == user) {
+            return Err(format!("console shadow: duplicate user {user}"));
+        }
+        seen.push(user.to_string());
+        if hash == "!" || hash == "*" {
+            continue;
+        }
+        let parts: Vec<&str> = hash.split('$').collect();
+        let phc = parts.len() == 6
+            && parts[1] == "argon2id"
+            && parts[2].starts_with("v=")
+            && parts[3].contains("m=")
+            && !parts[4].is_empty()
+            && !parts[5].is_empty();
+        if !phc {
+            return Err(format!(
+                "console shadow line {}: hash for {user} is not Argon2id PHC",
+                index + 1
+            ));
+        }
+        if user == admin_user {
+            admin_has_password = true;
+        }
+    }
+    Ok(admin_has_password)
+}
+
+/// Hash an operator console password (Argon2id) for staging into
+/// var. Plaintext is never written to disk by the installer.
+pub fn hash_console_password(password: &str) -> Result<String, String> {
+    use argon2::{
+        password_hash::{PasswordHasher as _, SaltString},
+        Argon2,
+    };
+    if password.len() < 8 {
+        return Err("console password must be at least 8 characters".to_string());
+    }
+    let mut salt_bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut salt_bytes))
+        .map_err(|e| format!("read /dev/urandom for salt: {e}"))?;
+    let salt = SaltString::encode_b64(&salt_bytes).map_err(|e| format!("encode salt: {e}"))?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|e| format!("argon2id hash: {e}"))
 }
 
 fn refuse_symlink(path: &Path) -> Result<(), String> {
@@ -269,6 +348,7 @@ pub fn stage_var_identity(
     admin_user: &str,
     hostname: &str,
     authorized_keys_text: Option<&str>,
+    console_shadow_text: Option<&str>,
 ) -> Result<usize, String> {
     if !valid_admin_user(admin_user) {
         return Err(format!("invalid admin user {admin_user:?}"));
@@ -279,6 +359,15 @@ pub fn stage_var_identity(
     ensure_dir(&var_dir.join("lib/oxidation"), 0o755, None)?;
     ensure_dir(&var_dir.join("log"), 0o755, None)?;
     ensure_dir(&var_dir.join("tmp"), 0o1777, None)?;
+    if let Some(shadow) = console_shadow_text {
+        validate_console_shadow(shadow, admin_user)?;
+        ensure_dir(&var_dir.join("lib/oxidation/console"), 0o700, None)?;
+        write_if_drifted(
+            &var_dir.join("lib/oxidation/console/shadow"),
+            format!("{}\n", shadow.trim()).as_bytes(),
+            0o600,
+        )?;
+    }
     write_if_drifted(
         &var_dir.join("lib/oxidation/hostname"),
         format!("{}\n", hostname.trim()).as_bytes(),
@@ -399,6 +488,37 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
         .map_err(|e| format!("chmod audit log: {e}"))?;
     enforce_owner(&audit_path, config.admin_uid, config.admin_gid)?;
 
+    // Console shadow: var wins over seed, same rule as SSH keys.
+    // Absence is not a firstboot failure (SSH key login remains),
+    // but it is reported so the boot log shows console=locked
+    // instead of silently offering no console.
+    ensure_dir(&config.var_dir.join("lib/oxidation/console"), 0o700, None)?;
+    let shadow_path = config.console_shadow();
+    refuse_symlink(&shadow_path)?;
+    let existing_shadow = fs::read_to_string(&shadow_path).unwrap_or_default();
+    let (console_password, seeded_console_shadow) = if !existing_shadow.trim().is_empty() {
+        (
+            validate_console_shadow(&existing_shadow, &config.admin_user)?,
+            false,
+        )
+    } else if let Some(seed) = &config.seed_console_shadow {
+        match fs::read_to_string(seed) {
+            Ok(text) if !text.trim().is_empty() => {
+                let has = validate_console_shadow(&text, &config.admin_user)?;
+                write_if_drifted(&shadow_path, format!("{}\n", text.trim()).as_bytes(), 0o600)?;
+                (has, true)
+            }
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    if shadow_path.exists() {
+        fs::set_permissions(&shadow_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod console shadow: {e}"))?;
+        enforce_owner(&shadow_path, 0, 0)?;
+    }
+
     let hostname = fs::read_to_string(config.var_dir.join("lib/oxidation/hostname"))
         .ok()
         .map(|text| text.trim().to_string())
@@ -409,6 +529,8 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
         host_fingerprint: fingerprint,
         authorized_keys: keys.len(),
         seeded_authorized_keys: seeded,
+        console_password,
+        seeded_console_shadow,
         hostname,
     })
 }
@@ -438,13 +560,14 @@ mod tests {
             admin_uid: meta.uid(),
             admin_gid: meta.gid(),
             seed_authorized_keys: None,
+            seed_console_shadow: None,
         }
     }
 
     #[test]
     fn first_boot_generates_host_key_and_second_boot_keeps_it() {
         let var = temp_var("gen");
-        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB)).unwrap();
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB), None).unwrap();
         assert!(
             !var.join("lib/oxidation/ssh/host_key").exists(),
             "installer staging must not create a host key"
@@ -510,7 +633,7 @@ mod tests {
     #[test]
     fn corrupt_existing_host_key_is_not_silently_rotated() {
         let var = temp_var("corrupt");
-        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB)).unwrap();
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB), None).unwrap();
         fs::create_dir_all(var.join("lib/oxidation/ssh")).unwrap();
         fs::write(var.join("lib/oxidation/ssh/host_key"), "garbage\n").unwrap();
         assert!(run(&config(var.clone())).is_err());
@@ -523,9 +646,29 @@ mod tests {
     }
 
     #[test]
+    fn console_shadow_seed_var_wins_and_plaintext_refused() {
+        let var = temp_var("console");
+        let hash = hash_console_password("a long console password").unwrap();
+        let shadow = format!("oxidation:{hash}\nroot:!\n");
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB), Some(&shadow)).unwrap();
+        let report = run(&config(var.clone())).unwrap();
+        assert!(report.console_password);
+        assert!(!report.seeded_console_shadow);
+        let mode = fs::metadata(var.join("lib/oxidation/console/shadow"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(validate_console_shadow("oxidation:hunter2\n", "oxidation").is_err());
+        assert!(hash_console_password("short").is_err());
+        let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
     fn symlinked_key_paths_are_refused() {
         let var = temp_var("symlink");
-        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB)).unwrap();
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB), None).unwrap();
         fs::create_dir_all(var.join("lib/oxidation/ssh")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", var.join("lib/oxidation/ssh/host_key")).unwrap();
         assert!(run(&config(var.clone())).is_err());

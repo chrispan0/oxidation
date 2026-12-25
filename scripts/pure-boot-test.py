@@ -117,17 +117,36 @@ def main() -> int:
     # networking, host key generated at first boot (never baked),
     # ephemeral var on this direct-kernel boot.
     for marker in (b"OXIDATION_GUARD_OK", b"OXIDATION_FIRSTBOOT_OK",
-                   b"host_key=generated", b"OXIDATION_PURE_VAR_EPHEMERAL"):
+                   b"host_key=generated", b"console=password",
+                   b"OXIDATION_PURE_DEVMGR",
+                   b"OXIDATION_PURE_VAR_EPHEMERAL"):
         if marker not in transcript:
             print(f"missing boot marker {marker!r}")
             ok = False
     ok &= pump_until(b"oxidation login:", 30, "login_prompt")
     if ok:
+        # Passwordless root is dead: root and a wrong admin
+        # password must both be rejected before the real login.
         send("root")
+        ok &= pump_until(b"Password:", 15, "root_password_prompt")
+        send("root")
+        ok &= pump_until(b"Login incorrect", 30, "root_rejected")
+        ok &= pump_until(b"oxidation login:", 15, "login_prompt_again")
+        pw_file = os.path.join(BUNDLE, "proof-console-password")
+        with open(pw_file) as handle:
+            console_password = handle.read().strip()
+        send("oxidation")
+        ok &= pump_until(b"Password:", 15, "admin_password_prompt")
+        send("wrong-password")
+        ok &= pump_until(b"Login incorrect", 30, "wrong_password_rejected")
+        ok &= pump_until(b"oxidation login:", 15, "login_prompt_third")
+        send("oxidation")
+        ok &= pump_until(b"Password:", 15, "admin_password_prompt_2")
+        send(console_password)
         ok &= pump_until(b"oxsh:", 15, "shell")
         for command, marker in [
             ("uname", b"Oxidation/Pure"),
-            ("id", b"uid=0"),
+            ("id", b"uid=1000"),
             ("services", b"services=agent,web,ssh"),
             ("ip", b"primary address:"),
             ("ps", b"oxidation-init"),

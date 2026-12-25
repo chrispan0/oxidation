@@ -67,11 +67,14 @@ fn main() {
         admin_uid,
         admin_gid,
         seed_authorized_keys: seed,
+        seed_console_shadow: Some(PathBuf::from(
+            oxidation_pure::firstboot::SEED_CONSOLE_SHADOW,
+        )),
     };
     match run(&config) {
         Ok(report) => {
             println!(
-                "OXIDATION_FIRSTBOOT_OK host_key={} fingerprint={} authorized_keys={} seeded={} hostname={}",
+                "OXIDATION_FIRSTBOOT_OK host_key={} fingerprint={} authorized_keys={} seeded={} console={} hostname={}",
                 if report.host_key_generated {
                     "generated"
                 } else {
@@ -83,6 +86,11 @@ fn main() {
                     "yes"
                 } else {
                     "no"
+                },
+                if report.console_password {
+                    "password"
+                } else {
+                    "locked"
                 },
                 report.hostname.as_deref().unwrap_or("-"),
             );

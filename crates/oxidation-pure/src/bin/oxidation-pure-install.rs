@@ -42,6 +42,7 @@ struct Args {
     hostname: String,
     admin_user: String,
     ssh_key_file: Option<PathBuf>,
+    console_password_file: Option<PathBuf>,
     update_pubkey: Option<String>,
     deterministic_guids: bool,
 }
@@ -78,6 +79,9 @@ fn parse_args() -> Result<Args, String> {
             "--admin-user" => args.admin_user = value("--admin-user")?,
             "--deterministic-guids" => args.deterministic_guids = true,
             "--ssh-key-file" => args.ssh_key_file = Some(PathBuf::from(value("--ssh-key-file")?)),
+            "--console-password-file" => {
+                args.console_password_file = Some(PathBuf::from(value("--console-password-file")?))
+            }
             "--update-pubkey" => args.update_pubkey = Some(value("--update-pubkey")?),
             "--help" | "-h" => {
                 println!(
@@ -85,6 +89,7 @@ fn parse_args() -> Result<Args, String> {
                      --kernel vmlinuz --initrd-a initrd.img --rootfs-a DIR \
                      [--size-mib N] [--esp-mib N] [--root-mib N] [--hostname NAME] \
                      [--admin-user NAME] [--ssh-key-file KEY.pub] \
+                     [--console-password-file FILE] \
                      [--update-pubkey HEX] [--deterministic-guids] [--interactive]"
                 );
                 std::process::exit(0);
@@ -115,6 +120,13 @@ fn tui(args: &mut Args) -> Result<(), String> {
         .parse()
         .map_err(|_| "bad size")?;
     args.hostname = prompt("Hostname", "oxidation");
+    let console_pw = prompt(
+        "Console password file for admin (blank = console locked, SSH only)",
+        "",
+    );
+    if !console_pw.is_empty() {
+        args.console_password_file = Some(PathBuf::from(console_pw));
+    }
     let key = prompt("SSH public key file (blank for none)", "");
     if !key.is_empty() {
         args.ssh_key_file = Some(PathBuf::from(key));
@@ -297,6 +309,23 @@ fn run(args: Args) -> Result<(), String> {
     if let Some(text) = &admin_keys_text {
         oxidation_pure::firstboot::validate_authorized_keys(text)?;
     }
+    // Console password: hashed here, only the Argon2id hash is
+    // staged into var. Plaintext never touches the disk image.
+    let console_shadow_text = match &args.console_password_file {
+        Some(password_file) => {
+            let password = std::fs::read_to_string(password_file).map_err(|e| {
+                format!(
+                    "read console password file {}: {e}",
+                    password_file.display()
+                )
+            })?;
+            let hash = oxidation_pure::firstboot::hash_console_password(
+                password.trim_end_matches(['\r', '\n']),
+            )?;
+            Some(format!("{}:{hash}\nroot:!\n", args.admin_user))
+        }
+        None => None,
+    };
 
     let total_bytes = args.size_mib * 1024 * 1024;
     let seed = guid_seed(args.deterministic_guids)?;
@@ -315,6 +344,18 @@ fn run(args: Args) -> Result<(), String> {
     let staged_root = staging.join("root-a");
     copy_dir(&rootfs_a, &staged_root)?;
     refuse_baked_secrets(&staged_root)?;
+    // Proof-bundle seeds must not become installed credentials:
+    // identity on an installed disk comes from var only.
+    for seed in [
+        "etc/oxidation/admin-authorized-keys",
+        "etc/oxidation/console-shadow.seed",
+    ] {
+        let seed_path = staged_root.join(seed);
+        if seed_path.exists() {
+            std::fs::remove_file(&seed_path).map_err(|e| e.to_string())?;
+            println!("stripped proof seed {seed} from installed root");
+        }
+    }
     std::fs::create_dir_all(staged_root.join("etc/oxidation")).map_err(|e| e.to_string())?;
     std::fs::write(
         staged_root.join("etc/hostname"),
@@ -344,6 +385,7 @@ fn run(args: Args) -> Result<(), String> {
         &args.admin_user,
         &args.hostname,
         admin_keys_text.as_deref(),
+        console_shadow_text.as_deref(),
     )?;
 
     // Create disk image + GPT.
@@ -432,12 +474,23 @@ fn run(args: Args) -> Result<(), String> {
     std::fs::remove_dir_all(&staging).ok();
     println!(
         "OXIDATION_PURE_INSTALL_OK disk={} hostname={} slot=a admin_user={} \
-         admin_keys={} host_key=firstboot var=ext4",
+         admin_keys={} host_key=firstboot console={} var=ext4",
         out.display(),
         args.hostname,
         args.admin_user,
-        admin_key_count
+        admin_key_count,
+        if console_shadow_text.is_some() {
+            "password"
+        } else {
+            "locked"
+        }
     );
+    if console_shadow_text.is_none() {
+        println!(
+            "WARNING: no --console-password-file; console login is locked \
+             (SSH key only) until a shadow is staged on var"
+        );
+    }
     Ok(())
 }
 

@@ -54,6 +54,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         return oxidation_init::pure::run_shell(&shell_args).map_err(Into::into);
     }
+    if args.first().map(String::as_str) == Some("--hash-console-password") {
+        // Read the password from stdin (never argv), print the
+        // Argon2id PHC hash for a console shadow line.
+        let mut password = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut password)?;
+        let hash =
+            oxidation_init::console_auth::hash_password(password.trim_end_matches(['\r', '\n']))
+                .map_err(|error| -> Box<dyn Error> { error.into() })?;
+        println!("{hash}");
+        return Ok(());
+    }
     if argv0_name == "init" && std::process::id() == 1
         || args.first().map(String::as_str) == Some("--pure")
     {

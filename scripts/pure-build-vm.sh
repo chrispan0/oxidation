@@ -260,6 +260,23 @@ if [ -n "${OX_PURE_FIRMWARE_DIR:-}" ]; then
   echo "firmware bundle: $OX_PURE_FIRMWARE_DIR -> /lib/firmware (optional bundle)"
 fi
 
+# Console password seed (proof bundle only, same status as the
+# proof SSH key): a random password in $OUT/proof-console-password
+# (0600, never committed), only its Argon2id hash enters the image
+# as a firstboot seed. Installed disks get the operator password
+# via oxidation-pure-install --console-password-file, and the
+# installer strips this seed from the installed root.
+if [ -n "${OX_PURE_CONSOLE_PASSWORD:-}" ]; then
+  printf '%s' "$OX_PURE_CONSOLE_PASSWORD" > "$OUT/proof-console-password"
+elif [ ! -f "$OUT/proof-console-password" ]; then
+  head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$OUT/proof-console-password"
+fi
+chmod 600 "$OUT/proof-console-password"
+CONSOLE_HASH=$(printf '%s' "$(cat "$OUT/proof-console-password")" | "$BIN/oxidation-init" --hash-console-password)
+printf 'oxidation:%s\nroot:!\n' "$CONSOLE_HASH" > "$ROOTFS/etc/oxidation/console-shadow.seed"
+chmod 600 "$ROOTFS/etc/oxidation/console-shadow.seed"
+echo "console seed: EPHEMERAL proof password ($OUT/proof-console-password) - not for release"
+
 # Secret-scan gate: no private key material may enter the image.
 if grep -rqs "PRIVATE KEY" "$ROOTFS/etc" "$ROOTFS/home" 2>/dev/null; then
   echo "FAIL: private key material in rootfs" >&2

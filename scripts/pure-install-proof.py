@@ -118,6 +118,11 @@ def main():
     admin_key = os.path.join(WORK, "admin-key")
     run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
          "-C", "pure-install-proof-admin", "-f", admin_key])
+    console_password = "pure-proof-console-password"
+    console_pw_file = os.path.join(WORK, "console-password")
+    with open(console_pw_file, "w") as handle:
+        handle.write(console_password + "\n")
+    os.chmod(console_pw_file, 0o600)
 
     print("== install to disk image ==")
     result = run([INSTALL_BIN, "--out", disk, "--bootloader", BOOT_EFI,
@@ -127,11 +132,13 @@ def main():
                   "--size-mib", "4096", "--esp-mib", "512",
                   "--root-mib", "1024", "--hostname", "pure-01",
                   "--admin-user", "oxidation",
+                  "--console-password-file", console_pw_file,
                   "--ssh-key-file", admin_key + ".pub"])
     print(result.stdout, result.stderr)
     if result.returncode != 0 or "OXIDATION_PURE_INSTALL_OK" not in result.stdout:
         return fail("installer failed")
-    if "admin_keys=1" not in result.stdout or "host_key=firstboot" not in result.stdout:
+    if "admin_keys=1" not in result.stdout or "host_key=firstboot" not in result.stdout \
+            or "console=password" not in result.stdout:
         return fail("installer did not report admin key + firstboot host key")
 
     print("== pre-boot var inspection (key in, no host key yet) ==")
@@ -211,11 +218,28 @@ def main():
         sock.sendall(line.encode() + b"\n")
         time.sleep(0.3)
 
+    def console_login(reject_first=False):
+        # Admin password login; optionally prove root is rejected
+        # first (passwordless root is dead).
+        good = pump_until(b"oxidation login:")
+        if reject_first:
+            send("root")
+            good &= pump_until(b"Password:")
+            send("root")
+            good &= pump_until(b"Login incorrect", timeout=30)
+            good &= pump_until(b"oxidation login:")
+        send("oxidation")
+        good &= pump_until(b"Password:")
+        send(console_password)
+        good &= pump_until(b"oxsh:")
+        return good
+
     ok = True
     ok &= pump_until(b"OXIDATION_PURE_READY")
     text = transcript.decode(errors="replace")
     for marker in ["OXIDATION_PURE_VAR_OK", "host_key=generated",
-                   "OXIDATION_GUARD_OK", "DHCP lease",
+                   "OXIDATION_GUARD_OK", "DHCP lease", "console=password",
+                   "OXIDATION_PURE_DEVMGR", "by-label",
                    "hostname pure-01 (from var)",
                    "root: mounted /dev/vda2 (root-a)"]:
         if marker not in text:
@@ -275,10 +299,10 @@ def main():
             ok = False
 
     if ok:
-        print("== console reboot ==")
-        ok &= pump_until(b"oxidation login:")
-        send("root")
-        ok &= pump_until(b"oxsh:")
+        print("== console reboot (admin password, root rejected) ==")
+        ok &= console_login(reject_first=True)
+        send("id")
+        ok &= pump_until(b"uid=1000")
         # Mark where boot 2 begins so markers are checked fresh.
         boot2_offset = len(transcript)
         send("reboot")
@@ -328,9 +352,7 @@ def main():
 
     print("== console poweroff ==")
     if proc.poll() is None:
-        pump_until(b"oxidation login:", timeout=30)
-        send("root")
-        pump_until(b"oxsh:", timeout=15)
+        console_login()
         send("poweroff")
         try:
             proc.wait(timeout=30)
@@ -346,6 +368,7 @@ def main():
         print("== post-boot var inspection ==")
         extract_partition(disk, 3, var_img)
         for path, needle in [("/lib/oxidation/ssh", "host_key"),
+                             ("/lib/oxidation/console", "shadow"),
                              ("/home/oxidation", "persist.txt"),
                              ("/log", "oxidation-ssh-audit.log")]:
             listing = debugfs_ls(var_img, path)

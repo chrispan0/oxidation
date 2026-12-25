@@ -7,8 +7,11 @@ description="PID 1 service manager: container profile plus Oxidation Pure host p
 [dependencies]
 command-fds = "0.3.4"
 listenfd = "1.0.2"
-rustix = { version = "1.1.6", features = ["process", "fs", "net", "event", "mount", "system"] }
+rustix = { version = "1.1.6", features = ["process", "fs", "net", "event", "mount", "system", "termios"] }
 signal-hook = "0.4.6"
+# Console password hashing (Argon2id PHC). Pure Rust; the same
+# crate family the installer uses, so hashes are interoperable.
+argon2 = "0.5"
 
 [lints]
 workspace = true
