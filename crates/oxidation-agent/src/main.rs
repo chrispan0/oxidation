@@ -910,7 +910,8 @@ fn main() {
         Ok(Mode::Help) => {
             println!(
                 "Usage: oxidation-agent [--once | --reboot-check | --help | --version]\n\n\
-                 Serve /healthz, /readyz, /metrics, and /version on 127.0.0.1:9109 (OX_AGENT_ADDR overrides).\n\
+                 Serve /healthz, /readyz, /metrics, and /version on 127.0.0.1:9109 (OX_AGENT_ADDR overrides;\n\
+                 a non-loopback bind is refused unless OX_AGENT_ALLOW_NONLOOPBACK=1, and is unauthenticated).\n\
                  --once          Print metrics and health, then exit.\n\
                  --reboot-check  Print the staged-reboot decision, then exit.\n\
                  -h, --help      Print help.\n\
@@ -956,6 +957,19 @@ fn main() {
         .local_addr()
         .is_ok_and(|bound| bound.ip().is_loopback());
     if !loopback_only {
+        // Fail closed, mirroring oxidation-web's --allow-lan: the
+        // surface is unauthenticated, so a stray OX_AGENT_ADDR must
+        // not quietly expose /metrics. The listener is dropped on
+        // exit; nothing has been served yet. Guard policy
+        // (allow_tcp/web_sources) is the second layer, not the only.
+        if env_lossy("OX_AGENT_ALLOW_NONLOOPBACK").as_deref() != Some("1") {
+            eprintln!(
+                "oxidation-agent: refusing non-loopback bind {addr}: /healthz and /metrics are \
+                 unauthenticated; set OX_AGENT_ALLOW_NONLOOPBACK=1 only on a trusted LAN with \
+                 guard web_sources naming that LAN"
+            );
+            std::process::exit(2);
+        }
         eprintln!(
             "oxidation-agent: WARNING {addr} is not loopback; /healthz and /metrics are unauthenticated"
         );

@@ -149,7 +149,8 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 TARGET=x86_64-unknown-linux-musl
 PACKAGES="-p oxidation-init -p oxidation-web -p oxidation-agent \
   -p oxidation-ssh -p oxidation-pure -p oxidation-guard \
-  -p oxidation-net -p oxctl -p oxidation-contain -p oxidation-wpa"
+  -p oxidation-net -p oxctl -p oxidation-contain -p oxidation-wpa \
+  -p oxidation-backup"
 if [ -n "${OX_PURE_BIN_DIR:-}" ]; then
   BIN=$OX_PURE_BIN_DIR
   echo "using prebuilt binaries from $BIN (static check below)"
@@ -188,7 +189,7 @@ else
 fi
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
-  oxidation-netd oxctl oxidation-contain-pull oxidation-wpa \
+  oxidation-netd oxctl oxidation-contain-pull oxidation-wpa oxidation-backup \
   newuidmap newgidmap; do
   [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
   desc=$(file -b "$BIN/$bin")
@@ -370,6 +371,9 @@ install -m 0755 "$BIN/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-pure-firs
 install -m 0755 "$BIN/oxidation-guard" "$ROOTFS/bin/oxidation-guard"
 install -m 0755 "$BIN/oxidation-netd" "$ROOTFS/bin/oxidation-netd"
 install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
+# /var backup/restore (docs/pure-var-backup.md): without this the
+# Pure rootfs ships no backup tool at all (oxctl has none).
+install -m 0755 "$BIN/oxidation-backup" "$ROOTFS/bin/oxidation-backup"
 # Wi-Fi supplicant: PID 1 spawns /bin/oxidation-wpa boot for
 # boot-time Wi-Fi (crates/oxidation-init/src/pure.rs). It was
 # built and required-checked above but never installed, so the
@@ -412,7 +416,7 @@ done
 # above). Every name in the required check must land in /bin.
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
-  oxidation-netd oxctl oxidation-contain-pull oxidation-wpa \
+  oxidation-netd oxctl oxidation-contain-pull oxidation-wpa oxidation-backup \
   newuidmap newgidmap; do
   [ -x "$ROOTFS/bin/$bin" ] || {
     echo "FAIL: $bin is required but not installed in the rootfs" >&2

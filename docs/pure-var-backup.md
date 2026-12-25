@@ -1,0 +1,102 @@
+# Oxidation Pure: /var backup and restore drill (design, 2026-12-25)
+
+Status: procedure + limits. The tool is `oxidation-backup`
+(docs/backup.md): std-only, manifest + browseable `data/` tree,
+SHA-256 per file, dry-run by default, `--apply` explicit. On the
+appliance it installs at `/usr/libexec/oxidation-backup`; in Pure
+it must ship in the rootfs as `/bin/oxidation-backup` (packaging
+fix in the same change as this page — before that fix the Pure
+rootfs did not contain it at all, and `oxctl` has no backup
+subcommand, so a Pure host had no backup path). The QEMU
+wipe/restore drill below is specified here and still owed; this
+page does not claim it has run.
+
+## What must survive
+
+Everything that makes the machine itself lives on the persistent
+`var` partition (label `oxidation-var`), which updates and
+rollback never touch (docs/pure-boot-update.md). A backup that
+misses any of these is not a restore, it is a reinstall:
+
+- SSH host key: `/var/lib/oxidation/ssh/host_key` (0600,
+  generate-once; firstboot refuses to rotate an invalid key, so
+  losing it changes the machine's identity to every client).
+- Web token: `/var/lib/oxidation/web-token` (0600, generate-once;
+  losing it locks the operator out of the dashboard until they
+  read a new one over SSH/console).
+- Admin `authorized_keys` and hostname/seed state under
+  `/var/lib/oxidation/`.
+- Container state: image store and named volumes under `/var`
+  (oxctl compose / oxidation-contain paths). Volumes are data,
+  not cache; image layers are re-pullable but are backed up by
+  default because a restore on an offline LAN cannot re-pull.
+- Update channel selection and any staged-update state.
+
+Config that lives in the read-only rootfs (`/etc/oxidation/*.conf`
+defaults) is not backed up; operator edits belong in `/var` or
+are re-applied declaratively. If an operator edited a rootfs
+config in place, that edit is lost on update and on restore —
+by design, and stated here so it is not a surprise.
+
+## Snapshot
+
+Quiesce writers first where consistency matters (stop containers
+or use their own dump); the tool's live-`/var` consistency is
+best-effort. Destination must be separate storage (USB, another
+host, a second disk) — a snapshot on the same `var` partition
+does not survive losing that partition, which is the case this
+drill exists for.
+
+```sh
+oxidation-backup snapshot --source /var --dest /mnt/backup/host-a
+oxidation-backup snapshot --source /var --dest /mnt/backup/host-a --apply
+oxidation-backup verify --snapshot /mnt/backup/host-a
+```
+
+Note the tool excludes `/var/lib/oxidation/backups` from a `/var`
+walk, so default-destination snapshots are not recursively
+copied; an explicit `--dest` on separate storage is still the
+recommended form. Verify before trusting: checksums detect
+corruption, but the manifest is unsigned, so snapshots are only
+as trustworthy as the storage they sit on.
+
+## Restore drill (the proof that is owed)
+
+Run in QEMU against an installed disk from the alpha bundle:
+
+1. Boot, firstboot, seed admin key. Record: host key fingerprint,
+   web token hash, hostname, a marker file in a container volume,
+   `oxidation-backup verify` clean on a fresh snapshot to a
+   second disk image.
+2. Power off. Wipe the `var` partition (reformat or zero it) —
+   simulate disk replacement, not just file deletion.
+3. Boot rescue/install media, mount the fresh `var`, restore:
+   `oxidation-backup restore --snapshot <snap> --target-root
+   <mnt> --apply` (preview first without `--apply`; `--force`
+   only for reviewed differing paths).
+4. Reapply ownership and SELinux labels the tool does not
+   preserve (see limits), then boot the installed disk.
+5. Assert: SSH answers with the **same** host key fingerprint,
+   web login works with the **same** token, hostname and admin
+   key unchanged, container volume marker intact, agent/web
+   `/healthz` 200, no firstboot regeneration of identity.
+
+Pass means all five assertions on the integrated image. Anything
+less is reported as the specific leg that failed.
+
+## Limits (from docs/backup.md, restated for Pure)
+
+- No encryption, compression, incrementals, or deduplication.
+  Snapshots contain the host key and web token in cleartext:
+  encrypt the destination storage or treat it as a credential.
+- Ownership is recorded but never restored; timestamps, xattrs,
+  ACLs, and SELinux labels are not preserved. Hard links copy as
+  separate files. Sockets/FIFOs/devices are skipped.
+- Restore has no rollback if it errors after writing. Restore
+  into an isolated root and inspect before booting it.
+- No schedule, timer, or retention policy ships; `list`/`prune`
+  exist, running them is the operator's decision. Keep at least
+  one verified snapshot on storage `prune` is never pointed at.
+- A snapshot is not a substitute for the A/B slot story: updates
+  roll back code, backups restore state. Both are needed; neither
+  covers the other's failure.
