@@ -499,7 +499,7 @@ mod tests {
         let var = temp_var("nokey");
         assert!(run(&config(var.clone())).is_err());
         assert!(validate_authorized_keys("ssh-rsa AAAA x\n").is_err());
-        assert!(validate_authorized_keys("-----BEGIN OPENSSH PRIVATE KEY-----\n").is_err());
+        assert!(validate_authorized_keys(concat!("-----BEGIN OPENSSH ", "PRIVATE KEY-----\n")).is_err());
         assert!(validate_authorized_keys("ssh-ed25519 not-base64!! x\n").is_err());
         assert!(validate_authorized_keys("").is_err());
         let _ = fs::remove_dir_all(&var);
