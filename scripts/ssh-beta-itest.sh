@@ -47,11 +47,15 @@ out=$(printf 'echo pty-works; tty; exit\n' | timeout 10 ssh -tt -p "$PORT" -i "$
 echo "$out" | grep -q 'pty-works' || fail "pty shell output"
 echo "$out" | grep -q '/dev/pts/' || fail "pty allocation"
 
-echo "put /etc/hostname $D/uploaded" | timeout 10 sftp -P "$PORT" -i "$D/user_key" \
+# SFTP paths are chroot-relative to the admin home, so an absolute
+# $D path cannot resolve there; upload to a home-relative name.
+ADMIN_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6)
+echo "put /etc/hostname oxssh-uploaded" | timeout 10 sftp -P "$PORT" -i "$D/user_key" \
     -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
     -o LogLevel=ERROR -b - "$USER_NAME@127.0.0.1" >/dev/null 2>&1 \
     || fail "sftp upload"
-[ -f "$D/uploaded" ] || fail "sftp uploaded file missing"
+[ -f "$ADMIN_HOME/oxssh-uploaded" ] || fail "sftp uploaded file missing"
+rm -f "$ADMIN_HOME/oxssh-uploaded"
 
 # Large put must not truncate (same window-paced input path as
 # privsep; 705 KiB put regression, 2026-12-24 bench).
