@@ -1,5 +1,10 @@
 # Pure nftables guard and RSS budget
 
+Canonical for guard design, the guard-vs-firewalld measurement,
+and the Pure RSS budget. Network/SSH context:
+[pure-network-ssh.md](pure-network-ssh.md), which defers here
+for the guard. Docs map: [README.md](README.md).
+
 Oxidation 2.0 BETA direction (2026-12-24): fully Rust userspace on a
 well-kept Linux kernel. The appliance stack (systemd, firewalld,
 NetworkManager) is donor material and a measured baseline, not the

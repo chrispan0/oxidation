@@ -16,6 +16,7 @@ updates for GitHub Actions and Cargo (`.github/dependabot.yml`).
 | OpenSSF Scorecard | `scorecard.yml` | push to `main`, weekly, branch-protection changes | Publishes the score; a rejected publish fails the run |
 | Bootc image | `image.yml` | push to `main` (image paths), PR (image-definition paths only), nightly, manual | Builds both arches and runs `bootc container lint`; the image is never pushed, main publishes a GHCR layer-cache tag |
 | Website | `pages.yml` | push to `main` touching `site/**`, manual | Deploys oxidation.me to GitHub Pages |
+| Pure alpha artifacts | `pure-alpha-artifacts.yml` | manual (dry-run by default) | Builds the static-musl Pure rootfs, SBOM, manifest + keyless gate; signing (cosign keyless, SBOM attestation, provenance) only on `dry_run=false` from `main`/`v2*` behind the `pure-alpha` environment. Never creates a release. qcow2/ISO fail closed until keyless builders land ([pure-signed-artifacts.md](pure-signed-artifacts.md)) |
 | Publish image | `publish.yml` | `v*` tags, manual (dry-run by default) | Builds, SBOMs, pushes, cosign-signs and attests GHCR + Docker Hub. Manual runs do nothing public unless publish is chosen |
 | Beta ISO / ISO proof / qcow2 proof | `beta-iso.yml`, `iso-proof.yml`, `qcow2-proof.yml` | manual | Build and boot-test disk images in QEMU; artifacts only, proof disks embed a throwaway key and must never be published |
 | qcow2 keyless | `qcow2-keyless.yml` | manual | Builds the keyless release-candidate qcow2; artifact only, attaching it to a release is a separate checked step |

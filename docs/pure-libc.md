@@ -1,5 +1,9 @@
 # Oxidation Pure: libc and base-system decision record
 
+Canonical for the libc verdict and base-system inventory.
+Direction and component status: [pure.md](pure.md). Docs map:
+[README.md](README.md).
+
 Status: 2.0 Bronze beta, trunk-based. Pure replaces the appliance as
 the final Oxidation: a fully Rust userspace on a well-kept Linux
 kernel. The AlmaLinux/bootc appliance is a frozen donor of Rust

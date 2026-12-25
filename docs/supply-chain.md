@@ -1,5 +1,9 @@
 # Supply chain: publishing, signing, SBOM, provenance
 
+This page covers the legacy appliance container image. Pure
+alpha rootfs/qcow2/ISO signing is
+[pure-signed-artifacts.md](pure-signed-artifacts.md).
+
 Status: workflow landed, no image published yet, to GHCR or to its
 Docker Hub mirror (`docker.io/cpan0/oxidation`). Read-only API checks on
 2026-12-23 UTC verified the `ghcr-release` required reviewer and

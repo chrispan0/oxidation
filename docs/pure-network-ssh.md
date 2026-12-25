@@ -1,5 +1,10 @@
 # Oxidation Pure: network, SSH, firewall
 
+Canonical for SSH and network configuration. The firewall
+section here is a summary; guard design and numbers are
+canonical in [pure-guard.md](pure-guard.md). Docs map:
+[README.md](README.md).
+
 Pure is the final Oxidation: a fully Rust userspace on a Linux
 kernel, replacing the AlmaLinux/bootc/systemd appliance. Appliance
 Rust components are donor code. This document covers the three

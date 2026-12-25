@@ -6,186 +6,192 @@
 [![Security scans](https://github.com/chrispan0/oxidation/actions/workflows/security.yml/badge.svg)](https://github.com/chrispan0/oxidation/actions/workflows/security.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/chrispan0/oxidation/badge)](https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation)
 
-**A server Linux you install once and mostly leave alone.** Oxidation
-updates as one whole image: the new version downloads beside the running
-one, nothing changes until you reboot, and if the new version breaks
-something you roll back to the previous deployment. That is the problem
-it exists to solve: boring server updates that half-finish, packages
-that fight, defaults that start unsafe.
+**Oxidation Pure is Oxidation: a fully Rust userspace on a
+well-kept Linux kernel, for servers.** Rust PID 1 and service
+supervision, Rust SSH, Rust network and firewall control, Rust
+coreutils, Rust installer and A/B update tooling, static musl
+binaries, zero `unsafe` in Oxidation code (workspace lint
+`unsafe_code = "deny"`; one confined, documented exception in the
+UEFI bootloader, see [docs/pure-boot-update.md](docs/pure-boot-update.md)).
+The kernel is upstream Linux and is not rewritten; no such claim
+is made. Building a kernel is out of scope. No RHEL compatibility
+is claimed for Pure, and Pure is not a desktop distribution.
 
-Debian is smaller and finishes booting faster; that is measured,
-not hidden. Why use Oxidation anyway:
-[docs/why-oxidation.md](docs/why-oxidation.md).
+**Status: 2.0 Bronze beta, alpha track. Not for production, and
+there is no Pure download yet.** Milestone 1 (2026-12-24) booted
+Pure in QEMU: kernel, Rust PID 1, agent/web/SSH services, console
+shell, key-only SSH, DHCP and static addressing, BIOS and UEFI.
+The root filesystem was the initramfs itself, so nothing persisted
+across reboot. Alpha is the milestone that changes that:
+persistent A/B root, installer, first-boot keys, console
+password, default-deny firewall, and signed ISO/qcow2/rootfs
+artifacts. Direction, inventory, honest gaps, and timeline:
+[docs/pure.md](docs/pure.md).
 
-**Status: 2.0 Bronze beta. Not for production.** Oxidation Pure, a
-fully Rust userspace on a Linux kernel, replaces the 1.x
-AlmaLinux/bootc/systemd appliance, which is frozen donor code.
-Milestone 1 (VM boot: kernel, Rust PID 1, services, console shell,
-key-only SSH) is proven; there is no Pure download yet and the root
-filesystem does not persist across reboot. Plan, inventory, honest
-gaps, and timeline: [docs/pure.md](docs/pure.md). The 1.1 Azure
-appliance below remains downloadable as the legacy beta.
+## Measured, with the caveats attached
 
-| Try it | |
+Numbers below are from 2026-12-24 runs recorded in the repo. They
+are measurements of specific proof images on specific hosts, not
+promises about alpha, and Pure has not been benchmarked against
+Debian or any other distribution as a like-for-like installed
+system. No faster-or-smaller claim is made.
+
+| Measurement | Result | Scope |
+|---|---|---|
+| QEMU start to Pure PID 1 ready / login prompt | 1.08 s | Milestone 1, 512 MiB / 2 vCPU, development laptop under load; initramfs root, few services ([docs/pure.md](docs/pure.md)) |
+| PID 1 start to services spawned | 66 ms | Same milestone-1 run |
+| Milestone-1 image | kernel 16 MiB + initramfs 4.4 MiB gzipped; ESP qcow2 34 MiB | Proof bundle, not an installable release |
+| Guest RAM after boot | ~408 MiB free of 512 MiB | Same run; not an idle-RAM benchmark |
+| Static-musl proof rootfs | 38,704,189 B tar.gz, 91 MB on disk | Oxidation binaries + uutils coreutils + trimmed nushell + ntpd-rs, chroot-smoke-tested ([docs/pure-libc.md](docs/pure-libc.md)); nushell is most of it |
+| A/B boot/update proof | 14/14 assertions | Install slot A, signed update to slot B, mark-good, tamper rejection, try-count rollback, QEMU/OVMF ([docs/pure-boot-update.md](docs/pure-boot-update.md)) |
+
+The legacy appliance was benchmarked against Debian, Fedora,
+Ubuntu, and AlmaLinux on 2026-12-24 and lost on size, idle RAM,
+and boot-finish time; that table, method, and raw data stay
+published in [docs/benchmarks.md](docs/benchmarks.md) and
+[`benchmarks/vm-compare/`](benchmarks/vm-compare/README.md).
+Pure exists partly because of those numbers. Whether Pure beats
+anything is an alpha measurement, not a README claim.
+
+## What Pure is made of
+
+- **Kernel:** upstream Linux, well-kept and pinned. Milestone 1
+  used an EL10 6.12 donor kernel extracted from the appliance
+  image (kernel donor only; no Alma userspace enters Pure). Own
+  kernel build/config and CVE cadence are an alpha/beta gate.
+- **PID 1 / services:** `oxidation-init` in host mode: mounts,
+  module loading, RTNETLINK link/address/route, DHCP with static
+  fallback, service supervision with restart/backoff, orphan
+  reaping, console getty. Parity gaps against systemd are listed
+  in [docs/init-parity.md](docs/init-parity.md); systemd is not in
+  Pure.
+- **Base system:** static-pie musl binaries (decision record:
+  [docs/pure-libc.md](docs/pure-libc.md)). musl itself is C, and
+  `ring` under russh contains C/asm; both are named in the
+  inventory rather than hidden behind "fully Rust". The claim is
+  a Rust userspace: every program Oxidation ships is Rust, on a
+  Linux kernel and a musl static runtime.
+- **SSH:** `oxidation-ssh-beta` (russh), key-only, non-root,
+  refuses root. PAM-equivalent auth, audit logging, and full
+  privilege separation are open gaps
+  ([docs/pure-network-ssh.md](docs/pure-network-ssh.md)).
+- **Network / firewall:** Rust RTNETLINK configuration and
+  `oxidation-guard`, a default-deny nftables guard
+  ([docs/pure-guard.md](docs/pure-guard.md)). No WiFi yet;
+  wired/virtio/e1000e are what is proven.
+- **Boot / install / update:** Rust UEFI bootloader
+  (`oxidation-boot`), Rust TUI installer, A/B slots with
+  ed25519-signed update manifests and try-count rollback
+  ([docs/pure-boot-update.md](docs/pure-boot-update.md)).
+  Secure Boot signing and initramfs integrity (UKI vs manifest
+  verification) are alpha gates, not done.
+- **Shell / coreutils:** uutils coreutils including cp/mv/rm/df;
+  interim `oxsh` console shell in milestone 1, nushell is the
+  size-expensive candidate and the shell decision is open.
+- **Telemetry:** opt-in only, off by default, not in the
+  milestone-1 image ([docs/telemetry.md](docs/telemetry.md)).
+
+## Honest gaps (alpha blockers, not fine print)
+
+- No persistent installed system yet: milestone 1 is
+  initramfs-rooted; the A/B disk layout is proven in a staged
+  proof, not integrated into a downloadable image.
+- No Pure ISO or qcow2 download. The signed-artifacts pipeline
+  for rootfs/qcow2/ISO is staged
+  ([docs/pure-signed-artifacts.md](docs/pure-signed-artifacts.md));
+  public artifacts must be keyless (no baked SSH key, host key
+  generated on first boot), and the milestone-1 bundle does not
+  meet that bar, so it is not published.
+- Passwordless console and an unauthenticated web bind exist in
+  the milestone-1 proof image only. Both are gated before alpha.
+- No SELinux policy load in Pure yet, no WiFi, no containers in
+  the image (youki proof only, seccomp feature still to wire),
+  no user-management tooling, no firmware-blob inventory.
+- Bare metal is unproven. Virtio and e1000e in QEMU are what has
+  actually booted. x86_64 first; aarch64 is not started for the
+  bootloader/installer.
+- Dependency `unsafe` (rustix, tokio, russh, ring, uefi) is
+  upstream audit surface, pinned but not audited line by line.
+- Security scans run in public CI and Pure is not CVE-clean by
+  declaration; results and limits are in
+  [docs/security-scans.md](docs/security-scans.md). No independent
+  security audit exists. One maintainer, best effort
+  ([SUPPORT.md](SUPPORT.md)).
+
+## Legacy: 1.1 Azure appliance (last appliance release)
+
+Oxidation 1.x was a different system: an AlmaLinux 10
+bootc/systemd appliance with a Rust layer on top. **1.1.0 Azure
+is the last appliance release.** The appliance is frozen donor
+code and reference only; it gets no new release prep, and there
+is no in-place upgrade from 1.1 to Pure (migration is reinstall
+with data carry-over, documented in
+[docs/pure-boot-update.md](docs/pure-boot-update.md)). It remains
+downloadable as the legacy beta while Pure has no artifact:
+
+| Legacy 1.1 | |
 |---|---|
 | Download | [v1.1.0 release](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0): installer ISO (BIOS + UEFI, Ventoy-ready) and a keyless cloud qcow2, both with `.sha256` sidecars. Check the hash before you boot anything |
 | Container image | `ghcr.io/chrispan0/oxidation:v1.1.0` (mirror `docker.io/cpan0/oxidation:v1.1.0`), cosign-signed with SBOM and provenance; [verify it](docs/supply-chain.md#verifying-a-published-image) |
-| Install guide | [Operator guide](docs/operator-guide.md) for VM, cloud and bare metal; [getting started](docs/getting-started.md) to build from source |
-| Website | [oxidation.me](https://oxidation.me), including the benchmark table where Oxidation loses |
+| Install guide | [Operator guide](docs/operator-guide.md) (appliance: VM, cloud, bare metal) |
+| Release notes | [v1.1.0](docs/release-notes-v1.1.0.md) · [v1.0.0](docs/release-notes-v1.0.0.md) |
 
-**What is Rust, and what is not.** The tools written for Oxidation
-(`oxctl`, `oxpkg`, the agent, installer and first-boot logic, the
-telemetry client, a web UI) are Rust with zero `unsafe` code
-(workspace lint `unsafe_code = "deny"`). The kernel, glibc, systemd
-(PID 1) and OpenSSH are upstream C from the AlmaLinux 10 bootc base,
-pinned by digest. This is not a kernel rewritten in Rust, and
-"Rust-first" describes the layer on top, not the whole system.
+Appliance limits, unchanged: x86_64 release only, Secure Boot
+proven in QEMU only, physical Ventoy/bare-metal and MokManager
+enrollment untested, signed upgrade/rollback path unproven end
+to end ([release gates](docs/release-gates.md)).
 
-**Limits, up front.** x86_64 only in the release (ARM64 builds in CI).
-Secure Boot is proven in QEMU only; physical hardware and MokManager
-enrollment are untested. Upgrade and rollback worked in an unsigned
-local test; the signed release path end to end is still unproven
-([release gates](docs/release-gates.md)). Benchmarks published
-2026-12-24 do not show Oxidation faster or smaller than Debian, and no
-such claim is made here ([benchmarks](docs/benchmarks.md)). Security
-scans run in public CI and their first results, ugly parts included,
-are in [docs/security-scans.md](docs/security-scans.md). Telemetry is
-off unless you opt in at install (default no;
-[policy](docs/telemetry.md)). One maintainer, best effort
-([support](SUPPORT.md)). Security scanning
-(CodeQL, cargo-audit, Trivy, Grype, OpenSSF Scorecard) and its limits
-are in [docs/security-scans.md](docs/security-scans.md). Benchmarks against
-Debian, Fedora, Ubuntu, and AlmaLinux were run on 2026-12-24 and
-Oxidation loses on size, idle RAM, and boot-finish time; the table,
-method, and raw data are in [docs/benchmarks.md](docs/benchmarks.md)
-and [`benchmarks/vm-compare/`](benchmarks/vm-compare/README.md).
-
-## What Oxidation is
-
-- A bootc/OSTree OCI image built `FROM` AlmaLinux 10 bootc, pinned by digest
-  ([docs/base-image.md](docs/base-image.md)). Updates are new images, applied
-  atomically, with rollback to the previous deployment.
-- Immutable `/usr`, three-way-merged `/etc`, persistent `/var`.
-- Upstream Linux kernel, glibc, systemd (PID 1), SELinux in enforcing mode,
-  firewalld, NetworkManager, Cockpit, cloud-init, and podman from the
-  EL10-family base.
-- Rust userspace tooling written for Oxidation: `oxctl` (read-only probes
-  plus `--json`; `update`/`rollback` mutate only with `--apply`, untested
-  on a booted host), `oxpkg` (package queries, plus `update`/`rollback`
-  under the same `--apply` rule), `oxidation-agent` (`/healthz`,
-  `/metrics` on localhost), a dry-run-only `oxidation-installer`, and a
-  `oxidation-web` status UI (read-only by default; opt-in
-  authenticated mutations for allowlisted units).
-
-## What Oxidation is not
-
-- **Not a new kernel, and the kernel is not rewritten in Rust.** It is the
-  upstream Linux kernel from the AlmaLinux base. "Rust-first" describes the
-  Oxidation layer on top, not the whole system.
-- Not a RHEL rebuild and not RHEL-certified. It aims for RHEL compatibility
-  by building on an EL10-family base; that is not a certification claim.
-- Not a desktop distribution. Server / VPS use is the target.
-- Not a replacement package solver. `oxpkg` is RPM-native: an
-  RPM-compatible wrapper around the image model, not a new package format
-  (decided 2026-12-21, see [docs/decisions.md](docs/decisions.md)).
-
-## Current state (2026-12-24 UTC)
-
-| Piece | State |
-|---|---|
-| bootc image | Published for v1.1.0 to GHCR and Docker Hub, cosign-signed with SBOM and provenance ([verify](docs/supply-chain.md#verifying-a-published-image)); local builds via `scripts/build-image.sh`, `bootc container lint` clean in CI |
-| BIB installer ISO | CI proof passed 2026-12-22 on commit `c217443` ([run 51201791866](https://github.com/chrispan0/oxidation/actions/runs/51201791866)): built, installed unattended in QEMU, and the installed disk passed the SSH and systemd checks. Must be re-run on the release commit |
-| BIB qcow2 | CI proof passed 2026-12-23 UTC on commit `4250336` ([run 51230267833](https://github.com/chrispan0/oxidation/actions/runs/51230267833)): built, booted in QEMU, key-only SSH, booted image reported by `bootc status`. Must be re-run on the release commit |
-| Upgrade and rollback | Unsigned local KVM lab passed on older commits; signed release-path proof remains open ([scope](docs/release-gates.md#local-upgrade-and-rollback-proof)) |
-| Rootless proof install (not BIB) | 2026-12-22, QEMU: proof ISO installed unattended in 115s; the installed disk booted with key-only SSH, systemd `running` (0 failed units), SELinux Enforcing. A second run installed to a qcow2 in 135s, which also booted standalone. Test artifacts only ([evidence](docs/beta-readiness.md#rootless-qcow2-boot-proof-2026-12-22)) |
-| VM | Plain-ext4 rootfs VM runs in virt-manager (SSH + Cockpit verified); SELinux permissive there, not bootc/OSTree, so no atomic update/rollback in that VM |
-| systemd / Rust init | systemd is PID 1; `oxidation-init` is a supervisor prototype (process groups, opt-in setsid sessions, socket activation, orphan reaping) |
-| Installer | Dry-run only; GUI/TUI/answer-file front ends, live GUI gated on `oxidation.live=1` runs in the rootless proof ISO's Anaconda environment via `install.img` injection (HTTP 200 probe 2026-12-22), not in a BIB ISO (no injection knob); destructive install unimplemented, so real installs go through Anaconda and a Kickstart |
-| First boot | Wizard stages files under a root directory (hostname, timezone, locale, keymap, firewall plan); `--status [--json]` is read-only; never executes commands or creates users |
-| Web UI / Cockpit | Cockpit shipped; Rust web UI read-only by default (status, services, logs, deployments, storage, network panels), opt-in authenticated mutations for allowlisted units |
-| ARM64 | Native CI builds; no ARM64 release image published |
-| Secure Boot | Production public certificate in [`brand/secure-boot/`](brand/secure-boot/oxidation-sb.crt); a test UKI signed with the production key booted under QEMU/OVMF via shim with the cert in MokList on 2026-12-23, and unsigned/no-MOK cases were rejected. Interactive MokManager enrollment, physical hardware, and a signed shipped artifact remain untested |
-| Kernel | Stock AlmaLinux 10 kernel, in C. A separate unsigned prototype kernel and Rust module compiled in CI; neither has been booted, loaded, or shipped |
-| Telemetry | Opt-in only; disabled by default, client + weekly timer shipped but inert until an operator opts in (installer ask, default no) |
-
-Detail: [docs/phase2-build-report.md](docs/phase2-build-report.md) and
-[docs/roadmap.md](docs/roadmap.md). Roadmap items are goals, not promises,
-and carry no dates.
-
-## Build
+## Build (from source, today)
 
 ```sh
 cargo build --workspace && cargo test --workspace   # Rust crates
-scripts/build-image.sh                              # bootc OCI image
-# One-command qcow2 build + boot proof (prompts for sudo; use alternate
-# ports if the virt-manager VM holds 2222/9090):
-OX_SSH_PORT=2223 OX_COCKPIT_PORT=9091 scripts/boot-proof.sh
+scripts/pure-build-vm.sh                            # milestone-1 VM bundle (proof keys, do not publish)
+scripts/pure-boot-test.py                           # QEMU boot proof
 ```
 
-See [docs/build.md](docs/build.md) and
-[docs/getting-started.md](docs/getting-started.md).
-
-## Use it
-
-| I want to | Read |
-|---|---|
-| Download the beta and check its hash | [v1.1.0 release](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0), [release notes](docs/release-notes-v1.1.0.md) |
-| Install in a VM, in the cloud, or on bare metal | [Operator guide: install](docs/operator-guide.md#install), [cloud/VPS notes](docs/vps.md) |
-| Build it from source and look around | [Getting started](docs/getting-started.md) |
-| Verify the published image signature and SBOM | [Supply chain](docs/supply-chain.md#verifying-a-published-image) |
-| Upgrade or roll back | [Upgrade](docs/operator-guide.md#upgrade), [roll back](docs/operator-guide.md#roll-back), [automatic updates](docs/update.md) |
-| See the security scan results | [Security scans](docs/security-scans.md), [SECURITY.md](SECURITY.md) |
-| See how it benchmarks, including where it loses | [Benchmarks](docs/benchmarks.md) |
-| Turn telemetry off, or check it is off | [Telemetry](docs/telemetry.md) (opt-in only, default no) |
-| Fix a host that will not boot or lets nobody in | [Recovery](docs/operator-guide.md#recovery) |
-| Report a bug or ask a question | [SUPPORT.md](SUPPORT.md) |
-| Report a vulnerability | [SECURITY.md](SECURITY.md) |
-| Browse all documentation | [Docs index](docs/README.md) |
+The rootfs proof assembly is `scripts/pure-build-rootfs.sh`
+(static musl binaries in, rootfs tarball out) with
+`scripts/pure-test-rootfs.sh` chroot smoke tests; the A/B proof
+is `scripts/pure-boot-update-proof.sh`. See
+[docs/pure.md](docs/pure.md) and
+[docs/getting-started.md](docs/getting-started.md). Appliance
+build scripts remain in tree as donor reference.
 
 ## Docs
 
-Start at the [docs index](docs/README.md). The short list:
+Start at the [docs index](docs/README.md). Pure first:
 
-- [Getting started](docs/getting-started.md): build, and what to expect
-- [Operator guide](docs/operator-guide.md): test install, first-boot
-  checks, upgrade, rollback, recovery, and what is unproven
-- [Beta release notes](docs/release-notes-beta.md): what the beta ISO
-  is and is not · [v1.1.0 release notes](docs/release-notes-v1.1.0.md)
-- [Release gates](docs/release-gates.md): what must be proven before a stable release
-- [Publish readiness](docs/publish-readiness.md): the first-publish
-  checklist, separate from the beta checklist
-- [End-of-life policy](docs/eol-policy.md): two years of security support
-  per stable minor stream from `v1.0.0`; [Support](SUPPORT.md) and
-  [Security](SECURITY.md) say where reports go today
-- [Why Oxidation](docs/why-oxidation.md): the plain reason to use it, and when to use Debian instead
-- [Benchmarks](docs/benchmarks.md): measured numbers, including where Oxidation loses
-- [FAQ](docs/faq.md): the honest answers, including the kernel question
-- [Architecture](docs/architecture.md) · [Base image](docs/base-image.md) ·
-  [Build](docs/build.md) · [Image size](docs/image-size.md) ·
-  [Roadmap](docs/roadmap.md) ·
-  [Decisions](docs/decisions.md)
-- [Brand kit](brand/BRAND.md) · [Brand exports](brand/README.md) ·
-  [Static site source](site/index.html) (deployed by `.github/workflows/pages.yml`; `docs/site/` is an older copy, not the live site)
-- [Installer](docs/installer.md) · [Live installer GUI](docs/installer-live.md) ·
-  [First boot](docs/first-boot.md) · [Init parity](docs/init-parity.md)
-- [Roadmap issues](docs/roadmap-issues.md): prioritised, issue-ready work
-  with acceptance criteria
-- [Beta readiness](docs/beta-readiness.md): production-phase checklist
-  and current blockers · [Beta runbook](docs/beta-runbook.md) ·
-  [Reproducibility](docs/reproducibility.md) ·
-  [Support](SUPPORT.md), where questions go
-- [Teaser copy](docs/marketing/teaser-copy.md) ·
-  [Asset checklist](docs/marketing/asset-checklist.md) ·
-  [Launch gates](docs/marketing/launch-gates.md), advertising prep,
-  honest claims only, no launch until the gates pass
+- [Oxidation Pure](docs/pure.md): direction, milestone 1,
+  component inventory, transition plan, timeline
+- [Pure libc decision](docs/pure-libc.md): musl static-pie
+  verdict, relibc triggers, base-system inventory and gaps
+- [Pure network and SSH](docs/pure-network-ssh.md) ·
+  [Pure guard and RSS budget](docs/pure-guard.md)
+- [Pure boot, installer, A/B updates](docs/pure-boot-update.md) ·
+  [A/B design input](docs/pure-ab-upgrade-design.md) (earlier
+  track-3 design; superseded where it conflicts)
+- [Pure signed artifacts](docs/pure-signed-artifacts.md):
+  cosign/SBOM/provenance pipeline for alpha rootfs/qcow2/ISO
+- [Benchmarks](docs/benchmarks.md): measured numbers, including
+  where the appliance loses · [Security scans](docs/security-scans.md)
+- [Why Oxidation](docs/why-oxidation.md) · [FAQ](docs/faq.md) ·
+  [Roadmap](docs/roadmap.md) · [Decisions](docs/decisions.md)
+- Legacy appliance: [operator guide](docs/operator-guide.md) ·
+  [release gates](docs/release-gates.md) ·
+  [supply chain](docs/supply-chain.md)
+- [Brand kit](brand/BRAND.md) · [Static site source](site/index.html)
+  (still the 1.1 page until a Pure artifact exists; Pure copy is
+  drafted in [docs/site/pure-copy-draft.md](docs/site/pure-copy-draft.md),
+  not deployed)
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, worktree and signed-commit
-conventions, model-offload attribution, tests, brand rules, and the
-honest-claims rule. Participation follows the
-[Code of Conduct](CODE_OF_CONDUCT.md); security reports go through
-[SECURITY.md](SECURITY.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, signed-commit
+conventions, tests, brand rules, and the honest-claims rule:
+measured numbers only, gaps named, nothing published from a
+dirty tree, public artifacts keyless. Participation follows the
+[Code of Conduct](CODE_OF_CONDUCT.md); security reports go
+through [SECURITY.md](SECURITY.md).
 
 ## Brand
 
@@ -199,7 +205,7 @@ regenerated by `brand/generate-exports.py`.
 Oxidation OS is licensed under the Apache License, Version 2.0
 (Apache-2.0). See [LICENSE](LICENSE) for the full text. The Rust crates
 declare `license = "Apache-2.0"` in the workspace `Cargo.toml` and inherit
-it per crate. Upstream components in the base image (kernel, glibc,
-systemd, and other EL10-family packages) remain under their own licenses;
-the Apache-2.0 grant covers the Oxidation layer and this repository, not
-those upstream works.
+it per crate. Upstream components (Linux kernel, musl, and other
+third-party works in any image) remain under their own licenses;
+the Apache-2.0 grant covers Oxidation code and this repository,
+not those upstream works.

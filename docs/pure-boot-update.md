@@ -1,5 +1,13 @@
 # Oxidation Pure: bootloader, installer, A/B updates, containers, cloud-init
 
+Canonical contract for boot/install/A/B update. The earlier
+[pure-ab-upgrade-design.md](pure-ab-upgrade-design.md) is
+design input and proof record; this page wins on conflict.
+Release-artifact signing (cosign/SBOM/provenance) is
+[pure-signed-artifacts.md](pure-signed-artifacts.md); the
+ed25519 update-manifest and Secure Boot keys below are
+separate, offline keys. Docs map: [README.md](README.md).
+
 **Status: staged proof, feature-flagged off.** Nothing here is wired into
 a shipped image yet. The new `oxidation-pure` crate and the standalone
 `boot/oxidation-boot` UEFI crate build and pass their VM proof

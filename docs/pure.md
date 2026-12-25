@@ -157,15 +157,20 @@ unaudited everywhere.
    `appliance-1.x` branch, whichever keeps history readable.
    Containerfile/bootc removal from the build path happens then,
    not before, so donor extraction (kernel, modules) keeps working.
-3. **README/website:** README carries the Pure direction from
-   2.0.0-beta; full rewrite (download = Pure ISO/qcow2, appliance
-   marked legacy) at alpha, when there is an artifact a stranger
-   can boot from disk. oxidation.me follows the same gate. No
-   public announcement before alpha evidence.
-4. **Release artifacts:** alpha = ISO + qcow2 (UEFI first, BIOS if
-   cheap), sha256 sidecars, keyless signing/SBOM/provenance carried
-   over from the appliance pipeline. Beta adds signed update images
-   and a rollback proof. Nothing is published from a dirty tree.
+3. **README/website:** README is Pure-first (appliance marked
+   legacy, 1.1 the last appliance release) with no Pure download
+   claimed until one exists. oxidation.me stays the 1.1 page
+   until alpha; Pure site copy is drafted in
+   [site/pure-copy-draft.md](site/pure-copy-draft.md), not
+   deployed. No public announcement before alpha evidence.
+4. **Release artifacts:** alpha = rootfs + ISO + qcow2 (UEFI
+   first, BIOS if cheap), sha256 sidecars, cosign keyless
+   signing/SBOM/provenance per
+   [pure-signed-artifacts.md](pure-signed-artifacts.md) (staged
+   workflow, keyless gate, dry-run by default; qcow2/ISO
+   builders still blocked there). Beta adds signed update
+   images and a rollback proof. Nothing is published from a
+   dirty tree, and public artifacts are keyless.
 5. **Migration for 1.1 users:** there is no in-place upgrade from
    the appliance to Pure and none is promised. Path is: back up
    data and SSH host keys, install Pure fresh, restore. The 1.1

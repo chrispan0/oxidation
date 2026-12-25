@@ -1,5 +1,15 @@
 # Oxidation Pure: A/B upgrade + rollback design (track 3 input, 2026-12-24)
 
+> **Status: design input and proof record, not the contract.**
+> Where this note conflicts with
+> [pure-boot-update.md](pure-boot-update.md) — bootloader
+> (systemd-boot/GRUB here vs `oxidation-boot`), update manifest
+> (JSON + cosign here vs canonical `manifest.txt` + ed25519),
+> and slot layout (ESP-held payloads here vs root-a/root-b
+> partitions) — pure-boot-update.md wins. What stays canonical
+> here is the track-3 static-musl proof record and its sizes.
+> Release-artifact signing is [pure-signed-artifacts.md](pure-signed-artifacts.md).
+
 Pure is Oxidation 2.0 BETA (Chris, 2026-12-24 evening): fully Rust userspace on a
 well-kept Linux kernel. The AlmaLinux/bootc/systemd appliance is donor
 code only. This note designs Pure's atomic update story without
