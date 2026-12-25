@@ -83,7 +83,8 @@ install -m 0755 "$OUT/root-findutils/bin/xargs" "$OUT/bin/xargs"
 install -m 0755 "$OUT/root-uu_grep/bin/grep" "$OUT/bin/grep"
 install -m 0755 "$OUT/root-sed/bin/sed" "$OUT/bin/sed"
 install -m 0755 "$OUT/root-awk/bin/awk" "$OUT/bin/awk"
-install -m 0755 "$SRC/target/$TARGET/release/tarapp" "$OUT/bin/tar"
+# Respect a caller-set CARGO_TARGET_DIR (shared target cache).
+install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/bin/tar"
 
 # Manifest: pin + hash + size per binary, recorded beside the build
 # so the rootfs builders and SBOM work can cite exact inputs.

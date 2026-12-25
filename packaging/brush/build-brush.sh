@@ -42,7 +42,9 @@ fi
 cargo build --release --locked --manifest-path "$SRC/Cargo.toml" \
     --target "$TARGET" --bin brush
 
-install -m 0755 "$SRC/target/$TARGET/release/brush" "$OUT/brush"
+# Respect a caller-set CARGO_TARGET_DIR (shared target cache): cargo
+# puts the binary there, not under $SRC/target.
+install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/brush" "$OUT/brush"
 sha256sum "$OUT/brush" > "$OUT/brush.sha256"
 wc -c < "$OUT/brush" > "$OUT/brush.size"
 echo "brush built: $OUT/brush ($(cat "$OUT/brush.size") bytes)"
