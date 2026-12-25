@@ -1,7 +1,8 @@
 #!/bin/sh
 # Oxidation Pure compose networking proof: port publishing (TCP+UDP),
-# service-name DNS, peer traffic, no-egress guard, named-volume
-# persistence across down/up and removal with down --volumes.
+# service-name DNS, peer traffic, no-egress, nft guard applied in
+# the holder netns, named-volume persistence across down/up and
+# removal with down --volumes.
 #
 # Rootless, no sudo: the project bridge lives in a holder
 # user+network namespace; published ports are proxied by the
@@ -46,7 +47,7 @@ services:
       - "127.0.0.1:16379:6379"
   web:
     image: busybox:latest
-    command: ["sh", "-c", "sleep 1; nslookup cache > /data/dns.txt 2>&1; ping -c1 -W2 cache > /data/ping.txt 2>&1 && echo PING_OK >> /data/ping.txt; nc -w 3 cache 6379 < /dev/null > /data/peer.txt; if wget -q -T 3 -O /dev/null http://1.1.1.1/; then echo EGRESS_OPEN > /data/egress.txt; else echo EGRESS_BLOCKED > /data/egress.txt; fi; if ping -c1 -W2 host.containers.internal > /dev/null 2>&1; then echo GATEWAY_OK > /data/gateway.txt; else echo GATEWAY_FAIL > /data/gateway.txt; fi; n=$(cat /data/count.txt 2>/dev/null || echo 0); n=$((n + 1)); echo $n > /data/count.txt; nc -u -lk -p 9999 -e cat & exec httpd -f -p 8080 -h /data"]
+    command: ["sh", "-c", "sleep 1; nslookup cache > /data/dns.txt 2>&1; ping -c1 -W2 cache > /data/ping.txt 2>&1 && echo PING_OK >> /data/ping.txt; nc -w 3 cache 6379 < /dev/null > /data/peer.txt; if wget -q -T 3 -O /dev/null http://1.1.1.1/; then echo EGRESS_OPEN > /data/egress.txt; else echo EGRESS_BLOCKED > /data/egress.txt; fi; if ping -c1 -W2 host.containers.internal > /dev/null 2>&1; then echo GATEWAY_OK > /data/gateway.txt; else echo GATEWAY_FAIL > /data/gateway.txt; fi; if nc -w 2 host.containers.internal 22 < /dev/null > /dev/null 2>&1; then echo OPEN > /data/gwport.txt; else echo BLOCKED > /data/gwport.txt; fi; n=$(cat /data/count.txt 2>/dev/null || echo 0); n=$((n + 1)); echo $n > /data/count.txt; nc -u -lk -p 9999 -e cat & exec httpd -f -p 8080 -h /data"]
     ports:
       - "127.0.0.1:18080:8080"
       - "127.0.0.1:19999:9999/udp"
@@ -68,7 +69,8 @@ compose config > "$WORK/config.txt"
 grep -q "published" "$WORK/config.txt" || fail "config does not show publish"
 grep -q "named volume: data" "$WORK/config.txt" || fail "config does not show named volume"
 grep -q "DNS: web" "$WORK/config.txt" || fail "config does not show DNS"
-ok "config shows publish/DNS/named volume wiring"
+grep -q "guard: nft table inet oxidation_compose_guard" "$WORK/config.txt" || fail "config does not show nft guard plan"
+ok "config shows publish/DNS/named volume/guard wiring"
 
 compose up
 compose ps
@@ -100,6 +102,13 @@ curl -fsS --max-time 3 http://127.0.0.1:18080/gateway.txt | grep -q GATEWAY_OK \
   || fail "gateway/host.containers.internal unreachable"
 ok "gateway reachable as host.containers.internal"
 
+# Unsolicited container -> holder traffic on a non-DNS port must
+# be dropped by the guard input chain (counter checked below),
+# not merely refused by a missing listener.
+curl -fsS --max-time 3 http://127.0.0.1:18080/gwport.txt | grep -q BLOCKED \
+  || fail "container reached holder port 22"
+ok "container -> holder non-DNS port blocked"
+
 # Published cache port direct from host.
 printf '' | nc -w 3 127.0.0.1 16379 | grep -q cache-ok \
   || fail "published cache port did not answer"
@@ -119,6 +128,46 @@ if command -v ss >/dev/null; then
   ok "loopback publish bound to 127.0.0.1 only"
 fi
 
+# nft guard: holder must report it applied before ready, the
+# audit ruleset must be in the state dir, and (where nsenter+nft
+# exist on the dev host) the live table in the holder netns must
+# show the forward/input chains with counters. Pure itself has
+# no nft binary; there the ready marker + audit file are the
+# evidence and this check says so loudly instead of passing
+# silently.
+grep -q "^guard nft oxidation_compose_guard$" "$WORK/state/network.ready" \
+  || fail "holder did not report nft guard applied"
+grep -q "table inet oxidation_compose_guard" "$WORK/state/network.guard.nft" \
+  || fail "guard audit ruleset missing"
+grep -q "ct state established,related counter accept" "$WORK/state/network.guard.nft" \
+  || fail "guard audit ruleset lacks input established accept"
+holder_pid=$(awk '$1 == "holder" { print $2 }' "$WORK/state/network.ready")
+if command -v nsenter >/dev/null && command -v nft >/dev/null; then
+  # --preserve-credentials: the holder denies setgroups in its
+  # userns, so plain nsenter -U fails there (measured).
+  nsenter -t "$holder_pid" -U --preserve-credentials -n nft list table inet oxidation_compose_guard \
+    > "$WORK/guard-live.txt" 2> "$WORK/guard-live.err" \
+    || fail "nft list in holder netns failed: $(cat "$WORK/guard-live.err")"
+  grep -q "chain forward" "$WORK/guard-live.txt" || fail "live guard lacks forward chain"
+  grep -q "chain input" "$WORK/guard-live.txt" || fail "live guard lacks input chain"
+  grep -qE "iifname \"oxbr0\" counter packets [1-9]" "$WORK/guard-live.txt" \
+    || fail "live guard input drop counter did not count the blocked holder-port probe"
+  grep -qE "ct state established,related counter packets [1-9]" "$WORK/guard-live.txt" \
+    || fail "live guard input established counter did not count proxy replies"
+  ok "nft guard live in holder netns (forward+input chains, counters)"
+else
+  echo "NOTE: nsenter/nft absent; guard evidence is ready marker + audit ruleset only"
+  ok "nft guard reported applied (ready marker + audit ruleset)"
+fi
+
+# Idempotent re-up while running: same daemon reused, guard
+# marker still present, services already running.
+compose up > "$WORK/reup.txt"
+grep -q "already running" "$WORK/reup.txt" || fail "re-up did not reuse running services"
+grep -q "^guard nft oxidation_compose_guard$" "$WORK/state/network.ready" \
+  || fail "guard marker lost on re-up"
+ok "idempotent re-up reuses guarded network daemon"
+
 # Named volume persistence across down/up.
 compose down
 [ -f "$WORK/state/volumes/data/count.txt" ] || fail "named volume data gone after down"
@@ -133,6 +182,9 @@ done
 ok "named volume content survives down/up (count=2)"
 
 compose down --volumes
+[ ! -e "$WORK/state/network.ready" ] || fail "down left network.ready"
+[ ! -e "$WORK/state/network.guard.nft" ] || fail "down left guard audit ruleset"
+ok "down removes guard state (table dies with holder netns)"
 [ ! -e "$WORK/state/volumes/data" ] || fail "down --volumes left named volume"
 ok "down --volumes removes named volume"
 

@@ -12,7 +12,15 @@
 //! daemon parent from the exact host address/port to the
 //! declared container port only; the bridge has no external
 //! interface, so egress and host-LAN access are impossible by
-//! construction, not merely filtered. Named volumes live under
+//! construction, not merely filtered. The holder also applies
+//! the nft guard (forward + input chains, direct nfnetlink, no
+//! `nft` binary) inside its own netns before reporting ready --
+//! rootful and rootless alike, since the holder owns that
+//! netns in both modes; a guard failure fails the network
+//! setup closed. No table is installed in the host netns (the
+//! bridge is not there) and no DNAT is installed anywhere:
+//! publishing stays proxied, so containers see the gateway as
+//! the publish source address. Named volumes live under
 //! the state dir and persist across down (`down --volumes`
 //! removes them). If networking cannot be set up and the file
 //! declares ports or multiple services, up fails closed rather
@@ -36,9 +44,11 @@ use oxidation_contain::compose::{
     NetworkPlan, Service, SpecParams, Volume, VolumeKind,
 };
 use oxidation_contain::dns::{answer_query, render_hosts, render_resolv_conf, DnsZone};
+use oxidation_contain::guard::{GuardApplyPlan, COMPOSE_GUARD_TABLE};
 use oxidation_contain::netlink;
 use oxidation_contain::pull::{load_stored_image, verify_stored_blob};
 use oxidation_contain::unpack::{unpack_layer_gzip, unpack_tar, DevicePolicy, UnpackPolicy};
+use oxidation_contain::NetworkGuard;
 
 const USAGE: &str = "usage: oxctl compose [--file FILE] [--project NAME] [--state-dir DIR] \
 [--store DIR] [--youki PATH] <up|down [--volumes]|ps|config>";
@@ -314,6 +324,9 @@ fn config(ctx: &Context) -> String {
         ctx.plan.gateway,
         ctx.plan.prefix_len
     );
+    out.push_str(&format!(
+        "guard: nft table inet {COMPOSE_GUARD_TABLE} (forward+input, priority -10) applied in the holder netns on up; no egress, publish via proxy (no DNAT)\n"
+    ));
     for name in &ctx.compose.volumes {
         out.push_str(&format!(
             "named volume: {name} -> {}\n",
@@ -542,8 +555,8 @@ fn up(ctx: &Context) -> Result<String, String> {
     let net = match ensure_network(ctx) {
         Ok(net) => {
             out.push(format!(
-                "network: bridge {} gateway {} DNS {}.internal (no egress)",
-                ctx.plan.bridge, ctx.plan.gateway, ctx.project
+                "network: bridge {} gateway {} DNS {}.internal (no egress; nft guard inet {} applied in holder netns)",
+                ctx.plan.bridge, ctx.plan.gateway, ctx.project, COMPOSE_GUARD_TABLE
             ));
             Some(net)
         }
@@ -987,9 +1000,12 @@ fn ps(ctx: &Context) -> String {
 //     holder userns, the only userns a sibling container could
 //     not join from -- measured EPERM with a sibling userns).
 // The bridge has no external interface: egress and host-LAN
-// access are impossible by construction. Guard rules for the
-// rootful-bridge equivalent live in
-// oxidation_contain::render_nft_guard_publish.
+// access are impossible by construction. The holder applies
+// the nft guard forward/input chains in its netns before
+// reporting ready (oxidation_contain::guard); the DNAT
+// rendering for a rootful host bridge lives in
+// oxidation_contain::render_nft_guard_publish and is not
+// applied, because compose has no host bridge to apply it to.
 
 #[derive(Clone, Debug)]
 struct PublishEntry {
@@ -1143,6 +1159,11 @@ fn plan_file_for(ctx: &Context) -> PlanFile {
 struct NetInfo {
     holder_pid: u32,
     child_pids: HashMap<String, u32>,
+    /// Guard table the holder reported applied before ready.
+    /// `None` means a daemon from before guard application (or
+    /// a tampered ready file); reuse must refuse it rather than
+    /// silently claim enforcement.
+    guard_table: Option<String>,
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -1153,10 +1174,10 @@ fn read_pid_file(path: &Path) -> Option<u32> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-fn read_ready(state_dir: &Path) -> Option<NetInfo> {
-    let text = fs::read_to_string(state_dir.join("network.ready")).ok()?;
+fn parse_ready(text: &str) -> Option<NetInfo> {
     let mut holder_pid = 0;
     let mut child_pids = HashMap::new();
+    let mut guard_table = None;
     for line in text.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         match parts.as_slice() {
@@ -1166,16 +1187,44 @@ fn read_ready(state_dir: &Path) -> Option<NetInfo> {
                     child_pids.insert(name.to_string(), pid);
                 }
             }
+            ["guard", "nft", table] => guard_table = Some(table.to_string()),
             _ => {}
         }
     }
-    if holder_pid == 0 || !pid_alive(holder_pid) {
+    if holder_pid == 0 {
         return None;
     }
     Some(NetInfo {
         holder_pid,
         child_pids,
+        guard_table,
     })
+}
+
+fn read_ready(state_dir: &Path) -> Option<NetInfo> {
+    let text = fs::read_to_string(state_dir.join("network.ready")).ok()?;
+    let info = parse_ready(&text)?;
+    if !pid_alive(info.holder_pid) {
+        return None;
+    }
+    Some(info)
+}
+
+/// Whether a running daemon may be reused for this plan: same
+/// rendered plan, every service netns present, and the holder
+/// reported the nft guard applied. A daemon without the guard
+/// marker is never reused silently.
+fn network_reusable(
+    existing_plan: &str,
+    rendered_plan: &str,
+    info: &NetInfo,
+    services: &[String],
+) -> bool {
+    existing_plan == rendered_plan
+        && info.guard_table.as_deref() == Some(COMPOSE_GUARD_TABLE)
+        && services
+            .iter()
+            .all(|name| info.child_pids.contains_key(name))
 }
 
 /// Start (or reuse) the project network daemon and wait until
@@ -1184,24 +1233,29 @@ fn ensure_network(ctx: &Context) -> Result<NetInfo, String> {
     let plan = plan_file_for(ctx);
     let plan_path = ctx.state_dir.join("network.plan");
     let rendered = plan.render();
+    let service_names: Vec<String> = ctx
+        .plan
+        .services
+        .iter()
+        .map(|s| s.service.clone())
+        .collect();
     if let Some(info) = read_ready(&ctx.state_dir) {
         let existing = fs::read_to_string(&plan_path).unwrap_or_default();
-        if existing == rendered
-            && ctx
-                .plan
-                .services
-                .iter()
-                .all(|s| info.child_pids.contains_key(&s.service))
-        {
+        if network_reusable(&existing, &rendered, &info, &service_names) {
             return Ok(info);
         }
         return Err(
-            "network daemon is running with a different plan; run `oxctl compose down` first"
+            "network daemon is running with a different plan or without the nft guard applied; run `oxctl compose down` first"
                 .into(),
         );
     }
     // Stale files from a dead daemon.
-    for name in ["network.ready", "network.pid", "network.sock"] {
+    for name in [
+        "network.ready",
+        "network.pid",
+        "network.sock",
+        "network.guard.nft",
+    ] {
         let _ = fs::remove_file(ctx.state_dir.join(name));
     }
     fs::write(&plan_path, &rendered).map_err(|e| format!("write {}: {e}", plan_path.display()))?;
@@ -1221,12 +1275,7 @@ fn ensure_network(ctx: &Context) -> Result<NetInfo, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if let Some(info) = read_ready(&ctx.state_dir) {
-            if ctx
-                .plan
-                .services
-                .iter()
-                .all(|s| info.child_pids.contains_key(&s.service))
-            {
+            if network_reusable(&rendered, &rendered, &info, &service_names) {
                 return Ok(info);
             }
         }
@@ -1280,10 +1329,22 @@ fn stop_network(ctx: &Context) -> Result<Option<String>, String> {
         "network.pid",
         "network.sock",
         "network.plan",
+        "network.guard.nft",
     ] {
         let _ = fs::remove_file(ctx.state_dir.join(name));
     }
-    Ok(Some(format!("network: stopped ({})", killed.join(", "))))
+    // The guard table lived in the holder netns; killing the
+    // holder destroys that netns and the table with it. No
+    // host-netns table was ever installed, so nothing remains
+    // to remove there.
+    let guard_note = match ready.as_ref().and_then(|i| i.guard_table.as_deref()) {
+        Some(table) => format!("; nft guard inet {table} removed with holder netns"),
+        None => String::new(),
+    };
+    Ok(Some(format!(
+        "network: stopped ({}){guard_note}",
+        killed.join(", ")
+    )))
 }
 
 fn kill_pid(pid: u32) {
@@ -1521,6 +1582,83 @@ impl Netlink {
     }
 }
 
+/// Send one nfnetlink batch and wait for the batch-end ACK.
+/// Any NLMSG_ERROR with a nonzero errno fails the apply; the
+/// kernel has already rolled the transaction back, so a
+/// failure here means no guard table was installed.
+fn send_nfnetlink_batch(bytes: &[u8]) -> Result<(), String> {
+    use nix::sys::socket::{recv, send, AddressFamily, MsgFlags, SockFlag, SockProtocol, SockType};
+    use std::os::fd::AsRawFd;
+    let fd = nix::sys::socket::socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        Some(SockProtocol::NetlinkNetFilter),
+    )
+    .map_err(|e| format!("nfnetlink socket: {e}"))?;
+    send(fd.as_raw_fd(), bytes, MsgFlags::empty()).map_err(|e| format!("nfnetlink send: {e}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut buffer = [0u8; 8192];
+    loop {
+        match recv(fd.as_raw_fd(), &mut buffer, MsgFlags::empty()) {
+            Ok(len) => {
+                let mut offset = 0;
+                while offset + 16 <= len {
+                    let msg_len =
+                        u32::from_ne_bytes(buffer[offset..offset + 4].try_into().unwrap()) as usize;
+                    if msg_len < 16 || offset + msg_len > len {
+                        break;
+                    }
+                    let kind = u16::from_ne_bytes([buffer[offset + 4], buffer[offset + 5]]);
+                    if kind == 2 && msg_len >= 20 {
+                        // NLMSG_ERROR; error 0 is the batch ACK.
+                        let error = i32::from_ne_bytes(
+                            buffer[offset + 16..offset + 20].try_into().unwrap(),
+                        );
+                        if error == 0 {
+                            return Ok(());
+                        }
+                        return Err(format!(
+                            "kernel rejected guard batch: {} (errno {})",
+                            std::io::Error::from_raw_os_error(-error),
+                            -error
+                        ));
+                    }
+                    offset += (msg_len + 3) & !3;
+                }
+            }
+            Err(nix::errno::Errno::EAGAIN) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err("nfnetlink: timed out waiting for guard batch ACK".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(format!("nfnetlink recv: {e}")),
+        }
+    }
+}
+
+/// Apply the nft guard inside the holder netns (the caller is
+/// the holder, after unshare). Fail-closed: any error aborts
+/// holder startup, so `up` never reports a guarded network
+/// that is not. The rendered ruleset is kept in the state dir
+/// as the audit copy of what was applied. Default policy:
+/// peer + gateway DNS/ICMP, no egress.
+fn apply_guard(state_dir: &Path, plan: &PlanFile) -> Result<String, String> {
+    let guard_plan = GuardApplyPlan::new(&plan.bridge, plan.gateway, NetworkGuard::default())
+        .map_err(|e| format!("nft guard plan: {e}"))?;
+    send_nfnetlink_batch(&guard_plan.encode_apply_batch()).map_err(|e| {
+        format!(
+            "apply nft guard inet {} in holder netns: {e}",
+            guard_plan.table()
+        )
+    })?;
+    let audit = state_dir.join("network.guard.nft");
+    fs::write(&audit, guard_plan.ruleset())
+        .map_err(|e| format!("write {}: {e}", audit.display()))?;
+    Ok(guard_plan.table().to_string())
+}
+
 fn wait_for(path: &Path, what: &str, timeout_secs: u64) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
     while !path.exists() {
@@ -1570,6 +1708,15 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
     let lo = nl.ifindex("lo")?;
     let seq = nl.next_seq();
     nl.apply("loopback up", netlink::link_up(seq, lo))?;
+
+    // nft guard in this netns, before any service netns or
+    // container can send a packet: forward/input policy on the
+    // bridge (peer + gateway DNS/ICMP, no egress, unsolicited
+    // inbound dropped, established replies accepted for the
+    // proxy backend). The holder owns this netns rootful and
+    // rootless alike. Failure aborts startup (fail-closed);
+    // there is no silent unguarded fallback.
+    let guard_table = apply_guard(state_dir, &plan)?;
 
     // Spawn a netns holder child per service, then wire veths.
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
@@ -1647,7 +1794,7 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
         }
     });
 
-    let mut ready = format!("holder {}\n", std::process::id());
+    let mut ready = format!("holder {}\nguard nft {guard_table}\n", std::process::id());
     for (name, pid) in &child_pids {
         ready.push_str(&format!("service {name} {pid}\n"));
     }
@@ -1939,6 +2086,29 @@ mod tests {
         assert_eq!(parsed.project, "demo");
         assert_eq!(parsed.publish[0].host_port, 18080);
         assert_eq!(parsed.zone().services.len(), 1);
+    }
+
+    #[test]
+    fn ready_marker_gates_daemon_reuse_on_guard() {
+        let services = vec!["web".to_string()];
+        let guarded =
+            parse_ready("holder 4242\nguard nft oxidation_compose_guard\nservice web 4243\n")
+                .unwrap();
+        assert_eq!(guarded.guard_table.as_deref(), Some(COMPOSE_GUARD_TABLE));
+        assert!(network_reusable("plan", "plan", &guarded, &services));
+        // A pre-guard daemon with the same plan is not reused:
+        // claiming its network is guarded would be false.
+        let unguarded = parse_ready("holder 4242\nservice web 4243\n").unwrap();
+        assert!(!network_reusable("plan", "plan", &unguarded, &services));
+        // Different plan or missing service netns also refuse.
+        assert!(!network_reusable("old", "plan", &guarded, &services));
+        assert!(!network_reusable(
+            "plan",
+            "plan",
+            &guarded,
+            &["cache".to_string()]
+        ));
+        assert!(parse_ready("service web 4243\n").is_none());
     }
 
     #[test]
