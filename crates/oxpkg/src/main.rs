@@ -6,9 +6,15 @@
 //! requires/verify) plus an honest refusal for install/remove/upgrade
 //! on immutable hosts, with the image-rebuild path spelled out. It does
 //! not reimplement dnf's solver (see docs/decisions.md).
+//!
+//! `oxpkg extra` (2026-12-25 decision) is the separate extra-tools
+//! package manager for Oxidation Pure: signed index/manifests,
+//! content-addressed store, generation profiles with rollback, and no
+//! unsigned packages. See `extra.rs` and docs/oxpkg-extra.md.
 
 mod auto_update;
 mod deployment;
+mod extra;
 mod history;
 mod package_query;
 mod reboot_window;
@@ -170,7 +176,7 @@ fn check_pkgs(pkgs: &[String]) -> Result<(), String> {
 
 const USAGE: &str = "\
 oxpkg - RPM-compatible package CLI and bootc deployment manager
-oxpkg <list|search|info|history|query|provides|requires|verify|status|install|remove|upgrade|update|rollback|auto-update|reboot-window>
+oxpkg <list|search|info|history|query|provides|requires|verify|status|install|remove|upgrade|update|rollback|auto-update|reboot-window|extra>
 
 USAGE:
   oxpkg status                     host and bootc deployment state
@@ -197,6 +203,10 @@ USAGE:
   oxpkg install|remove|upgrade <pkg>...
         refused on immutable hosts with image-rebuild guidance;
         on a mutable dev host requires --allow-mutable-host (+ root for dnf)
+  oxpkg extra install|remove|list|verify|rollback ...
+        signed extra-tool packages for Oxidation Pure (content-addressed
+        store + generation profiles; unsigned packages refused).
+        `oxpkg extra --help` for the full surface. See docs/oxpkg-extra.md.
 See docs/oxctl.md (oxpkg section).";
 
 /// `rpm --verifydb` is a low-level database integrity check only; it
@@ -227,6 +237,7 @@ fn run(args: &[String]) -> (String, u8) {
     let dnf_ro: Vec<&str> = if refresh { vec![] } else { vec!["--cacheonly"] };
 
     match args.first().map(String::as_str) {
+        Some("extra") => extra::run(&args[1..]),
         Some("update") => deployment::run(deployment::Action::Update, &args[1..]),
         Some("rollback") => deployment::run(deployment::Action::Rollback, &args[1..]),
         Some("auto-update") => auto_update::run(&args[1..]),

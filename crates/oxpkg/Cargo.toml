@@ -3,9 +3,12 @@ name="oxpkg"
 version="0.1.0"
 edition.workspace=true
 license.workspace=true
-description="RPM-compatible package CLI: read-only dnf/rpm wrapper, immutable-rootfs refusal"
+description="Package CLI: RPM/dnf wrapper for the appliance image, signed extra-tool packages (oxpkg extra) for Pure"
 [dependencies]
 oxidation-update={path="../oxidation-update"}
+# oxpkg extra: signed manifests/index (same crates as oxidation-pure).
+ed25519-dalek="3"
+sha2="0.11"
 
 [lints]
 workspace = true
