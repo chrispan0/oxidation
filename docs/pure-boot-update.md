@@ -111,7 +111,8 @@ above this mechanism.
   `fatfs` crate — no `mkfs.vfat`, no `mtools`;
 - installs bootloader, slot A kernel/initramfs/rootfs, hostname, SSH
   key, update public key, initial `slot.conf`;
-- formats ext4 root-a/root-b/var via `mke2fs -d` (**C gap**, below);
+- formats ext4 root-a/root-b/var via `mke2fs -d` (**documented C
+  exception**, below);
 - injects the admin public key + hostname into var, creates no
   host key (first boot generates it; docs/pure-installer.md).
 
@@ -134,9 +135,34 @@ an alpha gate, not a proof claim.
 - **fatfs-style crate:** no mature pure-Rust ext4 formatter exists to
   adopt today (read-only viewers only).
 
-Decision for alpha: keep `mke2fs -d`, labelled as a C gap everywhere
-it runs. Revisit own-formatter vs erofs before beta; do not let this
-block the boot/update path, which is already Rust.
+Decision (track B, 2026-12-24): `mke2fs -d` is a **documented C
+exception**, not an unlabelled gap and not a reason to write a
+rushed ext4 formatter for alpha. A formatter bug eats user data;
+the alpha risk budget goes to boot/update/network correctness
+first. Boundaries, all enforced or checked:
+
+- **Where it runs:** installer and image builder on the build
+  host only. The installed rootfs neither ships nor invokes
+  e2fsprogs; runtime filesystem repair is a separate beta decision
+  (initramfs fsck story), not smuggled in with this exception.
+- **How it is invoked:** fixed argv from
+  `oxidation-pure-install`, no shell, validated label, local
+  directory input only. Nothing network- or operator-controlled
+  reaches the command line.
+- **Gate:** `tests/pure-c-exceptions.sh` fails if `mke2fs` (or
+  `nft`, or a glibc fallback) appears anywhere on the Pure path
+  outside the named exception sites.
+- **Revisit triggers (any one reopens this):** a maintained
+  pure-Rust ext4 formatter with e2fsck-oracle test coverage; the
+  erofs/squashfs root decision landing for A/B slots; beta
+  bare-metal install, where the installer runs on the target and
+  the exception would ship in the install environment; or an
+  e2fsprogs CVE/reproducibility problem in the build path.
+- **Until then:** every surface that mentions ext4 formatting
+  names the exception (installer output, this page,
+  docs/pure-installer.md, docs/pure.md inventory). Pure is
+  "fully Rust userspace" with named exceptions — shim and mke2fs
+  today — never an unqualified claim.
 
 ## Cloud-init subset
 
@@ -323,7 +349,8 @@ seed/OCI/rejection, cpio). Bootloader builds for
 
 ## Open gaps, honestly
 
-- ext4 formatting is `mke2fs -d` (C) until the alpha/beta decision.
+- ext4 formatting is `mke2fs -d` under the documented C exception
+  above (installer/build-host only).
 - Initramfs integrity under Secure Boot (UKI vs manifest verify).
 - `slot.conf` update via fatfs delete/recreate has a power-loss
   window; fixed-width in-place overwrite is the beta fix.

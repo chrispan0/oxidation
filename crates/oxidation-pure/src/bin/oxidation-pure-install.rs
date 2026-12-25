@@ -9,11 +9,18 @@
 //! first boot generates it on var (see `firstboot`). A rootfs that
 //! contains a build-time host key is refused.
 //!
-//! Documented C gap: ext4 formatting/population rootlessly uses
-//! `mke2fs -d` (e2fsprogs). There is no mature pure-Rust ext4
-//! formatter; options evaluated in docs/pure-boot-update.md (own
-//! formatter, erofs/squashfs root, fatfs-style crate). Everything
-//! else in this binary is Rust, zero unsafe.
+//! Documented C exception (the only one on the install path):
+//! ext4 formatting/population rootlessly uses `mke2fs -d`
+//! (e2fsprogs). Boundaries, enforced by
+//! tests/pure-c-exceptions.sh: it runs only in this installer /
+//! image-builder on the build host, never in the installed
+//! rootfs; it is invoked by fixed argv with no shell; its inputs
+//! are a local directory and a validated label; and the installed
+//! system neither ships nor needs e2fsprogs at runtime. There is
+//! no mature pure-Rust ext4 formatter; options and revisit
+//! triggers are in docs/pure-boot-update.md (own formatter,
+//! erofs/squashfs root, fatfs-style crate). Everything else in
+//! this binary is Rust, zero unsafe.
 //!
 //! VM-first: the target is a disk image file. Writing to a real block
 //! device uses the same layout code but needs the installer's
@@ -242,13 +249,31 @@ fn write_region(disk: &Path, offset: u64, image: &Path) -> Result<(), String> {
 }
 
 /// Format an ext4 partition image, optionally populated from a directory.
-/// C GAP: mke2fs (e2fsprogs). See module docs.
+///
+/// C EXCEPTION: mke2fs (e2fsprogs), build-host/installer only.
+/// See module docs for the boundaries and
+/// docs/pure-boot-update.md for the evaluated replacements.
+/// Fixed argv, no shell, validated label: nothing operator- or
+/// network-controlled reaches this command line.
 fn make_ext4(
     path: &Path,
     size_bytes: u64,
     label: &str,
     populate: Option<&Path>,
 ) -> Result<(), String> {
+    if label.is_empty()
+        || label.len() > 16
+        || !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(format!("invalid ext4 label {label:?}"));
+    }
+    if let Some(dir) = populate {
+        if !dir.is_dir() {
+            return Err(format!("populate dir {} is not a directory", dir.display()));
+        }
+    }
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     file.set_len(size_bytes).map_err(|e| e.to_string())?;
     drop(file);
@@ -258,7 +283,11 @@ fn make_ext4(
         cmd.arg("-d").arg(dir);
     }
     cmd.arg(path);
-    let status = cmd.status().map_err(|e| format!("run mke2fs: {e}"))?;
+    let status = cmd.status().map_err(|e| {
+        format!(
+            "run mke2fs (documented C exception, installer/build-host only;              install e2fsprogs on the build host): {e}"
+        )
+    })?;
     if !status.success() {
         return Err(format!("mke2fs failed for {label}"));
     }
@@ -444,7 +473,7 @@ fn run(args: Args) -> Result<(), String> {
 
     // Root A (populated), root B (empty ext4 awaiting first update),
     // var (ext4, admin identity; host key appears at first boot).
-    // C GAP: mke2fs.
+    // C exception: mke2fs (installer/build-host only).
     let root_a_img = staging.join("root-a.img");
     make_ext4(
         &root_a_img,
@@ -469,7 +498,7 @@ fn run(args: Args) -> Result<(), String> {
         Some(&staged_var),
     )?;
     write_region(&out, layout.partitions[3].offset_bytes(SECTOR), &var_img)?;
-    println!("ext4 root-a/root-b/var written (C GAP: mke2fs -d, see docs)");
+    println!("ext4 root-a/root-b/var written (C exception: mke2fs -d, installer only, see docs/pure-boot-update.md)");
 
     std::fs::remove_dir_all(&staging).ok();
     println!(

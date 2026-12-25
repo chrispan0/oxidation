@@ -25,7 +25,16 @@
 # networking. SSH is the russh Pure profile on port 22; the web UI
 # binds loopback only.
 #
+# Userspace is static musl everywhere (docs/pure-libc.md): every
+# binary installed into the rootfs is checked with file(1) and a
+# dynamically linked binary fails the build. No glibc, no copied
+# loader/libs, no nft (guard applies over nfnetlink).
+#
 # Environment:
+#   OX_PURE_BIN_DIR       prebuilt static-musl binaries (CI / musl
+#                         builder container); skips the cargo build.
+#                         Needed where no musl C compiler exists for
+#                         ring's C/asm under russh (oxidation-ssh).
 #   OX_PURE_KERNEL_IMAGE  donor image holding the EL10 kernel/modules
 #                         (default localhost/oxidation:main-62c303a)
 #   OX_PURE_OUT           output directory (default output/pure)
@@ -48,23 +57,52 @@ mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 ROOTFS="$OUT/rootfs"
 
-echo "== building Rust userspace (release, crt-static attempt) =="
+echo "== building Rust userspace (static musl) =="
 # Cap parallelism: the laptop is a shared dashboard host.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
-# --target keeps crt-static off host proc-macros, which cannot be
-# static. Static glibc is interim (musl/relibc is the named gap).
-if [ "${OX_PURE_STATIC:-0}" = "1" ] && RUSTFLAGS="-C target-feature=+crt-static" nice -n 15 cargo build --release \
-    --target x86_64-unknown-linux-gnu \
-    -p oxidation-init -p oxidation-web -p oxidation-agent \
-    -p oxidation-ssh -p oxidation-pure -p oxidation-guard -p oxctl; then
-  BIN=target/x86_64-unknown-linux-gnu/release
+TARGET=x86_64-unknown-linux-musl
+PACKAGES="-p oxidation-init -p oxidation-web -p oxidation-agent \
+  -p oxidation-ssh -p oxidation-pure -p oxidation-guard \
+  -p oxidation-net -p oxctl"
+if [ -n "${OX_PURE_BIN_DIR:-}" ]; then
+  BIN=$OX_PURE_BIN_DIR
+  echo "using prebuilt binaries from $BIN (static check below)"
 else
-  echo "dynamic glibc build + copied libs (OX_PURE_STATIC=1 tries crt-static)"
-  nice -n 15 cargo build --release \
-    -p oxidation-init -p oxidation-web -p oxidation-agent \
-    -p oxidation-ssh -p oxidation-pure -p oxidation-guard -p oxctl
-  BIN=target/release
+  if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
+    echo "FAIL: rustup target $TARGET not installed (rustup target add $TARGET)" >&2
+    exit 1
+  fi
+  # ring (under russh) compiles C/asm and needs a musl C compiler.
+  if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
+    for cc in x86_64-linux-musl-gcc musl-gcc; do
+      if command -v "$cc" >/dev/null; then
+        CC_x86_64_unknown_linux_musl=$cc
+        export CC_x86_64_unknown_linux_musl
+        break
+      fi
+    done
+  fi
+  if [ -z "${CC_x86_64_unknown_linux_musl:-}" ]; then
+    echo "FAIL: no musl C compiler for ring (oxidation-ssh)." >&2
+    echo "Install musl-tools, or build in the pinned musl builder" >&2
+    echo "container / CI and pass OX_PURE_BIN_DIR=<musl release dir>." >&2
+    echo "Refusing to fall back to a glibc build: Pure is musl-only." >&2
+    exit 1
+  fi
+  # shellcheck disable=SC2086
+  nice -n 15 cargo build --release --target "$TARGET" $PACKAGES
+  BIN=target/$TARGET/release
 fi
+for bin in oxidation-init oxidation-web oxidation-agent \
+  oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
+  oxidation-netd oxctl; do
+  [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
+  desc=$(file -b "$BIN/$bin")
+  case "$desc" in
+    *"static-pie linked"*|*"statically linked"*) echo "static: $bin" ;;
+    *) echo "FAIL: $bin is not static musl: $desc" >&2; exit 1 ;;
+  esac
+done
 
 echo "== extracting EL10 kernel + modules from donor image $KERNEL_IMAGE =="
 CID=$(podman create "$KERNEL_IMAGE")
@@ -138,23 +176,12 @@ install -m 0755 $BIN/oxidation-agent "$ROOTFS/bin/oxidation-agent"
 install -m 0755 $BIN/oxidation-ssh-beta "$ROOTFS/bin/oxidation-ssh-beta"
 install -m 0755 $BIN/oxidation-pure-firstboot "$ROOTFS/bin/oxidation-pure-firstboot"
 install -m 0755 $BIN/oxidation-guard "$ROOTFS/bin/oxidation-guard"
+install -m 0755 $BIN/oxidation-netd "$ROOTFS/bin/oxidation-netd"
 install -m 0755 $BIN/oxctl "$ROOTFS/bin/oxctl"
 ln -sf oxsh "$ROOTFS/bin/sh"
 
-# If any binary is dynamically linked, copy its loader + libraries.
-# (glibc is the interim libc; see docs/pure.md inventory. A static
-# musl/relibc userland is a named gap, not a silent claim.)
-for bin in "$ROOTFS/init" "$ROOTFS/bin/oxidation-web" \
-  "$ROOTFS/bin/oxidation-agent" "$ROOTFS/bin/oxidation-ssh-beta" \
-  "$ROOTFS/bin/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-guard" \
-  "$ROOTFS/bin/oxctl"; do
-  if ldd "$bin" >/dev/null 2>&1; then
-    ldd "$bin" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
-      mkdir -p "$ROOTFS$(dirname "$lib")"
-      cp -L "$lib" "$ROOTFS$lib"
-    done
-  fi
-done
+# Static musl only: no loader/lib copying. The check above already
+# failed the build on any dynamically linked binary.
 
 cat > "$ROOTFS/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/oxsh

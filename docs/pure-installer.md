@@ -160,16 +160,16 @@ external web blocked.
   after switch_root. The slot root is mounted `ro,nosuid,nodev`,
   so setuid helpers (sudo-rs) cannot work from it yet — sudo
   auth is a named gap, not a silent break.
-- ext4 formatting/population is `mke2fs -d` (C, e2fsprogs) in the
-  installer. The guard's kernel handoff is direct nfnetlink
-  (landed, track B; no `nft` binary). The mke2fs gap is a named
-  exception with
-  Rust replacements tracked in docs/pure-boot-update.md and
-  docs/pure-guard.md.
-- Rootfs binaries are dynamically linked glibc with copied libs
-  (static musl rootfs is the base track). Coldplug only loads
-  shipped modules; there is no udev rules engine and no firmware
-  user-helper (kernel direct load from the optional bundle only).
+- ext4 formatting/population is `mke2fs -d` (C, e2fsprogs) under
+  the documented exception in docs/pure-boot-update.md:
+  installer/build-host only, never in the installed rootfs,
+  fixed argv, gated by tests/pure-c-exceptions.sh. The guard's
+  kernel handoff is direct nfnetlink (no `nft` binary).
+- Rootfs binaries are static musl, checked at build time
+  (scripts/pure-build-vm.sh fails on any dynamic binary; no glibc
+  fallback). Coldplug only loads shipped modules; there is no
+  udev rules engine and no firmware user-helper (kernel direct
+  load from the optional bundle only).
 - Console login is the admin password (Argon2id shadow on var,
   root locked by default, lockout + audit log); SSH is key-only
   admin. Without `--console-password-file` at install the
@@ -177,6 +177,5 @@ external web blocked.
   load/enforcing (beta) and Secure Boot signed artifacts remain
   gates. Brush is the decided `/bin/sh` (oxsh interim), Rust WPA2
   supplicant is the decided WiFi path (no iwd), Intel firmware
-  is an optional bundle, and youki containers are proof-only —
-  none of those four are in this alpha.
+  is an optional bundle, and youki containers are alpha scope.
 - Block-device install, aarch64, and WiFi are not done.

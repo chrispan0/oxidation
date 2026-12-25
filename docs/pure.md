@@ -136,7 +136,7 @@ unaudited everywhere.
 | --- | --- | --- | --- | --- | --- |
 | Kernel | EL10 6.12 donor kernel + modules | C (+ upstream Rust) | n/a | in-progress: own config/build, update cadence | kernel track |
 | PID 1 / service manager | oxidation-init `--pure` host mode + supervisor | Rust | 0 | done (milestone 1); parity gaps in docs/init-parity.md | track A |
-| libc | musl static-pie (decision: [pure-libc.md](pure-libc.md)); milestone-1 image still glibc dynamic + copied loader/libs | C | n/a | in-progress: rebuild image binaries static musl; sudo-rs/PAM dynamic gap | track C |
+| libc | musl static-pie everywhere in the Pure rootfs (decision: [pure-libc.md](pure-libc.md)); build fails on any dynamic binary, no glibc fallback | C | n/a | done (alpha) for shipped binaries; sudo-rs/PAM dynamic gap remains | track B/C |
 | Coreutils | oxsh builtins only in image; uutils in donor | Rust | 0 | gap: package uutils into Pure rootfs | unassigned |
 | Shell | oxsh built-in interim; brush is the decided `/bin/sh` | Rust | 0 | in-progress: package brush | track A |
 | sudo / privilege escalation | none in image; sudo-rs in donor | Rust (donor) | 0 | gap: sudo-rs + policy in Pure | unassigned |
