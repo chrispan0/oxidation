@@ -72,3 +72,5 @@ gate plus keeping Pure's own scripts simple POSIX, not a second
 shell. If brush stalls upstream, the exit is another Rust POSIX
 shell behind the same `/bin/sh` contract — the contract, not
 the binary, is the commitment.
+
+Pinned 2026-12-24: brush 0.5.0, commit c10a42388bced8949a905fb784040ca31eb1ae93 (tag brush-shell-v0.5.0). Static musl build 8,060,840 bytes; scripts/brush-sh-conformance.sh PASS.

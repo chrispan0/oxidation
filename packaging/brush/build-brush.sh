@@ -4,6 +4,8 @@
 # BRUSH_GIT_REV (exact rev) with BRUSH_GIT_URL.
 set -eu
 
+BRUSH_GIT_URL=${BRUSH_GIT_URL:-https://github.com/reubeno/brush}
+BRUSH_GIT_REV=${BRUSH_GIT_REV:-c10a42388bced8949a905fb784040ca31eb1ae93} # brush-shell-v0.5.0
 OUT=${OUT:-output/brush}
 TARGET=${TARGET:-x86_64-unknown-linux-musl}
 mkdir -p "$OUT"
