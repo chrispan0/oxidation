@@ -104,6 +104,11 @@ def main() -> int:
                 sock.settimeout(0.5)
                 return sock
             except OSError:
+                if proc.poll() is not None:
+                    raise TimeoutError(
+                        "qemu exited rc=%s before serial socket: %s"
+                        % (proc.returncode,
+                           proc.stdout.read() if proc.stdout else ""))
                 time.sleep(0.1)
         raise TimeoutError("serial socket never appeared")
 

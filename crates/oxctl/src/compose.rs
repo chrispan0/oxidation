@@ -461,6 +461,13 @@ fn youki(ctx: &Context, args: &[&str]) -> Result<(bool, String), String> {
         .arg("--root")
         .arg(ctx.youki_root())
         .args(args)
+        // Never inherit the caller's stdin: over SSH that is
+        // the session pipe, and a long-lived container init
+        // holding it keeps the SSH session (and its per-IP
+        // connection slot) open after `up` returns (measured
+        // 2026-12-25: subsequent SFTP/tunnel connects hit the
+        // connection cap and penalty ban).
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("run {} {}: {e}", ctx.youki, args.join(" ")))?;
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -837,6 +844,7 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
     }
     let create = create_cmd
         .arg(&id)
+        .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
         .output()
@@ -1750,7 +1758,11 @@ fn map_holder_ids(
                     &start.to_string(),
                     &count.to_string(),
                 ];
-                match Command::new(helper).args(args).output() {
+                match Command::new(helper)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .output()
+                {
                     Ok(out) if out.status.success() => landed = true,
                     Ok(out) => {
                         failed = Some(format!(
@@ -1776,6 +1788,20 @@ fn map_holder_ids(
                     "single"
                 }
             }
+        }
+        None if uid == 0 => {
+            // Rootful: identity-map the first 65536 ids directly
+            // (root needs no setuid helpers). Single-ID 0->0
+            // leaves gid 5 (tty) unmapped in the holder userns,
+            // and container create then dies mounting devpts
+            // with gid=5 (measured rootful on BITSoc,
+            // 2026-12-25). Identity range is the rootful
+            // semantic: container uid N is host uid N.
+            for (file, what) in [("uid_map", "uid"), ("gid_map", "gid")] {
+                fs::write(format!("/proc/{holder_pid}/{file}"), "0 0 65536\n")
+                    .map_err(|e| format!("rootful holder {what}_map: {e}"))?;
+            }
+            "range"
         }
         None => "single",
     };
