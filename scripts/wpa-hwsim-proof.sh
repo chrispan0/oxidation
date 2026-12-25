@@ -95,7 +95,10 @@ ip netns exec sta ping -c 3 -W 2 192.168.50.1 || { echo "FAIL: ping"; exit 1; }
 echo "--- station counters before SSH ---"
 ip netns exec sta iw dev "$STA_IF" station dump | grep -E "rx packets|tx packets"
 echo "--- SSH from sta netns to AP address ---"
-ssh-keygen -q -t ed25519 -N '' -f /tmp/wifi_key 2>/dev/null || true
+# Generate only when missing: on a rerun ssh-keygen otherwise
+# prompts "Overwrite (y/n)?" and hangs a non-interactive run
+# (measured 2026-12-25).
+[ -f /tmp/wifi_key ] || ssh-keygen -q -t ed25519 -N '' -f /tmp/wifi_key
 SSH_USER=${SSH_USER:-${SUDO_USER:-root}}
 SSH_HOME=$(getent passwd "$SSH_USER" | cut -d: -f6)
 mkdir -p "$SSH_HOME/.ssh"

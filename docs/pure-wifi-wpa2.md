@@ -164,6 +164,21 @@ supplicant locally reports connected -- the driver now defers
 the pairwise install until after M4 on AF_PACKET (the
 control-port spelling carries NO_ENCRYPT instead).
 
+Re-proof on landed main (2026-12-25, `47f272e`, musl-static
+binary, fresh lab SSID): auto/control-port and AF_PACKET +
+seed `wifi.conf` both re-ran green (association, hostapd
+`EAPOL-4WAY-HS-COMPLETED`, DHCP, ping 3/3, SSH over the
+simulated air). Wrong passphrase, measured the same night:
+hostapd logged `AP-STA-POSSIBLE-PSK-MISMATCH` four times and
+deauthenticated; the supplicant exited 1 in 9 s with
+`connect failed: disconnected during handshake` -- no hang,
+no panic, no AF_PACKET fallback loop, station left
+unconnected -- and a correct-passphrase reconnect immediately
+afterwards passed the full proof again. The rerun also found
+the proof script hanging on an `ssh-keygen` overwrite prompt
+when `/tmp/wifi_key` already existed; it now generates the
+key only when missing.
+
 Three bugs the run found and fixed, each invisible to the mock:
 CMD_CONNECT kernel SME times out on mac80211 (status 1 +
 TIMED_OUT, no auth frame reaches the AP; `iw connect` and a
