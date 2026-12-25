@@ -8,14 +8,13 @@
 //! pass, ICMP/ICMPv6 pass (PMTU and IPv6 neighbour discovery need it),
 //! and only the configured TCP/UDP ports accept new connections.
 //!
-//! Staged backend, stated plainly: this version applies the rendered
-//! ruleset through the `nft` command when one is present. Rendering,
-//! validation and policy are already pure Rust; the remaining C in the
-//! path is the `nft` parser binary, run for milliseconds at boot. The
-//! Pure-final step is a direct nfnetlink backend (hand-encoded
-//! NFT_MSG_* batches over a netlink socket, no unsafe in this crate),
-//! tracked in docs/pure-guard.md. Until then the guard still removes
-//! the resident firewalld daemon, which is where the RAM was.
+//! Backend: direct nfnetlink (src/nfnetlink.rs). The policy is
+//! hand-encoded as one atomic NFT_MSG_* batch and committed by the
+//! kernel; no `nft` C parser binary runs at boot or anywhere else,
+//! and no resident daemon remains afterwards. `render` prints the
+//! same policy in nftables syntax for humans and audits; the netns
+//! proof diffs the kernel state from this backend against the
+//! rendered ruleset so the two views cannot drift.
 //!
 //! This is the one Pure guard. PR #27 (`oxidation-fw nft-*`) and
 //! PR #28 (this crate) both rendered a default-deny nftables
@@ -26,9 +25,10 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::net::IpAddr;
-use std::process::{Command, Stdio};
+
+pub mod nfnetlink;
 
 pub const DEFAULT_CONFIG: &str = "/etc/oxidation/guard.conf";
 pub const TABLE: &str = "oxidation_guard";
@@ -44,9 +44,9 @@ Usage:
   oxidation-guard --version
 
 render  Print the nftables ruleset for the config. No system change.
-check   Validate config and ruleset (nft --check). No system change.
+check   Validate config and encode the nfnetlink batch. No system change.
 apply   Replace table inet oxidation_guard with the rendered ruleset.
-status  Print the live guard table (nft list table).
+status  Print live guard state read back over nfnetlink.
 remove  Delete the guard table. Host policy falls back to whatever
         else is loaded; pair with the legacy firewalld rollback in
         docs/pure-guard.md before removing on a remote host.
@@ -379,73 +379,34 @@ pub fn render(config: &Config) -> String {
     out
 }
 
-pub struct RunOutput {
-    pub success: bool,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
 /// How the guard reaches the kernel. Tests substitute a fake; the
-/// system implementation runs `nft` (OX_GUARD_NFT overrides the path,
-/// same pattern as oxidation-fw's OX_FW_FIREWALL_CMD).
-pub trait Runner {
-    /// Feed a ruleset to nft. `check_only` maps to `nft --check`.
-    fn nft_file(&self, ruleset: &str, check_only: bool) -> Result<RunOutput, String>;
-    fn nft_args(&self, args: &[&str]) -> Result<RunOutput, String>;
+/// system implementation is the direct nfnetlink backend — no `nft`
+/// binary is executed on any path.
+pub trait Backend {
+    /// Encode the policy batch without sending it (check).
+    fn check(&self, config: &Config) -> Result<(), String>;
+    /// Atomically replace the guard table with the policy.
+    fn apply(&self, config: &Config) -> Result<(), String>;
+    /// Live table/chains/rules read back from the kernel.
+    fn status(&self) -> Result<String, String>;
+    /// Delete the guard table (idempotent).
+    fn remove(&self) -> Result<(), String>;
 }
 
-pub struct SystemRunner;
+pub struct SystemBackend;
 
-impl SystemRunner {
-    fn program() -> OsString {
-        std::env::var_os("OX_GUARD_NFT").unwrap_or_else(|| "nft".into())
+impl Backend for SystemBackend {
+    fn check(&self, config: &Config) -> Result<(), String> {
+        nfnetlink::encode_apply_batch(config).map(|_| ())
     }
-    fn finish(output: std::process::Output) -> RunOutput {
-        RunOutput {
-            success: output.status.success(),
-            stdout: output.stdout,
-            stderr: output.stderr,
-        }
+    fn apply(&self, config: &Config) -> Result<(), String> {
+        nfnetlink::apply(config)
     }
-    fn spawn_err(err: &std::io::Error) -> String {
-        if err.kind() == ErrorKind::NotFound {
-            "nft not found in PATH (install nftables, or set OX_GUARD_NFT)".to_owned()
-        } else {
-            format!("could not run nft: {err}")
-        }
+    fn status(&self) -> Result<String, String> {
+        nfnetlink::status()
     }
-}
-
-impl Runner for SystemRunner {
-    fn nft_file(&self, ruleset: &str, check_only: bool) -> Result<RunOutput, String> {
-        let mut command = Command::new(Self::program());
-        if check_only {
-            command.arg("--check");
-        }
-        let mut child = command
-            .args(["-f", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| Self::spawn_err(&err))?;
-        if let Some(stdin) = child.stdin.as_mut() {
-            stdin
-                .write_all(ruleset.as_bytes())
-                .map_err(|err| format!("could not feed ruleset to nft: {err}"))?;
-        }
-        child
-            .wait_with_output()
-            .map(Self::finish)
-            .map_err(|err| format!("could not wait for nft: {err}"))
-    }
-
-    fn nft_args(&self, args: &[&str]) -> Result<RunOutput, String> {
-        Command::new(Self::program())
-            .args(args)
-            .output()
-            .map(Self::finish)
-            .map_err(|err| Self::spawn_err(&err))
+    fn remove(&self) -> Result<(), String> {
+        nfnetlink::remove()
     }
 }
 
@@ -486,7 +447,7 @@ fn load_config(path: &str) -> Result<Config, String> {
     Ok(config)
 }
 
-pub fn run_cli(args: &[OsString], runner: &dyn Runner) -> CliOutput {
+pub fn run_cli(args: &[OsString], backend: &dyn Backend) -> CliOutput {
     let args: Vec<String> = args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -527,47 +488,25 @@ pub fn run_cli(args: &[OsString], runner: &dyn Runner) -> CliOutput {
                 Ok(config) => config,
                 Err(message) => return fail(&message),
             };
-            let ruleset = render(&config);
             match command {
                 "render" => CliOutput {
                     exit_code: 0,
-                    stdout: ruleset.into_bytes(),
+                    stdout: render(&config).into_bytes(),
                     stderr: Vec::new(),
                 },
-                "check" => match runner.nft_file(&ruleset, true) {
-                    Ok(output) if output.success => CliOutput {
+                "check" => match backend.check(&config) {
+                    Ok(()) => CliOutput {
                         exit_code: 0,
-                        stdout: b"guard config and ruleset valid\n".to_vec(),
+                        stdout: b"guard config valid; nfnetlink batch encodes cleanly\n".to_vec(),
                         stderr: Vec::new(),
-                    },
-                    Ok(output) => CliOutput {
-                        exit_code: 1,
-                        stdout: output.stdout,
-                        stderr: output.stderr,
                     },
                     Err(message) => fail(&message),
                 },
-                _ => {
-                    // Check-then-apply: never hand the kernel a
-                    // ruleset its own parser rejected. The atomic
-                    // apply would refuse it anyway; this keeps the
-                    // failure message about the check, not the commit.
-                    match runner.nft_file(&ruleset, true) {
-                        Ok(output) if output.success => {}
-                        Ok(output) => {
-                            return CliOutput {
-                                exit_code: 1,
-                                stdout: output.stdout,
-                                stderr: output.stderr,
-                            }
-                        }
-                        Err(message) => return fail(&message),
-                    }
-                    match runner.nft_file(&ruleset, false) {
-                    Ok(output) if output.success => CliOutput {
+                _ => match backend.apply(&config) {
+                    Ok(()) => CliOutput {
                         exit_code: 0,
                         stdout: format!(
-                            "guard applied: table inet {TABLE}, tcp {{{}}}, udp {{{}}}, forward {}\n",
+                            "guard applied via nfnetlink: table inet {TABLE}, tcp {{{}}}, udp {{{}}}, forward {}\n",
                             port_set(&config.allow_tcp),
                             port_set(&config.allow_udp),
                             if config.forward_drop { "drop" } else { "accept" }
@@ -575,30 +514,26 @@ pub fn run_cli(args: &[OsString], runner: &dyn Runner) -> CliOutput {
                         .into_bytes(),
                         stderr: Vec::new(),
                     },
-                    Ok(output) => CliOutput {
-                        exit_code: 1,
-                        stdout: output.stdout,
-                        stderr: output.stderr,
-                    },
                     Err(message) => fail(&message),
-                    }
-                }
+                },
             }
         }
         "status" | "remove" => {
             if args.len() > 1 {
                 return usage_fail(&format!("{command} takes no arguments"));
             }
-            let nft_args: &[&str] = if command == "status" {
-                &["list", "table", "inet", TABLE]
+            let result = if command == "status" {
+                backend.status()
             } else {
-                &["delete", "table", "inet", TABLE]
+                backend
+                    .remove()
+                    .map(|()| format!("guard removed: table inet {TABLE} deleted\n"))
             };
-            match runner.nft_args(nft_args) {
-                Ok(output) => CliOutput {
-                    exit_code: u8::from(!output.success),
-                    stdout: output.stdout,
-                    stderr: output.stderr,
+            match result {
+                Ok(text) => CliOutput {
+                    exit_code: 0,
+                    stdout: text.into_bytes(),
+                    stderr: Vec::new(),
                 },
                 Err(message) => fail(&message),
             }
@@ -670,21 +605,19 @@ mod tests {
         assert!(!ruleset.contains("icmp type"));
     }
 
-    struct FakeRunner;
-    impl Runner for FakeRunner {
-        fn nft_file(&self, ruleset: &str, _check_only: bool) -> Result<RunOutput, String> {
-            Ok(RunOutput {
-                success: ruleset.contains("oxidation_guard"),
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            })
+    struct FakeBackend;
+    impl Backend for FakeBackend {
+        fn check(&self, config: &Config) -> Result<(), String> {
+            nfnetlink::encode_apply_batch(config).map(|_| ())
         }
-        fn nft_args(&self, _args: &[&str]) -> Result<RunOutput, String> {
-            Ok(RunOutput {
-                success: true,
-                stdout: b"table inet oxidation_guard {}\n".to_vec(),
-                stderr: Vec::new(),
-            })
+        fn apply(&self, config: &Config) -> Result<(), String> {
+            nfnetlink::encode_apply_batch(config).map(|_| ())
+        }
+        fn status(&self) -> Result<String, String> {
+            Ok("table inet oxidation_guard loaded (nfnetlink)\n".into())
+        }
+        fn remove(&self) -> Result<(), String> {
+            Ok(())
         }
     }
 
@@ -720,41 +653,35 @@ mod tests {
         assert!(bad_rate.validate().is_err());
     }
 
-    struct CheckFailRunner {
-        calls: std::cell::RefCell<Vec<bool>>,
-    }
-    impl Runner for CheckFailRunner {
-        fn nft_file(&self, _ruleset: &str, check_only: bool) -> Result<RunOutput, String> {
-            self.calls.borrow_mut().push(check_only);
-            Ok(RunOutput {
-                success: !check_only,
-                stdout: Vec::new(),
-                stderr: b"check failed\n".to_vec(),
-            })
+    struct ApplyFailBackend;
+    impl Backend for ApplyFailBackend {
+        fn check(&self, _config: &Config) -> Result<(), String> {
+            Ok(())
         }
-        fn nft_args(&self, _args: &[&str]) -> Result<RunOutput, String> {
-            Ok(RunOutput {
-                success: true,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-            })
+        fn apply(&self, _config: &Config) -> Result<(), String> {
+            Err("nfnetlink batch rejected by kernel: Operation not permitted (errno 1)".into())
+        }
+        fn status(&self) -> Result<String, String> {
+            Err("table inet oxidation_guard is not loaded (apply it first)".into())
+        }
+        fn remove(&self) -> Result<(), String> {
+            Ok(())
         }
     }
 
     #[test]
-    fn apply_checks_before_applying() {
-        let runner = CheckFailRunner {
-            calls: std::cell::RefCell::new(Vec::new()),
-        };
-        let out = run_cli(&[OsString::from("apply")], &runner);
+    fn apply_failure_is_reported_not_swallowed() {
+        let out = run_cli(&[OsString::from("apply")], &ApplyFailBackend);
         assert_eq!(out.exit_code, 1);
-        assert_eq!(*runner.calls.borrow(), vec![true]);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("nfnetlink"));
+        let out = run_cli(&[OsString::from("status")], &ApplyFailBackend);
+        assert_eq!(out.exit_code, 1);
     }
 
     #[test]
     fn cli_render_check_apply_status() {
-        let fake = FakeRunner;
-        for command in ["render", "check", "apply", "status"] {
+        let fake = FakeBackend;
+        for command in ["render", "check", "apply", "status", "remove"] {
             let out = run_cli(&[OsString::from(command)], &fake);
             assert_eq!(out.exit_code, 0, "{command}");
         }

@@ -13,7 +13,7 @@ budget it sits in, and every appliance function Pure still has to own.
 
 ## The guard
 
-`oxidation-guard` (`crates/oxidation-guard`, std-only, zero unsafe)
+`oxidation-guard` (`crates/oxidation-guard`, zero unsafe in Oxidation code)
 owns host packet-filter policy with no resident daemon:
 
 - Config `/etc/oxidation/guard.conf`: `allow_tcp`, `allow_udp`,
@@ -35,8 +35,9 @@ owns host packet-filter policy with no resident daemon:
   behind an SSH tunnel unless 9091 is added deliberately), drops
   logged rate-limited, everything else rejected
   `admin-prohibited`.
-- `render` prints the ruleset, `check` validates it, `apply`
-  check-then-applies and atomically replaces only table
+- `render` prints the ruleset for humans, `check` validates the
+  config and encodes the nfnetlink batch without sending it,
+  `apply` atomically replaces only table
   `inet oxidation_guard` (other
   tables, including podman/netavark and a legacy firewalld during
   rollback, are never touched), `status` shows the live table,
@@ -80,17 +81,31 @@ survives; the decision, so it is not re-litigated:
   so no `--apply` flag is needed. `oxidation-fw` remains the
   appliance firewalld donor CLI only and owns no Pure policy.
 
-### Staged backend, stated plainly
+### Direct nfnetlink backend (landed, track B)
 
-Policy, rendering and validation are pure Rust today. Applying the
-ruleset still runs the `nft` command for milliseconds at boot; that
-parser binary is the remaining C in the path. The Pure-final step is
-a direct nfnetlink backend: hand-encoded `NFT_MSG_NEWTABLE`,
-`NFT_MSG_NEWCHAIN` and `NFT_MSG_NEWRULE` batches over a netlink
-socket, with the message encoder unit-tested against captured
-kernel-bound bytes and no unsafe code in this crate. That work is
-tracked here, not hidden: until it lands, the guard removes the
-resident daemon (where the RAM was) but not the `nft` binary.
+The `nft` binary is gone from the path. `apply` hand-encodes the
+whole policy as one atomic nfnetlink batch
+(`crates/oxidation-guard/src/nfnetlink.rs`: table/chains/sets/rules,
+meta/cmp/payload/ct/bitwise/lookup/dynset-meter/limit/log/reject
+expressions) over a `NETLINK_NETFILTER` socket and the kernel
+commits it or rolls it back whole; `status` reads live
+chains/sets/rules back over nfnetlink; `remove` is idempotent.
+No C parser runs at boot and the Pure rootfs no longer ships an
+`nft` binary. Zero unsafe in Oxidation code; the socket goes
+through the same pinned `nix` safe wrappers oxidation-net uses.
+
+Proof: `scripts/pure-guard-netns-proof.sh` (user+net namespace, no
+root) applies the default policy, diffs kernel state against the
+rendered ruleset applied by `nft` itself (normalizing only nft's
+decompiler spelling for payload matches it has no datatype userdata
+for — same expressions, different printout), checks packets across
+a veth pair (TCP 22 open, TCP 23 rejected, ICMP echo answered),
+applies an `ssh_sources` + extra-ports config, re-applies, and
+removes. Verified on the BITSoc server kernel 6.19, 2026-12-24.
+One encoding note for the next reader: nfnetlink attribute integers
+are big-endian (unlike rtnetlink), and an anonymous set binds to
+exactly one rule, so the SSH source set is emitted once per rule
+that references it.
 
 SELinux: the guard runs under the init domain from `/usr/libexec`
 with the unit sandbox above; it needs no policy exception in the

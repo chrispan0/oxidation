@@ -161,8 +161,9 @@ external web blocked.
   so setuid helpers (sudo-rs) cannot work from it yet — sudo
   auth is a named gap, not a silent break.
 - ext4 formatting/population is `mke2fs -d` (C, e2fsprogs) in the
-  installer; the guard's kernel handoff is the `nft` binary (C)
-  until the nfnetlink backend lands. Both are named gaps with
+  installer. The guard's kernel handoff is direct nfnetlink
+  (landed, track B; no `nft` binary). The mke2fs gap is a named
+  exception with
   Rust replacements tracked in docs/pure-boot-update.md and
   docs/pure-guard.md.
 - Rootfs binaries are dynamically linked glibc with copied libs

@@ -113,9 +113,8 @@ for module in \
   xz -dc "$OUT/$base.xz" > "$ROOTFS/lib/modules/$base"
   rm -f "$OUT/$base.xz"
 done
-# nft is the guard's staged C backend (docs/pure-guard.md): the
-# ruleset is rendered/validated in Rust, nft hands it to the kernel
-# for milliseconds at boot. Donor binary, host-copied libs below.
+# No nft binary in the rootfs: oxidation-guard applies its policy
+# over direct nfnetlink (crates/oxidation-guard/src/nfnetlink.rs).
 # Device-manager data: modalias -> module and module dependencies,
 # so PID 1 coldplug/hotplug (crates/oxidation-init/src/devmgr.rs)
 # can load drivers beyond the static list above.
@@ -125,8 +124,6 @@ podman cp "$CID:/usr/lib/modules/$KVER/modules.dep" \
   "$ROOTFS/lib/modules/modules.dep"
 podman cp "$CID:/usr/lib/modules/$KVER/modules.builtin" \
   "$ROOTFS/lib/modules/modules.builtin"
-podman cp "$CID:/usr/sbin/nft" "$ROOTFS/bin/nft"
-chmod 0755 "$ROOTFS/bin/nft"
 podman rm -f "$CID" >/dev/null
 trap - EXIT INT TERM
 
@@ -150,7 +147,7 @@ ln -sf oxsh "$ROOTFS/bin/sh"
 for bin in "$ROOTFS/init" "$ROOTFS/bin/oxidation-web" \
   "$ROOTFS/bin/oxidation-agent" "$ROOTFS/bin/oxidation-ssh-beta" \
   "$ROOTFS/bin/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-guard" \
-  "$ROOTFS/bin/nft" "$ROOTFS/bin/oxctl"; do
+  "$ROOTFS/bin/oxctl"; do
   if ldd "$bin" >/dev/null 2>&1; then
     ldd "$bin" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
       mkdir -p "$ROOTFS$(dirname "$lib")"

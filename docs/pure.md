@@ -145,9 +145,9 @@ unaudited everywhere.
 | Network config | RTNETLINK link/addr/route in PID 1 | Rust | 0 | done (basic); no bonding/VLAN/IPv6 SLAAC | track B |
 | DHCP client | one-shot DISCOVER/REQUEST in PID 1, static fallback | Rust | 0 | in-progress: no renewal/NAK, raw-socket client needed | track B |
 | DNS | resolv.conf written by PID 1; glibc resolver | Rust + C | 0 | gap: Rust resolver/cache decision | track B |
-| WiFi | none in Pure | Rust (planned) | 0 | gap: Rust WPA2 supplicant decided (no iwd), not built | unassigned |
-| Firewall | oxidation-fw CLI (firewalld-shaped, donor); no rules loaded in Pure | Rust | 0 | gap: nftables netlink loader in PID 1/agent | unassigned |
-| Containers | none in Pure; podman in donor | Go (donor) | n/a | youki proof only, no alpha commitment | unassigned |
+| WiFi | none in Pure | Rust (planned) | 0 | gap: Rust WPA2 supplicant decided (no iwd), in progress | track F |
+| Firewall | oxidation-guard default-deny, direct nfnetlink apply (no `nft` binary), applied by PID 1 before networking | Rust | 0 | done (alpha): netns proof vs rendered ruleset + packet tests | track B |
+| Containers | youki + oxidation-contain (alpha) | Rust | 0 | in-progress: seccomp enforced proof, pull/network/storage | containers track |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
 | OS update / rollback | oxidation-update policy + oxpkg staging (donor) | Rust | 0 | gap: A/B slots, signed images, health-gated rollback on Pure | unassigned |
 | Installer | oxidation-pure-install (TUI + scriptable) | Rust | 0 | done (alpha): ESP+root-a+root-b+var disk image, admin key into var, no baked host key | installer track |
@@ -216,9 +216,10 @@ unaudited everywhere.
   WiFi, storage controllers, and firmware blobs are not. Bare-metal
   mileage is the long pole for beta.
 - **Security posture:** unauthenticated web UI (loopback only in
-  the alpha profile), no SELinux policy load (permissive-alpha),
-  guard nft backend still C. Console passwordless root is fixed:
-  admin Argon2id password, root locked by default.
+  the alpha profile), no SELinux policy load (permissive-alpha).
+  Console passwordless root is fixed: admin Argon2id password,
+  root locked by default. Guard applies over direct nfnetlink,
+  no `nft` binary.
   All are milestone-only and gated before alpha/beta, but a leaked
   proof image would be a bad look; proof keys are ephemeral and
   images are not published.
