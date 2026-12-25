@@ -1,9 +1,13 @@
 //! Oxidation Pure installer (TUI + scriptable).
 //!
 //! Replaces Anaconda on the Pure path. Partitions (pure-Rust GPT),
-//! formats the ESP (pure-Rust FAT32 via fatfs) and ext4 root/data
+//! formats the ESP (pure-Rust FAT32 via fatfs) and ext4 root/var
 //! partitions, installs the Rust UEFI bootloader + slot A kernel/
-//! initramfs/rootfs, and writes the initial A/B slot state.
+//! initramfs/rootfs, injects the admin public key + hostname into
+//! the persistent var partition, and writes the initial A/B slot
+//! state. No SSH host key is created here or baked into the rootfs:
+//! first boot generates it on var (see `firstboot`). A rootfs that
+//! contains a build-time host key is refused.
 //!
 //! Documented C gap: ext4 formatting/population rootlessly uses
 //! `mke2fs -d` (e2fsprogs). There is no mature pure-Rust ext4
@@ -13,9 +17,11 @@
 //!
 //! VM-first: the target is a disk image file. Writing to a real block
 //! device uses the same layout code but needs the installer's
-//! privilege/destructive-action story (alpha gate, see docs).
+//! privilege/destructive-action story (alpha gate, see docs); this
+//! binary refuses non-regular-file targets.
 
 use oxidation_pure::esp::{format_esp, open_esp_region, write_esp_file};
+use oxidation_pure::firstboot::stage_var_identity;
 use oxidation_pure::gpt::{GptLayout, SECTOR};
 use oxidation_pure::slot::SlotState;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -34,8 +40,10 @@ struct Args {
     esp_mib: u64,
     root_mib: u64,
     hostname: String,
+    admin_user: String,
     ssh_key_file: Option<PathBuf>,
     update_pubkey: Option<String>,
+    deterministic_guids: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -44,6 +52,7 @@ fn parse_args() -> Result<Args, String> {
         esp_mib: 512,
         root_mib: 1024,
         hostname: "oxidation".to_string(),
+        admin_user: "oxidation".to_string(),
         ..Args::default()
     };
     let mut iter = std::env::args().skip(1);
@@ -66,6 +75,8 @@ fn parse_args() -> Result<Args, String> {
                 args.root_mib = value("--root-mib")?.parse().map_err(|_| "bad --root-mib")?
             }
             "--hostname" => args.hostname = value("--hostname")?,
+            "--admin-user" => args.admin_user = value("--admin-user")?,
+            "--deterministic-guids" => args.deterministic_guids = true,
             "--ssh-key-file" => args.ssh_key_file = Some(PathBuf::from(value("--ssh-key-file")?)),
             "--update-pubkey" => args.update_pubkey = Some(value("--update-pubkey")?),
             "--help" | "-h" => {
@@ -73,7 +84,8 @@ fn parse_args() -> Result<Args, String> {
                     "usage: oxidation-pure-install --out DISK.img --bootloader BOOTX64.EFI \
                      --kernel vmlinuz --initrd-a initrd.img --rootfs-a DIR \
                      [--size-mib N] [--esp-mib N] [--root-mib N] [--hostname NAME] \
-                     [--ssh-key-file KEY.pub] [--update-pubkey HEX] [--interactive]"
+                     [--admin-user NAME] [--ssh-key-file KEY.pub] \
+                     [--update-pubkey HEX] [--deterministic-guids] [--interactive]"
                 );
                 std::process::exit(0);
             }
@@ -96,7 +108,7 @@ fn prompt(label: &str, default: &str) -> String {
 
 fn tui(args: &mut Args) -> Result<(), String> {
     println!("Oxidation Pure installer");
-    println!("Layout: ESP + root-a + root-b + data (A/B atomic updates, no bootc)");
+    println!("Layout: ESP + root-a + root-b + var (A/B atomic updates, no bootc)");
     let out = prompt("Target disk image", "oxidation-pure.img");
     args.out = Some(PathBuf::from(out));
     args.size_mib = prompt("Disk size MiB", "4096")
@@ -108,7 +120,7 @@ fn tui(args: &mut Args) -> Result<(), String> {
         args.ssh_key_file = Some(PathBuf::from(key));
     }
     println!(
-        "Will partition {} ({} MiB): ESP {} MiB, root-a/root-b {} MiB each, data = rest.",
+        "Will partition {} ({} MiB): ESP {} MiB, root-a/root-b {} MiB each, var = rest.",
         args.out.as_ref().unwrap().display(),
         args.size_mib,
         args.esp_mib,
@@ -126,13 +138,70 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
     for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let target = dst.join(entry.file_name());
-        if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() {
+            let link = std::fs::read_link(entry.path()).map_err(|e| e.to_string())?;
+            std::os::unix::fs::symlink(&link, &target).map_err(|e| e.to_string())?;
+        } else if file_type.is_dir() {
             copy_dir(&entry.path(), &target)?;
         } else {
             std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
         }
     }
+    if let Ok(meta) = std::fs::metadata(src) {
+        let _ = std::fs::set_permissions(dst, meta.permissions());
+    }
     Ok(())
+}
+
+/// Refuse a rootfs carrying a build-time SSH host key or private key
+/// material. Host identity is a first-boot product on var; a baked
+/// key would make every install of the image share one identity.
+fn refuse_baked_secrets(root: &Path) -> Result<(), String> {
+    fn walk(dir: &Path) -> Result<(), String> {
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                walk(&path)?;
+            } else if matches!(
+                name.as_str(),
+                "host_key" | "ssh_host_ed25519_key" | "ssh_host_rsa_key" | "id_ed25519" | "id_rsa"
+            ) {
+                return Err(format!(
+                    "rootfs contains build-time key material at {}; \
+                     host keys are generated on first boot, refusing install",
+                    path.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+    walk(root)
+}
+
+fn valid_hostname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn guid_seed(deterministic: bool) -> Result<[u8; 16], String> {
+    if deterministic {
+        // Reproducible proof images only; real installs get fresh
+        // GUIDs so two disks never share partition identities.
+        return Ok([0x4F; 16]);
+    }
+    let mut seed = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut seed))
+        .map_err(|e| format!("read /dev/urandom for disk GUIDs: {e}"))?;
+    Ok(seed)
 }
 
 /// Sparse-aware copy of a partition image into the disk image at offset.
@@ -191,10 +260,47 @@ fn run(args: Args) -> Result<(), String> {
     let initrd_a = args.initrd_a.clone().ok_or("--initrd-a is required")?;
     let rootfs_a = args.rootfs_a.clone().ok_or("--rootfs-a is required")?;
 
+    // Validate everything before touching the output image, so a bad
+    // key or missing payload cannot leave a half-installed disk.
+    if !valid_hostname(&args.hostname) {
+        return Err(format!("invalid hostname {:?}", args.hostname));
+    }
+    for (label, path) in [
+        ("bootloader", &bootloader),
+        ("kernel", &kernel),
+        ("initrd-a", &initrd_a),
+    ] {
+        if !path.is_file() {
+            return Err(format!("{label} {} is not a file", path.display()));
+        }
+    }
+    if !rootfs_a.is_dir() {
+        return Err(format!(
+            "rootfs-a {} is not a directory",
+            rootfs_a.display()
+        ));
+    }
+    if out.exists() && !out.is_file() {
+        return Err(format!(
+            "refusing to overwrite {}: not a regular file \
+             (block-device install is an alpha gate)",
+            out.display()
+        ));
+    }
+    let admin_keys_text = match &args.ssh_key_file {
+        Some(key_file) => Some(
+            std::fs::read_to_string(key_file)
+                .map_err(|e| format!("read ssh key file {}: {e}", key_file.display()))?,
+        ),
+        None => None,
+    };
+    if let Some(text) = &admin_keys_text {
+        oxidation_pure::firstboot::validate_authorized_keys(text)?;
+    }
+
     let total_bytes = args.size_mib * 1024 * 1024;
-    // Deterministic GUIDs for reproducible VM images; hardware installs
-    // must pass random seed material (alpha gate).
-    let layout = GptLayout::pure_layout(total_bytes, args.esp_mib, args.root_mib, &[0x4F; 16])?;
+    let seed = guid_seed(args.deterministic_guids)?;
+    let layout = GptLayout::pure_layout(total_bytes, args.esp_mib, args.root_mib, &seed)?;
     for part in &layout.partitions {
         println!(
             "partition {}: {} MiB at LBA {}",
@@ -208,10 +314,19 @@ fn run(args: Args) -> Result<(), String> {
     let staging = std::env::temp_dir().join(format!("oxpure-install-{}", std::process::id()));
     let staged_root = staging.join("root-a");
     copy_dir(&rootfs_a, &staged_root)?;
+    refuse_baked_secrets(&staged_root)?;
     std::fs::create_dir_all(staged_root.join("etc/oxidation")).map_err(|e| e.to_string())?;
     std::fs::write(
         staged_root.join("etc/hostname"),
         format!("{}\n", args.hostname),
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        staged_root.join("etc/oxidation/install.conf"),
+        format!(
+            "admin_user={}\nhostname={}\nlayout=esp+root-a+root-b+var\n",
+            args.admin_user, args.hostname
+        ),
     )
     .map_err(|e| e.to_string())?;
     if let Some(pubkey) = &args.update_pubkey {
@@ -221,12 +336,15 @@ fn run(args: Args) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    if let Some(key_file) = &args.ssh_key_file {
-        let key = std::fs::read_to_string(key_file).map_err(|e| e.to_string())?;
-        let ssh_dir = staged_root.join("home/admin/.ssh");
-        std::fs::create_dir_all(&ssh_dir).map_err(|e| e.to_string())?;
-        std::fs::write(ssh_dir.join("authorized_keys"), key).map_err(|e| e.to_string())?;
-    }
+    // Persistent identity: admin public key + hostname into var.
+    // No host key here; first boot generates it on this partition.
+    let staged_var = staging.join("var");
+    let admin_key_count = stage_var_identity(
+        &staged_var,
+        &args.admin_user,
+        &args.hostname,
+        admin_keys_text.as_deref(),
+    )?;
 
     // Create disk image + GPT.
     {
@@ -238,9 +356,9 @@ fn run(args: Args) -> Result<(), String> {
             .write(true)
             .open(&out)
             .map_err(|e| e.to_string())?;
-        disk.write_all(&layout.head_bytes([0x4F; 16]))
+        disk.write_all(&layout.head_bytes(seed))
             .map_err(|e| e.to_string())?;
-        let (tail_offset, tail) = layout.tail_bytes([0x4F; 16]);
+        let (tail_offset, tail) = layout.tail_bytes(seed);
         disk.seek(SeekFrom::Start(tail_offset))
             .map_err(|e| e.to_string())?;
         disk.write_all(&tail).map_err(|e| e.to_string())?;
@@ -283,7 +401,8 @@ fn run(args: Args) -> Result<(), String> {
     println!("ESP formatted FAT32 and populated (pure Rust fatfs)");
 
     // Root A (populated), root B (empty ext4 awaiting first update),
-    // data (empty ext4). C GAP: mke2fs.
+    // var (ext4, admin identity; host key appears at first boot).
+    // C GAP: mke2fs.
     let root_a_img = staging.join("root-a.img");
     make_ext4(
         &root_a_img,
@@ -300,21 +419,24 @@ fn run(args: Args) -> Result<(), String> {
         None,
     )?;
     write_region(&out, layout.partitions[2].offset_bytes(SECTOR), &root_b_img)?;
-    let data_img = staging.join("data.img");
+    let var_img = staging.join("var.img");
     make_ext4(
-        &data_img,
+        &var_img,
         layout.partitions[3].size_bytes(SECTOR),
-        "oxidation-data",
-        None,
+        "oxidation-var",
+        Some(&staged_var),
     )?;
-    write_region(&out, layout.partitions[3].offset_bytes(SECTOR), &data_img)?;
-    println!("ext4 root-a/root-b/data written (C GAP: mke2fs -d, see docs)");
+    write_region(&out, layout.partitions[3].offset_bytes(SECTOR), &var_img)?;
+    println!("ext4 root-a/root-b/var written (C GAP: mke2fs -d, see docs)");
 
     std::fs::remove_dir_all(&staging).ok();
     println!(
-        "OXIDATION_PURE_INSTALL_OK disk={} hostname={} slot=a",
+        "OXIDATION_PURE_INSTALL_OK disk={} hostname={} slot=a admin_user={} \
+         admin_keys={} host_key=firstboot var=ext4",
         out.display(),
-        args.hostname
+        args.hostname,
+        args.admin_user,
+        admin_key_count
     );
     Ok(())
 }

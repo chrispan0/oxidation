@@ -47,7 +47,7 @@ impl Slot {
         }
     }
     /// Root partition index (1-based GPT) for this slot in the Pure layout:
-    /// p1 ESP, p2 root-a, p3 root-b, p4 data.
+    /// p1 ESP, p2 root-a, p3 root-b, p4 var.
     pub fn root_partition(self) -> u32 {
         match self {
             Slot::A => 2,

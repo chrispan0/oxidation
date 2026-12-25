@@ -138,7 +138,7 @@ pub struct GptLayout {
 }
 
 impl GptLayout {
-    /// Pure layout: ESP, root-a, root-b, data (data takes the rest).
+    /// Pure layout: ESP, root-a, root-b, var (var takes the rest, at least 256 MiB).
     /// Sizes in MiB; `guid_seed` makes unique GUIDs deterministic for
     /// reproducible images (installer passes random bytes on hardware).
     pub fn pure_layout(
@@ -168,12 +168,14 @@ impl GptLayout {
         let esp = make("ESP", type_guid::ESP, esp_mib, 1);
         let root_a = make("root-a", type_guid::LINUX_FS, root_mib, 2);
         let root_b = make("root-b", type_guid::LINUX_FS, root_mib, 3);
-        // Data partition: everything up to the backup GPT (33 LBAs + align).
+        // Var partition: everything up to the backup GPT (33 LBAs +
+        // align), with a floor so identity/logs cannot starve.
         let last_usable = total_lbas - 34;
-        if next >= last_usable {
+        let var_lbas = last_usable.saturating_sub(next) + 1;
+        if next >= last_usable || var_lbas < 256 * mib {
             return Err(format!(
-                "disk too small: need more than {} MiB for ESP+2 roots+data",
-                esp_mib + root_mib * 2
+                "disk too small: need ESP {} MiB + 2x root {} MiB + var >= 256 MiB",
+                esp_mib, root_mib
             ));
         }
         let mut unique = *guid_seed;
@@ -183,7 +185,7 @@ impl GptLayout {
             unique_guid: unique,
             first_lba: next,
             last_lba: last_usable,
-            name: "data".to_string(),
+            name: "var".to_string(),
         };
         Ok(GptLayout {
             partitions: vec![esp, root_a, root_b, data],
@@ -257,6 +259,16 @@ mod tests {
         assert_eq!(head[510], 0x55);
         let (offset, tail) = layout.tail_bytes([9u8; 16]);
         assert_eq!(offset + tail.len() as u64, layout.total_lbas * SECTOR);
+    }
+
+    #[test]
+    fn var_partition_is_named_and_has_a_floor() {
+        let layout = GptLayout::pure_layout(4 * 1024 * 1024 * 1024, 512, 1024, &[7u8; 16]).unwrap();
+        assert_eq!(layout.partitions[3].name, "var");
+        assert!(
+            GptLayout::pure_layout((512 + 2048 + 128) * 1024 * 1024, 512, 1024, &[0u8; 16])
+                .is_err()
+        );
     }
 
     #[test]
