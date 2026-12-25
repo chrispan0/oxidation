@@ -80,6 +80,23 @@ pub const PURE_CONFIG_PATH: &str = "/etc/oxidation/pure.conf";
 const SHUTDOWN_REQUEST_PATH: &str = "/run/oxidation/shutdown";
 /// Append-only PID 1 log (also mirrored to the console).
 const PURE_LOG_PATH: &str = "/var/log/oxidation-init.log";
+/// Seed-written Wi-Fi config (0600, `ssid=` + `pmk_hex=`),
+/// consumed by `oxidation-wpa boot`. Never logged by PID 1.
+const WIFI_CONF_PATH: &str = "/var/lib/oxidation/wifi.conf";
+/// Written by `oxidation-wpa boot` on association (`iface=` /
+/// `ssid=`, no credentials), removed on drop. PID 1 runs DHCP
+/// only after this appears, and again on a reconnect when the
+/// lease lives on the wireless interface.
+const WIFI_READY_PATH: &str = "/run/oxidation/wifi-ready";
+/// How long boot waits for the first association before falling
+/// back to wired DHCP. The supplicant keeps retrying in the
+/// background either way; a late association still gets DHCP
+/// from the main loop when no lease exists yet.
+const WIFI_BOOT_WAIT: Duration = Duration::from_secs(45);
+/// PID 1 restarts of a crashed/gave-up supplicant (on top of
+/// the supplicant's own bounded reconnect). Exit 0 is the
+/// wired-only gate decision and is never restarted.
+const WIFI_MAX_RESTARTS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpMode {
@@ -127,6 +144,12 @@ pub struct PureConfig {
     pub firstboot_wizard: bool,
     /// Overall wizard deadline in seconds (5..=3600).
     pub firstboot_wizard_timeout_secs: u64,
+    /// Boot-time Wi-Fi from the seeded `wifi.conf`. On by
+    /// default; `wifi=off` / `ox.wifi=off` is the wired-only
+    /// rescue escape. Absent/malformed/not-0600 config or no
+    /// wireless interface is wired-only regardless (fail
+    /// closed, loud log, no retry storm).
+    pub wifi: bool,
     pub admin_user: String,
     pub admin_uid: u32,
     pub admin_gid: u32,
@@ -181,6 +204,7 @@ impl Default for PureConfig {
             firstboot: true,
             firstboot_wizard: true,
             firstboot_wizard_timeout_secs: 120,
+            wifi: true,
             admin_user: "oxidation".into(),
             admin_uid: 1000,
             admin_gid: 1000,
@@ -276,6 +300,7 @@ impl PureConfig {
                 "var_device" => config.var_device = value.into(),
                 "var_required" => config.var_required = parse_on_off(key, value)?,
                 "guard" => config.guard = parse_on_off(key, value)?,
+                "wifi" => config.wifi = parse_on_off(key, value)?,
                 "firstboot" => config.firstboot = parse_on_off(key, value)?,
                 "firstboot_wizard" => config.firstboot_wizard = parse_on_off(key, value)?,
                 "firstboot_wizard_timeout_secs" => {
@@ -340,6 +365,7 @@ impl PureConfig {
                 }
                 "ox.var" => self.var_device = value.into(),
                 "ox.guard" => self.guard = value != "off" && value != "0",
+                "ox.wifi" => self.wifi = value != "off" && value != "0",
                 "ox.hostname" => {
                     self.hostname = value.into();
                     self.hostname_from_cmdline = true;
@@ -1432,7 +1458,37 @@ fn fail_closed_services(services: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn configure_network(config: &PureConfig) {
+fn is_wireless(name: &str) -> bool {
+    Path::new(&format!("/sys/class/net/{name}/phy80211")).exists()
+}
+
+/// Interface choice: an associated wireless interface when
+/// `prefer` names one, else the first wired interface (a
+/// wireless NIC that never associated must not win DHCP by
+/// sort order), else whatever exists.
+fn choose_interface(
+    names: &[String],
+    prefer: Option<&str>,
+    wireless: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if let Some(preferred) = prefer {
+        if names.iter().any(|name| name == preferred) {
+            return Some(preferred.to_string());
+        }
+    }
+    names
+        .iter()
+        .find(|name| !wireless(name))
+        .or_else(|| names.first())
+        .cloned()
+}
+
+/// Configure loopback + the chosen interface. Returns true when
+/// addressing is settled as configured (DHCP lease obtained, or
+/// static/none mode chosen by the operator); false when DHCP
+/// fell back to the static address, so a late Wi-Fi association
+/// may still earn a real lease.
+fn configure_network(config: &PureConfig, prefer: Option<&str>) -> bool {
     if let Some(index) = ifindex("lo") {
         match link_up(index).and_then(|()| addr_add(index, Ipv4Addr::LOCALHOST, 8)) {
             Ok(()) => log("lo up 127.0.0.1/8"),
@@ -1441,20 +1497,21 @@ fn configure_network(config: &PureConfig) {
     }
     if config.ip_mode == IpMode::None {
         log("network: ip_mode=none, loopback only");
-        return;
+        return true;
     }
     let names = interfaces();
-    let Some(interface) = names.first() else {
+    let Some(interface) = choose_interface(&names, prefer, is_wireless) else {
         log("network: no non-loopback interface found (module missing?)");
-        return;
+        return false;
     };
+    let interface = &interface;
     let Some(index) = ifindex(interface) else {
         log(&format!("network: no ifindex for {interface}"));
-        return;
+        return false;
     };
     if let Err(error) = link_up(index) {
         log(&format!("network: link up {interface} failed: {error}"));
-        return;
+        return false;
     }
     log(&format!(
         "network: {interface} up (mac {})",
@@ -1483,6 +1540,7 @@ fn configure_network(config: &PureConfig) {
     } else {
         None
     };
+    let lease_obtained = lease.is_some();
     let (addr, prefix, gateway, dns) = match lease {
         Some(lease) => (
             lease.addr,
@@ -1514,6 +1572,320 @@ fn configure_network(config: &PureConfig) {
     write_resolv_conf(&dns);
     // Record the address for the shell, web UI, and proof scripts.
     let _ = fs::write("/run/oxidation/address", format!("{addr}\n"));
+    // Settled unless DHCP was wanted and only the static
+    // fallback answered.
+    config.ip_mode != IpMode::Dhcp || lease_obtained
+}
+
+// --- Boot-time Wi-Fi (oxidation-wpa boot daemon) ---
+
+/// Restart decision for an exited supplicant: `None` = never
+/// restart (exit 0 is the wired-only gate decision; the budget
+/// is bounded), `Some(delay)` = restart after the delay.
+fn wifi_restart_delay(restarts_done: u32, exit_success: bool) -> Option<Duration> {
+    if exit_success || restarts_done >= WIFI_MAX_RESTARTS {
+        return None;
+    }
+    Some(Duration::from_secs(match restarts_done {
+        0 => 5,
+        1 => 15,
+        _ => 45,
+    }))
+}
+
+/// Whether a fresh association (ready file newly appeared)
+/// should trigger DHCP: only in DHCP mode, and only when no
+/// lease is settled yet or the settled lease lives on the
+/// wireless interface (a reconnect may land on a new lease).
+/// A wired lease is never disturbed by Wi-Fi coming and going.
+fn wifi_dhcp_needed(
+    new_association: bool,
+    ip_mode_dhcp: bool,
+    lease_settled: bool,
+    lease_on_wifi: bool,
+) -> bool {
+    new_association && ip_mode_dhcp && (!lease_settled || lease_on_wifi)
+}
+
+/// Parse the supplicant ready file (`iface=` line; the SSID is
+/// for humans and is not needed here).
+fn wifi_ready_iface(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        line.strip_prefix("iface=")
+            .map(str::trim)
+            .filter(|iface| !iface.is_empty())
+            .map(str::to_string)
+    })
+}
+
+struct WifiBoot {
+    child: Option<Child>,
+    restarts: u32,
+    restart_at: Option<Instant>,
+    /// Ready file currently present (association up). A
+    /// false->true transition is a new association.
+    ready_present: bool,
+    lease_settled: bool,
+    lease_on_wifi: bool,
+}
+
+impl WifiBoot {
+    fn inactive() -> Self {
+        Self {
+            child: None,
+            restarts: 0,
+            restart_at: None,
+            ready_present: false,
+            lease_settled: false,
+            lease_on_wifi: false,
+        }
+    }
+}
+
+fn spawn_wifi_boot(selinux: &crate::selinux::Outcome) -> io::Result<Child> {
+    let mut command = if selinux.transitions_active() {
+        match crate::selinux::service_context("wpa") {
+            Some(context) => {
+                let exe =
+                    env::current_exe().unwrap_or_else(|_| PathBuf::from("/bin/oxidation-init"));
+                let mut command = Command::new(exe);
+                command
+                    .arg("--selinux-launch")
+                    .arg(context)
+                    .arg("--")
+                    .arg("/bin/oxidation-wpa");
+                command
+            }
+            None => Command::new("/bin/oxidation-wpa"),
+        }
+    } else {
+        Command::new("/bin/oxidation-wpa")
+    };
+    let mut child = command
+        .args([
+            "boot",
+            "--wifi-config",
+            WIFI_CONF_PATH,
+            "--ready-file",
+            WIFI_READY_PATH,
+        ])
+        .env("PATH", "/bin:/usr/bin")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // Forward supplicant lines into the PID 1 log. Credentials
+    // are never in them (the supplicant never logs the PMK).
+    for stream in [
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        thread::spawn(move || {
+            for line in io::BufReader::new(stream).lines() {
+                match line {
+                    Ok(line) => log(&format!("wpa: {line}")),
+                    Err(_) => break,
+                }
+            }
+        });
+    }
+    Ok(child)
+}
+
+/// Boot gate + first-association wait. Returns the daemon state
+/// and, when association completed inside the wait window, the
+/// wireless interface DHCP should prefer. Every wired-only
+/// outcome is one loud log line and no retry: absent config,
+/// group/world-readable config, no wireless interface, Wi-Fi
+/// disabled, fail-closed boot, or the supplicant's own gate
+/// decision (exit 0). The supplicant re-checks the gate itself;
+/// PID 1 checks first so a wired-only machine never spawns it.
+fn start_wifi_boot(
+    config: &PureConfig,
+    selinux: &crate::selinux::Outcome,
+    fail_closed: bool,
+) -> (WifiBoot, Option<String>) {
+    let mut boot = WifiBoot::inactive();
+    if !config.wifi {
+        log("wifi: disabled by config (wifi=off / ox.wifi=off); wired-only");
+        return (boot, None);
+    }
+    if config.ip_mode == IpMode::None {
+        log("wifi: ip_mode=none; wired-only (loopback only)");
+        return (boot, None);
+    }
+    if fail_closed {
+        log("wifi: fail-closed boot; supplicant not started, network withheld");
+        return (boot, None);
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    match fs::metadata(WIFI_CONF_PATH) {
+        Ok(meta) => {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                log(&format!(
+                    "wifi: {WIFI_CONF_PATH} mode {mode:04o} is group/world accessible; refusing, wired-only (chmod 600)"
+                ));
+                return (boot, None);
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            log("wifi: no wifi.conf provisioned; wired-only");
+            return (boot, None);
+        }
+        Err(error) => {
+            log(&format!(
+                "wifi: cannot stat {WIFI_CONF_PATH}: {error}; wired-only"
+            ));
+            return (boot, None);
+        }
+    }
+    let wireless: Vec<String> = interfaces()
+        .into_iter()
+        .filter(|name| is_wireless(name))
+        .collect();
+    if wireless.is_empty() {
+        log("wifi: wifi.conf provisioned but no wireless interface present; wired-only");
+        return (boot, None);
+    }
+    let _ = fs::remove_file(WIFI_READY_PATH);
+    match spawn_wifi_boot(selinux) {
+        Ok(child) => boot.child = Some(child),
+        Err(error) => {
+            log(&format!(
+                "wifi: cannot spawn /bin/oxidation-wpa boot: {error}; wired-only"
+            ));
+            return (boot, None);
+        }
+    }
+    log(&format!(
+        "wifi: supplicant starting on {} (waiting up to {:?} for association before DHCP)",
+        wireless.join(","),
+        WIFI_BOOT_WAIT
+    ));
+    let deadline = Instant::now() + WIFI_BOOT_WAIT;
+    loop {
+        if let Ok(text) = fs::read_to_string(WIFI_READY_PATH) {
+            if let Some(iface) = wifi_ready_iface(&text) {
+                boot.ready_present = true;
+                log(&format!("wifi: associated on {iface}; DHCP on wireless"));
+                return (boot, Some(iface));
+            }
+        }
+        if let Some(child) = boot.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    boot.child = None;
+                    if status.success() {
+                        log("wifi: supplicant decided wired-only; continuing wired");
+                    } else {
+                        log(&format!(
+                            "wifi: supplicant exited {status} during boot wait; continuing wired"
+                        ));
+                        if let Some(delay) = wifi_restart_delay(boot.restarts, false) {
+                            boot.restart_at = Some(Instant::now() + delay);
+                        }
+                    }
+                    return (boot, None);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    boot.child = None;
+                    return (boot, None);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            log(
+                "wifi: no association within boot wait; DHCP wired now, supplicant keeps retrying in background",
+            );
+            return (boot, None);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Main-loop supervision: bounded restart of a dead supplicant,
+/// and DHCP on a fresh association when the lease needs it
+/// (late first association, or reconnect under a wireless
+/// lease). A settled wired lease is left alone.
+fn wifi_tick(boot: &mut WifiBoot, config: &PureConfig, selinux: &crate::selinux::Outcome) {
+    if let Some(child) = boot.child.as_mut() {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                boot.child = None;
+                boot.ready_present = false;
+                match wifi_restart_delay(boot.restarts, status.success()) {
+                    Some(delay) => {
+                        log(&format!(
+                            "wifi: supplicant exited {status}; restart {} of {WIFI_MAX_RESTARTS} in {delay:?}",
+                            boot.restarts + 1
+                        ));
+                        boot.restart_at = Some(Instant::now() + delay);
+                    }
+                    None => {
+                        if status.success() {
+                            log("wifi: supplicant decided wired-only; not restarting");
+                        } else {
+                            log(&format!(
+                                "wifi: supplicant exited {status}; restart budget exhausted, wired-only"
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => boot.child = None,
+        }
+    }
+    if boot.child.is_none() {
+        if let Some(at) = boot.restart_at {
+            if Instant::now() >= at {
+                boot.restart_at = None;
+                boot.restarts += 1;
+                let _ = fs::remove_file(WIFI_READY_PATH);
+                match spawn_wifi_boot(selinux) {
+                    Ok(child) => {
+                        log(&format!("wifi: supplicant restarted ({})", boot.restarts));
+                        boot.child = Some(child);
+                    }
+                    Err(error) => {
+                        log(&format!("wifi: supplicant respawn failed: {error}"));
+                        if let Some(delay) = wifi_restart_delay(boot.restarts, false) {
+                            boot.restart_at = Some(Instant::now() + delay);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let ready = fs::read_to_string(WIFI_READY_PATH)
+        .ok()
+        .and_then(|text| wifi_ready_iface(&text));
+    let new_association = ready.is_some() && !boot.ready_present;
+    boot.ready_present = ready.is_some();
+    if wifi_dhcp_needed(
+        new_association,
+        config.ip_mode == IpMode::Dhcp,
+        boot.lease_settled,
+        boot.lease_on_wifi,
+    ) {
+        if let Some(iface) = ready {
+            log(&format!(
+                "wifi: association on {iface}; running DHCP on wireless"
+            ));
+            boot.lease_settled = configure_network(config, Some(&iface));
+            boot.lease_on_wifi = true;
+        }
+    }
 }
 
 fn build_services(
@@ -1968,7 +2340,12 @@ pub fn run_pure() -> io::Result<()> {
         let _ = fs::set_permissions("/run/oxidation", fs::Permissions::from_mode(0o770));
     }
 
-    configure_network(&config);
+    // Wi-Fi before DHCP: association first, then the existing
+    // network path runs DHCP on the wireless interface. Any
+    // wired-only gate outcome falls through to wired DHCP.
+    let (mut wifi_boot, wifi_iface) = start_wifi_boot(&config, &selinux, fail_closed.is_some());
+    wifi_boot.lease_settled = configure_network(&config, wifi_iface.as_deref());
+    wifi_boot.lease_on_wifi = wifi_iface.is_some();
 
     if let Err(error) = become_child_subreaper() {
         log(&format!("child-subreaper setup failed: {error}"));
@@ -2059,6 +2436,9 @@ pub fn run_pure() -> io::Result<()> {
                     };
                     log(&format!("{signal:?} received; stopping services"));
                     supervisor.stop_all();
+                    if let Some(mut child) = wifi_boot.child.take() {
+                        let _ = child.kill();
+                    }
                     if let Some(mut child) = getty.take() {
                         let _ = child.kill();
                     }
@@ -2077,6 +2457,9 @@ pub fn run_pure() -> io::Result<()> {
             if action == "reboot" || action == "poweroff" {
                 log(&format!("shutdown request: {action}; stopping services"));
                 supervisor.stop_all();
+                if let Some(mut child) = wifi_boot.child.take() {
+                    let _ = child.kill();
+                }
                 if let Some(mut child) = getty.take() {
                     let _ = child.kill();
                 }
@@ -2084,6 +2467,7 @@ pub fn run_pure() -> io::Result<()> {
             }
         }
         supervisor.tick(Instant::now());
+        wifi_tick(&mut wifi_boot, &config, &selinux);
 
         if let Some(manager) = devmgr.as_mut() {
             for event in manager.drain_uevents() {
@@ -3171,6 +3555,73 @@ mod tests {
         assert_eq!(config.static_addr, Ipv4Addr::new(10, 0, 2, 15));
         assert_eq!(config.gateway, Some(Ipv4Addr::new(10, 0, 2, 2)));
         assert!(config.ip_from_cmdline);
+    }
+
+    #[test]
+    fn wifi_defaults_on_and_can_be_disabled() {
+        assert!(PureConfig::default().wifi);
+        let mut config = PureConfig::parse("wifi=off\n").unwrap();
+        assert!(!config.wifi);
+        config.apply_cmdline("ox.wifi=on");
+        assert!(config.wifi);
+        config.apply_cmdline("ox.wifi=off");
+        assert!(!config.wifi);
+    }
+
+    #[test]
+    fn wifi_interface_choice_prefers_associated_then_wired() {
+        let names = vec!["eth0".to_string(), "wlan0".to_string()];
+        let wireless = |name: &str| name == "wlan0";
+        assert_eq!(
+            choose_interface(&names, Some("wlan0"), wireless).as_deref(),
+            Some("wlan0"),
+            "associated wireless wins DHCP"
+        );
+        assert_eq!(
+            choose_interface(&names, None, wireless).as_deref(),
+            Some("eth0"),
+            "unassociated wireless must not win by sort order"
+        );
+        let wifi_only = vec!["wlan0".to_string()];
+        assert_eq!(
+            choose_interface(&wifi_only, None, wireless).as_deref(),
+            Some("wlan0")
+        );
+        assert_eq!(choose_interface(&[], None, wireless), None);
+        assert_eq!(
+            choose_interface(&names, Some("wlan9"), wireless).as_deref(),
+            Some("eth0"),
+            "stale ready iface falls back to wired"
+        );
+    }
+
+    #[test]
+    fn wifi_restart_budget_is_bounded_and_decision_not_restarted() {
+        assert_eq!(wifi_restart_delay(0, true), None, "wired-only decision");
+        assert_eq!(wifi_restart_delay(0, false), Some(Duration::from_secs(5)));
+        assert_eq!(wifi_restart_delay(1, false), Some(Duration::from_secs(15)));
+        assert_eq!(wifi_restart_delay(2, false), Some(Duration::from_secs(45)));
+        assert_eq!(wifi_restart_delay(WIFI_MAX_RESTARTS, false), None);
+    }
+
+    #[test]
+    fn wifi_dhcp_only_when_lease_needs_it() {
+        // Late first association, no settled lease: DHCP.
+        assert!(wifi_dhcp_needed(true, true, false, false));
+        // Reconnect under a wireless lease: DHCP again.
+        assert!(wifi_dhcp_needed(true, true, true, true));
+        // Settled wired lease: never disturbed.
+        assert!(!wifi_dhcp_needed(true, true, true, false));
+        // Static mode: operator chose addressing.
+        assert!(!wifi_dhcp_needed(true, false, false, false));
+        // No new association: nothing.
+        assert!(!wifi_dhcp_needed(false, true, false, false));
+        assert_eq!(
+            wifi_ready_iface("iface=wlan0\nssid=IEEE\n").as_deref(),
+            Some("wlan0")
+        );
+        assert_eq!(wifi_ready_iface("ssid=IEEE\n"), None);
+        assert_eq!(wifi_ready_iface("iface=\n"), None);
     }
 
     #[test]
