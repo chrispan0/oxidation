@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Oxidation OS 1.1 Azure — server Linux, field notes</title>
-<meta name="description" content="Oxidation 1.1 Azure: beta server Linux on an AlmaLinux 10 base with a Rust layer. 442 MiB idle RAM measured, qcow2 tested at 1 GiB, atomic updates with rollback, public security scans.">
+<title>Oxidation Pure 2.0 beta — a Rust userspace on a Linux kernel</title>
+<meta name="description" content="Oxidation Pure 2.0 beta (Bronze): a fully Rust userspace on a well-kept Linux kernel. Milestone 1 measured: login prompt in 1.07 s, 34 MiB ESP qcow2, kernel 16 MiB plus 4.4 MiB initramfs. Alpha mid-to-late January 2027; no Pure download yet.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <style>
 :root{--ink:#1a211e;--paper:#f6f0e2;--rust:#b94a20;--verd:#1f6f5e;--line:#c8b998;--faint:#5a655e}
@@ -65,6 +65,10 @@ li{margin-bottom:9px}
 figure{margin:28px 0}
 figure svg{width:100%;height:auto;display:block}
 figcaption{font-size:14.5px;color:var(--faint);margin-top:8px}
+table{border-collapse:collapse;width:100%;margin:0 0 16px;font-size:15.5px}
+th,td{border:1px solid var(--line);padding:9px 12px;text-align:left;vertical-align:top}
+th{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;letter-spacing:.1em;
+ text-transform:uppercase;background:#fbf7ec}
 footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
  display:flex;justify-content:space-between;gap:18px;flex-wrap:wrap;font-size:14.5px;
  font-family:ui-monospace,Menlo,monospace}
@@ -79,163 +83,168 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
     Oxidation OS
   </span>
   <nav>
-    <a href="#download">Download</a>
     <a href="#measured">Measured</a>
-    <a href="#security">Security</a>
+    <a href="#timeline">Timeline</a>
+    <a href="#gaps">Gaps</a>
+    <a href="#legacy">Legacy 1.1</a>
     <a href="https://github.com/chrispan0/oxidation">GitHub</a>
   </nav>
 </header>
 
-<p class="kicker">Release 1.1 Azure · beta · servers only</p>
-<h1>Install it, SSH in, leave it alone.</h1>
+<p class="kicker">Oxidation Pure 2.0 beta · Bronze · servers only</p>
+<h1>A Rust userspace on a Linux kernel.</h1>
 
-<p class="lede">Oxidation is a server Linux. No desktop, no graphical login. It goes on a VM, a cloud instance, or a spare machine, and it is managed over SSH and Cockpit.</p>
+<p class="lede">Pure is the new Oxidation: every part of the userspace written in Rust, running on a well-kept Linux kernel. The kernel is not rewritten and no such claim is made. No desktop, no graphical login. The target is a VM, a cloud instance, or a spare server, managed over SSH.</p>
 
-<p>Updates arrive as one signed image. The new system downloads next to the running one and takes over at the next reboot, whenever that reboot happens. A bad update rolls back to the previous deployment by hand. Rollback does not touch data in <code>/var</code>, and there is no automatic rollback if a new version fails to boot.</p>
+<p>Pure replaces the 1.x appliance, which layered Rust tools over an AlmaLinux and systemd base. That appliance is frozen as legacy donor code. Pure starts from the kernel up: a Rust PID 1, a Rust SSH server, a Rust shell, Rust services. Unstable is allowed in the beta. There is no Pure download yet; the alpha is the first installable artifact, targeted for mid-to-late January 2027.</p>
 
 <div class="plate" id="measured">
-  <div class="cap"><span>Spec plate — released 1.1, measured, not promised</span><span>24 Dec 2026</span></div>
+  <div class="cap"><span>Spec plate — Pure milestone 1, measured, not promised</span><span>24 Dec 2026</span></div>
   <dl>
-    <div class="cell"><dt>Idle RAM</dt><dd>442 <span>MiB</span></dd></div>
-    <div class="cell"><dt>qcow2 tested at</dt><dd>1 <span>GiB RAM</span></dd></div>
-    <div class="cell"><dt>Fresh disk used</dt><dd>2.9 <span>GB</span></dd></div>
-    <div class="cell"><dt>SSH latency, median</dt><dd>0.136 <span>s</span></dd></div>
-    <div class="cell"><dt>Cloud image</dt><dd>1.22 <span>GiB</span></dd></div>
-    <div class="cell"><dt>Architecture</dt><dd>x86_64</dd></div>
+    <div class="cell"><dt>Login prompt</dt><dd>1.07 <span>s from QEMU start</span></dd></div>
+    <div class="cell"><dt>ESP qcow2</dt><dd>34 <span>MiB</span></dd></div>
+    <div class="cell"><dt>Kernel + initramfs</dt><dd>16 + 4.4 <span>MiB</span></dd></div>
+    <div class="cell"><dt>PID 1 to services</dt><dd>66 <span>ms</span></dd></div>
+    <div class="cell"><dt>Guest RAM</dt><dd>512 <span>MiB, ~408 free</span></dd></div>
+    <div class="cell"><dt>Guard vs firewalld</dt><dd>−17% <span>idle RSS sum</span></dd></div>
   </dl>
-  <p class="foot"><strong>In testing, not in 1.1:</strong> the current development branch returns the 256 MiB crash-kernel reservation to the system on machines under 8 GiB RAM. Measured against 1.1 on the same VM class, idle available memory is up 236 MiB and boot-finished time is 14.929 s against 33.710 s for 1.1. SSH latency showed no improvement and is not claimed. These are branch numbers, not a release: the plate above stays the 1.1 numbers until a release is re-measured end to end. Method and raw results: <a href="https://github.com/chrispan0/oxidation/tree/main/benchmarks/vm-compare">benchmarks/vm-compare</a>.</p>
-  <p class="foot">Same VM for every system in the run: 2 vCPU, 4 GiB RAM, 40 GiB disk, published cloud images. Idle RAM came in under Fedora 45 (506 MiB) and Ubuntu 26.04 (465 MiB) in that run. Full method, raw JSON and logs: <a href="https://github.com/chrispan0/oxidation/tree/main/benchmarks/vm-compare">benchmarks/vm-compare</a> and <a href="https://github.com/chrispan0/oxidation/blob/main/docs/benchmarks.md">benchmark notes</a>.</p>
+  <p class="foot">Method: QEMU/KVM, 512 MiB, 2 vCPU, virtio-net, measured on a development machine under load. Noisy numbers, stated as measured. The scope differs from a full distribution boot: milestone 1 starts a small set of Rust services, not a complete server target. No faster-than or smaller-than claim against Debian, Fedora, or any other system is made from these figures; the comparison that would support such a claim has not been run on equal scope.</p>
+  <p class="foot">The guard figure comes from a separate same-guest test: replacing the firewalld daemon with the Oxidation guard, a oneshot Rust program that applies nftables rules and exits, cut the idle RSS sum by 43 MiB (17 percent) in the same VM, 254 MiB down to 211 MiB. Method and raw results: <a href="https://github.com/chrispan0/oxidation/blob/main/docs/pure.md">docs/pure.md</a> and <a href="https://github.com/chrispan0/oxidation/blob/main/docs/pure-guard.md">docs/pure-guard.md</a>.</p>
 </div>
 
 <div class="note">
-<p><strong>Built with extensive AI assistance.</strong> That is stated plainly because it changes how the claims here should be read. Code, tests, security scans and download hashes are public. No independent security audit has been done. First install belongs in a VM, not on a machine that matters.</p>
+<p><strong>Built with extensive AI assistance.</strong> That is stated plainly because it changes how the claims here should be read. Code, tests, measurements and download hashes are public. No independent security audit has been done. First install belongs in a VM, not on a machine that matters.</p>
 </div>
 
 <div class="actions">
-  <a class="go" href="#download">Download 1.1 Azure</a>
+  <a class="go" href="https://github.com/chrispan0/oxidation/blob/main/docs/pure.md">Read the Pure design</a>
   <a href="https://github.com/chrispan0/oxidation">Read the source</a>
 </div>
-<p class="small">Apache-2.0. Support plan: two years of security fixes per release.</p>
+<p class="small">Apache-2.0. Pure is beta software under active development on the main branch, in small signed commits.</p>
 
-<h2><span class="no">§ 01</span>What it is for</h2>
+<h2><span class="no">§ 01</span>What runs, and in what language</h2>
 
-<p>Server trouble is usually dull. An update stops halfway. Two packages want different versions of the same library. A default turns out to be open to the internet. Oxidation narrows the ways that can happen:</p>
+<p>Milestone 1, proven 24 December 2026, boots in QEMU and under UEFI firmware to a login prompt with a DHCP lease. An installed-disk alpha proof also exists: ESP plus A/B root slots plus a persistent var partition, admin key injected at install, SSH host key generated on first boot and kept across reboot, default-deny firewall applied before networking.</p>
 
-<ul>
-  <li><strong>One package system.</strong> DNF and RPM. The running system is immutable, so nothing gets <code>dnf install</code>ed into it. Extra software runs in a container, or goes into a new image.</li>
-  <li><strong>Closed by default.</strong> SELinux enforcing. SSH accepts keys only. The firewall opens SSH and Cockpit, nothing else. Cockpit still belongs behind a VPN on an internet-facing box.</li>
-  <li><strong>Telemetry off.</strong> The installer asks once; the default answer is no. Opting in sends ten coarse fields under a rotating ID — no IP address, no hostname, no files — and records are deleted after 90 days. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/telemetry.md">Full policy.</a></li>
-</ul>
+<div class="split">
+  <div class="rust">
+    <h3>Rust, working in milestone 1</h3>
+    <ul>
+      <li><code>oxidation-init</code> as host PID 1: mounts, module loading, hostname, network bring-up over RTNETLINK, DHCP with static fallback, service supervision with restart and backoff, orphan reaping, console getty</li>
+      <li><code>oxidation-ssh-beta</code> on russh: key-only, runs as a non-root admin user, refuses root</li>
+      <li><code>oxsh</code>, the interim Rust shell on the console and over SSH</li>
+      <li><code>oxidation-agent</code> for health and metrics, <code>oxidation-web</code> for the admin surface</li>
+      <li>Installer and first-boot logic: disk layout, key seeding, host-key generation</li>
+      <li>Zero <code>unsafe</code> code in Oxidation's own crates, enforced by lint</li>
+    </ul>
+  </div>
+  <div>
+    <h3>Not Rust, stated plainly</h3>
+    <ul>
+      <li>The Linux kernel, C with upstream Rust support. A donor EL10 kernel is the bridge; an own kernel build, config and update cadence are required before beta</li>
+      <li>The C library. The decision is musl with static binaries; the milestone image still ships glibc dynamically while the rebuild lands</li>
+      <li>GRUB as the interim bootloader, and the Secure Boot shim (see § 03)</li>
+      <li>Dependencies such as rustix, tokio and russh contain their own <code>unsafe</code> internally. That code is not counted as Oxidation code and has not been audited line by line</li>
+    </ul>
+  </div>
+</div>
 
 <figure>
-<svg viewBox="0 0 760 150" role="img" aria-labelledby="upd-title upd-desc">
-<title id="upd-title">How an Oxidation update works</title>
-<desc id="upd-desc">Four steps: the new image downloads beside the running system, nothing changes until you reboot, the new version runs, and you can roll back to the previous deployment by hand. Your data in /var is not rolled back.</desc>
+<svg viewBox="0 0 760 150" role="img" aria-labelledby="boot-title boot-desc">
+<title id="boot-title">How Oxidation Pure boots</title>
+<desc id="boot-desc">Four steps: UEFI firmware loads the shim and bootloader, the Linux kernel starts, the Rust oxidation-init runs as PID 1 from the initramfs, and it supervises the Rust services: SSH, agent and web.</desc>
 <g font-family="ui-monospace,Menlo,monospace" font-size="15" fill="#1a211e">
 <rect x="2" y="30" width="168" height="84" fill="none" stroke="#1a211e" stroke-width="2"/>
-<text x="16" y="58" font-weight="700">1. Download</text>
-<text x="16" y="82">New image lands</text>
-<text x="16" y="102">beside the old one</text>
+<text x="16" y="58" font-weight="700">1. Firmware</text>
+<text x="16" y="82">UEFI, shim,</text>
+<text x="16" y="102">bootloader</text>
 <path d="M176 72h34M202 62l10 10-10 10" fill="none" stroke="#b94a20" stroke-width="3"/>
 <rect x="216" y="30" width="168" height="84" fill="none" stroke="#1a211e" stroke-width="2"/>
-<text x="230" y="58" font-weight="700">2. You reboot</text>
-<text x="230" y="82">Nothing changes</text>
-<text x="230" y="102">until you say so</text>
+<text x="230" y="58" font-weight="700">2. Kernel</text>
+<text x="230" y="82">Linux, kept</text>
+<text x="230" y="102">current</text>
 <path d="M390 72h34M416 62l10 10-10 10" fill="none" stroke="#b94a20" stroke-width="3"/>
 <rect x="430" y="30" width="168" height="84" fill="#1f6f5e"/>
-<text x="444" y="58" font-weight="700" fill="#ffffff">3. New version</text>
-<text x="444" y="82" fill="#ffffff">Runs as one whole</text>
-<text x="444" y="102" fill="#ffffff">system image</text>
+<text x="444" y="58" font-weight="700" fill="#ffffff">3. PID 1</text>
+<text x="444" y="82" fill="#ffffff">oxidation-init:</text>
+<text x="444" y="102" fill="#ffffff">mounts, net, DHCP</text>
 <path d="M604 72h34M630 62l10 10-10 10" fill="none" stroke="#b94a20" stroke-width="3"/>
 <rect x="644" y="30" width="114" height="84" fill="none" stroke="#b94a20" stroke-width="2"/>
-<text x="656" y="58" font-weight="700">4. Roll back</text>
-<text x="656" y="82">By hand, if it</text>
-<text x="656" y="102">breaks</text>
+<text x="656" y="58" font-weight="700">4. Services</text>
+<text x="656" y="82">SSH, agent,</text>
+<text x="656" y="102">web, shell</text>
 </g>
 </svg>
-<figcaption>How an update works. The previous deployment stays on disk, so rolling back is a reboot, not a reinstall. It does not undo your data in <code>/var</code>, and there is no automatic rollback if a new version fails to boot.</figcaption>
+<figcaption>How Pure boots. Everything from PID 1 upward is Rust; the kernel and the firmware chain below it are upstream. The running root is still the initramfs userspace in milestone 1; switching root to the installed slot is alpha work.</figcaption>
 </figure>
 
-<h2 id="download"><span class="no">§ 02</span>Install</h2>
+<h2 id="timeline"><span class="no">§ 02</span>Timeline, with the ways it slips</h2>
+
+<table>
+  <tr><th>Milestone</th><th>Target</th><th>What moves it</th></tr>
+  <tr>
+    <td><strong>Alpha</strong> ISO and qcow2: persistent var, installer, first-boot keys, default-deny firewall, console password, signed artifacts</td>
+    <td>Mid-to-late Jan 2027</td>
+    <td>Secure Boot signing, the user and auth model, switch-root</td>
+  </tr>
+  <tr>
+    <td><strong>Beta</strong> for roughly ten diverse users: bare-metal and cloud boots, Wi-Fi or documented wired-only, containers or documented none, SELinux enforcing, backup and restore, update and rollback proof</td>
+    <td>Mar–Apr 2027</td>
+    <td>Hardware diversity, the Wi-Fi supplicant, the container runtime choice, support load from first users</td>
+  </tr>
+  <tr>
+    <td><strong>Stable 2.0</strong>, no longer beta</td>
+    <td>Apr–Jul 2027</td>
+    <td>Beta bug rate, the kernel supply chain, maintainer capacity</td>
+  </tr>
+</table>
+
+<p>These dates assume parallel work landing on the main branch daily. They move right if a track stalls on auth, storage or bootloader work, and left only if alpha scope is cut. Anything faster than this would be a demo, not a beta.</p>
+
+<h2><span class="no">§ 03</span>Decisions and named exceptions</h2>
+
+<ul>
+  <li><strong>The shim stays C.</strong> The Secure Boot shim is the one named C exception in the boot chain. It is small, signed through the standard shim process, and rewriting it in Rust would break the signing path that makes Secure Boot work on stock firmware. The exception is documented rather than hidden.</li>
+  <li><strong>Wi-Fi gets a Rust supplicant, planned.</strong> No production Rust WPA supplicant exists today. Rather than ship the C wpa_supplicant, Pure is wired-only until a Rust supplicant lands, WPA2-PSK first. That is a real limitation for laptops and some mini PCs, and it is priced into the beta target.</li>
+  <li><strong>brush provides <code>/bin/sh</code>.</strong> brush is a Rust POSIX and bash-compatible shell, so existing shell scripts keep working. The interim <code>oxsh</code> covers the console until brush and a fuller shell are packaged.</li>
+  <li><strong>SELinux runs permissive in the alpha.</strong> The policy loads and logs what it would deny; nothing is blocked yet and no enforcing claim is made. Enforcing is a beta gate, after a permissive soak shows the policy fits the Rust services.</li>
+  <li><strong>Intel firmware is optional.</strong> Firmware blobs, Intel's included, are not in the base image. Hardware that needs them gets an optional firmware add-on, inventoried for licensing, instead of every install carrying blobs it will never load.</li>
+  <li><strong>musl, static binaries.</strong> The C library decision is musl with static-pie binaries, so the userspace carries no shared-library version coupling. The milestone image predates the rebuild and still uses glibc; that gap is tracked in the open.</li>
+</ul>
+
+<h2 id="gaps"><span class="no">§ 04</span>Gaps, in the open</h2>
+
+<ul>
+  <li><strong>No Pure download yet.</strong> Milestone 1 is a boot proof, not a release. The alpha ISO and qcow2 are the first artifacts meant for other machines.</li>
+  <li><strong>Not installable on a machine that matters.</strong> The running root is still the initramfs; switch-root to the installed slot, block-device install hardening and signed update images are alpha work.</li>
+  <li><strong>Milestone-only defaults that must not ship:</strong> passwordless root on the local console, and an unauthenticated web surface in the proof image. Both are named gaps with gates before alpha and beta.</li>
+  <li><strong>Missing subsystems:</strong> no Wi-Fi, no containers, no Pure-native package manager yet, no user management beyond static accounts, DHCP without lease renewal, no device manager beyond devtmpfs and a static module list, no crash-dump equivalent.</li>
+  <li><strong>Hardware coverage is thin.</strong> virtio and e1000e networking are proven. Real NICs, storage controllers and firmware needs are the long pole for beta.</li>
+  <li><strong>SSH hardening is unfinished.</strong> The russh server is key-only and non-root, but PAM integration, audit logging and privilege separation are still to build, and russh itself has had a heavy advisory cadence; versions are pinned exactly and bumps are deliberate.</li>
+  <li><strong>Single maintainer.</strong> Fixes land as time allows. No independent security audit exists.</li>
+</ul>
+
+<p>The full component inventory, with a status for every subsystem, is in <a href="https://github.com/chrispan0/oxidation/blob/main/docs/pure.md">docs/pure.md</a>. Gaps are listed there as gaps, not rounded up to done.</p>
+
+<h2 id="legacy"><span class="no">§ 05</span>Legacy: 1.1 Azure, the donor appliance</h2>
+
+<p>Release 1.1 Azure is the last appliance release: an AlmaLinux 10 base with systemd, bootc atomic updates and a Rust layer on top. It is frozen. Its code is donor material and reference for Pure, and no new appliance release is planned. Security fixes for 1.1 are best-effort only and stop at Pure beta.</p>
+
+<p>There is no in-place upgrade from 1.1 to Pure and none is promised. The migration path is to back up data and SSH host keys, install Pure fresh, and restore. The 1.1 downloads stay up in the meantime, as the beta they always were:</p>
 
 <div class="download">
   <p><strong><a href="https://github.com/chrispan0/oxidation/releases/download/v1.1.0/oxidation-1.1.0-x86_64.iso">oxidation-1.1.0-x86_64.iso</a></strong> (1.9 GiB, BIOS + UEFI, Ventoy-ready)</p>
   <p class="sha">SHA-256 a076fbffd4d367cd9f172c7af0f4d675dae8feb80a959535e01506e19769085a</p>
   <p><strong><a href="https://github.com/chrispan0/oxidation/releases/download/v1.1.0/oxidation-1.1.0-azure-x86_64.qcow2">oxidation-1.1.0-azure-x86_64.qcow2</a></strong> for cloud and VM imports. No SSH key or password is baked in; cloud-init injects a key on first boot.</p>
   <p class="sha">SHA-256 1c4b44e11454e8582bf45619143d1802dfd977c9540e25c3121729716eebcbe4</p>
-  <p>Container image: <code>ghcr.io/chrispan0/oxidation:v1.1.0</code> or <code>docker.io/cpan0/oxidation:v1.1.0</code>, cosign-signed, with SBOM and provenance.</p>
-  <p class="small" style="margin:0"><a href="https://github.com/chrispan0/oxidation/releases/tag/v1.1.0">Release notes.</a> The qcow2 is tested at 1 GiB of RAM. Give the installer ISO 4 GiB or more in a VM.</p>
+  <p class="small" style="margin:0"><a href="https://github.com/chrispan0/oxidation/releases/tag/v1.1.0">Release notes.</a> Beta software: VM or a machine that can be reinstalled.</p>
 </div>
-
-<ol>
-  <li>Check the SHA-256. Put the ISO on a Ventoy stick or attach it to a VM. The install itself needs no network.</li>
-  <li>Pick a disk, create the account and SSH key, answer the telemetry question. The installer never picks or erases a disk on its own.</li>
-  <li>Reboot into SSH and Cockpit.</li>
-  <li>One catch worth knowing before it bites: an ISO install starts from a local image, so background updates stay off until the system is pointed at the registry once with <code>bootc switch</code>. Follow a moving tag such as <code>latest</code>; an exact version tag never moves and receives no updates.</li>
-</ol>
-
-<h2><span class="no">§ 03</span>Rust, and the rest</h2>
-
-<p>Not a Rust kernel. Not a rewrite of Linux. The base is AlmaLinux 10; the layer on top is Rust, written with zero <code>unsafe</code> code.</p>
-
-<div class="split">
-  <div class="rust">
-    <h3>Rust</h3>
-    <ul>
-      <li><code>oxctl</code> and the system tools</li>
-      <li>Installer and first-boot logic</li>
-      <li>Telemetry client, opt-in only</li>
-      <li>A Rust web UI, the default admin surface on loopback; Cockpit ships as a disabled backup</li>
-      <li>uutils and sudo-rs as defaults, GNU coreutils and C sudo kept as fallbacks</li>
-      <li>ntpd-rs for time sync, and a russh beta SSH on port 2222, opt-in only</li>
-    </ul>
-  </div>
-  <div>
-    <h3>Upstream, still C</h3>
-    <ul>
-      <li>Linux kernel</li>
-      <li>glibc, systemd as PID 1</li>
-      <li>OpenSSH, still the default SSH on port 22</li>
-      <li>AlmaLinux 10 base, DNF, RPM</li>
-      <li>Anaconda, Plymouth, shim/GRUB Secure Boot chain</li>
-    </ul>
-  </div>
-</div>
-
-<p>More of the right column moves to Rust over time, only where the replacement holds up. A Rust installer is planned. No date is attached to it.</p>
-
-<h2 id="security"><span class="no">§ 04</span>Security scans, in public</h2>
-
-<p>Scans run in public CI. First results, 24 December 2026, rough edges included:</p>
-
-<ul>
-  <li><strong>cargo-audit: clean.</strong> No known-vulnerable Rust dependencies. A new one fails the build.</li>
-  <li><strong>CodeQL: 32 alerts.</strong> 31 flagged a username shown back to the person who typed it, password hash redacted — dismissed as false positives, reason recorded on each alert. One was a log injection shape in a telemetry receiver test printing a network response. Fixed 24 December; the alert closes when the next scan on main confirms it.</li>
-  <li><strong>OpenSSF Scorecard: 6.1 / 10.</strong> Zeros for branch protection, code review, signed releases as Scorecard counts them, a best-practices badge, and a repo under 90 days old. Fuzzing scored zero too, so the parsers that handle untrusted input now have cargo-fuzz targets in CI; the score moves only when Scorecard rescans. <a href="https://scorecard.dev/viewer/?uri=github.com/chrispan0/oxidation">See the score.</a></li>
-  <li><strong>Grype: 202 matches</strong> after removing 10,932 EL10 kernel matches that ignored AlmaLinux backports; kernel CVEs are tracked through AlmaLinux errata instead. Of the 202, 5 are critical and 117 high, mostly Go and Python libraries inside upstream base packages. That exposure is real and under triage in the open — 249 open alerts in total on 24 December, counted by tool in the repo — which is why the image is never described as CVE-clean. None are dismissed as backport false positives without AlmaLinux errata evidence per CVE, and that cross-check is not done yet.</li>
-  <li><strong>Trivy: 41 matches</strong> — 20 high, 18 medium, 3 low, none critical, nearly all Go modules inside upstream EL10 binaries such as podman. Trivy and Grype count differently, so both sets of results stay public.</li>
-</ul>
-
-<p>Cosign signatures, SBOM and provenance prove CI built the images. They do not prove every package inside is patched. Image CVEs are report-first while triage becomes routine, host-side update signature policy is not enforced yet, and no independent audit exists. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/security-scans.md">How scanning works.</a></p>
-
-<h2><span class="no">§ 05</span>Limits</h2>
-
-<ul>
-  <li><strong>Beta.</strong> Not for production. VM or a machine that can be reinstalled.</li>
-  <li><strong>Bare metal testing is thin.</strong> Installs are proven in VMs. Mini PCs, old desktops and rack servers are the target and are not covered yet. Hardware reports help: <a href="https://github.com/chrispan0/oxidation/issues">open an issue</a> with the machine details.</li>
-  <li><strong>Secure Boot proven in QEMU only.</strong> Signed images boot, unsigned ones are rejected. Real hardware and MokManager enrollment are untested. <a href="https://github.com/chrispan0/oxidation/blob/main/docs/secure-boot.md">Evidence in the repo.</a></li>
-  <li><strong>x86_64 only.</strong> ARM64 builds in CI; no release image yet.</li>
-  <li><strong>Signed update path unproven end to end.</strong> Upgrade and rollback worked in a local unsigned test. The signed release image still needs the same test.</li>
-  <li><strong>Single maintainer.</strong> Fixes land as time allows.</li>
-</ul>
-
-<p>Beta success has a plain definition here: ten installs, ten different systems, no errors.</p>
 
 <footer>
-  <span>Oxidation OS 1.1 Azure (beta) · Apache-2.0</span>
+  <span>Oxidation Pure 2.0 beta (Bronze) · Apache-2.0</span>
   <span>
     <a href="https://github.com/chrispan0/oxidation">GitHub</a> ·
-    <a href="https://github.com/chrispan0/oxidation/blob/main/docs/README.md">Docs</a> ·
+    <a href="https://github.com/chrispan0/oxidation/blob/main/docs/pure.md">Pure design</a> ·
     <a href="https://github.com/chrispan0/oxidation/issues">Issues</a> ·
     <a href="https://github.com/chrispan0/oxidation/blob/main/SECURITY.md">Security</a>
   </span>
