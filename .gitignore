@@ -15,3 +15,6 @@ id_ed25519*
 *.pfx
 signing-keys/
 container/oxidation-init.bin
+
+__pycache__/
+*.pyc
