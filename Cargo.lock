@@ -1098,6 +1098,9 @@ dependencies = [
 [[package]]
 name = "oxidation-wpa"
 version = "2.0.0-beta"
+dependencies = [
+ "nix 0.31.4",
+]
 
 [[package]]
 name = "oxpkg"

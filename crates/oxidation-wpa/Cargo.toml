@@ -3,7 +3,7 @@ name = "oxidation-wpa"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Oxidation Pure WPA2-PSK supplicant: EAPOL 4-way handshake, nl80211 codec (zero unsafe, zero dependencies)"
+description = "Oxidation Pure WPA2-PSK supplicant: EAPOL 4-way handshake, nl80211 codec and transport driver (zero unsafe; library zero-dependency)"
 
 [lints]
 workspace = true
@@ -12,10 +12,22 @@ workspace = true
 name = "oxidation-wpa"
 path = "src/main.rs"
 
-# Zero dependencies on purpose: the handshake crypto (SHA-1, HMAC,
-# PBKDF2, AES-128 key wrap) is implemented in-tree in safe Rust so
-# the most exposed Wi-Fi path carries no dependency unsafe at all.
-# Trade-off, stated plainly: hand-rolled crypto needs the test
-# vectors in this crate plus external review before beta; see
-# docs/pure-wifi-wpa2.md.
+[features]
+default = []
+# Real AF_NETLINK socket in the binary only. The library (codec,
+# supplicant, session driver) stays zero-dependency either way.
+transport = ["dep:nix"]
+
+# Zero library dependencies on purpose: the handshake crypto
+# (SHA-1, HMAC, PBKDF2, AES-128 key wrap) is implemented in-tree
+# in safe Rust so the most exposed Wi-Fi path carries no
+# dependency unsafe at all. Trade-off, stated plainly:
+# hand-rolled crypto needs the test vectors in this crate plus
+# external review before beta; see docs/pure-wifi-wpa2.md.
 [dependencies]
+# Safe syscall wrappers for the AF_NETLINK socket, binary only.
+# Same exact pin as oxidation-net / oxidation-guard; contains
+# unsafe internally (every syscall layer does) — Oxidation code
+# itself is zero-unsafe. Optional so the library and its tests
+# build with no dependencies at all.
+nix = { version = "=0.31.4", default-features = false, features = ["net", "socket"], optional = true }
