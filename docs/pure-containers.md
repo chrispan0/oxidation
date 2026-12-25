@@ -220,6 +220,37 @@ the single-container surface under it; both drive
 `oxidation-contain` → youki. Podman remains a dev/donor tool on
 Fedora hosts, never a Pure dependency or a claim.
 
+## Compose subset (implemented, measured 2026-12-24)
+
+`oxidation-contain::compose` (YAML subset parser, plan, OCI spec
+rendering) + `oxctl compose up/down/ps/config`. Unknown and
+unsupported keys error by name. Pull writes a ref index
+(`refs/<image>.json`, last, after manifest+blobs verify);
+compose resolves through it, re-hashes the manifest, streams
+size+SHA-256 verification of config and each layer immediately
+before unpack, and prints whether the image was cosign-verified
+at pull or pulled unsigned. Spec: strict seccomp deny profile
+(mandatory, no compose unconfined opt-in), default caps,
+noNewPrivileges, masked/readonly paths, private netns.
+
+Measured on BITSoc, rootless, busybox (manifest
+`sha256:60b3536c...`, pulled `--allow-unsigned` on the laptop):
+two services with depends_on, environment, read-only bind
+volume and a declared port. `up` started cache then web, `ps`
+showed both running, web log showed `Seccomp: 2`, volume file
+read, env present, `unshare -U` denied EPERM; `down` stopped
+both, second `down` reported not running. Caveat measured the
+same night: on a systemd host the no-systemd youki build fails
+rootless cgroup placement (`cgroup.procs` EPERM writing from
+the intermediate process, both `user@.service` and `app.slice`
+paths); the systemd-manager release build works with
+`linux.cgroupsPath` omitted (`oxctl compose --cgroups-path
+none`). Pure has no systemd and the QEMU proof used a delegated
+path, so the default stays the delegated `app.slice` path, but
+rootless cgroup placement on systemd hosts is a recorded gap,
+not a solved claim. Port publishing and service-name DNS are
+parsed/recorded, not wired.
+
 ## Isolation limits — honest until proven otherwise
 
 - Seccomp is now proven enforced, but the **default profile allows

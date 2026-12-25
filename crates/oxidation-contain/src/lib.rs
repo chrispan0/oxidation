@@ -28,6 +28,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod compose;
 #[cfg(feature = "https")]
 pub mod https;
 mod inflate;

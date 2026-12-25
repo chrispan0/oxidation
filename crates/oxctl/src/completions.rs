@@ -59,6 +59,11 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
     ("net", Flag("--json"), "interfaces and IPv4 default route"),
     ("user", Flag("--json"), "human users from /etc/passwd"),
     (
+        "compose",
+        Flags(&["up", "down", "ps", "config"]),
+        "compose subset over oxidation-contain + youki",
+    ),
+    (
         "completions",
         Argument::Shell,
         "print a shell completion script",

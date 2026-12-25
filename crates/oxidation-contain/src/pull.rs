@@ -622,6 +622,10 @@ impl<T: HttpTransport, V: ImageVerifier> Puller<T, V> {
         let hex = manifest_digest.strip_prefix("sha256:").expect("validated");
         let manifest_path = manifest_dir.join(format!("sha256-{hex}.json"));
         write_atomic(&manifest_path, &manifest_body)?;
+        // Ref index last of all: compose resolves image names
+        // through it, so it may only appear once manifest and
+        // blobs are present and verified.
+        write_ref_index(store, &image.canonical(), &manifest_digest, verified)?;
 
         Ok(PullReport {
             image: image.canonical(),
@@ -855,6 +859,137 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))
+}
+
+// --- stored image index (compose lookup) -------------------------------
+
+/// An image already in the store, resolved through the ref
+/// index and re-verified against its manifest digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredImage {
+    pub image: String,
+    pub manifest_digest: String,
+    pub verified: bool,
+    pub manifest: Manifest,
+}
+
+fn ref_index_path(store: &Path, canonical: &str) -> PathBuf {
+    let sanitised: String = canonical
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    store.join("refs").join(format!("{sanitised}.json"))
+}
+
+fn write_ref_index(
+    store: &Path,
+    canonical: &str,
+    manifest_digest: &str,
+    verified: bool,
+) -> Result<(), String> {
+    let path = ref_index_path(store, canonical);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let body = format!(
+        "{{\"image\":\"{}\",\"manifest_digest\":\"{}\",\"verified\":{}}}",
+        crate::compose::json_escape(canonical),
+        crate::compose::json_escape(manifest_digest),
+        verified
+    );
+    write_atomic(&path, body.as_bytes())
+}
+
+/// Resolve `reference` (any spelling ImageRef accepts) to a
+/// stored image. The manifest body is re-hashed and must match
+/// the digest the ref index names; a tampered store fails here,
+/// before unpack.
+pub fn load_stored_image(store: &Path, reference: &str) -> Result<StoredImage, String> {
+    let image = ImageRef::parse(reference)?;
+    let canonical = image.canonical();
+    let path = ref_index_path(store, &canonical);
+    let body = std::fs::read(&path).map_err(|_| {
+        format!(
+            "image {canonical} is not in the store at {}; pull it first (oxidation-contain-pull {reference})",
+            store.display()
+        )
+    })?;
+    let value = json::parse(&body).map_err(|e| format!("ref index {}: {e}", path.display()))?;
+    let manifest_digest = value
+        .get("manifest_digest")
+        .and_then(Value::as_str)
+        .ok_or("ref index: missing manifest_digest")?
+        .to_string();
+    validate_digest(&manifest_digest)?;
+    let verified = matches!(value.get("verified"), Some(Value::Bool(true)));
+    let hex = manifest_digest.strip_prefix("sha256:").expect("validated");
+    let manifest_path = store.join("manifests").join(format!("sha256-{hex}.json"));
+    let manifest_body = std::fs::read(&manifest_path)
+        .map_err(|e| format!("read stored manifest {}: {e}", manifest_path.display()))?;
+    if manifest_body.len() > MAX_MANIFEST_BYTES {
+        return Err("stored manifest exceeds size cap".into());
+    }
+    let actual = format!("sha256:{}", sha256::digest_hex(&manifest_body));
+    if actual != manifest_digest {
+        return Err(format!(
+            "stored manifest digest mismatch: ref index says {manifest_digest}, body hashes to {actual}; refusing"
+        ));
+    }
+    Ok(StoredImage {
+        image: canonical,
+        manifest_digest,
+        verified,
+        manifest: parse_manifest(&manifest_body)?,
+    })
+}
+
+/// Path of a stored blob after streaming size + SHA-256
+/// re-verification. Compose calls this for config and every
+/// layer immediately before unpack, so a blob corrupted after
+/// pull never reaches the extractor.
+pub fn verify_stored_blob(store: &Path, descriptor: &Descriptor) -> Result<PathBuf, String> {
+    use std::io::Read;
+    validate_digest(&descriptor.digest)?;
+    let hex = descriptor
+        .digest
+        .strip_prefix("sha256:")
+        .expect("validated");
+    let path = store.join("blobs").join("sha256").join(hex);
+    let mut file = std::fs::File::open(&path)
+        .map_err(|e| format!("open stored blob {}: {e}", descriptor.digest))?;
+    let mut hasher = sha256::Sha256::new();
+    let mut total: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read stored blob {}: {e}", descriptor.digest))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        hasher.update(&buf[..n]);
+    }
+    if total != descriptor.size {
+        return Err(format!(
+            "stored blob {} size mismatch: descriptor {}, file {total}",
+            descriptor.digest, descriptor.size
+        ));
+    }
+    let actual = format!("sha256:{}", sha256::to_hex(&hasher.finalize()));
+    if actual != descriptor.digest {
+        return Err(format!(
+            "stored blob digest mismatch: descriptor {}, file hashes to {actual}; refusing to unpack",
+            descriptor.digest
+        ));
+    }
+    Ok(path)
 }
 
 #[cfg(test)]
@@ -1118,6 +1253,14 @@ mod tests {
                 report.manifest_digest.strip_prefix("sha256:").unwrap()
             ))
             .exists());
+        // Compose lookup: ref index resolves, manifest and
+        // blobs re-verify from the store alone.
+        let stored = load_stored_image(&store, "busybox").unwrap();
+        assert_eq!(stored.manifest_digest, report.manifest_digest);
+        assert!(!stored.verified);
+        assert_eq!(stored.manifest.layers.len(), 1);
+        verify_stored_blob(&store, &stored.manifest.layers[0]).unwrap();
+        assert!(load_stored_image(&store, "alpine").is_err());
         // Second pull reuses verified stored blobs: no blob GETs.
         let before = puller.transport.requested.len();
         puller.pull("busybox", &store).unwrap();

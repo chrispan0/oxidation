@@ -315,8 +315,16 @@ fn parse_tar<R: Read>(
             ));
         }
         // Path rules apply to every entry, including whiteouts
-        // and devices, before anything is written.
-        validate_path(&path)?;
+        // and devices, before anything is written. The one
+        // exception is a directory entry naming the root itself
+        // ("./", present in real busybox layers): it only sets
+        // the destination mode.
+        if path_components(&path)?.is_empty() && kind != EntryKind::Dir {
+            return Err(format!(
+                "tar: entry path names the root itself: {}",
+                String::from_utf8_lossy(&path)
+            ));
+        }
         if matches!(kind, EntryKind::Symlink | EntryKind::Hardlink) && linkpath.is_empty() {
             return Err(format!(
                 "tar: {} entry {} has no link target",
@@ -741,6 +749,12 @@ impl Extractor {
 
     fn apply(&mut self, header: &Header, data: &mut dyn Read) -> Result<(), String> {
         let components = path_components(&header.path)?;
+        if components.is_empty() {
+            // Root directory entry: destination mode only.
+            let mode = self.masked_mode(header.mode);
+            self.deferred_dir_modes.push((self.dest.clone(), mode));
+            return Ok(());
+        }
         let (name, parents) = components
             .split_last()
             .ok_or("tar: entry path names the root itself")?;
@@ -1175,6 +1189,22 @@ mod tests {
         // Unknown typeflag.
         let mut tar = TarBuilder::new();
         tar.entry("weird", b'Z', 0o644, "", b"");
+        assert!(validate_tar(&tar.finish()[..], &UnpackPolicy::default()).is_err());
+    }
+
+    #[test]
+    fn root_dir_entry_sets_dest_mode() {
+        // Real busybox layers start with a "./" entry.
+        let mut tar = TarBuilder::new();
+        tar.entry("./", b'5', 0o755, "", b"");
+        tar.file("./bin/sh", b"x");
+        let dest = temp_dest("root-entry");
+        unpack(&tar.finish(), &dest).unwrap();
+        assert!(dest.join("bin/sh").exists());
+        let _ = fs::remove_dir_all(&dest);
+        // A file naming the root is still refused.
+        let mut tar = TarBuilder::new();
+        tar.file("./", b"x");
         assert!(validate_tar(&tar.finish()[..], &UnpackPolicy::default()).is_err());
     }
 

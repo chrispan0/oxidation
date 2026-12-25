@@ -5,6 +5,7 @@ edition.workspace=true
 license.workspace=true
 description="Admin CLI: status/update/rollback/doctor/observability"
 [dependencies]
+oxidation-contain={path="../oxidation-contain"}
 
 [lints]
 workspace = true

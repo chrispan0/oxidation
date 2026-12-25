@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod completions;
+mod compose;
 mod tui;
 
 // ------------------------------------------------------------- utilities
@@ -1424,6 +1425,7 @@ fn run(args: &[String]) -> (String, u8) {
         Some("net") => net(json),
         Some("user") => users(json),
         Some("completions") => completions::run(&args[1..]),
+        Some("compose") => compose::run(tail),
         Some("--help" | "-h" | "help") | None => (completions::usage(), 0),
         Some(other) => (
             format!(

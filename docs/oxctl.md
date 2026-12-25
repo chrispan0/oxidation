@@ -27,7 +27,32 @@ oxctl metrics [--json]     metrics from /proc (text by default)
 oxctl disk [--json]        block devices and filesystem usage
 oxctl net [--json]         interfaces and IPv4 default route
 oxctl user [--json]        human users from /etc/passwd
+oxctl compose [--file F] [--project N] [--state-dir D] [--store D]
+              [--youki PATH] [--cgroups-path P|none]
+              <up|down|ps|config>
+                           compose subset (below)
 ```
+
+### compose subset
+
+`oxctl compose` drives oxidation-contain + youki. Alpha subset:
+`services` with `image`, `command`, `environment`, `ports`,
+`volumes`, `depends_on` (start order only). Unknown or
+unsupported keys (`build`, `healthcheck`, `deploy`, secrets,
+profiles, `extends`, ...) error by name, never silently ignored.
+Images must already be in the store (`oxidation-contain-pull`);
+compose resolves them through the store ref index, re-verifies
+manifest and every blob digest, unpacks layers with the safe
+unpacker, renders an OCI spec with the mandatory strict seccomp
+profile + default caps, and creates/starts via youki. State
+lives in `.oxidation-compose/<project>/` next to the compose
+file unless `--state-dir` says otherwise. Honest alpha limits:
+port publishing is parsed/recorded but not wired, no
+service-name DNS or bridge network yet (private netns, no
+egress), named volumes unsupported. On systemd hosts use a
+systemd-manager youki build with `--cgroups-path none`; the
+no-systemd Pure build takes the default delegated
+`app.slice` cgroupsPath. See docs/pure-containers.md.
 
 `--apply` is the only mutating path. It refuses without root and
 without `bootc`, prints the exact command it runs (`bootc upgrade` /
