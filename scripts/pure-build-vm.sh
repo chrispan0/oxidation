@@ -12,9 +12,18 @@
 #   output/pure/proof-key          ephemeral SSH key for the boot
 #                                  proof only; never committed, and
 #                                  only its public half enters the
-#                                  image. Real images must inject the
-#                                  operator key via
-#                                  OX_PURE_AUTHORIZED_KEYS instead.
+#                                  image as the first-boot seed.
+#                                  Real installs inject the operator
+#                                  key into the var partition with
+#                                  oxidation-pure-install instead.
+#
+# No SSH host key is generated here or baked into the image:
+# oxidation-pure-firstboot generates it on the persistent var
+# partition at first boot (ephemeral RAM var on direct-kernel proof
+# boots, loudly logged). The guard is on by default: default-deny
+# nftables with DHCP + SSH allowed, applied by PID 1 before
+# networking. SSH is the russh Pure profile on port 22; the web UI
+# binds loopback only.
 #
 # Environment:
 #   OX_PURE_KERNEL_IMAGE  donor image holding the EL10 kernel/modules
@@ -43,13 +52,13 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 if [ "${OX_PURE_STATIC:-0}" = "1" ] && RUSTFLAGS="-C target-feature=+crt-static" nice -n 15 cargo build --release \
     --target x86_64-unknown-linux-gnu \
     -p oxidation-init -p oxidation-web -p oxidation-agent \
-    -p oxidation-ssh -p oxctl; then
+    -p oxidation-ssh -p oxidation-pure -p oxidation-guard -p oxctl; then
   BIN=target/x86_64-unknown-linux-gnu/release
 else
   echo "dynamic glibc build + copied libs (OX_PURE_STATIC=1 tries crt-static)"
   nice -n 15 cargo build --release \
     -p oxidation-init -p oxidation-web -p oxidation-agent \
-    -p oxidation-ssh -p oxctl
+    -p oxidation-ssh -p oxidation-pure -p oxidation-guard -p oxctl
   BIN=target/release
 fi
 
@@ -61,12 +70,36 @@ echo "kernel version: $KVER"
 podman cp "$CID:/usr/lib/modules/$KVER/vmlinuz" "$OUT/vmlinuz"
 
 rm -rf "$ROOTFS"
-mkdir -p "$ROOTFS/bin" "$ROOTFS/etc/oxidation/ssh-beta" \
-  "$ROOTFS/home/oxidation/.ssh" "$ROOTFS/lib/modules" \
+mkdir -p "$ROOTFS/bin" "$ROOTFS/etc/oxidation" \
+  "$ROOTFS/home" "$ROOTFS/lib/modules" "$ROOTFS/sysroot" \
   "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/run" \
   "$ROOTFS/tmp" "$ROOTFS/var/log" "$ROOTFS/root"
+chmod 1777 "$ROOTFS/tmp"
 
+# Module closure for: virtio disk + ext4 var/root, nftables guard
+# (ct/limit/log/reject), virtio/e1000e networking. Load order is in
+# pure.conf below; keep the two lists in sync.
 for module in \
+  kernel/drivers/block/virtio_blk.ko.xz \
+  kernel/fs/mbcache.ko.xz \
+  kernel/fs/jbd2/jbd2.ko.xz \
+  kernel/fs/ext4/ext4.ko.xz \
+  kernel/net/netfilter/nfnetlink.ko.xz \
+  kernel/net/ipv4/netfilter/nf_defrag_ipv4.ko.xz \
+  kernel/net/ipv6/netfilter/nf_defrag_ipv6.ko.xz \
+  kernel/net/netfilter/nf_conntrack.ko.xz \
+  kernel/net/netfilter/nf_tables.ko.xz \
+  kernel/net/netfilter/nft_ct.ko.xz \
+  kernel/net/netfilter/nft_limit.ko.xz \
+  kernel/net/netfilter/nf_conncount.ko.xz \
+  kernel/net/netfilter/nft_connlimit.ko.xz \
+  kernel/net/netfilter/nfnetlink_log.ko.xz \
+  kernel/net/netfilter/nf_log_syslog.ko.xz \
+  kernel/net/netfilter/nft_log.ko.xz \
+  kernel/net/ipv4/netfilter/nf_reject_ipv4.ko.xz \
+  kernel/net/ipv6/netfilter/nf_reject_ipv6.ko.xz \
+  kernel/net/netfilter/nft_reject.ko.xz \
+  kernel/net/netfilter/nft_reject_inet.ko.xz \
   kernel/net/core/failover.ko.xz \
   kernel/drivers/net/net_failover.ko.xz \
   kernel/drivers/net/virtio_net.ko.xz \
@@ -76,6 +109,11 @@ for module in \
   xz -dc "$OUT/$base.xz" > "$ROOTFS/lib/modules/$base"
   rm -f "$OUT/$base.xz"
 done
+# nft is the guard's staged C backend (docs/pure-guard.md): the
+# ruleset is rendered/validated in Rust, nft hands it to the kernel
+# for milliseconds at boot. Donor binary, host-copied libs below.
+podman cp "$CID:/usr/sbin/nft" "$ROOTFS/bin/nft"
+chmod 0755 "$ROOTFS/bin/nft"
 podman rm -f "$CID" >/dev/null
 trap - EXIT INT TERM
 
@@ -88,6 +126,8 @@ ln "$ROOTFS/init" "$ROOTFS/bin/oxidation-init"
 install -m 0755 $BIN/oxidation-web "$ROOTFS/bin/oxidation-web"
 install -m 0755 $BIN/oxidation-agent "$ROOTFS/bin/oxidation-agent"
 install -m 0755 $BIN/oxidation-ssh-beta "$ROOTFS/bin/oxidation-ssh-beta"
+install -m 0755 $BIN/oxidation-pure-firstboot "$ROOTFS/bin/oxidation-pure-firstboot"
+install -m 0755 $BIN/oxidation-guard "$ROOTFS/bin/oxidation-guard"
 install -m 0755 $BIN/oxctl "$ROOTFS/bin/oxctl"
 ln -sf oxsh "$ROOTFS/bin/sh"
 
@@ -96,7 +136,8 @@ ln -sf oxsh "$ROOTFS/bin/sh"
 # musl/relibc userland is a named gap, not a silent claim.)
 for bin in "$ROOTFS/init" "$ROOTFS/bin/oxidation-web" \
   "$ROOTFS/bin/oxidation-agent" "$ROOTFS/bin/oxidation-ssh-beta" \
-  "$ROOTFS/bin/oxctl"; do
+  "$ROOTFS/bin/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-guard" \
+  "$ROOTFS/bin/nft" "$ROOTFS/bin/oxctl"; do
   if ldd "$bin" >/dev/null 2>&1; then
     ldd "$bin" | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^\//) print $i}' | while read -r lib; do
       mkdir -p "$ROOTFS$(dirname "$lib")"
@@ -107,7 +148,7 @@ done
 
 cat > "$ROOTFS/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/oxsh
-oxidation:x:1000:1000:Oxidation admin:/home/oxidation:/bin/oxsh
+oxidation:x:1000:1000:Oxidation admin:/var/home/oxidation:/bin/oxsh
 EOF
 cat > "$ROOTFS/etc/group" <<'EOF'
 root:x:0:
@@ -118,7 +159,7 @@ printf 'oxidation\n' > "$ROOTFS/etc/hostname"
 printf 'nameserver 10.0.2.3\n' > "$ROOTFS/etc/resolv.conf"
 
 cat > "$ROOTFS/etc/oxidation/pure.conf" <<'EOF'
-# Oxidation Pure milestone 1. See docs/pure.md.
+# Oxidation Pure. See docs/pure.md and docs/pure-installer.md.
 hostname=oxidation
 ip_mode=dhcp
 static_addr=10.0.2.15/24
@@ -128,50 +169,92 @@ dhcp_timeout_ms=2500
 shell=/bin/oxsh
 console=/dev/console
 getty=true
+var_device=auto
+guard=on
+firstboot=on
+admin_user=oxidation
+admin_uid=1000
+admin_gid=1000
+module=/lib/modules/virtio_blk.ko
+module=/lib/modules/mbcache.ko
+module=/lib/modules/jbd2.ko
+module=/lib/modules/ext4.ko
+module=/lib/modules/nfnetlink.ko
+module=/lib/modules/nf_defrag_ipv4.ko
+module=/lib/modules/nf_defrag_ipv6.ko
+module=/lib/modules/nf_conntrack.ko
+module=/lib/modules/nf_tables.ko
+module=/lib/modules/nft_ct.ko
+module=/lib/modules/nft_limit.ko
+module=/lib/modules/nf_conncount.ko
+module=/lib/modules/nft_connlimit.ko
+module=/lib/modules/nfnetlink_log.ko
+module=/lib/modules/nf_log_syslog.ko
+module=/lib/modules/nft_log.ko
+module=/lib/modules/nf_reject_ipv4.ko
+module=/lib/modules/nf_reject_ipv6.ko
+module=/lib/modules/nft_reject.ko
+module=/lib/modules/nft_reject_inet.ko
 module=/lib/modules/failover.ko
 module=/lib/modules/net_failover.ko
 module=/lib/modules/virtio_net.ko
 module=/lib/modules/e1000e.ko
 service=agent:/bin/oxidation-agent
-service=web:/bin/oxidation-web --bind 0.0.0.0:9091 --allow-unauthenticated-nonloopback
-service=ssh@1000:1000:/bin/oxidation-ssh-beta serve --listen 0.0.0.0:2222 --config /etc/oxidation/ssh-beta/config
+service=web:/bin/oxidation-web --bind 127.0.0.1:9091
+service=ssh@1000:1000:/bin/oxidation-ssh-beta serve --listen 0.0.0.0:22 --config /var/lib/oxidation/ssh/config
 EOF
 
-# SSH: key-only, non-root admin (the russh daemon refuses root).
-# Host key is generated per image build; it is not a release signing
-# key and must be regenerated on first boot in a real image (gap).
-if [ ! -f "$OUT/host_key" ]; then
-  ssh-keygen -q -t ed25519 -N '' -C oxidation-pure-host -f "$OUT/host_key"
-fi
-install -m 0600 "$OUT/host_key" "$ROOTFS/etc/oxidation/ssh-beta/host_key"
-cat > "$ROOTFS/etc/oxidation/ssh-beta/config" <<'EOF'
-admin_user=oxidation
-host_key=/etc/oxidation/ssh-beta/host_key
+# Guard default policy: default-deny, DHCP replies + SSH allowed.
+cat > "$ROOTFS/etc/oxidation/guard.conf" <<'EOF'
+allow_tcp=22
+dhcp_client=on
+icmp=on
+forward=drop
+ssh_rate=10
+log_drops=on
 EOF
-chmod 0600 "$ROOTFS/etc/oxidation/ssh-beta/config"
+printf 'oxidation-pure 2.0.0-beta\n' > "$ROOTFS/etc/oxidation/slot-release"
+cat > "$ROOTFS/etc/os-release" <<'EOF'
+NAME="Oxidation Pure"
+ID=oxidation-pure
+VERSION_ID=2.0-beta
+PRETTY_NAME="Oxidation Pure 2.0 Bronze (beta)"
+EOF
 
+# SSH: key-only, non-root admin (the russh daemon refuses root),
+# Pure profile on port 22. There is NO host key in this image:
+# firstboot generates it on var at first boot. The admin public key
+# below is only a first-boot seed; installed systems get the key
+# from the var partition (oxidation-pure-install) and the seed is
+# ignored once var has keys.
 if [ -n "${OX_PURE_AUTHORIZED_KEYS:-}" ]; then
-  install -m 0600 "$OX_PURE_AUTHORIZED_KEYS" \
-    "$ROOTFS/home/oxidation/.ssh/authorized_keys"
-  echo "authorized_keys: operator key from $OX_PURE_AUTHORIZED_KEYS"
+  install -m 0644 "$OX_PURE_AUTHORIZED_KEYS" \
+    "$ROOTFS/etc/oxidation/admin-authorized-keys"
+  echo "admin seed key: operator key from $OX_PURE_AUTHORIZED_KEYS"
 else
   if [ ! -f "$OUT/proof-key" ]; then
     ssh-keygen -q -t ed25519 -N '' -C oxidation-pure-proof -f "$OUT/proof-key"
   fi
-  install -m 0600 "$OUT/proof-key.pub" \
-    "$ROOTFS/home/oxidation/.ssh/authorized_keys"
-  echo "authorized_keys: EPHEMERAL proof key ($OUT/proof-key) - not for release"
+  install -m 0644 "$OUT/proof-key.pub" \
+    "$ROOTFS/etc/oxidation/admin-authorized-keys"
+  echo "admin seed key: EPHEMERAL proof key ($OUT/proof-key) - not for release"
 fi
-chmod 0700 "$ROOTFS/home/oxidation" "$ROOTFS/home/oxidation/.ssh"
+# Secret-scan gate: no private key material may enter the image.
+if grep -rqs "PRIVATE KEY" "$ROOTFS/etc" "$ROOTFS/home" 2>/dev/null; then
+  echo "FAIL: private key material in rootfs" >&2
+  exit 1
+fi
+if find "$ROOTFS" -name host_key -o -name 'ssh_host_*_key' | grep -q .; then
+  echo "FAIL: baked host key in rootfs" >&2
+  exit 1
+fi
 
-echo "== packing initramfs (ownership: root, admin files uid 1000) =="
-# fakeroot lets a non-root build stamp uid 1000 on the admin home
-# and SSH config, which the russh daemon StrictModes checks require.
+echo "== packing initramfs (ownership: root; admin identity is on var) =="
+# fakeroot lets a non-root build stamp root ownership. Admin-owned
+# files (host key, authorized_keys, daemon config) are created by
+# firstboot on var, so nothing here needs uid 1000.
 fakeroot sh -eu <<EOF
-chown -R 1000:1000 "$ROOTFS/home/oxidation" \
-  "$ROOTFS/etc/oxidation/ssh-beta"
-chown 0:1000 "$ROOTFS/etc/oxidation/ssh-beta"
-chmod 0710 "$ROOTFS/etc/oxidation/ssh-beta"
+chown -R 0:0 "$ROOTFS"
 cd "$ROOTFS"
 find . -print0 | cpio --null --create --format=newc --quiet \
   > "$OUT/initramfs.cpio"

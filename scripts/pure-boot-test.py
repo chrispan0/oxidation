@@ -52,7 +52,7 @@ def main() -> int:
         "-append",
         f"console=ttyS0,115200 ox.ip={IP_MODE} panic=-1 quiet",
         "-netdev",
-        f"user,id=net0,hostfwd=tcp::{SSH_PORT}-:2222,"
+        f"user,id=net0,hostfwd=tcp::{SSH_PORT}-:22,"
         f"hostfwd=tcp::{WEB_PORT}-:9091",
         "-device", "virtio-net-pci,netdev=net0",
         "-no-reboot",
@@ -113,6 +113,14 @@ def main() -> int:
     ok = True
     ok &= pump_until(b"Oxidation Pure host PID 1", 60, "kernel_to_pid1")
     ok &= pump_until(b"OXIDATION_PURE_READY", 60, "pid1_ready")
+    # Guard + firstboot contract: default-deny applied before
+    # networking, host key generated at first boot (never baked),
+    # ephemeral var on this direct-kernel boot.
+    for marker in (b"OXIDATION_GUARD_OK", b"OXIDATION_FIRSTBOOT_OK",
+                   b"host_key=generated", b"OXIDATION_PURE_VAR_EPHEMERAL"):
+        if marker not in transcript:
+            print(f"missing boot marker {marker!r}")
+            ok = False
     ok &= pump_until(b"oxidation login:", 30, "login_prompt")
     if ok:
         send("root")
@@ -153,13 +161,17 @@ def main() -> int:
         else:
             print("no proof-key in bundle; skipping external SSH check")
 
+        # Web UI binds loopback and the guard is default-deny:
+        # external access must fail. SSH above proves the one
+        # allowed inbound path (plus DHCP, which got the lease).
         result = subprocess.run(
-            ["curl", "-sS", "-m", "10", "-o", "/dev/null",
+            ["curl", "-sS", "-m", "5", "-o", "/dev/null",
              "-w", "%{http_code}", f"http://127.0.0.1:{WEB_PORT}/"],
             capture_output=True, text=True, timeout=30)
-        print(f"web UI HTTP status: {result.stdout.strip()} "
-              f"{result.stderr.strip()}")
-        if result.stdout.strip() not in ("200", "302", "401", "403"):
+        print(f"web UI external probe rc={result.returncode} "
+              f"status={result.stdout.strip()} (must be blocked)")
+        if result.returncode == 0:
+            print("FAIL: web UI reachable externally despite guard")
             ok = False
 
     if ok:
