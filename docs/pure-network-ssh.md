@@ -110,8 +110,29 @@ already monitor-shaped (single owner, injected clock, serializable
 events); the per-connection process model exists in socket-
 activation mode; auth verification is a pure function of
 (authorized_keys, fingerprint, peer) that the monitor can re-run.
-Missing: monitor/worker split itself, fd passing from monitor to
-worker (init track), russh signer hook, seccomp/Landlock profile.
+The contract itself is now code: `oxidation-ssh::privsep` defines
+the roles (only the monitor approves auth or spawns sessions; the
+worker cannot read the host key file; no role gets forwarding),
+the worker claim wire format (strict parser; there is no approval
+field and `approved=1` is a parse error), monitor re-check of the
+claimed fingerprint against its own authorized set, replay/ban/
+deadline refusal with claim consumption, the bounded non-root
+`SessionSpec`, and the session environment allowlist (loader
+variables dropped). Proof tests cover worker self-approval,
+replay, ban/expiry, wire junk, env injection and root/escaping
+session specs. Missing: the monitor/worker process split itself,
+fd passing from monitor to worker (init track), russh signer hook,
+seccomp/Landlock profile. Until the split lands the daemon is
+still one admin-user process and no privsep claim is made.
+
+Decisions (Chris, 2026-12-24) encoded here: session shell target
+is brush as `/bin/sh` (oxsh interim in alpha); SELinux permissive
+in alpha, enforcing is a beta gate (`SelinuxMode::beta_gate`);
+the Microsoft-signed shim is an accepted C exception (boot chain,
+not SSH); Wi-Fi will be a Rust WPA2 supplicant (wired-first until
+it exists, no wpa_supplicant/iwd exception); Intel firmware is
+optional, not baked by default; youki is proof-only. None of
+these widen the SSH/session contract above.
 
 ### PAM-equivalent gap
 

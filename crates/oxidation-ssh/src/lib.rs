@@ -10,6 +10,8 @@
 //! password, keyboard-interactive, agent, X11 and all forwarding.
 //! See docs/pure-network-ssh.md for Pure gates and gaps.
 
+#![forbid(unsafe_code)]
+
 use std::{error::Error, fmt};
 
 pub mod audit;
@@ -17,6 +19,7 @@ pub mod authorized;
 pub mod beta_config;
 pub mod caps;
 pub mod penalty;
+pub mod privsep;
 pub mod sftp;
 mod sshd_config;
 pub use sshd_config::{audit_sshd_config, render_sshd_config, AuditFinding};
