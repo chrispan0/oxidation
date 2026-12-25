@@ -370,6 +370,19 @@ install -m 0755 "$BIN/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-pure-firs
 install -m 0755 "$BIN/oxidation-guard" "$ROOTFS/bin/oxidation-guard"
 install -m 0755 "$BIN/oxidation-netd" "$ROOTFS/bin/oxidation-netd"
 install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
+# Wi-Fi supplicant: PID 1 spawns /bin/oxidation-wpa boot for
+# boot-time Wi-Fi (crates/oxidation-init/src/pure.rs). It was
+# built and required-checked above but never installed, so the
+# VM/qcow2/ISO initramfs shipped without it while the rootfs
+# tarball had it (measured 2026-12-25, bundle-0755). Stripped
+# like oxidation-contain-pull; measured 629 KiB installed.
+install -s -m 0755 "$BIN/oxidation-wpa" "$ROOTFS/bin/oxidation-wpa"
+wpa_size=$(stat -c%s "$ROOTFS/bin/oxidation-wpa")
+echo "wifi: oxidation-wpa ($wpa_size bytes installed, stripped)"
+if [ "$wpa_size" -gt "${OX_PURE_WPA_BUDGET_BYTES:-2000000}" ]; then
+  echo "FAIL: oxidation-wpa $wpa_size bytes exceeds budget ${OX_PURE_WPA_BUDGET_BYTES:-2000000}" >&2
+  exit 1
+fi
 # Containers (alpha): pull CLI + oxctl compose ship by default.
 # Size budget like brush/coreutils: growth is a reviewed decision.
 install -s -m 0755 "$BIN/oxidation-contain-pull" \
@@ -394,6 +407,19 @@ for helper in newuidmap newgidmap; do
     exit 1
   fi
 done
+# Fail closed if a required binary was built and checked above
+# but never installed into the rootfs (the oxidation-wpa gap
+# above). Every name in the required check must land in /bin.
+for bin in oxidation-init oxidation-web oxidation-agent \
+  oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
+  oxidation-netd oxctl oxidation-contain-pull oxidation-wpa \
+  newuidmap newgidmap; do
+  [ -x "$ROOTFS/bin/$bin" ] || {
+    echo "FAIL: $bin is required but not installed in the rootfs" >&2
+    exit 1
+  }
+done
+echo "rootfs: all required Oxidation binaries installed in /bin"
 if [ -n "$YOUKI_BIN" ]; then
   desc=$(file -b "$YOUKI_BIN")
   case "$desc" in

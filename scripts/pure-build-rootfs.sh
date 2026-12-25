@@ -82,6 +82,7 @@ fi
 brush_budget=${OX_PURE_BRUSH_BUDGET_BYTES:-10000000}
 coreutils_budget=${OX_PURE_COREUTILS_BUDGET_BYTES:-14000000}
 contain_pull_budget=${OX_PURE_CONTAIN_PULL_BUDGET_BYTES:-3000000}
+wpa_budget=${OX_PURE_WPA_BUDGET_BYTES:-2000000}
 youki_budget=${OX_PURE_YOUKI_BUDGET_BYTES:-12000000}
 # Alpha tools budgets (installed, stripped; measured 2026-12-25,
 # docs/pure-tools.md). Per-tool plus a total: growth in any one
@@ -142,6 +143,23 @@ if [ -f "$out/usr/bin/oxidation-contain-pull" ]; then
 else
   echo "ERROR: oxidation-contain-pull missing from $oxidation_bin" >&2
   echo "Build it with: cargo build -p oxidation-contain --features https" >&2
+  fail=1
+fi
+# Wi-Fi supplicant: PID 1 spawns /bin/oxidation-wpa boot. The
+# oxidation-* glob above installs it when present; fail closed
+# when absent (a transport-less or wpa-less --oxidation-bin must
+# not silently ship a rootfs whose boot Wi-Fi can never run).
+# Same rule and budget as scripts/pure-build-vm.sh.
+if [ -f "$out/usr/bin/oxidation-wpa" ]; then
+  wpa_size=$(stat -c%s "$out/usr/bin/oxidation-wpa")
+  echo "oxidation-wpa installed size: $wpa_size bytes (budget $wpa_budget)"
+  if [ "$wpa_size" -gt "$wpa_budget" ]; then
+    echo "ERROR: oxidation-wpa $wpa_size bytes exceeds budget $wpa_budget" >&2
+    fail=1
+  fi
+else
+  echo "ERROR: oxidation-wpa missing from $oxidation_bin" >&2
+  echo "Build it with: cargo build -p oxidation-wpa --features transport" >&2
   fail=1
 fi
 # Setuid-root id-mapping helpers (rootless range mapping for
