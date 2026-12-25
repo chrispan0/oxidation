@@ -3,9 +3,9 @@
 #
 # Two halves:
 #   1. chroot smoke: the rootfs runs standalone under unshare+chroot
-#      (no host libc, no host /usr): nushell as login shell, uutils
-#      applets via their symlinks, oxidation-log, oxidation-init
-#      unit validation.
+#      (no host libc, no host /usr): brush as /bin/sh and login
+#      shell (POSIX conformance gate in-chroot), uutils applets via
+#      their symlinks, oxidation-log, oxctl. nushell is optional.
 #   2. GNU-compat differential: cp/mv/rm/df (the four tools the
 #      appliance held back on GNU) plus a few script-critical tools,
 #      run side by side against the host GNU versions on identical
@@ -48,20 +48,38 @@ inroot() {
     mount -t devtmpfs dev "$1/dev" 2>/dev/null
     shift; exec chroot "$@"' _ "$rootfs" "$rootfs" "$@"
 }
-smoke "nu version" inroot /usr/bin/nu --version
-# shellcheck disable=SC2016 # nushell expands $env, not sh
-smoke "nu login-shell command" inroot /usr/bin/nu -l -c 'echo $"pure ($env.HOME? | default none)"'
-smoke "nu structured pipeline" inroot /usr/bin/nu -c 'ls /usr/bin | length | to text'
+# brush is /bin/sh and the login shell; it must exist and run
+# POSIX scripts inside the rootfs, not only on the build host.
+if [ -L "$rootfs/usr/bin/sh" ] && [ "$(readlink "$rootfs/usr/bin/sh")" = "brush" ]; then
+  echo "PASS smoke: /bin/sh -> brush"
+else
+  echo "FAIL smoke: /bin/sh is not a symlink to brush"
+  smoke_fail=1
+fi
+smoke "brush version" inroot /bin/sh --version
+smoke "brush login shell" inroot /bin/sh -l -c 'echo brush-login-ok'
+smoke "brush POSIX script" inroot /bin/sh -c 'f() { echo "fn-$1"; }; f ok; for i in 1 2; do echo "loop-$i"; done'
+smoke "brush conformance gate" inroot /bin/sh /usr/share/oxidation/brush-sh-conformance.sh /bin/sh
+if [ -x "$rootfs/usr/bin/nu" ]; then
+  smoke "nu version" inroot /usr/bin/nu --version
+  smoke "nu structured pipeline" inroot /usr/bin/nu -c 'ls /usr/bin | length | to text'
+else
+  echo "NOTE: nushell not in rootfs (optional; brush is the login shell)"
+fi
 smoke "uutils cp --version" inroot /usr/bin/cp --version
 smoke "uutils df -h /" inroot /usr/bin/df -h /
 smoke "oxidation-log help" inroot /usr/bin/oxidation-log --help
 smoke "oxctl help" inroot /usr/bin/oxctl help
 smoke "passwd readable" inroot /usr/bin/cat /etc/passwd
-# /bin/sh must NOT silently exist until a POSIX sh is chosen.
-if [ -e "$rootfs/bin/sh" ]; then
-  echo "NOTE: /bin/sh exists in rootfs (POSIX sh gap closed?)"
+# Login shell in passwd must be brush (/bin/sh), service accounts
+# /bin/false; oxsh fallback must be linked.
+if grep -q '^root:.*:/bin/sh$' "$rootfs/etc/passwd" \
+  && grep -q '^nobody:.*:/bin/false$' "$rootfs/etc/passwd" \
+  && [ -L "$rootfs/usr/bin/oxsh" ]; then
+  echo "PASS smoke: passwd login shell /bin/sh, nobody /bin/false, oxsh fallback"
 else
-  echo "KNOWN GAP: no /bin/sh in rootfs (see docs/pure-libc.md)"
+  echo "FAIL smoke: passwd/oxsh fallback contract"
+  smoke_fail=1
 fi
 
 echo

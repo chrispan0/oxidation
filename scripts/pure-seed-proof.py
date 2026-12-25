@@ -220,9 +220,9 @@ def main():
         ok &= guest.pump_until("admin=seedadmin")
         ok &= guest.pump_until("network config from var: mode=Static")
         ok &= guest.pump_until("OXIDATION_PURE_READY")
-        result = ssh_until(key, "seedadmin", "uname")
-        print("ssh uname:", result.stdout.strip(), result.stderr.strip())
-        ok &= result.returncode == 0 and "Oxidation/Pure" in result.stdout
+        result = ssh_until(key, "seedadmin", "cat /etc/os-release")
+        print("ssh os-release:", result.stdout.strip(), result.stderr.strip())
+        ok &= result.returncode == 0 and "Oxidation Pure" in result.stdout
         result = ssh(key, "seedadmin", "hostname")
         print("ssh hostname:", result.stdout.strip())
         ok &= "seed-01" in result.stdout
@@ -250,7 +250,7 @@ def main():
         ok &= guest.pump_until("OXIDATION_PURE_FAIL_CLOSED")
         ok &= guest.pump_until("OXIDATION_PURE_READY")
         ok &= guest.pump_until("login:", timeout=30)
-        result = ssh(key, "seedadmin", "uname")
+        result = ssh(key, "seedadmin", "cat /etc/os-release")
         print("ssh with no seed rc:", result.returncode,
               result.stderr.strip()[:200])
         if result.returncode == 0:
@@ -289,9 +289,9 @@ def main():
         ok &= guest.pump_until("seed=wizard", timeout=60)
         ok &= guest.pump_until("admin=wizadmin", timeout=15)
         ok &= guest.pump_until("OXIDATION_PURE_READY", timeout=60)
-        result = ssh_until(key, "wizadmin", "uname")
-        print("ssh uname:", result.stdout.strip(), result.stderr.strip())
-        ok &= result.returncode == 0 and "Oxidation/Pure" in result.stdout
+        result = ssh_until(key, "wizadmin", "cat /etc/os-release")
+        print("ssh os-release:", result.stdout.strip(), result.stderr.strip())
+        ok &= result.returncode == 0 and "Oxidation Pure" in result.stdout
         guest.stop()
     finally:
         guest.stop()
@@ -318,9 +318,9 @@ def main():
         ok &= guest.pump_until("seed=nocloud")
         ok &= guest.pump_until("admin=cloudadmin")
         ok &= guest.pump_until("OXIDATION_PURE_READY")
-        result = ssh_until(key, "cloudadmin", "uname")
-        print("ssh uname:", result.stdout.strip(), result.stderr.strip())
-        ok &= result.returncode == 0 and "Oxidation/Pure" in result.stdout
+        result = ssh_until(key, "cloudadmin", "cat /etc/os-release")
+        print("ssh os-release:", result.stdout.strip(), result.stderr.strip())
+        ok &= result.returncode == 0 and "Oxidation Pure" in result.stdout
     finally:
         guest.stop()
 

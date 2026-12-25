@@ -140,12 +140,23 @@ jobs:
           cargo build --workspace --release --locked \
             --target x86_64-unknown-linux-musl
 
-      - name: Build uutils coreutils 0.13.0 (static musl, full Unix set)
+      # Pinned third-party base-system binaries, built by the same
+      # packaging scripts the VM builder uses: uutils coreutils
+      # (full feat_os_unix_musl applet set) and brush as /bin/sh
+      # and the login shell. Both are required rootfs inputs; the
+      # assembler fails closed without them and enforces the size
+      # budgets in docs/pure-libc.md / docs/pure-shell-brush.md.
+      - name: Build uutils coreutils (pinned, static musl)
         run: |
-          cargo install coreutils --version 0.13.0 --locked \
-            --target x86_64-unknown-linux-musl \
-            --features feat_os_unix_musl \
-            --root "$RUNNER_TEMP/uutils"
+          OUT="$RUNNER_TEMP/coreutils-build" \
+            packaging/coreutils/build-coreutils.sh
+
+      - name: Build brush (pinned, static musl) and run sh conformance
+        run: |
+          OUT="$RUNNER_TEMP/brush-build" \
+            packaging/brush/build-brush.sh
+          ln -sf "$RUNNER_TEMP/brush-build/brush" "$RUNNER_TEMP/sh"
+          sh scripts/brush-sh-conformance.sh "$RUNNER_TEMP/sh"
 
       - name: Assemble rootfs tarball
         id: rootfs
@@ -155,7 +166,8 @@ jobs:
           tarball="dist/oxidation-pure-${VERSION}-${CODENAME}-x86_64-rootfs.tar.gz"
           scripts/pure-build-rootfs.sh \
             --oxidation-bin target/x86_64-unknown-linux-musl/release \
-            --coreutils "$RUNNER_TEMP/uutils/bin/coreutils" \
+            --coreutils "$RUNNER_TEMP/coreutils-build/coreutils" \
+            --brush "$RUNNER_TEMP/brush-build/brush" \
             --out "$RUNNER_TEMP/pure-rootfs" \
             --tarball "$tarball"
           echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
@@ -216,9 +228,10 @@ jobs:
       # Syft cannot see inside static binaries, so the primary SBOM
       # is the Cargo.lock inventory the binaries were built from;
       # the rootfs scan is supplementary. Both ship; neither is
-      # claimed to be a complete component list (uutils and any
-      # future nu/ntpd-rs pins are recorded in docs/pure-libc.md
-      # and must join the SBOM when they join the rootfs).
+      # claimed to be a complete component list (the uutils and
+      # brush pins are recorded in docs/pure-libc.md /
+      # docs/pure-shell-brush.md and must join the SBOM proper;
+      # any future nu/ntpd-rs pins likewise).
       - name: Generate SBOMs (Cargo.lock primary, rootfs supplementary)
         run: |
           set -euo pipefail

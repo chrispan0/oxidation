@@ -143,15 +143,23 @@ def main() -> int:
         send("oxidation")
         ok &= pump_until(b"Password:", 15, "admin_password_prompt_2")
         send(console_password)
-        ok &= pump_until(b"oxsh:", 15, "shell")
+        ok &= pump_until(b"Welcome, oxidation.", 15, "shell")
+        # Login shell is brush as /bin/sh (not oxsh): $SHELL and
+        # the /bin/sh symlink say so, POSIX scripts run, the
+        # shipped conformance gate passes in-VM, and uutils
+        # coreutils applets (cp/mv/rm/df included) work.
         for command, marker in [
-            ("uname", b"Oxidation/Pure"),
+            ("echo OX_SHELL:$SHELL", b"OX_SHELL:/bin/sh"),
+            ("ls -l /bin/sh", b"brush"),
             ("id", b"uid=1000"),
-            ("services", b"root=initramfs"),
-            ("ip", b"primary address:"),
-            ("ps", b"oxidation-init"),
-            ("free", b"MemTotal:"),
-            ("get 127.0.0.1:9109/healthz", b"200"),
+            ("cat /etc/os-release", b"Oxidation Pure"),
+            ("cat /run/oxidation/ready", b"root=initramfs"),
+            ("cat /proc/meminfo", b"MemTotal:"),
+            ("printf '#!/bin/sh\\necho script-ok-$((6*7))\\n' > /tmp/proof.sh; chmod +x /tmp/proof.sh; /tmp/proof.sh", b"script-ok-42"),
+            ("sh /etc/oxidation/brush-sh-conformance.sh /bin/sh", b"brush sh conformance: PASS"),
+            ("mkdir -p /tmp/cu; echo hello-coreutils > /tmp/cu/a; cp /tmp/cu/a /tmp/cu/b; mv /tmp/cu/b /tmp/cu/c; cat /tmp/cu/c", b"hello-coreutils"),
+            ("df -P /", b"Filesystem"),
+            ("rm -rf /tmp/cu; test ! -e /tmp/cu && echo rm-ok", b"rm-ok"),
         ]:
             send(command)
             ok &= pump_until(marker, 15, f"cmd_{command.split()[0]}")
@@ -166,9 +174,10 @@ def main() -> int:
                      "-o", "StrictHostKeyChecking=no",
                      "-o", "UserKnownHostsFile=/dev/null",
                      "-o", "ConnectTimeout=5",
-                     "oxidation@127.0.0.1", "uname"],
+                     "oxidation@127.0.0.1",
+                     "echo ssh-shell:$SHELL; cat /etc/os-release"],
                     capture_output=True, text=True, timeout=30)
-                if result.returncode == 0 and "Oxidation/Pure" in result.stdout:
+                if result.returncode == 0 and "ssh-shell:/bin/sh" in result.stdout and "Oxidation Pure" in result.stdout:
                     timings["ssh"] = time.monotonic() - start
                     print(f"[{timings['ssh']:6.2f}s] SSH exec OK: "
                           f"{result.stdout.strip()}")

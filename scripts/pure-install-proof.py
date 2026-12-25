@@ -231,7 +231,9 @@ def main():
         send("oxidation")
         good &= pump_until(b"Password:")
         send(console_password)
-        good &= pump_until(b"oxsh:")
+        good &= pump_until(b"Welcome, oxidation.")
+        send("echo OX_BRUSH_LOGIN_OK:$SHELL")
+        good &= pump_until(b"OX_BRUSH_LOGIN_OK:/bin/sh")
         return good
 
     ok = True
@@ -256,8 +258,8 @@ def main():
     if ok:
         print("== SSH with installer-injected key ==")
         for attempt in range(10):
-            result = ssh(admin_key, "uname")
-            if result.returncode == 0 and "Oxidation/Pure" in result.stdout:
+            result = ssh(admin_key, "cat /etc/os-release")
+            if result.returncode == 0 and "Oxidation Pure" in result.stdout:
                 print(f"SSH OK: {result.stdout.strip()}")
                 break
             time.sleep(1)
@@ -287,7 +289,7 @@ def main():
     seed_key = os.path.join(BUNDLE, "proof-key")
     if ok and os.path.isfile(seed_key):
         print("== image seed key must be rejected (var keys win) ==")
-        result = ssh(seed_key, "uname")
+        result = ssh(seed_key, "cat /etc/os-release")
         if result.returncode == 0:
             print("FAIL: seed key accepted despite var authorized_keys")
             ok = False
