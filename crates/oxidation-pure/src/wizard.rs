@@ -263,6 +263,7 @@ pub fn run_wizard(
         authorized_keys,
         console_password_hash,
         static_ipv4: None,
+        wifi: None,
         source: SeedSource::Wizard,
     })
 }

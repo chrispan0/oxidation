@@ -25,9 +25,25 @@
 //!    no seed volume is present.
 //!
 //! The TOML parser is a deliberately small subset (string values,
-//! string arrays, one `[network]` table): no new dependency, and
-//! unknown keys are rejected so a typo cannot silently drop the
-//! credential the operator thought they seeded. Zero `unsafe`.
+//! string arrays, `[network]` and `[wifi]` tables): no new
+//! dependency, and unknown keys are rejected so a typo cannot
+//! silently drop the credential the operator thought they
+//! seeded. Zero `unsafe`.
+//!
+//! Wi-Fi provisioning (`[wifi]`): SSID plus the WPA2 PMK as
+//! 64-hex (`pmk_hex`, alias `passphrase_hash`) -- the
+//! PBKDF2-HMAC-SHA1 passphrase hash, e.g. from
+//! `oxidation-wpa pmk <ssid> --passphrase-file PATH`. A
+//! plaintext `passphrase` is refused, exactly like
+//! `console_password`: the seed stick must never carry a
+//! reusable secret in the clear. (The PMK is still
+//! credential-equivalent for that one SSID -- anyone holding it
+//! can join the network -- so the seed is wiped after apply as
+//! usual and the var copy lands 0600 in
+//! `lib/oxidation/wifi.conf`, consumed by
+//! `oxidation-wpa connect --wifi-config`. It is never logged:
+//! `WifiSeed` Debug is redacted and parse errors never echo
+//! values.)
 
 use crate::cloudinit::CloudConfig;
 use crate::firstboot::{
@@ -100,6 +116,55 @@ impl StaticIpv4 {
     }
 }
 
+/// Wi-Fi provisioning from a seed: SSID + WPA2 PMK (the
+/// passphrase hash). Debug is redacted by hand; the PMK must
+/// never reach a log line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WifiSeed {
+    pub ssid: String,
+    pub pmk: [u8; 32],
+}
+
+impl std::fmt::Debug for WifiSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "WifiSeed {{ ssid: {:?}, pmk: <redacted> }}", self.ssid)
+    }
+}
+
+impl WifiSeed {
+    /// `wifi.conf` rendering consumed by
+    /// `oxidation-wpa connect --wifi-config`. Written 0600.
+    pub fn to_wifi_conf(&self) -> String {
+        let pmk_hex: String = self.pmk.iter().map(|b| format!("{b:02x}")).collect();
+        format!(
+            "# Written by oxidation-pure-firstboot from the first-boot seed.\n\
+             ssid={}\npmk_hex={pmk_hex}\n",
+            self.ssid
+        )
+    }
+}
+
+/// SSID validation for the seed: 1-32 bytes (802.11 limit), no
+/// control characters. Non-UTF-8 SSIDs cannot be spelled in the
+/// TOML seed and are a documented limit, not silently mangled.
+pub fn valid_ssid(ssid: &str) -> bool {
+    !ssid.is_empty() && ssid.len() <= 32 && !ssid.chars().any(char::is_control)
+}
+
+/// Parse a 64-hex WPA PMK. Errors never echo the value.
+pub fn parse_pmk_hex(text: &str) -> Result<[u8; 32], String> {
+    let text = text.trim();
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("PMK must be exactly 64 hex characters".to_string());
+    }
+    let mut pmk = [0u8; 32];
+    for (i, byte) in pmk.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
+            .map_err(|_| "PMK must be exactly 64 hex characters".to_string())?;
+    }
+    Ok(pmk)
+}
+
 /// A validated first-boot identity, from any seed source. At least
 /// one credential is always present: SSH keys, a console password
 /// hash, or both (enforced by every constructor path).
@@ -110,6 +175,7 @@ pub struct SeedConfig {
     pub authorized_keys: Vec<String>,
     pub console_password_hash: Option<String>,
     pub static_ipv4: Option<StaticIpv4>,
+    pub wifi: Option<WifiSeed>,
     pub source: SeedSource,
 }
 
@@ -319,6 +385,10 @@ fn parse_toml_value(text: &str, line_no: usize) -> Result<TomlValue, String> {
 /// address = "192.168.1.50/24"
 /// gateway = "192.168.1.1"
 /// dns = ["1.1.1.1", "9.9.9.9"]
+///
+/// [wifi]
+/// ssid = "HomeNet"
+/// pmk_hex = "0123...64 hex chars...cdef"  # oxidation-wpa pmk
 /// ```
 pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
     if text.len() > MAX_SEED_BYTES {
@@ -368,33 +438,46 @@ pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
         authorized_keys: Vec::new(),
         console_password_hash: None,
         static_ipv4: None,
+        wifi: None,
         source: SeedSource::Oxseed,
     };
     let mut seen: Vec<String> = Vec::new();
-    let mut in_network = false;
+    // Current table: "", "network" or "wifi" (TOML semantics:
+    // keys after a table header belong to that table).
+    let mut table = "";
+    let mut seen_tables: Vec<&str> = Vec::new();
     let mut net_addr: Option<(Ipv4Addr, u8)> = None;
     let mut net_gateway: Option<Ipv4Addr> = None;
     let mut net_dns: Vec<Ipv4Addr> = Vec::new();
+    let mut wifi_ssid: Option<String> = None;
+    let mut wifi_pmk: Option<[u8; 32]> = None;
 
     for (line_no, line) in &logical {
         let line_no = *line_no;
-        if let Some(table) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            if table.trim() == "network" && !in_network {
-                in_network = true;
+        if let Some(header) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let header = header.trim();
+            if (header == "network" || header == "wifi") && !seen_tables.contains(&header) {
+                seen_tables.push(header);
+                table = if header == "network" {
+                    "network"
+                } else {
+                    "wifi"
+                };
                 continue;
             }
             return Err(format!(
-                "seed line {line_no}: unsupported table [{table}] (only [network])"
+                "seed line {line_no}: unsupported or duplicate table [{header}] \
+                 (only [network] and [wifi], once each)"
             ));
         }
         let (key, value_text) = line
             .split_once('=')
             .ok_or_else(|| format!("seed line {line_no}: expected key = value"))?;
         let key = key.trim();
-        let scoped = if in_network {
-            format!("network.{key}")
-        } else {
+        let scoped = if table.is_empty() {
             key.to_string()
+        } else {
+            format!("{table}.{key}")
         };
         if seen.contains(&scoped) {
             return Err(format!("seed line {line_no}: duplicate key {scoped}"));
@@ -415,7 +498,7 @@ pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
                 TomlValue::Str(s) => Ok(vec![s.clone()]),
             }
         };
-        if in_network {
+        if table == "network" {
             match key {
                 "address" => net_addr = Some(parse_cidr(&as_str(&value)?)?),
                 "gateway" => net_gateway = Some(parse_ipv4(&as_str(&value)?, "gateway")?),
@@ -432,6 +515,46 @@ pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
                     return Err(format!(
                         "seed line {line_no}: unknown network key {other:?} \
                          (address, gateway, dns)"
+                    ))
+                }
+            }
+            continue;
+        }
+        if table == "wifi" {
+            match key {
+                "ssid" => {
+                    let ssid = as_str(&value)?;
+                    if !valid_ssid(&ssid) {
+                        return Err(format!(
+                            "seed line {line_no}: invalid wifi ssid (1-32 bytes, \
+                             no control characters)"
+                        ));
+                    }
+                    wifi_ssid = Some(ssid);
+                }
+                "pmk_hex" | "passphrase_hash" => {
+                    if wifi_pmk.is_some() {
+                        return Err(format!(
+                            "seed line {line_no}: wifi PMK given twice \
+                             (pmk_hex and passphrase_hash are the same field)"
+                        ));
+                    }
+                    wifi_pmk = Some(
+                        parse_pmk_hex(&as_str(&value)?)
+                            .map_err(|e| format!("seed line {line_no}: wifi {e}"))?,
+                    );
+                }
+                "passphrase" => {
+                    return Err(format!(
+                        "seed line {line_no}: plaintext wifi passphrase is refused; \
+                         use pmk_hex (the 64-hex passphrase hash from \
+                         `oxidation-wpa pmk <ssid> --passphrase-file PATH`)"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "seed line {line_no}: unknown wifi key {other:?} \
+                         (ssid, pmk_hex)"
                     ))
                 }
             }
@@ -475,12 +598,12 @@ pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
             other => {
                 return Err(format!(
                     "seed line {line_no}: unknown key {other:?} (admin_user, hostname, \
-                     ssh_authorized_keys, console_password_hash, [network])"
+                     ssh_authorized_keys, console_password_hash, [network], [wifi])"
                 ));
             }
         }
     }
-    if in_network || net_addr.is_some() {
+    if seen_tables.contains(&"network") || net_addr.is_some() {
         let (addr, prefix) =
             net_addr.ok_or("seed [network] table needs an address (a.b.c.d/nn)".to_string())?;
         validate_static(addr, prefix, net_gateway)?;
@@ -490,6 +613,12 @@ pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
             gateway: net_gateway,
             dns: net_dns,
         });
+    }
+    if seen_tables.contains(&"wifi") {
+        match (wifi_ssid, wifi_pmk) {
+            (Some(ssid), Some(pmk)) => seed.wifi = Some(WifiSeed { ssid, pmk }),
+            _ => return Err("seed [wifi] table needs both ssid and pmk_hex".to_string()),
+        }
     }
     if !seed.has_credential() {
         return Err(
@@ -557,6 +686,7 @@ pub fn seed_from_cloud_config(
         authorized_keys,
         console_password_hash: None,
         static_ipv4: None,
+        wifi: None,
         source: SeedSource::NoCloud,
     }))
 }
@@ -617,6 +747,9 @@ pub struct AppliedSeed {
     pub authorized_keys: usize,
     pub console_password: bool,
     pub static_ipv4: bool,
+    /// SSID provisioned from the seed, if any. The PMK is never
+    /// part of this report (it would end up in logs).
+    pub wifi_ssid: Option<String>,
 }
 
 /// Write a validated seed identity into var: admin home + keys,
@@ -690,6 +823,23 @@ pub fn apply_seed_to_var(
             let _ = fs::remove_file(&network_path);
         }
     }
+    let wifi_path = lib_dir(var_dir).join("wifi.conf");
+    refuse_symlink(&wifi_path)?;
+    match &seed.wifi {
+        Some(wifi) => {
+            // 0600: the PMK is credential-equivalent for this
+            // SSID. Consumed by `oxidation-wpa connect
+            // --wifi-config`; never logged.
+            write_atomic(&wifi_path, wifi.to_wifi_conf().as_bytes(), 0o600)?;
+        }
+        None => {
+            // Same authoritative-seed rule as network.conf: no
+            // [wifi] in the seed means no provisioned network,
+            // and a stale PMK from a crashed attempt must not
+            // linger on var.
+            let _ = fs::remove_file(&wifi_path);
+        }
+    }
     let marker = format!(
         "source={}\nadmin_user={admin_user}\nhostname={hostname}\nseed_ref={}\n",
         seed.source.as_str(),
@@ -706,6 +856,7 @@ pub fn apply_seed_to_var(
         authorized_keys: key_count,
         console_password: seed.console_password_hash.is_some(),
         static_ipv4: seed.static_ipv4.is_some(),
+        wifi_ssid: seed.wifi.as_ref().map(|w| w.ssid.clone()),
     })
 }
 
@@ -871,5 +1022,105 @@ mod tests {
         )
         .unwrap();
         assert!(seed_from_cloud_config(&multi, "oxidation").is_err());
+    }
+
+    const TEST_PMK_HEX: &str = "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e";
+
+    #[test]
+    fn parses_wifi_seed_and_applies_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let seed = parse_seed_toml(&format!(
+            "admin_user = \"chris\"\nssh_authorized_keys = [\"{TEST_PUB}\"]\n\n\
+             [wifi]\nssid = \"IEEE\"\npmk_hex = \"{TEST_PMK_HEX}\"\n"
+        ))
+        .unwrap();
+        let wifi = seed.wifi.clone().expect("wifi");
+        assert_eq!(wifi.ssid, "IEEE");
+        assert_eq!(&wifi.pmk[..4], &[0xf4, 0x2c, 0x6f, 0xc5]);
+        // Debug and the applied report never carry the PMK.
+        let debug = format!("{seed:?}");
+        assert!(!debug.contains(TEST_PMK_HEX), "PMK leaked in Debug");
+        assert!(debug.contains("<redacted>"));
+
+        let var = temp_var("wifi");
+        let applied = apply_seed_to_var(&var, &seed, "oxidation", Some("abc123")).unwrap();
+        assert_eq!(applied.wifi_ssid.as_deref(), Some("IEEE"));
+        let path = var.join("lib/oxidation/wifi.conf");
+        let conf = fs::read_to_string(&path).unwrap();
+        assert!(conf.contains("ssid=IEEE\n"));
+        assert!(conf.contains(&format!("pmk_hex={TEST_PMK_HEX}\n")));
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "wifi.conf must be 0600"
+        );
+        // Marker carries no secret material either.
+        let marker = fs::read_to_string(var.join("lib/oxidation/seed-applied")).unwrap();
+        assert!(!marker.contains(TEST_PMK_HEX));
+
+        // A seed without [wifi] removes a stale wifi.conf.
+        let plain = parse_seed_toml(&format!(
+            "admin_user = \"chris\"\nssh_authorized_keys = [\"{TEST_PUB}\"]\n"
+        ))
+        .unwrap();
+        let applied = apply_seed_to_var(&var, &plain, "oxidation", None).unwrap();
+        assert_eq!(applied.wifi_ssid, None);
+        assert!(!path.exists(), "stale wifi.conf must be removed");
+        let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn wifi_seed_rejects_plaintext_and_bad_hashes_without_echo() {
+        let base = format!("ssh_authorized_keys = [\"{TEST_PUB}\"]\n[wifi]\nssid = \"IEEE\"\n");
+        // Plaintext passphrase: refused, value never echoed.
+        let err = parse_seed_toml(&format!("{base}passphrase = \"hunter2hunter2\"\n")).unwrap_err();
+        assert!(
+            err.contains("plaintext wifi passphrase is refused"),
+            "{err}"
+        );
+        assert!(!err.contains("hunter2"), "passphrase echoed: {err}");
+        // Bad PMK spellings: short, non-hex, both aliases at once.
+        for bad in [
+            "pmk_hex = \"abcd\"",
+            "pmk_hex = \"zzzz6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e\"",
+        ] {
+            let err = parse_seed_toml(&format!("{base}{bad}\n")).unwrap_err();
+            assert!(err.contains("64 hex"), "{err}");
+            assert!(!err.contains("zzzz"), "PMK echoed: {err}");
+        }
+        let err = parse_seed_toml(&format!(
+            "{base}pmk_hex = \"{TEST_PMK_HEX}\"\npassphrase_hash = \"{TEST_PMK_HEX}\"\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("given twice"), "{err}");
+        // passphrase_hash alias alone is the same field.
+        let seed =
+            parse_seed_toml(&format!("{base}passphrase_hash = \"{TEST_PMK_HEX}\"\n")).unwrap();
+        assert_eq!(seed.wifi.expect("wifi").ssid, "IEEE");
+        // Incomplete table, bad SSID, unknown key, duplicate table.
+        assert!(parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"{TEST_PUB}\"]\n[wifi]\nssid = \"IEEE\"\n"
+        ))
+        .is_err());
+        assert!(parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"{TEST_PUB}\"]\n[wifi]\nssid = \"{}\"\npmk_hex = \"{TEST_PMK_HEX}\"\n",
+            "x".repeat(33)
+        ))
+        .is_err());
+        assert!(parse_seed_toml(&format!(
+            "{base}pmk_hex = \"{TEST_PMK_HEX}\"\ntypo = \"x\"\n"
+        ))
+        .is_err());
+        assert!(parse_seed_toml(&format!(
+            "{base}pmk_hex = \"{TEST_PMK_HEX}\"\n[wifi]\nssid = \"Other\"\n"
+        ))
+        .is_err());
+        // [network] and [wifi] coexist, either order.
+        let seed = parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"{TEST_PUB}\"]\n[wifi]\nssid = \"IEEE\"\n\
+             pmk_hex = \"{TEST_PMK_HEX}\"\n[network]\naddress = \"10.0.2.15/24\"\n"
+        ))
+        .unwrap();
+        assert!(seed.wifi.is_some() && seed.static_ipv4.is_some());
     }
 }

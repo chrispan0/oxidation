@@ -1048,6 +1048,7 @@ mod tests {
                 authorized_keys: Vec::new(),
                 console_password_hash: Some(hash.clone()),
                 static_ipv4: None,
+                wifi: None,
                 source: crate::seed::SeedSource::Wizard,
             })
         };

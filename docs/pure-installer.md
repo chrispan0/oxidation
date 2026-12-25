@@ -150,12 +150,29 @@ credential yet:
    address = "192.168.1.50/24"
    gateway = "192.168.1.1"
    dns = ["1.1.1.1", "9.9.9.9"]
+
+   [wifi]
+   ssid = "HomeNet"
+   pmk_hex = "0123...64 hex chars...cdef"
    ```
 
    Validation is strict and loud: Ed25519 keys only (what the
    SSH daemon can use), private key material and plaintext
    `console_password` refused, unknown/duplicate keys refused,
    static gateway must be inside the subnet, 64 KiB size cap.
+   The `[wifi]` table provisions WPA2-PSK: `ssid` (1-32 bytes)
+   plus `pmk_hex`, the 64-hex PMK/passphrase hash (alias
+   `passphrase_hash`; generate it with `oxidation-wpa pmk
+   <ssid> --passphrase-file PATH` on a machine you trust). A
+   plaintext wifi `passphrase` is refused like
+   `console_password`. The PMK is still credential-equivalent
+   for that SSID, so it lands only in
+   `/var/lib/oxidation/wifi.conf` at 0600 (consumed by
+   `oxidation-wpa connect --wifi-config`), is never logged
+   (redacted Debug, errors never echo values), and the seed
+   wipe/marker rules below apply unchanged. A seed without
+   `[wifi]` removes any stale `wifi.conf`. Non-UTF-8 SSIDs
+   cannot be spelled in the seed.
    Applied once: `/var/lib/oxidation/seed-applied` records the
    source and seed SHA-256, later boots ignore the volume, and
    firstboot best-effort zeroes and removes the seed file after
@@ -257,7 +274,9 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
   anyone who can attach media before first boot can seed their
   key, which is the same trust as the console wizard and the
   installer. exFAT seed sticks are not read (FAT32/ext4/ISO9660
-  only), and WiFi provisioning is not part of the seed format. SELinux policy
+  only). WiFi provisioning is part of the seed format (`[wifi]`
+  PMK hash, above); starting the supplicant from `wifi.conf`
+  at boot is still integration work. SELinux policy
   load/enforcing (beta) and Secure Boot signed artifacts remain
   gates. Brush is the decided `/bin/sh` (oxsh interim), Rust WPA2
   supplicant is the decided WiFi path (no iwd), Intel firmware
