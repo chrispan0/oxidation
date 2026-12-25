@@ -43,6 +43,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pure_serial_markers import marker_seen  # noqa: E402
+
 ARGS = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
 BUNDLE = ARGS[0] if ARGS else "output/pure"
 BOOTS = 10
@@ -111,9 +114,9 @@ def run_gate(boot):
         with open(serial, errors="replace") as handle:
             text = handle.read()
     total, counts = avc_classes(text)
-    enforcing = "selinux=enforcing" in text or \
-        "SELINUX=enforcing" in text
-    fallback = "permissive-fallback" in text
+    enforcing = marker_seen(text, "selinux=enforcing") or \
+        marker_seen(text, "SELINUX=enforcing")
+    fallback = marker_seen(text, "permissive-fallback")
     ok = proc.returncode == 0 and enforcing and not fallback
     print(f"boot {boot + 1}/{BOOTS}: "
           f"{'PASS' if ok else 'FAIL'} "
@@ -160,8 +163,8 @@ def run_compose(index=0):
     total, counts = avc_classes(text)
     # The compose proof attempts no crown-jewel reads, so every
     # AVC on this boot is unexplained.
-    enforcing = "SELINUX=enforcing" in text
-    fallback = "permissive-fallback" in text
+    enforcing = marker_seen(text, "SELINUX=enforcing")
+    fallback = marker_seen(text, "permissive-fallback")
     ok = proc.returncode == 0 and enforcing and not fallback \
         and total == 0
     print(f"compose boot {index + 1}/{COMPOSE_BOOTS}: "

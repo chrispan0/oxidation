@@ -35,6 +35,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pure_serial_markers import marker_seen  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "output", "web-lan-proof")
 PORT = os.environ.get("OX_WEB_LAN_PORT", "19091")
@@ -219,7 +222,7 @@ def boot(name, kdir, initramfs):
             break
         try:
             with open(serial_log, errors="replace") as handle:
-                if "OXIDATION_GUARD_OK" in handle.read():
+                if marker_seen(handle.read(), "OXIDATION_GUARD_OK"):
                     ready = True
                     break
         except FileNotFoundError:
@@ -306,7 +309,8 @@ def main():
                     failures.append(failure)
             with open(serial_log, errors="replace") as handle:
                 serial = handle.read()
-            if name == "lan" and "plain HTTP on LAN" not in serial:
+            if name == "lan" and not marker_seen(
+                    serial, "plain HTTP on LAN"):
                 failures.append("lan: cleartext warning missing in serial log")
         finally:
             proc.kill()

@@ -38,6 +38,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pure_serial_markers import marker_seen  # noqa: E402
+
 BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure-seed"
 WORK = sys.argv[2] if len(sys.argv) > 2 else "output/pure-seed-proof"
 SSH_PORT = os.environ.get("OX_PURE_SSH_PORT", "12225")
@@ -107,7 +110,7 @@ class Guest:
             marker = marker.encode()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if marker in self.transcript:
+            if marker_seen(self.transcript, marker):
                 elapsed = time.monotonic() - self.start
                 print(f"[{self.name} {elapsed:6.2f}s] saw {marker.decode()!r}")
                 return True

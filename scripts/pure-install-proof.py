@@ -47,6 +47,9 @@ import sys
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pure_serial_markers import marker_count, marker_seen, serial_search  # noqa: E402
+
 BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure"
 WORK = sys.argv[2] if len(sys.argv) > 2 else "output/pure-install-proof"
 SSH_PORT = os.environ.get("OX_PURE_SSH_PORT", "12224")
@@ -263,7 +266,7 @@ def main():
     def pump_until(marker, timeout=90):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if marker in transcript:
+            if marker_seen(transcript, marker):
                 print(f"saw {marker.decode()!r}")
                 return True
             if proc.poll() is not None:
@@ -302,7 +305,6 @@ def main():
 
     ok = True
     ok &= pump_until(b"OXIDATION_PURE_READY")
-    text = transcript.decode(errors="replace")
     for marker in ["OXIDATION_PURE_VAR_OK", "host_key=generated",
                    "OXIDATION_GUARD_OK", "DHCP lease", "console=password",
                    "OXIDATION_PURE_DEVMGR", "by-label",
@@ -310,10 +312,11 @@ def main():
                    "OXIDATION_PURE_SELINUX=permissive-alpha",
                    "hostname pure-01 (from var)",
                    "root: mounted /dev/vda2 (root-a)"]:
-        if marker not in text:
+        if not marker_seen(transcript, marker):
             print(f"missing boot-1 marker {marker!r}")
             ok = False
-    match = re.search(r"host_key=generated fingerprint=(SHA256:\S+)", text)
+    match = serial_search(
+        r"host_key=generated fingerprint=(SHA256:\S+)", transcript)
     fingerprint1 = match.group(1) if match else None
     print(f"boot1 host fingerprint: {fingerprint1}")
     if not fingerprint1:
@@ -402,7 +405,6 @@ def main():
     if ok:
         print("== privsep service lines on serial (port 22) ==")
         drain_serial(3.0)
-        serial_text = transcript.decode(errors="replace")
         for marker in [
             "privsep_monitor",
             "monitor_uid=0",
@@ -415,7 +417,7 @@ def main():
             "uid=1000",
             "via=privsep-monitor",
         ]:
-            if marker not in serial_text:
+            if not marker_seen(transcript, marker):
                 print(f"missing privsep marker {marker!r}")
                 ok = False
             else:
@@ -432,20 +434,21 @@ def main():
         # Wait for the second READY explicitly (pump_until would
         # match boot-1 text already in the transcript).
         deadline = time.monotonic() + 120
-        while transcript.count(b"OXIDATION_PURE_READY") < 2:
+        while marker_count(transcript, b"OXIDATION_PURE_READY") < 2:
             if time.monotonic() > deadline:
                 print("TIMEOUT waiting for second OXIDATION_PURE_READY")
                 ok = False
                 break
             time.sleep(0.2)
-        text2 = transcript[boot2_offset:].decode(errors="replace")
+        boot2 = transcript[boot2_offset:]
         for marker in ["OXIDATION_PURE_VAR_OK", "host_key=existing",
                        "OXIDATION_PURE_SWITCH_ROOT_OK",
                        "OXIDATION_GUARD_OK", "DHCP lease"]:
-            if marker not in text2:
+            if not marker_seen(boot2, marker):
                 print(f"missing boot-2 marker {marker!r}")
                 ok = False
-        match = re.search(r"host_key=existing fingerprint=(SHA256:\S+)", text2)
+        match = serial_search(
+            r"host_key=existing fingerprint=(SHA256:\S+)", boot2)
         fingerprint2 = match.group(1) if match else None
         print(f"boot2 host fingerprint: {fingerprint2}")
         if fingerprint2 != fingerprint1:

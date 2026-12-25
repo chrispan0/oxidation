@@ -36,6 +36,9 @@ import sys
 import time
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pure_serial_markers import marker_seen, serial_search  # noqa: E402
+
 ARGS = [arg for arg in sys.argv[1:] if not arg.startswith("--")]
 BUNDLE = ARGS[0] if ARGS else "output/pure"
 PERMISSIVE = "--permissive" in sys.argv
@@ -117,7 +120,7 @@ def main() -> int:
     def pump_until(marker, timeout, label):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if marker in transcript:
+            if marker_seen(transcript, marker):
                 print(f"saw {marker.decode(errors='replace')!r} ({label})")
                 return True
             try:
@@ -193,17 +196,20 @@ def main() -> int:
     try:
         ready = pump_until(b"OXIDATION_PURE_READY", 120, "pid1_ready")
         check("boot to services", ready)
-        text = transcript.decode(errors="replace")
-        # Audit printk can interleave the marker line on the
-        # serial console; the ready-file check below is exact.
+        # Audit printk can interleave a marker line on the
+        # serial console; matching is printk-tolerant (whole
+        # kernel records only), the ready-file check is exact.
         if PERMISSIVE:
             check("permissive fallback marker",
-                  re.search(r"SELINUX=per", text) is not None)
+                  serial_search(r"SELINUX=per", transcript) is not None)
         else:
             check("enforcing marker",
-                  re.search(r"SELINUX=enforcing", text) is not None)
-        check("guard applied", "OXIDATION_GUARD_OK" in text)
-        check("firstboot identity", "OXIDATION_FIRSTBOOT_OK" in text)
+                  serial_search(r"SELINUX=enforcing",
+                                transcript) is not None)
+        check("guard applied",
+              marker_seen(transcript, "OXIDATION_GUARD_OK"))
+        check("firstboot identity",
+              marker_seen(transcript, "OXIDATION_FIRSTBOOT_OK"))
 
         # Console login as admin.
         with open(os.path.join(BUNDLE, "proof-console-password")) as handle:
@@ -224,23 +230,24 @@ def main() -> int:
             "find /etc/oxidation -maxdepth 1 -type f",
         ], "console surface")
         check("oxctl status runs in admin shell",
-              "\"hostname\"" in shell_out)
+              marker_seen(shell_out, '"hostname"'))
         check("alpha tools run in admin shell (grep/find)",
-              "pure.conf" in shell_out)
+              marker_seen(shell_out, "pure.conf"))
         if not PERMISSIVE:
             check("enforce file is 1",
-                  re.search(r"(?m)^1\r?$", shell_out) is not None)
+                  serial_search(r"(?m)^1\r?$", shell_out) is not None)
             check("ready marker selinux=enforcing",
-                  "selinux=enforcing" in shell_out)
-        check("console shell context admin_t", "admin_t" in shell_out)
+                  marker_seen(shell_out, "selinux=enforcing"))
+        check("console shell context admin_t",
+              marker_seen(shell_out, "admin_t"))
         if PERMISSIVE:
             check("ready marker selinux=permissive",
-                  "selinux=permissive" in shell_out)
+                  marker_seen(shell_out, "selinux=permissive"))
         # agent 9109=0x2395, web 9091=0x2383, ssh 22=0x0016
         for label, hexport in (("agent listening", "2395"),
                                ("web listening", "2383"),
                                ("ssh listening", "0016")):
-            check(label, f":{hexport} " in shell_out)
+            check(label, marker_seen(shell_out, f":{hexport} "))
 
         # Crown jewels must not leak to the admin shell. The
         # batch must complete (sentinel) or the AVC inventory
@@ -254,9 +261,9 @@ def main() -> int:
         ], "crown jewels")
         if not PERMISSIVE:
             check("host key unreadable from admin shell",
-                  "PRIVATE KEY" not in jewel_out)
+                  not marker_seen(jewel_out, "PRIVATE KEY"))
             check("console shadow unreadable from admin shell",
-                  "$argon2" not in jewel_out)
+                  not marker_seen(jewel_out, "$argon2"))
 
         # SSH key login: shell context and host-key denial there.
         ssh_cmd = [

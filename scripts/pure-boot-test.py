@@ -18,6 +18,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pure_serial_markers import marker_seen  # noqa: E402
+
 BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure"
 IP_MODE = os.environ.get("OX_PURE_IP", "dhcp")
 MEM = os.environ.get("OX_PURE_MEM", "512")
@@ -86,7 +89,7 @@ def main() -> int:
     def pump_until(marker: bytes, timeout: float, label: str) -> bool:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if marker in transcript:
+            if marker_seen(transcript, marker):
                 timings[label] = time.monotonic() - start
                 print(f"[{timings[label]:6.2f}s] saw {marker.decode()!r}")
                 return True
@@ -120,7 +123,7 @@ def main() -> int:
                    b"host_key=generated", b"console=password",
                    b"OXIDATION_PURE_DEVMGR", b"OXIDATION_PURE_SELINUX",
                    b"OXIDATION_PURE_VAR_EPHEMERAL"):
-        if marker not in transcript:
+        if not marker_seen(transcript, marker):
             print(f"missing boot marker {marker!r}")
             ok = False
     ok &= pump_until(b"oxidation login:", 30, "login_prompt")

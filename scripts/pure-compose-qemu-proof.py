@@ -42,6 +42,9 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pure_serial_markers import marker_seen  # noqa: E402
+
 BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure"
 MEM = os.environ.get("OX_PURE_MEM", "1024")
 SSH_PORT = os.environ.get("OX_PURE_SSH_PORT", "12224")
@@ -461,7 +464,7 @@ def main() -> int:
     drainer.start()
     ok = True
     deadline = time.monotonic() + 90
-    while b"OXIDATION_PURE_READY" not in transcript:
+    while not marker_seen(transcript, b"OXIDATION_PURE_READY"):
         if time.monotonic() > deadline or proc.poll() is not None:
             print("TIMEOUT waiting for OXIDATION_PURE_READY")
             ok = False
@@ -469,7 +472,8 @@ def main() -> int:
         time.sleep(0.1)
     if ok:
         print(f"[{time.monotonic() - start:6.2f}s] guest ready")
-        if b"OXIDATION_PURE_CGROUP_DELEGATION_OK" in transcript:
+        if marker_seen(transcript,
+                       b"OXIDATION_PURE_CGROUP_DELEGATION_OK"):
             print("PASS host: PID 1 cgroup delegation marker")
         else:
             print("FAIL host: no cgroup delegation marker on serial log")

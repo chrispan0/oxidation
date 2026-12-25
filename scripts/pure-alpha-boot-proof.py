@@ -31,7 +31,7 @@ Build the bundle keyless first (docs/pure-signed-artifacts.md):
   scripts/pure-build-iso.sh
 Note: the guest has no grep (documented Pure gap); checks use cat.
 """
-import os, re, shutil, socket, subprocess, sys, threading, time
+import os, shutil, socket, subprocess, sys, threading, time
 
 BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure"
 WORK = sys.argv[2] if len(sys.argv) > 2 else "output/pure-alpha-boot-proof"
@@ -41,28 +41,12 @@ SSH_PORT = os.environ.get("OX_PURE_SSH_PORT", "12231")
 MEM = os.environ.get("OX_PURE_MEM", "1024")
 RESULTS = []
 
-# Kernel printk records share the serial console with PID 1 (the guest
-# boots loglevel=7) and can land in the middle of a userspace marker
-# line, splitting it across the record:
-#   OXIDATION_PURE_FAIL_CLO[   42.123456] oxidation-guard drop: ...
-#   SED ...; network services withheld
-# (2026-12-25 alpha boot proof: the no-seed leg failed only this
-# string match while the guest behaved fail-closed.) Marker matching
-# therefore also runs on a normalized copy of the transcript with
-# complete timestamped printk records removed, which rejoins a split
-# marker. Only whole kernel records are stripped; every other byte
-# must still match exactly, so a marker split by userspace output, or
-# absent, still does not match. An incomplete record (no newline yet)
-# is left in place; wait_marker polls again once it completes.
-_PRINTK_RECORD = re.compile(rb"(?:<\d+>)?\[\s*\d+\.\d+\][^\r\n]*(?:\r\n|\n)")
-
-def normalize_serial(transcript):
-    """Transcript bytes with complete kernel printk records removed."""
-    return _PRINTK_RECORD.sub(b"", bytes(transcript))
-
-def marker_seen(transcript, marker):
-    if isinstance(marker, str): marker = marker.encode()
-    return marker in transcript or marker in normalize_serial(transcript)
+# Serial markers match printk-tolerantly (a kernel record can
+# split a marker line on the shared console); see
+# scripts/pure_serial_markers.py for the exact rules.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pure_serial_markers import (  # noqa: E402
+    marker_seen, normalize_serial)
 
 def record(name, ok, detail=""):
     RESULTS.append((name, ok, detail))
