@@ -17,7 +17,7 @@ The kernel is upstream Linux and is not rewritten; no such claim
 is made. Building a kernel is out of scope. No RHEL compatibility
 is claimed for Pure, and Pure is not a desktop distribution.
 
-**Status: 2.0 Bronze beta, alpha track. Not for production, and
+**Status: 2.1 Bronze, alpha track. Not for production, and
 there is no Pure download yet.** Milestone 1 (2026-12-24) booted
 Pure in QEMU: kernel, Rust PID 1, agent/web/SSH services, console
 shell, key-only SSH, DHCP and static addressing, BIOS and UEFI.

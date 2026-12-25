@@ -748,12 +748,12 @@ else
   exit 1
 fi
 
-printf 'oxidation-pure 2.0.0-beta\n' > "$ROOTFS/etc/oxidation/slot-release"
+printf 'oxidation-pure 2.1.0-alpha\n' > "$ROOTFS/etc/oxidation/slot-release"
 cat > "$ROOTFS/etc/os-release" <<'EOF'
 NAME="Oxidation Pure"
 ID=oxidation-pure
-VERSION_ID=2.0-beta
-PRETTY_NAME="Oxidation Pure 2.0 Bronze (beta)"
+VERSION_ID=2.1-alpha
+PRETTY_NAME="Oxidation Pure 2.1 Bronze (alpha)"
 EOF
 
 # SSH: key-only, non-root admin (the russh daemon refuses root),

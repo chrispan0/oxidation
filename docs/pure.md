@@ -1,7 +1,7 @@
-# Oxidation Pure: 2.0 Bronze
+# Oxidation Pure: 2.1 Bronze
 
 Decision (Chris, 2026-12-24): **Pure is Oxidation.** Version
-**2.0.0-beta, codename Bronze**, is a fully Rust userspace on a
+**2.1.0-alpha, codename Bronze** (2.0.0-beta milestone 1, bumped to 2.1 on 2026-12-25 for the Ventoy ISO boot fix), is a fully Rust userspace on a
 well-kept Linux kernel. It replaces the AlmaLinux/bootc/systemd
 appliance (1.x Azure), which is frozen: donor code and reference
 only, no new appliance release. Unstable is allowed in the beta;

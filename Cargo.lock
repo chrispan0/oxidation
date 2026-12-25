@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "oxidation-agent"
-version = "2.0.0-beta"
+version = "2.1.0-alpha"
 dependencies = [
  "oxidation-update",
 ]
@@ -1110,7 +1110,7 @@ version = "0.1.0"
 
 [[package]]
 name = "oxidation-contain"
-version = "2.0.0-beta.1"
+version = "2.1.0-alpha.1"
 dependencies = [
  "rustls",
  "rustls-native-certs",
@@ -1122,11 +1122,11 @@ version = "0.1.0"
 
 [[package]]
 name = "oxidation-fw"
-version = "2.0.0-beta"
+version = "2.1.0-alpha"
 
 [[package]]
 name = "oxidation-guard"
-version = "2.0.0-beta"
+version = "2.1.0-alpha"
 dependencies = [
  "nix 0.31.4",
 ]
@@ -1148,11 +1148,11 @@ version = "0.1.0"
 
 [[package]]
 name = "oxidation-log"
-version = "2.0.0-beta"
+version = "2.1.0-alpha"
 
 [[package]]
 name = "oxidation-net"
-version = "2.0.0-beta"
+version = "2.1.0-alpha"
 dependencies = [
  "nix 0.31.4",
 ]
@@ -1196,7 +1196,7 @@ dependencies = [
 
 [[package]]
 name = "oxidation-update"
-version = "2.0.0-beta"
+version = "2.1.0-alpha"
 
 [[package]]
 name = "oxidation-web"
@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "oxidation-wpa"
-version = "2.0.0-beta"
+version = "2.1.0-alpha"
 dependencies = [
  "nix 0.31.4",
  "smoltcp",

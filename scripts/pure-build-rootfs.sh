@@ -410,8 +410,8 @@ printf 'oxidation-pure\n' > "$out/etc/hostname"
 cat > "$out/etc/os-release" <<'EOF'
 NAME="Oxidation Pure"
 ID=oxidation-pure
-VERSION_ID=2.0-beta
-PRETTY_NAME="Oxidation Pure 2.0 Bronze (beta)"
+VERSION_ID=2.1-alpha
+PRETTY_NAME="Oxidation Pure 2.1 Bronze (alpha)"
 EOF
 # musl resolver reads /etc/resolv.conf directly (no NSS modules).
 printf 'nameserver 1.1.1.1\n' > "$out/etc/resolv.conf"
