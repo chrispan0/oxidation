@@ -16,10 +16,18 @@
 //! NFT_MSG_* batches over a netlink socket, no unsafe in this crate),
 //! tracked in docs/pure-guard.md. Until then the guard still removes
 //! the resident firewalld daemon, which is where the RAM was.
+//!
+//! This is the one Pure guard. PR #27 (`oxidation-fw nft-*`) and
+//! PR #28 (this crate) both rendered a default-deny nftables
+//! policy; the reconciliation kept this crate's config, unit and
+//! table and ported the fw module's DHCP-reply, SSH source/rate,
+//! essential-ICMP, drop-logging and check-then-apply rules into
+//! it. Decision record: docs/pure-guard.md.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
+use std::net::IpAddr;
 use std::process::{Command, Stdio};
 
 pub const DEFAULT_CONFIG: &str = "/etc/oxidation/guard.conf";
@@ -49,6 +57,10 @@ Config (default /etc/oxidation/guard.conf), key=value lines:
   icmp=on               ICMP/ICMPv6 accept (default on)
   forward=drop          forwarded traffic: drop or accept (default drop)
   allow_no_ssh=no       set yes to apply a config with no port 22
+  ssh_sources=          CIDRs allowed to reach SSH (default anywhere)
+  ssh_rate=10           new SSH conns/min/source before drop (0=off)
+  dhcp_client=on        accept DHCPv4 replies udp 67->68 (default on)
+  log_drops=on          rate-limited kernel log of dropped input
 ";
 
 /// Validated guard policy.
@@ -59,6 +71,12 @@ pub struct Config {
     pub icmp: bool,
     pub forward_drop: bool,
     pub allow_no_ssh: bool,
+    /// Source networks allowed to reach SSH; empty = anywhere.
+    pub ssh_sources: Vec<String>,
+    /// New SSH connections per minute per source before drop; 0 = off.
+    pub ssh_rate_per_minute: u32,
+    pub dhcp_client: bool,
+    pub log_drops: bool,
 }
 
 impl Default for Config {
@@ -69,6 +87,10 @@ impl Default for Config {
             icmp: true,
             forward_drop: true,
             allow_no_ssh: false,
+            ssh_sources: Vec::new(),
+            ssh_rate_per_minute: 10,
+            dhcp_client: true,
+            log_drops: true,
         }
     }
 }
@@ -105,6 +127,48 @@ fn parse_ports(key: &str, value: &str) -> Result<BTreeSet<u16>, String> {
         ));
     }
     Ok(ports)
+}
+
+fn valid_cidr(text: &str) -> bool {
+    let Some((addr, prefix)) = text.split_once('/') else {
+        return text.parse::<IpAddr>().is_ok();
+    };
+    let Ok(addr) = addr.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match addr {
+        IpAddr::V4(_) => prefix <= 32,
+        IpAddr::V6(_) => prefix <= 128,
+    }
+}
+
+fn parse_sources(value: &str) -> Result<Vec<String>, String> {
+    let mut sources = Vec::new();
+    if value.trim().is_empty() {
+        return Ok(sources);
+    }
+    for item in value.split(',') {
+        let item = item.trim();
+        // Parsed as an address, never interpolated raw: a config
+        // value must not be able to inject ruleset syntax.
+        if !valid_cidr(item) {
+            return Err(format!("ssh_sources: invalid CIDR \"{item}\""));
+        }
+        if sources.iter().any(|seen: &String| seen == item) {
+            return Err(format!("ssh_sources: duplicate \"{item}\""));
+        }
+        sources.push(item.to_owned());
+    }
+    if sources.len() > 64 {
+        return Err(format!(
+            "ssh_sources: {} networks is not a guard policy; cap is 64",
+            sources.len()
+        ));
+    }
+    Ok(sources)
 }
 
 fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
@@ -147,6 +211,15 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
                 }
             }
             "allow_no_ssh" => config.allow_no_ssh = parse_bool(key, value)?,
+            "ssh_sources" => config.ssh_sources = parse_sources(value)?,
+            "ssh_rate" => {
+                config.ssh_rate_per_minute = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("ssh_rate: invalid rate \"{}\"", value.trim()))?
+            }
+            "dhcp_client" => config.dhcp_client = parse_bool(key, value)?,
+            "log_drops" => config.log_drops = parse_bool(key, value)?,
             other => return Err(format!("line {}: unknown key \"{other}\"", index + 1)),
         }
     }
@@ -159,6 +232,19 @@ impl Config {
         if !self.allow_tcp.contains(&22) && !self.allow_no_ssh {
             return Err("allow_tcp has no port 22 and allow_no_ssh is not yes; \
                  refusing a policy that locks out SSH"
+                .to_owned());
+        }
+        if self.ssh_rate_per_minute > 600 {
+            return Err("ssh_rate must be in 0..=600 (0 disables the meter)".to_owned());
+        }
+        for source in &self.ssh_sources {
+            if !valid_cidr(source) {
+                return Err(format!("ssh_sources: invalid CIDR \"{source}\""));
+            }
+        }
+        if !self.ssh_sources.is_empty() && !self.allow_tcp.contains(&22) {
+            return Err("ssh_sources is set but allow_tcp has no port 22; \
+                 refusing a restriction on a port that is not open"
                 .to_owned());
         }
         Ok(())
@@ -187,13 +273,83 @@ pub fn render(config: &Config) -> String {
     out.push_str("    iifname \"lo\" accept\n");
     out.push_str("    ct state established,related accept\n");
     out.push_str("    ct state invalid drop\n");
-    if config.icmp {
-        out.push_str("    meta l4proto { icmp, ipv6-icmp } accept\n");
+    if config.dhcp_client {
+        // DHCPv4 replies (broadcast/unicast to UDP 68) are not
+        // established flows; oxidation-net cannot get a lease
+        // through a default-deny input chain without this.
+        out.push_str("    udp sport 67 udp dport 68 accept\n");
     }
-    if !config.allow_tcp.is_empty() {
+    if config.icmp {
+        // Essential ICMP only, echo rate-limited: PMTU and IPv6
+        // neighbour discovery must work, the rest is not owed.
+        out.push_str(
+            "    icmp type { destination-unreachable, time-exceeded, parameter-problem } accept\n",
+        );
+        out.push_str("    icmp type echo-request limit rate 10/second accept\n");
+        out.push_str("    icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query } accept\n");
+        out.push_str("    icmpv6 type echo-request limit rate 10/second accept\n");
+    }
+    // SSH gets its own rules: optional source restriction plus a
+    // per-source new-connection meter in front of the daemon's own
+    // auth penalties. Meters are per-family: an `ip saddr` meter
+    // key never matches IPv6 packets in an inet table.
+    if config.allow_tcp.contains(&22) {
+        let v4: Vec<&String> = config
+            .ssh_sources
+            .iter()
+            .filter(|source| !source.contains(':'))
+            .collect();
+        let v6: Vec<&String> = config
+            .ssh_sources
+            .iter()
+            .filter(|source| source.contains(':'))
+            .collect();
+        let mut meter_rules: Vec<(String, &str, &str)> = Vec::new();
+        let mut accept_rules: Vec<String> = Vec::new();
+        if config.ssh_sources.is_empty() {
+            meter_rules.push(("tcp dport 22".to_owned(), "ssh_rate4", "ip saddr"));
+            meter_rules.push(("tcp dport 22".to_owned(), "ssh_rate6", "ip6 saddr"));
+            accept_rules.push("tcp dport 22".to_owned());
+        } else {
+            if !v4.is_empty() {
+                let rule = format!(
+                    "ip saddr {{ {} }} tcp dport 22",
+                    v4.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                );
+                meter_rules.push((rule.clone(), "ssh_rate4", "ip saddr"));
+                accept_rules.push(rule);
+            }
+            if !v6.is_empty() {
+                let rule = format!(
+                    "ip6 saddr {{ {} }} tcp dport 22",
+                    v6.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                );
+                meter_rules.push((rule.clone(), "ssh_rate6", "ip6 saddr"));
+                accept_rules.push(rule);
+            }
+        }
+        if config.ssh_rate_per_minute > 0 {
+            for (rule, meter, key) in &meter_rules {
+                out.push_str(&format!(
+                    "    {rule} ct state new meter {meter} {{ {key} limit rate over {}/minute }} drop\n",
+                    config.ssh_rate_per_minute
+                ));
+            }
+        }
+        for rule in &accept_rules {
+            out.push_str(&format!("    {rule} accept\n"));
+        }
+    }
+    let other_tcp: BTreeSet<u16> = config
+        .allow_tcp
+        .iter()
+        .copied()
+        .filter(|port| *port != 22)
+        .collect();
+    if !other_tcp.is_empty() {
         out.push_str(&format!(
             "    tcp dport {{ {} }} accept\n",
-            port_set(&config.allow_tcp)
+            port_set(&other_tcp)
         ));
     }
     if !config.allow_udp.is_empty() {
@@ -201,6 +357,9 @@ pub fn render(config: &Config) -> String {
             "    udp dport {{ {} }} accept\n",
             port_set(&config.allow_udp)
         ));
+    }
+    if config.log_drops {
+        out.push_str("    limit rate 5/minute log prefix \"oxidation-guard drop: \" flags all\n");
     }
     out.push_str("    reject with icmpx admin-prohibited\n");
     out.push_str("  }\n");
@@ -388,7 +547,23 @@ pub fn run_cli(args: &[OsString], runner: &dyn Runner) -> CliOutput {
                     },
                     Err(message) => fail(&message),
                 },
-                _ => match runner.nft_file(&ruleset, false) {
+                _ => {
+                    // Check-then-apply: never hand the kernel a
+                    // ruleset its own parser rejected. The atomic
+                    // apply would refuse it anyway; this keeps the
+                    // failure message about the check, not the commit.
+                    match runner.nft_file(&ruleset, true) {
+                        Ok(output) if output.success => {}
+                        Ok(output) => {
+                            return CliOutput {
+                                exit_code: 1,
+                                stdout: output.stdout,
+                                stderr: output.stderr,
+                            }
+                        }
+                        Err(message) => return fail(&message),
+                    }
+                    match runner.nft_file(&ruleset, false) {
                     Ok(output) if output.success => CliOutput {
                         exit_code: 0,
                         stdout: format!(
@@ -406,7 +581,8 @@ pub fn run_cli(args: &[OsString], runner: &dyn Runner) -> CliOutput {
                         stderr: output.stderr,
                     },
                     Err(message) => fail(&message),
-                },
+                    }
+                }
             }
         }
         "status" | "remove" => {
@@ -439,8 +615,8 @@ mod tests {
     fn default_policy_is_ssh_only_default_deny() {
         let ruleset = render(&Config::default());
         assert!(ruleset.contains("policy drop;"));
-        assert!(ruleset.contains("tcp dport { 22 } accept"));
-        assert!(!ruleset.contains("udp dport"));
+        assert!(ruleset.contains("tcp dport 22 accept"));
+        assert!(!ruleset.contains("udp dport {"));
         assert!(ruleset.contains("ct state established,related accept"));
         assert!(ruleset.contains("iifname \"lo\" accept"));
     }
@@ -449,7 +625,8 @@ mod tests {
     fn render_is_deterministic_and_sorted() {
         let config = parse_config("allow_tcp=9091,22\nallow_udp=53\n").unwrap();
         let ruleset = render(&config);
-        assert!(ruleset.contains("tcp dport { 22, 9091 } accept"));
+        assert!(ruleset.contains("tcp dport 22 accept"));
+        assert!(ruleset.contains("tcp dport { 9091 } accept"));
         assert!(ruleset.contains("udp dport { 53 } accept"));
         assert_eq!(ruleset, render(&config));
     }
@@ -489,7 +666,8 @@ mod tests {
         let config = parse_config("forward=accept\nicmp=off\n").unwrap();
         let ruleset = render(&config);
         assert!(ruleset.contains("hook forward priority filter; policy accept;"));
-        assert!(!ruleset.contains("ipv6-icmp"));
+        assert!(!ruleset.contains("icmpv6 type"));
+        assert!(!ruleset.contains("icmp type"));
     }
 
     struct FakeRunner;
@@ -508,6 +686,69 @@ mod tests {
                 stderr: Vec::new(),
             })
         }
+    }
+
+    #[test]
+    fn ssh_sources_restrict_and_validate() {
+        let config = parse_config("ssh_sources=192.0.2.0/24,2001:db8::/32\n").unwrap();
+        assert!(config.validate().is_ok());
+        let ruleset = render(&config);
+        assert!(ruleset.contains("ip saddr { 192.0.2.0/24 } tcp dport 22 accept"));
+        assert!(ruleset.contains("ip6 saddr { 2001:db8::/32 } tcp dport 22 accept"));
+        assert!(parse_config("ssh_sources=192.0.2.0/33\n").is_err());
+        assert!(parse_config("ssh_sources=0.0.0.0/0 } accept; chain evil {\n").is_err());
+        assert!(parse_config("ssh_sources=192.0.2.0/24,192.0.2.0/24\n").is_err());
+        let orphaned =
+            parse_config("allow_tcp=9091\nallow_no_ssh=yes\nssh_sources=192.0.2.0/24\n").unwrap();
+        assert!(orphaned.validate().is_err());
+    }
+
+    #[test]
+    fn dhcp_icmp_meter_and_logging_render() {
+        let ruleset = render(&Config::default());
+        assert!(ruleset.contains("udp sport 67 udp dport 68 accept"));
+        assert!(ruleset.contains("nd-neighbor-solicit"));
+        assert!(ruleset.contains("meter ssh_rate4 { ip saddr limit rate over 10/minute }"));
+        assert!(ruleset.contains("meter ssh_rate6 { ip6 saddr limit rate over 10/minute }"));
+        assert!(ruleset.contains("log prefix \"oxidation-guard drop: \""));
+        let quiet = parse_config("dhcp_client=off\nlog_drops=off\nssh_rate=0\n").unwrap();
+        let ruleset = render(&quiet);
+        assert!(!ruleset.contains("udp sport 67"));
+        assert!(!ruleset.contains("log prefix"));
+        assert!(!ruleset.contains("meter ssh_rate"));
+        let bad_rate = parse_config("ssh_rate=601\n").unwrap();
+        assert!(bad_rate.validate().is_err());
+    }
+
+    struct CheckFailRunner {
+        calls: std::cell::RefCell<Vec<bool>>,
+    }
+    impl Runner for CheckFailRunner {
+        fn nft_file(&self, _ruleset: &str, check_only: bool) -> Result<RunOutput, String> {
+            self.calls.borrow_mut().push(check_only);
+            Ok(RunOutput {
+                success: !check_only,
+                stdout: Vec::new(),
+                stderr: b"check failed\n".to_vec(),
+            })
+        }
+        fn nft_args(&self, _args: &[&str]) -> Result<RunOutput, String> {
+            Ok(RunOutput {
+                success: true,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn apply_checks_before_applying() {
+        let runner = CheckFailRunner {
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let out = run_cli(&[OsString::from("apply")], &runner);
+        assert_eq!(out.exit_code, 1);
+        assert_eq!(*runner.calls.borrow(), vec![true]);
     }
 
     #[test]

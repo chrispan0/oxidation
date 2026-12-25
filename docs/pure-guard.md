@@ -12,18 +12,27 @@ budget it sits in, and every appliance function Pure still has to own.
 owns host packet-filter policy with no resident daemon:
 
 - Config `/etc/oxidation/guard.conf`: `allow_tcp`, `allow_udp`,
-  `icmp`, `forward`, `allow_no_ssh`. Unknown or duplicate keys,
-  port ranges, duplicates and port 0 are refused. A config with no
+  `icmp`, `forward`, `allow_no_ssh`, `ssh_sources` (CIDRs allowed
+  to reach SSH, empty = anywhere), `ssh_rate` (new SSH connections
+  per minute per source before drop, 0 = off), `dhcp_client`,
+  `log_drops`. Unknown or duplicate keys, port ranges, duplicates,
+  port 0 and unparseable CIDRs are refused. A config with no
   port 22 is refused unless `allow_no_ssh=yes` is set explicitly,
   so a typo cannot lock an operator out of a remote host.
 - Default policy: inbound and forwarded default-deny, loopback and
   established/related flows pass, invalid conntrack dropped,
-  ICMP/ICMPv6 accepted (PMTU and IPv6 neighbour discovery need it),
-  new connections only to configured ports (default TCP 22; the web
-  UI stays loopback-only behind an SSH tunnel unless 9091 is added
-  deliberately), everything else rejected `admin-prohibited`.
+  DHCPv4 replies pass (`udp 67->68`; they are not established
+  flows and `oxidation-net` cannot lease without them), essential
+  ICMP/ICMPv6 accepted with echo rate-limited (PMTU and IPv6
+  neighbour discovery need it, the rest is not owed), SSH behind a
+  per-source new-connection meter, new connections only to
+  configured ports (default TCP 22; the web UI stays loopback-only
+  behind an SSH tunnel unless 9091 is added deliberately), drops
+  logged rate-limited, everything else rejected
+  `admin-prohibited`.
 - `render` prints the ruleset, `check` validates it, `apply`
-  atomically replaces only table `inet oxidation_guard` (other
+  check-then-applies and atomically replaces only table
+  `inet oxidation_guard` (other
   tables, including podman/netavark and a legacy firewalld during
   rollback, are never touched), `status` shows the live table,
   `remove` deletes it. A missing config file means the default
@@ -38,6 +47,33 @@ owns host packet-filter policy with no resident daemon:
 systemctl mask firewalld
 systemctl enable --now oxidation-guard
 ```
+
+### One guard: PR #27 + #28 reconciliation
+
+Two Pure firewall designs landed in parallel: PR #27 added
+`oxidation-fw nft-*` (default-deny `inet oxidation`, SSH + web
+80/443 open by default, CLI flags, dry-run unless `--apply`) and
+PR #28 added this crate (config file, hardened oneshot unit,
+disabled preset, SSH-only default, measured RSS). One guard
+survives; the decision, so it is not re-litigated:
+
+- **Kept from #28:** the crate, config file, unit, preset,
+  `inet oxidation_guard` table, atomic replace of only our table,
+  lockout refusal, `status`/`remove`, and the SSH-only default.
+  Web ports are not opened by default; an operator who wants
+  80/443 writes `allow_tcp=22,80,443`. Forward keeps
+  established/related accept (return traffic for container
+  egress; the podman/netavark gate below still applies).
+- **Ported from #27:** DHCP-reply accept, `ssh_sources` CIDR
+  restriction, the per-source SSH new-connection meter (split
+  per-family, `ssh_rate4`/`ssh_rate6`; a single `ip saddr` meter
+  key never matches IPv6 in an inet table), essential-ICMP-only
+  with rate-limited echo (narrower than #28's accept-all-ICMP),
+  rate-limited drop logging, and check-then-apply.
+- **Dropped:** the `oxidation-fw nft-*` CLI and `inet oxidation`
+  table. `render`/`check` are the dry-run; `apply` is explicit,
+  so no `--apply` flag is needed. `oxidation-fw` remains the
+  appliance firewalld donor CLI only and owns no Pure policy.
 
 ### Staged backend, stated plainly
 

@@ -6,8 +6,8 @@
 #      put/get, per-source penalty ban, hash-chained audit verify.
 #   2. DHCPv4 DORA against a scripted server (unicast test mode).
 #   3. DNS stub resolver against a scripted server.
-#   4. nftables default-deny ruleset: kernel check + apply + dump
-#      inside `unshare -rn` (user+net namespace, no host changes).
+#   4. oxidation-guard default-deny ruleset: render + kernel check
+#      + apply + dump inside `unshare -rn` (no host changes).
 #   5. rtnetlink link/address/route apply inside the same namespace.
 #
 # Nothing here touches the host network configuration. Requires:
@@ -25,10 +25,10 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== build =="
-nice -n 15 cargo build -j 4 -p oxidation-ssh -p oxidation-net -p oxidation-fw 2>&1 | tail -1
+nice -n 15 cargo build -j 4 -p oxidation-ssh -p oxidation-net -p oxidation-guard 2>&1 | tail -1
 SSH_BIN=target/debug/oxidation-ssh-beta
 NET_BIN=target/debug/oxidation-netd
-FW_BIN=target/debug/oxidation-fw
+GUARD_BIN=target/debug/oxidation-guard
 
 echo "== ssh: pure profile setup =="
 ssh-keygen -q -t ed25519 -N '' -f "$WORK/host_key"
@@ -158,10 +158,19 @@ DNS_PID=""
 echo "-- live DNS query (best effort, needs egress) --"
 timeout 10 "$NET_BIN" dns oxidation.me --server 1.1.1.1 --type A || echo "live DNS skipped/failed (no egress?)"
 
-echo "== nft + rtnetlink inside throwaway net namespace =="
+echo "== guard + rtnetlink inside throwaway net namespace =="
+cat > "$WORK/guard.conf" <<EOF
+allow_tcp=22,80,443
+EOF
+cat > "$WORK/guard-sources.conf" <<EOF
+allow_tcp=22
+ssh_sources=192.0.2.0/24,2001:db8::/32
+EOF
+"$GUARD_BIN" render --config "$WORK/guard.conf"
 unshare -rn bash -euo pipefail -c "
-    '$FW_BIN' nft-check
-    '$FW_BIN' nft-apply --apply
+    '$GUARD_BIN' check --config '$WORK/guard.conf'
+    '$GUARD_BIN' check --config '$WORK/guard-sources.conf'
+    '$GUARD_BIN' apply --config '$WORK/guard.conf'
     echo '-- ruleset dump --'
     nft list ruleset
     echo '-- rtnetlink apply --'

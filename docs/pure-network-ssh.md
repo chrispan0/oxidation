@@ -16,7 +16,7 @@ firewalld (all C):
 | DHCPv4 | dhclient / NetworkManager | `oxidation-net::dhcp` |
 | DNS | systemd-resolved / glibc | `oxidation-net::dns` stub resolver + resolv.conf render |
 | Link config | NetworkManager / iproute2 | `oxidation-net::link` rtnetlink codec + executor |
-| Firewall | firewalld | `oxidation-fw::nft` default-deny nftables |
+| Firewall | firewalld | `oxidation-guard` default-deny nftables (docs/pure-guard.md) |
 | Wi-Fi | wpa_supplicant / iwd | **gap** — see below |
 
 Trunk-based: this lands on `main` in small signed commits through
@@ -180,19 +180,24 @@ Recommendation: (1) for alpha/beta, decide (2) vs (3) before
 final based on whether Pure targets any Wi-Fi-first hardware.
 Do not claim Wi-Fi support until one of these is real.
 
-## Firewall (`oxidation-fw nft-*`)
+## Firewall (`oxidation-guard`)
 
-Default-deny `inet oxidation` table rendered in Rust, validated
-by `nft -c` (kernel dry-run) before an atomic `nft -f` commit:
-input drop (loopback, established/related, essential ICMP/ICMPv6
-incl. NDP, DHCP replies, SSH with per-source new-connection rate
-limit, web 80/443, rate-limited drop logging), forward drop,
-output accept. `--ssh-source CIDR` restricts SSH sources;
-`--open-tcp` opens operator services; dry-run by default.
-Evaluated the `nftables` crate (still shells out to `nft`) and
-hand-rolled NFNL netlink (large surface for three chains).
-**Gate:** `nft` is a C binary used at apply time only; a Rust
-NFNL writer replaces it once the ruleset shape stabilises.
+One guard design, reconciled from PR #27 (`oxidation-fw nft-*`)
+and PR #28 (`oxidation-guard`); decision record in
+docs/pure-guard.md. Default-deny `inet oxidation_guard` table
+rendered in Rust, check-then-apply (`nft --check` kernel dry-run
+before the atomic commit): input drop (loopback,
+established/related, DHCP replies for `oxidation-net`, essential
+ICMP/ICMPv6 incl. NDP with rate-limited echo, SSH with optional
+`ssh_sources` CIDR restriction and a per-source new-connection
+meter, rate-limited drop logging), forward drop, output accept.
+SSH-only by default; web ports open only when the operator adds
+them to `allow_tcp`. `render`/`check` change nothing; `apply` is
+the explicit commit. Evaluated the `nftables` crate (still shells
+out to `nft`) and hand-rolled NFNL netlink (large surface for
+three chains). **Gate:** `nft` is a C binary used at apply time
+only; a Rust NFNL writer replaces it once the ruleset shape
+stabilises.
 
 ## Timeline (this track)
 
@@ -229,7 +234,7 @@ choice (DoT).
 - `nix =0.31.4` exact pin, `net`+`socket` features only, for the
   AF_NETLINK socket. Unsafe inside. Already in the tree via
   portable-pty before this track.
-- `oxidation-net`, `oxidation-ssh`, `oxidation-fw` themselves:
+- `oxidation-net`, `oxidation-ssh`, `oxidation-guard` themselves:
   zero `unsafe` (workspace `unsafe_code = "deny"`), zero new
   transitive dependencies beyond the nix pin above.
 - Runtime C binaries still invoked: `nft` (apply time only, gate
