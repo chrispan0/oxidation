@@ -894,6 +894,17 @@ impl MonitorAuth {
         })
     }
 
+    /// Reload the authorized fingerprint set from a fresh
+    /// authorized_keys parse, preserving replay state.
+    pub fn refresh(&mut self, authorized: &AuthorizedKeys) -> Result<(), String> {
+        let mut fingerprints = Vec::new();
+        for entry in &authorized.keys {
+            fingerprints.push(fingerprint_of_blob(&entry.key_b64)?);
+        }
+        self.monitor.refresh_authorized(fingerprints);
+        Ok(())
+    }
+
     /// Unsigned-probe answer: is this fingerprint authorized for
     /// this peer right now? No state is consumed.
     pub fn probe(

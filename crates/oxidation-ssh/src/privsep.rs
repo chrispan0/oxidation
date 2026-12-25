@@ -342,6 +342,16 @@ impl Monitor {
         }
     }
 
+    /// Replace the authorized fingerprint set (monitor reloads
+    /// authorized_keys per decision so key removal is immediate)
+    /// without forgetting consumed connection ids.
+    pub fn refresh_authorized(
+        &mut self,
+        authorized_fingerprints: impl IntoIterator<Item = String>,
+    ) {
+        self.authorized_fingerprints = authorized_fingerprints.into_iter().collect();
+    }
+
     /// The one approval path. `banned` comes from the monitor's own
     /// penalty table. A claim is consumed whether approved or not,
     /// so a rejected claim cannot be retried into a different answer.

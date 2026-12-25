@@ -15,14 +15,16 @@
 //! in-process; socket activation (`--systemd-accept`, appliance) or
 //! Pure init's per-connection spawn is the production shape.
 //!
-//! Session model, honestly: the daemon runs *as* the admin user and
-//! spawns the shell directly. It refuses to run as root or as any
-//! other uid, so there is no setuid path to get wrong — but there is
-//! also no PAM session and no pam_systemd user session, and a
-//! pre-auth parser compromise is an admin-account compromise. The
-//! audit chain replaces the auditd login record; privilege
-//! separation (monitor/worker split) is designed in
-//! docs/pure-network-ssh.md and is the top remaining gate.
+//! Session model, honestly: the default daemon runs *as* the admin
+//! user and spawns the shell directly, refusing root and any other
+//! uid. The opt-in privsep staging mode (`serve --privsep`) splits
+//! it into a root monitor (listener, host key file, authorized_keys,
+//! penalties, audit; the only auth approver), a per-connection
+//! pre-auth worker dropped to the `oxidation-ssh`/`nobody` account
+//! running russh, and a per-auth session process spawned by the
+//! monitor as the admin. See `privsep_main` and
+//! docs/pure-network-ssh.md for the exact gates that remain
+//! (russh host-key/signature hooks, seccomp/Landlock, PAM).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -53,6 +55,8 @@ use russh::server::{
 use russh::{Channel, ChannelId, MethodKind, MethodSet, Preferred};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+mod privsep_main;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_KEY_FILE_BYTES: u64 = 256 * 1024;
@@ -87,9 +91,10 @@ fn now_unix() -> u64 {
 }
 
 #[derive(Debug, Clone)]
-struct Account {
+pub(crate) struct Account {
     name: String,
     uid: u32,
+    gid: u32,
     home: PathBuf,
     shell: PathBuf,
 }
@@ -119,15 +124,19 @@ fn lookup_account(name: &str) -> Result<Account, String> {
             let uid: u32 = fields[2]
                 .parse()
                 .map_err(|_| "bad uid in /etc/passwd".to_string())?;
+            let gid: u32 = fields[3]
+                .parse()
+                .map_err(|_| "bad gid in /etc/passwd".to_string())?;
             return Ok(Account {
                 name: name.to_string(),
                 uid,
+                gid,
                 home: PathBuf::from(fields[5]),
                 shell: PathBuf::from(fields[6]),
             });
         }
     }
-    Err("admin user not found in /etc/passwd".into())
+    Err(format!("account {name:?} not found in /etc/passwd"))
 }
 
 fn check_file(path: &Path, owner_uid: u32, max_mode: u32, what: &str) -> Result<Vec<u8>, String> {
@@ -137,6 +146,40 @@ fn check_file(path: &Path, owner_uid: u32, max_mode: u32, what: &str) -> Result<
     }
     if metadata.uid() != owner_uid {
         return Err(format!("{what} is not owned by the expected account"));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & !max_mode != 0 {
+        return Err(format!(
+            "{what} has mode {mode:04o}, stricter than {max_mode:04o} required"
+        ));
+    }
+    if metadata.len() > MAX_KEY_FILE_BYTES {
+        return Err(format!("{what} is too large"));
+    }
+    std::fs::read(path).map_err(|error| format!("{what}: {error}"))
+}
+
+/// Like [`check_file`] but any of `owner_uids` may own the file.
+/// Privsep monitor mode accepts root- or admin-owned config/host
+/// key/audit files (Pure firstboot currently writes them
+/// admin-owned; root ownership is the migration target) while
+/// still guaranteeing the worker uid cannot read them: mode is
+/// capped at 0600 and the worker is never an accepted owner.
+fn check_file_owned_by(
+    path: &Path,
+    owner_uids: &[u32],
+    max_mode: u32,
+    what: &str,
+) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|error| format!("{what}: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!("{what} must be a regular file, not a symlink"));
+    }
+    if !owner_uids.contains(&metadata.uid()) {
+        return Err(format!(
+            "{what} is owned by uid {}, expected one of {owner_uids:?}",
+            metadata.uid()
+        ));
     }
     let mode = metadata.permissions().mode() & 0o777;
     if mode & !max_mode != 0 {
@@ -167,7 +210,7 @@ fn check_dir(path: &Path, owner_uid: u32, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-struct State {
+pub(crate) struct State {
     config: BetaConfig,
     account: Account,
     host_key: PrivateKey,
@@ -176,6 +219,18 @@ struct State {
     penalties: Arc<Penalties>,
     audit: Arc<AuditChain>,
     audit_file: Option<Mutex<std::fs::File>>,
+    /// Privsep monitor only: the pre-auth worker account.
+    worker_account: Option<Account>,
+    /// Privsep monitor only: host key bytes handed to each worker
+    /// over IPC (the worker cannot read the 0600 file itself).
+    host_key_bytes: Vec<u8>,
+    /// Privsep worker only: IPC channel to the monitor. When set,
+    /// auth approval, penalties, audit and session spawn are the
+    /// monitor's job; this process only runs russh pre-auth.
+    privsep: Option<Arc<privsep_main::WorkerIpc>>,
+    /// Config path, so the monitor can exec worker/session copies
+    /// of itself.
+    config_path: PathBuf,
 }
 
 impl State {
@@ -214,6 +269,46 @@ fn leak_event_name(event: &str) -> &'static str {
         .copied()
         .find(|known| *known == event)
         .unwrap_or("session_reject")
+}
+
+/// Open (and verify) the hash-chained audit log. Shared by the
+/// single-process daemon and the privsep monitor; the worker never
+/// opens it.
+fn open_audit(
+    config: &BetaConfig,
+) -> Result<(Arc<AuditChain>, Option<Mutex<std::fs::File>>), String> {
+    // Audit chain: resume from a verified existing log, refuse to
+    // start on a broken one (fail closed — a tampered audit log is
+    // exactly when the daemon must not quietly fork the chain).
+    let result = match &config.audit_log {
+        Some(path) => {
+            let mut chain = AuditChain::new();
+            if let Ok(existing) = std::fs::read_to_string(path) {
+                let lines: Vec<&str> = existing.lines().collect();
+                if !lines.is_empty() {
+                    let count = verify_chain(lines.iter().copied()).map_err(|line| {
+                        format!("audit log {path:?} chain broken at line {line}; refusing to start")
+                    })?;
+                    let tail = lines[lines.len() - 1];
+                    let hash = tail
+                        .split("\"hash\":\"")
+                        .nth(1)
+                        .and_then(|rest| rest.split('"').next())
+                        .ok_or("audit log tail has no hash")?;
+                    chain = AuditChain::resume(count, hash)
+                        .ok_or("audit log tail hash is malformed")?;
+                }
+            }
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|error| format!("cannot open audit log {path:?}: {error}"))?;
+            (Arc::new(chain), Some(Mutex::new(file)))
+        }
+        None => (Arc::new(AuditChain::new()), None),
+    };
+    Ok(result)
 }
 
 fn load_state(config_path: &Path) -> Result<State, String> {
@@ -272,37 +367,7 @@ fn load_state(config_path: &Path) -> Result<State, String> {
         max_ban_secs: config.penalty_max_ban_secs,
         ..PenaltyConfig::default()
     }));
-    // Audit chain: resume from a verified existing log, refuse to
-    // start on a broken one (fail closed — a tampered audit log is
-    // exactly when the daemon must not quietly fork the chain).
-    let (audit, audit_file) = match &config.audit_log {
-        Some(path) => {
-            let mut chain = AuditChain::new();
-            if let Ok(existing) = std::fs::read_to_string(path) {
-                let lines: Vec<&str> = existing.lines().collect();
-                if !lines.is_empty() {
-                    let count = verify_chain(lines.iter().copied()).map_err(|line| {
-                        format!("audit log {path:?} chain broken at line {line}; refusing to start")
-                    })?;
-                    let tail = lines[lines.len() - 1];
-                    let hash = tail
-                        .split("\"hash\":\"")
-                        .nth(1)
-                        .and_then(|rest| rest.split('"').next())
-                        .ok_or("audit log tail has no hash")?;
-                    chain = AuditChain::resume(count, hash)
-                        .ok_or("audit log tail hash is malformed")?;
-                }
-            }
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .map_err(|error| format!("cannot open audit log {path:?}: {error}"))?;
-            (Arc::new(chain), Some(Mutex::new(file)))
-        }
-        None => (Arc::new(AuditChain::new()), None),
-    };
+    let (audit, audit_file) = open_audit(&config)?;
     Ok(State {
         config,
         account,
@@ -312,6 +377,10 @@ fn load_state(config_path: &Path) -> Result<State, String> {
         penalties,
         audit,
         audit_file,
+        worker_account: None,
+        host_key_bytes: Vec::new(),
+        privsep: None,
+        config_path: config_path.to_path_buf(),
     })
 }
 
@@ -326,12 +395,21 @@ impl State {
                 ".ssh directory",
             )?;
         }
-        let bytes = check_file(
-            &self.authorized_keys_path,
-            self.account.uid,
-            0o600,
-            "authorized_keys",
-        )?;
+        let bytes = if self.worker_account.is_some() {
+            check_file_owned_by(
+                &self.authorized_keys_path,
+                &[0, self.account.uid],
+                0o600,
+                "authorized_keys",
+            )?
+        } else {
+            check_file(
+                &self.authorized_keys_path,
+                self.account.uid,
+                0o600,
+                "authorized_keys",
+            )?
+        };
         let text = String::from_utf8(bytes).map_err(|_| "authorized_keys is not UTF-8")?;
         parse_authorized_keys(&text)
     }
@@ -423,14 +501,14 @@ fn russh_config(state: &State) -> Config {
 }
 
 #[derive(Debug, Clone)]
-struct AuthInfo {
+pub(crate) struct AuthInfo {
     restrictions: Restrictions,
     identity: String,
     method: &'static str,
 }
 
 #[derive(Debug, Clone)]
-struct PtyRequest {
+pub(crate) struct PtyRequest {
     term: String,
     cols: u32,
     rows: u32,
@@ -439,27 +517,30 @@ struct PtyRequest {
 type KillHandle = Box<dyn portable_pty::ChildKiller + Send + Sync>;
 type MasterPtyHandle = Arc<Mutex<Box<dyn MasterPty + Send>>>;
 
-struct ChannelState {
+pub(crate) struct ChannelState {
     id: ChannelId,
     input_tx: mpsc::Sender<Vec<u8>>,
     budget: InputBudget,
     kill: KillHandle,
     master_pty: Option<MasterPtyHandle>,
     process_started: bool,
+    /// Privsep only: framed writer to the session-helper socket
+    /// (resize/signal frames; data flows through `input_tx`).
+    session_writer: Option<Arc<Mutex<std::os::unix::net::UnixStream>>>,
 }
 
-struct Handler {
-    state: Arc<State>,
-    peer: Option<SocketAddr>,
-    auth: Option<AuthInfo>,
-    authed: Arc<AtomicBool>,
-    auth_attempts: Arc<std::sync::atomic::AtomicUsize>,
-    signed_failures_shared: Arc<std::sync::atomic::AtomicUsize>,
-    channel: Option<ChannelState>,
-    pty: Option<PtyRequest>,
-    env: HashMap<String, String>,
-    signed_failures: usize,
-    probe_failures: usize,
+pub(crate) struct Handler {
+    pub(crate) state: Arc<State>,
+    pub(crate) peer: Option<SocketAddr>,
+    pub(crate) auth: Option<AuthInfo>,
+    pub(crate) authed: Arc<AtomicBool>,
+    pub(crate) auth_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) signed_failures_shared: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) channel: Option<ChannelState>,
+    pub(crate) pty: Option<PtyRequest>,
+    pub(crate) env: HashMap<String, String>,
+    pub(crate) signed_failures: usize,
+    pub(crate) probe_failures: usize,
 }
 
 impl Handler {
@@ -494,6 +575,15 @@ impl Handler {
         self.signed_failures += 1;
         self.auth_attempts.fetch_add(1, Ordering::SeqCst);
         self.signed_failures_shared.fetch_add(1, Ordering::SeqCst);
+        if let Some(ipc) = &self.state.privsep {
+            // Penalties and audit are the monitor's in privsep mode.
+            ipc.auth_failure(true);
+            let auth = self.reject(user, method, reason);
+            if self.signed_failures >= self.state.config.max_auth_attempts {
+                return Err(russh::Error::Disconnect);
+            }
+            return Ok(auth);
+        }
         let auth = self.reject(user, method, reason);
         self.state.audit(
             "auth_reject",
@@ -535,6 +625,9 @@ impl Handler {
     fn reject_probe(&mut self, user: &str, reason: &str) -> Result<Auth, russh::Error> {
         self.auth_attempts.fetch_add(1, Ordering::SeqCst);
         self.probe_failures += 1;
+        if let Some(ipc) = &self.state.privsep {
+            ipc.auth_failure(false);
+        }
         let auth = self.reject(user, "publickey-offered", reason);
         if self.probe_failures > 32 {
             log(
@@ -552,6 +645,19 @@ impl Handler {
 
     fn accept(&mut self, info: AuthInfo) -> Auth {
         self.auth_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.state.privsep.is_some() {
+            log(
+                "auth_accept",
+                &format!(
+                    "peer={} method={} identity={} via=monitor",
+                    self.peer_text(),
+                    info.method,
+                    info.identity
+                ),
+            );
+            self.auth = Some(info);
+            return Auth::Accept;
+        }
         if let Some(ip) = self.peer_ip() {
             self.state.penalties.record_success(ip, now_unix());
         }
@@ -569,6 +675,20 @@ impl Handler {
     fn check_key(&self, user: &str, fingerprint: &str) -> Result<AuthInfo, String> {
         if user != self.state.account.name {
             return Err("unknown-user".into());
+        }
+        if let Some(ipc) = &self.state.privsep {
+            // Probe stage only: the monitor answers from its own
+            // authorized_keys. Signed auth goes through evidence
+            // (see auth_publickey), never through this path.
+            return if ipc.probe(fingerprint) {
+                Ok(AuthInfo {
+                    restrictions: Restrictions::default(),
+                    identity: fingerprint.to_string(),
+                    method: "publickey",
+                })
+            } else {
+                Err("key-not-authorized".into())
+            };
         }
         let authorized = self
             .state
@@ -665,7 +785,7 @@ impl Handler {
     }
 }
 
-enum ProcessKind {
+pub(crate) enum ProcessKind {
     Shell,
     Exec(String),
 }
@@ -727,6 +847,9 @@ impl Handler {
             .is_some_and(|channel| channel.process_started)
         {
             return Err("process already started on this connection".into());
+        }
+        if self.state.privsep.is_some() {
+            return privsep_main::spawn_privsep_session(self, channel_id, kind, handle);
         }
         let (program, args, original_command): (PathBuf, Vec<String>, Option<String>) =
             if let Some(forced) = &auth.restrictions.forced_command {
@@ -863,6 +986,7 @@ impl Handler {
             kill,
             master_pty,
             process_started: true,
+            session_writer: None,
         });
         Ok(())
     }
@@ -984,6 +1108,7 @@ impl Handler {
             kill: Box::new(OneshotKiller(Some(kill_tx))),
             master_pty: None,
             process_started: true,
+            session_writer: None,
         });
         Ok(())
     }
@@ -1047,6 +1172,16 @@ impl russh::server::Handler for Handler {
             return self.reject_signed(user, "publickey", "algorithm-not-ed25519");
         }
         let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
+        if let Some(ipc) = &self.state.privsep {
+            // russh verified the client signature; the monitor
+            // re-checks the fingerprint against its own
+            // authorized_keys before approving. The worker cannot
+            // approve itself: no Decision, no session.
+            return match ipc.evidence(user, &fingerprint) {
+                Ok(info) => Ok(self.accept(info)),
+                Err(reason) => self.reject_signed(user, "publickey", &reason),
+            };
+        }
         match self.check_key(user, &fingerprint) {
             Ok(info) => Ok(self.accept(info)),
             Err(reason) => self.reject_signed(user, "publickey", &reason),
@@ -1058,6 +1193,13 @@ impl russh::server::Handler for Handler {
         user: &str,
         certificate: &Certificate,
     ) -> Result<Auth, Self::Error> {
+        if self.state.privsep.is_some() {
+            // Staging gap, fail closed: certificate evidence is not
+            // forwarded to the monitor yet, so privsep mode is
+            // plain-key only. The non-privsep daemon still does
+            // certificates.
+            return self.reject_signed(user, "certificate", "certificates-not-in-privsep");
+        }
         match self.check_certificate(user, certificate) {
             Ok(info) => Ok(self.accept(info)),
             Err(reason) => self.reject_signed(user, "certificate", &reason),
@@ -1121,6 +1263,7 @@ impl russh::server::Handler for Handler {
             kill: Box::new(NoopKiller),
             master_pty: None,
             process_started: false,
+            session_writer: None,
         });
         reply.accept().await;
         Ok(())
@@ -1288,6 +1431,16 @@ impl russh::server::Handler for Handler {
         _pix_height: u32,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(writer) = self
+            .channel
+            .as_ref()
+            .filter(|state| state.id == channel)
+            .and_then(|state| state.session_writer.clone())
+        {
+            privsep_main::send_resize(&writer, col_width, row_height);
+            let _ = session.channel_success(channel);
+            return Ok(());
+        }
         if let Some(master) = self
             .channel
             .as_ref()
@@ -1484,7 +1637,14 @@ impl russh::server::Handler for Handler {
             &format!("peer={} signal={signal:?}", self.peer_text()),
         );
         if matches!(signal, russh::Sig::INT | russh::Sig::TERM | russh::Sig::HUP) {
-            if let Some(state) = self.channel.as_mut().filter(|state| state.id == channel) {
+            if let Some(writer) = self
+                .channel
+                .as_ref()
+                .filter(|state| state.id == channel)
+                .and_then(|state| state.session_writer.clone())
+            {
+                privsep_main::send_signal(&writer, signal);
+            } else if let Some(state) = self.channel.as_mut().filter(|state| state.id == channel) {
                 let _ = state.kill.kill();
             }
         }
@@ -1506,6 +1666,9 @@ impl Handler {
             .is_some_and(|channel| channel.process_started)
         {
             return Err("process already started on this connection".into());
+        }
+        if self.state.privsep.is_some() {
+            return privsep_main::spawn_privsep_sftp(self, channel_id, handle);
         }
         let mut server = SftpServer::new(&self.state.account.home)
             .map_err(|error| format!("sftp root: {error}"))?;
@@ -1560,6 +1723,7 @@ impl Handler {
             kill: Box::new(OneshotKiller(Some(kill_tx))),
             master_pty: None,
             process_started: true,
+            session_writer: None,
         });
         Ok(())
     }
@@ -1832,6 +1996,23 @@ fn print_check(state: &State) -> Result<(), String> {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "stderr-only".into())
     );
+    match &state.worker_account {
+        Some(worker) => {
+            println!(
+                "privsep=monitor worker_user={} worker_uid={} session_uid={}",
+                worker.name, worker.uid, state.account.uid
+            );
+            println!(
+                "privsep_require_signature={}",
+                if state.config.privsep_require_signature {
+                    "yes (fails closed until russh exposes auth signatures)"
+                } else {
+                    "no (monitor re-checks fingerprint; signature verified when present)"
+                }
+            );
+        }
+        None => println!("privsep=off (single admin-user process)"),
+    }
     println!("pam_session=no (gap, see docs/pure-network-ssh.md)");
     match authorized {
         Ok(_) if usable_keys > 0 || !ca.is_empty() => Ok(()),
@@ -1849,6 +2030,12 @@ USAGE:
   oxidation-ssh-beta check [--config PATH]
   oxidation-ssh-beta serve --systemd-accept [--config PATH]
   oxidation-ssh-beta serve --listen ADDR [--config PATH]
+  oxidation-ssh-beta serve --privsep --listen ADDR [--config PATH]
+                                privilege-separated staging mode:
+                                root monitor + per-connection worker
+                                (oxidation-ssh/nobody) + per-auth
+                                session process as the admin
+  oxidation-ssh-beta check --privsep [--config PATH]
   oxidation-ssh-beta verify-audit PATH
   oxidation-ssh-beta --version
 
@@ -1863,6 +2050,10 @@ fn main() -> std::process::ExitCode {
     let mut mode: Option<String> = None;
     let mut listen: Option<SocketAddr> = None;
     let mut systemd_accept = false;
+    let mut privsep = false;
+    let mut privsep_allow_unprivileged = false;
+    let mut privsep_worker = false;
+    let mut privsep_session = false;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -1898,6 +2089,17 @@ fn main() -> std::process::ExitCode {
                 listen = Some(value);
             }
             "--systemd-accept" => systemd_accept = true,
+            "--privsep" => privsep = true,
+            // Test-only escape hatch: run the monitor as the admin
+            // (no uid drop is possible, worker/session share the
+            // uid). Production privsep requires root so the drops
+            // are real. Loudly logged at startup.
+            "--privsep-allow-unprivileged-monitor" => privsep_allow_unprivileged = true,
+            // Internal modes, exec'd by the monitor only. They take
+            // their instructions from inherited socket fds, never
+            // from argv beyond the config path.
+            "--privsep-worker" => privsep_worker = true,
+            "--privsep-session" => privsep_session = true,
             "check" | "serve" | "verify-audit" if mode.is_none() => {
                 mode = Some(args[index].clone())
             }
@@ -1928,11 +2130,33 @@ fn main() -> std::process::ExitCode {
         }
         index += 1;
     }
+    if privsep_session {
+        return match privsep_main::run_session_helper() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("oxidation-ssh-beta session: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if privsep_worker {
+        return match privsep_main::run_worker(&config_path) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("oxidation-ssh-beta worker: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     let Some(mode) = mode else {
         eprint!("{USAGE}");
         return std::process::ExitCode::from(2);
     };
-    let state = match load_state(&config_path) {
+    let state = match if privsep {
+        privsep_main::load_monitor_state(&config_path, privsep_allow_unprivileged)
+    } else {
+        load_state(&config_path)
+    } {
         Ok(state) => Arc::new(state),
         Err(error) => {
             eprintln!("oxidation-ssh-beta: {error}");
@@ -1948,9 +2172,30 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    if privsep && systemd_accept {
+        eprintln!("serve --privsep needs --listen ADDR (the monitor owns the listener)\n{USAGE}");
+        return std::process::ExitCode::from(2);
+    }
     if systemd_accept == listen.is_some() {
         eprintln!("serve needs exactly one of --systemd-accept or --listen ADDR\n{USAGE}");
         return std::process::ExitCode::from(2);
+    }
+    if privsep {
+        let address = listen.expect("checked above");
+        if address.port() == 22 && state.config.profile != Profile::Pure {
+            eprintln!(
+                "oxidation-ssh-beta: port 22 belongs to OpenSSH in the beta profile; \
+                 refusing to bind it (profile=pure makes this daemon the SSH server)"
+            );
+            return std::process::ExitCode::FAILURE;
+        }
+        return match privsep_main::run_monitor(state, address) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("oxidation-ssh-beta monitor: {error}");
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     if let Some(address) = listen {
         if address.port() == 22 && state.config.profile != Profile::Pure {
