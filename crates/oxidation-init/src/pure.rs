@@ -1420,6 +1420,17 @@ fn build_services(config: &PureConfig) -> Result<Vec<spec::ServiceSpec>, String>
         }
         services.extend(parsed);
     }
+    // The ssh service is the admin's session entry point: it must
+    // live inside the delegated user slice, sibling to the
+    // container cgroups, or cgroup v2's common-ancestor migration
+    // rule stops the admin session moving containers into the
+    // delegated subtree (docs/pure-containers.md). An explicit
+    // cgroup_parent= in pure.conf wins over this default.
+    for service in &mut services {
+        if service.name == "ssh" && service.cgroup_parent.is_none() {
+            service.cgroup_parent = Some(format!("user-{}.slice", config.admin_uid));
+        }
+    }
     Ok(services)
 }
 
@@ -1806,6 +1817,27 @@ pub fn run_pure() -> io::Result<()> {
         supervisor.set_launcher(exe);
     }
     let _ = supervisor.enable_control_socket(Path::new("/run/oxidation-init/control.sock"));
+    // Delegate the admin's cgroup subtree before any service
+    // starts: rootless containers (oxctl compose / youki) create
+    // their cgroups under it, and the ssh/console session services
+    // are placed inside it. Failure is logged, not fatal: the
+    // machine still serves ssh/web, compose up fails loudly at
+    // cgroup creation instead of silently running unconfined.
+    match CgroupManager::default().delegate_user_slice(config.admin_uid, config.admin_gid) {
+        Ok(delegation) => {
+            log(&format!(
+                "OXIDATION_PURE_CGROUP_DELEGATION_OK path={} controllers={}",
+                delegation.path.display(),
+                delegation.controllers.join(",")
+            ));
+            for failure in &delegation.failures {
+                log(&format!("cgroup delegation: {failure}"));
+            }
+        }
+        Err(error) => log(&format!(
+            "OXIDATION_PURE_CGROUP_DELEGATION_FAIL {error}; rootless compose up will fail"
+        )),
+    }
     supervisor.spawn_all();
     log(&format!("services started: {}", names.join(", ")));
     log(&format!(
@@ -1919,7 +1951,23 @@ pub fn run_pure() -> io::Result<()> {
             }
             if getty.is_none() && Instant::now() >= getty_respawn_at {
                 match spawn_getty(&config) {
-                    Ok(child) => getty = Some(child),
+                    Ok(child) => {
+                        // Console session inside the delegated user
+                        // slice, like ssh, so compose up works from
+                        // the console too (common-ancestor rule).
+                        let parent = format!("user-{}.slice", config.admin_uid);
+                        match CgroupManager::default().place_in(
+                            Some(&parent),
+                            "console",
+                            child.id(),
+                        ) {
+                            crate::cgroup::CgroupOutcome::Placed { .. } => {}
+                            crate::cgroup::CgroupOutcome::Skipped { reason } => {
+                                log(&format!("console cgroup placement skipped: {reason}"))
+                            }
+                        }
+                        getty = Some(child);
+                    }
                     Err(error) => {
                         log(&format!("getty spawn failed: {error}"));
                         getty_respawn_at = Instant::now() + Duration::from_secs(5);
@@ -2453,6 +2501,13 @@ mod tests {
         assert_eq!(services.len(), 2);
         assert_eq!(services[1].user, Some(1000));
         assert_eq!(services[1].group, Some(1000));
+        // ssh is the admin session entry: inside the delegated
+        // user slice. Other services stay under oxidation.slice.
+        assert_eq!(
+            services[1].cgroup_parent.as_deref(),
+            Some("user-1000.slice")
+        );
+        assert_eq!(services[0].cgroup_parent, None);
 
         config.apply_cmdline("console=ttyS0 ox.ip=10.0.2.15/24,10.0.2.2,10.0.2.3 ox.hostname=vm1");
         assert_eq!(config.hostname, "vm1");

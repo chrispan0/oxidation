@@ -362,6 +362,47 @@ fn container_status(ctx: &Context, service: &str) -> Option<String> {
     }
 }
 
+/// Filesystem type hosting `path`, from /proc/mounts contents:
+/// the longest mountpoint that is a prefix of the path wins.
+/// Mountpoints escape spaces as \\040 in /proc/mounts.
+fn mount_fstype(mounts: &str, path: &Path) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(_source), Some(mountpoint), Some(fstype)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let mountpoint = mountpoint.replace("\\040", " ");
+        let mount_path = Path::new(&mountpoint);
+        if path.starts_with(mount_path) {
+            let len = mountpoint.len();
+            if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
+                best = Some((len, fstype.to_string()));
+            }
+        }
+    }
+    best.map(|(_, fstype)| fstype)
+}
+
+/// pivot_root(2) fails EINVAL when the container rootfs sits on
+/// ramfs/tmpfs (the initramfs root reports fstype `rootfs`) (the Pure initramfs / ephemeral-var boot: measured
+/// in-guest 2026-12-25, youki create died at pivot). On those
+/// filesystems compose must ask youki for --no-pivot (chroot
+/// jail) and say so; on a real disk rootfs pivot stays the
+/// default, stronger jail.
+fn needs_no_pivot(rootfs: &Path) -> bool {
+    let canonical = rootfs
+        .canonicalize()
+        .unwrap_or_else(|_| rootfs.to_path_buf());
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    matches!(
+        mount_fstype(&mounts, &canonical).as_deref(),
+        Some("tmpfs" | "ramfs" | "rootfs")
+    )
+}
+
 fn up(ctx: &Context) -> Result<String, String> {
     let order = ctx.compose.start_order()?;
     fs::create_dir_all(&ctx.state_dir)
@@ -462,8 +503,9 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
         && !(on_path("newuidmap") && on_path("newgidmap"))
     {
         // Range mapping is written by the setuid
-        // newuidmap/newgidmap helpers; Pure does not ship them
-        // yet (docs/pure-containers.md). Single-ID mapping
+        // newuidmap/newgidmap helpers Pure ships
+        // (docs/pure-containers.md); on a host without them,
+        // single-ID mapping
         // (container root = this user, no other ids) needs no
         // helper and runs busybox-class images; images needing
         // non-root file owners wait for the helpers.
@@ -474,9 +516,17 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
     // --cgroups-path none: omit linux.cgroupsPath entirely
     // (systemd-manager youki builds create the scope themselves;
     // our no-systemd build needs a delegated subtree path).
+    // Default: Pure's delegated subtree when PID 1 created it
+    // (/oxidation.slice/user-<uid>.slice, docs/pure-containers.md),
+    // else the systemd user slice for dev hosts.
+    let delegated = format!("/sys/fs/cgroup/oxidation.slice/user-{uid}.slice");
     let cgroups_path = match ctx.cgroups_path.as_deref() {
         Some("none") => None,
         Some(path) => Some(path.to_string()),
+        None if uid != 0 && Path::new(&delegated).is_dir() => Some(format!(
+            "/oxidation.slice/user-{uid}.slice/app.slice/oxcompose-{}-{}",
+            ctx.project, service.name
+        )),
         None => (uid != 0).then(|| {
             format!(
                 "/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/oxcompose-{}-{}",
@@ -484,6 +534,30 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
             )
         }),
     };
+    if let Some(path) = &cgroups_path {
+        // Pre-create the parent slice and enable controllers in
+        // it, so the container leaf gets cpu/memory/pids files
+        // even when the runtime only creates the leaf. Best
+        // effort: a host where this is not writable still gets
+        // the youki attempt and its own error.
+        if let Some(parent) = Path::new("/sys/fs/cgroup")
+            .join(path.trim_start_matches('/'))
+            .parent()
+            .map(Path::to_path_buf)
+        {
+            let _ = fs::create_dir_all(&parent);
+            if let Ok(controllers) = fs::read_to_string(parent.join("cgroup.controllers")) {
+                for controller in controllers.split_whitespace() {
+                    if ["cpu", "memory", "pids", "io"].contains(&controller) {
+                        let _ = fs::write(
+                            parent.join("cgroup.subtree_control"),
+                            format!("+{controller}\n"),
+                        );
+                    }
+                }
+            }
+        }
+    }
     let rootfs_abs = rootfs
         .canonicalize()
         .map_err(|e| format!("rootfs {}: {e}", rootfs.display()))?;
@@ -513,11 +587,23 @@ fn up_service(ctx: &Context, service: &Service) -> Result<String, String> {
     // Create with stdio captured to the service log, then start.
     let log = fs::File::create(service_dir.join("log")).map_err(|e| format!("create log: {e}"))?;
     let log_err = log.try_clone().map_err(|e| format!("clone log: {e}"))?;
-    let create = Command::new(&ctx.youki)
+    let no_pivot = needs_no_pivot(&rootfs);
+    if no_pivot {
+        notes.push(
+            "rootfs on tmpfs/ramfs/rootfs: youki --no-pivot (pivot_root is EINVAL there)"
+                .to_string(),
+        );
+    }
+    let mut create_cmd = Command::new(&ctx.youki);
+    create_cmd
         .arg("--root")
         .arg(ctx.youki_root())
         .args(["create", "--bundle"])
-        .arg(&bundle)
+        .arg(&bundle);
+    if no_pivot {
+        create_cmd.arg("--no-pivot");
+    }
+    let create = create_cmd
         .arg(&id)
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
@@ -641,6 +727,24 @@ mod tests {
         assert!(parse_options(&[]).is_err());
         assert!(parse_options(&["frobnicate".into()]).is_err());
         assert!(parse_options(&["up".into(), "down".into()]).is_err());
+    }
+
+    #[test]
+    fn mount_fstype_picks_longest_prefix() {
+        let mounts = "rootfs / ramfs rw 0 0\ntmpfs /run tmpfs rw 0 0\n/dev/sda1 /var ext4 rw 0 0\ntmpfs /var/home tmpfs rw 0 0\n";
+        assert_eq!(
+            mount_fstype(mounts, Path::new("/var/home/oxidation/proof")).as_deref(),
+            Some("tmpfs")
+        );
+        assert_eq!(
+            mount_fstype(mounts, Path::new("/var/lib/oxidation")).as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(
+            mount_fstype(mounts, Path::new("/etc")).as_deref(),
+            Some("ramfs")
+        );
+        assert_eq!(mount_fstype("", Path::new("/etc")), None);
     }
 
     #[test]

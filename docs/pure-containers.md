@@ -36,11 +36,17 @@ that fails the build on growth.
   dev/donor only and is refused by the static check.
 - `/etc/subuid` + `/etc/subgid`: `oxidation:100000:65536`, so
   compose can render the range mapping. Range mapping is
-  written by the setuid `newuidmap`/`newgidmap` helpers, which
-  Pure does not ship yet; without them oxctl falls back to
-  single-ID rootless mapping (container root = the admin user,
-  no other ids; devpts gid follows the mapping) and prints
-  that it did. A Rust helper pair is owed.
+  written by the setuid-root `newuidmap`/`newgidmap` helpers
+  Pure now ships (`oxidation-contain::idmap`, safe Rust,
+  451,360 bytes each stripped, budget 1,000,000, installed
+  4755 by both builders, fail closed if missing). The helpers
+  authorize against the caller's *real* uid/gid (never the
+  effective root id), require the target process to be owned
+  by the caller, open the map file before validating so pid
+  reuse cannot redirect the write, and refuse any outside
+  range beyond the subordinate range plus the single self id.
+  On a host without the helpers oxctl still falls back to
+  single-ID rootless mapping and prints that it did.
 - CA bundle: `--ca-bundle` / `OX_PURE_CA_BUNDLE` installs
   `/etc/ssl/certs/ca-certificates.crt` for rustls-native-certs.
   CI passes the runner's Mozilla bundle for now; a pinned,
@@ -60,23 +66,45 @@ pull in 0.799 s (manifest `sha256:60b3536c...`, config
 bytes, matching the earlier host proofs), `oxctl compose
 config` resolving the same store pull wrote to.
 
-In-guest `compose up` does not run yet, measured in order:
-(1) no `/etc/subuid` -> youki create failed on mount uid
-mapping (devpts gid=5 unmapped); fixed by shipping subuid/
-subgid and the single-ID devpts gid. (2) range mapping ->
-`newuidmap/newgidmap binaries could not be found in path`;
-fixed as a fallback by single-ID mapping above. (3) cgroup
-placement: default `cgroupsPath` under `/user.slice/...` ->
-permission denied creating `/sys/fs/cgroup/user.slice` (PID 1
-delegates no writable subtree to the admin user; the guest
-session sits in `/oxidation.slice/ssh.service`), and
-`--cgroups-path none` -> youki looks for the systemd cgroup
-manager this build deliberately does not compile. Next step
-is PID 1 delegating e.g. `/oxidation.slice/user-1000.slice`
-(chowned to the admin, controllers enabled) plus compose
-defaulting to that path when it exists. Until then, container
-run is proven on hosts/QEMU proof bundles, not in the shipped
-guest, and no doc should claim otherwise.
+In-guest `compose up` runs (2026-12-25, QEMU on the laptop,
+1 GiB, 2 vCPU, direct kernel, proof script
+`scripts/pure-compose-qemu-proof.py`): PID 1 delegates
+`/sys/fs/cgroup/oxidation.slice/user-1000.slice` to the admin
+(directory + `cgroup.procs`/`cgroup.subtree_control`/
+`cgroup.threads` chowned, cpu/io/memory/pids enabled top-down
+through `oxidation.slice` and `app.slice`; controller limit
+files in the slice root stay root-owned). The ssh and console
+session services live inside that subtree
+(`user-1000.slice/ssh.service`, `console.service`) as siblings
+of the container cgroups -- cgroup v2 migration requires write
+access to the common ancestor of source and destination, so a
+session outside the delegated subtree could not move a
+container into it; system services (`agent.service`,
+`web.service`) stay root-owned siblings the admin cannot
+write, verified in-guest. `oxctl compose` defaults
+`cgroupsPath` to the delegated
+`app.slice/oxcompose-<project>-<service>` when the slice
+exists (systemd user-slice path remains the dev-host
+fallback). Two busybox services (depends_on, environment,
+read-only bind volume) came up in-guest after a live pull:
+`ps` both running, container `uid_map`/`gid_map` showing the
+range extents (`0 1000 1`, `1 100000 65536`), `Seccomp: 2`, container cgroups populated
+under `app.slice`, `down` stopping both and a second `down`
+clean. Two measured caveats from that proof: (1) on the
+initramfs/ephemeral-var boot the container rootfs sits on
+ramfs (fstype `rootfs`), where `pivot_root` is EINVAL, so
+compose detects tmpfs/ramfs/rootfs rootfs filesystems and
+passes youki `--no-pivot` with a printed note -- the chroot
+jail is weaker than pivot, and an installed-disk (ext4 var)
+boot keeps pivot; (2) youki's rootless setup denies
+`setgroups` in the container (measured
+`/proc/self/setgroups` = `deny`), so `su`/`gosu`-style group
+initialisation fails in-container even with the range map;
+even `setuidgid` fails on its setgroups call. That is a youki rootless
+behaviour to revisit upstream, recorded here rather than
+hidden. The helpers' refusal paths are also proven in-guest:
+mapping id 0, and mapping root's id onto the caller's own
+pid, both refused before the kernel is asked.
 
 ## Stack decision
 
@@ -374,7 +402,7 @@ scripts/pure-build-rootfs.sh --oxidation-bin <musl-release-dir> \
   --out <rootfs> --tarball <rootfs.tar.gz>
 ```
 
-Measured: laptop build (nice 15, 4 jobs) ~75 s; crate tests 44/44 with `https`, oxctl 57/57 (2026-12-24 night).
+Measured: laptop build (nice 15, 4 jobs) ~75 s; crate tests 48/48 with `https` (incl. idmap helper tests), oxctl 58/58, oxidation-init 127 unit + 56 parity (2026-12-25).
 youki release tarball sha256 `5b6b60af…`, binary `e9496c6c…`;
 dev build sha256 `b263e2ef…` (dynamic glibc+libseccomp);
 shipped musl build static-pie, 11,646,536 bytes unstripped /

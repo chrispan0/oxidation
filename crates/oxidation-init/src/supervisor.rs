@@ -666,10 +666,14 @@ impl Supervisor {
                         if service.stop_phase != StopPhase::Escalated {
                             if watchdog_stopping
                                 || (service.cgroup_placed
-                                    && self.cgroup.populated(&service.spec.name) == Some(true))
+                                    && self.cgroup.populated_in(
+                                        service.spec.cgroup_parent.as_deref(),
+                                        &service.spec.name,
+                                    ) == Some(true))
                             {
                                 events.extend(kill_service_cgroup(
                                     &service.spec.name,
+                                    service.spec.cgroup_parent.as_deref(),
                                     service.cgroup_placed,
                                     &self.cgroup,
                                     &self.journal,
@@ -758,6 +762,7 @@ impl Supervisor {
                             // fallback when placement never happened.
                             let cgroup_killed = kill_service_cgroup(
                                 &service.spec.name,
+                                service.spec.cgroup_parent.as_deref(),
                                 service.cgroup_placed,
                                 &self.cgroup,
                                 &self.journal,
@@ -1060,6 +1065,7 @@ impl Supervisor {
                             });
                             if let Some(event) = kill_service_cgroup(
                                 &service.spec.name,
+                                service.spec.cgroup_parent.as_deref(),
                                 service.cgroup_placed,
                                 &self.cgroup,
                                 &self.journal,
@@ -1080,6 +1086,7 @@ impl Supervisor {
                     });
                     if let Some(event) = kill_service_cgroup(
                         &service.spec.name,
+                        service.spec.cgroup_parent.as_deref(),
                         service.cgroup_placed,
                         &self.cgroup,
                         &self.journal,
@@ -1144,6 +1151,7 @@ impl Supervisor {
                             });
                             if let Some(event) = kill_service_cgroup(
                                 &service.spec.name,
+                                service.spec.cgroup_parent.as_deref(),
                                 service.cgroup_placed,
                                 &self.cgroup,
                                 &self.journal,
@@ -1194,8 +1202,11 @@ impl Supervisor {
         for entry in &pending {
             let service = &mut self.services[entry.index];
             let group_remains = process_group_exists(entry.pid);
-            let cgroup_remains =
-                service.cgroup_placed && self.cgroup.populated(&service.spec.name) == Some(true);
+            let cgroup_remains = service.cgroup_placed
+                && self
+                    .cgroup
+                    .populated_in(service.spec.cgroup_parent.as_deref(), &service.spec.name)
+                    == Some(true);
             if group_remains || cgroup_remains {
                 // Name the leftovers before killing them so phase 4
                 // reaps exactly these PIDs, never a general scan.
@@ -1203,7 +1214,10 @@ impl Supervisor {
                     leftover_pids.extend(scan_process_group_members(Path::new("/proc"), entry.pid));
                 }
                 if cgroup_remains {
-                    leftover_pids.extend(self.cgroup.procs(&service.spec.name));
+                    leftover_pids.extend(
+                        self.cgroup
+                            .procs_in(service.spec.cgroup_parent.as_deref(), &service.spec.name),
+                    );
                 }
                 leftover_pids.remove(&entry.pid);
                 leftover_pids.remove(&std::process::id());
@@ -1215,6 +1229,7 @@ impl Supervisor {
                 if !entry.cgroup_killed {
                     if let Some(event) = kill_service_cgroup(
                         &service.spec.name,
+                        service.spec.cgroup_parent.as_deref(),
                         service.cgroup_placed,
                         &self.cgroup,
                         &self.journal,
@@ -1247,12 +1262,19 @@ impl Supervisor {
             if service.child.is_none()
                 && !pending_indices.contains(&index)
                 && service.cgroup_placed
-                && self.cgroup.populated(&service.spec.name) == Some(true)
+                && self
+                    .cgroup
+                    .populated_in(service.spec.cgroup_parent.as_deref(), &service.spec.name)
+                    == Some(true)
             {
-                leftover_pids.extend(self.cgroup.procs(&service.spec.name));
+                leftover_pids.extend(
+                    self.cgroup
+                        .procs_in(service.spec.cgroup_parent.as_deref(), &service.spec.name),
+                );
                 leftover_pids.remove(&std::process::id());
                 events.extend(kill_service_cgroup(
                     &service.spec.name,
+                    service.spec.cgroup_parent.as_deref(),
                     service.cgroup_placed,
                     &self.cgroup,
                     &self.journal,
@@ -1582,6 +1604,7 @@ impl Drop for Supervisor {
 /// `&mut service.child` can still call it (disjoint field borrows).
 fn kill_service_cgroup(
     name: &str,
+    cgroup_parent: Option<&str>,
     cgroup_placed: bool,
     cgroup: &CgroupManager,
     journal: &JournalSink,
@@ -1592,7 +1615,7 @@ fn kill_service_cgroup(
     let log = |message: &str| {
         let _ = journal.log(4, "oxidation-init", Some(name), message);
     };
-    match cgroup.kill(name) {
+    match cgroup.kill_in(cgroup_parent, name) {
         CgroupKillOutcome::Killed {
             path,
             via: CgroupKillVia::KillFile,
@@ -1675,7 +1698,11 @@ fn spawn(
     }
     match service.spawn(runtime_dir, launcher, now) {
         Ok(pid) => {
-            match cgroup.place(&service.spec.name, pid) {
+            match cgroup.place_in(
+                service.spec.cgroup_parent.as_deref(),
+                &service.spec.name,
+                pid,
+            ) {
                 CgroupOutcome::Placed { path } => {
                     service.cgroup_placed = true;
                     service.log(

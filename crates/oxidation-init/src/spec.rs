@@ -1,7 +1,10 @@
 //! Service configuration. Arguments use the original whitespace splitting.
 
 use crate::{
-    cgroup::valid_service_name, condition::Condition, environment::Environment, signals::Signal,
+    cgroup::{valid_cgroup_parent, valid_service_name},
+    condition::Condition,
+    environment::Environment,
+    signals::Signal,
 };
 use signal_hook::{
     consts::signal::{SIGHUP, SIGINT, SIGPIPE, SIGTERM},
@@ -171,6 +174,11 @@ pub struct ServiceSpec {
     pub user: Option<u32>,
     pub group: Option<u32>,
     pub conditions: Vec<Condition>,
+    /// Cgroup parent below `oxidation.slice` (e.g.
+    /// `user-1000.slice` for the admin session services, which must
+    /// live inside the delegated subtree for rootless containers).
+    /// `None` places the service directly under `oxidation.slice`.
+    pub cgroup_parent: Option<String>,
 }
 
 impl ServiceSpec {
@@ -242,6 +250,7 @@ impl ServiceSpec {
             user: None,
             group: None,
             conditions: Vec::new(),
+            cgroup_parent: None,
         }
     }
 }
@@ -382,6 +391,14 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
                             },
                         )?);
                 }
+                "cgroup_parent" => {
+                    if !valid_cgroup_parent(value) {
+                        return Err(format!(
+                            "service {name:?} has invalid cgroup_parent {value:?}"
+                        ));
+                    }
+                    service.cgroup_parent = Some(value.to_owned());
+                }
                 "socket" if !value.is_empty() => service.socket = Some(value.into()),
                 "socket" => return Err(format!("service {name:?} has an empty socket path")),
                 "fdname" => {
@@ -475,6 +492,23 @@ mod tests {
         assert!(parse("broken[session=yes]:cmd")
             .unwrap_err()
             .contains("service \"broken\" has invalid session \"yes\""));
+    }
+
+    #[test]
+    fn cgroup_parent_attribute_is_validated() {
+        let services = parse("ssh[cgroup_parent=user-1000.slice]:cmd;agent:cmd").unwrap();
+        assert_eq!(
+            services[0].cgroup_parent.as_deref(),
+            Some("user-1000.slice")
+        );
+        assert_eq!(services[1].cgroup_parent, None);
+        for input in [
+            "x[cgroup_parent=/etc]:cmd",
+            "x[cgroup_parent=../escape]:cmd",
+            "x[cgroup_parent=]:cmd",
+        ] {
+            assert!(parse(input).is_err(), "{input}");
+        }
     }
 
     #[test]
