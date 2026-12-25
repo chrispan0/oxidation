@@ -632,6 +632,9 @@ module=/lib/modules/sr_mod.ko
 module=/lib/modules/usb-storage.ko
 module=/lib/modules/uas.ko
 service=agent:/bin/oxidation-agent
+# Web UI default: loopback + token. Alpha LAN opt-in needs all of
+# --bind 0.0.0.0:9091 --allow-lan here AND allow_tcp=22,9091 +
+# web_sources=<LAN CIDR> in guard.conf (docs/web-ui-auth-tls.md).
 service=web:/bin/oxidation-web --bind 127.0.0.1:9091 --token-file /var/lib/oxidation/web-token --drop-to-user nobody
 service=ssh:/bin/oxidation-ssh-beta serve --privsep --listen 0.0.0.0:22 --config /var/lib/oxidation/ssh/config
 EOF
@@ -640,8 +643,12 @@ EOF
 sed -i "s|^shell=.*|shell=$LOGIN_SHELL|" "$ROOTFS/etc/oxidation/pure.conf"
 
 # Guard default policy: default-deny, DHCP replies + SSH allowed.
+# Web UI stays loopback-only; LAN opt-in adds 9091 + web_sources
+# (guard refuses 9091 without LAN-only sources).
 cat > "$ROOTFS/etc/oxidation/guard.conf" <<'EOF'
 allow_tcp=22
+web_sources=
+web_rate=120
 dhcp_client=on
 icmp=on
 forward=drop

@@ -15,8 +15,10 @@ rotate by replacing that file and restarting the service. TLS is
 hand-rolled: the crate is std-only, and a from-scratch TLS stack is
 exactly the kind of code that looks fine and fails open. TLS belongs
 to a reverse proxy in front of the loopback server, or to a future
-evaluated dependency (see "Future native TLS" below). Nothing here
-claims the dashboard is safe to expose directly to a network.
+evaluated dependency (see "Future native TLS" below). Direct LAN
+serving is an explicit alpha opt-in (Chris, 2026-12-25) with the
+secure defaults below; it is never the shipped default and never
+safe on an untrusted network.
 
 ## Token authentication
 
@@ -90,7 +92,11 @@ by older versions carried the raw token and are no longer
 accepted; sign in again to get a session cookie.
 
 Without a token the server **refuses non-loopback binds** instead of
-warning. The escape hatch `--allow-unauthenticated-nonloopback`
+warning, and `--allow-lan` does not change that: the flag never
+replaces auth. With a token, a non-loopback bind is still refused
+until `--allow-lan` is passed, so editing `--bind` alone can never
+quietly expose the dashboard. The escape hatch
+`--allow-unauthenticated-nonloopback`
 exists only for deployments where an authenticating proxy is the
 sole possible client (for example a container network namespace);
 it prints a loud warning and should not be used on a LAN.
@@ -114,6 +120,59 @@ It lists mounts visible to the server from `/proc/mounts` after filtering
 common pseudo-filesystems. Size, used space, available space, and usage
 percentage come from matching `df -hP` rows when available. Usage fields
 without a matching row are `null` in the API.
+
+## LAN serving (alpha opt-in)
+
+Default remains loopback + token. Serving the dashboard directly
+on a LAN is allowed in alpha only when **all three** opt-ins are
+present; each one alone fails closed:
+
+1. **Token** configured as above (mandatory, no exceptions).
+2. **`--allow-lan`** (or `OXIDATION_WEB_ALLOW_LAN=1`) on the
+   `oxidation-web` command line, with a non-loopback `--bind`.
+   Startup prints a loud cleartext warning.
+3. **Guard rule**: `9091` in `allow_tcp` **and** `web_sources`
+   set to the LAN CIDR(s) in `/etc/oxidation/guard.conf`.
+   `oxidation-guard` refuses to open 9091 without `web_sources`,
+   refuses any `web_sources` entry outside private/link-local/ULA
+   ranges (RFC1918, CGNAT/Tailscale `100.64.0.0/10`, `169.254.0.0/16`,
+   `fc00::/7`, `fe80::/10` — a `/0` or public range is a hard
+   error, not a warning), and meters new connections per source
+   (`web_rate`, default 120/min, `0` disables) in front of the
+   server's own failed-token lockout (5 failures/minute locks the
+   source out for 5 minutes, correct token included, `429` with
+   `Retry-After`).
+
+Pure example — edit both files, then reboot (or restart the
+service and re-apply the guard):
+
+```ini
+# /etc/oxidation/pure.conf: change the web service line to
+service=web:/bin/oxidation-web --bind 0.0.0.0:9091 --allow-lan --token-file /var/lib/oxidation/web-token --drop-to-user nobody
+```
+
+```ini
+# /etc/oxidation/guard.conf
+allow_tcp=22,9091
+web_sources=192.168.1.0/24
+web_rate=120
+```
+
+Binding one LAN address (`--bind 192.168.1.50:9091`) instead of
+`0.0.0.0` is tighter still. On the systemd appliance the same
+opt-in is a socket drop-in (`ListenStream=` on the LAN address)
+plus a service drop-in setting `OXIDATION_WEB_ALLOW_LAN=1`, a token
+credential, and widening `IPAddressAllow=` from `localhost` to the
+LAN CIDR; the shipped units stay loopback-only.
+
+**Plain HTTP warning:** on the LAN path the token and the session
+cookie cross the network in cleartext. Anyone who can sniff the
+LAN (open Wi-Fi, a compromised host, a mirror port) can replay
+them. That is the alpha tradeoff, accepted for trusted home/lab
+LANs only. Do not port-forward 9091, do not put it on guest or
+shared Wi-Fi, and prefer the TLS reverse proxy or SSH tunnel
+below whenever the network is not fully trusted. Mutations stay
+a separate opt-in and are not implied by `--allow-lan`.
 
 ### systemd
 
@@ -229,4 +288,5 @@ If `oxidation-web` ever terminates TLS itself, the bar is:
   enabled, and the reverse-proxy path remains supported.
 
 Until then: loopback + token + proxy (or SSH tunnel) is the
-supported remote-access story.
+supported remote-access story, with direct LAN serving as the
+alpha opt-in above for trusted LANs only.

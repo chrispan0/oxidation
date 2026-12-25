@@ -21,7 +21,10 @@ owns host packet-filter policy with no resident daemon:
   to reach SSH, empty = anywhere), `ssh_rate` (new SSH connections
   per minute per source before drop, 0 = off),
   `ssh_rate_exempt_sources` (CIDRs exempt from `ssh_rate` only,
-  for automation/monitoring; empty by default), `dhcp_client`,
+  for automation/monitoring; empty by default), `web_sources`
+  (LAN CIDRs allowed to reach the web UI on tcp 9091; required
+  when 9091 is in `allow_tcp`), `web_rate` (new web connections
+  per minute per source, default 120, 0 = off), `dhcp_client`,
   `log_drops`. Unknown or duplicate keys, port ranges, duplicates,
   port 0 and unparseable CIDRs are refused. A config with no
   port 22 is refused unless `allow_no_ssh=yes` is set explicitly,
@@ -34,7 +37,9 @@ owns host packet-filter policy with no resident daemon:
   neighbour discovery need it, the rest is not owed), SSH behind a
   per-source new-connection meter, new connections only to
   configured ports (default TCP 22; the web UI stays loopback-only
-  behind an SSH tunnel unless 9091 is added deliberately), drops
+  behind an SSH tunnel unless the alpha LAN opt-in adds 9091 with
+  a LAN-only `web_sources` rule — see
+  [web-ui-auth-tls.md](web-ui-auth-tls.md)), drops
   logged rate-limited, everything else rejected
   `admin-prohibited`.
 - Automation exemption: the 10/min burst-5 meter bites legitimate
@@ -51,6 +56,15 @@ owns host packet-filter policy with no resident daemon:
   `/128`) for the monitoring host; the daemon's own auth
   penalties and key-only auth still apply to exempt sources.
   Example: `ssh_rate_exempt_sources=198.51.100.10/32`.
+- Web UI LAN rule: opening tcp 9091 without `web_sources` is
+  refused, and every `web_sources` CIDR must lie wholly inside a
+  private/link-local/ULA range (RFC1918, `100.64.0.0/10`,
+  `169.254.0.0/16`, `fc00::/7`, `fe80::/10`), so the plain-HTTP
+  token login can never be opened to the public internet by typo.
+  Web sources get the same per-source new-connection meter shape
+  as SSH (`web_rate`, default 120/min) in front of
+  `oxidation-web`'s failed-token lockout. `web_sources` without
+  9091 in `allow_tcp` is refused as dead config.
 - `render` prints the ruleset for humans, `check` validates the
   config and encodes the nfnetlink batch without sending it,
   `apply` atomically replaces only table

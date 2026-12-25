@@ -506,6 +506,152 @@ fn cidr_element(text: &str) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
 
 /// Encode the full atomic replace batch for `config`. Pure function:
 /// `check` runs this and nothing else; `apply` sends the bytes.
+/// Encode source-restricted, per-source-metered accept rules for
+/// one TCP port (SSH, and the LAN web UI), mirroring
+/// `render_port_rules` in lib.rs rule for rule. `sources` empty
+/// means anywhere (SSH only; validate forbids it for web).
+#[allow(clippy::too_many_arguments)]
+fn add_port_rules(
+    batch: &mut Batch,
+    next_set_id: &mut u32,
+    port: u16,
+    sources: &[String],
+    rate_per_minute: u32,
+    meter4: &'static str,
+    meter6: &'static str,
+    rate_exempt_sources: &[String],
+) -> Result<(), String> {
+    // SSH: optional source restriction + per-source meter, then accept.
+    {
+        let mut v4_sources = Vec::new();
+        let mut v6_sources = Vec::new();
+        for source in sources {
+            let (v6, start, end) = cidr_element(source)?;
+            if v6 {
+                v6_sources.push((start, Some(end)));
+            } else {
+                v4_sources.push((start, Some(end)));
+            }
+        }
+        // (v6?, source elements or None for anywhere, meter set name)
+        let families: Vec<(bool, Option<IntervalElements>, &str)> = if sources.is_empty() {
+            vec![(false, None, meter4), (true, None, meter6)]
+        } else {
+            let mut f = Vec::new();
+            if !v4_sources.is_empty() {
+                f.push((false, Some(v4_sources), meter4));
+            }
+            if !v6_sources.is_empty() {
+                f.push((true, Some(v6_sources), meter6));
+            }
+            f
+        };
+        // Meter sets first (dynset references them by name).
+        if rate_per_minute > 0 {
+            for (v6, _, meter) in &families {
+                if *v6 {
+                    add_meter_set(batch, next_set_id, meter, TYPE_IP6ADDR, 16);
+                } else {
+                    add_meter_set(batch, next_set_id, meter, TYPE_IPADDR, 4);
+                }
+            }
+        }
+        // Source lookup sets: an anonymous set binds to exactly one
+        // rule, so the meter rule and the accept rule each get their
+        // own copy (this is also what nft emits for the rendered
+        // ruleset). Meter copies only exist when the meter does.
+        let make_source_sets =
+            |batch: &mut Batch, next_set_id: &mut u32| -> Vec<Option<(String, u32)>> {
+                families
+                    .iter()
+                    .map(|(v6, elements, _)| {
+                        elements.as_ref().map(|elements| {
+                            let (key_type, key_len) = if *v6 {
+                                (TYPE_IP6ADDR, 16)
+                            } else {
+                                (TYPE_IPADDR, 4)
+                            };
+                            add_anon_set(batch, next_set_id, key_type, key_len, true, elements)
+                        })
+                    })
+                    .collect()
+            };
+        let meter_source_sets = if rate_per_minute > 0 {
+            make_source_sets(batch, next_set_id)
+        } else {
+            families.iter().map(|_| None).collect()
+        };
+        // Rate-exempt automation/monitoring sources: one anonymous
+        // set per family, accepted before the meter rules exactly
+        // as render() prints them. Containment in ssh_sources is
+        // validated in Config::validate, so this cannot widen who
+        // reaches SSH.
+        let mut exempt_sets: Vec<(bool, String, u32)> = Vec::new();
+        if rate_per_minute > 0 {
+            for v6 in [false, true] {
+                let mut elements = Vec::new();
+                for source in rate_exempt_sources {
+                    let (source_v6, start, end) = cidr_element(source)?;
+                    if source_v6 == v6 {
+                        elements.push((start, Some(end)));
+                    }
+                }
+                if !elements.is_empty() {
+                    let (key_type, key_len) = if v6 {
+                        (TYPE_IP6ADDR, 16)
+                    } else {
+                        (TYPE_IPADDR, 4)
+                    };
+                    let (set, id) =
+                        add_anon_set(batch, next_set_id, key_type, key_len, true, &elements);
+                    exempt_sets.push((v6, set, id));
+                }
+            }
+        }
+        let accept_source_sets = make_source_sets(batch, next_set_id);
+        let port_match = |v6: bool, source_set: &Option<(String, u32)>| -> Vec<Vec<u8>> {
+            let mut rule = Vec::new();
+            if let Some((set, id)) = source_set {
+                rule.extend(match_saddr(v6));
+                rule.push(expr_lookup(set, *id));
+            }
+            rule.extend(match_tcp_dport(port));
+            rule
+        };
+        for (v6, set, id) in &exempt_sets {
+            let mut rule = Vec::new();
+            rule.extend(match_saddr(*v6));
+            rule.push(expr_lookup(set, *id));
+            rule.extend(match_tcp_dport(port));
+            rule.push(expr_verdict(NF_ACCEPT));
+            add_rule(batch, "input", &rule);
+        }
+        if rate_per_minute > 0 {
+            for ((v6, _, meter), source_set) in families.iter().zip(&meter_source_sets) {
+                let mut rule = port_match(*v6, source_set);
+                rule.extend(expr_ct_state_bitwise_cmp(0x8)); // ct state new
+                rule.extend(match_saddr(*v6));
+                rule.push(expr_dynset_meter(meter, rate_per_minute));
+                rule.push(expr_verdict(NF_DROP));
+                add_rule(batch, "input", &rule);
+            }
+        }
+        for ((v6, _, _), source_set) in families.iter().zip(&accept_source_sets) {
+            // Anywhere (no source restriction): one accept rule
+            // covers both families, exactly as render() prints it.
+            // The meter above stays per-family.
+            if source_set.is_none() && *v6 {
+                continue;
+            }
+            let mut rule = port_match(*v6, source_set);
+            rule.push(expr_verdict(NF_ACCEPT));
+            add_rule(batch, "input", &rule);
+        }
+    }
+
+    Ok(())
+}
+
 pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
     config.validate()?;
     let mut batch = Batch::new();
@@ -629,137 +775,30 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
 
     // SSH: optional source restriction + per-source meter, then accept.
     if config.allow_tcp.contains(&22) {
-        let mut v4_sources = Vec::new();
-        let mut v6_sources = Vec::new();
-        for source in &config.ssh_sources {
-            let (v6, start, end) = cidr_element(source)?;
-            if v6 {
-                v6_sources.push((start, Some(end)));
-            } else {
-                v4_sources.push((start, Some(end)));
-            }
-        }
-        // (v6?, source elements or None for anywhere, meter set name)
-        let families: Vec<(bool, Option<IntervalElements>, &str)> = if config.ssh_sources.is_empty()
-        {
-            vec![(false, None, "ssh_rate4"), (true, None, "ssh_rate6")]
-        } else {
-            let mut f = Vec::new();
-            if !v4_sources.is_empty() {
-                f.push((false, Some(v4_sources), "ssh_rate4"));
-            }
-            if !v6_sources.is_empty() {
-                f.push((true, Some(v6_sources), "ssh_rate6"));
-            }
-            f
-        };
-        // Meter sets first (dynset references them by name).
-        if config.ssh_rate_per_minute > 0 {
-            for (v6, _, meter) in &families {
-                if *v6 {
-                    add_meter_set(&mut batch, &mut next_set_id, meter, TYPE_IP6ADDR, 16);
-                } else {
-                    add_meter_set(&mut batch, &mut next_set_id, meter, TYPE_IPADDR, 4);
-                }
-            }
-        }
-        // Source lookup sets: an anonymous set binds to exactly one
-        // rule, so the meter rule and the accept rule each get their
-        // own copy (this is also what nft emits for the rendered
-        // ruleset). Meter copies only exist when the meter does.
-        let make_source_sets =
-            |batch: &mut Batch, next_set_id: &mut u32| -> Vec<Option<(String, u32)>> {
-                families
-                    .iter()
-                    .map(|(v6, elements, _)| {
-                        elements.as_ref().map(|elements| {
-                            let (key_type, key_len) = if *v6 {
-                                (TYPE_IP6ADDR, 16)
-                            } else {
-                                (TYPE_IPADDR, 4)
-                            };
-                            add_anon_set(batch, next_set_id, key_type, key_len, true, elements)
-                        })
-                    })
-                    .collect()
-            };
-        let meter_source_sets = if config.ssh_rate_per_minute > 0 {
-            make_source_sets(&mut batch, &mut next_set_id)
-        } else {
-            families.iter().map(|_| None).collect()
-        };
-        // Rate-exempt automation/monitoring sources: one anonymous
-        // set per family, accepted before the meter rules exactly
-        // as render() prints them. Containment in ssh_sources is
-        // validated in Config::validate, so this cannot widen who
-        // reaches SSH.
-        let mut exempt_sets: Vec<(bool, String, u32)> = Vec::new();
-        if config.ssh_rate_per_minute > 0 {
-            for v6 in [false, true] {
-                let mut elements = Vec::new();
-                for source in &config.ssh_rate_exempt_sources {
-                    let (source_v6, start, end) = cidr_element(source)?;
-                    if source_v6 == v6 {
-                        elements.push((start, Some(end)));
-                    }
-                }
-                if !elements.is_empty() {
-                    let (key_type, key_len) = if v6 {
-                        (TYPE_IP6ADDR, 16)
-                    } else {
-                        (TYPE_IPADDR, 4)
-                    };
-                    let (set, id) = add_anon_set(
-                        &mut batch,
-                        &mut next_set_id,
-                        key_type,
-                        key_len,
-                        true,
-                        &elements,
-                    );
-                    exempt_sets.push((v6, set, id));
-                }
-            }
-        }
-        let accept_source_sets = make_source_sets(&mut batch, &mut next_set_id);
-        let ssh_match = |v6: bool, source_set: &Option<(String, u32)>| -> Vec<Vec<u8>> {
-            let mut rule = Vec::new();
-            if let Some((set, id)) = source_set {
-                rule.extend(match_saddr(v6));
-                rule.push(expr_lookup(set, *id));
-            }
-            rule.extend(match_tcp_dport(22));
-            rule
-        };
-        for (v6, set, id) in &exempt_sets {
-            let mut rule = Vec::new();
-            rule.extend(match_saddr(*v6));
-            rule.push(expr_lookup(set, *id));
-            rule.extend(match_tcp_dport(22));
-            rule.push(expr_verdict(NF_ACCEPT));
-            add_rule(&mut batch, "input", &rule);
-        }
-        if config.ssh_rate_per_minute > 0 {
-            for ((v6, _, meter), source_set) in families.iter().zip(&meter_source_sets) {
-                let mut rule = ssh_match(*v6, source_set);
-                rule.extend(expr_ct_state_bitwise_cmp(0x8)); // ct state new
-                rule.extend(match_saddr(*v6));
-                rule.push(expr_dynset_meter(meter, config.ssh_rate_per_minute));
-                rule.push(expr_verdict(NF_DROP));
-                add_rule(&mut batch, "input", &rule);
-            }
-        }
-        for ((v6, _, _), source_set) in families.iter().zip(&accept_source_sets) {
-            // Anywhere (no source restriction): one accept rule
-            // covers both families, exactly as render() prints it.
-            // The meter above stays per-family.
-            if source_set.is_none() && *v6 {
-                continue;
-            }
-            let mut rule = ssh_match(*v6, source_set);
-            rule.push(expr_verdict(NF_ACCEPT));
-            add_rule(&mut batch, "input", &rule);
-        }
+        add_port_rules(
+            &mut batch,
+            &mut next_set_id,
+            22,
+            &config.ssh_sources,
+            config.ssh_rate_per_minute,
+            "ssh_rate4",
+            "ssh_rate6",
+            &config.ssh_rate_exempt_sources,
+        )?;
+    }
+    // Web UI (alpha LAN opt-in): mandatory LAN source restriction
+    // (validate) + meter, mirroring render(). Never world-open.
+    if config.allow_tcp.contains(&crate::WEB_PORT) {
+        add_port_rules(
+            &mut batch,
+            &mut next_set_id,
+            crate::WEB_PORT,
+            &config.web_sources,
+            config.web_rate_per_minute,
+            "web_rate4",
+            "web_rate6",
+            &[],
+        )?;
     }
 
     // Other TCP / UDP ports.
@@ -767,7 +806,7 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
         .allow_tcp
         .iter()
         .copied()
-        .filter(|port| *port != 22)
+        .filter(|port| *port != 22 && *port != crate::WEB_PORT)
         .collect();
     for (ports, proto) in [
         (&other_tcp, 6u32),
@@ -1107,7 +1146,7 @@ mod tests {
     #[test]
     fn sources_and_ports_encode_as_sets() {
         let config = parse_config(
-            "allow_tcp=22,9091,9092\nallow_udp=53,123\nssh_sources=192.0.2.0/24,2001:db8::/32\n",
+            "allow_tcp=22,9091,9092\nallow_udp=53,123\nssh_sources=192.0.2.0/24,2001:db8::/32\nweb_sources=192.168.1.0/24\n",
         )
         .unwrap();
         let bytes = encode_apply_batch(&config).unwrap();
@@ -1116,9 +1155,12 @@ mod tests {
             .iter()
             .filter(|(k, _)| *k == (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSET)
             .count();
-        // 2 icmp + 2 meter + 4 source (one anonymous set per rule:
-        // meter and accept, v4 and v6) + 1 tcp ports + 1 udp ports.
-        assert_eq!(sets, 10);
+        // 2 icmp + 2 ssh meter + 4 ssh source (one anonymous set
+        // per rule: meter and accept, v4 and v6) + 1 web meter +
+        // 2 web source + 1 udp ports. 9092 alone needs no port set,
+        // and 9091 must not ride a generic port set.
+        assert_eq!(sets, 12);
+        assert!(String::from_utf8_lossy(&bytes).contains("web_rate4"));
     }
 
     #[test]

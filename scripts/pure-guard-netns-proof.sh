@@ -118,6 +118,7 @@ cat > "$WORK/full.conf" <<'EOF'
 allow_tcp=22,9091,9092
 allow_udp=53,123
 ssh_sources=192.0.2.0/24,198.51.100.0/25,2001:db8::/32,2001:db9::/32
+web_sources=192.168.1.0/24
 EOF
 "$GUARD" apply --config "$WORK/full.conf"
 "$GUARD" apply --config "$WORK/full.conf"
@@ -126,7 +127,9 @@ nft list table inet oxidation_guard > "$WORK/full.txt"
 # on some versions (0xc0000200/24), dotted on others.
 grep -qE "192\.0\.2\.0/24|0xc0000200/24" "$WORK/full.txt" || fail "v4 ssh source missing"
 grep -qE "2001:db8::/32|0x20010db8" "$WORK/full.txt" || fail "v6 ssh source missing"
-grep -q "9091" "$WORK/full.txt" || fail "extra tcp port missing"
+grep -q "9091" "$WORK/full.txt" || fail "web tcp port missing"
+grep -qE "192\.168\.1\.0/24|0xc0a80100/24" "$WORK/full.txt" || fail "web LAN source missing"
+grep -q "web_rate4" "$WORK/full.txt" || fail "web rate meter missing"
 "$GUARD" status
 "$GUARD" remove
 "$GUARD" remove

@@ -52,7 +52,8 @@ remove  Delete the guard table. Host policy falls back to whatever
         docs/pure-guard.md before removing on a remote host.
 
 Config (default /etc/oxidation/guard.conf), key=value lines:
-  allow_tcp=22,9091     new-connection TCP ports (default 22)
+  allow_tcp=22          new-connection TCP ports (default 22;
+                        9091 = web UI, needs web_sources)
   allow_udp=            new-connection UDP ports (default none)
   icmp=on               ICMP/ICMPv6 accept (default on)
   forward=drop          forwarded traffic: drop or accept (default drop)
@@ -62,6 +63,11 @@ Config (default /etc/oxidation/guard.conf), key=value lines:
   ssh_rate_exempt_sources=
                         CIDRs exempt from ssh_rate only (automation/
                         monitoring); still bound by ssh_sources
+  web_sources=          LAN CIDRs allowed to reach the web UI
+                        (tcp 9091); required when 9091 is in
+                        allow_tcp, and every CIDR must be private/
+                        link-local/ULA (never the public internet)
+  web_rate=120          new web conns/min/source before drop (0=off)
   dhcp_client=on        accept DHCPv4 replies udp 67->68 (default on)
   log_drops=on          rate-limited kernel log of dropped input
 ";
@@ -88,7 +94,21 @@ pub struct Config {
     pub ssh_rate_exempt_sources: Vec<String>,
     pub dhcp_client: bool,
     pub log_drops: bool,
+    /// LAN source networks allowed to reach the web UI (tcp 9091).
+    /// Empty is only valid while 9091 is not in `allow_tcp`: opening
+    /// the dashboard port without a source restriction would expose
+    /// a plain-HTTP token login to every reachable network, so
+    /// validate() refuses it. Every entry must lie inside a
+    /// private/link-local/ULA range (see `is_lan_cidr`).
+    pub web_sources: Vec<String>,
+    /// New web connections per minute per source before drop; 0 = off.
+    /// In front of oxidation-web's own failed-token lockout.
+    pub web_rate_per_minute: u32,
 }
+
+/// The web UI port. Named because the guard treats it specially:
+/// unlike a generic allow_tcp port it may only open to LAN sources.
+pub const WEB_PORT: u16 = 9091;
 
 impl Default for Config {
     fn default() -> Self {
@@ -103,6 +123,8 @@ impl Default for Config {
             ssh_rate_exempt_sources: Vec::new(),
             dhcp_client: true,
             log_drops: true,
+            web_sources: Vec::new(),
+            web_rate_per_minute: 120,
         }
     }
 }
@@ -233,6 +255,13 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
                     .parse()
                     .map_err(|_| format!("ssh_rate: invalid rate \"{}\"", value.trim()))?
             }
+            "web_sources" => config.web_sources = parse_sources(key, value)?,
+            "web_rate" => {
+                config.web_rate_per_minute = value
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("web_rate: invalid rate \"{}\"", value.trim()))?
+            }
             "dhcp_client" => config.dhcp_client = parse_bool(key, value)?,
             "log_drops" => config.log_drops = parse_bool(key, value)?,
             other => return Err(format!("line {}: unknown key \"{other}\"", index + 1)),
@@ -294,6 +323,25 @@ fn cidr_contains(outer: &str, inner: &str) -> bool {
         u128::from(u32::MAX << (32 - outer_prefix))
     };
     inner_net & mask == outer_net
+}
+
+/// True when the whole CIDR lies inside a LAN range: RFC1918,
+/// CGNAT 100.64/10 (Tailscale), IPv4 link-local, IPv6 ULA or
+/// link-local. Containment in one range, not just a private first
+/// address, so 10.0.0.0/7 (which spills into public 11.0.0.0/8)
+/// is refused. The web UI is plain HTTP with a bearer <redacted>
+/// alpha LAN opt-in must never become an internet exposure by typo.
+fn is_lan_cidr(text: &str) -> bool {
+    const LAN_RANGES: &[&str] = &[
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "fc00::/7",
+        "fe80::/10",
+    ];
+    LAN_RANGES.iter().any(|range| cidr_contains(range, text))
 }
 
 impl Config {
@@ -361,6 +409,35 @@ impl Config {
                 }
             }
         }
+        if self.web_rate_per_minute > 600 {
+            return Err("web_rate must be in 0..=600 (0 disables the meter)".to_owned());
+        }
+        if self.allow_tcp.contains(&WEB_PORT) && self.web_sources.is_empty() {
+            return Err(
+                "allow_tcp opens the web UI port 9091 but web_sources is empty; \
+                 refusing to expose the plain-HTTP dashboard to every source. \
+                 Set web_sources to your LAN CIDR (e.g. web_sources=192.168.1.0/24), \
+                 or drop 9091 and reach the UI over SSH/TLS proxy"
+                    .to_owned(),
+            );
+        }
+        if !self.web_sources.is_empty() && !self.allow_tcp.contains(&WEB_PORT) {
+            return Err("web_sources is set but allow_tcp has no port 9091; \
+                 refusing a restriction on a port that is not open"
+                .to_owned());
+        }
+        for source in &self.web_sources {
+            if !valid_cidr(source) {
+                return Err(format!("web_sources: invalid CIDR \"{source}\""));
+            }
+            if !is_lan_cidr(source) {
+                return Err(format!(
+                    "web_sources: \"{source}\" is not a LAN range; the web UI \
+                     (plain HTTP, bearer <redacted> may only open to private/\
+                     link-local/ULA sources, never the public internet"
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -371,6 +448,98 @@ fn port_set(ports: &BTreeSet<u16>) -> String {
         .map(u16::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Source-restricted, per-source-metered accept rules for one TCP
+/// port (SSH, and the LAN web UI). `sources` empty means anywhere
+/// (SSH only; validate() forbids that for the web port). Meters
+/// are per-family: an `ip saddr` meter key never matches IPv6
+/// packets in an inet table. `rate_exempt_sources` are accepted
+/// before the meter (SSH automation exemption; empty for web).
+#[allow(clippy::too_many_arguments)]
+fn render_port_rules(
+    out: &mut String,
+    port: u16,
+    sources: &[String],
+    rate_per_minute: u32,
+    meter4: &str,
+    meter6: &str,
+    rate_exempt_sources: &[String],
+) {
+    {
+        let v4: Vec<&String> = sources
+            .iter()
+            .filter(|source| !source.contains(':'))
+            .collect();
+        let v6: Vec<&String> = sources
+            .iter()
+            .filter(|source| source.contains(':'))
+            .collect();
+        let mut meter_rules: Vec<(String, &str, &str)> = Vec::new();
+        let mut accept_rules: Vec<String> = Vec::new();
+        if sources.is_empty() {
+            meter_rules.push((format!("tcp dport {port}"), meter4, "ip saddr"));
+            meter_rules.push((format!("tcp dport {port}"), meter6, "ip6 saddr"));
+            accept_rules.push(format!("tcp dport {port}"));
+        } else {
+            if !v4.is_empty() {
+                let rule = format!(
+                    "ip saddr {{ {} }} tcp dport {port}",
+                    v4.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                );
+                meter_rules.push((rule.clone(), meter4, "ip saddr"));
+                accept_rules.push(rule);
+            }
+            if !v6.is_empty() {
+                let rule = format!(
+                    "ip6 saddr {{ {} }} tcp dport {port}",
+                    v6.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                );
+                meter_rules.push((rule.clone(), meter6, "ip6 saddr"));
+                accept_rules.push(rule);
+            }
+        }
+        if rate_per_minute > 0 {
+            // Automation/monitoring exemption: accepted before the
+            // meter, bound by ssh_sources containment (validated).
+            for (family, exempt) in [
+                (
+                    "ip",
+                    rate_exempt_sources
+                        .iter()
+                        .filter(|source| !source.contains(':'))
+                        .collect::<Vec<_>>(),
+                ),
+                (
+                    "ip6",
+                    rate_exempt_sources
+                        .iter()
+                        .filter(|source| source.contains(':'))
+                        .collect::<Vec<_>>(),
+                ),
+            ] {
+                if !exempt.is_empty() {
+                    out.push_str(&format!(
+                        "    {family} saddr {{ {} }} tcp dport {port} accept\n",
+                        exempt
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+            for (rule, meter, key) in &meter_rules {
+                out.push_str(&format!(
+                "    {rule} ct state new meter {meter} {{ {key} limit rate over {}/minute }} drop\n",
+                rate_per_minute
+            ));
+            }
+        }
+        for rule in &accept_rules {
+            out.push_str(&format!("    {rule} accept\n"));
+        }
+    }
 }
 
 /// Render the complete ruleset. The leading delete makes apply an
@@ -405,91 +574,37 @@ pub fn render(config: &Config) -> String {
     }
     // SSH gets its own rules: optional source restriction plus a
     // per-source new-connection meter in front of the daemon's own
-    // auth penalties. Meters are per-family: an `ip saddr` meter
-    // key never matches IPv6 packets in an inet table.
+    // auth penalties.
     if config.allow_tcp.contains(&22) {
-        let v4: Vec<&String> = config
-            .ssh_sources
-            .iter()
-            .filter(|source| !source.contains(':'))
-            .collect();
-        let v6: Vec<&String> = config
-            .ssh_sources
-            .iter()
-            .filter(|source| source.contains(':'))
-            .collect();
-        let mut meter_rules: Vec<(String, &str, &str)> = Vec::new();
-        let mut accept_rules: Vec<String> = Vec::new();
-        if config.ssh_sources.is_empty() {
-            meter_rules.push(("tcp dport 22".to_owned(), "ssh_rate4", "ip saddr"));
-            meter_rules.push(("tcp dport 22".to_owned(), "ssh_rate6", "ip6 saddr"));
-            accept_rules.push("tcp dport 22".to_owned());
-        } else {
-            if !v4.is_empty() {
-                let rule = format!(
-                    "ip saddr {{ {} }} tcp dport 22",
-                    v4.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
-                );
-                meter_rules.push((rule.clone(), "ssh_rate4", "ip saddr"));
-                accept_rules.push(rule);
-            }
-            if !v6.is_empty() {
-                let rule = format!(
-                    "ip6 saddr {{ {} }} tcp dport 22",
-                    v6.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
-                );
-                meter_rules.push((rule.clone(), "ssh_rate6", "ip6 saddr"));
-                accept_rules.push(rule);
-            }
-        }
-        if config.ssh_rate_per_minute > 0 {
-            // Automation/monitoring exemption: accepted before the
-            // meter, bound by ssh_sources containment (validated).
-            for (family, exempt) in [
-                (
-                    "ip",
-                    config
-                        .ssh_rate_exempt_sources
-                        .iter()
-                        .filter(|source| !source.contains(':'))
-                        .collect::<Vec<_>>(),
-                ),
-                (
-                    "ip6",
-                    config
-                        .ssh_rate_exempt_sources
-                        .iter()
-                        .filter(|source| source.contains(':'))
-                        .collect::<Vec<_>>(),
-                ),
-            ] {
-                if !exempt.is_empty() {
-                    out.push_str(&format!(
-                        "    {family} saddr {{ {} }} tcp dport 22 accept\n",
-                        exempt
-                            .iter()
-                            .map(|s| s.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
-            }
-            for (rule, meter, key) in &meter_rules {
-                out.push_str(&format!(
-                    "    {rule} ct state new meter {meter} {{ {key} limit rate over {}/minute }} drop\n",
-                    config.ssh_rate_per_minute
-                ));
-            }
-        }
-        for rule in &accept_rules {
-            out.push_str(&format!("    {rule} accept\n"));
-        }
+        render_port_rules(
+            &mut out,
+            22,
+            &config.ssh_sources,
+            config.ssh_rate_per_minute,
+            "ssh_rate4",
+            "ssh_rate6",
+            &config.ssh_rate_exempt_sources,
+        );
+    }
+    // Web UI (alpha LAN opt-in): source restriction is mandatory
+    // and LAN-only (validate), metered in front of oxidation-web's
+    // failed-token lockout. Never a generic world-open port.
+    if config.allow_tcp.contains(&WEB_PORT) {
+        render_port_rules(
+            &mut out,
+            WEB_PORT,
+            &config.web_sources,
+            config.web_rate_per_minute,
+            "web_rate4",
+            "web_rate6",
+            &[],
+        );
     }
     let other_tcp: BTreeSet<u16> = config
         .allow_tcp
         .iter()
         .copied()
-        .filter(|port| *port != 22)
+        .filter(|port| *port != 22 && *port != WEB_PORT)
         .collect();
     if !other_tcp.is_empty() {
         out.push_str(&format!(
@@ -703,10 +818,10 @@ mod tests {
 
     #[test]
     fn render_is_deterministic_and_sorted() {
-        let config = parse_config("allow_tcp=9091,22\nallow_udp=53\n").unwrap();
+        let config = parse_config("allow_tcp=9092,22\nallow_udp=53\n").unwrap();
         let ruleset = render(&config);
         assert!(ruleset.contains("tcp dport 22 accept"));
-        assert!(ruleset.contains("tcp dport { 9091 } accept"));
+        assert!(ruleset.contains("tcp dport { 9092 } accept"));
         assert!(ruleset.contains("udp dport { 53 } accept"));
         assert_eq!(ruleset, render(&config));
     }
@@ -737,7 +852,7 @@ mod tests {
     fn ssh_lockout_refused_without_explicit_opt_in() {
         let config = parse_config("allow_tcp=9091\n").unwrap();
         assert!(config.validate().is_err());
-        let config = parse_config("allow_tcp=9091\nallow_no_ssh=yes\n").unwrap();
+        let config = parse_config("allow_tcp=9092\nallow_no_ssh=yes\n").unwrap();
         assert!(config.validate().is_ok());
     }
 
@@ -867,6 +982,57 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stderr).contains("nfnetlink"));
         let out = run_cli(&[OsString::from("status")], &ApplyFailBackend);
         assert_eq!(out.exit_code, 1);
+    }
+
+    #[test]
+    fn web_port_requires_lan_sources_and_renders_metered() {
+        // Default: web port closed, no web rules at all.
+        let ruleset = render(&Config::default());
+        assert!(!ruleset.contains("9091"), "{ruleset}");
+        // Opening 9091 without sources is refused (world-open
+        // plain-HTTP dashboard), as is a dead web_sources rule.
+        for text in [
+            "allow_tcp=22,9091\n",
+            "web_sources=192.168.1.0/24\n",
+            // Public, /0, and spill-over ranges are not LAN.
+            "allow_tcp=22,9091\nweb_sources=203.0.113.0/24\n",
+            "allow_tcp=22,9091\nweb_sources=0.0.0.0/0\n",
+            "allow_tcp=22,9091\nweb_sources=::/0\n",
+            "allow_tcp=22,9091\nweb_sources=10.0.0.0/7\n",
+            "allow_tcp=22,9091\nweb_sources=192.168.0.0/15\n",
+            "allow_tcp=22,9091\nweb_sources=2001:db8::/32\n",
+            "allow_tcp=22,9091\nweb_sources=192.168.1.0/24\nweb_rate=601\n",
+        ] {
+            let config = parse_config(text).unwrap();
+            assert!(config.validate().is_err(), "must refuse: {text:?}");
+            assert!(nfnetlink::encode_apply_batch(&config).is_err());
+        }
+        // LAN opt-in: RFC1918 + ULA sources, metered, source-bound.
+        let config =
+            parse_config("allow_tcp=22,9091\nweb_sources=192.168.1.0/24,fd00::/8\n").unwrap();
+        assert!(config.validate().is_ok());
+        let ruleset = render(&config);
+        assert!(
+            ruleset.contains(
+                "ip saddr { 192.168.1.0/24 } tcp dport 9091 ct state new \
+             meter web_rate4 { ip saddr limit rate over 120/minute } drop"
+            ),
+            "{ruleset}"
+        );
+        assert!(ruleset.contains("ip saddr { 192.168.1.0/24 } tcp dport 9091 accept"));
+        assert!(ruleset.contains("ip6 saddr { fd00::/8 } tcp dport 9091 accept"));
+        assert!(
+            !ruleset.contains("tcp dport { 9091 }"),
+            "never generic: {ruleset}"
+        );
+        assert!(nfnetlink::encode_apply_batch(&config).is_ok());
+        // Tailscale CGNAT and link-local are LAN; web_rate=0 is explicit.
+        let config = parse_config(
+            "allow_tcp=22,9091\nweb_sources=100.64.0.0/10,169.254.0.0/16,fe80::/10\nweb_rate=0\n",
+        )
+        .unwrap();
+        assert!(config.validate().is_ok());
+        assert!(!render(&config).contains("meter web_rate"));
     }
 
     #[test]
