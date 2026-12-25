@@ -226,10 +226,14 @@ fi
 cat > "$ROOTFS/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/oxsh
 oxidation:x:1000:1000:Oxidation admin:/var/home/oxidation:/bin/oxsh
+oxidation-ssh:x:999:999:Oxidation SSH pre-auth worker:/nonexistent:/bin/oxsh
+nobody:x:65534:65534:nobody:/nonexistent:/bin/oxsh
 EOF
 cat > "$ROOTFS/etc/group" <<'EOF'
 root:x:0:
 oxidation:x:1000:
+oxidation-ssh:x:999:
+nogroup:x:65534:
 EOF
 printf '/bin/oxsh\n' > "$ROOTFS/etc/shells"
 printf 'oxidation\n' > "$ROOTFS/etc/hostname"
@@ -292,8 +296,8 @@ module=/lib/modules/net_failover.ko
 module=/lib/modules/virtio_net.ko
 module=/lib/modules/e1000e.ko
 service=agent:/bin/oxidation-agent
-service=web:/bin/oxidation-web --bind 127.0.0.1:9091 --token-file /var/lib/oxidation/web-token
-service=ssh@1000:1000:/bin/oxidation-ssh-beta serve --listen 0.0.0.0:22 --config /var/lib/oxidation/ssh/config
+service=web:/bin/oxidation-web --bind 127.0.0.1:9091 --token-file /var/lib/oxidation/web-token --drop-to-user nobody
+service=ssh:/bin/oxidation-ssh-beta serve --privsep --listen 0.0.0.0:22 --config /var/lib/oxidation/ssh/config
 EOF
 
 # Guard default policy: default-deny, DHCP replies + SSH allowed.

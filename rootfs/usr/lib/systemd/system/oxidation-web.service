@@ -20,6 +20,8 @@ Environment=OXIDATION_WEB_IDLE_EXIT_SECS=600
 Restart=on-failure
 RestartSec=5s
 DynamicUser=yes
+# Already unprivileged via DynamicUser; --drop-to-user is for
+# root starts (Oxidation Pure init drops to nobody after bind).
 # Journal access is sensitive. Operators may opt in with a service drop-in:
 # SupplementaryGroups=systemd-journal
 # Mutations are DISABLED by default (docs/web-ui-mutations.md). To opt

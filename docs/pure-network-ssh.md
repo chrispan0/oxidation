@@ -73,57 +73,77 @@ Production gates added for Pure:
 
 ### Privilege separation: design and current state
 
-Current state (both profiles): the daemon runs *as* the admin
-user, refuses root and any other uid, spawns the shell directly.
-There is no setuid path to get wrong, but a pre-auth parser
-compromise is an admin-account compromise. That is the top SSH
-gate for Pure beta.
+Current state: the default daemon still runs *as* the admin user
+and refuses root. The opt-in privsep staging mode
+(`serve --privsep --listen ADDR`, now the Pure init service line)
+splits it into three processes with real uid drops:
 
-Target design, split along the Pure init boundary (init owns
-uid transitions; the daemon never needs setuid itself):
+1. **Monitor** (root): owns the listening socket, the host key
+   file, `authorized_keys`, the penalty table and the audit log.
+   Accepts connections, applies the penalty gate, execs one
+   worker per connection, and is the only process that can
+   approve authentication or spawn a session. Config/host
+   key/audit files may be root- or admin-owned at 0600 (Pure
+   firstboot writes them admin-owned today; root ownership is
+   the migration target, and either way the worker cannot read
+   them).
+2. **Pre-auth worker** (`oxidation-ssh` account, uid 999 in
+   Pure, `nobody` fallback; one process per connection, cleared
+   environment, `no_new_privs`): runs russh key exchange and
+   auth on the client socket inherited as stdin, talking to the
+   monitor over a length-prefixed-frame Unix socketpair
+   inherited as stdout. It never reads `authorized_keys`:
+   unsigned probes and signed-auth evidence go to the monitor,
+   which re-checks the fingerprint, restrictions, source CIDRs,
+   expiry, penalty state, deadline, per-connection nonce and
+   replay set against its own copy before approving. There is
+   no approval field for a compromised worker to forge;
+   wrong-direction messages kill the connection and are
+   audited. *Blockers, honestly:* russh's server config takes
+   `Vec<PrivateKey>` with no remote-signer hook, so the monitor
+   passes the host key to the worker in memory over IPC — the
+   worker cannot read the key *file*, but a compromised worker
+   holds the key material for its connection. Likewise russh
+   0.67.1 verifies the client auth signature internally and
+   exposes no raw signature/session id, so evidence is the
+   verified fingerprint bound to the monitor nonce; when
+   signature evidence is present the monitor verifies the
+   RFC 4252 Ed25519 signature itself against the authorized key
+   blob, and `privsep_require_signature=yes` makes that
+   mandatory (failing closed for every login until the upstream
+   hook exists — the beta gate switch). Certificates fail
+   closed in privsep mode until certificate evidence is
+   forwarded to the monitor; the single-process daemon still
+   does certificates.
+3. **Session helper** (admin user, exec'd by the monitor only
+   after approval, one-time session token): runs the
+   shell/exec/PTY or the native SFTP server confined to the
+   admin home. Channel bytes flow worker <-> helper over a
+   socketpair whose fd the monitor passes to the worker via
+   SCM_RIGHTS; the worker spawns nothing and holds no admin
+   credential. Environment is monitor-constructed from an
+   allowlist (loader variables dropped). Supplementary groups
+   are cleared by the uid drop.
 
-1. **Monitor** (dedicated `_oxidation-sshd` user, no shell, no
-   home): owns the listening socket on 22, the host key, the
-   penalty table and the audit log. Accepts connections, applies
-   the penalty gate, and hands each accepted socket to a worker.
-2. **Pre-auth worker** (same unprivileged user, one process per
-   connection, seccomp + Landlock where available): runs russh
-   key exchange and auth against authorized_keys/CA data the
-   monitor passes read-only. It cannot read the host private key
-   from disk; host-key signing is an RPC to the monitor
-   (sign-this-exchange-hash), so a worker compromise yields a
-   signing oracle for live exchanges, not the key. *Blocker:*
-   russh's server config takes `Vec<PrivateKey>`; a remote-signer
-   hook does not exist upstream today. Options: upstream a signer
-   trait to russh, or keep the host key in the worker but drop
-   every other privilege (still strictly better than admin-user).
-   Upstreaming is the right answer; until then the worker holds
-   the host key and nothing else.
-3. **Session process** (admin user): after the monitor validates
-   the auth result (worker cannot self-approve: monitor re-checks
-   the key fingerprint against authorized_keys), init/monitor
-   spawns the session as the admin with the channel plumbing.
-   SFTP runs in the session process, confined as today.
+Seccomp/Landlock are not enforced yet: no safe-API crate for
+either is in the dependency set (rustix wraps neither;
+libseccomp would add a C dependency to the musl Pure build).
+Worker confinement today is uid drop + `no_new_privs` + cleared
+environment + no filesystem access by permission. A seccomp
+allowlist for the russh/tokio syscall set and a Landlock
+deny-all-paths ruleset are the next staging step.
 
-What exists now toward this: penalty table and audit chain are
-already monitor-shaped (single owner, injected clock, serializable
-events); the per-connection process model exists in socket-
-activation mode; auth verification is a pure function of
-(authorized_keys, fingerprint, peer) that the monitor can re-run.
-The contract itself is now code: `oxidation-ssh::privsep` defines
-the roles (only the monitor approves auth or spawns sessions; the
-worker cannot read the host key file; no role gets forwarding),
-the worker claim wire format (strict parser; there is no approval
-field and `approved=1` is a parse error), monitor re-check of the
-claimed fingerprint against its own authorized set, replay/ban/
-deadline refusal with claim consumption, the bounded non-root
-`SessionSpec`, and the session environment allowlist (loader
-variables dropped). Proof tests cover worker self-approval,
-replay, ban/expiry, wire junk, env injection and root/escaping
-session specs. Missing: the monitor/worker process split itself,
-fd passing from monitor to worker (init track), russh signer hook,
-seccomp/Landlock profile. Until the split lands the daemon is
-still one admin-user process and no privsep claim is made.
+Proof: `scripts/ssh-privsep-itest.sh` runs the real root
+monitor in a user namespace (monitor uid 0, worker uid 65534,
+session uid 1000) covering session identity/environment,
+host key and config unreadable by the session, unauthorized
+key rejection, forced-command enforcement, PTY and SFTP.
+Unit tests cover forged approvals, signature
+accept/forgery/replay, nonce binding, framing bounds and fd
+passing. `--privsep-allow-unprivileged-monitor` is a test-only
+escape hatch with no uid drops; it is loudly logged and never
+the Pure default. QEMU Pure boot proof of the new service
+lines is still owed by the integrator track.
 
 Decisions (Chris, 2026-12-24) encoded here: session shell target
 is brush as `/bin/sh` (oxsh interim in alpha); SELinux permissive

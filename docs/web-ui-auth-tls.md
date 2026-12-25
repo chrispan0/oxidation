@@ -131,6 +131,22 @@ systemd copies the credential into a private tmpfs directory only
 the service user can read; `oxidation-web` picks it up from
 `$CREDENTIALS_DIRECTORY` with no further flags.
 
+### Privilege drop after bind (Pure / root starts)
+
+Where the service manager starts `oxidation-web` as root
+(Oxidation Pure init does), `--drop-to-user NAME` (or
+`$OXIDATION_WEB_DROP_USER`) keeps root only long enough to read
+the token and bind the listener, then drops to NAME
+(setgroups/setgid/setuid plus `no_new_privs`, verified) before
+serving. The Pure service line drops to `nobody`. With a drop
+configured the token file must be a regular non-symlink file,
+mode 0600 or stricter, and not owned by the drop uid, so the
+dropped process cannot rewrite its own credential. Under
+systemd `DynamicUser=yes` the process is already unprivileged
+and the flag is unnecessary. Proof:
+`scripts/web-privsep-itest.sh` (user namespace, root bind and
+token read, serving as uid 65534).
+
 ## TLS via reverse proxy (recommended deployment)
 
 Keep `oxidation-web` on `127.0.0.1:9091` with a token, terminate TLS
