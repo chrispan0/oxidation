@@ -45,10 +45,13 @@
 #   OX_PURE_SKIP_QCOW2=1  skip the ESP qcow2 (direct-kernel bundle only)
 #   OX_PURE_KEYLESS=1     release mode: no admin seed key, no proof
 #                         key, no console password seed. First boot
-#                         generates the host key on var; operator
-#                         keys/password arrive via installer or
-#                         cloud-init seed. Fails closed if
-#                         OX_PURE_AUTHORIZED_KEYS is also set.
+#                         generates the host key on var; the first
+#                         credential arrives via installer, OXSEED
+#                         USB seed, NoCloud cidata seed, or the
+#                         local-console wizard. With none of those
+#                         it fails closed (no network services).
+#                         Fails closed if OX_PURE_AUTHORIZED_KEYS
+#                         is also set.
 #   OX_PURE_FIRMWARE_DIR  optional firmware bundle (e.g. Intel WiFi
 #                         blobs) copied to /lib/firmware. Never set
 #                         by default: firmware is an optional bundle,
@@ -136,8 +139,10 @@ mkdir -p "$ROOTFS/bin" "$ROOTFS/etc/oxidation" \
 chmod 1777 "$ROOTFS/tmp"
 
 # Module closure for: virtio disk + ext4 var/root, nftables guard
-# (ct/limit/log/reject), virtio/e1000e networking. Load order is in
-# pure.conf below; keep the two lists in sync.
+# (ct/limit/log/reject), virtio/e1000e networking, and first-boot
+# seed media (FAT/ISO9660 filesystems + USB storage/SCSI disk so
+# an OXSEED stick or cidata ISO is readable before networking).
+# Load order is in pure.conf below; keep the two lists in sync.
 for module in \
   kernel/drivers/block/virtio_blk.ko.xz \
   kernel/fs/mbcache.ko.xz \
@@ -162,7 +167,16 @@ for module in \
   kernel/net/core/failover.ko.xz \
   kernel/drivers/net/net_failover.ko.xz \
   kernel/drivers/net/virtio_net.ko.xz \
-  kernel/drivers/net/ethernet/intel/e1000e/e1000e.ko.xz; do
+  kernel/drivers/net/ethernet/intel/e1000e/e1000e.ko.xz \
+  kernel/fs/nls/nls_iso8859-1.ko.xz \
+  kernel/fs/fat/fat.ko.xz \
+  kernel/fs/fat/vfat.ko.xz \
+  kernel/drivers/cdrom/cdrom.ko.xz \
+  kernel/fs/isofs/isofs.ko.xz \
+  kernel/drivers/scsi/sd_mod.ko.xz \
+  kernel/drivers/scsi/sr_mod.ko.xz \
+  kernel/drivers/usb/storage/usb-storage.ko.xz \
+  kernel/drivers/usb/storage/uas.ko.xz; do
   base=$(basename "$module" .xz)
   podman cp "$CID:/usr/lib/modules/$KVER/$module" "$OUT/$base.xz"
   xz -dc "$OUT/$base.xz" > "$ROOTFS/lib/modules/$base"
@@ -263,6 +277,8 @@ var_device=auto
 guard=on
 selinux=permissive
 firstboot=on
+firstboot_wizard=on
+firstboot_wizard_timeout_secs=120
 admin_user=oxidation
 admin_uid=1000
 admin_gid=1000
@@ -295,6 +311,15 @@ module=/lib/modules/failover.ko
 module=/lib/modules/net_failover.ko
 module=/lib/modules/virtio_net.ko
 module=/lib/modules/e1000e.ko
+module=/lib/modules/nls_iso8859-1.ko
+module=/lib/modules/fat.ko
+module=/lib/modules/vfat.ko
+module=/lib/modules/cdrom.ko
+module=/lib/modules/isofs.ko
+module=/lib/modules/sd_mod.ko
+module=/lib/modules/sr_mod.ko
+module=/lib/modules/usb-storage.ko
+module=/lib/modules/uas.ko
 service=agent:/bin/oxidation-agent
 service=web:/bin/oxidation-web --bind 127.0.0.1:9091 --token-file /var/lib/oxidation/web-token --drop-to-user nobody
 service=ssh:/bin/oxidation-ssh-beta serve --privsep --listen 0.0.0.0:22 --config /var/lib/oxidation/ssh/config
