@@ -51,6 +51,12 @@ jobs:
         run: cargo build --workspace --locked
       - name: cargo test
         run: cargo test --workspace --locked
+      - name: cargo clippy (oxpkg https)
+        run: cargo clippy -p oxpkg --all-targets --features https --locked -- -D warnings
+      - name: cargo test (oxpkg https + no-default-features)
+        run: |
+          cargo test -p oxpkg --features https --locked
+          cargo test -p oxpkg --no-default-features --locked
       - name: cargo clippy (telemetry rustls)
         run: cargo clippy -p oxidation-telemetry --all-targets --features rustls --locked -- -D warnings
       - name: cargo test (telemetry rustls)

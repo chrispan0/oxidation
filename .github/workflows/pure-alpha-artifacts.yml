@@ -138,12 +138,15 @@ jobs:
       # oxidation-contain/https: oxidation-contain-pull is
       # required-features gated and both rootfs builders now
       # fail closed without it (containers ship in the rootfs,
-      # docs/pure-containers.md).
+      # docs/pure-containers.md). oxpkg/https: the shipped oxpkg
+      # must be the HTTPS repository-fetch build (it is the
+      # default feature; named here so a default change cannot
+      # silently ship a local-only package manager).
       - name: Build Oxidation workspace (static musl)
         run: |
           cargo build --workspace --release --locked \
             --target x86_64-unknown-linux-musl \
-            --features oxidation-contain/https,oxidation-wpa/transport
+            --features oxidation-contain/https,oxidation-wpa/transport,oxpkg/https
 
       # Pinned third-party base-system binaries, built by the same
       # packaging scripts shared with the VM builder: uutils coreutils

@@ -15,6 +15,7 @@
 mod auto_update;
 mod deployment;
 mod extra;
+mod extra_net;
 mod history;
 mod package_query;
 mod reboot_window;

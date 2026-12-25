@@ -1,0 +1,102 @@
+name: oxpkg signing (dry run)
+
+# Signing-pipeline rehearsal for `oxpkg extra` packages.
+# Runbook: docs/oxpkg-key-ceremony.md.
+#
+# Safety model:
+# - workflow_dispatch only, dry_run=true by default.
+# - The sign job sits behind the pure-alpha GitHub Environment so
+#   required-reviewer approval is exercised. Until Chris configures
+#   reviewers in Settings -> Environments -> pure-alpha, that
+#   environment is a named placeholder with NO protection; the job
+#   summary says so on every run.
+# - Signing here uses a THROWAWAY key generated inside the runner
+#   and deleted with it. The production oxpkg key is offline,
+#   held by Chris, and must never be added as a CI secret.
+# - A non-dry-run dispatch fails closed in the gate job. There is
+#   deliberately no CI path that signs real packages or publishes
+#   a repository; production signing follows the ceremony runbook.
+# - Uploaded artifacts contain the labelled dry-run repository and
+#   the throwaway public key only, never key material.
+
+"on":
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Dry run with throwaway key (false fails closed by design)
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oxpkg-signing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Gate (dry-run only, fail closed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Refuse non-dry-run
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" != "true" ]]; then
+            echo "::error::oxpkg production signing is offline (docs/oxpkg-key-ceremony.md). CI holds no signing key and publishes nothing; this workflow is a throwaway-key rehearsal only."
+            exit 1
+          fi
+          echo "oxpkg signing dry run: ref=$GITHUB_REF sha=$GITHUB_SHA"
+
+  dry-run-sign:
+    name: Throwaway-key pack, index, install, verify (dry run)
+    needs: gate
+    environment: pure-alpha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Build oxpkg (HTTPS fetch enabled)
+        run: cargo build -p oxpkg --features https --locked
+
+      - name: Signing dry run (throwaway key, tamper/unsigned refusal)
+        run: |
+          set -euo pipefail
+          scripts/oxpkg-signing-dry-run.sh ./target/debug/oxpkg dry-run-out
+          if find dry-run-out -name '*.key' | grep -q .; then
+            echo "::error::key material in dry-run output"
+            exit 1
+          fi
+          ls -R dry-run-out
+
+      - name: Upload labelled dry-run repository (no key material)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oxpkg-signing-THROWAWAY-DRY-RUN
+          path: dry-run-out/
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          {
+            echo "## oxpkg signing dry run (throwaway key)"
+            echo
+            echo "- Packed, indexed, installed, and verified the sample tool with a disposable key; tamper and unsigned-index refusal proven."
+            echo "- **Nothing was signed with a production key and nothing was published.** Do not point a client at the uploaded repository."
+            echo "- Production signing is offline by Chris: docs/oxpkg-key-ceremony.md."
+            echo "- If the pure-alpha environment has no required reviewers configured yet (Settings -> Environments), this job ran without an approval gate."
+          } >> "$GITHUB_STEP_SUMMARY"

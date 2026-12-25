@@ -149,7 +149,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 TARGET=x86_64-unknown-linux-musl
 PACKAGES="-p oxidation-init -p oxidation-web -p oxidation-agent \
   -p oxidation-ssh -p oxidation-pure -p oxidation-guard \
-  -p oxidation-net -p oxctl -p oxidation-contain -p oxidation-wpa \
+  -p oxidation-net -p oxctl -p oxpkg -p oxidation-contain -p oxidation-wpa \
   -p oxidation-backup"
 if [ -n "${OX_PURE_BIN_DIR:-}" ]; then
   BIN=$OX_PURE_BIN_DIR
@@ -182,9 +182,11 @@ else
   # pull an image into the store. oxidation-wpa/transport: PID 1
   # spawns `oxidation-wpa boot` for boot-time Wi-Fi; without the
   # feature the binary is a probe/selftest stub that cannot
-  # associate.
+  # associate. oxpkg/https: shipped oxpkg must fetch signed
+  # extra-tool repositories over HTTPS (default feature, named
+  # explicitly so it cannot silently regress to local-only).
   nice -n 15 cargo build --release --target "$TARGET" $PACKAGES \
-    --features oxidation-contain/https,oxidation-wpa/transport
+    --features oxidation-contain/https,oxidation-wpa/transport,oxpkg/https
   BIN=target/$TARGET/release
 fi
 for bin in oxidation-init oxidation-web oxidation-agent \

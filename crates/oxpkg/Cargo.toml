@@ -4,11 +4,23 @@ version="0.1.0"
 edition.workspace=true
 license.workspace=true
 description="Package CLI: RPM/dnf wrapper for the appliance image, signed extra-tool packages (oxpkg extra) for Pure"
+[features]
+# HTTPS repository fetch for oxpkg extra (extra_net.rs). Default
+# on so every shipped oxpkg can fetch; --no-default-features
+# builds a local-repo-only binary that refuses --repo-url
+# fail-closed instead of falling back to plain HTTP.
+default=["https"]
+https=["dep:rustls","dep:rustls-native-certs"]
+
 [dependencies]
 oxidation-update={path="../oxidation-update"}
 # oxpkg extra: signed manifests/index (same crates as oxidation-pure).
 ed25519-dalek="3"
 sha2="0.11"
+# Same rustls pins as oxidation-contain/oxidation-telemetry:
+# ring backend, TLS 1.2+1.3, native root store.
+rustls={version="0.23",optional=true,default-features=false,features=["ring","std","tls12"]}
+rustls-native-certs={version="0.8",optional=true}
 
 [lints]
 workspace = true

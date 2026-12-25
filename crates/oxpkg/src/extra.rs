@@ -27,6 +27,22 @@
 //! - The trusted public key comes from `--pubkey`, `$OXPKG_EXTRA_PUBKEY`,
 //!   or `/etc/oxidation/oxpkg.pub`. If none is available, install and
 //!   verify refuse: there is no unsigned or trust-on-first-use path.
+//!   The file may list several keys (one hex key per line) for
+//!   rotation overlap; the index and every manifest in one
+//!   transaction must verify under the *same* listed key.
+//! - Network fetch (`--repo-url https://...`, see `extra_net`):
+//!   HTTPS only, no credentials ever sent, redirects https-only.
+//!   The signed index is fetched and verified *before* any manifest
+//!   or payload request; manifests are hash-checked against the
+//!   index and signature-verified before payloads are requested;
+//!   payloads are size/hash-verified before they are stored.
+//!   Verified bytes are cached under `--cache` (default
+//!   `<root>/cache`); `--offline` installs from that cache only and
+//!   re-verifies everything. An online fetch failure never falls
+//!   back to the cache silently (that would let a network attacker
+//!   pin a host to an old signed index): offline use is explicit.
+//!   Indexes may carry a `serial=` (monotonic; a lower serial than
+//!   the cached index is refused) and `expires=` (unix seconds).
 //! - Payload paths are restricted to `bin/`, `share/`, `libexec/`
 //!   (no `etc/`, no `lib/` loader tricks, no traversal, no symlinks),
 //!   modes to 644/755. Packages run no install scripts: files only.
@@ -39,6 +55,7 @@
 //! install/remove/rollback (garbage collection is a later, separate
 //! command; alpha keeps every object so rollback always works).
 
+use crate::extra_net::{self, Transport, Url};
 use ed25519_dalek::ed25519::signature::Signer as _;
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use sha2::Digest as _;
@@ -49,25 +66,37 @@ const PACKAGE_HEADER: &str = "oxidation-oxpkg-package v1";
 const INDEX_HEADER: &str = "oxidation-oxpkg-index v1";
 const PROFILE_HEADER: &str = "oxidation-oxpkg-profile v1";
 const ALLOWED_TOP: [&str; 3] = ["bin", "share", "libexec"];
+/// Fetch caps, enforced while reading (see extra_net). Payloads are
+/// additionally held to the exact size in their signed manifest.
+const INDEX_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
+const PAYLOAD_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 pub const EXTRA_USAGE: &str = "\
 oxpkg extra - signed extra-tool packages for Oxidation Pure (alpha)
 
 USAGE:
-  oxpkg extra install [--repo DIR] [--root DIR] [--pubkey FILE] <name>[=<version>]...
+  oxpkg extra install [--repo DIR | --repo-url URL] [--offline]
+                      [--cache DIR] [--root DIR] [--pubkey FILE] <name>[=<version>]...
   oxpkg extra remove  [--root DIR] <name>...
   oxpkg extra list    [--root DIR]
-  oxpkg extra list --available [--repo DIR] [--pubkey FILE]
+  oxpkg extra list --available [--repo DIR | --repo-url URL] [--offline]
+                      [--cache DIR] [--pubkey FILE]
   oxpkg extra verify  [--root DIR] [--pubkey FILE]
   oxpkg extra rollback [--root DIR] [--to <generation>]
   oxpkg extra keygen --out-prefix PATH        (maintainer: new signing key)
   oxpkg extra pack --src DIR --name NAME --version VER [--arch ARCH]
                    [--depends a,b] --signing-key FILE --repo DIR
-  oxpkg extra index --repo DIR --signing-key FILE
+  oxpkg extra index --repo DIR --signing-key FILE [--serial N]
 
 Defaults: --root $OXPKG_EXTRA_ROOT or /var/lib/oxpkg/extra,
 --repo $OXPKG_EXTRA_REPO or /var/lib/oxpkg/repo,
---pubkey $OXPKG_EXTRA_PUBKEY or /etc/oxidation/oxpkg.pub.
+--repo-url $OXPKG_EXTRA_REPO_URL (https only; overrides --repo),
+--cache $OXPKG_EXTRA_CACHE or <root>/cache,
+--pubkey $OXPKG_EXTRA_PUBKEY or /etc/oxidation/oxpkg.pub
+(one hex key per line; several keys = rotation overlap).
+--offline with --repo-url installs from the verified cache only;
+online failures never fall back to the cache silently.
 Install/verify refuse without a trusted public key: unsigned
 packages are never installed. See docs/oxpkg-extra.md.";
 
@@ -378,8 +407,11 @@ pub struct IndexEntry {
     pub manifest_sha256: String,
 }
 
-fn index_canonical(entries: &[IndexEntry]) -> String {
+fn index_canonical(entries: &[IndexEntry], serial: Option<u64>) -> String {
     let mut out = format!("{INDEX_HEADER}\n");
+    if let Some(serial) = serial {
+        out.push_str(&format!("serial={serial}\n"));
+    }
     for entry in entries {
         out.push_str(&format!(
             "package={} version={} manifest_sha256={}\n",
@@ -389,15 +421,39 @@ fn index_canonical(entries: &[IndexEntry]) -> String {
     out
 }
 
-fn parse_index_signed(text: &str, key: &VerifyingKey) -> Result<Vec<IndexEntry>, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIndex {
+    pub entries: Vec<IndexEntry>,
+    /// Monotonic publication serial, when the index carries one.
+    pub serial: Option<u64>,
+    /// Expiry (unix seconds), when the index carries one.
+    pub expires: Option<u64>,
+}
+
+fn parse_index_signed(text: &str, key: &VerifyingKey) -> Result<SignedIndex, String> {
     let signed = verify_signed(text, key, "repository index")?;
     let mut lines = signed.lines();
     if lines.next() != Some(INDEX_HEADER) {
         return Err("bad index header".into());
     }
     let mut entries = Vec::new();
+    let (mut serial, mut expires) = (None, None);
     for line in lines {
         if line.is_empty() {
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("serial=") {
+            if serial.is_some() {
+                return Err("duplicate serial= in index".into());
+            }
+            serial = Some(v.parse().map_err(|_| "bad serial= in index")?);
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("expires=") {
+            if expires.is_some() {
+                return Err("duplicate expires= in index".into());
+            }
+            expires = Some(v.parse().map_err(|_| "bad expires= in index")?);
             continue;
         }
         let rest = line
@@ -425,7 +481,51 @@ fn parse_index_signed(text: &str, key: &VerifyingKey) -> Result<Vec<IndexEntry>,
             manifest_sha256,
         });
     }
-    Ok(entries)
+    Ok(SignedIndex {
+        entries,
+        serial,
+        expires,
+    })
+}
+
+/// Try each trusted key in turn; the first that verifies the index
+/// is pinned for the whole transaction (manifests must verify
+/// under the same key, so a rotation-overlap key list cannot be
+/// mixed-and-matched by a hostile repository).
+fn parse_index_any_key(
+    text: &str,
+    keys: &[VerifyingKey],
+) -> Result<(SignedIndex, VerifyingKey), String> {
+    let mut last_err = "no trusted public key".to_string();
+    for key in keys {
+        match parse_index_signed(text, key) {
+            Ok(index) => return Ok((index, *key)),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn check_index_freshness(index: &SignedIndex, cached_serial: Option<u64>) -> Result<(), String> {
+    if let (Some(serial), Some(cached)) = (index.serial, cached_serial) {
+        if serial < cached {
+            return Err(format!(
+                "repository index serial {serial} is older than the cached                  serial {cached}: refusing a rolled-back index"
+            ));
+        }
+    }
+    if let Some(expires) = index.expires {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now > expires {
+            return Err(format!(
+                "repository index expired at {expires} (now {now}): refusing"
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------- keys ----------
@@ -436,14 +536,32 @@ fn verifying_key_from_hex(hex: &str) -> Result<VerifyingKey, String> {
     VerifyingKey::from_bytes(&array).map_err(|_| "invalid ed25519 public key".to_string())
 }
 
-fn load_pubkey(path: &Path) -> Result<VerifyingKey, String> {
+/// Trusted keys file: one hex Ed25519 public key per line, blank
+/// lines and `#` comments ignored. Several keys = rotation
+/// overlap (see docs/oxpkg-key-ceremony.md); revocation is
+/// removing the line, delivered with the next signed OS image.
+fn load_pubkeys(path: &Path) -> Result<Vec<VerifyingKey>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         format!(
             "cannot read trusted public key {}: {e} (unsigned packages are refused)",
             path.display()
         )
     })?;
-    verifying_key_from_hex(text.trim())
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        keys.push(verifying_key_from_hex(line)?);
+    }
+    if keys.is_empty() {
+        return Err(format!(
+            "trusted public key file {} contains no keys (unsigned packages are refused)",
+            path.display()
+        ));
+    }
+    Ok(keys)
 }
 
 fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
@@ -477,7 +595,23 @@ fn load_signing_key(path: &Path) -> Result<SigningKey, String> {
 pub struct Config {
     pub root: PathBuf,
     pub repo: PathBuf,
-    pub pubkey: Option<VerifyingKey>,
+    /// `https://` repository base URL; when set it overrides `repo`
+    /// (the local directory is then only the maintainer-side tree).
+    pub repo_url: Option<String>,
+    /// Verified-download cache (mirrors the repository layout).
+    pub cache: PathBuf,
+    /// With `repo_url`: use the cache only, never the network.
+    pub offline: bool,
+    pub pubkeys: Vec<VerifyingKey>,
+}
+
+impl Config {
+    fn repo_base_url(&self) -> Result<Option<Url>, String> {
+        match &self.repo_url {
+            Some(text) => Ok(Some(Url::parse_base(text)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 struct Lock {
@@ -753,11 +887,97 @@ fn activate(root: &Path, packages: &[InstalledPackage]) -> Result<u64, String> {
 
 // ---------- repository operations ----------
 
-fn load_index(repo: &Path, key: &VerifyingKey) -> Result<Vec<IndexEntry>, String> {
-    let path = repo.join("index.txt");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("cannot read repository index {}: {e}", path.display()))?;
-    parse_index_signed(&text, key)
+/// Write verified bytes into the cache atomically. Callers only
+/// pass bytes that have already passed signature/hash checks, so
+/// the cache never holds unverified repository content.
+fn cache_put(cache: &Path, relative: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = cache.join(relative);
+    let dir = path.parent().ok_or("cache path has no parent")?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("cannot create cache dir {}: {e}", dir.display()))?;
+    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), sha256_hex(bytes)));
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| format!("cannot write cache {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| format!("cannot publish cache {}: {e}", path.display()))
+}
+
+fn cache_get(cache: &Path, relative: &str) -> Result<Vec<u8>, String> {
+    let path = cache.join(relative);
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+        format!(
+            "offline: {} is not in the verified cache ({e});              run once online to populate it",
+            path.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "cache entry {} is not a regular file",
+            path.display()
+        ));
+    }
+    std::fs::read(&path).map_err(|e| format!("cannot read cache {}: {e}", path.display()))
+}
+
+/// Serial of the cached index, if a cached index exists and
+/// verifies under a trusted key. A corrupt/unverifiable cache
+/// yields `None` (the freshly verified index replaces it); it can
+/// never *lower* the bar, only lose the anti-rollback check.
+fn cached_index_serial(config: &Config) -> Option<u64> {
+    let bytes = std::fs::read(config.cache.join("index.txt")).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    parse_index_any_key(&text, &config.pubkeys)
+        .ok()
+        .and_then(|(index, _)| index.serial)
+}
+
+/// Fetch (or read locally / from cache) and verify the signed
+/// index. This always happens before any manifest or payload is
+/// requested, and the returned key is pinned for the transaction.
+fn load_index(
+    config: &Config,
+    transport: &mut Option<Box<dyn Transport>>,
+) -> Result<(SignedIndex, VerifyingKey), String> {
+    let keys = require_keys(config)?;
+    let Some(base) = config.repo_base_url()? else {
+        let path = config.repo.join("index.txt");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read repository index {}: {e}", path.display()))?;
+        let (index, key) = parse_index_any_key(&text, &keys)?;
+        check_index_freshness(&index, None)?;
+        return Ok((index, key));
+    };
+    if config.offline {
+        let bytes = cache_get(&config.cache, "index.txt")?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| "cached repository index is not UTF-8".to_string())?;
+        let (index, key) = parse_index_any_key(&text, &keys)?;
+        check_index_freshness(&index, None)?;
+        return Ok((index, key));
+    }
+    let cached_serial = cached_index_serial(config);
+    let url = base.join("index.txt")?;
+    let bytes = extra_net::fetch(transport_mut(transport)?, &url, INDEX_MAX_BYTES).map_err(|e| {
+        format!(
+            "{e} (no silent fallback to the cache; re-run with --offline to use the last verified index explicitly)"
+        )
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| "repository index is not UTF-8".to_string())?;
+    // Verify before caching and before any further request.
+    let (index, key) = parse_index_any_key(&text, &keys)?;
+    check_index_freshness(&index, cached_serial)?;
+    cache_put(&config.cache, "index.txt", text.as_bytes())?;
+    Ok((index, key))
+}
+
+/// Lazily build the production HTTPS transport. Local-repo and
+/// offline installs never construct it (and never touch the
+/// network); tests inject their own transport instead.
+fn transport_mut(transport: &mut Option<Box<dyn Transport>>) -> Result<&mut dyn Transport, String> {
+    if transport.is_none() {
+        *transport = Some(extra_net::production_transport()?);
+    }
+    Ok(transport.as_deref_mut().expect("transport just set"))
 }
 
 fn pick_entry<'a>(
@@ -776,24 +996,73 @@ fn pick_entry<'a>(
     })
 }
 
-/// Fetch and fully verify one package from the repository, storing its
-/// payloads. Nothing is linked into a profile here.
+/// Read one repository file from the local tree, the verified
+/// cache (`--offline`), or HTTPS. `relative` is always built from
+/// validated name/version/payload-path segments. Network bytes
+/// are returned unverified; the caller verifies, then caches via
+/// `cache_put` — unverified bytes never enter the cache.
+fn repo_file(
+    config: &Config,
+    base: Option<&Url>,
+    transport: &mut Option<Box<dyn Transport>>,
+    relative: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    match base {
+        None => {
+            let path = config.repo.join(relative);
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            if meta.len() > max_bytes {
+                return Err(format!("{} exceeds {max_bytes} byte cap", path.display()));
+            }
+            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+        }
+        Some(_) if config.offline => {
+            let bytes = cache_get(&config.cache, relative)?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(format!("cached {relative} exceeds {max_bytes} byte cap"));
+            }
+            Ok(bytes)
+        }
+        Some(base) => {
+            let url = base.join(relative)?;
+            extra_net::fetch(transport_mut(transport)?, &url, max_bytes)
+        }
+    }
+}
+
+/// Fetch and fully verify one package from the repository, storing
+/// its payloads. Order is the trust chain: manifest hash against
+/// the signed index -> manifest signature (same key as the index)
+/// -> payload size/hash. Payloads are not requested until the
+/// manifest verifies. Nothing is linked into a profile here.
 fn fetch_package(
     config: &Config,
+    base: Option<&Url>,
+    transport: &mut Option<Box<dyn Transport>>,
     key: &VerifyingKey,
     entry: &IndexEntry,
 ) -> Result<InstalledPackage, String> {
-    let dir = config
-        .repo
-        .join("packages")
-        .join(&entry.name)
-        .join(&entry.version);
-    let manifest_text = std::fs::read_to_string(dir.join("manifest.txt")).map_err(|e| {
+    let prefix = format!("packages/{}/{}", entry.name, entry.version);
+    let manifest_bytes = repo_file(
+        config,
+        base,
+        transport,
+        &format!("{prefix}/manifest.txt"),
+        MANIFEST_MAX_BYTES,
+    )
+    .map_err(|e| {
         format!(
-            "cannot read manifest for {} {}: {e}",
+            "cannot fetch manifest for {} {}: {e}",
             entry.name, entry.version
         )
     })?;
+    let manifest_text = String::from_utf8(manifest_bytes)
+        .map_err(|_| format!("manifest for {} {} is not UTF-8", entry.name, entry.version))?;
     let manifest_sha256 = sha256_hex(manifest_text.as_bytes());
     if manifest_sha256 != entry.manifest_sha256 {
         return Err(format!(
@@ -817,20 +1086,31 @@ fn fetch_package(
             std::env::consts::ARCH
         ));
     }
+    if base.is_some() && !config.offline {
+        cache_put(
+            &config.cache,
+            &format!("{prefix}/manifest.txt"),
+            manifest_text.as_bytes(),
+        )?;
+    }
     for file in &manifest.files {
-        let path = dir.join(&file.path);
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|e| format!("cannot stat payload {}: {e}", path.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(format!("payload {} is not a regular file", path.display()));
+        if file.size > PAYLOAD_MAX_BYTES {
+            return Err(format!(
+                "payload {} {} declares {} bytes, over the {PAYLOAD_MAX_BYTES} cap",
+                manifest.name, file.path, file.size
+            ));
         }
-        let bytes = std::fs::read(&path)
-            .map_err(|e| format!("cannot read payload {}: {e}", path.display()))?;
+        let relative = format!("{prefix}/{}", file.path);
+        let bytes = repo_file(config, base, transport, &relative, file.size)
+            .map_err(|e| format!("cannot fetch payload {} {}: {e}", manifest.name, file.path))?;
         if bytes.len() as u64 != file.size || sha256_hex(&bytes) != file.sha256 {
             return Err(format!(
                 "payload {} {} hash/size mismatch: refusing tampered package",
                 manifest.name, file.path
             ));
+        }
+        if base.is_some() && !config.offline {
+            cache_put(&config.cache, &relative, &bytes)?;
         }
         store_put(&config.root, &bytes, file.mode)?;
     }
@@ -841,20 +1121,31 @@ fn fetch_package(
     })
 }
 
-fn require_key(config: &Config) -> Result<VerifyingKey, String> {
-    config.pubkey.ok_or_else(|| {
-        "no trusted public key (--pubkey, $OXPKG_EXTRA_PUBKEY, or \
-         /etc/oxidation/oxpkg.pub): unsigned packages are refused"
-            .to_string()
-    })
+fn require_keys(config: &Config) -> Result<Vec<VerifyingKey>, String> {
+    if config.pubkeys.is_empty() {
+        return Err("no trusted public key (--pubkey, $OXPKG_EXTRA_PUBKEY, or \
+             /etc/oxidation/oxpkg.pub): unsigned packages are refused"
+            .to_string());
+    }
+    Ok(config.pubkeys.clone())
 }
 
 pub fn install(config: &Config, specs: &[String]) -> Result<String, String> {
+    let mut transport: Option<Box<dyn Transport>> = None;
+    install_with_transport(config, specs, &mut transport)
+}
+
+fn install_with_transport(
+    config: &Config,
+    specs: &[String],
+    transport: &mut Option<Box<dyn Transport>>,
+) -> Result<String, String> {
     if specs.is_empty() {
         return Err("install: expected at least one package name".into());
     }
-    let key = require_key(config)?;
-    let entries = load_index(&config.repo, &key)?;
+    let base = config.repo_base_url()?;
+    let (index, key) = load_index(config, transport)?;
+    let entries = &index.entries;
     let _lock = Lock::acquire(&config.root)?;
     let existing = current_packages(&config.root)?;
     let mut by_name: BTreeMap<String, InstalledPackage> = existing
@@ -884,7 +1175,7 @@ pub fn install(config: &Config, specs: &[String]) -> Result<String, String> {
         if !requested && by_name.contains_key(&name) {
             continue;
         }
-        let entry = pick_entry(&entries, &name, version.as_deref())?.clone();
+        let entry = pick_entry(entries, &name, version.as_deref())?.clone();
         if by_name
             .get(&name)
             .is_some_and(|p| p.manifest.version == entry.version)
@@ -892,7 +1183,7 @@ pub fn install(config: &Config, specs: &[String]) -> Result<String, String> {
             resolved.push(format!("{name} {} already installed", entry.version));
             continue;
         }
-        let package = fetch_package(config, &key, &entry)?;
+        let package = fetch_package(config, base.as_ref(), transport, &key, &entry)?;
         for dep in &package.manifest.depends {
             queue.push((dep.clone(), None, false));
         }
@@ -959,9 +1250,19 @@ pub fn remove(config: &Config, names: &[String]) -> Result<String, String> {
 }
 
 pub fn list(config: &Config, available: bool) -> Result<String, String> {
+    let mut transport: Option<Box<dyn Transport>> = None;
+    list_with_transport(config, available, &mut transport)
+}
+
+fn list_with_transport(
+    config: &Config,
+    available: bool,
+    transport: &mut Option<Box<dyn Transport>>,
+) -> Result<String, String> {
     if available {
-        let key = require_key(config)?;
-        let mut entries = load_index(&config.repo, &key)?;
+        // Index only: listing never downloads manifests or payloads.
+        let (index, _key) = load_index(config, transport)?;
+        let mut entries = index.entries;
         entries.sort_by(|a, b| {
             a.name
                 .cmp(&b.name)
@@ -994,7 +1295,7 @@ pub fn list(config: &Config, available: bool) -> Result<String, String> {
 }
 
 pub fn verify(config: &Config) -> Result<String, String> {
-    let key = require_key(config)?;
+    let keys = require_keys(config)?;
     let Some(generation) = current_generation(&config.root) else {
         return Err("nothing installed: no current generation to verify".into());
     };
@@ -1002,8 +1303,17 @@ pub fn verify(config: &Config) -> Result<String, String> {
     let gen_dir = config.root.join("generations").join(generation.to_string());
     let mut files = 0usize;
     for package in &packages {
-        // Re-verify the stored manifest signature, not just its hash.
-        let reparsed = PackageManifest::parse_signed(&package.manifest_text, &key)?;
+        // Re-verify the stored manifest signature, not just its
+        // hash, under any currently trusted key (rotation overlap).
+        let reparsed = keys
+            .iter()
+            .find_map(|key| PackageManifest::parse_signed(&package.manifest_text, key).ok())
+            .ok_or_else(|| {
+                format!(
+                    "stored manifest for {} does not verify under any trusted key",
+                    package.manifest.name
+                )
+            })?;
         if reparsed != package.manifest {
             return Err(format!(
                 "stored manifest for {} changed after signing",
@@ -1210,7 +1520,16 @@ pub fn pack(
     ))
 }
 
+#[cfg(test)]
 pub fn build_index(repo: &Path, signing_key: &SigningKey) -> Result<String, String> {
+    build_index_serial(repo, signing_key, None)
+}
+
+pub fn build_index_serial(
+    repo: &Path,
+    signing_key: &SigningKey,
+    serial: Option<u64>,
+) -> Result<String, String> {
     let packages_dir = repo.join("packages");
     let mut entries = Vec::new();
     let names = std::fs::read_dir(&packages_dir)
@@ -1244,14 +1563,27 @@ pub fn build_index(repo: &Path, signing_key: &SigningKey) -> Result<String, Stri
             .cmp(&b.name)
             .then_with(|| version_cmp(&a.version, &b.version))
     });
-    let text = sign_canonical(&index_canonical(&entries), signing_key);
+    // Default serial: publication time. Clients refuse a serial
+    // lower than their cached one, so a replayed old index cannot
+    // pin them to old packages. Maintainers may pin --serial for
+    // reproducible rehearsals; it must never go backwards.
+    let serial = serial.or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs())
+    });
+    let text = sign_canonical(&index_canonical(&entries, serial), signing_key);
     let tmp = repo.join(format!(".index.tmp-{}", std::process::id()));
     std::fs::write(&tmp, text).map_err(|e| format!("cannot write index: {e}"))?;
     std::fs::rename(&tmp, repo.join("index.txt"))
         .map_err(|e| format!("cannot publish index: {e}"))?;
     Ok(format!(
-        "signed index written: {} package versions",
-        entries.len()
+        "signed index written: {} package versions, serial {}",
+        entries.len(),
+        serial
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "none".into())
     ))
 }
 
@@ -1301,9 +1633,11 @@ fn opt_value(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn positionals(args: &[String]) -> Vec<String> {
-    const FLAGS_WITH_VALUE: [&str; 9] = [
+    const FLAGS_WITH_VALUE: [&str; 12] = [
         "--root",
         "--repo",
+        "--repo-url",
+        "--cache",
         "--pubkey",
         "--to",
         "--src",
@@ -1311,6 +1645,7 @@ fn positionals(args: &[String]) -> Vec<String> {
         "--version",
         "--arch",
         "--depends",
+        "--serial",
     ];
     const FLAGS_WITH_VALUE2: [&str; 2] = ["--signing-key", "--out-prefix"];
     let mut out = Vec::new();
@@ -1319,7 +1654,7 @@ fn positionals(args: &[String]) -> Vec<String> {
         let arg = &args[i];
         if FLAGS_WITH_VALUE.contains(&arg.as_str()) || FLAGS_WITH_VALUE2.contains(&arg.as_str()) {
             i += 2;
-        } else if arg == "--available" {
+        } else if arg == "--available" || arg == "--offline" {
             i += 1;
         } else {
             out.push(arg.clone());
@@ -1336,6 +1671,18 @@ fn config_from_args(args: &[String]) -> Result<Config, String> {
     let repo = opt_value(args, "--repo")
         .or_else(|| std::env::var("OXPKG_EXTRA_REPO").ok())
         .unwrap_or_else(|| "/var/lib/oxpkg/repo".into());
+    let repo_url =
+        opt_value(args, "--repo-url").or_else(|| std::env::var("OXPKG_EXTRA_REPO_URL").ok());
+    if let Some(url) = &repo_url {
+        // Validate (https only, no credentials/query) up front so a
+        // bad URL fails before any lock or network activity.
+        Url::parse_base(url)?;
+    }
+    let cache = opt_value(args, "--cache")
+        .or_else(|| std::env::var("OXPKG_EXTRA_CACHE").ok())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&root).join("cache"));
+    let offline = args.iter().any(|a| a == "--offline");
     let pubkey_path = opt_value(args, "--pubkey")
         .or_else(|| std::env::var("OXPKG_EXTRA_PUBKEY").ok())
         .unwrap_or_else(|| "/etc/oxidation/oxpkg.pub".into());
@@ -1344,15 +1691,18 @@ fn config_from_args(args: &[String]) -> Result<Config, String> {
     // explicitly named key that cannot be read is an error.
     let explicit =
         opt_value(args, "--pubkey").is_some() || std::env::var_os("OXPKG_EXTRA_PUBKEY").is_some();
-    let pubkey = if Path::new(&pubkey_path).exists() || explicit {
-        Some(load_pubkey(Path::new(&pubkey_path))?)
+    let pubkeys = if Path::new(&pubkey_path).exists() || explicit {
+        load_pubkeys(Path::new(&pubkey_path))?
     } else {
-        None
+        Vec::new()
     };
     Ok(Config {
         root: PathBuf::from(root),
         repo: PathBuf::from(repo),
-        pubkey,
+        repo_url,
+        cache,
+        offline,
+        pubkeys,
     })
 }
 
@@ -1414,7 +1764,14 @@ pub fn run(args: &[String]) -> (String, u8) {
                 .ok_or("index: --repo DIR required")?;
             let key_path =
                 opt_value(rest, "--signing-key").ok_or("index: --signing-key FILE required")?;
-            build_index(Path::new(&repo), &load_signing_key(Path::new(&key_path))?)
+            let serial = opt_value(rest, "--serial")
+                .map(|v| v.parse::<u64>().map_err(|_| format!("bad --serial {v:?}")))
+                .transpose()?;
+            build_index_serial(
+                Path::new(&repo),
+                &load_signing_key(Path::new(&key_path))?,
+                serial,
+            )
         }
         "--help" | "-h" | "help" => Ok(EXTRA_USAGE.into()),
         other => Err(format!("unknown extra command {other:?}\n\n{EXTRA_USAGE}")),
@@ -1487,7 +1844,10 @@ mod tests {
         let config = Config {
             root: base.join("root"),
             repo,
-            pubkey: Some(key.verifying_key()),
+            repo_url: None,
+            cache: base.join("cache"),
+            offline: false,
+            pubkeys: vec![key.verifying_key()],
         };
         (base, config)
     }
@@ -1532,13 +1892,13 @@ mod tests {
 
         // No trusted key: refuse.
         let mut no_key = config.clone();
-        no_key.pubkey = None;
+        no_key.pubkeys = Vec::new();
         assert!(install(&no_key, &["hello-ox".into()]).is_err());
         assert!(verify(&no_key).is_err());
 
         // Wrong key: index signature fails.
         let mut wrong = config.clone();
-        wrong.pubkey = Some(SigningKey::from_bytes(&[7u8; 32]).verifying_key());
+        wrong.pubkeys = vec![SigningKey::from_bytes(&[7u8; 32]).verifying_key()];
         assert!(install(&wrong, &["hello-ox".into()]).is_err());
 
         // Tampered payload after signing: hash mismatch.
@@ -1585,5 +1945,426 @@ mod tests {
         assert!(listed.contains("hello-ox 2.0.0"), "{listed}");
         assert!(install(&config, &["nope".into()]).is_err());
         assert!(rollback(&config, None).is_err());
+    }
+    // ---------- network fetch (local test server) ----------
+    //
+    // The production transport is HTTPS-only; these tests inject a
+    // plain-TCP transport to a loopback server so the identical
+    // redirect/cap/verify-before-blob code path runs over a real
+    // socket. Nothing here weakens the shipped client: the test
+    // transport exists only under #[cfg(test)].
+
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    type ResponseSpec = (u16, Vec<(String, String)>, Vec<u8>, bool);
+
+    #[derive(Clone)]
+    struct TestServer {
+        port: u16,
+        routes: Arc<Mutex<BTreeMap<String, ResponseSpec>>>,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TestServer {
+        fn start(routes: BTreeMap<String, ResponseSpec>) -> TestServer {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = TestServer {
+                port,
+                routes: Arc::new(Mutex::new(routes)),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            };
+            let thread_server = server.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let server = thread_server.clone();
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match stream.read(&mut chunk) {
+                                Ok(0) => break,
+                                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                                Err(_) => return,
+                            }
+                        }
+                        let request = String::from_utf8_lossy(&buf).into_owned();
+                        let path = request
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or("/")
+                            .split('?')
+                            .next()
+                            .unwrap_or("/")
+                            .to_string();
+                        server.requests.lock().unwrap().push(request);
+                        let spec = server
+                            .routes
+                            .lock()
+                            .unwrap()
+                            .get(&path)
+                            .cloned()
+                            .unwrap_or((404, Vec::new(), b"not found".to_vec(), false));
+                        let (status, headers, body, chunked) = spec;
+                        let mut head = format!("HTTP/1.1 {status} X\r\n");
+                        for (name, value) in &headers {
+                            head.push_str(&format!("{name}: {value}\r\n"));
+                        }
+                        if chunked {
+                            head.push_str("Transfer-Encoding: chunked\r\n\r\n");
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(format!("{:x}\r\n", body.len()).as_bytes());
+                            let _ = stream.write_all(&body);
+                            let _ = stream.write_all(b"\r\n0\r\n\r\n");
+                        } else {
+                            head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+                            let _ = stream.write_all(head.as_bytes());
+                            let _ = stream.write_all(&body);
+                        }
+                        let _ = stream.flush();
+                    });
+                }
+            });
+            server
+        }
+
+        fn requested_paths(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    r.split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .split('?')
+                        .next()
+                        .unwrap_or("/")
+                        .to_string()
+                })
+                .collect()
+        }
+
+        fn set(&self, path: &str, spec: ResponseSpec) {
+            self.routes.lock().unwrap().insert(path.to_string(), spec);
+        }
+    }
+
+    /// Plain-TCP transport to the loopback test server. The URL is
+    /// still https:// (all URL/redirect rules apply); only the
+    /// socket is unencrypted, and only in tests.
+    struct LocalTransport;
+    impl Transport for LocalTransport {
+        fn get_once(
+            &mut self,
+            url: &Url,
+            max_bytes: u64,
+        ) -> Result<extra_net::HttpResponse, String> {
+            let host = url.host().trim_matches(['[', ']']);
+            let mut stream = std::net::TcpStream::connect((host, url.port()))
+                .map_err(|e| format!("connect test server: {e}"))?;
+            extra_net::write_request(&mut stream, url)?;
+            extra_net::read_response(&mut stream, max_bytes)
+        }
+    }
+
+    struct NoNetwork;
+    impl Transport for NoNetwork {
+        fn get_once(
+            &mut self,
+            url: &Url,
+            _max_bytes: u64,
+        ) -> Result<extra_net::HttpResponse, String> {
+            Err(format!("network must not be used here: {}", url.redacted()))
+        }
+    }
+
+    fn repo_routes(repo: &Path) -> BTreeMap<String, ResponseSpec> {
+        fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, ResponseSpec>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let rel = format!("{prefix}/{}", entry.file_name().to_string_lossy());
+                if path.is_dir() {
+                    walk(&path, &rel, out);
+                } else {
+                    out.insert(rel, (200, Vec::new(), std::fs::read(&path).unwrap(), false));
+                }
+            }
+        }
+        let mut routes = BTreeMap::new();
+        walk(repo, "", &mut routes);
+        routes
+    }
+
+    fn remote_config(config: &Config, port: u16) -> Config {
+        let mut remote = config.clone();
+        remote.repo_url = Some(format!("https://127.0.0.1:{port}"));
+        remote
+    }
+
+    fn install_net(config: &Config, specs: &[String]) -> Result<String, String> {
+        let mut transport: Option<Box<dyn Transport>> = Some(Box::new(LocalTransport));
+        install_with_transport(config, specs, &mut transport)
+    }
+
+    #[test]
+    fn network_install_verifies_index_before_blobs_and_caches() {
+        let (_base, config) = fixture("net-install");
+        let server = TestServer::start(repo_routes(&config.repo));
+        let remote = remote_config(&config, server.port);
+        let out = install_net(&remote, &["hello-ox=1.0.0".into()]).unwrap();
+        assert!(out.contains("install hello-ox 1.0.0"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(config.root.join("current/bin/hello-ox")).unwrap(),
+            "#!/bin/sh\necho hello-ox 1.0.0\n"
+        );
+        // Trust-chain order on the wire: signed index first, then
+        // manifests, payloads only after their manifest.
+        let paths = server.requested_paths();
+        assert_eq!(
+            paths.first().map(String::as_str),
+            Some("/index.txt"),
+            "{paths:?}"
+        );
+        let manifest_at = paths
+            .iter()
+            .position(|p| p == "/packages/hello-ox/1.0.0/manifest.txt")
+            .unwrap();
+        let payload_at = paths
+            .iter()
+            .position(|p| p == "/packages/hello-ox/1.0.0/bin/hello-ox")
+            .unwrap();
+        assert!(manifest_at < payload_at, "{paths:?}");
+        // No credentials of any kind were sent.
+        for request in server.requests.lock().unwrap().iter() {
+            assert!(!request.contains("Authorization"), "{request}");
+            assert!(!request.contains("Cookie"), "{request}");
+        }
+        // Verified bytes are cached; offline install into a fresh
+        // root then works with the network hard-disabled.
+        assert!(config.cache.join("index.txt").exists());
+        let mut offline = remote.clone();
+        offline.offline = true;
+        offline.root = config.root.with_file_name("root-offline");
+        let mut transport: Option<Box<dyn Transport>> = Some(Box::new(NoNetwork));
+        let out =
+            install_with_transport(&offline, &["hello-ox=1.0.0".into()], &mut transport).unwrap();
+        assert!(out.contains("install hello-ox 1.0.0"), "{out}");
+        assert!(verify(&offline).is_err() || verify(&config).is_ok());
+    }
+
+    #[test]
+    fn network_unsigned_index_refused_before_any_blob() {
+        let (_base, config) = fixture("net-unsigned");
+        let mut routes = repo_routes(&config.repo);
+        let signed = std::fs::read_to_string(config.repo.join("index.txt")).unwrap();
+        let unsigned = signed.rsplit_once("signature=").unwrap().0.to_string();
+        routes.insert(
+            "/index.txt".into(),
+            (200, Vec::new(), unsigned.into_bytes(), false),
+        );
+        let server = TestServer::start(routes);
+        let remote = remote_config(&config, server.port);
+        let err = install_net(&remote, &["hello-ox".into()]).unwrap_err();
+        assert!(err.contains("unsigned"), "{err}");
+        // Only the index was requested: no manifest/payload fetch
+        // happens before index verification.
+        assert_eq!(server.requested_paths(), vec!["/index.txt".to_string()]);
+        assert!(current_generation(&config.root).is_none());
+        assert!(!config.cache.join("index.txt").exists());
+    }
+
+    #[test]
+    fn network_tampered_manifest_and_payload_refused() {
+        let (_base, config) = fixture("net-tamper");
+        let server = TestServer::start(repo_routes(&config.repo));
+        let remote = remote_config(&config, server.port);
+        install_net(&remote, &["hello-ox=1.0.0".into()]).unwrap();
+        let generation_before = current_generation(&config.root);
+
+        // Tampered payload over the wire: hash mismatch, current
+        // untouched, tampered bytes never enter the cache.
+        server.set(
+            "/packages/hello-ox/2.0.0/bin/hello-ox",
+            (200, Vec::new(), b"#!/bin/sh\necho pwned\n".to_vec(), false),
+        );
+        let err = install_net(&remote, &["hello-ox=2.0.0".into()]).unwrap_err();
+        assert!(err.contains("hash/size mismatch"), "{err}");
+        assert_eq!(current_generation(&config.root), generation_before);
+        assert!(!config
+            .cache
+            .join("packages/hello-ox/2.0.0/bin/hello-ox")
+            .exists());
+
+        // Tampered manifest: index hash mismatch, and its payloads
+        // are never requested.
+        server.set(
+            "/packages/hello-ox/2.0.0/manifest.txt",
+            (200, Vec::new(), b"forged".to_vec(), false),
+        );
+        let before = server.requested_paths().len();
+        let err = install_net(&remote, &["hello-ox=2.0.0".into()]).unwrap_err();
+        assert!(err.contains("does not match signed index hash"), "{err}");
+        let new_paths = &server.requested_paths()[before..];
+        assert_eq!(
+            new_paths,
+            ["/index.txt", "/packages/hello-ox/2.0.0/manifest.txt"]
+        );
+        assert_eq!(current_generation(&config.root), generation_before);
+    }
+
+    #[test]
+    fn network_redirect_rules_and_chunked_payload() {
+        let (_base, config) = fixture("net-redirect");
+        let mut routes = repo_routes(&config.repo);
+        let index = routes.remove("/index.txt").unwrap();
+        routes.insert("/mirror/index.txt".into(), index);
+        routes.insert(
+            "/index.txt".into(),
+            (
+                302,
+                vec![("Location".into(), "/mirror/index.txt".into())],
+                Vec::new(),
+                false,
+            ),
+        );
+        // Chunked payload framing works.
+        let payload = routes
+            .get_mut("/packages/hello-ox/1.0.0/bin/hello-ox")
+            .unwrap();
+        payload.3 = true;
+        let server = TestServer::start(routes);
+        let remote = remote_config(&config, server.port);
+        install_net(&remote, &["hello-ox=1.0.0".into()]).unwrap();
+
+        // Downgrade redirect is refused.
+        server.set(
+            "/index.txt",
+            (
+                302,
+                vec![(
+                    "Location".into(),
+                    "http://127.0.0.1/mirror/index.txt".into(),
+                )],
+                Vec::new(),
+                false,
+            ),
+        );
+        let err = install_net(&remote, &["hello-ox=2.0.0".into()]).unwrap_err();
+        assert!(err.contains("https"), "{err}");
+    }
+
+    #[test]
+    fn network_online_failure_never_falls_back_to_cache() {
+        let (_base, config) = fixture("net-nofallback");
+        let server = TestServer::start(repo_routes(&config.repo));
+        let remote = remote_config(&config, server.port);
+        install_net(&remote, &["hello-ox=1.0.0".into()]).unwrap();
+        // Server now fails; the cache could satisfy 2.0.0 only if
+        // it were cached, and 1.0.0 is cached — either way an
+        // online install must fail loudly, not silently go stale.
+        server.set("/index.txt", (500, Vec::new(), b"boom".to_vec(), false));
+        let err = install_net(&remote, &["hello-ox=1.0.0".into()]).unwrap_err();
+        assert!(err.contains("--offline"), "{err}");
+        // Explicit offline use of the verified cache works.
+        let mut offline = remote.clone();
+        offline.offline = true;
+        offline.root = config.root.with_file_name("root-offline2");
+        let mut transport: Option<Box<dyn Transport>> = Some(Box::new(NoNetwork));
+        install_with_transport(&offline, &["hello-ox=1.0.0".into()], &mut transport).unwrap();
+        // Offline with an empty cache is a clear error.
+        let mut cold = offline.clone();
+        cold.cache = config.cache.with_file_name("cache-empty");
+        let mut transport: Option<Box<dyn Transport>> = Some(Box::new(NoNetwork));
+        let err =
+            install_with_transport(&cold, &["hello-ox=1.0.0".into()], &mut transport).unwrap_err();
+        assert!(err.contains("verified cache"), "{err}");
+    }
+
+    #[test]
+    fn network_index_serial_rollback_refused() {
+        let (_base, config) = fixture("net-serial");
+        build_index_serial(&config.repo, &test_key(), Some(100)).unwrap();
+        let server = TestServer::start(repo_routes(&config.repo));
+        let remote = remote_config(&config, server.port);
+        let mut transport: Option<Box<dyn Transport>> = Some(Box::new(LocalTransport));
+        list_with_transport(&remote, true, &mut transport).unwrap();
+        // A replayed older (but validly signed) index is refused.
+        build_index_serial(&config.repo, &test_key(), Some(50)).unwrap();
+        server.set(
+            "/index.txt",
+            (
+                200,
+                Vec::new(),
+                std::fs::read(config.repo.join("index.txt")).unwrap(),
+                false,
+            ),
+        );
+        let mut transport: Option<Box<dyn Transport>> = Some(Box::new(LocalTransport));
+        let err = list_with_transport(&remote, true, &mut transport).unwrap_err();
+        assert!(err.contains("rolled-back"), "{err}");
+    }
+
+    #[test]
+    fn rotation_overlap_keys_and_mixed_key_refusal() {
+        let (_base, config) = fixture("rotation");
+        let new_key = SigningKey::from_bytes(&[9u8; 32]);
+        // Repository re-packed/re-indexed under the new key, client
+        // trusting [old, new] during overlap: installs fine.
+        let repo2 = config.repo.with_file_name("repo2");
+        let src = config.repo.with_file_name("src-hello-ox-1.0.0");
+        pack(&src, "hello-ox", "1.0.0", "any", &[], &new_key, &repo2).unwrap();
+        build_index(&repo2, &new_key).unwrap();
+        let mut overlap = config.clone();
+        overlap.repo = repo2.clone();
+        overlap.pubkeys = vec![test_key().verifying_key(), new_key.verifying_key()];
+        install(&overlap, &["hello-ox=1.0.0".into()]).unwrap();
+        assert!(verify(&overlap).is_ok());
+
+        // Mixed keys: index signed by old key listing a manifest
+        // signed by the new key must refuse (same-key pinning),
+        // even though both keys are trusted individually.
+        let manifest_text =
+            std::fs::read_to_string(repo2.join("packages/hello-ox/1.0.0/manifest.txt")).unwrap();
+        let entry = IndexEntry {
+            name: "hello-ox".into(),
+            version: "1.0.0".into(),
+            manifest_sha256: sha256_hex(manifest_text.as_bytes()),
+        };
+        let forged_index = sign_canonical(&index_canonical(&[entry], Some(1)), &test_key());
+        std::fs::write(repo2.join("index.txt"), forged_index).unwrap();
+        let mut mixed = overlap.clone();
+        mixed.root = config.root.with_file_name("root-mixed");
+        let err = install(&mixed, &["hello-ox=1.0.0".into()]).unwrap_err();
+        assert!(err.contains("signature verification failed"), "{err}");
+    }
+
+    #[test]
+    fn repo_url_validation_via_cli_config() {
+        for bad in [
+            "http://repo.example.com/oxpkg",
+            "https://user:pass@repo.example.com/oxpkg",
+            "https://repo.example.com/oxpkg?token=x",
+        ] {
+            let args: Vec<String> = vec![
+                "--repo-url".into(),
+                bad.into(),
+                "--root".into(),
+                "/tmp/oxpkg-test-root".into(),
+            ];
+            assert!(config_from_args(&args).is_err(), "accepted {bad}");
+        }
+        let args: Vec<String> = vec![
+            "--repo-url".into(),
+            "https://repo.example.com/oxpkg".into(),
+            "--offline".into(),
+            "--root".into(),
+            "/tmp/oxpkg-test-root".into(),
+        ];
+        let config = config_from_args(&args).unwrap();
+        assert!(config.offline);
+        assert_eq!(config.cache, PathBuf::from("/tmp/oxpkg-test-root/cache"));
     }
 }

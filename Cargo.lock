@@ -1220,6 +1220,8 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "oxidation-update",
+ "rustls",
+ "rustls-native-certs",
  "sha2",
 ]
 
