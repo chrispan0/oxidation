@@ -206,6 +206,8 @@ jobs:
           set -euo pipefail
           OX_PURE_KEYLESS=1 OX_PURE_REQUIRE_QCOW2=1 \
           OX_PURE_BIN_DIR="$PWD/target/x86_64-unknown-linux-musl/release" \
+          OX_PURE_BRUSH_BIN="$RUNNER_TEMP/brush-build/brush" \
+          OX_PURE_COREUTILS_BIN="$RUNNER_TEMP/coreutils-build/coreutils" \
           OX_PURE_KERNEL_DIR="$RUNNER_TEMP/kernel-donor" \
           OX_PURE_OUT="$RUNNER_TEMP/pure-bundle" \
             scripts/pure-build-vm.sh

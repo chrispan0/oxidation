@@ -45,6 +45,12 @@ has 'OX_PURE_REQUIRE_QCOW2=1' "missing image tool fails closed"
 has 'scripts/pure-build-iso.sh' "ISO builder wired"
 has 'kernel-donor.txt' "donor provenance shipped in dist"
 hasnt 'qcow2 blocked|ISO blocked' "old builder blockers removed"
+has 'packaging/brush/build-brush.sh' "pinned brush build step"
+has 'packaging/coreutils/build-coreutils.sh' "pinned coreutils build step"
+has 'brush-sh-conformance' "brush sh conformance gate in CI"
+has '--brush' "brush passed to rootfs assembler"
+has 'OX_PURE_BRUSH_BIN' "brush passed to VM bundle builder"
+has 'OX_PURE_COREUTILS_BIN' "coreutils passed to VM bundle builder"
 hasnt 'cosign sign .*--key|COSIGN_PASSWORD|--tlog-upload=false' \
     "no key-based signing, Rekor upload stays on for blobs"
 
