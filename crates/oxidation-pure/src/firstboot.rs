@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn web_token_generated_once_kept_and_never_reported() {
         let var = temp_var("webtoken");
-        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB)).unwrap();
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB), None).unwrap();
         assert!(
             !var.join("lib/oxidation/web-token").exists(),
             "installer staging must not create a web token"
@@ -768,7 +768,7 @@ mod tests {
     #[test]
     fn invalid_existing_web_token_fails_closed() {
         let var = temp_var("webtoken-bad");
-        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB)).unwrap();
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB), None).unwrap();
         fs::create_dir_all(var.join("lib/oxidation")).unwrap();
         fs::write(var.join("lib/oxidation/web-token"), "short\n").unwrap();
         assert!(run(&config(var.clone())).is_err());

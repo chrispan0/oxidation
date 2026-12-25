@@ -74,8 +74,7 @@ fn main() {
     match run(&config) {
         Ok(report) => {
             println!(
-                "OXIDATION_FIRSTBOOT_OK host_key={} fingerprint={} authorized_keys={} seeded={} console={} hostname={}",
-                "OXIDATION_FIRSTBOOT_OK host_key={} fingerprint={} authorized_keys={} seeded={} hostname={} web_token={}",
+                "OXIDATION_FIRSTBOOT_OK host_key={} fingerprint={} authorized_keys={} seeded={} console={} hostname={} web_token={}",
                 if report.host_key_generated {
                     "generated"
                 } else {
