@@ -13,8 +13,9 @@ set -eu
 OUT=${OX_PURE_OUT:-output/pure}
 ISO=${1:-$OUT/oxidation-pure.iso}
 command -v xorriso >/dev/null || { echo "FAIL: xorriso not found" >&2; exit 1; }
-[ -f "$OUT/vmlinuz" ] && [ -f "$OUT/initramfs.cpio.gz" ] || {
-  echo "FAIL: run OX_PURE_KEYLESS=1 scripts/pure-build-vm.sh first" >&2; exit 1; }
+if [ ! -f "$OUT/vmlinuz" ] || [ ! -f "$OUT/initramfs.cpio.gz" ]; then
+  echo "FAIL: run OX_PURE_KEYLESS=1 scripts/pure-build-vm.sh first" >&2; exit 1
+fi
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 mkdir -p "$STAGE/boot" "$STAGE/EFI/BOOT"

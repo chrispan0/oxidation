@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2016 # cases single-quoted on purpose: candidate shell expands them
 # POSIX sh conformance gate for brush as /bin/sh.
 # Usage: sh scripts/brush-sh-conformance.sh [path-to-sh]
 # Runs the cases under the candidate shell, invoked as "sh".

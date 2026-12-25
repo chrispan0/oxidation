@@ -183,18 +183,18 @@ podman rm -f "$CID" >/dev/null
 trap - EXIT INT TERM
 
 echo "== assembling rootfs =="
-install -m 0755 $BIN/oxidation-init "$ROOTFS/init"
+install -m 0755 "$BIN/oxidation-init" "$ROOTFS/init"
 # Hardlinks keep the initramfs small: /init, oxsh, and the
 # supervisor binary are one Rust binary with argv0 dispatch.
 ln "$ROOTFS/init" "$ROOTFS/bin/oxsh"
 ln "$ROOTFS/init" "$ROOTFS/bin/oxidation-init"
-install -m 0755 $BIN/oxidation-web "$ROOTFS/bin/oxidation-web"
-install -m 0755 $BIN/oxidation-agent "$ROOTFS/bin/oxidation-agent"
-install -m 0755 $BIN/oxidation-ssh-beta "$ROOTFS/bin/oxidation-ssh-beta"
-install -m 0755 $BIN/oxidation-pure-firstboot "$ROOTFS/bin/oxidation-pure-firstboot"
-install -m 0755 $BIN/oxidation-guard "$ROOTFS/bin/oxidation-guard"
-install -m 0755 $BIN/oxidation-netd "$ROOTFS/bin/oxidation-netd"
-install -m 0755 $BIN/oxctl "$ROOTFS/bin/oxctl"
+install -m 0755 "$BIN/oxidation-web" "$ROOTFS/bin/oxidation-web"
+install -m 0755 "$BIN/oxidation-agent" "$ROOTFS/bin/oxidation-agent"
+install -m 0755 "$BIN/oxidation-ssh-beta" "$ROOTFS/bin/oxidation-ssh-beta"
+install -m 0755 "$BIN/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-pure-firstboot"
+install -m 0755 "$BIN/oxidation-guard" "$ROOTFS/bin/oxidation-guard"
+install -m 0755 "$BIN/oxidation-netd" "$ROOTFS/bin/oxidation-netd"
+install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
 if [ -n "${OX_PURE_BRUSH_BIN:-}" ]; then
   desc=$(file -b "$OX_PURE_BRUSH_BIN")
   case "$desc" in
