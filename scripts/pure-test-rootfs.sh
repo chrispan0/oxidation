@@ -46,7 +46,7 @@ inroot() {
     mount -t proc proc "$1/proc" 2>/dev/null
     mount -t sysfs sys "$1/sys" 2>/dev/null
     mount -t devtmpfs dev "$1/dev" 2>/dev/null
-    shift; exec chroot "$@"' _ "$rootfs" "$rootfs" "$@"
+    shift; exec env TMPDIR=/tmp chroot "$@"' _ "$rootfs" "$rootfs" "$@"
 }
 # brush is /bin/sh and the login shell; it must exist and run
 # POSIX scripts inside the rootfs, not only on the build host.

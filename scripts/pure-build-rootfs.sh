@@ -110,7 +110,11 @@ if [ "$cu_size" -gt "$coreutils_budget" ]; then
   echo "ERROR: coreutils $cu_size bytes exceeds budget $coreutils_budget" >&2
   fail=1
 fi
-applets="$("$coreutils" --list 2>/dev/null | sed -e 's/^\[ //' -e 's/ \]$//' || true)"
+# Multicall dispatch is by argv0: --list only works when the
+# binary is named coreutils, so ask through the installed copy.
+# Output is a bracketed one-per-line list (105 names; the "["
+# test alias is added below, 106 applet names in total).
+applets="$("$out/usr/bin/coreutils" --list 2>/dev/null | tr '[]\n' '   ' || true)"
 if [ -z "$applets" ]; then
   echo "coreutils --list gave nothing; applet symlinks skipped" >&2
   fail=1
@@ -124,7 +128,9 @@ else
     ln -s coreutils "$out/usr/bin/$a"
     count=$((count + 1))
   done
-  echo "coreutils applets linked: $count"
+  ln -s coreutils "$out/usr/bin/["
+  count=$((count + 1))
+  echo "coreutils applets linked: $count (including [ test alias)"
   for required in cp mv rm df cat ls mkdir test false; do
     case " $applets " in
       *" $required "*) ;;

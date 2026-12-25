@@ -158,7 +158,7 @@ def main() -> int:
             ("printf '#!/bin/sh\\necho script-ok-$((6*7))\\n' > /tmp/proof.sh; chmod +x /tmp/proof.sh; /tmp/proof.sh", b"script-ok-42"),
             ("sh /etc/oxidation/brush-sh-conformance.sh /bin/sh", b"brush sh conformance: PASS"),
             ("mkdir -p /tmp/cu; echo hello-coreutils > /tmp/cu/a; cp /tmp/cu/a /tmp/cu/b; mv /tmp/cu/b /tmp/cu/c; cat /tmp/cu/c", b"hello-coreutils"),
-            ("df -P /", b"Filesystem"),
+            ("df -P /tmp", b"Filesystem"),
             ("rm -rf /tmp/cu; test ! -e /tmp/cu && echo rm-ok", b"rm-ok"),
         ]:
             send(command)

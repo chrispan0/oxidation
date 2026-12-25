@@ -326,7 +326,10 @@ if [ -n "$COREUTILS_BIN" ]; then
     echo "FAIL: coreutils $cu_size bytes exceeds budget ${OX_PURE_COREUTILS_BUDGET_BYTES:-14000000}" >&2
     exit 1
   fi
-  applets=$("$COREUTILS_BIN" --list 2>/dev/null | sed -e 's/^\[ //' -e 's/ \]$//' || true)
+  # Multicall dispatch is by argv0: ask the installed copy, which
+  # is named coreutils. Bracketed one-per-line list, 105 names;
+  # the "[" test alias below makes 106 applet names.
+  applets=$("$ROOTFS/bin/coreutils" --list 2>/dev/null | tr '[]\n' '   ' || true)
   if [ -z "$applets" ]; then
     echo "FAIL: coreutils --list gave nothing" >&2; exit 1
   fi
@@ -339,7 +342,9 @@ if [ -n "$COREUTILS_BIN" ]; then
     ln -s coreutils "$ROOTFS/bin/$a"
     count=$((count + 1))
   done
-  echo "coreutils applets linked: $count"
+  ln -s coreutils "$ROOTFS/bin/["
+  count=$((count + 1))
+  echo "coreutils applets linked: $count (including [ test alias)"
   for required in cp mv rm df cat ls mkdir test false; do
     case " $applets " in
       *" $required "*) ;;

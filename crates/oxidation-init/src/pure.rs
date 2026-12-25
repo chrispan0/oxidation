@@ -2281,14 +2281,7 @@ fn run_console_login() -> io::Result<()> {
             audit(&user, "success");
             println!("Welcome, {user}.");
             if user == "root" {
-                return exec_login_shell(
-                    "root",
-                    "/root",
-                    None,
-                    &admin_user,
-                    admin_uid,
-                    admin_gid,
-                );
+                return exec_login_shell("root", "/root", None, &admin_user, admin_uid, admin_gid);
             }
             let home = format!("/var/home/{admin_user}");
             return exec_login_shell(
