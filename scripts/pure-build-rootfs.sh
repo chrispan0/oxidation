@@ -74,6 +74,7 @@ ln -s ../lib "$out/usr/lib64" 2>/dev/null || true
 # Oxidation's own crates.
 for b in "$oxidation_bin"/oxidation-* "$oxidation_bin"/oxctl "$oxidation_bin"/oxpkg; do
   [ -f "$b" ] || continue
+  case "$b" in *.d) continue;; esac
   name="$(basename "$b")"
   install -s -m 0755 "$b" "$out/usr/bin/$name"
   check_static "$b" "$name" 0
