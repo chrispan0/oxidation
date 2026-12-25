@@ -52,6 +52,15 @@ pub struct BetaConfig {
     pub penalty_subnet_threshold: u32,
     pub penalty_base_ban_secs: u64,
     pub penalty_max_ban_secs: u64,
+    /// Privsep pre-auth worker account (`serve --privsep` monitor
+    /// mode). Empty means auto: `oxidation-ssh` when it exists in
+    /// /etc/passwd, else `nobody`. Never root, never the admin.
+    pub privsep_worker_user: String,
+    /// Require RFC 4252 signature evidence in worker auth claims.
+    /// russh 0.67.1 does not expose the raw signature/session id to
+    /// handlers yet, so enabling this today fails closed for every
+    /// login; it is the beta gate switch for the upstream hook.
+    pub privsep_require_signature: bool,
 }
 
 impl Default for BetaConfig {
@@ -73,6 +82,8 @@ impl Default for BetaConfig {
             penalty_subnet_threshold: 25,
             penalty_base_ban_secs: 60,
             penalty_max_ban_secs: 3600,
+            privsep_worker_user: String::new(),
+            privsep_require_signature: false,
         }
     }
 }
@@ -198,6 +209,25 @@ impl BetaConfig {
                 "penalty_max_ban_secs" => {
                     config.penalty_max_ban_secs = bounded_u64(value, key, 1..=604_800)?
                 }
+                "privsep_worker_user" => {
+                    if !valid_admin_user(value) {
+                        return Err(format!(
+                            "privsep_worker_user must be a non-root account name, got {value:?}"
+                        ));
+                    }
+                    config.privsep_worker_user = value.to_string();
+                }
+                "privsep_require_signature" => {
+                    config.privsep_require_signature = match value {
+                        "yes" | "true" => true,
+                        "no" | "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "privsep_require_signature must be yes/no, got {value:?}"
+                            ))
+                        }
+                    }
+                }
                 other => {
                     return Err(format!(
                         "config line {line_number}: unknown key {other:?} (refusing to start)"
@@ -210,6 +240,13 @@ impl BetaConfig {
         }
         if config.penalty_base_ban_secs > config.penalty_max_ban_secs {
             return Err("penalty_base_ban_secs must be <= penalty_max_ban_secs".into());
+        }
+        if !config.privsep_worker_user.is_empty() && config.privsep_worker_user == config.admin_user
+        {
+            return Err(
+                "privsep_worker_user must differ from admin_user (worker is pre-auth,                  admin is post-auth; one account would erase the split)"
+                    .into(),
+            );
         }
         if !valid_admin_user(&config.admin_user) {
             return Err(

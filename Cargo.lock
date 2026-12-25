@@ -1073,8 +1073,11 @@ dependencies = [
 name = "oxidation-ssh"
 version = "0.2.0"
 dependencies = [
+ "nix 0.31.4",
  "portable-pty",
  "russh",
+ "rustix",
+ "signature",
  "tokio",
 ]
 

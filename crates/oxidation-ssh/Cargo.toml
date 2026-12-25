@@ -25,3 +25,13 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "io-
 # (workspace lint denies it), so openpty/fork plumbing lives in this
 # dependency, exactly like russh-cryptovec and tokio internals.
 portable-pty = "=0.9.0"
+# Privsep syscall plumbing, safe APIs only (zero `unsafe` in
+# Oxidation code; these crates contain `unsafe` internally):
+# rustix for SCM_RIGHTS fd passing and no_new_privs (same version
+# oxidation-init/pure already use), nix for uid/gid drops (same
+# exact pin oxidation-net/guard already use), signature for the
+# Verifier trait the monitor uses to check Ed25519 auth evidence
+# (already in the lockfile via russh/ssh-key).
+rustix = { version = "1.1.6", features = ["net", "process"] }
+nix = { version = "=0.31.4", default-features = false, features = ["user"] }
+signature = "=3.0.0"

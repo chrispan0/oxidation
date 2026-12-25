@@ -20,6 +20,7 @@ pub mod beta_config;
 pub mod caps;
 pub mod penalty;
 pub mod privsep;
+pub mod privsep_ipc;
 pub mod sftp;
 mod sshd_config;
 pub use sshd_config::{audit_sshd_config, render_sshd_config, AuditFinding};
