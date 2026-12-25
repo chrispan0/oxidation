@@ -25,27 +25,23 @@ updates for GitHub Actions and Cargo (`.github/dependabot.yml`).
 
 ## Required checks (branch protection)
 
-`main` currently has **no branch protection and no ruleset** (checked
-2026-12-24), which is one of the OpenSSF Scorecard zeros. That is a
-deliberate single-maintainer trade-off while the swarm pushes signed
-commits directly, not an oversight to fix silently: turning protection
-on changes how every contributor lands work, so it needs the
-maintainer's explicit go-ahead.
-
-When it is turned on, require these checks on `main` (exact job names
+`main` is protected by the `protect-main` ruleset (Chris approved
+2026-12-25, decisions #22). It requires signed commits, blocks force
+pushes and branch deletion, and requires these checks (exact job names
 as GitHub reports them):
 
-- `Rust (fmt, clippy, build, test, smoke)` (CI)
-- `ShellCheck` (CI)
-- `cargo audit (RustSec)` (Security scans)
-- `Podman bootc image build (no push, amd64)` and the `arm64` twin
-  (Bootc image), at least for image-path changes
+- `Rust (fmt, clippy, build, test, smoke)` and `ShellCheck` (CI)
+- `cargo audit (RustSec)` (Security scans, the hard gate; CodeQL and
+  the Trivy/Grype image scans stay report-first and are not required)
+- All ten `fuzz <target>` jobs (Fuzz parsers)
 
-Do not require the report-first image CVE scans, Scorecard, or the
-manual proof workflows: a red check nobody can act on teaches people
-to ignore red checks. Signed commits should also be required, since
-that is already the convention (see
-[CONTRIBUTING.md](../CONTRIBUTING.md)).
+`chrispan0` is the bypass actor, so the signed trunk-based flow and
+emergency fixes still land directly; everyone else needs the checks
+green. Fuzz and security workflows are path-filtered, so a docs-only
+change does not trigger them and a non-bypass merge of one waits on
+checks that never report: that is the known cost of requiring them,
+and the bypass exists for exactly that case. Strict up-to-date-branch
+policy is off, so a green head commit is enough.
 
 ## Checking health
 
