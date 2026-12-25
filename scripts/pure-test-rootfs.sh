@@ -58,6 +58,7 @@ else
 fi
 smoke "brush version" inroot /bin/sh --version
 smoke "brush login shell" inroot /bin/sh -l -c 'echo brush-login-ok'
+# shellcheck disable=SC2016 # brush expands $1/$i, not host sh
 smoke "brush POSIX script" inroot /bin/sh -c 'f() { echo "fn-$1"; }; f ok; for i in 1 2; do echo "loop-$i"; done'
 smoke "brush conformance gate" inroot /bin/sh /usr/share/oxidation/brush-sh-conformance.sh /bin/sh
 if [ -x "$rootfs/usr/bin/nu" ]; then
