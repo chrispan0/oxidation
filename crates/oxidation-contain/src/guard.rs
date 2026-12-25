@@ -45,9 +45,9 @@
 //! the expressions this policy needs are encoded: meta, cmp,
 //! payload, ct, bitwise, counter, immediate verdicts.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
-use crate::{render_nft_guard_publish, NetworkGuard};
+use crate::{render_nft_guard_publish_v6, NetworkGuard};
 
 /// Guard table name inside the holder netns. Fixed, not
 /// per-project: the netns is already per-project, so the name
@@ -109,18 +109,25 @@ pub struct GuardApplyPlan {
     table: String,
     bridge: String,
     gateway: Ipv4Addr,
+    gateway6: Ipv6Addr,
     guard: NetworkGuard,
 }
 
 impl GuardApplyPlan {
-    pub fn new(bridge: &str, gateway: Ipv4Addr, guard: NetworkGuard) -> Result<Self, String> {
-        Self::with_table(COMPOSE_GUARD_TABLE, bridge, gateway, guard)
+    pub fn new(
+        bridge: &str,
+        gateway: Ipv4Addr,
+        gateway6: Ipv6Addr,
+        guard: NetworkGuard,
+    ) -> Result<Self, String> {
+        Self::with_table(COMPOSE_GUARD_TABLE, bridge, gateway, gateway6, guard)
     }
 
     pub fn with_table(
         table: &str,
         bridge: &str,
         gateway: Ipv4Addr,
+        gateway6: Ipv6Addr,
         guard: NetworkGuard,
     ) -> Result<Self, String> {
         // IFNAMSIZ is 16 including the NUL; a longer bridge name
@@ -131,11 +138,19 @@ impl GuardApplyPlan {
             ));
         }
         // Reuse the renderer's validation for table/bridge/gateway.
-        render_nft_guard_publish(table, bridge, &gateway.to_string(), &guard, &[])?;
+        render_nft_guard_publish_v6(
+            table,
+            bridge,
+            &gateway.to_string(),
+            Some(&gateway6.to_string()),
+            &guard,
+            &[],
+        )?;
         Ok(GuardApplyPlan {
             table: table.to_string(),
             bridge: bridge.to_string(),
             gateway,
+            gateway6,
             guard,
         })
     }
@@ -153,10 +168,11 @@ impl GuardApplyPlan {
     /// the forward/input policy with no publish rules; the
     /// batch below is its kernel encoding, rule for rule.
     pub fn ruleset(&self) -> String {
-        render_nft_guard_publish(
+        render_nft_guard_publish_v6(
             &self.table,
             &self.bridge,
             &self.gateway.to_string(),
+            Some(&self.gateway6.to_string()),
             &self.guard,
             &[],
         )
@@ -246,6 +262,15 @@ impl GuardApplyPlan {
                 rule.push(expr_verdict(NF_ACCEPT));
                 add_rule(&mut batch, &self.table, "input", &rule);
             }
+            for proto in [17u32, 6] {
+                let mut rule = iif_bridge.clone();
+                rule.extend(match_gateway6_daddr(self.gateway6));
+                rule.extend(match_l4proto(proto));
+                rule.extend(match_transport_dport(53));
+                rule.push(expr_counter());
+                rule.push(expr_verdict(NF_ACCEPT));
+                add_rule(&mut batch, &self.table, "input", &rule);
+            }
         }
         if self.guard.gateway_icmp_echo {
             let mut rule = iif_bridge.clone();
@@ -256,6 +281,32 @@ impl GuardApplyPlan {
             rule.push(expr_counter());
             rule.push(expr_verdict(NF_ACCEPT));
             add_rule(&mut batch, &self.table, "input", &rule);
+
+            let mut rule = iif_bridge.clone();
+            rule.extend(match_gateway6_daddr(self.gateway6));
+            rule.extend(match_l4proto(58)); // icmpv6
+            rule.push(expr_payload(PAYLOAD_TRANSPORT, 0, 1));
+            rule.push(expr_cmp(CMP_EQ, &[128])); // echo-request
+            rule.push(expr_counter());
+            rule.push(expr_verdict(NF_ACCEPT));
+            add_rule(&mut batch, &self.table, "input", &rule);
+        }
+        if self.guard.gateway_dns || self.guard.gateway_icmp_echo {
+            // Neighbour discovery for the gateway ULA (see the
+            // rendered ruleset): solicitations target the
+            // solicited-node multicast group, so no destination
+            // match is possible; bridge-scoped ND types only.
+            for nd_type in [135u8, 136] {
+                // nd-neighbor-solicit, nd-neighbor-advert
+                let mut rule = iif_bridge.clone();
+                rule.extend(match_nfproto6());
+                rule.extend(match_l4proto(58)); // icmpv6
+                rule.push(expr_payload(PAYLOAD_TRANSPORT, 0, 1));
+                rule.push(expr_cmp(CMP_EQ, &[nd_type]));
+                rule.push(expr_counter());
+                rule.push(expr_verdict(NF_ACCEPT));
+                add_rule(&mut batch, &self.table, "input", &rule);
+            }
         }
 
         let mut rule = iif_bridge;
@@ -507,6 +558,22 @@ fn match_gateway_daddr(gateway: Ipv4Addr) -> Vec<Vec<u8>> {
     ]
 }
 
+fn match_nfproto6() -> Vec<Vec<u8>> {
+    vec![
+        expr_meta(META_NFPROTO),
+        expr_cmp(CMP_EQ, &10u32.to_ne_bytes()), // NFPROTO_IPV6
+    ]
+}
+
+fn match_gateway6_daddr(gateway: Ipv6Addr) -> Vec<Vec<u8>> {
+    // nfproto ipv6 first; daddr is offset 24, 16 bytes, in the
+    // IPv6 header.
+    let mut fragment = match_nfproto6();
+    fragment.push(expr_payload(PAYLOAD_NETWORK, 24, 16));
+    fragment.push(expr_cmp(CMP_EQ, &gateway.octets()));
+    fragment
+}
+
 fn match_transport_dport(port: u16) -> Vec<Vec<u8>> {
     // TCP and UDP both carry dport at transport offset 2.
     vec![
@@ -523,6 +590,7 @@ mod tests {
         GuardApplyPlan::new(
             "oxbr0",
             Ipv4Addr::new(10, 99, 77, 1),
+            "fd10:9977::1".parse().unwrap(),
             NetworkGuard::default(),
         )
         .unwrap()
@@ -573,9 +641,10 @@ mod tests {
             ]
         );
         // Default policy: forward established/peer/egress-drop/
-        // unsolicited-drop (4) + input established/DNS udp/DNS
-        // tcp/ICMP echo/drop (5).
-        assert_eq!(count_kind(&messages, NFT_MSG_NEWRULE), 9);
+        // unsolicited-drop (4) + input established/DNS v4 udp+tcp/
+        // DNS v6 udp+tcp/ICMP echo/ICMPv6 echo/ND solicit+advert/
+        // drop (10).
+        assert_eq!(count_kind(&messages, NFT_MSG_NEWRULE), 14);
         let text = String::from_utf8_lossy(&bytes);
         for needle in [COMPOSE_GUARD_TABLE, "forward", "input", "counter", "oxbr0"] {
             assert!(text.contains(needle), "missing {needle}");
@@ -608,6 +677,7 @@ mod tests {
         let open = GuardApplyPlan::new(
             "oxbr0",
             Ipv4Addr::new(10, 99, 77, 1),
+            "fd10:9977::1".parse().unwrap(),
             NetworkGuard {
                 allow_egress: true,
                 allow_peer: false,
@@ -618,7 +688,7 @@ mod tests {
         .unwrap();
         let messages = walk_messages(&open.encode_apply_batch());
         // forward established/peer-drop/unsolicited (3, no egress
-        // drop) + input established/drop (2, no DNS/ICMP).
+        // drop) + input established/drop (2, no DNS/ICMP/ND).
         assert_eq!(count_kind(&messages, NFT_MSG_NEWRULE), 5);
         assert_ne!(
             open.encode_apply_batch(),
@@ -629,17 +699,25 @@ mod tests {
     #[test]
     fn invalid_plan_inputs_are_refused() {
         let gw = Ipv4Addr::new(10, 99, 77, 1);
-        assert!(GuardApplyPlan::new("oxbr0;evil", gw, NetworkGuard::default()).is_err());
+        let gw6: Ipv6Addr = "fd10:9977::1".parse().unwrap();
+        assert!(GuardApplyPlan::new("oxbr0;evil", gw, gw6, NetworkGuard::default()).is_err());
         assert!(
-            GuardApplyPlan::new("a-very-long-bridge-name", gw, NetworkGuard::default()).is_err()
+            GuardApplyPlan::new("a-very-long-bridge-name", gw, gw6, NetworkGuard::default())
+                .is_err()
         );
         assert!(GuardApplyPlan::with_table(
             "x; drop table inet y",
             "oxbr0",
             gw,
+            gw6,
             NetworkGuard::default()
         )
         .is_err());
+        // Rendered audit ruleset carries the v6 input accepts.
+        let ruleset = default_plan().ruleset();
+        assert!(ruleset.contains("ip6 daddr fd10:9977::1 udp dport 53"));
+        assert!(ruleset.contains("icmpv6 type echo-request"));
+        assert!(ruleset.contains("icmpv6 type nd-neighbor-solicit"));
     }
 
     #[test]

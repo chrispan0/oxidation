@@ -13,7 +13,7 @@
 //! else (VLANs, bonds, neighbour tuning) stays out until a
 //! measured need exists, mirroring oxidation-net's link codec.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
@@ -156,6 +156,45 @@ pub fn add_addr(seq: u32, ifindex: u32, addr: Ipv4Addr, prefix_len: u8) -> Vec<u
     push_attr(&mut body, IFA_LOCAL, &addr.octets());
     push_attr(&mut body, IFA_ADDRESS, &addr.octets());
     nlmsg(RTM_NEWADDR, CREATE_FLAGS, seq, &body)
+}
+
+/// Add an IPv6 address with prefix length to an interface.
+/// IFA_F_NODAD: the project ULA addresses are assigned by
+/// construction inside an isolated holder netns (no other
+/// claimant can exist), and duplicate-address detection would
+/// leave the gateway/service address tentative for ~1s after
+/// `up` reports ready, racing the first DNS/publish traffic.
+pub fn add_addr6(seq: u32, ifindex: u32, addr: Ipv6Addr, prefix_len: u8) -> Vec<u8> {
+    const IFA_F_NODAD: u8 = 0x02;
+    let mut body = Vec::with_capacity(8);
+    body.push(10); // AF_INET6
+    body.push(prefix_len);
+    body.push(IFA_F_NODAD);
+    body.push(0); // ifa_scope RT_SCOPE_UNIVERSE
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    push_attr(&mut body, IFA_LOCAL, &addr.octets());
+    push_attr(&mut body, IFA_ADDRESS, &addr.octets());
+    nlmsg(RTM_NEWADDR, CREATE_FLAGS, seq, &body)
+}
+
+/// Add the IPv6 default route via `gateway` on `ifindex`. The
+/// bridge has no external interface, so this route only ever
+/// delivers to the holder gateway; off-bridge IPv6 dies there
+/// exactly like IPv4 egress (guard forward/input drop on top).
+pub fn add_default_route6(seq: u32, ifindex: u32, gateway: Ipv6Addr) -> Vec<u8> {
+    let mut body = Vec::with_capacity(12);
+    body.push(10); // AF_INET6
+    body.push(0); // dst_len: default
+    body.push(0); // src_len
+    body.push(0); // tos
+    body.push(254); // RT_TABLE_MAIN
+    body.push(4); // RTPROT_STATIC
+    body.push(0); // RT_SCOPE_UNIVERSE
+    body.push(1); // RTN_UNICAST
+    body.extend_from_slice(&0u32.to_ne_bytes()); // flags
+    push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
+    push_attr_u32(&mut body, RTA_OIF, ifindex);
+    nlmsg(RTM_NEWROUTE, CREATE_FLAGS, seq, &body)
 }
 
 /// Add the default route via `gateway` on `ifindex`.
@@ -302,6 +341,16 @@ mod tests {
         assert!(contains(&addr, &[10, 99, 77, 2]));
         let route = add_default_route(2, 3, Ipv4Addr::new(10, 99, 77, 1));
         assert!(contains(&route, &[10, 99, 77, 1]));
+        let gw6: Ipv6Addr = "fd10:9977::1".parse().unwrap();
+        let addr6 = add_addr6(3, 3, "fd10:9977::2".parse().unwrap(), 64);
+        assert!(contains(
+            &addr6,
+            &"fd10:9977::2".parse::<Ipv6Addr>().unwrap().octets()
+        ));
+        // AF_INET6 + /64 + IFA_F_NODAD in the ifaddrmsg head.
+        assert!(contains(&addr6, &[10, 64, 0x02, 0]));
+        let route6 = add_default_route6(4, 3, gw6);
+        assert!(contains(&route6, &gw6.octets()));
     }
 
     fn ack(seq: u32, error: i32) -> Vec<u8> {

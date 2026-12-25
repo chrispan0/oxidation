@@ -12,15 +12,17 @@
 //! Pure packet logic, zero dependencies, unit-tested including
 //! malformed packets. The UDP/TCP socket loop lives in oxctl.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// The zone one project resolver serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DnsZone {
     pub project: String,
     pub gateway: Ipv4Addr,
-    /// (service name, address) in declaration order.
-    pub services: Vec<(String, Ipv4Addr)>,
+    /// Dual-stack gateway on the project ULA /64.
+    pub gateway6: Ipv6Addr,
+    /// (service name, IPv4, IPv6) in declaration order.
+    pub services: Vec<(String, Ipv4Addr, Ipv6Addr)>,
 }
 
 impl DnsZone {
@@ -29,9 +31,13 @@ impl DnsZone {
         format!("{}.internal", self.project)
     }
 
+    fn known(&self, qname: &str) -> bool {
+        self.lookup(qname).is_some() || self.lookup6(qname).is_some()
+    }
+
     fn lookup(&self, qname: &str) -> Option<Ipv4Addr> {
         let name = qname.trim_end_matches('.').to_ascii_lowercase();
-        for (service, ip) in &self.services {
+        for (service, ip, _ip6) in &self.services {
             let service = service.to_ascii_lowercase();
             if name == service
                 || name == format!("{service}.{}", self.project)
@@ -42,6 +48,23 @@ impl DnsZone {
         }
         if name == "host.containers.internal" || name == "gateway" {
             return Some(self.gateway);
+        }
+        None
+    }
+
+    fn lookup6(&self, qname: &str) -> Option<Ipv6Addr> {
+        let name = qname.trim_end_matches('.').to_ascii_lowercase();
+        for (service, _ip, ip6) in &self.services {
+            let service = service.to_ascii_lowercase();
+            if name == service
+                || name == format!("{service}.{}", self.project)
+                || name == format!("{service}.{}", self.search_domain())
+            {
+                return Some(*ip6);
+            }
+        }
+        if name == "host.containers.internal" || name == "gateway" {
+            return Some(self.gateway6);
         }
         None
     }
@@ -56,9 +79,17 @@ pub fn render_hosts(zone: &DnsZone) -> String {
         "{} host.containers.internal gateway\n",
         zone.gateway
     ));
-    for (service, ip) in &zone.services {
+    out.push_str(&format!(
+        "{} host.containers.internal gateway\n",
+        zone.gateway6
+    ));
+    for (service, ip, ip6) in &zone.services {
         out.push_str(&format!(
             "{ip} {service} {service}.{}\n",
+            zone.search_domain()
+        ));
+        out.push_str(&format!(
+            "{ip6} {service} {service}.{}\n",
             zone.search_domain()
         ));
     }
@@ -70,13 +101,15 @@ pub fn render_hosts(zone: &DnsZone) -> String {
 /// instead of hanging service startup.
 pub fn render_resolv_conf(zone: &DnsZone) -> String {
     format!(
-        "nameserver {}\nsearch {}\noptions ndots:1 timeout:2 attempts:2\n",
+        "nameserver {}\nnameserver {}\nsearch {}\noptions ndots:1 timeout:2 attempts:2\n",
         zone.gateway,
+        zone.gateway6,
         zone.search_domain()
     )
 }
 
 const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
 const CLASS_IN: u16 = 1;
 const TTL: u32 = 10;
 const MAX_PACKET: usize = 1232;
@@ -125,16 +158,22 @@ pub fn answer_query(zone: &DnsZone, packet: &[u8]) -> Option<Vec<u8>> {
     } else {
         None
     };
-    if rcode == 0 && answer_ip.is_none() {
+    let answer_ip6 = if rcode == 0 && qclass == CLASS_IN {
+        zone.lookup6(&qname)
+    } else {
+        None
+    };
+    if rcode == 0 && (qclass != CLASS_IN || !zone.known(&qname)) {
         // Unknown name (or non-IN class): NXDOMAIN. A known name
-        // with a non-A qtype is NODATA (NOERROR, no answers), so
-        // AAAA lookups for a service do not look like a missing
-        // service to dual-stack clients.
-        if !(qclass == CLASS_IN && zone.lookup(&qname).is_some()) {
-            rcode = 3; // NXDOMAIN
-        }
+        // with an unsupported qtype is NODATA (NOERROR, no
+        // answers), so e.g. MX lookups for a service do not look
+        // like a missing service to dual-stack clients.
+        rcode = 3; // NXDOMAIN
     }
-    let answers: u16 = if rcode == 0 && qtype == TYPE_A && answer_ip.is_some() {
+    let answers: u16 = if rcode == 0
+        && ((qtype == TYPE_A && answer_ip.is_some())
+            || (qtype == TYPE_AAAA && answer_ip6.is_some()))
+    {
         1
     } else {
         0
@@ -154,13 +193,19 @@ pub fn answer_query(zone: &DnsZone, packet: &[u8]) -> Option<Vec<u8>> {
         response[5] = 0;
     }
     if answers == 1 {
-        let ip = answer_ip.expect("answers==1 implies an address");
         response.extend_from_slice(&[0xc0, 0x0c]); // name = pointer to question
-        response.extend_from_slice(&TYPE_A.to_be_bytes());
+        response.extend_from_slice(&qtype.to_be_bytes());
         response.extend_from_slice(&CLASS_IN.to_be_bytes());
         response.extend_from_slice(&TTL.to_be_bytes());
-        response.extend_from_slice(&4u16.to_be_bytes());
-        response.extend_from_slice(&ip.octets());
+        if qtype == TYPE_AAAA {
+            let ip = answer_ip6.expect("AAAA answer implies an IPv6 address");
+            response.extend_from_slice(&16u16.to_be_bytes());
+            response.extend_from_slice(&ip.octets());
+        } else {
+            let ip = answer_ip.expect("A answer implies an IPv4 address");
+            response.extend_from_slice(&4u16.to_be_bytes());
+            response.extend_from_slice(&ip.octets());
+        }
     }
     Some(response)
 }
@@ -210,9 +255,18 @@ mod tests {
         DnsZone {
             project: "demo".into(),
             gateway: Ipv4Addr::new(10, 99, 77, 1),
+            gateway6: "fd10:9977::1".parse().unwrap(),
             services: vec![
-                ("web".into(), Ipv4Addr::new(10, 99, 77, 2)),
-                ("cache".into(), Ipv4Addr::new(10, 99, 77, 3)),
+                (
+                    "web".into(),
+                    Ipv4Addr::new(10, 99, 77, 2),
+                    "fd10:9977::2".parse().unwrap(),
+                ),
+                (
+                    "cache".into(),
+                    Ipv4Addr::new(10, 99, 77, 3),
+                    "fd10:9977::3".parse().unwrap(),
+                ),
             ],
         }
     }
@@ -256,10 +310,22 @@ mod tests {
     }
 
     #[test]
-    fn aaaa_for_known_service_is_nodata_not_nxdomain() {
-        let response = answer_query(&zone(), &query("web", 28)).unwrap();
+    fn aaaa_for_known_service_answers_ula() {
+        let response = answer_query(&zone(), &query("web", TYPE_AAAA)).unwrap();
         assert_eq!(response[3] & 0x0f, 0);
-        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 0);
+        assert_eq!(u16::from_be_bytes([response[6], response[7]]), 1);
+        let expected: Ipv6Addr = "fd10:9977::2".parse().unwrap();
+        assert_eq!(&response[response.len() - 16..], &expected.octets());
+        // Gateway AAAA, and external AAAA stays NXDOMAIN.
+        let gw = answer_query(&zone(), &query("gateway", TYPE_AAAA)).unwrap();
+        let gw_expected: Ipv6Addr = "fd10:9977::1".parse().unwrap();
+        assert_eq!(&gw[gw.len() - 16..], &gw_expected.octets());
+        let ext = answer_query(&zone(), &query("example.com", TYPE_AAAA)).unwrap();
+        assert_eq!(ext[3] & 0x0f, 3);
+        // Known name, unsupported qtype: NODATA, not NXDOMAIN.
+        let mx = answer_query(&zone(), &query("web", 15)).unwrap();
+        assert_eq!(mx[3] & 0x0f, 0);
+        assert_eq!(u16::from_be_bytes([mx[6], mx[7]]), 0);
     }
 
     #[test]
@@ -287,9 +353,12 @@ mod tests {
     fn hosts_and_resolv_render_project_only() {
         let hosts = render_hosts(&zone());
         assert!(hosts.contains("10.99.77.3 cache cache.demo.internal"));
+        assert!(hosts.contains("fd10:9977::3 cache cache.demo.internal"));
         assert!(hosts.contains("10.99.77.1 host.containers.internal"));
+        assert!(hosts.contains("fd10:9977::1 host.containers.internal"));
         let resolv = render_resolv_conf(&zone());
         assert!(resolv.contains("nameserver 10.99.77.1"));
+        assert!(resolv.contains("nameserver fd10:9977::1"));
         assert!(resolv.contains("search demo.internal"));
     }
 }

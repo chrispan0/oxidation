@@ -11,13 +11,25 @@
   (0->1000, 1->100000+65536), not the single-ID fallback;
 - live busybox pull (unsigned only with the explicit flag), then
   `compose up` for two services (depends_on, environment, a
-  read-only bind volume), `ps` showing both running, container
-  logs showing the range map, a non-root in-container id, seccomp
-  enforced, and the container cgroups under the delegated
-  `app.slice`; then `down` stops both.
+  read-only bind volume, a named volume, published ports on
+  127.0.0.1 and [::1], service-name DNS A+AAAA, peer ping/ping6,
+  gateway DNS/ICMP both families, no egress, holder ports
+  blocked by the nft guard, guard marker + audit ruleset),
+  `ps` showing both running, container logs showing the range
+  map, seccomp enforced, and the container cgroups under the
+  delegated `app.slice`;
+- while the project is up: published ports answer on guest
+  loopback (127.0.0.1 and [::1]; hostfwd cannot reach loopback
+  binds and SSH direct-tcpip is prohibited by design), the web
+  UI (loopback-only) answers /healthz with 401 for no/wrong
+  bearer credential, direct hostfwd (LAN) web access is
+  refused, SSH exec runs `oxctl status`, SFTP round-trips;
+- then `down`, a second `up` (named-volume count persists),
+  and `down` again, all in the same enforcing boot.
 
 Usage: scripts/pure-compose-qemu-proof.py [output/pure]
 Env:   OX_PURE_MEM=1024 MiB, OX_PURE_SSH_PORT=12224
+       OX_PURE_WEB_PORT=19193 OX_PURE_PUBLISH_PORT=18080
        OX_COMPOSE_PROOF_PULL=0 skips the live pull (store seeded)
 Exits non-zero if any proof step fails. No KVM assumption.
 """
@@ -25,11 +37,16 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
 
 BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure"
 MEM = os.environ.get("OX_PURE_MEM", "1024")
 SSH_PORT = os.environ.get("OX_PURE_SSH_PORT", "12224")
+WEB_PORT = os.environ.get("OX_PURE_WEB_PORT", "19193")
+PUBLISH_PORT = os.environ.get("OX_PURE_PUBLISH_PORT", "18080")
 SERIAL_SOCK = os.path.join(BUNDLE, "serial-compose.sock")
 SERIAL_LOG = os.path.join(BUNDLE, "serial-compose.log")
 
@@ -99,16 +116,24 @@ cat > "$HOME/proof/compose.yaml" <<'YAML'
 services:
   cache:
     image: busybox:latest
-    command: ["sh", "-c", "echo cache-ready; cat /proc/self/uid_map; cat /proc/self/gid_map; cat /proc/self/cgroup; id; cat /proc/self/setgroups; sleep 1000"]
+    command: ["sh", "-c", "echo cache-ready; cat /proc/self/uid_map; cat /proc/self/gid_map; cat /proc/self/cgroup; id; cat /proc/self/setgroups; while true; do printf 'cache-ok\\n' | nc -l -p 6379; done"]
+    ports:
+      - "127.0.0.1:16379:6379"
   web:
     image: busybox:latest
-    command: ["sh", "-c", "echo web-ready; echo env:$MODE; cat /srv/site/index.html; cat /proc/self/status; sleep 1000"]
+    command: ["sh", "-c", "echo web-ready; echo env:$MODE; cat /srv/site/index.html; cat /proc/self/status; sleep 1; nslookup cache > /data/dns.txt 2>&1; nslookup cache fd10:9977::1 > /data/dns6.txt 2>&1; ping -c1 -W2 cache > /data/ping.txt 2>&1 && echo PING_OK >> /data/ping.txt; ping6 -c1 -W2 cache > /data/ping6.txt 2>&1 && echo PING6_OK >> /data/ping6.txt; nc -w 3 cache 6379 < /dev/null > /data/peer.txt 2>&1; if wget -q -T 3 -O /dev/null http://1.1.1.1/; then echo EGRESS_OPEN > /data/egress.txt; else echo EGRESS_BLOCKED > /data/egress.txt; fi; if ping -c1 -W2 host.containers.internal > /dev/null 2>&1; then echo GATEWAY_OK > /data/gateway.txt; else echo GATEWAY_FAIL > /data/gateway.txt; fi; if ping6 -c1 -W2 fd10:9977::1 > /dev/null 2>&1; then echo GATEWAY6_OK > /data/gateway6.txt; else echo GATEWAY6_FAIL > /data/gateway6.txt; fi; if nc -w 2 host.containers.internal 22 < /dev/null > /dev/null 2>&1; then echo OPEN > /data/gwport.txt; else echo BLOCKED > /data/gwport.txt; fi; if nc -w 2 fd10:9977::1 22 < /dev/null > /dev/null 2>&1; then echo OPEN > /data/gwport6.txt; else echo BLOCKED > /data/gwport6.txt; fi; n=$(cat /data/count.txt 2>/dev/null || echo 0); n=$((n + 1)); echo $n > /data/count.txt; exec httpd -f -p 8080 -h /data"]
     environment:
       MODE: proof
+    ports:
+      - "127.0.0.1:18080:8080"
+      - "[::1]:18081:8080"
     volumes:
       - ./site:/srv/site:ro
+      - data:/data
     depends_on:
       - cache
+volumes:
+  data:
 YAML
 cd "$HOME/proof"
 oxctl compose config || bad "compose config"
@@ -146,15 +171,211 @@ web_procs="$(cat "$leaf/cgroup.procs" 2>/dev/null)"
 echo "web cgroup procs: $web_procs"
 if [ -n "$web_procs" ]; then pass "web container cgroup populated"; else bad "web container cgroup empty/missing"; fi
 
+# Networking evidence lands in the named volume; web writes it
+# before exec'ing httpd, so poll briefly instead of racing it.
+vol=.oxidation-compose/proof/volumes/data
+i=0
+while [ ! -f "$vol/count.txt" ] && [ "$i" -lt 30 ]; do sleep 1; i=$((i + 1)); done
+for check in "dns.txt:10.99.77" "dns.txt:fd10:9977" "dns6.txt:fd10:9977" "ping.txt:PING_OK" \
+             "ping6.txt:PING6_OK" "peer.txt:cache-ok" \
+             "egress.txt:EGRESS_BLOCKED" "gateway.txt:GATEWAY_OK" \
+             "gateway6.txt:GATEWAY6_OK" "gwport.txt:BLOCKED" \
+             "gwport6.txt:BLOCKED"; do
+  file=${check%%:*}; needle=${check#*:}
+  if grep -q "$needle" "$vol/$file" 2>/dev/null; then
+    pass "compose network $file contains $needle"
+  else
+    bad "compose network $file missing $needle: $(cat "$vol/$file" 2>/dev/null)"
+  fi
+done
+echo "named volume count: $(cat "$vol/count.txt" 2>/dev/null)"
+# nft guard: holder reported it applied before ready, and the
+# audit ruleset carries the dual-stack input policy. Pure has
+# no nft binary, so marker + audit + the blocked holder-port
+# probes above are the in-guest evidence (live counters are
+# read on dev hosts by pure-compose-net-proof.sh).
+if grep -q "^guard nft oxidation_compose_guard$" .oxidation-compose/proof/network.ready; then
+  pass "nft guard reported applied in holder netns"
+else
+  bad "nft guard marker missing from network.ready"
+fi
+for needle in "table inet oxidation_compose_guard" "ip6 daddr fd10:9977::1 udp dport 53" \
+              "icmpv6 type nd-neighbor-solicit" "ct state established,related counter accept"; do
+  if grep -q "$needle" .oxidation-compose/proof/network.guard.nft; then
+    pass "guard audit ruleset contains: $needle"
+  else
+    bad "guard audit ruleset missing: $needle"
+  fi
+done
+# Published ports + web UI on guest loopback. The admin
+# shell has no wget/nc/curl and brush has no /dev/tcp
+# (both measured), so HTTP uses the pulled busybox from
+# the web service rootfs. Hostfwd cannot reach loopback
+# binds and SSH direct-tcpip is administratively
+# prohibited by design, so guest loopback is the honest
+# in-guest check. The correct web credential is a crown
+# jewel the admin shell cannot read under enforcing;
+# correct-credential 200 is proven by
+# scripts/web-lan-qemu-proof.py (seeded).
+# The image busybox is dynamically linked; run it through
+# its own loader inside the service rootfs.
+BB=".oxidation-compose/proof/web/bundle/rootfs/lib64/ld-linux-x86-64.so.2 --library-path .oxidation-compose/proof/web/bundle/rootfs/lib64 .oxidation-compose/proof/web/bundle/rootfs/bin/busybox"
+for url in "http://127.0.0.1:18080/count.txt" "http://[::1]:18081/count.txt"; do
+  body="$($BB wget -q -T 5 -O - "$url" 2>/dev/null)"
+  case "$body" in
+    ''|*[!0-9]*) bad "published $url body not a count: $body" ;;
+    *) pass "published $url answers count=$body" ;;
+  esac
+done
+web_head() {
+  path="$1"; shift
+  $BB wget -S -T 5 -O /dev/null "$@" "http://127.0.0.1:9091$path" 2>&1 | grep -m 1 "HTTP/"
+}
+case "$(web_head /healthz)" in
+  *" 200 "*) pass "web /healthz 200 on loopback" ;;
+  *) bad "web /healthz not 200: $(web_head /healthz)" ;;
+esac
+case "$(web_head /api/status)" in
+  *" 401 "*) pass "web /api/status without credential is 401" ;;
+  *) bad "web /api/status without credential not 401" ;;
+esac
+case "$(web_head /api/status "--header=Authorization: Bearer wrong-credential")" in
+  *" 401 "*) pass "web /api/status with wrong credential is 401" ;;
+  *) bad "web /api/status with wrong credential not 401" ;;
+esac
+echo "enforce: $(cat /sys/fs/selinux/enforce)"
+echo "GUEST_UP_RESULT: $([ "$fail" = 0 ] && echo PASS || echo FAIL)"
+exit "$fail"
+"""
+
+GUEST_DOWN_SCRIPT = r"""
+set -u
+fail=0
+pass() { echo "PASS guest: $1"; }
+bad() { echo "FAIL guest: $1"; fail=1; }
+cd "$HOME/proof"
+vol=.oxidation-compose/proof/volumes/data
+count_before="$(cat "$vol/count.txt" 2>/dev/null || echo 0)"
 if oxctl compose down; then pass "compose down"; else bad "compose down failed"; fi
 oxctl compose ps
-if oxctl compose down; then pass "second compose down"; else bad "second compose down failed"; fi
-
+if [ -f "$vol/count.txt" ]; then pass "named volume persists across down"; else bad "named volume gone after down"; fi
+if oxctl compose up; then pass "compose second up"; else bad "compose second up failed"; fi
+i=0
+while [ "$(cat "$vol/count.txt" 2>/dev/null || echo 0)" = "$count_before" ] && [ "$i" -lt 30 ]; do
+  sleep 1; i=$((i + 1))
+done
+count_after="$(cat "$vol/count.txt" 2>/dev/null || echo 0)"
+echo "named volume count $count_before -> $count_after"
+if [ "$count_after" = "$((count_before + 1))" ]; then
+  pass "named volume content survives down/up"
+else
+  bad "named volume count did not persist+increment"
+fi
+if oxctl compose down; then pass "compose final down"; else bad "compose final down failed"; fi
+if oxctl compose down; then pass "second compose down (idempotent)"; else bad "second compose down failed"; fi
 echo "ssh cgroup procs after down: $(cat /sys/fs/cgroup/oxidation.slice/user-1000.slice/ssh.service/cgroup.procs)"
 echo "app.slice children after down: $(ls /sys/fs/cgroup/oxidation.slice/user-1000.slice/app.slice)"
 echo "GUEST_RESULT: $([ "$fail" = 0 ] && echo PASS || echo FAIL)"
 exit "$fail"
 """
+
+
+def http_status(url, token=None):
+    request = urllib.request.Request(url)
+    if token is not None:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, response.read().decode(errors="replace")
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode(errors="replace")
+    except OSError as error:
+        return None, str(error)
+
+
+def host_checks(ssh_base, key) -> bool:
+    """Host-side checks while the project is up: SSH exec,
+    SFTP round-trip, and direct (LAN-shaped) web access
+    refused because the guest bind is loopback-only.
+    Publish/web checks are guest-side on loopback."""
+    ok = True
+
+    def check(label, condition, detail=""):
+        nonlocal ok
+        print(f"{'PASS' if condition else 'FAIL'} host: {label}"
+              + (f" ({detail})" if detail else ""))
+        ok = ok and condition
+
+    # SSH exec surface, paced + retried against the per-IP
+    # connection cap cleanup lag (see main()).
+    exec_ok = False
+    exec_detail = ""
+    for attempt, delay in enumerate((0, 5, 15)):
+        time.sleep(delay)
+        try:
+            result = subprocess.run(
+                ssh_base + ["oxctl status --json"],
+                capture_output=True, text=True, timeout=30)
+            exec_ok = (result.returncode == 0
+                       and '"hostname"' in result.stdout)
+            exec_detail = (result.stdout + result.stderr).strip()[:200]
+        except subprocess.TimeoutExpired:
+            exec_detail = "timed out"
+        if exec_ok:
+            break
+        print(f"NOTE host: ssh exec retry {attempt + 1} "
+              f"({exec_detail[:80]})")
+    check("ssh exec oxctl status --json", exec_ok, exec_detail)
+
+    # SFTP put/get round-trip in ONE session, confined to the
+    # admin home.
+    with tempfile.TemporaryDirectory() as tmp:
+        local = os.path.join(tmp, "sftp-up.txt")
+        back = os.path.join(tmp, "sftp-down.txt")
+        with open(local, "w") as handle:
+            handle.write("sftp-soak-payload\n")
+        sftp = ["sftp", "-i", key, "-P", SSH_PORT,
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ConnectTimeout=5", "-b", "-",
+                "oxidation@127.0.0.1"]
+        put = None
+        payload = ""
+        for attempt, delay in enumerate((0, 5, 15)):
+            if delay:
+                print(f"NOTE host: sftp retry {attempt} after {delay}s "
+                      "(connection cap/penalty pacing)")
+                time.sleep(delay)
+            try:
+                put = subprocess.run(
+                    sftp,
+                    input=f"put {local} sftp-up.txt\n"
+                          f"get sftp-up.txt {back}\n",
+                    capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired:
+                put = None
+                continue
+            if os.path.isfile(back):
+                with open(back) as handle:
+                    payload = handle.read()
+            if put.returncode == 0 and payload == "sftp-soak-payload\n":
+                break
+        check("sftp put/get round-trip",
+              put is not None and put.returncode == 0
+              and payload == "sftp-soak-payload\n",
+              "" if put is None else put.stderr.strip()[:200])
+
+    # Web UI: direct hostfwd reaches the guest eth0 address,
+    # where nothing listens (loopback bind) -- LAN access is
+    # refused by construction until the documented opt-in.
+    status, _body = http_status(f"http://127.0.0.1:{WEB_PORT}/healthz")
+    check("web direct/LAN access refused (loopback bind)",
+          status is None, f"status={status}")
+    # Published-port and web-credential checks run guest-side
+    # on loopback (see GUEST_SCRIPT): hostfwd cannot reach
+    # loopback binds and SSH direct-tcpip forwarding is
+    # administratively prohibited by design.
+    return ok
 
 
 def main() -> int:
@@ -181,7 +402,10 @@ def main() -> int:
         "-initrd", os.path.join(BUNDLE, "initramfs.cpio.zst"),
         "-append", "console=ttyS0,115200 panic=-1 "
         + os.environ.get("OX_PURE_KERNEL_APPEND_EXTRA", ""),
-        "-netdev", f"user,id=net0,hostfwd=tcp::{SSH_PORT}-:22",
+        "-netdev",
+        f"user,id=net0,hostfwd=tcp::{SSH_PORT}-:22,"
+        f"hostfwd=tcp::{WEB_PORT}-:9091,"
+        f"hostfwd=tcp::{PUBLISH_PORT}-:18080",
         "-device", "virtio-net-pci,netdev=net0",
         "-no-reboot",
     ]
@@ -189,6 +413,11 @@ def main() -> int:
     start = time.monotonic()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
+    # Never orphan QEMU on a proof crash (measured: a traceback
+    # left a guest running on the same serial socket path).
+    import atexit
+    atexit.register(
+        lambda: proc.poll() is None and proc.kill())
     transcript = bytearray()
 
     def connect_serial() -> socket.socket:
@@ -204,6 +433,32 @@ def main() -> int:
         raise TimeoutError("serial socket never appeared")
 
     sock = connect_serial()
+    # Drain the serial socket continuously for the whole boot.
+    # Guest services log to the serial console; if nobody reads
+    # it, the tty/socket buffers fill during the guest phase
+    # and the next SSH worker blocks writing its startup log
+    # line before sending a banner -- measured 2026-12-25 as
+    # intermittent banner timeouts, connection-cap refusals
+    # and penalty bans on every post-compose-up connection,
+    # while the same sequence with serial to a file was clean.
+    import threading
+    def drain_serial():
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except (socket.timeout, OSError):
+                if proc.poll() is not None:
+                    return
+                continue
+            if not chunk:
+                if proc.poll() is not None:
+                    return
+                continue
+            transcript.extend(chunk)
+            sys.stdout.write(chunk.decode(errors="replace"))
+            sys.stdout.flush()
+    drainer = threading.Thread(target=drain_serial, daemon=True)
+    drainer.start()
     ok = True
     deadline = time.monotonic() + 90
     while b"OXIDATION_PURE_READY" not in transcript:
@@ -211,14 +466,7 @@ def main() -> int:
             print("TIMEOUT waiting for OXIDATION_PURE_READY")
             ok = False
             break
-        try:
-            chunk = sock.recv(65536)
-        except socket.timeout:
-            continue
-        if chunk:
-            transcript.extend(chunk)
-            sys.stdout.write(chunk.decode(errors="replace"))
-            sys.stdout.flush()
+        time.sleep(0.1)
     if ok:
         print(f"[{time.monotonic() - start:6.2f}s] guest ready")
         if b"OXIDATION_PURE_CGROUP_DELEGATION_OK" in transcript:
@@ -228,6 +476,12 @@ def main() -> int:
             ok = False
 
     key = os.path.join(BUNDLE, "proof-key")
+    # One SSH connection per host check. The guest caps
+    # concurrent connections per source IP (4) and every
+    # hostfwd connection shares the slirp source, so checks
+    # stay sequential; retries in host_checks absorb cleanup
+    # lag. (An earlier serial-drain bug masqueraded as a
+    # connection-cap problem here; see drain_serial.)
     ssh_base = ["ssh", "-i", key, "-p", SSH_PORT,
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null",
@@ -245,6 +499,19 @@ def main() -> int:
         else:
             print("SSH FAILED:", probe.stdout, probe.stderr)
             ok = False
+    def guest_phase(script, marker, label):
+        result = subprocess.run(
+            ssh_base + ["sh -s"], input=script,
+            capture_output=True, text=True, timeout=300)
+        print(result.stdout)
+        if result.stderr:
+            print("guest stderr:", result.stderr)
+        if result.returncode != 0 or marker not in result.stdout:
+            print(f"FAIL host: {label} rc={result.returncode}")
+            return False
+        print(f"PASS host: {label}")
+        return True
+
     if ok:
         env = os.environ.get("OX_COMPOSE_PROOF_PULL", "1")
         result = subprocess.run(
@@ -253,11 +520,16 @@ def main() -> int:
         print(result.stdout)
         if result.stderr:
             print("guest stderr:", result.stderr)
-        if result.returncode != 0 or "GUEST_RESULT: PASS" not in result.stdout:
-            print(f"FAIL host: guest proof rc={result.returncode}")
+        if result.returncode != 0 or "GUEST_UP_RESULT: PASS" not in result.stdout:
+            print(f"FAIL host: guest compose-up proof rc={result.returncode}")
             ok = False
         else:
-            print("PASS host: guest compose proof")
+            print("PASS host: guest compose-up proof")
+    if ok:
+        ok = host_checks(ssh_base, key) and ok
+    if ok:
+        ok = guest_phase(GUEST_DOWN_SCRIPT, "GUEST_RESULT: PASS",
+                         "guest compose down/up/down proof") and ok
 
     # Clean poweroff through the admin shutdown channel. The
     # write makes PID 1 stop services including this SSH
@@ -276,14 +548,7 @@ def main() -> int:
             print("poweroff request: ssh session cut by shutdown (expected)")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and proc.poll() is None:
-            try:
-                chunk = sock.recv(65536)
-                if chunk:
-                    transcript.extend(chunk)
-                    sys.stdout.write(chunk.decode(errors="replace"))
-                    sys.stdout.flush()
-            except socket.timeout:
-                pass
+            time.sleep(0.2)  # drainer thread owns the socket
         if proc.poll() is not None:
             break
     try:
@@ -294,14 +559,7 @@ def main() -> int:
         ok = False
         proc.kill()
         proc.wait()
-    try:
-        while True:
-            chunk = sock.recv(65536)
-            if not chunk:
-                break
-            transcript.extend(chunk)
-    except OSError:
-        pass
+    drainer.join(timeout=5)
     with open(SERIAL_LOG, "wb") as log:
         log.write(transcript)
     print("RESULT:", "PASS" if ok else "FAIL")

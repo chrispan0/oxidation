@@ -33,7 +33,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -315,14 +315,16 @@ fn resolve_volume_path(ctx: &Context, volume: &Volume) -> Result<PathBuf, String
 
 fn config(ctx: &Context) -> String {
     let mut out = format!(
-        "project: {}\nstate: {}\nstore: {}\nstart order: {}\nnetwork: bridge {} gateway {}/{} (no egress; DNS on gateway)\n",
+        "project: {}\nstate: {}\nstore: {}\nstart order: {}\nnetwork: bridge {} gateway {}/{} + {}/{} (dual-stack, no egress; DNS on gateway)\n",
         ctx.project,
         ctx.state_dir.display(),
         ctx.store.display(),
         ctx.compose.start_order().unwrap_or_default().join(", "),
         ctx.plan.bridge,
         ctx.plan.gateway,
-        ctx.plan.prefix_len
+        ctx.plan.prefix_len,
+        ctx.plan.gateway6,
+        ctx.plan.prefix6_len
     );
     out.push_str(&format!(
         "guard: nft table inet {COMPOSE_GUARD_TABLE} (forward+input, priority -10) applied in the holder netns on up; no egress, publish via proxy (no DNAT)\n"
@@ -347,11 +349,18 @@ fn config(ctx: &Context) -> String {
         if let Some(ip) = ctx.plan.service_ip(&service.name) {
             out.push_str(&format!("  ip: {ip} (DNS: {})\n", service.name));
         }
+        if let Some(ip6) = ctx.plan.service_ip6(&service.name) {
+            out.push_str(&format!("  ip6: {ip6} (DNS AAAA: {})\n", service.name));
+        }
         for port in &service.ports {
             match port.host {
                 Some(host) => out.push_str(&format!(
                     "  port: {}:{host} -> {}/{} (published)\n",
-                    port.host_ip.as_deref().unwrap_or("0.0.0.0"),
+                    match port.host_ip.as_deref() {
+                        Some(ip) if ip.contains(':') => format!("[{ip}]"),
+                        Some(ip) => ip.to_string(),
+                        None => "0.0.0.0".to_string(),
+                    },
                     port.container,
                     port.protocol
                 )),
@@ -562,8 +571,12 @@ fn up(ctx: &Context) -> Result<String, String> {
     let net = match ensure_network(ctx) {
         Ok(net) => {
             out.push(format!(
-                "network: bridge {} gateway {} DNS {}.internal (no egress; nft guard inet {} applied in holder netns)",
-                ctx.plan.bridge, ctx.plan.gateway, ctx.project, COMPOSE_GUARD_TABLE
+                "network: bridge {} gateway {} + {} DNS {}.internal (dual-stack, no egress; nft guard inet {} applied in holder netns)",
+                ctx.plan.bridge,
+                ctx.plan.gateway,
+                ctx.plan.gateway6,
+                ctx.project,
+                COMPOSE_GUARD_TABLE
             ));
             Some(net)
         }
@@ -757,7 +770,7 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
     // network is up. Containers share the holder user namespace
     // (see SpecParams::user_path); range subuid mapping does not
     // apply in that mode.
-    let (network_path, user_path, hosts_path, resolv_path, ip) = match net {
+    let (network_path, user_path, hosts_path, resolv_path, ip, ip6) = match net {
         Some(net) => {
             let zone = ctx.plan.dns_zone();
             let hosts = service_dir.join("hosts");
@@ -788,9 +801,10 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
                         .into_owned(),
                 ),
                 ctx.plan.service_ip(&service.name),
+                ctx.plan.service_ip6(&service.name),
             )
         }
-        None => (None, None, None, None, None),
+        None => (None, None, None, None, None, None),
     };
     if user_path.is_some() && (subuid.is_some() || subgid.is_some()) {
         notes.push("shared holder user namespace (holder range-mapped by daemon)".to_string());
@@ -811,6 +825,7 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
         hosts_path,
         resolv_path,
         ip,
+        ip6,
     })?;
     fs::write(bundle.join("config.json"), spec)
         .map_err(|e| format!("write spec {}: {e}", bundle.display()))?;
@@ -881,11 +896,18 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
     if let Some(ip) = ip {
         line.push_str(&format!("; ip {ip} dns {}", service.name));
     }
+    if let Some(ip6) = ip6 {
+        line.push_str(&format!("; ip6 {ip6}"));
+    }
     for port in &service.ports {
         if let Some(host) = port.host {
             line.push_str(&format!(
                 "; published {}:{host}->{}/{}",
-                port.host_ip.as_deref().unwrap_or("0.0.0.0"),
+                match port.host_ip.as_deref() {
+                    Some(ip) if ip.contains(':') => format!("[{ip}]"),
+                    Some(ip) => ip.to_string(),
+                    None => "0.0.0.0".to_string(),
+                },
                 port.container,
                 port.protocol
             ));
@@ -1018,7 +1040,11 @@ fn ps(ctx: &Context) -> String {
 #[derive(Clone, Debug)]
 struct PublishEntry {
     protocol: String,
-    host_ip: Option<Ipv4Addr>,
+    /// Host bind address; None = IPv4 wildcard. An IPv6 publish
+    /// ([::1]:host:container) binds V6ONLY in the daemon and is
+    /// proxied to the container's IPv4 project address -- the
+    /// proxy is family-agnostic, unlike DNAT.
+    host_ip: Option<IpAddr>,
     host_port: u16,
     service: String,
     container_ip: Ipv4Addr,
@@ -1030,8 +1056,10 @@ struct PlanFile {
     project: String,
     gateway: Ipv4Addr,
     prefix_len: u8,
+    gateway6: Ipv6Addr,
+    prefix6_len: u8,
     bridge: String,
-    services: Vec<(String, Ipv4Addr, String)>, // name, ip, veth
+    services: Vec<(String, Ipv4Addr, Ipv6Addr, String)>, // name, ip, ip6, veth
     publish: Vec<PublishEntry>,
 }
 
@@ -1040,20 +1068,26 @@ impl PlanFile {
         DnsZone {
             project: self.project.clone(),
             gateway: self.gateway,
+            gateway6: self.gateway6,
             services: self
                 .services
                 .iter()
-                .map(|(name, ip, _)| (name.clone(), *ip))
+                .map(|(name, ip, ip6, _)| (name.clone(), *ip, *ip6))
                 .collect(),
         }
     }
     fn render(&self) -> String {
         let mut out = format!(
-            "project={}\ngateway={}\nprefix={}\nbridge={}\n",
-            self.project, self.gateway, self.prefix_len, self.bridge
+            "project={}\ngateway={}\nprefix={}\ngateway6={}\nprefix6={}\nbridge={}\n",
+            self.project,
+            self.gateway,
+            self.prefix_len,
+            self.gateway6,
+            self.prefix6_len,
+            self.bridge
         );
-        for (name, ip, veth) in &self.services {
-            out.push_str(&format!("service {name} {ip} {veth}\n"));
+        for (name, ip, ip6, veth) in &self.services {
+            out.push_str(&format!("service {name} {ip} {ip6} {veth}\n"));
         }
         for entry in &self.publish {
             out.push_str(&format!(
@@ -1076,6 +1110,8 @@ impl PlanFile {
             project: String::new(),
             gateway: Ipv4Addr::UNSPECIFIED,
             prefix_len: 24,
+            gateway6: oxidation_contain::compose::PROJECT_GATEWAY6,
+            prefix6_len: oxidation_contain::compose::PROJECT_PREFIX6_LEN,
             bridge: "oxbr0".into(),
             services: Vec::new(),
             publish: Vec::new(),
@@ -1083,11 +1119,25 @@ impl PlanFile {
         for line in text.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             match parts.as_slice() {
-                ["service", name, ip, veth] => plan.services.push((
+                ["service", name, ip, ip6, veth] => plan.services.push((
                     name.to_string(),
                     ip.parse().map_err(|_| format!("plan: bad ip {ip}"))?,
+                    ip6.parse().map_err(|_| format!("plan: bad ip6 {ip6}"))?,
                     veth.to_string(),
                 )),
+                // Pre-IPv6 plan files (daemon from an older oxctl):
+                // derive the ULA from the IPv4 host part so `down`
+                // and reuse checks still parse; the rendered plan
+                // differs, so reuse is refused until `down`.
+                ["service", name, ip, veth] => {
+                    let ip: Ipv4Addr = ip.parse().map_err(|_| format!("plan: bad ip {ip}"))?;
+                    plan.services.push((
+                        name.to_string(),
+                        ip,
+                        oxidation_contain::compose::project_service_ip6(u16::from(ip.octets()[3])),
+                        veth.to_string(),
+                    ));
+                }
                 ["publish", proto, host_ip, host_port, service, container_ip, container_port] => {
                     plan.publish.push(PublishEntry {
                         protocol: proto.to_string(),
@@ -1113,6 +1163,12 @@ impl PlanFile {
                             }
                             "prefix" => {
                                 plan.prefix_len = value.parse().map_err(|_| "plan: bad prefix")?
+                            }
+                            "gateway6" => {
+                                plan.gateway6 = value.parse().map_err(|_| "plan: bad gateway6")?
+                            }
+                            "prefix6" => {
+                                plan.prefix6_len = value.parse().map_err(|_| "plan: bad prefix6")?
                             }
                             "bridge" => plan.bridge = value.to_string(),
                             _ => return Err(format!("plan: unknown key {key:?}")),
@@ -1153,12 +1209,14 @@ fn plan_file_for(ctx: &Context) -> PlanFile {
         project: ctx.project.clone(),
         gateway: ctx.plan.gateway,
         prefix_len: ctx.plan.prefix_len,
+        gateway6: ctx.plan.gateway6,
+        prefix6_len: ctx.plan.prefix6_len,
         bridge: ctx.plan.bridge.clone(),
         services: ctx
             .plan
             .services
             .iter()
-            .map(|s| (s.service.clone(), s.ip, s.veth.clone()))
+            .map(|s| (s.service.clone(), s.ip, s.ip6, s.veth.clone()))
             .collect(),
         publish,
     }
@@ -1367,6 +1425,68 @@ fn load_plan(state_dir: &Path) -> Result<PlanFile, String> {
     PlanFile::parse(&text)
 }
 
+/// Bind a published TCP port. IPv6 binds are V6ONLY: without
+/// it, a [::] publish would silently also claim the IPv4
+/// wildcard (bindv6only=0 default) and widen the publish beyond
+/// what the compose file declared -- and a [::1] publish must
+/// never answer on 127.0.0.1. nix safe wrappers + the safe
+/// OwnedFd conversions keep this zero-unsafe.
+fn bind_tcp_publish(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    match addr {
+        SocketAddr::V4(_) => TcpListener::bind(addr),
+        SocketAddr::V6(v6) => {
+            use nix::sys::socket::{
+                bind, listen, setsockopt, socket, sockopt, AddressFamily, Backlog, SockFlag,
+                SockType, SockaddrIn6,
+            };
+            use std::os::fd::AsRawFd;
+            let fd = socket(
+                AddressFamily::Inet6,
+                SockType::Stream,
+                SockFlag::SOCK_CLOEXEC,
+                None,
+            )
+            .map_err(std::io::Error::from)?;
+            setsockopt(&fd, sockopt::Ipv6V6Only, &true).map_err(std::io::Error::from)?;
+            // std TcpListener/UdpSocket set SO_REUSEADDR on Unix;
+            // without it a down/up cycle hits EADDRINUSE from
+            // TIME_WAIT on the published port (measured).
+            setsockopt(&fd, sockopt::ReuseAddr, &true).map_err(std::io::Error::from)?;
+            bind(fd.as_raw_fd(), &SockaddrIn6::from(v6)).map_err(std::io::Error::from)?;
+            listen(&fd, Backlog::new(128).map_err(std::io::Error::from)?)
+                .map_err(std::io::Error::from)?;
+            Ok(TcpListener::from(fd))
+        }
+    }
+}
+
+/// UDP twin of `bind_tcp_publish` (same V6ONLY rule).
+fn bind_udp_publish(addr: SocketAddr) -> std::io::Result<UdpSocket> {
+    match addr {
+        SocketAddr::V4(_) => UdpSocket::bind(addr),
+        SocketAddr::V6(v6) => {
+            use nix::sys::socket::{
+                bind, setsockopt, socket, sockopt, AddressFamily, SockFlag, SockType, SockaddrIn6,
+            };
+            use std::os::fd::AsRawFd;
+            let fd = socket(
+                AddressFamily::Inet6,
+                SockType::Datagram,
+                SockFlag::SOCK_CLOEXEC,
+                None,
+            )
+            .map_err(std::io::Error::from)?;
+            setsockopt(&fd, sockopt::Ipv6V6Only, &true).map_err(std::io::Error::from)?;
+            // std TcpListener/UdpSocket set SO_REUSEADDR on Unix;
+            // without it a down/up cycle hits EADDRINUSE from
+            // TIME_WAIT on the published port (measured).
+            setsockopt(&fd, sockopt::ReuseAddr, &true).map_err(std::io::Error::from)?;
+            bind(fd.as_raw_fd(), &SockaddrIn6::from(v6)).map_err(std::io::Error::from)?;
+            Ok(UdpSocket::from(fd))
+        }
+    }
+}
+
 /// Host-side daemon: published-port listeners + proxy to holder.
 fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
     let plan = load_plan(state_dir)?;
@@ -1375,11 +1495,11 @@ fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
     let mut tcp_listeners: Vec<(TcpListener, PublishEntry)> = Vec::new();
     let mut udp_sockets: Vec<(UdpSocket, PublishEntry)> = Vec::new();
     for entry in &plan.publish {
-        let bind_ip = entry.host_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let bind_ip = entry.host_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let addr = SocketAddr::from((bind_ip, entry.host_port));
         match entry.protocol.as_str() {
             "tcp" => {
-                let listener = TcpListener::bind(addr).map_err(|e| {
+                let listener = bind_tcp_publish(addr).map_err(|e| {
                     format!(
                         "publish {}:{} (service {}): {e}",
                         bind_ip, entry.host_port, entry.service
@@ -1388,7 +1508,7 @@ fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
                 tcp_listeners.push((listener, entry.clone()));
             }
             "udp" => {
-                let socket = UdpSocket::bind(addr).map_err(|e| {
+                let socket = bind_udp_publish(addr).map_err(|e| {
                     format!(
                         "publish {}/udp (service {}): {e}",
                         entry.host_port, entry.service
@@ -1667,8 +1787,13 @@ fn send_nfnetlink_batch(bytes: &[u8]) -> Result<(), String> {
 /// as the audit copy of what was applied. Default policy:
 /// peer + gateway DNS/ICMP, no egress.
 fn apply_guard(state_dir: &Path, plan: &PlanFile) -> Result<String, String> {
-    let guard_plan = GuardApplyPlan::new(&plan.bridge, plan.gateway, NetworkGuard::default())
-        .map_err(|e| format!("nft guard plan: {e}"))?;
+    let guard_plan = GuardApplyPlan::new(
+        &plan.bridge,
+        plan.gateway,
+        plan.gateway6,
+        NetworkGuard::default(),
+    )
+    .map_err(|e| format!("nft guard plan: {e}"))?;
     send_nfnetlink_batch(&guard_plan.encode_apply_batch()).map_err(|e| {
         format!(
             "apply nft guard inet {} in holder netns: {e}",
@@ -1861,6 +1986,11 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
         "gateway address",
         netlink::add_addr(seq, bridge_index, plan.gateway, plan.prefix_len),
     )?;
+    let seq = nl.next_seq();
+    nl.apply(
+        "gateway IPv6 address",
+        netlink::add_addr6(seq, bridge_index, plan.gateway6, plan.prefix6_len),
+    )?;
     let lo = nl.ifindex("lo")?;
     let seq = nl.next_seq();
     nl.apply("loopback up", netlink::link_up(seq, lo))?;
@@ -1877,7 +2007,7 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
     // Spawn a netns holder child per service, then wire veths.
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut child_pids: Vec<(String, u32)> = Vec::new();
-    for (name, _ip, _veth) in &plan.services {
+    for (name, _ip, _ip6, _veth) in &plan.services {
         for suffix in ["unshared", "ready"] {
             let _ = fs::remove_file(state_dir.join(format!("net-{name}.{suffix}")));
         }
@@ -1897,7 +2027,7 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
             10,
         )?;
     }
-    for ((name, _ip, veth), (_, child_pid)) in plan.services.iter().zip(&child_pids) {
+    for ((name, _ip, _ip6, veth), (_, child_pid)) in plan.services.iter().zip(&child_pids) {
         let seq = nl.next_seq();
         nl.apply(
             &format!("veth for {name}"),
@@ -1910,7 +2040,7 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
             netlink::set_master_up(seq, veth_index, bridge_index),
         )?;
     }
-    for (name, _, _) in &plan.services {
+    for (name, _, _, _) in &plan.services {
         wait_for(
             &state_dir.join(format!("net-{name}.ready")),
             &format!("net-child {name} configure eth0"),
@@ -1918,17 +2048,24 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
         )?;
     }
 
-    // DNS on the gateway: authoritative-only project zone.
+    // DNS on both gateways: authoritative-only project zone,
+    // A + AAAA answers, no upstream either family. Bind
+    // synchronously and fail the holder if a bind is refused:
+    // a silently dead DNS thread was masked by the containers'
+    // /etc/hosts fallback under SELinux enforcing (measured
+    // 2026-12-25, name_bind AVC on dns_port_t) while the proof
+    // still passed on hosts answers.
     let zone = plan.zone();
-    {
-        let zone = zone.clone();
-        let gateway = plan.gateway;
-        std::thread::spawn(move || dns_udp(gateway, zone));
-    }
-    {
-        let zone = zone.clone();
-        let gateway = plan.gateway;
-        std::thread::spawn(move || dns_tcp(gateway, zone));
+    for gateway in [
+        SocketAddr::from((plan.gateway, 53)),
+        SocketAddr::from((plan.gateway6, 53)),
+    ] {
+        let udp = UdpSocket::bind(gateway).map_err(|e| format!("bind DNS udp {gateway}: {e}"))?;
+        let tcp = TcpListener::bind(gateway).map_err(|e| format!("bind DNS tcp {gateway}: {e}"))?;
+        let zone_udp = zone.clone();
+        std::thread::spawn(move || dns_udp(udp, zone_udp));
+        let zone_tcp = zone.clone();
+        std::thread::spawn(move || dns_tcp(tcp, zone_tcp));
     }
 
     // Proxy backend: only declared publish targets are accepted.
@@ -1966,10 +2103,10 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
 fn net_child(state_dir: &Path, service: &str) -> Result<String, String> {
     use nix::sched::{unshare, CloneFlags};
     let plan = load_plan(state_dir)?;
-    let (_, ip, _) = plan
+    let (_, ip, ip6, _) = plan
         .services
         .iter()
-        .find(|(name, _, _)| name == service)
+        .find(|(name, _, _, _)| name == service)
         .ok_or_else(|| format!("plan has no service {service:?}"))?
         .clone();
     unshare(CloneFlags::CLONE_NEWNET)
@@ -1993,6 +2130,11 @@ fn net_child(state_dir: &Path, service: &str) -> Result<String, String> {
         netlink::add_addr(seq, eth0, ip, plan.prefix_len),
     )?;
     let seq = nl.next_seq();
+    nl.apply(
+        "service IPv6 address",
+        netlink::add_addr6(seq, eth0, ip6, plan.prefix6_len),
+    )?;
+    let seq = nl.next_seq();
     nl.apply("eth0 up", netlink::link_up(seq, eth0))?;
     let lo = nl.ifindex("lo")?;
     let seq = nl.next_seq();
@@ -2002,16 +2144,18 @@ fn net_child(state_dir: &Path, service: &str) -> Result<String, String> {
         "default route via gateway",
         netlink::add_default_route(seq, eth0, plan.gateway),
     )?;
+    let seq = nl.next_seq();
+    nl.apply(
+        "IPv6 default route via gateway",
+        netlink::add_default_route6(seq, eth0, plan.gateway6),
+    )?;
     fs::write(state_dir.join(format!("net-{service}.ready")), "1\n")
         .map_err(|e| format!("write ready marker: {e}"))?;
     park_until_parent_dies();
     Ok(String::new())
 }
 
-fn dns_udp(gateway: Ipv4Addr, zone: DnsZone) {
-    let Ok(socket) = UdpSocket::bind(SocketAddr::from((gateway, 53))) else {
-        return;
-    };
+fn dns_udp(socket: UdpSocket, zone: DnsZone) {
     let mut buffer = vec![0u8; 2048];
     loop {
         let Ok((len, client)) = socket.recv_from(&mut buffer) else {
@@ -2023,10 +2167,7 @@ fn dns_udp(gateway: Ipv4Addr, zone: DnsZone) {
     }
 }
 
-fn dns_tcp(gateway: Ipv4Addr, zone: DnsZone) {
-    let Ok(listener) = TcpListener::bind(SocketAddr::from((gateway, 53))) else {
-        return;
-    };
+fn dns_tcp(listener: TcpListener, zone: DnsZone) {
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let zone = zone.clone();
@@ -2227,21 +2368,48 @@ mod tests {
             project: "demo".into(),
             gateway: Ipv4Addr::new(10, 99, 77, 1),
             prefix_len: 24,
+            gateway6: "fd10:9977::1".parse().unwrap(),
+            prefix6_len: 64,
             bridge: "oxbr0".into(),
-            services: vec![("web".into(), Ipv4Addr::new(10, 99, 77, 2), "veth0".into())],
-            publish: vec![PublishEntry {
-                protocol: "tcp".into(),
-                host_ip: Some(Ipv4Addr::LOCALHOST),
-                host_port: 18080,
-                service: "web".into(),
-                container_ip: Ipv4Addr::new(10, 99, 77, 2),
-                container_port: 8080,
-            }],
+            services: vec![(
+                "web".into(),
+                Ipv4Addr::new(10, 99, 77, 2),
+                "fd10:9977::2".parse().unwrap(),
+                "veth0".into(),
+            )],
+            publish: vec![
+                PublishEntry {
+                    protocol: "tcp".into(),
+                    host_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                    host_port: 18080,
+                    service: "web".into(),
+                    container_ip: Ipv4Addr::new(10, 99, 77, 2),
+                    container_port: 8080,
+                },
+                PublishEntry {
+                    protocol: "tcp".into(),
+                    host_ip: Some("::1".parse().unwrap()),
+                    host_port: 18081,
+                    service: "web".into(),
+                    container_ip: Ipv4Addr::new(10, 99, 77, 2),
+                    container_port: 8080,
+                },
+            ],
         };
         let parsed = PlanFile::parse(&plan.render()).unwrap();
         assert_eq!(parsed.project, "demo");
+        assert_eq!(parsed.gateway6, plan.gateway6);
+        assert_eq!(parsed.services[0].2, plan.services[0].2);
         assert_eq!(parsed.publish[0].host_port, 18080);
+        assert_eq!(parsed.publish[1].host_ip, Some("::1".parse().unwrap()));
         assert_eq!(parsed.zone().services.len(), 1);
+        // Pre-IPv6 plan files still parse (derived ULA).
+        let legacy = "project=demo\ngateway=10.99.77.1\nprefix=24\nbridge=oxbr0\nservice web 10.99.77.2 veth0\n";
+        let parsed = PlanFile::parse(legacy).unwrap();
+        assert_eq!(
+            parsed.services[0].2,
+            "fd10:9977::2".parse::<Ipv6Addr>().unwrap()
+        );
     }
 
     #[test]

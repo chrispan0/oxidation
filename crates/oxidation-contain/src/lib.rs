@@ -593,6 +593,24 @@ pub fn render_nft_guard_publish(
     guard: &NetworkGuard,
     publish: &[PublishRule],
 ) -> Result<String, String> {
+    render_nft_guard_publish_v6(table, bridge, gateway, None, guard, publish)
+}
+
+/// Dual-stack form: `gateway6` adds the IPv6 gateway DNS/ICMPv6/
+/// neighbour-discovery input accepts beside the IPv4 ones, and
+/// publish rules may carry IPv6 host/container addresses (the
+/// DNAT rendering stays family-matched: a v4 host publish to a
+/// v6 container address is refused here because inet NAT cannot
+/// translate across families -- compose's proxy path can, and
+/// that is the path compose actually applies).
+pub fn render_nft_guard_publish_v6(
+    table: &str,
+    bridge: &str,
+    gateway: &str,
+    gateway6: Option<&str>,
+    guard: &NetworkGuard,
+    publish: &[PublishRule],
+) -> Result<String, String> {
     if !valid_nft_ident(table) || !valid_nft_ident(bridge) {
         return Err(format!(
             "guard: invalid nft table/bridge name {table:?}/{bridge:?}"
@@ -601,17 +619,34 @@ pub fn render_nft_guard_publish(
     if gateway.parse::<std::net::Ipv4Addr>().is_err() {
         return Err(format!("guard: gateway {gateway:?} is not IPv4"));
     }
+    if gateway6.is_some_and(|gw| gw.parse::<std::net::Ipv6Addr>().is_err()) {
+        return Err(format!("guard: gateway6 {gateway6:?} is not IPv6"));
+    }
     for rule in publish {
+        let container = rule.container_ip.parse::<std::net::IpAddr>();
+        let host = rule
+            .host_ip
+            .as_deref()
+            .map(|ip| ip.parse::<std::net::IpAddr>());
+        let family_mismatch = match (&container, &host) {
+            (Ok(c), Some(Ok(h))) => c.is_ipv6() != h.is_ipv6(),
+            _ => false,
+        };
         if !matches!(rule.protocol.as_str(), "tcp" | "udp")
-            || rule.container_ip.parse::<std::net::Ipv4Addr>().is_err()
-            || rule
-                .host_ip
-                .as_deref()
-                .is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_err())
+            || container.is_err()
+            || host.is_some_and(|h| h.is_err())
+            || family_mismatch
         {
             return Err(format!("guard: invalid publish rule {rule:?}"));
         }
     }
+    let fam = |ip: &str| -> &'static str {
+        if ip.contains(':') {
+            "ip6"
+        } else {
+            "ip"
+        }
+    };
     let mut s = String::new();
     s.push_str(&format!("table inet {table} {{\n"));
     s.push_str("  chain forward {\n");
@@ -632,8 +667,11 @@ pub fn render_nft_guard_publish(
     }
     for rule in publish {
         s.push_str(&format!(
-            "    iifname != \"{bridge}\" oifname \"{bridge}\" ip daddr {} {} dport {} ct state new,established,related counter accept\n",
-            rule.container_ip, rule.protocol, rule.container_port
+            "    iifname != \"{bridge}\" oifname \"{bridge}\" {} daddr {} {} dport {} ct state new,established,related counter accept\n",
+            fam(&rule.container_ip),
+            rule.container_ip,
+            rule.protocol,
+            rule.container_port
         ));
     }
     if !guard.allow_egress {
@@ -661,10 +699,36 @@ pub fn render_nft_guard_publish(
         s.push_str(&format!(
             "    iifname \"{bridge}\" ip daddr {gateway} tcp dport 53 counter accept\n"
         ));
+        if let Some(gateway6) = gateway6 {
+            s.push_str(&format!(
+                "    iifname \"{bridge}\" ip6 daddr {gateway6} udp dport 53 counter accept\n"
+            ));
+            s.push_str(&format!(
+                "    iifname \"{bridge}\" ip6 daddr {gateway6} tcp dport 53 counter accept\n"
+            ));
+        }
     }
     if guard.gateway_icmp_echo {
         s.push_str(&format!(
             "    iifname \"{bridge}\" ip daddr {gateway} icmp type echo-request counter accept\n"
+        ));
+        if let Some(gateway6) = gateway6 {
+            s.push_str(&format!(
+                "    iifname \"{bridge}\" ip6 daddr {gateway6} icmpv6 type echo-request counter accept\n"
+            ));
+        }
+    }
+    if gateway6.is_some() && (guard.gateway_dns || guard.gateway_icmp_echo) {
+        // Neighbour discovery for the gateway ULA: solicitations
+        // arrive at the solicited-node multicast group, so they
+        // cannot be destination-matched to the gateway address.
+        // Bridge-scoped ICMPv6 ND only; router advertisements
+        // and every other ICMPv6 type still hit the drop below.
+        s.push_str(&format!(
+            "    iifname \"{bridge}\" icmpv6 type nd-neighbor-solicit counter accept\n"
+        ));
+        s.push_str(&format!(
+            "    iifname \"{bridge}\" icmpv6 type nd-neighbor-advert counter accept\n"
         ));
     }
     // Forward rules do not protect the host itself; this input drop is
@@ -676,12 +740,16 @@ pub fn render_nft_guard_publish(
         s.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
         for rule in publish {
             let daddr = match &rule.host_ip {
-                Some(ip) => format!("ip daddr {ip} "),
+                Some(ip) => format!("{} daddr {ip} ", fam(ip)),
                 None => String::new(),
             };
             s.push_str(&format!(
-                "    {daddr}{} dport {} counter dnat ip to {}:{}\n",
-                rule.protocol, rule.host_port, rule.container_ip, rule.container_port
+                "    {daddr}{} dport {} counter dnat {} to {}:{}\n",
+                rule.protocol,
+                rule.host_port,
+                fam(&rule.container_ip),
+                rule.container_ip,
+                rule.container_port
             ));
         }
         s.push_str("  }\n");
@@ -692,10 +760,24 @@ pub fn render_nft_guard_publish(
         s.push_str("  chain output {\n");
         s.push_str("    type nat hook output priority dstnat; policy accept;\n");
         for rule in publish {
-            let daddr = rule.host_ip.as_deref().unwrap_or("127.0.0.1");
+            // Host-local mirror: a v6 container publish with no
+            // host address mirrors on ::1, never 127.0.0.1.
+            let daddr = rule
+                .host_ip
+                .as_deref()
+                .unwrap_or(if rule.container_ip.contains(':') {
+                    "::1"
+                } else {
+                    "127.0.0.1"
+                });
             s.push_str(&format!(
-                "    ip daddr {daddr} {} dport {} counter dnat ip to {}:{}\n",
-                rule.protocol, rule.host_port, rule.container_ip, rule.container_port
+                "    {} daddr {daddr} {} dport {} counter dnat {} to {}:{}\n",
+                fam(daddr),
+                rule.protocol,
+                rule.host_port,
+                fam(&rule.container_ip),
+                rule.container_ip,
+                rule.container_port
             ));
         }
         s.push_str("  }\n");
@@ -816,6 +898,47 @@ mod tests {
             "10.99.77.1;evil",
             &NetworkGuard::default(),
             &[]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn guard_publish_v6_rendering_family_matched() {
+        let publish = vec![PublishRule {
+            host_ip: Some("::1".into()),
+            host_port: 18080,
+            container_ip: "fd10:9977::2".into(),
+            container_port: 8080,
+            protocol: "tcp".into(),
+        }];
+        let nft = render_nft_guard_publish_v6(
+            "oxidation_demo",
+            "oxbr0",
+            "10.99.77.1",
+            Some("fd10:9977::1"),
+            &NetworkGuard::default(),
+            &publish,
+        )
+        .unwrap();
+        assert!(nft.contains("ip6 daddr fd10:9977::1 udp dport 53 counter accept"));
+        assert!(nft.contains("icmpv6 type nd-neighbor-solicit counter accept"));
+        assert!(nft.contains("ip6 daddr ::1 tcp dport 18080 counter dnat ip6 to fd10:9977::2:8080"));
+        assert!(nft.contains("ip6 daddr fd10:9977::2 tcp dport 8080"));
+        // Cross-family DNAT is refused, not rendered broken.
+        let cross = vec![PublishRule {
+            host_ip: Some("127.0.0.1".into()),
+            host_port: 18080,
+            container_ip: "fd10:9977::2".into(),
+            container_port: 8080,
+            protocol: "tcp".into(),
+        }];
+        assert!(render_nft_guard_publish_v6(
+            "oxidation_demo",
+            "oxbr0",
+            "10.99.77.1",
+            Some("fd10:9977::1"),
+            &NetworkGuard::default(),
+            &cross,
         )
         .is_err());
     }

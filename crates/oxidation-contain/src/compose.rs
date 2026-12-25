@@ -22,7 +22,7 @@
 //! misparse.
 
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::pull::ImageRef;
 use crate::{validate_caps, validate_syscall_names, DEFAULT_CAPS, STRICT_DENY};
@@ -413,19 +413,63 @@ fn parse_port(text: &str) -> Result<Port, String> {
         }
         None => (text, "tcp".to_string()),
     };
+    // Bracketed IPv6 host address: "[::1]:18080:8080". The
+    // brackets are mandatory (an unbracketed IPv6 literal is
+    // ambiguous with the port separators) and a zone id
+    // ("fe80::1%eth0") is refused: the daemon binds in the host
+    // netns, where a zone would silently mean a host interface.
+    if let Some(rest) = text.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return Err(format!(
+                "compose: port {text:?} has an unterminated [IPv6] host address"
+            ));
+        };
+        if ip.contains('%') || ip.parse::<Ipv6Addr>().is_err() {
+            return Err(format!(
+                "compose: port {text:?} host address {ip:?} is not a plain IPv6 address (zone ids unsupported)"
+            ));
+        }
+        let parts: Vec<&str> = tail.split(':').collect();
+        let (host, container) = match parts.as_slice() {
+            ["", host, container] => (*host, *container),
+            _ => {
+                return Err(format!(
+                    "compose: port {text:?} is not [IPv6]:host:container"
+                ))
+            }
+        };
+        let parse = |label: &str, value: &str| -> Result<u16, String> {
+            match value.parse::<u32>() {
+                Ok(n) if (1..=65535).contains(&n) => Ok(n as u16),
+                _ => Err(format!(
+                    "compose: port {text:?} {label} {value:?} is not 1-65535"
+                )),
+            }
+        };
+        return Ok(Port {
+            host_ip: Some(ip.to_string()),
+            host: Some(parse("host", host)?),
+            container: parse("container", container)?,
+            protocol,
+        });
+    }
     let parts: Vec<&str> = text.split(':').collect();
     let (host_ip, host, container) = match parts.as_slice() {
         [container] => (None, None, *container),
         [host, container] => (None, Some(*host), *container),
         [ip, host, container] => {
-            if ip.parse::<std::net::Ipv4Addr>().is_err() {
+            if ip.parse::<Ipv4Addr>().is_err() {
                 return Err(format!(
-                    "compose: port {text:?} host address {ip:?} is not an IPv4 address (IPv6 publish is a recorded gap)"
+                    "compose: port {text:?} host address {ip:?} is not an IPv4 address (IPv6 publishes use [addr]:host:container)"
                 ));
             }
             (Some(ip.to_string()), Some(*host), *container)
         }
-        _ => return Err(format!("compose: port {text:?} is not [ip:]host:container")),
+        _ => {
+            return Err(format!(
+                "compose: port {text:?} is not [ip:]host:container (IPv6 publishes use [addr]:host:container)"
+            ))
+        }
     };
     let parse = |label: &str, value: &str| -> Result<u16, String> {
         match value.parse::<u32>() {
@@ -504,12 +548,27 @@ fn parse_volume(text: &str) -> Result<Volume, String> {
 pub const PROJECT_SUBNET: Ipv4Addr = Ipv4Addr::new(10, 99, 77, 0);
 pub const PROJECT_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 99, 77, 1);
 pub const PROJECT_PREFIX_LEN: u8 = 24;
+/// Project IPv6 ULA /64, mirroring the IPv4 subnet digits
+/// (fd10:9977::/64 beside 10.99.77.0/24). ULA, not link-local:
+/// service addresses must be stable DNS answers, and the bridge
+/// is isolated per project so reuse across projects cannot
+/// collide. No NAT66/egress: off-bridge IPv6 dies at the holder
+/// gateway exactly like IPv4.
+pub const PROJECT_GATEWAY6: Ipv6Addr = Ipv6Addr::new(0xfd10, 0x9977, 0, 0, 0, 0, 0, 1);
+pub const PROJECT_PREFIX6_LEN: u8 = 64;
 pub const PROJECT_BRIDGE: &str = "oxbr0";
+
+/// Deterministic service IPv6 for the 1-based host part
+/// (gateway is ::1, first service ::2, mirroring IPv4).
+pub fn project_service_ip6(host_part: u16) -> Ipv6Addr {
+    Ipv6Addr::new(0xfd10, 0x9977, 0, 0, 0, 0, 0, host_part)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServiceNet {
     pub service: String,
     pub ip: Ipv4Addr,
+    pub ip6: Ipv6Addr,
     /// Host-side veth name inside the holder netns (<=15 chars).
     pub veth: String,
 }
@@ -520,6 +579,8 @@ pub struct NetworkPlan {
     pub bridge: String,
     pub gateway: Ipv4Addr,
     pub prefix_len: u8,
+    pub gateway6: Ipv6Addr,
+    pub prefix6_len: u8,
     pub services: Vec<ServiceNet>,
 }
 
@@ -530,14 +591,21 @@ impl NetworkPlan {
             .find(|s| s.service == service)
             .map(|s| s.ip)
     }
+    pub fn service_ip6(&self, service: &str) -> Option<Ipv6Addr> {
+        self.services
+            .iter()
+            .find(|s| s.service == service)
+            .map(|s| s.ip6)
+    }
     pub fn dns_zone(&self) -> crate::dns::DnsZone {
         crate::dns::DnsZone {
             project: self.project.clone(),
             gateway: self.gateway,
+            gateway6: self.gateway6,
             services: self
                 .services
                 .iter()
-                .map(|s| (s.service.clone(), s.ip))
+                .map(|s| (s.service.clone(), s.ip, s.ip6))
                 .collect(),
         }
     }
@@ -558,6 +626,7 @@ pub fn network_plan(project: &str, file: &ComposeFile) -> Result<NetworkPlan, St
         .map(|(index, service)| ServiceNet {
             service: service.name.clone(),
             ip: Ipv4Addr::new(10, 99, 77, (index + 2) as u8),
+            ip6: project_service_ip6((index + 2) as u16),
             veth: format!("veth{index}"),
         })
         .collect();
@@ -566,6 +635,8 @@ pub fn network_plan(project: &str, file: &ComposeFile) -> Result<NetworkPlan, St
         bridge: PROJECT_BRIDGE.to_string(),
         gateway: PROJECT_GATEWAY,
         prefix_len: PROJECT_PREFIX_LEN,
+        gateway6: PROJECT_GATEWAY6,
+        prefix6_len: PROJECT_PREFIX6_LEN,
         services,
     })
 }
@@ -589,8 +660,29 @@ pub fn validate_publish(file: &ComposeFile, uid: Option<u32>) -> Result<(), Stri
                 }
             }
             for (seen_ip, seen_host, seen_proto, seen_service) in &seen {
-                let ip_overlap =
-                    seen_ip.is_none() || port.host_ip.is_none() || seen_ip == &port.host_ip;
+                // Family-aware overlap: no host address means the
+                // IPv4 wildcard only (the daemon binds 0.0.0.0;
+                // an IPv6 publish must say [::] explicitly, and
+                // that socket is V6ONLY), so "8080:80" and
+                // "[::1]:8080:80" coexist, while a wildcard of
+                // either family overlaps its own family's
+                // specific binds.
+                let family = |ip: &Option<String>| -> Option<bool> {
+                    // Some(true)=IPv6, Some(false)=IPv4,
+                    // None=IPv4 wildcard.
+                    ip.as_deref()
+                        .map(|text| text.parse::<IpAddr>().is_ok_and(|a| a.is_ipv6()))
+                };
+                let is_wildcard = |ip: &Option<String>| -> bool {
+                    match ip.as_deref() {
+                        None => true,
+                        Some(text) => text.parse::<IpAddr>().is_ok_and(|a| a.is_unspecified()),
+                    }
+                };
+                let same_family =
+                    family(seen_ip).unwrap_or(false) == family(&port.host_ip).unwrap_or(false);
+                let ip_overlap = seen_ip == &port.host_ip
+                    || (same_family && (is_wildcard(seen_ip) || is_wildcard(&port.host_ip)));
                 if ip_overlap && *seen_host == host && *seen_proto == port.protocol {
                     return Err(format!(
                         "compose: services {seen_service} and {} both publish {host}/{}; refusing ambiguous publish",
@@ -688,6 +780,8 @@ pub struct SpecParams<'a> {
     pub resolv_path: Option<String>,
     /// Assigned project-subnet address, recorded as annotation.
     pub ip: Option<Ipv4Addr>,
+    /// Assigned project ULA address, recorded as annotation.
+    pub ip6: Option<Ipv6Addr>,
 }
 
 pub(crate) fn json_escape(text: &str) -> String {
@@ -850,6 +944,9 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
         .ports
         .iter()
         .map(|p| match (&p.host_ip, p.host) {
+            (Some(ip), Some(host)) if ip.contains(':') => {
+                format!("[{ip}]:{host}:{}/{}", p.container, p.protocol)
+            }
             (Some(ip), Some(host)) => format!("{ip}:{host}:{}/{}", p.container, p.protocol),
             (None, Some(host)) => format!("{host}:{}/{}", p.container, p.protocol),
             _ => format!("{}/{}", p.container, p.protocol),
@@ -863,7 +960,7 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
 "mounts":{mounts},
 "process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":{args},"env":{env},"cwd":"{cwd}","capabilities":{{"bounding":{caps},"effective":{caps},"permitted":{caps},"inheritable":[],"ambient":[]}},"rlimits":[{{"type":"RLIMIT_NOFILE","hard":1024,"soft":1024}}],"noNewPrivileges":true}},
 "hostname":"{hostname}",
-"annotations":{{"me.oxidation.compose.project":"{project}","me.oxidation.compose.service":"{service}","me.oxidation.compose.ports":"{ports}","me.oxidation.compose.ip":"{ip}"}},
+"annotations":{{"me.oxidation.compose.project":"{project}","me.oxidation.compose.service":"{service}","me.oxidation.compose.ports":"{ports}","me.oxidation.compose.ip":"{ip}","me.oxidation.compose.ip6":"{ip6}"}},
 "linux":{{"resources":{{"devices":[{{"allow":false,"access":"rwm"}}]}},"namespaces":{namespaces}{mappings}{cgroups},
 "maskedPaths":["/proc/acpi","/proc/kcore","/proc/keys","/proc/latency_stats","/proc/timer_list","/proc/timer_stats","/proc/sched_debug","/sys/firmware","/proc/scsi"],
 "readonlyPaths":["/proc/asound","/proc/bus","/proc/fs","/proc/irq","/proc/sys","/proc/sysrq-trigger"],
@@ -878,6 +975,7 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
         service = json_escape(&service.name),
         ports = json_escape(&ports.join(",")),
         ip = params.ip.map(|ip| ip.to_string()).unwrap_or_default(),
+        ip6 = params.ip6.map(|ip| ip.to_string()).unwrap_or_default(),
         deny = json_string_array(&deny),
     ))
 }
@@ -1283,6 +1381,7 @@ services:
             hosts_path: None,
             resolv_path: None,
             ip: None,
+            ip6: None,
         })
         .unwrap();
         // Round-trips through the crate JSON parser.
@@ -1351,8 +1450,17 @@ services:
         let file = parse_compose(SAMPLE).unwrap();
         let plan = network_plan("demo", &file).unwrap();
         assert_eq!(plan.gateway, Ipv4Addr::new(10, 99, 77, 1));
+        assert_eq!(plan.gateway6, PROJECT_GATEWAY6);
         assert_eq!(plan.service_ip("web"), Some(Ipv4Addr::new(10, 99, 77, 2)));
         assert_eq!(plan.service_ip("cache"), Some(Ipv4Addr::new(10, 99, 77, 3)));
+        assert_eq!(
+            plan.service_ip6("web"),
+            Some("fd10:9977::2".parse().unwrap())
+        );
+        assert_eq!(
+            plan.service_ip6("cache"),
+            Some("fd10:9977::3".parse().unwrap())
+        );
         assert_eq!(plan.dns_zone().services.len(), 2);
     }
 
@@ -1393,6 +1501,7 @@ services:
             hosts_path: Some("/state/web/hosts".into()),
             resolv_path: Some("/state/web/resolv.conf".into()),
             ip: Some(Ipv4Addr::new(10, 99, 77, 2)),
+            ip6: Some(project_service_ip6(2)),
         })
         .unwrap();
         let parsed = crate::json::parse(spec.as_bytes()).unwrap();
@@ -1403,7 +1512,43 @@ services:
         assert!(spec.contains("/etc/hosts"));
         assert!(spec.contains("/etc/resolv.conf"));
         assert!(spec.contains("10.99.77.2"));
+        assert!(spec.contains("fd10:9977::2"));
         let _ = parsed;
+    }
+
+    #[test]
+    fn ipv6_publish_parses_bracketed_and_family_conflicts() {
+        let text = "services:\n  a:\n    image: busybox\n    ports: [\"[::1]:18080:8080\", \"127.0.0.1:18080:8080\"]\n";
+        let file = parse_compose(text).unwrap();
+        let ports = &file.service("a").unwrap().ports;
+        assert_eq!(ports[0].host_ip.as_deref(), Some("::1"));
+        assert_eq!(ports[0].host, Some(18080));
+        // Same port on v4 loopback + v6 loopback coexists; the
+        // bare (IPv4 wildcard) form coexists with [::1] too.
+        let mixed = "services:\n  a:\n    image: busybox\n    ports: [\"18081:80\"]\n  b:\n    image: busybox\n    ports: [\"[::1]:18081:80\"]\n";
+        assert!(parse_compose(mixed).is_ok());
+        // [::] wildcard overlaps a specific v6 bind; duplicate
+        // [::1] overlaps itself.
+        for bad in [
+            "services:\n  a:\n    image: busybox\n    ports: [\"[::]:18082:80\"]\n  b:\n    image: busybox\n    ports: [\"[::1]:18082:80\"]\n",
+            "services:\n  a:\n    image: busybox\n    ports: [\"[::1]:18083:80\", \"[::1]:18083:81\"]\n",
+        ] {
+            assert!(
+                parse_compose(bad).unwrap_err().contains("both publish"),
+                "{bad}"
+            );
+        }
+        // Unbracketed, zoned, and malformed IPv6 are named errors.
+        for port in [
+            "::1:18080:8080",
+            "[fe80::1%eth0]:18080:8080",
+            "[::1]18080:8080",
+            "[::1]:0:8080",
+        ] {
+            let text =
+                format!("services:\n  a:\n    image: busybox\n    ports:\n      - \"{port}\"\n");
+            assert!(parse_compose(&text).is_err(), "{port}");
+        }
     }
 
     #[test]

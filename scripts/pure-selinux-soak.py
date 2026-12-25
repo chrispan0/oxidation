@@ -14,16 +14,20 @@ that appears after the first boot also fails the soak, even if
 explained: the class set must be stable, not merely clean on
 the last boot.
 
-With --compose, one extra boot runs the established in-guest
+With --compose, extra boots run the established in-guest
 compose proof (scripts/pure-compose-qemu-proof.py: live pull,
-oxctl compose up/ps/down) under the same enforcing default and
-harvests AVCs from its serial log; any AVC there is
-unexplained (the compose proof attempts no crown-jewel reads)
-and fails the soak. Compose needs network for the busybox
-pull unless OX_COMPOSE_PROOF_PULL=0 with a seeded store.
+oxctl compose up/ps/down x2, published ports, DNS A+AAAA,
+named volumes, nft guard, SSH exec, SFTP, web token gate)
+under the same enforcing default and harvest AVCs from its
+serial log; any AVC there is unexplained (the compose proof
+attempts no crown-jewel reads) and fails the soak.
+--compose-boots N repeats that workload boot N times (the
+longer enforcing soak: repeated compose up/down cycles across
+boots, not just gate boots). Compose needs network for the
+busybox pull unless OX_COMPOSE_PROOF_PULL=0 with a seeded store.
 
 Usage: scripts/pure-selinux-soak.py [output/pure] [--boots N]
-       [--compose]
+       [--compose] [--compose-boots N]
 Env:   OX_PURE_MEM, OX_PURE_SSH_PORT (base; +1 per boot),
        OX_PURE_WEB_PORT, OX_PURE_AGENT_PORT (same offsetting).
 Logs:  <bundle>/selinux-soak/boot-NN.log (gate output),
@@ -45,6 +49,10 @@ BOOTS = 10
 if "--boots" in sys.argv:
     BOOTS = int(sys.argv[sys.argv.index("--boots") + 1])
 COMPOSE = "--compose" in sys.argv
+COMPOSE_BOOTS = 1
+if "--compose-boots" in sys.argv:
+    COMPOSE = True
+    COMPOSE_BOOTS = int(sys.argv[sys.argv.index("--compose-boots") + 1])
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(BUNDLE, "selinux-soak")
 
@@ -119,11 +127,16 @@ def run_gate(boot):
     return ok, total, counts
 
 
-def run_compose():
+def run_compose(index=0):
     env = dict(os.environ)
     env.setdefault("OX_PURE_MEM", "1024")
+    offset = BOOTS + 1 + index * 10
     env["OX_PURE_SSH_PORT"] = str(
-        int(env.get("OX_PURE_SSH_PORT", 12234)) + BOOTS + 1)
+        int(env.get("OX_PURE_SSH_PORT", 12234)) + offset)
+    env["OX_PURE_WEB_PORT"] = str(
+        int(env.get("OX_PURE_WEB_PORT", 19193)) + offset)
+    env["OX_PURE_PUBLISH_PORT"] = str(
+        int(env.get("OX_PURE_PUBLISH_PORT", 18080)) + offset)
     start = time.monotonic()
     proc = subprocess.run(
         [sys.executable,
@@ -131,7 +144,7 @@ def run_compose():
         capture_output=True, text=True, env=env, timeout=900,
     )
     elapsed = time.monotonic() - start
-    with open(os.path.join(OUT, "compose.log"), "w") as handle:
+    with open(os.path.join(OUT, f"compose-{index:02d}.log"), "w") as handle:
         handle.write(proc.stdout)
         handle.write(proc.stderr)
     # The compose proof streams its serial transcript to stdout
@@ -140,7 +153,8 @@ def run_compose():
     serial = os.path.join(BUNDLE, "serial-compose.log")
     text = proc.stdout
     if os.path.isfile(serial):
-        shutil.copyfile(serial, os.path.join(OUT, "compose-serial.log"))
+        shutil.copyfile(
+            serial, os.path.join(OUT, f"compose-{index:02d}-serial.log"))
         with open(serial, errors="replace") as handle:
             text += handle.read()
     total, counts = avc_classes(text)
@@ -150,7 +164,8 @@ def run_compose():
     fallback = "permissive-fallback" in text
     ok = proc.returncode == 0 and enforcing and not fallback \
         and total == 0
-    print(f"compose boot: {'PASS' if ok else 'FAIL'} "
+    print(f"compose boot {index + 1}/{COMPOSE_BOOTS}: "
+          f"{'PASS' if ok else 'FAIL'} "
           f"({elapsed:.0f}s, enforcing={enforcing}, "
           f"fallback_marker={fallback}, AVCs={total}, "
           f"classes={len(counts)})")
@@ -191,14 +206,16 @@ def main() -> int:
             failures.append(f"boot {boot + 1}")
     compose_total = 0
     if COMPOSE:
-        ok, compose_total, counts = run_compose()
-        aggregate.update(counts)
-        if not ok:
-            failures.append("compose boot")
+        for index in range(COMPOSE_BOOTS):
+            ok, total, counts = run_compose(index)
+            compose_total += total
+            aggregate.update(counts)
+            if not ok:
+                failures.append(f"compose boot {index + 1}")
 
     lines = [
         f"boots: {BOOTS} gate boots"
-        + (" + 1 compose boot" if COMPOSE else ""),
+        + (f" + {COMPOSE_BOOTS} compose boots" if COMPOSE else ""),
         f"AVCs: {totals} gate + {compose_total} compose, "
         f"{len(aggregate)} classes aggregate",
     ]

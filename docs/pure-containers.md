@@ -360,12 +360,16 @@ named volumes are wired below.
 
 ## Compose networking + named volumes (implemented, measured 2026-12-25)
 
-`scripts/pure-compose-net-proof.sh`, rootless on the Fedora
-laptop, busybox, **crun as the labelled OCI-runtime substitute**
-(youki in-guest is still its own gate; the spec surface used --
-netns/userns paths, bind mounts, seccomp -- is the same):
-19/19 checks (2026-12-25, with the nft guard below). Two
-services, published TCP+UDP, named volume.
+`scripts/pure-compose-net-proof.sh`, busybox, **crun as the
+labelled OCI-runtime substitute** on dev hosts (youki in-guest
+is the QEMU proof below; the spec surface used -- netns/userns
+paths, bind mounts, seccomp -- is the same): 25/25 checks
+rootless and 25/25 rootful on BITSoc (2026-12-25, dual-stack
+with the nft guard below). Two services, published TCP+UDP on
+IPv4 and `[::1]`, named volume. In-guest, the same workload
+runs under youki + SELinux enforcing in
+`scripts/pure-compose-qemu-proof.py` (see the SELinux soak,
+`scripts/pure-selinux-soak.py --compose-boots N`).
 
 Architecture, and why: a container cannot join a network
 namespace owned by a sibling user namespace (measured EPERM
@@ -377,9 +381,12 @@ daemon tree owned by oxctl:
   proxies each TCP connection / UDP client session over a unix
   socket to the holder. Binding happens before any container
   starts, so a host-port conflict fails the whole `up`.
-- `net-holder` (new user+network namespace, single-ID mapping:
-  holder root = admin user) owns bridge `oxbr0`
-  10.99.77.1/24, serves DNS on the gateway, and connects proxy
+- `net-holder` (new user+network namespace; rootless the
+  holder is range-mapped by the daemon via newuidmap/newgidmap
+  or single-ID, rootful it is identity-mapped 0..65536 so
+  devpts gid 5 exists in the userns) owns bridge `oxbr0`
+  10.99.77.1/24 + fd10:9977::1/64 (project ULA mirroring the
+  IPv4 digits), serves DNS on both gateways, and connects proxy
   requests to the declared container address/port only -- the
   unix socket validates targets against the publish list, so
   it is not a general bridge SSRF. Bridge/veth/address/route
@@ -394,21 +401,32 @@ daemon tree owned by oxctl:
   host-LAN access are impossible by construction, not merely
   filtered. Measured: `wget http://1.1.1.1` from web fails
   (network unreachable), peer `nc cache 6379` by name works,
-  `nslookup cache` answers 10.99.77.2 from the gateway
-  resolver, ping by name works, gateway answers as
-  `host.containers.internal`.
+  `nslookup cache` answers 10.99.77.2 and fd10:9977::2 from
+  the gateway resolver, ping and ping6 by name work, both
+  gateways answer (gateway as `host.containers.internal`).
 - DNS (`oxidation-contain::dns`, fuzz target `contain_dns`):
-  authoritative-only project zone, RA=0, no upstream.
+  authoritative-only project zone, RA=0, no upstream, A and
+  AAAA answers, served on both gateway addresses (a query
+  over IPv6 transport to fd10:9977::1 is in the proof).
   External names are NXDOMAIN, never forwarded, so there is
   no DNS egress and no rebinding onto private addresses.
-  Generated `/etc/hosts` + `/etc/resolv.conf` are bind-mounted
-  read-only as the belt to that braces.
+  Generated `/etc/hosts` + `/etc/resolv.conf` (both
+  nameservers) are bind-mounted read-only as the belt to that
+  braces.
 - Publishing guards: duplicate host ip:port/proto across
-  services (wildcard overlaps specific) is refused at parse;
+  services is refused at parse, family-aware (a bare
+  `8080:80` is the IPv4 wildcard only and coexists with
+  `[::1]:8080:80`; `[::]` overlaps specific IPv6 binds);
   privileged host ports rootless are refused at `up`;
-  loopback publishes bind loopback only (measured with `ss`).
-  Container sees proxy connections from the gateway address,
-  not the original client -- recorded, not hidden.
+  loopback publishes bind loopback only (measured with `ss`),
+  and IPv6 publishes bind V6ONLY so `[::1]:18081` never
+  answers on 127.0.0.1 (measured; SO_REUSEADDR is set so
+  down/up does not hit TIME_WAIT EADDRINUSE). IPv6 host
+  publishes use bracket syntax (`"[::1]:18081:8080"`; zone
+  ids refused) and are proxied to the container's IPv4
+  project address -- the proxy is family-agnostic, unlike
+  DNAT. Container sees proxy connections from the gateway
+  address, not the original client -- recorded, not hidden.
 - The nft guard is applied by `up`, inside the holder netns:
   table `inet oxidation_compose_guard`, forward + input
   chains at priority -10, encoded directly over nfnetlink
@@ -426,8 +444,10 @@ daemon tree owned by oxctl:
   and bridge-inbound dropped, all with counters. Measured
   2026-12-25 rootless: live table read back in the holder
   netns (`nsenter -U --preserve-credentials`), input
-  established/DNS/ICMP counters counting, input drop counter
-  counting a blocked container->holder port-22 probe; forward
+  established/DNS/ICMP counters counting (2026-12-25
+  dual-stack run: ICMPv6 echo and ND-solicit accepts counted,
+  input drop counted the blocked holder-port probes both
+  families), forward
   counters stay at zero in this topology (peer traffic is
   bridge-local and egress dies at routing -- the forward
   chain is defence in depth if routing ever changes, not the
@@ -465,15 +485,10 @@ daemon tree owned by oxctl:
   unnetworked, and a single no-port service falls back to a
   private netns only with a printed warning.
 
-Gaps, honest: youki (vs crun substitute) and in-guest Pure
-proof of this networking path (the in-guest two-service
-`compose up` proof predates guard application; the guest
-kernel already loads nf_tables + ct for the PID 1 host guard,
-but the holder application itself is not yet measured
-in-guest); source-IP preservation for published ports; IPv6
-(no addresses, DNS, or publishes; the inet guard input drop
-covers bridge->holder IPv6, peer link-local is peer scope);
-egress opt-in (deliberately absent -- a network that needs
+Gaps, honest: source-IP preservation for published ports;
+IPv6 egress/NAT66 and SLAAC on the host LAN (the project ULA
+is isolated by construction, like the IPv4 subnet); egress
+opt-in (deliberately absent -- a network that needs
 egress needs a designed NAT/allowlist story, not a flag
 flip); a rootful host-bridge topology with DNAT publishing
 (not planned while holder+proxy covers rootful and rootless
@@ -498,13 +513,16 @@ with a 256-session cap, no ICMP publish.
   remain. Layer tar extraction attacks (path traversal, device
   nodes, setuid) are handled by the unpacker above; it needs
   fuzz CI time before beta claims.
-- Networking guard proven for the IPv4 bridge, applied in
-  the holder netns rootful and rootless (measured rootless,
-  counters above); IPv6 unproven and unassigned. DNS
-  rebinding is closed by construction (zone-only answers, no
-  upstream) and port publishing is proven via the holder
-  proxy; the rootful DNAT rendering is load-checked in a
-  netns and deliberately not applied (no host bridge).
+- Networking guard proven dual-stack, applied in the holder
+  netns rootful and rootless (measured both, counters above)
+  and in-guest under SELinux enforcing (guard marker + audit
+  ruleset + blocked holder-port probes; Pure has no `nft`
+  binary for live counters in-guest). DNS rebinding is closed
+  by construction (zone-only A/AAAA answers, no upstream) and
+  port publishing is proven via the holder proxy both
+  families; the rootful DNAT rendering is family-matched
+  (cross-family DNAT refused at render) and deliberately not
+  applied (no host bridge).
 - Resource limits (memory/pids/cpu cgroup values) are settable via
   spec but not yet measured under load; OOM behaviour unproven.
 - youki is CNCF sandbox, younger than runc/crun. Checkpoint/restore,

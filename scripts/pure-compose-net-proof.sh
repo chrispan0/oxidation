@@ -1,6 +1,7 @@
 #!/bin/sh
-# Oxidation Pure compose networking proof: port publishing (TCP+UDP),
-# service-name DNS, peer traffic, no-egress, nft guard applied in
+# Oxidation Pure compose networking proof: port publishing (TCP+UDP,
+# IPv4 + [::1] IPv6), service-name DNS A+AAAA, peer ping/ping6,
+# no-egress, nft guard applied in
 # the holder netns, named-volume persistence across down/up and
 # removal with down --volumes.
 #
@@ -47,9 +48,10 @@ services:
       - "127.0.0.1:16379:6379"
   web:
     image: busybox:latest
-    command: ["sh", "-c", "sleep 1; nslookup cache > /data/dns.txt 2>&1; ping -c1 -W2 cache > /data/ping.txt 2>&1 && echo PING_OK >> /data/ping.txt; nc -w 3 cache 6379 < /dev/null > /data/peer.txt; if wget -q -T 3 -O /dev/null http://1.1.1.1/; then echo EGRESS_OPEN > /data/egress.txt; else echo EGRESS_BLOCKED > /data/egress.txt; fi; if ping -c1 -W2 host.containers.internal > /dev/null 2>&1; then echo GATEWAY_OK > /data/gateway.txt; else echo GATEWAY_FAIL > /data/gateway.txt; fi; if nc -w 2 host.containers.internal 22 < /dev/null > /dev/null 2>&1; then echo OPEN > /data/gwport.txt; else echo BLOCKED > /data/gwport.txt; fi; n=$(cat /data/count.txt 2>/dev/null || echo 0); n=$((n + 1)); echo $n > /data/count.txt; nc -u -lk -p 9999 -e cat & exec httpd -f -p 8080 -h /data"]
+    command: ["sh", "-c", "sleep 1; nslookup cache > /data/dns.txt 2>&1; ping -c1 -W2 cache > /data/ping.txt 2>&1 && echo PING_OK >> /data/ping.txt; nc -w 3 cache 6379 < /dev/null > /data/peer.txt; if wget -q -T 3 -O /dev/null http://1.1.1.1/; then echo EGRESS_OPEN > /data/egress.txt; else echo EGRESS_BLOCKED > /data/egress.txt; fi; if ping -c1 -W2 host.containers.internal > /dev/null 2>&1; then echo GATEWAY_OK > /data/gateway.txt; else echo GATEWAY_FAIL > /data/gateway.txt; fi; if nc -w 2 host.containers.internal 22 < /dev/null > /dev/null 2>&1; then echo OPEN > /data/gwport.txt; else echo BLOCKED > /data/gwport.txt; fi; nslookup cache fd10:9977::1 > /data/dns6.txt 2>&1; ping6 -c1 -W2 cache > /data/ping6.txt 2>&1 && echo PING6_OK >> /data/ping6.txt; if ping6 -c1 -W2 fd10:9977::1 > /dev/null 2>&1; then echo GATEWAY6_OK > /data/gateway6.txt; else echo GATEWAY6_FAIL > /data/gateway6.txt; fi; if nc -w 2 fd10:9977::1 22 < /dev/null > /dev/null 2>&1; then echo OPEN > /data/gwport6.txt; else echo BLOCKED > /data/gwport6.txt; fi; n=$(cat /data/count.txt 2>/dev/null || echo 0); n=$((n + 1)); echo $n > /data/count.txt; nc -u -lk -p 9999 -e cat & exec httpd -f -p 8080 -h /data"]
     ports:
       - "127.0.0.1:18080:8080"
+      - "[::1]:18081:8080"
       - "127.0.0.1:19999:9999/udp"
     volumes:
       - data:/data
@@ -69,6 +71,8 @@ compose config > "$WORK/config.txt"
 grep -q "published" "$WORK/config.txt" || fail "config does not show publish"
 grep -q "named volume: data" "$WORK/config.txt" || fail "config does not show named volume"
 grep -q "DNS: web" "$WORK/config.txt" || fail "config does not show DNS"
+grep -q "ip6: fd10:9977::" "$WORK/config.txt" || fail "config does not show IPv6 ULA"
+grep -q "port: \[::1\]:18081" "$WORK/config.txt" || fail "config does not show IPv6 publish"
 grep -q "guard: nft table inet oxidation_compose_guard" "$WORK/config.txt" || fail "config does not show nft guard plan"
 ok "config shows publish/DNS/named volume/guard wiring"
 
@@ -82,17 +86,40 @@ until curl -fsS --max-time 2 http://127.0.0.1:18080/count.txt > "$WORK/count1.tx
 done
 ok "published TCP 127.0.0.1:18080 -> web:8080 answers (count=$(cat "$WORK/count1.txt"))"
 
+# IPv6 publish: [::1]:18081 answers, and V6ONLY means the same
+# port on 127.0.0.1 must NOT answer (no silent dual-stack widen).
+curl -fsS -g --max-time 3 "http://[::1]:18081/count.txt" > "$WORK/count6.txt" \
+  || fail "published IPv6 [::1]:18081 did not answer"
+ok "published TCP [::1]:18081 -> web:8080 answers (count=$(cat "$WORK/count6.txt"))"
+if curl -fsS --max-time 2 http://127.0.0.1:18081/count.txt >/dev/null 2>&1; then
+  fail "IPv6 publish widened to IPv4 (V6ONLY missing)"
+fi
+ok "IPv6 publish is V6ONLY (127.0.0.1:18081 refused)"
+
 curl -fsS --max-time 3 http://127.0.0.1:18080/peer.txt | grep -q cache-ok \
   || fail "web could not reach cache by service name"
 ok "peer traffic web -> cache:6379 by service name"
 
 curl -fsS --max-time 3 http://127.0.0.1:18080/dns.txt > "$WORK/dns.txt"
 grep -q "10.99.77" "$WORK/dns.txt" || fail "nslookup cache did not resolve via gateway DNS: $(cat "$WORK/dns.txt")"
-ok "service-name DNS via gateway resolver ($(grep -o '10.99.77.[0-9]*' "$WORK/dns.txt" | tail -1))"
+grep -q "fd10:9977" "$WORK/dns.txt" || fail "nslookup cache has no AAAA answer: $(cat "$WORK/dns.txt")"
+ok "service-name DNS A+AAAA via gateway resolver ($(grep -o '10.99.77.[0-9]*' "$WORK/dns.txt" | tail -1), $(grep -o 'fd10:9977::[0-9]*' "$WORK/dns.txt" | tail -1))"
 
 curl -fsS --max-time 3 http://127.0.0.1:18080/ping.txt | grep -q PING_OK \
   || fail "ping cache by name failed"
 ok "ping by service name"
+curl -fsS --max-time 3 http://127.0.0.1:18080/ping6.txt | grep -q PING6_OK \
+  || fail "ping6 cache by name failed"
+ok "ping6 by service name (AAAA + ULA peer traffic)"
+curl -fsS --max-time 3 http://127.0.0.1:18080/dns6.txt | grep -q "fd10:9977" \
+  || fail "DNS over IPv6 transport to gateway failed"
+ok "DNS query over IPv6 transport to fd10:9977::1 answers"
+curl -fsS --max-time 3 http://127.0.0.1:18080/gateway6.txt | grep -q GATEWAY6_OK \
+  || fail "IPv6 gateway unreachable"
+ok "IPv6 gateway fd10:9977::1 reachable (ND + icmpv6 guard accept)"
+curl -fsS --max-time 3 http://127.0.0.1:18080/gwport6.txt | grep -q BLOCKED \
+  || fail "container reached holder IPv6 port 22"
+ok "container -> holder IPv6 non-DNS port blocked"
 
 curl -fsS --max-time 3 http://127.0.0.1:18080/egress.txt | grep -q EGRESS_BLOCKED \
   || fail "egress to 1.1.1.1 was not blocked"
@@ -141,6 +168,10 @@ grep -q "table inet oxidation_compose_guard" "$WORK/state/network.guard.nft" \
   || fail "guard audit ruleset missing"
 grep -q "ct state established,related counter accept" "$WORK/state/network.guard.nft" \
   || fail "guard audit ruleset lacks input established accept"
+grep -q "ip6 daddr fd10:9977::1 udp dport 53" "$WORK/state/network.guard.nft" \
+  || fail "guard audit ruleset lacks IPv6 DNS accept"
+grep -q "icmpv6 type nd-neighbor-solicit" "$WORK/state/network.guard.nft" \
+  || fail "guard audit ruleset lacks ND accept"
 holder_pid=$(awk '$1 == "holder" { print $2 }' "$WORK/state/network.ready")
 if command -v nsenter >/dev/null && command -v nft >/dev/null; then
   # --preserve-credentials: the holder denies setgroups in its
