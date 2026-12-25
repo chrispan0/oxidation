@@ -146,6 +146,24 @@ wlan0 in netns `sta`:
   address OK, station counters TX packets 15 -> 43 across the
   SSH session
 
+AF_PACKET fallback proof (2026-12-25, same VM shape, cloned
+disk on BITSoc, musl-static binary): `EAPOL_MODE=af-packet
+WIFI_CONFIG=/tmp/wifi.conf scripts/wpa-hwsim-proof.sh` --
+association without the over-nl80211 attr, 4-way over the
+packet socket with the seed-written `wifi.conf` (SSID + PMK
+hex, 0600) as the credential, hostapd
+`EAPOL-4WAY-HS-COMPLETED`, DHCP lease 192.168.50.162/24, ping
+3/3, SSH over the simulated air, station TX 18 -> 41 packets
+across SSH. `EAPOL_MODE=auto` with the passphrase file (the
+control-port path) re-ran green in the same VM as a
+regression check. The run found one real bug, invisible to
+the mock: with the pairwise key installed before message 4,
+mac80211 encrypts M4 on the AF_PACKET channel, the AP drops
+it, and deauthenticates on handshake timeout while the
+supplicant locally reports connected -- the driver now defers
+the pairwise install until after M4 on AF_PACKET (the
+control-port spelling carries NO_ENCRYPT instead).
+
 Three bugs the run found and fixed, each invisible to the mock:
 CMD_CONNECT kernel SME times out on mac80211 (status 1 +
 TIMED_OUT, no auth frame reaches the AP; `iw connect` and a
@@ -162,9 +180,10 @@ reason 15 seconds after a locally-"connected" handshake.
    AP + one Intel card still owed. Until then Pure is wired-only
    in its claims and says so.
 2. **AF_PACKET fallback** for drivers without
-   control-port-over-nl80211: implemented (see Transport);
-   hwsim proof of the AF_PACKET spelling is recorded below
-   once run, real-driver proof still rides on item 1.
+   control-port-over-nl80211: implemented and hwsim-proven
+   (see Transport and the proof record above); real-driver
+   proof still rides on item 1, and the ETH_P_ALL bind stays
+   until a nix `LinkAddr` constructor exists upstream.
 3. **Roaming, PMK caching, FT (802.11r), MFP (802.11w),
    WPA3-SAE, EAP/802.1X**: not implemented, not claimed. SAE is
    the known hard part (dragonfly); it is a post-beta decision,
