@@ -651,7 +651,7 @@ gateway=10.0.2.2
 dns=10.0.2.3
 dhcp_timeout_ms=2500
 shell=/bin/oxsh
-console=/dev/console
+console=/dev/tty0
 getty=true
 var_device=auto
 guard=on
@@ -748,12 +748,12 @@ else
   exit 1
 fi
 
-printf 'oxidation-pure 2.1.0-alpha\n' > "$ROOTFS/etc/oxidation/slot-release"
+printf 'oxidation-pure 2.2.0-alpha\n' > "$ROOTFS/etc/oxidation/slot-release"
 cat > "$ROOTFS/etc/os-release" <<'EOF'
 NAME="Oxidation Pure"
 ID=oxidation-pure
-VERSION_ID=2.1-alpha
-PRETTY_NAME="Oxidation Pure 2.1 Bronze (alpha)"
+VERSION_ID=2.2-alpha
+PRETTY_NAME="Oxidation Pure 2.2 Bronze (alpha)"
 EOF
 
 # SSH: key-only, non-root admin (the russh daemon refuses root),
@@ -899,7 +899,7 @@ insmod part_gpt
 insmod part_msdos
 search --no-floppy --file --set=root /boot/initrd.zst
 menuentry "Oxidation Pure" {
-  linux /boot/vmlinuz console=tty0 console=ttyS0,115200
+  linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0
   initrd /boot/initrd.zst
 }
 EOF

@@ -17,7 +17,7 @@ The kernel is upstream Linux and is not rewritten; no such claim
 is made. Building a kernel is out of scope. No RHEL compatibility
 is claimed for Pure, and Pure is not a desktop distribution.
 
-**Status: 2.1.0-alpha Bronze. Alpha, not for production, and
+**Status: 2.2.0-alpha Bronze. Alpha, not for production, and
 no public Pure release yet.** Signed, keyless alpha artifacts
 (ISO, qcow2, rootfs tarball, cosign signatures, SBOM, provenance)
 build in CI behind a maintainer approval gate; they are not
@@ -131,9 +131,10 @@ anything is an alpha measurement, not a README claim.
   wired-only claim), no sigstore-crate verifier or
   LSM profile for containers, no user-management tooling, no
   firmware-blob inventory.
-- Bare metal is not yet proven. The first bare-metal attempt
-  (ThinkPad E490, Ventoy, 2026-12-25) exposed an ISO9660
-  initrd-name bug; 2.1 fixes it and the retest is pending.
+- Bare metal is not yet proven. ThinkPad E490 Ventoy attempts
+  (2026-12-25) exposed an ISO9660 initrd-name bug (fixed in 2.1)
+  and then a console-order bug: PID 1 logged to serial, invisible
+  on a laptop with no serial port (fixed in 2.2, retest pending).
   Virtio and e1000e in QEMU are what has booted cleanly.
   x86_64 first; aarch64 bootloader/installer not started.
 - Dependency `unsafe` (rustix, tokio, russh, ring, uefi) is

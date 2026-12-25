@@ -1,6 +1,6 @@
 [package]
 name = "oxidation-contain"
-version = "2.1.0-alpha.1"
+version = "2.2.0-alpha.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Oxidation Pure container policy layer over youki: mandatory seccomp, fail-closed profile validation, network guard, storage layout, and OCI image pull with keyless cosign verify-before-unpack."

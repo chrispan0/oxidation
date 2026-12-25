@@ -193,7 +193,7 @@ impl Default for PureConfig {
             dns: vec![Ipv4Addr::new(10, 0, 2, 3)],
             dhcp_timeout: Duration::from_millis(2500),
             shell: PathBuf::from("/bin/sh"),
-            console: PathBuf::from("/dev/console"),
+            console: PathBuf::from("/dev/tty0"),
             getty: true,
             modules: Vec::new(),
             services: Vec::new(),
@@ -515,9 +515,40 @@ fn ensure_admin_account_files(config: &PureConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn write_console(line: &str) {
+    // Bare metal has no serial port: /dev/console is whichever
+    // console= came last, and the shipped order used to make it
+    // ttyS0, so PID 1 was invisible on the ThinkPad E490 (kernel
+    // reached "Run /init", then silence). Write the physical
+    // console and kmsg directly, best-effort, never panicking on
+    // a closed or absent stderr the way eprintln! can.
+    let _ = writeln!(io::stderr().lock(), "{line}");
+    for path in ["/dev/tty0", "/dev/kmsg"] {
+        if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+fn install_panic_hook() {
+    if std::process::id() != 1 {
+        return;
+    }
+    std::panic::set_hook(Box::new(|info| {
+        write_console(&format!(
+            "OXIDATION_PURE_PANIC pid1 {info}; parked, photograph this screen"
+        ));
+        // Exiting PID 1 panics the kernel and can blank the very
+        // message above; park so the failure stays visible.
+        loop {
+            thread::sleep(Duration::from_secs(3600));
+        }
+    }));
+}
+
 fn log(message: &str) {
     let line = format!("oxidation-init[pure]: {message}");
-    eprintln!("{line}");
+    write_console(&line);
     if let Ok(mut file) = OpenOptions::new()
         .create(true)
         .append(true)
@@ -2051,7 +2082,10 @@ fn shutdown(action: &str) -> ! {
 pub fn run_pure() -> io::Result<()> {
     let boot_start = Instant::now();
     let pid = std::process::id();
-    eprintln!("oxidation-init[pure]: Oxidation Pure host PID 1 starting (pid {pid})");
+    install_panic_hook();
+    log(&format!(
+        "Oxidation Pure 2.2 Bronze (alpha) host PID 1 starting (pid {pid})"
+    ));
 
     let mut config = match fs::read_to_string(PURE_CONFIG_PATH) {
         Ok(text) => PureConfig::parse(&text).unwrap_or_else(|error| {
@@ -2460,7 +2494,7 @@ pub fn run_pure() -> io::Result<()> {
             selinux.state,
         ),
     );
-    eprintln!("oxidation-init[pure]: OXIDATION_PURE_READY pid={pid}");
+    log(&format!("OXIDATION_PURE_READY pid={pid}"));
 
     let mut getty: Option<Child> = None;
     let mut getty_respawn_at = Instant::now();
@@ -3353,7 +3387,7 @@ fn run_console_login() -> io::Result<()> {
         .unwrap_or(1000);
 
     println!();
-    println!("Oxidation Pure 2.1 Bronze (alpha)");
+    println!("Oxidation Pure 2.2 Bronze (alpha)");
     println!("Console login requires the {admin_user} password; root is locked.");
     let stdin = io::stdin();
     let mut failures: u32 = 0;
