@@ -56,7 +56,7 @@ expect "manifest refuses baked authorized_keys" 1 'keyless gate' \
     --out "$tmp/out-keyed" "$tmp/keyed.tar.gz"
 
 # Keyless gate: private key header in a blob artifact.
-printf -- '-----BEGIN OPENSSH PRIVATE KEY-----\nfake\n' > "$tmp/bad.qcow2"
+printf -- '-----BEGIN OPENSSH %s KEY-----\nfake\n' PRIVATE > "$tmp/bad.qcow2"
 expect "manifest refuses private key in qcow2" 1 'PRIVATE KEY' \
     python3 "$tool" manifest --version 2.0.0-alpha --git-rev deadbeef \
     --out "$tmp/out-bad" "$tmp/bad.qcow2"
