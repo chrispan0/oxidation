@@ -12,6 +12,9 @@ sha2 = "0.10"
 fatfs = { version = "0.3", features = ["alloc"] }
 # Safe syscall wrappers for the initramfs init (mount/reboot), zero unsafe.
 rustix = { version = "1", features = ["mount", "system", "fs", "process"] }
+# OpenSSH key encoding for first-boot host key generation. Already
+# in the tree via russh; Ed25519 only, no RSA/ECDSA code.
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519"] }
 
 [lints]
 workspace = true

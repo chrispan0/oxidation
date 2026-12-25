@@ -11,6 +11,8 @@
 //! - [`esp`]: ESP (FAT) access inside a disk image, pure Rust via fatfs.
 //! - [`cloudinit`]: NoCloud seed + Oracle (OCI) metadata subset.
 //! - [`cpio`]: initramfs (newc cpio) writer.
+//! - [`firstboot`]: persistent-var identity: first-boot host key
+//!   generation (never at build/install time), admin key seeding.
 //!
 //! Remaining documented C gaps on this path: `mke2fs -d` populates ext4
 //! root partitions rootlessly (no mature pure-Rust ext4 formatter yet),
@@ -20,6 +22,7 @@
 pub mod cloudinit;
 pub mod cpio;
 pub mod esp;
+pub mod firstboot;
 pub mod gpt;
 pub mod manifest;
 pub mod slot;

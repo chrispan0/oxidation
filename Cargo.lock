@@ -1031,6 +1031,7 @@ dependencies = [
  "fatfs",
  "rustix",
  "sha2 0.10.9",
+ "ssh-key",
 ]
 
 [[package]]
