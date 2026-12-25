@@ -24,6 +24,9 @@ versions of the same decision:
 | [Pure boot, installer, A/B updates](pure-boot-update.md) | Bootloader, disk layout, installer, A/B update/rollback contract, cloud-init subset, youki, Secure Boot/artifact signing split, 1.1 migration, alpha/beta/final timeline for this track | [pure-signed-artifacts.md](pure-signed-artifacts.md) for release signing |
 | [Pure A/B upgrade design](pure-ab-upgrade-design.md) | Track-3 design input and static-musl proof record only | [pure-boot-update.md](pure-boot-update.md) where they conflict (bootloader, manifest format, slot layout) |
 | [Pure signed artifacts](pure-signed-artifacts.md) | Alpha rootfs/qcow2/ISO cosign keyless signing, SBOM, provenance, keyless-artifact gate, verify commands | [supply-chain.md](supply-chain.md) for the legacy container image |
+| [Pure review pack](pure-review-pack.md) | Threat model, unsafe summary, C exceptions table, reproducible-build verification, security process for reviewers | Topic pages where they conflict |
+| [Pure ARM64 alpha](pure-arm64.md) | aarch64 cross-compile, qemu-user smoke, initramfs dry-run, kernel/bootloader gaps | [pure.md](pure.md) inventory for status |
+| [Pure beta testers](pure-beta-testers.md) | Install guide, known issues, feedback template, support boundaries | [pure.md](pure.md) honest limits |
 | [Pure kernel donor](pure-kernel-donor.md) | Pinned EL10 kernel donor provenance, SHA256/GPG fetch, cache, reproducibility limits, bump procedure | [pure.md](pure.md) for the own-kernel end state |
 | [Pure update channels](pure-update-channel.md) | Channel policy above the A/B mechanism: alpha/beta/stable, signing, cadence, background staging; shipped-image proof still owed | [pure-boot-update.md](pure-boot-update.md) for the mechanism |
 | [Pure /var backup](pure-var-backup.md) | What must survive, snapshot procedure, wipe/restore drill spec and limits; drill still owed | [backup.md](backup.md) for the tool |

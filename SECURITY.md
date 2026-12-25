@@ -1,10 +1,13 @@
 # Security policy
 
-Oxidation OS is a beta, image-mode (bootc) server distribution built on
-an EL10-family base (currently AlmaLinux 10 bootc, pinned by digest; see
-`docs/base-image.md`). It is not yet suitable for production use, and no
-release is currently supported with security updates. This policy describes
-how to report issues now, and the process that applies once releases exist.
+Oxidation Pure (2.0 Bronze) is the current direction: a fully Rust
+userspace on a Linux kernel, with named C exceptions, in alpha
+(`docs/pure.md`, review pack `docs/pure-review-pack.md`). The 1.x
+AlmaLinux/bootc appliance is frozen donor/reference code. Neither is
+suitable for production use, no Pure artifact has been signed or
+published yet, and no release is currently supported with security
+updates. This policy describes how to report issues now, and the
+process that applies once releases exist.
 
 ## Reporting a vulnerability
 
@@ -47,7 +50,8 @@ to the right tracker. Upstream CVEs are handled per `docs/cve-process.md`.
 
 | Version | Supported |
 | --- | --- |
-| `main` / `localhost/oxidation:dev` builds | Best effort only |
+| Pure alpha builds from `main` (2.0 Bronze) | Best effort only; alpha, no support window |
+| `main` / `localhost/oxidation:dev` appliance builds | Best effort only |
 | Azure beta tags (`v1.0.0`, `v1.1.0`) | No; beta, best effort, no support window has started |
 
 The Azure beta is not a supported release and no support window has
@@ -62,10 +66,13 @@ streams manually to keep receiving fixes.
 
 ## Scope
 
-In scope: the bootc image definition and rootfs overlay in this repo, the
-Rust userspace crates in `crates/` (including `oxctl`, `oxpkg`,
-`oxidation-agent`, `oxidation-web`, and `oxidation-installer`), SELinux policy in `selinux/`, image variant build
-scripts, and update/rollback behaviour.
+In scope: the Pure userspace (PID 1, SSH, guard, containers, installer,
+first-boot seed handling, rootfs/initramfs builders, artifact signing
+pipeline), the Rust crates in `crates/` (including `oxctl`, `oxpkg`,
+`oxidation-agent`, `oxidation-web`, and `oxidation-installer`), the
+kernel donor pin and fetch, SELinux policy in `selinux/`, the frozen
+bootc image definition, and update/rollback behaviour. Artifact
+verification failures are security reports, not public bugs.
 
 Out of scope: vulnerabilities in upstream EL10 packages with no Oxidation
 change (report upstream; we still want to know so we can rebuild), social

@@ -1,0 +1,95 @@
+name: Pure beta feedback
+description: Testing Oxidation Pure alpha/beta (VM or throwaway disk). Security issues go through SECURITY.md instead.
+title: "pure: "
+labels: ["pure", "beta-feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Pure is alpha software, not for production and not for a
+        machine you care about. Known issues and support
+        boundaries: docs/pure-beta-testers.md. One issue per
+        problem. Security problems (including artifact
+        verification failures) go through SECURITY.md, never a
+        public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Version + git_rev
+      description: From manifest.json in the artifact set, or git rev-parse HEAD for a source build. "Latest" is not a version.
+    validations:
+      required: true
+  - type: dropdown
+    id: artifact
+    attributes:
+      label: Artifact
+      options:
+        - qcow2
+        - ISO
+        - rootfs tarball
+        - built from source
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Host
+      description: Hypervisor or hardware, RAM, vCPU, network type (virtio-net / e1000e / other).
+    validations:
+      required: true
+  - type: dropdown
+    id: seed
+    attributes:
+      label: Seed method
+      options:
+        - OXSEED
+        - NoCloud cidata
+        - console wizard
+        - none (fail-closed check)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What you did, step by step
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened (exact error text)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Console output from boot, /var/log excerpts, AVC denials. Redact keys, tokens, and password hashes.
+      render: shell
+  - type: dropdown
+    id: reproducible
+    attributes:
+      label: Reproducible?
+      options:
+        - every boot
+        - sometimes
+        - once
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I checked this is not a security vulnerability (those go through SECURITY.md).
+          required: true
+        - label: I checked the known-issues list in docs/pure-beta-testers.md.
+          required: true
+        - label: I searched existing issues for a duplicate.
+          required: true

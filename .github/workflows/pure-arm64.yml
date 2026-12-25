@@ -1,0 +1,88 @@
+name: Pure ARM64 alpha (cross-compile, bundle dry-run)
+
+# Oxidation Pure aarch64 bring-up. Design and gaps:
+# docs/pure-arm64.md. This workflow is separate from ci.yml on
+# purpose: an ARM64 failure must never block or break the x86_64
+# gates, and nothing here signs, publishes, or creates a release.
+# It cross-compiles the workspace for aarch64-unknown-linux-musl,
+# smoke-runs two binaries under qemu-aarch64 (user mode), and
+# packs a reproducible initramfs dry-run from the aarch64
+# binaries. There is no ARM64 kernel donor pin, bootloader, or
+# boot proof yet; the bundle is a dry-run artifact only.
+
+"on":
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pure-arm64.yml"
+      - "docs/pure-arm64.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pure-arm64-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64:
+    name: aarch64-musl workspace + qemu-user smoke + initramfs dry-run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Cross-compile workspace (rust:alpine, aarch64-musl)
+        run: |
+          set -euo pipefail
+          mkdir -p out/arm64
+          docker run --rm -v "$PWD:/src" -w /src rust:alpine sh -ec '
+            # ring (SSH/rustls crypto) compiles C/asm via cc-rs and
+            # needs an aarch64 C compiler; clang+lld cross from the
+            # x86_64 musl builder (measured 2026-12-25, docs/pure-arm64.md).
+            apk add --no-cache clang lld file
+            rustup target add aarch64-unknown-linux-musl
+            export CARGO_INCREMENTAL=0
+            export CC_aarch64_unknown_linux_musl=clang
+            export CFLAGS_aarch64_unknown_linux_musl="--target=aarch64-unknown-linux-musl"
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+            cargo build --workspace --locked --release \
+              --target aarch64-unknown-linux-musl
+            for b in target/aarch64-unknown-linux-musl/release/oxidation-* \
+                     target/aarch64-unknown-linux-musl/release/oxctl \
+                     target/aarch64-unknown-linux-musl/release/oxpkg \
+                     target/aarch64-unknown-linux-musl/release/newuidmap \
+                     target/aarch64-unknown-linux-musl/release/newgidmap; do
+              [ -f "$b" ] && [ -x "$b" ] && cp "$b" out/arm64/
+            done
+          '
+          file out/arm64/*
+      - name: qemu-aarch64 user-mode smoke
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-user-static >/dev/null
+          qemu-aarch64-static out/arm64/oxctl --help | head -5
+          qemu-aarch64-static out/arm64/oxidation-init --help | head -5 || true
+      - name: Initramfs bundle dry-run (reproducible pack, twice)
+        run: |
+          set -euo pipefail
+          for i in 1 2; do
+            rm -rf "rf$i"
+            mkdir -p "rf$i/usr/bin"
+            cp out/arm64/* "rf$i/usr/bin/"
+            ln -s usr/bin/oxidation-init "rf$i/init"
+            (cd "rf$i" \
+              && find . -exec touch -h -d "@0" {} + \
+              && find . -print0 | LC_ALL=C sort -z \
+              | cpio --null --create --format=newc --reproducible --quiet \
+              > "../initramfs-arm64-$i.cpio")
+            gzip -n -9 -f "initramfs-arm64-$i.cpio"
+          done
+          sha256sum initramfs-arm64-1.cpio.gz initramfs-arm64-2.cpio.gz
+          cmp initramfs-arm64-1.cpio.gz initramfs-arm64-2.cpio.gz
+          echo "dry-run only: no ARM64 kernel/bootloader/boot proof yet (docs/pure-arm64.md)"

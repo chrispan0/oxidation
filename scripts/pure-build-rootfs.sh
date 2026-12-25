@@ -403,7 +403,12 @@ printf '127.0.0.1 localhost\n::1 localhost\n' > "$out/etc/hosts"
 
 echo "rootfs: $out ($(du -sh "$out" | cut -f1) on disk)"
 if [ -n "$tarball" ]; then
-  tar --owner=0 --group=0 --numeric-owner -czf "$tarball" -C "$out" .
+  # Deterministic pack (docs/pure-review-pack.md): sorted entries,
+  # mtimes pinned to SOURCE_DATE_EPOCH (default 0), gzip -n so no
+  # embedded name/timestamp. Same tree in, same bytes out.
+  sde=${SOURCE_DATE_EPOCH:-0}
+  case "$sde" in *[!0-9]*|'') echo "FAIL: SOURCE_DATE_EPOCH must be a unix timestamp" >&2; exit 1;; esac
+  tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$sde" -cf - -C "$out" . | gzip -n > "$tarball"
   echo "tarball: $tarball ($(stat -c%s "$tarball") bytes)"
   sha256sum "$tarball"
 fi
