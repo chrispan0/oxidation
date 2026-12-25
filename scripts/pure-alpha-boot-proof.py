@@ -2,11 +2,13 @@
 """Oxidation Pure alpha artifact boot proof, QEMU/OVMF (q35, KVM/TCG).
 
 Legs, all against the keyless alpha bundle:
-  1. ISO + OXSEED seed disk: READY, console login prompt, SSH as the
-     seed admin (hostname/os-release/shell checked), seed wiped.
+  1. ISO + OXSEED seed disk: READY, locked-console notice (seed
+     identity is SSH-key-only), SSH as the seed admin
+     (hostname/os-release/shell checked), seed wiped.
   2. qcow2 copy + OXSEED seed disk: same.
-  3. ISO with no seed: first-boot wizard, abort fails closed,
-     login prompt offered, SSH unreachable.
+  3. ISO with no seed: first-boot wizard, operator declines live
+     setup at the menu, abort fails closed, first-boot setup
+     offered again on the console, SSH unreachable.
   4. Installed disk (oxidation-pure-install + oxidation-boot.efi)
      booted headless with an absent serial client 3/3: the serial
      socket is server,nowait and nobody ever connects; SSH must
@@ -210,14 +212,15 @@ def main():
                       "-drive", f"file={seed},format=raw,if=virtio"], boot_order="d")
     try:
         t_ready = g.wait_marker("OXIDATION_PURE_READY")
-        t_login = g.wait_marker("login:", 60)
+        t_console = g.wait_marker("No console password is set", 60)
         r, _ = ssh_until(key, "seedadmin", check_cmd)
         print("iso ssh:", r.stdout.strip(), r.stderr.strip()[:200])
         ok &= record("iso-ovmf-seed-ssh",
-                     t_ready is not None and r.returncode == 0 and
+                     t_ready is not None and t_console is not None and
+                     r.returncode == 0 and
                      "OXSSH_OK" in r.stdout and "iso-01" in r.stdout and
                      "Oxidation Pure" in r.stdout,
-                     f"ready={t_ready and round(t_ready,2)}s login_prompt={t_login and round(t_login,2)}s ssh_at={round(g.elapsed(),2)}s")
+                     f"ready={t_ready and round(t_ready,2)}s console_locked={t_console and round(t_console,2)}s ssh_at={round(g.elapsed(),2)}s")
     finally:
         g.stop()
     ok &= record("iso-seed-wiped", seed_wiped(seed))
@@ -230,14 +233,15 @@ def main():
                         "-drive", f"file={seed},format=raw,if=virtio"], boot_order="c")
     try:
         t_ready = g.wait_marker("OXIDATION_PURE_READY")
-        t_login = g.wait_marker("login:", 60)
+        t_console = g.wait_marker("No console password is set", 60)
         r, _ = ssh_until(key, "seedadmin", check_cmd)
         print("qcow2 ssh:", r.stdout.strip(), r.stderr.strip()[:200])
         ok &= record("qcow2-ovmf-seed-ssh",
-                     t_ready is not None and r.returncode == 0 and
+                     t_ready is not None and t_console is not None and
+                     r.returncode == 0 and
                      "OXSSH_OK" in r.stdout and "qcow-01" in r.stdout and
                      "Oxidation Pure" in r.stdout,
-                     f"ready={t_ready and round(t_ready,2)}s login_prompt={t_login and round(t_login,2)}s ssh_at={round(g.elapsed(),2)}s")
+                     f"ready={t_ready and round(t_ready,2)}s console_locked={t_console and round(t_console,2)}s ssh_at={round(g.elapsed(),2)}s")
     finally:
         g.stop()
     ok &= record("qcow2-seed-wiped", seed_wiped(seed))
@@ -247,12 +251,24 @@ def main():
               boot_order="d")
     try:
         t_wiz = g.wait_marker("Oxidation Pure first-boot setup")
-        g.send_raw(b"\x04")
+        # Shipped firstboot_wizard_timeout_secs=600 and Ctrl-D does
+        # not abort the dual-console wizard, so do not wait out the
+        # idle deadline: abort through the menu. Install is not
+        # enabled in alpha; declining live setup aborts the wizard
+        # with nothing written, firstboot exits nonzero, and PID 1
+        # fail-closes. With no console shadow the getty then offers
+        # first-boot setup instead of a login prompt.
+        t_choice = g.wait_marker("Choose 1 or 2 [1]:", 60)
+        g.send("2")
+        t_continue = g.wait_marker(
+            "Continue with live / trial setup? [Y/n]:", 60)
+        g.send("n")
         t_fc = g.wait_marker("OXIDATION_PURE_FAIL_CLOSED", 60)
-        t_login = g.wait_marker("login:", 60)
+        t_login = g.wait_marker("Press Enter to run first-boot setup", 60)
         r = ssh(key, "seedadmin", "echo should-not-work")
         ok &= record("iso-noseed-fail-closed",
-                     t_wiz is not None and t_fc is not None and
+                     t_wiz is not None and t_choice is not None and
+                     t_continue is not None and t_fc is not None and
                      t_login is not None and r.returncode != 0,
                      f"wizard={t_wiz and round(t_wiz,2)}s fail_closed={t_fc and round(t_fc,2)}s ssh_rc={r.returncode}")
     finally:
