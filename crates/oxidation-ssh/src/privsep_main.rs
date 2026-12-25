@@ -68,7 +68,7 @@ use std::time::Duration;
 
 use oxidation_ssh::authorized::Restrictions;
 use oxidation_ssh::beta_config::{BetaConfig, Profile};
-use oxidation_ssh::caps::InputBudget;
+use oxidation_ssh::caps::INPUT_QUEUE_CHUNKS;
 use oxidation_ssh::penalty::PenaltyOutcome;
 use oxidation_ssh::privsep::ENV_ALLOWLIST;
 use oxidation_ssh::privsep_ipc::{
@@ -80,7 +80,7 @@ use oxidation_ssh::sftp::SftpServer;
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::Handle;
-use russh::{ChannelId, ChannelMsg};
+use russh::ChannelId;
 use tokio::sync::mpsc;
 
 use super::{
@@ -304,6 +304,12 @@ pub(crate) fn spawn_privsep_sftp(
     {
         return Err("process already started on this connection".into());
     }
+    // Fail before asking the monitor for a helper if the handle
+    // the bridge must read is somehow gone; a failed request
+    // otherwise leaves it in place for a retry.
+    if handler.channel_handle.is_none() {
+        return Err("channel handle missing".into());
+    }
     let ipc = handler.state.privsep.clone().ok_or("privsep IPC missing")?;
     let socket = ipc.session_request(SessionKind::Sftp, None, None, 0, 0, client_env(handler))?;
     bridge_raw(handler, channel_id, handle, socket)
@@ -315,18 +321,25 @@ fn bridge_framed(
     handle: Handle,
     socket: UnixStream,
 ) -> Result<(), String> {
-    let budget = InputBudget::default();
-    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(64);
+    // Stdin comes from the russh Channel queue via
+    // `spawn_input_reader`, not Handler::data: the receive
+    // window then throttles a client piping faster than the
+    // helper's child drains, instead of a fixed input budget
+    // disconnecting it mid-transfer. The handle is taken only
+    // at the end, after every fallible step here, so a failure
+    // leaves it in place for a retry on the same channel.
+    if handler.channel_handle.is_none() {
+        return Err("channel handle missing".into());
+    }
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE_CHUNKS);
     let writer = Arc::new(Mutex::new(
         socket
             .try_clone()
             .map_err(|error| format!("session socket clone: {error}"))?,
     ));
     let input_writer = Arc::clone(&writer);
-    let input_budget = budget.clone();
     std::thread::spawn(move || {
         while let Some(chunk) = input_rx.blocking_recv() {
-            let length = chunk.len();
             let mut failed = false;
             for piece in chunk.chunks(MAX_SESSION_CHUNK) {
                 let Ok(mut stream) = input_writer.lock() else {
@@ -338,11 +351,13 @@ fn bridge_framed(
                     break;
                 }
             }
-            input_budget.release(length);
             if failed {
                 break;
             }
         }
+        // Queue drained and closed (client half-close, via the
+        // reader task dropping the sole sender): tell the
+        // helper its stdin is at EOF.
         if let Ok(mut stream) = input_writer.lock() {
             let _ = write_session_frame(&mut *stream, &SessionFrame::Eof);
         }
@@ -386,14 +401,12 @@ fn bridge_framed(
     });
     handler.channel = Some(ChannelState {
         id: channel_id,
-        input_tx,
-        budget,
         kill: Box::new(ShutdownKiller(socket.try_clone().ok())),
         master_pty: None,
         process_started: true,
         session_writer: Some(writer),
     });
-    Ok(())
+    handler.spawn_input_reader(input_tx)
 }
 
 fn bridge_raw(
@@ -406,40 +419,17 @@ fn bridge_raw(
         .try_clone()
         .map_err(|error| format!("session socket clone: {error}"))?;
     // SFTP input comes from the russh Channel queue, not
-    // Handler::data + the input budget: russh refills the receive
-    // window only as this queue is read, so when the helper (or
-    // the disk under it) is slower than the client, the reader
-    // below blocks on the bounded handoff, stops reading, and
-    // the window throttles the client. The old path refilled the
-    // window on packet arrival and disconnected the client once
-    // 256 KiB was queued faster than the helper drained it,
-    // truncating large puts. Unread data is bounded by the
-    // window plus this handoff (8 chunks of at most the 32 KiB
-    // maximum packet size).
-    let mut channel_handle = handler
-        .channel_handle
-        .take()
-        .ok_or("sftp channel handle missing")?;
-    handler.sftp_via_channel = true;
-    let budget = InputBudget::default();
-    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(8);
-    let reader_tx = input_tx.clone();
-    tokio::spawn(async move {
-        loop {
-            match channel_handle.wait().await {
-                Some(ChannelMsg::Data { data }) => {
-                    if reader_tx.send(data.to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
-                Some(_) => {}
-            }
-        }
-        // Dropping reader_tx (with the Handler's stored sender,
-        // dropped on channel EOF) closes the handoff, and the
-        // writer thread then half-closes the helper socket.
-    });
+    // Handler::data: russh refills the receive window only as
+    // this queue is read, so when the helper (or the disk under
+    // it) is slower than the client, the reader task blocks on
+    // the bounded handoff, stops reading, and the window
+    // throttles the client instead of a fixed input budget
+    // disconnecting it and truncating large puts. Unread data
+    // is bounded by the window plus this handoff. The reader
+    // owns the handoff's sole sender, so client half-close
+    // closes the drained handoff and the writer thread below
+    // half-closes the helper socket.
+    let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(INPUT_QUEUE_CHUNKS);
     std::thread::spawn(move || {
         while let Some(chunk) = input_rx.blocking_recv() {
             if input_socket.write_all(&chunk).is_err() {
@@ -476,14 +466,14 @@ fn bridge_raw(
     });
     handler.channel = Some(ChannelState {
         id: channel_id,
-        input_tx,
-        budget,
         kill: Box::new(ShutdownKiller(socket.try_clone().ok())),
         master_pty: None,
         process_started: true,
         session_writer: None,
     });
-    Ok(())
+    // Last, after every fallible step above: taking the handle
+    // earlier would burn the client's retry on a bridge failure.
+    handler.spawn_input_reader(input_tx)
 }
 
 pub(crate) fn send_resize(writer: &Arc<Mutex<UnixStream>>, cols: u32, rows: u32) {

@@ -63,7 +63,9 @@ path touches OpenSSH, port 22, or `sshd_config`.
   then disconnect (unsigned key probes capped at 32 and do not burn
   the signed budget, so a large agent keyring still works), 600 s
   idle timeout, 24 h max session, 32 KiB max packet, 256 KiB channel
-  window, 256 KiB buffered-input ceiling (flood = disconnect).
+  window pacing stdin/SFTP input (a slow consumer throttles the
+  client instead of disconnecting it), 256 KiB bounded stdin
+  handoff queue.
   `--listen` test mode enforces the same global/per-IP caps
   in-process and refuses port 22.
 - **authorized_keys, fail-closed.** Reloaded on every auth attempt.

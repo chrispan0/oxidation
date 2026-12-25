@@ -4,24 +4,32 @@
 //! (`Accept=yes`, `MaxConnections`, `MaxConnectionsPerSource`,
 //! `MemoryMax`, `TasksMax` in the units), so the socket layer is the
 //! primary per-IP/global limiter. These in-process caps cover the
-//! `--listen` mode (testing/benchmarks) and bound buffered input to a
-//! child process in every mode, so a flooding client cannot grow
-//! memory past a fixed ceiling before authentication or after it.
+//! `--listen` mode (testing/benchmarks). Buffered client input is
+//! bounded in every mode by the channel receive window plus the
+//! bounded stdin handoff queue below, so a flooding client is
+//! throttled by the window and cannot grow memory past a fixed
+//! ceiling before authentication or after it.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_CONNECTIONS_PER_IP: usize = 4;
 pub const MAX_CHANNELS_PER_CONNECTION: usize = 1;
 pub const MAX_PROCESSES_PER_CONNECTION: usize = 1;
-/// Bytes of client input buffered toward a child process. Beyond this
-/// the channel is torn down rather than queued (fail closed).
+/// Bytes of client input buffered in the stdin handoff queue
+/// toward a child process or session helper. The queue holds at
+/// most this much; beyond it the channel reader stops reading
+/// and the SSH receive window throttles the client, so a slow
+/// consumer backpressures instead of disconnecting.
 pub const MAX_BUFFERED_INPUT_BYTES: usize = 256 * 1024;
 pub const MAX_PACKET_BYTES: u32 = 32 * 1024;
 pub const CHANNEL_WINDOW_BYTES: u32 = 256 * 1024;
+/// Handoff queue capacity in chunks. Each chunk is one channel
+/// data packet of at most `MAX_PACKET_BYTES`, so the queue holds
+/// at most `MAX_BUFFERED_INPUT_BYTES`.
+pub const INPUT_QUEUE_CHUNKS: usize = MAX_BUFFERED_INPUT_BYTES / MAX_PACKET_BYTES as usize;
 
 #[derive(Debug, Default)]
 struct ConnectionCounts {
@@ -95,66 +103,6 @@ impl Drop for ConnectionGuard {
     }
 }
 
-/// Byte-accounted input queue bound. `reserve` fails instead of
-/// queueing once the ceiling is hit; the caller disconnects.
-#[derive(Debug, Clone)]
-pub struct InputBudget {
-    buffered: Arc<AtomicUsize>,
-    max_bytes: usize,
-}
-
-impl Default for InputBudget {
-    fn default() -> Self {
-        Self::new(MAX_BUFFERED_INPUT_BYTES)
-    }
-}
-
-impl InputBudget {
-    pub fn new(max_bytes: usize) -> Self {
-        Self {
-            buffered: Arc::new(AtomicUsize::new(0)),
-            max_bytes,
-        }
-    }
-
-    pub fn reserve(&self, bytes: usize) -> bool {
-        let mut current = self.buffered.load(Ordering::SeqCst);
-        loop {
-            let Some(next) = current.checked_add(bytes) else {
-                return false;
-            };
-            if next > self.max_bytes {
-                return false;
-            }
-            match self
-                .buffered
-                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    pub fn release(&self, bytes: usize) {
-        let mut current = self.buffered.load(Ordering::SeqCst);
-        loop {
-            let next = current.saturating_sub(bytes);
-            match self
-                .buffered
-                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    pub fn buffered(&self) -> usize {
-        self.buffered.load(Ordering::SeqCst)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,22 +144,14 @@ mod tests {
     }
 
     #[test]
-    fn input_budget_never_exceeds_ceiling() {
-        let budget = InputBudget::new(1024);
-        assert!(budget.reserve(1024));
-        assert!(!budget.reserve(1));
-        assert!(!budget.reserve(usize::MAX));
-        budget.release(512);
-        assert!(budget.reserve(512));
-        assert_eq!(budget.buffered(), 1024);
-        // Flood regression: many small packets cannot creep past the cap.
-        let flood = InputBudget::default();
-        let mut accepted = 0usize;
-        for _ in 0..100_000 {
-            if flood.reserve(64) {
-                accepted += 64;
-            }
-        }
-        assert_eq!(accepted, MAX_BUFFERED_INPUT_BYTES);
+    fn input_queue_holds_at_most_buffered_ceiling() {
+        // Every queued chunk is at most one maximum-size packet,
+        // so a full handoff queue is exactly the buffered-input
+        // ceiling; the receive window bounds the rest.
+        assert_eq!(
+            INPUT_QUEUE_CHUNKS * MAX_PACKET_BYTES as usize,
+            MAX_BUFFERED_INPUT_BYTES
+        );
+        assert_eq!(CHANNEL_WINDOW_BYTES as usize, MAX_BUFFERED_INPUT_BYTES);
     }
 }

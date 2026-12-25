@@ -129,7 +129,7 @@ echo "put /etc/hostname uploaded" | timeout 10 sftp -P "$PORT" \
 
 # Large put must not truncate: input is paced by the SSH receive
 # window, so a client faster than the helper/disk is throttled,
-# not disconnected by the input budget (705 KiB put regression,
+# not disconnected for outrunning a fixed budget (705 KiB put,
 # 2026-12-24 bench). Round-trip 8 MiB and compare bytes.
 head -c 8388608 /dev/urandom > "$D/big.bin"
 printf 'put %s big.bin\nget big.bin %s\n' "$D/big.bin" "$D/big.roundtrip" \
@@ -139,6 +139,17 @@ printf 'put %s big.bin\nget big.bin %s\n' "$D/big.bin" "$D/big.roundtrip" \
     "$ADMIN@127.0.0.1" >/dev/null 2>&1 || fail "sftp large put/get"
 cmp -s "$D/big.bin" "$D/big.roundtrip" || fail "sftp large roundtrip differs"
 grep -q 'input_flood' "$D/log" && fail "sftp large put tripped input_flood"
+
+# Slow-consumer exec must throttle, not disconnect: pipe the same
+# 8 MiB to a child that does not read stdin for 3 s. The receive
+# window paces the client until `cat` drains; byte-identical
+# output also proves stdin EOF arrives after the half-close
+# (otherwise `cat` would hang and hit the timeout).
+timeout 30 "${SSH[@]}" -i "$D/user_key" "$ADMIN@127.0.0.1" 'sleep 3; cat' \
+    < "$D/big.bin" > "$D/big.exec-roundtrip" 2>/dev/null \
+    || fail "slow-consumer exec"
+cmp -s "$D/big.bin" "$D/big.exec-roundtrip" || fail "slow-consumer exec roundtrip differs"
+grep -q 'input_flood' "$D/log" && fail "slow-consumer exec tripped input_flood"
 
 # Worker/session uid evidence in the monitor log.
 grep -q 'worker_uid=65534' "$D/log" || fail "worker did not run as nobody"

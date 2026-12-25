@@ -65,6 +65,17 @@ printf 'put %s oxssh-big.bin\nget oxssh-big.bin %s\nrm oxssh-big.bin\n' \
 cmp -s "$D/big.bin" "$D/big.roundtrip" || fail "sftp large roundtrip differs"
 grep -q 'input_flood' "$D/log" && fail "sftp large put tripped input_flood"
 
+# Slow-consumer exec must throttle, not disconnect (same
+# window-paced stdin path as privsep): pipe the same 8 MiB to a
+# child that does not read stdin for 3 s. Byte-identical output
+# also proves stdin EOF arrives after the half-close (otherwise
+# `cat` would hang and hit the timeout).
+timeout 30 "${SSH[@]}" -i "$D/user_key" "$USER_NAME@127.0.0.1" 'sleep 3; cat' \
+    < "$D/big.bin" > "$D/big.exec-roundtrip" 2>/dev/null \
+    || fail "slow-consumer exec"
+cmp -s "$D/big.bin" "$D/big.exec-roundtrip" || fail "slow-consumer exec roundtrip differs"
+grep -q 'input_flood' "$D/log" && fail "slow-consumer exec tripped input_flood"
+
 # Forwarding must be refused (remote immediately, local on connect).
 timeout 8 "${SSH[@]}" -i "$D/user_key" -o ExitOnForwardFailure=yes \
     -R 18099:127.0.0.1:22 -N "$USER_NAME@127.0.0.1" 2>/dev/null \
