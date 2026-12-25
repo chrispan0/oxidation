@@ -40,6 +40,16 @@ by design, and stated here so it is not a surprise.
 
 ## Snapshot
 
+Whole-`/var` snapshots need root: measured in-guest
+2026-12-25, the admin account (uid 1000) gets
+`Permission denied` on root-only files and the image ships no
+sudo/doas, so today an operator can snapshot user-scoped
+sources (e.g. `/var/home/oxidation`, verified) but not the
+identity files above from the admin account. A privilege path
+(or a root-run snapshot service) is an open alpha decision;
+until then this page's whole-`/var` procedure assumes a root
+shell (console/rescue).
+
 Quiesce writers first where consistency matters (stop containers
 or use their own dump); the tool's live-`/var` consistency is
 best-effort. Destination must be separate storage (USB, another

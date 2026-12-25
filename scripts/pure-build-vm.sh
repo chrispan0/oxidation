@@ -191,7 +191,7 @@ else
 fi
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
-  oxidation-netd oxctl oxidation-contain-pull oxidation-wpa oxidation-backup \
+  oxidation-netd oxctl oxpkg oxidation-contain-pull oxidation-wpa oxidation-backup \
   newuidmap newgidmap; do
   [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
   desc=$(file -b "$BIN/$bin")
@@ -376,6 +376,18 @@ install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
 # /var backup/restore (docs/pure-var-backup.md): without this the
 # Pure rootfs ships no backup tool at all (oxctl has none).
 install -m 0755 "$BIN/oxidation-backup" "$ROOTFS/bin/oxidation-backup"
+# Package manager: built with oxpkg/https above and shipped in
+# the rootfs tarball, but never installed here, so the booted
+# VM/qcow2/ISO image had no oxpkg at all (measured in-guest
+# 2026-12-25, bundle-0855; same gap class as oxidation-wpa).
+# Stripped; measured ~2.64 MB installed, budget 3.5 MB.
+install -s -m 0755 "$BIN/oxpkg" "$ROOTFS/bin/oxpkg"
+oxpkg_size=$(stat -c%s "$ROOTFS/bin/oxpkg")
+echo "oxpkg: oxpkg ($oxpkg_size bytes installed, stripped)"
+if [ "$oxpkg_size" -gt "${OX_PURE_OXPKG_BUDGET_BYTES:-3500000}" ]; then
+  echo "FAIL: oxpkg $oxpkg_size bytes exceeds budget ${OX_PURE_OXPKG_BUDGET_BYTES:-3500000}" >&2
+  exit 1
+fi
 # Wi-Fi supplicant: PID 1 spawns /bin/oxidation-wpa boot for
 # boot-time Wi-Fi (crates/oxidation-init/src/pure.rs). It was
 # built and required-checked above but never installed, so the
@@ -418,7 +430,7 @@ done
 # above). Every name in the required check must land in /bin.
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
-  oxidation-netd oxctl oxidation-contain-pull oxidation-wpa oxidation-backup \
+  oxidation-netd oxctl oxpkg oxidation-contain-pull oxidation-wpa oxidation-backup \
   newuidmap newgidmap; do
   [ -x "$ROOTFS/bin/$bin" ] || {
     echo "FAIL: $bin is required but not installed in the rootfs" >&2

@@ -83,6 +83,7 @@ brush_budget=${OX_PURE_BRUSH_BUDGET_BYTES:-10000000}
 coreutils_budget=${OX_PURE_COREUTILS_BUDGET_BYTES:-14000000}
 contain_pull_budget=${OX_PURE_CONTAIN_PULL_BUDGET_BYTES:-3000000}
 wpa_budget=${OX_PURE_WPA_BUDGET_BYTES:-2000000}
+oxpkg_budget=${OX_PURE_OXPKG_BUDGET_BYTES:-3500000}
 youki_budget=${OX_PURE_YOUKI_BUDGET_BYTES:-12000000}
 # Alpha tools budgets (installed, stripped; measured 2026-12-25,
 # docs/pure-tools.md). Per-tool plus a total: growth in any one
@@ -160,6 +161,21 @@ if [ -f "$out/usr/bin/oxidation-wpa" ]; then
 else
   echo "ERROR: oxidation-wpa missing from $oxidation_bin" >&2
   echo "Build it with: cargo build -p oxidation-wpa --features transport" >&2
+  fail=1
+fi
+# Package manager: installed via the oxpkg glob above; fail
+# closed when absent (same rule as oxidation-wpa; the VM image
+# gap measured 2026-12-25 must not recur in either builder).
+if [ -f "$out/usr/bin/oxpkg" ]; then
+  oxpkg_size=$(stat -c%s "$out/usr/bin/oxpkg")
+  echo "oxpkg installed size: $oxpkg_size bytes (budget $oxpkg_budget)"
+  if [ "$oxpkg_size" -gt "$oxpkg_budget" ]; then
+    echo "ERROR: oxpkg $oxpkg_size bytes exceeds budget $oxpkg_budget" >&2
+    fail=1
+  fi
+else
+  echo "ERROR: oxpkg missing from $oxidation_bin" >&2
+  echo "Build it with: cargo build -p oxpkg --features https" >&2
   fail=1
 fi
 # Setuid-root id-mapping helpers (rootless range mapping for
