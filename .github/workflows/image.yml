@@ -80,7 +80,7 @@ jobs:
       packages: write
     env:
       IMAGE: localhost/oxidation:ci-${{ matrix.arch }}
-      CACHE_IMAGE: ghcr.io/chrispan0/oxidation:buildcache-${{ matrix.arch }}
+      CACHE_IMAGE: ghcr.io/chrispan0/oxidation-buildcache-${{ matrix.arch }}
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -104,12 +104,7 @@ jobs:
         run: |
           cache_args=()
           if podman build --help | grep -q -- --cache-from; then
-            if podman pull -q "$CACHE_IMAGE" >/dev/null 2>&1; then
-              cache_args+=(--cache-from "$CACHE_IMAGE")
-              echo "layer cache: reading $CACHE_IMAGE"
-            else
-              echo "layer cache: $CACHE_IMAGE not pullable yet, cold build"
-            fi
+            cache_args+=(--cache-from "$CACHE_IMAGE")
             if [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
               cache_args+=(--cache-to "$CACHE_IMAGE")
               echo "layer cache: publishing $CACHE_IMAGE"

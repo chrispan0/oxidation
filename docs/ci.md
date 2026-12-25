@@ -87,7 +87,7 @@ the PR. Pure milestone gates use the same numbers: fast gate under
 manual ISO/qcow2/publish at 15-25m each.
 
 Layer cache: `image.yml` on main publishes
-`ghcr.io/chrispan0/oxidation:buildcache-<arch>`; PR, nightly and
+`ghcr.io/chrispan0/oxidation-buildcache-<arch>`; PR, nightly and
 security-scan builds read it. Only main writes it, so a PR cannot
 poison the cache. It is feature-detected: the ubuntu-24.04 runner
 podman may not support `--cache-from`, in which case builds are cold

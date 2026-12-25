@@ -140,10 +140,7 @@ jobs:
         run: |
           cache_args=()
           if podman build --help | grep -q -- --cache-from; then
-            if podman pull -q ghcr.io/chrispan0/oxidation:buildcache-amd64 >/dev/null 2>&1; then
-              cache_args+=(--cache-from ghcr.io/chrispan0/oxidation:buildcache-amd64)
-              echo "layer cache: reading buildcache-amd64"
-            fi
+            cache_args+=(--cache-from ghcr.io/chrispan0/oxidation-buildcache-amd64)
           fi
           podman build --pull=newer "${cache_args[@]}" -t "$IMAGE" -f Containerfile .
       - name: Export OCI archive
