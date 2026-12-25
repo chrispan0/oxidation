@@ -1,6 +1,16 @@
 # Web UI authentication and TLS
 
-Status: token auth implemented in `oxidation-web` (wave 8). TLS is
+Status: token auth implemented in `oxidation-web` (wave 8). In
+Oxidation Pure the default service line is loopback **and**
+authenticated: `oxidation-web --bind 127.0.0.1:9091 --token-file
+/var/lib/oxidation/web-token`, where the token is generated on the
+persistent var partition at first boot (0600, generate-once, an
+invalid existing token fails firstboot closed rather than silently
+rotating). Loopback alone is not the auth story — a forwarded or
+proxied port must still meet the token and the HMAC session cookie
+below. Read the token over SSH/console
+(`cat /var/lib/oxidation/web-token` as the admin) to sign in;
+rotate by replacing that file and restarting the service. TLS is
 **not** terminated by `oxidation-web` itself and must not be
 hand-rolled: the crate is std-only, and a from-scratch TLS stack is
 exactly the kind of code that looks fine and fails open. TLS belongs

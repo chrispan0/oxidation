@@ -34,8 +34,11 @@ announcement and no published Pure release artifact yet.
   orphans, and powers off/reboots through the reboot syscall after
   stopping services.
 - Services: `oxidation-agent` (127.0.0.1:9109), `oxidation-web`
-  (0.0.0.0:9091, explicitly unauthenticated in the proof image:
-  a named gap, not a default to ship), `oxidation-ssh-beta`
+  (127.0.0.1:9091 loopback-only **and** token-authenticated: the
+  token is generated on var at first boot, 0600, never baked into
+  the image; session cookies are HMAC-signed, 24 h, HttpOnly,
+  SameSite=Strict — see [web-ui-auth-tls.md](web-ui-auth-tls.md)),
+  `oxidation-ssh-beta`
   (russh, 0.0.0.0:2222, key-only, runs as uid 1000 admin, refuses
   root).
 - Console: admin password login (Argon2id shadow on var, root
@@ -139,20 +142,24 @@ unaudited everywhere.
 | libc | musl static-pie everywhere in the Pure rootfs (decision: [pure-libc.md](pure-libc.md)); build fails on any dynamic binary, no glibc fallback | C | n/a | done (alpha) for shipped binaries; sudo-rs/PAM dynamic gap remains | track B/C |
 | Coreutils | oxsh builtins only in image; uutils in donor | Rust | 0 | gap: package uutils into Pure rootfs | unassigned |
 | Shell | brush is /bin/sh (decided 2026-12-24); oxsh interim console, nushell optional | Rust | 0 | in-progress: package static-musl brush in rootfs builders | track A/B |
+| Shell | oxsh built-in interim; decision (Chris, 2026-12-24): brush as `/bin/sh` | Rust | 0 | in-progress: package brush, keep oxsh until then | track A |
 | sudo / privilege escalation | none in image; sudo-rs in donor | Rust (donor) | 0 | gap: sudo-rs + policy in Pure | unassigned |
 | NTP / time sync | none in image; ntpd-rs in donor | Rust (donor) | 0 | gap | unassigned |
-| SSH | oxidation-ssh-beta (russh), key-only, non-root | Rust | 0 | done (milestone 1); PAM/audit/privsep gaps | track B |
+| SSH | oxidation-ssh-beta (russh), key-only, non-root; privsep/session contract in `oxidation-ssh::privsep` | Rust | 0 | done (milestone 1); monitor/worker split + PAM-equivalent gaps | track B/C |
 | Network config | RTNETLINK link/addr/route in PID 1 | Rust | 0 | done (basic); no bonding/VLAN/IPv6 SLAAC | track B |
 | DHCP client | oxidation-net DORA + renewal supervisor (T1 renew/T2 rebind/NAK+expiry re-acquire), static fallback; PID 1 one-shot is the boot bridge | Rust | 0 | done (alpha): netns renewal proof; broadcast-from-unconfigured socket gate remains | track B |
 | DNS | resolv.conf written by PID 1; glibc resolver | Rust + C | 0 | gap: Rust resolver/cache decision | track B |
 | WiFi | none in Pure | Rust (planned) | 0 | gap: Rust WPA2 supplicant decided (no iwd), in progress | track F |
 | Firewall | oxidation-guard default-deny, direct nfnetlink apply (no `nft` binary), applied by PID 1 before networking | Rust | 0 | done (alpha): netns proof vs rendered ruleset + packet tests | track B |
 | Containers | youki + oxidation-contain (alpha) | Rust | 0 | in-progress: seccomp enforced proof, pull/network/storage | containers track |
+| WiFi | none yet; decision (Chris, 2026-12-24): Rust WPA2 supplicant, no wpa_supplicant/iwd C exception | Rust (planned) | 0 | gap: WPA2-PSK supplicant to write; wired-first until then | unassigned |
+| Firewall | oxidation-fw CLI (firewalld-shaped, donor); no rules loaded in Pure | Rust | 0 | gap: nftables netlink loader in PID 1/agent | unassigned |
+| Containers | none in Pure; decision (Chris, 2026-12-24): youki proof only, not a shipped runtime yet | Rust (proof) | 0 | gap: proof, then decide | unassigned |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
 | OS update / rollback | oxidation-update policy + oxpkg staging (donor) | Rust | 0 | gap: A/B slots, signed images, health-gated rollback on Pure | unassigned |
 | Installer | oxidation-pure-install (TUI + scriptable) | Rust | 0 | done (alpha): ESP+root-a+root-b+var disk image, admin key into var, no baked host key | installer track |
-| Bootloader | GRUB EFI interim in qcow2 | C | n/a | gap: systemd-boot vs UKI vs Rust bootloader; Secure Boot chain | unassigned |
-| Web UI | oxidation-web | Rust | 0 | done; auth/TLS defaults must harden before release | web track |
+| Bootloader | Rust UEFI loader + UKI; decision (Chris, 2026-12-24): upstream Microsoft-signed shim is an accepted C exception | Rust + shim (C exception) | 0 | in-progress: shim/MOK hardware proof | unassigned |
+| Web UI | oxidation-web, loopback + first-boot token + HMAC session cookie | Rust | 0 | done (alpha); TLS via proxy/SSH tunnel, no native TLS claim | web track |
 | Agent / metrics | oxidation-agent | Rust | 0 | done (health/metrics); bootc probes to remove | agent track |
 | Telemetry | oxidation-telemetry, opt-in, off by default | Rust | 0 | in-progress: not in milestone-1 image | telemetry track |
 | Cloud-init / first boot | oxidation-pure-firstboot + cloud-init subset | Rust | 0 | done (alpha): first-boot host key on var, admin key seeding, hostname from var | installer track |
@@ -165,6 +172,10 @@ unaudited everywhere.
 | SELinux | permissive-alpha pin, no policy loaded | policy | n/a | gap: policy load + relabel; enforcing is beta | unassigned |
 | Firmware | optional bundle at `/lib/firmware`, absent by default | binary | n/a | Intel bundle optional (decided); licensing inventory gap | kernel track |
 | Persistent rootfs | A/B ext4 slot root ro + ext4 var rw, switch_root stage 2 | Rust | 0 | done (alpha); encryption gap | track A |
+| Device manager | devtmpfs + static module list in PID 1 | Rust | 0 | gap: modalias coldplug, firmware loading, hotplug events | track A |
+| SELinux | decision (Chris, 2026-12-24): permissive in alpha, enforcing required for beta | policy | n/a | gap: policy load in PID 1, relabel, enforcing soak is a beta gate | unassigned |
+| Firmware | decision (Chris, 2026-12-24): Intel firmware optional, not baked by default | binary | n/a | gap: optional package + licensing inventory | kernel track |
+| Persistent rootfs | initramfs only | n/a | 0 | gap: disk layout, fs choice (ext4/xfs/btrfs), encryption | alpha blocker |
 | Backup / restore | oxidation-backup prototype (donor) | Rust | 0 | in-progress | unassigned |
 | Crash handling | kernel panic reboot only | n/a | n/a | gap: kdump equivalent, watchdog | unassigned |
 | Entropy / RNG | kernel CRNG | C | n/a | done via kernel; seed persistence gap | track A |

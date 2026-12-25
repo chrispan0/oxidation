@@ -286,7 +286,7 @@ module=/lib/modules/net_failover.ko
 module=/lib/modules/virtio_net.ko
 module=/lib/modules/e1000e.ko
 service=agent:/bin/oxidation-agent
-service=web:/bin/oxidation-web --bind 127.0.0.1:9091
+service=web:/bin/oxidation-web --bind 127.0.0.1:9091 --token-file /var/lib/oxidation/web-token
 service=ssh@1000:1000:/bin/oxidation-ssh-beta serve --listen 0.0.0.0:22 --config /var/lib/oxidation/ssh/config
 EOF
 

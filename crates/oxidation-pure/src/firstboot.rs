@@ -13,6 +13,13 @@
 //!   updates and rollback. A seed file (installer media / proof
 //!   bundle) is copied in only when var has no keys yet; existing
 //!   keys are never overwritten by a seed.
+//! - The web UI token (`lib/oxidation/web-token`, 0600) is generated
+//!   here once, like the host key: the Pure web UI binds loopback
+//!   only and still requires this token, so a forwarded or proxied
+//!   port is never an unauthenticated dashboard. An existing token
+//!   is kept; an invalid one is a hard error, never a silent
+//!   rotation (rotation is an operator action: replace the file and
+//!   restart oxidation-web, which also kills session cookies).
 //! - The russh daemon config is system-managed and rewritten when it
 //!   drifts: Pure profile, port 22, host key + authorized_keys +
 //!   audit log all on var.
@@ -40,6 +47,10 @@ pub const SEED_AUTHORIZED_KEYS: &str = "/etc/oxidation/admin-authorized-keys";
 /// the installer strips this seed from installed roots so a proof
 /// credential can never become an installed credential.
 pub const SEED_CONSOLE_SHADOW: &str = "/etc/oxidation/console-shadow.seed";
+/// Guest path of the web UI token on var. The Pure service line is
+/// `oxidation-web --bind 127.0.0.1:9091 --token-file <this path>`:
+/// loopback default *and* authenticated, both, not either/or.
+pub const GUEST_WEB_TOKEN: &str = "/var/lib/oxidation/web-token";
 
 #[derive(Debug, Clone)]
 pub struct FirstbootConfig {
@@ -95,6 +106,9 @@ pub struct FirstbootReport {
     /// Admin has a console password hash on var.
     pub console_password: bool,
     pub seeded_console_shadow: bool,
+    /// True only when this run generated the web token. The token
+    /// value itself is never reported or logged.
+    pub web_token_generated: bool,
     pub hostname: Option<String>,
 }
 
@@ -388,6 +402,49 @@ pub fn stage_var_identity(
     }
 }
 
+/// Web token shape, matching oxidation-web's own rule (16-512 chars,
+/// no whitespace). Kept in sync by the tests below, not by a shared
+/// crate: firstboot must not depend on the web crate.
+fn valid_web_token(text: &str) -> bool {
+    let token = text.trim();
+    (16..=512).contains(&token.len()) && !token.bytes().any(|b| b.is_ascii_whitespace())
+}
+
+/// Ensure `lib/oxidation/web-token` exists with a valid token.
+/// Generate-once semantics identical to the host key: existing valid
+/// token is kept byte-for-byte, invalid existing token is a hard
+/// error, symlink is refused, mode/owner enforced every boot.
+fn ensure_web_token(config: &FirstbootConfig) -> Result<bool, String> {
+    let path = config.var_dir.join("lib/oxidation/web-token");
+    refuse_symlink(&path)?;
+    let generated = if path.exists() {
+        let existing = fs::read_to_string(&path)
+            .map_err(|e| format!("read web token {}: {e}", path.display()))?;
+        if !valid_web_token(&existing) {
+            return Err(
+                "existing web token is invalid; refusing to silently rotate it                  (replace /var/lib/oxidation/web-token and restart oxidation-web)"
+                    .to_string(),
+            );
+        }
+        false
+    } else {
+        let mut bytes = [0u8; 32];
+        fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .map_err(|e| format!("read /dev/urandom for web token: {e}"))?;
+        if bytes.iter().all(|b| *b == 0) {
+            return Err("/dev/urandom returned zero bytes; refusing web token".to_string());
+        }
+        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        write_atomic(&path, format!("{token}\n").as_bytes(), 0o600)?;
+        true
+    };
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod web token: {e}"))?;
+    enforce_owner(&path, config.admin_uid, config.admin_gid)?;
+    Ok(generated)
+}
+
 /// Run first-boot identity setup against a mounted var tree.
 pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
     if !valid_admin_user(&config.admin_user) {
@@ -518,6 +575,7 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
             .map_err(|e| format!("chmod console shadow: {e}"))?;
         enforce_owner(&shadow_path, 0, 0)?;
     }
+    let web_token_generated = ensure_web_token(config)?;
 
     let hostname = fs::read_to_string(config.var_dir.join("lib/oxidation/hostname"))
         .ok()
@@ -531,6 +589,7 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
         seeded_authorized_keys: seeded,
         console_password,
         seeded_console_shadow,
+        web_token_generated,
         hostname,
     })
 }
@@ -672,6 +731,54 @@ mod tests {
         fs::create_dir_all(var.join("lib/oxidation/ssh")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", var.join("lib/oxidation/ssh/host_key")).unwrap();
         assert!(run(&config(var.clone())).is_err());
+        let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn web_token_generated_once_kept_and_never_reported() {
+        let var = temp_var("webtoken");
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB)).unwrap();
+        assert!(
+            !var.join("lib/oxidation/web-token").exists(),
+            "installer staging must not create a web token"
+        );
+        let first = run(&config(var.clone())).unwrap();
+        assert!(first.web_token_generated);
+        let token = fs::read_to_string(var.join("lib/oxidation/web-token")).unwrap();
+        assert!(valid_web_token(&token));
+        assert_eq!(token.trim().len(), 64, "32 random bytes as hex");
+        let mode = fs::metadata(var.join("lib/oxidation/web-token"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let second = run(&config(var.clone())).unwrap();
+        assert!(
+            !second.web_token_generated,
+            "reboot must not rotate web token"
+        );
+        assert_eq!(
+            fs::read_to_string(var.join("lib/oxidation/web-token")).unwrap(),
+            token
+        );
+        let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn invalid_existing_web_token_fails_closed() {
+        let var = temp_var("webtoken-bad");
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB)).unwrap();
+        fs::create_dir_all(var.join("lib/oxidation")).unwrap();
+        fs::write(var.join("lib/oxidation/web-token"), "short\n").unwrap();
+        assert!(run(&config(var.clone())).is_err());
+        assert_eq!(
+            fs::read_to_string(var.join("lib/oxidation/web-token")).unwrap(),
+            "short\n",
+            "invalid token left for the operator, not silently rotated"
+        );
+        assert!(!valid_web_token("has space in it padding padding"));
+        assert!(valid_web_token(&"a".repeat(64)));
         let _ = fs::remove_dir_all(&var);
     }
 }

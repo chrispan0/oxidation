@@ -6,7 +6,7 @@
 //! Exit 0 prints one machine-readable line:
 //! `OXIDATION_FIRSTBOOT_OK host_key=generated|existing
 //! fingerprint=SHA256:... authorized_keys=N seeded=yes|no
-//! hostname=NAME|-`
+//! hostname=NAME|- web_token=generated|existing`
 //! Any failure exits 1; init then refuses to start SSH (fail closed)
 //! rather than booting with an ephemeral or missing identity.
 
@@ -75,6 +75,7 @@ fn main() {
         Ok(report) => {
             println!(
                 "OXIDATION_FIRSTBOOT_OK host_key={} fingerprint={} authorized_keys={} seeded={} console={} hostname={}",
+                "OXIDATION_FIRSTBOOT_OK host_key={} fingerprint={} authorized_keys={} seeded={} hostname={} web_token={}",
                 if report.host_key_generated {
                     "generated"
                 } else {
@@ -93,6 +94,11 @@ fn main() {
                     "locked"
                 },
                 report.hostname.as_deref().unwrap_or("-"),
+                if report.web_token_generated {
+                    "generated"
+                } else {
+                    "existing"
+                },
             );
         }
         Err(error) => {
