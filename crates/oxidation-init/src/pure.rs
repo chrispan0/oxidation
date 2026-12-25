@@ -1021,10 +1021,8 @@ fn mount_ext4_defcontext(
     flags: rustix::mount::MountFlags,
     defcontext_type: &str,
 ) -> Result<(), rustix::io::Errno> {
-    let data = std::ffi::CString::new(format!(
-        "defcontext=system_u:object_r:{defcontext_type}"
-    ))
-    .expect("static defcontext");
+    let data = std::ffi::CString::new(format!("defcontext=system_u:object_r:{defcontext_type}"))
+        .expect("static defcontext");
     match rustix::mount::mount(device, target, "ext4", flags, Some(data.as_c_str())) {
         Ok(()) => Ok(()),
         Err(_) => rustix::mount::mount(device, target, "ext4", flags, None::<&std::ffi::CStr>),

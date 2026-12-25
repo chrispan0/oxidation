@@ -1772,21 +1772,15 @@ fn map_holder_ids(
                     return Err(format!("holder id mapping half-landed: {e}"));
                 }
                 Some(e) => {
-                    let _ = fs::write(
-                        state_dir.join("net-holder.map-error"),
-                        format!("{e}\n"),
-                    );
+                    let _ = fs::write(state_dir.join("net-holder.map-error"), format!("{e}\n"));
                     "single"
                 }
             }
         }
         None => "single",
     };
-    fs::write(
-        state_dir.join("net-holder.mapped"),
-        format!("{verdict}\n"),
-    )
-    .map_err(|e| format!("write net-holder.mapped: {e}"))
+    fs::write(state_dir.join("net-holder.mapped"), format!("{verdict}\n"))
+        .map_err(|e| format!("write net-holder.mapped: {e}"))
 }
 
 /// Holder: new user+net namespace, bridge, veths, DNS, proxy
@@ -1821,8 +1815,7 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
     if verdict == "single" {
         // Single-ID fallback: holder root = admin user.
         // setgroups must be denied before gid_map is writable.
-        fs::write("/proc/self/setgroups", "deny")
-            .map_err(|e| format!("setgroups deny: {e}"))?;
+        fs::write("/proc/self/setgroups", "deny").map_err(|e| format!("setgroups deny: {e}"))?;
         fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"))
             .map_err(|e| format!("uid_map: {e}"))?;
         fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"))
