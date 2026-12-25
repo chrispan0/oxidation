@@ -29,7 +29,7 @@ oxctl net [--json]         interfaces and IPv4 default route
 oxctl user [--json]        human users from /etc/passwd
 oxctl compose [--file F] [--project N] [--state-dir D] [--store D]
               [--youki PATH] [--cgroups-path P|none]
-              <up|down|ps|config>
+              <up|down [--volumes]|ps|config>
                            compose subset (below)
 ```
 
@@ -37,7 +37,8 @@ oxctl compose [--file F] [--project N] [--state-dir D] [--store D]
 
 `oxctl compose` drives oxidation-contain + youki. Alpha subset:
 `services` with `image`, `command`, `environment`, `ports`,
-`volumes`, `depends_on` (start order only). Unknown or
+`volumes` (bind and named), `depends_on` (start order only),
+plus top-level `volumes:` declarations. Unknown or
 unsupported keys (`build`, `healthcheck`, `deploy`, secrets,
 profiles, `extends`, ...) error by name, never silently ignored.
 Images must already be in the store (`oxidation-contain-pull`);
@@ -46,10 +47,20 @@ manifest and every blob digest, unpacks layers with the safe
 unpacker, renders an OCI spec with the mandatory strict seccomp
 profile + default caps, and creates/starts via youki. State
 lives in `.oxidation-compose/<project>/` next to the compose
-file unless `--state-dir` says otherwise. Honest alpha limits:
-port publishing is parsed/recorded but not wired, no
-service-name DNS or bridge network yet (private netns, no
-egress), named volumes unsupported. On systemd hosts use a
+file unless `--state-dir` says otherwise. Networking is wired:
+a per-project holder user+network namespace owns the bridge
+(10.99.77.0/24, gateway .1), each service gets a deterministic
+address and service-name DNS from the gateway resolver
+(authoritative-only, no upstream) plus generated
+`/etc/hosts`/`/etc/resolv.conf`; published TCP/UDP ports are
+proxied from the exact host address/port to the declared
+container port, and the bridge has no external interface, so
+there is no egress or host-LAN access. Named volumes declared
+under top-level `volumes:` live in `<state>/volumes/<name>`,
+persist across `down`, and are removed only by
+`down --volumes`. If networking cannot be set up and the file
+declares ports or multiple services, `up` fails closed. On
+systemd hosts use a
 systemd-manager youki build with `--cgroups-path none`; the
 no-systemd Pure build takes the default delegated
 `app.slice` cgroupsPath. See docs/pure-containers.md.

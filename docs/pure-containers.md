@@ -355,8 +355,93 @@ paths); the systemd-manager release build works with
 none`). Pure has no systemd and the QEMU proof used a delegated
 path, so the default stays the delegated `app.slice` path, but
 rootless cgroup placement on systemd hosts is a recorded gap,
-not a solved claim. Port publishing and service-name DNS are
-parsed/recorded, not wired.
+not a solved claim. Port publishing, service-name DNS and
+named volumes are wired below.
+
+## Compose networking + named volumes (implemented, measured 2026-12-25)
+
+`scripts/pure-compose-net-proof.sh`, rootless on the Fedora
+laptop, busybox, **crun as the labelled OCI-runtime substitute**
+(youki in-guest is still its own gate; the spec surface used --
+netns/userns paths, bind mounts, seccomp -- is the same):
+15/15 checks. Two services, published TCP+UDP, named volume.
+
+Architecture, and why: a container cannot join a network
+namespace owned by a sibling user namespace (measured EPERM
+with crun), and rootless bridge/veth to the host needs a
+privileged helper Pure does not have. So each project gets a
+daemon tree owned by oxctl:
+
+- `net-daemon` (host netns) binds published host ports and
+  proxies each TCP connection / UDP client session over a unix
+  socket to the holder. Binding happens before any container
+  starts, so a host-port conflict fails the whole `up`.
+- `net-holder` (new user+network namespace, single-ID mapping:
+  holder root = admin user) owns bridge `oxbr0`
+  10.99.77.1/24, serves DNS on the gateway, and connects proxy
+  requests to the declared container address/port only -- the
+  unix socket validates targets against the publish list, so
+  it is not a general bridge SSRF. Bridge/veth/address/route
+  setup is our rtnetlink codec (`oxidation-contain::netlink`),
+  no `ip` binary; `/sys/class/net` cannot be used for ifindex
+  there (it reflects the sysfs mount's netns, measured).
+- `net-child` per service holds its netns open; the container
+  joins that netns and the holder userns (shared single-ID
+  mapping, same as the existing rootless fallback; range
+  subuid mapping does not apply in networked mode).
+- The bridge has **no external interface**: egress and
+  host-LAN access are impossible by construction, not merely
+  filtered. Measured: `wget http://1.1.1.1` from web fails
+  (network unreachable), peer `nc cache 6379` by name works,
+  `nslookup cache` answers 10.99.77.2 from the gateway
+  resolver, ping by name works, gateway answers as
+  `host.containers.internal`.
+- DNS (`oxidation-contain::dns`, fuzz target `contain_dns`):
+  authoritative-only project zone, RA=0, no upstream.
+  External names are NXDOMAIN, never forwarded, so there is
+  no DNS egress and no rebinding onto private addresses.
+  Generated `/etc/hosts` + `/etc/resolv.conf` are bind-mounted
+  read-only as the belt to that braces.
+- Publishing guards: duplicate host ip:port/proto across
+  services (wildcard overlaps specific) is refused at parse;
+  privileged host ports rootless are refused at `up`;
+  loopback publishes bind loopback only (measured with `ss`).
+  Container sees proxy connections from the gateway address,
+  not the original client -- recorded, not hidden.
+- The rootful-bridge equivalent policy is rendered by
+  `render_nft_guard_publish` (per-project table, DNAT
+  prerouting+output, destination-matched so a loopback
+  publish is never exposed externally, forward accepts only
+  declared container ports, input drops bridge->host except
+  gateway DNS/ICMP). Validated: `guard-render` example output
+  passes `nft -c` and loads in a user+net namespace. Applying
+  it on a rootful host bridge is not yet wired into `up`
+  (holder+proxy is the wired path rootful and rootless).
+- Named volumes: declared under top-level `volumes:` (driver/
+  external/labels options error by name), stored at
+  `<state>/volumes/<name>` mode 0700, persist across `down`,
+  removed only by `down --volumes`. Undeclared names,
+  anonymous volumes, duplicate targets and kernel-filesystem
+  targets (`/proc`, `/sys`, `/dev`) are refused by name; a
+  symlinked volume dir is refused, and the canonical path
+  must stay under the state volumes root. Measured: counter
+  in the volume survives down/up (1 -> 2), `down --volumes`
+  removes it, published port closes after down.
+- Fail-closed: if networking cannot be set up and the file
+  declares published ports or multiple services, `up` errors
+  instead of running unnetworked. A single service with no
+  ports may fall back to a private netns with a printed
+  warning. A daemon running with a different plan blocks
+  `up` until `down`.
+
+Gaps, honest: youki (vs crun substitute) and in-guest Pure
+proof of this path; cgroup delegation in the guest still
+blocks in-guest `compose up` before networking matters;
+source-IP preservation for published ports; IPv6; egress
+opt-in (deliberately absent -- a network that needs egress
+needs a designed NAT/allowlist story, not a flag flip);
+rootful nft-bridge apply path; UDP sessions are per client
+address with a 256-session cap, no ICMP publish.
 
 ## Isolation limits — honest until proven otherwise
 
@@ -376,8 +461,11 @@ parsed/recorded, not wired.
   remain. Layer tar extraction attacks (path traversal, device
   nodes, setuid) are handled by the unpacker above; it needs
   fuzz CI time before beta claims.
-- Networking guard proven for IPv4 bridge; IPv6, DNS rebinding via
-  gateway resolver, and port-publish rules are unproven.
+- Networking guard proven for IPv4 bridge; IPv6 unproven. DNS
+  rebinding is closed by construction (zone-only answers, no
+  upstream) and port publishing is proven via the holder proxy;
+  the rootful nft DNAT rendering is load-checked in a netns,
+  not yet applied on a host bridge.
 - Resource limits (memory/pids/cpu cgroup values) are settable via
   spec but not yet measured under load; OOM behaviour unproven.
 - youki is CNCF sandbox, younger than runc/crun. Checkpoint/restore,
