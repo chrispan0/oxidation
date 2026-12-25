@@ -37,6 +37,17 @@
 #                         ring's C/asm under russh (oxidation-ssh).
 #   OX_PURE_KERNEL_IMAGE  donor image holding the EL10 kernel/modules
 #                         (default localhost/oxidation:main-62c303a)
+#   OX_PURE_KERNEL_DIR    pre-fetched pinned kernel donor directory
+#                         from scripts/pure-fetch-kernel-donor.sh
+#                         (lib/modules/<kver>/). This is the CI
+#                         path: no donor image, no Alma userspace.
+#                         Takes precedence over OX_PURE_KERNEL_IMAGE.
+#   OX_PURE_REQUIRE_QCOW2=1
+#                         fail closed if the ESP qcow2 cannot be
+#                         built (missing grub/mtools/dosfstools/
+#                         qemu-img) instead of skipping it. CI
+#                         sets this so a missing tool can never
+#                         silently drop the qcow2 artifact.
 #   OX_PURE_OUT           output directory (default output/pure)
 #   OX_PURE_AUTHORIZED_KEYS
 #                         file with operator ssh-ed25519 public
@@ -124,12 +135,33 @@ for bin in oxidation-init oxidation-web oxidation-agent \
   esac
 done
 
-echo "== extracting EL10 kernel + modules from donor image $KERNEL_IMAGE =="
-CID=$(podman create "$KERNEL_IMAGE")
-trap 'podman rm -f "$CID" >/dev/null 2>&1 || true' EXIT INT TERM
-KVER=$(podman run --rm --entrypoint /bin/sh "$KERNEL_IMAGE" -c 'ls /usr/lib/modules')
-echo "kernel version: $KVER"
-podman cp "$CID:/usr/lib/modules/$KVER/vmlinuz" "$OUT/vmlinuz"
+if [ -n "${OX_PURE_KERNEL_DIR:-}" ]; then
+  echo "== using pinned kernel donor directory $OX_PURE_KERNEL_DIR =="
+  # Exactly one kernel release in the donor dir, or fail closed:
+  # guessing which kernel to ship is never acceptable.
+  KVER=$(ls "$OX_PURE_KERNEL_DIR/lib/modules")
+  case "$KVER" in
+    *'
+'*) echo "FAIL: multiple kernel releases in $OX_PURE_KERNEL_DIR/lib/modules" >&2; exit 1 ;;
+  esac
+  [ -f "$OX_PURE_KERNEL_DIR/lib/modules/$KVER/vmlinuz" ] || {
+    echo "FAIL: no vmlinuz in donor $OX_PURE_KERNEL_DIR/lib/modules/$KVER" >&2
+    echo "Run scripts/pure-fetch-kernel-donor.sh --out $OX_PURE_KERNEL_DIR first." >&2
+    exit 1
+  }
+  echo "kernel version: $KVER"
+  cp "$OX_PURE_KERNEL_DIR/lib/modules/$KVER/vmlinuz" "$OUT/vmlinuz"
+  # donor_copy <path-under-modules/$KVER> <dest>
+  donor_copy() { cp "$OX_PURE_KERNEL_DIR/lib/modules/$KVER/$1" "$2"; }
+else
+  echo "== extracting EL10 kernel + modules from donor image $KERNEL_IMAGE =="
+  CID=$(podman create "$KERNEL_IMAGE")
+  trap 'podman rm -f "$CID" >/dev/null 2>&1 || true' EXIT INT TERM
+  KVER=$(podman run --rm --entrypoint /bin/sh "$KERNEL_IMAGE" -c 'ls /usr/lib/modules')
+  echo "kernel version: $KVER"
+  podman cp "$CID:/usr/lib/modules/$KVER/vmlinuz" "$OUT/vmlinuz"
+  donor_copy() { podman cp "$CID:/usr/lib/modules/$KVER/$1" "$2"; }
+fi
 
 rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS/bin" "$ROOTFS/etc/oxidation" \
@@ -178,7 +210,7 @@ for module in \
   kernel/drivers/usb/storage/usb-storage.ko.xz \
   kernel/drivers/usb/storage/uas.ko.xz; do
   base=$(basename "$module" .xz)
-  podman cp "$CID:/usr/lib/modules/$KVER/$module" "$OUT/$base.xz"
+  donor_copy "$module" "$OUT/$base.xz"
   xz -dc "$OUT/$base.xz" > "$ROOTFS/lib/modules/$base"
   rm -f "$OUT/$base.xz"
 done
@@ -187,14 +219,13 @@ done
 # Device-manager data: modalias -> module and module dependencies,
 # so PID 1 coldplug/hotplug (crates/oxidation-init/src/devmgr.rs)
 # can load drivers beyond the static list above.
-podman cp "$CID:/usr/lib/modules/$KVER/modules.alias" \
-  "$ROOTFS/lib/modules/modules.alias"
-podman cp "$CID:/usr/lib/modules/$KVER/modules.dep" \
-  "$ROOTFS/lib/modules/modules.dep"
-podman cp "$CID:/usr/lib/modules/$KVER/modules.builtin" \
-  "$ROOTFS/lib/modules/modules.builtin"
-podman rm -f "$CID" >/dev/null
-trap - EXIT INT TERM
+donor_copy modules.alias "$ROOTFS/lib/modules/modules.alias"
+donor_copy modules.dep "$ROOTFS/lib/modules/modules.dep"
+donor_copy modules.builtin "$ROOTFS/lib/modules/modules.builtin"
+if [ -z "${OX_PURE_KERNEL_DIR:-}" ]; then
+  podman rm -f "$CID" >/dev/null
+  trap - EXIT INT TERM
+fi
 
 echo "== assembling rootfs =="
 install -m 0755 "$BIN/oxidation-init" "$ROOTFS/init"
@@ -226,7 +257,7 @@ if [ -n "${OX_PURE_INTEL_FIRMWARE_DIR:-}" ]; then
   [ -d "$OX_PURE_INTEL_FIRMWARE_DIR" ] || {
     echo "FAIL: OX_PURE_INTEL_FIRMWARE_DIR is not a directory" >&2; exit 1; }
   mkdir -p "$ROOTFS/lib/firmware"
-  cp -r "$OX_PURE_INTEL_FIRMWARE_DIR"/. "$ROOTFS/lib/firmware/"
+  cp -R "$OX_PURE_INTEL_FIRMWARE_DIR"/. "$ROOTFS/lib/firmware/"
   (cd "$ROOTFS/lib/firmware" && find . -type f | sort) \
     > "$OUT/intel-firmware-manifest.txt"
   echo "intel firmware: optional bundle installed ($(wc -l < "$OUT/intel-firmware-manifest.txt") files, manifest in $OUT)"
@@ -415,15 +446,41 @@ echo "== packing initramfs (ownership: root; admin identity is on var) =="
 # fakeroot lets a non-root build stamp root ownership. Admin-owned
 # files (host key, authorized_keys, daemon config) are created by
 # firstboot on var, so nothing here needs uid 1000.
+SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
+case "$SOURCE_DATE_EPOCH" in
+  *[!0-9]*|'') echo "FAIL: SOURCE_DATE_EPOCH must be a unix timestamp" >&2; exit 1 ;;
+esac
 fakeroot sh -eu <<EOF
 chown -R 0:0 "$ROOTFS"
 cd "$ROOTFS"
-find . -print0 | cpio --null --create --format=newc --quiet \
+# Sorted file list + fixed mtimes + cpio --reproducible +
+# gzip -n: the initramfs bytes depend on rootfs content, not on
+# filesystem walk order or build time. (qcow2/ISO FAT metadata
+# is not yet bit-stable; docs/pure-kernel-donor.md says exactly
+# what is pinned.)
+find . -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+find . -print0 | LC_ALL=C sort -z \
+  | cpio --null --create --format=newc --reproducible --quiet \
   > "$OUT/initramfs.cpio"
 EOF
-gzip -9 -f "$OUT/initramfs.cpio"
+gzip -n -9 -f "$OUT/initramfs.cpio"
 
-if [ "${OX_PURE_SKIP_QCOW2:-0}" != "1" ] && command -v grub2-mkstandalone >/dev/null; then
+# Fedora names it grub2-mkstandalone, Ubuntu grub-mkstandalone
+# (grub-efi-amd64-bin). Either builds the same interim bootloader.
+GRUB_MKSTANDALONE=
+for grub_tool in grub2-mkstandalone grub-mkstandalone; do
+  if command -v "$grub_tool" >/dev/null; then
+    GRUB_MKSTANDALONE=$grub_tool
+    break
+  fi
+done
+if [ "${OX_PURE_SKIP_QCOW2:-0}" != "1" ] && [ -n "$GRUB_MKSTANDALONE" ]; then
+  for tool in mkfs.vfat mmd mcopy qemu-img; do
+    command -v "$tool" >/dev/null || {
+      echo "FAIL: $tool not found (Ubuntu: apt-get install dosfstools mtools qemu-utils)" >&2
+      exit 1
+    }
+  done
   echo "== building ESP qcow2 (GRUB EFI interim bootloader) =="
   ESP="$OUT/esp"
   rm -rf "$ESP"
@@ -443,7 +500,7 @@ menuentry "Oxidation Pure" {
   initrd /boot/initramfs.cpio.gz
 }
 EOF
-  grub2-mkstandalone -O x86_64-efi \
+  "$GRUB_MKSTANDALONE" -O x86_64-efi \
     -o "$ESP/EFI/BOOT/BOOTX64.EFI" \
     "boot/grub/grub.cfg=$OUT/grub.cfg" >/dev/null
   # 128 MiB FAT ESP image, then convert to qcow2.
@@ -456,8 +513,12 @@ EOF
   qemu-img convert -f raw -O qcow2 "$OUT/esp.img" \
     "$OUT/oxidation-pure.qcow2"
   rm -f "$OUT/esp.img"
+elif [ "${OX_PURE_REQUIRE_QCOW2:-0}" = "1" ]; then
+  echo "FAIL: OX_PURE_REQUIRE_QCOW2=1 but qcow2 cannot be built" >&2
+  echo "(OX_PURE_SKIP_QCOW2=${OX_PURE_SKIP_QCOW2:-0}, grub mkstandalone: ${GRUB_MKSTANDALONE:-missing}; Ubuntu: apt-get install grub-efi-amd64-bin grub-common)" >&2
+  exit 1
 else
-  echo "skipping qcow2 (OX_PURE_SKIP_QCOW2 or no grub2-mkstandalone)"
+  echo "skipping qcow2 (OX_PURE_SKIP_QCOW2 or no grub mkstandalone)"
 fi
 
 echo "== bundle =="
