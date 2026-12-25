@@ -1,0 +1,325 @@
+name: Pure alpha artifacts (rootfs, cosign, SBOM, provenance)
+
+# Oxidation Pure alpha signed-artifacts pipeline. Design and verify
+# commands: docs/pure-signed-artifacts.md.
+#
+# Safety model, mirroring publish.yml:
+# - workflow_dispatch only, dry_run=true by default: build the
+#   static-musl rootfs tarball, SBOM, manifest + SHA256SUMS,
+#   keyless gate, upload an UNSIGNED dry-run artifact. No signing,
+#   no attestation, no release, no secrets.
+# - Signing (dry_run=false) only from main or a v2* tag, only in
+#   chrispan0/oxidation. The sign job is the only job holding
+#   id-token/attestations write; it sits behind the pure-alpha
+#   GitHub Environment (configure required reviewers in Settings;
+#   until then it is a named placeholder, same as ghcr-release).
+# - Signing is cosign keyless (GitHub OIDC -> Fulcio/Rekor). There
+#   is no signing key in this repo, in secrets, or on a maintainer
+#   machine for release artifacts. Secure Boot and A/B update
+#   manifest keys are separate, offline, and never enter CI
+#   (docs/pure-boot-update.md).
+# - Public artifacts are keyless: no baked SSH key, no
+#   pre-generated host key. scripts/pure-artifacts.py fails the
+#   build closed if key material is present.
+# - qcow2/ISO: the sign loop is generic over dist/, but the
+#   builders are not alpha-ready (milestone-1 qcow2 embeds a
+#   proof/operator key and a build-time host key; there is no Pure
+#   ISO builder yet). Requesting them fails closed in the gate
+#   job with the named blocker instead of producing a signable
+#   but unreleasable image. Remove that gate only when a keyless
+#   builder lands and its output passes the same manifest gate.
+# - This workflow never creates a GitHub Release and never pushes
+#   an image. A human uploads verified artifacts by hand.
+
+"on":
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Artifact version (for example 2.0.0-alpha)
+        type: string
+        required: true
+        default: '2.0.0-alpha'
+      codename:
+        description: Release codename (lowercase)
+        type: string
+        required: true
+        default: 'bronze'
+      dry_run:
+        description: Dry run - build, SBOM, manifest only; no signing
+        type: boolean
+        default: true
+      include_qcow2:
+        description: Also build qcow2 (blocked until keyless builder lands)
+        type: boolean
+        default: false
+      include_iso:
+        description: Also build ISO (blocked until Pure ISO builder lands)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pure-alpha-artifacts-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Gate (inputs, ref, keyless, builder blockers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sign: ${{ steps.gate.outputs.sign }}
+    steps:
+      - id: gate
+        env:
+          VERSION: ${{ inputs.version }}
+          CODENAME: ${{ inputs.codename }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          INCLUDE_QCOW2: ${{ inputs.include_qcow2 }}
+          INCLUDE_ISO: ${{ inputs.include_iso }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?$ ]] || {
+            echo "::error::version must look like 2.0.0-alpha, got: $VERSION"; exit 1; }
+          [[ "$CODENAME" =~ ^[a-z]+$ ]] || {
+            echo "::error::codename must be one lowercase word, got: $CODENAME"; exit 1; }
+          if [[ -n "${OX_PURE_AUTHORIZED_KEYS:-}" ]]; then
+            echo "::error::OX_PURE_AUTHORIZED_KEYS is set. Public Pure artifacts are keyless; a keyed build is a test artifact."
+            exit 1
+          fi
+          if [[ "$INCLUDE_QCOW2" == "true" ]]; then
+            echo "::error::qcow2 blocked: scripts/pure-build-vm.sh embeds a proof/operator SSH key and a build-time host key. Land a keyless qcow2 builder (first-boot host key, no authorized_keys) before enabling."
+            exit 1
+          fi
+          if [[ "$INCLUDE_ISO" == "true" ]]; then
+            echo "::error::ISO blocked: no Pure ISO builder yet (scripts/pure-build-iso.sh does not exist; xorriso wrapping per docs/pure-boot-update.md). Land it before enabling."
+            exit 1
+          fi
+          sign=false
+          if [[ "$DRY_RUN" != "true" ]]; then
+            if [[ "$GITHUB_REPOSITORY" != "chrispan0/oxidation" ]]; then
+              echo "::error::signing only in chrispan0/oxidation"; exit 1
+            fi
+            if [[ "$GITHUB_REF" != "refs/heads/main" && "$GITHUB_REF" != refs/tags/v2* ]]; then
+              echo "::error::signing only from main or a v2* tag, got: $GITHUB_REF"; exit 1
+            fi
+            sign=true
+          fi
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
+          echo "Pure alpha artifacts: version=$VERSION codename=$CODENAME dry_run=$DRY_RUN sign=$sign ref=$GITHUB_REF sha=$GITHUB_SHA"
+
+  build:
+    name: Build rootfs, SBOM, manifest (unsigned)
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ inputs.version }}
+      CODENAME: ${{ inputs.codename }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable, musl target)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl toolchain (ring C/asm under russh)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          x86_64-linux-musl-gcc --version | head -1
+
+      # Static-pie musl is the Pure base-system decision
+      # (docs/pure-libc.md). The proof used a rust:alpine builder;
+      # this runner path (musl-tools + rustup musl std) is staged
+      # and unproven until the first dispatch goes green.
+      - name: Build Oxidation workspace (static musl)
+        run: |
+          cargo build --workspace --release --locked \
+            --target x86_64-unknown-linux-musl
+
+      - name: Build uutils coreutils 0.13.0 (static musl, full Unix set)
+        run: |
+          cargo install coreutils --version 0.13.0 --locked \
+            --target x86_64-unknown-linux-musl \
+            --features feat_os_unix_musl \
+            --root "$RUNNER_TEMP/uutils"
+
+      - name: Assemble rootfs tarball
+        id: rootfs
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tarball="dist/oxidation-pure-${VERSION}-${CODENAME}-x86_64-rootfs.tar.gz"
+          scripts/pure-build-rootfs.sh \
+            --oxidation-bin target/x86_64-unknown-linux-musl/release \
+            --coreutils "$RUNNER_TEMP/uutils/bin/coreutils" \
+            --out "$RUNNER_TEMP/pure-rootfs" \
+            --tarball "$tarball"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0
+
+      # Syft cannot see inside static binaries, so the primary SBOM
+      # is the Cargo.lock inventory the binaries were built from;
+      # the rootfs scan is supplementary. Both ship; neither is
+      # claimed to be a complete component list (uutils and any
+      # future nu/ntpd-rs pins are recorded in docs/pure-libc.md
+      # and must join the SBOM when they join the rootfs).
+      - name: Generate SBOMs (Cargo.lock primary, rootfs supplementary)
+        run: |
+          set -euo pipefail
+          syft scan file:Cargo.lock -o spdx-json=dist/sbom.spdx.json
+          scripts/verify-sbom.sh dist/sbom.spdx.json
+          syft scan "dir:$RUNNER_TEMP/pure-rootfs" \
+            -o spdx-json=dist/sbom-rootfs.spdx.json || \
+            echo "::warning::rootfs SBOM scan failed; Cargo.lock SBOM still ships"
+
+      - name: Manifest, SHA256SUMS, keyless gate
+        run: |
+          set -euo pipefail
+          python3 scripts/pure-artifacts.py manifest \
+            --version "$VERSION" --codename "$CODENAME" \
+            --channel alpha --arch x86_64 --git-rev "$GITHUB_SHA" \
+            --out dist dist/*.tar.gz dist/sbom.spdx.json
+          python3 scripts/pure-artifacts.py verify --dir dist
+          ls -lh dist
+
+      - name: Upload unsigned artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-pure-${{ inputs.version }}-unsigned
+          path: dist/
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          {
+            echo "## Pure alpha artifacts (unsigned build)"
+            echo
+            echo "- Version: \`$VERSION\` ($CODENAME), commit \`$GITHUB_SHA\`"
+            echo "- Rootfs tarball + SBOM + manifest.json + SHA256SUMS in the run artifact"
+            if [[ "${{ needs.gate.outputs.sign }}" == "true" ]]; then
+              echo "- Sign job will cosign-sign and attest these exact files"
+            else
+              echo "- **Dry run: nothing was signed or attested. Do not publish these files as a release.**"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sign:
+    name: Cosign keyless sign, SBOM attest, provenance (sign only)
+    needs: [gate, build]
+    if: needs.gate.outputs.sign == 'true'
+    environment: pure-alpha
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read # gh run download of the unsigned build artifact
+      id-token: write # GitHub OIDC for cosign keyless signing
+      attestations: write # store the build-provenance attestation
+    env:
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Re-run the gate in the job that holds write scopes; a
+      # tampered needs/output must not be able to widen signing.
+      - name: Re-check signing gate
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "chrispan0/oxidation" ]] || {
+            echo "::error::signing only in chrispan0/oxidation"; exit 1; }
+          [[ "$GITHUB_REF" == "refs/heads/main" || "$GITHUB_REF" == refs/tags/v2* ]] || {
+            echo "::error::signing only from main or a v2* tag, got: $GITHUB_REF"; exit 1; }
+          [[ "${{ inputs.dry_run }}" != "true" ]] || {
+            echo "::error::dry run reached the sign job"; exit 1; }
+
+      - name: Download unsigned build artifact
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" \
+            --name "oxidation-pure-${VERSION}-unsigned" --dir dist
+          ls -lh dist
+          python3 scripts/pure-artifacts.py verify --dir dist
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+
+      # Keyless blob signing: bundle carries signature, Fulcio
+      # certificate, and Rekor entry. Sign every artifact in the
+      # manifest plus the manifest/checksums/SBOM themselves, so
+      # any single downloaded file can be verified on its own.
+      - name: Cosign sign-blob every artifact (keyless)
+        run: |
+          set -euo pipefail
+          cosign version
+          for f in dist/*.tar.gz dist/*.qcow2 dist/*.iso \
+                   dist/manifest.json dist/SHA256SUMS dist/sbom*.spdx.json; do
+            [[ -e "$f" ]] || continue
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
+          done
+          ls -lh dist
+
+      - name: Cosign attest SBOM against the rootfs tarball
+        run: |
+          set -euo pipefail
+          rootfs=$(ls dist/*-rootfs.tar.gz)
+          cosign attest-blob --yes --type spdxjson \
+            --predicate dist/sbom.spdx.json \
+            --bundle "$rootfs.sbom.sigstore.json" "$rootfs"
+
+      - name: Build provenance attestation (all artifacts)
+        id: provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/manifest.json
+            dist/SHA256SUMS
+            dist/sbom.spdx.json
+
+      - name: Copy provenance bundle beside the artifacts
+        run: |
+          set -euo pipefail
+          cp "${{ steps.provenance.outputs.bundle-path }}" \
+            dist/provenance.sigstore.json
+
+      - name: Verify signatures and provenance before upload
+        run: |
+          set -euo pipefail
+          python3 scripts/pure-artifacts.py verify --dir dist \
+            --cosign --gh-attestation --repo "$GITHUB_REPOSITORY"
+          cosign verify-blob \
+            --bundle dist/manifest.json.sigstore.json \
+            --certificate-identity-regexp '^https://github\.com/chrispan0/oxidation/\.github/workflows/pure-alpha-artifacts\.yml@refs/(heads/main|tags/v2.*)$' \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            dist/manifest.json
+
+      - name: Upload signed artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: oxidation-pure-${{ inputs.version }}-signed
+          path: dist/
+          if-no-files-found: error
+
+      - name: Summary
+        run: |
+          {
+            echo "## Pure alpha artifacts (signed)"
+            echo
+            echo "- Version: \`$VERSION\`, commit \`$GITHUB_SHA\`, ref \`$GITHUB_REF\`"
+            echo "- Cosign keyless bundles, SBOM attestation, and build provenance verified in-job"
+            echo "- Verify commands: docs/pure-signed-artifacts.md"
+            echo "- No release was created. A human uploads these files by hand."
+          } >> "$GITHUB_STEP_SUMMARY"
