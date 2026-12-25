@@ -280,11 +280,15 @@ impl PureConfig {
                 "firmware_dir" => config.firmware_dir = value.into(),
                 "switch_root" => config.switch_root = parse_on_off(key, value)?,
                 "selinux" => match value {
-                    "permissive" | "off" | "enforcing" => config.selinux = value.into(),
+                    "permissive" | "off" => config.selinux = value.into(),
+                    "enforcing" => {
+                        return Err(
+                            "pure.conf: selinux=enforcing is not available in alpha (permissive by decision; policy load is a beta gate)"
+                                .into(),
+                        )
+                    }
                     other => {
-                        return Err(format!(
-                            "pure.conf: selinux must be permissive|off|enforcing, got {other:?}"
-                        ))
+                        return Err(format!("pure.conf: unknown selinux mode {other:?}"))
                     }
                 },
                 "admin_gid" => {
@@ -294,18 +298,6 @@ impl PureConfig {
                         .filter(|gid| *gid >= 1000)
                         .ok_or("pure.conf: admin_gid must be >= 1000")?
                 }
-                "selinux" => match value {
-                    "permissive" => config.selinux_permissive = true,
-                    "enforcing" => {
-                        return Err(
-                            "pure.conf: selinux=enforcing is not available in alpha                              (permissive by decision; policy load is a beta gate)"
-                                .into(),
-                        )
-                    }
-                    other => {
-                        return Err(format!("pure.conf: unknown selinux mode {other:?}"))
-                    }
-                },
                 other => return Err(format!("pure.conf: unknown key {other:?}")),
             }
         }
@@ -2195,9 +2187,10 @@ mod tests {
         assert!(PureConfig::parse("guard=maybe\n").is_err());
         assert!(config.switch_root, "switch_root on by default");
         assert_eq!(config.selinux, "permissive");
-        let parsed = PureConfig::parse("switch_root=off\nselinux=enforcing\n").unwrap();
+        assert!(PureConfig::parse("selinux=enforcing\n").is_err());
+        let parsed = PureConfig::parse("switch_root=off\nselinux=permissive\n").unwrap();
         assert!(!parsed.switch_root);
-        assert_eq!(parsed.selinux, "enforcing");
+        assert_eq!(parsed.selinux, "permissive");
         assert!(PureConfig::parse("selinux=bogus\n").is_err());
         config.apply_cmdline("ox.switch_root=off ox.selinux=off");
         assert!(!config.switch_root);
