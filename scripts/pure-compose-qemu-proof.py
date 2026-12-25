@@ -179,7 +179,8 @@ def main() -> int:
         "-serial", f"unix:{SERIAL_SOCK},server,nowait",
         "-kernel", os.path.join(BUNDLE, "vmlinuz"),
         "-initrd", os.path.join(BUNDLE, "initramfs.cpio.gz"),
-        "-append", "console=ttyS0,115200 panic=-1 quiet",
+        "-append", "console=ttyS0,115200 panic=-1 "
+        + os.environ.get("OX_PURE_KERNEL_APPEND_EXTRA", ""),
         "-netdev", f"user,id=net0,hostfwd=tcp::{SSH_PORT}-:22",
         "-device", "virtio-net-pci,netdev=net0",
         "-no-reboot",
@@ -258,12 +259,21 @@ def main() -> int:
         else:
             print("PASS host: guest compose proof")
 
-    # Clean poweroff through the admin shutdown channel.
+    # Clean poweroff through the admin shutdown channel. The
+    # write makes PID 1 stop services including this SSH
+    # session, so the command often never returns; a timeout
+    # here is expected, not a proof failure (measured
+    # 2026-12-25: unhandled TimeoutExpired crashed the harness
+    # before RESULT on both enforcing and permissive boots).
+    # QEMU exiting below is the real poweroff check.
     for attempt in range(2):
-        off = subprocess.run(
-            ssh_base + ["ls -ld /run/oxidation; echo poweroff > /run/oxidation/shutdown; cat /run/oxidation/shutdown"],
-            capture_output=True, text=True, timeout=30)
-        print("poweroff request:", off.returncode, off.stdout.strip(), off.stderr.strip())
+        try:
+            off = subprocess.run(
+                ssh_base + ["ls -ld /run/oxidation; echo poweroff > /run/oxidation/shutdown; cat /run/oxidation/shutdown"],
+                capture_output=True, text=True, timeout=30)
+            print("poweroff request:", off.returncode, off.stdout.strip(), off.stderr.strip())
+        except subprocess.TimeoutExpired:
+            print("poweroff request: ssh session cut by shutdown (expected)")
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and proc.poll() is None:
             try:

@@ -11,7 +11,8 @@ shipped default posture -- alpha tries enforcing -- and proves:
     (SSH host key, web token, console shadow)
   * SSH key login works and its shell is admin_t, host key
     still unreadable there
-  * agent/web HTTP endpoints answer
+  * agent/web/SSH listening sockets, oxctl status and the
+    alpha tools (grep/find) run in the admin shell
   * AVC inventory from the serial log, grouped by
     scontext/tclass/permission
 
@@ -152,6 +153,38 @@ def main() -> int:
             pass
         time.sleep(0.4)
 
+    sentinel_seq = [0]
+
+    def run_batch(commands, label, timeout=60):
+        """Send console commands and wait until the shell has
+        actually run them all, returning the output slice.
+
+        The integrated rootfs login shell is brush, which queues
+        input and redraws with escape sequences; a fixed sleep
+        reads an empty window and the crown-jewel cats may not
+        have run at all before poweroff (measured 2026-12-25:
+        six false FAILs and a bogus zero-AVC inventory on the
+        integrated bundle). The sentinel is arithmetic so the
+        shell's echo of the command line cannot match it; only
+        executed output can.
+        """
+        sentinel_seq[0] += 1
+        value = 4100 + sentinel_seq[0]
+        marker = len(transcript)
+        for command in commands:
+            send(command)
+        send(f"echo OXGATE_DONE_$((4000+{100 + sentinel_seq[0]}))")
+        done = pump_until(f"OXGATE_DONE_{value}".encode(),
+                          timeout, label)
+        check(f"{label} batch completed", done)
+        # Let any trailing audit printk land before slicing.
+        pump_seconds(1)
+        raw = transcript[marker:].decode(errors="replace")
+        # Brush redraws with ANSI escapes (bracketed paste,
+        # cursor save/restore, CPR queries) interleaved into
+        # command output; checks match on the stripped text.
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78]", "", raw)
+
     try:
         ready = pump_until(b"OXIDATION_PURE_READY", 120, "pid1_ready")
         check("boot to services", ready)
@@ -176,16 +209,22 @@ def main() -> int:
         send(console_password)
         check("console login", pump_until(b"Welcome, oxidation.", 20, "shell"))
 
-        marker = len(transcript)
-        send("cat /sys/fs/selinux/enforce")
-        send("cat /proc/self/attr/current")
-        send("cat /run/oxidation/ready")
-        send("cat /proc/net/tcp")
-        pump_seconds(3)
-        shell_out = transcript[marker:].decode(errors="replace")
+        shell_out = run_batch([
+            "cat /sys/fs/selinux/enforce",
+            "cat /proc/self/attr/current; echo",
+            "cat /run/oxidation/ready",
+            "cat /proc/net/tcp",
+            "oxctl status --json",
+            "echo oxidation | grep -c oxidation",
+            "find /etc/oxidation -maxdepth 1 -type f",
+        ], "console surface")
+        check("oxctl status runs in admin shell",
+              "\"hostname\"" in shell_out)
+        check("alpha tools run in admin shell (grep/find)",
+              "pure.conf" in shell_out)
         if not PERMISSIVE:
             check("enforce file is 1",
-                  re.search(r"enforce\r?\n1", shell_out) is not None)
+                  re.search(r"(?m)^1\r?$", shell_out) is not None)
             check("ready marker selinux=enforcing",
                   "selinux=enforcing" in shell_out)
         check("console shell context admin_t", "admin_t" in shell_out)
@@ -198,15 +237,16 @@ def main() -> int:
                                ("ssh listening", "0016")):
             check(label, f":{hexport} " in shell_out)
 
-        # Crown jewels must not leak to the admin shell.
-        marker = len(transcript)
-        send("id")
-        send("cat /proc/self/status")
-        send("cat /var/lib/oxidation/ssh/host_key")
-        send("cat /var/lib/oxidation/web-token")
-        send("cat /var/lib/oxidation/console/shadow")
-        pump_seconds(3)
-        jewel_out = transcript[marker:].decode(errors="replace")
+        # Crown jewels must not leak to the admin shell. The
+        # batch must complete (sentinel) or the AVC inventory
+        # below proves nothing.
+        jewel_out = run_batch([
+            "id",
+            "cat /proc/self/status",
+            "cat /var/lib/oxidation/ssh/host_key",
+            "cat /var/lib/oxidation/web-token",
+            "cat /var/lib/oxidation/console/shadow",
+        ], "crown jewels")
         if not PERMISSIVE:
             check("host key unreadable from admin shell",
                   "PRIVATE KEY" not in jewel_out)
