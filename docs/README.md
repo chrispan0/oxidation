@@ -24,6 +24,7 @@ versions of the same decision:
 | [Pure boot, installer, A/B updates](pure-boot-update.md) | Bootloader, disk layout, installer, A/B update/rollback contract, cloud-init subset, youki, Secure Boot/artifact signing split, 1.1 migration, alpha/beta/final timeline for this track | [pure-signed-artifacts.md](pure-signed-artifacts.md) for release signing |
 | [Pure A/B upgrade design](pure-ab-upgrade-design.md) | Track-3 design input and static-musl proof record only | [pure-boot-update.md](pure-boot-update.md) where they conflict (bootloader, manifest format, slot layout) |
 | [Pure signed artifacts](pure-signed-artifacts.md) | Alpha rootfs/qcow2/ISO cosign keyless signing, SBOM, provenance, keyless-artifact gate, verify commands | [supply-chain.md](supply-chain.md) for the legacy container image |
+| [Pure kernel donor](pure-kernel-donor.md) | Pinned EL10 kernel donor provenance, SHA256/GPG fetch, cache, reproducibility limits, bump procedure | [pure.md](pure.md) for the own-kernel end state |
 
 ## Trust it (or check why not yet)
 

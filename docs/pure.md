@@ -342,9 +342,13 @@ unaudited everywhere.
   All are milestone-only and gated before alpha/beta, but a leaked
   proof image would be a bad look; proof keys are ephemeral and
   images are not published.
-- **Kernel supply:** donor EL10 kernel extraction is a bridge, not
-  a supply chain. Own kernel build/config/CVE cadence is required
-  before beta, with module signing and Secure Boot.
+- **Kernel supply:** the EL10 donor kernel is now a pinned,
+  SHA256+GPG-verified, cached fetch of exactly two RPMs
+  (`kernel-core` + `kernel-modules-core`, no Alma userspace),
+  wired into the alpha-artifacts CI dry-run; provenance and
+  bump procedure in [pure-kernel-donor.md](pure-kernel-donor.md).
+  It is still a bridge: own kernel build/config/CVE cadence is
+  required before beta, with module signing and Secure Boot.
 - **Dependency unsafe and advisories:** russh had a heavy advisory
   cadence in 2026; pins are exact and bumps are deliberate.
   Dependency unsafe is unaudited.

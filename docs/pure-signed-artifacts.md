@@ -1,8 +1,10 @@
 # Oxidation Pure: signed alpha artifacts
 
-Status: **staged pipeline, not yet dispatched.** The workflow
-exists, the manifest/verify tooling is tested offline, and no
-Pure artifact has been signed or published through it. This page
+Status: **dry-run pipeline live; nothing signed or published.**
+The workflow builds rootfs + keyless qcow2/ISO (pinned kernel
+donor, [pure-kernel-donor.md](pure-kernel-donor.md)) + SBOM +
+manifest unsigned by default, and no Pure artifact has been
+signed or published through it. This page
 is the design contract for alpha rootfs/qcow2/ISO artifacts and
 the verify instructions a downloader will use. Legacy container
 image signing is [supply-chain.md](supply-chain.md); Secure Boot
@@ -15,8 +17,11 @@ One version, one commit, one manifest. Filenames:
 
 ```text
 oxidation-pure-<version>-bronze-x86_64-rootfs.tar.gz   (component rootfs)
-oxidation-pure-<version>-bronze-x86_64.qcow2           (when keyless builder lands)
-oxidation-pure-<version>-bronze-x86_64.iso             (when ISO builder lands)
+oxidation-pure-<version>-bronze-x86_64.qcow2           (keyless, pinned donor kernel)
+oxidation-pure-<version>-bronze-x86_64.iso             (keyless UEFI, same bundle)
+kernel-donor.txt         kernel donor provenance (version, RPM
+                         hashes, signing fingerprint; see
+                         pure-kernel-donor.md)
 manifest.json            schema oxidation-pure-artifacts/v1: version,
                          codename, channel, arch, git_rev, keyless,
                          per-artifact name/kind/size/sha256
@@ -28,16 +33,16 @@ sbom-rootfs.spdx.json    SPDX SBOM from rootfs scan (supplementary)
 provenance.sigstore.json GitHub build-provenance (SLSA) bundle
 ```
 
-Today only the rootfs tarball can be built by the workflow.
-qcow2 is blocked because `scripts/pure-build-vm.sh` embeds a
-proof/operator SSH key and a build-time host key; ISO is blocked
-because there is no Pure ISO builder yet. Requesting either in
-the workflow fails closed in the gate job with that named
-blocker. The sign loop is generic over `dist/`, so when a
-keyless builder lands, its output joins the same manifest,
-signing, SBOM attestation, and provenance path; the provenance
-`subject-path` list must gain the new extensions in the same
-change.
+Rootfs, qcow2, and ISO are all built by the workflow
+(`include_qcow2`/`include_iso` default true). The qcow2/ISO
+are keyless: `OX_PURE_KEYLESS=1` means no seed key, no console
+seed, and no host key in the image, and the manifest gate
+below re-checks that on the finished bytes. The kernel comes
+from the pinned donor fetch
+([pure-kernel-donor.md](pure-kernel-donor.md)); a hash or
+signature mismatch fails the build closed. All three artifacts
+join the same manifest, signing, SBOM attestation, and
+provenance path.
 
 ## Keyless gate (non-negotiable)
 
@@ -62,14 +67,17 @@ Offline tests: `tests/pure-artifacts.sh`.
 only, `dry_run=true` by default, mirroring `publish.yml`:
 
 1. **gate** (read-only): validates version/codename, refuses
-   keyed builds, fails closed on qcow2/ISO until their builders
-   land, and decides signing: only `dry_run=false`, only in
-   `chrispan0/oxidation`, only from `main` or a `v2*` tag.
+   keyed builds, and decides signing: only `dry_run=false`,
+   only in `chrispan0/oxidation`, only from `main` or a `v2*`
+   tag.
 2. **build** (read-only): static-musl workspace build
    (`x86_64-unknown-linux-musl`, musl-tools for ring's C/asm),
    uutils coreutils 0.13.0 `feat_os_unix_musl`, rootfs assembly
-   via `scripts/pure-build-rootfs.sh`, Syft SBOMs, manifest +
-   SHA256SUMS + keyless gate, unsigned artifact upload. A dry
+   via `scripts/pure-build-rootfs.sh`, pinned kernel donor
+   fetch (cached, SHA256+GPG verified) and keyless qcow2/ISO
+   via `scripts/pure-build-vm.sh` + `scripts/pure-build-iso.sh`,
+   Syft SBOMs, manifest + SHA256SUMS + keyless gate, unsigned
+   artifact upload. A dry
    run stops here and says so in the summary; dry-run files must
    never be published as a release. The runner musl path is
    staged and unproven until the first dispatch goes green (the
@@ -111,8 +119,10 @@ ntpd-rs / sudo-rs when they join the rootfs) are pinned external
 components recorded in [pure-libc.md](pure-libc.md); they must be
 added to the SBOM generation in the same change that adds them
 to the artifact, or the SBOM under-reports and must say so in
-the release notes. The kernel, when qcow2/ISO artifacts exist,
-joins the SBOM with its exact version and source pin.
+the release notes. The kernel donor's exact version and source
+pin ship as `kernel-donor.txt` hashed into the manifest; it is
+not yet an SPDX package entry, and the SBOM under-reports
+until it is.
 
 ## Verify a download
 
@@ -151,15 +161,12 @@ the filename says.
 
 ## Open gates before first signed alpha
 
-- First dry-run dispatch green (runner musl build path unproven;
-  uutils `cargo install` feature set unproven in CI).
 - `pure-alpha` environment required reviewers configured in repo
   Settings (until then it is a named placeholder).
-- Keyless qcow2 builder: first-boot host key generation, no
-  `authorized_keys`, manifest gate green on its output.
-- Pure ISO builder (`xorriso` wrapping is a pipeline C tool, not
-  shipped code; see [pure-boot-update.md](pure-boot-update.md)).
-- SBOM completeness for external components and kernel pin.
+- SBOM completeness for external components: the kernel donor
+  ships as `kernel-donor.txt` provenance hashed into the
+  manifest, but is not yet an SPDX package entry in
+  `sbom.spdx.json`.
 - Alpha product gates themselves (persistent root, installer,
   console password, default-deny firewall) in
   [pure.md](pure.md). Signing a proof image does not make it a
