@@ -17,15 +17,15 @@ The kernel is upstream Linux and is not rewritten; no such claim
 is made. Building a kernel is out of scope. No RHEL compatibility
 is claimed for Pure, and Pure is not a desktop distribution.
 
-**Status: 2.1 Bronze, alpha track. Not for production, and
-there is no Pure download yet.** Milestone 1 (2026-12-24) booted
-Pure in QEMU: kernel, Rust PID 1, agent/web/SSH services, console
-shell, key-only SSH, DHCP and static addressing, BIOS and UEFI.
-The root filesystem was the initramfs itself, so nothing persisted
-across reboot. Alpha is the milestone that changes that:
-persistent A/B root, installer, first-boot keys, console
-password, default-deny firewall, and signed ISO/qcow2/rootfs
-artifacts. Direction, inventory, honest gaps, and timeline:
+**Status: 2.1.0-alpha Bronze. Alpha, not for production, and
+no public Pure release yet.** Signed, keyless alpha artifacts
+(ISO, qcow2, rootfs tarball, cosign signatures, SBOM, provenance)
+build in CI behind a maintainer approval gate; they are not
+published as a GitHub release. What alpha proves in QEMU:
+persistent A/B root, installer, first-boot keys, Argon2id console
+password, default-deny firewall, containers with compose, and
+SELinux enforcing. Bare-metal retest is pending (see gaps).
+Direction, inventory, honest gaps, and timeline:
 [docs/pure.md](docs/pure.md).
 
 ## Measured, with the caveats attached
@@ -44,6 +44,7 @@ system. No faster-or-smaller claim is made.
 | Guest RAM after boot | ~408 MiB free of 512 MiB | Same run; not an idle-RAM benchmark |
 | Static-musl proof rootfs | 38,704,189 B tar.gz, 91 MB on disk | Oxidation binaries + uutils coreutils + trimmed nushell + ntpd-rs, chroot-smoke-tested ([docs/pure-libc.md](docs/pure-libc.md)); nushell is most of it |
 | A/B boot/update proof | 14/14 assertions | Install slot A, signed update to slot B, mark-good, tamper rejection, try-count rollback, QEMU/OVMF ([docs/pure-boot-update.md](docs/pure-boot-update.md)) |
+| Signed alpha ISO | ~103 MiB | Keyless UEFI ISO with kernel, initramfs rootfs, GRUB; Ventoy-bootable layout, bare-metal retest pending |
 
 The legacy appliance was benchmarked against Debian, Fedora,
 Ubuntu, and AlmaLinux on 2026-12-24 and lost on size, idle RAM,
@@ -55,10 +56,11 @@ anything is an alpha measurement, not a README claim.
 
 ## What Pure is made of
 
-- **Kernel:** upstream Linux, well-kept and pinned. Milestone 1
-  used an EL10 6.12 donor kernel extracted from the appliance
-  image (kernel donor only; no Alma userspace enters Pure). Own
-  kernel build/config and CVE cadence are an alpha/beta gate.
+- **Kernel:** upstream Linux, well-kept and pinned. Alpha uses
+  a pinned EL10 6.12 donor kernel, fetched and verified
+  (SHA256 + GPG) by `scripts/pure-fetch-kernel-donor.sh`; kernel
+  donor only, no Alma userspace enters Pure. Own kernel
+  build/config and CVE cadence are a beta gate.
 - **PID 1 / services:** `oxidation-init` in host mode: mounts,
   module loading, RTNETLINK link/address/route, DHCP with static
   fallback, service supervision with restart/backoff, orphan
@@ -109,31 +111,31 @@ anything is an alpha measurement, not a README claim.
 
 ## Honest gaps (alpha blockers, not fine print)
 
-- No downloadable installed system yet: the A/B disk layout,
-  switch_root into the persistent slot, and signed A/B
-  stage/reboot/mark-good with tampered payload/manifest
-  rejection and bad-slot rollback are proven in staged QEMU
-  proofs, but the update path is not yet wired into a shipped
-  image.
-- No Pure ISO or qcow2 download. The signed-artifacts pipeline
-  for rootfs/qcow2/ISO is staged
-  ([docs/pure-signed-artifacts.md](docs/pure-signed-artifacts.md));
-  public artifacts must be keyless (no baked SSH key, host key
-  generated on first boot), and the milestone-1 bundle does not
-  meet that bar, so it is not published.
+- No public Pure release yet. Signed keyless alpha artifacts
+  (ISO/qcow2/rootfs, cosign + SBOM + provenance) build in CI
+  ([docs/pure-signed-artifacts.md](docs/pure-signed-artifacts.md))
+  but are not published as a GitHub release. Public artifacts
+  are keyless: no baked SSH key, host key generated on first
+  boot.
+- The A/B update path is proven in staged QEMU proofs
+  (stage/reboot/mark-good, tamper rejection, bad-slot rollback);
+  shipped-image A/B proof on real hardware is still owed.
 - The milestone-1 passwordless console and unauthenticated web
   bind are fixed: admin Argon2id console password with root
   locked, and a loopback-only token-authenticated web surface
   that drops privileges after binding.
-- SELinux tries enforcing in alpha with a documented
-  permissive fallback; the zero-AVC enforcing soak is still
-  the beta gate. No live-AP Wi-Fi proof (hwsim only,
+- SELinux enforcing passes the QEMU soak (zero unexplained
+  AVCs) with a documented permissive fallback; broader soak
+  across hardware is the beta gate. No live-AP Wi-Fi proof
+  (hwsim only,
   wired-only claim), no sigstore-crate verifier or
   LSM profile for containers, no user-management tooling, no
   firmware-blob inventory.
-- Bare metal is unproven. Virtio and e1000e in QEMU are what has
-  actually booted. x86_64 first; aarch64 is not started for the
-  bootloader/installer.
+- Bare metal is not yet proven. The first bare-metal attempt
+  (ThinkPad E490, Ventoy, 2026-12-25) exposed an ISO9660
+  initrd-name bug; 2.1 fixes it and the retest is pending.
+  Virtio and e1000e in QEMU are what has booted cleanly.
+  x86_64 first; aarch64 bootloader/installer not started.
 - Dependency `unsafe` (rustix, tokio, russh, ring, uefi) is
   upstream audit surface, pinned but not audited line by line.
 - Security scans run in public CI and Pure is not CVE-clean by
@@ -151,7 +153,8 @@ code and reference only; it gets no new release prep, and there
 is no in-place upgrade from 1.1 to Pure (migration is reinstall
 with data carry-over, documented in
 [docs/pure-boot-update.md](docs/pure-boot-update.md)). It remains
-downloadable as the legacy beta while Pure has no artifact:
+downloadable as the legacy beta while Pure has no public
+release:
 
 | Legacy 1.1 | |
 |---|---|
@@ -169,7 +172,8 @@ to end ([release gates](docs/release-gates.md)).
 
 ```sh
 cargo build --workspace && cargo test --workspace   # Rust crates
-scripts/pure-build-vm.sh                            # milestone-1 VM bundle (proof keys, do not publish)
+OX_PURE_KEYLESS=1 scripts/pure-build-vm.sh          # keyless VM bundle
+scripts/pure-build-iso.sh                           # UEFI ISO (Ventoy-bootable)
 scripts/pure-boot-test.py                           # QEMU boot proof
 ```
 
