@@ -364,7 +364,8 @@ named volumes are wired below.
 laptop, busybox, **crun as the labelled OCI-runtime substitute**
 (youki in-guest is still its own gate; the spec surface used --
 netns/userns paths, bind mounts, seccomp -- is the same):
-15/15 checks. Two services, published TCP+UDP, named volume.
+19/19 checks (2026-12-25, with the nft guard below). Two
+services, published TCP+UDP, named volume.
 
 Architecture, and why: a container cannot join a network
 namespace owned by a sibling user namespace (measured EPERM
@@ -408,15 +409,38 @@ daemon tree owned by oxctl:
   loopback publishes bind loopback only (measured with `ss`).
   Container sees proxy connections from the gateway address,
   not the original client -- recorded, not hidden.
-- The rootful-bridge equivalent policy is rendered by
-  `render_nft_guard_publish` (per-project table, DNAT
-  prerouting+output, destination-matched so a loopback
-  publish is never exposed externally, forward accepts only
-  declared container ports, input drops bridge->host except
-  gateway DNS/ICMP). Validated: `guard-render` example output
-  passes `nft -c` and loads in a user+net namespace. Applying
-  it on a rootful host bridge is not yet wired into `up`
-  (holder+proxy is the wired path rootful and rootless).
+- The nft guard is applied by `up`, inside the holder netns:
+  table `inet oxidation_compose_guard`, forward + input
+  chains at priority -10, encoded directly over nfnetlink
+  (`oxidation-contain::guard`, no `nft` binary), atomically
+  replaced on each holder start and removed with the holder
+  netns on `down`. The holder owns that netns rootful and
+  rootless alike (it is root in its userns either way), so
+  enforcement does not depend on host privilege; if the
+  kernel rejects the batch the holder exits and `up` fails
+  closed where networking is promised -- there is no silent
+  unguarded fallback, and a pre-guard daemon is refused on
+  re-up until `down`. Enforced: peer traffic, gateway
+  DNS/ICMP, established replies to the holder (publish proxy
+  backend), no egress off-bridge, unsolicited bridge->holder
+  and bridge-inbound dropped, all with counters. Measured
+  2026-12-25 rootless: live table read back in the holder
+  netns (`nsenter -U --preserve-credentials`), input
+  established/DNS/ICMP counters counting, input drop counter
+  counting a blocked container->holder port-22 probe; forward
+  counters stay at zero in this topology (peer traffic is
+  bridge-local and egress dies at routing -- the forward
+  chain is defence in depth if routing ever changes, not the
+  mechanism that blocks egress today). No table is installed
+  in the host netns: the bridge is not there, so a host table
+  would be inert, and the host guard table is never touched.
+  The DNAT rendering (`render_nft_guard_publish`, destination-
+  matched so a loopback publish is never exposed externally)
+  remains the auditable statement of the equivalent rootful
+  host-bridge policy and passes `nft -c`; compose does not
+  apply it, because publishing is proxied -- no DNAT anywhere,
+  and the container still sees the gateway as the publish
+  source address.
 - Named volumes: declared under top-level `volumes:` (driver/
   external/labels options error by name), stored at
   `<state>/volumes/<name>` mode 0700, persist across `down`,
@@ -434,14 +458,27 @@ daemon tree owned by oxctl:
   warning. A daemon running with a different plan blocks
   `up` until `down`.
 
+- Fail-closed guard: if nfnetlink guard application fails
+  in the holder (for example a kernel without nftables
+  available to the userns), networking setup fails; a file
+  declaring ports or peer services then refuses to run
+  unnetworked, and a single no-port service falls back to a
+  private netns only with a printed warning.
+
 Gaps, honest: youki (vs crun substitute) and in-guest Pure
-proof of this path; cgroup delegation in the guest still
-blocks in-guest `compose up` before networking matters;
-source-IP preservation for published ports; IPv6; egress
-opt-in (deliberately absent -- a network that needs egress
-needs a designed NAT/allowlist story, not a flag flip);
-rootful nft-bridge apply path; UDP sessions are per client
-address with a 256-session cap, no ICMP publish.
+proof of this networking path (the in-guest two-service
+`compose up` proof predates guard application; the guest
+kernel already loads nf_tables + ct for the PID 1 host guard,
+but the holder application itself is not yet measured
+in-guest); source-IP preservation for published ports; IPv6
+(no addresses, DNS, or publishes; the inet guard input drop
+covers bridge->holder IPv6, peer link-local is peer scope);
+egress opt-in (deliberately absent -- a network that needs
+egress needs a designed NAT/allowlist story, not a flag
+flip); a rootful host-bridge topology with DNAT publishing
+(not planned while holder+proxy covers rootful and rootless
+with one code path); UDP sessions are per client address
+with a 256-session cap, no ICMP publish.
 
 ## Isolation limits — honest until proven otherwise
 
@@ -461,11 +498,13 @@ address with a 256-session cap, no ICMP publish.
   remain. Layer tar extraction attacks (path traversal, device
   nodes, setuid) are handled by the unpacker above; it needs
   fuzz CI time before beta claims.
-- Networking guard proven for IPv4 bridge; IPv6 unproven. DNS
+- Networking guard proven for the IPv4 bridge, applied in
+  the holder netns rootful and rootless (measured rootless,
+  counters above); IPv6 unproven and unassigned. DNS
   rebinding is closed by construction (zone-only answers, no
-  upstream) and port publishing is proven via the holder proxy;
-  the rootful nft DNAT rendering is load-checked in a netns,
-  not yet applied on a host bridge.
+  upstream) and port publishing is proven via the holder
+  proxy; the rootful DNAT rendering is load-checked in a
+  netns and deliberately not applied (no host bridge).
 - Resource limits (memory/pids/cpu cgroup values) are settable via
   spec but not yet measured under load; OOM behaviour unproven.
 - youki is CNCF sandbox, younger than runc/crun. Checkpoint/restore,

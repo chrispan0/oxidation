@@ -144,11 +144,19 @@ commits; each item's gaps stay listed):
   syscalls, there is no LSM profile, the shipped sigstore-crate
   verifier behind the cosign trait is not landed (cosign CLI is
   dev/donor proof only). The `oxctl compose` subset
-  (up/down/ps/config) is implemented and measured rootless on
-  BITSoc 2026-12-24 (two busybox services, seccomp deny profile
-  mandatory, port publishing and service-name DNS parsed but not
-  wired; rootless cgroup placement on systemd hosts is a recorded
-  gap). Containers now ship in the rootfs (2026-12-24 night):
+  (up/down/ps/config) is implemented and measured rootless
+  (two busybox services, seccomp deny profile mandatory, port
+  publishing, service-name DNS and named volumes wired
+  2026-12-25; rootless cgroup placement on systemd hosts is a
+  recorded gap). Compose networking runs in a per-project
+  holder user+net namespace (bridge with no external
+  interface, publishes proxied, authoritative-only DNS) and
+  `up` applies the nft guard forward/input chains inside
+  that netns over direct nfnetlink, rootful and rootless
+  alike, failing closed if the kernel rejects it (measured
+  rootless 2026-12-25, 19/19 proof checks incl. live table
+  counters; no DNAT anywhere, publish source address seen by
+  containers is the gateway, IPv6 unassigned). Containers now ship in the rootfs (2026-12-24 night):
   `oxidation-contain-pull` (2,167,536 bytes stripped, budget
   3,000,000), static-musl youki 0.9.0 (8,740,376 bytes stripped,
   budget 12,000,000), `oxctl compose`, `/etc/subuid`+`subgid` for
@@ -387,8 +395,8 @@ unaudited everywhere.
   proven, in-guest two-service `compose up` proven 2026-12-25
   (PID 1 cgroup delegation, setuid `newuidmap`/`newgidmap`).
   Still gaps: the sigstore-crate verifier (cosign CLI is donor
-  proof only),
-  port publishing / service-name DNS wiring, and an LSM
+  proof only), in-guest proof of the compose networking +
+  nft guard path, source-IP preservation, IPv6, and an LSM
   profile. See [pure-containers.md](pure-containers.md).
 
 ## Risks
