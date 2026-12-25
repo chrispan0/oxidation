@@ -208,6 +208,7 @@ umask 077
 work="$(mktemp -d "${TMPDIR:-/tmp}/oxidation-mok-rehearsal.XXXXXX")"
 chmod 0700 "$work"
 qemu_pid=""
+# shellcheck disable=SC2317,SC2329 # Invoked by the EXIT trap.
 cleanup() {
     local status=$?
     if [[ -n $qemu_pid ]] && kill -0 "$qemu_pid" 2>/dev/null; then

@@ -129,6 +129,7 @@ if [ "$SELFTEST_HWSIM" = 1 ]; then
   LAB_PSK=${LAB_PSK:-correct horse battery staple}
   LAB_DIR=$(mktemp -d /tmp/ox-wifi-lab.XXXXXX) || exit 1
   chmod 700 "$LAB_DIR"
+  # shellcheck disable=SC2317,SC2329 # Invoked by the EXIT trap.
   cleanup_lab() {
     pkill -f "hostapd.*$LAB_DIR" 2>/dev/null
     pkill -f "dnsmasq.*$LAB_DIR" 2>/dev/null
@@ -206,8 +207,9 @@ fi
 
 # ------------------------------------------------------------ real hardware
 [ -n "$SSID" ] || die_guard "--ssid is required (see --help)"
-[ "${#SSID}" -ge 1 ] && [ "${#SSID}" -le 32 ] \
-  || die_guard "SSID must be 1-32 bytes"
+if [ "${#SSID}" -lt 1 ] || [ "${#SSID}" -gt 32 ]; then
+  die_guard "SSID must be 1-32 bytes"
+fi
 [ -n "$PSK_FILE" ] || die_guard "--passphrase-file is required"
 [ -f "$PSK_FILE" ] || die_missing "passphrase file $PSK_FILE"
 perm=$(stat -c '%a' "$PSK_FILE")
@@ -229,6 +231,7 @@ fail() { note "FAIL: $*"; FAILURES=$((FAILURES + 1)); }
 
 WPA_PID=""
 WRONG_PSK_FILE=""
+# shellcheck disable=SC2317,SC2329 # Invoked by the EXIT trap.
 cleanup() {
   if [ -n "$WPA_PID" ] && [ "$KEEP_CONNECTED" != 1 ]; then
     kill "$WPA_PID" 2>/dev/null
@@ -253,8 +256,9 @@ if [ -z "$IFACE" ]; then
     [ -z "$IFACE" ] && IFACE=$(basename "$d")
   done
 fi
-[ -n "$IFACE" ] && [ -d "/sys/class/net/$IFACE" ] \
-  || { fail "no wireless interface found (pass --iface)"; note "report: $REPORT_DIR"; exit 1; }
+if [ -z "$IFACE" ] || [ ! -d "/sys/class/net/$IFACE" ]; then
+  fail "no wireless interface found (pass --iface)"; note "report: $REPORT_DIR"; exit 1
+fi
 if [ ! -d "/sys/class/net/$IFACE/wireless" ] && [ ! -d "/sys/class/net/$IFACE/phy80211" ]; then
   fail "$IFACE is not a wireless interface"; note "report: $REPORT_DIR"; exit 1
 fi
@@ -269,9 +273,11 @@ elif [ "$ALLOW_NON_INTEL" = 1 ]; then
 else
   fail "vendor $VENDOR is not Intel 0x8086 (use --allow-non-intel only in a lab)"
 fi
-"$WPA_BIN" probe > "$REPORT_DIR/probe.log" 2>&1 \
-  && pass "oxidation-wpa probe (nl80211 family resolve)" \
-  || fail "oxidation-wpa probe; see probe.log"
+if "$WPA_BIN" probe > "$REPORT_DIR/probe.log" 2>&1; then
+  pass "oxidation-wpa probe (nl80211 family resolve)"
+else
+  fail "oxidation-wpa probe; see probe.log"
+fi
 if command -v rfkill >/dev/null; then
   rfkill unblock wifi 2>/dev/null || true
   rfkill list wifi > "$REPORT_DIR/rfkill.log" 2>&1 || true
@@ -290,9 +296,9 @@ for f in /usr/lib/firmware/regulatory.db /lib/firmware/regulatory.db; do
   [ -e "$f" ] && REGDB=$f
 done
 MANIFEST=""
-for f in /usr/share/oxidation/firmware-intel-wifi.toml; do
-  [ -e "$f" ] && MANIFEST=$f
-done
+if [ -e /usr/share/oxidation/firmware-intel-wifi.toml ]; then
+  MANIFEST=/usr/share/oxidation/firmware-intel-wifi.toml
+fi
 {
   echo "ucode:$FW_FOUND"
   echo "regulatory.db: ${REGDB:-absent}"
@@ -309,7 +315,11 @@ fi
 
 if [ "$CHECK_ONLY" = 1 ]; then
   note "check-only: stopping after inventory + firmware check"
-  [ "$FAILURES" = 0 ] && note "RESULT: PASS (check-only)" || note "RESULT: FAIL ($FAILURES)"
+  if [ "$FAILURES" = 0 ]; then
+    note "RESULT: PASS (check-only)"
+  else
+    note "RESULT: FAIL ($FAILURES)"
+  fi
   exit "$([ "$FAILURES" = 0 ] && echo 0 || echo 1)"
 fi
 

@@ -70,10 +70,15 @@ Run in QEMU against an installed disk from the alpha bundle:
    second disk image.
 2. Power off. Wipe the `var` partition (reformat or zero it) —
    simulate disk replacement, not just file deletion.
-3. Boot rescue/install media, mount the fresh `var`, restore:
+3. Boot rescue/install media, mount the fresh `var` at
+   `<mnt>/var`, restore with `--target-root <mnt>`:
    `oxidation-backup restore --snapshot <snap> --target-root
    <mnt> --apply` (preview first without `--apply`; `--force`
-   only for reviewed differing paths).
+   only for reviewed differing paths). Restore nests the full
+   source path under the target root (measured 2026-12-25:
+   snapshot of `/var` restored to `<target>/var/...`), so the
+   target root is the parent of the `var` mount, not the mount
+   itself.
 4. Reapply ownership and SELinux labels the tool does not
    preserve (see limits), then boot the installed disk.
 5. Assert: SSH answers with the **same** host key fingerprint,
