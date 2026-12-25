@@ -27,7 +27,11 @@ shipped image, and scripts must not assume them.
   sessions land in the same `/bin/sh` from the passwd entry.
 - `poweroff`/`reboot` are argv0 modes of oxidation-init, since
   brush has no shutdown builtin; they ask PID 1 through the
-  authenticated-console channel, same as oxsh's builtins did.
+  shutdown request file. Root or the configured admin uid may
+  ask, from the console or over SSH (same principal either way;
+  the alpha image's console-only env marker refused SSH poweroff
+  and was spoofable by any admin process, fixed 2026-12-25).
+  Refusal exits nonzero.
 - `ps` is an argv0 mode of oxidation-init reading /proc, since
   brush + coreutils ship no procps. `/usr/bin`, `/usr/sbin` and
   `/sbin` symlink into `/bin` in the VM-builder rootfs (the

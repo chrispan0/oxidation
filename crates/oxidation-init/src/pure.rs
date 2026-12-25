@@ -2159,10 +2159,15 @@ fn shell_http_get(target: &str) {
 
 /// `poweroff` / `reboot` argv0 entry point (symlinks to this
 /// binary in the Pure rootfs), so a brush login shell -- which has
-/// no shutdown builtin, unlike oxsh -- can still ask PID 1 to stop
-/// through the same authenticated-console channel.
-pub fn request_shutdown_command(action: &str) {
-    request_shutdown(action);
+/// no shutdown builtin, unlike oxsh -- can still ask PID 1 to stop.
+/// Returns the process exit code: refusal is nonzero, so scripts
+/// and SSH callers can tell it did not happen.
+pub fn request_shutdown_command(action: &str) -> i32 {
+    if request_shutdown(action) {
+        0
+    } else {
+        1
+    }
 }
 
 /// `ps` argv0 entry point: the shipped brush + coreutils shell has
@@ -2174,19 +2179,31 @@ pub fn ps_command() {
     shell_ps();
 }
 
-fn request_shutdown(action: &str) {
+/// Who may ask PID 1 to stop: root, or the configured admin uid.
+/// The admin is the same principal whether they arrived by console
+/// password or SSH key -- the alpha image refused SSH poweroff by
+/// an env-var console marker (`OX_CONSOLE_USER`), which any admin
+/// process could set for itself anyway, and the shutdown request
+/// file was already admin-group writable. Authorizing the admin
+/// uid directly (from pure.conf, never from the environment) is
+/// the honest form of the same privilege; other uids stay refused.
+fn shutdown_authorized(uid: u32, admin_uid: u32) -> bool {
+    uid == 0 || uid == admin_uid
+}
+
+fn configured_admin_uid() -> u32 {
+    fs::read_to_string(PURE_CONFIG_PATH)
+        .ok()
+        .and_then(|text| PureConfig::parse(&text).ok())
+        .map(|config| config.admin_uid)
+        .unwrap_or_else(|| PureConfig::default().admin_uid)
+}
+
+fn request_shutdown(action: &str) -> bool {
     let uid = rustix::process::getuid().as_raw();
-    // Root, or the authenticated console admin (physical presence
-    // is the authorization). An SSH session does not get this:
-    // OX_CONSOLE_USER is set only by the getty after password auth.
-    let console_admin = env::var_os("OX_CONSOLE_USER").is_some()
-        && env::var("OX_ADMIN_UID")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            == Some(uid);
-    if uid != 0 && !console_admin {
-        println!("{action}: only root or the authenticated console admin may do this");
-        return;
+    if !shutdown_authorized(uid, configured_admin_uid()) {
+        println!("{action}: only root or the admin user may do this");
+        return false;
     }
     match fs::write(SHUTDOWN_REQUEST_PATH, format!("{action}\n")) {
         Ok(()) => {
@@ -2200,8 +2217,12 @@ fn request_shutdown(action: &str) {
             };
             let _ = rustix::process::kill_process(rustix::process::Pid::INIT, signal);
             thread::sleep(Duration::from_secs(30));
+            true
         }
-        Err(error) => println!("{action}: cannot write shutdown request: {error}"),
+        Err(error) => {
+            println!("{action}: cannot write shutdown request: {error}");
+            false
+        }
     }
 }
 
@@ -2565,8 +2586,12 @@ fn shell_command(line: &str) -> bool {
             Some(target) => shell_http_get(target),
             None => println!("get: needs host:port/path"),
         },
-        "reboot" => request_shutdown("reboot"),
-        "poweroff" | "shutdown" | "halt" => request_shutdown("poweroff"),
+        "reboot" => {
+            let _ = request_shutdown("reboot");
+        }
+        "poweroff" | "shutdown" | "halt" => {
+            let _ = request_shutdown("poweroff");
+        }
         other => {
             // Fall through to executing a program of that name, like
             // a real shell, so /bin tools work without `run`.
@@ -2590,6 +2615,14 @@ pub fn read_trimmed(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn shutdown_authorizes_root_and_admin_only() {
+        assert!(shutdown_authorized(0, 1000));
+        assert!(shutdown_authorized(1000, 1000));
+        assert!(!shutdown_authorized(1001, 1000));
+        assert!(!shutdown_authorized(999, 1000));
+    }
 
     #[test]
     fn config_parse_and_cmdline_override() {

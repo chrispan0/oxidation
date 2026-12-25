@@ -50,12 +50,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // builtin, so poweroff/reboot are argv0 modes of this binary
     // asking PID 1 through the authenticated-console channel.
     if matches!(argv0_name.as_str(), "poweroff" | "halt" | "shutdown") {
-        oxidation_init::pure::request_shutdown_command("poweroff");
-        return Ok(());
+        std::process::exit(oxidation_init::pure::request_shutdown_command("poweroff"));
     }
     if argv0_name == "reboot" {
-        oxidation_init::pure::request_shutdown_command("reboot");
-        return Ok(());
+        std::process::exit(oxidation_init::pure::request_shutdown_command("reboot"));
     }
     // No procps in the shipped shell: `ps` is an argv0 mode of
     // this binary reading /proc (same reader as the oxsh builtin).
