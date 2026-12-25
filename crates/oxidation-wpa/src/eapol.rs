@@ -1,0 +1,297 @@
+//! EAPOL-Key frame codec (IEEE 802.11i / 802.1X). Pure bytes in,
+//! bytes out; transport (AF_PACKET ETH_P_PAE or nl80211 control
+//! port) lives outside this module.
+
+pub const EAPOL_VERSION: u8 = 2;
+pub const EAPOL_TYPE_KEY: u8 = 3;
+pub const KEY_DESCRIPTOR_RSN: u8 = 2;
+/// Descriptor version 2 = HMAC-SHA-1 MIC + AES key wrap (WPA2/CCMP).
+/// Version 1 (RC4/MD5, WPA/TKIP) and 3 (AES-CMAC, WPA3) are refused.
+pub const KEY_INFO_VERSION_HMAC_SHA1_AES: u16 = 2;
+
+pub const HEADER_LEN: usize = 99;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyInfo(pub u16);
+
+impl KeyInfo {
+    pub fn new() -> Self {
+        Self(KEY_INFO_VERSION_HMAC_SHA1_AES)
+    }
+    pub fn version(self) -> u16 {
+        self.0 & 0x0007
+    }
+    pub fn pairwise(self) -> bool {
+        self.0 & (1 << 3) != 0
+    }
+    pub fn key_index(self) -> u8 {
+        ((self.0 >> 4) & 0x3) as u8
+    }
+    pub fn install(self) -> bool {
+        self.0 & (1 << 6) != 0
+    }
+    pub fn ack(self) -> bool {
+        self.0 & (1 << 7) != 0
+    }
+    pub fn mic(self) -> bool {
+        self.0 & (1 << 8) != 0
+    }
+    pub fn secure(self) -> bool {
+        self.0 & (1 << 9) != 0
+    }
+    pub fn error(self) -> bool {
+        self.0 & (1 << 10) != 0
+    }
+    pub fn encrypted_key_data(self) -> bool {
+        self.0 & (1 << 12) != 0
+    }
+    pub fn set_pairwise(&mut self, v: bool) {
+        self.set_bit(3, v);
+    }
+    pub fn set_key_index(&mut self, idx: u8) {
+        self.0 = (self.0 & !(0x3 << 4)) | ((u16::from(idx & 0x3)) << 4);
+    }
+    pub fn set_install(&mut self, v: bool) {
+        self.set_bit(6, v);
+    }
+    pub fn set_ack(&mut self, v: bool) {
+        self.set_bit(7, v);
+    }
+    pub fn set_mic(&mut self, v: bool) {
+        self.set_bit(8, v);
+    }
+    pub fn set_secure(&mut self, v: bool) {
+        self.set_bit(9, v);
+    }
+    pub fn set_encrypted_key_data(&mut self, v: bool) {
+        self.set_bit(12, v);
+    }
+    fn set_bit(&mut self, bit: u16, v: bool) {
+        if v {
+            self.0 |= 1 << bit;
+        } else {
+            self.0 &= !(1 << bit);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EapolKeyFrame {
+    pub key_info: KeyInfo,
+    pub key_length: u16,
+    pub replay_counter: u64,
+    pub nonce: [u8; 32],
+    pub key_iv: [u8; 16],
+    pub key_rsc: [u8; 8],
+    pub key_id: [u8; 8],
+    pub mic: [u8; 16],
+    pub key_data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseError {
+    TooShort,
+    BadVersion,
+    NotKeyFrame,
+    BadDescriptor,
+    LengthMismatch,
+    KeyDataTooLarge,
+}
+
+impl EapolKeyFrame {
+    pub fn new(key_info: KeyInfo, replay_counter: u64) -> Self {
+        Self {
+            key_info,
+            key_length: 16, // CCMP TK length
+            replay_counter,
+            nonce: [0; 32],
+            key_iv: [0; 16],
+            key_rsc: [0; 8],
+            key_id: [0; 8],
+            mic: [0; 16],
+            key_data: Vec::new(),
+        }
+    }
+
+    pub fn parse(bytes: &[u8]) -> Result<Self, ParseError> {
+        if bytes.len() < HEADER_LEN {
+            return Err(ParseError::TooShort);
+        }
+        if bytes[0] == 0 || bytes[0] > 3 {
+            return Err(ParseError::BadVersion);
+        }
+        if bytes[1] != EAPOL_TYPE_KEY {
+            return Err(ParseError::NotKeyFrame);
+        }
+        let body_len = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+        if body_len + 4 > bytes.len() || body_len < HEADER_LEN - 4 {
+            return Err(ParseError::LengthMismatch);
+        }
+        if bytes[4] != KEY_DESCRIPTOR_RSN {
+            return Err(ParseError::BadDescriptor);
+        }
+        let key_data_len = usize::from(u16::from_be_bytes([bytes[97], bytes[98]]));
+        if HEADER_LEN + key_data_len > 4 + body_len {
+            return Err(ParseError::LengthMismatch);
+        }
+        if key_data_len > 1024 {
+            return Err(ParseError::KeyDataTooLarge);
+        }
+        let mut nonce = [0u8; 32];
+        nonce.copy_from_slice(&bytes[17..49]);
+        let mut key_iv = [0u8; 16];
+        key_iv.copy_from_slice(&bytes[49..65]);
+        let mut key_rsc = [0u8; 8];
+        key_rsc.copy_from_slice(&bytes[65..73]);
+        let mut key_id = [0u8; 8];
+        key_id.copy_from_slice(&bytes[73..81]);
+        let mut mic = [0u8; 16];
+        mic.copy_from_slice(&bytes[81..97]);
+        Ok(Self {
+            key_info: KeyInfo(u16::from_be_bytes([bytes[5], bytes[6]])),
+            key_length: u16::from_be_bytes([bytes[7], bytes[8]]),
+            replay_counter: u64::from_be_bytes(bytes[9..17].try_into().expect("8-byte slice")),
+            nonce,
+            key_iv,
+            key_rsc,
+            key_id,
+            mic,
+            key_data: bytes[HEADER_LEN..HEADER_LEN + key_data_len].to_vec(),
+        })
+    }
+
+    pub fn serialize(&self) -> Vec<u8> {
+        let body_len = HEADER_LEN - 4 + self.key_data.len();
+        let mut out = Vec::with_capacity(HEADER_LEN + self.key_data.len());
+        out.push(EAPOL_VERSION);
+        out.push(EAPOL_TYPE_KEY);
+        out.extend_from_slice(&(body_len as u16).to_be_bytes());
+        out.push(KEY_DESCRIPTOR_RSN);
+        out.extend_from_slice(&self.key_info.0.to_be_bytes());
+        out.extend_from_slice(&self.key_length.to_be_bytes());
+        out.extend_from_slice(&self.replay_counter.to_be_bytes());
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.key_iv);
+        out.extend_from_slice(&self.key_rsc);
+        out.extend_from_slice(&self.key_id);
+        out.extend_from_slice(&self.mic);
+        out.extend_from_slice(&(self.key_data.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.key_data);
+        out
+    }
+
+    /// MIC over the serialized frame with the MIC field zeroed.
+    pub fn compute_mic(&self, kck: &[u8; 16]) -> [u8; 16] {
+        let mut zeroed = self.clone();
+        zeroed.mic = [0; 16];
+        let digest = crate::sha1::hmac_sha1(kck, &zeroed.serialize());
+        digest[..16].try_into().expect("16-byte slice")
+    }
+
+    pub fn verify_mic(&self, kck: &[u8; 16]) -> bool {
+        constant_time_eq(&self.compute_mic(kck), &self.mic)
+    }
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// RSN information element for WPA2-PSK/CCMP, as carried in
+/// association and in message 2 key data.
+pub fn rsn_ie() -> Vec<u8> {
+    vec![
+        48, 20, // element id, length
+        1, 0, // RSN version 1 (LE)
+        0x00, 0x0f, 0xac, 4, // group cipher: CCMP
+        1, 0, // pairwise count
+        0x00, 0x0f, 0xac, 4, // pairwise: CCMP
+        1, 0, // AKM count
+        0x00, 0x0f, 0xac, 2, // AKM: PSK
+        0, 0, // RSN capabilities: no preauth, no MFP (alpha)
+    ]
+}
+
+/// Extract the GTK from decrypted message-3 / group-message-1 key
+/// data: a vendor KDE (0xdd, OUI 00-0f-ac, type 1) whose body is
+/// key-id byte, reserved byte, then the GTK. Other KDEs/IEs and
+/// 0xdd padding are skipped.
+pub fn parse_gtk_kde(key_data: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let mut i = 0;
+    while i + 2 <= key_data.len() {
+        let id = key_data[i];
+        if id == 0xdd && i + 1 < key_data.len() && key_data[i + 1] == 0xdd {
+            break; // padding
+        }
+        let len = usize::from(key_data[i + 1]);
+        if i + 2 + len > key_data.len() {
+            return None;
+        }
+        let body = &key_data[i + 2..i + 2 + len];
+        if id == 0xdd && body.len() >= 6 && body[0..3] == [0x00, 0x0f, 0xac] && body[3] == 1 {
+            let key_id = body[4] & 0x03;
+            let gtk = body[6..].to_vec();
+            if gtk.len() == 16 || gtk.len() == 32 {
+                return Some((key_id, gtk));
+            }
+            return None;
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_roundtrip_and_mic() {
+        let mut info = KeyInfo::new();
+        info.set_pairwise(true);
+        info.set_ack(true);
+        let mut frame = EapolKeyFrame::new(info, 42);
+        frame.nonce = [7; 32];
+        let bytes = frame.serialize();
+        assert_eq!(bytes.len(), HEADER_LEN);
+        let parsed = EapolKeyFrame::parse(&bytes).expect("parse");
+        assert_eq!(parsed, frame);
+        let kck = [3u8; 16];
+        frame.mic = frame.compute_mic(&kck);
+        assert!(frame.verify_mic(&kck));
+        assert!(!frame.verify_mic(&[4u8; 16]));
+        let mut tampered = frame.clone();
+        tampered.nonce[0] ^= 1;
+        assert!(!tampered.verify_mic(&kck));
+    }
+
+    #[test]
+    fn parse_rejects_garbage() {
+        assert_eq!(EapolKeyFrame::parse(&[0; 10]), Err(ParseError::TooShort));
+        let mut bytes = EapolKeyFrame::new(KeyInfo::new(), 1).serialize();
+        bytes[1] = 0;
+        assert_eq!(EapolKeyFrame::parse(&bytes), Err(ParseError::NotKeyFrame));
+        let mut bytes = EapolKeyFrame::new(KeyInfo::new(), 1).serialize();
+        bytes[4] = 254;
+        assert_eq!(EapolKeyFrame::parse(&bytes), Err(ParseError::BadDescriptor));
+    }
+
+    #[test]
+    fn gtk_kde_parse_with_padding() {
+        let gtk = [0xabu8; 16];
+        let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 1, 2, 0];
+        kd.extend_from_slice(&gtk);
+        kd.extend_from_slice(&[0xdd; 8]);
+        let (id, parsed) = parse_gtk_kde(&kd).expect("gtk");
+        assert_eq!(id, 2);
+        assert_eq!(parsed, gtk);
+        assert!(parse_gtk_kde(&[0xdd, 4, 1, 2]).is_none());
+    }
+}

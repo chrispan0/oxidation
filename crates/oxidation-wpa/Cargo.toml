@@ -1,0 +1,21 @@
+[package]
+name = "oxidation-wpa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Oxidation Pure WPA2-PSK supplicant: EAPOL 4-way handshake, nl80211 codec (zero unsafe, zero dependencies)"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "oxidation-wpa"
+path = "src/main.rs"
+
+# Zero dependencies on purpose: the handshake crypto (SHA-1, HMAC,
+# PBKDF2, AES-128 key wrap) is implemented in-tree in safe Rust so
+# the most exposed Wi-Fi path carries no dependency unsafe at all.
+# Trade-off, stated plainly: hand-rolled crypto needs the test
+# vectors in this crate plus external review before beta; see
+# docs/pure-wifi-wpa2.md.
+[dependencies]
