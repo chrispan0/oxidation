@@ -573,6 +573,23 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
     write_if_drifted(&authorized_path, keys_text.as_bytes(), 0o600)?;
     enforce_owner(&authorized_path, config.admin_uid, config.admin_gid)?;
 
+    // Key-only identity (wizard/seed SSH key, no console
+    // password): write the locked shadow explicitly. Without
+    // this file the getty cannot distinguish "setup never
+    // finished" (offer rerun) from "console locked, SSH only",
+    // and its rerun offer loops forever: rerun finds the key
+    // identity, exits successfully, getty respawns, repeat
+    // (E490 UX audit, 2026-12-25). A locked line is not a
+    // credential: identity_exists still requires a real hash
+    // or keys, so a later wizard/seed is unaffected.
+    if existing_shadow.trim().is_empty() && !seeded_console_shadow && !keys.is_empty() {
+        let locked = format!("{}:!\nroot:!\n", config.admin_user);
+        write_if_drifted(&shadow_path, locked.as_bytes(), 0o600)?;
+        fs::set_permissions(&shadow_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod console shadow: {e}"))?;
+        enforce_owner(&shadow_path, 0, 0)?;
+    }
+
     // Daemon config: system-managed, Pure profile on port 22.
     let guest = &config.guest_var_prefix;
     let daemon_config = format!(
@@ -826,6 +843,31 @@ mod tests {
         assert!(daemon.contains("profile=pure"));
         assert!(daemon.contains("host_key=/var/lib/oxidation/ssh/host_key"));
         let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn key_only_identity_writes_locked_console_shadow() {
+        // Regression (E490 UX audit, 2026-12-25): a wizard/seed
+        // SSH-key-only identity wrote no shadow file at all, so
+        // the getty could not tell "setup never finished" from
+        // "console locked, SSH only" and looped its
+        // press-Enter-to-rerun-setup offer forever (rerun finds
+        // the key identity and exits, getty respawns, repeat).
+        // firstboot must materialise the locked state explicitly.
+        let var = temp_var("key-only-shadow");
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB), None).unwrap();
+        let report = run(&config(var.clone())).unwrap();
+        assert!(!report.console_password);
+        let shadow = var.join("lib/oxidation/console/shadow");
+        let text = fs::read_to_string(&shadow)
+            .expect("key-only identity must still write a locked shadow");
+        assert!(text.contains("oxidation:!"), "{text}");
+        assert!(text.contains("root:!"), "{text}");
+        assert!(!validate_console_shadow(&text, "oxidation").unwrap());
+        // Idempotent: second boot keeps the same locked shadow.
+        run(&config(var.clone())).unwrap();
+        assert_eq!(fs::read_to_string(&shadow).unwrap(), text);
+        let _ = fs::remove_dir_all(var);
     }
 
     #[test]

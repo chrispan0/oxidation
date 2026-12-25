@@ -826,7 +826,12 @@ if [ "${OX_PURE_SKIP_QCOW2:-0}" != "1" ] && [ -n "$GRUB_MKSTANDALONE" ]; then
   # No ox.ip= on the cmdline: DHCP is the image default, and an
   # explicit cmdline choice would override a seed's static IP.
   cat > "$OUT/grub.cfg" <<'EOF'
-set timeout=0
+# Visible 5 s menu: timeout=0 booted instantly and made every
+# documented ox.* kernel-cmdline rescue escape unreachable on
+# bare metal (no window to edit the entry). The rescue entry
+# is the documented SELinux permissive fallback, selectable
+# without typing. Default entry and cmdline are unchanged.
+set timeout=5
 set default=0
 insmod fat
 insmod iso9660
@@ -835,6 +840,10 @@ insmod part_msdos
 search --no-floppy --file --set=root /boot/initrd.zst
 menuentry "Oxidation Pure" {
   linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0
+  initrd /boot/initrd.zst
+}
+menuentry "Oxidation Pure (rescue: SELinux permissive)" {
+  linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0 ox.selinux=permissive
   initrd /boot/initrd.zst
 }
 EOF

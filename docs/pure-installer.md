@@ -226,7 +226,12 @@ credential yet:
    disables); timeout, EOF or abort writes nothing and the
    machine stays fail-closed. The console getty then offers to
    rerun first-boot setup on Enter instead of a dead login
-   prompt, so live media is recoverable without a reboot. A present-but-invalid seed volume is a
+   prompt, so live media is recoverable without a reboot. An
+   SSH-key-only identity materialises a locked console shadow
+   (`admin:!` / `root:!`), so the getty can tell that state
+   apart from unfinished setup: it says console login is
+   locked and points at SSH instead of offering a rerun that
+   would loop or a password prompt that can never succeed. A present-but-invalid seed volume is a
    hard error, not a silent fall-through to the wizard: fix or
    remove it and reboot, the boot log says why.
 

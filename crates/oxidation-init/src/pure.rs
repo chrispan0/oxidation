@@ -1224,6 +1224,47 @@ fn mount_ext4_defcontext(
 
 /// Mount the persistent var partition at /var and, on installed
 /// disks, the slot root read-only at /sysroot for verification.
+/// Decision for the persistent-var search, split out so the
+/// bare-metal cases are unit-tested without real disks:
+/// `candidates` is (device, ext4 label if readable) for every
+/// candidate device that exists. A foreign partition 4 (Windows
+/// recovery, another distro) must not fail-close a live boot:
+/// only an installed disk (`oxidation.slot=` on the cmdline,
+/// which sets `var_required`) treats a missing/mislabelled var
+/// as fatal. A labelled var later in the list wins over a
+/// foreign device earlier in it.
+#[derive(Debug, PartialEq, Eq)]
+enum VarChoice {
+    Mount(String),
+    Ephemeral(String),
+    Failed(String),
+}
+
+fn choose_var_device(candidates: &[(String, Option<String>)], var_required: bool) -> VarChoice {
+    for (device, label) in candidates {
+        if label.as_deref() == Some("oxidation-var") {
+            return VarChoice::Mount(device.clone());
+        }
+    }
+    let detail = if candidates.is_empty() {
+        "no var partition device found".to_string()
+    } else {
+        format!(
+            "no oxidation-var partition (saw {})",
+            candidates
+                .iter()
+                .map(|(device, label)| format!("{device} label {label:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    if var_required {
+        VarChoice::Failed(format!("{detail} on an installed disk"))
+    } else {
+        VarChoice::Ephemeral(detail)
+    }
+}
+
 fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
     if config.var_device == "none" {
         return (
@@ -1240,9 +1281,21 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
     // proof boot) so that path stays fast.
     let candidates = var_candidates(config);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let device = loop {
-        if let Some(found) = candidates.iter().find(|c| Path::new(c).exists()) {
-            break Some(found.clone());
+    // Poll until a labelled oxidation-var appears (a foreign
+    // partition 4 enumerating first must not end the search),
+    // the deadline passes, or no block device exists at all
+    // (direct-kernel proof boot stays fast).
+    let present = loop {
+        let present: Vec<(String, Option<String>)> = candidates
+            .iter()
+            .filter(|c| Path::new(c).exists())
+            .map(|c| (c.clone(), ext4_label(Path::new(c))))
+            .collect();
+        if present
+            .iter()
+            .any(|(_, label)| label.as_deref() == Some("oxidation-var"))
+        {
+            break present;
         }
         let any_block = fs::read_dir("/sys/block")
             .map(|entries| {
@@ -1253,31 +1306,15 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
             })
             .unwrap_or(false);
         if !any_block || Instant::now() >= deadline {
-            break None;
+            break present;
         }
         thread::sleep(Duration::from_millis(100));
     };
-    let Some(device) = device else {
-        return (
-            if config.var_required {
-                VarOutcome::Failed("no var partition device found".into())
-            } else {
-                VarOutcome::Ephemeral("no var partition device found".into())
-            },
-            None,
-        );
+    let device = match choose_var_device(&present, config.var_required) {
+        VarChoice::Mount(device) => device,
+        VarChoice::Ephemeral(reason) => return (VarOutcome::Ephemeral(reason), None),
+        VarChoice::Failed(reason) => return (VarOutcome::Failed(reason), None),
     };
-    match ext4_label(Path::new(&device)).as_deref() {
-        Some("oxidation-var") => {}
-        other => {
-            return (
-                VarOutcome::Failed(format!(
-                    "{device} label {other:?} is not oxidation-var; refusing to mount"
-                )),
-                None,
-            );
-        }
-    }
     let _ = fs::create_dir_all("/var");
     // NOATIME: atime updates are metadata writes on the one
     // writable partition; relatime already limits them, and no
@@ -1297,8 +1334,16 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
             "var: mounted {device} ext4 on /var (nosuid,nodev,noatime)"
         )),
         Err(error) => {
+            // A labelled var that will not mount is fatal on an
+            // installed disk; on live media it must not
+            // fail-close the trial (identity goes ephemeral and
+            // the wizard wording already says so).
             return (
-                VarOutcome::Failed(format!("mount {device} on /var: {error}")),
+                if config.var_required {
+                    VarOutcome::Failed(format!("mount {device} on /var: {error}"))
+                } else {
+                    VarOutcome::Ephemeral(format!("mount {device} on /var failed: {error}"))
+                },
                 None,
             );
         }
@@ -3703,9 +3748,9 @@ fn run_console_login() -> io::Result<()> {
 
     println!();
     println!("Oxidation Pure {} Bronze", env!("CARGO_PKG_VERSION"));
-    println!("Console login requires the {admin_user} password; root is locked.");
     let stdin = io::stdin();
     let mut failures: u32 = 0;
+    let mut announced_password_login = false;
     loop {
         // Load the shadow before prompting: with no identity yet
         // (wizard timed out or was aborted on live media) a
@@ -3729,6 +3774,34 @@ fn run_console_login() -> io::Result<()> {
                 return exec_firstboot_setup(&admin_user, admin_uid, admin_gid);
             }
         };
+        if !shadow.has_password(&admin_user) && !shadow.has_password("root") {
+            // SSH-key-only identity: firstboot materialises a
+            // locked shadow for this state, so reaching here
+            // means setup finished and the console is locked by
+            // design. A password prompt would be a dead end and
+            // rerunning setup would loop (identity exists).
+            // Say so, point at SSH, and recheck on Enter in
+            // case a password is set by other means.
+            let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+                .map(|name| name.trim().to_string())
+                .unwrap_or_else(|_| "oxidation".into());
+            println!(
+                "No console password is set for {admin_user} (SSH-key identity), so console login is locked."
+            );
+            println!("Log in over SSH as {admin_user}@{hostname} (address in the boot log above),");
+            println!("or reboot with a seed / wizard password to enable console login.");
+            print!("Press Enter to recheck: ");
+            io::stdout().flush()?;
+            let mut line = String::new();
+            match stdin.lock().read_line(&mut line) {
+                Ok(0) | Err(_) => return Ok(()),
+                Ok(_) => continue,
+            }
+        }
+        if !announced_password_login {
+            println!("Console login requires the {admin_user} password; root is locked.");
+            announced_password_login = true;
+        }
         print!("oxidation login: ");
         io::stdout().flush()?;
         let mut user_line = String::new();
@@ -4132,6 +4205,36 @@ mod tests {
         );
         let config = PureConfig::parse("shell=/bin/oxsh\n").unwrap();
         assert_eq!(config.shell, PathBuf::from("/bin/oxsh"));
+    }
+
+    #[test]
+    fn var_choice_foreign_partition_does_not_fail_close_live_boot() {
+        let foreign = vec![("/dev/sda4".to_string(), Some("Recovery".to_string()))];
+        assert!(matches!(
+            choose_var_device(&foreign, false),
+            VarChoice::Ephemeral(_)
+        ));
+        assert!(matches!(
+            choose_var_device(&foreign, true),
+            VarChoice::Failed(_)
+        ));
+        // Labelled var later in the list beats a foreign device first.
+        let mixed = vec![
+            ("/dev/sda4".to_string(), Some("Recovery".to_string())),
+            (
+                "/dev/nvme0n1p4".to_string(),
+                Some("oxidation-var".to_string()),
+            ),
+        ];
+        assert_eq!(
+            choose_var_device(&mixed, false),
+            VarChoice::Mount("/dev/nvme0n1p4".to_string())
+        );
+        assert!(matches!(
+            choose_var_device(&[], false),
+            VarChoice::Ephemeral(_)
+        ));
+        assert!(matches!(choose_var_device(&[], true), VarChoice::Failed(_)));
     }
 
     #[test]

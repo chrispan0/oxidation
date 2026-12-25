@@ -197,8 +197,13 @@ fn boot_slot(fs: &mut FileSystem, slot: u8) -> Result<(), Status> {
     // The Linux EFI stub resolves `initrd=` relative to the volume the
     // kernel image was loaded from (handle_cmdline_files in the stub).
     // `oxidation.slot=` tells the Pure init which root partition to mount.
+    // Dual console, same order as the ISO GRUB entry: serial
+    // for headless/proofs, tty0 last so /dev/console is the VGA
+    // console a bare-metal operator is looking at. Serial-only
+    // here left installed-disk kernel output invisible on VGA
+    // until PID 1 log mirroring started.
     let cmdline = format!(
-        "console=ttyS0,115200 earlyprintk=serial loglevel=7 \
+        "console=ttyS0,115200 console=tty0 earlyprintk=serial loglevel=7 \
          initrd=\\EFI\\oxidation\\{dir}\\initrd.img oxidation.slot={}",
         slot as char
     );

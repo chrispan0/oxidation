@@ -224,21 +224,26 @@ pub fn run_wizard(
     for attempt in 0..MAX_ATTEMPTS {
         io.say(
             "\nFirst credential:\n\
-             \x20 1) Paste an SSH public key (recommended)\n\
-             \x20 2) Set a console password\n",
+             \x20 1) Paste an SSH public key (recommended;\n\
+             \x20    console login stays locked, SSH only)\n\
+             \x20 2) Set a console password (SSH key login\n\
+             \x20    stays locked until a key is added)\n",
         );
         let choice = io.prompt("Choose 1 or 2 [1]: ")?;
         match choice.trim() {
             "" | "1" => {
                 authorized_keys = prompt_keys(io)?;
-                credential_summary = format!("{} SSH key(s)", authorized_keys.len());
+                credential_summary = format!(
+                    "{} SSH key(s); console login locked (SSH only)",
+                    authorized_keys.len()
+                );
                 break;
             }
             "2" => {
                 let password = prompt_set_password(io)?;
                 console_password_hash =
                     Some(hash_console_password(&password).map_err(WizardError::Io)?);
-                credential_summary = "console password (set)".to_string();
+                credential_summary = "console password (set); SSH key login locked".to_string();
                 break;
             }
             _ => {
@@ -321,6 +326,8 @@ mod tests {
         assert_eq!(seed.authorized_keys.len(), 1);
         assert_eq!(seed.source, SeedSource::Wizard);
         assert!(io.said.contains("fail-closed"));
+        assert!(io.said.contains("console login stays locked"));
+        assert!(io.said.contains("console login locked (SSH only)"));
     }
 
     #[test]
@@ -334,6 +341,7 @@ mod tests {
         assert!(hash.starts_with("$argon2id$"));
         assert!(!io.said.contains("correct horse"));
         assert!(seed.authorized_keys.is_empty());
+        assert!(io.said.contains("SSH key login locked"));
     }
 
     #[test]

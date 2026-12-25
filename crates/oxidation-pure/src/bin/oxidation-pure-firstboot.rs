@@ -28,7 +28,7 @@ use oxidation_pure::firstboot::{run_with_options, FirstbootConfig, SeedOptions};
 use oxidation_pure::seed;
 use oxidation_pure::wizard::{run_wizard, WizardError, WizardIo};
 use std::fs::{self, File, OpenOptions};
-use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -292,6 +292,58 @@ fn wipe_seed_file(mounted: &MountedSeed) {
 /// non-blocking (a full serial buffer drops prompt bytes
 /// rather than stalling setup), readers are cleared back to
 /// blocking for their threads.
+/// Per-console wizard reader thread body. A zero-length read
+/// on a canonical TTY is Ctrl-D on an empty line, not a
+/// disconnect: the next read blocks for fresh input. Treating
+/// the first zero as EOF silently dropped that console from
+/// the wizard (prompts kept mirroring to it, answers were
+/// never read again) -- on bare metal, one stray Ctrl-D froze
+/// setup until the idle timeout. A real disconnect returns
+/// zero (or EIO) repeatedly, so only a run of consecutive
+/// zero reads declares EOF.
+fn console_reader<R: std::io::Read>(
+    mut reader: R,
+    index: usize,
+    tx: mpsc::Sender<(usize, Option<String>)>,
+    zero_delay: Duration,
+) {
+    const MAX_ZERO_READS: u32 = 20;
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    let mut zero_reads = 0u32;
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => {
+                zero_reads += 1;
+                if zero_reads >= MAX_ZERO_READS {
+                    let _ = tx.send((index, None));
+                    return;
+                }
+                std::thread::sleep(zero_delay);
+            }
+            Ok(_) => {
+                zero_reads = 0;
+                if byte[0] == b'\n' {
+                    let text = String::from_utf8_lossy(&line).into_owned();
+                    line.clear();
+                    if tx.send((index, Some(text))).is_err() {
+                        return;
+                    }
+                } else if byte[0] != b'\r' {
+                    // Cap a pasted line well above any key.
+                    if line.len() < 8192 {
+                        line.push(byte[0]);
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = tx.send((index, None));
+                return;
+            }
+        }
+    }
+}
+
 struct ConsoleIo {
     writers: Vec<File>,
     answers: mpsc::Receiver<(usize, Option<String>)>,
@@ -341,35 +393,7 @@ impl ConsoleIo {
             let index = writers.len();
             let tx = tx.clone();
             std::thread::spawn(move || {
-                let mut reader = reader;
-                let mut line = Vec::new();
-                let mut byte = [0u8; 1];
-                loop {
-                    match reader.read(&mut byte) {
-                        Ok(0) => {
-                            let _ = tx.send((index, None));
-                            return;
-                        }
-                        Ok(_) => {
-                            if byte[0] == b'\n' {
-                                let text = String::from_utf8_lossy(&line).into_owned();
-                                line.clear();
-                                if tx.send((index, Some(text))).is_err() {
-                                    return;
-                                }
-                            } else if byte[0] != b'\r' {
-                                // Cap a pasted line well above any key.
-                                if line.len() < 8192 {
-                                    line.push(byte[0]);
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            let _ = tx.send((index, None));
-                            return;
-                        }
-                    }
-                }
+                console_reader(reader, index, tx, Duration::from_millis(50));
             });
             writers.push(writer);
             consoles.push(console);
@@ -655,6 +679,53 @@ mod tests {
         tx.send((0, None)).unwrap();
         tx.send((1, None)).unwrap();
         assert!(matches!(io.read_answer(), Err(WizardError::Eof)));
+    }
+
+    /// Scripted byte source: each step is one read() result
+    /// (empty step = zero-length read, as Ctrl-D produces).
+    struct ScriptedReader(std::collections::VecDeque<Vec<u8>>);
+
+    impl std::io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.pop_front() {
+                Some(step) if !step.is_empty() => {
+                    buf[0] = step[0];
+                    if step.len() > 1 {
+                        self.0.push_front(step[1..].to_vec());
+                    }
+                    Ok(1)
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn ctrl_d_zero_reads_do_not_drop_the_console() {
+        let (tx, rx) = mpsc::channel();
+        let reader = ScriptedReader(
+            vec![Vec::new(), Vec::new(), b"chris\n".to_vec()]
+                .into_iter()
+                .collect(),
+        );
+        let handle = std::thread::spawn(move || {
+            console_reader(reader, 0, tx, Duration::ZERO);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (0, Some("chris".to_string()))
+        );
+        // After the line the scripted source is all zeros: EOF.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (0, None));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn persistent_zero_reads_are_eof() {
+        let (tx, rx) = mpsc::channel();
+        let reader = ScriptedReader(std::collections::VecDeque::new());
+        console_reader(reader, 1, tx, Duration::ZERO);
+        assert_eq!(rx.recv().unwrap(), (1, None));
     }
 
     #[test]
