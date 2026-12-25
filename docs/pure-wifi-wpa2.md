@@ -204,13 +204,38 @@ reason 15 seconds after a locally-"connected" handshake.
    the known hard part (dragonfly); it is a post-beta decision,
    not an alpha promise. Scan/AP selection beyond "list BSSes,
    connect to named SSID/BSSID" is likewise not done.
-4. **Config surface.** The CLI takes a 0600 passphrase file, a
-   0600 64-hex PMK file, or the seed-written 0600 `wifi.conf`
-   (`--wifi-config`, from the seed `[wifi]` table -- see
-   pure-installer.md). Wiring into pure.conf / oxidation-netd
-   and reconnect-on-drop are integration work, not done here.
-   The connect CLI holds the connection in the foreground
-   (SOCKET_OWNER); there is no daemon mode yet.
+4. **Config surface / boot wiring (landed 2026-12-25).** The
+   CLI takes a 0600 passphrase file, a 0600 64-hex PMK file, or
+   the seed-written 0600 `wifi.conf` (`--wifi-config`, from the
+   seed `[wifi]` table -- see pure-installer.md). PID 1 now
+   wires it at boot: after firstboot/guard, before DHCP, it
+   gates on `/var/lib/oxidation/wifi.conf` (absent, malformed,
+   group/world-readable, `wifi=off`/`ox.wifi=off`, fail-closed
+   boot, or no wireless interface = wired-only, one loud log
+   line, no retry storm) and otherwise spawns
+   `oxidation-wpa boot` (SELinux `wpa_t` when transitions are
+   active), waits up to 45 s for association, then runs the
+   existing DHCP path on the wireless interface. The daemon
+   writes `/run/oxidation/wifi-ready` (`iface=`/`ssid=`, no
+   credentials) on association and removes it on drop; PID 1
+   re-runs DHCP on a fresh association only when no lease is
+   settled or the lease lives on Wi-Fi (a wired lease is never
+   disturbed). Reconnect-on-drop is bounded: the daemon watches
+   for nl80211 disconnect/deauth events plus sustained carrier
+   loss, retries at 1/2/5/10/20/40/60 s capped, gives up after
+   8 consecutive failures (a >=120 s association resets the
+   count), and PID 1 restarts a dead daemon at most 3 times
+   (5/15/45 s); exit 0 is the wired-only gate decision and is
+   never restarted. Policy is pure logic in
+   `crates/oxidation-wpa/src/boot.rs`, unit-tested (gate matrix,
+   backoff, give-up, stable reset); the rootfs/CI builds now
+   ship `oxidation-wpa` with `--features transport` (before
+   this it was not in the image at all). Still owed: group
+   rekey while holding (a rekey-driven drop reconnects, but
+   the rekey itself is not answered), DHCP lease renewal
+   (one-shot client; a reconnect re-DHCPs, expiry does not),
+   and the hardware gate in item 1 -- the wired-only claim is
+   unchanged.
 5. **Regulatory domain** (wireless-regdb) and **firmware**
    (Intel bundle, docs/pure-firmware-intel.md) are separate
    pieces; a supplicant without them still cannot light a card.
