@@ -247,15 +247,16 @@ pub fn encode_remove_address(index: u32, address: Ipv4Addr, prefix_len: u8, seq:
 
 /// RTM_DELROUTE: remove the DHCP default route via `gateway`.
 pub fn encode_remove_default_route(index: u32, gateway: Ipv4Addr, seq: u32) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.push(AF_INET);
-    body.push(0); // dst_len: default
-    body.push(0);
-    body.push(0);
-    body.push(RT_TABLE_MAIN);
-    body.push(RTPROT_DHCP);
-    body.push(RT_SCOPE_UNIVERSE);
-    body.push(RTN_UNICAST);
+    let mut body = vec![
+        AF_INET,
+        0, // dst_len: default
+        0,
+        0,
+        RT_TABLE_MAIN,
+        RTPROT_DHCP,
+        RT_SCOPE_UNIVERSE,
+        RTN_UNICAST,
+    ];
     body.extend_from_slice(&0u32.to_ne_bytes());
     push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
     push_attr(&mut body, RTA_OIF, &index.to_ne_bytes());
