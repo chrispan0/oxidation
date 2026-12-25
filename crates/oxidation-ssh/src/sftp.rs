@@ -14,10 +14,19 @@
 //! root exists to prevent. Existing symlinks are followed only when
 //! their canonical target stays inside the root.
 //!
-//! Confinement: every client path is resolved against the root as a
-//! chroot (absolute paths are root-relative, `..` cannot climb above
-//! the root), then the canonical form of the target (or its parent,
-//! for creation) must be inside the canonical root. This is checked
+//! Confinement: every client path is resolved against the root
+//! (relative paths are root-relative, `..` cannot climb above the
+//! root), then the canonical form of the target (or its parent,
+//! for creation) must be inside the canonical root. Absolute paths
+//! are accepted in both spellings clients actually send: the real
+//! filesystem path under the root (`/var/home/<admin>/file`, which
+//! is what REALPATH now answers for `.`, so OpenSSH's relative
+//! `put file` canonicalizes into the home instead of `/file`), and
+//! the legacy root-relative form (`/file`). The real-path spelling
+//! wins when both could match. Before 2026-12-25 REALPATH answered
+//! `/` for the home, so a relative put opened `/file` and an
+//! absolute-home put resolved to `<home>/var/home/<admin>/file`
+//! (ENOENT) in the alpha image. This is checked
 //! on every operation, not just OPEN, so a symlink swapped in between
 //! operations cannot redirect a later one. TOCTOU between the check
 //! and the open remains possible for a local attacker who already has
@@ -297,12 +306,23 @@ impl SftpServer {
         &self.root
     }
 
-    /// Resolve a client path inside the root (chroot semantics).
-    /// Returns the filesystem path to operate on. For paths that do
-    /// not exist yet, the parent must canonicalize inside the root.
+    /// Resolve a client path inside the root. Returns the
+    /// filesystem path to operate on. For paths that do not exist
+    /// yet, the parent must canonicalize inside the root.
     fn resolve(&self, client_path: &str) -> Result<PathBuf, u32> {
+        // Absolute real-path spelling: strip the root prefix
+        // component-wise (`/var/home/admin-evil` does not match a
+        // `/var/home/admin` root) and resolve the remainder
+        // root-relative, so `..` in the remainder still cannot
+        // climb above the root.
+        let client = Path::new(client_path);
+        let relative = if client.is_absolute() {
+            client.strip_prefix(&self.root).unwrap_or(client)
+        } else {
+            client
+        };
         let mut resolved = self.root.clone();
-        for component in Path::new(client_path).components() {
+        for component in relative.components() {
             match component {
                 Component::RootDir | Component::CurDir => {}
                 Component::ParentDir => {
@@ -330,13 +350,16 @@ impl SftpServer {
         }
     }
 
-    /// Client-visible form of a resolved path: root-relative with a
-    /// leading slash, as REALPATH answers expect.
+    /// Client-visible form of a resolved path: the real filesystem
+    /// path. REALPATH must answer this, not `/` for the home:
+    /// OpenSSH canonicalizes a relative `put` destination against
+    /// the REALPATH of `.`, so answering `/` sent uploads to
+    /// `/file` (denied in the alpha image) instead of the home.
     fn display(&self, resolved: &Path) -> String {
-        match resolved.strip_prefix(&self.root) {
-            Ok(rel) if rel.as_os_str().is_empty() => "/".to_string(),
-            Ok(rel) => format!("/{}", rel.display()),
-            Err(_) => "/".to_string(),
+        if resolved.starts_with(&self.root) {
+            resolved.display().to_string()
+        } else {
+            self.root.display().to_string()
         }
     }
 
@@ -914,7 +937,8 @@ mod tests {
             FX_PERMISSION_DENIED
         );
 
-        // REALPATH of "." is the root.
+        // REALPATH of "." is the real root path (not "/": OpenSSH
+        // canonicalizes relative puts against this answer).
         let mut fields = Vec::new();
         put_string(&mut fields, b".");
         let response = server.feed(&request(FXP_REALPATH, 9, &fields));
@@ -922,7 +946,14 @@ mod tests {
         assert_eq!(kind, FXP_NAME);
         let _id = reader.u32().unwrap();
         assert_eq!(reader.u32(), Some(1));
-        assert_eq!(reader.string().unwrap(), b"/");
+        assert_eq!(
+            reader.string().unwrap(),
+            root.canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+                .as_bytes()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1019,5 +1050,91 @@ mod tests {
         let _ = server.feed(&u32::MAX.to_be_bytes());
         assert!(server.broken);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn realpath_answers_real_home_and_absolute_home_paths_resolve() {
+        // Regression (alpha bench 2026-12-25): REALPATH "." answered
+        // "/", so OpenSSH's relative `put oxbench` opened "/oxbench"
+        // (permission denied in-guest) and `put ... /var/home/
+        // <admin>/oxbench` resolved under the home twice (ENOENT).
+        let root = temp_root("realpath");
+        let root = root.canonicalize().unwrap();
+        let mut server = SftpServer::new(&root).unwrap();
+        init(&mut server);
+
+        // REALPATH "." and "" answer the real home path.
+        for (id, path) in [(1, "."), (2, "")] {
+            let mut fields = Vec::new();
+            put_string(&mut fields, path.as_bytes());
+            let response = server.feed(&request(FXP_REALPATH, id, &fields));
+            let (kind, mut reader) = parse(&response);
+            assert_eq!(kind, FXP_NAME);
+            let _id = reader.u32().unwrap();
+            assert_eq!(reader.u32(), Some(1));
+            assert_eq!(
+                reader.string().unwrap(),
+                root.display().to_string().as_bytes()
+            );
+        }
+
+        // OpenSSH flow: join REALPATH(".") + relative name, OPEN
+        // that absolute home path for write, then read it back by
+        // the same absolute spelling and by the relative one.
+        let absolute = root.join("upload.txt");
+        let mut fields = Vec::new();
+        put_string(&mut fields, absolute.display().to_string().as_bytes());
+        put_u32(&mut fields, P_WRITE | P_CREAT | P_TRUNC);
+        put_u32(&mut fields, 0);
+        let response = server.feed(&request(FXP_OPEN, 3, &fields));
+        let (kind, mut reader) = parse(&response);
+        assert_eq!(kind, FXP_HANDLE, "absolute home OPEN must succeed");
+        let _id = reader.u32().unwrap();
+        let handle = String::from_utf8(reader.string().unwrap().to_vec()).unwrap();
+        let mut fields = Vec::new();
+        put_string(&mut fields, handle.as_bytes());
+        put_u64(&mut fields, 0);
+        put_string(&mut fields, b"roundtrip");
+        assert_eq!(
+            status_code(&server.feed(&request(FXP_WRITE, 4, &fields))),
+            FX_OK
+        );
+        let mut fields = Vec::new();
+        put_string(&mut fields, handle.as_bytes());
+        assert_eq!(
+            status_code(&server.feed(&request(FXP_CLOSE, 5, &fields))),
+            FX_OK
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("upload.txt")).unwrap(),
+            "roundtrip"
+        );
+
+        // OPENDIR on the absolute home path lists the upload, and a
+        // sibling-prefix path does not escape into the root.
+        let mut fields = Vec::new();
+        put_string(&mut fields, root.display().to_string().as_bytes());
+        let response = server.feed(&request(FXP_OPENDIR, 6, &fields));
+        let (kind, _reader) = parse(&response);
+        assert_eq!(kind, FXP_HANDLE, "absolute home OPENDIR must succeed");
+        let sibling = format!("{}-evil/upload.txt", root.display());
+        let mut fields = Vec::new();
+        put_string(&mut fields, sibling.as_bytes());
+        put_u32(&mut fields, P_READ);
+        put_u32(&mut fields, 0);
+        assert_eq!(
+            status_code(&server.feed(&request(FXP_OPEN, 7, &fields))),
+            FX_NO_SUCH_FILE,
+            "sibling prefix must not resolve into the root"
+        );
+        // `..` after the home prefix still cannot climb out.
+        let escape = format!("{}/../outside.txt", root.display());
+        let mut fields = Vec::new();
+        put_string(&mut fields, escape.as_bytes());
+        put_u32(&mut fields, P_READ);
+        put_u32(&mut fields, 0);
+        assert_eq!(
+            status_code(&server.feed(&request(FXP_OPEN, 8, &fields))),
+            FX_NO_SUCH_FILE
+        );
     }
 }

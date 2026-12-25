@@ -63,9 +63,15 @@ Production gates added for Pure:
   honestly: a root compromise can rewrite the whole chain —
   shipping the log off-box is an operator duty, same as auditd.
 - **Native SFTP** (`sftp.rs`): protocol v3 server in-process,
-  confined to the admin home (chroot path resolution, canonical
-  confinement re-checked per operation, symlink escape refused,
-  setuid bits stripped from SETSTAT, handle/packet caps).
+  confined to the admin home (relative paths root-relative,
+  absolute paths accepted in real-home and legacy root-relative
+  spellings, REALPATH answers the real home path so OpenSSH
+  relative puts land in the home, canonical confinement
+  re-checked per operation, symlink escape refused, setuid bits
+  stripped from SETSTAT, handle/packet caps). The SFTP seccomp
+  allowlist includes legacy `SYS_open` on x86_64: musl `open()`
+  emits it, and without it every SFTP open in the shipped musl
+  guest died EPERM while glibc host tests passed (2026-12-25).
   Symlink creation is refused (v3 argument-order history + escape
   risk). Residual TOCTOU between confinement check and open needs
   openat2-style resolution — a syscall-crate decision, tracked as a

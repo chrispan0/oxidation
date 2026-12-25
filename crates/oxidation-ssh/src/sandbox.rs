@@ -267,15 +267,21 @@ fn allowed_syscalls(profile: Profile) -> Vec<i64> {
                 libc::SYS_faccessat,
                 libc::SYS_faccessat2,
             ]);
-            // x86_64 legacy forms std/glibc actually emit for
+            // x86_64 legacy forms std actually emits for
             // create_dir/remove_dir/remove_file/rename/read_link/
             // set_permissions/metadata (mkdir, not mkdirat — the
-            // child enforcement probe caught exactly this).
-            // None exist on aarch64, where the *at forms above
-            // are what the runtime emits. Landlock confines
-            // these to the home exactly like the *at forms.
+            // child enforcement probe caught exactly this), plus
+            // `open`: musl's open() is SYS_open on x86_64, not
+            // openat, so the shipped musl SFTP helper got EPERM on
+            // every file open in the alpha guest while the glibc
+            // host probe passed (bench finding 2026-12-25; the
+            // musl child probe reproduces it). None exist on
+            // aarch64, where the *at forms above are what the
+            // runtime emits. Landlock confines these to the home
+            // exactly like the *at forms.
             #[cfg(target_arch = "x86_64")]
             syscalls.extend([
+                libc::SYS_open,
                 libc::SYS_mkdir,
                 libc::SYS_rmdir,
                 libc::SYS_unlink,
@@ -568,11 +574,9 @@ mod tests {
             libc::SYS_fchownat,
             libc::SYS_utimensat,
         ];
-        // open does not exist on aarch64 (openat covers it);
-        // assert it where the constant exists. Legacy readlink
-        // is SFTP-only on x86_64, asserted per-profile below.
-        #[cfg(target_arch = "x86_64")]
-        denied.extend([libc::SYS_open]);
+        // Legacy open/readlink are SFTP-only on x86_64 (musl
+        // open() is SYS_open there), asserted per-profile below;
+        // neither exists on aarch64.
         denied
     }
 
@@ -625,6 +629,11 @@ mod tests {
 
         // Worker: no filesystem, no signalling, no reaping.
         let worker = profile_syscalls(Profile::Worker);
+        #[cfg(target_arch = "x86_64")]
+        assert!(
+            !worker.contains(&libc::SYS_open),
+            "worker must deny legacy open"
+        );
         for denied in [
             libc::SYS_openat,
             libc::SYS_newfstatat,
@@ -651,6 +660,11 @@ mod tests {
         ] {
             assert!(sftp.contains(&required), "sftp must allow {required}");
         }
+        #[cfg(target_arch = "x86_64")]
+        assert!(
+            sftp.contains(&libc::SYS_open),
+            "sftp must allow legacy open (musl open())"
+        );
         for denied in [libc::SYS_kill, libc::SYS_wait4] {
             assert!(!sftp.contains(&denied), "sftp must deny {denied}");
         }
