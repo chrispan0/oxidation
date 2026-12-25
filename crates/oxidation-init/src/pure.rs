@@ -1407,7 +1407,15 @@ pub fn run_pure() -> io::Result<()> {
             report.matched_modules.join(","),
             report.loaded.join(","),
             report.already_present.join(","),
-            report.failed.join(";"),
+            if report.failed.len() > 3 {
+                format!(
+                    "{} (+{} more not shipped)",
+                    report.failed[..3].join(";"),
+                    report.failed.len() - 3
+                )
+            } else {
+                report.failed.join(";")
+            },
             manager.alias_rules(),
         ));
         let links = manager.refresh_by_label(Path::new("/dev"));
@@ -1562,6 +1570,18 @@ pub fn run_pure() -> io::Result<()> {
         }
     }
 
+    // Shutdown request channel: the authenticated admin (console
+    // or SSH; admin is the operator) writes /run/oxidation/shutdown
+    // and PID 1 polls it, because a non-root shell can neither
+    // write a root-owned /run nor signal PID 1. Directory is
+    // root:admin 0770 so only the admin group can ask.
+    let _ = fs::remove_file(SHUTDOWN_REQUEST_PATH);
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::os::unix::fs::chown("/run/oxidation", Some(0), Some(config.admin_gid));
+        let _ = fs::set_permissions("/run/oxidation", fs::Permissions::from_mode(0o770));
+    }
+
     configure_network(&config);
 
     if let Err(error) = become_child_subreaper() {
@@ -1642,6 +1662,17 @@ pub fn run_pure() -> io::Result<()> {
                 other => {
                     supervisor.forward_signal(other);
                 }
+            }
+        }
+        if let Ok(requested) = fs::read_to_string(SHUTDOWN_REQUEST_PATH) {
+            let action = requested.trim();
+            if action == "reboot" || action == "poweroff" {
+                log(&format!("shutdown request: {action}; stopping services"));
+                supervisor.stop_all();
+                if let Some(mut child) = getty.take() {
+                    let _ = child.kill();
+                }
+                shutdown(action);
             }
         }
         supervisor.tick(Instant::now());
@@ -1821,17 +1852,20 @@ fn request_shutdown(action: &str) {
         println!("{action}: only root or the authenticated console admin may do this");
         return;
     }
-    let _ = fs::create_dir_all("/run/oxidation");
-    let _ = fs::write(SHUTDOWN_REQUEST_PATH, format!("{action}\n"));
-    println!("{action}: asking PID 1 to stop services");
-    let signal = if action == "reboot" {
-        rustix::process::Signal::QUIT
-    } else {
-        rustix::process::Signal::TERM
-    };
-    match rustix::process::kill_process(rustix::process::Pid::INIT, signal) {
-        Ok(()) => thread::sleep(Duration::from_secs(30)),
-        Err(error) => println!("{action}: cannot signal PID 1: {error}"),
+    match fs::write(SHUTDOWN_REQUEST_PATH, format!("{action}\n")) {
+        Ok(()) => {
+            println!("{action}: asking PID 1 to stop services");
+            // PID 1 polls the request file; signalling it directly
+            // only works for root and is just a wakeup hint.
+            let signal = if action == "reboot" {
+                rustix::process::Signal::QUIT
+            } else {
+                rustix::process::Signal::TERM
+            };
+            let _ = rustix::process::kill_process(rustix::process::Pid::INIT, signal);
+            thread::sleep(Duration::from_secs(30));
+        }
+        Err(error) => println!("{action}: cannot write shutdown request: {error}"),
     }
 }
 
@@ -1956,15 +1990,14 @@ fn run_console_login() -> io::Result<()> {
                 .current_dir(&home)
                 .gid(admin_gid)
                 .uid(admin_uid);
-            match command.status() {
-                Ok(_) => return Ok(()),
-                Err(error) => {
-                    println!("console shell failed to start as {admin_user}: {error}");
-                    audit(&user, "shell-spawn-failed");
-                    thread::sleep(Duration::from_secs(5));
-                    return Ok(());
-                }
-            }
+            // Exec, not spawn+wait: the root getty (and its Argon2
+            // working memory) is replaced by the admin shell, and
+            // PID 1 respawns a fresh getty when the shell exits.
+            let error = command.exec();
+            println!("console shell failed to start as {admin_user}: {error}");
+            audit(&user, "shell-spawn-failed");
+            thread::sleep(Duration::from_secs(5));
+            return Ok(());
         }
         failures += 1;
         audit(&user, "failure");

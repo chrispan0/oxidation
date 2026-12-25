@@ -123,6 +123,8 @@ podman cp "$CID:/usr/lib/modules/$KVER/modules.alias" \
   "$ROOTFS/lib/modules/modules.alias"
 podman cp "$CID:/usr/lib/modules/$KVER/modules.dep" \
   "$ROOTFS/lib/modules/modules.dep"
+podman cp "$CID:/usr/lib/modules/$KVER/modules.builtin" \
+  "$ROOTFS/lib/modules/modules.builtin"
 podman cp "$CID:/usr/sbin/nft" "$ROOTFS/bin/nft"
 chmod 0755 "$ROOTFS/bin/nft"
 podman rm -f "$CID" >/dev/null

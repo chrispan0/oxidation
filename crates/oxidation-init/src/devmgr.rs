@@ -330,6 +330,9 @@ pub struct DeviceManager {
     module_root: PathBuf,
     aliases: Vec<AliasRule>,
     dep: BTreeMap<String, Vec<String>>,
+    /// Module names compiled into the kernel (`modules.builtin`):
+    /// coldplug must not try to load a `.ko` for these.
+    builtin: BTreeSet<String>,
     attempted: BTreeSet<String>,
     uevent_socket: Option<OwnedFd>,
 }
@@ -344,10 +347,19 @@ impl DeviceManager {
         let dep = fs::read_to_string(module_root.join("modules.dep"))
             .map(|text| parse_modules_dep(&text))
             .unwrap_or_default();
+        let builtin = fs::read_to_string(module_root.join("modules.builtin"))
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| Path::new(line.trim()).file_stem())
+                    .map(|stem| stem.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             module_root,
             aliases,
             dep,
+            builtin,
             attempted: BTreeSet::new(),
             uevent_socket: None,
         }
@@ -383,6 +395,12 @@ impl DeviceManager {
             if !report.matched_modules.contains(&module) {
                 report.matched_modules.push(module.clone());
             }
+            if self.builtin.contains(&module) {
+                if !report.already_present.contains(&module) {
+                    report.already_present.push(module.clone());
+                }
+                continue;
+            }
             let Some(path) = module_path(&self.module_root, &self.dep, &module) else {
                 report.failed.push(format!(
                     "{module}: no .ko under {}",
@@ -408,9 +426,18 @@ impl DeviceManager {
                     node_path
                 } else {
                     // dep paths are kernel/... in a depmod tree but
-                    // the Pure rootfs is flat; retry by basename.
+                    // the Pure rootfs is flat and decompressed;
+                    // retry by basename without .xz/.zst/.gz.
                     match Path::new(&node).file_name() {
-                        Some(base) => self.module_root.join(base),
+                        Some(base) => {
+                            let base = base.to_string_lossy();
+                            let base = base
+                                .strip_suffix(".xz")
+                                .or_else(|| base.strip_suffix(".zst"))
+                                .or_else(|| base.strip_suffix(".gz"))
+                                .unwrap_or(&base);
+                            self.module_root.join(base)
+                        }
                         None => node_path,
                     }
                 };
@@ -609,6 +636,26 @@ mod tests {
                 "kernel/drivers/net/virtio_net.ko.xz".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn builtin_modules_are_not_loaded_from_disk() {
+        let root = crate::test_support::TempDir::new();
+        fs::write(
+            root.0.join("modules.alias"),
+            "alias virtio:d00000001v* virtio_net\n",
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("modules.builtin"),
+            "kernel/drivers/net/virtio_net.ko\n",
+        )
+        .unwrap();
+        let mut manager = DeviceManager::new(root.0.clone());
+        let mut report = ColdplugReport::default();
+        manager.load_for_modalias("virtio:d00000001v00001AF4", &mut report);
+        assert_eq!(report.already_present, vec!["virtio_net".to_string()]);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
     }
 
     #[test]
