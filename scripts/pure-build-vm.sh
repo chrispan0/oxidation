@@ -68,10 +68,26 @@
 #                         by default: firmware is an optional bundle,
 #                         not part of the base image.
 #   OX_PURE_BRUSH_BIN     prebuilt static-musl brush binary; installed
-#                         as /bin/brush and /bin/sh (Chris decision
-#                         2026-12-24: brush is /bin/sh). Without it,
-#                         /bin/sh -> oxsh is an interim alpha state,
-#                         labelled in the build output, not POSIX sh.
+#                         as /bin/brush and /bin/sh, and the console/
+#                         SSH login shell (Chris decision 2026-12-24:
+#                         brush is /bin/sh). When unset, the pinned
+#                         brush is built with
+#                         packaging/brush/build-brush.sh -- brush is
+#                         the default, not an opt-in. The only way to
+#                         get the interim oxsh /bin/sh is the explicit
+#                         OX_PURE_ALLOW_OXSH_SH=1 fallback (rescue /
+#                         toolchain-less proof builds); it is labelled
+#                         in the build output and is not POSIX sh.
+#   OX_PURE_COREUTILS_BIN prebuilt static-musl uutils coreutils
+#                         multicall binary; installed as
+#                         /bin/coreutils with one symlink per applet
+#                         (full feat_os_unix_musl set, cp/mv/rm/df
+#                         included; scope + caveats in
+#                         docs/pure-libc.md). When unset, the pinned
+#                         coreutils is built with
+#                         packaging/coreutils/build-coreutils.sh.
+#                         OX_PURE_ALLOW_NO_COREUTILS=1 is the explicit
+#                         fallback for toolchain-less proof builds.
 #   OX_PURE_INTEL_FIRMWARE_DIR
 #                         optional Intel firmware bundle directory
 #                         (iwlwifi-*.ucode, intel/*). NOT in the base
@@ -134,6 +150,34 @@ for bin in oxidation-init oxidation-web oxidation-agent \
     *) echo "FAIL: $bin is not static musl: $desc" >&2; exit 1 ;;
   esac
 done
+
+# brush + coreutils are part of the shipped rootfs by default.
+# Prebuilt binaries win (CI / container builds); otherwise build
+# the pinned sources here. Fail closed if neither works: silently
+# shipping oxsh as /bin/sh or no coreutils is how the benchmark
+# image ended up scope-gapped against Debian.
+BRUSH_BIN=${OX_PURE_BRUSH_BIN:-}
+if [ -z "$BRUSH_BIN" ] && [ "${OX_PURE_ALLOW_OXSH_SH:-0}" != "1" ]; then
+  echo "== building pinned brush (default /bin/sh) =="
+  if OUT="$OUT/brush-build" packaging/brush/build-brush.sh; then
+    BRUSH_BIN="$OUT/brush-build/brush"
+  else
+    echo "FAIL: brush build failed. Supply OX_PURE_BRUSH_BIN=<static-musl brush>," >&2
+    echo "or set OX_PURE_ALLOW_OXSH_SH=1 for the interim oxsh fallback." >&2
+    exit 1
+  fi
+fi
+COREUTILS_BIN=${OX_PURE_COREUTILS_BIN:-}
+if [ -z "$COREUTILS_BIN" ] && [ "${OX_PURE_ALLOW_NO_COREUTILS:-0}" != "1" ]; then
+  echo "== building pinned uutils coreutils (default applet set) =="
+  if OUT="$OUT/coreutils-build" packaging/coreutils/build-coreutils.sh; then
+    COREUTILS_BIN="$OUT/coreutils-build/coreutils"
+  else
+    echo "FAIL: coreutils build failed. Supply OX_PURE_COREUTILS_BIN=<static-musl coreutils>," >&2
+    echo "or set OX_PURE_ALLOW_NO_COREUTILS=1 for a coreutils-less proof build." >&2
+    exit 1
+  fi
+fi
 
 if [ -n "${OX_PURE_KERNEL_DIR:-}" ]; then
   echo "== using pinned kernel donor directory $OX_PURE_KERNEL_DIR =="
@@ -240,18 +284,70 @@ install -m 0755 "$BIN/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-pure-firs
 install -m 0755 "$BIN/oxidation-guard" "$ROOTFS/bin/oxidation-guard"
 install -m 0755 "$BIN/oxidation-netd" "$ROOTFS/bin/oxidation-netd"
 install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
-if [ -n "${OX_PURE_BRUSH_BIN:-}" ]; then
-  desc=$(file -b "$OX_PURE_BRUSH_BIN")
+LOGIN_SHELL=/bin/sh
+if [ -n "$BRUSH_BIN" ]; then
+  desc=$(file -b "$BRUSH_BIN")
   case "$desc" in
     *"static-pie linked"*|*"statically linked"*) : ;;
     *) echo "FAIL: brush binary is not static musl: $desc" >&2; exit 1 ;;
   esac
-  install -m 0755 "$OX_PURE_BRUSH_BIN" "$ROOTFS/bin/brush"
+  install -s -m 0755 "$BRUSH_BIN" "$ROOTFS/bin/brush"
   ln -sf brush "$ROOTFS/bin/sh"
-  echo "shell: /bin/sh -> brush (static musl)"
+  brush_size=$(stat -c%s "$ROOTFS/bin/brush")
+  echo "shell: /bin/sh -> brush (static musl, $brush_size bytes installed, login shell)"
+  if [ "$brush_size" -gt "${OX_PURE_BRUSH_BUDGET_BYTES:-10000000}" ]; then
+    echo "FAIL: brush $brush_size bytes exceeds budget ${OX_PURE_BRUSH_BUDGET_BYTES:-10000000}" >&2
+    exit 1
+  fi
 else
+  LOGIN_SHELL=/bin/oxsh
   ln -sf oxsh "$ROOTFS/bin/sh"
-  echo "shell: /bin/sh -> oxsh (INTERIM alpha; brush is the decided /bin/sh, set OX_PURE_BRUSH_BIN)"
+  echo "shell: /bin/sh -> oxsh (EXPLICIT OX_PURE_ALLOW_OXSH_SH fallback; not POSIX sh, not a shipped image)"
+fi
+# poweroff/reboot for a brush login shell (no shutdown builtin):
+# argv0 modes of oxidation-init asking PID 1 via the console
+# channel. Hardlinks to /init, so they cost no extra space.
+ln "$ROOTFS/init" "$ROOTFS/bin/poweroff"
+ln "$ROOTFS/init" "$ROOTFS/bin/reboot"
+# In-VM POSIX gate: operators/proofs can run
+#   sh /etc/oxidation/brush-sh-conformance.sh /bin/sh
+install -m 0644 scripts/brush-sh-conformance.sh \
+  "$ROOTFS/etc/oxidation/brush-sh-conformance.sh"
+if [ -n "$COREUTILS_BIN" ]; then
+  desc=$(file -b "$COREUTILS_BIN")
+  case "$desc" in
+    *"static-pie linked"*|*"statically linked"*) : ;;
+    *) echo "FAIL: coreutils binary is not static musl: $desc" >&2; exit 1 ;;
+  esac
+  install -s -m 0755 "$COREUTILS_BIN" "$ROOTFS/bin/coreutils"
+  cu_size=$(stat -c%s "$ROOTFS/bin/coreutils")
+  echo "coreutils: uutils multicall ($cu_size bytes installed)"
+  if [ "$cu_size" -gt "${OX_PURE_COREUTILS_BUDGET_BYTES:-14000000}" ]; then
+    echo "FAIL: coreutils $cu_size bytes exceeds budget ${OX_PURE_COREUTILS_BUDGET_BYTES:-14000000}" >&2
+    exit 1
+  fi
+  applets=$("$COREUTILS_BIN" --list 2>/dev/null | sed -e 's/^\[ //' -e 's/ \]$//' || true)
+  if [ -z "$applets" ]; then
+    echo "FAIL: coreutils --list gave nothing" >&2; exit 1
+  fi
+  count=0
+  for a in $applets; do
+    if [ -e "$ROOTFS/bin/$a" ] || [ -L "$ROOTFS/bin/$a" ]; then
+      echo "coreutils applet $a skipped: name already in rootfs"
+      continue
+    fi
+    ln -s coreutils "$ROOTFS/bin/$a"
+    count=$((count + 1))
+  done
+  echo "coreutils applets linked: $count"
+  for required in cp mv rm df cat ls mkdir test false; do
+    case " $applets " in
+      *" $required "*) ;;
+      *) echo "FAIL: coreutils is missing required applet $required" >&2; exit 1 ;;
+    esac
+  done
+else
+  echo "coreutils: NONE (EXPLICIT OX_PURE_ALLOW_NO_COREUTILS fallback; not a shipped image)"
 fi
 if [ -n "${OX_PURE_INTEL_FIRMWARE_DIR:-}" ]; then
   [ -d "$OX_PURE_INTEL_FIRMWARE_DIR" ] || {
@@ -268,11 +364,14 @@ fi
 # Static musl only: no loader/lib copying. The check above already
 # failed the build on any dynamically linked binary.
 
-cat > "$ROOTFS/etc/passwd" <<'EOF'
-root:x:0:0:root:/root:/bin/oxsh
-oxidation:x:1000:1000:Oxidation admin:/var/home/oxidation:/bin/oxsh
-oxidation-ssh:x:999:999:Oxidation SSH pre-auth worker:/nonexistent:/bin/oxsh
-nobody:x:65534:65534:nobody:/nonexistent:/bin/oxsh
+# Login shell is brush (/bin/sh) in shipped images; oxsh only in
+# the explicit fallback. Service accounts never get a real shell.
+if [ -n "$COREUTILS_BIN" ]; then SERVICE_SHELL=/bin/false; else SERVICE_SHELL=/bin/oxsh; fi
+cat > "$ROOTFS/etc/passwd" <<EOF
+root:x:0:0:root:/root:$LOGIN_SHELL
+oxidation:x:1000:1000:Oxidation admin:/var/home/oxidation:$LOGIN_SHELL
+oxidation-ssh:x:999:999:Oxidation SSH pre-auth worker:/nonexistent:$SERVICE_SHELL
+nobody:x:65534:65534:nobody:/nonexistent:$SERVICE_SHELL
 EOF
 cat > "$ROOTFS/etc/group" <<'EOF'
 root:x:0:
@@ -280,7 +379,7 @@ oxidation:x:1000:
 oxidation-ssh:x:999:
 nogroup:x:65534:
 EOF
-printf '/bin/oxsh\n' > "$ROOTFS/etc/shells"
+printf '/bin/sh\n/bin/brush\n/bin/oxsh\n' > "$ROOTFS/etc/shells"
 printf 'oxidation\n' > "$ROOTFS/etc/hostname"
 # Persistent root is read-only: resolv.conf lives on tmpfs.
 ln -s /run/oxidation/resolv.conf "$ROOTFS/etc/resolv.conf"
@@ -355,6 +454,9 @@ service=agent:/bin/oxidation-agent
 service=web:/bin/oxidation-web --bind 127.0.0.1:9091 --token-file /var/lib/oxidation/web-token --drop-to-user nobody
 service=ssh:/bin/oxidation-ssh-beta serve --privsep --listen 0.0.0.0:22 --config /var/lib/oxidation/ssh/config
 EOF
+# shell= is the console login shell PID 1's getty execs after
+# authentication (brush /bin/sh shipped, oxsh explicit fallback).
+sed -i "s|^shell=.*|shell=$LOGIN_SHELL|" "$ROOTFS/etc/oxidation/pure.conf"
 
 # Guard default policy: default-deny, DHCP replies + SSH allowed.
 cat > "$ROOTFS/etc/oxidation/guard.conf" <<'EOF'

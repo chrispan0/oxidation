@@ -13,8 +13,11 @@
 # Usage:
 #   scripts/pure-build-rootfs.sh \
 #     --oxidation-bin DIR   # dir with oxidation-* / oxctl / oxpkg binaries
-#     --coreutils BIN       # uutils multicall binary
-#     [--nu BIN] [--brush BIN]            # nushell binary (login shell)
+#     --coreutils BIN       # uutils multicall binary (required)
+#     --brush BIN           # brush binary (required: /bin/sh and the
+#                           # login shell; build it with
+#                           # packaging/brush/build-brush.sh)
+#     [--nu BIN]            # optional nushell (not the login shell)
 #     [--sudo-bin DIR]      # dir with sudo-rs sudo/su/visudo binaries
 #     [--ntpd BIN]          # ntpd-rs binary
 #     --out DIR             # rootfs directory to create (must not exist)
@@ -25,11 +28,12 @@
 # libpam (C) and are flagged in the report instead of silently shipped.
 set -euo pipefail
 
-oxidation_bin="" coreutils="" nu="" sudo_bin="" ntpd="" out="" tarball=""
+oxidation_bin="" coreutils="" brush="" nu="" sudo_bin="" ntpd="" out="" tarball=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --oxidation-bin) oxidation_bin="$2"; shift 2 ;;
     --coreutils) coreutils="$2"; shift 2 ;;
+    --brush) brush="$2"; shift 2 ;;
     --nu) nu="$2"; shift 2 ;;
     --sudo-bin) sudo_bin="$2"; shift 2 ;;
     --ntpd) ntpd="$2"; shift 2 ;;
@@ -38,10 +42,19 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
-if [ -z "$oxidation_bin" ] || [ -z "$coreutils" ] || [ -z "$out" ]; then
-  echo "usage: $0 --oxidation-bin DIR --coreutils BIN --out DIR [--nu BIN] [--brush BIN] [--sudo-bin DIR] [--ntpd BIN] [--tarball FILE]" >&2
+if [ -z "$oxidation_bin" ] || [ -z "$coreutils" ] || [ -z "$brush" ] || [ -z "$out" ]; then
+  echo "usage: $0 --oxidation-bin DIR --coreutils BIN --brush BIN --out DIR [--nu BIN] [--sudo-bin DIR] [--ntpd BIN] [--tarball FILE]" >&2
+  echo "brush is required: shipped Pure rootfs has brush as /bin/sh and" >&2
+  echo "the login shell (docs/pure-shell-brush.md). Build the pinned" >&2
+  echo "static-musl brush with packaging/brush/build-brush.sh." >&2
   exit 2
 fi
+# Size budgets for the two always-shipped third-party binaries
+# (installed, stripped). Measured 2026-12-24: see
+# docs/pure-shell-brush.md / docs/pure-libc.md. A breach fails the
+# build so size growth is a reviewed decision, not drift.
+brush_budget=${OX_PURE_BRUSH_BUDGET_BYTES:-10000000}
+coreutils_budget=${OX_PURE_COREUTILS_BUDGET_BYTES:-14000000}
 [ ! -e "$out" ] || { echo "refusing to overwrite existing $out" >&2; exit 2; }
 
 fail=0
@@ -83,9 +96,20 @@ done
 ln -s ../usr/bin/oxidation-init "$out/sbin/init"
 
 # uutils coreutils multicall + one symlink per applet, including
-# cp/mv/rm/df (the four the appliance held back on GNU).
+# cp/mv/rm/df (the four the appliance held back on GNU in 1.x; in
+# Pure there is no GNU fallback, so they ship with the documented
+# caveats in docs/pure-libc.md, cross-filesystem mv mtime first).
+# Scope decision (2026-12-24): the full feat_os_unix_musl applet
+# set of the pinned uutils, one multicall binary, nothing else
+# from the GNU-tool family (no findutils/grep/sed/awk/tar yet).
 install -s -m 0755 "$coreutils" "$out/usr/bin/coreutils"
 check_static "$coreutils" "coreutils (uutils)" 0
+cu_size=$(stat -c%s "$out/usr/bin/coreutils")
+echo "coreutils installed size: $cu_size bytes (budget $coreutils_budget)"
+if [ "$cu_size" -gt "$coreutils_budget" ]; then
+  echo "ERROR: coreutils $cu_size bytes exceeds budget $coreutils_budget" >&2
+  fail=1
+fi
 applets="$("$coreutils" --list 2>/dev/null | sed -e 's/^\[ //' -e 's/ \]$//' || true)"
 if [ -z "$applets" ]; then
   echo "coreutils --list gave nothing; applet symlinks skipped" >&2
@@ -93,11 +117,45 @@ if [ -z "$applets" ]; then
 else
   count=0
   for a in $applets; do
+    if [ -e "$out/usr/bin/$a" ] || [ -L "$out/usr/bin/$a" ]; then
+      echo "coreutils applet $a skipped: name already in rootfs"
+      continue
+    fi
     ln -s coreutils "$out/usr/bin/$a"
     count=$((count + 1))
   done
   echo "coreutils applets linked: $count"
+  for required in cp mv rm df cat ls mkdir test false; do
+    case " $applets " in
+      *" $required "*) ;;
+      *) echo "ERROR: coreutils is missing required applet $required" >&2; fail=1 ;;
+    esac
+  done
 fi
+
+# brush: /bin/sh and the login shell (Chris, 2026-12-24). One
+# binary, symlinked, never copied: /bin -> usr/bin in this layout,
+# so usr/bin/sh -> brush is /bin/sh. No /bin/bash (see
+# docs/pure-shell-brush.md). oxsh (built into oxidation-init) is
+# linked as the documented fallback/rescue shell.
+install -s -m 0755 "$brush" "$out/usr/bin/brush"
+check_static "$brush" "brush" 0
+brush_size=$(stat -c%s "$out/usr/bin/brush")
+echo "brush installed size: $brush_size bytes (budget $brush_budget)"
+if [ "$brush_size" -gt "$brush_budget" ]; then
+  echo "ERROR: brush $brush_size bytes exceeds budget $brush_budget" >&2
+  fail=1
+fi
+ln -s brush "$out/usr/bin/sh"
+if [ -f "$out/usr/bin/oxidation-init" ]; then
+  ln -s oxidation-init "$out/usr/bin/oxsh"
+  ln -s oxidation-init "$out/usr/bin/poweroff"
+  ln -s oxidation-init "$out/usr/bin/reboot"
+fi
+echo "shell: /bin/sh -> brush (login shell); oxsh fallback linked"
+mkdir -p "$out/usr/share/oxidation"
+install -m 0644 "$(dirname "$0")/brush-sh-conformance.sh" \
+  "$out/usr/share/oxidation/brush-sh-conformance.sh"
 
 if [ -n "$nu" ]; then
   install -s -m 0755 "$nu" "$out/usr/bin/nu"
@@ -128,14 +186,13 @@ fi
 
 # Minimal account databases. Passwords are locked ("!") in the proof
 # rootfs: firstboot/user management sets real credentials (the Rust
-# passwd/shadow tooling gap is tracked in docs/pure-libc.md). nushell is
-# the login shell; /bin/sh is brush when --brush is provided
-# (decided 2026-12-24), otherwise absent and #!/bin/sh scripts fail
-# loudly rather than running under a non-POSIX shell.
+# passwd/shadow tooling gap is tracked in docs/pure-libc.md). brush
+# (/bin/sh) is the login shell; service accounts get /bin/false.
+# nushell, when supplied, is an optional interactive shell only.
 cat > "$out/etc/passwd" <<'EOF'
-root:x:0:0:root:/root:/usr/bin/nu
-nobody:x:65534:65534:nobody:/nonexistent:/usr/bin/nu
-ntpd:x:100:100:ntpd-rs:/nonexistent:/usr/bin/nu
+root:x:0:0:root:/root:/bin/sh
+nobody:x:65534:65534:nobody:/nonexistent:/bin/false
+ntpd:x:100:100:ntpd-rs:/nonexistent:/bin/false
 EOF
 cat > "$out/etc/group" <<'EOF'
 root:x:0:
@@ -149,7 +206,8 @@ nobody:!:20000:0:99999:7:::
 ntpd:!:20000:0:99999:7:::
 EOF
 chmod 0640 "$out/etc/shadow"
-printf '/usr/bin/nu\n/bin/sh\n/usr/bin/brush\n' > "$out/etc/shells"
+printf '/bin/sh\n/usr/bin/brush\n/usr/bin/oxsh\n' > "$out/etc/shells"
+if [ -n "$nu" ]; then printf '/usr/bin/nu\n' >> "$out/etc/shells"; fi
 printf 'oxidation-pure\n' > "$out/etc/hostname"
 cat > "$out/etc/os-release" <<'EOF'
 NAME="Oxidation Pure"

@@ -8,6 +8,7 @@ BRUSH_GIT_URL=${BRUSH_GIT_URL:-https://github.com/reubeno/brush}
 BRUSH_GIT_REV=${BRUSH_GIT_REV:-c10a42388bced8949a905fb784040ca31eb1ae93} # brush-shell-v0.5.0
 OUT=${OUT:-output/brush}
 TARGET=${TARGET:-x86_64-unknown-linux-musl}
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 mkdir -p "$OUT"
 
 if [ -n "${BRUSH_VERSION:-}" ]; then
