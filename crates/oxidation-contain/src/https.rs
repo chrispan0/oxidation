@@ -6,18 +6,20 @@
 //!
 //! Deliberately not a general HTTP client: GET only, https only,
 //! no compression (`Accept-Encoding: identity`), redirects and
-//! auth are the puller's job. Bodies are held in memory with a
-//! hard cap; streaming large layers to disk is a recorded gap
-//! (docs/pure-containers.md), and exceeding the cap is a loud
-//! error, never a truncated blob (digest check would catch it
-//! anyway, but failing early is cheaper).
+//! auth are the puller's job. `get` buffers with a hard cap
+//! (manifests, tokens); `get_streaming` writes the body to a
+//! sink as it arrives with the caller's byte cap enforced
+//! before each write, so layers stream to disk and a hostile
+//! or broken registry cannot fill memory or disk past the
+//! descriptor size. Exceeding a cap is a loud error, never a
+//! truncated blob.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::pull::{HttpRequest, HttpResponse, HttpTransport};
+use crate::pull::{HttpRequest, HttpResponse, HttpTransport, StreamResponse};
 
 /// In-memory body cap. Busybox-class layers are far below this;
 /// multi-GB images need the streaming follow-up.
@@ -93,8 +95,11 @@ fn parse_url(url: &str) -> Result<ParsedUrl, String> {
     })
 }
 
-impl HttpTransport for HttpsTransport {
-    fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse, String> {
+impl HttpsTransport {
+    fn open(
+        &self,
+        request: &HttpRequest,
+    ) -> Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>, String> {
         let url = parse_url(&request.url)?;
         for (name, value) in &request.headers {
             if name.contains(['\r', '\n', ':']) || value.contains(['\r', '\n']) {
@@ -107,7 +112,6 @@ impl HttpTransport for HttpsTransport {
             .map_err(|e| format!("TLS client: {e}"))?;
         let socket = connect(&url)?;
         let mut stream = rustls::StreamOwned::new(conn, socket);
-
         let mut req = format!(
             "GET {} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
             url.path, url.authority
@@ -120,11 +124,233 @@ impl HttpTransport for HttpsTransport {
             .write_all(req.as_bytes())
             .and_then(|()| stream.flush())
             .map_err(|e| format!("send GET {}: {e}", request.url))?;
+        Ok(stream)
+    }
+}
 
-        let raw = read_capped(&mut stream, MAX_BODY_BYTES + 64 * 1024)?;
+impl HttpTransport for HttpsTransport {
+    fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse, String> {
+        let mut body: Vec<u8> = Vec::new();
+        let head = self.get_streaming(request, &mut body, MAX_BODY_BYTES as u64)?;
+        Ok(HttpResponse {
+            status: head.status,
+            headers: head.headers,
+            body,
+        })
+    }
+
+    fn get_streaming(
+        &mut self,
+        request: &HttpRequest,
+        sink: &mut dyn Write,
+        max_bytes: u64,
+    ) -> Result<StreamResponse, String> {
+        let mut stream = self.open(request)?;
+        let deadline = Instant::now() + OVERALL_TIMEOUT;
+        let mut reader = BufferedReader::new(&mut stream, deadline);
+        let (status, headers) = reader.read_head()?;
+        let bytes_written = reader.stream_body(&headers, sink, max_bytes)?;
         stream.conn.send_close_notify();
         let _ = stream.conn.write_tls(&mut stream.sock);
-        parse_response(&raw)
+        Ok(StreamResponse {
+            status,
+            headers,
+            bytes_written,
+        })
+    }
+}
+
+/// Incremental HTTP response reader over a TLS stream: header
+/// block first (capped), then body framing (chunked /
+/// content-length / close-delimited) streamed to a sink.
+struct BufferedReader<'a, R: Read> {
+    inner: &'a mut R,
+    pending: std::collections::VecDeque<u8>,
+    deadline: Instant,
+    eof: bool,
+}
+
+impl<'a, R: Read> BufferedReader<'a, R> {
+    fn new(inner: &'a mut R, deadline: Instant) -> Self {
+        Self {
+            inner,
+            pending: std::collections::VecDeque::new(),
+            deadline,
+            eof: false,
+        }
+    }
+
+    fn fill(&mut self) -> Result<bool, String> {
+        if self.eof {
+            return Ok(false);
+        }
+        if Instant::now() >= self.deadline {
+            return Err("HTTPS response exceeded overall timeout".into());
+        }
+        let mut buf = [0u8; 64 * 1024];
+        match self.inner.read(&mut buf) {
+            Ok(0) => {
+                self.eof = true;
+                Ok(false)
+            }
+            Ok(n) => {
+                self.pending.extend(&buf[..n]);
+                Ok(true)
+            }
+            // rustls surfaces a peer that closes without
+            // close_notify as UnexpectedEof; with Connection:
+            // close, body framing is the judge of completeness.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.eof = true;
+                Ok(false)
+            }
+            Err(e) => Err(format!("read HTTPS response: {e}")),
+        }
+    }
+
+    fn read_head(&mut self) -> Result<(u16, Vec<(String, String)>), String> {
+        loop {
+            let buffered: Vec<u8> = self.pending.iter().copied().collect();
+            if let Some(end) = find(&buffered, b"\r\n\r\n") {
+                let head = std::str::from_utf8(&buffered[..end])
+                    .map_err(|_| "malformed HTTP response: headers not UTF-8".to_string())?;
+                let mut lines = head.split("\r\n");
+                let status_line = lines.next().unwrap_or("");
+                let status: u16 = status_line
+                    .strip_prefix("HTTP/1.1 ")
+                    .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
+                    .and_then(|rest| rest.get(..3))
+                    .and_then(|code| code.parse().ok())
+                    .ok_or_else(|| format!("malformed HTTP status line: {status_line:?}"))?;
+                let mut headers = Vec::new();
+                for line in lines {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let (name, value) = line
+                        .split_once(':')
+                        .ok_or_else(|| format!("malformed HTTP header: {line:?}"))?;
+                    headers.push((name.trim().to_string(), value.trim().to_string()));
+                }
+                self.pending.drain(..end + 4);
+                return Ok((status, headers));
+            }
+            if buffered.len() > 64 * 1024 {
+                return Err("malformed HTTP response: header block too large".into());
+            }
+            if !self.fill()? {
+                return Err("malformed HTTP response: no header end".into());
+            }
+        }
+    }
+
+    /// Write up to `want` body bytes to sink; returns bytes
+    /// written (0 only at clean EOF).
+    fn pump(
+        &mut self,
+        sink: &mut dyn Write,
+        want: u64,
+        written: &mut u64,
+        max_bytes: u64,
+    ) -> Result<u64, String> {
+        let mut moved = 0u64;
+        while moved < want {
+            if self.pending.is_empty() && !self.fill()? {
+                break;
+            }
+            let take = (want - moved).min(self.pending.len() as u64) as usize;
+            if *written + take as u64 > max_bytes {
+                return Err(format!(
+                    "HTTPS response body exceeds cap ({max_bytes} bytes); refusing"
+                ));
+            }
+            let chunk: Vec<u8> = self.pending.drain(..take).collect();
+            sink.write_all(&chunk)
+                .map_err(|e| format!("write streamed body: {e}"))?;
+            *written += take as u64;
+            moved += take as u64;
+        }
+        Ok(moved)
+    }
+
+    fn read_line(&mut self) -> Result<Option<String>, String> {
+        loop {
+            let buffered: Vec<u8> = self.pending.iter().copied().collect();
+            if let Some(end) = find(&buffered, b"\r\n") {
+                let line = std::str::from_utf8(&buffered[..end])
+                    .map_err(|_| "chunked body: line not UTF-8".to_string())?
+                    .to_string();
+                self.pending.drain(..end + 2);
+                return Ok(Some(line));
+            }
+            if buffered.len() > 8192 {
+                return Err("chunked body: line too long".into());
+            }
+            if !self.fill()? {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn stream_body(
+        &mut self,
+        headers: &[(String, String)],
+        sink: &mut dyn Write,
+        max_bytes: u64,
+    ) -> Result<u64, String> {
+        let header = |name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        };
+        let mut written = 0u64;
+        if header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) {
+            loop {
+                let line = self
+                    .read_line()?
+                    .ok_or("chunked body: missing chunk size line")?;
+                let size = u64::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+                    .map_err(|_| format!("chunked body: bad chunk size {line:?}"))?;
+                if size == 0 {
+                    // Trailer lines until an empty line.
+                    loop {
+                        match self.read_line()? {
+                            Some(line) if !line.is_empty() => {}
+                            _ => break,
+                        }
+                    }
+                    return Ok(written);
+                }
+                let moved = self.pump(sink, size, &mut written, max_bytes)?;
+                if moved != size {
+                    return Err("chunked body: truncated chunk".into());
+                }
+                match self.read_line()? {
+                    Some(line) if line.is_empty() => {}
+                    _ => return Err("chunked body: missing CRLF after chunk".into()),
+                }
+            }
+        }
+        if let Some(len) = header("content-length") {
+            let len: u64 = len
+                .parse()
+                .map_err(|_| format!("invalid Content-Length: {len}"))?;
+            let moved = self.pump(sink, len, &mut written, max_bytes)?;
+            if moved != len {
+                return Err(format!(
+                    "truncated HTTP body: Content-Length {len}, got {moved}"
+                ));
+            }
+            return Ok(written);
+        }
+        // Close-delimited body.
+        loop {
+            let moved = self.pump(sink, u64::MAX, &mut written, max_bytes)?;
+            if moved == 0 {
+                return Ok(written);
+            }
+        }
     }
 }
 
@@ -157,37 +383,7 @@ fn connect(url: &ParsedUrl) -> Result<TcpStream, String> {
     ))
 }
 
-fn read_capped(stream: &mut impl Read, cap: usize) -> Result<Vec<u8>, String> {
-    let deadline = Instant::now() + OVERALL_TIMEOUT;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        if Instant::now() >= deadline {
-            return Err("HTTPS response exceeded overall timeout".into());
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => return Ok(out),
-            Ok(n) => {
-                if out.len() + n > cap {
-                    return Err(format!(
-                        "HTTPS response exceeds in-memory cap ({cap} bytes); \
-                         streaming pull is not implemented yet"
-                    ));
-                }
-                out.extend_from_slice(&buf[..n]);
-            }
-            // rustls surfaces a peer that closes without
-            // close_notify as UnexpectedEof; with Connection:
-            // close and a complete Content-Length/chunked body
-            // already buffered, parse_response is the judge.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => {
-                return Ok(out);
-            }
-            Err(e) => return Err(format!("read HTTPS response: {e}")),
-        }
-    }
-}
-
+#[cfg(test)]
 fn parse_response(raw: &[u8]) -> Result<HttpResponse, String> {
     let header_end = find(raw, b"\r\n\r\n").ok_or("malformed HTTP response: no header end")?;
     let head = std::str::from_utf8(&raw[..header_end])
@@ -251,6 +447,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+#[cfg(test)]
 fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -308,6 +505,45 @@ mod tests {
         assert!(parse_response(b"nonsense").is_err());
         assert!(parse_response(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn streaming_body_framings_and_cap() {
+        let run = |raw: &[u8], cap: u64| -> Result<(u16, Vec<u8>), String> {
+            let mut cursor = std::io::Cursor::new(raw.to_vec());
+            let mut reader =
+                BufferedReader::new(&mut cursor, Instant::now() + Duration::from_secs(5));
+            let (status, headers) = reader.read_head()?;
+            let mut sink: Vec<u8> = Vec::new();
+            reader.stream_body(&headers, &mut sink, cap)?;
+            Ok((status, sink))
+        };
+        let (status, body) = run(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA",
+            100,
+        )
+        .unwrap();
+        assert_eq!((status, body.as_slice()), (200, b"hello".as_slice()));
+        let (_, body) = run(
+            b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://storage.example.net/x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n",
+            100,
+        )
+        .unwrap();
+        assert_eq!(body, b"hello world");
+        let (_, body) = run(b"HTTP/1.1 200 OK\r\n\r\nclose-delimited", 100).unwrap();
+        assert_eq!(body, b"close-delimited");
+        // Cap enforced mid-stream, truncation named.
+        assert!(run(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789",
+            4
+        )
+        .is_err());
+        assert!(run(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort", 100).is_err());
+        assert!(run(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n",
+            100
         )
         .is_err());
     }

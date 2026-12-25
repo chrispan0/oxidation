@@ -369,11 +369,55 @@ impl HttpResponse {
     }
 }
 
+/// Response head for a streamed GET: body went to the sink.
+#[derive(Clone, Debug)]
+pub struct StreamResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub bytes_written: u64,
+}
+
+impl StreamResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 /// One GET, no redirect/auth handling: that logic lives in the
 /// puller so it is testable against a mock. Implementations must
 /// speak HTTPS only and verify certificates.
 pub trait HttpTransport {
     fn get(&mut self, request: &HttpRequest) -> Result<HttpResponse, String>;
+
+    /// Stream the response body to `sink`, refusing more than
+    /// `max_bytes`. The default buffers through `get` (mocks,
+    /// small bodies); the real HTTPS transport overrides it so
+    /// multi-GB layers never sit in memory. On error the sink
+    /// may hold a partial body: callers discard it.
+    fn get_streaming(
+        &mut self,
+        request: &HttpRequest,
+        sink: &mut dyn std::io::Write,
+        max_bytes: u64,
+    ) -> Result<StreamResponse, String> {
+        let response = self.get(request)?;
+        if response.body.len() as u64 > max_bytes {
+            return Err(format!(
+                "response body {} bytes exceeds cap {max_bytes}",
+                response.body.len()
+            ));
+        }
+        sink.write_all(&response.body)
+            .map_err(|e| format!("write streamed body: {e}"))?;
+        Ok(StreamResponse {
+            status: response.status,
+            headers: response.headers,
+            bytes_written: response.body.len() as u64,
+        })
+    }
 }
 
 fn url_host(url: &str) -> Option<&str> {
@@ -727,15 +771,10 @@ impl<T: HttpTransport, V: ImageVerifier> Puller<T, V> {
         std::fs::create_dir_all(&blob_dir)
             .map_err(|e| format!("create {}: {e}", blob_dir.display()))?;
         let path = blob_dir.join(hex);
-        if path.exists() {
-            // Already stored: re-verify rather than trust, skip
-            // the download only if it still hashes correctly.
-            let existing = std::fs::read(&path)
-                .map_err(|e| format!("read stored blob {}: {e}", descriptor.digest))?;
-            if verify_blob(&existing, descriptor).is_ok() {
-                return Ok(path);
-            }
-            // Corrupt stored blob: fall through and refetch.
+        if path.exists() && verify_stored_blob(store, descriptor).is_ok() {
+            // Already stored and still hashes correctly
+            // (streaming re-verification, never trusted blind).
+            return Ok(path);
         }
         let url = format!(
             "https://{}/v2/{}/blobs/{}",
@@ -743,16 +782,103 @@ impl<T: HttpTransport, V: ImageVerifier> Puller<T, V> {
             image.repository,
             descriptor.digest
         );
-        let response = self.get(&url, None)?;
-        if response.status != 200 {
-            return Err(format!(
-                "blob fetch {}: HTTP {}",
-                descriptor.digest, response.status
-            ));
+        // Stream to a temp file in the blob dir, hashing as bytes
+        // land; rename into place only after size + digest match.
+        // A failed or interrupted pull leaves no partial blob at
+        // the content-addressed path.
+        let tmp = blob_dir.join(format!(".{hex}.tmp-{}", std::process::id()));
+        let result = self.fetch_blob_streaming(&url, descriptor, &tmp);
+        match result {
+            Ok(()) => {
+                std::fs::rename(&tmp, &path)
+                    .map_err(|e| format!("rename blob to {}: {e}", path.display()))?;
+                Ok(path)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
         }
-        verify_blob(&response.body, descriptor)?;
-        write_atomic(&path, &response.body)?;
-        Ok(path)
+    }
+
+    fn fetch_blob_streaming(
+        &mut self,
+        url: &str,
+        descriptor: &Descriptor,
+        tmp: &Path,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        let mut current = url.to_string();
+        let mut auth_retried = false;
+        for _ in 0..=MAX_REDIRECTS {
+            let mut headers = vec![("User-Agent".into(), "oxidation-contain/alpha".into())];
+            if let Some(token) = &self.token {
+                if url_host(&current) == url_host(url) {
+                    headers.push(("Authorization".into(), format!("Bearer {token}")));
+                }
+            }
+            let file =
+                std::fs::File::create(tmp).map_err(|e| format!("create {}: {e}", tmp.display()))?;
+            let mut sink = HashWriter {
+                inner: file,
+                hasher: sha256::Sha256::new(),
+                bytes: 0,
+            };
+            let response = self.transport.get_streaming(
+                &HttpRequest {
+                    url: current.clone(),
+                    headers,
+                },
+                &mut sink,
+                descriptor.size,
+            )?;
+            match response.status {
+                200 => {
+                    sink.inner
+                        .flush()
+                        .map_err(|e| format!("flush blob temp: {e}"))?;
+                    if sink.bytes != descriptor.size {
+                        return Err(format!(
+                            "blob {} size mismatch: descriptor {}, body {}",
+                            descriptor.digest, descriptor.size, sink.bytes
+                        ));
+                    }
+                    let digest = format!("sha256:{}", sha256::to_hex(&sink.hasher.finalize()));
+                    if digest != descriptor.digest {
+                        return Err(format!(
+                            "blob digest mismatch: descriptor {}, body hashes to {digest}",
+                            descriptor.digest
+                        ));
+                    }
+                    return Ok(());
+                }
+                301 | 302 | 303 | 307 | 308 => {
+                    let location = response
+                        .header("location")
+                        .ok_or("redirect without Location header")?
+                        .to_string();
+                    if !location.starts_with("https://") {
+                        return Err(format!("refusing non-https redirect to {location}"));
+                    }
+                    current = location;
+                }
+                401 if !auth_retried => {
+                    auth_retried = true;
+                    let challenge = response
+                        .header("www-authenticate")
+                        .ok_or("401 without WWW-Authenticate")?
+                        .to_string();
+                    self.token = Some(self.fetch_token(&challenge)?);
+                }
+                status => {
+                    return Err(format!("blob fetch {}: HTTP {status}", descriptor.digest));
+                }
+            }
+            // Redirect/auth hop: the temp file is recreated at
+            // the top of the next iteration, discarding whatever
+            // body the hop carried.
+        }
+        Err(format!("too many redirects/auth retries for {url}"))
     }
 
     /// GET with anonymous Bearer token flow and https-only
@@ -836,23 +962,23 @@ impl<T: HttpTransport, V: ImageVerifier> Puller<T, V> {
     }
 }
 
-fn verify_blob(body: &[u8], descriptor: &Descriptor) -> Result<(), String> {
-    if u64::try_from(body.len()).unwrap_or(u64::MAX) != descriptor.size {
-        return Err(format!(
-            "blob {} size mismatch: descriptor {}, body {}",
-            descriptor.digest,
-            descriptor.size,
-            body.len()
-        ));
+/// Write sink that hashes and counts as bytes stream through.
+struct HashWriter {
+    inner: std::fs::File,
+    hasher: sha256::Sha256,
+    bytes: u64,
+}
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes += n as u64;
+        Ok(n)
     }
-    let digest = format!("sha256:{}", sha256::digest_hex(body));
-    if digest != descriptor.digest {
-        return Err(format!(
-            "blob digest mismatch: descriptor {}, body hashes to {}",
-            descriptor.digest, digest
-        ));
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
-    Ok(())
 }
 
 fn write_atomic(path: &Path, body: &[u8]) -> Result<(), String> {

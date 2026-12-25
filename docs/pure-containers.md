@@ -93,9 +93,14 @@ Measured 2026-12-24, BITSoc (kernel 6.19.14, cgroup v2) and QEMU:
   policy/digest logic tests offline against a mock registry
   with real fixture digests; HTTPS is rustls (ring, native
   roots, same pins as oxidation-telemetry) behind the feature.
-  Bodies are in-memory with a 2 GiB cap — streaming large
-  layers to disk is a recorded gap, exceeding the cap errors
-  loud instead of truncating.
+  Manifests/tokens are buffered with caps; blobs stream to a
+  temp file in the store hashing as bytes land, capped at the
+  descriptor size before each write, renamed into the
+  content-addressed path only after size + SHA-256 match, so
+  multi-GB layers never sit in memory and a failed pull leaves
+  no partial blob. Stored blobs re-verify streaming on reuse.
+  Live streaming proof (laptop, 2026-12-24): busybox pull
+  1.9 s, stored digests match independent `sha256sum`.
 - Live proof (laptop, 2026-12-24): `oxidation-contain-pull
   busybox:latest --allow-unsigned` pulled in 2.2 s, manifest
   `sha256:60b3536c…` and config `62fb3ecf…` matching the Podman
