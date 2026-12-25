@@ -30,6 +30,30 @@
 //! evidence mandatory and fails closed until the hook exists. See
 //! docs/pure-network-ssh.md for the honest gate list.
 //!
+//! Signature-hook assessment (russh =0.67.1, source-checked
+//! 2026-12-25): `VerifiedPublicKey` carries only `public_key` and
+//! `algorithm`; `PublicKeyOffer` likewise; `Session` exposes no
+//! exchange hash/session id (`remote_sshid` is the client version
+//! string); the certificate callback gets the certificate but not
+//! the auth signature. There is no hook to enable — it needs an
+//! upstream additive change (both structs are `#[non_exhaustive]`).
+//! And the hook alone would not bind evidence to *this*
+//! connection: the session id would still be worker-asserted, the
+//! monitor nonce is not in the RFC 4252 signed data, and a worker
+//! that terminated one legitimate login has seen a valid
+//! (session id, signature) pair it could replay on a fresh
+//! connection. The monitor therefore consumes each verified pair
+//! exactly once (bounded set, fail closed when full), so a
+//! captured pair is dead after the legitimate login uses it. The
+//! residual — a worker suppressing the real evidence and spending
+//! the pair itself, or simply proxying the authenticated channel
+//! it terminates — is inherent to a worker that terminates KEX;
+//! true binding needs the monitor in the KEX transcript (remote
+//! signer / exchange-hash verification), which is the same
+//! upstream gate as the host-key signer. Privsep's claim stays
+//! pre-auth containment plus monitor approval, not channel
+//! confidentiality from the worker.
+//!
 //! Zero `unsafe` here, as everywhere in Oxidation code. The syscall
 //! plumbing lives in pinned dependencies: `rustix` (socketpair fd
 //! passing via SCM_RIGHTS, `no_new_privs`), `nix` (uid/gid drops),
@@ -37,7 +61,7 @@
 //! crates contain `unsafe` internally; Oxidation code calls only
 //! their safe APIs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -868,10 +892,18 @@ pub fn verify_auth_signature(
 /// authorized entries themselves for restrictions and signature
 /// verification. Reloaded from disk by the monitor on every
 /// decision so key removal takes effect immediately.
+/// Cap on remembered consumed signature pairs. When full the
+/// monitor fails closed rather than forgetting one (a forgotten
+/// pair could be replayed); a monitor restart clears the set,
+/// which is why this is replay mitigation, not connection
+/// binding — see the module docs.
+pub const MAX_CONSUMED_SIGNATURES: usize = 4096;
+
 pub struct MonitorAuth {
     pub admin_user: String,
     pub require_signature: bool,
     monitor: Monitor,
+    consumed_signatures: HashSet<String>,
 }
 
 impl MonitorAuth {
@@ -891,6 +923,7 @@ impl MonitorAuth {
             admin_user,
             require_signature,
             monitor: Monitor::new(fingerprints, admin_uid, admin_gid, admin_home),
+            consumed_signatures: HashSet::new(),
         })
     }
 
@@ -974,6 +1007,22 @@ impl MonitorAuth {
                     hex_decode(signature_hex).map_err(|_| RejectReason::InvalidClaim)?;
                 verify_auth_signature(&entry.key_b64, &session_id, user, &signature)
                     .map_err(|_| RejectReason::UnauthorizedKey)?;
+                // Consume the pair exactly once. The session id
+                // is worker-asserted (the monitor cannot see the
+                // KEX transcript), so without this a worker that
+                // observed one legitimate login could replay its
+                // (session id, signature) on a fresh connection
+                // with a fresh nonce — the nonce is not in the
+                // signed data. Burning the pair here, before the
+                // contract checks, is fail-closed: a banned or
+                // expired attempt still spends it, and the real
+                // client simply re-signs on a new connection.
+                let pair = format!("{}:{}", hex_encode(&session_id), hex_encode(&signature));
+                if self.consumed_signatures.len() >= MAX_CONSUMED_SIGNATURES
+                    || !self.consumed_signatures.insert(pair)
+                {
+                    return Err(RejectReason::Replay);
+                }
             }
             (None, None) => {
                 if self.require_signature {
@@ -1033,6 +1082,23 @@ mod tests {
         IpcMessage::Evidence {
             conn_id: 7,
             nonce: "abcd".into(),
+            fingerprint: fingerprint.into(),
+            user: "admin".into(),
+            session_id_hex: session_id.map(hex_encode),
+            signature_hex: signature.map(hex_encode),
+        }
+    }
+
+    fn evidence_conn(
+        conn_id: u64,
+        nonce: &str,
+        fingerprint: &str,
+        session_id: Option<&[u8]>,
+        signature: Option<&[u8]>,
+    ) -> IpcMessage {
+        IpcMessage::Evidence {
+            conn_id,
+            nonce: nonce.into(),
             fingerprint: fingerprint.into(),
             user: "admin".into(),
             session_id_hex: session_id.map(hex_encode),
@@ -1244,6 +1310,32 @@ mod tests {
             Err(RejectReason::Replay)
         );
 
+        // Cross-connection replay: a compromised worker that
+        // observed the legitimate login replays the same
+        // (session id, signature) pair on a fresh connection
+        // with a fresh monitor nonce. The pair was consumed by
+        // the real login, so this dies even though the signature
+        // itself verifies and conn/nonce are new.
+        assert_eq!(
+            auth.decide_evidence(
+                &authorized,
+                &evidence_conn(
+                    8,
+                    "ef01",
+                    &fingerprint,
+                    Some(&session_id),
+                    Some(signature_bytes)
+                ),
+                8,
+                "ef01",
+                "192.0.2.10".parse().unwrap(),
+                false,
+                1_000,
+                2_000,
+            ),
+            Err(RejectReason::Replay)
+        );
+
         // Signature from a different key (worker compromise
         // simulation: it knows the authorized fingerprint but not
         // the client's private key) is rejected.
@@ -1264,8 +1356,8 @@ mod tests {
             Err(RejectReason::UnauthorizedKey)
         );
 
-        // Signature over a different session id (replayed from
-        // another connection) is rejected.
+        // Signature over a different session id than the one
+        // claimed is rejected (mismatched pair).
         let other_session =
             rfc4252_signed_data(&[3u8; 32], "admin", &base64_decode(&blob).unwrap());
         let replayed = keypair.sign(&other_session);
