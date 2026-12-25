@@ -375,25 +375,6 @@ impl WizardIo for ConsoleIo {
     }
 }
 
-/// Generated console password: 20 characters from `/dev/urandom`
-/// over an unambiguous alphabet (no 0/O/1/l), rejection-sampled.
-fn generate_console_password() -> Result<String, String> {
-    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    let mut urandom = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
-    let mut password = String::new();
-    let mut byte = [0u8; 1];
-    while password.len() < 20 {
-        urandom
-            .read_exact(&mut byte)
-            .map_err(|e| format!("read /dev/urandom: {e}"))?;
-        let limit = 256 - (256 % ALPHABET.len());
-        if (byte[0] as usize) < limit {
-            password.push(ALPHABET[byte[0] as usize % ALPHABET.len()] as char);
-        }
-    }
-    Ok(password)
-}
-
 fn main() {
     let args = parse_args();
     let config = FirstbootConfig {
@@ -466,13 +447,7 @@ fn main() {
                 wizard_console.display()
             )
         })?;
-        run_wizard(
-            &mut io,
-            &default_admin,
-            "oxidation",
-            &generate_console_password,
-        )
-        .map_err(|e| e.to_string())
+        run_wizard(&mut io, &default_admin, "oxidation").map_err(|e| e.to_string())
     };
 
     let mut options = SeedOptions {

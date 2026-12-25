@@ -8,10 +8,9 @@
 //!   checks `is_terminal` on `/dev/console`; there is no network
 //!   path into this code, networking is still withheld).
 //! - Prompts for the admin username and hostname, then one
-//!   credential: paste an SSH public key, set a console password
-//!   (echo off, typed twice), or generate a console password
-//!   (shown once, retyped to prove it was recorded). Passwords
-//!   are Argon2id-hashed in memory; plaintext is never written.
+//!   credential: paste an SSH public key, or set your own
+//!   console password (echo off, typed twice). Passwords are
+//!   Argon2id-hashed in memory; plaintext is never written.
 //! - Nothing is written until the operator confirms the summary
 //!   with `YES`. Timeout, EOF, Ctrl-C, too many bad answers, or a
 //!   non-`YES` confirmation all abort with nothing written, and
@@ -149,35 +148,12 @@ fn prompt_set_password(io: &mut dyn WizardIo) -> Result<String, WizardError> {
     ))
 }
 
-fn prompt_generated_password(
-    io: &mut dyn WizardIo,
-    generate: &dyn Fn() -> Result<String, String>,
-) -> Result<String, WizardError> {
-    let password = generate().map_err(WizardError::Io)?;
-    io.say(&format!(
-        "\nGenerated console password (shown once, write it down now):\n\n    {password}\n\n"
-    ));
-    for _ in 0..MAX_ATTEMPTS {
-        let typed = io.prompt("Retype the generated password to confirm: ")?;
-        if typed.trim() == password {
-            return Ok(password);
-        }
-        io.say("  That did not match the generated password.\n");
-    }
-    Err(WizardError::Aborted(
-        "generated password was not confirmed; nothing was written".to_string(),
-    ))
-}
-
 /// Run the wizard state machine. On `Ok` the caller writes the
 /// identity to var; on any `Err` nothing has been written.
-/// `generate_password` supplies the generated-password path
-/// (kernel RNG in the binary, fixed text in tests).
 pub fn run_wizard(
     io: &mut dyn WizardIo,
     default_admin: &str,
     default_hostname: &str,
-    generate_password: &dyn Fn() -> Result<String, String>,
 ) -> Result<SeedConfig, WizardError> {
     io.say(
         "\nOxidation Pure first-boot setup\n\
@@ -209,10 +185,9 @@ pub fn run_wizard(
         io.say(
             "\nFirst credential:\n\
              \x20 1) Paste an SSH public key (recommended)\n\
-             \x20 2) Set a console password\n\
-             \x20 3) Generate a console password\n",
+             \x20 2) Set a console password\n",
         );
-        let choice = io.prompt("Choose 1, 2 or 3 [1]: ")?;
+        let choice = io.prompt("Choose 1 or 2 [1]: ")?;
         match choice.trim() {
             "" | "1" => {
                 authorized_keys = prompt_keys(io)?;
@@ -226,15 +201,8 @@ pub fn run_wizard(
                 credential_summary = "console password (set)".to_string();
                 break;
             }
-            "3" => {
-                let password = prompt_generated_password(io, generate_password)?;
-                console_password_hash =
-                    Some(hash_console_password(&password).map_err(WizardError::Io)?);
-                credential_summary = "console password (generated)".to_string();
-                break;
-            }
             _ => {
-                io.say("  Enter 1, 2 or 3.\n");
+                io.say("  Enter 1 or 2.\n");
                 if attempt == MAX_ATTEMPTS - 1 {
                     return Err(WizardError::Aborted(
                         "no credential type was chosen".to_string(),
@@ -305,14 +273,10 @@ mod tests {
         }
     }
 
-    fn fixed_password() -> Result<String, String> {
-        Ok("generated-password-123".to_string())
-    }
-
     #[test]
     fn ssh_key_path_with_defaults() {
         let mut io = MockIo::new(&["", "", "", TEST_PUB, "", "YES"], &[]);
-        let seed = run_wizard(&mut io, "oxidation", "oxidation", &fixed_password).unwrap();
+        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
         assert_eq!(seed.admin_user.as_deref(), Some("oxidation"));
         assert_eq!(seed.authorized_keys.len(), 1);
         assert_eq!(seed.source, SeedSource::Wizard);
@@ -325,35 +289,11 @@ mod tests {
             &["chris", "pure-01", "2", "YES"],
             &["correct horse battery", "correct horse battery"],
         );
-        let seed = run_wizard(&mut io, "oxidation", "oxidation", &fixed_password).unwrap();
+        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
         let hash = seed.console_password_hash.unwrap();
         assert!(hash.starts_with("$argon2id$"));
         assert!(!io.said.contains("correct horse"));
         assert!(seed.authorized_keys.is_empty());
-    }
-
-    #[test]
-    fn generated_password_must_be_retyped() {
-        let mut io = MockIo::new(
-            &[
-                "chris",
-                "pure-01",
-                "3",
-                "wrong",
-                "generated-password-123",
-                "YES",
-            ],
-            &[],
-        );
-        let seed = run_wizard(&mut io, "oxidation", "oxidation", &fixed_password).unwrap();
-        assert!(seed.console_password_hash.is_some());
-        assert!(io.said.contains("shown once"));
-
-        let mut io = MockIo::new(&["chris", "pure-01", "3", "no", "no", "no"], &[]);
-        assert!(matches!(
-            run_wizard(&mut io, "oxidation", "oxidation", &fixed_password),
-            Err(WizardError::Aborted(_))
-        ));
     }
 
     #[test]
@@ -362,19 +302,19 @@ mod tests {
         let mut io = MockIo::new(&[], &[]);
         io.answers.push_front(Err(WizardError::Timeout));
         assert_eq!(
-            run_wizard(&mut io, "oxidation", "oxidation", &fixed_password),
+            run_wizard(&mut io, "oxidation", "oxidation"),
             Err(WizardError::Timeout)
         );
         // EOF mid-flow.
         let mut io = MockIo::new(&["chris"], &[]);
         assert_eq!(
-            run_wizard(&mut io, "oxidation", "oxidation", &fixed_password),
+            run_wizard(&mut io, "oxidation", "oxidation"),
             Err(WizardError::Eof)
         );
         // Declined confirmation.
         let mut io = MockIo::new(&["", "", "1", TEST_PUB, "", "no"], &[]);
         assert!(matches!(
-            run_wizard(&mut io, "oxidation", "oxidation", &fixed_password),
+            run_wizard(&mut io, "oxidation", "oxidation"),
             Err(WizardError::Aborted(_))
         ));
     }
@@ -396,12 +336,12 @@ mod tests {
             ],
             &[],
         );
-        let seed = run_wizard(&mut io, "oxidation", "oxidation", &fixed_password).unwrap();
+        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
         assert_eq!(seed.admin_user.as_deref(), Some("chris"));
 
         let mut io = MockIo::new(&["root", "root", "root"], &[]);
         assert!(matches!(
-            run_wizard(&mut io, "oxidation", "oxidation", &fixed_password),
+            run_wizard(&mut io, "oxidation", "oxidation"),
             Err(WizardError::Aborted(_))
         ));
 
@@ -418,7 +358,7 @@ mod tests {
         );
         // First attempt: short. Second: mismatch. Third succeeds
         // only if attempts allow; MAX_ATTEMPTS=3 covers it.
-        let seed = run_wizard(&mut io, "oxidation", "oxidation", &fixed_password).unwrap();
+        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
         assert!(seed.console_password_hash.is_some());
     }
 }
