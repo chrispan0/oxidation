@@ -115,3 +115,48 @@ less is reported as the specific leg that failed.
 - A snapshot is not a substitute for the A/B slot story: updates
   roll back code, backups restore state. Both are needed; neither
   covers the other's failure.
+
+## User-files drill evidence (2026-12-25)
+
+Decision (Chris, 2026-12-25): backup scope for the admin
+account is user files only. No sudo/doas ships, and the
+whole-`/var` snapshot as uid 1000 failing with
+`Permission denied` is the expected, accepted behaviour —
+not a blocker. Identity files above still need a root shell
+(console/rescue) to snapshot; that drill remains owed and
+is not claimed here.
+
+Measured 2026-12-25 in QEMU/KVM on BITSoc against the
+keyless alpha bundle at `1df3bdf` (manifest `keyless: true`;
+image-identical to `3068aa5`), booting a copy of the dist
+qcow2 with an ephemeral seed key, admin `oxidation`
+(uid 1000). Markers under `~/drill` (text file, nested note,
+empty file, 64 KiB random blob, one symlink) were hashed,
+then:
+
+```sh
+oxidation-backup snapshot --source /var/home/oxidation --dest /tmp/backup-drill --apply
+oxidation-backup verify --snapshot /tmp/backup-drill
+oxidation-backup verify --snapshot /tmp/backup-drill --expect-manifest-sha256 <digest printed by snapshot>
+rm -rf ~/drill
+oxidation-backup restore --snapshot /tmp/backup-drill --target-root /tmp/restored
+oxidation-backup restore --snapshot /tmp/backup-drill --target-root /tmp/restored --apply --expect-manifest-sha256 <digest>
+```
+
+Result: every leg passed. Snapshot reported 5 files,
+5 directories, 1 symlink, 65676 bytes; verify passed plain
+and with the pinned manifest digest; the restore dry-run
+wrote nothing; the applied restore recreated the tree under
+`/tmp/restored/var/home/oxidation/drill` with SHA-256
+hashes identical to the pre-wipe values for all four files,
+and the symlink was recreated pointing at `marker.txt`.
+Appending one byte to a copy of the snapshot payload made
+`verify` exit 1. The whole-`/var` leg reproduced the
+expected uid-1000 `Permission denied` (exit 1).
+
+Note the defaults are root-scoped (`list-sources` shows
+`/etc` and `/var/lib`, default destination
+`/var/lib/oxidation/backups`), so the user-files form above
+needs the explicit `--source` and a user-writable `--dest`
+on separate storage. This updates the status line at the
+top of this page for the user-files scope only.
