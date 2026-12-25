@@ -1,9 +1,11 @@
 # Oxidation documentation
 
-Oxidation Pure (2.0 Bronze beta, alpha track) is Oxidation: a
+Oxidation Pure (2.3.0-alpha, codename Bronze) is Oxidation: a
 fully Rust userspace on a well-kept Linux kernel. There is no
-Pure download yet; milestone 1 booted in QEMU and alpha is the
-persistent, installable milestone. The 1.1 Azure appliance
+Pure download yet; milestone 1 booted in QEMU, the alpha
+installer writes disk image files only, and the live ISO is
+Live/trial only (real-disk install is not enabled in alpha
+and is the beta gate). The 1.1 Azure appliance
 (AlmaLinux/bootc/systemd with a Rust layer) is the last appliance
 release, frozen donor code, still downloadable as the legacy
 beta. Not for production, either of them. Where a page disagrees
@@ -29,7 +31,7 @@ versions of the same decision:
 | [Pure beta testers](pure-beta-testers.md) | Install guide, known issues, feedback template, support boundaries | [pure.md](pure.md) honest limits |
 | [Pure kernel donor](pure-kernel-donor.md) | Pinned EL10 kernel donor provenance, SHA256/GPG fetch, cache, reproducibility limits, bump procedure | [pure.md](pure.md) for the own-kernel end state |
 | [Pure update channels](pure-update-channel.md) | Channel policy above the A/B mechanism: alpha/beta/stable, signing, cadence, background staging; shipped-image proof still owed | [pure-boot-update.md](pure-boot-update.md) for the mechanism |
-| [Pure /var backup](pure-var-backup.md) | What must survive, snapshot procedure, wipe/restore drill spec and limits; drill still owed | [backup.md](backup.md) for the tool |
+| [Pure /var backup](pure-var-backup.md) | What must survive, snapshot procedure, wipe/restore drill spec and limits; user-files drill proven 2026-12-25, identity-file restore still owed | [backup.md](backup.md) for the tool |
 
 ## Trust it (or check why not yet)
 
@@ -47,7 +49,7 @@ versions of the same decision:
   (`scripts/mokmanager-qemu-rehearsal.sh`).
 - [Pure bare-metal and Ventoy test plan](pure-bare-metal-test-plan.md):
   hardware matrix, seed USB, install/first-boot/rollback drills,
-  Secure Boot and Intel Wi-Fi phases. No physical run yet.
+  Secure Boot and Intel Wi-Fi phases. ThinkPad E490 Ventoy attempts on 2026-12-25 found ISO/console/wizard bugs fixed through 2.3.0-alpha; retest pending, no successful bare-metal boot claimed yet.
 - [Benchmarks](benchmarks.md): same-VM appliance numbers against
   Debian, Fedora, Ubuntu and AlmaLinux, including where
   Oxidation loses. Pure numbers live in [pure.md](pure.md) with

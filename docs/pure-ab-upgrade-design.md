@@ -10,7 +10,9 @@
 > here is the track-3 static-musl proof record and its sizes.
 > Release-artifact signing is [pure-signed-artifacts.md](pure-signed-artifacts.md).
 
-Pure is Oxidation 2.0 BETA (Chris, 2026-12-24 evening): fully Rust userspace on a
+At design time Pure was called Oxidation 2.0 BETA (Chris,
+2026-12-24 evening); the current version is 2.3.0-alpha
+Bronze. It is a fully Rust userspace on a
 well-kept Linux kernel. The AlmaLinux/bootc/systemd appliance is donor
 code only. This note designs Pure's atomic update story without
 bootc/ostree, and records what the track-3 QEMU proof does and does

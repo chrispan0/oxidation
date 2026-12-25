@@ -4,7 +4,7 @@ Canonical for the libc verdict and base-system inventory.
 Direction and component status: [pure.md](pure.md). Docs map:
 [README.md](README.md).
 
-Status: 2.0 Bronze beta, trunk-based. Pure replaces the appliance as
+Status: 2.3.0-alpha Bronze, trunk-based. Pure replaces the appliance as
 the final Oxidation: a fully Rust userspace on a well-kept Linux
 kernel. The AlmaLinux/bootc appliance is a frozen donor of Rust
 components only; no new appliance release prep. Incomplete Pure work
@@ -314,8 +314,15 @@ and Pure keeps it. The gap is userspace:
   written for its own domains; that is a policy-authoring project,
   not a port, and it gates any enforcing-mode claim.
 
-Until rsguard is evaluated and a Pure policy exists, Pure runs
-SELinux permissive or disabled and says so. No enforcing claim.
+Update (2026-12-25): that paragraph is superseded. Pure now
+has its own policy (`selinux/pure/policy.conf`), loaded by
+PID 1 with own selinuxfs code and no libselinux in the image;
+alpha tries enforcing with a documented permissive fallback,
+and the zero-AVC enforcing soak is the beta gate. The claim
+is "enforcing-try with permissive fallback", not unqualified
+enforcing ([pure-selinux-gates.md](pure-selinux-gates.md)).
+The timeline table below is the 2026-12-24 proposal and is
+superseded where it disagrees with [pure.md](pure.md).
 
 ## Unsafe audit (2026-12-24)
 

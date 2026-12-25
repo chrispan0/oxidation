@@ -22,9 +22,11 @@ no public Pure release yet.** Signed, keyless alpha artifacts
 (ISO, qcow2, rootfs tarball, cosign signatures, SBOM, provenance)
 build in CI behind a maintainer approval gate; they are not
 published as a GitHub release. What alpha proves in QEMU:
-persistent A/B root, installer, first-boot keys, Argon2id console
-password, default-deny firewall, containers with compose, and
-SELinux enforcing. Bare-metal retest is pending (see gaps).
+persistent A/B root, disk-image installer, first-boot keys,
+Argon2id console password, default-deny firewall, containers
+with compose, and SELinux enforcing-try with a documented
+permissive fallback. The live ISO does not install to a real
+disk in alpha (see gaps). Bare-metal retest is pending.
 Direction, inventory, honest gaps, and timeline:
 [docs/pure.md](docs/pure.md).
 
@@ -88,7 +90,9 @@ anything is an alpha measurement, not a README claim.
   so the claim stays wired-only and wired/virtio/e1000e are what
   is proven on hardware.
 - **Boot / install / update:** Rust UEFI bootloader
-  (`oxidation-boot`), Rust TUI installer, A/B slots with
+  (`oxidation-boot`), Rust TUI installer that writes disk
+  image files only in alpha (it refuses real block devices;
+  the live ISO is Live/trial only), A/B slots with
   ed25519-signed update manifests and try-count rollback
   ([docs/pure-boot-update.md](docs/pure-boot-update.md)).
   Secure Boot signing and initramfs integrity (UKI vs manifest
@@ -102,7 +106,8 @@ anything is an alpha measurement, not a README claim.
   awk and tar ship as pinned Rust implementations (uutils
   findutils/grep/sed/tar, hakuxyz awk) with named alpha gaps —
   tar is a subset and silently ignores member selection on
-  list/extract, sed case conversion is broken, no egrep/fgrep
+  list/extract, sed case conversion is broken, awk
+  `BEGINFILE`/`ENDFILE` are silently ignored, no egrep/fgrep
   ([docs/pure-tools.md](docs/pure-tools.md)).
 - **Containers:** `oxidation-contain` pull (cosign
   verify-before-unpack policy, rustls HTTPS), static-musl youki
@@ -126,21 +131,33 @@ anything is an alpha measurement, not a README claim.
 - The A/B update path is proven in staged QEMU proofs
   (stage/reboot/mark-good, tamper rejection, bad-slot rollback);
   shipped-image A/B proof on real hardware is still owed.
+- The live ISO is Live/trial only in alpha: choosing
+  "Install to disk" in the first-boot wizard explains that
+  real-disk install is not enabled, leaves disks untouched,
+  and offers to continue live (identity on ephemeral var is
+  gone on reboot). Shipping the installer in the live rootfs
+  with a disk picker, erase warnings, and payload is the
+  beta gate ([docs/pure-installer.md](docs/pure-installer.md)).
 - The milestone-1 passwordless console and unauthenticated web
   bind are fixed: admin Argon2id console password with root
   locked, and a loopback-only token-authenticated web surface
-  that drops privileges after binding.
-- SELinux enforcing passes the QEMU soak (zero unexplained
-  AVCs) with a documented permissive fallback; broader soak
-  across hardware is the beta gate. No live-AP Wi-Fi proof
-  (hwsim only,
+  that drops privileges after binding. There is no generated
+  or default console password: the wizard lets you paste an
+  SSH key or set your own password (echo off, typed twice).
+- SELinux tries enforcing in alpha and passed the QEMU gate
+  run with zero unexplained AVCs, with a documented
+  permissive fallback; that is not a soak, and the broader
+  zero-AVC enforcing soak across hardware is the beta gate.
+  No live-AP Wi-Fi proof (hwsim only,
   wired-only claim), no sigstore-crate verifier or
   LSM profile for containers, no user-management tooling, no
   firmware-blob inventory.
 - Bare metal is not yet proven. ThinkPad E490 Ventoy attempts
-  (2026-12-25) exposed an ISO9660 initrd-name bug (fixed in 2.1)
-  and then a console-order bug: PID 1 logged to serial, invisible
-  on a laptop with no serial port (fixed in 2.2, retest pending).
+  (2026-12-25) exposed an ISO9660 initrd-name bug (fixed in 2.1),
+  then a console-order bug: PID 1 logged to serial, invisible
+  on a laptop with no serial port (fixed in 2.2), then
+  first-boot wizard/login and AVC-spam bugs (fixed in
+  2.3.0-alpha; E490 retest pending).
   Virtio and e1000e in QEMU are what has booted cleanly.
   x86_64 first; aarch64 bootloader/installer not started.
 - Dependency `unsafe` (rustix, tokio, russh, ring, uefi) is

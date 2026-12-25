@@ -97,7 +97,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 
 <p class="lede">Pure is the new Oxidation: every part of the userspace written in Rust, running on a well-kept Linux kernel. The kernel is not rewritten and no such claim is made. No desktop, no graphical login. The target is a VM, a cloud instance, or a spare server, managed over SSH.</p>
 
-<p>Pure replaces the 1.x appliance, which layered Rust tools over an AlmaLinux and systemd base. That appliance is frozen as legacy donor code. Pure starts from the kernel up: a Rust PID 1, a Rust SSH server, a Rust shell, Rust services. Unstable is allowed in the beta. Alpha work landed on the main branch on 24 December 2026 (below); there is no public Pure download yet, and the first installable alpha release is targeted for mid-to-late January 2027.</p>
+<p>Pure replaces the 1.x appliance, which layered Rust tools over an AlmaLinux and systemd base. That appliance is frozen as legacy donor code. Pure starts from the kernel up: a Rust PID 1, a Rust SSH server, a Rust shell, Rust services. Unstable is allowed in the alpha. Alpha work landed on the main branch on 24 December 2026 (below); there is no public Pure download yet, and the first signed alpha release is targeted for mid-to-late January 2027. The alpha ISO is live/trial only: it does not install to a real disk.</p>
 
 <div class="plate" id="measured">
   <div class="cap"><span>Spec plate — Pure milestone 1, measured, not promised</span><span>24 Dec 2026</span></div>
@@ -116,7 +116,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 
 <h3 id="bench">Pure vs Debian 13, measured 24 December 2026 — read the scope first</h3>
 
-<p><strong>Scope, adjacent to the numbers because it changes what they mean:</strong> this is not a feature-equivalent comparison. The Pure bench image has no package manager and no coreutils, runs the interim <code>oxsh</code> shell, runs SELinux permissive (alpha), and carries no Wi-Fi or container workloads. Debian 13 genericcloud ships 322 packages and a full general-purpose userspace. One host, one evening, warm cache, 2 vCPU / 4 GiB, five alternating boots per side, medians. The ratios below describe that run; they are not a general &ldquo;faster than Debian&rdquo; claim, and the disk-write loss is in the same table. Since that run, brush as <code>/bin/sh</code>, uutils coreutils, and containers (pull binary, youki, compose subset) have landed in the rootfs, so the bench image no longer matches the shipped rootfs and a re-benchmark is owed before these numbers describe it.</p>
+<p><strong>Scope, adjacent to the numbers because it changes what they mean:</strong> this is not a feature-equivalent comparison. The Pure bench image has no package manager and no coreutils, runs the interim <code>oxsh</code> shell, runs SELinux permissive in that bench image (current alpha tries enforcing with a documented permissive fallback), and carries no Wi-Fi or container workloads. Debian 13 genericcloud ships 322 packages and a full general-purpose userspace. One host, one evening, warm cache, 2 vCPU / 4 GiB, five alternating boots per side, medians. The ratios below describe that run; they are not a general &ldquo;faster than Debian&rdquo; claim, and the disk-write loss is in the same table. Since that run, brush as <code>/bin/sh</code>, uutils coreutils, and containers (pull binary, youki, compose subset) have landed in the rootfs, so the bench image no longer matches the shipped rootfs and a re-benchmark is owed before these numbers describe it.</p>
 
 <table>
   <tr><th>Measurement</th><th>Pure (alpha bench image)</th><th>Debian 13</th></tr>
@@ -139,7 +139,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
   <a class="go" href="https://github.com/chrispan0/oxidation/blob/main/docs/pure.md">Read the Pure design</a>
   <a href="https://github.com/chrispan0/oxidation">Read the source</a>
 </div>
-<p class="small">Apache-2.0. Pure is beta software under active development on the main branch, in small signed commits.</p>
+<p class="small">Apache-2.0. Pure is 2.3.0-alpha Bronze software under active development on the main branch, in small signed commits. I have not published a Pure download yet.</p>
 
 <h2><span class="no">§ 01</span>What runs, and in what language</h2>
 
@@ -202,7 +202,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 <table>
   <tr><th>Milestone</th><th>Target</th><th>What moves it</th></tr>
   <tr>
-    <td><strong>Alpha</strong> ISO and qcow2: persistent var, installer, first-boot seed identity, default-deny firewall, console password, A/B rollback, privsep SSH/web, brush/coreutils, containers in the rootfs (in-guest pull proven, in-guest compose up blocked) — landed on main 24 Dec 2026 as VM proofs; signed public artifacts still to publish</td>
+    <td><strong>Alpha</strong> ISO and qcow2: persistent var, installer, first-boot seed identity, default-deny firewall, console password, A/B rollback, privsep SSH/web, brush/coreutils, containers in the rootfs (in-guest pull and two-service compose up proven 25 Dec 2026); live ISO is Live/trial only, real-disk install not enabled in alpha — landed on main 24 Dec 2026 as VM proofs; signed public artifacts still to publish</td>
     <td>Release mid-to-late Jan 2027</td>
     <td>Secure Boot signing, signed artifacts, bare-metal and Ventoy mileage</td>
   </tr>
@@ -235,9 +235,9 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 
 <ul>
   <li><strong>No Pure download yet.</strong> The alpha ISO and qcow2 exist as keyless build artifacts and VM proofs on main, not as a published release. The first artifacts meant for other machines are the signed alpha release.</li>
-  <li><strong>Not installable on a machine that matters.</strong> Switch-root to the installed A/B slot is proven in a VM; block-device install hardening, signed update images and bare-metal mileage are still alpha gates.</li>
-  <li><strong>Console and web defaults, fixed since milestone 1:</strong> the console takes an admin password (Argon2id, root locked by default), and the web surface is loopback-only, token-authenticated, and drops privileges after binding. Neither milestone-1 default ships.</li>
-  <li><strong>Missing or unproven subsystems:</strong> Wi-Fi association is proven only against simulated hardware (wired-only claim until a live access point passes), containers ship in the rootfs with in-guest pull proven but in-guest <code>compose up</code> blocked on cgroup delegation and uid-mapping helpers, no package manager, no user management beyond static accounts, no crash-dump equivalent. The bench image above also predates brush, coreutils and containers.</li>
+  <li><strong>Not installable on a machine that matters, and the ISO does not install at all in alpha.</strong> Switch-root to the installed A/B slot is proven in a VM from a disk image; choosing Install to disk in the live wizard explains that real-disk install is not enabled in alpha, leaves disks untouched, and offers to continue live. Shipping the installer in the live rootfs with a disk picker, erase warnings and payload is the beta gate. Signed update images and bare-metal mileage are still owed.</li>
+  <li><strong>Console and web defaults, fixed since milestone 1:</strong> the console takes an admin password you set yourself in the wizard (Argon2id, echo off, typed twice; no generated or default password) or an SSH key you paste, root is locked by default, and the web surface is loopback-only, token-authenticated, and drops privileges after binding. Neither milestone-1 default ships.</li>
+  <li><strong>Missing or unproven subsystems:</strong> Wi-Fi association is proven only against simulated hardware (wired-only claim until a live access point passes), containers ship in the rootfs with in-guest pull and two-service <code>compose up</code> proven 25 December 2026 (sigstore verifier and LSM profile still gaps), backup is user-files-only for the admin account with identity-file restore unproven, no package manager, no user management beyond static accounts, no crash-dump equivalent. The bench image above also predates brush, coreutils and containers.</li>
   <li><strong>Hardware coverage is thin.</strong> virtio and e1000e networking are proven. Real NICs, storage controllers and firmware needs are the long pole for beta.</li>
   <li><strong>SSH hardening is unfinished.</strong> The russh server is key-only, non-root, and privilege-separated (monitor / pre-auth worker / session helper), but PAM-equivalent integration and audit logging are still to build, and russh itself has had a heavy advisory cadence; versions are pinned exactly and bumps are deliberate.</li>
   <li><strong>Single maintainer.</strong> Fixes land as time allows. No independent security audit exists.</li>

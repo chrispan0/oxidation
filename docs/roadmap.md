@@ -1,4 +1,14 @@
-# Roadmap
+# Roadmap (legacy 1.1 appliance)
+
+> **Superseded for current direction.** This page is the
+> 2026-12-21 roadmap for the 1.1 Azure appliance (AlmaLinux/
+> bootc/systemd), which is now frozen legacy donor code.
+> Oxidation is Pure 2.3.0-alpha Bronze: direction, inventory,
+> gaps, and timeline live in [pure.md](pure.md) and the
+> [README](../README.md), and they win where this page
+> disagrees (systemd PID 1, Cockpit, bootc, and the installer
+> statements below describe the appliance, not Pure; the Pure
+> live ISO does not install to a real disk in alpha).
 
 Direction decided by Chris on 2026-12-21; the decisions themselves are
 recorded in [decisions.md](decisions.md). This file is goals and gates, not

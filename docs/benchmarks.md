@@ -223,7 +223,7 @@ gate. The cheap parts are gated: `tests/bench-smoke.sh` and
 `scripts/bench.sh` is the documented local micro-benchmark.
 
 
-## Pure vs Debian clean-host protocol (2.0 BETA)
+## Pure vs Debian clean-host protocol (Pure alpha)
 
 The serial clean-host run landed 2026-12-24 with raw data under
 `benchmarks/pure-vs-debian/2026-12-24/` (results below).
@@ -259,7 +259,7 @@ main 8c90152 installed-disk alpha vs Debian 13 genericcloud (322
 packages). Scope is NOT feature-equivalent and the caveats belong
 next to the table: Pure ships far less (6 processes vs 113, no
 package manager/coreutils in the bench image, oxsh interim shell,
-SELinux permissive in alpha, no Wi-Fi or container workloads).
+SELinux permissive in that bench image, no Wi-Fi or container workloads; current alpha tries enforcing with a permissive fallback, docs/pure-selinux-gates.md).
 One host, one evening, warm cache. These ratios describe that run;
 they are not a general faster-than-Debian claim. Alpha status at
 the time of the run: A/B rollback proof, keyless 35 MB qcow2 /

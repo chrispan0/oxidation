@@ -1,4 +1,4 @@
-# Oxidation Pure: /var backup and restore drill (design, 2026-12-25)
+# Oxidation Pure: /var backup and restore drill (2026-12-25)
 
 Status: procedure + limits. The tool is `oxidation-backup`
 (docs/backup.md): std-only, manifest + browseable `data/` tree,
@@ -7,9 +7,11 @@ appliance it installs at `/usr/libexec/oxidation-backup`; in Pure
 it must ship in the rootfs as `/bin/oxidation-backup` (packaging
 fix in the same change as this page — before that fix the Pure
 rootfs did not contain it at all, and `oxctl` has no backup
-subcommand, so a Pure host had no backup path). The QEMU
-wipe/restore drill below is specified here and still owed; this
-page does not claim it has run.
+subcommand, so a Pure host had no backup path). The
+user-files wipe/restore drill has run and passed
+(2026-12-25, evidence at the bottom of this page); the
+identity-file / whole-`/var` restore drill below is still
+owed, and this page does not claim it has run.
 
 ## What must survive
 

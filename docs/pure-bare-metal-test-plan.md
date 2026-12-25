@@ -1,8 +1,12 @@
 # Oxidation Pure bare-metal and Ventoy test plan
 
-Status: **plan plus QEMU rehearsals, no physical run yet.** As of
-2026-12-25 no Pure ISO or disk image has booted on real hardware.
-This page is the exact procedure for the first physical runs so
+Status: **plan plus QEMU rehearsals; first physical attempts
+made, retest pending.** ThinkPad E490 Ventoy attempts on
+2026-12-25 exposed an ISO9660 initrd-name bug (fixed in 2.1),
+a serial-only console bug (fixed in 2.2), and first-boot
+wizard/login and AVC-spam bugs (fixed in 2.3.0-alpha). No
+successful bare-metal boot to login is claimed yet. This
+page is the exact procedure for the physical runs so
 they produce evidence (logs, timings, photos of firmware screens)
 instead of anecdotes, and it states plainly which steps are still
 blocked on code, not just on a human with a spare machine.
@@ -23,7 +27,8 @@ Two different boot paths, do not confuse them in test notes:
 
 Known gaps that bound what a hardware run can prove:
 
-- **Block-device install is an alpha gate.** The installer refuses
+- **Real-disk install from the live ISO is not enabled in
+  alpha and is the beta gate.** The installer refuses
   non-regular-file targets, so "install to the internal disk from
   the live ISO" is not a step that exists. The current route is:
   build a disk image on another machine, write it to a spare disk
@@ -67,7 +72,7 @@ captures most of it redacted (no serials/MACs/hostname/IPs).
 
 ## Safety rules (read before touching a disk)
 
-- **Spare machine, spare disk.** Beta, one maintainer, no support
+- **Spare machine, spare disk.** Alpha, one maintainer, no support
   promise. Anything on the target disk is gone in Phase B.
 - **Identify the target disk by model + serial + size, twice**,
   once in firmware setup and once in the rescue OS (`lsblk -o

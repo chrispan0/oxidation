@@ -1,4 +1,4 @@
-# Oxidation Pure 2.0 BETA — containers in alpha
+# Oxidation Pure 2.3.0-alpha Bronze — containers in alpha
 
 Status: alpha design + measured proof, 2026-12-24 evening; shipped in
 the rootfs the same night (below). Containers are in alpha, not

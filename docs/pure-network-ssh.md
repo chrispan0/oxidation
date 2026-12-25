@@ -213,14 +213,19 @@ sessions for the guard meter and drains the serial console
 continuously (daemon stderr is the console; an undrained
 serial socket wedges guest sessions).
 
-Decisions (Chris, 2026-12-24) encoded here: session shell target
-is brush as `/bin/sh` (oxsh interim in alpha); SELinux permissive
-in alpha, enforcing is a beta gate (`SelinuxMode::beta_gate`);
-the Microsoft-signed shim is an accepted C exception (boot chain,
-not SSH); Wi-Fi will be a Rust WPA2 supplicant (wired-first until
-it exists, no wpa_supplicant/iwd exception); Intel firmware is
-optional, not baked by default; youki is proof-only. None of
-these widen the SSH/session contract above.
+Decisions (Chris, 2026-12-24, updated 2026-12-25) encoded here:
+brush ships as `/bin/sh` and the login shell (oxsh is the
+console authenticator and explicit fallback); SELinux tries
+enforcing in alpha with a documented permissive fallback, and
+the zero-AVC enforcing soak is the beta gate
+([pure-selinux-gates.md](pure-selinux-gates.md)); the
+Microsoft-signed shim is an accepted C exception (boot chain,
+not SSH); Wi-Fi is a Rust WPA2 supplicant (hwsim-proven,
+wired-only claim until a live AP passes, no
+wpa_supplicant/iwd exception); Intel firmware is optional,
+not baked by default; containers (youki + oxidation-contain)
+are in alpha scope and ship in the rootfs. None of these
+widen the SSH/session contract above.
 
 ### PAM-equivalent gap
 

@@ -212,9 +212,13 @@ credential yet:
    have neither; the installer strips both from installed roots.
 4. **Console wizard.** With no seed, firstboot prompts on the
    local console TTY (`/dev/console` only, never the network;
-   networking is still withheld): admin username, hostname, then
-   paste an SSH public key, or set your own console password
-   (echo off, at least 12 characters, typed twice). Nothing is
+   networking is still withheld). It opens with Live / trial
+   vs Install to disk; Install explains real-disk install is
+   not enabled in alpha and offers to continue live. Then:
+   admin username, hostname, then paste an SSH public key, or
+   set your own console password (echo off, at least 12
+   characters, typed twice). There is no generated or default
+   password option. Nothing is
    written until the operator confirms the summary with `YES`.
    The idle deadline is 600 s per answer
    (`firstboot_wizard_timeout_secs` in pure.conf,
@@ -292,9 +296,13 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
   installer. exFAT seed sticks are not read (FAT32/ext4/ISO9660
   only). WiFi provisioning is part of the seed format (`[wifi]`
   PMK hash, above); starting the supplicant from `wifi.conf`
-  at boot is still integration work. SELinux policy
-  load/enforcing (beta) and Secure Boot signed artifacts remain
-  gates. Brush is the decided `/bin/sh` (oxsh interim), Rust WPA2
-  supplicant is the decided WiFi path (no iwd), Intel firmware
-  is an optional bundle, and youki containers are alpha scope.
-- Block-device install, aarch64, and WiFi are not done.
+  at boot is still integration work. SELinux tries enforcing
+  in alpha with a permissive fallback (zero-AVC soak is the
+  beta gate) and Secure Boot signed artifacts remain gates.
+  Brush ships as `/bin/sh` (oxsh is authenticator/fallback),
+  the Rust WPA2 supplicant is the WiFi path (no iwd), Intel
+  firmware is an optional bundle, and youki containers are
+  alpha scope.
+- Real-disk/block-device install from the live ISO is not
+  enabled in alpha and is the beta gate; aarch64 and live-AP
+  WiFi proof are not done.

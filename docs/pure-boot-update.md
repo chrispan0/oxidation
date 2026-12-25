@@ -285,7 +285,7 @@ reinstall with data carry-over:
    for exactly this.
 2. **Install Pure** from ISO/qcow2 onto the target (same disk after
    export, or new disk/VM side by side — side by side is the
-   recommended path while Pure is beta).
+   recommended path while Pure is alpha/beta).
 3. **Import:** first boot applies hostname/SSH keys via the
    cloud-init subset seed generated from the export; service data
    restores onto the Pure `data` partition; config is re-applied
@@ -301,9 +301,13 @@ reinstall with data carry-over:
 
 ## Release process: Pure ISO and qcow2
 
-- **Pure ISO** (installer media): ESP image containing
-  `oxidation-boot`, installer kernel+initramfs (Rust init running
-  `oxidation-pure-install` TUI), and the slot payloads to install.
+- **Pure ISO**: in 2.3.0-alpha this is live/trial media only
+  (kernel+initramfs rootfs; choosing "Install to disk" in the
+  wizard explains real-disk install is not enabled in alpha
+  and leaves disks untouched). Installer media carrying
+  `oxidation-boot`, the `oxidation-pure-install` TUI with a
+  disk picker/erase warnings, and the slot payloads to
+  install is the beta gate, not the alpha ISO.
   Built by the same Rust tooling that builds disk images; no
   Anaconda, no lorax. ISO9660/El Torito wrapping is the one place a
   C tool (`xorriso`) remains in the release pipeline until a Rust
@@ -329,8 +333,8 @@ proofs are done, integration is the long pole.
 
 | Milestone | Target | Contents | Blockers |
 | --- | --- | --- | --- |
-| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk behind flag; signed-manifest or UKI initrd integrity; installer writes real block devices in VM; containers in alpha scope (not yet in shipped rootfs) | Pure rootfs/init tracks; initrd integrity decision; Chris's class schedule from Jan 11 |
-| **Beta (2.0 Bronze)** | Mar 2027 | Secure Boot signed images (ceremony with Chris), Pure ISO + qcow2 published, 1.1 migration guide + export/import tooling, OCI live boot test, bare-metal/Ventoy tests, ext4-gap decision implemented or formally accepted | Signing ceremony scheduling; Oracle instance for live metadata test; physical hardware mileage; migration tooling |
+| **Alpha** (VM-only) | late Jan 2027 | Bootloader+installer+A/B+cloud-init integrated with Pure rootfs/init in trunk; signed-manifest or UKI initrd integrity; installer writes disk image files only and the live ISO is Live/trial only (real-disk install is the beta gate); containers in alpha scope and shipped in the rootfs, in-guest compose up proven 2026-12-25 | Signed/published artifacts; bare-metal/Ventoy retest; Chris's class schedule from Jan 11 |
+| **Beta (Bronze)** | Mar 2027 | Secure Boot signed images (ceremony with Chris), Pure ISO + qcow2 published, 1.1 migration guide + export/import tooling, OCI live boot test, bare-metal/Ventoy tests, ext4-gap decision implemented or formally accepted | Signing ceremony scheduling; Oracle instance for live metadata test; physical hardware mileage; migration tooling |
 | **Final 2.0** | May 2027 | Beta soak with real A/B update cycles, rollback drills, docs/support window for 1.1, reproducible release pipeline | Beta feedback volume; graduation/May schedule; no new blockers may be introduced after beta |
 
 Anything that slips alpha (rootfs/init integration, initrd integrity)

@@ -1,6 +1,13 @@
-# Getting started
+# Getting started (legacy 1.1 appliance)
 
-Oxidation OS is a beta (1.1 Azure). If you just want to try it, download
+> **This page is the legacy route.** Oxidation is now Pure
+> 2.3.0-alpha Bronze (fully Rust userspace, no public Pure
+> download yet, live ISO Live/trial only with real-disk
+> install not enabled in alpha); see [pure.md](pure.md) and
+> [pure-beta-testers.md](pure-beta-testers.md). The build and
+> install steps below are for the frozen 1.1 Azure appliance.
+
+Oxidation 1.1 Azure is a beta. If you just want to try it, download
 the ISO or qcow2 from the
 [v1.1.0 release](https://github.com/chrispan0/oxidation/releases/tag/v1.1.0)
 and follow the [operator guide](operator-guide.md#install). This page
@@ -103,8 +110,8 @@ passed in CI. The disk embeds a throwaway key, so do not deploy it. See [build.m
 ## Next steps
 
 - [Operator guide](operator-guide.md) to install, upgrade, and recover.
-- [v1.1.0 release notes](release-notes-v1.1.0.md) for the current
-  feature/blocker list, [FAQ](faq.md) for scope questions,
+- [v1.1.0 release notes](release-notes-v1.1.0.md) for the legacy
+  appliance feature/blocker list, [FAQ](faq.md) for scope questions,
   [architecture.md](architecture.md)
   for the design, [roadmap.md](roadmap.md) for what is planned and in
   what order.

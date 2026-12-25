@@ -1,11 +1,16 @@
 # Oxidation Pure: beta tester pack
 
-Status: **alpha. No signed Pure artifact has been published yet.**
+Status: **2.3.0-alpha Bronze. No signed Pure artifact has been published yet.**
 This pack is ready for the first signed alpha; until that exists,
 the only honest way to test is building from source, and the
 install steps below describe the artifact flow that will apply.
-Pure is not installable on a machine you care about yet. Test in
-a VM or on a throwaway disk, with data you can lose.
+Pure is not installable on a machine you care about yet, and
+the alpha live ISO does not install to a real disk at all:
+choosing "Install to disk" explains that real-disk install
+is not enabled in alpha, leaves disks untouched, and offers
+to continue live (ephemeral var, gone on reboot). The
+installer writes disk image files only. Test in a VM, with
+data you can lose.
 
 ## What you are testing
 
@@ -37,15 +42,20 @@ transport exists but has no live-AP proof yet.
    key, no host key. First boot needs one of: an `OXSEED`
    labelled volume, a NoCloud `cidata` volume with
    `users[].ssh_authorized_keys`, or the console wizard
-   (120 s timeout, fail-closed with no seed). Details:
+   (600 s per-answer idle timeout, fail-closed with no seed;
+   paste an SSH key or set your own console password, echo
+   off and typed twice: there is no generated or default
+   password). Details:
    [pure-installer.md](pure-installer.md).
 4. Boot the qcow2 or ISO in a VM (x86_64, UEFI for the ISO;
    512 MiB RAM and 2 vCPU is the proven floor, virtio-net
-   recommended). First boot generates the host key on the var
-   partition and wipes the seed after use.
+   recommended). The ISO is Live/trial only; the qcow2 is the
+   preinstalled disk image. First boot generates the host key
+   on the var partition and wipes the seed after use.
 5. Log in over SSH as the seeded admin (uid 1000, key-only,
-   port 22 on installed disks) or at the console with the seeded
-   password. Root is locked. There is no sudo yet.
+   port 22 on installed disks) or at the console with the
+   password you set in the wizard or seeded as a hash. Root
+   is locked. There is no sudo yet.
 6. Record the version and `git_rev` from `manifest.json` with
    every report. "Latest" is not a version.
 
@@ -87,7 +97,13 @@ version, not a replacement:
   cross-filesystem `mv` mtime caveat.
 - Direct-kernel boots without a slot run from initramfs with
   ephemeral var (loudly logged). Bare-metal and Ventoy mileage
-  are alpha gates; VM proof is not hardware proof.
+  are still owed (E490 attempts 2026-12-25, 2.3.0-alpha
+  retest pending); VM proof is not hardware proof.
+- Backup scope for the admin account is user files only:
+  the user-files wipe/restore drill passed 2026-12-25, but
+  identity-file (host key/web token) restore is unproven
+  and whole-`/var` snapshots need a root shell
+  ([pure-var-backup.md](pure-var-backup.md)).
 - Benchmarks describe an earlier, smaller image; a re-benchmark
   of the current rootfs against Debian is owed. Do not quote
   the old numbers for the current build.
