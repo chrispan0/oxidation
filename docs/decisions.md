@@ -34,6 +34,10 @@ approved earlier and stands.
 | 16 | Public release | **Wait until ready** | No public release announcement until the system actually boots, installs, updates, and rolls back under test. Staging/pre-alpha labelling stays honest until then. |
 | 17 | Audience | **Enterprise is the ideal; homelab, VPS, and students are the real first users** | Design standards aim at enterprise use (SELinux enforcing, signed images, staged updates, LTS), but the users who will actually run the early releases are homelabs, VPS operators, and students, so install size, docs, and defaults must work for them first. |
 | 18 | Domain / monetization | **Later** | Domain and monetization decisions are deferred. Nothing in the current design should depend on a paid tier, and the Apache-2.0 license (#1) is not conditional on a future business model. |
+| 19 | Backup scope | **User files only (Chris, 2026-12-25)** | Pure backup covers user files; no root-privilege path is added for whole-`/var` snapshots. Whole-system state is recovered by reinstall plus user-file restore, not by a privileged backup agent. |
+| 20 | Outreach platform | **No Reddit; try Hacker News, dev.to, Lobsters (Chris, 2026-12-25)** | No further Reddit posting. Future launch outreach targets Hacker News, dev.to, or Lobsters instead, and still needs exact-text approval per platform before anything is posted. |
+| 21 | Hardware testing | **Laptop or ptasvr (Chris, 2026-12-25)** | Bare-metal, Ventoy, and real Wi-Fi testing happens on Chris's laptop or ptasvr, laptop first where home services would be at risk. Simulated-air and QEMU proofs do not substitute for this. |
+| 22 | Branch protection | **Protect `main` (Chris, 2026-12-25)** | A GitHub ruleset on `main` requires signed commits and the CI, fuzz, and security hard-gate checks, and blocks force pushes and deletion. Chris (`chrispan0`) is the bypass actor so the signed trunk-based flow and emergency fixes still work. See [ci.md](ci.md). |
 
 ## How to use this file
 
