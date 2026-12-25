@@ -1,4 +1,4 @@
-name: Pure alpha artifacts (rootfs, cosign, SBOM, provenance)
+name: Pure alpha artifacts (rootfs, qcow2, ISO, cosign, SBOM, provenance)
 
 # Oxidation Pure alpha signed-artifacts pipeline. Design and verify
 # commands: docs/pure-signed-artifacts.md.
@@ -21,13 +21,15 @@ name: Pure alpha artifacts (rootfs, cosign, SBOM, provenance)
 # - Public artifacts are keyless: no baked SSH key, no
 #   pre-generated host key. scripts/pure-artifacts.py fails the
 #   build closed if key material is present.
-# - qcow2/ISO: the sign loop is generic over dist/, but the
-#   builders are not alpha-ready (milestone-1 qcow2 embeds a
-#   proof/operator key and a build-time host key; there is no Pure
-#   ISO builder yet). Requesting them fails closed in the gate
-#   job with the named blocker instead of producing a signable
-#   but unreleasable image. Remove that gate only when a keyless
-#   builder lands and its output passes the same manifest gate.
+# - qcow2/ISO: built keyless (OX_PURE_KEYLESS=1: no seed key, no
+#   console seed, no host key; first boot generates the host key
+#   on var) by scripts/pure-build-vm.sh + pure-build-iso.sh. The
+#   kernel is the pinned AlmaLinux EL10 donor from
+#   kernel/pure-donor.env, fetched and verified (SHA256 + GPG,
+#   fail closed, cached) by scripts/pure-fetch-kernel-donor.sh:
+#   kernel-core + kernel-modules-core only, no Alma userspace.
+#   Provenance ships as kernel-donor.txt in dist/. See
+#   docs/pure-kernel-donor.md.
 # - This workflow never creates a GitHub Release and never pushes
 #   an image. A human uploads verified artifacts by hand.
 
@@ -49,13 +51,13 @@ name: Pure alpha artifacts (rootfs, cosign, SBOM, provenance)
         type: boolean
         default: true
       include_qcow2:
-        description: Also build qcow2 (blocked until keyless builder lands)
+        description: Also build keyless qcow2 (pinned kernel donor)
         type: boolean
-        default: false
+        default: true
       include_iso:
-        description: Also build ISO (blocked until Pure ISO builder lands)
+        description: Also build keyless UEFI ISO (pinned kernel donor)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -66,7 +68,7 @@ concurrency:
 
 jobs:
   gate:
-    name: Gate (inputs, ref, keyless, builder blockers)
+    name: Gate (inputs, ref, keyless)
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -89,14 +91,6 @@ jobs:
             echo "::error::OX_PURE_AUTHORIZED_KEYS is set. Public Pure artifacts are keyless; a keyed build is a test artifact."
             exit 1
           fi
-          if [[ "$INCLUDE_QCOW2" == "true" ]]; then
-            echo "::error::qcow2 blocked: scripts/pure-build-vm.sh embeds a proof/operator SSH key and a build-time host key. Land a keyless qcow2 builder (first-boot host key, no authorized_keys) before enabling."
-            exit 1
-          fi
-          if [[ "$INCLUDE_ISO" == "true" ]]; then
-            echo "::error::ISO blocked: no Pure ISO builder yet (scripts/pure-build-iso.sh does not exist; xorriso wrapping per docs/pure-boot-update.md). Land it before enabling."
-            exit 1
-          fi
           sign=false
           if [[ "$DRY_RUN" != "true" ]]; then
             if [[ "$GITHUB_REPOSITORY" != "chrispan0/oxidation" ]]; then
@@ -108,16 +102,18 @@ jobs:
             sign=true
           fi
           echo "sign=$sign" >> "$GITHUB_OUTPUT"
-          echo "Pure alpha artifacts: version=$VERSION codename=$CODENAME dry_run=$DRY_RUN sign=$sign ref=$GITHUB_REF sha=$GITHUB_SHA"
+          echo "Pure alpha artifacts: version=$VERSION codename=$CODENAME dry_run=$DRY_RUN sign=$sign qcow2=$INCLUDE_QCOW2 iso=$INCLUDE_ISO ref=$GITHUB_REF sha=$GITHUB_SHA"
 
   build:
-    name: Build rootfs, SBOM, manifest (unsigned)
+    name: Build rootfs, qcow2, ISO, SBOM, manifest (unsigned)
     needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
       VERSION: ${{ inputs.version }}
       CODENAME: ${{ inputs.codename }}
+      INCLUDE_QCOW2: ${{ inputs.include_qcow2 }}
+      INCLUDE_ISO: ${{ inputs.include_iso }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -164,6 +160,56 @@ jobs:
             --tarball "$tarball"
           echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
 
+      # Kernel donor: two pinned, GPG-verified RPMs, cached by
+      # pin-file hash. The fetch script re-verifies SHA256 and
+      # signature on every run, so a poisoned cache fails closed
+      # instead of shipping. No Alma userspace: kernel-core +
+      # kernel-modules-core only (docs/pure-kernel-donor.md).
+      - name: Cache pinned kernel donor RPMs
+        if: inputs.include_qcow2 || inputs.include_iso
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/kernel-donor-cache
+          key: pure-kernel-donor-${{ hashFiles('kernel/pure-donor.env') }}
+
+      - name: Fetch and verify pinned kernel donor
+        if: inputs.include_qcow2 || inputs.include_iso
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y rpm cpio kmod gnupg curl \
+            grub-efi-amd64-bin grub-common mtools dosfstools \
+            qemu-utils xorriso xz-utils fakeroot file
+          scripts/pure-fetch-kernel-donor.sh \
+            --out "$RUNNER_TEMP/kernel-donor" \
+            --cache "$RUNNER_TEMP/kernel-donor-cache"
+
+      # Keyless bundle: no seed key, no console seed, no host
+      # key. OX_PURE_REQUIRE_QCOW2 makes a missing image tool
+      # fatal instead of silently dropping the qcow2. The ISO
+      # wraps the same ESP tree, so it is built from this bundle
+      # even when only the ISO was requested.
+      - name: Build keyless qcow2 and ISO
+        if: inputs.include_qcow2 || inputs.include_iso
+        run: |
+          set -euo pipefail
+          OX_PURE_KEYLESS=1 OX_PURE_REQUIRE_QCOW2=1 \
+          OX_PURE_BIN_DIR="$PWD/target/x86_64-unknown-linux-musl/release" \
+          OX_PURE_KERNEL_DIR="$RUNNER_TEMP/kernel-donor" \
+          OX_PURE_OUT="$RUNNER_TEMP/pure-bundle" \
+            scripts/pure-build-vm.sh
+          if [[ "$INCLUDE_QCOW2" == "true" ]]; then
+            cp "$RUNNER_TEMP/pure-bundle/oxidation-pure.qcow2" \
+              "dist/oxidation-pure-${VERSION}-${CODENAME}-x86_64.qcow2"
+          fi
+          if [[ "$INCLUDE_ISO" == "true" ]]; then
+            OX_PURE_OUT="$RUNNER_TEMP/pure-bundle" \
+              scripts/pure-build-iso.sh \
+              "$PWD/dist/oxidation-pure-${VERSION}-${CODENAME}-x86_64.iso"
+          fi
+          cp "$RUNNER_TEMP/kernel-donor/donor-manifest.txt" \
+            dist/kernel-donor.txt
+          ls -lh dist
+
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
@@ -185,10 +231,14 @@ jobs:
       - name: Manifest, SHA256SUMS, keyless gate
         run: |
           set -euo pipefail
+          artifacts=(dist/*.tar.gz dist/sbom.spdx.json)
+          for extra in dist/*.qcow2 dist/*.iso dist/kernel-donor.txt; do
+            [[ -e "$extra" ]] && artifacts+=("$extra")
+          done
           python3 scripts/pure-artifacts.py manifest \
             --version "$VERSION" --codename "$CODENAME" \
             --channel alpha --arch x86_64 --git-rev "$GITHUB_SHA" \
-            --out dist dist/*.tar.gz dist/sbom.spdx.json
+            --out dist "${artifacts[@]}"
           python3 scripts/pure-artifacts.py verify --dir dist
           ls -lh dist
 
@@ -205,7 +255,7 @@ jobs:
             echo "## Pure alpha artifacts (unsigned build)"
             echo
             echo "- Version: \`$VERSION\` ($CODENAME), commit \`$GITHUB_SHA\`"
-            echo "- Rootfs tarball + SBOM + manifest.json + SHA256SUMS in the run artifact"
+            echo "- Rootfs tarball, keyless qcow2/ISO (if requested), kernel-donor.txt, SBOM, manifest.json + SHA256SUMS in the run artifact"
             if [[ "${{ needs.gate.outputs.sign }}" == "true" ]]; then
               echo "- Sign job will cosign-sign and attest these exact files"
             else
@@ -265,6 +315,7 @@ jobs:
           set -euo pipefail
           cosign version
           for f in dist/*.tar.gz dist/*.qcow2 dist/*.iso \
+                   dist/kernel-donor.txt \
                    dist/manifest.json dist/SHA256SUMS dist/sbom*.spdx.json; do
             [[ -e "$f" ]] || continue
             cosign sign-blob --yes --bundle "$f.sigstore.json" "$f"
@@ -285,6 +336,9 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
+            dist/*.qcow2
+            dist/*.iso
+            dist/kernel-donor.txt
             dist/manifest.json
             dist/SHA256SUMS
             dist/sbom.spdx.json
