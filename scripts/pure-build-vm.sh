@@ -585,7 +585,9 @@ console=/dev/console
 getty=true
 var_device=auto
 guard=on
-selinux=permissive
+# Alpha tries SELinux enforcing; documented permissive fallback:
+# ox.selinux=permissive on the kernel command line (docs/pure-selinux-gates.md).
+selinux=enforcing
 firstboot=on
 firstboot_wizard=on
 firstboot_wizard_timeout_secs=120
@@ -596,7 +598,6 @@ devmgr=on
 module_dir=/lib/modules
 firmware_dir=/lib/firmware
 switch_root=on
-selinux=permissive
 module=/lib/modules/virtio_blk.ko
 module=/lib/modules/mbcache.ko
 module=/lib/modules/jbd2.ko
@@ -647,6 +648,25 @@ forward=drop
 ssh_rate=10
 log_drops=on
 EOF
+# SELinux: compile the Pure policy on the build host (checkpolicy
+# never ships) and install it for PID 1 to load. Fail closed when
+# checkpolicy is missing; OX_PURE_ALLOW_NO_SELINUX_POLICY=1 is the
+# loud explicit fallback and such an image boots
+# permissive-fallback and says so in its ready marker.
+mkdir -p "$ROOTFS/etc/oxidation/selinux"
+if scripts/pure-selinux-build.sh "$ROOTFS/etc/oxidation/selinux/policy.bin"; then
+  install -m 0644 selinux/pure/file_contexts \
+    "$ROOTFS/etc/oxidation/selinux/file_contexts"
+elif [ "${OX_PURE_ALLOW_NO_SELINUX_POLICY:-0}" = "1" ]; then
+  echo "selinux: NO POLICY INSTALLED (EXPLICIT OX_PURE_ALLOW_NO_SELINUX_POLICY fallback; image boots permissive-fallback)"
+  rm -f "$ROOTFS/etc/oxidation/selinux/policy.bin"
+else
+  echo "FAIL: Pure SELinux policy did not compile (see above)." >&2
+  echo "Install checkpolicy, or set OX_PURE_ALLOW_NO_SELINUX_POLICY=1" >&2
+  echo "for a proof build that boots permissive-fallback." >&2
+  exit 1
+fi
+
 printf 'oxidation-pure 2.0.0-beta\n' > "$ROOTFS/etc/oxidation/slot-release"
 cat > "$ROOTFS/etc/os-release" <<'EOF'
 NAME="Oxidation Pure"

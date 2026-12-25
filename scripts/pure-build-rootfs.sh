@@ -291,6 +291,25 @@ fi
 install -m 0644 "$(dirname "$0")/pure-tools-conformance.sh" \
   "$out/usr/share/oxidation/pure-tools-conformance.sh"
 
+# SELinux: compile the Pure policy on the build host and install
+# it for PID 1 to load (alpha tries enforcing, permissive
+# fallback documented in docs/pure-selinux-gates.md). Fail
+# closed without checkpolicy; OX_PURE_ALLOW_NO_SELINUX_POLICY=1
+# is the loud explicit fallback.
+mkdir -p "$out/etc/oxidation/selinux"
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+if "$repo_root/scripts/pure-selinux-build.sh" \
+    "$out/etc/oxidation/selinux/policy.bin"; then
+  install -m 0644 "$repo_root/selinux/pure/file_contexts" \
+    "$out/etc/oxidation/selinux/file_contexts"
+elif [ "${OX_PURE_ALLOW_NO_SELINUX_POLICY:-0}" = "1" ]; then
+  echo "selinux: NO POLICY INSTALLED (EXPLICIT OX_PURE_ALLOW_NO_SELINUX_POLICY fallback; image boots permissive-fallback)"
+  rm -f "$out/etc/oxidation/selinux/policy.bin"
+else
+  echo "FAIL: Pure SELinux policy did not compile (see above)." >&2
+  exit 1
+fi
+
 if [ -n "$nu" ]; then
   install -s -m 0755 "$nu" "$out/usr/bin/nu"
   check_static "$nu" "nu (nushell)" 0

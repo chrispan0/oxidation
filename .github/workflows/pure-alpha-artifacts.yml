@@ -128,7 +128,7 @@ jobs:
       - name: Install musl toolchain (ring C/asm under russh)
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
+          sudo apt-get install -y musl-tools checkpolicy
           x86_64-linux-musl-gcc --version | head -1
 
       # Static-pie musl is the Pure base-system decision
@@ -221,7 +221,7 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y rpm cpio kmod gnupg curl \
             grub-efi-amd64-bin grub-common mtools dosfstools \
-            qemu-utils xorriso xz-utils fakeroot file
+            qemu-utils xorriso xz-utils fakeroot file checkpolicy
           scripts/pure-fetch-kernel-donor.sh \
             --out "$RUNNER_TEMP/kernel-donor" \
             --cache "$RUNNER_TEMP/kernel-donor-cache"

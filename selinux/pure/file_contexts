@@ -1,0 +1,22 @@
+# Oxidation Pure file contexts (non-MLS contexts).
+# PID 1 relabels the known writable paths from its built-in map
+# (crates/oxidation-init/src/selinux.rs) and filename transitions
+# keep new files correct; this file is the operator/restorecon
+# reference and the setfiles input for offline var repair.
+# The read-only slot root intentionally keeps the rootfs_t
+# filesystem default: build hosts cannot stamp Pure contexts.
+/var(/.*)?					system_u:object_r:var_t
+/var/lib(/.*)?					system_u:object_r:var_lib_t
+/var/lib/oxidation/ssh(/.*)?			system_u:object_r:ssh_conf_t
+/var/lib/oxidation/ssh/host_key			system_u:object_r:ssh_host_key_t
+/var/lib/oxidation/web-token			system_u:object_r:web_token_t
+/var/lib/oxidation/console/shadow		system_u:object_r:shadow_t
+/var/lib/oxidation/wifi\.conf			system_u:object_r:wifi_conf_t
+/var/log(/.*)?					system_u:object_r:log_t
+/var/home(/.*)?					system_u:object_r:home_t
+/var/home/[^/]+/\.ssh(/.*)?			system_u:object_r:ssh_home_t
+/var/home/[^/]+/\.ssh/authorized_keys		system_u:object_r:authorized_keys_t
+/run/oxidation(/.*)?				system_u:object_r:run_t
+/run/oxidation-init(/.*)?			system_u:object_r:run_t
+/tmp(/.*)?					system_u:object_r:tmp_t
+/etc/oxidation(/.*)?				system_u:object_r:conf_t
