@@ -89,9 +89,9 @@ oxidation-pure-install --out disk.img --bootloader BOOTX64.EFI \
    ready `root=persistent`). Failure before the chroot rolls the
    mounts back, withholds network services, and leaves the
    console as rescue; `ox.switch_root=off` is the explicit
-   rescue escape. SELinux is pinned permissive-alpha
-   (`OXIDATION_PURE_SELINUX=permissive-alpha`; enforcing is beta,
-   no policy loaded yet).
+   rescue escape. SELinux tries enforcing in alpha (own policy
+   loaded by PID 1, permissive fallback documented in
+   docs/pure-selinux-gates.md; zero-AVC soak is the beta gate).
 5. First boot (`oxidation-pure-firstboot`, on by default):
    generate the Ed25519 host key from `/dev/urandom` if absent,
    keep it if present, refuse to silently rotate a corrupt one;

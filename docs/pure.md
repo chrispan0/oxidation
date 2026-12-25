@@ -274,13 +274,13 @@ unaudited everywhere.
 | Network config | RTNETLINK link/addr/route in PID 1 | Rust | 0 | done (basic); no bonding/VLAN/IPv6 SLAAC | track B |
 | DHCP client | oxidation-net DORA + renewal supervisor (T1 renew/T2 rebind/NAK+expiry re-acquire), static fallback; PID 1 one-shot is the boot bridge | Rust | 0 | done (alpha): netns renewal proof; broadcast-from-unconfigured socket gate remains | track B |
 | DNS | resolv.conf written by PID 1; glibc resolver | Rust + C | 0 | gap: Rust resolver/cache decision | track B |
-| WiFi | oxidation-wpa nl80211 transport + scan/connect CLI, control-port EAPOL | Rust | 0 | in-progress: hwsim association + 4-way + DHCP + SSH proof done 2026-12-24; live AP proof owed, wired-only claim | track F |
+| WiFi | oxidation-wpa nl80211 transport + scan/connect CLI, control-port EAPOL with AF_PACKET fallback, seed [wifi] SSID + PMK-hash provisioning | Rust | 0 | in-progress: hwsim association + 4-way + DHCP + SSH proof done 2026-12-24, AF_PACKET fallback hwsim proof 2026-12-25; live AP proof owed, wired-only claim | track F |
 | Firewall | oxidation-guard default-deny, direct nfnetlink apply (no `nft` binary), applied by PID 1 before networking | Rust | 0 | done (alpha): netns proof vs rendered ruleset + packet tests | track B |
 | Containers | youki 0.9.0 static-musl + oxidation-contain, alpha scope (Chris, 2026-12-24); OCI pull + cosign verify-before-unpack policy + rustls HTTPS, compose subset, all shipped in rootfs with size budgets | Rust | 0 | in-progress: seccomp enforced in QEMU proof; in-guest pull proven 2026-12-24, in-guest two-service compose up proven 2026-12-25 (PID 1 cgroup delegation + setuid newuidmap/newgidmap, range uid/gid map); sigstore verifier, LSM profile gaps | containers track |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
 | OS update / rollback | A/B slots in installed layout; oxidation-update policy + oxpkg staging (donor); staged boot/update proof | Rust | 0 | in-progress: signed stage/reboot/mark-good, tampered payload and tampered manifest rejected, bad-slot rollback proven end to end in the staged QEMU proof 2026-12-24; not yet wired into the shipped image | unassigned |
 | Installer | oxidation-pure-install (TUI + scriptable) | Rust | 0 | done (alpha): ESP+root-a+root-b+var disk image, admin key into var, no baked host key | installer track |
-| Bootloader | Rust UEFI loader + UKI; decision (Chris, 2026-12-24): upstream Microsoft-signed shim is an accepted C exception | Rust + shim (C exception) | 0 | in-progress: shim/MOK hardware proof; serial-absent panic fixed 2026-12-24 (console logging best-effort, UEFI build verified), headless QEMU proof still owed | unassigned |
+| Bootloader | Rust UEFI loader + UKI; decision (Chris, 2026-12-24): upstream Microsoft-signed shim is an accepted C exception | Rust + shim (C exception) | 0 | in-progress: shim/MOK hardware proof; serial-absent panic fixed 2026-12-24 (console logging best-effort, UEFI build verified), absent-serial headless QEMU proof 3/3 2026-12-25 | unassigned |
 | Web UI | oxidation-web, loopback + first-boot token + HMAC session cookie + uid drop after bind (`nobody` in Pure) | Rust | 0 | done (alpha); TLS via proxy/SSH tunnel, no native TLS claim | web track |
 | Agent / metrics | oxidation-agent | Rust | 0 | done (health/metrics); bootc probes to remove | agent track |
 | Telemetry | oxidation-telemetry, opt-in, off by default | Rust | 0 | in-progress: not in milestone-1 image | telemetry track |
@@ -432,8 +432,9 @@ unaudited everywhere.
   hard to reverse and need care before anyone installs. The
   benchmark findings (SFTP large-put truncation, shell/exec
   stdin slow-consumer disconnect, bootloader serial-absent
-  panic) were fixed on 2026-12-24; the bootloader headless
-  QEMU proof is still owed.
+  panic) were fixed on 2026-12-24; the absent-serial headless
+  QEMU proof passed 3/3 on 2026-12-25
+  (scripts/pure-alpha-boot-proof.py).
 
 ## Timeline (realistic, not fantasy)
 

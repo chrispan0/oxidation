@@ -99,8 +99,10 @@ anything is an alpha measurement, not a README claim.
 - **Containers:** `oxidation-contain` pull (cosign
   verify-before-unpack policy, rustls HTTPS), static-musl youki
   0.9.0, and the `oxctl compose` subset ship in the rootfs;
-  in-guest pull is proven, in-guest `compose up` is blocked on
-  PID 1 cgroup delegation and `newuidmap`/`newgidmap` helpers
+  in-guest pull and two-service `compose up` are proven
+  (2026-12-25: PID 1 cgroup delegation, setuid Rust
+  `newuidmap`/`newgidmap`, port publishing, service DNS,
+  named volumes)
   ([docs/pure-containers.md](docs/pure-containers.md)).
 - **Telemetry:** opt-in only, off by default, not in the
   milestone-1 image ([docs/telemetry.md](docs/telemetry.md)).
@@ -123,9 +125,10 @@ anything is an alpha measurement, not a README claim.
   bind are fixed: admin Argon2id console password with root
   locked, and a loopback-only token-authenticated web surface
   that drops privileges after binding.
-- No SELinux policy load in Pure yet (permissive-alpha pin), no
-  live-AP Wi-Fi proof (hwsim only, wired-only claim), in-guest
-  `compose up` blocked as above, no sigstore-crate verifier or
+- SELinux tries enforcing in alpha with a documented
+  permissive fallback; the zero-AVC enforcing soak is still
+  the beta gate. No live-AP Wi-Fi proof (hwsim only,
+  wired-only claim), no sigstore-crate verifier or
   LSM profile for containers, no user-management tooling, no
   firmware-blob inventory.
 - Bare metal is unproven. Virtio and e1000e in QEMU are what has
