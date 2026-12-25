@@ -22,7 +22,7 @@ One signed, content-addressed bundle per release:
 
 - `vmlinuz` (upstream LTS/stable kernel, distro-maintained config;
   building our own kernel is out of scope) + modules for that kernel
-- `initramfs.cpio.gz` = the whole Rust userspace in the proof slice;
+- `initramfs.cpio.zst` = the whole Rust userspace in the proof slice;
   later split: stage-1 initramfs (mounts, slot selection, dm-verity
   check) + read-only rootfs image (erofs/squashfs) for the full system
 - manifest (JSON): version, kernel version, SHA-256 of every part,

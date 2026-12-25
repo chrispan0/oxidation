@@ -21,7 +21,7 @@ Proves the keyless first-run paths end to end under QEMU/OVMF:
      with a named user): first boot applies it, SSH login works.
 
 Usage: scripts/pure-seed-proof.py [bundle-dir] [work-dir]
-  bundle-dir  keyless bundle with vmlinuz, initramfs.cpio.gz and
+  bundle-dir  keyless bundle with vmlinuz, initramfs.cpio.zst and
               oxidation-pure.iso (default output/pure-seed)
   work-dir    scratch (default output/pure-seed-proof)
 Env: OX_PURE_SSH_PORT=12225 OX_PURE_MEM=1024
@@ -78,7 +78,7 @@ class Guest:
         if kernel_boot:
             cmd += [
                 "-kernel", os.path.join(BUNDLE, "vmlinuz"),
-                "-initrd", os.path.join(BUNDLE, "initramfs.cpio.gz"),
+                "-initrd", os.path.join(BUNDLE, "initramfs.cpio.zst"),
                 "-append",
                 f"console=ttyS0,115200 ox.ip=dhcp ox.wizard_timeout={wizard_timeout} "
                 "panic=-1 quiet",
@@ -176,7 +176,7 @@ def iso_args(name, seed_disk=None):
 
 
 def main():
-    for name in ("vmlinuz", "initramfs.cpio.gz", "oxidation-pure.iso"):
+    for name in ("vmlinuz", "initramfs.cpio.zst", "oxidation-pure.iso"):
         if not os.path.isfile(os.path.join(BUNDLE, name)):
             print(f"missing {BUNDLE}/{name}; build the keyless bundle first")
             return 2

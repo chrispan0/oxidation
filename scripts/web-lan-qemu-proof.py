@@ -170,7 +170,7 @@ def assemble(name, kdir, web_args, guard_conf):
     # Pack initramfs (newc, root-owned via fakeroot-free cpio: the
     # kernel only needs uid 0 entries, cpio records our uid; use
     # --owner 0:0).
-    initramfs = os.path.join(OUT, name, "initramfs.cpio.gz")
+    initramfs = os.path.join(OUT, name, "initramfs.cpio.zst")
     listing = subprocess.run(
         ["find", ".", "-print0"], cwd=rootfs, capture_output=True, check=True)
     cpio = subprocess.run(

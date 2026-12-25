@@ -299,3 +299,87 @@ slower, awk 9.57x slower, find 1.73x slower, tar near parity —
 no faster-than-GNU claim for the tools set. Findings: SFTP upload
 path handling broken in the alpha image, no ps in the shipped
 shell, /bin-only layout, admin poweroff over SSH does not work.
+
+## Performance pass, 2026-12-25 (main 3b2d7fe, BITSoc + laptop)
+
+Scope: disk-write fsync root cause, Rust tools vs GNU profile,
+boot shave. Host contention was real all morning (BITSoc loadavg
+1-min 1.0-4.4 during the boot A/B, up to 25+ at other times from
+other swarm tracks; one other QEMU running during boots).
+Alternating order and medians throughout; absolute numbers are
+this host/session, ratios are the result.
+
+### Boot: seed-wait double-count fixed, initramfs zstd
+
+Phase timing added to PID 1 (`boot phase=<name> elapsed_ms=`)
+found the first-boot cost: on an ephemeral/no-seed boot the
+firstboot phase took 10,040 ms -- PID 1 waited 5 s for seed
+labels to enumerate (added in 37cd5f5, after the alpha bundle),
+then firstboot polled the same labels for another 5 s. One
+window now: PID 1 owns it (only PID 1 refreshes by-label links)
+and passes `--seed-wait-secs 0` to firstboot; with devmgr off,
+firstboot keeps its own poll. Measured after the fix:
+firstboot phase 5,019 ms, boot-to-services 10.58 s -> 5.46 s
+(single boots, same host). Configured installed boots never
+paid either wait (identity present skips both) and are
+unchanged. The remaining 5 s is the deliberate USB seed
+enumeration window on first boot only.
+
+Initramfs compression, alpha rootfs cpio 65,827,328 B, host
+decompress median of 5 (BITSoc, load rising to ~10):
+
+| Codec | Bytes | Decompress |
+|---|---|---|
+| gzip -9 (was) | 26,575,761 | 569 ms |
+| gzip -1 | 29,061,772 | 578 ms |
+| zstd -3 | 24,237,541 | 119 ms |
+| zstd -10 | 20,330,375 | 108 ms |
+| zstd -19 (now) | 17,179,560 | 137 ms |
+| xz -6 | 16,201,000 | 383 ms |
+
+Direct-kernel boot A/B, 2 vCPU / 4 GiB, alternating, 5 boots
+per side, gzip-9 bundle initramfs vs patched init + zstd-19:
+SSH banner median 7.366 s -> 7.099 s, READY 7.344 -> 7.079 s,
+PID 1 marker 1.841 -> 1.639 s. The donor kernel accepts zstd
+initramfs (CONFIG_RD_ZSTD proven by boot, not assumed).
+Kernel donor itself cannot be trimmed without an own kernel
+build (beta gate, docs/pure-kernel-donor.md); module closure
+is 36 modules / 7.5 MB, modules phase 295-392 ms, devmgr
+coldplug +50-60 ms -- neither is the boot bottleneck; the
+seed window is, on first boot only.
+
+### Rust tools vs GNU: build profile is not the gap
+
+Re-measured on BITSoc (median of 9, alternating, same corpus):
+literal grep 0.44x GNU time, regex grep 3.66x slower, sed
+1.92x, awk 9.11x, find 1.66x, tar 1.21x. Laptop A/B of build
+profiles (same pins, rust:alpine): fat LTO + 1 codegen unit
+shrinks stripped total 13,972,488 -> 13,607,936 B (-2.6%)
+with workload medians at parity within noise; adopted for
+size, no speed claim. `target-cpu=x86-64-v3` measured and not
+adopted (sed -6%, regex grep +2%, tar +217 KB stripped).
+Conformance gate passes on both builds. The awk/sed/regex
+gaps are upstream algorithm (interpreter loop, oniguruma
+path), not codegen; no faster-than-GNU claim for the set.
+
+### Disk write+fsync: host pool, not Pure
+
+Dec 24 Pure lost 24.7 vs 27.6 MiB/s; Dec 25 Pure won 20.6 vs
+17.3 on the same setup. Host-level A/B on BITSoc /data (XFS
+pool), 512 MiB sequential write + one sync, fresh file,
+alternating, median of 3, loadavg 3.5-7.5: raw sparse+fsync
+26.3 MiB/s, raw preallocated+fsync 19.3, raw+fdatasync 25.0,
+qcow2+flush 21.8 (samples span 14.9-27.4 MiB/s across all
+variants -- variance swamps the format delta). Buffered
+write with no sync: 3,311 MiB/s (page cache) -- the sync is
+the whole cost, and the pool delivers ~15-25 MiB/s under
+fsync regardless of guest. Format actually favours Pure
+(raw sparse beats qcow2+flush); preallocation does not help.
+Guest side: Pure var is ext4 defaults (4 KiB blocks, 256 MiB
+journal at 37 GiB, data=ordered, barriers on), mounted
+nosuid,nodev; this pass adds noatime (atime metadata writes
+nobody reads; content durability unchanged). No durability
+weakening (data=writeback, barrier=0, commit=, cache=unsafe)
+was adopted to chase this number. Verdict: the Dec 24 loss
+was host-pool noise, already reversed Dec 25; keep publishing
+the row as measured each run.

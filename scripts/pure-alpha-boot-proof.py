@@ -18,7 +18,7 @@ Legs, all against the keyless alpha bundle:
 
 Usage: scripts/pure-alpha-boot-proof.py [bundle-dir] [work-dir]
   bundle-dir  keyless bundle: oxidation-pure.iso/.qcow2, vmlinuz,
-              initramfs.cpio.gz, rootfs/ (default output/pure)
+              initramfs.cpio.zst, rootfs/ (default output/pure)
   work-dir    scratch (default output/pure-alpha-boot-proof)
 Env: OX_PURE_SSH_PORT=12231 OX_PURE_MEM=1024
      OVMF_CODE/OVMF_VARS (default /usr/share/edk2/ovmf/OVMF_*.fd)
@@ -186,7 +186,7 @@ def seed_wiped(disk):
 
 def main():
     for name in ("oxidation-pure.iso", "oxidation-pure.qcow2", "vmlinuz",
-                 "initramfs.cpio.gz", "rootfs"):
+                 "initramfs.cpio.zst", "rootfs"):
         if not os.path.exists(os.path.join(BUNDLE, name)):
             print(f"missing bundle/{name}"); return 2
     shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK)
@@ -267,7 +267,7 @@ def main():
     os.chmod(pw_file, 0o600)
     r = run([install_bin, "--out", disk, "--bootloader", boot_efi,
              "--kernel", os.path.join(BUNDLE, "vmlinuz"),
-             "--initrd-a", os.path.join(BUNDLE, "initramfs.cpio.gz"),
+             "--initrd-a", os.path.join(BUNDLE, "initramfs.cpio.zst"),
              "--rootfs-a", os.path.join(BUNDLE, "rootfs"),
              "--size-mib", "4096", "--esp-mib", "512", "--root-mib", "1024",
              "--hostname", "headless-01", "--admin-user", "oxidation",

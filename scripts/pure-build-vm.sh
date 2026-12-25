@@ -3,7 +3,7 @@
 #   output/pure/vmlinuz            EL10 kernel extracted from the donor
 #                                  appliance image (kernel donor only;
 #                                  no Alma userspace enters Pure)
-#   output/pure/initramfs.cpio.gz  Rust userspace rootfs, /init =
+#   output/pure/initramfs.cpio.zst Rust userspace rootfs, /init =
 #                                  oxidation-init (host PID 1)
 #   output/pure/oxidation-pure.qcow2
 #                                  ESP disk (GRUB EFI interim
@@ -825,16 +825,29 @@ fakeroot sh -eu <<EOF
 chown -R 0:0 "$ROOTFS"
 cd "$ROOTFS"
 # Sorted file list + fixed mtimes + cpio --reproducible +
-# gzip -n: the initramfs bytes depend on rootfs content, not on
-# filesystem walk order or build time. (qcow2/ISO FAT metadata
-# is not yet bit-stable; docs/pure-kernel-donor.md says exactly
-# what is pinned.)
+# zstd single-threaded with no stored filename/timestamp: the
+# initramfs bytes depend on rootfs content, not on filesystem
+# walk order or build time. (qcow2/ISO FAT metadata is not yet
+# bit-stable; docs/pure-kernel-donor.md says exactly what is
+# pinned.)
+# Compression choice measured 2026-12-25 on the alpha rootfs
+# (65,827,328 B cpio, bitsoc-svr): gzip -9 26,575,761 B /
+# 569 ms host decompress; zstd -19 17,179,560 B / 137 ms;
+# zstd -3 24,237,541 B / 119 ms. zstd -19 is 35% smaller and
+# ~4x faster to decompress; its build-time cost (~15 s) is the
+# same order as gzip -9 (~12 s). The donor kernel must have
+# CONFIG_RD_ZSTD; the boot proof is the gate, not this comment.
 find . -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 find . -print0 | LC_ALL=C sort -z \
   | cpio --null --create --format=newc --reproducible --quiet \
   > "$OUT/initramfs.cpio"
 EOF
-gzip -n -9 -f "$OUT/initramfs.cpio"
+command -v zstd >/dev/null || {
+  echo "FAIL: zstd not found (Fedora: dnf install zstd; Ubuntu: apt-get install zstd)" >&2
+  exit 1
+}
+zstd -19 -q -f --no-progress -T1 -o "$OUT/initramfs.cpio.zst" "$OUT/initramfs.cpio"
+rm -f "$OUT/initramfs.cpio"
 
 # Fedora names it grub2-mkstandalone, Ubuntu grub-mkstandalone
 # (grub-efi-amd64-bin). Either builds the same interim bootloader.
@@ -857,7 +870,7 @@ if [ "${OX_PURE_SKIP_QCOW2:-0}" != "1" ] && [ -n "$GRUB_MKSTANDALONE" ]; then
   rm -rf "$ESP"
   mkdir -p "$ESP/EFI/BOOT" "$ESP/boot"
   cp "$OUT/vmlinuz" "$ESP/boot/vmlinuz"
-  cp "$OUT/initramfs.cpio.gz" "$ESP/boot/initramfs.cpio.gz"
+  cp "$OUT/initramfs.cpio.zst" "$ESP/boot/initramfs.cpio.zst"
   # No ox.ip= on the cmdline: DHCP is the image default, and an
   # explicit cmdline choice would override a seed's static IP.
   cat > "$OUT/grub.cfg" <<'EOF'
@@ -868,7 +881,7 @@ insmod part_gpt
 search --no-floppy --file --set=root /boot/vmlinuz
 menuentry "Oxidation Pure" {
   linux /boot/vmlinuz console=tty0 console=ttyS0,115200
-  initrd /boot/initramfs.cpio.gz
+  initrd /boot/initramfs.cpio.zst
 }
 EOF
   "$GRUB_MKSTANDALONE" -O x86_64-efi \
@@ -880,7 +893,7 @@ EOF
   mmd -i "$OUT/esp.img" ::/EFI ::/EFI/BOOT ::/boot
   mcopy -i "$OUT/esp.img" "$ESP/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/
   mcopy -i "$OUT/esp.img" "$ESP/boot/vmlinuz" ::/boot/
-  mcopy -i "$OUT/esp.img" "$ESP/boot/initramfs.cpio.gz" ::/boot/
+  mcopy -i "$OUT/esp.img" "$ESP/boot/initramfs.cpio.zst" ::/boot/
   qemu-img convert -f raw -O qcow2 "$OUT/esp.img" \
     "$OUT/oxidation-pure.qcow2"
   rm -f "$OUT/esp.img"
@@ -893,7 +906,7 @@ else
 fi
 
 echo "== bundle =="
-ls -lh "$OUT/vmlinuz" "$OUT/initramfs.cpio.gz" \
+ls -lh "$OUT/vmlinuz" "$OUT/initramfs.cpio.zst" \
   "$OUT/oxidation-pure.qcow2" 2>/dev/null || true
 echo "rootfs uncompressed: $(du -sh "$ROOTFS" | cut -f1)"
 file "$ROOTFS/init"

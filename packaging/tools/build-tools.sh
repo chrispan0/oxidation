@@ -35,6 +35,17 @@ TAR_GIT_REV=${TAR_GIT_REV:-c7d45d2cbb35cacf0efd16e9a746579463bc37ab}
 OUT=${OUT:-output/tools}
 TARGET=${TARGET:-x86_64-unknown-linux-musl}
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
+# Fat LTO + one codegen unit, measured 2026-12-25 (laptop,
+# rust:alpine, same pins/corpus as docs/pure-tools.md):
+# stripped total 13,972,488 -> 13,607,936 B (-2.6%, grep
+# -204,808 B alone), workload medians at parity within noise
+# (no speed claim; awk/sed/regex-grep gaps are upstream
+# algorithm, not codegen). target-cpu=x86-64-v3 was also
+# measured and NOT adopted: sed -6% but regex grep +2% and
+# tar +217 KB stripped, no consistent win. Caller-set profile
+# env still wins.
+export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-fat}"
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}"
 mkdir -p "$OUT/bin"
 
 # cc-rs looks for <target>-gcc; on a musl host (Alpine builder) the

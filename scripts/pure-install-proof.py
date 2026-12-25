@@ -142,7 +142,7 @@ def ssh(key, command):
 def main():
     for path, hint in [
         (os.path.join(BUNDLE, "vmlinuz"), "scripts/pure-build-vm.sh"),
-        (os.path.join(BUNDLE, "initramfs.cpio.gz"), "scripts/pure-build-vm.sh"),
+        (os.path.join(BUNDLE, "initramfs.cpio.zst"), "scripts/pure-build-vm.sh"),
         (os.path.join(BUNDLE, "rootfs"), "scripts/pure-build-vm.sh"),
         (INSTALL_BIN, "cargo build --release -p oxidation-pure"),
         (BOOT_EFI, "(cd boot/oxidation-boot && cargo build --release "
@@ -169,7 +169,7 @@ def main():
     print("== install to disk image ==")
     result = run([INSTALL_BIN, "--out", disk, "--bootloader", BOOT_EFI,
                   "--kernel", os.path.join(BUNDLE, "vmlinuz"),
-                  "--initrd-a", os.path.join(BUNDLE, "initramfs.cpio.gz"),
+                  "--initrd-a", os.path.join(BUNDLE, "initramfs.cpio.zst"),
                   "--rootfs-a", os.path.join(BUNDLE, "rootfs"),
                   "--size-mib", "4096", "--esp-mib", "512",
                   "--root-mib", "1024", "--hostname", "pure-01",

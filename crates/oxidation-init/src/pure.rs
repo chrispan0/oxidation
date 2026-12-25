@@ -1112,14 +1112,22 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
         }
     }
     let _ = fs::create_dir_all("/var");
+    // NOATIME: atime updates are metadata writes on the one
+    // writable partition; relatime already limits them, and no
+    // Pure component reads atime. This does not weaken data or
+    // metadata durability for file contents (journal mode and
+    // barriers stay at ext4 defaults) -- it only stops recording
+    // access times nobody consumes.
     match mount_ext4_defcontext(
         device.as_str(),
         "/var",
-        rustix::mount::MountFlags::NOSUID | rustix::mount::MountFlags::NODEV,
+        rustix::mount::MountFlags::NOSUID
+            | rustix::mount::MountFlags::NODEV
+            | rustix::mount::MountFlags::NOATIME,
         "var_t",
     ) {
         Ok(()) => log(&format!(
-            "var: mounted {device} ext4 on /var (nosuid,nodev)"
+            "var: mounted {device} ext4 on /var (nosuid,nodev,noatime)"
         )),
         Err(error) => {
             return (
@@ -1149,7 +1157,8 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
                     "/sysroot",
                     rustix::mount::MountFlags::RDONLY
                         | rustix::mount::MountFlags::NOSUID
-                        | rustix::mount::MountFlags::NODEV,
+                        | rustix::mount::MountFlags::NODEV
+                        | rustix::mount::MountFlags::NOATIME,
                     "rootfs_t",
                 ) {
                     Ok(()) => {
@@ -1348,9 +1357,15 @@ fn seed_identity_present(var_dir: &Path, admin_user: &str) -> bool {
 /// by-label links over the same 5s window firstboot would have
 /// waited anyway, stopping as soon as a seed label appears.
 /// Configured machines never reach here (identity check above),
-/// so this adds no delay to a normal boot; a keyless no-seed
-/// boot already spent this window polling in firstboot.
-fn wait_for_seed_labels(devmgr: Option<&mut DeviceManager>) {
+/// so this adds no delay to a normal boot. Returns true when
+/// PID 1 owned the wait window: the caller then passes
+/// `--seed-wait-secs 0` to firstboot, because firstboot polling
+/// the same labels for another 5s after this wait doubled the
+/// no-seed first-boot delay to 10s (measured 2026-12-25 phase
+/// timing: firstboot phase 10,040 ms on an ephemeral boot,
+/// 5s here + 5s in firstboot). One window, owned by PID 1
+/// because only PID 1 can refresh the by-label links.
+fn wait_for_seed_labels(devmgr: Option<&mut DeviceManager>) -> bool {
     let labels = ["OXSEED", "cidata", "CIDATA"];
     let present = |labels: &[&str]| {
         labels
@@ -1362,10 +1377,12 @@ fn wait_for_seed_labels(devmgr: Option<&mut DeviceManager>) {
         log(&format!(
             "seed volume label={label} present before firstboot"
         ));
-        return;
+        return true;
     }
     let Some(manager) = devmgr else {
-        return;
+        // No devmgr: PID 1 cannot refresh links, so firstboot
+        // keeps its own poll window.
+        return false;
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1383,11 +1400,11 @@ fn wait_for_seed_labels(devmgr: Option<&mut DeviceManager>) {
             log(&format!(
                 "seed volume label={label} enumerated during pre-firstboot wait"
             ));
-            return;
+            return true;
         }
         if Instant::now() >= deadline {
             log("no seed volume enumerated before firstboot (wizard/fail-closed decides)");
-            return;
+            return true;
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -2071,6 +2088,10 @@ pub fn run_pure() -> io::Result<()> {
     }
 
     load_modules(&config.modules);
+    log(&format!(
+        "boot phase=modules elapsed_ms={}",
+        boot_start.elapsed().as_millis()
+    ));
 
     // Device manager: coldplug drivers for whatever sysfs already
     // knows about (storage for var/root may arrive here, not only
@@ -2130,6 +2151,10 @@ pub fn run_pure() -> io::Result<()> {
         None
     };
 
+    log(&format!(
+        "boot phase=devmgr elapsed_ms={}",
+        boot_start.elapsed().as_millis()
+    ));
     // Persistent identity + firewall before networking/services.
     // Stage 2 already runs from the persistent root with var
     // moved in by stage 1; it must not remount either.
@@ -2183,6 +2208,10 @@ pub fn run_pure() -> io::Result<()> {
     // Var is mounted (or ephemeral) and switch_root is done:
     // label the writable trees before firstboot creates identity
     // files, so filename transitions stamp the crown jewels.
+    log(&format!(
+        "boot phase=var-root elapsed_ms={}",
+        boot_start.elapsed().as_millis()
+    ));
     relabel_selinux(&config, &selinux, "pre-firstboot");
     if config.firstboot {
         let uid = config.admin_uid.to_string();
@@ -2200,8 +2229,11 @@ pub fn run_pure() -> io::Result<()> {
         // by-label links first (see wait_for_seed_labels): a seed
         // disk enumerating after coldplug must not be invisible
         // to firstboot's poll.
-        if !seed_identity_present(Path::new("/var"), &config.admin_user) {
-            wait_for_seed_labels(devmgr.as_mut());
+        let mut seed_wait_secs = "5";
+        if !seed_identity_present(Path::new("/var"), &config.admin_user)
+            && wait_for_seed_labels(devmgr.as_mut())
+        {
+            seed_wait_secs = "0";
         }
         let ok = run_oneshot(
             "firstboot",
@@ -2218,6 +2250,8 @@ pub fn run_pure() -> io::Result<()> {
                 wizard_flag,
                 "--wizard-timeout-secs",
                 &wizard_timeout,
+                "--seed-wait-secs",
+                seed_wait_secs,
             ],
             &selinux,
         );
@@ -2292,6 +2326,10 @@ pub fn run_pure() -> io::Result<()> {
             fail_closed = Some("admin account materialisation failed".into());
         }
     }
+    log(&format!(
+        "boot phase=firstboot elapsed_ms={}",
+        boot_start.elapsed().as_millis()
+    ));
     if config.guard {
         // Default-deny before DHCP: the ruleset explicitly allows
         // DHCP replies (udp 67->68) and SSH (tcp 22).
@@ -2345,6 +2383,10 @@ pub fn run_pure() -> io::Result<()> {
     // wired-only gate outcome falls through to wired DHCP.
     let (mut wifi_boot, wifi_iface) = start_wifi_boot(&config, &selinux, fail_closed.is_some());
     wifi_boot.lease_settled = configure_network(&config, wifi_iface.as_deref());
+    log(&format!(
+        "boot phase=network elapsed_ms={}",
+        boot_start.elapsed().as_millis()
+    ));
     wifi_boot.lease_on_wifi = wifi_iface.is_some();
 
     if let Err(error) = become_child_subreaper() {

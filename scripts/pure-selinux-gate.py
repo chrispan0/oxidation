@@ -49,7 +49,7 @@ SERIAL_LOG = os.path.join(BUNDLE, "selinux-gate.log")
 
 
 def main() -> int:
-    for name in ("vmlinuz", "initramfs.cpio.gz", "proof-key",
+    for name in ("vmlinuz", "initramfs.cpio.zst", "proof-key",
                  "proof-console-password"):
         if not os.path.isfile(os.path.join(BUNDLE, name)):
             print(f"missing {BUNDLE}/{name}; run scripts/pure-build-vm.sh "
@@ -72,7 +72,7 @@ def main() -> int:
         "-monitor", "none",
         "-serial", f"unix:{SERIAL_SOCK},server,nowait",
         "-kernel", os.path.join(BUNDLE, "vmlinuz"),
-        "-initrd", os.path.join(BUNDLE, "initramfs.cpio.gz"),
+        "-initrd", os.path.join(BUNDLE, "initramfs.cpio.zst"),
         "-append",
         f"console=ttyS0,115200 ox.ip=dhcp panic=-1{selinux_arg}",
         "-netdev",

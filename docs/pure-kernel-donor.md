@@ -119,9 +119,12 @@ instead of silently skipping the qcow2.
 - **Pinned:** kernel version, both RPMs (SHA256 + GPG),
   `vmlinuz`, the module closure, the Rust workspace
   (`Cargo.lock`, `--locked`), uutils 0.13.0. The initramfs
-  pack is sorted, `cpio --reproducible`, `gzip -n`, so its
-  bytes depend on rootfs content, not walk order or build
-  time.
+  pack is sorted, `cpio --reproducible`, single-threaded
+  `zstd -19` with no stored filename/timestamp, so its bytes
+  depend on rootfs content, not walk order or build time
+  (measured 2026-12-25: 17.2 MB vs 26.6 MB gzip -9 on the
+  alpha rootfs, ~4x faster host decompress; the donor kernel
+  needs `CONFIG_RD_ZSTD`, proven by the boot proof).
 - **Not yet bit-reproducible:** qcow2/ISO container bytes
   (FAT timestamps and grub standalone metadata vary), the
   runner toolchain patch level, and apt tool versions. Two CI

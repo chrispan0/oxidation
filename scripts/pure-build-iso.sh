@@ -13,14 +13,14 @@ set -eu
 OUT=${OX_PURE_OUT:-output/pure}
 ISO=${1:-$OUT/oxidation-pure.iso}
 command -v xorriso >/dev/null || { echo "FAIL: xorriso not found" >&2; exit 1; }
-if [ ! -f "$OUT/vmlinuz" ] || [ ! -f "$OUT/initramfs.cpio.gz" ]; then
+if [ ! -f "$OUT/vmlinuz" ] || [ ! -f "$OUT/initramfs.cpio.zst" ]; then
   echo "FAIL: run OX_PURE_KEYLESS=1 scripts/pure-build-vm.sh first" >&2; exit 1
 fi
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT INT TERM
 mkdir -p "$STAGE/boot" "$STAGE/EFI/BOOT"
 cp "$OUT/vmlinuz" "$STAGE/boot/vmlinuz"
-cp "$OUT/initramfs.cpio.gz" "$STAGE/boot/initramfs.cpio.gz"
+cp "$OUT/initramfs.cpio.zst" "$STAGE/boot/initramfs.cpio.zst"
 if [ -f "$OUT/esp/EFI/BOOT/BOOTX64.EFI" ]; then
   cp "$OUT/esp/EFI/BOOT/BOOTX64.EFI" "$STAGE/EFI/BOOT/BOOTX64.EFI"
 else
@@ -33,7 +33,7 @@ mkfs.vfat -n OXPURE_EFI "$STAGE/efi.img" >/dev/null
 mmd -i "$STAGE/efi.img" ::/EFI ::/EFI/BOOT ::/boot
 mcopy -i "$STAGE/efi.img" "$STAGE/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/
 mcopy -i "$STAGE/efi.img" "$STAGE/boot/vmlinuz" ::/boot/
-mcopy -i "$STAGE/efi.img" "$STAGE/boot/initramfs.cpio.gz" ::/boot/
+mcopy -i "$STAGE/efi.img" "$STAGE/boot/initramfs.cpio.zst" ::/boot/
 xorriso -as mkisofs -iso-level 3 -full-iso9660-filenames \
   -volid OXIDATION_PURE -eltorito-alt-boot -e efi.img \
   -no-emul-boot -output "$ISO" "$STAGE" >/dev/null

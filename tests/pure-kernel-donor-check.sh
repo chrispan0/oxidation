@@ -48,7 +48,7 @@ has "$build" 'OX_PURE_KERNEL_DIR' "builder accepts pinned donor dir"
 has "$build" 'OX_PURE_REQUIRE_QCOW2' "builder can fail closed on missing qcow2 tools"
 has "$build" 'grub-mkstandalone' "Ubuntu grub name supported"
 has "$build" 'cpio .*--reproducible' "initramfs pack is reproducible"
-has "$build" 'gzip -n' "gzip header carries no timestamp"
+has "$build" 'zstd -19' "initramfs is zstd-compressed (measured smaller/faster than gzip -9)"
 
 echo "pure-kernel-donor-check: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

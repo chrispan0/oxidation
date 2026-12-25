@@ -164,7 +164,7 @@ def run_compose():
 
 
 def main() -> int:
-    for name in ("vmlinuz", "initramfs.cpio.gz", "proof-key",
+    for name in ("vmlinuz", "initramfs.cpio.zst", "proof-key",
                  "proof-console-password"):
         if not os.path.isfile(os.path.join(BUNDLE, name)):
             print(f"missing {BUNDLE}/{name}; run "

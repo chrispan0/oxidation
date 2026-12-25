@@ -158,7 +158,7 @@ exit "$fail"
 
 
 def main() -> int:
-    for name in ("vmlinuz", "initramfs.cpio.gz", "proof-key"):
+    for name in ("vmlinuz", "initramfs.cpio.zst", "proof-key"):
         if not os.path.isfile(os.path.join(BUNDLE, name)):
             print(f"missing {BUNDLE}/{name}; run scripts/pure-build-vm.sh first")
             return 2
@@ -178,7 +178,7 @@ def main() -> int:
         "-monitor", "none",
         "-serial", f"unix:{SERIAL_SOCK},server,nowait",
         "-kernel", os.path.join(BUNDLE, "vmlinuz"),
-        "-initrd", os.path.join(BUNDLE, "initramfs.cpio.gz"),
+        "-initrd", os.path.join(BUNDLE, "initramfs.cpio.zst"),
         "-append", "console=ttyS0,115200 panic=-1 "
         + os.environ.get("OX_PURE_KERNEL_APPEND_EXTRA", ""),
         "-netdev", f"user,id=net0,hostfwd=tcp::{SSH_PORT}-:22",

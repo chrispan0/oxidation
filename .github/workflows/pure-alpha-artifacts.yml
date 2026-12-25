@@ -224,7 +224,7 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y rpm cpio kmod gnupg curl \
             grub-efi-amd64-bin grub-common mtools dosfstools \
-            qemu-utils xorriso xz-utils fakeroot file checkpolicy
+            qemu-utils xorriso xz-utils fakeroot file checkpolicy zstd
           scripts/pure-fetch-kernel-donor.sh \
             --out "$RUNNER_TEMP/kernel-donor" \
             --cache "$RUNNER_TEMP/kernel-donor-cache"
