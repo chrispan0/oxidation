@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Oxidation Pure alpha artifact boot proof, QEMU/OVMF (q35, KVM/TCG).
+
+Legs, all against the keyless alpha bundle:
+  1. ISO + OXSEED seed disk: READY, console login prompt, SSH as the
+     seed admin (hostname/os-release/shell checked), seed wiped.
+  2. qcow2 copy + OXSEED seed disk: same.
+  3. ISO with no seed: first-boot wizard, abort fails closed,
+     login prompt offered, SSH unreachable.
+  4. Installed disk (oxidation-pure-install + oxidation-boot.efi)
+     booted headless with an absent serial client 3/3: the serial
+     socket is server,nowait and nobody ever connects; SSH must
+     still answer every boot. This is the fce6743 regression proof
+     (bootloader console logging must never panic/strand a headless
+     boot). SSH is the only witness, by design.
+  5. Same installed disk with serial attached: console password
+     login to brush /bin/sh, clean poweroff (QEMU exits rc=0).
+
+Usage: scripts/pure-alpha-boot-proof.py [bundle-dir] [work-dir]
+  bundle-dir  keyless bundle: oxidation-pure.iso/.qcow2, vmlinuz,
+              initramfs.cpio.gz, rootfs/ (default output/pure)
+  work-dir    scratch (default output/pure-alpha-boot-proof)
+Env: OX_PURE_SSH_PORT=12231 OX_PURE_MEM=1024
+     OVMF_CODE/OVMF_VARS (default /usr/share/edk2/ovmf/OVMF_*.fd)
+     OX_INSTALL_BIN (default target/x86_64-unknown-linux-musl/release/
+                     oxidation-pure-install)
+     OX_BOOT_EFI    (default boot/oxidation-boot/target/
+                     x86_64-unknown-uefi/release/oxidation-boot.efi)
+Build the bundle keyless first (docs/pure-signed-artifacts.md):
+  OX_PURE_KEYLESS=1 OX_PURE_REQUIRE_QCOW2=1 scripts/pure-build-vm.sh
+  scripts/pure-build-iso.sh
+Note: the guest has no grep (documented Pure gap); checks use cat.
+"""
+import os, shutil, socket, subprocess, sys, threading, time
+
+BUNDLE = sys.argv[1] if len(sys.argv) > 1 else "output/pure"
+WORK = sys.argv[2] if len(sys.argv) > 2 else "output/pure-alpha-boot-proof"
+OVMF_CODE = os.environ.get("OVMF_CODE", "/usr/share/edk2/ovmf/OVMF_CODE.fd")
+OVMF_VARS = os.environ.get("OVMF_VARS", "/usr/share/edk2/ovmf/OVMF_VARS.fd")
+SSH_PORT = os.environ.get("OX_PURE_SSH_PORT", "12231")
+MEM = os.environ.get("OX_PURE_MEM", "1024")
+RESULTS = []
+
+def record(name, ok, detail=""):
+    RESULTS.append((name, ok, detail))
+    print(f"{'PASS' if ok else 'FAIL'}: {name} {detail}", flush=True)
+    return ok
+
+def run(cmd, **kw):
+    print("+", " ".join(cmd), flush=True)
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+def ssh(key, user, command, timeout=20):
+    return run(["ssh", "-i", key, "-p", SSH_PORT,
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
+                f"{user}@127.0.0.1", command], timeout=timeout)
+
+def ssh_until(key, user, command, deadline_s=120):
+    start = time.monotonic(); last = None
+    while time.monotonic() - start < deadline_s:
+        last = ssh(key, user, command)
+        if last.returncode == 0:
+            return last, time.monotonic() - start
+        time.sleep(2)
+    return last, time.monotonic() - start
+
+class Guest:
+    """QEMU/OVMF q35 guest. attach_serial=False leaves the serial
+    socket with no client for the whole boot (absent-client proof)."""
+    def __init__(self, name, drives, attach_serial=True, boot_order=None):
+        self.name = name
+        self.transcript = bytearray()
+        self.lock = threading.Lock()
+        self.sock = None
+        serial_sock = os.path.join(WORK, f"{name}-serial.sock")
+        try: os.unlink(serial_sock)
+        except FileNotFoundError: pass
+        self.serial_sock = serial_sock
+        self.log = open(os.path.join(WORK, f"{name}-serial.log"), "wb")
+        vars_copy = os.path.join(WORK, f"{name}-OVMF_VARS.fd")
+        shutil.copyfile(OVMF_VARS, vars_copy)
+        accel = "kvm" if os.access("/dev/kvm", os.W_OK) else "tcg"
+        cmd = ["qemu-system-x86_64",
+               "-machine", f"q35,accel={accel}",
+               "-cpu", "host" if accel == "kvm" else "qemu64",
+               "-m", MEM, "-smp", "2",
+               "-display", "none", "-monitor", "none",
+               "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
+               "-drive", f"if=pflash,format=raw,file={vars_copy}",
+               "-serial", f"unix:{serial_sock},server,nowait",
+               "-netdev", f"user,id=net0,hostfwd=tcp::{SSH_PORT}-:22",
+               "-device", "virtio-net-pci,netdev=net0",
+               "-no-reboot"] + drives
+        if boot_order:
+            cmd += ["-boot", f"order={boot_order}"]
+        print(f"[{name}] qemu:", " ".join(cmd), flush=True)
+        self.start = time.monotonic()
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, text=True)
+        if attach_serial:
+            self._attach()
+
+    def _attach(self):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            try:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.connect(self.serial_sock); s.settimeout(0.5)
+                self.sock = s; break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError(f"[{self.name}] serial socket never appeared")
+        self.reader = threading.Thread(target=self._drain, daemon=True)
+        self.reader.start()
+
+    def _drain(self):
+        while True:
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                if self.proc.poll() is not None: return
+                continue
+            except OSError:
+                return
+            if not chunk: return
+            with self.lock:
+                self.transcript.extend(chunk)
+                self.log.write(chunk); self.log.flush()
+            sys.stdout.write(chunk.decode(errors="replace")); sys.stdout.flush()
+
+    def elapsed(self): return time.monotonic() - self.start
+
+    def wait_marker(self, marker, timeout=120):
+        if isinstance(marker, str): marker = marker.encode()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if marker in self.transcript:
+                    print(f"[{self.name} {self.elapsed():6.2f}s] saw {marker!r}", flush=True)
+                    return self.elapsed()
+            if self.proc.poll() is not None:
+                print(f"[{self.name}] qemu exited rc={self.proc.returncode} waiting {marker!r}")
+                return None
+            time.sleep(0.2)
+        print(f"[{self.name}] TIMEOUT waiting {marker!r}")
+        return None
+
+    def send(self, line):
+        self.sock.sendall(line.encode() + b"\n"); time.sleep(0.3)
+
+    def send_raw(self, data):
+        self.sock.sendall(data); time.sleep(0.3)
+
+    def stop(self, wait_s=0):
+        if wait_s:
+            try:
+                self.proc.wait(timeout=wait_s)
+                print(f"[{self.name} {self.elapsed():6.2f}s] qemu exited rc={self.proc.returncode}")
+                return self.proc.returncode
+            except subprocess.TimeoutExpired:
+                print(f"[{self.name}] qemu did not exit in {wait_s}s")
+        if self.proc.poll() is None:
+            self.proc.kill(); self.proc.wait()
+        self.log.close()
+        return self.proc.returncode
+
+def make_seed(name, pubkey, user, hostname):
+    toml = os.path.join(WORK, f"{name}-seed.toml")
+    with open(toml, "w") as h:
+        h.write(f'admin_user = "{user}"\nhostname = "{hostname}"\n'
+                 f'ssh_authorized_keys = ["{pubkey}"]\n\n[network]\n'
+                 'address = "10.0.2.15/24"\ngateway = "10.0.2.2"\n'
+                 'dns = ["10.0.2.3"]\n')
+    disk = os.path.join(WORK, f"{name}-seed.img")
+    with open(disk, "wb") as h: h.truncate(64 * 1024 * 1024)
+    run(["mkfs.vfat", "-n", "OXSEED", disk])
+    run(["mcopy", "-i", disk, toml, "::/oxidation-seed.toml"])
+    return disk
+
+def seed_wiped(disk):
+    r = run(["mdir", "-i", disk, "::/"])
+    return "oxidation-seed" not in (r.stdout + r.stderr).lower()
+
+def main():
+    for name in ("oxidation-pure.iso", "oxidation-pure.qcow2", "vmlinuz",
+                 "initramfs.cpio.gz", "rootfs"):
+        if not os.path.exists(os.path.join(BUNDLE, name)):
+            print(f"missing bundle/{name}"); return 2
+    shutil.rmtree(WORK, ignore_errors=True); os.makedirs(WORK)
+    key = os.path.join(WORK, "proof-key")
+    run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "bootproof", "-f", key])
+    pubkey = open(key + ".pub").read().strip()
+    ok = True
+    check_cmd = ("echo OXSSH_OK; hostname; id; echo shell:$SHELL; "
+                 "cat /etc/os-release; cat /run/oxidation/ready")
+
+    # ---- 1: keyless ISO + OXSEED ----
+    seed = make_seed("iso", pubkey, "seedadmin", "iso-01")
+    g = Guest("iso", ["-drive", f"file={BUNDLE}/oxidation-pure.iso,media=cdrom,readonly=on",
+                      "-drive", f"file={seed},format=raw,if=virtio"], boot_order="d")
+    try:
+        t_ready = g.wait_marker("OXIDATION_PURE_READY")
+        t_login = g.wait_marker("login:", 60)
+        r, _ = ssh_until(key, "seedadmin", check_cmd)
+        print("iso ssh:", r.stdout.strip(), r.stderr.strip()[:200])
+        ok &= record("iso-ovmf-seed-ssh",
+                     t_ready is not None and r.returncode == 0 and
+                     "OXSSH_OK" in r.stdout and "iso-01" in r.stdout and
+                     "Oxidation Pure" in r.stdout,
+                     f"ready={t_ready and round(t_ready,2)}s login_prompt={t_login and round(t_login,2)}s ssh_at={round(g.elapsed(),2)}s")
+    finally:
+        g.stop()
+    ok &= record("iso-seed-wiped", seed_wiped(seed))
+
+    # ---- 2: keyless qcow2 (copy) + OXSEED ----
+    qcow = os.path.join(WORK, "oxidation-pure-copy.qcow2")
+    shutil.copyfile(os.path.join(BUNDLE, "oxidation-pure.qcow2"), qcow)
+    seed = make_seed("qcow2", pubkey, "seedadmin", "qcow-01")
+    g = Guest("qcow2", ["-drive", f"file={qcow},format=qcow2,if=virtio",
+                        "-drive", f"file={seed},format=raw,if=virtio"], boot_order="c")
+    try:
+        t_ready = g.wait_marker("OXIDATION_PURE_READY")
+        t_login = g.wait_marker("login:", 60)
+        r, _ = ssh_until(key, "seedadmin", check_cmd)
+        print("qcow2 ssh:", r.stdout.strip(), r.stderr.strip()[:200])
+        ok &= record("qcow2-ovmf-seed-ssh",
+                     t_ready is not None and r.returncode == 0 and
+                     "OXSSH_OK" in r.stdout and "qcow-01" in r.stdout and
+                     "Oxidation Pure" in r.stdout,
+                     f"ready={t_ready and round(t_ready,2)}s login_prompt={t_login and round(t_login,2)}s ssh_at={round(g.elapsed(),2)}s")
+    finally:
+        g.stop()
+    ok &= record("qcow2-seed-wiped", seed_wiped(seed))
+
+    # ---- 3: keyless ISO, no seed -> fail closed ----
+    g = Guest("iso-noseed", ["-drive", f"file={BUNDLE}/oxidation-pure.iso,media=cdrom,readonly=on"],
+              boot_order="d")
+    try:
+        t_wiz = g.wait_marker("Oxidation Pure first-boot setup")
+        g.send_raw(b"\x04")
+        t_fc = g.wait_marker("OXIDATION_PURE_FAIL_CLOSED", 60)
+        t_login = g.wait_marker("login:", 60)
+        r = ssh(key, "seedadmin", "echo should-not-work")
+        ok &= record("iso-noseed-fail-closed",
+                     t_wiz is not None and t_fc is not None and
+                     t_login is not None and r.returncode != 0,
+                     f"wizard={t_wiz and round(t_wiz,2)}s fail_closed={t_fc and round(t_fc,2)}s ssh_rc={r.returncode}")
+    finally:
+        g.stop()
+
+    # ---- 4: installed disk via oxidation-boot, absent serial 3/3 ----
+    install_bin = os.environ.get(
+        "OX_INSTALL_BIN",
+        "target/x86_64-unknown-linux-musl/release/oxidation-pure-install")
+    boot_efi = os.environ.get(
+        "OX_BOOT_EFI",
+        "boot/oxidation-boot/target/x86_64-unknown-uefi/release/oxidation-boot.efi")
+    for p in (install_bin, boot_efi):
+        if not os.path.isfile(p):
+            print(f"missing {p}"); return 2
+    disk = os.path.join(WORK, "installed.img")
+    pw_file = os.path.join(WORK, "console-password")
+    with open(pw_file, "w") as h: h.write("bootproof-console-pw\n")
+    os.chmod(pw_file, 0o600)
+    r = run([install_bin, "--out", disk, "--bootloader", boot_efi,
+             "--kernel", os.path.join(BUNDLE, "vmlinuz"),
+             "--initrd-a", os.path.join(BUNDLE, "initramfs.cpio.gz"),
+             "--rootfs-a", os.path.join(BUNDLE, "rootfs"),
+             "--size-mib", "4096", "--esp-mib", "512", "--root-mib", "1024",
+             "--hostname", "headless-01", "--admin-user", "oxidation",
+             "--console-password-file", pw_file,
+             "--ssh-key-file", key + ".pub"])
+    print(r.stdout, r.stderr)
+    ok &= record("install-disk", r.returncode == 0 and "OXIDATION_PURE_INSTALL_OK" in r.stdout)
+
+    for i in (1, 2, 3):
+        g = Guest(f"headless{i}",
+                  ["-drive", f"file={disk},format=raw,if=virtio"],
+                  attach_serial=False, boot_order="c")
+        try:
+            # Nobody connects to the serial socket. SSH answering is
+            # the proof the bootloader+kernel+PID1 did not strand.
+            r, waited = ssh_until(key, "oxidation", check_cmd, deadline_s=150)
+            print(f"headless{i} ssh:", r.stdout.strip(), r.stderr.strip()[:200])
+            ok &= record(f"absent-serial-{i}-of-3",
+                         r.returncode == 0 and "OXSSH_OK" in r.stdout and
+                         "headless-01" in r.stdout,
+                         f"ssh_at={round(g.elapsed(),2)}s (serial client: none)")
+        finally:
+            g.stop()
+        time.sleep(2)
+
+    # ---- 5: attached serial console login + clean poweroff ----
+    g = Guest("console", ["-drive", f"file={disk},format=raw,if=virtio"], boot_order="c")
+    try:
+        t_ready = g.wait_marker("OXIDATION_PURE_READY")
+        t_login = g.wait_marker("oxidation login:", 60)
+        g.send("oxidation")
+        g.wait_marker("Password:", 30)
+        g.send("bootproof-console-pw")
+        t_shell = g.wait_marker("Welcome, oxidation.", 30)
+        g.send("echo OXCONSOLE_OK:$SHELL; hostname")
+        t_echo = g.wait_marker("OXCONSOLE_OK:/bin/sh", 30)
+        g.send("poweroff")
+        rc = g.stop(wait_s=45)
+        ok &= record("console-login-poweroff",
+                     None not in (t_ready, t_login, t_shell, t_echo) and rc == 0,
+                     f"ready={t_ready and round(t_ready,2)}s shell={t_shell and round(t_shell,2)}s qemu_rc={rc}")
+    finally:
+        g.stop()
+
+    print("\n== summary ==")
+    for name, passed, detail in RESULTS:
+        print(f"{'PASS' if passed else 'FAIL'} {name} {detail}")
+    print("RESULT:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+if __name__ == "__main__":
+    sys.exit(main())

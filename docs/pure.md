@@ -186,8 +186,9 @@ commits; each item's gaps stay listed):
   fixed after the run (SFTP reads the russh channel so the
   receive window throttles instead of disconnecting, 8 MiB and
   64 MiB privsep puts byte-identical; bootloader console logging
-  is best-effort, UEFI build verified, headless QEMU proof still
-  owed). The same slow-consumer disconnect class for shell/exec
+  is best-effort, and the headless QEMU proof landed 2026-12-25:
+  installed disk via oxidation-boot with an absent serial client
+  booted to SSH 3/3, scripts/pure-alpha-boot-proof.py). The same slow-consumer disconnect class for shell/exec
   stdin was fixed the same way later on 2026-12-24 (stdin reads
   the russh channel so the receive window throttles; 8 MiB to a
   slow consumer byte-identical, no flood disconnect). The guard
@@ -208,9 +209,13 @@ are gaps), A/B update + rollback proven end to end in the staged
 QEMU proof (stage, reboot, mark-good, tampered payload/manifest
 rejected, bad-slot rollback; docs/pure-boot-update.md) but not
 yet wired into the shipped image,
-SELinux enforcing is a beta gate, the bootloader headless-boot
-proof is still owed, and block-device install / bare-metal and
-Ventoy mileage are still alpha gates. Pure is
+SELinux enforcing is a beta gate, and block-device install /
+bare-metal and Ventoy mileage are still alpha gates. The keyless
+alpha ISO and qcow2 boot under QEMU/OVMF to a login prompt and,
+with an OXSEED seed disk, to SSH (2026-12-25, bitsoc-svr, KVM q35:
+ISO READY 10.1-23.2 s across runs under parallel load, qcow2
+9.3-9.6 s, no-seed ISO fails closed; scripts/pure-alpha-boot-proof.py);
+that is a VM proof, not bare-metal mileage. Pure is
 not installable on a machine you care about yet.
 
 ## Architecture
