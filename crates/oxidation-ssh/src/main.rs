@@ -2087,6 +2087,44 @@ docs/ssh-russh-beta.md and docs/pure-network-ssh.md.
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Internal trampoline (monitor-spawned only): setexeccon to
+    // the worker/session SELinux domain, then exec this binary
+    // with the remaining args in place. Under enforcing a failed
+    // transition is fatal; permissive/no-policy alpha logs and
+    // execs (documented fallback, docs/pure-selinux-gates.md).
+    if args.first().map(String::as_str) == Some("--selinux-exec") {
+        let Some(context) = args.get(1) else {
+            eprintln!("--selinux-exec needs CONTEXT -- ARGS...");
+            return std::process::ExitCode::from(2);
+        };
+        let rest = if args.get(2).map(String::as_str) == Some("--") {
+            &args[3..]
+        } else {
+            eprintln!("--selinux-exec needs CONTEXT -- ARGS...");
+            return std::process::ExitCode::from(2);
+        };
+        if let Err(error) = std::fs::write("/proc/self/attr/exec", context) {
+            let enforcing = std::fs::read_to_string("/sys/fs/selinux/enforce")
+                .map(|text| text.trim() == "1")
+                .unwrap_or(false);
+            if enforcing {
+                eprintln!("selinux-exec {context}: {error}; refusing unconfined spawn");
+                return std::process::ExitCode::FAILURE;
+            }
+            eprintln!("selinux-exec {context}: {error}; permissive fallback");
+        }
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(error) => {
+                eprintln!("selinux-exec: cannot locate own executable: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        use std::os::unix::process::CommandExt as _;
+        let error = std::process::Command::new(exe).args(rest).exec();
+        eprintln!("selinux-exec: exec failed: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     let mut config_path = PathBuf::from(DEFAULT_CONFIG_PATH);
     let mut mode: Option<String> = None;
     let mut listen: Option<SocketAddr> = None;

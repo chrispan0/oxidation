@@ -682,6 +682,13 @@ struct PendingSession {
     fingerprint: String,
 }
 
+/// SELinux domains for the privsep split (Pure policy,
+/// selinux/pure/policy.conf): the pre-auth worker gets no
+/// crown-jewel file access, the session helper runs the shell
+/// in the same admin_t domain as a console login.
+const WORKER_CONTEXT: &str = "system_u:system_r:ssh_worker_t";
+const SESSION_CONTEXT: &str = "user_u:user_r:admin_t";
+
 fn spawn_child(
     args: &[&str],
     stdin: Stdio,
@@ -689,11 +696,20 @@ fn spawn_child(
     env: &[(String, String)],
     cwd: &Path,
     drop_to: Option<&Account>,
+    selinux_context: &str,
 ) -> Result<Child, String> {
     let exe = std::env::current_exe()
         .map_err(|error| format!("cannot locate own executable: {error}"))?;
     let mut command = Command::new(exe);
+    // Trampoline through --selinux-exec so setexeccon happens in
+    // the child, not the monitor (attr/exec would otherwise leak
+    // into the monitor's next spawn). Without a loaded policy the
+    // trampoline logs and execs anyway in permissive alpha; under
+    // enforcing a failed transition fails the spawn.
     command
+        .arg("--selinux-exec")
+        .arg(selinux_context)
+        .arg("--")
         .args(args)
         .stdin(stdin)
         .stdout(stdout)
@@ -757,6 +773,7 @@ fn handle_monitor_conn(
             .collect::<Vec<_>>(),
         Path::new("/"),
         Some(&worker),
+        WORKER_CONTEXT,
     ) {
         Ok(child) => child,
         Err(error) => {
@@ -1191,6 +1208,7 @@ fn spawn_session_helper(
         &env,
         &state.account.home,
         Some(&state.account),
+        SESSION_CONTEXT,
     )?;
     let spec = IpcMessage::SessionSpecMsg {
         kind,
