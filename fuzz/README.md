@@ -20,6 +20,8 @@ Targets:
   (unknown option rejects the whole file).
 - `web_auth` - session-cookie verification + header credential
   parsing (unauthenticated input never authorizes).
+- `contain_unpack` - OCI layer tar/gzip validation (traversal
+  paths, symlink farms, decompression bombs under tight caps).
 
 Run one (nightly required by cargo-fuzz):
 
