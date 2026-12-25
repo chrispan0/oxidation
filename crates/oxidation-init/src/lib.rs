@@ -13,7 +13,8 @@
 //! the whole service cgroup on stop/watchdog escalation
 //! (`cgroup.kill`, `cgroup.procs` fallback), reaching descendants
 //! that escaped the process group. Remaining gaps are documented per
-//! module (cgroup delegation/real-kernel enforcement, SELinux/boot).
+//! module (cgroup delegation/real-kernel enforcement). Pure
+//! SELinux policy load/transitions live in `selinux`.
 
 pub mod activation;
 pub mod cgroup;
@@ -27,6 +28,7 @@ pub mod notify;
 pub mod order;
 pub mod orphans;
 pub mod pure;
+pub mod selinux;
 pub mod signals;
 pub mod socket_activation;
 pub mod spec;

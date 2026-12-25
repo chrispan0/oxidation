@@ -46,8 +46,10 @@
 //! Honest limits (see `docs/pure.md` for the full inventory): the
 //! console login
 //! requires the admin password (Argon2id shadow on var, root locked
-//! by default; see `crate::console_auth`), no
-//! SELinux policy load, and DHCP is a minimal one-shot client with a
+//! by default; see `crate::console_auth`), SELinux tries enforcing
+//! in alpha with a documented permissive fallback (see
+//! `crate::selinux` and docs/pure-selinux-gates.md), and DHCP is a
+//! minimal one-shot client with a
 //! static fallback rather than a lease-renewing daemon (track B owns
 //! the production network stack).
 
@@ -145,9 +147,9 @@ pub struct PureConfig {
     /// switch_root into the slot root on installed disks. On by
     /// default; `ox.switch_root=off` is the rescue escape.
     pub switch_root: bool,
-    /// SELinux mode: `permissive` (alpha decision), `off`, or
-    /// `enforcing` (beta; alpha logs and stays permissive rather
-    /// than claiming enforcing without a policy soak).
+    /// SELinux mode: `enforcing` (alpha tries enforcing, Chris
+    /// 2026-12-25), `permissive` (documented fallback), or `off`
+    /// (rescue only). See docs/pure-selinux-gates.md.
     pub selinux: String,
     hostname_from_cmdline: bool,
     /// `ox.ip=` was given: seed static network config on var
@@ -187,7 +189,7 @@ impl Default for PureConfig {
             module_dir: PathBuf::from("/lib/modules"),
             firmware_dir: PathBuf::from("/lib/firmware"),
             switch_root: true,
-            selinux: "permissive".into(),
+            selinux: "enforcing".into(),
             hostname_from_cmdline: false,
             ip_from_cmdline: false,
         }
@@ -301,17 +303,9 @@ impl PureConfig {
                 "module_dir" => config.module_dir = value.into(),
                 "firmware_dir" => config.firmware_dir = value.into(),
                 "switch_root" => config.switch_root = parse_on_off(key, value)?,
-                "selinux" => match value {
-                    "permissive" | "off" => config.selinux = value.into(),
-                    "enforcing" => {
-                        return Err(
-                            "pure.conf: selinux=enforcing is not available in alpha (permissive by decision; policy load is a beta gate)"
-                                .into(),
-                        )
-                    }
-                    other => {
-                        return Err(format!("pure.conf: unknown selinux mode {other:?}"))
-                    }
+                "selinux" => match crate::selinux::Mode::parse(value) {
+                    Some(mode) => config.selinux = mode.as_str().into(),
+                    None => return Err(format!("pure.conf: unknown selinux mode {value:?}")),
                 },
                 "admin_gid" => {
                     config.admin_gid = value
@@ -361,7 +355,17 @@ impl PureConfig {
                 }
                 "ox.devmgr" => self.devmgr = value != "off" && value != "0",
                 "ox.switch_root" => self.switch_root = value != "off" && value != "0",
-                "ox.selinux" => self.selinux = value.into(),
+                // Documented permissive fallback / rescue:
+                // ox.selinux=permissive (or off) on the kernel
+                // command line. An unknown value falls back to
+                // permissive rather than bricking the boot on a
+                // typo; the boot log marker shows the mode used.
+                "ox.selinux" => {
+                    self.selinux = crate::selinux::Mode::parse(value)
+                        .unwrap_or(crate::selinux::Mode::Permissive)
+                        .as_str()
+                        .into()
+                }
                 "ox.ip" => {
                     self.ip_from_cmdline = true;
                     match value {
@@ -1132,29 +1136,38 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
     (VarOutcome::Mounted(device), root_device_found)
 }
 
-/// SELinux alpha posture (Chris decision 2026-12-24): permissive
-/// in alpha, enforcing in beta. No policy is loaded by Pure yet,
-/// so this only pins the kernel mode when selinuxfs exists and
-/// logs the truth; `enforcing` in config does not claim enforcing.
-fn apply_selinux(config: &PureConfig) {
+/// SELinux alpha posture (Chris, 2026-12-24/25): try enforcing
+/// with a documented permissive fallback. Loads the Pure policy
+/// (crate::selinux), flips enforcement, and logs the truth in a
+/// machine-readable marker; a load failure falls back to
+/// permissive loudly in alpha (beta gate item 5 makes it
+/// fail-closed). Relabel of var happens later, once var is
+/// mounted; init_t may relabel under enforcing.
+fn apply_selinux(config: &PureConfig) -> crate::selinux::Outcome {
     mount_one("selinuxfs", "/sys/fs/selinux", "selinuxfs", None);
-    let enforce = Path::new("/sys/fs/selinux/enforce");
-    if !enforce.exists() {
-        log("OXIDATION_PURE_SELINUX=unavailable (no selinuxfs; no policy loaded)");
+    let mode =
+        crate::selinux::Mode::parse(&config.selinux).unwrap_or(crate::selinux::Mode::Permissive);
+    let outcome = crate::selinux::apply(mode);
+    log(&format!(
+        "OXIDATION_PURE_SELINUX={} config={} {}",
+        outcome.state, config.selinux, outcome.detail
+    ));
+    outcome
+}
+
+/// Relabel the known writable paths (var/run/tmp) from the
+/// policy map. No-op without a loaded policy (alpha fallback).
+fn relabel_selinux(config: &PureConfig, outcome: &crate::selinux::Outcome, when: &str) {
+    if !outcome.transitions_active() {
         return;
     }
-    // Permissive for every alpha mode: policy load + enforcing
-    // soak are the beta gate.
-    match fs::write(enforce, "0\n") {
-        Ok(()) => log(&format!(
-            "OXIDATION_PURE_SELINUX=permissive-alpha config={} policy=none-loaded",
-            config.selinux
-        )),
-        Err(error) => log(&format!(
-            "OXIDATION_PURE_SELINUX=unknown config={} enforce-write-failed={error}",
-            config.selinux
-        )),
-    }
+    let (labelled, failed, first_error) = crate::selinux::relabel_known_paths(&config.admin_user);
+    log(&format!(
+        "OXIDATION_PURE_SELINUX_RELABEL when={when} labelled={labelled} failed={failed}{}",
+        first_error
+            .map(|error| format!(" first_error={error}"))
+            .unwrap_or_default()
+    ));
 }
 
 /// switch_root into the verified slot root at /sysroot. On success
@@ -1251,9 +1264,35 @@ fn switch_root(
 }
 
 /// Run a boot oneshot, mirroring its output to the console log.
-/// Returns true only on exit 0.
-fn run_oneshot(name: &str, program: &str, args: &[&str]) -> bool {
-    match Command::new(program)
+/// Returns true only on exit 0. With a loaded SELinux policy the
+/// oneshot transitions to its domain through the exec launcher
+/// trampoline; without one (alpha permissive fallback) it runs
+/// in init_t and the boot marker already said so.
+fn run_oneshot(
+    name: &str,
+    program: &str,
+    args: &[&str],
+    selinux: &crate::selinux::Outcome,
+) -> bool {
+    let mut command = if selinux.transitions_active() {
+        match crate::selinux::service_context(name) {
+            Some(context) => {
+                let exe =
+                    env::current_exe().unwrap_or_else(|_| PathBuf::from("/bin/oxidation-init"));
+                let mut command = Command::new(exe);
+                command
+                    .arg("--selinux-launch")
+                    .arg(context)
+                    .arg("--")
+                    .arg(program);
+                command
+            }
+            None => Command::new(program),
+        }
+    } else {
+        Command::new(program)
+    };
+    match command
         .args(args)
         .env("PATH", "/bin:/usr/bin:/sbin:/usr/sbin")
         .output()
@@ -1378,7 +1417,10 @@ fn configure_network(config: &PureConfig) {
     let _ = fs::write("/run/oxidation/address", format!("{addr}\n"));
 }
 
-fn build_services(config: &PureConfig) -> Result<Vec<spec::ServiceSpec>, String> {
+fn build_services(
+    config: &PureConfig,
+    selinux: &crate::selinux::Outcome,
+) -> Result<Vec<spec::ServiceSpec>, String> {
     let mut services = Vec::new();
     for entry in &config.services {
         // `name@uid:gid:argv...` drops privileges; plain entries go
@@ -1431,10 +1473,21 @@ fn build_services(config: &PureConfig) -> Result<Vec<spec::ServiceSpec>, String>
             service.cgroup_parent = Some(format!("user-{}.slice", config.admin_uid));
         }
     }
+    if selinux.transitions_active() {
+        for service in &mut services {
+            match crate::selinux::service_context(&service.name) {
+                Some(context) => service.selinux_context = Some(context.into()),
+                None => log(&format!(
+                    "selinux: service {} has no policy domain; it runs in init_t",
+                    service.name
+                )),
+            }
+        }
+    }
     Ok(services)
 }
 
-fn spawn_getty(config: &PureConfig) -> io::Result<Child> {
+fn spawn_getty(config: &PureConfig, selinux: &crate::selinux::Outcome) -> io::Result<Child> {
     let console_in = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1454,8 +1507,18 @@ fn spawn_getty(config: &PureConfig) -> io::Result<Child> {
     // process has dropped to the admin uid; exec'ing the login
     // shell directly here would hand an unauthenticated root
     // shell to anyone at the console.
-    Command::new(exe)
-        .arg("--session-launch")
+    let mut command = Command::new(exe);
+    if selinux.transitions_active() {
+        // Getty authenticates in getty_t (shadow read, console),
+        // then transitions the login shell to admin_t/root_t.
+        command
+            .arg("--selinux-launch")
+            .arg(crate::selinux::GETTY_CONTEXT)
+            .arg("--setsid");
+    } else {
+        command.arg("--session-launch");
+    }
+    command
         .arg("--")
         .arg("/bin/oxsh")
         .env("OX_GETTY", "1")
@@ -1526,7 +1589,7 @@ pub fn run_pure() -> io::Result<()> {
         config.apply_cmdline(&cmdline);
     }
 
-    apply_selinux(&config);
+    let selinux = apply_selinux(&config);
 
     match rustix::system::sethostname(config.hostname.as_bytes()) {
         Ok(()) => log(&format!("hostname {}", config.hostname)),
@@ -1646,6 +1709,10 @@ pub fn run_pure() -> io::Result<()> {
             }
         }
     }
+    // Var is mounted (or ephemeral) and switch_root is done:
+    // label the writable trees before firstboot creates identity
+    // files, so filename transitions stamp the crown jewels.
+    relabel_selinux(&config, &selinux, "pre-firstboot");
     if config.firstboot {
         let uid = config.admin_uid.to_string();
         let gid = config.admin_gid.to_string();
@@ -1675,7 +1742,11 @@ pub fn run_pure() -> io::Result<()> {
                 "--wizard-timeout-secs",
                 &wizard_timeout,
             ],
+            &selinux,
         );
+        // Crown jewels now exist; fix any label firstboot could
+        // not stamp (pre-existing var from a permissive alpha).
+        relabel_selinux(&config, &selinux, "post-firstboot");
         if !ok && fail_closed.is_none() {
             fail_closed = Some("first-boot identity failed".into());
         }
@@ -1751,6 +1822,7 @@ pub fn run_pure() -> io::Result<()> {
             "guard",
             "/bin/oxidation-guard",
             &["apply", "--config", "/etc/oxidation/guard.conf"],
+            &selinux,
         );
         if ok {
             log("OXIDATION_GUARD_OK policy=default-deny allow=dhcp,ssh");
@@ -1800,7 +1872,7 @@ pub fn run_pure() -> io::Result<()> {
     // Ctrl-Alt-Del delivers SIGINT to PID 1 instead of rebooting.
     let _ = rustix::system::reboot(rustix::system::RebootCommand::CadOff);
 
-    let services = build_services(&config).map_err(io::Error::other)?;
+    let services = build_services(&config, &selinux).map_err(io::Error::other)?;
     let names: Vec<String> = services
         .iter()
         .map(|service| service.name.clone())
@@ -1848,7 +1920,7 @@ pub fn run_pure() -> io::Result<()> {
     let _ = fs::write(
         "/run/oxidation/ready",
         format!(
-            "ready pid={pid} services={} var={} guard={} slot={} root={}\n",
+            "ready pid={pid} services={} var={} guard={} slot={} root={} selinux={}\n",
             names.join(","),
             match &var_outcome {
                 VarOutcome::Mounted(_) => "persistent",
@@ -1861,6 +1933,7 @@ pub fn run_pure() -> io::Result<()> {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| "-".into()),
             if stage2 { "persistent" } else { "initramfs" },
+            selinux.state,
         ),
     );
     eprintln!("oxidation-init[pure]: OXIDATION_PURE_READY pid={pid}");
@@ -1950,7 +2023,7 @@ pub fn run_pure() -> io::Result<()> {
                 getty_respawn_at = Instant::now() + Duration::from_secs(1);
             }
             if getty.is_none() && Instant::now() >= getty_respawn_at {
-                match spawn_getty(&config) {
+                match spawn_getty(&config, &selinux) {
                     Ok(child) => {
                         // Console session inside the delegated user
                         // slice, like ssh, so compose up works from
@@ -2230,6 +2303,28 @@ fn exec_login_shell(
     if let Some((uid, gid)) = uid_gid {
         command.gid(gid).uid(uid);
     }
+    // Transition out of getty_t: the login shell runs in admin_t
+    // (root_t for a root console login), never with the getty's
+    // shadow-read domain. Under enforcing a failed transition
+    // refuses the shell; permissive/no-policy boots log and
+    // continue (documented alpha fallback).
+    let shell_context = if uid_gid.is_some() {
+        crate::selinux::ADMIN_CONTEXT
+    } else {
+        crate::selinux::ROOT_CONTEXT
+    };
+    if let Err(error) = crate::selinux::set_exec_context(shell_context) {
+        if crate::selinux::is_enforcing() {
+            println!(
+                "console login shell refused: SELinux transition to {shell_context} failed: {error}"
+            );
+            thread::sleep(Duration::from_secs(5));
+            return Ok(());
+        }
+        println!(
+            "console login shell: SELinux transition to {shell_context} unavailable ({error}); permissive fallback"
+        );
+    }
     // Exec, not spawn+wait: the root getty (and its Argon2 working
     // memory) is replaced by the login shell, and PID 1 respawns a
     // fresh getty when the shell exits. Exec only returns on
@@ -2497,7 +2592,15 @@ mod tests {
         assert_eq!(config.ip_mode, IpMode::Static);
         assert_eq!(config.dns.len(), 2);
         assert_eq!(config.modules.len(), 1);
-        let services = build_services(&config).unwrap();
+        let services = build_services(
+            &config,
+            &crate::selinux::Outcome {
+                state: "permissive-fallback",
+                policy_loaded: false,
+                detail: String::new(),
+            },
+        )
+        .unwrap();
         assert_eq!(services.len(), 2);
         assert_eq!(services[1].user, Some(1000));
         assert_eq!(services[1].group, Some(1000));
@@ -2607,8 +2710,13 @@ mod tests {
         assert_eq!(parsed.admin_user, "chris");
         assert!(PureConfig::parse("guard=maybe\n").is_err());
         assert!(config.switch_root, "switch_root on by default");
-        assert_eq!(config.selinux, "permissive");
-        assert!(PureConfig::parse("selinux=enforcing\n").is_err());
+        assert_eq!(config.selinux, "enforcing");
+        // Alpha tries enforcing (Chris 2026-12-25); permissive is
+        // the documented fallback, bogus modes are refused.
+        assert_eq!(
+            PureConfig::parse("selinux=enforcing\n").unwrap().selinux,
+            "enforcing"
+        );
         let parsed = PureConfig::parse("switch_root=off\nselinux=permissive\n").unwrap();
         assert!(!parsed.switch_root);
         assert_eq!(parsed.selinux, "permissive");
@@ -2616,6 +2724,8 @@ mod tests {
         config.apply_cmdline("ox.switch_root=off ox.selinux=off");
         assert!(!config.switch_root);
         assert_eq!(config.selinux, "off");
+        config.apply_cmdline("ox.selinux=bogus");
+        assert_eq!(config.selinux, "permissive");
         assert!(PureConfig::parse("admin_uid=0\n").is_err());
         assert!(PureConfig::parse("admin_user=root\n").is_err());
     }

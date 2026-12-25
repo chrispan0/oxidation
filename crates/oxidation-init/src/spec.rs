@@ -170,6 +170,10 @@ pub struct ServiceSpec {
     pub environment_files: Vec<(PathBuf, bool)>,
     /// Absolute directory and whether a missing one is ignored (`-`).
     pub working_directory: Option<(PathBuf, bool)>,
+    /// SELinux context the exec launcher transitions to before
+    /// exec (Pure service domains; see crate::selinux). `None`
+    /// runs in the supervisor's domain.
+    pub selinux_context: Option<String>,
     /// Numeric credentials applied at spawn; never ignored.
     pub user: Option<u32>,
     pub group: Option<u32>,
@@ -247,6 +251,7 @@ impl ServiceSpec {
             environment: Environment::default(),
             environment_files: Vec::new(),
             working_directory: None,
+            selinux_context: None,
             user: None,
             group: None,
             conditions: Vec::new(),

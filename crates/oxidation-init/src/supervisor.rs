@@ -257,25 +257,42 @@ impl Service {
                 "session=true requires an exec launcher",
             ));
         }
+        if self.spec.selinux_context.is_some() && launcher.is_none() {
+            // Never run a confined service unconfined because the
+            // launcher is missing; fail the spawn loudly.
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "selinux_context requires an exec launcher",
+            ));
+        }
         // Read before any side effect so a bad EnvironmentFile= fails cleanly.
         let environment = self.spec.exec_environment()?;
         let activation = self.spec.socket.is_some();
-        let mut command =
-            if let Some(launcher) = launcher.filter(|_| activation || self.spec.session) {
-                let mut command = Command::new(launcher);
+        let mut command = if let Some(launcher) = launcher
+            .filter(|_| activation || self.spec.session || self.spec.selinux_context.is_some())
+        {
+            let mut command = Command::new(launcher);
+            if let Some(context) = &self.spec.selinux_context {
+                command.arg("--selinux-launch").arg(context);
                 if activation {
-                    command.arg("--activation-launch");
-                    if self.spec.session {
-                        command.arg("--setsid");
-                    }
-                } else {
-                    command.arg("--session-launch");
+                    command.arg("--activation");
                 }
-                command.arg("--").arg(program);
-                command
+                if self.spec.session {
+                    command.arg("--setsid");
+                }
+            } else if activation {
+                command.arg("--activation-launch");
+                if self.spec.session {
+                    command.arg("--setsid");
+                }
             } else {
-                Command::new(program)
-            };
+                command.arg("--session-launch");
+            }
+            command.arg("--").arg(program);
+            command
+        } else {
+            Command::new(program)
+        };
         command.args(arguments);
         // Unit environment first so the protocol variables set below win
         // (reserved names are refused at parse and read time anyway).

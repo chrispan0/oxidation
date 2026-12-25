@@ -148,6 +148,48 @@ fn main() -> Result<(), Box<dyn Error>> {
             thread::sleep(Duration::from_millis(milliseconds));
             return Ok(());
         }
+        Some("--selinux-launch") => {
+            // Exec launcher trampoline: setexeccon to the service
+            // domain, then exec the program in place (same PID,
+            // inherited fds). A failed transition is fatal here:
+            // running the service in init_t would be silent
+            // unconfined execution, which the alpha permissive
+            // fallback must never become.
+            let context = args
+                .get(1)
+                .ok_or("--selinux-launch needs CONTEXT [--activation] [--setsid] -- PROGRAM")?;
+            let mut rest = &args[2..];
+            let mut activation = false;
+            let mut session = false;
+            loop {
+                match rest.first().map(String::as_str) {
+                    Some("--activation") => activation = true,
+                    Some("--setsid") => session = true,
+                    _ => break,
+                }
+                rest = &rest[1..];
+            }
+            if rest.first().is_some_and(|arg| arg == "--") {
+                rest = &rest[1..];
+            } else {
+                return Err("--selinux-launch needs -- PROGRAM [ARGS...]".into());
+            }
+            let (program, arguments) = rest
+                .split_first()
+                .ok_or("--selinux-launch needs a program")?;
+            if session {
+                rustix::process::setsid()
+                    .map_err(|error| format!("--selinux-launch: setsid failed: {error}"))?;
+            }
+            oxidation_init::selinux::set_exec_context(context)
+                .map_err(|error| format!("--selinux-launch {context}: {error}"))?;
+            let mut command = std::process::Command::new(program);
+            command.args(arguments);
+            if activation {
+                command.env("LISTEN_PID", std::process::id().to_string());
+            }
+            return Err(command.exec().into());
+        }
         Some(mode @ ("--activation-launch" | "--session-launch")) => {
             let activation = mode == "--activation-launch";
             let mut rest = &args[1..];
