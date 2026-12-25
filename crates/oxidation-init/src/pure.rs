@@ -396,6 +396,93 @@ impl PureConfig {
     }
 }
 
+/// Render `/etc/passwd` contents with the admin account added,
+/// or `None` when the account already exists. Pure function so
+/// the seed/wizard admin materialisation is unit-tested.
+fn passwd_with_admin(
+    existing: &str,
+    admin_user: &str,
+    uid: u32,
+    gid: u32,
+    shell: &Path,
+) -> Option<String> {
+    if existing
+        .lines()
+        .any(|line| line.split(':').next() == Some(admin_user))
+    {
+        return None;
+    }
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "{admin_user}:x:{uid}:{gid}:Oxidation admin:/var/home/{admin_user}:{}",
+        shell.display()
+    ));
+    out.push('\n');
+    Some(out)
+}
+
+/// Render `/etc/group` contents with the admin group added, or
+/// `None` when a group with that name already exists.
+fn group_with_admin(existing: &str, admin_user: &str, gid: u32) -> Option<String> {
+    if existing
+        .lines()
+        .any(|line| line.split(':').next() == Some(admin_user))
+    {
+        return None;
+    }
+    let mut out = existing.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("{admin_user}:x:{gid}:\n"));
+    Some(out)
+}
+
+/// Materialise the admin account in `/etc/passwd`/`/etc/group`
+/// when a seed/wizard/installer chose a name the image does not
+/// carry. The slot root is read-only, so PID 1 bind-mounts a
+/// generated file from tmpfs over the image file; the SSH
+/// daemon's StrictModes account lookup then sees the real admin
+/// instead of refusing to start. Returns Err on failure so the
+/// caller can fail closed rather than start services with an
+/// unusable admin identity.
+fn ensure_admin_account_files(config: &PureConfig) -> Result<(), String> {
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let group = fs::read_to_string("/etc/group").unwrap_or_default();
+    let new_passwd = passwd_with_admin(
+        &passwd,
+        &config.admin_user,
+        config.admin_uid,
+        config.admin_gid,
+        &config.shell,
+    );
+    let new_group = group_with_admin(&group, &config.admin_user, config.admin_gid);
+    if new_passwd.is_none() && new_group.is_none() {
+        return Ok(());
+    }
+    fs::create_dir_all("/run/oxidation").map_err(|e| format!("mkdir /run/oxidation: {e}"))?;
+    if let Some(contents) = new_passwd {
+        let staging = "/run/oxidation/passwd";
+        fs::write(staging, contents).map_err(|e| format!("write {staging}: {e}"))?;
+        rustix::mount::mount_bind(staging, "/etc/passwd")
+            .map_err(|e| format!("bind-mount passwd for {}: {e}", config.admin_user))?;
+        log(&format!(
+            "admin account {} materialised in /etc/passwd (bind mount)",
+            config.admin_user
+        ));
+    }
+    if let Some(contents) = new_group {
+        let staging = "/run/oxidation/group";
+        fs::write(staging, contents).map_err(|e| format!("write {staging}: {e}"))?;
+        rustix::mount::mount_bind(staging, "/etc/group")
+            .map_err(|e| format!("bind-mount group for {}: {e}", config.admin_user))?;
+    }
+    Ok(())
+}
+
 fn log(message: &str) {
     let line = format!("oxidation-init[pure]: {message}");
     eprintln!("{line}");
@@ -1627,6 +1714,14 @@ pub fn run_pure() -> io::Result<()> {
     } else {
         log("firstboot: disabled by config");
     }
+    if let Err(error) = ensure_admin_account_files(&config) {
+        log(&format!(
+            "OXIDATION_PURE_ADMIN_ACCOUNT_FAIL {error}; network services withheld"
+        ));
+        if fail_closed.is_none() {
+            fail_closed = Some("admin account materialisation failed".into());
+        }
+    }
     if config.guard {
         // Default-deny before DHCP: the ruleset explicitly allows
         // DHCP replies (udp 67->68) and SSH (tcp 22).
@@ -2280,6 +2375,27 @@ mod tests {
             "out-of-range cmdline timeout is ignored, not clamped silently"
         );
         assert!(PureConfig::parse("firstboot_wizard_timeout_secs=1\n").is_err());
+    }
+
+    #[test]
+    fn passwd_materialisation_adds_seed_admin_once() {
+        let existing = "root:x:0:0:root:/root:/bin/oxsh\noxidation:x:1000:1000:Oxidation admin:/var/home/oxidation:/bin/oxsh\n";
+        let rendered =
+            passwd_with_admin(existing, "seedadmin", 1000, 1000, Path::new("/bin/oxsh")).unwrap();
+        assert!(rendered
+            .contains("seedadmin:x:1000:1000:Oxidation admin:/var/home/seedadmin:/bin/oxsh"));
+        assert_eq!(
+            passwd_with_admin(&rendered, "seedadmin", 1000, 1000, Path::new("/bin/oxsh")),
+            None,
+            "existing admin is not duplicated"
+        );
+        assert_eq!(
+            passwd_with_admin(existing, "oxidation", 1000, 1000, Path::new("/bin/oxsh")),
+            None
+        );
+        let group = group_with_admin("root:x:0:\n", "seedadmin", 1000).unwrap();
+        assert!(group.contains("seedadmin:x:1000:"));
+        assert_eq!(group_with_admin(&group, "seedadmin", 1000), None);
     }
 
     #[test]

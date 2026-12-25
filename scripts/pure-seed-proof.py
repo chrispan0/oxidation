@@ -100,7 +100,7 @@ class Guest:
                 time.sleep(0.1)
         raise RuntimeError(f"[{self.name}] serial socket never appeared")
 
-    def pump_until(self, marker, timeout=120):
+    def pump_until(self, marker, timeout=60):
         if isinstance(marker, str):
             marker = marker.encode()
         deadline = time.monotonic() + timeout
@@ -216,6 +216,7 @@ def main():
         ok &= guest.pump_until("OXIDATION_SEED_VOLUME label=OXSEED")
         ok &= guest.pump_until("seed=oxseed")
         ok &= guest.pump_until("admin=seedadmin")
+        ok &= guest.pump_until("network config from var: mode=Static")
         ok &= guest.pump_until("OXIDATION_PURE_READY")
         result = ssh_until(key, "seedadmin", "uname")
         print("ssh uname:", result.stdout.strip(), result.stderr.strip())

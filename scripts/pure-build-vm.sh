@@ -430,6 +430,8 @@ if [ "${OX_PURE_SKIP_QCOW2:-0}" != "1" ] && command -v grub2-mkstandalone >/dev/
   mkdir -p "$ESP/EFI/BOOT" "$ESP/boot"
   cp "$OUT/vmlinuz" "$ESP/boot/vmlinuz"
   cp "$OUT/initramfs.cpio.gz" "$ESP/boot/initramfs.cpio.gz"
+  # No ox.ip= on the cmdline: DHCP is the image default, and an
+  # explicit cmdline choice would override a seed's static IP.
   cat > "$OUT/grub.cfg" <<'EOF'
 set timeout=0
 set default=0
@@ -437,7 +439,7 @@ insmod fat
 insmod part_gpt
 search --no-floppy --file --set=root /boot/vmlinuz
 menuentry "Oxidation Pure" {
-  linux /boot/vmlinuz console=tty0 console=ttyS0,115200 ox.ip=dhcp
+  linux /boot/vmlinuz console=tty0 console=ttyS0,115200
   initrd /boot/initramfs.cpio.gz
 }
 EOF
