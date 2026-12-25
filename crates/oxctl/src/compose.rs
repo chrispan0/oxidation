@@ -786,7 +786,7 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
         None => (None, None, None, None, None),
     };
     if user_path.is_some() && (subuid.is_some() || subgid.is_some()) {
-        notes.push("shared holder user namespace (single-ID mapping)".to_string());
+        notes.push("shared holder user namespace (holder range-mapped by daemon)".to_string());
     }
     let spec = oci_spec(&SpecParams {
         project: &ctx.project,
@@ -1399,6 +1399,11 @@ fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
 
     // Spawn the holder (bridge/DNS/backend) as a child so its
     // death is observable and down can kill the tree by pid.
+    // Clear the id-map handshake first so a stale mapped file
+    // from a previous up cannot release this holder unmapped.
+    for suffix in ["unshared", "mapped"] {
+        let _ = fs::remove_file(state_dir.join(format!("net-holder.{suffix}")));
+    }
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut holder = Command::new(&exe)
         .args(["compose", "net-holder", "--state-dir"])
@@ -1407,6 +1412,15 @@ fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
         .stdin(Stdio::null())
         .spawn()
         .map_err(|e| format!("spawn net-holder: {e}"))?;
+    // Containers join the holder user namespace, so the map
+    // written here is the container uid/gid map. Range-map it
+    // through the setuid helpers (this daemon is outside the
+    // holder userns, the only place newuidmap's caller checks
+    // see the real admin ids) so containers get
+    // 0->admin, 1->subordinate range instead of single-ID.
+    // No helpers/ranges: tell the holder to self-write the
+    // single-ID map, the previous behaviour.
+    map_holder_ids(state_dir, holder.id(), &mut holder)?;
 
     let sock_path = state_dir.join("network.sock");
     for (listener, entry) in tcp_listeners {
@@ -1680,6 +1694,101 @@ fn park_until_parent_dies() {
     }
 }
 
+/// Write the holder's uid/gid maps from the daemon (outside
+/// the holder userns) and release it via the mapped file.
+/// Range map (0->admin, 1->subordinate range) when the setuid
+/// helpers and /etc/subuid+/etc/subgid ranges exist; that is
+/// what makes container /proc/self/uid_map carry the
+/// subordinate extent, since containers join this userns.
+/// Otherwise "single": the holder self-writes 0->admin only.
+/// A helper failure after one map landed is fatal (the holder
+/// cannot self-write over a written map); a first-helper
+/// failure falls back to single-ID.
+fn map_holder_ids(
+    state_dir: &Path,
+    holder_pid: u32,
+    holder: &mut std::process::Child,
+) -> Result<(), String> {
+    let unshared = state_dir.join("net-holder.unshared");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !unshared.exists() {
+        if let Ok(Some(status)) = holder.try_wait() {
+            return Err(format!("net-holder exited ({status}) before unshare"));
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("timed out waiting for net-holder unshare".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (uid, gid) = current_ids();
+    let range = if uid != 0 && on_path("newuidmap") && on_path("newgidmap") {
+        match (
+            sub_id_range("/etc/subuid", uid),
+            sub_id_range("/etc/subgid", gid),
+        ) {
+            (Some(u), Some(g)) => Some((u, g)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let verdict = match range {
+        Some(((u_start, u_count), (g_start, g_count))) => {
+            let pid = holder_pid.to_string();
+            let mut landed = false;
+            let mut failed: Option<String> = None;
+            for (helper, id, start, count) in [
+                ("newuidmap", uid, u_start, u_count),
+                ("newgidmap", gid, g_start, g_count),
+            ] {
+                let args = [
+                    pid.as_str(),
+                    "0",
+                    &id.to_string(),
+                    "1",
+                    "1",
+                    &start.to_string(),
+                    &count.to_string(),
+                ];
+                match Command::new(helper).args(args).output() {
+                    Ok(out) if out.status.success() => landed = true,
+                    Ok(out) => {
+                        failed = Some(format!(
+                            "{helper}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ));
+                        break;
+                    }
+                    Err(e) => {
+                        failed = Some(format!("{helper}: {e}"));
+                        break;
+                    }
+                }
+            }
+            match failed {
+                None => "range",
+                Some(e) if landed => {
+                    let _ = holder.kill();
+                    return Err(format!("holder id mapping half-landed: {e}"));
+                }
+                Some(e) => {
+                    let _ = fs::write(
+                        state_dir.join("net-holder.map-error"),
+                        format!("{e}\n"),
+                    );
+                    "single"
+                }
+            }
+        }
+        None => "single",
+    };
+    fs::write(
+        state_dir.join("net-holder.mapped"),
+        format!("{verdict}\n"),
+    )
+    .map_err(|e| format!("write net-holder.mapped: {e}"))
+}
+
 /// Holder: new user+net namespace, bridge, veths, DNS, proxy
 /// backend. Runs as root inside its userns (mapped to the admin
 /// user outside); the bridge has no external interface.
@@ -1690,11 +1799,39 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
     unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET).map_err(|e| {
         format!("unshare user+net namespace: {e} (unprivileged user namespaces disabled?)")
     })?;
-    // Single-ID mapping: holder root = admin user. setgroups
-    // must be denied before gid_map is writable.
-    fs::write("/proc/self/setgroups", "deny").map_err(|e| format!("setgroups deny: {e}"))?;
-    fs::write("/proc/self/uid_map", format!("0 {uid} 1\n")).map_err(|e| format!("uid_map: {e}"))?;
-    fs::write("/proc/self/gid_map", format!("0 {gid} 1\n")).map_err(|e| format!("gid_map: {e}"))?;
+    // Id mapping is the daemon's job (see map_holder_ids):
+    // range mapping needs the setuid newuidmap/newgidmap
+    // helpers called from outside this userns. Signal and
+    // wait for its verdict before touching the network --
+    // bridge/veth setup needs CAP_NET_ADMIN, which only
+    // exists once uid 0 is mapped here.
+    fs::write(state_dir.join("net-holder.unshared"), "unshared\n")
+        .map_err(|e| format!("write net-holder.unshared: {e}"))?;
+    let mapped_path = state_dir.join("net-holder.mapped");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let verdict = loop {
+        if let Ok(text) = fs::read_to_string(&mapped_path) {
+            break text.trim().to_string();
+        }
+        if std::time::Instant::now() > deadline {
+            return Err("timed out waiting for daemon id mapping".to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if verdict == "single" {
+        // Single-ID fallback: holder root = admin user.
+        // setgroups must be denied before gid_map is writable.
+        fs::write("/proc/self/setgroups", "deny")
+            .map_err(|e| format!("setgroups deny: {e}"))?;
+        fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"))
+            .map_err(|e| format!("uid_map: {e}"))?;
+        fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"))
+            .map_err(|e| format!("gid_map: {e}"))?;
+    } else if verdict != "range" {
+        return Err(format!("daemon id mapping verdict {verdict:?}"));
+    }
+    // "range": daemon already wrote both maps via the helpers;
+    // setgroups was never denied, so containers keep it.
 
     let mut nl = Netlink::new()?;
     let seq = nl.next_seq();
