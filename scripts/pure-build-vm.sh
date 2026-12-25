@@ -34,6 +34,10 @@
 #                         key(s); when unset a throwaway proof key
 #                         is generated under OX_PURE_OUT.
 #   OX_PURE_SKIP_QCOW2=1  skip the ESP qcow2 (direct-kernel bundle only)
+#   OX_PURE_FIRMWARE_DIR  optional firmware bundle (e.g. Intel WiFi
+#                         blobs) copied to /lib/firmware. Never set
+#                         by default: firmware is an optional bundle,
+#                         not part of the base image.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -112,6 +116,13 @@ done
 # nft is the guard's staged C backend (docs/pure-guard.md): the
 # ruleset is rendered/validated in Rust, nft hands it to the kernel
 # for milliseconds at boot. Donor binary, host-copied libs below.
+# Device-manager data: modalias -> module and module dependencies,
+# so PID 1 coldplug/hotplug (crates/oxidation-init/src/devmgr.rs)
+# can load drivers beyond the static list above.
+podman cp "$CID:/usr/lib/modules/$KVER/modules.alias" \
+  "$ROOTFS/lib/modules/modules.alias"
+podman cp "$CID:/usr/lib/modules/$KVER/modules.dep" \
+  "$ROOTFS/lib/modules/modules.dep"
 podman cp "$CID:/usr/sbin/nft" "$ROOTFS/bin/nft"
 chmod 0755 "$ROOTFS/bin/nft"
 podman rm -f "$CID" >/dev/null
@@ -175,6 +186,9 @@ firstboot=on
 admin_user=oxidation
 admin_uid=1000
 admin_gid=1000
+devmgr=on
+module_dir=/lib/modules
+firmware_dir=/lib/firmware
 module=/lib/modules/virtio_blk.ko
 module=/lib/modules/mbcache.ko
 module=/lib/modules/jbd2.ko
@@ -239,6 +253,13 @@ else
     "$ROOTFS/etc/oxidation/admin-authorized-keys"
   echo "admin seed key: EPHEMERAL proof key ($OUT/proof-key) - not for release"
 fi
+# Optional firmware bundle (see header). Absent by default.
+if [ -n "${OX_PURE_FIRMWARE_DIR:-}" ]; then
+  mkdir -p "$ROOTFS/lib/firmware"
+  cp -a "$OX_PURE_FIRMWARE_DIR/." "$ROOTFS/lib/firmware/"
+  echo "firmware bundle: $OX_PURE_FIRMWARE_DIR -> /lib/firmware (optional bundle)"
+fi
+
 # Secret-scan gate: no private key material may enter the image.
 if grep -rqs "PRIVATE KEY" "$ROOTFS/etc" "$ROOTFS/home" 2>/dev/null; then
   echo "FAIL: private key material in rootfs" >&2

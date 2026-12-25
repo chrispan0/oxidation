@@ -25,19 +25,25 @@
 //! boots with no disk keep working on an ephemeral var, loudly
 //! logged, because that identity does not survive reboot.
 //!
+//! Device handling is `crate::devmgr`: devtmpfs nodes plus
+//! modalias coldplug (`modules.alias`/`modules.dep`), kobject
+//! uevent hotplug, `/dev/disk/by-label` links, and the optional
+//! firmware bundle path. The static module list still loads first
+//! so storage never depends on alias data.
+//!
 //! Honest limits (see `docs/pure.md` for the full inventory): the
 //! running root is still the initramfs userspace (the slot root
 //! partition is mounted and verified, switch_root is the next alpha
 //! step), the console login
 //! is passwordless root on a local console only (SSH is key-only and
-//! runs as a non-root admin), there is no device manager beyond the
-//! static module list plus devtmpfs, no udev-style coldplug, no
+//! runs as a non-root admin), no
 //! SELinux policy load, and DHCP is a minimal one-shot client with a
 //! static fallback rather than a lease-renewing daemon (track B owns
 //! the production network stack).
 
 use crate::{
     cgroup::CgroupManager,
+    devmgr::DeviceManager,
     journal::JournalSink,
     orphans::become_child_subreaper,
     signals::{Signal, SignalCatcher},
@@ -112,6 +118,14 @@ pub struct PureConfig {
     /// OS behind a default-deny guard this is the documented alpha
     /// tradeoff. Ambient CAP_NET_BIND_SERVICE replaces it.
     pub unprivileged_ports: bool,
+    /// Device manager (coldplug/hotplug/by-label). On by default;
+    /// `ox.devmgr=off` falls back to devtmpfs + static modules.
+    pub devmgr: bool,
+    /// Where `.ko` files and `modules.alias`/`modules.dep` live.
+    pub module_dir: PathBuf,
+    /// Optional firmware bundle directory (never in the base
+    /// image; an operator/installer-provided bundle lands here).
+    pub firmware_dir: PathBuf,
     hostname_from_cmdline: bool,
 }
 
@@ -141,6 +155,9 @@ impl Default for PureConfig {
             admin_uid: 1000,
             admin_gid: 1000,
             unprivileged_ports: true,
+            devmgr: true,
+            module_dir: PathBuf::from("/lib/modules"),
+            firmware_dir: PathBuf::from("/lib/firmware"),
             hostname_from_cmdline: false,
         }
     }
@@ -241,6 +258,9 @@ impl PureConfig {
                         .ok_or("pure.conf: admin_uid must be >= 1000")?
                 }
                 "unprivileged_ports" => config.unprivileged_ports = parse_on_off(key, value)?,
+                "devmgr" => config.devmgr = parse_on_off(key, value)?,
+                "module_dir" => config.module_dir = value.into(),
+                "firmware_dir" => config.firmware_dir = value.into(),
                 "admin_gid" => {
                     config.admin_gid = value
                         .parse::<u32>()
@@ -279,6 +299,7 @@ impl PureConfig {
                     self.hostname_from_cmdline = true;
                 }
                 "ox.getty" => self.getty = value != "0",
+                "ox.devmgr" => self.devmgr = value != "off" && value != "0",
                 "ox.ip" => match value {
                     "dhcp" => self.ip_mode = IpMode::Dhcp,
                     "static" => self.ip_mode = IpMode::Static,
@@ -777,13 +798,7 @@ fn valid_admin_user(name: &str) -> bool {
 /// partition, not whatever p4 happens to be on an attached disk,
 /// without udev or blkid.
 fn ext4_label(device: &Path) -> Option<String> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = File::open(device).ok()?;
-    file.seek(SeekFrom::Start(1024 + 0x78)).ok()?;
-    let mut label = [0u8; 16];
-    file.read_exact(&mut label).ok()?;
-    let end = label.iter().position(|b| *b == 0).unwrap_or(16);
-    String::from_utf8(label[..end].to_vec()).ok()
+    crate::devmgr::ext4_label(device)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1188,6 +1203,56 @@ pub fn run_pure() -> io::Result<()> {
 
     load_modules(&config.modules);
 
+    // Device manager: coldplug drivers for whatever sysfs already
+    // knows about (storage for var/root may arrive here, not only
+    // from the static list), stable by-label names, firmware path,
+    // and the hotplug socket the main loop drains. Never fatal:
+    // devtmpfs + static modules remain the floor.
+    let mut devmgr = if config.devmgr {
+        let mut manager = DeviceManager::new(config.module_dir.clone());
+        let report = manager.coldplug(Path::new("/sys"));
+        log(&format!(
+            "OXIDATION_PURE_DEVMGR coldplug modaliases={} matched={} loaded={} present={} failed={} alias_rules={}",
+            report.modaliases,
+            report.matched_modules.join(","),
+            report.loaded.join(","),
+            report.already_present.join(","),
+            report.failed.join(";"),
+            manager.alias_rules(),
+        ));
+        let links = manager.refresh_by_label(Path::new("/dev"));
+        if !links.is_empty() {
+            log(&format!(
+                "devmgr: by-label {}",
+                links
+                    .iter()
+                    .map(|(label, device)| format!("{label}->{device}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        let firmware = manager.configure_firmware(&config.firmware_dir);
+        log(&format!(
+            "devmgr: firmware bundle {} at {}",
+            if firmware {
+                "present"
+            } else {
+                "absent (optional)"
+            },
+            config.firmware_dir.display()
+        ));
+        match manager.open_uevent_socket() {
+            Ok(()) => log("devmgr: uevent hotplug socket open"),
+            Err(error) => log(&format!(
+                "devmgr: uevent socket failed: {error} (coldplug only)"
+            )),
+        }
+        Some(manager)
+    } else {
+        log("devmgr: disabled by config (ox.devmgr=off); devtmpfs + static modules only");
+        None
+    };
+
     // Persistent identity + firewall before networking/services.
     let var_outcome = mount_persistent_var(&config);
     let mut fail_closed: Option<String> = None;
@@ -1353,6 +1418,31 @@ pub fn run_pure() -> io::Result<()> {
             }
         }
         supervisor.tick(Instant::now());
+
+        if let Some(manager) = devmgr.as_mut() {
+            for event in manager.drain_uevents() {
+                log(&format!(
+                    "devmgr: uevent {} subsystem={} devname={} modalias={}",
+                    event.action,
+                    event.subsystem,
+                    event.devname.as_deref().unwrap_or("-"),
+                    event.modalias.as_deref().unwrap_or("-"),
+                ));
+                if event.action == "add" && event.subsystem == "block" {
+                    let links = manager.refresh_by_label(Path::new("/dev"));
+                    if !links.is_empty() {
+                        log(&format!(
+                            "devmgr: by-label {}",
+                            links
+                                .iter()
+                                .map(|(label, device)| format!("{label}->{device}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ));
+                    }
+                }
+            }
+        }
 
         if config.getty {
             let exited = match getty.as_mut() {
