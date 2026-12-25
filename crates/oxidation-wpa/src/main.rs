@@ -13,8 +13,13 @@
 //! `--passphrase-file`, `--pmk-file` (64-hex PMK), or
 //! `--wifi-config` (the seed-written `wifi.conf`). `pmk <ssid>
 //! --passphrase-file PATH` prints the PMK hex for seed
-//! provisioning. No Wi-Fi support claim until the hwsim +
-//! real-AP gates in docs/pure-wifi-wpa2.md pass.
+//! provisioning. `boot` is the PID 1 daemon mode: gate on the
+//! seeded `wifi.conf` (absent/malformed/not-0600/no wireless =
+//! wired-only, loud, exit 0, no retry storm), associate, write
+//! a ready file so PID 1 runs DHCP after association, monitor
+//! for a drop, and reconnect with bounded backoff (policy in
+//! `oxidation_wpa::boot`). No Wi-Fi support claim until the
+//! hwsim + real-AP gates in docs/pure-wifi-wpa2.md pass.
 #![forbid(unsafe_code)]
 
 use std::process::ExitCode;
@@ -91,62 +96,8 @@ fn read_secret_file(path: &str, what: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Parse a 64-hex WPA PMK (the PBKDF2 passphrase hash). Errors
-/// never echo the value.
-#[cfg(feature = "transport")]
-fn parse_pmk_hex(text: &str) -> Result<[u8; 32], String> {
-    let text = text.trim();
-    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("PMK must be exactly 64 hex characters".into());
-    }
-    let mut pmk = [0u8; 32];
-    for (i, byte) in pmk.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16)
-            .map_err(|_| "PMK must be exactly 64 hex characters".to_string())?;
-    }
-    Ok(pmk)
-}
-
 fn pmk_hex(pmk: &[u8; 32]) -> String {
     pmk.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The seed-written Wi-Fi config (`lib/oxidation/wifi.conf`,
-/// 0600): `ssid=` + `pmk_hex=` lines. Unknown keys are refused;
-/// values are never echoed in errors.
-#[cfg(feature = "transport")]
-fn parse_wifi_config(text: &str) -> Result<(String, [u8; 32]), String> {
-    let mut ssid: Option<String> = None;
-    let mut pmk: Option<[u8; 32]> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| "wifi config: expected key=value".to_string())?;
-        match key.trim() {
-            "ssid" => {
-                if ssid.is_some() {
-                    return Err("wifi config: duplicate ssid".into());
-                }
-                ssid = Some(value.to_string());
-            }
-            "pmk_hex" => {
-                if pmk.is_some() {
-                    return Err("wifi config: duplicate pmk_hex".into());
-                }
-                pmk = Some(parse_pmk_hex(value)?);
-            }
-            other => return Err(format!("wifi config: unknown key {other:?}")),
-        }
-    }
-    match (ssid, pmk) {
-        (Some(ssid), Some(pmk)) if !ssid.is_empty() && ssid.len() <= 32 => Ok((ssid, pmk)),
-        (Some(_), Some(_)) => Err("wifi config: ssid must be 1-32 bytes".into()),
-        _ => Err("wifi config: needs both ssid= and pmk_hex=".into()),
-    }
 }
 
 /// `oxidation-wpa pmk <ssid> --passphrase-file PATH`: print the
@@ -333,6 +284,7 @@ mod cli {
     use std::process::ExitCode;
     use std::time::Duration;
 
+    use oxidation_wpa::boot::{gate, parse_pmk_hex, parse_wifi_config, Gate, Next, Reconnect};
     use oxidation_wpa::transport::Session;
     use oxidation_wpa::Supplicant;
 
@@ -426,6 +378,81 @@ mod cli {
         Pmk([u8; 32]),
     }
 
+    /// One association attempt: fresh session + supplicant
+    /// (fresh SNonce), scan/auth/assoc/4-way. On success the
+    /// session is returned so the caller can hold the link and
+    /// watch for a drop; on failure the driver has already
+    /// disconnected. Shared by `connect` and `boot` so the
+    /// boot path runs exactly the hwsim-proven supplicant
+    /// behaviour, unchanged.
+    fn attempt(
+        iface: &str,
+        ssid: &str,
+        credential: &Credential,
+        bssid: Option<[u8; 6]>,
+        eapol: &str,
+    ) -> Result<(Session<NetlinkSocket>, [u8; 6]), String> {
+        let spa = mac(iface)?;
+        let mut session = Session::open(NetlinkSocket::open()?, ifindex(iface)?)?;
+        let ssid_bytes = ssid.as_bytes().to_vec();
+        // Fresh SNonce per attempt: auto mode may build the
+        // supplicant twice (control port, then AF_PACKET).
+        let make_supplicant = |aa: [u8; 6]| -> Result<Supplicant, String> {
+            let mut snonce = [0u8; 32];
+            let mut urandom = std::fs::File::open("/dev/urandom")
+                .map_err(|e| format!("open /dev/urandom: {e}"))?;
+            std::io::Read::read_exact(&mut urandom, &mut snonce)
+                .map_err(|e| format!("read /dev/urandom: {e}"))?;
+            match credential {
+                Credential::Passphrase(passphrase) => {
+                    Supplicant::new(&ssid_bytes, passphrase, spa, aa, snonce)
+                        .map_err(|e| format!("supplicant config: {e:?}"))
+                }
+                Credential::Pmk(pmk) => Ok(Supplicant::with_pmk(
+                    ssid_bytes.clone(),
+                    *pmk,
+                    spa,
+                    aa,
+                    snonce,
+                )),
+            }
+        };
+        let aa = match eapol {
+            "control-port" => session.connect_and_handshake(
+                &ssid_bytes,
+                bssid,
+                Duration::from_secs(30),
+                make_supplicant,
+            )?,
+            "af-packet" => {
+                let mut channel = super::socket::packet_channel(iface, spa)?;
+                session.connect_and_handshake_with(
+                    &ssid_bytes,
+                    bssid,
+                    Duration::from_secs(30),
+                    make_supplicant,
+                    oxidation_wpa::transport::EapolMode::AfPacket(&mut channel),
+                )?
+            }
+            _ => {
+                let iface_owned = iface.to_string();
+                let mut factory = move || {
+                    super::socket::packet_channel(&iface_owned, spa).map(|channel| {
+                        Box::new(channel) as Box<dyn oxidation_wpa::transport::EapolChannel>
+                    })
+                };
+                session.connect_and_handshake_with(
+                    &ssid_bytes,
+                    bssid,
+                    Duration::from_secs(30),
+                    make_supplicant,
+                    oxidation_wpa::transport::EapolMode::Auto(&mut factory),
+                )?
+            }
+        };
+        Ok((session, aa))
+    }
+
     pub fn connect(args: &[String]) -> ExitCode {
         // oxidation-wpa connect <iface> [ssid]
         //   (--passphrase-file PATH | --pmk-file PATH | --wifi-config PATH)
@@ -494,19 +521,19 @@ mod cli {
                 let bytes = super::read_secret_file(path, "wifi config")?;
                 let text = String::from_utf8(bytes)
                     .map_err(|_| "wifi config: not valid UTF-8".to_string())?;
-                let (config_ssid, pmk) = super::parse_wifi_config(&text)?;
+                let config = parse_wifi_config(&text)?;
                 if let Some(arg_ssid) = &ssid_arg {
-                    if *arg_ssid != config_ssid {
+                    if *arg_ssid != config.ssid {
                         return Err("ssid argument does not match wifi config ssid".into());
                     }
                 }
-                (config_ssid, Credential::Pmk(pmk))
+                (config.ssid, Credential::Pmk(config.pmk))
             } else if let Some(path) = &pmk_file {
                 let bytes = super::read_secret_file(path, "pmk")?;
                 let text = String::from_utf8(bytes)
                     .map_err(|_| "pmk file: not valid UTF-8".to_string())?;
                 let ssid = ssid_arg.clone().ok_or("ssid argument is required")?;
-                (ssid, Credential::Pmk(super::parse_pmk_hex(&text)?))
+                (ssid, Credential::Pmk(parse_pmk_hex(&text)?))
             } else {
                 let path = passphrase_file.as_ref().expect("one source checked");
                 let passphrase = super::read_secret_file(path, "passphrase")?;
@@ -516,71 +543,20 @@ mod cli {
             if ssid.is_empty() || ssid.len() > 32 {
                 return Err("ssid must be 1-32 bytes".into());
             }
-            let spa = mac(iface)?;
-            let mut session = Session::open(NetlinkSocket::open()?, ifindex(iface)?)?;
-            let ssid_bytes = ssid.as_bytes().to_vec();
-            // Fresh SNonce per attempt: auto mode may build the
-            // supplicant twice (control port, then AF_PACKET).
-            let make_supplicant = |aa: [u8; 6]| -> Result<Supplicant, String> {
-                let mut snonce = [0u8; 32];
-                let mut urandom = std::fs::File::open("/dev/urandom")
-                    .map_err(|e| format!("open /dev/urandom: {e}"))?;
-                std::io::Read::read_exact(&mut urandom, &mut snonce)
-                    .map_err(|e| format!("read /dev/urandom: {e}"))?;
-                match &credential {
-                    Credential::Passphrase(passphrase) => {
-                        Supplicant::new(&ssid_bytes, passphrase, spa, aa, snonce)
-                            .map_err(|e| format!("supplicant config: {e:?}"))
-                    }
-                    Credential::Pmk(pmk) => Ok(Supplicant::with_pmk(
-                        ssid_bytes.clone(),
-                        *pmk,
-                        spa,
-                        aa,
-                        snonce,
-                    )),
-                }
-            };
-            let aa = match eapol.as_str() {
-                "control-port" => session.connect_and_handshake(
-                    &ssid_bytes,
-                    bssid,
-                    Duration::from_secs(30),
-                    make_supplicant,
-                )?,
-                "af-packet" => {
-                    let mut channel = super::socket::packet_channel(iface, spa)?;
-                    session.connect_and_handshake_with(
-                        &ssid_bytes,
-                        bssid,
-                        Duration::from_secs(30),
-                        make_supplicant,
-                        oxidation_wpa::transport::EapolMode::AfPacket(&mut channel),
-                    )?
-                }
-                _ => {
-                    let iface_owned = iface.clone();
-                    let mut factory = move || {
-                        super::socket::packet_channel(&iface_owned, spa).map(|channel| {
-                            Box::new(channel) as Box<dyn oxidation_wpa::transport::EapolChannel>
-                        })
-                    };
-                    session.connect_and_handshake_with(
-                        &ssid_bytes,
-                        bssid,
-                        Duration::from_secs(30),
-                        make_supplicant,
-                        oxidation_wpa::transport::EapolMode::Auto(&mut factory),
-                    )?
-                }
-            };
+            let (mut session, aa) = attempt(iface, &ssid, &credential, bssid, &eapol)?;
             println!(
                 "connected: {ssid} via {} (4-way complete, port authorized, eapol={eapol})",
                 fmt_mac(aa)
             );
             println!("holding connection (SOCKET_OWNER); Ctrl-C disconnects");
             loop {
-                std::thread::sleep(Duration::from_secs(3600));
+                match session.wait_disconnect(Duration::from_secs(1)) {
+                    Ok(true) => {
+                        return Err("connection dropped (disconnect/deauth event); exiting".into())
+                    }
+                    Ok(false) => {}
+                    Err(e) => return Err(format!("hold failed: {e}; exiting")),
+                }
             }
         };
         match run() {
@@ -588,6 +564,213 @@ mod cli {
             Err(e) => {
                 eprintln!("connect failed: {e}");
                 ExitCode::FAILURE
+            }
+        }
+    }
+    /// Wireless interface names from sysfs, sorted (deterministic
+    /// first pick when several radios exist).
+    fn wireless_interfaces() -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir("/sys/class/net")
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.path().join("phy80211").exists())
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn carrier_up(iface: &str) -> bool {
+        std::fs::read_to_string(format!("/sys/class/net/{iface}/carrier"))
+            .map(|text| text.trim() == "1")
+            .unwrap_or(false)
+    }
+
+    /// `oxidation-wpa boot [--wifi-config PATH] [--iface IFACE]
+    /// [--ready-file PATH] [--eapol auto|control-port|af-packet]`
+    ///
+    /// PID 1 daemon mode. Gate first (see `oxidation_wpa::boot`):
+    /// absent/malformed/not-0600 `wifi.conf` or no wireless
+    /// interface is wired-only -- loud log, ready file removed,
+    /// exit 0 so PID 1 does not restart-storm a decision.
+    /// Otherwise associate (retrying with bounded backoff),
+    /// write the ready file (`iface=`/`ssid=`, no credentials)
+    /// so PID 1 runs DHCP after association, hold while
+    /// watching for a disconnect event or sustained carrier
+    /// loss, and reconnect on drop. Exhausting the bounded
+    /// failure budget exits 1; PID 1 applies its own bounded
+    /// restart budget on top. Credentials are never logged.
+    pub fn boot(args: &[String]) -> ExitCode {
+        let mut wifi_config = "/var/lib/oxidation/wifi.conf".to_string();
+        let mut iface_arg: Option<String> = None;
+        let mut ready_file: Option<String> = None;
+        let mut eapol = "auto".to_string();
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            match arg.as_str() {
+                "--wifi-config" => match rest.next() {
+                    Some(path) => wifi_config = path.clone(),
+                    None => {
+                        eprintln!("usage: oxidation-wpa boot [--wifi-config PATH] [--iface IFACE] [--ready-file PATH] [--eapol auto|control-port|af-packet]");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                "--iface" => iface_arg = rest.next().cloned(),
+                "--ready-file" => ready_file = rest.next().cloned(),
+                "--eapol" => match rest.next() {
+                    Some(mode)
+                        if ["auto", "control-port", "af-packet"].contains(&mode.as_str()) =>
+                    {
+                        eapol = mode.clone();
+                    }
+                    _ => {
+                        eprintln!("--eapol: expected auto|control-port|af-packet");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                other => {
+                    eprintln!("unknown argument: {other}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        let clear_ready = |ready_file: &Option<String>| {
+            if let Some(path) = ready_file {
+                let _ = std::fs::remove_file(path);
+            }
+        };
+        // Gate inputs. A group/world-readable config is refused
+        // unread: do not even open a compromised credential file.
+        use std::os::unix::fs::PermissionsExt;
+        let (config, mode) = match std::fs::metadata(&wifi_config) {
+            Ok(meta) => {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    (Some(Err("not read (permissions)".to_string())), Some(mode))
+                } else {
+                    let parsed = std::fs::read(&wifi_config)
+                        .map_err(|e| format!("read: {e}"))
+                        .and_then(|bytes| {
+                            String::from_utf8(bytes).map_err(|_| "not valid UTF-8".to_string())
+                        })
+                        .and_then(|text| parse_wifi_config(&text));
+                    (Some(parsed), Some(mode))
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+            Err(e) => (Some(Err(format!("stat: {e}"))), None),
+        };
+        let wireless = wireless_interfaces();
+        let iface = match &iface_arg {
+            Some(iface) => Some(iface.clone()),
+            None => wireless.first().cloned(),
+        };
+        let wireless_present = match &iface_arg {
+            Some(iface) => wireless.iter().any(|name| name == iface),
+            None => !wireless.is_empty(),
+        };
+        let config = match gate(config, mode, wireless_present) {
+            Gate::WiredOnly(reason) => {
+                eprintln!("wifi-boot: wired-only: {reason}");
+                clear_ready(&ready_file);
+                return ExitCode::SUCCESS;
+            }
+            Gate::Start(config) => config,
+        };
+        let iface = iface.expect("gate start implies a wireless interface");
+        eprintln!(
+            "wifi-boot: associating {iface} with ssid {:?} (eapol={eapol})",
+            config.ssid
+        );
+        let credential = Credential::Pmk(config.pmk);
+        let mut reconnect = Reconnect::new();
+        loop {
+            match attempt(&iface, &config.ssid, &credential, None, &eapol) {
+                Ok((mut session, aa)) => {
+                    reconnect.on_connected();
+                    eprintln!(
+                        "wifi-boot: connected: {} via {} on {iface} (4-way complete, port authorized)",
+                        config.ssid,
+                        fmt_mac(aa)
+                    );
+                    if let Some(path) = &ready_file {
+                        // No credentials: iface + ssid only, so
+                        // PID 1 knows where to run DHCP.
+                        let body = format!("iface={iface}\nssid={}\n", config.ssid);
+                        if let Err(e) = std::fs::write(path, body) {
+                            eprintln!("wifi-boot: ready file {path}: {e}");
+                        }
+                    }
+                    let connected_at = std::time::Instant::now();
+                    let mut carrier_down_slices = 0u32;
+                    let drop_reason = loop {
+                        match session.wait_disconnect(Duration::from_secs(1)) {
+                            Ok(true) => break "disconnect/deauth event".to_string(),
+                            Ok(false) => {}
+                            Err(e) => break format!("hold error: {e}"),
+                        }
+                        // Belt and braces: some drivers drop
+                        // carrier without an mlme event reaching
+                        // us. Three sustained seconds, not a
+                        // transient flap.
+                        if carrier_up(&iface) {
+                            carrier_down_slices = 0;
+                        } else {
+                            carrier_down_slices += 1;
+                            if carrier_down_slices >= 3 {
+                                break "carrier lost".to_string();
+                            }
+                        }
+                    };
+                    clear_ready(&ready_file);
+                    let held = connected_at.elapsed().as_secs();
+                    eprintln!(
+                        "wifi-boot: link dropped after {held}s ({drop_reason}); reconnecting"
+                    );
+                    match reconnect.on_dropped(held) {
+                        Next::RetryAfter(delay) => {
+                            eprintln!(
+                                "wifi-boot: retry in {}s (consecutive failures {})",
+                                delay.as_secs(),
+                                reconnect.consecutive_failures()
+                            );
+                            std::thread::sleep(delay);
+                        }
+                        Next::GiveUp => {
+                            eprintln!(
+                                "wifi-boot: giving up after {} consecutive failures; wired-only",
+                                reconnect.consecutive_failures()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                        Next::Hold => unreachable!("on_dropped never holds"),
+                    }
+                }
+                Err(e) => {
+                    clear_ready(&ready_file);
+                    eprintln!("wifi-boot: connect failed: {e}");
+                    match reconnect.on_connect_failed() {
+                        Next::RetryAfter(delay) => {
+                            eprintln!(
+                                "wifi-boot: retry in {}s (consecutive failures {})",
+                                delay.as_secs(),
+                                reconnect.consecutive_failures()
+                            );
+                            std::thread::sleep(delay);
+                        }
+                        Next::GiveUp => {
+                            eprintln!(
+                                "wifi-boot: giving up after {} consecutive failures; wired-only",
+                                reconnect.consecutive_failures()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                        Next::Hold => unreachable!("on_connect_failed never holds"),
+                    }
+                }
             }
         }
     }
@@ -603,16 +786,18 @@ fn main() -> ExitCode {
         Some("scan") => cli::scan(&args[1..]),
         #[cfg(feature = "transport")]
         Some("connect") => cli::connect(&args[1..]),
+        #[cfg(feature = "transport")]
+        Some("boot") => cli::boot(&args[1..]),
         #[cfg(not(feature = "transport"))]
-        Some("scan" | "connect") => {
+        Some("scan" | "connect" | "boot") => {
             eprintln!(
-                "scan/connect need the real AF_NETLINK socket: rebuild with \
+                "scan/connect/boot need the real AF_NETLINK socket: rebuild with \
                  cargo build -p oxidation-wpa --features transport"
             );
             ExitCode::FAILURE
         }
         Some(other) => {
-            eprintln!("usage: oxidation-wpa [probe|selftest|pmk|scan|connect] (got {other})");
+            eprintln!("usage: oxidation-wpa [probe|selftest|pmk|scan|connect|boot] (got {other})");
             ExitCode::FAILURE
         }
     }

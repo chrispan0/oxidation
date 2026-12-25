@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aes;
+pub mod boot;
 pub mod eapol;
 pub mod nl80211;
 pub mod packet;

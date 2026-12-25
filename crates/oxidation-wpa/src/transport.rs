@@ -404,6 +404,37 @@ impl<T: Transport> Session<T> {
         })
     }
 
+    /// Hold an established association for up to `timeout`:
+    /// `Ok(true)` when the kernel reports the link dropped
+    /// (CMD_DISCONNECT / CMD_DEAUTHENTICATE on the mlme group --
+    /// AP deauth, beacon loss, driver reset), `Ok(false)` when
+    /// the slice elapsed with the link still up. Other events
+    /// (scan results, control-port frames such as a group
+    /// rekey) are drained and discarded: post-connect group
+    /// rekey handling is still owed (docs/pure-wifi-wpa2.md), and
+    /// if a rekey failure drops the link the disconnect event
+    /// still arrives here and the caller reconnects. A
+    /// transport error is a drop the caller must reconnect
+    /// from, reported as `Err` so it is logged distinctly.
+    pub fn wait_disconnect(&mut self, timeout: Duration) -> Result<bool, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let slice = (deadline - Instant::now()).min(RECV_SLICE);
+            let Some(msg) = self.next_message(slice)? else {
+                continue;
+            };
+            if matches!(
+                msg.cmd,
+                Some(nl80211::CMD_DISCONNECT) | Some(nl80211::CMD_DEAUTHENTICATE)
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+
     /// Full station flow over the nl80211 control port: scan,
     /// AUTHENTICATE, ASSOCIATE, then the 4-way handshake applying
     /// every supplicant action to nl80211 (keys, port-authorized)
@@ -1204,6 +1235,31 @@ mod tests {
         assert_eq!(split_messages(&d).len(), 2);
         assert!(split_messages(&[]).is_empty());
         assert!(split_messages(&[1, 2, 3]).is_empty());
+    }
+
+    #[test]
+    fn wait_disconnect_reports_drop_and_quiet_slice() {
+        let mut session = Session::open(Mock::new(), 3).expect("open");
+        // Quiet slice: no events, link still up.
+        assert_eq!(
+            session.wait_disconnect(Duration::from_millis(20)),
+            Ok(false)
+        );
+        // A scan-results event is drained, then the disconnect
+        // event reports the drop.
+        session.transport.inbox.push_back(nl80211::build_message(
+            FAMILY,
+            nl80211::CMD_NEW_SCAN_RESULTS,
+            0,
+            &[(nl80211::ATTR_IFINDEX, 3u32.to_ne_bytes().to_vec())],
+        ));
+        session.transport.inbox.push_back(nl80211::build_message(
+            FAMILY,
+            nl80211::CMD_DISCONNECT,
+            0,
+            &[(nl80211::ATTR_IFINDEX, 3u32.to_ne_bytes().to_vec())],
+        ));
+        assert_eq!(session.wait_disconnect(Duration::from_secs(1)), Ok(true));
     }
 
     #[test]
