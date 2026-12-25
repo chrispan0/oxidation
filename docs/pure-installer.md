@@ -9,7 +9,12 @@ Status: alpha track, staged. This is the contract implemented by
 ## Disk layout
 
 ```text
-p1  ESP     FAT32   \EFI\BOOT\BOOTX64.EFI          (oxidation-boot)
+p1  ESP     FAT32   \EFI\BOOT\BOOTX64.EFI          (oxidation-boot, or
+                                                     shim with --shim)
+                    \EFI\BOOT\mmx64.efi            (MokManager, --shim only)
+                    \EFI\BOOT\grubx64.efi          (signed oxidation-boot,
+                                                     --shim only)
+                    \EFI\oxidation\oxidation-sb.der (public cert, --shim only)
                     \EFI\oxidation\slot.conf       (A/B state, 27 bytes)
                     \EFI\oxidation\slot-{a,b}\vmlinuz
                     \EFI\oxidation\slot-{a,b}\initrd.img

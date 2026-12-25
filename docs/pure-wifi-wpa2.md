@@ -193,7 +193,16 @@ reason 15 seconds after a locally-"connected" handshake.
 
 1. **Hardware association proof.** hwsim done (above); one real
    AP + one Intel card still owed. Until then Pure is wired-only
-   in its claims and says so.
+   in its claims and says so. The run is scripted:
+   `scripts/intel-wifi-hardware-proof.sh` (inventory, firmware
+   bundle check, scan, wrong-passphrase fail-closed, connect,
+   DHCP, ping, SSH, reconnect; `--selftest-hwsim` validates the
+   same steps against hwsim, which is harness evidence, not
+   Intel evidence). Phase D of
+   [pure-bare-metal-test-plan.md](pure-bare-metal-test-plan.md)
+   is the checklist around it. The harness also exposed a stale
+   blanket wireless refusal in `oxidation-netd dhcp`, now gated
+   on carrier (associated) instead.
 2. **AF_PACKET fallback** for drivers without
    control-port-over-nl80211: implemented and hwsim-proven
    (see Transport and the proof record above); real-driver

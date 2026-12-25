@@ -172,17 +172,30 @@ fn apply_lease(
     Ok(())
 }
 
+/// DHCP gate for one interface. Wired interfaces always pass.
+/// Wireless passes only with carrier, which on mac80211 means the
+/// Rust WPA2 supplicant (oxidation-wpa, docs/pure-wifi-wpa2.md) has
+/// associated and authorized the port; without carrier there is no
+/// association and DHCP would only time out. The previous blanket
+/// wireless refusal predated the supplicant and blocked the
+/// hardware-proof harness (scripts/intel-wifi-hardware-proof.sh)
+/// from leasing on an associated Intel card.
+fn dhcp_gate(iface: &Interface) -> Result<(), String> {
+    if iface.wireless && !iface.carrier {
+        return Err(format!(
+            "{} is wireless with no carrier: not associated yet — \
+             start oxidation-wpa first (docs/pure-wifi-wpa2.md); \
+             DHCP cannot start until association exists",
+            iface.name
+        ));
+    }
+    Ok(())
+}
+
 fn cmd_dhcp(args: &[String]) -> Result<(), String> {
     let iface_name = flag_value(args, "--iface").ok_or("--iface NAME is required")?;
     let iface = find_interface(&iface_name)?;
-    if iface.wireless {
-        return Err(format!(
-            "{iface_name} is wireless: no association yet — Pure's Wi-Fi \
-             path is a Rust WPA2 supplicant (Chris decision 2026-12-24, \
-             docs/pure-network-ssh.md); DHCP cannot start until \
-             association exists"
-        ));
-    }
+    dhcp_gate(&iface)?;
     let server: SocketAddr = flag_value(args, "--server")
         .unwrap_or_else(|| "255.255.255.255:67".into())
         .parse()
@@ -386,5 +399,37 @@ fn main() -> ExitCode {
             eprintln!("oxidation-netd: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iface(wireless: bool, carrier: bool) -> Interface {
+        Interface {
+            name: "wlan0".to_string(),
+            index: 3,
+            mac: [2, 0, 0, 0, 0, 1],
+            operstate: "up".to_string(),
+            carrier,
+            mtu: 1500,
+            wireless,
+            loopback: false,
+        }
+    }
+
+    #[test]
+    fn dhcp_gate_allows_wired_and_associated_wireless() {
+        assert!(dhcp_gate(&iface(false, false)).is_ok());
+        assert!(dhcp_gate(&iface(false, true)).is_ok());
+        // Associated Intel card: carrier up, DHCP must lease.
+        assert!(dhcp_gate(&iface(true, true)).is_ok());
+    }
+
+    #[test]
+    fn dhcp_gate_refuses_unassociated_wireless() {
+        let err = dhcp_gate(&iface(true, false)).unwrap_err();
+        assert!(err.contains("not associated"), "{err}");
     }
 }

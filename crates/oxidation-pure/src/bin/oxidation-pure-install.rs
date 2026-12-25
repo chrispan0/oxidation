@@ -52,6 +52,9 @@ struct Args {
     console_password_file: Option<PathBuf>,
     update_pubkey: Option<String>,
     deterministic_guids: bool,
+    shim: Option<PathBuf>,
+    mokmanager: Option<PathBuf>,
+    sb_cert: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -90,6 +93,9 @@ fn parse_args() -> Result<Args, String> {
                 args.console_password_file = Some(PathBuf::from(value("--console-password-file")?))
             }
             "--update-pubkey" => args.update_pubkey = Some(value("--update-pubkey")?),
+            "--shim" => args.shim = Some(PathBuf::from(value("--shim")?)),
+            "--mokmanager" => args.mokmanager = Some(PathBuf::from(value("--mokmanager")?)),
+            "--sb-cert" => args.sb_cert = Some(PathBuf::from(value("--sb-cert")?)),
             "--help" | "-h" => {
                 println!(
                     "usage: oxidation-pure-install --out DISK.img --bootloader BOOTX64.EFI \
@@ -97,7 +103,9 @@ fn parse_args() -> Result<Args, String> {
                      [--size-mib N] [--esp-mib N] [--root-mib N] [--hostname NAME] \
                      [--admin-user NAME] [--ssh-key-file KEY.pub] \
                      [--console-password-file FILE] \
-                     [--update-pubkey HEX] [--deterministic-guids] [--interactive]"
+                     [--update-pubkey HEX] [--deterministic-guids] [--interactive] \
+                     [--shim shimx64.efi --mokmanager mmx64.efi \
+                      --sb-cert oxidation-sb.der]"
                 );
                 std::process::exit(0);
             }
@@ -304,6 +312,24 @@ fn make_ext4(
     Ok(())
 }
 
+/// EFI executables are PE images; refuse anything without the MZ
+/// magic before it lands on the ESP. The installer previously
+/// copied --bootloader bytes unchecked, so a wrong file (kernel,
+/// text, truncated download) produced an unbootable disk with a
+/// success message. This checks shape only, never signatures:
+/// Secure Boot trust is shim/MokManager's job at boot time.
+fn read_efi_image(label: &str, path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("read {label} {}: {e}", path.display()))?;
+    if bytes.len() < 64 || &bytes[..2] != b"MZ" {
+        return Err(format!(
+            "{label} {} is not an EFI PE image (no MZ magic, {} bytes); refusing install",
+            path.display(),
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
 fn run(args: Args) -> Result<(), String> {
     let out = args.out.clone().ok_or("--out is required")?;
     let bootloader = args.bootloader.clone().ok_or("--bootloader is required")?;
@@ -325,6 +351,58 @@ fn run(args: Args) -> Result<(), String> {
             return Err(format!("{label} {} is not a file", path.display()));
         }
     }
+    // Secure Boot ESP layout (docs/pure-shim-exception.md): shim is
+    // the fallback bootloader, MokManager sits beside it (shim only
+    // looks in its own directory), and the signed oxidation-boot
+    // takes the grubx64.efi name shim chainloads. All three or
+    // none: shim without MokManager strands MOK enrollment, and a
+    // cert without shim enrolls nothing.
+    let secure_boot = match (&args.shim, &args.mokmanager, &args.sb_cert) {
+        (None, None, None) => false,
+        (Some(_), Some(_), Some(_)) => true,
+        _ => {
+            return Err(
+                "--shim, --mokmanager and --sb-cert must be given together                  (Secure Boot ESP layout) or not at all"
+                    .to_string(),
+            )
+        }
+    };
+    for (label, path) in [
+        ("shim", &args.shim),
+        ("mokmanager", &args.mokmanager),
+        ("sb-cert", &args.sb_cert),
+    ] {
+        if let Some(path) = path {
+            if !path.is_file() {
+                return Err(format!("{label} {} is not a file", path.display()));
+            }
+        }
+    }
+    // Validate EFI payloads now, before the output image exists:
+    // a bad bootloader must not leave a half-written disk behind.
+    let bootloader_bytes = read_efi_image("bootloader", &bootloader)?;
+    let shim_bytes = match &args.shim {
+        Some(path) => Some(read_efi_image("shim", path)?),
+        None => None,
+    };
+    let mokmanager_bytes = match &args.mokmanager {
+        Some(path) => Some(read_efi_image("mokmanager", path)?),
+        None => None,
+    };
+    let sb_cert_bytes = match &args.sb_cert {
+        Some(path) => {
+            let bytes =
+                std::fs::read(path).map_err(|e| format!("read sb-cert {}: {e}", path.display()))?;
+            if bytes.is_empty() || bytes[0] != 0x30 {
+                return Err(format!(
+                    "sb-cert {} is not a DER certificate (no ASN.1 SEQUENCE); refusing install",
+                    path.display()
+                ));
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
     if !rootfs_a.is_dir() {
         return Err(format!(
             "rootfs-a {} is not a directory",
@@ -463,10 +541,32 @@ fn run(args: Args) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())
     };
-    esp_write(
-        "EFI/BOOT/BOOTX64.EFI",
-        &std::fs::read(&bootloader).map_err(|e| e.to_string())?,
-    )?;
+    if secure_boot {
+        esp_write(
+            "EFI/BOOT/BOOTX64.EFI",
+            shim_bytes.as_ref().expect("checked above"),
+        )?;
+        esp_write(
+            "EFI/BOOT/mmx64.efi",
+            mokmanager_bytes.as_ref().expect("checked above"),
+        )?;
+        // shim chainloads grubx64.efi from its own directory and
+        // verifies it against db/MOK; this must be the signed
+        // oxidation-boot. The installer cannot verify the
+        // signature, so it says so instead of implying trust.
+        esp_write("EFI/BOOT/grubx64.efi", &bootloader_bytes)?;
+        // Public cert on the ESP so mokutil --import can reach it
+        // from a rescue/installer OS before first Pure boot.
+        esp_write(
+            "EFI/oxidation/oxidation-sb.der",
+            sb_cert_bytes.as_ref().expect("checked above"),
+        )?;
+        println!(
+            "ESP Secure Boot layout: shim BOOTX64.EFI + mmx64.efi +              grubx64.efi (bootloader, signature not verified by installer) +              EFI/oxidation/oxidation-sb.der"
+        );
+    } else {
+        esp_write("EFI/BOOT/BOOTX64.EFI", &bootloader_bytes)?;
+    }
     esp_write(
         "EFI/oxidation/slot-a/vmlinuz",
         &std::fs::read(&kernel).map_err(|e| e.to_string())?,
@@ -513,7 +613,7 @@ fn run(args: Args) -> Result<(), String> {
     std::fs::remove_dir_all(&staging).ok();
     println!(
         "OXIDATION_PURE_INSTALL_OK disk={} hostname={} slot=a admin_user={} \
-         admin_keys={} host_key=firstboot console={} var=ext4",
+         admin_keys={} host_key=firstboot console={} var=ext4 secure_boot={}",
         out.display(),
         args.hostname,
         args.admin_user,
@@ -522,7 +622,8 @@ fn run(args: Args) -> Result<(), String> {
             "password"
         } else {
             "locked"
-        }
+        },
+        if secure_boot { "shim" } else { "none" }
     );
     if admin_key_count == 0 && console_shadow_text.is_none() {
         println!(

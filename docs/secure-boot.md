@@ -262,10 +262,13 @@ on their own machine will:
    The PEM form `sbverify` expects is `brand/secure-boot/oxidation-sb.crt`.
 2. Enroll: `sudo mokutil --import oxidation-sb.der` and set a one-time
    enrollment password when prompted. This only *stages* the request.
-3. Reboot. shim's MokManager (blue screen) appears: **Enroll MOK →
-   Continue → Yes**, enter the one-time password, then **Reboot**.
-   If you miss it, the request stays staged; `mokutil --list-new` shows
-   it and the next reboot offers MokManager again.
+3. Reboot. shim's MokManager (blue screen) appears: press a key
+   within the prompt window, then **Enroll MOK → Continue → Yes**,
+   enter the one-time password, then **Reboot**. Measured in the
+   QEMU rehearsal (2026-12-25, shim 15.8): letting the prompt
+   expire consumes the staged request and the "Enroll MOK" entry
+   disappears, contrary to what this guide previously claimed.
+   If that happens, re-run `mokutil --import` and reboot again.
 4. Verify after boot: `mokutil --list-enrolled` shows the Oxidation
    cert; `mokutil --sb-state` reports Secure Boot enabled;
    `scripts/verify-secure-boot.sh --strict --cert oxidation-sb.crt <uki>`
@@ -423,3 +426,39 @@ Honest limits: this proves the production key/cert pair signs a UKI
 that shim trusts via MOK in QEMU. It does **not** prove interactive
 MokManager enrollment, boot on physical hardware, EL10 in-image
 tooling, or a signed Oxidation release artifact.
+
+## MokManager QEMU rehearsal (2026-12-25, throwaway key)
+
+`scripts/mokmanager-qemu-rehearsal.sh --run` on bitsoc-svr
+(Fedora 42, QEMU 9.2.4, KVM q35/SMM, secboot OVMF, shim-x64 15.8
++ mmx64.efi from the Fedora package, signing tools extracted from
+signature-verified RPMs, host-kernel + busybox UKI fixtures).
+The throwaway cert was staged by a real guest `mokutil --import`
+(SecureBootEnable toggled off in the VARS copy for that unsigned
+staging boot only, back on before MokManager) and enrolled
+through the MokManager UI driven by QEMU monitor `sendkey`, with
+a screendump per screen:
+
+| case | result |
+|---|---|
+| signed UKI via shim, before enrollment | rejected: `Verification failed: (0x1A) Security Violation` |
+| guest `mokutil --import` | `OX_MOK_STAGE_OK`; `--list-new` shows the throwaway cert |
+| MokManager enrollment | Enroll MOK → Continue → Yes → one-time password → Reboot |
+| signed UKI after enrollment | boots; SecureBoot efivar `6 0 0 0 1`; `mokutil --sb-state` enabled; `--list-enrolled` shows the cert |
+| unsigned UKI after enrollment | rejected: same `Verification failed` |
+| VARS template | SHA-256 unchanged; enrollment lived in the copy |
+
+The throwaway private key was shredded after the run; the
+production key was not touched. Limits: the staging guest was
+unsigned (on hardware, staging runs in the installed OS under
+the vendor shim chain), the UKIs are fixtures rather than Pure
+artifacts, shim 15.8 predates the laptop's 16.1, and physical
+firmware remains unproven. Two findings for the installer: the
+Pure ESP previously had no shim/MokManager layout at all
+(`oxidation-pure-install --shim/--mokmanager/--sb-cert` now
+writes shim as `BOOTX64.EFI`, `mmx64.efi` beside it, signed
+`oxidation-boot` as `grubx64.efi`, cert at
+`EFI/oxidation/oxidation-sb.der`), and the initrd plus
+`slot.conf` are unsigned, so this chain proves bootloader and
+kernel origin, not initrd integrity (UKI is the fix shape; see
+[pure-bare-metal-test-plan.md](pure-bare-metal-test-plan.md)).

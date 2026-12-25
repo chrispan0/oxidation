@@ -43,6 +43,11 @@ versions of the same decision:
   Pure alpha artifacts: [pure-signed-artifacts.md](pure-signed-artifacts.md).
 - [Secure Boot](secure-boot.md) and its
   [QEMU test](secure-boot-qemu-test.md): proven in QEMU only.
+  MokManager enrollment rehearsed in QEMU 2026-12-25
+  (`scripts/mokmanager-qemu-rehearsal.sh`).
+- [Pure bare-metal and Ventoy test plan](pure-bare-metal-test-plan.md):
+  hardware matrix, seed USB, install/first-boot/rollback drills,
+  Secure Boot and Intel Wi-Fi phases. No physical run yet.
 - [Benchmarks](benchmarks.md): same-VM appliance numbers against
   Debian, Fedora, Ubuntu and AlmaLinux, including where
   Oxidation loses. Pure numbers live in [pure.md](pure.md) with
