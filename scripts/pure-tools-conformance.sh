@@ -149,6 +149,20 @@ note "tar -C (change directory)" "$T/tar" -tf out.tar -C tree
 note "tar -J (xz)" "$T/tar" -cJf out.tar.xz tree/a.txt
 note "sed \\U case conversion" sh -c "echo hello | \"$T/sed\" 's/hello/\\\\U&/' | grep -q HELLO"
 
+# Wider-differential gaps (2026-12-25): error-path semantics, not
+# just missing flags. Each note succeeds only when the GNU
+# behaviour is reproduced, so a pin bump that fixes one says so.
+note "tar --exclude" "$T/tar" -cf excl.tar --exclude='*.log' tree
+printf 'hello\n' > sed-a.txt
+printf 'world\n' > sed-b.txt
+note "sed continues past missing file, exit 2" sh -c \
+    "out=\$(\"$T/sed\" 's/hello/HI/' sed-a.txt no-such.txt sed-b.txt 2>/dev/null); rc=\$?; [ \"\$rc\" = 2 ] && [ \"\$out\" = \"HI
+world\" ]"
+mkdir -p grep-r && ln -s nonexistent grep-r/broken.txt
+printf 'hello\n' > grep-r/a.txt
+note "grep -R reports dangling symlink, exit 2" sh -c \
+    "\"$T/grep\" -R hello grep-r >/dev/null 2>&1; [ \$? = 2 ]"
+
 if [ "$FAIL" = 0 ]; then
     echo "pure tools conformance: PASS"
 else

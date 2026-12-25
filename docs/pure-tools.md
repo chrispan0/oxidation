@@ -79,7 +79,7 @@ adds two, statically linked, no dynamic library in the rootfs:
 
 ## Conformance evidence
 
-Two layers, both recorded, neither overstated:
+Three layers, all recorded, none overstated:
 
 1. **GNU differential (2026-12-25, laptop, host GNU vs candidates):**
    55 cases across the five families; 51 byte-identical stdout+exit
@@ -88,7 +88,27 @@ Two layers, both recorded, neither overstated:
    identical), `sed` `\U` case conversion broken (below), and
    `tar -C` unsupported (below). With uutils awk instead, 4 more
    cases panicked — that is the awk pin decision above.
-2. **Shipped gate:** `scripts/pure-tools-conformance.sh` (34 core
+2. **Wider GNU differential (2026-12-25 06:55 run, laptop, host
+   GNU findutils 4.11/grep 3.12/sed 4.10/gawk 5.4.1/tar 1.35 vs the
+   pinned musl binaries built by `packaging/tools/build-tools.sh`):**
+   177 cases on a fixture tree (symlinks incl. dangling, binary,
+   empty, spaces in names, old mtime), stdout+exit code compared
+   exactly, stderr compared separately. 158/177 identical:
+   find 28/29, xargs 13/13, grep 35/36, sed 33/36, awk 34/36,
+   tar 15/27. The 19 differences: 12 unsupported tar flags (named
+   below, all fail loudly with exit 64, none silently ignored),
+   sed `\U`/`\L` and missing-file handling (below), grep `-R`
+   dangling-symlink handling (below), `find -ls` differing only in
+   the inode column (separate fixture copies; format identical),
+   awk accepting an unparenthesized ternary GNU rejects (the
+   parenthesized form matches), and awk `rand()` after `srand(42)`
+   producing a different sequence (implementation-defined; do not
+   depend on seeded values matching gawk). Cross-reads proven both
+   ways for plain/gzip/zstd, plus long (>100 char) paths and
+   hardlink/symlink members written by the Rust tar and listed by
+   GNU tar. Stderr wording was identical in 150/177 cases; the
+   rest are the wording differences below.
+3. **Shipped gate:** `scripts/pure-tools-conformance.sh` (34 core
    cases: find/xargs predicates and `-exec`/`-printf`, grep
    BRE/-E/-F/-r/-c/-n/-v/-A/-w, sed s///groups/-i, awk
    fields/printf/split/gsub/functions/assoc, tar
@@ -106,13 +126,28 @@ Two layers, both recorded, neither overstated:
   gzip, `--zstd`, `-P`, `-T`, `--no-recursion`. Missing and
   measured: `-C` (change directory — the biggest one; extract into
   a directory by `cd` first), `-J` xz, `-j` bzip2,
-  `--strip-components`, `--exclude`, `-O`, append/update modes,
-  old-style key syntax beyond the basics. Archives it writes are
-  readable by GNU tar and vice versa (differential-proven both
+  `--strip-components`, `--exclude`, `-O`, append/update modes
+  (`-r`/`-u`), `--transform`, `--numeric-owner`, `-d`/`--diff`,
+  `--delete`, old-style key syntax beyond the basics. Every
+  unsupported flag measured exits 64 with a usage error — it fails
+  loudly, never silently produces a wrong archive. Archives it
+  writes are readable by GNU tar and vice versa (differential-proven both
   ways for plain/gzip/zstd).
 - **sed `\U`/`\L` case conversion is broken** at 0.3.0
-  (`s/hello/\U&/` prints `Uhello`). Common s///, addressing,
-  hold space, `-z`, `-i`, `-E` groups all matched GNU.
+  (`s/hello/\U&/` prints `Uhello`; `s/HELLO/\L&/` prints
+  `\LHELLO`). Common s///, addressing, hold space, `-z`, `-i`,
+  `-E` groups all matched GNU in the wider differential.
+- **sed stops at a missing input file.** `sed s/hello/HI/ a.txt
+  no-such.txt b.txt` prints the first file, then errors and never
+  processes `b.txt`, exit 1. GNU processes both files and exits 2.
+  Scripts feeding sed a file list that may contain a missing path
+  will silently lose the tail of the list — filter first.
+- **grep `-R` silently skips dangling symlinks.** GNU reports
+  `tree/broken.txt: No such file or directory` and exits 2; the
+  pinned grep prints nothing for it and the exit code reflects
+  matches only (0 with a match elsewhere, 1 without). `-r` matches
+  GNU (no follow, no error). A script using `-R` exit 2 to detect
+  a broken tree will not see it.
 - **No `egrep`/`fgrep` symlinks.** The pinned grep does not honour
   argv0 for them (measured: `fgrep 'f.o'` matched `foo` as a
   regex), so a symlink would silently run the wrong matcher.
@@ -126,10 +161,13 @@ Two layers, both recorded, neither overstated:
   does not need, plus a database-refresh service nobody has
   designed. Revisit as an optional package, not base image.
 - **Error messages differ from GNU** in wording (find missing
-  path, grep binary match). Exit codes matched in every
-  differential case; scripts must key on exit codes, not message
-  text — true with GNU too, stated here because it will bite
-  someone diffing output.
+  path, grep binary match, bad regex/script diagnostics). Exit
+  codes matched in the first differential and in 158/177 wider
+  cases, with the measured exceptions named above (sed missing
+  file 1 vs 2, grep `-R` dangling symlink, tar unsupported flag
+  64). Scripts must key on exit codes, not message text — true
+  with GNU too, stated here because it will bite someone diffing
+  output.
 - **Upstream unsafe is inventoried, not audited.**
   [pure-unsafe-ledger.md](pure-unsafe-ledger.md) records own/tree
   unsafe counts and C lines per pin for this set (oniguruma and
