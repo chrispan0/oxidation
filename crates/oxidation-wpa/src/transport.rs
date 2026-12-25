@@ -733,10 +733,46 @@ impl<T: Transport> Session<T> {
         }
     }
 
+    fn install_pairwise_key(
+        &mut self,
+        tk: &[u8; 16],
+        authenticator: [u8; 6],
+    ) -> Result<(), String> {
+        let ifindex = self.ifindex;
+        self.request_ack("install pairwise key", |family, seq| {
+            nl80211::build_new_key(
+                family,
+                seq,
+                &nl80211::NewKey {
+                    ifindex,
+                    authenticator,
+                    key_idx: 0,
+                    pairwise: true,
+                    key: tk,
+                    rsc: [0; 8],
+                },
+            )
+        })?;
+        self.request_ack("set default key", |family, seq| {
+            nl80211::build_set_default_key(family, seq, ifindex, 0)
+        })
+    }
+
     /// Apply supplicant actions in order. Returns true on
     /// Connected. Key material goes straight into the NEW_KEY
     /// message and is never logged (Action Debug is redacted, and
     /// nothing here formats actions at all).
+    ///
+    /// One ordering exception, measured on mac80211_hwsim
+    /// 2026-12-25: on the AF_PACKET channel the pairwise key
+    /// install is deferred until after the next SendEapol
+    /// (message 4). Installed first, mac80211 encrypts M4 with
+    /// the TK, the AP has not installed its side yet and drops
+    /// it, and the AP deauthenticates on handshake timeout while
+    /// the supplicant locally believes it connected. The
+    /// control-port spelling needs no deferral because
+    /// CMD_CONTROL_PORT_FRAME carries NO_ENCRYPT. Group key
+    /// install is not deferred (GTK is not the unicast TX key).
     fn apply_actions(
         &mut self,
         aa: [u8; 6],
@@ -744,34 +780,28 @@ impl<T: Transport> Session<T> {
         mut channel: Option<&mut (dyn EapolChannel + '_)>,
     ) -> Result<bool, String> {
         let ifindex = self.ifindex;
+        let mut deferred_pairwise: Option<([u8; 16], [u8; 6])> = None;
         for action in actions {
             match action {
-                Action::SendEapol(frame) => match channel.as_deref_mut() {
-                    Some(channel) => channel.send_eapol(aa, &frame)?,
-                    None => {
-                        self.request_ack("control port frame", |family, seq| {
-                            nl80211::build_control_port_frame(family, seq, ifindex, aa, &frame)
-                        })?;
+                Action::SendEapol(frame) => {
+                    match channel.as_deref_mut() {
+                        Some(channel) => channel.send_eapol(aa, &frame)?,
+                        None => {
+                            self.request_ack("control port frame", |family, seq| {
+                                nl80211::build_control_port_frame(family, seq, ifindex, aa, &frame)
+                            })?;
+                        }
                     }
-                },
+                    if let Some((tk, authenticator)) = deferred_pairwise.take() {
+                        self.install_pairwise_key(&tk, authenticator)?;
+                    }
+                }
                 Action::InstallPairwiseKey { tk, authenticator } => {
-                    self.request_ack("install pairwise key", |family, seq| {
-                        nl80211::build_new_key(
-                            family,
-                            seq,
-                            &nl80211::NewKey {
-                                ifindex,
-                                authenticator,
-                                key_idx: 0,
-                                pairwise: true,
-                                key: &tk,
-                                rsc: [0; 8],
-                            },
-                        )
-                    })?;
-                    self.request_ack("set default key", |family, seq| {
-                        nl80211::build_set_default_key(family, seq, ifindex, 0)
-                    })?;
+                    if channel.is_some() {
+                        deferred_pairwise = Some((tk, authenticator));
+                    } else {
+                        self.install_pairwise_key(&tk, authenticator)?;
+                    }
                 }
                 Action::InstallGroupKey { key_id, gtk, rsc } => {
                     self.request_ack("install group key", |family, seq| {
@@ -794,7 +824,15 @@ impl<T: Transport> Session<T> {
                         nl80211::build_set_port_authorized(family, seq, ifindex, aa, authorized)
                     })?;
                 }
-                Action::Connected => return Ok(true),
+                Action::Connected => {
+                    // No SendEapol followed the install (should
+                    // not happen in the 4-way); never report
+                    // Connected with the TK uninstalled.
+                    if let Some((tk, authenticator)) = deferred_pairwise.take() {
+                        self.install_pairwise_key(&tk, authenticator)?;
+                    }
+                    return Ok(true);
+                }
                 Action::Failed(reason) => {
                     return Err(format!("supplicant failed: {reason:?}"));
                 }
@@ -1302,9 +1340,12 @@ mod tests {
                 nl80211::CMD_GET_SCAN,
                 nl80211::CMD_AUTHENTICATE,
                 nl80211::CMD_ASSOCIATE,
+                // Group NEW_KEY, then (after M4 on the channel)
+                // pairwise NEW_KEY + SET_KEY default: pairwise
+                // install is deferred past M4 on AF_PACKET.
+                nl80211::CMD_NEW_KEY,
                 nl80211::CMD_NEW_KEY,
                 nl80211::CMD_SET_KEY,
-                nl80211::CMD_NEW_KEY,
                 nl80211::CMD_SET_STATION,
             ]
         );
@@ -1406,5 +1447,89 @@ mod tests {
             .unwrap_err();
         assert!(!factory_ran.get(), "fallback ran on MIC failure: {err}");
         assert!(err.contains("MicFailure"), "got: {err}");
+    }
+
+    #[test]
+    fn af_packet_defers_pairwise_install_until_after_m4() {
+        // Shared event log across netlink + channel: on AF_PACKET
+        // the pairwise NEW_KEY must land after M4 is sent or
+        // mac80211 encrypts M4 and the AP drops it (hwsim
+        // measured). Control-port order is unchanged (existing
+        // end-to-end test).
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        struct RecordingTransport {
+            log: Rc<RefCell<Vec<String>>>,
+            inbox: VecDeque<Vec<u8>>,
+        }
+        impl Transport for RecordingTransport {
+            fn send(&mut self, datagram: &[u8]) -> Result<(), String> {
+                let msg = nl80211::parse_message(datagram).expect("parse");
+                let cmd = msg.cmd.expect("cmd");
+                let pairwise =
+                    msg.attr_u32(nl80211::ATTR_KEY_TYPE) == Some(nl80211::KEYTYPE_PAIRWISE);
+                self.log.borrow_mut().push(format!(
+                    "nl:{cmd}{}",
+                    if pairwise { ":pairwise" } else { "" }
+                ));
+                self.inbox.push_back(ack(msg.seq, 0));
+                Ok(())
+            }
+            fn recv(&mut self, _timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+                Ok(self.inbox.pop_front())
+            }
+        }
+        struct RecordingChannel {
+            log: Rc<RefCell<Vec<String>>>,
+        }
+        impl EapolChannel for RecordingChannel {
+            fn send_eapol(&mut self, _aa: [u8; 6], _frame: &[u8]) -> Result<(), String> {
+                self.log.borrow_mut().push("eapol".to_string());
+                Ok(())
+            }
+            fn recv_eapol(&mut self, _timeout: Duration) -> Result<Option<ReceivedEapol>, String> {
+                Ok(None)
+            }
+        }
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut session = Session {
+            transport: RecordingTransport {
+                log: log.clone(),
+                inbox: VecDeque::new(),
+            },
+            family_id: FAMILY,
+            ifindex: 3,
+            seq: 10,
+            pending: VecDeque::new(),
+        };
+        let mut channel = RecordingChannel { log: log.clone() };
+        // Supplicant action order on message 3.
+        let actions = vec![
+            Action::InstallPairwiseKey {
+                tk: [1; 16],
+                authenticator: AA,
+            },
+            Action::InstallGroupKey {
+                key_id: 1,
+                gtk: vec![2; 16],
+                rsc: [0; 8],
+            },
+            Action::SendEapol(vec![2, 3, 0, 95]),
+            Action::SetPortAuthorized(true),
+            Action::Connected,
+        ];
+        assert!(session
+            .apply_actions(AA, actions, Some(&mut channel))
+            .expect("apply"));
+        assert_eq!(
+            *log.borrow(),
+            vec![
+                format!("nl:{}", nl80211::CMD_NEW_KEY), // group first
+                "eapol".to_string(),                    // M4 plaintext
+                format!("nl:{}:pairwise", nl80211::CMD_NEW_KEY),
+                format!("nl:{}", nl80211::CMD_SET_KEY),
+                format!("nl:{}", nl80211::CMD_SET_STATION),
+            ]
+        );
     }
 }

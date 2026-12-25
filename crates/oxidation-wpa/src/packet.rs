@@ -105,13 +105,15 @@ impl<S: FrameSocket> PacketEapolChannel<S> {
 
 impl<S: FrameSocket> EapolChannel for PacketEapolChannel<S> {
     fn send_eapol(&mut self, aa: [u8; 6], frame: &[u8]) -> Result<(), String> {
-        // Message 4 goes out after the pairwise key is installed
-        // but before SetPortAuthorized, in supplicant action
-        // order. mac80211 does not encrypt control-port-protocol
-        // frames while the port is unauthorized, which is what
-        // makes the AF_PACKET spelling of M4 work at all (the
-        // control-port spelling needs ATTR_CONTROL_PORT_NO_ENCRYPT
-        // for the same reason; see build_control_port_frame).
+        // Message 4 must go out before the pairwise key is
+        // installed: mac80211 encrypts AF_PACKET data frames
+        // once a TK exists, the AP has not installed its side
+        // until it verifies M4, and the encrypted M4 is dropped
+        // (measured on mac80211_hwsim 2026-12-25). The session
+        // driver defers InstallPairwiseKey until after this
+        // send on the AF_PACKET channel; the control-port
+        // spelling instead carries ATTR_CONTROL_PORT_NO_ENCRYPT
+        // (see build_control_port_frame).
         self.socket
             .send_frame(&build_ethernet_frame(aa, self.spa, frame))
     }
