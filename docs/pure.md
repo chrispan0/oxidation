@@ -63,17 +63,24 @@ Static addressing (`ox.ip=static`, or
 `ox.ip=a.b.c.d/nn[,gateway[,dns]]` on the kernel command line) was
 boot-proven as the fallback when DHCP does not answer. The proof
 SSH key is ephemeral, generated under `output/pure/`, never
-committed; real images inject the operator key with
-`OX_PURE_AUTHORIZED_KEYS`. The image host key is generated at build
-time and must move to first-boot generation before any release.
+committed; it enters the image only as a public first-boot seed.
+Installed systems get the operator key injected into the var
+partition by the installer, and there is no host key in the image
+at all: first boot generates it on var (docs/pure-installer.md).
 
-Honest limits of milestone 1: the root filesystem is the initramfs
-itself (nothing persists across reboot), there is no installer, no
-A/B update, no persistent user database, no SELinux policy load, no
-device manager beyond devtmpfs plus a static module list, no WiFi,
-no firewall rules loaded, no containers, and the web UI proof bind
-is unauthenticated. Pure is not installable on a machine you care
-about yet.
+Installed-disk alpha (proven by `scripts/pure-install-proof.py`):
+ESP + root-a + root-b + ext4 var, admin key injected at install,
+host key generated at first boot and kept across reboot, guard
+default-deny (DHCP + SSH) applied before networking, SSH on
+port 22, marker persistence across reboot verified.
+
+Honest limits: the running root is still the initramfs userspace
+(the slot root partition is mounted read-only and verified;
+switch_root is next), no SELinux policy load, no device manager
+beyond devtmpfs plus a static module list, no WiFi, no containers
+in the rootfs yet, console login is passwordless root locally,
+and block-device install is still an alpha gate. Pure is not
+installable on a machine you care about yet.
 
 ## Architecture
 
@@ -85,7 +92,7 @@ UEFI/BIOS -> bootloader (GRUB interim; Rust/UKI decision pending)
        supervisor: agent, web, ssh (restart/backoff, cgroups,
                    notify, socket activation, orphan reaping)
        console getty -> oxsh (nushell later)
-  -> persistent root (alpha: A/B slots + data partition; design open)
+  -> persistent var (alpha: A/B slots + ext4 var; docs/pure-installer.md)
 ```
 
 Configuration is `/etc/oxidation/pure.conf` (line-based
@@ -126,12 +133,12 @@ unaudited everywhere.
 | Containers | none in Pure; podman in donor | Go (donor) | n/a | gap: Rust OCI runtime decision (youki evaluation) | unassigned |
 | Package manager | oxpkg (RPM/dnf wrapper, donor-shaped) | Rust | 0 | gap: Pure-native package/update format | unassigned |
 | OS update / rollback | oxidation-update policy + oxpkg staging (donor) | Rust | 0 | gap: A/B slots, signed images, health-gated rollback on Pure | unassigned |
-| Installer | oxidation-installer (answer-file, donor-shaped) | Rust | 0 | in-progress: retarget to Pure disk layout | unassigned |
+| Installer | oxidation-pure-install (TUI + scriptable) | Rust | 0 | done (alpha): ESP+root-a+root-b+var disk image, admin key into var, no baked host key | installer track |
 | Bootloader | GRUB EFI interim in qcow2 | C | n/a | gap: systemd-boot vs UKI vs Rust bootloader; Secure Boot chain | unassigned |
 | Web UI | oxidation-web | Rust | 0 | done; auth/TLS defaults must harden before release | web track |
 | Agent / metrics | oxidation-agent | Rust | 0 | done (health/metrics); bootc probes to remove | agent track |
 | Telemetry | oxidation-telemetry, opt-in, off by default | Rust | 0 | in-progress: not in milestone-1 image | telemetry track |
-| Cloud-init / first boot | oxidation-firstboot (donor); NoCloud seed proof on appliance | Rust | 0 | gap: Pure first-boot (host key, admin key, hostname) | unassigned |
+| Cloud-init / first boot | oxidation-pure-firstboot + cloud-init subset | Rust | 0 | done (alpha): first-boot host key on var, admin key seeding, hostname from var | installer track |
 | Logging | PID 1 console + /var/log file; oxidation-log viewer (donor) | Rust | 0 | in-progress: structured journal, rotation, persistence | track A |
 | Timers / cron | oxidation-init timer units (parser + supervisor) | Rust | 0 | in-progress: not exercised on Pure host yet | track A |
 | User management | static /etc/passwd in image | n/a | 0 | gap: useradd/passwd, password hashing (argon2), PAM replacement | unassigned |
@@ -192,7 +199,7 @@ unaudited everywhere.
   WiFi, storage controllers, and firmware blobs are not. Bare-metal
   mileage is the long pole for beta.
 - **Security posture:** passwordless console, unauthenticated web
-  proof bind, build-time host key, no SELinux, no firewall rules.
+  console passwordless root, no SELinux policy load, guard nft backend still C.
   All are milestone-only and gated before alpha/beta, but a leaked
   proof image would be a bad look; proof keys are ephemeral and
   images are not published.
@@ -218,7 +225,7 @@ first, x86_64 UEFI first, no WiFi in alpha.
 | Milestone | Target | What moves it |
 | --- | --- | --- |
 | M1 VM boot proof, 2.0.0-beta tag | done 2026-12-24 | - |
-| Alpha ISO/qcow2: persistent root, installer, first-boot keys, console password, firewall default-deny, signed artifacts | 2-4 weeks: mid to late Jan 2027 | disk layout/A-B design, bootloader + Secure Boot, user/auth model |
+| Alpha ISO/qcow2: persistent var + installer + first-boot keys + firewall default-deny done (alpha proof); remaining console password, signed artifacts, switch_root, block-device install | 2-4 weeks: mid to late Jan 2027 | Secure Boot signing, user/auth model |
 | Beta for ~10 diverse users: bare-metal + cloud boots, WiFi or documented wired-only, containers or documented none, SELinux enforcing, backup/restore, update + rollback proof, docs | 6-10 weeks after alpha: Mar-Apr 2027 | hardware diversity, WiFi, container runtime choice, support load from first users |
 | Pure fully replaces appliance (archive complete, README/site Pure-only, 1.1 EOL notice) | at beta, Apr 2027 | alpha evidence quality |
 | Stable 2.0 (not beta) | 4-7 months from now: Apr-Jul 2027 | beta bug rate, kernel supply chain, Chris's May/Jun 2027 capacity |

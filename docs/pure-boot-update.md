@@ -46,7 +46,7 @@ p1  ESP     FAT32   \EFI\BOOT\BOOTX64.EFI          (oxidation-boot)
                     \EFI\oxidation\slot-{a,b}\initrd.img
 p2  root-a  ext4    slot A root filesystem (read-only at runtime)
 p3  root-b  ext4    slot B root filesystem
-p4  data    ext4    persistent data, survives updates and rollback
+p4  var     ext4    persistent var (label oxidation-var), survives updates and rollback
 ```
 
 `slot.conf` is fixed width so it can be updated without changing file
@@ -111,7 +111,9 @@ above this mechanism.
   `fatfs` crate — no `mkfs.vfat`, no `mtools`;
 - installs bootloader, slot A kernel/initramfs/rootfs, hostname, SSH
   key, update public key, initial `slot.conf`;
-- formats ext4 root-a/root-b/data via `mke2fs -d` (**C gap**, below).
+- formats ext4 root-a/root-b/var via `mke2fs -d` (**C gap**, below);
+- injects the admin public key + hostname into var, creates no
+  host key (first boot generates it; docs/pure-installer.md).
 
 VM-first: the proven target is a disk image, built rootlessly. The
 same layout code writes a real block device; that path additionally
