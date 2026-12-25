@@ -116,7 +116,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 
 <h3 id="bench">Pure vs Debian 13, measured 24 December 2026 — read the scope first</h3>
 
-<p><strong>Scope, adjacent to the numbers because it changes what they mean:</strong> this is not a feature-equivalent comparison. The Pure bench image has no package manager and no coreutils, runs the interim <code>oxsh</code> shell, runs SELinux permissive (alpha), and carries no Wi-Fi or container workloads. Debian 13 genericcloud ships 322 packages and a full general-purpose userspace. One host, one evening, warm cache, 2 vCPU / 4 GiB, five alternating boots per side, medians. The ratios below describe that run; they are not a general &ldquo;faster than Debian&rdquo; claim, and the disk-write loss is in the same table.</p>
+<p><strong>Scope, adjacent to the numbers because it changes what they mean:</strong> this is not a feature-equivalent comparison. The Pure bench image has no package manager and no coreutils, runs the interim <code>oxsh</code> shell, runs SELinux permissive (alpha), and carries no Wi-Fi or container workloads. Debian 13 genericcloud ships 322 packages and a full general-purpose userspace. One host, one evening, warm cache, 2 vCPU / 4 GiB, five alternating boots per side, medians. The ratios below describe that run; they are not a general &ldquo;faster than Debian&rdquo; claim, and the disk-write loss is in the same table. Since that run, brush as <code>/bin/sh</code>, uutils coreutils, and containers (pull binary, youki, compose subset) have landed in the rootfs, so the bench image no longer matches the shipped rootfs and a re-benchmark is owed before these numbers describe it.</p>
 
 <table>
   <tr><th>Measurement</th><th>Pure (alpha bench image)</th><th>Debian 13</th></tr>
@@ -143,7 +143,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 
 <h2><span class="no">§ 01</span>What runs, and in what language</h2>
 
-<p>Milestone 1, proven 24 December 2026, boots in QEMU and under UEFI firmware to a login prompt with a DHCP lease. Alpha work landed on main the same day: installed-disk layout with ESP plus A/B root slots plus a persistent var partition and A/B rollback proof, keyless 35 MB qcow2 and 99 MB ISO build artifacts (no baked key; identity arrives by first-boot seed), seed UX (OXSEED USB, NoCloud <code>cidata</code>, and a fail-closed console wizard), SSH and web privilege separation, and container image pull with verify-before-unpack. These are main-branch proofs, not a public release: no Pure download is published yet, and bare-metal mileage is still owed.</p>
+<p>Milestone 1, proven 24 December 2026, boots in QEMU and under UEFI firmware to a login prompt with a DHCP lease. Alpha work landed on main the same day: installed-disk layout with ESP plus A/B root slots plus a persistent var partition and A/B rollback proof, keyless 35 MB qcow2 and 99 MB ISO build artifacts (no baked key; identity arrives by first-boot seed), seed UX (OXSEED USB, NoCloud <code>cidata</code>, and a fail-closed console wizard), SSH and web privilege separation, brush as <code>/bin/sh</code> with uutils coreutils, containers in the rootfs (image pull with verify-before-unpack proven in-guest; <code>compose up</code> in-guest is still blocked on cgroup delegation), and a Rust WPA2 supplicant proven against simulated Wi-Fi hardware (association, 4-way handshake, DHCP and SSH; a live access point proof is still owed, so the claim stays wired-only). These are main-branch proofs, not a public release: no Pure download is published yet, and bare-metal mileage is still owed.</p>
 
 <div class="split">
   <div class="rust">
@@ -151,7 +151,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
     <ul>
       <li><code>oxidation-init</code> as host PID 1: mounts, module loading, hostname, network bring-up over RTNETLINK, DHCP with static fallback, service supervision with restart and backoff, orphan reaping, console getty</li>
       <li><code>oxidation-ssh-beta</code> on russh: key-only, runs as a non-root admin user, refuses root</li>
-      <li><code>oxsh</code>, the interim Rust shell on the console and over SSH</li>
+      <li>brush as <code>/bin/sh</code> and the login shell, with <code>oxsh</code> as the console authenticator and explicit fallback; uutils coreutils in the rootfs</li>
       <li><code>oxidation-agent</code> for health and metrics, <code>oxidation-web</code> for the admin surface</li>
       <li>Installer and first-boot logic: disk layout, key seeding, host-key generation</li>
       <li>Zero <code>unsafe</code> code in Oxidation's own crates, enforced by lint</li>
@@ -161,7 +161,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
     <h3>Not Rust, stated plainly</h3>
     <ul>
       <li>The Linux kernel, C with upstream Rust support. A donor EL10 kernel is the bridge; an own kernel build, config and update cadence are required before beta</li>
-      <li>The C library. The decision is musl with static binaries; the milestone image still ships glibc dynamically while the rebuild lands</li>
+      <li>The C library: musl, with static-pie binaries in the Pure rootfs and a build that fails on any dynamic binary. The milestone-1 image predated that rebuild</li>
       <li>GRUB as the interim bootloader, and the Secure Boot shim (see § 03)</li>
       <li>Dependencies such as rustix, tokio and russh contain their own <code>unsafe</code> internally. That code is not counted as Oxidation code and has not been audited line by line</li>
     </ul>
@@ -194,7 +194,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 <text x="656" y="102">web, shell</text>
 </g>
 </svg>
-<figcaption>How Pure boots. Everything from PID 1 upward is Rust; the kernel and the firmware chain below it are upstream. The running root is still the initramfs userspace in milestone 1; switching root to the installed slot is alpha work.</figcaption>
+<figcaption>How Pure boots. Everything from PID 1 upward is Rust; the kernel and the firmware chain below it are upstream. Milestone 1 ran from the initramfs; switching root to the installed A/B slot is now proven in a VM install proof.</figcaption>
 </figure>
 
 <h2 id="timeline"><span class="no">§ 02</span>Timeline, with the ways it slips</h2>
@@ -202,7 +202,7 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 <table>
   <tr><th>Milestone</th><th>Target</th><th>What moves it</th></tr>
   <tr>
-    <td><strong>Alpha</strong> ISO and qcow2: persistent var, installer, first-boot seed identity, default-deny firewall, console password, A/B rollback, privsep SSH/web, container pull — landed on main 24 Dec 2026 as VM proofs; signed public artifacts still to publish</td>
+    <td><strong>Alpha</strong> ISO and qcow2: persistent var, installer, first-boot seed identity, default-deny firewall, console password, A/B rollback, privsep SSH/web, brush/coreutils, containers in the rootfs (in-guest pull proven, in-guest compose up blocked) — landed on main 24 Dec 2026 as VM proofs; signed public artifacts still to publish</td>
     <td>Release mid-to-late Jan 2027</td>
     <td>Secure Boot signing, signed artifacts, bare-metal and Ventoy mileage</td>
   </tr>
@@ -224,11 +224,11 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 
 <ul>
   <li><strong>The shim stays C.</strong> The Secure Boot shim is the one named C exception in the boot chain. It is small, signed through the standard shim process, and rewriting it in Rust would break the signing path that makes Secure Boot work on stock firmware. The exception is documented rather than hidden.</li>
-  <li><strong>Wi-Fi gets a Rust supplicant, planned.</strong> No production Rust WPA supplicant exists today. Rather than ship the C wpa_supplicant, Pure is wired-only until a Rust supplicant lands, WPA2-PSK first. That is a real limitation for laptops and some mini PCs, and it is priced into the beta target.</li>
-  <li><strong>brush provides <code>/bin/sh</code>.</strong> brush is a Rust POSIX and bash-compatible shell, so existing shell scripts keep working. The interim <code>oxsh</code> covers the console until brush and a fuller shell are packaged.</li>
-  <li><strong>SELinux runs permissive in the alpha.</strong> The policy loads and logs what it would deny; nothing is blocked yet and no enforcing claim is made. Enforcing is a beta gate, after a permissive soak shows the policy fits the Rust services.</li>
+  <li><strong>Wi-Fi gets a Rust supplicant, not the C one.</strong> A WPA2-PSK supplicant in Rust has landed and is proven against simulated Wi-Fi hardware (association, 4-way handshake, DHCP, SSH on 24 Dec 2026). A live access point and real card proof is still owed, so Pure's claim stays wired-only until that passes. No WPA3-SAE, roaming, or enterprise authentication yet. That is a real limitation for laptops and some mini PCs, and it is priced into the beta target.</li>
+  <li><strong>brush provides <code>/bin/sh</code>.</strong> brush is a Rust POSIX and bash-compatible shell, so existing shell scripts keep working. brush ships by default in both rootfs builders; <code>oxsh</code> is the console authenticator and explicit fallback, never presented as POSIX sh.</li>
+  <li><strong>SELinux is permissive-alpha, with no policy loaded yet.</strong> Nothing is blocked and no enforcing claim is made; config that asks for enforcing is rejected rather than silently ignored. Policy load and an enforcing soak are beta gates.</li>
   <li><strong>Intel firmware is optional.</strong> Firmware blobs, Intel's included, are not in the base image. Hardware that needs them gets an optional firmware add-on, inventoried for licensing, instead of every install carrying blobs it will never load.</li>
-  <li><strong>musl, static binaries.</strong> The C library decision is musl with static-pie binaries, so the userspace carries no shared-library version coupling. The milestone image predates the rebuild and still uses glibc; that gap is tracked in the open.</li>
+  <li><strong>musl, static binaries.</strong> The C library decision is musl with static-pie binaries, so the userspace carries no shared-library version coupling. The milestone-1 image predated that rebuild; shipped Pure binaries are now static-musl, and the build fails on a dynamic binary.</li>
 </ul>
 
 <h2 id="gaps"><span class="no">§ 04</span>Gaps, in the open</h2>
@@ -236,8 +236,8 @@ footer{margin-top:60px;padding-top:20px;border-top:3px double var(--ink);
 <ul>
   <li><strong>No Pure download yet.</strong> The alpha ISO and qcow2 exist as keyless build artifacts and VM proofs on main, not as a published release. The first artifacts meant for other machines are the signed alpha release.</li>
   <li><strong>Not installable on a machine that matters.</strong> Switch-root to the installed A/B slot is proven in a VM; block-device install hardening, signed update images and bare-metal mileage are still alpha gates.</li>
-  <li><strong>Milestone-only defaults that must not ship:</strong> passwordless root on the local console, and an unauthenticated web surface in the proof image. Both are named gaps with gates before alpha and beta.</li>
-  <li><strong>Missing subsystems:</strong> no Wi-Fi association yet (wired-only claim), container pull landed but containers are not in the bench image or a shipped rootfs claim, no package manager or coreutils in the bench image, no user management beyond static accounts, no crash-dump equivalent.</li>
+  <li><strong>Console and web defaults, fixed since milestone 1:</strong> the console takes an admin password (Argon2id, root locked by default), and the web surface is loopback-only, token-authenticated, and drops privileges after binding. Neither milestone-1 default ships.</li>
+  <li><strong>Missing or unproven subsystems:</strong> Wi-Fi association is proven only against simulated hardware (wired-only claim until a live access point passes), containers ship in the rootfs with in-guest pull proven but in-guest <code>compose up</code> blocked on cgroup delegation and uid-mapping helpers, no package manager, no user management beyond static accounts, no crash-dump equivalent. The bench image above also predates brush, coreutils and containers.</li>
   <li><strong>Hardware coverage is thin.</strong> virtio and e1000e networking are proven. Real NICs, storage controllers and firmware needs are the long pole for beta.</li>
   <li><strong>SSH hardening is unfinished.</strong> The russh server is key-only, non-root, and privilege-separated (monitor / pre-auth worker / session helper), but PAM-equivalent integration and audit logging are still to build, and russh itself has had a heavy advisory cadence; versions are pinned exactly and bumps are deliberate.</li>
   <li><strong>Single maintainer.</strong> Fixes land as time allows. No independent security audit exists.</li>

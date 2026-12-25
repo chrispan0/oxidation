@@ -72,13 +72,18 @@ anything is an alpha measurement, not a README claim.
   a Rust userspace: every program Oxidation ships is Rust, on a
   Linux kernel and a musl static runtime.
 - **SSH:** `oxidation-ssh-beta` (russh), key-only, non-root,
-  refuses root. PAM-equivalent auth, audit logging, and full
-  privilege separation are open gaps
+  refuses root, with a monitor / pre-auth worker / session-helper
+  privilege-separation split as the Pure init line. PAM-equivalent
+  auth and audit logging are open gaps, and the monitor passes the
+  host key to the worker in memory (no russh remote-signer hook)
   ([docs/pure-network-ssh.md](docs/pure-network-ssh.md)).
 - **Network / firewall:** Rust RTNETLINK configuration and
   `oxidation-guard`, a default-deny nftables guard
-  ([docs/pure-guard.md](docs/pure-guard.md)). No WiFi yet;
-  wired/virtio/e1000e are what is proven.
+  ([docs/pure-guard.md](docs/pure-guard.md)). A Rust WPA2
+  supplicant is proven against simulated Wi-Fi hardware (hwsim
+  association, 4-way, DHCP, SSH); a live AP proof is still owed,
+  so the claim stays wired-only and wired/virtio/e1000e are what
+  is proven on hardware.
 - **Boot / install / update:** Rust UEFI bootloader
   (`oxidation-boot`), Rust TUI installer, A/B slots with
   ed25519-signed update manifests and try-count rollback
@@ -91,25 +96,38 @@ anything is an alpha measurement, not a README claim.
   multicall including cp/mv/rm/df, symlinked per applet
   ([docs/pure-shell-brush.md](docs/pure-shell-brush.md),
   [docs/pure-libc.md](docs/pure-libc.md)).
+- **Containers:** `oxidation-contain` pull (cosign
+  verify-before-unpack policy, rustls HTTPS), static-musl youki
+  0.9.0, and the `oxctl compose` subset ship in the rootfs;
+  in-guest pull is proven, in-guest `compose up` is blocked on
+  PID 1 cgroup delegation and `newuidmap`/`newgidmap` helpers
+  ([docs/pure-containers.md](docs/pure-containers.md)).
 - **Telemetry:** opt-in only, off by default, not in the
   milestone-1 image ([docs/telemetry.md](docs/telemetry.md)).
 
 ## Honest gaps (alpha blockers, not fine print)
 
-- No persistent installed system yet: milestone 1 is
-  initramfs-rooted; the A/B disk layout is proven in a staged
-  proof, not integrated into a downloadable image.
+- No downloadable installed system yet: the A/B disk layout,
+  switch_root into the persistent slot, and signed A/B
+  stage/reboot/mark-good with tampered payload/manifest
+  rejection and bad-slot rollback are proven in staged QEMU
+  proofs, but the update path is not yet wired into a shipped
+  image.
 - No Pure ISO or qcow2 download. The signed-artifacts pipeline
   for rootfs/qcow2/ISO is staged
   ([docs/pure-signed-artifacts.md](docs/pure-signed-artifacts.md));
   public artifacts must be keyless (no baked SSH key, host key
   generated on first boot), and the milestone-1 bundle does not
   meet that bar, so it is not published.
-- Passwordless console and an unauthenticated web bind exist in
-  the milestone-1 proof image only. Both are gated before alpha.
-- No SELinux policy load in Pure yet, no WiFi, no containers in
-  the image (youki proof only, seccomp feature still to wire),
-  no user-management tooling, no firmware-blob inventory.
+- The milestone-1 passwordless console and unauthenticated web
+  bind are fixed: admin Argon2id console password with root
+  locked, and a loopback-only token-authenticated web surface
+  that drops privileges after binding.
+- No SELinux policy load in Pure yet (permissive-alpha pin), no
+  live-AP Wi-Fi proof (hwsim only, wired-only claim), in-guest
+  `compose up` blocked as above, no sigstore-crate verifier or
+  LSM profile for containers, no user-management tooling, no
+  firmware-blob inventory.
 - Bare metal is unproven. Virtio and e1000e in QEMU are what has
   actually booted. x86_64 first; aarch64 is not started for the
   bootloader/installer.
