@@ -13,9 +13,22 @@
 //! loading, hostname, reboot, and netlink all go through rustix's
 //! safe API (workspace `unsafe_code = "deny"`, no exceptions).
 //!
-//! Honest limits of milestone 1 (see `docs/pure.md` for the full
-//! inventory): the root filesystem is the initramfs itself (no
-//! persistent root, installer, or A/B update yet), the console login
+//! Installed-disk contract (docs/pure-installer.md): when the
+//! bootloader passes `oxidation.slot=<a|b>`, PID 1 mounts the slot
+//! root partition read-only at `/sysroot` and the ext4 var partition
+//! (p4, label `oxidation-var`) at `/var`, runs first-boot identity
+//! (`oxidation-pure-firstboot`: host key generated on var, never
+//! baked) and the default-deny guard (`oxidation-guard apply`,
+//! DHCP + SSH allowed) before configuring networking or starting
+//! services. Any of those failing strips the network services
+//! (fail closed); the console stays up for rescue. Direct-kernel
+//! boots with no disk keep working on an ephemeral var, loudly
+//! logged, because that identity does not survive reboot.
+//!
+//! Honest limits (see `docs/pure.md` for the full inventory): the
+//! running root is still the initramfs userspace (the slot root
+//! partition is mounted and verified, switch_root is the next alpha
+//! step), the console login
 //! is passwordless root on a local console only (SSH is key-only and
 //! runs as a non-root admin), there is no device manager beyond the
 //! static module list plus devtmpfs, no udev-style coldplug, no
@@ -77,6 +90,29 @@ pub struct PureConfig {
     /// `name[attrs]:argv...` service entries (see `spec::parse`),
     /// plus `name@uid:gid:argv...` for a privilege-dropped service.
     pub services: Vec<String>,
+    /// A/B slot from the bootloader (`oxidation.slot=`), if any.
+    pub slot: Option<char>,
+    /// Var partition: `auto` (probe p4 candidates, label-checked),
+    /// `none`, or an explicit `/dev/...` path.
+    pub var_device: String,
+    /// Installed disks require persistent var; direct-kernel proof
+    /// boots may run ephemeral. Set by `oxidation.slot=` cmdline.
+    pub var_required: bool,
+    /// Default-deny guard applied before networking. On by default
+    /// in the Pure profile; `ox.guard=off` is the rescue escape.
+    pub guard: bool,
+    /// First-boot identity oneshot. On by default.
+    pub firstboot: bool,
+    pub admin_user: String,
+    pub admin_uid: u32,
+    pub admin_gid: u32,
+    /// Let the non-root admin SSH daemon bind port 22 by setting
+    /// `net.ipv4.ip_unprivileged_port_start=0`. The supervisor has
+    /// no ambient-capability support yet; on a single-admin server
+    /// OS behind a default-deny guard this is the documented alpha
+    /// tradeoff. Ambient CAP_NET_BIND_SERVICE replaces it.
+    pub unprivileged_ports: bool,
+    hostname_from_cmdline: bool,
 }
 
 impl Default for PureConfig {
@@ -96,6 +132,16 @@ impl Default for PureConfig {
             getty: true,
             modules: Vec::new(),
             services: Vec::new(),
+            slot: None,
+            var_device: "auto".into(),
+            var_required: false,
+            guard: true,
+            firstboot: true,
+            admin_user: "oxidation".into(),
+            admin_uid: 1000,
+            admin_gid: 1000,
+            unprivileged_ports: true,
+            hostname_from_cmdline: false,
         }
     }
 }
@@ -177,6 +223,31 @@ impl PureConfig {
                 }
                 "module" => config.modules.push(value.into()),
                 "service" => config.services.push(value.into()),
+                "var_device" => config.var_device = value.into(),
+                "var_required" => config.var_required = parse_on_off(key, value)?,
+                "guard" => config.guard = parse_on_off(key, value)?,
+                "firstboot" => config.firstboot = parse_on_off(key, value)?,
+                "admin_user" => {
+                    if !valid_admin_user(value) {
+                        return Err(format!("pure.conf: bad admin_user {value:?}"));
+                    }
+                    config.admin_user = value.into();
+                }
+                "admin_uid" => {
+                    config.admin_uid = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|uid| *uid >= 1000)
+                        .ok_or("pure.conf: admin_uid must be >= 1000")?
+                }
+                "unprivileged_ports" => config.unprivileged_ports = parse_on_off(key, value)?,
+                "admin_gid" => {
+                    config.admin_gid = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|gid| *gid >= 1000)
+                        .ok_or("pure.conf: admin_gid must be >= 1000")?
+                }
                 other => return Err(format!("pure.conf: unknown key {other:?}")),
             }
         }
@@ -193,7 +264,20 @@ impl PureConfig {
                 continue;
             };
             match key {
-                "ox.hostname" => self.hostname = value.into(),
+                "oxidation.slot" => {
+                    if value == "a" || value == "b" {
+                        self.slot = value.chars().next();
+                        // An installed disk must come up on its
+                        // persistent var or not offer network login.
+                        self.var_required = true;
+                    }
+                }
+                "ox.var" => self.var_device = value.into(),
+                "ox.guard" => self.guard = value != "off" && value != "0",
+                "ox.hostname" => {
+                    self.hostname = value.into();
+                    self.hostname_from_cmdline = true;
+                }
                 "ox.getty" => self.getty = value != "0",
                 "ox.ip" => match value {
                     "dhcp" => self.ip_mode = IpMode::Dhcp,
@@ -667,6 +751,225 @@ fn dhcp_exchange(interface: &str, timeout: Duration, mac: [u8; 6], xid: u32) -> 
     })
 }
 
+fn parse_on_off(key: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "on" | "yes" | "true" | "1" => Ok(true),
+        "off" | "no" | "false" | "0" => Ok(false),
+        other => Err(format!("pure.conf: {key} must be on/off, got {other:?}")),
+    }
+}
+
+fn valid_admin_user(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name != "root"
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+}
+
+/// ext4 volume label from the superblock (offset 1024, label at
+/// +0x78, 16 bytes). Lets PID 1 verify it is mounting the Pure var
+/// partition, not whatever p4 happens to be on an attached disk,
+/// without udev or blkid.
+fn ext4_label(device: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = File::open(device).ok()?;
+    file.seek(SeekFrom::Start(1024 + 0x78)).ok()?;
+    let mut label = [0u8; 16];
+    file.read_exact(&mut label).ok()?;
+    let end = label.iter().position(|b| *b == 0).unwrap_or(16);
+    String::from_utf8(label[..end].to_vec()).ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VarOutcome {
+    /// Persistent var mounted from this device.
+    Mounted(String),
+    /// No var partition; identity lives in RAM this boot only.
+    Ephemeral(String),
+    /// Var was required (installed disk) and could not be mounted.
+    Failed(String),
+}
+
+fn var_candidates(config: &PureConfig) -> Vec<String> {
+    if config.var_device == "auto" {
+        [
+            "/dev/vda4",
+            "/dev/sda4",
+            "/dev/nvme0n1p4",
+            "/dev/mmcblk0p4",
+            "/dev/xvda4",
+            "/dev/vdb4",
+            "/dev/sdb4",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    } else {
+        vec![config.var_device.clone()]
+    }
+}
+
+/// Mount the persistent var partition at /var and, on installed
+/// disks, the slot root read-only at /sysroot for verification.
+fn mount_persistent_var(config: &PureConfig) -> VarOutcome {
+    if config.var_device == "none" {
+        return if config.var_required {
+            VarOutcome::Failed("var_device=none on an installed disk".into())
+        } else {
+            VarOutcome::Ephemeral("var_device=none".into())
+        };
+    }
+    // Wait briefly for block devices to appear after module load;
+    // skip the wait entirely when no disk exists (direct-kernel
+    // proof boot) so that path stays fast.
+    let candidates = var_candidates(config);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let device = loop {
+        if let Some(found) = candidates.iter().find(|c| Path::new(c).exists()) {
+            break Some(found.clone());
+        }
+        let any_block = fs::read_dir("/sys/block")
+            .map(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    !name.starts_with("loop") && !name.starts_with("ram")
+                })
+            })
+            .unwrap_or(false);
+        if !any_block || Instant::now() >= deadline {
+            break None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let Some(device) = device else {
+        return if config.var_required {
+            VarOutcome::Failed("no var partition device found".into())
+        } else {
+            VarOutcome::Ephemeral("no var partition device found".into())
+        };
+    };
+    match ext4_label(Path::new(&device)).as_deref() {
+        Some("oxidation-var") => {}
+        other => {
+            return VarOutcome::Failed(format!(
+                "{device} label {other:?} is not oxidation-var; refusing to mount"
+            ));
+        }
+    }
+    let _ = fs::create_dir_all("/var");
+    match rustix::mount::mount(
+        device.as_str(),
+        "/var",
+        "ext4",
+        rustix::mount::MountFlags::NOSUID | rustix::mount::MountFlags::NODEV,
+        None::<&std::ffi::CStr>,
+    ) {
+        Ok(()) => log(&format!(
+            "var: mounted {device} ext4 on /var (nosuid,nodev)"
+        )),
+        Err(error) => {
+            return VarOutcome::Failed(format!("mount {device} on /var: {error}"));
+        }
+    }
+    for dir in ["/var/log", "/var/tmp"] {
+        let _ = fs::create_dir_all(dir);
+    }
+    // Slot root verification: the A/B root partition must be the
+    // slot the bootloader chose. Mounted read-only; the running
+    // userspace is still the initramfs (switch_root is next alpha).
+    if let Some(slot) = config.slot {
+        let partition = if slot == 'b' { '3' } else { '2' };
+        let mut root_device = device.clone();
+        root_device.pop();
+        root_device.push(partition);
+        let expected = if slot == 'b' { "root-b" } else { "root-a" };
+        match ext4_label(Path::new(&root_device)).as_deref() {
+            Some(label) if label == expected => {
+                let _ = fs::create_dir_all("/sysroot");
+                match rustix::mount::mount(
+                    root_device.as_str(),
+                    "/sysroot",
+                    "ext4",
+                    rustix::mount::MountFlags::RDONLY
+                        | rustix::mount::MountFlags::NOSUID
+                        | rustix::mount::MountFlags::NODEV,
+                    None::<&std::ffi::CStr>,
+                ) {
+                    Ok(()) => {
+                        let release = fs::read_to_string("/sysroot/etc/oxidation/slot-release")
+                            .unwrap_or_default();
+                        log(&format!(
+                            "root: mounted {root_device} ({expected}) ro on /sysroot release={}",
+                            release.trim()
+                        ));
+                    }
+                    Err(error) => {
+                        return VarOutcome::Failed(format!(
+                            "mount slot root {root_device}: {error}"
+                        ));
+                    }
+                }
+            }
+            other => {
+                return VarOutcome::Failed(format!(
+                    "slot root {root_device} label {other:?} is not {expected}"
+                ));
+            }
+        }
+    }
+    VarOutcome::Mounted(device)
+}
+
+/// Run a boot oneshot, mirroring its output to the console log.
+/// Returns true only on exit 0.
+fn run_oneshot(name: &str, program: &str, args: &[&str]) -> bool {
+    match Command::new(program)
+        .args(args)
+        .env("PATH", "/bin:/usr/bin:/sbin:/usr/sbin")
+        .output()
+    {
+        Ok(output) => {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                log(&format!("{name}: {line}"));
+            }
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                log(&format!("{name}: {line}"));
+            }
+            if output.status.success() {
+                true
+            } else {
+                log(&format!("{name}: exited {}", output.status));
+                false
+            }
+        }
+        Err(error) => {
+            log(&format!("{name}: cannot run {program}: {error}"));
+            false
+        }
+    }
+}
+
+fn service_name(entry: &str) -> &str {
+    let head = entry.split(['@', ':', '[']).next().unwrap_or(entry);
+    head.trim()
+}
+
+/// Fail closed: when identity or firewall setup fails, network
+/// services do not start. Console/getty is unaffected.
+fn fail_closed_services(services: &[String]) -> Vec<String> {
+    services
+        .iter()
+        .filter(|entry| !matches!(service_name(entry), "ssh" | "web" | "agent"))
+        .cloned()
+        .collect()
+}
+
 fn configure_network(config: &PureConfig) {
     if let Some(index) = ifindex("lo") {
         match link_up(index).and_then(|()| addr_add(index, Ipv4Addr::LOCALHOST, 8)) {
@@ -884,6 +1187,90 @@ pub fn run_pure() -> io::Result<()> {
     }
 
     load_modules(&config.modules);
+
+    // Persistent identity + firewall before networking/services.
+    let var_outcome = mount_persistent_var(&config);
+    let mut fail_closed: Option<String> = None;
+    match &var_outcome {
+        VarOutcome::Mounted(device) => {
+            log(&format!("OXIDATION_PURE_VAR_OK device={device} mount=/var"));
+        }
+        VarOutcome::Ephemeral(reason) => {
+            log(&format!(
+                "OXIDATION_PURE_VAR_EPHEMERAL {reason}; host identity will not survive reboot"
+            ));
+        }
+        VarOutcome::Failed(reason) => {
+            log(&format!("OXIDATION_PURE_VAR_FAIL {reason}"));
+            fail_closed = Some(format!("persistent var unavailable: {reason}"));
+        }
+    }
+    if config.firstboot {
+        let uid = config.admin_uid.to_string();
+        let gid = config.admin_gid.to_string();
+        let ok = run_oneshot(
+            "firstboot",
+            "/bin/oxidation-pure-firstboot",
+            &[
+                "--var",
+                "/var",
+                "--admin-user",
+                &config.admin_user,
+                "--admin-uid",
+                &uid,
+                "--admin-gid",
+                &gid,
+            ],
+        );
+        if !ok && fail_closed.is_none() {
+            fail_closed = Some("first-boot identity failed".into());
+        }
+        // Machine identity from var wins over the image default;
+        // an explicit cmdline hostname wins over both.
+        if !config.hostname_from_cmdline {
+            if let Ok(name) = fs::read_to_string("/var/lib/oxidation/hostname") {
+                let name = name.trim();
+                if !name.is_empty() && rustix::system::sethostname(name.as_bytes()).is_ok() {
+                    config.hostname = name.to_string();
+                    log(&format!("hostname {name} (from var)"));
+                }
+            }
+        }
+    } else {
+        log("firstboot: disabled by config");
+    }
+    if config.guard {
+        // Default-deny before DHCP: the ruleset explicitly allows
+        // DHCP replies (udp 67->68) and SSH (tcp 22).
+        let ok = run_oneshot(
+            "guard",
+            "/bin/oxidation-guard",
+            &["apply", "--config", "/etc/oxidation/guard.conf"],
+        );
+        if ok {
+            log("OXIDATION_GUARD_OK policy=default-deny allow=dhcp,ssh");
+        } else if fail_closed.is_none() {
+            fail_closed = Some("guard apply failed".into());
+        }
+    } else {
+        log("guard: disabled by config (ox.guard=off rescue path)");
+    }
+    if let Some(reason) = &fail_closed {
+        log(&format!(
+            "OXIDATION_PURE_FAIL_CLOSED {reason}; network services withheld"
+        ));
+        config.services = fail_closed_services(&config.services);
+    }
+
+    if config.unprivileged_ports {
+        match fs::write("/proc/sys/net/ipv4/ip_unprivileged_port_start", "0\n") {
+            Ok(()) => log(
+                "unprivileged port start=0 (admin SSH binds 22; ambient caps are the replacement)",
+            ),
+            Err(error) => log(&format!("unprivileged port start failed: {error}")),
+        }
+    }
+
     configure_network(&config);
 
     if let Err(error) = become_child_subreaper() {
@@ -919,7 +1306,20 @@ pub fn run_pure() -> io::Result<()> {
     // Machine-readable readiness marker for proof scripts.
     let _ = fs::write(
         "/run/oxidation/ready",
-        format!("ready pid={pid} services={}\n", names.join(",")),
+        format!(
+            "ready pid={pid} services={} var={} guard={} slot={}\n",
+            names.join(","),
+            match &var_outcome {
+                VarOutcome::Mounted(_) => "persistent",
+                VarOutcome::Ephemeral(_) => "ephemeral",
+                VarOutcome::Failed(_) => "failed",
+            },
+            if config.guard { "on" } else { "off" },
+            config
+                .slot
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "-".into()),
+        ),
     );
     eprintln!("oxidation-init[pure]: OXIDATION_PURE_READY pid={pid}");
 
@@ -1308,6 +1708,39 @@ mod tests {
         assert_eq!(config.hostname, "vm1");
         assert_eq!(config.static_addr, Ipv4Addr::new(10, 0, 2, 15));
         assert_eq!(config.gateway, Some(Ipv4Addr::new(10, 0, 2, 2)));
+    }
+
+    #[test]
+    fn guard_and_firstboot_default_on_and_slot_requires_var() {
+        let mut config = PureConfig::default();
+        assert!(config.guard, "guard must be on by default in Pure");
+        assert!(config.firstboot);
+        assert!(!config.var_required);
+        config.apply_cmdline("console=ttyS0 oxidation.slot=b");
+        assert_eq!(config.slot, Some('b'));
+        assert!(config.var_required, "installed disk requires var");
+        let parsed =
+            PureConfig::parse("guard=off\nvar_device=/dev/vda4\nadmin_user=chris\n").unwrap();
+        assert!(!parsed.guard);
+        assert_eq!(parsed.var_device, "/dev/vda4");
+        assert_eq!(parsed.admin_user, "chris");
+        assert!(PureConfig::parse("guard=maybe\n").is_err());
+        assert!(PureConfig::parse("admin_uid=0\n").is_err());
+        assert!(PureConfig::parse("admin_user=root\n").is_err());
+    }
+
+    #[test]
+    fn fail_closed_strips_network_services_only() {
+        let services = vec![
+            "agent:/bin/oxidation-agent".to_string(),
+            "web:/bin/oxidation-web".to_string(),
+            "ssh@1000:1000:/bin/oxidation-ssh-beta serve".to_string(),
+            "metrics:/bin/metrics".to_string(),
+        ];
+        assert_eq!(
+            fail_closed_services(&services),
+            vec!["metrics:/bin/metrics".to_string()]
+        );
     }
 
     #[test]
