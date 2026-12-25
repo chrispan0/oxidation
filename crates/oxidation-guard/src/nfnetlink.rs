@@ -395,7 +395,12 @@ fn expr_dynset_meter(set_name: &str, rate_per_minute: u32) -> Vec<u8> {
                                   // inverted: it "matches" when the source is over the rate).
     let inner = expr(
         "limit",
-        &limit_data(u64::from(rate_per_minute), 60, 5, true),
+        &limit_data(
+            u64::from(rate_per_minute),
+            60,
+            crate::meter_burst(rate_per_minute),
+            true,
+        ),
     );
     attr_nested(&mut data, 7, &inner);
     expr("dynset", &data)
@@ -1141,6 +1146,29 @@ mod tests {
         ] {
             assert!(text.contains(needle), "missing {needle}");
         }
+    }
+
+    #[test]
+    fn meter_burst_encodes_as_rate_not_five() {
+        // NFTA_LIMIT_BURST (kind 3) must carry meter_burst(rate):
+        // the old hardcoded burst 5 SYN-dropped rapid sequential
+        // SSH (2026-12-25 churn). limit_data is the exact bytes
+        // the dynset meter embeds.
+        let data = limit_data(60, 60, crate::meter_burst(60), true);
+        let burst_attr: Vec<u8> = {
+            let mut v = Vec::new();
+            attr_u32(&mut v, 3, 60);
+            v
+        };
+        assert!(
+            data.windows(burst_attr.len()).any(|w| w == burst_attr),
+            "burst 60 attr missing from limit_data"
+        );
+        let bytes = encode_apply_batch(&Config::default()).unwrap();
+        assert!(
+            bytes.windows(burst_attr.len()).any(|w| w == burst_attr),
+            "burst 60 attr missing from default batch"
+        );
     }
 
     #[test]

@@ -42,10 +42,18 @@ owns host packet-filter policy with no resident daemon:
   [web-ui-auth-tls.md](web-ui-auth-tls.md)), drops
   logged rate-limited, everything else rejected
   `admin-prohibited`.
-- Automation exemption: the 10/min burst-5 meter bites legitimate
-  automation and monitoring that opens many short SSH sessions
-  (2026-12-24 bench finding). `ssh_rate_exempt_sources=<CIDRs>`
-  accepts those sources before the meter rules — exemption from
+- Automation exemption: the meter still bites automation and
+  monitoring that opens more than `ssh_rate` short SSH sessions a
+  minute sustained. The default is 60/min with burst 60 (burst
+  equals the rate in both the rendered ruleset and the nfnetlink
+  encoder): the earlier 10/min burst-5 default SYN-dropped a
+  legitimate admin after ~5 rapid sequential connections, seen by
+  clients as a banner-exchange timeout with nothing in the daemon
+  log (2026-12-25 QEMU churn finding; the per-IP concurrent cap in
+  the privsep monitor was not the cause). Auth brute force stays
+  bounded by the daemon's per-source penalties and concurrent cap.
+  `ssh_rate_exempt_sources=<CIDRs>` accepts those sources before
+  the meter rules — exemption from
   the rate meter only, nothing else. Default is empty (policy
   unchanged). Guard rails, all validated fail-closed: a `/0`
   exemption is refused (disabling the meter is spelled

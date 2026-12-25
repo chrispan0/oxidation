@@ -109,17 +109,14 @@ _last_ssh_at = 0.0
 
 
 def ssh(key, command):
-    # The guard SSH meter (10/min, burst 5 per source) bites
-    # automation that opens many short sessions from one address
-    # (2026-12-24 bench finding): this proof is exactly that
-    # automation, so pace/retry on banner timeouts instead of
-    # failing. Operators exempt their monitoring host with
-    # ssh_rate_exempt_sources in guard.conf (docs/pure-guard.md).
-    # Auth rejections are never retried: they are the proof.
-    # Pace before connecting: rapid-fire sessions exhaust the
-    # burst and dropped SYNs then look like pre-auth drops to the
-    # daemon penalty table. One session per meter refill (6s at
-    # 10/min) keeps the proof honest automation, not a ban test.
+    # The guard SSH meter (default 60/min, burst 60 per source;
+    # docs/pure-guard.md) can still bite automation that opens
+    # many short sessions from one address under a stricter
+    # operator config, so pace/retry on banner timeouts instead
+    # of failing. Auth rejections are never retried: they are
+    # the proof. Pacing is retained from the old 10/min burst-5
+    # default (2026-12-25 churn finding) so the proof also passes
+    # against stricter guard configs.
     global _last_ssh_at
     wait = 6.5 - (time.monotonic() - _last_ssh_at)
     if _last_ssh_at and wait > 0:

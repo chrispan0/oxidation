@@ -206,8 +206,8 @@ commits; each item's gaps stay listed):
   stdin was fixed the same way later on 2026-12-24 (stdin reads
   the russh channel so the receive window throttles; 8 MiB to a
   slow consumer byte-identical, no flood disconnect). The guard
-  SSH rate limit (10/min/source,
-  burst 5) still drops unpaced automation.
+  SSH rate limit (60/min/source,
+  burst 60) still drops sustained unpaced automation past that.
 
 Honest limits: direct-kernel boots without a slot still run
 from the initramfs (ephemeral var, loudly logged); SELinux

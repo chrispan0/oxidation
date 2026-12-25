@@ -682,7 +682,7 @@ web_rate=120
 dhcp_client=on
 icmp=on
 forward=drop
-ssh_rate=10
+ssh_rate=60
 log_drops=on
 EOF
 # SELinux: compile the Pure policy on the build host (checkpolicy

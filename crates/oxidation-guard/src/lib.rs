@@ -59,7 +59,7 @@ Config (default /etc/oxidation/guard.conf), key=value lines:
   forward=drop          forwarded traffic: drop or accept (default drop)
   allow_no_ssh=no       set yes to apply a config with no port 22
   ssh_sources=          CIDRs allowed to reach SSH (default anywhere)
-  ssh_rate=10           new SSH conns/min/source before drop (0=off)
+  ssh_rate=60           new SSH conns/min/source before drop (0=off)
   ssh_rate_exempt_sources=
                         CIDRs exempt from ssh_rate only (automation/
                         monitoring); still bound by ssh_sources
@@ -83,6 +83,14 @@ pub struct Config {
     /// Source networks allowed to reach SSH; empty = anywhere.
     pub ssh_sources: Vec<String>,
     /// New SSH connections per minute per source before drop; 0 = off.
+    /// Default 60 (burst 60, see `meter_burst`): a legitimate admin
+    /// looping ssh/scp opens a short session every second or so, and
+    /// the old 10/min burst-5 meter dropped their SYNs after ~5
+    /// rapid connections, which clients see as a banner-exchange
+    /// timeout (2026-12-25 QEMU churn finding). Auth brute force is
+    /// bounded by the daemon's per-source penalties and the
+    /// concurrent-connection cap, not by this meter; this meter is
+    /// the new-connection flood ceiling (1/s sustained per source).
     pub ssh_rate_per_minute: u32,
     /// Sources exempt from the ssh_rate meter only (automation /
     /// monitoring that legitimately opens many short SSH sessions).
@@ -110,6 +118,18 @@ pub struct Config {
 /// unlike a generic allow_tcp port it may only open to LAN sources.
 pub const WEB_PORT: u16 = 9091;
 
+/// Token-bucket burst for a per-source new-connection meter, shared
+/// by the rendered ruleset and the nfnetlink encoder so the two
+/// cannot diverge (the encoder used to hardcode burst 5 while the
+/// render omitted burst entirely). Burst equals the per-minute
+/// rate: a full minute of legitimate rapid connections (an admin
+/// ssh/scp loop, a browser opening web-UI sockets) passes at once,
+/// then the sustained rate applies. A small burst is what turned
+/// rapid sequential SSH into silent SYN drops / banner timeouts.
+pub fn meter_burst(rate_per_minute: u32) -> u32 {
+    rate_per_minute
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -119,7 +139,7 @@ impl Default for Config {
             forward_drop: true,
             allow_no_ssh: false,
             ssh_sources: Vec::new(),
-            ssh_rate_per_minute: 10,
+            ssh_rate_per_minute: 60,
             ssh_rate_exempt_sources: Vec::new(),
             dhcp_client: true,
             log_drops: true,
@@ -531,8 +551,9 @@ fn render_port_rules(
             }
             for (rule, meter, key) in &meter_rules {
                 out.push_str(&format!(
-                "    {rule} ct state new meter {meter} {{ {key} limit rate over {}/minute }} drop\n",
-                rate_per_minute
+                "    {rule} ct state new meter {meter} {{ {key} limit rate over {}/minute burst {} packets }} drop\n",
+                rate_per_minute,
+                meter_burst(rate_per_minute)
             ));
             }
         }
@@ -901,8 +922,10 @@ mod tests {
         let ruleset = render(&Config::default());
         assert!(ruleset.contains("udp sport 67 udp dport 68 accept"));
         assert!(ruleset.contains("nd-neighbor-solicit"));
-        assert!(ruleset.contains("meter ssh_rate4 { ip saddr limit rate over 10/minute }"));
-        assert!(ruleset.contains("meter ssh_rate6 { ip6 saddr limit rate over 10/minute }"));
+        assert!(ruleset
+            .contains("meter ssh_rate4 { ip saddr limit rate over 60/minute burst 60 packets }"));
+        assert!(ruleset
+            .contains("meter ssh_rate6 { ip6 saddr limit rate over 60/minute burst 60 packets }"));
         assert!(ruleset.contains("log prefix \"oxidation-guard drop: \""));
         let quiet = parse_config("dhcp_client=off\nlog_drops=off\nssh_rate=0\n").unwrap();
         let ruleset = render(&quiet);
@@ -911,6 +934,25 @@ mod tests {
         assert!(!ruleset.contains("meter ssh_rate"));
         let bad_rate = parse_config("ssh_rate=601\n").unwrap();
         assert!(bad_rate.validate().is_err());
+    }
+
+    #[test]
+    fn default_ssh_meter_allows_rapid_sequential_admin() {
+        // Regression (2026-12-25 QEMU churn): 10/min burst-5
+        // SYN-dropped the 5th rapid sequential SSH connection;
+        // clients saw a banner-exchange timeout and the daemon
+        // logged nothing. The default must let a full minute of
+        // rapid short sessions through at once, in both the
+        // rendered ruleset and the nfnetlink encoding.
+        let config = Config::default();
+        assert_eq!(config.ssh_rate_per_minute, 60);
+        assert_eq!(meter_burst(config.ssh_rate_per_minute), 60);
+        assert_eq!(meter_burst(10), 10);
+        let ruleset = render(&config);
+        assert!(ruleset.contains("limit rate over 60/minute burst 60 packets"));
+        // A stricter operator rate keeps burst == rate, not 5.
+        let strict = parse_config("ssh_rate=10\n").unwrap();
+        assert!(render(&strict).contains("limit rate over 10/minute burst 10 packets"));
     }
 
     #[test]
@@ -1015,7 +1057,7 @@ mod tests {
         assert!(
             ruleset.contains(
                 "ip saddr { 192.168.1.0/24 } tcp dport 9091 ct state new \
-             meter web_rate4 { ip saddr limit rate over 120/minute } drop"
+             meter web_rate4 { ip saddr limit rate over 120/minute burst 120 packets } drop"
             ),
             "{ruleset}"
         );
