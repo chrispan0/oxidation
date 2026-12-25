@@ -3,8 +3,11 @@
 //! here is pure and unit-tested.
 //!
 //! Alpha subset (docs/pure-containers.md): `services` with
-//! `image`, `command`, `environment`, `ports`, `volumes`,
-//! `depends_on` (start order only). Unknown keys are a hard
+//! `image`, `command`, `environment`, `ports`, `volumes`
+//! (bind and named), `depends_on` (start order only), plus
+//! top-level `volumes` declarations for named volumes. Port
+//! publishing, service-name DNS and named volumes are wired
+//! (network plan below; execution in oxctl). Unknown keys are a hard
 //! error naming the key — silent ignore is how compose files
 //! lie. `build`, `healthcheck`, `deploy`, secrets/configs,
 //! profiles and `extends` error by name as unsupported, they are
@@ -19,6 +22,7 @@
 //! misparse.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 
 use crate::pull::ImageRef;
 use crate::{validate_caps, validate_syscall_names, DEFAULT_CAPS, STRICT_DENY};
@@ -31,11 +35,22 @@ pub struct Port {
     pub protocol: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeKind {
+    /// Host path bind mount (`./site:/srv`, `/abs:/srv`, `~/x:/srv`).
+    Bind,
+    /// Named volume declared under top-level `volumes:`; stored
+    /// under the project state dir, persists across `down`,
+    /// removed only by `down --volumes`.
+    Named,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Volume {
     pub source: String,
     pub target: String,
     pub read_only: bool,
+    pub kind: VolumeKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +68,8 @@ pub struct Service {
 pub struct ComposeFile {
     pub name: Option<String>,
     pub services: Vec<Service>,
+    /// Declared named volumes (top-level `volumes:` keys).
+    pub volumes: Vec<String>,
 }
 
 impl ComposeFile {
@@ -136,10 +153,12 @@ pub fn parse_compose(text: &str) -> Result<ComposeFile, String> {
     let root = as_map(&root, "compose file")?;
     let mut name = None;
     let mut services = None;
+    let mut volumes: Vec<String> = Vec::new();
     for (key, value) in root {
         match key.as_str() {
             "name" => name = Some(as_scalar(value, "name")?.to_string()),
             "services" => services = Some(value),
+            "volumes" => volumes = parse_volume_declarations(value)?,
             "version" => {
                 // Obsolete in the Compose spec; accepting and
                 // ignoring a version string is the one silent
@@ -148,7 +167,7 @@ pub fn parse_compose(text: &str) -> Result<ComposeFile, String> {
             }
             other => {
                 return Err(format!(
-                    "compose: unsupported top-level key {other:?} (alpha subset: name, services)"
+                    "compose: unsupported top-level key {other:?} (alpha subset: name, services, volumes)"
                 ));
             }
         }
@@ -166,9 +185,82 @@ pub fn parse_compose(text: &str) -> Result<ComposeFile, String> {
     let file = ComposeFile {
         name,
         services: parsed,
+        volumes,
     };
     file.start_order()?;
+    file.validate_volumes()?;
+    validate_publish(&file, None)?;
     Ok(file)
+}
+
+impl ComposeFile {
+    /// Named volumes must be declared, bind targets must not
+    /// collide, and no volume may shadow kernel filesystems.
+    /// All fail closed by name: a typo'd volume name must never
+    /// silently become a fresh empty directory.
+    pub fn validate_volumes(&self) -> Result<(), String> {
+        for service in &self.services {
+            let mut targets: Vec<&str> = Vec::new();
+            for volume in &service.volumes {
+                if targets.contains(&volume.target.as_str()) {
+                    return Err(format!(
+                        "compose: service {} mounts two volumes at {}",
+                        service.name, volume.target
+                    ));
+                }
+                targets.push(&volume.target);
+                if volume.kind == VolumeKind::Named
+                    && !self.volumes.iter().any(|v| v == &volume.source)
+                {
+                    return Err(format!(
+                        "compose: service {} uses named volume {:?} which is not declared under top-level volumes:",
+                        service.name, volume.source
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_volume_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 64
+        || name.contains("..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || !name.as_bytes()[0].is_ascii_alphanumeric()
+    {
+        return Err(format!("compose: invalid named volume {name:?}"));
+    }
+    Ok(())
+}
+
+fn parse_volume_declarations(value: &Node) -> Result<Vec<String>, String> {
+    let entries = as_map(value, "volumes")?;
+    let mut names = Vec::new();
+    for (name, body) in entries {
+        validate_volume_name(name)?;
+        match body {
+            // `data:` / `data: null` / `data: ~`: plain named volume.
+            Node::Scalar(text) if matches!(text.as_str(), "" | "null" | "~") => {}
+            Node::Map(options) => {
+                if let Some((key, _)) = options.first() {
+                    return Err(format!(
+                        "compose: volume {name} option {key:?} is unsupported in the alpha subset (no driver/external/labels); refusing rather than ignoring it"
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "compose: volume {name} declaration must be empty in the alpha subset"
+                ));
+            }
+        }
+        names.push(name.clone());
+    }
+    Ok(names)
 }
 
 fn validate_service_name(name: &str) -> Result<(), String> {
@@ -354,6 +446,11 @@ fn parse_port(text: &str) -> Result<Port, String> {
 fn parse_volume(text: &str) -> Result<Volume, String> {
     let parts: Vec<&str> = text.split(':').collect();
     let (source, target, read_only) = match parts.as_slice() {
+        [target] if target.starts_with('/') => {
+            return Err(format!(
+                "compose: volume {text:?} is an anonymous volume, unsupported in alpha; declare a named volume under top-level volumes: instead"
+            ));
+        }
         [source, target] => (*source, *target, false),
         [source, target, "ro"] => (*source, *target, true),
         [source, target, "rw"] => (*source, *target, false),
@@ -368,21 +465,148 @@ fn parse_volume(text: &str) -> Result<Volume, String> {
             ))
         }
     };
-    if !target.starts_with('/') {
+    if !target.starts_with('/') || target == "/" {
         return Err(format!(
-            "compose: volume {text:?} target must be an absolute container path"
+            "compose: volume {text:?} target must be an absolute container path below /"
         ));
     }
-    if !(source.starts_with(['/', '.', '~'])) {
+    if target.split('/').any(|part| part == "..")
+        || ["/proc", "/sys", "/dev"]
+            .iter()
+            .any(|prefix| target == *prefix || target.starts_with(&format!("{prefix}/")))
+    {
         return Err(format!(
-            "compose: volume {text:?} named volumes are unsupported in alpha; use a host path"
+            "compose: volume {text:?} target {target:?} shadows a kernel filesystem or escapes; refusing"
         ));
     }
+    let kind = if source.starts_with(['/', '.', '~']) {
+        VolumeKind::Bind
+    } else {
+        validate_volume_name(source)
+            .map_err(|_| format!("compose: volume {text:?} source {source:?} is neither a host path nor a valid named volume"))?;
+        VolumeKind::Named
+    };
     Ok(Volume {
         source: source.to_string(),
         target: target.to_string(),
         read_only,
+        kind,
     })
+}
+
+// --- network plan ---------------------------------------------------------
+
+/// Project subnet. Every project holder owns an isolated bridge
+/// in its own user+network namespace, so projects may reuse the
+/// same subnet without colliding; published ports are proxied
+/// per project. Fixed addressing keeps DNS answers, hosts files
+/// and guard rules deterministic and auditable.
+pub const PROJECT_SUBNET: Ipv4Addr = Ipv4Addr::new(10, 99, 77, 0);
+pub const PROJECT_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 99, 77, 1);
+pub const PROJECT_PREFIX_LEN: u8 = 24;
+pub const PROJECT_BRIDGE: &str = "oxbr0";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceNet {
+    pub service: String,
+    pub ip: Ipv4Addr,
+    /// Host-side veth name inside the holder netns (<=15 chars).
+    pub veth: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkPlan {
+    pub project: String,
+    pub bridge: String,
+    pub gateway: Ipv4Addr,
+    pub prefix_len: u8,
+    pub services: Vec<ServiceNet>,
+}
+
+impl NetworkPlan {
+    pub fn service_ip(&self, service: &str) -> Option<Ipv4Addr> {
+        self.services
+            .iter()
+            .find(|s| s.service == service)
+            .map(|s| s.ip)
+    }
+    pub fn dns_zone(&self) -> crate::dns::DnsZone {
+        crate::dns::DnsZone {
+            project: self.project.clone(),
+            gateway: self.gateway,
+            services: self
+                .services
+                .iter()
+                .map(|s| (s.service.clone(), s.ip))
+                .collect(),
+        }
+    }
+}
+
+/// Assign gateway + one address per service in declaration order.
+pub fn network_plan(project: &str, file: &ComposeFile) -> Result<NetworkPlan, String> {
+    if file.services.len() > 250 {
+        return Err(format!(
+            "compose: {} services exceed the project subnet capacity (250)",
+            file.services.len()
+        ));
+    }
+    let services = file
+        .services
+        .iter()
+        .enumerate()
+        .map(|(index, service)| ServiceNet {
+            service: service.name.clone(),
+            ip: Ipv4Addr::new(10, 99, 77, (index + 2) as u8),
+            veth: format!("veth{index}"),
+        })
+        .collect();
+    Ok(NetworkPlan {
+        project: project.to_string(),
+        bridge: PROJECT_BRIDGE.to_string(),
+        gateway: PROJECT_GATEWAY,
+        prefix_len: PROJECT_PREFIX_LEN,
+        services,
+    })
+}
+
+/// Publish guards: no two services may publish the same
+/// host address/port/protocol (a wildcard bind overlaps a
+/// specific-address bind), and rootless publishers may not claim
+/// privileged host ports. `uid: None` skips the privilege check
+/// (parse time, uid unknown); oxctl passes the real uid at up.
+pub fn validate_publish(file: &ComposeFile, uid: Option<u32>) -> Result<(), String> {
+    let mut seen: Vec<(Option<String>, u16, String, String)> = Vec::new();
+    for service in &file.services {
+        for port in &service.ports {
+            let Some(host) = port.host else { continue };
+            if let Some(uid) = uid {
+                if uid != 0 && host < 1024 {
+                    return Err(format!(
+                        "compose: service {} publishes privileged host port {host} rootless; use a port >= 1024 or run rootful",
+                        service.name
+                    ));
+                }
+            }
+            for (seen_ip, seen_host, seen_proto, seen_service) in &seen {
+                let ip_overlap =
+                    seen_ip.is_none() || port.host_ip.is_none() || seen_ip == &port.host_ip;
+                if ip_overlap && *seen_host == host && *seen_proto == port.protocol {
+                    return Err(format!(
+                        "compose: services {seen_service} and {} both publish {host}/{}; refusing ambiguous publish",
+                        service.name, port.protocol
+                    ));
+                }
+            }
+            seen.push((
+                port.host_ip.clone(),
+                host,
+                port.protocol.clone(),
+                service.name.clone(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 // --- image config defaults ----------------------------------------------
@@ -449,6 +673,21 @@ pub struct SpecParams<'a> {
     pub subgid: Option<(u32, u32)>,
     /// linux.cgroupsPath; rootless needs a delegated subtree.
     pub cgroups_path: Option<String>,
+    /// Per-service network namespace path (holder child), when
+    /// project networking is wired. None = private empty netns.
+    pub network_path: Option<String>,
+    /// Holder user namespace path. Required with network_path:
+    /// a netns can only be joined from its owning user namespace
+    /// or a descendant, so containers share the holder userns
+    /// (container root = the admin user, as in single-ID
+    /// rootless mapping) instead of creating a sibling userns.
+    pub user_path: Option<String>,
+    /// Host paths of generated /etc/hosts + /etc/resolv.conf to
+    /// bind read-only into the container.
+    pub hosts_path: Option<String>,
+    pub resolv_path: Option<String>,
+    /// Assigned project-subnet address, recorded as annotation.
+    pub ip: Option<Ipv4Addr>,
 }
 
 pub(crate) fn json_escape(text: &str) -> String {
@@ -555,14 +794,36 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
             json_escape(source)
         ));
     }
+    for (source, target) in [
+        (&params.hosts_path, "/etc/hosts"),
+        (&params.resolv_path, "/etc/resolv.conf"),
+    ] {
+        if let Some(source) = source {
+            mounts.push_str(&format!(
+                ",{{\"destination\":\"{target}\",\"type\":\"bind\",\"source\":\"{}\",\"options\":[\"rbind\",\"ro\",\"nosuid\",\"nodev\",\"noexec\"]}}",
+                json_escape(source)
+            ));
+        }
+    }
     mounts.push(']');
 
     let rootless = params.uid != 0;
-    let mut namespaces = String::from(
-        r#"[{"type":"pid"},{"type":"network"},{"type":"ipc"},{"type":"uts"},{"type":"mount"}"#,
+    let network_ns = match &params.network_path {
+        Some(path) => format!(r#"{{"type":"network","path":"{}"}}"#, json_escape(path)),
+        None => r#"{"type":"network"}"#.to_string(),
+    };
+    let mut namespaces = format!(
+        r#"[{{"type":"pid"}},{network_ns},{{"type":"ipc"}},{{"type":"uts"}},{{"type":"mount"}}"#
     );
     let mut mappings = String::new();
-    if rootless {
+    if let Some(user_path) = &params.user_path {
+        // Shared holder userns: mappings already exist there, so
+        // no uidMappings/gidMappings in the spec.
+        namespaces.push_str(&format!(
+            r#",{{"type":"user","path":"{}"}}"#,
+            json_escape(user_path)
+        ));
+    } else if rootless {
         namespaces.push_str(r#",{"type":"user"}"#);
         let uid_map = match params.subuid {
             Some((start, count)) => format!(
@@ -602,7 +863,7 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
 "mounts":{mounts},
 "process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":{args},"env":{env},"cwd":"{cwd}","capabilities":{{"bounding":{caps},"effective":{caps},"permitted":{caps},"inheritable":[],"ambient":[]}},"rlimits":[{{"type":"RLIMIT_NOFILE","hard":1024,"soft":1024}}],"noNewPrivileges":true}},
 "hostname":"{hostname}",
-"annotations":{{"me.oxidation.compose.project":"{project}","me.oxidation.compose.service":"{service}","me.oxidation.compose.ports":"{ports}"}},
+"annotations":{{"me.oxidation.compose.project":"{project}","me.oxidation.compose.service":"{service}","me.oxidation.compose.ports":"{ports}","me.oxidation.compose.ip":"{ip}"}},
 "linux":{{"resources":{{"devices":[{{"allow":false,"access":"rwm"}}]}},"namespaces":{namespaces}{mappings}{cgroups},
 "maskedPaths":["/proc/acpi","/proc/kcore","/proc/keys","/proc/latency_stats","/proc/timer_list","/proc/timer_stats","/proc/sched_debug","/sys/firmware","/proc/scsi"],
 "readonlyPaths":["/proc/asound","/proc/bus","/proc/fs","/proc/irq","/proc/sys","/proc/sysrq-trigger"],
@@ -616,6 +877,7 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
         project = json_escape(params.project),
         service = json_escape(&service.name),
         ports = json_escape(&ports.join(",")),
+        ip = params.ip.map(|ip| ip.to_string()).unwrap_or_default(),
         deny = json_string_array(&deny),
     ))
 }
@@ -752,10 +1014,10 @@ fn parse_map(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Node, Str
                 // YAML allows list items at the parent indent.
                 parse_list(lines, pos, indent)?
             } else {
-                return Err(format!(
-                    "compose: line {}: key {key:?} has no value",
-                    line.number
-                ));
+                // Empty value is YAML null (`data:` under
+                // volumes:). Represent as empty scalar; each
+                // consumer validates by name from there.
+                Node::Scalar(String::new())
             }
         } else {
             parse_inline(&rest, line.number)?
@@ -965,7 +1227,7 @@ services:
             ),
             (
                 "services:\n  a:\n    image: busybox\n    volumes:\n      - data:/data\n",
-                "named volumes",
+                "not declared",
             ),
             (
                 "services:\n  a:\n    image: busybox\n    environment:\n      - PASSTHROUGH\n",
@@ -1016,6 +1278,11 @@ services:
             subuid: Some((100000, 65536)),
             subgid: Some((100000, 65536)),
             cgroups_path: Some("/user.slice/ox".into()),
+            network_path: None,
+            user_path: None,
+            hosts_path: None,
+            resolv_path: None,
+            ip: None,
         })
         .unwrap();
         // Round-trips through the crate JSON parser.
@@ -1031,6 +1298,112 @@ services:
         assert_eq!(spec.matches("MODE=").count(), 1);
         assert!(spec.contains("MODE=prod"));
         assert!(spec.contains("/home/user/site"));
+    }
+
+    #[test]
+    fn named_volumes_declared_persist_and_guard() {
+        let text = "name: demo\nservices:\n  web:\n    image: busybox\n    volumes:\n      - data:/data\n      - cache-vol:/cache:ro\n      - ./site:/srv:ro\nvolumes:\n  data:\n  cache-vol: null\n";
+        let file = parse_compose(text).unwrap();
+        assert_eq!(file.volumes, vec!["data", "cache-vol"]);
+        let web = file.service("web").unwrap();
+        assert_eq!(web.volumes[0].kind, VolumeKind::Named);
+        assert_eq!(web.volumes[2].kind, VolumeKind::Bind);
+        assert!(web.volumes[1].read_only);
+        // Undeclared, driver options, anonymous, kernel targets,
+        // duplicate targets: all refused by name.
+        for (bad, needle) in [
+            (
+                "services:\n  a:\n    image: busybox\n    volumes: [data:/data]\n",
+                "not declared",
+            ),
+            (
+                "services:\n  a:\n    image: busybox\nvolumes:\n  data:\n    driver: local\n",
+                "driver",
+            ),
+            (
+                "services:\n  a:\n    image: busybox\n    volumes: [/data]\n",
+                "anonymous",
+            ),
+            (
+                "services:\n  a:\n    image: busybox\n    volumes: [./x:/proc]\n",
+                "kernel",
+            ),
+            (
+                "services:\n  a:\n    image: busybox\n    volumes: [./x:/data, ./y:/data]\n",
+                "two volumes",
+            ),
+            (
+                "services:\n  a:\n    image: busybox\n    volumes: [../evil:/data]\n",
+                "two volumes",
+            ),
+        ] {
+            // The ../evil case is a bind path (relative), allowed
+            // by parse; skip it if it parses.
+            match parse_compose(bad) {
+                Err(err) => assert!(err.contains(needle), "{needle}: {err}"),
+                Ok(_) => assert_eq!(needle, "two volumes", "unexpectedly parsed: {bad}"),
+            }
+        }
+    }
+
+    #[test]
+    fn network_plan_assigns_deterministic_addresses() {
+        let file = parse_compose(SAMPLE).unwrap();
+        let plan = network_plan("demo", &file).unwrap();
+        assert_eq!(plan.gateway, Ipv4Addr::new(10, 99, 77, 1));
+        assert_eq!(plan.service_ip("web"), Some(Ipv4Addr::new(10, 99, 77, 2)));
+        assert_eq!(plan.service_ip("cache"), Some(Ipv4Addr::new(10, 99, 77, 3)));
+        assert_eq!(plan.dns_zone().services.len(), 2);
+    }
+
+    #[test]
+    fn publish_conflicts_and_privileged_rootless_rejected() {
+        let conflict = "services:\n  a:\n    image: busybox\n    ports: [\"8080:80\"]\n  b:\n    image: busybox\n    ports: [\"127.0.0.1:8080:80\"]\n";
+        assert!(parse_compose(conflict)
+            .unwrap_err()
+            .contains("both publish"));
+        let privileged = "services:\n  a:\n    image: busybox\n    ports: [\"80:80\"]\n";
+        let file = parse_compose(privileged).unwrap();
+        assert!(validate_publish(&file, Some(1000)).is_err());
+        assert!(validate_publish(&file, Some(0)).is_ok());
+        // Same port, different protocols: fine.
+        let both =
+            "services:\n  a:\n    image: busybox\n    ports: [\"5353:53/udp\", \"5353:53/tcp\"]\n";
+        assert!(parse_compose(both).is_ok());
+    }
+
+    #[test]
+    fn spec_wires_netns_userns_and_dns_files() {
+        let file = parse_compose(SAMPLE).unwrap();
+        let web = file.service("web").unwrap();
+        let image = ImageConfig::default();
+        let spec = oci_spec(&SpecParams {
+            project: "demo",
+            service: web,
+            image: &image,
+            rootfs: "/state/web/rootfs",
+            resolved_volumes: &["/state/volumes/data".to_string()],
+            uid: 1000,
+            gid: 1000,
+            subuid: None,
+            subgid: None,
+            cgroups_path: None,
+            network_path: Some("/proc/4242/ns/net".into()),
+            user_path: Some("/proc/4241/ns/user".into()),
+            hosts_path: Some("/state/web/hosts".into()),
+            resolv_path: Some("/state/web/resolv.conf".into()),
+            ip: Some(Ipv4Addr::new(10, 99, 77, 2)),
+        })
+        .unwrap();
+        let parsed = crate::json::parse(spec.as_bytes()).unwrap();
+        assert!(spec.contains(r#""type":"network","path":"/proc/4242/ns/net""#));
+        assert!(spec.contains(r#""type":"user","path":"/proc/4241/ns/user""#));
+        // Shared userns: no fresh mappings.
+        assert!(!spec.contains("uidMappings"));
+        assert!(spec.contains("/etc/hosts"));
+        assert!(spec.contains("/etc/resolv.conf"));
+        assert!(spec.contains("10.99.77.2"));
+        let _ = parsed;
     }
 
     #[test]

@@ -76,3 +76,9 @@ name = "contain_unpack"
 path = "fuzz_targets/contain_unpack.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "contain_dns"
+path = "fuzz_targets/contain_dns.rs"
+test = false
+doc = false

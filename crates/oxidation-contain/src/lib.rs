@@ -29,11 +29,13 @@
 #![forbid(unsafe_code)]
 
 pub mod compose;
+pub mod dns;
 #[cfg(feature = "https")]
 pub mod https;
 pub mod idmap;
 mod inflate;
 mod json;
+pub mod netlink;
 pub mod pull;
 mod sha256;
 pub mod unpack;
@@ -540,13 +542,96 @@ impl Default for NetworkGuard {
     }
 }
 
+/// One published port for the rootful bridge guard: DNAT from
+/// host address/port to a container address/port. `host_ip: None`
+/// publishes on all host addresses; `Some("127.0.0.1")` must
+/// never be reachable from off-host, and the rendered rules
+/// enforce that by matching the destination address in
+/// prerouting (external packets to a loopback publish simply do
+/// not match a DNAT rule and fall to the unsolicited-inbound drop).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishRule {
+    pub host_ip: Option<String>,
+    pub host_port: u16,
+    pub container_ip: String,
+    pub container_port: u16,
+    pub protocol: String,
+}
+
+fn valid_nft_ident(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 32
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 /// Render the nftables guard for one bridge. Pure string generation;
 /// applying it is the caller's job and must be verified with counters.
 pub fn render_nft_guard(bridge: &str, gateway: &str, guard: &NetworkGuard) -> String {
+    render_nft_guard_publish("oxidation_guard", bridge, gateway, guard, &[])
+        .expect("static guard identifiers are valid")
+}
+
+/// Guard + port publishing for a rootful bridge, in a per-project
+/// table. Rootless/rootful holder networking (oxctl) isolates by
+/// construction and proxies publishes; this rendering is the
+/// rootful-bridge equivalent and the auditable statement of the
+/// same policy: peer + gateway DNS/ICMP only, no egress unless
+/// opted in, unsolicited inbound dropped except declared
+/// published ports, loopback publishes never exposed externally.
+/// Identifiers and addresses are validated so a project or
+/// service name can never inject nft syntax.
+pub fn render_nft_guard_publish(
+    table: &str,
+    bridge: &str,
+    gateway: &str,
+    guard: &NetworkGuard,
+    publish: &[PublishRule],
+) -> Result<String, String> {
+    if !valid_nft_ident(table) || !valid_nft_ident(bridge) {
+        return Err(format!(
+            "guard: invalid nft table/bridge name {table:?}/{bridge:?}"
+        ));
+    }
+    if gateway.parse::<std::net::Ipv4Addr>().is_err() {
+        return Err(format!("guard: gateway {gateway:?} is not IPv4"));
+    }
+    for rule in publish {
+        if !matches!(rule.protocol.as_str(), "tcp" | "udp")
+            || rule.container_ip.parse::<std::net::Ipv4Addr>().is_err()
+            || rule
+                .host_ip
+                .as_deref()
+                .is_some_and(|ip| ip.parse::<std::net::Ipv4Addr>().is_err())
+        {
+            return Err(format!("guard: invalid publish rule {rule:?}"));
+        }
+    }
     let mut s = String::new();
-    s.push_str("table inet oxidation_guard {\n");
+    s.push_str(&format!("table inet {table} {{\n"));
     s.push_str("  chain forward {\n");
     s.push_str("    type filter hook forward priority -10; policy accept;\n");
+    // Published-port replies and peer traffic first, then the
+    // egress drop, then unsolicited inbound.
+    s.push_str(&format!(
+        "    iifname \"{bridge}\" oifname != \"{bridge}\" ct state established,related counter accept\n"
+    ));
+    if guard.allow_peer {
+        s.push_str(&format!(
+            "    iifname \"{bridge}\" oifname \"{bridge}\" counter accept\n"
+        ));
+    } else {
+        s.push_str(&format!(
+            "    iifname \"{bridge}\" oifname \"{bridge}\" counter drop\n"
+        ));
+    }
+    for rule in publish {
+        s.push_str(&format!(
+            "    iifname != \"{bridge}\" oifname \"{bridge}\" ip daddr {} {} dport {} ct state new,established,related counter accept\n",
+            rule.container_ip, rule.protocol, rule.container_port
+        ));
+    }
     if !guard.allow_egress {
         s.push_str(&format!(
             "    iifname \"{bridge}\" oifname != \"{bridge}\" counter drop\n"
@@ -562,6 +647,9 @@ pub fn render_nft_guard(bridge: &str, gateway: &str, guard: &NetworkGuard) -> St
         s.push_str(&format!(
             "    iifname \"{bridge}\" ip daddr {gateway} udp dport 53 counter accept\n"
         ));
+        s.push_str(&format!(
+            "    iifname \"{bridge}\" ip daddr {gateway} tcp dport 53 counter accept\n"
+        ));
     }
     if guard.gateway_icmp_echo {
         s.push_str(&format!(
@@ -571,8 +659,38 @@ pub fn render_nft_guard(bridge: &str, gateway: &str, guard: &NetworkGuard) -> St
     // Forward rules do not protect the host itself; this input drop is
     // what stops a container reaching host LAN addresses.
     s.push_str(&format!("    iifname \"{bridge}\" counter drop\n"));
-    s.push_str("  }\n}\n");
-    s
+    s.push_str("  }\n");
+    if !publish.is_empty() {
+        s.push_str("  chain prerouting {\n");
+        s.push_str("    type nat hook prerouting priority dstnat; policy accept;\n");
+        for rule in publish {
+            let daddr = match &rule.host_ip {
+                Some(ip) => format!("ip daddr {ip} "),
+                None => String::new(),
+            };
+            s.push_str(&format!(
+                "    {daddr}{} dport {} counter dnat ip to {}:{}\n",
+                rule.protocol, rule.host_port, rule.container_ip, rule.container_port
+            ));
+        }
+        s.push_str("  }\n");
+        // Host-local access to a published port bypasses
+        // prerouting; mirror the DNAT in output, destination-
+        // matched so a loopback publish stays loopback-only and
+        // a specific-address publish is not widened.
+        s.push_str("  chain output {\n");
+        s.push_str("    type nat hook output priority dstnat; policy accept;\n");
+        for rule in publish {
+            let daddr = rule.host_ip.as_deref().unwrap_or("127.0.0.1");
+            s.push_str(&format!(
+                "    ip daddr {daddr} {} dport {} counter dnat ip to {}:{}\n",
+                rule.protocol, rule.host_port, rule.container_ip, rule.container_port
+            ));
+        }
+        s.push_str("  }\n");
+    }
+    s.push_str("}\n");
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -630,5 +748,63 @@ mod tests {
         };
         let nft = render_nft_guard("oxbr0", "10.99.77.1", &open);
         assert!(!nft.contains("oifname != \"oxbr0\" counter drop"));
+    }
+
+    #[test]
+    fn guard_publish_dnat_and_loopback_never_exposed() {
+        let publish = vec![
+            PublishRule {
+                host_ip: Some("127.0.0.1".into()),
+                host_port: 18080,
+                container_ip: "10.99.77.2".into(),
+                container_port: 8080,
+                protocol: "tcp".into(),
+            },
+            PublishRule {
+                host_ip: None,
+                host_port: 15353,
+                container_ip: "10.99.77.3".into(),
+                container_port: 53,
+                protocol: "udp".into(),
+            },
+        ];
+        let nft = render_nft_guard_publish(
+            "oxidation_demo",
+            "oxbr0",
+            "10.99.77.1",
+            &NetworkGuard::default(),
+            &publish,
+        )
+        .unwrap();
+        // Loopback publish: prerouting DNAT is destination-matched
+        // to 127.0.0.1, so off-host packets never match it.
+        assert!(
+            nft.contains("ip daddr 127.0.0.1 tcp dport 18080 counter dnat ip to 10.99.77.2:8080")
+        );
+        assert!(!nft.contains("\n    tcp dport 18080"));
+        // Wildcard publish DNATs without a destination match.
+        assert!(nft.contains("udp dport 15353 counter dnat ip to 10.99.77.3:53"));
+        // Forward accepts only the published container ports.
+        assert!(nft.contains("ip daddr 10.99.77.2 tcp dport 8080"));
+        // DNS tcp+udp to gateway, host input still dropped.
+        assert!(nft.contains("tcp dport 53 counter accept"));
+        assert!(nft.contains("iifname \"oxbr0\" counter drop"));
+        // Injection through identifiers/addresses is refused.
+        assert!(render_nft_guard_publish(
+            "x; drop table inet y",
+            "oxbr0",
+            "10.99.77.1",
+            &NetworkGuard::default(),
+            &[]
+        )
+        .is_err());
+        assert!(render_nft_guard_publish(
+            "oxidation_demo",
+            "oxbr0",
+            "10.99.77.1;evil",
+            &NetworkGuard::default(),
+            &[]
+        )
+        .is_err());
     }
 }
