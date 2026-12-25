@@ -11,20 +11,21 @@ is claimed.
 ## Pins, sizes, budgets
 
 Built by `packaging/tools/build-tools.sh` (exact pins, `--locked`,
-static-pie musl, stripped on install by both rootfs builders).
-Measured 2026-12-25 on the laptop (find/grep/tar in a `rust:alpine`
-builder for the musl C compiler; sed/awk on the host musl target;
-builds capped at 4 cargo jobs, nice 15):
+static-pie musl, fat LTO + one codegen unit by default, stripped on
+install by both rootfs builders). Measured 2026-12-25 in a
+`rust:alpine` builder on BITSoc (audit rebuild of the pinned set;
+total matches the laptop LTO measurement in
+[benchmarks.md](benchmarks.md)):
 
 | Binary | Implementation | Pin | Stripped size | Budget |
 |---|---|---|---|---|
 | `find` | uutils findutils | 0.11.0 (crates.io) | 3,543,800 B | 4,500,000 B |
 | `xargs` | uutils findutils | 0.11.0 (crates.io) | 815,864 B | 1,000,000 B |
-| `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io) | 2,060,896 B | 2,750,000 B |
-| `sed` | uutils sed | 0.3.0 (crates.io) | 2,905,176 B | 3,500,000 B |
-| `awk` | hakuxyz/awk | 0.1.2 (crates.io) | 2,569,096 B | 3,250,000 B |
+| `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io) | 1,851,992 B | 2,750,000 B |
+| `sed` | uutils sed | 0.3.0 (crates.io) | 2,827,352 B | 3,500,000 B |
+| `awk` | hakuxyz/awk | 0.1.2 (crates.io) | 2,483,080 B | 3,250,000 B |
 | `tar` | uutils tar (`tarapp`) | git `c7d45d2cbb35cacf0efd16e9a746579463bc37ab` | 2,085,848 B | 2,500,000 B |
-| **total** | | | **13,980,680 B** | **16,000,000 B** |
+| **total** | | | **13,607,936 B** | **16,000,000 B** |
 
 Budgets are enforced by both rootfs builders
 (`scripts/pure-build-rootfs.sh --tools-dir`, required, and
@@ -108,7 +109,7 @@ Three layers, all recorded, none overstated:
    hardlink/symlink members written by the Rust tar and listed by
    GNU tar. Stderr wording was identical in 150/177 cases; the
    rest are the wording differences below.
-3. **Shipped gate:** `scripts/pure-tools-conformance.sh` (34 core
+3. **Shipped gate:** `scripts/pure-tools-conformance.sh` (36 core
    cases: find/xargs predicates and `-exec`/`-printf`, grep
    BRE/-E/-F/-r/-c/-n/-v/-A/-w, sed s///groups/-i, awk
    fields/printf/split/gsub/functions/assoc, tar
@@ -122,21 +123,35 @@ Three layers, all recorded, none overstated:
 
 ## Known alpha gaps (named, not hidden)
 
-- **tar is a subset.** Supported: `-c/-t/-x`, `-f`, `-v`, `-z`
-  gzip, `--zstd`, `-P`, `-T`, `--no-recursion`. Missing and
-  measured: `-C` (change directory — the biggest one; extract into
-  a directory by `cd` first), `-J` xz, `-j` bzip2,
-  `--strip-components`, `--exclude`, `-O`, append/update modes
-  (`-r`/`-u`), `--transform`, `--numeric-owner`, `-d`/`--diff`,
-  `--delete`, old-style key syntax beyond the basics. Every
-  unsupported flag measured exits 64 with a usage error — it fails
-  loudly, never silently produces a wrong archive. Archives it
-  writes are readable by GNU tar and vice versa (differential-proven both
-  ways for plain/gzip/zstd).
-- **sed `\U`/`\L` case conversion is broken** at 0.3.0
-  (`s/hello/\U&/` prints `Uhello`; `s/HELLO/\L&/` prints
-  `\LHELLO`). Common s///, addressing, hold space, `-z`, `-i`,
-  `-E` groups all matched GNU in the wider differential.
+- **tar is a subset, and member selection on list/extract is
+  silently ignored** (audit-measured 2026-12-25, the worst gap in
+  this set): `tar -tf in.tar tree/a.txt` lists every member, and
+  `tar -xf in.tar tree/a.txt` — or even a member name that does
+  not exist — extracts the whole archive, exit 0. A script that
+  extracts one named file gets all of them. Extract into a scratch
+  directory and pick the file, or list first and check. Supported:
+  `-c/-t/-x`, `-f`, `-v`, `-z` gzip, `--zstd`, `-P`, `-T`,
+  `--no-recursion`, old-style `tar cf/tf/xf`, `-` for stdin/stdout.
+  Missing flags, all measured exiting 64 with a usage error (loud,
+  never a silently wrong archive): `-C` (change directory;
+  extract into a directory by `cd` first), `-J` xz, `-j` bzip2,
+  `-a` auto-compress, `--strip-components`, `--exclude`, `-O`,
+  append/update modes (`-r`/`-u`), `--transform`,
+  `--owner`/`--group`/`--numeric-owner`, `--mode`, `--mtime`,
+  `--sort`, `-h` dereference, `--format`, `-S` sparse, `--acls`,
+  `--xattrs`, `--wildcards`, `--totals`, `-k`/`--skip-old-files`,
+  `-m`, `--no-same-owner`, `--no-same-permissions`, `-d`/`--diff`,
+  `--delete`, `--occurrence`. Archives it writes are readable by
+  GNU tar and vice versa (differential-proven both ways for
+  plain/gzip/zstd).
+- **sed case conversion is broken** at 0.3.0: `\U`/`\L`/`\u`/`\l`
+  and the `\E` terminator all misbehave (`s/hello/\U&/` prints
+  `Uhello`; `s/HELLO/\L&/` prints `\LHELLO`;
+  `s/\(hello\)/\u\1/` prints `uhello`; `s/hello/\U&\E/` prints
+  `Uhello\E`). Common s///, addressing (incl. `a`/`i`/`c`
+  one-line forms, `r`, `e`), hold space, `-z`, `-i` (incl.
+  suffix backup and `--follow-symlinks`), `-E` groups all matched
+  GNU in the wider differential and the 2026-12-25 audit probe.
 - **sed stops at a missing input file.** `sed s/hello/HI/ a.txt
   no-such.txt b.txt` prints the first file, then errors and never
   processes `b.txt`, exit 1. GNU processes both files and exits 2.
@@ -153,8 +168,16 @@ Three layers, all recorded, none overstated:
   regex), so a symlink would silently run the wrong matcher.
   Scripts use `grep -E` / `grep -F`. Same for `gawk`: the binary
   is `awk`, and no gawk-extension claim is made (POSIX surface is
-  the contract; `ENVIRON`, `match`/`RSTART`, `sprintf`, `getline`
-  happened to match GNU in the differential).
+  the contract; `ENVIRON`, `match`/`RSTART`, `sprintf`, `getline`,
+  `gensub`, `asort`, `systime`/`strftime`/`mktime`, `IGNORECASE`,
+  `nextfile`, `length(array)` happened to match GNU in the
+  differential and audit probe). Two gawk extensions fail
+  *silently*, audit-measured 2026-12-25: `BEGINFILE`/`ENDFILE`
+  blocks never run (exit 0, no diagnostic), and three-argument
+  `match(s, re, array)` returns the match position but leaves the
+  capture array empty. Four-argument `split` and `--csv` at least
+  error loudly. Do not port gawk scripts on the assumption that
+  an unsupported extension will announce itself.
 - **No `locate`/`updatedb`.** findutils ships `find` + `xargs`
   only. locate/updatedb measured 1,393,176 B + 4,080,376 B
   stripped — 5.5 MB for a filename index an alpha server image

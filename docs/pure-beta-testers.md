@@ -80,7 +80,10 @@ version, not a replacement:
   unpaced automation past 60/min/source.
 - No sudo, no NTP, no user management, no package manager for
   Pure, no disk encryption, no bonding/VLAN/IPv6 SLAAC, tar has
-  no `-C`/`-J`, sed `\U` is broken, no egrep/fgrep/locate,
+  no `-C`/`-J` and member selection on list/extract is silently
+  ignored (extracting one named file extracts all), sed case
+  conversion (`\U`/`\L`/`\u`/`\l`) is broken, awk
+  `BEGINFILE`/`ENDFILE` are silently ignored, no egrep/fgrep/locate,
   cross-filesystem `mv` mtime caveat.
 - Direct-kernel boots without a slot run from initramfs with
   ephemeral var (loudly logged). Bare-metal and Ventoy mileage

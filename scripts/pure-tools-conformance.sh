@@ -162,6 +162,14 @@ mkdir -p grep-r && ln -s nonexistent grep-r/broken.txt
 printf 'hello\n' > grep-r/a.txt
 note "grep -R reports dangling symlink, exit 2" sh -c \
     "\"$T/grep\" -R hello grep-r >/dev/null 2>&1; [ \$? = 2 ]"
+# Audit 2026-12-25: silent gaps (exit 0, wrong result) are the
+# dangerous class; each note succeeds only on GNU behaviour.
+note "tar member selection on list" sh -c \
+    "[ \$(\"$T/tar\" -tf out.tar tree/a.txt | wc -l) = 1 ]"
+note "awk BEGINFILE/ENDFILE run" sh -c \
+    "\"$T/awk\" 'BEGINFILE{print \"start\"} {print} ENDFILE{print \"end\"}' tree/a.txt | grep -q start"
+note "sed \\u case conversion" sh -c \
+    "echo hello | \"$T/sed\" 's/\\(hello\\)/\\\\u\\1/' | grep -q Hello"
 
 if [ "$FAIL" = 0 ]; then
     echo "pure tools conformance: PASS"

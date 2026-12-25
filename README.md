@@ -70,9 +70,10 @@ anything is an alpha measurement, not a README claim.
 - **Base system:** static-pie musl binaries (decision record:
   [docs/pure-libc.md](docs/pure-libc.md)). musl itself is C, and
   `ring` under russh contains C/asm; both are named in the
-  inventory rather than hidden behind "fully Rust". The claim is
-  a Rust userspace: every program Oxidation ships is Rust, on a
-  Linux kernel and a musl static runtime.
+  inventory rather than hidden behind "fully Rust" — as are
+  oniguruma (inside find/grep) and zstd (inside tar), statically
+  linked. The claim is a Rust userspace: every program Oxidation
+  ships is Rust, on a Linux kernel and a musl static runtime.
 - **SSH:** `oxidation-ssh-beta` (russh), key-only, non-root,
   refuses root, with a monitor / pre-auth worker / session-helper
   privilege-separation split as the Pure init line. PAM-equivalent
@@ -92,12 +93,17 @@ anything is an alpha measurement, not a README claim.
   ([docs/pure-boot-update.md](docs/pure-boot-update.md)).
   Secure Boot signing and initramfs integrity (UKI vs manifest
   verification) are alpha gates, not done.
-- **Shell / coreutils:** brush 0.5.0 (pinned) as `/bin/sh` and
-  the console/SSH login shell, `oxsh` as authenticator and
+- **Shell / coreutils / tools:** brush 0.5.0 (pinned) as `/bin/sh`
+  and the console/SSH login shell, `oxsh` as authenticator and
   documented fallback; uutils coreutils 0.13.0 static-musl
   multicall including cp/mv/rm/df, symlinked per applet
   ([docs/pure-shell-brush.md](docs/pure-shell-brush.md),
-  [docs/pure-libc.md](docs/pure-libc.md)).
+  [docs/pure-libc.md](docs/pure-libc.md)). find/xargs, grep, sed,
+  awk and tar ship as pinned Rust implementations (uutils
+  findutils/grep/sed/tar, hakuxyz awk) with named alpha gaps —
+  tar is a subset and silently ignores member selection on
+  list/extract, sed case conversion is broken, no egrep/fgrep
+  ([docs/pure-tools.md](docs/pure-tools.md)).
 - **Containers:** `oxidation-contain` pull (cosign
   verify-before-unpack policy, rustls HTTPS), static-musl youki
   0.9.0, and the `oxctl compose` subset ship in the rootfs;
