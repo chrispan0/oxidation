@@ -552,7 +552,7 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
             _ if console_password => (Vec::new(), false),
             _ => {
                 return Err(
-                    "no admin authorized_keys on var, no seed key and no console                      password; nobody could log in"
+                    "no admin authorized_keys on var, no seed key and no console password; nobody could log in"
                         .to_string(),
                 )
             }
@@ -561,7 +561,7 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
         (Vec::new(), false)
     } else {
         return Err(
-            "no admin authorized_keys on var and no console password;              nobody could log in"
+            "no admin authorized_keys on var and no console password; nobody could log in"
                 .to_string(),
         );
     };
