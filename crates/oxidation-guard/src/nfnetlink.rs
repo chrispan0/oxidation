@@ -26,6 +26,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
+/// Interval set elements: (start, exclusive end) byte strings.
+type IntervalElements = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+
 use crate::{Config, TABLE};
 
 // --- netlink / nfnetlink framing -------------------------------------
@@ -637,19 +640,19 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
             }
         }
         // (v6?, source elements or None for anywhere, meter set name)
-        let families: Vec<(bool, Option<Vec<(Vec<u8>, Option<Vec<u8>>)>>, &str)> =
-            if config.ssh_sources.is_empty() {
-                vec![(false, None, "ssh_rate4"), (true, None, "ssh_rate6")]
-            } else {
-                let mut f = Vec::new();
-                if !v4_sources.is_empty() {
-                    f.push((false, Some(v4_sources), "ssh_rate4"));
-                }
-                if !v6_sources.is_empty() {
-                    f.push((true, Some(v6_sources), "ssh_rate6"));
-                }
-                f
-            };
+        let families: Vec<(bool, Option<IntervalElements>, &str)> = if config.ssh_sources.is_empty()
+        {
+            vec![(false, None, "ssh_rate4"), (true, None, "ssh_rate6")]
+        } else {
+            let mut f = Vec::new();
+            if !v4_sources.is_empty() {
+                f.push((false, Some(v4_sources), "ssh_rate4"));
+            }
+            if !v6_sources.is_empty() {
+                f.push((true, Some(v6_sources), "ssh_rate6"));
+            }
+            f
+        };
         // Meter sets first (dynset references them by name).
         if config.ssh_rate_per_minute > 0 {
             for (v6, _, meter) in &families {
