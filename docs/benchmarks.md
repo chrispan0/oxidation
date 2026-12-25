@@ -250,3 +250,25 @@ sequential write+fsync. Same kernel class, parity is the honest
 expected workload result. Update row only when Pure A/B stage +
 reboot + rollback can be timed against apt upgrade + reboot,
 asymmetry stated.
+
+## Pure vs Debian 13, 2026-12-24 (BITSoc, serial, 5 boots/side)
+
+Full report and raw JSON: `benchmarks/pure-vs-debian/2026-12-24/`.
+2 vCPU / 4 GiB / q35 / OVMF, alternating boots, Pure main 8c90152
+installed-disk alpha vs Debian 13 genericcloud. Scope differs and is
+labelled in the report: Pure ships far less (6 processes vs 113, no
+package manager/coreutils, oxsh interim, SELinux permissive).
+
+| Metric | Pure | Debian 13 |
+|---|---|---|
+| QEMU start to SSH works (median) | 4.260 s | 13.435 s |
+| Idle RAM used | 193.7 MiB | 281.7 MiB |
+| SSH latency median of 20, guard-paced | 0.070 s | 0.190 s |
+| SHA-256 / zlib identical binary | parity | parity |
+| Exec loop 2000x | 5043/s | 4121/s |
+| Disk write+fsync 512 MiB | 24.7 MiB/s (loss, noisy host) | 27.6 MiB/s |
+
+Findings kept as alpha work items: oxidation-boot panics writing to
+an absent serial console; SFTP large put truncates; guard SSH rate
+limit (10/min burst 5) bites automation. One host, one evening,
+warm cache; ratios are the result, not a general faster claim.
