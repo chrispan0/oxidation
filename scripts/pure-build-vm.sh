@@ -882,18 +882,25 @@ if [ "${OX_PURE_SKIP_QCOW2:-0}" != "1" ] && [ -n "$GRUB_MKSTANDALONE" ]; then
   rm -rf "$ESP"
   mkdir -p "$ESP/EFI/BOOT" "$ESP/boot"
   cp "$OUT/vmlinuz" "$ESP/boot/vmlinuz"
-  cp "$OUT/initramfs.cpio.zst" "$ESP/boot/initramfs.cpio.zst"
+  # Boot-visible initrd name is initrd.zst, not initramfs.cpio.zst:
+  # ISO9660 mangles multi-dot names (INITRAMFS_CPIO.ZST), so GRUB
+  # reading the ISO filesystem (Ventoy normal/loopback mode, where
+  # the FAT efi.img is not the root device) cannot find
+  # /boot/initramfs.cpio.zst. Single-dot names survive ISO9660.
+  cp "$OUT/initramfs.cpio.zst" "$ESP/boot/initrd.zst"
   # No ox.ip= on the cmdline: DHCP is the image default, and an
   # explicit cmdline choice would override a seed's static IP.
   cat > "$OUT/grub.cfg" <<'EOF'
 set timeout=0
 set default=0
 insmod fat
+insmod iso9660
 insmod part_gpt
-search --no-floppy --file --set=root /boot/vmlinuz
+insmod part_msdos
+search --no-floppy --file --set=root /boot/initrd.zst
 menuentry "Oxidation Pure" {
   linux /boot/vmlinuz console=tty0 console=ttyS0,115200
-  initrd /boot/initramfs.cpio.zst
+  initrd /boot/initrd.zst
 }
 EOF
   "$GRUB_MKSTANDALONE" -O x86_64-efi \
@@ -905,7 +912,7 @@ EOF
   mmd -i "$OUT/esp.img" ::/EFI ::/EFI/BOOT ::/boot
   mcopy -i "$OUT/esp.img" "$ESP/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/
   mcopy -i "$OUT/esp.img" "$ESP/boot/vmlinuz" ::/boot/
-  mcopy -i "$OUT/esp.img" "$ESP/boot/initramfs.cpio.zst" ::/boot/
+  mcopy -i "$OUT/esp.img" "$ESP/boot/initrd.zst" ::/boot/
   qemu-img convert -f raw -O qcow2 "$OUT/esp.img" \
     "$OUT/oxidation-pure.qcow2"
   rm -f "$OUT/esp.img"

@@ -18,9 +18,18 @@ if [ ! -f "$OUT/vmlinuz" ] || [ ! -f "$OUT/initramfs.cpio.zst" ]; then
 fi
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT INT TERM
-mkdir -p "$STAGE/boot" "$STAGE/EFI/BOOT"
+mkdir -p "$STAGE/boot/grub" "$STAGE/EFI/BOOT"
 cp "$OUT/vmlinuz" "$STAGE/boot/vmlinuz"
-cp "$OUT/initramfs.cpio.zst" "$STAGE/boot/initramfs.cpio.zst"
+# initrd.zst: ISO9660-safe single-dot name (see pure-build-vm.sh).
+# GRUB under Ventoy reads this ISO filesystem, where
+# initramfs.cpio.zst is mangled to INITRAMFS_CPIO.ZST and the
+# initrd line fails while vmlinuz (no dot) still loads.
+cp "$OUT/initramfs.cpio.zst" "$STAGE/boot/initrd.zst"
+# Ship grub.cfg on the ISO too: Ventoy GRUB2/loopback mode and
+# other loopback booters configfile it from the ISO filesystem.
+if [ -f "$OUT/grub.cfg" ]; then
+  cp "$OUT/grub.cfg" "$STAGE/boot/grub/grub.cfg"
+fi
 if [ -f "$OUT/esp/EFI/BOOT/BOOTX64.EFI" ]; then
   cp "$OUT/esp/EFI/BOOT/BOOTX64.EFI" "$STAGE/EFI/BOOT/BOOTX64.EFI"
 else
@@ -33,7 +42,7 @@ mkfs.vfat -n OXPURE_EFI "$STAGE/efi.img" >/dev/null
 mmd -i "$STAGE/efi.img" ::/EFI ::/EFI/BOOT ::/boot
 mcopy -i "$STAGE/efi.img" "$STAGE/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/
 mcopy -i "$STAGE/efi.img" "$STAGE/boot/vmlinuz" ::/boot/
-mcopy -i "$STAGE/efi.img" "$STAGE/boot/initramfs.cpio.zst" ::/boot/
+mcopy -i "$STAGE/efi.img" "$STAGE/boot/initrd.zst" ::/boot/
 xorriso -as mkisofs -iso-level 3 -full-iso9660-filenames \
   -volid OXIDATION_PURE -eltorito-alt-boot -e efi.img \
   -no-emul-boot -output "$ISO" "$STAGE" >/dev/null
