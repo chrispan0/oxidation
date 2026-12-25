@@ -29,6 +29,9 @@ pub const CMD_CONTROL_PORT_FRAME: u8 = 129;
 
 // Attributes (enum nl80211_attrs).
 pub const ATTR_IFINDEX: u16 = 3;
+pub const ATTR_WIPHY_FREQ: u16 = 38;
+/// Flag on an MLME event: the auth/assoc exchange timed out.
+pub const ATTR_TIMED_OUT: u16 = 65;
 pub const ATTR_MAC: u16 = 6;
 pub const ATTR_KEY_DATA: u16 = 7;
 pub const ATTR_KEY_IDX: u16 = 8;
@@ -230,6 +233,82 @@ fn build_connect_mode(
     build_message(family_id, CMD_CONNECT, seq, &attrs)
 }
 
+/// CMD_AUTHENTICATE, open-system, for the userspace-SME flow the
+/// session driver uses. Why not CMD_CONNECT (kernel SME): measured
+/// on mac80211_hwsim 2026-12-24 (Debian 13 VM, kernel
+/// 6.12.122+deb13-amd64, hostapd WPA2-PSK/CCMP), CMD_CONNECT --
+/// ours, a raw-netlink replica with/without control-port attrs,
+/// and `iw connect` -- all ended in a CMD_CONNECT event with
+/// STATUS_CODE 1 + TIMED_OUT and no auth frame ever reaching the
+/// AP, while AUTHENTICATE+ASSOCIATE (the wpa_supplicant flow on
+/// mac80211) associated immediately. mac80211 is also the Intel
+/// iwlwifi stack, so the driver does userspace SME everywhere
+/// rather than hoping a given driver's kernel SME works.
+/// SOCKET_OWNER: the connection dies with our socket.
+pub fn build_authenticate(
+    family_id: u16,
+    seq: u32,
+    ifindex: u32,
+    bssid: [u8; 6],
+    ssid: &[u8],
+    frequency_mhz: u32,
+) -> Vec<u8> {
+    build_message(
+        family_id,
+        CMD_AUTHENTICATE,
+        seq,
+        &[
+            (ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec()),
+            (ATTR_MAC, bssid.to_vec()),
+            (ATTR_SSID, ssid.to_vec()),
+            (ATTR_AUTH_TYPE, AUTHTYPE_OPEN_SYSTEM.to_ne_bytes().to_vec()),
+            (ATTR_WIPHY_FREQ, frequency_mhz.to_ne_bytes().to_vec()),
+            (ATTR_SOCKET_OWNER, Vec::new()),
+        ],
+    )
+}
+
+/// CMD_ASSOCIATE for WPA2-PSK/CCMP with EAPOL on the nl80211
+/// control port. The ethertype attr is a native-order u16
+/// (0x888e); measured on hwsim, the big-endian spelling associates
+/// but EAPOL M1 is never delivered to the socket.
+pub fn build_associate(
+    family_id: u16,
+    seq: u32,
+    ifindex: u32,
+    bssid: [u8; 6],
+    ssid: &[u8],
+    frequency_mhz: u32,
+) -> Vec<u8> {
+    build_message(
+        family_id,
+        CMD_ASSOCIATE,
+        seq,
+        &[
+            (ATTR_IFINDEX, ifindex.to_ne_bytes().to_vec()),
+            (ATTR_MAC, bssid.to_vec()),
+            (ATTR_SSID, ssid.to_vec()),
+            (ATTR_WIPHY_FREQ, frequency_mhz.to_ne_bytes().to_vec()),
+            (ATTR_IE, crate::eapol::rsn_ie()),
+            (ATTR_USE_MFP, MFP_NO.to_ne_bytes().to_vec()),
+            (ATTR_WPA_VERSIONS, WPA_VERSION_2.to_ne_bytes().to_vec()),
+            (
+                ATTR_CIPHER_SUITES_PAIRWISE,
+                CIPHER_CCMP.to_ne_bytes().to_vec(),
+            ),
+            (ATTR_CIPHER_SUITE_GROUP, CIPHER_CCMP.to_ne_bytes().to_vec()),
+            (ATTR_AKM_SUITES, AKM_PSK.to_ne_bytes().to_vec()),
+            (ATTR_CONTROL_PORT, Vec::new()),
+            (
+                ATTR_CONTROL_PORT_ETHERTYPE,
+                ETHERTYPE_PAE.to_ne_bytes().to_vec(),
+            ),
+            (ATTR_CONTROL_PORT_OVER_NL80211, Vec::new()),
+            (ATTR_SOCKET_OWNER, Vec::new()),
+        ],
+    )
+}
+
 pub fn build_disconnect(family_id: u16, seq: u32, ifindex: u32) -> Vec<u8> {
     build_message(
         family_id,
@@ -287,6 +366,16 @@ pub fn build_control_port_frame(
                 ATTR_CONTROL_PORT_ETHERTYPE,
                 ETHERTYPE_PAE.to_ne_bytes().to_vec(),
             ),
+            // EAPOL-Key must go out unencrypted even after the
+            // pairwise key is installed (message 4 is sent after
+            // InstallPairwiseKey, and the AP cannot decrypt it
+            // until it has verified M4 and installed its side).
+            // Without this flag mac80211 encrypts M4 with the TK,
+            // hostapd drops it, and the AP deauthenticates with
+            // reason 15 (4WAY_HANDSHAKE_TIMEOUT) seconds after a
+            // locally-"connected" handshake -- measured on
+            // mac80211_hwsim 2026-12-24.
+            (ATTR_CONTROL_PORT_NO_ENCRYPT, Vec::new()),
             (ATTR_FRAME, frame.to_vec()),
         ],
     )
@@ -319,7 +408,13 @@ pub fn build_new_key(family_id: u16, seq: u32, params: &NewKey<'_>) -> Vec<u8> {
         (ATTR_KEY_IDX, vec![key_idx]),
         (ATTR_KEY_CIPHER, CIPHER_CCMP.to_ne_bytes().to_vec()),
         (ATTR_KEY_DATA, key.to_vec()),
-        (ATTR_KEY_SEQ, rsc.to_vec()),
+        // CCMP RSC is the 6-byte PN; the EAPOL key RSC field is
+        // 8 bytes and the kernel rejects NEW_KEY with EINVAL if
+        // all 8 are passed (measured on mac80211_hwsim
+        // 2026-12-24: association + M1-M3 fine, key install
+        // EINVAL). Pass the low 6 bytes, little-endian PN order
+        // as it arrived.
+        (ATTR_KEY_SEQ, rsc[..6].to_vec()),
         (
             ATTR_KEY_TYPE,
             if pairwise {

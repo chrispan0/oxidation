@@ -335,52 +335,50 @@ impl<T: Transport> Session<T> {
         make_supplicant: impl FnOnce([u8; 6]) -> Result<Supplicant, String>,
     ) -> Result<[u8; 6], String> {
         let ifindex = self.ifindex;
-        self.request_ack("connect", |family, seq| {
-            nl80211::build_connect_control_port(family, seq, ifindex, ssid, bssid)
-        })?;
         let started = Instant::now();
         let deadline = started + timeout;
-        // Wait for the connect result event. STATUS_CODE is only
-        // present on failure; success carries the BSSID in ATTR_MAC.
-        let aa = loop {
-            let Some(msg) = self.next_message(remaining(deadline, "connect result")?)? else {
-                continue;
-            };
-            match msg.cmd {
-                Some(nl80211::CMD_CONNECT) => {
-                    if let Some(status) = msg.attr_u16(nl80211::ATTR_STATUS_CODE) {
-                        if status != 0 {
-                            return Err(format!("association failed: 802.11 status code {status}"));
-                        }
+        // Userspace SME: scan, pick the BSS, AUTHENTICATE, then
+        // ASSOCIATE. CMD_CONNECT (kernel SME) timed out with
+        // status 1 on mac80211_hwsim for every spelling tried
+        // including `iw connect`, while this flow associated
+        // immediately; see build_authenticate in nl80211.rs.
+        let results = self.scan(Some(ssid), timeout.min(Duration::from_secs(15)))?;
+        let bss = results
+            .into_iter()
+            .filter(|b| b.ssid.as_deref() == Some(ssid))
+            .filter(|b| bssid.is_none_or(|pin| pin == b.bssid))
+            .max_by_key(|b| b.signal_mbm.unwrap_or(i32::MIN))
+            .ok_or_else(|| {
+                format!(
+                    "SSID {:?} not found in scan{}",
+                    String::from_utf8_lossy(ssid),
+                    if bssid.is_some() {
+                        " at pinned BSSID"
+                    } else {
+                        ""
                     }
-                    match msg.attr_mac(nl80211::ATTR_MAC).or(bssid) {
-                        Some(aa) => break aa,
-                        None => {
-                            return Err("connect result carried no BSSID and none was pinned".into())
-                        }
-                    }
-                }
-                Some(nl80211::CMD_DISCONNECT) => {
-                    return Err("disconnected by AP/driver during association".into());
-                }
-                _ => {
-                    // EAPOL can race ahead of our reading the connect
-                    // result; queue it for the handshake loop.
-                    self.pending.push_back(msg);
-                    if self.pending.len() > 64 {
-                        return Err("connect: event flood".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                    if let Some(datagram) = self.transport.recv(RECV_SLICE)? {
-                        for raw in split_messages(&datagram) {
-                            if let Some(m) = nl80211::parse_message(raw) {
-                                self.pending.push_back(m);
-                            }
-                        }
-                    }
-                }
-            }
-        };
+                )
+            })?;
+        if bss.frequency_mhz == 0 {
+            return Err("scan result carried no frequency".into());
+        }
+        let aa = bss.bssid;
+        self.request_ack("authenticate", |family, seq| {
+            nl80211::build_authenticate(family, seq, ifindex, aa, ssid, bss.frequency_mhz)
+        })?;
+        let status = self.wait_mlme(nl80211::CMD_AUTHENTICATE, aa, deadline, "authenticate")?;
+        if status != 0 {
+            return Err(format!(
+                "authentication failed: 802.11 status code {status}"
+            ));
+        }
+        self.request_ack("associate", |family, seq| {
+            nl80211::build_associate(family, seq, ifindex, aa, ssid, bss.frequency_mhz)
+        })?;
+        let status = self.wait_mlme(nl80211::CMD_ASSOCIATE, aa, deadline, "associate")?;
+        if status != 0 {
+            return Err(format!("association failed: 802.11 status code {status}"));
+        }
         let mut supplicant = make_supplicant(aa)?;
         loop {
             if Instant::now() >= deadline {
@@ -413,6 +411,65 @@ impl<T: Transport> Session<T> {
                     let actions = supplicant.tick(started.elapsed().as_secs());
                     if self.apply_actions(aa, actions)? {
                         return Ok(aa);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wait for an AUTHENTICATE/ASSOCIATE result event from `aa`
+    /// and return its 802.11 status code (0 = success). The
+    /// kernel reports the status inside the management frame in
+    /// ATTR_FRAME (auth: algo/transaction/status at bytes
+    /// 24/26/28; assoc resp: capability/status/AID at 24/26/28),
+    /// or ATTR_STATUS_CODE on some drivers; TIMED_OUT means the
+    /// AP never answered. Other events (EAPOL M1 can race the
+    /// associate result, the CMD_CONNECT result follows it) queue
+    /// for the handshake loop instead of being dropped.
+    fn wait_mlme(
+        &mut self,
+        cmd: u8,
+        aa: [u8; 6],
+        deadline: Instant,
+        what: &str,
+    ) -> Result<u16, String> {
+        loop {
+            let Some(msg) = self.next_message(remaining(deadline, what)?)? else {
+                continue;
+            };
+            if msg.cmd == Some(cmd) && msg.seq == 0 {
+                if msg.attr_bytes(nl80211::ATTR_TIMED_OUT).is_some() {
+                    return Err(format!("{what} timed out: AP did not answer"));
+                }
+                if let Some(status) = msg.attr_u16(nl80211::ATTR_STATUS_CODE) {
+                    return Ok(status);
+                }
+                let frame = msg
+                    .attr_bytes(nl80211::ATTR_FRAME)
+                    .ok_or_else(|| format!("{what} result carried no frame"))?;
+                // addr2 (transmitter) must be the AP we addressed.
+                if frame.len() < 30 || frame[10..16] != aa {
+                    continue;
+                }
+                let offset = if cmd == nl80211::CMD_AUTHENTICATE {
+                    28
+                } else {
+                    26
+                };
+                return Ok(u16::from_le_bytes([frame[offset], frame[offset + 1]]));
+            }
+            if msg.cmd == Some(nl80211::CMD_DISCONNECT) {
+                return Err(format!("disconnected by AP/driver during {what}"));
+            }
+            self.pending.push_back(msg);
+            if self.pending.len() > 64 {
+                return Err(format!("{what}: event flood"));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            if let Some(datagram) = self.transport.recv(RECV_SLICE)? {
+                for raw in split_messages(&datagram) {
+                    if let Some(m) = nl80211::parse_message(raw) {
+                        self.pending.push_back(m);
                     }
                 }
             }
@@ -521,6 +578,37 @@ mod tests {
         out.extend_from_slice(&0u32.to_ne_bytes());
         out.extend_from_slice(&0i32.to_ne_bytes());
         out
+    }
+
+    /// AUTHENTICATE/ASSOCIATE result event the way mac80211 sends
+    /// it: the management frame in ATTR_FRAME, status inside it.
+    fn mlme_event(cmd: u8, status: u16) -> Vec<u8> {
+        let mut frame = vec![0u8; 30];
+        // frame control: auth resp 0x00b0, assoc resp 0x0010 (LE)
+        let fc: u16 = if cmd == nl80211::CMD_AUTHENTICATE {
+            0x00b0
+        } else {
+            0x0010
+        };
+        frame[0..2].copy_from_slice(&fc.to_le_bytes());
+        frame[4..10].copy_from_slice(&SPA); // addr1: us
+        frame[10..16].copy_from_slice(&AA); // addr2: AP
+        frame[16..22].copy_from_slice(&AA); // addr3: BSSID
+        let offset = if cmd == nl80211::CMD_AUTHENTICATE {
+            28
+        } else {
+            26
+        };
+        frame[offset..offset + 2].copy_from_slice(&status.to_le_bytes());
+        nl80211::build_message(
+            FAMILY,
+            cmd,
+            0,
+            &[
+                (nl80211::ATTR_IFINDEX, 3u32.to_ne_bytes().to_vec()),
+                (nl80211::ATTR_FRAME, frame),
+            ],
+        )
     }
 
     fn family_reply(seq: u32) -> Vec<u8> {
@@ -693,29 +781,28 @@ mod tests {
                     datagram.extend_from_slice(&done(msg.seq));
                     self.inbox.push_back(datagram);
                 }
-                nl80211::CMD_CONNECT => {
+                nl80211::CMD_AUTHENTICATE => {
                     if let Some(errno) = self.fail_connect_errno {
                         self.inbox.push_back(ack(msg.seq, errno));
                     } else {
-                        // Connect result races ahead of the ACK:
-                        // driver must queue, not drop, the event.
-                        let mut attrs = vec![(nl80211::ATTR_MAC, AA.to_vec())];
-                        if let Some(status) = self.assoc_status {
-                            attrs.push((nl80211::ATTR_STATUS_CODE, status.to_ne_bytes().to_vec()));
-                        }
-                        self.inbox.push_back(nl80211::build_message(
-                            FAMILY,
-                            nl80211::CMD_CONNECT,
-                            0,
-                            &attrs,
-                        ));
                         self.inbox.push_back(ack(msg.seq, 0));
-                        if self.assoc_status.is_none() {
-                            let m1 = self.message1();
-                            let event = self.control_port_event(m1);
-                            self.inbox.push_back(event);
-                        }
+                        self.inbox
+                            .push_back(mlme_event(nl80211::CMD_AUTHENTICATE, 0));
                     }
+                }
+                nl80211::CMD_ASSOCIATE => {
+                    self.inbox.push_back(ack(msg.seq, 0));
+                    if self.assoc_status.is_none() {
+                        // M1 races ahead of the associate result:
+                        // driver must queue, not drop, the event.
+                        let m1 = self.message1();
+                        let event = self.control_port_event(m1);
+                        self.inbox.push_back(event);
+                    }
+                    self.inbox.push_back(mlme_event(
+                        nl80211::CMD_ASSOCIATE,
+                        self.assoc_status.unwrap_or(0),
+                    ));
                 }
                 nl80211::CMD_CONTROL_PORT_FRAME => {
                     let frame = msg.attr_bytes(nl80211::ATTR_FRAME).expect("frame").to_vec();
@@ -793,14 +880,17 @@ mod tests {
             })
             .expect("connect+handshake");
         assert_eq!(aa, AA);
-        // Exact kernel-facing sequence: resolve, connect, M2,
-        // pairwise NEW_KEY, SET_KEY default, group NEW_KEY, M4,
-        // SET_STATION authorized.
+        // Exact kernel-facing sequence: resolve, scan, dump,
+        // authenticate, associate, M2, pairwise NEW_KEY, SET_KEY
+        // default, group NEW_KEY, M4, SET_STATION authorized.
         assert_eq!(
             session.transport.sent_cmds,
             vec![
                 nl80211::CTRL_CMD_GETFAMILY,
-                nl80211::CMD_CONNECT,
+                nl80211::CMD_TRIGGER_SCAN,
+                nl80211::CMD_GET_SCAN,
+                nl80211::CMD_AUTHENTICATE,
+                nl80211::CMD_ASSOCIATE,
                 nl80211::CMD_CONTROL_PORT_FRAME, // M2
                 nl80211::CMD_NEW_KEY,            // pairwise
                 nl80211::CMD_SET_KEY,            // default
@@ -819,7 +909,7 @@ mod tests {
         let mut session = Session::open(mock, 3).expect("open");
         let err = session
             .connect_and_handshake(b"OxidationPure", None, Duration::from_secs(5), |_| {
-                panic!("supplicant must not be built when CONNECT is rejected")
+                panic!("supplicant must not be built when AUTHENTICATE is rejected")
             })
             .unwrap_err();
         assert!(err.contains("errno 95"), "got: {err}");
