@@ -66,7 +66,7 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, IsTerminal as _, Read, Write},
     net::{Ipv4Addr, UdpSocket},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -118,7 +118,17 @@ pub struct PureConfig {
     pub dns: Vec<Ipv4Addr>,
     pub dhcp_timeout: Duration,
     pub shell: PathBuf,
+    /// Primary console (first entry of pure.conf `console=`).
     pub console: PathBuf,
+    /// Further consoles from a comma-separated pure.conf
+    /// `console=` list (e.g. `console=/dev/tty0,/dev/ttyS0`).
+    pub extra_consoles: Vec<PathBuf>,
+    /// Consoles named by kernel `console=` cmdline tokens, in
+    /// cmdline order. The shipped GRUB cmdline names both
+    /// ttyS0 and tty0, so serial/headless and bare-metal VGA
+    /// both get the wizard and a getty (2026-12-25: tty0-only
+    /// made PID 1, the wizard, and login invisible over serial).
+    pub cmdline_consoles: Vec<PathBuf>,
     pub getty: bool,
     /// Kernel module paths, loaded in order with `finit_module`.
     pub modules: Vec<PathBuf>,
@@ -194,6 +204,8 @@ impl Default for PureConfig {
             dhcp_timeout: Duration::from_millis(2500),
             shell: PathBuf::from("/bin/sh"),
             console: PathBuf::from("/dev/tty0"),
+            extra_consoles: Vec::new(),
+            cmdline_consoles: Vec::new(),
             getty: true,
             modules: Vec::new(),
             services: Vec::new(),
@@ -289,7 +301,27 @@ impl PureConfig {
                     )
                 }
                 "shell" => config.shell = value.into(),
-                "console" => config.console = value.into(),
+                "console" => {
+                    // Comma-separated list: first entry is the
+                    // primary console, the rest are additional
+                    // consoles that also get the wizard/getty
+                    // and mirrored PID 1 log lines.
+                    let mut entries = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|entry| !entry.is_empty());
+                    match entries.next() {
+                        Some(first) => {
+                            config.console = first.into();
+                            config.extra_consoles = entries.map(PathBuf::from).collect();
+                        }
+                        None => {
+                            return Err(
+                                "pure.conf: console must name at least one device".to_string()
+                            )
+                        }
+                    }
+                }
                 "getty" => {
                     config.getty = value
                         .parse()
@@ -355,6 +387,23 @@ impl PureConfig {
                 continue;
             };
             match key {
+                "console" => {
+                    // `console=ttyS0,115200` -> /dev/ttyS0. Only
+                    // plain device names are accepted: a cmdline
+                    // token must never turn into a path traversal
+                    // that PID 1 opens as root.
+                    let name = value.split(',').next().unwrap_or_default();
+                    if !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                    {
+                        let device = PathBuf::from(format!("/dev/{name}"));
+                        if !self.cmdline_consoles.contains(&device) {
+                            self.cmdline_consoles.push(device);
+                        }
+                    }
+                }
                 "oxidation.slot" => {
                     if value == "a" || value == "b" {
                         self.slot = value.chars().next();
@@ -425,6 +474,28 @@ impl PureConfig {
                 _ => {}
             }
         }
+    }
+}
+
+impl PureConfig {
+    /// Every console that gets the first-boot wizard, a getty,
+    /// and mirrored PID 1 log lines: the pure.conf list first
+    /// (primary console first, so bare-metal VGA stays first),
+    /// then any kernel `console=` devices not already listed.
+    /// With the shipped pure.conf (`/dev/tty0,/dev/ttyS0`) and
+    /// GRUB cmdline (`console=ttyS0,115200 console=tty0`) this
+    /// is exactly `[tty0, ttyS0]`; an installed disk whose
+    /// bootloader passes only `console=ttyS0` still serves
+    /// tty0 from pure.conf. Devices that do not exist or are
+    /// not TTYs are skipped by the consumers, never fatal.
+    pub fn consoles(&self) -> Vec<PathBuf> {
+        let mut consoles = vec![self.console.clone()];
+        for device in self.extra_consoles.iter().chain(&self.cmdline_consoles) {
+            if !consoles.contains(device) {
+                consoles.push(device.clone());
+            }
+        }
+        consoles
     }
 }
 
@@ -515,25 +586,81 @@ fn ensure_admin_account_files(config: &PureConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Consoles PID 1 log lines mirror to. Defaults to the shipped
+/// pair so even the banner/mount lines before pure.conf is read
+/// reach both VGA and serial; `run_pure` replaces it with the
+/// configured list once parsed.
+static LOG_CONSOLES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn set_log_consoles(consoles: Vec<PathBuf>) {
+    if let Ok(mut slot) = LOG_CONSOLES.lock() {
+        *slot = consoles;
+    }
+}
+
+fn log_consoles() -> Vec<PathBuf> {
+    match LOG_CONSOLES.lock() {
+        Ok(slot) if !slot.is_empty() => slot.clone(),
+        _ => vec![PathBuf::from("/dev/tty0"), PathBuf::from("/dev/ttyS0")],
+    }
+}
+
+/// Which consoles still need a mirrored copy of a log line that
+/// already went to stderr. `stderr_target` is the
+/// `/proc/self/fd/2` link; when it is `/dev/console`,
+/// `active_console` (last name in
+/// `/sys/class/tty/console/active`, the kernel's preferred
+/// console) names the device stderr already reached, so that
+/// one is skipped and the rest still get the line. Pure
+/// function so the no-duplicate/no-silence matrix is tested.
+fn mirror_targets(
+    stderr_target: &str,
+    active_console: Option<&str>,
+    consoles: &[PathBuf],
+) -> Vec<PathBuf> {
+    let already = if stderr_target == "/dev/console" || stderr_target == "/dev/tty" {
+        // /dev/console is the last console= device; without
+        // sysfs evidence assume tty0 (the shipped GRUB order
+        // puts console=tty0 last, and duplicating on serial is
+        // less bad than duplicating on the laptop screen).
+        Some(format!("/dev/{}", active_console.unwrap_or("tty0")))
+    } else if stderr_target.starts_with("/dev/") {
+        Some(stderr_target.to_string())
+    } else {
+        None
+    };
+    consoles
+        .iter()
+        .filter(|device| Some(device.to_string_lossy().as_ref()) != already.as_deref())
+        .cloned()
+        .collect()
+}
+
 fn write_console(line: &str) {
-    // Bare metal has no serial port: /dev/console is whichever
-    // console= came last, and the shipped order used to make it
-    // ttyS0, so PID 1 was invisible on the ThinkPad E490 (kernel
-    // reached "Run /init", then silence). Write the physical
-    // console and kmsg directly, best-effort, never panicking on
-    // a closed or absent stderr the way eprintln! can.
+    // /dev/console is whichever console= came last. The shipped
+    // order (console=ttyS0,115200 console=tty0) makes it tty0:
+    // visible on the ThinkPad E490, but PID 1 was silent over
+    // serial/headless (2026-12-25 alpha proof). Mirror every
+    // line to the other configured consoles, best-effort, never
+    // panicking on a closed or absent stderr the way eprintln!
+    // can, and never blocking boot on a serial port with no
+    // receiver: mirror opens are O_NONBLOCK|O_NOCTTY and a
+    // full/absent serial buffer drops the copy, not the boot.
     let _ = writeln!(io::stderr().lock(), "{line}");
-    // Mirror to the physical console only when stderr is not
-    // already it (direct-kernel serial boots), else every line
-    // prints twice on the laptop screen.
     let stderr_target = fs::read_link("/proc/self/fd/2")
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if !matches!(
-        stderr_target.as_str(),
-        "/dev/tty0" | "/dev/console" | "/dev/tty"
-    ) {
-        if let Ok(mut file) = OpenOptions::new().write(true).open("/dev/tty0") {
+    let active = fs::read_to_string("/sys/class/tty/console/active").ok();
+    let active_console = active
+        .as_deref()
+        .and_then(|text| text.split_whitespace().last());
+    for device in mirror_targets(&stderr_target, active_console, &log_consoles()) {
+        let flags = rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOCTTY
+            | rustix::fs::OFlags::CLOEXEC;
+        if let Ok(fd) = rustix::fs::open(&device, flags, rustix::fs::Mode::empty()) {
+            let mut file = File::from(fd);
             let _ = writeln!(file, "{line}");
         }
     }
@@ -2029,11 +2156,43 @@ fn build_services(
     Ok(services)
 }
 
-fn spawn_getty(config: &PureConfig, selinux: &crate::selinux::Outcome) -> io::Result<Child> {
-    let console_in = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&config.console)?;
+/// One getty per console. A console whose device is absent
+/// (ttyS0 node with no UART on bare metal) fails to spawn or
+/// exits at once; that console backs off to a 30 s retry and
+/// logs its spawn failure once, while the other console's
+/// getty is unaffected.
+struct GettyState {
+    console: PathBuf,
+    child: Option<Child>,
+    respawn_at: Instant,
+    started_at: Option<Instant>,
+    respawn_delay_secs: u64,
+    spawn_failure_logged: bool,
+}
+
+fn spawn_getty(
+    config: &PureConfig,
+    selinux: &crate::selinux::Outcome,
+    console: &Path,
+) -> io::Result<Child> {
+    // O_NONBLOCK|O_NOCTTY on the open: a serial device with no
+    // carrier (or no UART behind the node on bare metal) must
+    // never block PID 1's main loop in open(). The flag is
+    // cleared before spawn so the getty's reads block normally.
+    let flags = rustix::fs::OFlags::RDWR
+        | rustix::fs::OFlags::NONBLOCK
+        | rustix::fs::OFlags::NOCTTY
+        | rustix::fs::OFlags::CLOEXEC;
+    let console_in = File::from(
+        rustix::fs::open(console, flags, rustix::fs::Mode::empty()).map_err(io::Error::from)?,
+    );
+    if !console_in.is_terminal() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a TTY", console.display()),
+        ));
+    }
+    rustix::fs::fcntl_setfl(&console_in, rustix::fs::OFlags::empty()).map_err(io::Error::from)?;
     let console_out = console_in.try_clone()?;
     let console_err = console_in.try_clone()?;
     // Session-launch through our own binary so the shell gets its
@@ -2064,6 +2223,7 @@ fn spawn_getty(config: &PureConfig, selinux: &crate::selinux::Outcome) -> io::Re
         .arg("--")
         .arg("/bin/oxsh")
         .env("OX_GETTY", "1")
+        .env("OX_CONSOLE", console)
         .env("OX_LOGIN_SHELL", &config.shell)
         .env("SHELL", &config.shell)
         .env("OX_ADMIN_USER", &config.admin_user)
@@ -2120,6 +2280,7 @@ pub fn run_pure() -> io::Result<()> {
     if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
         config.apply_cmdline(&cmdline);
     }
+    set_log_consoles(config.consoles());
 
     let stage2 = env::var("OX_PURE_STAGE").is_ok_and(|v| v == "2");
     mount_pseudo_filesystems();
@@ -2133,6 +2294,16 @@ pub fn run_pure() -> io::Result<()> {
     if let Ok(cmdline) = fs::read_to_string("/proc/cmdline") {
         config.apply_cmdline(&cmdline);
     }
+    set_log_consoles(config.consoles());
+    log(&format!(
+        "consoles: {} (wizard/getty/log on each present TTY)",
+        config
+            .consoles()
+            .iter()
+            .map(|device| device.display().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    ));
 
     let selinux = apply_selinux(&config);
 
@@ -2292,24 +2463,35 @@ pub fn run_pure() -> io::Result<()> {
         {
             seed_wait_secs = "0";
         }
+        // The wizard is offered on every console (VGA + serial):
+        // firstboot mirrors prompts to each present TTY and
+        // accepts answers from any of them, so a headless
+        // serial operator and a bare-metal operator both see
+        // first-boot setup. Timeout/no-input stays fail-closed.
+        let mut firstboot_args: Vec<String> = vec![
+            "--var".into(),
+            "/var".into(),
+            "--admin-user".into(),
+            config.admin_user.clone(),
+            "--admin-uid".into(),
+            uid.clone(),
+            "--admin-gid".into(),
+            gid.clone(),
+            wizard_flag.into(),
+            "--wizard-timeout-secs".into(),
+            wizard_timeout.clone(),
+            "--seed-wait-secs".into(),
+            seed_wait_secs.into(),
+        ];
+        for console in config.consoles() {
+            firstboot_args.push("--wizard-console".into());
+            firstboot_args.push(console.to_string_lossy().into_owned());
+        }
+        let firstboot_arg_refs: Vec<&str> = firstboot_args.iter().map(String::as_str).collect();
         let ok = run_oneshot(
             "firstboot",
             "/bin/oxidation-pure-firstboot",
-            &[
-                "--var",
-                "/var",
-                "--admin-user",
-                &config.admin_user,
-                "--admin-uid",
-                &uid,
-                "--admin-gid",
-                &gid,
-                wizard_flag,
-                "--wizard-timeout-secs",
-                &wizard_timeout,
-                "--seed-wait-secs",
-                seed_wait_secs,
-            ],
+            &firstboot_arg_refs,
             &selinux,
         );
         // Crown jewels now exist; fix any label firstboot could
@@ -2527,14 +2709,22 @@ pub fn run_pure() -> io::Result<()> {
     } else {
         log(&format!(
             "OXIDATION_PURE_NOT_READY pid={pid} reason={}",
-            fail_closed
-                .as_deref()
-                .unwrap_or("no services started")
+            fail_closed.as_deref().unwrap_or("no services started")
         ));
     }
 
-    let mut getty: Option<Child> = None;
-    let mut getty_respawn_at = Instant::now();
+    let mut gettys: Vec<GettyState> = config
+        .consoles()
+        .into_iter()
+        .map(|console| GettyState {
+            console,
+            child: None,
+            respawn_at: Instant::now(),
+            started_at: None,
+            respawn_delay_secs: 1,
+            spawn_failure_logged: false,
+        })
+        .collect();
     loop {
         for signal in catcher.poll() {
             match signal {
@@ -2552,8 +2742,10 @@ pub fn run_pure() -> io::Result<()> {
                     if let Some(mut child) = wifi_boot.child.take() {
                         let _ = child.kill();
                     }
-                    if let Some(mut child) = getty.take() {
-                        let _ = child.kill();
+                    for getty in &mut gettys {
+                        if let Some(mut child) = getty.child.take() {
+                            let _ = child.kill();
+                        }
                     }
                     shutdown(action);
                 }
@@ -2573,8 +2765,10 @@ pub fn run_pure() -> io::Result<()> {
                 if let Some(mut child) = wifi_boot.child.take() {
                     let _ = child.kill();
                 }
-                if let Some(mut child) = getty.take() {
-                    let _ = child.kill();
+                for getty in &mut gettys {
+                    if let Some(mut child) = getty.child.take() {
+                        let _ = child.kill();
+                    }
                 }
                 shutdown(action);
             }
@@ -2608,44 +2802,81 @@ pub fn run_pure() -> io::Result<()> {
         }
 
         if config.getty {
-            let exited = match getty.as_mut() {
-                Some(child) => match child.try_wait() {
-                    Ok(Some(status)) => {
-                        log(&format!("console shell exited ({status}); respawning"));
-                        true
-                    }
-                    Ok(None) => false,
-                    // Reaped by the orphan scanner first.
-                    Err(_) => true,
-                },
-                None => false,
-            };
-            if exited {
-                getty = None;
-                getty_respawn_at = Instant::now() + Duration::from_secs(1);
-            }
-            if getty.is_none() && Instant::now() >= getty_respawn_at {
-                match spawn_getty(&config, &selinux) {
-                    Ok(child) => {
-                        // Console session inside the delegated user
-                        // slice, like ssh, so compose up works from
-                        // the console too (common-ancestor rule).
-                        let parent = format!("user-{}.slice", config.admin_uid);
-                        match CgroupManager::default().place_in(
-                            Some(&parent),
-                            "console",
-                            child.id(),
-                        ) {
-                            crate::cgroup::CgroupOutcome::Placed { .. } => {}
-                            crate::cgroup::CgroupOutcome::Skipped { reason } => {
-                                log(&format!("console cgroup placement skipped: {reason}"))
-                            }
+            for getty in &mut gettys {
+                let exited = match getty.child.as_mut() {
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(status)) => {
+                            log(&format!(
+                                "console shell on {} exited ({status}); respawning",
+                                getty.console.display()
+                            ));
+                            true
                         }
-                        getty = Some(child);
+                        Ok(None) => false,
+                        // Reaped by the orphan scanner first.
+                        Err(_) => true,
+                    },
+                    None => false,
+                };
+                if exited {
+                    // A getty that dies at once (dead serial
+                    // device) backs off to 30 s instead of
+                    // respawn-spamming the log; a long-lived
+                    // session resets to the 1 s respawn.
+                    let lived = getty
+                        .started_at
+                        .map(|started| started.elapsed())
+                        .unwrap_or_default();
+                    if lived >= Duration::from_secs(30) {
+                        getty.respawn_delay_secs = 1;
                     }
-                    Err(error) => {
-                        log(&format!("getty spawn failed: {error}"));
-                        getty_respawn_at = Instant::now() + Duration::from_secs(5);
+                    getty.child = None;
+                    getty.started_at = None;
+                    getty.respawn_at =
+                        Instant::now() + Duration::from_secs(getty.respawn_delay_secs);
+                    getty.respawn_delay_secs = (getty.respawn_delay_secs * 2).min(30);
+                }
+                if getty.child.is_none() && Instant::now() >= getty.respawn_at {
+                    match spawn_getty(&config, &selinux, &getty.console) {
+                        Ok(child) => {
+                            // Console session inside the delegated
+                            // user slice, like ssh, so compose up
+                            // works from the console too
+                            // (common-ancestor rule). One cgroup
+                            // leaf per console.
+                            let parent = format!("user-{}.slice", config.admin_uid);
+                            let leaf = format!(
+                                "console-{}",
+                                getty
+                                    .console
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "tty".into())
+                            );
+                            match CgroupManager::default().place_in(
+                                Some(&parent),
+                                &leaf,
+                                child.id(),
+                            ) {
+                                crate::cgroup::CgroupOutcome::Placed { .. } => {}
+                                crate::cgroup::CgroupOutcome::Skipped { reason } => {
+                                    log(&format!("console cgroup placement skipped: {reason}"))
+                                }
+                            }
+                            getty.child = Some(child);
+                            getty.started_at = Some(Instant::now());
+                            getty.spawn_failure_logged = false;
+                        }
+                        Err(error) => {
+                            if !getty.spawn_failure_logged {
+                                log(&format!(
+                                    "getty spawn on {} failed: {error}; retrying every 30s",
+                                    getty.console.display()
+                                ));
+                                getty.spawn_failure_logged = true;
+                            }
+                            getty.respawn_at = Instant::now() + Duration::from_secs(30);
+                        }
                     }
                 }
             }
@@ -3422,23 +3653,30 @@ fn exec_firstboot_setup(admin_user: &str, admin_uid: u32, admin_gid: u32) -> io:
         }
         println!("first-boot setup: SELinux transition unavailable ({error}); permissive fallback");
     }
-    let error = Command::new("/bin/oxidation-pure-firstboot")
-        .args([
-            "--var",
-            "/var",
-            "--admin-user",
-            admin_user,
-            "--admin-uid",
-            &admin_uid.to_string(),
-            "--admin-gid",
-            &admin_gid.to_string(),
-            "--wizard",
-            "--wizard-timeout-secs",
-            "600",
-            "--seed-wait-secs",
-            "0",
-        ])
-        .exec();
+    let mut command = Command::new("/bin/oxidation-pure-firstboot");
+    command.args([
+        "--var",
+        "/var",
+        "--admin-user",
+        admin_user,
+        "--admin-uid",
+        &admin_uid.to_string(),
+        "--admin-gid",
+        &admin_gid.to_string(),
+        "--wizard",
+        "--wizard-timeout-secs",
+        "600",
+        "--seed-wait-secs",
+        "0",
+    ]);
+    // Rerun setup on this getty's own console (serial getty ->
+    // serial wizard), not /dev/console, which is the other
+    // console under the shipped cmdline. The other console's
+    // getty keeps running untouched.
+    if let Ok(console) = env::var("OX_CONSOLE") {
+        command.arg("--wizard-console").arg(console);
+    }
+    let error = command.exec();
     println!("first-boot setup failed to start: {error}");
     thread::sleep(Duration::from_secs(5));
     Ok(())
@@ -3717,6 +3955,76 @@ mod tests {
         assert_eq!(config.static_addr, Ipv4Addr::new(10, 0, 2, 15));
         assert_eq!(config.gateway, Some(Ipv4Addr::new(10, 0, 2, 2)));
         assert!(config.ip_from_cmdline);
+    }
+
+    #[test]
+    fn dual_console_from_pure_conf_and_cmdline() {
+        // Shipped shape: pure.conf lists tty0 first (bare-metal
+        // VGA), GRUB cmdline names ttyS0 then tty0. Both must be
+        // served, tty0 first, no duplicates.
+        let mut config = PureConfig::parse("console=/dev/tty0,/dev/ttyS0\n").unwrap();
+        config.apply_cmdline("console=ttyS0,115200 console=tty0 loglevel=7");
+        assert_eq!(
+            config.consoles(),
+            vec![PathBuf::from("/dev/tty0"), PathBuf::from("/dev/ttyS0")]
+        );
+        // Installed disk: bootloader passes only console=ttyS0,
+        // pure.conf still contributes tty0.
+        let mut installed = PureConfig::parse("console=/dev/tty0,/dev/ttyS0\n").unwrap();
+        installed.apply_cmdline("console=ttyS0 oxidation.slot=a");
+        assert_eq!(
+            installed.consoles(),
+            vec![PathBuf::from("/dev/tty0"), PathBuf::from("/dev/ttyS0")]
+        );
+        // Legacy single-console config + serial cmdline still
+        // gains the serial console.
+        let mut legacy = PureConfig::parse("console=/dev/tty0\n").unwrap();
+        legacy.apply_cmdline("console=ttyS0,115200 console=tty0");
+        assert_eq!(
+            legacy.consoles(),
+            vec![PathBuf::from("/dev/tty0"), PathBuf::from("/dev/ttyS0")]
+        );
+        // apply_cmdline runs twice at boot; no duplicates.
+        legacy.apply_cmdline("console=ttyS0,115200 console=tty0");
+        assert_eq!(legacy.consoles().len(), 2);
+        // A traversal-shaped console= token is ignored, never
+        // opened as a path by PID 1.
+        let mut hostile = PureConfig::default();
+        hostile.apply_cmdline("console=../../etc/passwd console=ttyS0");
+        assert_eq!(
+            hostile.consoles(),
+            vec![PathBuf::from("/dev/tty0"), PathBuf::from("/dev/ttyS0")]
+        );
+        // Empty console list is a config error, not silence.
+        assert!(PureConfig::parse("console=\n").is_err());
+    }
+
+    #[test]
+    fn log_mirror_reaches_serial_without_duplicating_vga() {
+        let consoles = vec![PathBuf::from("/dev/tty0"), PathBuf::from("/dev/ttyS0")];
+        // Shipped GRUB: stderr is /dev/console == tty0 (active
+        // list last entry), so only serial needs the copy.
+        assert_eq!(
+            mirror_targets("/dev/console", Some("tty0"), &consoles),
+            vec![PathBuf::from("/dev/ttyS0")]
+        );
+        // Installed disk: /dev/console == ttyS0, mirror to VGA.
+        assert_eq!(
+            mirror_targets("/dev/console", Some("ttyS0"), &consoles),
+            vec![PathBuf::from("/dev/tty0")]
+        );
+        // No sysfs evidence: assume tty0 (shipped order).
+        assert_eq!(
+            mirror_targets("/dev/console", None, &consoles),
+            vec![PathBuf::from("/dev/ttyS0")]
+        );
+        // stderr directly on a device: mirror to the other.
+        assert_eq!(
+            mirror_targets("/dev/ttyS0", Some("ttyS0"), &consoles),
+            vec![PathBuf::from("/dev/tty0")]
+        );
+        // stderr elsewhere (pipe/file): mirror to both.
+        assert_eq!(mirror_targets("pipe:[123]", None, &consoles), consoles);
     }
 
     #[test]

@@ -8,7 +8,9 @@
 //! ignored): an `OXSEED`-labelled volume carrying
 //! `oxidation-seed.toml`, a NoCloud `cidata` volume, image seed
 //! files (proof bundles), then the local-console wizard. The
-//! wizard runs only when `/dev/console` is a TTY and gives up at
+//! wizard is offered on every `--wizard-console` TTY (PID 1
+//! passes both the VGA and serial consoles; prompts mirror to
+//! each, answers are accepted from any) and gives up at
 //! `--wizard-timeout-secs`; timeout/no-input leaves the machine
 //! fail-closed. After a successful OXSEED apply the seed file is
 //! best-effort wiped (the var marker is authoritative either way).
@@ -43,7 +45,10 @@ struct Args {
     seed_wait_secs: u64,
     seed_wipe: bool,
     wizard: bool,
-    wizard_console: PathBuf,
+    /// Repeatable `--wizard-console`; empty means the shipped
+    /// pair (/dev/tty0 + /dev/ttyS0, falling back to
+    /// /dev/console when neither opens as a TTY).
+    wizard_consoles: Vec<PathBuf>,
     wizard_timeout_secs: u64,
 }
 
@@ -63,7 +68,7 @@ impl Default for Args {
             seed_wait_secs: 5,
             seed_wipe: true,
             wizard: true,
-            wizard_console: PathBuf::from("/dev/console"),
+            wizard_consoles: Vec::new(),
             wizard_timeout_secs: 600,
         }
     }
@@ -108,7 +113,8 @@ fn parse_args() -> Args {
             "--wizard" => args.wizard = true,
             "--no-wizard" => args.wizard = false,
             "--wizard-console" => {
-                args.wizard_console = PathBuf::from(value("--wizard-console"));
+                args.wizard_consoles
+                    .push(PathBuf::from(value("--wizard-console")));
             }
             "--wizard-timeout-secs" => {
                 args.wizard_timeout_secs =
@@ -121,7 +127,7 @@ fn parse_args() -> Args {
                      [--seed-authorized-keys FILE | --no-seed] \
                      [--oxseed-dir DIR] [--nocloud-dir DIR] \
                      [--no-seed-discovery] [--seed-wait-secs N] [--no-seed-wipe] \
-                     [--wizard | --no-wizard] [--wizard-console PATH] \
+                     [--wizard | --no-wizard] [--wizard-console PATH]... \
                      [--wizard-timeout-secs N]"
                 );
                 std::process::exit(0);
@@ -263,93 +269,158 @@ fn wipe_seed_file(mounted: &MountedSeed) {
 
 // ---- Console wizard IO --------------------------------------------
 
-/// Real console IO: prompts on `/dev/console`, answers read by a
-/// thread so the idle deadline can fire while a read blocks.
-/// The deadline is per-answer idle time, reset after every
-/// answer: a human reading, photographing, or thinking between
-/// prompts must not lose the whole setup (E490, 2026-12-25, the
-/// old overall 120 s deadline aborted mid-password and left a
-/// getty with no shadow to log in against). On timeout this
-/// process exits (fail closed), which also ends the blocked
-/// reader thread; nothing was written.
+/// Real console IO: prompts mirrored to every wizard console
+/// (VGA tty0 and serial ttyS0 under the shipped config),
+/// answers read by one thread per console into a shared channel
+/// so the idle deadline can fire while reads block and an
+/// answer from either console counts. The deadline is
+/// per-answer idle time, reset after every answer: a human
+/// reading, photographing, or thinking between prompts must not
+/// lose the whole setup (E490, 2026-12-25, the old overall
+/// 120 s deadline aborted mid-password and left a getty with no
+/// shadow to log in against). On timeout this process exits
+/// (fail closed), which also ends the blocked reader threads;
+/// nothing was written.
+///
+/// Both consoles are local-console trust, the same principal as
+/// before: whoever can type on VGA or serial could already run
+/// the wizard when it was single-console. A console that EOFs
+/// or errors (serial node with no UART) is dropped from the
+/// live set; only when every console is gone does the wizard
+/// see EOF. Opens are O_NONBLOCK|O_NOCTTY so a carrier-less
+/// serial device can never hang first boot; writers stay
+/// non-blocking (a full serial buffer drops prompt bytes
+/// rather than stalling setup), readers are cleared back to
+/// blocking for their threads.
 struct ConsoleIo {
-    writer: File,
-    answers: mpsc::Receiver<Option<String>>,
+    writers: Vec<File>,
+    answers: mpsc::Receiver<(usize, Option<String>)>,
+    /// Console indexes whose reader thread has not EOF'd.
+    live: std::collections::BTreeSet<usize>,
     timeout: Duration,
     deadline: Instant,
-    console: File,
+    /// One fd per console for termios (echo off for secrets on
+    /// every console, so a password typed on either is hidden).
+    consoles: Vec<File>,
 }
 
 impl ConsoleIo {
-    fn open(path: &Path, timeout: Duration) -> Option<Self> {
-        let writer = OpenOptions::new().write(true).open(path).ok()?;
-        let reader = File::open(path).ok()?;
-        if !reader.is_terminal() || !writer.is_terminal() {
-            return None;
-        }
-        let console = reader.try_clone().ok()?;
-        let (tx, answers) = mpsc::channel::<Option<String>>();
-        std::thread::spawn(move || {
-            let mut reader = reader;
-            let mut line = Vec::new();
-            let mut byte = [0u8; 1];
-            loop {
-                match reader.read(&mut byte) {
-                    Ok(0) => {
-                        let _ = tx.send(None);
-                        return;
-                    }
-                    Ok(_) => {
-                        if byte[0] == b'\n' {
-                            let text = String::from_utf8_lossy(&line).into_owned();
-                            line.clear();
-                            if tx.send(Some(text)).is_err() {
-                                return;
-                            }
-                        } else if byte[0] != b'\r' {
-                            // Cap a pasted line well above any key.
-                            if line.len() < 8192 {
-                                line.push(byte[0]);
+    fn open(paths: &[PathBuf], timeout: Duration) -> Option<Self> {
+        let mut writers = Vec::new();
+        let mut consoles = Vec::new();
+        let mut live = std::collections::BTreeSet::new();
+        let (tx, answers) = mpsc::channel::<(usize, Option<String>)>();
+        for path in paths {
+            let write_flags = rustix::fs::OFlags::WRONLY
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::NOCTTY
+                | rustix::fs::OFlags::CLOEXEC;
+            let read_flags = rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::NOCTTY
+                | rustix::fs::OFlags::CLOEXEC;
+            let Ok(writer_fd) = rustix::fs::open(path, write_flags, rustix::fs::Mode::empty())
+            else {
+                continue;
+            };
+            let Ok(reader_fd) = rustix::fs::open(path, read_flags, rustix::fs::Mode::empty())
+            else {
+                continue;
+            };
+            let writer = File::from(writer_fd);
+            let reader = File::from(reader_fd);
+            if !reader.is_terminal() || !writer.is_terminal() {
+                continue;
+            }
+            if rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::empty()).is_err() {
+                continue;
+            }
+            let Ok(console) = reader.try_clone() else {
+                continue;
+            };
+            let index = writers.len();
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut reader = reader;
+                let mut line = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    match reader.read(&mut byte) {
+                        Ok(0) => {
+                            let _ = tx.send((index, None));
+                            return;
+                        }
+                        Ok(_) => {
+                            if byte[0] == b'\n' {
+                                let text = String::from_utf8_lossy(&line).into_owned();
+                                line.clear();
+                                if tx.send((index, Some(text))).is_err() {
+                                    return;
+                                }
+                            } else if byte[0] != b'\r' {
+                                // Cap a pasted line well above any key.
+                                if line.len() < 8192 {
+                                    line.push(byte[0]);
+                                }
                             }
                         }
-                    }
-                    Err(_) => {
-                        let _ = tx.send(None);
-                        return;
+                        Err(_) => {
+                            let _ = tx.send((index, None));
+                            return;
+                        }
                     }
                 }
-            }
-        });
+            });
+            writers.push(writer);
+            consoles.push(console);
+            live.insert(index);
+        }
+        if writers.is_empty() {
+            return None;
+        }
         Some(Self {
-            writer,
+            writers,
             answers,
+            live,
             timeout,
             deadline: Instant::now() + timeout,
-            console,
+            consoles,
         })
     }
 
     fn read_answer(&mut self) -> Result<String, WizardError> {
-        let remaining = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(WizardError::Timeout)?;
-        match self.answers.recv_timeout(remaining) {
-            Ok(Some(line)) => {
-                self.deadline = Instant::now() + self.timeout;
-                Ok(line)
+        loop {
+            if self.live.is_empty() {
+                return Err(WizardError::Eof);
             }
-            Ok(None) => Err(WizardError::Eof),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(WizardError::Timeout),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(WizardError::Eof),
+            let remaining = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(WizardError::Timeout)?;
+            match self.answers.recv_timeout(remaining) {
+                Ok((_, Some(line))) => {
+                    self.deadline = Instant::now() + self.timeout;
+                    return Ok(line);
+                }
+                Ok((index, None)) => {
+                    // One console went away (dead serial node);
+                    // keep waiting on the rest with the same
+                    // deadline, never reset by an EOF.
+                    self.live.remove(&index);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return Err(WizardError::Timeout),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(WizardError::Eof),
+            }
         }
     }
 }
 
 impl WizardIo for ConsoleIo {
     fn say(&mut self, text: &str) {
-        let _ = self.writer.write_all(text.as_bytes());
-        let _ = self.writer.flush();
+        for writer in &mut self.writers {
+            let _ = writer.write_all(text.as_bytes());
+            let _ = writer.flush();
+        }
     }
 
     fn prompt(&mut self, text: &str) -> Result<String, WizardError> {
@@ -359,26 +430,37 @@ impl WizardIo for ConsoleIo {
 
     fn prompt_secret(&mut self, text: &str) -> Result<String, WizardError> {
         self.say(text);
-        // Echo off for the secret, restored afterwards (and on
-        // timeout the process exits; the getty that follows sets
-        // its own termios state when it prompts for login).
-        let original = rustix::termios::tcgetattr(&self.console).ok();
-        if let Some(termios) = &original {
-            let mut quiet = termios.clone();
-            quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
-            let _ = rustix::termios::tcsetattr(
-                &self.console,
-                rustix::termios::OptionalActions::Now,
-                &quiet,
-            );
+        // Echo off on every console for the secret, restored
+        // afterwards (and on timeout the process exits; the
+        // getty that follows sets its own termios state when it
+        // prompts for login).
+        let originals: Vec<Option<rustix::termios::Termios>> = self
+            .consoles
+            .iter()
+            .map(|console| rustix::termios::tcgetattr(console).ok())
+            .collect();
+        for (console, original) in self.consoles.iter().zip(&originals) {
+            if let Some(termios) = original {
+                let mut quiet = termios.clone();
+                quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
+                let _ = rustix::termios::tcsetattr(
+                    console,
+                    rustix::termios::OptionalActions::Now,
+                    &quiet,
+                );
+            }
         }
         let result = self.read_answer();
-        if let Some(termios) = &original {
-            let _ = rustix::termios::tcsetattr(
-                &self.console,
-                rustix::termios::OptionalActions::Now,
-                termios,
-            );
+        for (console, original) in self.consoles.iter().zip(&originals) {
+            if let Some(termios) = original {
+                let _ = rustix::termios::tcsetattr(
+                    console,
+                    rustix::termios::OptionalActions::Now,
+                    termios,
+                );
+            }
+        }
+        if originals.iter().any(Option::is_some) {
             self.say("\n");
         }
         result
@@ -447,16 +529,26 @@ fn main() {
     }
 
     let wizard_timeout = Duration::from_secs(args.wizard_timeout_secs);
-    let wizard_console = args.wizard_console.clone();
+    let wizard_consoles = if args.wizard_consoles.is_empty() {
+        vec![PathBuf::from("/dev/tty0"), PathBuf::from("/dev/ttyS0")]
+    } else {
+        args.wizard_consoles.clone()
+    };
     let default_admin = args.admin_user.clone();
     let mut wizard = move || -> Result<seed::SeedConfig, String> {
-        let mut io = ConsoleIo::open(&wizard_console, wizard_timeout).ok_or_else(|| {
-            format!(
-                "no seed found and {} is not a local console TTY; \
-                 attach an OXSEED/cidata seed volume or use the console",
-                wizard_console.display()
-            )
-        })?;
+        let mut io = ConsoleIo::open(&wizard_consoles, wizard_timeout)
+            .or_else(|| ConsoleIo::open(&[PathBuf::from("/dev/console")], wizard_timeout))
+            .ok_or_else(|| {
+                format!(
+                    "no seed found and none of {} is a local console TTY; \
+                     attach an OXSEED/cidata seed volume or use the console",
+                    wizard_consoles
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            })?;
         run_wizard(&mut io, &default_admin, "oxidation").map_err(|e| e.to_string())
     };
 
@@ -517,5 +609,56 @@ fn main() {
             eprintln!("OXIDATION_FIRSTBOOT_FAIL {error}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn io_with_live(live: &[usize]) -> (mpsc::Sender<(usize, Option<String>)>, ConsoleIo) {
+        let (tx, answers) = mpsc::channel();
+        (
+            tx,
+            ConsoleIo {
+                writers: Vec::new(),
+                answers,
+                live: live.iter().copied().collect(),
+                timeout: Duration::from_secs(60),
+                deadline: Instant::now() + Duration::from_secs(60),
+                consoles: Vec::new(),
+            },
+        )
+    }
+
+    #[test]
+    fn wizard_answer_from_either_console_counts() {
+        let (tx, mut io) = io_with_live(&[0, 1]);
+        tx.send((1, Some("serial-answer".into()))).unwrap();
+        assert_eq!(io.read_answer().unwrap(), "serial-answer");
+    }
+
+    #[test]
+    fn dead_console_eof_does_not_abort_wizard() {
+        // ttyS0 node with no UART EOFs at once; the VGA answer
+        // that follows must still be accepted.
+        let (tx, mut io) = io_with_live(&[0, 1]);
+        tx.send((1, None)).unwrap();
+        tx.send((0, Some("vga-answer".into()))).unwrap();
+        assert_eq!(io.read_answer().unwrap(), "vga-answer");
+        assert_eq!(io.live.len(), 1);
+    }
+
+    #[test]
+    fn all_consoles_gone_is_eof() {
+        let (tx, mut io) = io_with_live(&[0, 1]);
+        tx.send((0, None)).unwrap();
+        tx.send((1, None)).unwrap();
+        assert!(matches!(io.read_answer(), Err(WizardError::Eof)));
+    }
+
+    #[test]
+    fn non_tty_consoles_open_as_none() {
+        assert!(ConsoleIo::open(&[PathBuf::from("/dev/null")], Duration::from_secs(5)).is_none());
     }
 }
