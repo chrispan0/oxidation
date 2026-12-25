@@ -281,7 +281,7 @@ else
 fi
 
 rm -rf "$ROOTFS"
-mkdir -p "$ROOTFS/bin" "$ROOTFS/etc/oxidation" \
+mkdir -p "$ROOTFS/bin" "$ROOTFS/usr" "$ROOTFS/etc/oxidation" \
   "$ROOTFS/home" "$ROOTFS/lib/modules" "$ROOTFS/sysroot" \
   "$ROOTFS/proc" "$ROOTFS/sys" "$ROOTFS/dev" "$ROOTFS/run" \
   "$ROOTFS/tmp" "$ROOTFS/var/log" "$ROOTFS/root" \
@@ -433,6 +433,17 @@ fi
 # channel. Hardlinks to /init, so they cost no extra space.
 ln "$ROOTFS/init" "$ROOTFS/bin/poweroff"
 ln "$ROOTFS/init" "$ROOTFS/bin/reboot"
+# ps: no procps in brush+coreutils, so the /proc reader is an
+# argv0 mode of oxidation-init (bench finding 2026-12-25).
+ln "$ROOTFS/init" "$ROOTFS/bin/ps"
+# Merged-usr layout: /bin is the real directory in this builder,
+# so /usr/bin, /usr/sbin and /sbin are symlinks into it. Scripts
+# and harnesses assuming /usr/bin broke on the /bin-only alpha
+# rootfs (bench finding 2026-12-25); pure-build-rootfs.sh already
+# ships the inverse symlink.
+ln -s ../bin "$ROOTFS/usr/bin"
+ln -s ../bin "$ROOTFS/usr/sbin"
+ln -s bin "$ROOTFS/sbin"
 # In-VM POSIX gate: operators/proofs can run
 #   sh /etc/oxidation/brush-sh-conformance.sh /bin/sh
 install -m 0644 scripts/brush-sh-conformance.sh \

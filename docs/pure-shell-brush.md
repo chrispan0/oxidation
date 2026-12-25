@@ -28,6 +28,11 @@ shipped image, and scripts must not assume them.
 - `poweroff`/`reboot` are argv0 modes of oxidation-init, since
   brush has no shutdown builtin; they ask PID 1 through the
   authenticated-console channel, same as oxsh's builtins did.
+- `ps` is an argv0 mode of oxidation-init reading /proc, since
+  brush + coreutils ship no procps. `/usr/bin`, `/usr/sbin` and
+  `/sbin` symlink into `/bin` in the VM-builder rootfs (the
+  tarball assembler already had the inverse layout), so scripts
+  assuming `/usr/bin` work.
 - **No `/bin/bash`.** Brush's bash compatibility is a bonus for
   scripts that happen to use it, not a contract: Pure scripts
   are POSIX `sh`, and shipping a bash symlink would invite

@@ -2165,6 +2165,15 @@ pub fn request_shutdown_command(action: &str) {
     request_shutdown(action);
 }
 
+/// `ps` argv0 entry point: the shipped brush + coreutils shell has
+/// no procps, so process inspection was /proc-only in the alpha
+/// image (bench finding 2026-12-25). Same /proc reader as the oxsh
+/// `ps` builtin; extra args are accepted and ignored for now
+/// (`ps aux` muscle memory must not error).
+pub fn ps_command() {
+    shell_ps();
+}
+
 fn request_shutdown(action: &str) {
     let uid = rustix::process::getuid().as_raw();
     // Root, or the authenticated console admin (physical presence

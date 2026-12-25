@@ -57,6 +57,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         oxidation_init::pure::request_shutdown_command("reboot");
         return Ok(());
     }
+    // No procps in the shipped shell: `ps` is an argv0 mode of
+    // this binary reading /proc (same reader as the oxsh builtin).
+    if argv0_name == "ps" {
+        oxidation_init::pure::ps_command();
+        return Ok(());
+    }
     if argv0_name == "oxsh" || args.first().map(String::as_str) == Some("--pure-shell") {
         let shell_args: Vec<String> = if argv0_name == "oxsh" {
             args.clone()
