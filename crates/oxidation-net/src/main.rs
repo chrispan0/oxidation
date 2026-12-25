@@ -1,8 +1,10 @@
 //! `oxidation-netd`: Pure network daemon CLI.
 //!
-//! Subcommands are deliberately small and scriptable; the long-running
-//! supervisor loop (carrier watch -> DHCP -> apply -> renew) is the
-//! init track's integration point and reuses these exact code paths.
+//! Subcommands are deliberately small and scriptable. `dhcp
+//! --supervise` is the long-running lease supervisor (acquire ->
+//! apply -> T1 renew -> T2 rebind -> expiry re-acquire) that init
+//! runs as a service; carrier watch stays with init, which restarts
+//! netd on link changes.
 //!
 //!   oxidation-netd interfaces
 //!   oxidation-netd dhcp --iface eth0 [--server IP:PORT] [--bind IP:PORT]
@@ -16,9 +18,14 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use oxidation_net::dhcp::{Client, ClientConfig, UdpTransport};
+use oxidation_net::dhcp::{
+    renewal_action, renewal_retry_secs, Client, ClientConfig, Lease, LeaseError, RenewalAction,
+    UdpTransport,
+};
 use oxidation_net::dns::{render_resolv_conf, RecordType, Resolver};
-use oxidation_net::link::{discover_interfaces, plan_from_lease, Interface, NetlinkExecutor, Step};
+use oxidation_net::link::{
+    discover_interfaces, plan_remove_lease, plan_transition, Interface, NetlinkExecutor, Step,
+};
 
 const USAGE: &str = "\
 oxidation-netd — Oxidation Pure network stack (DHCP + DNS + link)
@@ -27,6 +34,7 @@ USAGE:
   oxidation-netd interfaces
   oxidation-netd dhcp --iface NAME [--server IP:PORT] [--bind IP:PORT]
                       [--hostname NAME] [--apply] [--resolv-conf PATH]
+                      [--supervise [--max-renewals N]]
   oxidation-netd dns NAME [--server IP] [--type A|AAAA|CNAME|MX|TXT|SRV|PTR]
   oxidation-netd link-apply --iface NAME --address IP/PREFIX [--gateway IP]
   oxidation-netd --version
@@ -34,7 +42,11 @@ USAGE:
 dhcp without --apply is a dry run: it acquires and prints the lease
 and the link plan, changing nothing. --server defaults to broadcast
 255.255.255.255:67 with bind 0.0.0.0:68 (needs privilege); the proof
-harness passes a unicast test server instead.
+harness passes a unicast test server instead. --supervise keeps the
+lease alive: unicast renew at T1, broadcast rebind at T2, drop and
+re-acquire on NAK or expiry, re-applying address/route/resolv.conf
+on every lease. --max-renewals N exits after N successful
+renew/rebind cycles (proof harness; default: run forever).
 ";
 
 fn now_unix() -> u64 {
@@ -93,36 +105,18 @@ fn cmd_interfaces() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_dhcp(args: &[String]) -> Result<(), String> {
-    let iface_name = flag_value(args, "--iface").ok_or("--iface NAME is required")?;
-    let iface = find_interface(&iface_name)?;
-    if iface.wireless {
-        return Err(format!(
-            "{iface_name} is wireless: Pure has no Rust WPA supplicant yet \
-             (see docs/pure-network-ssh.md Wi-Fi gap); DHCP cannot start \
-             until association exists"
-        ));
-    }
-    let server: SocketAddr = flag_value(args, "--server")
-        .unwrap_or_else(|| "255.255.255.255:67".into())
-        .parse()
-        .map_err(|_| "bad --server IP:PORT")?;
-    let bind: SocketAddr = flag_value(args, "--bind")
-        .unwrap_or_else(|| "0.0.0.0:68".into())
-        .parse()
-        .map_err(|_| "bad --bind IP:PORT")?;
-    let transport = UdpTransport::new(bind, server)?;
-    let mut client = Client::new(
-        transport,
-        ClientConfig {
-            mac: iface.mac,
-            hostname: flag_value(args, "--hostname"),
-            ..ClientConfig::default()
-        },
-        entropy(),
+fn print_lease(event: &str, lease: &Lease) {
+    println!(
+        "event={event} address={}/{} server={} lease_secs={} t1_secs={} t2_secs={} renew_at={} expires={}",
+        lease.address,
+        lease.prefix_len,
+        lease.server,
+        lease.lease_secs,
+        lease.t1_secs,
+        lease.t2_secs,
+        lease.renew_at_unix(),
+        lease.expires_unix()
     );
-    let lease = client.acquire(now_unix())?;
-    println!("address={}/{}", lease.address, lease.prefix_len);
     println!(
         "routers={}",
         lease
@@ -144,34 +138,155 @@ fn cmd_dhcp(args: &[String]) -> Result<(), String> {
     if let Some(domain) = &lease.domain {
         println!("domain={domain}");
     }
-    println!("server={}", lease.server);
-    println!(
-        "lease_secs={} t1_secs={} t2_secs={} renew_at={} expires={}",
-        lease.lease_secs,
-        lease.t1_secs,
-        lease.t2_secs,
-        lease.renew_at_unix(),
-        lease.expires_unix()
-    );
-    let plan = plan_from_lease(&iface, &lease);
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+}
+
+fn apply_lease(
+    iface: &Interface,
+    old: Option<&Lease>,
+    lease: &Lease,
+    apply: bool,
+    resolv_conf: Option<&str>,
+) -> Result<(), String> {
+    let plan = plan_transition(iface, old, lease);
     for step in &plan {
         println!("plan: {}", step.describe());
     }
-    if args.iter().any(|arg| arg == "--apply") {
+    if apply {
         let mut executor = NetlinkExecutor::new()?;
         executor.apply_plan(&plan)?;
         println!("applied=yes");
     } else {
         println!("applied=no (dry run; pass --apply)");
     }
-    if let Some(path) = flag_value(args, "--resolv-conf") {
+    if let Some(path) = resolv_conf {
         let servers: Vec<IpAddr> = lease.dns_servers.iter().copied().map(IpAddr::V4).collect();
         let domains: Vec<String> = lease.domain.iter().cloned().collect();
-        std::fs::write(&path, render_resolv_conf(&servers, &domains))
+        std::fs::write(path, render_resolv_conf(&servers, &domains))
             .map_err(|e| format!("write {path}: {e}"))?;
         println!("resolv_conf={path}");
     }
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
     Ok(())
+}
+
+fn cmd_dhcp(args: &[String]) -> Result<(), String> {
+    let iface_name = flag_value(args, "--iface").ok_or("--iface NAME is required")?;
+    let iface = find_interface(&iface_name)?;
+    if iface.wireless {
+        return Err(format!(
+            "{iface_name} is wireless: no association yet — Pure's Wi-Fi \
+             path is a Rust WPA2 supplicant (Chris decision 2026-12-24, \
+             docs/pure-network-ssh.md); DHCP cannot start until \
+             association exists"
+        ));
+    }
+    let server: SocketAddr = flag_value(args, "--server")
+        .unwrap_or_else(|| "255.255.255.255:67".into())
+        .parse()
+        .map_err(|_| "bad --server IP:PORT")?;
+    let bind: SocketAddr = flag_value(args, "--bind")
+        .unwrap_or_else(|| "0.0.0.0:68".into())
+        .parse()
+        .map_err(|_| "bad --bind IP:PORT")?;
+    let apply = args.iter().any(|arg| arg == "--apply");
+    let supervise = args.iter().any(|arg| arg == "--supervise");
+    let max_renewals: Option<u64> = flag_value(args, "--max-renewals")
+        .map(|value| value.parse().map_err(|_| "bad --max-renewals N"))
+        .transpose()?;
+    let resolv_conf = flag_value(args, "--resolv-conf");
+    let transport = UdpTransport::new(bind, server)?;
+    let mut client = Client::new(
+        transport,
+        ClientConfig {
+            mac: iface.mac,
+            hostname: flag_value(args, "--hostname"),
+            // --server is the broadcast destination in production and
+            // the unicast test server in the proof harness; renewal
+            // goes to the leasing server on the same port either way.
+            broadcast: server,
+            server_port: server.port(),
+            ..ClientConfig::default()
+        },
+        entropy(),
+    );
+
+    let mut lease = client.acquire(now_unix())?;
+    print_lease("acquired", &lease);
+    apply_lease(&iface, None, &lease, apply, resolv_conf.as_deref())?;
+    if !supervise {
+        return Ok(());
+    }
+
+    // Lease supervisor: T1 unicast renew, retry to T2, broadcast
+    // rebind, retry to expiry, then drop + re-acquire. NAK voids
+    // the lease immediately. Every fresh lease re-applies the
+    // transition plan and resolv.conf, so an address/route/DNS
+    // change mid-lease-life is picked up without a restart.
+    let mut renewals: u64 = 0;
+    loop {
+        if max_renewals.is_some_and(|max| renewals >= max) {
+            println!("event=supervise_done renewals={renewals}");
+            return Ok(());
+        }
+        match renewal_action(&lease, now_unix()) {
+            RenewalAction::Wait(secs) => {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+            }
+            RenewalAction::Renew | RenewalAction::Rebind => {
+                let rebind = renewal_action(&lease, now_unix()) == RenewalAction::Rebind;
+                let result = if rebind {
+                    client.rebind(&lease, now_unix())
+                } else {
+                    client.renew(&lease, now_unix())
+                };
+                match result {
+                    Ok(fresh) => {
+                        renewals += 1;
+                        print_lease(if rebind { "rebound" } else { "renewed" }, &fresh);
+                        apply_lease(&iface, Some(&lease), &fresh, apply, resolv_conf.as_deref())?;
+                        lease = fresh;
+                    }
+                    Err(LeaseError::Nak) => {
+                        println!("event=naked address={} action=reacquire", lease.address);
+                        if apply {
+                            let mut executor = NetlinkExecutor::new()?;
+                            executor.apply_plan(&plan_remove_lease(&iface, &lease))?;
+                        }
+                        lease = client.acquire(now_unix())?;
+                        print_lease("reacquired", &lease);
+                        apply_lease(&iface, None, &lease, apply, resolv_conf.as_deref())?;
+                    }
+                    Err(error) => {
+                        let retry = renewal_retry_secs(&lease, now_unix());
+                        println!(
+                            "event={} error=\"{error}\" retry_in_secs={retry}",
+                            if rebind {
+                                "rebind_failed"
+                            } else {
+                                "renew_failed"
+                            }
+                        );
+                        use std::io::Write;
+                        let _ = std::io::stdout().flush();
+                        std::thread::sleep(std::time::Duration::from_secs(retry));
+                    }
+                }
+            }
+            RenewalAction::Expired => {
+                println!("event=expired address={} action=reacquire", lease.address);
+                if apply {
+                    let mut executor = NetlinkExecutor::new()?;
+                    executor.apply_plan(&plan_remove_lease(&iface, &lease))?;
+                }
+                lease = client.acquire(now_unix())?;
+                print_lease("reacquired", &lease);
+                apply_lease(&iface, None, &lease, apply, resolv_conf.as_deref())?;
+            }
+        }
+    }
 }
 
 fn cmd_dns(args: &[String]) -> Result<(), String> {

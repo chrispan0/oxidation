@@ -143,7 +143,7 @@ unaudited everywhere.
 | NTP / time sync | none in image; ntpd-rs in donor | Rust (donor) | 0 | gap | unassigned |
 | SSH | oxidation-ssh-beta (russh), key-only, non-root | Rust | 0 | done (milestone 1); PAM/audit/privsep gaps | track B |
 | Network config | RTNETLINK link/addr/route in PID 1 | Rust | 0 | done (basic); no bonding/VLAN/IPv6 SLAAC | track B |
-| DHCP client | one-shot DISCOVER/REQUEST in PID 1, static fallback | Rust | 0 | in-progress: no renewal/NAK, raw-socket client needed | track B |
+| DHCP client | oxidation-net DORA + renewal supervisor (T1 renew/T2 rebind/NAK+expiry re-acquire), static fallback; PID 1 one-shot is the boot bridge | Rust | 0 | done (alpha): netns renewal proof; broadcast-from-unconfigured socket gate remains | track B |
 | DNS | resolv.conf written by PID 1; glibc resolver | Rust + C | 0 | gap: Rust resolver/cache decision | track B |
 | WiFi | none in Pure | Rust (planned) | 0 | gap: Rust WPA2 supplicant decided (no iwd), in progress | track F |
 | Firewall | oxidation-guard default-deny, direct nfnetlink apply (no `nft` binary), applied by PID 1 before networking | Rust | 0 | done (alpha): netns proof vs rendered ruleset + packet tests | track B |

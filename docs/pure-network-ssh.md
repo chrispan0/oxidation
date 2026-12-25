@@ -127,8 +127,16 @@ final-product acceptance.
 
 ## Network (`oxidation-net`)
 
-- **DHCPv4 client**: full DORA + renew (T1) / rebind (T2) /
-  release, xid+chaddr+cookie validation, unrelated broadcast
+- **DHCPv4 client + renewal supervisor**: full DORA + renew (T1) /
+  rebind (T2) / release, and `oxidation-netd dhcp --supervise`
+  keeps the lease alive (unicast renew at T1 with the wait bounded
+  by the T2 deadline, retry-halving to T2, broadcast rebind, retry
+  to expiry, drop address/route and re-acquire on NAK or expiry,
+  transition plan + resolv.conf re-applied on every fresh lease).
+  Proof: `scripts/pure-dhcp-renewal-proof.sh` — fake server, 6s
+  leases, renew ACK, renew NAK -> re-acquire, ignored unicast ->
+  broadcast rebind, `--apply` address/route checked in a netns
+  (BITSoc, 2026-12-24). xid+chaddr+cookie validation, unrelated broadcast
   traffic ignored, NAK restart with backoff, exponential backoff
   with jitter, lease validation (contiguous mask, sane T1/T2
   clamps, hostname/domain charset filtering before they reach
@@ -190,19 +198,17 @@ Do not claim Wi-Fi support until one of these is real.
 One guard design, reconciled from PR #27 (`oxidation-fw nft-*`)
 and PR #28 (`oxidation-guard`); decision record in
 docs/pure-guard.md. Default-deny `inet oxidation_guard` table
-rendered in Rust, check-then-apply (`nft --check` kernel dry-run
-before the atomic commit): input drop (loopback,
+rendered in Rust, applied over direct nfnetlink as one atomic
+batch (no `nft` binary; docs/pure-guard.md): input drop (loopback,
 established/related, DHCP replies for `oxidation-net`, essential
 ICMP/ICMPv6 incl. NDP with rate-limited echo, SSH with optional
 `ssh_sources` CIDR restriction and a per-source new-connection
 meter, rate-limited drop logging), forward drop, output accept.
 SSH-only by default; web ports open only when the operator adds
 them to `allow_tcp`. `render`/`check` change nothing; `apply` is
-the explicit commit. Evaluated the `nftables` crate (still shells
-out to `nft`) and hand-rolled NFNL netlink (large surface for
-three chains). **Gate:** `nft` is a C binary used at apply time
-only; a Rust NFNL writer replaces it once the ruleset shape
-stabilises.
+the explicit commit. The hand-rolled NFNL writer landed in track B
+(the `nftables` crate was rejected: it still shells out to `nft`);
+netns proof diffs kernel state against the rendered ruleset.
 
 ## Timeline (this track)
 
@@ -212,7 +218,8 @@ not calendar promises.
 
 - **Alpha (now, this landing):** russh default SSH on 22 in
   profile=pure with penalties + audit + native SFTP; DHCP/DNS/link
-  as above with unicast proof; nft default-deny with netns proof.
+  as above with renewal-supervisor proof; nfnetlink default-deny
+  with netns proof.
   Wired only. Single admin user. No privsep split yet.
 - **Beta gates (~4–8 weeks of track work):** monitor/worker
   privsep (host key in worker until russh signer hook lands),
@@ -222,9 +229,8 @@ not calendar promises.
   soak + fuzzing of DHCP/DNS/SFTP parsers, cargo-audit cadence for
   russh/nix pins.
 - **Final gates (~3–6 months, Wi-Fi decision dependent):** russh
-  signer-hook privsep (host key never in worker), DoT, Rust NFNL
-  firewall writer (drop `nft` binary), multi-user support decision,
-  Wi-Fi via contained iwd exception or Rust WPA2 supplicant,
+  signer-hook privsep (host key never in worker), DoT, multi-user
+  support decision, Rust WPA2 supplicant (decided, see Wi-Fi gap),
   external security review of the SSH path.
 
 Blockers that can move these numbers: russh upstream signer hook,

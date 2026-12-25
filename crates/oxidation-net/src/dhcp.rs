@@ -22,10 +22,14 @@
 //!
 //! Applying a lease (address/route/resolv.conf) is the link
 //! manager's job; this module returns a validated `Lease` and never
-//! touches the system itself.
+//! touches the system itself. The renewal supervisor loop lives in
+//! the `oxidation-netd dhcp --supervise` CLI on top of
+//! [`renewal_action`]: wait to T1, unicast renew, retry to T2,
+//! broadcast rebind, retry to expiry, then drop and re-acquire.
+//! A NAK at any point voids the lease immediately (RFC 2131 §3.2).
 
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::Duration;
 
 pub const MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
@@ -266,10 +270,15 @@ impl Lease {
         }
         // RFC 2131 defaults, clamped so a hostile/buggy server cannot
         // make us renew in a hot loop or never renew.
+        // The 30s floor stops a hostile server hot-looping us on a
+        // normal lease; on a short lease (proof harness, some ISPs)
+        // the floor scales down to lease/2 so T1 still lands before
+        // expiry instead of at it.
+        let t1_floor = (lease_secs / 4).clamp(1, 30);
         let t1 = packet
             .option_u32(opt::T1)
             .unwrap_or(lease_secs / 2)
-            .clamp(30, lease_secs);
+            .clamp(t1_floor, lease_secs);
         let t2 = packet
             .option_u32(opt::T2)
             .unwrap_or(lease_secs * 7 / 8)
@@ -324,6 +333,71 @@ pub trait Transport {
     fn send(&mut self, packet: &[u8]) -> Result<(), String>;
     /// `Ok(None)` on timeout.
     fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String>;
+    /// Point subsequent sends at a new destination: broadcast for
+    /// DISCOVER/rebind, the leasing server for unicast renewal.
+    /// In-memory test transports ignore it.
+    fn set_destination(&mut self, _destination: SocketAddr) {}
+}
+
+/// Why a renew/rebind did not produce a fresh lease. The supervisor
+/// treats these differently: NAK voids the lease now, timeout
+/// retries until the next deadline (T2, then expiry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseError {
+    Nak,
+    Timeout,
+    Other(String),
+}
+
+impl std::fmt::Display for LeaseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Nak => write!(f, "server NAKed: lease is void, re-acquire"),
+            Self::Timeout => write!(f, "no reply before timeout"),
+            Self::Other(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// What the supervisor should do with a held lease right now.
+/// Pure function of (lease, now) so the timing policy is unit-tested
+/// without sockets or sleeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewalAction {
+    /// Lease is healthy; sleep this many seconds, then re-evaluate.
+    Wait(u64),
+    /// T1 reached: unicast REQUEST to the leasing server.
+    Renew,
+    /// T2 reached without a renewal ACK: broadcast REQUEST.
+    Rebind,
+    /// Lease expired: drop address/route and re-acquire from DORA.
+    Expired,
+}
+
+pub fn renewal_action(lease: &Lease, now_unix: u64) -> RenewalAction {
+    if now_unix >= lease.expires_unix() {
+        RenewalAction::Expired
+    } else if now_unix >= lease.rebind_at_unix() {
+        RenewalAction::Rebind
+    } else if now_unix >= lease.renew_at_unix() {
+        RenewalAction::Renew
+    } else {
+        RenewalAction::Wait(lease.renew_at_unix() - now_unix)
+    }
+}
+
+/// Retry delay after a renew/rebind timeout: half the time left to
+/// the next deadline, clamped to [1s, 60s] (RFC 2131 §4.4.5 asks
+/// for randomised retries at T1/T2; the deadline-halving keeps a
+/// rack of machines from retrying in lockstep after an outage when
+/// combined with the per-client xid jitter).
+pub fn renewal_retry_secs(lease: &Lease, now_unix: u64) -> u64 {
+    let deadline = if now_unix < lease.rebind_at_unix() {
+        lease.rebind_at_unix()
+    } else {
+        lease.expires_unix()
+    };
+    ((deadline.saturating_sub(now_unix)) / 2).clamp(1, 60)
 }
 
 /// UDP transport. `server` is the destination for DISCOVER/REQUEST:
@@ -345,6 +419,10 @@ impl UdpTransport {
 }
 
 impl Transport for UdpTransport {
+    fn set_destination(&mut self, destination: SocketAddr) {
+        self.server = destination;
+    }
+
     fn send(&mut self, packet: &[u8]) -> Result<(), String> {
         self.socket
             .send_to(packet, self.server)
@@ -380,6 +458,13 @@ pub struct ClientConfig {
     pub max_attempts: u32,
     pub initial_timeout: Duration,
     pub max_timeout: Duration,
+    /// Destination for DISCOVER and broadcast rebind. Production:
+    /// 255.255.255.255:67. The proof harness points this at its
+    /// unicast test server.
+    pub broadcast: SocketAddr,
+    /// Port for unicast renewal to the leasing server (67 in
+    /// production; the proof harness uses its test-server port).
+    pub server_port: u16,
 }
 
 impl Default for ClientConfig {
@@ -390,6 +475,8 @@ impl Default for ClientConfig {
             max_attempts: 6,
             initial_timeout: Duration::from_secs(2),
             max_timeout: Duration::from_secs(32),
+            broadcast: SocketAddr::from((Ipv4Addr::BROADCAST, 67)),
+            server_port: 67,
         }
     }
 }
@@ -513,6 +600,7 @@ impl<T: Transport> Client<T> {
 
     /// Full DORA. `now_unix` is injected for testability.
     pub fn acquire(&mut self, now_unix: u64) -> Result<Lease, String> {
+        self.transport.set_destination(self.config.broadcast);
         let mut last_error = String::from("no DHCP server answered");
         for attempt in 0..self.config.max_attempts {
             let xid = self.next_u64() as u32;
@@ -554,29 +642,66 @@ impl<T: Transport> Client<T> {
         Err(last_error)
     }
 
-    /// Unicast renewal at T1 (REQUEST with ciaddr, no requested-IP).
-    /// On NAK the caller must drop the lease and re-acquire; on
-    /// timeout it retries until T2, then rebinds by broadcast.
-    pub fn renew(&mut self, lease: &Lease, now_unix: u64) -> Result<Lease, String> {
+    /// Unicast renewal at T1 (REQUEST with ciaddr, no requested-IP,
+    /// sent to the leasing server). On NAK the lease is void and the
+    /// caller must re-acquire; on timeout it retries until T2.
+    pub fn renew(&mut self, lease: &Lease, now_unix: u64) -> Result<Lease, LeaseError> {
+        if !lease.server.is_unspecified() {
+            self.transport
+                .set_destination(SocketAddr::from((lease.server, self.config.server_port)));
+        }
+        self.request_lease(lease, now_unix, false)
+    }
+
+    /// Broadcast rebinding at T2: same REQUEST, but broadcast so any
+    /// server can extend the lease when the leasing server is gone.
+    pub fn rebind(&mut self, lease: &Lease, now_unix: u64) -> Result<Lease, LeaseError> {
+        self.transport.set_destination(self.config.broadcast);
+        self.request_lease(lease, now_unix, true)
+    }
+
+    fn request_lease(
+        &mut self,
+        lease: &Lease,
+        now_unix: u64,
+        broadcast: bool,
+    ) -> Result<Lease, LeaseError> {
         let xid = self.next_u64() as u32;
         let mut request = self.base_packet(xid, MessageType::Request);
-        request.broadcast = false;
+        request.broadcast = broadcast;
         request.ciaddr = lease.address;
-        self.transport.send(&request.encode())?;
-        match self.wait_reply(
-            xid,
-            self.config.initial_timeout * 2,
-            &[MessageType::Ack, MessageType::Nak],
-        )? {
-            Some(reply) if reply.message_type() == Some(MessageType::Ack) => {
-                Lease::from_ack(&reply, now_unix)
+        self.transport
+            .send(&request.encode())
+            .map_err(LeaseError::Other)?;
+        // Never wait past the next deadline: a renew attempt that
+        // blocks through T2 (or a rebind through expiry) would skip
+        // the escalation it exists to trigger. On a normal lease
+        // this is just initial_timeout*2; on a 6-second lease the
+        // T1 attempt gets the 2 seconds until T2, no more.
+        let deadline = if broadcast {
+            lease.expires_unix()
+        } else {
+            lease.rebind_at_unix()
+        };
+        let budget = Duration::from_secs(deadline.saturating_sub(now_unix));
+        let timeout = (self.config.initial_timeout * 2)
+            .min(budget)
+            .max(Duration::from_millis(100));
+        match self.wait_reply(xid, timeout, &[MessageType::Ack, MessageType::Nak]) {
+            Ok(Some(reply)) if reply.message_type() == Some(MessageType::Ack) => {
+                Lease::from_ack(&reply, now_unix).map_err(LeaseError::Other)
             }
-            Some(_) => Err("renewal NAKed: lease is void, re-acquire".into()),
-            None => Err("renewal timed out".into()),
+            Ok(Some(_)) => Err(LeaseError::Nak),
+            Ok(None) => Err(LeaseError::Timeout),
+            Err(message) => Err(LeaseError::Other(message)),
         }
     }
 
     pub fn release(&mut self, lease: &Lease) -> Result<(), String> {
+        if !lease.server.is_unspecified() {
+            self.transport
+                .set_destination(SocketAddr::from((lease.server, self.config.server_port)));
+        }
         let xid = self.next_u64() as u32;
         let mut packet = self.base_packet(xid, MessageType::Release);
         packet.broadcast = false;
@@ -682,6 +807,7 @@ mod tests {
                 max_attempts: 2,
                 initial_timeout: Duration::from_millis(50),
                 max_timeout: Duration::from_millis(200),
+                ..ClientConfig::default()
             },
             0x1234_5678,
         )
@@ -732,6 +858,82 @@ mod tests {
             bytes[index] = state as u8;
             let _ = Packet::decode(&bytes);
         }
+    }
+
+    #[test]
+    fn renew_and_rebind_extend_lease_and_nak_voids_it() {
+        let mut client = client(false);
+        let lease = client.acquire(1_700_000_000).unwrap();
+        let renewed = client.renew(&lease, 1_700_003_600).unwrap();
+        assert_eq!(renewed.address, lease.address);
+        assert_eq!(renewed.acquired_unix, 1_700_003_600);
+        // Renewal REQUEST carries ciaddr and no requested-IP.
+        let request = client
+            .transport
+            .sent
+            .iter()
+            .rev()
+            .find(|p| p.message_type() == Some(MessageType::Request))
+            .unwrap();
+        assert_eq!(request.ciaddr, lease.address);
+        assert!(!request.broadcast);
+        assert!(!request.options.contains_key(&opt::REQUESTED_IP));
+        let rebound = client.rebind(&renewed, 1_700_006_300).unwrap();
+        assert_eq!(rebound.acquired_unix, 1_700_006_300);
+        let request = client.transport.sent.last().unwrap();
+        assert!(request.broadcast, "rebind must broadcast");
+
+        let mut nak_client = self::client(true);
+        // Acquire would NAK too; hand it the lease directly.
+        assert_eq!(
+            nak_client.renew(&lease, 1_700_003_600),
+            Err(LeaseError::Nak)
+        );
+    }
+
+    #[test]
+    fn renewal_action_walks_t1_t2_expiry() {
+        let mut client = client(false);
+        let lease = client.acquire(1_000).unwrap(); // 7200s, T1 3600, T2 6300
+        assert_eq!(renewal_action(&lease, 1_000), RenewalAction::Wait(3600));
+        assert_eq!(renewal_action(&lease, 4_599), RenewalAction::Wait(1));
+        assert_eq!(renewal_action(&lease, 4_600), RenewalAction::Renew);
+        assert_eq!(renewal_action(&lease, 7_299), RenewalAction::Renew);
+        assert_eq!(renewal_action(&lease, 7_300), RenewalAction::Rebind);
+        assert_eq!(renewal_action(&lease, 8_199), RenewalAction::Rebind);
+        assert_eq!(renewal_action(&lease, 8_200), RenewalAction::Expired);
+        // Retry delay halves the time to the next deadline, clamped.
+        assert_eq!(renewal_retry_secs(&lease, 4_600), 60);
+        assert_eq!(renewal_retry_secs(&lease, 7_200), 50);
+        assert_eq!(renewal_retry_secs(&lease, 8_199), 1);
+    }
+
+    #[test]
+    fn short_lease_t1_scales_below_thirty_second_floor() {
+        // A 6-second lease with T1=2 must renew at 2s, not at expiry.
+        let mut options = BTreeMap::new();
+        options.insert(opt::MESSAGE_TYPE, vec![MessageType::Ack as u8]);
+        options.insert(opt::SERVER_ID, vec![192, 168, 7, 1]);
+        options.insert(opt::SUBNET_MASK, vec![255, 255, 255, 0]);
+        options.insert(opt::LEASE_TIME, 6u32.to_be_bytes().to_vec());
+        options.insert(opt::T1, 2u32.to_be_bytes().to_vec());
+        options.insert(opt::T2, 4u32.to_be_bytes().to_vec());
+        let packet = Packet {
+            op: 2,
+            xid: 1,
+            secs: 0,
+            broadcast: false,
+            ciaddr: Ipv4Addr::UNSPECIFIED,
+            yiaddr: Ipv4Addr::new(192, 168, 7, 42),
+            siaddr: Ipv4Addr::new(192, 168, 7, 1),
+            giaddr: Ipv4Addr::UNSPECIFIED,
+            chaddr: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            options,
+        };
+        let lease = Lease::from_ack(&packet, 100).unwrap();
+        assert_eq!(lease.t1_secs, 2);
+        assert_eq!(lease.t2_secs, 4);
+        assert_eq!(renewal_action(&lease, 102), RenewalAction::Renew);
     }
 
     #[test]

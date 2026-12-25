@@ -101,6 +101,8 @@ pub const NLMSG_ERROR: u16 = 2;
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_NEWROUTE: u16 = 24;
+pub const RTM_DELADDR: u16 = 21;
+pub const RTM_DELROUTE: u16 = 25;
 
 const NLM_F_REQUEST: u16 = 0x0001;
 const NLM_F_ACK: u16 = 0x0004;
@@ -234,6 +236,32 @@ pub fn encode_add_route(
     )
 }
 
+/// RTM_DELADDR: remove an address (lease expired or changed).
+pub fn encode_remove_address(index: u32, address: Ipv4Addr, prefix_len: u8, seq: u32) -> Vec<u8> {
+    let mut body = vec![AF_INET, prefix_len, 0, RT_SCOPE_UNIVERSE];
+    body.extend_from_slice(&index.to_ne_bytes());
+    push_attr(&mut body, IFA_LOCAL, &address.octets());
+    push_attr(&mut body, IFA_ADDRESS, &address.octets());
+    nlmsg(RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK, seq, &body)
+}
+
+/// RTM_DELROUTE: remove the DHCP default route via `gateway`.
+pub fn encode_remove_default_route(index: u32, gateway: Ipv4Addr, seq: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(AF_INET);
+    body.push(0); // dst_len: default
+    body.push(0);
+    body.push(0);
+    body.push(RT_TABLE_MAIN);
+    body.push(RTPROT_DHCP);
+    body.push(RT_SCOPE_UNIVERSE);
+    body.push(RTN_UNICAST);
+    body.extend_from_slice(&0u32.to_ne_bytes());
+    push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
+    push_attr(&mut body, RTA_OIF, &index.to_ne_bytes());
+    nlmsg(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, seq, &body)
+}
+
 /// Parse a netlink ACK: Ok(()) on success (error field 0),
 /// Err(errno) on NLMSG_ERROR with a negative errno.
 pub fn parse_ack(bytes: &[u8], expected_seq: u32) -> Result<(), String> {
@@ -282,6 +310,17 @@ pub enum Step {
         name: String,
         gateway: Ipv4Addr,
     },
+    RemoveAddress {
+        index: u32,
+        name: String,
+        address: Ipv4Addr,
+        prefix_len: u8,
+    },
+    RemoveDefaultRoute {
+        index: u32,
+        name: String,
+        gateway: Ipv4Addr,
+    },
 }
 
 impl Step {
@@ -296,6 +335,15 @@ impl Step {
             } => format!("addr add {address}/{prefix_len} dev {name}"),
             Self::AddDefaultRoute { name, gateway, .. } => {
                 format!("route add default via {gateway} dev {name}")
+            }
+            Self::RemoveAddress {
+                name,
+                address,
+                prefix_len,
+                ..
+            } => format!("addr del {address}/{prefix_len} dev {name}"),
+            Self::RemoveDefaultRoute { name, gateway, .. } => {
+                format!("route del default via {gateway} dev {name}")
             }
         }
     }
@@ -312,6 +360,15 @@ impl Step {
             } => encode_add_address(*index, *address, *prefix_len, *broadcast, Some(name), seq),
             Self::AddDefaultRoute { index, gateway, .. } => {
                 encode_add_route(*index, Ipv4Addr::UNSPECIFIED, 0, Some(*gateway), seq)
+            }
+            Self::RemoveAddress {
+                index,
+                address,
+                prefix_len,
+                ..
+            } => encode_remove_address(*index, *address, *prefix_len, seq),
+            Self::RemoveDefaultRoute { index, gateway, .. } => {
+                encode_remove_default_route(*index, *gateway, seq)
             }
         }
     }
@@ -338,6 +395,55 @@ pub fn plan_from_lease(interface: &Interface, lease: &Lease) -> Vec<Step> {
             gateway: *gateway,
         });
     }
+    steps
+}
+
+/// Plan to tear a lease down (expiry, NAK, shutdown): route first,
+/// then address, so no packet leaves via a gateway we no longer own.
+pub fn plan_remove_lease(interface: &Interface, lease: &Lease) -> Vec<Step> {
+    let mut steps = Vec::new();
+    if let Some(gateway) = lease.routers.first() {
+        steps.push(Step::RemoveDefaultRoute {
+            index: interface.index,
+            name: interface.name.clone(),
+            gateway: *gateway,
+        });
+    }
+    steps.push(Step::RemoveAddress {
+        index: interface.index,
+        name: interface.name.clone(),
+        address: lease.address,
+        prefix_len: lease.prefix_len,
+    });
+    steps
+}
+
+/// Plan for a renewed/rebound/re-acquired lease replacing `old`:
+/// remove only what changed, then apply the new lease. A renewal
+/// that returns the same address/route is a no-op re-apply (the
+/// add encodings use CREATE|REPLACE, so replaying them is safe).
+pub fn plan_transition(interface: &Interface, old: Option<&Lease>, new: &Lease) -> Vec<Step> {
+    let mut steps = Vec::new();
+    if let Some(old) = old {
+        if old.routers.first() != new.routers.first() {
+            if let Some(gateway) = old.routers.first() {
+                steps.push(Step::RemoveDefaultRoute {
+                    index: interface.index,
+                    name: interface.name.clone(),
+                    gateway: *gateway,
+                });
+            }
+        }
+        if old.address != new.address || old.prefix_len != new.prefix_len {
+            steps.push(Step::RemoveAddress {
+                index: interface.index,
+                name: interface.name.clone(),
+                address: old.address,
+                prefix_len: old.prefix_len,
+            });
+        }
+    }
+    steps.extend(plan_from_lease(interface, new));
     steps
 }
 
