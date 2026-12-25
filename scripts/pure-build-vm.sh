@@ -289,7 +289,11 @@ mkdir -p "$ROOTFS/bin" "$ROOTFS/usr" "$ROOTFS/etc/oxidation" \
 chmod 1777 "$ROOTFS/tmp"
 
 # Module closure for: virtio disk + ext4 var/root, nftables guard
-# (ct/limit/log/reject), virtio/e1000e networking, and first-boot
+# (ct/limit/log/reject), virtio/e1000e networking, compose bridge
+# networking (llc/stp/bridge/veth; without these the in-guest
+# compose holder dies EOPNOTSUPP creating oxbr0 -- measured
+# 2026-12-25 SELinux soak, enforcing and permissive alike), and
+# first-boot
 # seed media (FAT/ISO9660 filesystems + USB storage/SCSI disk so
 # an OXSEED stick or cidata ISO is readable before networking).
 # Load order is in pure.conf below; keep the two lists in sync.
@@ -314,6 +318,10 @@ for module in \
   kernel/net/ipv6/netfilter/nf_reject_ipv6.ko.xz \
   kernel/net/netfilter/nft_reject.ko.xz \
   kernel/net/netfilter/nft_reject_inet.ko.xz \
+  kernel/net/llc/llc.ko.xz \
+  kernel/net/802/stp.ko.xz \
+  kernel/net/bridge/bridge.ko.xz \
+  kernel/drivers/net/veth.ko.xz \
   kernel/net/core/failover.ko.xz \
   kernel/drivers/net/net_failover.ko.xz \
   kernel/drivers/net/virtio_net.ko.xz \
@@ -632,6 +640,10 @@ module=/lib/modules/nf_reject_ipv4.ko
 module=/lib/modules/nf_reject_ipv6.ko
 module=/lib/modules/nft_reject.ko
 module=/lib/modules/nft_reject_inet.ko
+module=/lib/modules/llc.ko
+module=/lib/modules/stp.ko
+module=/lib/modules/bridge.ko
+module=/lib/modules/veth.ko
 module=/lib/modules/failover.ko
 module=/lib/modules/net_failover.ko
 module=/lib/modules/virtio_net.ko
