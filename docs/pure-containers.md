@@ -1,0 +1,192 @@
+# Oxidation Pure 2.0 BETA — containers in alpha
+
+Status: alpha design + measured proof, 2026-12-24 evening. Containers are
+in alpha, not deferred. This doc records what was proven, what the stack
+is, and what is still not true. Nothing here is a marketing claim.
+
+## Stack decision
+
+| Layer | Alpha choice | Why |
+|---|---|---|
+| Low-level OCI runtime | **youki 0.9.0, built by us** `--no-default-features --features v2,seccomp` | Rust, OCI spec 1.1.0. Release build forces systemd cgroup manager rootless and loads an eBPF device program that fails EPERM unprivileged; our build drops `systemd` + `cgroupsv2_devices` and runs rootless with no systemd (QEMU proof below). |
+| Policy layer | **`oxidation-contain`** (this repo, `#![forbid(unsafe_code)]`) | youki's generated spec has no seccomp profile and youki silently ignores unknown syscall names. Policy must fail closed above the runtime. |
+| Image pull | OCI registry pull + **keyless cosign verify before unpack** | Proven against GHCR (below). Alpha implementation: `oci-client` + `sigstore` Rust crates in `oxidation-contain`; Podman/cosign CLI are dev/donor proof only, not shipped (Go, not Pure). |
+| Storage | overlayfs: image layers = lowerdirs, container writable layer = upperdir, volumes = bind mounts | Proven rootless + rootful; lower layer unchanged after container writes. Rootless uses native overlay in a user namespace (kernel ≥5.11 path), fuse-overlayfs only as fallback. |
+| Networking | bridge + veth per container, nftables guard (forward **and** input chains) | Proven with counters. Rootless: pasta-style user-mode networking or slirp; bridge/veth rootless needs a privileged helper, not in alpha. |
+| Compose-like UX | **`oxctl compose` subset, our own Rust** — see below | No Python/Go compose in a fully-Rust userspace. |
+
+Named non-Rust exceptions in this stack: Linux kernel, glibc, and
+libseccomp (C, linked by youki's `seccomp` feature). The musl release
+binary statically links libseccomp 0.4.0; our build links it dynamically.
+"Zero unsafe" means Oxidation crates only — youki upstream contains
+unsafe internally, as does every OCI runtime.
+
+## Seccomp: the alpha blocker, root cause and fix
+
+Measured 2026-12-24, BITSoc (kernel 6.19.14, cgroup v2) and QEMU:
+
+- `youki spec` generates a config with **no `linux.seccomp` at all**.
+  Container from it: `Seccomp: 0`, `unshare -U` succeeds. **This was
+  the blocker** — not a missing backend. Any alpha path that starts
+  from a generated spec without injecting a profile ships unconfined.
+- With a profile present, youki 0.9.0 enforces it rootless and
+  rootful, on the host and in QEMU: `Seccomp: 2`, `Seccomp_filters: 1`,
+  denied `unshare(CLONE_NEWUSER)` returns EPERM (exit 1 vs exit 0
+  unconfined — the discriminator, since creating a user namespace
+  needs no capability, so caps cannot explain the failure).
+- The containers/common default profile (default action ERRNO, 479
+  syscall names) loads and runs busybox fine both modes. Note it
+  **allows** `unshare -U` (nested user namespaces) — compatible, but
+  weaker. Alpha default = this profile, vendored and pinned by hash.
+  `oxidation-strict` (default-allow, deny list incl. `unshare`,
+  `keyctl`, `bpf`, `mount`, `kexec_load`, `perf_event_open`, `ptrace`)
+  is opt-in; it breaks nested rootless containers by design.
+- **Fail-closed gap in youki:** a profile naming a bogus syscall is
+  silently accepted — filter installs, container runs, intended deny
+  never happens. Bogus action / empty profile do error out.
+  `oxidation-contain::validate_syscall_names` rejects unknown names
+  before the spec reaches youki. Upstream issue candidate.
+- `SCMP_ACT_KILL_PROCESS` works (SIGSYS, "Bad system call").
+- Seccomp is mandatory in alpha. Unconfined requires an explicit
+  opt-in flag and prints a warning; there is no silent downgrade path
+  (`resolve_seccomp` + tests).
+
+## Image pull + keyless verify (measured)
+
+- Rootless pull `docker.io/library/busybox:latest`: 1.275 s on BITSoc,
+  digest `sha256:60b3536c…`, config `62fb3ecf…`.
+- Keyless verify of our own image, cosign CLI (donor proof):
+  `cosign verify --certificate-identity-regexp
+  "https://github.com/chrispan0/oxidation/.github/workflows/.*"
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+  ghcr.io/chrispan0/oxidation:latest` → **pass in 1.97 s**, manifest
+  digest `sha256:641e18a2…`, identity
+  `publish.yml@refs/tags/v1.1.0`, transparency log verified.
+- Negative test: wrong identity regexp → exit 12, "no matching
+  signatures". Alpha rule: verify by digest, identity pinned to the
+  expected workflow/repo, verify **before** unpack, refuse on failure.
+  Unsigned third-party images: allowed only with explicit
+  `--allow-unsigned`, warning printed. Never silent.
+
+## Networking: bridge/veth + guard (measured, rootful)
+
+Bridge `oxbr0` 10.99.77.1/24, two netns containers via veth, direct
+youki with `network` namespace path, default seccomp profile:
+
+- Container A ping gateway 0.117 ms avg, ping peer B 0.057 ms,
+  TCP wget to peer listener: `peer-ok`. Peer + gateway work.
+- Egress `wget http://1.1.1.1` times out; nft forward counter:
+  **3 packets dropped** (`iifname oxbr0 oifname != oxbr0 drop`).
+- **Forward rules do not protect the host.** First run: container
+  pinged the host LAN address successfully (INPUT chain, not
+  FORWARD). Fix, now in `render_nft_guard`: input chain drops
+  bridge→host except declared gateway services (DNS udp/53, ICMP echo
+  to gateway). Re-test: host LAN ping 100% loss, input drop counter
+  **12 packets**, gateway ping still works.
+- Unsolicited inbound off-bridge dropped (`ct state !=
+  established,related`), policy stays `accept` on both chains and
+  rules match only our bridge — host Docker/Podman forwarding is
+  untouched. Guard tables are removed with the network.
+- Known gap: TCP to a gateway service was blocked by the host's own
+  firewalld input rules (new bridge not in a trusted zone). Alpha must
+  integrate with the host firewall story (Pure has no firewalld;
+  `oxidation-fw` owns the nft table, so this is a design task, not a
+  blocker) and declare gateway services explicitly.
+- Alpha default: **no egress**. A network opts into egress explicitly;
+  NAT/masquerade is then added for that bridge only. DNS: gateway
+  resolver service or explicit upstream, declared per network.
+- Rootless networking alpha: pasta (present on BITSoc/laptop) for
+  outbound + port-forward; bridge/peer networking rootless is out of
+  alpha scope and must be labelled as such in UX, not silently absent.
+
+## Storage (measured)
+
+- Podman+youki rootless and rootful: overlay on `/`, container writes
+  land in upperdir, image lowerdir unchanged. Manual rootless overlay
+  mount in a user namespace also proven (`LOWER_UNCHANGED`).
+- `--read-only` rootfs + tmpfs `/tmp` + bind volume: root write fails
+  `Read-only file system`, volume write persists to host. Alpha
+  default: read-only rootfs is opt-in per container (too many images
+  assume writable `/etc`), writable layer always overlay upperdir,
+  volumes explicit bind mounts with `:Z`-equivalent relabel decision
+  pending SELinux policy for Pure.
+- Layout alpha: `/var/lib/oxidation/containers/{images,layers,containers,volumes}`
+  rootful, `~/.local/share/oxidation/containers/…` rootless. Layers
+  content-addressed by diff ID, shared across images, GC by reference
+  count. Quotas: project quotas / overlay metacopy are post-alpha.
+
+## Rootless + rootful proof, incl. QEMU (measured)
+
+Host (BITSoc): direct youki bundle, 6/6 matrix pass
+(rootless/rootful × none/deny/default), wall 0.06–0.11 s per run.
+Podman+youki rootless 0.489 s full run; rootful overlay + seccomp pass.
+
+QEMU (1 GiB, 2 vCPU, kernel 6.19.14, 7.6 MiB busybox+youki initramfs,
+no systemd, 12–14 s wall per boot):
+
+- Rootful deny: `Seccomp: 2`, unshare blocked. Rootful none:
+  `Seccomp: 0`, unshare allowed. Control pair proves the filter, not
+  the environment, does the blocking.
+- Rootless deny with **our youki build**: pass, same markers. Getting
+  there required, in order: `linux.cgroupsPath` into a delegated
+  subtree (else systemd manager forced), session cgroup sibling
+  (no-internal-process rule), and dropping `cgroupsv2_devices`
+  (eBPF EPERM). All three are alpha requirements, now documented.
+- `pivot_root` fails EINVAL on ramfs/tmpfs rootfs in initramfs;
+  `--no-pivot` used in QEMU. On a real Pure rootfs (ext4/erofs)
+  pivot works as on the host. Alpha init must not assume pivot in
+  initramfs-resident containers.
+
+## Compose-like UX decision
+
+Decision: **`oxctl compose` — a small, honest subset in Rust**, not
+podman-compose (Python), not Docker Compose (Go), not nerdctl
+(containerd stack). Alpha subset: `services` with `image`, `command`,
+`environment`, `ports` (rootful publish / rootless forward),
+`volumes`, `depends_on` (start order only, no health conditions),
+one bridge network per project with the guard above, service-name DNS
+via gateway resolver. Explicitly out of alpha, erroring by name rather
+than ignored: `build`, `healthcheck`, `deploy`, secrets/configs,
+profiles, `extends`. Unknown keys are a hard error — silent ignore is
+how compose files lie. `oxctl container run/ps/logs/exec/stop/rm` is
+the single-container surface under it; both drive
+`oxidation-contain` → youki. Podman remains a dev/donor tool on
+Fedora hosts, never a Pure dependency or a claim.
+
+## Isolation limits — honest until proven otherwise
+
+- Seccomp is now proven enforced, but the **default profile allows
+  nested user namespaces** and ~479 syscalls. It is a filter, not a
+  sandbox boundary claim. Strict profile exists; compatibility cost
+  is real.
+- No LSM policy for Pure containers yet (no SELinux/AppArmor profile
+  proven in QEMU). Caps + seccomp + namespaces + masked/readonly
+  paths only. Do not claim MAC confinement.
+- Rootless device control: no eBPF device controller (dropped);
+  device nodes + caps only. Rootful device rules untested in QEMU.
+- Kernel is shared. A kernel exploit is a container escape; nothing
+  here changes that. No microVM/Kata claim.
+- Image trust: keyless verify proven for our GHCR image only.
+  Third-party unsigned images, tag mutability (pin digests), and
+  layer tar extraction attacks (path traversal, device nodes,
+  setuid) need the unpacker fuzzed before beta claims.
+- Networking guard proven for IPv4 bridge; IPv6, DNS rebinding via
+  gateway resolver, and port-publish rules are unproven.
+- Resource limits (memory/pids/cpu cgroup values) are settable via
+  spec but not yet measured under load; OOM behaviour unproven.
+- youki is CNCF sandbox, younger than runc/crun. Checkpoint/restore,
+  exec into paused container, and live update are untested here.
+
+## Build recipe (alpha)
+
+```sh
+# youki: no systemd, no eBPF devices, seccomp on. Needs libseccomp.
+cargo install --locked youki --version 0.9.0 \
+  --no-default-features --features v2,seccomp
+# oxidation-contain: zero unsafe, no deps yet
+cargo test -p oxidation-contain
+```
+
+Measured: laptop build (nice 15, 4 jobs) ~75 s; crate tests 5/5.
+youki release tarball sha256 `5b6b60af…`, binary `e9496c6c…`;
+our build sha256 `b263e2ef…` (dynamic glibc+libseccomp).
