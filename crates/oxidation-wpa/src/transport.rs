@@ -788,9 +788,7 @@ impl<T: Transport> Session<T> {
                         Some(channel) => channel.send_eapol(aa, &frame)?,
                         None => {
                             self.request_ack("control port frame", |family, seq| {
-                                nl80211::build_control_port_frame(
-                                    family, seq, ifindex, aa, &frame,
-                                )
+                                nl80211::build_control_port_frame(family, seq, ifindex, aa, &frame)
                             })?;
                         }
                     }
@@ -1489,10 +1487,7 @@ mod tests {
                 self.log.borrow_mut().push("eapol".to_string());
                 Ok(())
             }
-            fn recv_eapol(
-                &mut self,
-                _timeout: Duration,
-            ) -> Result<Option<ReceivedEapol>, String> {
+            fn recv_eapol(&mut self, _timeout: Duration) -> Result<Option<ReceivedEapol>, String> {
                 Ok(None)
             }
         }
