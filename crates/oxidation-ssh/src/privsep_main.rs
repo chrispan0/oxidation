@@ -37,14 +37,15 @@
 //! Loader variables and everything else are dropped by the monitor,
 //! not trusted from the worker.
 //!
-//! Seccomp/Landlock are *not* enforced yet: there is no safe-API
-//! crate for either in the current dependency set (rustix wraps
-//! neither; libseccomp would add a C dependency to the musl Pure
-//! build). The worker's confinement today is uid drop +
-//! `no_new_privs` + cleared environment + no filesystem access by
-//! permission. A seccomp allowlist for the russh/tokio syscall set
-//! and a Landlock ruleset denying all paths are the next staging
-//! step, tracked in docs/pure-network-ssh.md.
+//! The worker is additionally sandboxed before it touches the
+//! client socket (src/sandbox.rs): Landlock deny-all filesystem +
+//! TCP bind/connect (ABI v3/v4, hard requirement) and a seccomp
+//! allowlist for the russh/tokio syscall set on inherited fds
+//! (default EPERM; exec/open/socket/ptrace/mount absent), via the
+//! safe-API `landlock` and `seccompiler` crates — no libseccomp C
+//! dependency in the musl Pure build, zero `unsafe` in Oxidation
+//! code. Either layer failing refuses to serve (fail closed;
+//! needs Landlock ABI v4, Linux 6.7+).
 //!
 //! `--privsep-allow-unprivileged-monitor` is a test-only escape
 //! hatch that runs the monitor as the admin with no uid drops
@@ -1340,6 +1341,20 @@ pub(crate) fn run_worker(config_path: &Path) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| format!("cannot start runtime: {error}"))?;
+    // Sandbox after runtime construction (tokio driver setup
+    // probes syscalls the allowlist rightly denies) but before
+    // block_on and before any client byte is read: Landlock
+    // deny-all + seccomp allowlist. Fail closed. Threads spawned
+    // from here (bridge, blocking pool) inherit both layers.
+    let sandbox = oxidation_ssh::sandbox::apply_worker_sandbox()
+        .map_err(|error| format!("worker sandbox: {error} (refusing to serve)"))?;
+    log(
+        "privsep_worker_sandbox",
+        &format!(
+            "peer={peer_addr} conn={conn_id} landlock={} seccomp_syscalls={}",
+            sandbox.landlock, sandbox.seccomp_syscalls
+        ),
+    );
     runtime.block_on(async move {
         let stream = match tokio::net::TcpStream::from_std(client) {
             Ok(stream) => stream,

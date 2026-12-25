@@ -125,13 +125,30 @@ splits it into three processes with real uid drops:
    allowlist (loader variables dropped). Supplementary groups
    are cleared by the uid drop.
 
-Seccomp/Landlock are not enforced yet: no safe-API crate for
-either is in the dependency set (rustix wraps neither;
-libseccomp would add a C dependency to the musl Pure build).
-Worker confinement today is uid drop + `no_new_privs` + cleared
-environment + no filesystem access by permission. A seccomp
-allowlist for the russh/tokio syscall set and a Landlock
-deny-all-paths ruleset are the next staging step.
+Seccomp/Landlock are enforced on the worker
+(`crates/oxidation-ssh/src/sandbox.rs`, applied after the Init
+frame/host-key parse and runtime construction — tokio's signal
+driver needs a socketpair the allowlist denies — before
+`block_on` and before any client byte is read):
+Landlock deny-all filesystem (ABI v3) + TCP bind/connect (ABI
+v4) with no allow rules, then a seccomp allowlist for the
+russh/tokio syscall set on inherited fds (default `EPERM`;
+`execve`/`openat`/`socket`/`connect`/`ptrace`/`mount` and
+privilege/namespace/module syscalls absent;
+`fcntl`/`ioctl`/`prctl` argument-filtered). Safe-API crates
+only (`landlock` =0.4.8, `seccompiler` =0.5.0, `libc` for
+syscall constants; all contain `unsafe` internally, Oxidation
+code stays zero-unsafe, no libseccomp C dependency in the musl
+build). Either layer failing — including Landlock reporting
+less than fully enforced — refuses to serve: fail closed,
+which needs Landlock ABI v4 (Linux 6.7+; the Pure EL10 kernel
+qualifies). The worker logs `privsep_worker_sandbox
+landlock=fully_enforced seccomp_syscalls=<n>` per connection.
+Unit tests prove the allowlist excludes the dangerous set and,
+in a child process, that exec/open/write/socket are denied
+while inherited fds and threads still work. The session helper
+is not sandboxed yet (it legitimately needs the admin home and
+shell exec; a helper profile is separate work).
 
 Proof: `scripts/ssh-privsep-itest.sh` runs the real root
 monitor in a user namespace (monitor uid 0, worker uid 65534,
@@ -139,8 +156,8 @@ session uid 1000) covering session identity/environment,
 host key and config unreadable by the session, unauthorized
 key rejection, forced-command enforcement, PTY and SFTP.
 Unit tests cover forged approvals, signature
-accept/forgery/replay, nonce binding, framing bounds and fd
-passing. `--privsep-allow-unprivileged-monitor` is a test-only
+accept/forgery/replay, nonce binding, framing bounds, fd
+passing and sandbox denial probes. `--privsep-allow-unprivileged-monitor` is a test-only
 escape hatch with no uid drops; it is loudly logged and never
 the Pure default. QEMU Pure boot proof of the new service
 lines is still owed by the integrator track.

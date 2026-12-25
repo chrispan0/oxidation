@@ -15,7 +15,7 @@ set -u
 BIN=${BIN:-$PWD/target/debug/oxidation-ssh-beta}
 [ -x "$BIN" ] || { echo "daemon not found at $BIN (build first or set BIN)"; exit 2; }
 command -v unshare >/dev/null || { echo "unshare not found"; exit 2; }
-D=$(mktemp -d /tmp/oxssh-privsep.XXXXXX)
+D=$(mktemp -d "${TMPDIR:-/tmp}/oxssh-privsep.XXXXXX")
 PORT=${PORT:-22031}
 ADMIN=oxadmin
 fail() { echo "FAIL: $*"; echo "--- server log ---"; cat "$D/log" 2>/dev/null; exit 1; }
@@ -144,5 +144,8 @@ grep -q 'input_flood' "$D/log" && fail "sftp large put tripped input_flood"
 grep -q 'worker_uid=65534' "$D/log" || fail "worker did not run as nobody"
 grep -q 'privsep_session .*uid=1000' "$D/log" || fail "session helper did not run as admin"
 grep -q 'auth_accept .*via=privsep-monitor' "$D/log" || fail "monitor auth audit missing"
+# Worker sandbox enforced before serving (Landlock + seccomp).
+grep -q 'privsep_worker_sandbox .*landlock=fully_enforced seccomp_syscalls=' "$D/log" \
+    || fail "worker sandbox not enforced"
 
-echo "privsep itest OK: monitor uid 0, worker uid 65534, session uid 1000"
+echo "privsep itest OK: monitor uid 0, worker uid 65534 (landlock+seccomp), session uid 1000"
