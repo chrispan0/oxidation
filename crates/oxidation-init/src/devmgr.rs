@@ -291,17 +291,10 @@ pub fn scan_modaliases(sysfs: &Path) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// ext4 volume label from the superblock (offset 1024, label at
-/// +0x78, 16 bytes). Shared with PID 1's var/root verification so
-/// by-label names and mount checks read the same bytes.
-pub fn ext4_label(device: &Path) -> Option<String> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    let mut file = File::open(device).ok()?;
-    file.seek(SeekFrom::Start(1024 + 0x78)).ok()?;
-    let mut label = [0u8; 16];
-    file.read_exact(&mut label).ok()?;
-    let end = label.iter().position(|b| *b == 0).unwrap_or(16);
-    let label = String::from_utf8(label[..end].to_vec()).ok()?;
+fn clean_label(raw: &[u8]) -> Option<String> {
+    let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+    let label = String::from_utf8(raw[..end].to_vec()).ok()?;
+    let label = label.trim_end_matches(' ').to_string();
     // A label with a slash or dotdot would escape by-label; refuse.
     if label.is_empty()
         || label.contains('/')
@@ -312,6 +305,77 @@ pub fn ext4_label(device: &Path) -> Option<String> {
         return None;
     }
     Some(label)
+}
+
+/// ext4 volume label from the superblock (offset 1024, magic
+/// 0xEF53 at +0x38, label at +0x78, 16 bytes). Shared with PID
+/// 1's var/root verification so by-label names and mount checks
+/// read the same bytes. The magic check keeps a FAT/ISO seed
+/// volume from being misread as ext4.
+pub fn ext4_label(device: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = File::open(device).ok()?;
+    file.seek(SeekFrom::Start(1024 + 0x38)).ok()?;
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).ok()?;
+    if magic != [0x53, 0xEF] {
+        return None;
+    }
+    file.seek(SeekFrom::Start(1024 + 0x78)).ok()?;
+    let mut label = [0u8; 16];
+    file.read_exact(&mut label).ok()?;
+    clean_label(&label)
+}
+
+/// FAT12/16/32 volume label from the boot sector, so an `OXSEED`
+/// or `cidata` USB stick formatted on Windows/macOS gets a
+/// by-label link without blkid/udev.
+pub fn fat_label(device: &Path) -> Option<String> {
+    use std::io::Read as _;
+    let mut file = File::open(device).ok()?;
+    let mut sector = [0u8; 512];
+    file.read_exact(&mut sector).ok()?;
+    if sector[510] != 0x55 || sector[511] != 0xAA {
+        return None;
+    }
+    // Jump instruction + plausible bytes-per-sector.
+    if !(sector[0] == 0xEB && sector[2] == 0x90) && sector[0] != 0xE9 {
+        return None;
+    }
+    let bytes_per_sector = u16::from_le_bytes([sector[11], sector[12]]);
+    if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096) {
+        return None;
+    }
+    let root_entries = u16::from_le_bytes([sector[17], sector[18]]);
+    let fat_size_16 = u16::from_le_bytes([sector[22], sector[23]]);
+    let offset = if root_entries == 0 && fat_size_16 == 0 {
+        71 // FAT32 extended BPB volume label
+    } else {
+        43 // FAT12/16 extended BPB volume label
+    };
+    clean_label(&sector[offset..offset + 11])
+}
+
+/// ISO9660 volume identifier from the primary volume descriptor
+/// (sector 16), for `cidata` seed ISOs attached as CD-ROM.
+pub fn iso9660_label(device: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = File::open(device).ok()?;
+    file.seek(SeekFrom::Start(16 * 2048)).ok()?;
+    let mut descriptor = [0u8; 128];
+    file.read_exact(&mut descriptor).ok()?;
+    if descriptor[0] != 1 || &descriptor[1..6] != b"CD001" {
+        return None;
+    }
+    clean_label(&descriptor[40..72])
+}
+
+/// Volume label for by-label links: ext4 (installed disks), FAT
+/// (USB seed sticks), ISO9660 (seed ISOs), in that order.
+pub fn volume_label(device: &Path) -> Option<String> {
+    ext4_label(device)
+        .or_else(|| fat_label(device))
+        .or_else(|| iso9660_label(device))
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -461,7 +525,9 @@ impl DeviceManager {
     }
 
     /// Create `/dev/disk/by-label/<label>` for each block device in
-    /// `dev_root` with a readable ext4 label. Returns the links
+    /// `dev_root` with a readable volume label (ext4, FAT or
+    /// ISO9660; the FAT/ISO paths are what make OXSEED/cidata
+    /// seed media discoverable). Returns the links
     /// made (label -> device name). Existing correct links are
     /// kept; a stale link to a different device is replaced.
     pub fn refresh_by_label(&self, dev_root: &Path) -> Vec<(String, String)> {
@@ -484,6 +550,7 @@ impl DeviceManager {
                         // pseudo-devices devtmpfs also creates.
                         name.starts_with("vd")
                             || name.starts_with("sd")
+                            || name.starts_with("sr")
                             || name.starts_with("nvme")
                             || name.starts_with("mmcblk")
                             || name.starts_with("xvd")
@@ -493,7 +560,7 @@ impl DeviceManager {
             .collect();
         devices.sort();
         for device in devices {
-            let Some(label) = ext4_label(&device) else {
+            let Some(label) = volume_label(&device) else {
                 continue;
             };
             let Some(name) = device.file_name().map(|n| n.to_string_lossy().into_owned()) else {
@@ -695,11 +762,45 @@ mod tests {
         let root = crate::test_support::TempDir::new();
         let image = root.0.join("vda4");
         let mut bytes = vec![0u8; 2048];
+        bytes[1024 + 0x38] = 0x53;
+        bytes[1024 + 0x39] = 0xEF;
         bytes[1024 + 0x78..1024 + 0x78 + 13].copy_from_slice(b"oxidation-var");
         fs::write(&image, &bytes).unwrap();
         assert_eq!(ext4_label(&image).as_deref(), Some("oxidation-var"));
         bytes[1024 + 0x78..1024 + 0x78 + 13].copy_from_slice(b"../escape\0\0\0\0");
         fs::write(&image, &bytes).unwrap();
         assert_eq!(ext4_label(&image), None);
+    }
+    #[test]
+    fn fat_and_iso_labels_are_read_for_seed_media() {
+        let root = crate::test_support::TempDir::new();
+        // FAT32 boot sector: jump, 512 bytes/sector, no root
+        // entries / FAT16 size, label at offset 71, 55AA signature.
+        let fat = root.0.join("sdb1");
+        let mut sector = vec![0u8; 512];
+        sector[0] = 0xEB;
+        sector[2] = 0x90;
+        sector[11..13].copy_from_slice(&512u16.to_le_bytes());
+        sector[71..77].copy_from_slice(b"OXSEED");
+        sector[510] = 0x55;
+        sector[511] = 0xAA;
+        fs::write(&fat, &sector).unwrap();
+        assert_eq!(fat_label(&fat).as_deref(), Some("OXSEED"));
+        assert_eq!(volume_label(&fat).as_deref(), Some("OXSEED"));
+        assert_eq!(ext4_label(&fat), None, "FAT must not misread as ext4");
+
+        // ISO9660 primary volume descriptor with CIDATA volume id.
+        let iso = root.0.join("sr0");
+        let mut image = vec![0u8; 17 * 2048];
+        let pvd = 16 * 2048;
+        image[pvd] = 1;
+        image[pvd + 1..pvd + 6].copy_from_slice(b"CD001");
+        image[pvd + 40..pvd + 46].copy_from_slice(b"CIDATA");
+        for byte in &mut image[pvd + 46..pvd + 72] {
+            *byte = b' ';
+        }
+        fs::write(&iso, &image).unwrap();
+        assert_eq!(iso9660_label(&iso).as_deref(), Some("CIDATA"));
+        assert_eq!(volume_label(&iso).as_deref(), Some("CIDATA"));
     }
 }

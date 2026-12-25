@@ -117,6 +117,12 @@ pub struct PureConfig {
     pub guard: bool,
     /// First-boot identity oneshot. On by default.
     pub firstboot: bool,
+    /// Console first-boot wizard when no seed identity exists.
+    /// On by default; only ever runs on the local console TTY,
+    /// and timeout/no-input stays fail-closed.
+    pub firstboot_wizard: bool,
+    /// Overall wizard deadline in seconds (5..=3600).
+    pub firstboot_wizard_timeout_secs: u64,
     pub admin_user: String,
     pub admin_uid: u32,
     pub admin_gid: u32,
@@ -142,6 +148,9 @@ pub struct PureConfig {
     /// than claiming enforcing without a policy soak).
     pub selinux: String,
     hostname_from_cmdline: bool,
+    /// `ox.ip=` was given: seed static network config on var
+    /// must not override an explicit cmdline choice.
+    ip_from_cmdline: bool,
 }
 
 impl Default for PureConfig {
@@ -166,6 +175,8 @@ impl Default for PureConfig {
             var_required: false,
             guard: true,
             firstboot: true,
+            firstboot_wizard: true,
+            firstboot_wizard_timeout_secs: 120,
             admin_user: "oxidation".into(),
             admin_uid: 1000,
             admin_gid: 1000,
@@ -176,6 +187,7 @@ impl Default for PureConfig {
             switch_root: true,
             selinux: "permissive".into(),
             hostname_from_cmdline: false,
+            ip_from_cmdline: false,
         }
     }
 }
@@ -261,6 +273,14 @@ impl PureConfig {
                 "var_required" => config.var_required = parse_on_off(key, value)?,
                 "guard" => config.guard = parse_on_off(key, value)?,
                 "firstboot" => config.firstboot = parse_on_off(key, value)?,
+                "firstboot_wizard" => config.firstboot_wizard = parse_on_off(key, value)?,
+                "firstboot_wizard_timeout_secs" => {
+                    config.firstboot_wizard_timeout_secs = value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|secs| (5..=3600).contains(secs))
+                        .ok_or("pure.conf: firstboot_wizard_timeout_secs must be 5..=3600")?
+                }
                 "admin_user" => {
                     if !valid_admin_user(value) {
                         return Err(format!("pure.conf: bad admin_user {value:?}"));
@@ -329,35 +349,47 @@ impl PureConfig {
                     self.hostname_from_cmdline = true;
                 }
                 "ox.getty" => self.getty = value != "0",
+                "ox.wizard" => self.firstboot_wizard = value != "off" && value != "0",
+                "ox.wizard_timeout" => {
+                    if let Ok(secs) = value.parse::<u64>() {
+                        if (5..=3600).contains(&secs) {
+                            self.firstboot_wizard_timeout_secs = secs;
+                        }
+                    }
+                }
                 "ox.devmgr" => self.devmgr = value != "off" && value != "0",
                 "ox.switch_root" => self.switch_root = value != "off" && value != "0",
                 "ox.selinux" => self.selinux = value.into(),
-                "ox.ip" => match value {
-                    "dhcp" => self.ip_mode = IpMode::Dhcp,
-                    "static" => self.ip_mode = IpMode::Static,
-                    "none" => self.ip_mode = IpMode::None,
-                    other => {
-                        let mut parts = other.split(',');
-                        if let Some(cidr) = parts.next() {
-                            if let Some((addr, prefix)) = cidr.split_once('/') {
-                                if let (Ok(addr), Ok(prefix)) = (addr.parse(), prefix.parse::<u8>())
-                                {
-                                    self.static_addr = addr;
-                                    self.static_prefix = prefix;
-                                    self.ip_mode = IpMode::Static;
+                "ox.ip" => {
+                    self.ip_from_cmdline = true;
+                    match value {
+                        "dhcp" => self.ip_mode = IpMode::Dhcp,
+                        "static" => self.ip_mode = IpMode::Static,
+                        "none" => self.ip_mode = IpMode::None,
+                        other => {
+                            let mut parts = other.split(',');
+                            if let Some(cidr) = parts.next() {
+                                if let Some((addr, prefix)) = cidr.split_once('/') {
+                                    if let (Ok(addr), Ok(prefix)) =
+                                        (addr.parse(), prefix.parse::<u8>())
+                                    {
+                                        self.static_addr = addr;
+                                        self.static_prefix = prefix;
+                                        self.ip_mode = IpMode::Static;
+                                    }
+                                }
+                            }
+                            if let Some(gateway) = parts.next() {
+                                self.gateway = gateway.parse().ok();
+                            }
+                            if let Some(dns) = parts.next() {
+                                if let Ok(dns) = dns.parse() {
+                                    self.dns = vec![dns];
                                 }
                             }
                         }
-                        if let Some(gateway) = parts.next() {
-                            self.gateway = gateway.parse().ok();
-                        }
-                        if let Some(dns) = parts.next() {
-                            if let Ok(dns) = dns.parse() {
-                                self.dns = vec![dns];
-                            }
-                        }
                     }
-                },
+                }
                 _ => {}
             }
         }
@@ -1508,6 +1540,16 @@ pub fn run_pure() -> io::Result<()> {
     if config.firstboot {
         let uid = config.admin_uid.to_string();
         let gid = config.admin_gid.to_string();
+        let wizard_timeout = config.firstboot_wizard_timeout_secs.to_string();
+        let wizard_flag = if config.firstboot_wizard {
+            "--wizard"
+        } else {
+            "--no-wizard"
+        };
+        // Seed volumes (OXSEED/cidata) and the console wizard run
+        // inside firstboot, before guard/network/services: a
+        // keyless machine either gains its first credential here
+        // or stays fail-closed with networking withheld.
         let ok = run_oneshot(
             "firstboot",
             "/bin/oxidation-pure-firstboot",
@@ -1520,10 +1562,56 @@ pub fn run_pure() -> io::Result<()> {
                 &uid,
                 "--admin-gid",
                 &gid,
+                wizard_flag,
+                "--wizard-timeout-secs",
+                &wizard_timeout,
             ],
         );
         if !ok && fail_closed.is_none() {
             fail_closed = Some("first-boot identity failed".into());
+        }
+        // Adopt a seed/wizard/installer-chosen admin name from
+        // var so the getty, shell env and service identity match
+        // the credential firstboot just staged.
+        if let Ok(name) = fs::read_to_string("/var/lib/oxidation/admin-user") {
+            let name = name.trim();
+            if valid_admin_user(name) && name != config.admin_user {
+                log(&format!(
+                    "admin user {name} (from var; image default {})",
+                    config.admin_user
+                ));
+                config.admin_user = name.to_string();
+            }
+        }
+        // Adopt seed static network config from var unless the
+        // kernel command line already chose an IP mode. The file
+        // is pure.conf syntax, parsed by the same parser, so a
+        // corrupt file is a loud fail-closed, not a silent DHCP
+        // fallback on an address the operator did not choose.
+        if !config.ip_from_cmdline {
+            if let Ok(text) = fs::read_to_string("/var/lib/oxidation/network.conf") {
+                match PureConfig::parse(&text) {
+                    Ok(net) => {
+                        config.ip_mode = net.ip_mode;
+                        config.static_addr = net.static_addr;
+                        config.static_prefix = net.static_prefix;
+                        config.gateway = net.gateway;
+                        config.dns = net.dns;
+                        log(&format!(
+                            "network config from var: mode={:?} static={}/{}",
+                            config.ip_mode, config.static_addr, config.static_prefix
+                        ));
+                    }
+                    Err(error) => {
+                        log(&format!(
+                            "OXIDATION_PURE_NETWORK_CONF_FAIL {error}; network services withheld"
+                        ));
+                        if fail_closed.is_none() {
+                            fail_closed = Some("seed network config on var is invalid".into());
+                        }
+                    }
+                }
+            }
         }
         // Machine identity from var wins over the image default;
         // an explicit cmdline hostname wins over both.
@@ -2168,6 +2256,45 @@ mod tests {
         assert_eq!(config.hostname, "vm1");
         assert_eq!(config.static_addr, Ipv4Addr::new(10, 0, 2, 15));
         assert_eq!(config.gateway, Some(Ipv4Addr::new(10, 0, 2, 2)));
+        assert!(config.ip_from_cmdline);
+    }
+
+    #[test]
+    fn wizard_defaults_on_and_cmdline_can_disable() {
+        let config = PureConfig::default();
+        assert!(config.firstboot_wizard);
+        assert_eq!(config.firstboot_wizard_timeout_secs, 120);
+        assert!(!config.ip_from_cmdline);
+
+        let mut config =
+            PureConfig::parse("firstboot_wizard=off\nfirstboot_wizard_timeout_secs=30\n").unwrap();
+        assert!(!config.firstboot_wizard);
+        assert_eq!(config.firstboot_wizard_timeout_secs, 30);
+        config.apply_cmdline("ox.wizard=on ox.wizard_timeout=45");
+        assert!(config.firstboot_wizard);
+        assert_eq!(config.firstboot_wizard_timeout_secs, 45);
+        config.apply_cmdline("ox.wizard=off ox.wizard_timeout=1");
+        assert!(!config.firstboot_wizard);
+        assert_eq!(
+            config.firstboot_wizard_timeout_secs, 45,
+            "out-of-range cmdline timeout is ignored, not clamped silently"
+        );
+        assert!(PureConfig::parse("firstboot_wizard_timeout_secs=1\n").is_err());
+    }
+
+    #[test]
+    fn seed_network_conf_parses_with_pure_config_parser() {
+        // The exact shape oxidation-pure-firstboot writes to
+        // /var/lib/oxidation/network.conf from an OXSEED seed.
+        let net = PureConfig::parse(
+            "# Written by oxidation-pure-firstboot from the first-boot seed.\n\
+             ip_mode=static\nstatic_addr=192.168.1.50/24\ngateway=192.168.1.1\ndns=1.1.1.1,9.9.9.9\n",
+        )
+        .unwrap();
+        assert_eq!(net.ip_mode, IpMode::Static);
+        assert_eq!(net.static_addr, Ipv4Addr::new(192, 168, 1, 50));
+        assert_eq!(net.gateway, Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(net.dns.len(), 2);
     }
 
     #[test]
