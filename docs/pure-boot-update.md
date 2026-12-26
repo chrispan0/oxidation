@@ -252,6 +252,37 @@ namespaces, read-only root, no capabilities, `noNewPrivileges`
   proven in QEMU (rootful deny, `Seccomp: 2`, unshare blocked,
   with an unconfined control pair); the default profile still
   allows nested user namespaces and ~479 syscalls.
+- Proof-script discovery (2026-12-26): `pure-boot-update-proof.sh`
+  no longer relies on PATH alone. It resolves youki from
+  `$OX_YOUKI` / `$OX_PURE_YOUKI_BIN` (set-but-not-executable is a
+  FAIL, not a skip), then PATH, then `output/youki-host/bin/youki`,
+  `output/youki/bin/youki`, `youki-build/bin/youki`,
+  `../youki-build/bin/youki` (bundle-cache layout), and
+  `~/.cargo/bin/youki`, printing the resolved path and
+  `youki --version` before any boot. Measured the same day on
+  BITSoc (systemd host): the shipped no-systemd build
+  (`v2,seccomp`, static musl) cannot run this leg rootless --
+  omitted `cgroupsPath` fails with "systemd cgroup feature is
+  required", and an explicit delegated
+  `/user.slice/user-1000.slice/user@1000.service/...` path fails
+  writing `cgroup.procs` (EPERM from the intermediate process).
+  The host-proof build that runs there adds the systemd feature
+  and is never shipped (Pure has no systemd):
+
+  ```sh
+  YOUKI_MUSL=1 YOUKI_SYSTEMD=1 packaging/youki/build-youki.sh output/youki-host
+  scripts/pure-boot-update-proof.sh   # auto-discovers output/youki-host/bin/youki
+  ```
+
+  That build needs libelf/zlib dev files (the systemd feature
+  pulls libbpf-sys); the 2026-12-26 proof built it in the
+  `rust:alpine` container with `elfutils-dev zlib-dev zlib-static
+  argp-standalone` added.
+
+  With no youki found anywhere the leg still SKIPs, but loudly:
+  every searched path and the exact build command above are
+  printed, so a SKIP can no longer pass unnoticed as "not
+  installed".
 - If a future decision ships youki, it is an external pinned
   dependency, vendored/pinned like the kernel, with its own update
   cadence in the release process.
@@ -398,6 +429,15 @@ static-musl host tools) with the tampered-manifest leg added
   hostname + SSH key injection;
 - youki 0.9.0 rootless run of the Pure payload;
 - unsigned bootloader rejected under Secure Boot OVMF.
+
+Re-run 2026-12-26 on BITSoc with youki discovery (above) and the
+host-proof youki build auto-discovered at
+`output/youki-host/bin/youki` (0.9.0, static musl, features
+`v2,seccomp,systemd`): **16 PASS, 0 FAIL, 0 SKIP** -- the youki
+leg ran the Pure payload rootlessly
+(`OXIDATION_YOUKI_OK uid=0 pid=1`) instead of skipping. With the
+host build removed the same script reports 15 PASS and one loud
+SKIP naming every searched path and the build command.
 
 Unit tests: 14 in `oxidation-pure` (slot lifecycle, GPT/CRC, manifest
 sign/verify/tamper, ESP format/write/read in image region, cloud-init

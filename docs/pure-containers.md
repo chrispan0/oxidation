@@ -538,6 +538,9 @@ with a 256-session cap, no ICMP publish.
 YOUKI_MUSL=1 packaging/youki/build-youki.sh output/youki
 # youki dev/donor build: dynamic glibc + libseccomp, never shipped.
 packaging/youki/build-youki.sh output/youki-dev
+# youki host-proof build for pure-boot-update-proof.sh on systemd
+# dev hosts (adds the systemd cgroup feature), never shipped:
+YOUKI_MUSL=1 YOUKI_SYSTEMD=1 packaging/youki/build-youki.sh output/youki-host
 # oxidation-contain: zero unsafe
 cargo test -p oxidation-contain
 cargo test -p oxidation-contain --features https

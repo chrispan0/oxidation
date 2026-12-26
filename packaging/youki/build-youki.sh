@@ -13,6 +13,16 @@
 # Two modes:
 # - default: host build for dev/donor proofs. Dynamic glibc +
 #   libseccomp; never ship this in the Pure rootfs.
+# - YOUKI_SYSTEMD=1: add the systemd cgroup feature. Host-proof
+#   builds only, for rootless runs on systemd dev hosts (the shipped
+#   no-systemd build cannot place containers there; measured
+#   2026-12-26, docs/pure-boot-update.md). Never ship this variant:
+#   Pure has no systemd. Default off; shipped features unchanged.
+#   The systemd feature pulls libbpf-sys, so this variant also needs
+#   libelf/zlib dev files at build time (Alpine container used for
+#   the 2026-12-26 proof: apk add elfutils-dev zlib-dev zlib-static
+#   argp-standalone; the musl+systemd static link fails without
+#   zlib-static).
 # - YOUKI_MUSL=1: static-musl build for the shipped rootfs.
 #   libseccomp is the one C dependency; it is linked statically
 #   from pinned Alpine libseccomp-static/-dev packages (version
@@ -24,6 +34,11 @@
 #   stripped, `youki --version` runs (libseccomp: unknown).
 set -euo pipefail
 YOUKI_VERSION="0.9.0"
+YOUKI_FEATURES="v2,seccomp"
+if [ "${YOUKI_SYSTEMD:-0}" = "1" ]; then
+  YOUKI_FEATURES="v2,seccomp,systemd"
+  echo "youki: YOUKI_SYSTEMD=1 host-proof build (features $YOUKI_FEATURES); do not ship"
+fi
 OUT="${1:-$PWD/output/youki}"
 mkdir -p "$OUT"
 if [ "${YOUKI_MUSL:-0}" = "1" ]; then
@@ -51,7 +66,7 @@ if [ "${YOUKI_MUSL:-0}" = "1" ]; then
   export C_INCLUDE_PATH="$LS_DIR/root/usr/include"
   export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
   cargo install youki --version "$YOUKI_VERSION" --locked \
-    --no-default-features --features v2,seccomp \
+    --no-default-features --features "$YOUKI_FEATURES" \
     --target x86_64-unknown-linux-musl \
     --root "$OUT"
   desc="$(file -b "$OUT/bin/youki")"
@@ -62,7 +77,7 @@ if [ "${YOUKI_MUSL:-0}" = "1" ]; then
   echo "youki musl static: $desc"
 else
   cargo install youki --version "$YOUKI_VERSION" --locked \
-    --no-default-features --features v2,seccomp \
+    --no-default-features --features "$YOUKI_FEATURES" \
     --root "$OUT"
 fi
 install -m 0644 "$(dirname "$0")/seccomp.json" "$OUT/seccomp.json"

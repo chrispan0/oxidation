@@ -10,7 +10,22 @@
 #
 # Usage: scripts/pure-boot-update-proof.sh [workdir]
 # Logs land in <workdir>/logs; the script exits non-zero on any failed
-# assertion. youki and Secure Boot sections run when their tools exist.
+# assertion. The Secure Boot section runs when its firmware exists.
+#
+# youki leg: the binary is resolved in this order --
+#   $OX_YOUKI, $OX_PURE_YOUKI_BIN (explicit override; set-but-not-
+#   executable is a FAIL, never a silent skip), youki on PATH,
+#   output/youki-host/bin/youki, output/youki/bin/youki,
+#   youki-build/bin/youki, ../youki-build/bin/youki (bundle-cache
+#   layout), ~/.cargo/bin/youki.
+# On a systemd dev host the shipped no-systemd youki build cannot run
+# rootless (measured 2026-12-26 on BITSoc: omitted cgroupsPath needs
+# the systemd cgroup feature; an explicit delegated cgroupsPath gets
+# cgroup.procs EPERM from the intermediate process). Build the
+# host-proof variant instead (never shipped; Pure has no systemd):
+#   YOUKI_MUSL=1 YOUKI_SYSTEMD=1 packaging/youki/build-youki.sh output/youki-host
+# which the search above then finds with no env needed. If no youki
+# is found the leg prints a loud SKIP naming every path searched.
 set -eu
 
 REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -23,6 +38,34 @@ OVMF_CODE=${OVMF_CODE:-/usr/share/edk2/ovmf/OVMF_CODE.fd}
 OVMF_VARS=${OVMF_VARS:-/usr/share/edk2/ovmf/OVMF_VARS.fd}
 OVMF_CODE_SB=${OVMF_CODE_SB:-/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd}
 OVMF_VARS_SB=${OVMF_VARS_SB:-/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd}
+
+# Resolve youki up front so a bad override fails before any QEMU boot.
+YOUKI=
+YOUKI_SEARCHED=
+if [ -n "${OX_YOUKI:-}" ] || [ -n "${OX_PURE_YOUKI_BIN:-}" ]; then
+    YOUKI=${OX_YOUKI:-$OX_PURE_YOUKI_BIN}
+    if [ ! -x "$YOUKI" ]; then
+        echo "FAIL: youki override $YOUKI is not executable (OX_YOUKI/OX_PURE_YOUKI_BIN set); refusing to skip silently" >&2
+        exit 1
+    fi
+else
+    for cand in "$(command -v youki 2>/dev/null || true)" \
+        "$REPO/output/youki-host/bin/youki" \
+        "$REPO/output/youki/bin/youki" \
+        "$REPO/youki-build/bin/youki" \
+        "$REPO/../youki-build/bin/youki" \
+        "${HOME:-/nonexistent}/.cargo/bin/youki"; do
+        [ -n "$cand" ] || continue
+        YOUKI_SEARCHED="$YOUKI_SEARCHED $cand"
+        if [ -x "$cand" ]; then YOUKI=$cand; break; fi
+    done
+fi
+if [ -n "$YOUKI" ]; then
+    echo "youki: $YOUKI"
+    "$YOUKI" --version
+else
+    echo "youki: not found (leg below will SKIP loudly); searched:$YOUKI_SEARCHED"
+fi
 
 mkdir -p "$WORK/logs" "$WORK/rootfs-a/etc/oxidation" "$WORK/rootfs-b/etc/oxidation" \
     "$WORK/seed" "$WORK/cloudroot"
@@ -156,7 +199,8 @@ assert_grep oracleroot/etc/hostname 'pure-oci' 'oracle hostname applied'
 assert_grep oracleroot/home/admin/.ssh/authorized_keys 'ssh-ed25519' 'oracle key injected'
 
 say "youki container runtime in Pure-like rootfs"
-if command -v youki >/dev/null 2>&1; then
+if [ -n "$YOUKI" ]; then
+    echo "youki binary: $YOUKI"
     mkdir -p bundle-oci/rootfs/etc/oxidation bundle-oci/rootfs/dev bundle-oci/rootfs/proc
     cp "$MUSL/oxidation-pure-hello" bundle-oci/rootfs/hello
     printf 'oxidation-pure 1.1.0\n' > bundle-oci/rootfs/etc/oxidation/slot-release
@@ -172,12 +216,19 @@ if command -v youki >/dev/null 2>&1; then
 "uidMappings":[{"containerID":0,"hostID":$(id -u),"size":1}],
 "gidMappings":[{"containerID":0,"hostID":$(id -g),"size":1}]}}
 JSON
-    youki --root "$WORK/youki-root" run --bundle bundle-oci pure-proof \
+    "$YOUKI" --root "$WORK/youki-root" run --bundle bundle-oci pure-proof \
         > logs/youki.log 2>&1 || true
     cat logs/youki.log
     assert_grep logs/youki.log 'OXIDATION_YOUKI_OK' 'youki runs Pure payload'
 else
-    echo 'SKIP: youki not installed (see docs for build/status)'
+    echo "SKIP: youki not found -- container leg NOT run, this proof is incomplete without it"
+    echo "       searched:$YOUKI_SEARCHED"
+    echo "       build the host-proof youki (systemd dev hosts need the systemd"
+    echo "       cgroup feature; the shipped no-systemd build fails rootless there):"
+    echo "         YOUKI_MUSL=1 YOUKI_SYSTEMD=1 packaging/youki/build-youki.sh output/youki-host"
+    echo "       then rerun (output/youki-host/bin/youki is auto-discovered), or"
+    echo "       point OX_YOUKI=/path/to/youki at an existing build. See"
+    echo "       docs/pure-boot-update.md (Containers: youki)."
 fi
 
 say "Secure Boot enforcement: unsigned bootloader must not boot"
