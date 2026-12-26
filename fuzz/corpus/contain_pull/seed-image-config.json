@@ -1,0 +1,1 @@
+{"architecture": "amd64", "os": "linux", "config": {"Env": ["PATH=/bin"], "Entrypoint": ["/bin/sh"], "Cmd": ["-l"], "WorkingDir": "/srv", "User": "1000"}}

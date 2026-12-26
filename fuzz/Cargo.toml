@@ -98,3 +98,9 @@ name = "net_parsers"
 path = "fuzz_targets/net_parsers.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "contain_pull"
+path = "fuzz_targets/contain_pull.rs"
+test = false
+doc = false

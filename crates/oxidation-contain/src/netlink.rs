@@ -229,7 +229,9 @@ pub fn parse_ack(bytes: &[u8], seq: u32) -> Result<(), String> {
             bytes[pos + 10],
             bytes[pos + 11],
         ]);
-        if len < 16 || pos + len > bytes.len() {
+        // len > remaining, not pos + len: the sum can overflow
+        // usize on a 32-bit host for a hostile near-u32::MAX len.
+        if len < 16 || len > bytes.len() - pos {
             return Err("netlink: truncated message from kernel".into());
         }
         if msg_seq == seq && msg_type == NLMSG_ERROR {
@@ -245,10 +247,14 @@ pub fn parse_ack(bytes: &[u8], seq: u32) -> Result<(), String> {
             if error == 0 {
                 return Ok(());
             }
+            // unsigned_abs: -error overflows for i32::MIN (a
+            // hostile/corrupt kernel reply must error, not panic
+            // in debug or wrap to a negative errno in release).
+            let errno = error.unsigned_abs();
             return Err(format!(
                 "netlink: kernel refused request: {} (errno {})",
-                errno_name(-error),
-                -error
+                errno_name(errno),
+                errno
             ));
         }
         pos += align4(len);
@@ -256,7 +262,7 @@ pub fn parse_ack(bytes: &[u8], seq: u32) -> Result<(), String> {
     Err("netlink: no ACK for request sequence".into())
 }
 
-fn errno_name(errno: i32) -> &'static str {
+fn errno_name(errno: u32) -> &'static str {
     match errno {
         1 => "EPERM (operation not permitted)",
         2 => "ENOENT (no such device or namespace)",
@@ -292,7 +298,7 @@ pub fn parse_link_index(bytes: &[u8], seq: u32) -> Option<u32> {
             bytes[pos + 10],
             bytes[pos + 11],
         ]);
-        if len < 16 || pos + len > bytes.len() {
+        if len < 16 || len > bytes.len() - pos {
             return None;
         }
         if msg_seq == seq && msg_type == RTM_NEWLINK && len >= 32 {
@@ -377,5 +383,14 @@ mod tests {
         assert!(err.contains("EPERM"), "{err}");
         assert!(parse_ack(&ack(5, 0), 6).is_err());
         assert!(parse_ack(&[0u8; 8], 5).is_err());
+        // Regression: -error overflowed for i32::MIN.
+        let err = parse_ack(&ack(5, i32::MIN), 5).unwrap_err();
+        assert!(err.contains("2147483648"), "{err}");
+        // A hostile near-u32::MAX length is a truncation error,
+        // never an overflow/panic, in both ACK and link parsing.
+        let mut hostile = ack(5, 0);
+        hostile[..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(parse_ack(&hostile, 5).is_err());
+        assert_eq!(parse_link_index(&hostile, 5), None);
     }
 }

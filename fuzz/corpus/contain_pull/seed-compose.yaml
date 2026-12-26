@@ -1,0 +1,9 @@
+name: demo
+services:
+  web:
+    image: ghcr.io/example/web:v1
+    ports:
+      - "127.0.0.1:18080:8080"
+    depends_on: [cache]
+  cache:
+    image: busybox:1.36

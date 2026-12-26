@@ -178,7 +178,16 @@ fn validate_registry(registry: &str) -> Result<(), String> {
         Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, Some(p)),
         _ => (registry, None),
     };
-    let _ = port;
+    // A digit string is not a port: localhost:99999 (or a
+    // 30-digit "port") must fail here by name, not later as an
+    // opaque connect/URL error against a registry that cannot
+    // exist. Port 0 is not a listenable registry either.
+    if let Some(port) = port {
+        match port.parse::<u32>() {
+            Ok(1..=65535) => {}
+            _ => return Err(format!("invalid registry port: {registry:?}")),
+        }
+    }
     let ok = !host.is_empty()
         && host
             .bytes()
@@ -1345,6 +1354,9 @@ mod tests {
             "busybox:-bad-tag",
             "ghcr.io/",
             "repo with space",
+            "localhost:0/team/app",
+            "localhost:65536/team/app",
+            "localhost:99999999999999999999/team/app",
         ] {
             assert!(ImageRef::parse(bad).is_err(), "accepted {bad:?}");
         }

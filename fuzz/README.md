@@ -31,6 +31,10 @@ Targets:
 - `net_parsers` - DHCPv4 packet codec (accepted packets
   round-trip), DNS stub-resolver response parser, and the
   rtnetlink ACK / MAC parsers.
+- `contain_pull` - OCI registry manifest/index/image-config
+  JSON, image reference (canonical form re-parses), compose
+  YAML (start order covers every service, dependencies
+  first), and the contain rtnetlink ACK parser.
 
 Run one (nightly required by cargo-fuzz):
 
