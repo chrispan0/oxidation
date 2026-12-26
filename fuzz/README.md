@@ -41,6 +41,14 @@ Targets:
   AES key unwrap, AF_PACKET Ethernet filter, nl80211
   message/attr/BSS/family parsers, the supplicant state
   machine fed raw frames, and the boot wifi.conf parser.
+- `pure_parsers` - oxidation-pure first-boot/update parsers:
+  NoCloud meta-data/user-data and Oracle metadata JSON (user/key
+  caps, single-admin seed mapping), the `oxidation-seed.toml`
+  USB seed (credential always present, network/wifi render
+  round-trips), the signed A/B update manifest (accepted bodies
+  are byte-identical to their canonical form; verified parse
+  under the unit-test key), and the ESP slot state (fixed-width
+  render re-parses).
 
 Run one (nightly required by cargo-fuzz):
 

@@ -858,6 +858,7 @@ dependencies = [
  "oxidation-init",
  "oxidation-log",
  "oxidation-net",
+ "oxidation-pure",
  "oxidation-ssh",
  "oxidation-telemetry",
  "oxidation-web",
@@ -889,6 +890,17 @@ name = "oxidation-net"
 version = "2.4.0-alpha"
 dependencies = [
  "nix 0.31.4",
+]
+
+[[package]]
+name = "oxidation-pure"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "ed25519-dalek",
+ "rustix",
+ "sha2",
+ "ssh-key",
 ]
 
 [[package]]

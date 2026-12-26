@@ -30,6 +30,9 @@ oxidation-net = { path = "../crates/oxidation-net" }
 # binary transport sockets) out of the fuzz audit surface; the
 # library is zero-dependency.
 oxidation-wpa = { path = "../crates/oxidation-wpa", default-features = false }
+# Parsers only: default features off keeps fatfs (ESP access)
+# out of the fuzz audit surface.
+oxidation-pure = { path = "../crates/oxidation-pure", default-features = false }
 
 [[bin]]
 name = "telemetry_payload"
@@ -112,5 +115,11 @@ doc = false
 [[bin]]
 name = "wpa_parsers"
 path = "fuzz_targets/wpa_parsers.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pure_parsers"
+path = "fuzz_targets/pure_parsers.rs"
 test = false
 doc = false

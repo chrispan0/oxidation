@@ -1,0 +1,14 @@
+admin_user = "chris"
+hostname = "pure-01"
+ssh_authorized_keys = [
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example",
+]
+
+[network]
+address = "192.168.1.50/24"
+gateway = "192.168.1.1"
+dns = ["1.1.1.1", "9.9.9.9"]
+
+[wifi]
+ssid = "IEEE"
+pmk_hex = "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e"

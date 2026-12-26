@@ -1,0 +1,2 @@
+instance-id: iid-123
+local-hostname: pure-01

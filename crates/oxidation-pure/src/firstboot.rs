@@ -137,6 +137,11 @@ pub(crate) fn valid_admin_user(name: &str) -> bool {
 /// private key material, duplicates removed. Returns normalized
 /// lines. Used by firstboot, the installer, and the seed path so a
 /// bad key fails at install time, not at first login attempt.
+/// Cap on distinct admin keys staged from any seed/installer
+/// input. One admin needs a handful; an unbounded list bloats
+/// `authorized_keys` and the dedup scan at first boot.
+pub const MAX_AUTHORIZED_KEYS: usize = 32;
+
 pub fn validate_authorized_keys(text: &str) -> Result<Vec<String>, String> {
     if text.contains("PRIVATE KEY") {
         return Err("authorized_keys contains private key material; refusing".to_string());
@@ -164,6 +169,11 @@ pub fn validate_authorized_keys(text: &str) -> Result<Vec<String>, String> {
         }
         let fingerprint = key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
         if !seen.contains(&fingerprint) {
+            if lines.len() >= MAX_AUTHORIZED_KEYS {
+                return Err(format!(
+                    "authorized_keys names more than {MAX_AUTHORIZED_KEYS} distinct keys"
+                ));
+            }
             seen.push(fingerprint);
             lines.push(line.to_string());
         }
@@ -899,6 +909,25 @@ mod tests {
         assert!(validate_authorized_keys("ssh-ed25519 not-base64!! x\n").is_err());
         assert!(validate_authorized_keys("").is_err());
         let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn authorized_keys_distinct_key_cap() {
+        // Regression (run-0055 fuzz slice): no cap on distinct
+        // admin keys from seed/installer input.
+        let line = |i: u8| {
+            let signing = ed25519_dalek::SigningKey::from_bytes(&[i; 32]);
+            let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from(signing));
+            key.public_key().to_openssh().unwrap()
+        };
+        let at_cap: Vec<String> = (0..MAX_AUTHORIZED_KEYS as u8).map(line).collect();
+        assert_eq!(
+            validate_authorized_keys(&at_cap.join("\n")).unwrap().len(),
+            MAX_AUTHORIZED_KEYS
+        );
+        let mut over = at_cap;
+        over.push(line(200));
+        assert!(validate_authorized_keys(&over.join("\n")).is_err());
     }
 
     #[test]

@@ -5,11 +5,29 @@ edition.workspace = true
 license.workspace = true
 description = "Oxidation Pure core path: TUI installer, A/B signed updates, cloud-init subset, initramfs init"
 
+[features]
+default = ["esp"]
+# ESP (FAT) access via fatfs. Default-on for the installer and
+# updater binaries; the fuzz crate builds with default features
+# off so fatfs stays out of the fuzz audit surface (the parsers
+# it drives do not touch the ESP).
+esp = ["dep:fatfs"]
+
+[[bin]]
+name = "oxidation-abupdate"
+path = "src/bin/oxidation-abupdate.rs"
+required-features = ["esp"]
+
+[[bin]]
+name = "oxidation-pure-install"
+path = "src/bin/oxidation-pure-install.rs"
+required-features = ["esp"]
+
 [dependencies]
 ed25519-dalek = "3"
 sha2 = "0.11"
 # Pure-Rust FAT formatting/population for the ESP (replaces mkfs.vfat+mtools).
-fatfs = { version = "0.3", features = ["alloc"] }
+fatfs = { version = "0.3", features = ["alloc"], optional = true }
 # Safe syscall wrappers for the initramfs init (mount/reboot), zero unsafe.
 rustix = { version = "1", features = ["mount", "system", "fs", "process", "termios"] }
 # OpenSSH key encoding for first-boot host key generation. Already

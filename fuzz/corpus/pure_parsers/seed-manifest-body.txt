@@ -1,0 +1,4 @@
+oxidation-pure-update v1
+version=1.2.0
+file=vmlinuz sha256=6923dd1bc0460082c5d55a831908c24a282860b7f1cd6c2b79cf1bc8857c639c size=6
+file=initrd.img sha256=bb54068aea85faa7e487530083366be9962390af822e4c71ef1aca7033c83e66 size=4

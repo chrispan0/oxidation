@@ -34,12 +34,26 @@ pub struct CloudConfig {
     pub ssh_keys: BTreeMap<String, Vec<String>>,
 }
 
+/// Caps on cloud-config identity material. Seed files are capped
+/// at 64 KiB and the OCI response at 1 MiB, but within that a
+/// hostile seed could still name thousands of users/keys and
+/// bloat `authorized_keys` (and the dedup scan) at first boot.
+/// Real seeds name one admin and a handful of keys.
+pub const MAX_CLOUD_USERS: usize = 32;
+pub const MAX_KEYS_PER_USER: usize = 32;
+
 fn valid_ssh_key(key: &str) -> bool {
     // Same spirit as oxidation-firstboot's syntax check: known key type,
     // base64 body, no whitespace/control injection into authorized_keys.
+    // The body must be canonical base64 (length a multiple of 4,
+    // padding only as the last one or two chars) and bounded: an
+    // RSA-4096 body is ~724 chars, so 8192 is generous. Loose
+    // bodies (`====...`, padding in the middle) were stored and
+    // only failed much later in apply's strict Ed25519 check.
     let mut parts = key.split_whitespace();
     let kind = parts.next().unwrap_or("");
     let body = parts.next().unwrap_or("");
+    let padding = body.bytes().rev().take_while(|b| *b == b'=').count();
     matches!(
         kind,
         "ssh-ed25519"
@@ -48,10 +62,12 @@ fn valid_ssh_key(key: &str) -> bool {
             | "ecdsa-sha2-nistp384"
             | "ecdsa-sha2-nistp521"
             | "sk-ssh-ed25519@openssh.com"
-    ) && body.len() >= 40
-        && body
+    ) && (40..=8192).contains(&body.len())
+        && body.len().is_multiple_of(4)
+        && padding <= 2
+        && body[..body.len() - padding]
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/'))
 }
 
 fn add_key(config: &mut CloudConfig, user: &str, key: &str) -> Result<(), String> {
@@ -62,8 +78,18 @@ fn add_key(config: &mut CloudConfig, user: &str, key: &str) -> Result<(), String
     // Store type+body only; drop comments so dedup is stable.
     let mut parts = key.split_whitespace();
     let normalised = format!("{} {}", parts.next().unwrap(), parts.next().unwrap());
+    if !config.ssh_keys.contains_key(user) && config.ssh_keys.len() >= MAX_CLOUD_USERS {
+        return Err(format!(
+            "cloud-config names more than {MAX_CLOUD_USERS} users with keys"
+        ));
+    }
     let keys = config.ssh_keys.entry(user.to_string()).or_default();
     if !keys.contains(&normalised) {
+        if keys.len() >= MAX_KEYS_PER_USER {
+            return Err(format!(
+                "cloud-config gives user {user} more than {MAX_KEYS_PER_USER} keys"
+            ));
+        }
         keys.push(normalised);
     }
     Ok(())
@@ -74,6 +100,12 @@ pub fn parse_meta_data(text: &str, config: &mut CloudConfig) {
     for line in text.lines() {
         if let Some((key, value)) = line.split_once(':') {
             let value = value.trim().trim_matches('"').trim_matches('\'');
+            // An empty value is no value: it must not clobber a
+            // real one parsed earlier (or install an empty
+            // hostname/instance-id that apply then rejects).
+            if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                continue;
+            }
             match key.trim() {
                 "instance-id" => config.instance_id = Some(value.to_string()),
                 "local-hostname" | "hostname" => config.hostname = Some(value.to_string()),
@@ -105,8 +137,13 @@ pub fn parse_user_data(text: &str, config: &mut CloudConfig) -> Result<(), Strin
                 let value = value.trim();
                 match key.trim() {
                     "hostname" | "fqdn" => {
-                        config.hostname =
-                            Some(value.trim_matches('"').trim_matches('\'').to_string());
+                        let name = value.trim_matches('"').trim_matches('\'');
+                        if name.is_empty()
+                            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+                        {
+                            return Err(format!("cloud-config: invalid hostname {name:?}"));
+                        }
+                        config.hostname = Some(name.to_string());
                         section = "";
                     }
                     "ssh_authorized_keys" => section = "keys",
@@ -130,7 +167,12 @@ pub fn parse_user_data(text: &str, config: &mut CloudConfig) -> Result<(), Strin
             }
             "users" => {
                 if let Some(rest) = line.strip_prefix("- name:") {
-                    current_user = Some(rest.trim().trim_matches('"').to_string());
+                    let name = rest.trim().trim_matches('"').trim_matches('\'');
+                    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        return Err(format!("cloud-config: invalid user name {name:?}"));
+                    }
+                    current_user = Some(name.to_string());
                 } else if line == "- default" {
                     current_user = Some("admin".to_string());
                 } else if line.starts_with("ssh_authorized_keys:") {
@@ -141,7 +183,12 @@ pub fn parse_user_data(text: &str, config: &mut CloudConfig) -> Result<(), Strin
                 if let Some(rest) = line.strip_prefix("- name:") {
                     // Next user in the list ends the previous
                     // user's key block.
-                    current_user = Some(rest.trim().trim_matches('"').to_string());
+                    let name = rest.trim().trim_matches('"').trim_matches('\'');
+                    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control())
+                    {
+                        return Err(format!("cloud-config: invalid user name {name:?}"));
+                    }
+                    current_user = Some(name.to_string());
                     section = "users";
                 } else if line == "- default" {
                     current_user = Some("admin".to_string());
@@ -175,12 +222,6 @@ impl Json {
     fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-    fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(s) => Some(s),
             _ => None,
         }
     }
@@ -315,6 +356,8 @@ impl JsonParser<'_> {
                         b'n' => out.push('\n'),
                         b't' => out.push('\t'),
                         b'r' => out.push('\r'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
                         b'"' => out.push('"'),
                         b'\\' => out.push('\\'),
                         b'/' => out.push('/'),
@@ -328,11 +371,41 @@ impl JsonParser<'_> {
                                 16,
                             )
                             .map_err(|_| "bad \\u escape")?;
-                            out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                             self.pos += 4;
+                            // Combine a UTF-16 surrogate pair;
+                            // a lone surrogate becomes U+FFFD.
+                            if (0xD800..0xDC00).contains(&code) {
+                                let low = self
+                                    .bytes
+                                    .get(self.pos..self.pos + 6)
+                                    .filter(|s| s.starts_with(b"\\u"))
+                                    .and_then(|s| {
+                                        u32::from_str_radix(std::str::from_utf8(&s[2..]).ok()?, 16)
+                                            .ok()
+                                    })
+                                    .filter(|c| (0xDC00..0xE000).contains(c));
+                                match low {
+                                    Some(low) => {
+                                        self.pos += 6;
+                                        let combined =
+                                            0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                        out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                                    }
+                                    None => out.push('\u{FFFD}'),
+                                }
+                            } else {
+                                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                            }
                         }
                         _ => return Err("unknown JSON escape".to_string()),
                     }
+                }
+                0x00..=0x1F => {
+                    // Raw control characters are not legal JSON
+                    // string content; a metadata value carrying
+                    // one (e.g. a newline inside a hostname) is
+                    // malformed, not a hostname.
+                    return Err("control character in JSON string".to_string());
                 }
                 _ => {
                     // Reassemble UTF-8: push raw bytes via lossy chunk of
@@ -360,24 +433,48 @@ pub fn parse_oracle_metadata(text: &str) -> Result<CloudConfig, String> {
         pos: 0,
     };
     let root = parser.value(0)?;
+    // Nothing may follow the root value: trailing bytes (or a
+    // second JSON document) were previously ignored, so two
+    // different metadata responses parsed as the same config.
+    parser.ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing data after cloud metadata JSON".to_string());
+    }
+    if !matches!(root, Json::Obj(_)) {
+        return Err("cloud metadata JSON root is not an object".to_string());
+    }
+    // Known fields, when present, must be strings. A non-string
+    // hostname/key field was previously ignored silently, which
+    // turns a malformed metadata response into a no-key boot
+    // instead of a loud parse error.
+    let field_str = |obj: &Json, key: &str| -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::Str(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("cloud metadata field {key:?} is not a string")),
+        }
+    };
+    // Empty strings are absent values, not empty hostnames.
+    let nonempty = |value: Option<String>| value.filter(|s| !s.is_empty());
+    let hostname = match nonempty(field_str(&root, "hostname")?) {
+        Some(name) => Some(name),
+        None => nonempty(field_str(&root, "displayName")?),
+    };
     let mut config = CloudConfig {
-        instance_id: root.get("id").and_then(Json::as_str).map(str::to_string),
-        hostname: root
-            .get("hostname")
-            .and_then(Json::as_str)
-            .or_else(|| root.get("displayName").and_then(Json::as_str))
-            .map(str::to_string),
+        instance_id: nonempty(field_str(&root, "id")?),
+        hostname,
         ..CloudConfig::default()
     };
     // OCI puts SSH keys in metadata.ssh_authorized_keys, newline-joined.
-    if let Some(keys) = root
-        .get("metadata")
-        .and_then(|m| m.get("ssh_authorized_keys"))
-        .and_then(Json::as_str)
-    {
-        for key in keys.lines() {
-            if !key.trim().is_empty() {
-                add_key(&mut config, "admin", key)?;
+    if let Some(metadata) = root.get("metadata") {
+        if !matches!(metadata, Json::Obj(_) | Json::Null) {
+            return Err("cloud metadata field \"metadata\" is not an object".to_string());
+        }
+        if let Some(keys) = field_str(metadata, "ssh_authorized_keys")? {
+            for key in keys.lines() {
+                if !key.trim().is_empty() {
+                    add_key(&mut config, "admin", key)?;
+                }
             }
         }
     }
@@ -642,6 +739,79 @@ mod tests {
         );
         assert!(apply(&config, &root).is_err());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn oracle_metadata_rejects_trailing_and_mistyped() {
+        // Regression (run-0055 fuzz slice): trailing data after
+        // the root value, a non-object root, and non-string
+        // known fields were all silently ignored.
+        for bad in [
+            r#"{"hostname":"pure-oci"} trailing"#,
+            r#"{"hostname":"pure-oci"}{"hostname":"evil"}"#,
+            r#"["pure-oci"]"#,
+            r#""pure-oci""#,
+            r#"{"hostname":42}"#,
+            r#"{"metadata":{"ssh_authorized_keys":42}}"#,
+            r#"{"metadata":"nope"}"#,
+            "{\"hostname\":\"pure\noci\"}",
+        ] {
+            assert!(parse_oracle_metadata(bad).is_err(), "accepted: {bad}");
+        }
+        // Valid escapes, including a surrogate pair and \b/\f.
+        let config = parse_oracle_metadata(r#"{"hostname":"pure-\uD83D\uDE00\b\f"}"#).unwrap();
+        assert_eq!(config.hostname.as_deref(), Some("pure-\u{1F600}\u{8}\u{C}"));
+        // Null known fields are absent, not errors.
+        assert!(parse_oracle_metadata(r#"{"hostname":null,"metadata":null}"#).is_ok());
+    }
+
+    #[test]
+    fn cloud_config_key_and_user_caps() {
+        // Distinct valid-shaped keys: vary the body tail.
+        let key = |i: usize| {
+            format!(
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9{:04}",
+                i
+            )
+        };
+        let mut config = CloudConfig::default();
+        for i in 0..MAX_KEYS_PER_USER {
+            add_key(&mut config, "admin", &key(i)).unwrap();
+        }
+        assert!(add_key(&mut config, "admin", &key(9999)).is_err());
+        // Re-adding an existing key at the cap is still fine.
+        add_key(&mut config, "admin", &key(0)).unwrap();
+        let mut config = CloudConfig::default();
+        for i in 0..MAX_CLOUD_USERS {
+            add_key(&mut config, &format!("user{i}"), &key(i)).unwrap();
+        }
+        assert!(add_key(&mut config, "onemore", &key(0)).is_err());
+        // Non-canonical base64 bodies are refused at parse time.
+        for bad in [
+            "ssh-ed25519 ========================================",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJ",
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl===",
+        ] {
+            let mut config = CloudConfig::default();
+            assert!(
+                add_key(&mut config, "admin", bad).is_err(),
+                "accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_hostname_and_user_are_rejected() {
+        let mut config = CloudConfig::default();
+        parse_meta_data("local-hostname: pure-01\nlocal-hostname:\n", &mut config);
+        assert_eq!(config.hostname.as_deref(), Some("pure-01"));
+        let mut config = CloudConfig::default();
+        assert!(parse_user_data("#cloud-config\nhostname:\n", &mut config).is_err());
+        assert!(parse_user_data(
+            "#cloud-config\nusers:\n  - name:\n    ssh_authorized_keys:\n",
+            &mut config
+        )
+        .is_err());
     }
 
     #[test]

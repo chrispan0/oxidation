@@ -63,6 +63,8 @@ pub const CIDATA_LABEL: &str = "cidata";
 /// Hard cap on seed file size; a seed is a few lines, anything
 /// bigger is not a seed and is refused before parsing.
 pub const MAX_SEED_BYTES: usize = 64 * 1024;
+/// Cap on static DNS servers in a seed `[network]` table.
+pub const MAX_SEED_DNS_SERVERS: usize = 8;
 
 /// Where a first-boot identity came from, for logs and the marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -506,6 +508,15 @@ pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
                     for entry in as_arr(&value)? {
                         for part in entry.split(',') {
                             if !part.trim().is_empty() {
+                                // A seed needs a resolver or two;
+                                // an unbounded list only bloats
+                                // network.conf on var.
+                                if net_dns.len() >= MAX_SEED_DNS_SERVERS {
+                                    return Err(format!(
+                                        "seed line {line_no}: more than \
+                                         {MAX_SEED_DNS_SERVERS} dns servers"
+                                    ));
+                                }
                                 net_dns.push(parse_ipv4(part, "dns server")?);
                             }
                         }
@@ -940,6 +951,16 @@ mod tests {
         .is_err());
         // Oversize.
         assert!(parse_seed_toml(&"x".repeat(MAX_SEED_BYTES + 1)).is_err());
+        // DNS list cap (run-0055 fuzz slice).
+        let dns: Vec<String> = (1..=MAX_SEED_DNS_SERVERS + 1)
+            .map(|i| format!("\"10.0.0.{i}\""))
+            .collect();
+        assert!(parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"{TEST_PUB}\"]\n[network]\n\
+             address = \"192.168.1.50/24\"\ndns = [{}]\n",
+            dns.join(", ")
+        ))
+        .is_err());
     }
 
     #[test]
@@ -1006,7 +1027,7 @@ mod tests {
         // RSA-only cloud seed: loud error, not a no-login boot.
         let mut rsa = CloudConfig::default();
         crate::cloudinit::parse_user_data(
-            "#cloud-config\nssh_authorized_keys:\n  - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ x\n",
+            "#cloud-config\nssh_authorized_keys:\n  - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJAB x\n",
             &mut rsa,
         )
         .unwrap();

@@ -40,6 +40,15 @@ pub struct Manifest {
 
 const HEADER: &str = "oxidation-pure-update v1";
 
+/// Cap on the whole signed manifest text. A real bundle names a
+/// handful of payloads; anything bigger is not a manifest and is
+/// refused before the signature or body parsers allocate for it.
+/// The bundle directory is untrusted transport (USB/HTTPS/OCI),
+/// so this bounds work done before authentication.
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+/// Cap on payload entries (kernel, initrd, rootfs today).
+pub const MAX_PAYLOAD_FILES: usize = 16;
+
 impl Manifest {
     /// Canonical bytes that get signed (everything except signature line).
     pub fn canonical(&self) -> String {
@@ -65,10 +74,31 @@ impl Manifest {
     /// Parse and verify. Returns the manifest only if the signature is
     /// valid for `public_key` over the exact canonical bytes.
     pub fn parse_and_verify(text: &str, public_key: &VerifyingKey) -> Result<Manifest, String> {
-        let (signed_part, signature_line) = text
-            .rsplit_once("signature=")
+        if text.len() > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "manifest is {} bytes, over the {MAX_MANIFEST_BYTES} byte cap; refusing",
+                text.len()
+            ));
+        }
+        // The signature is the final line, exactly as `sign` emits
+        // it: anchored at a line start (a `signature=` substring
+        // inside another value is not a signature line), 128
+        // lowercase hex chars, one optional trailing newline, and
+        // nothing after it. Trailing junk after the signature was
+        // previously trimmed/ignored, which made two different
+        // bundle files verify as the same manifest.
+        let body = text.strip_suffix('\n').unwrap_or(text);
+        let (signed_head, signature_hex) = body
+            .rsplit_once("\nsignature=")
             .ok_or("manifest has no signature line")?;
-        let signature_hex = signature_line.trim();
+        if signature_hex.len() != 128
+            || !signature_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("manifest signature is not 128 lowercase hex chars".to_string());
+        }
+        let signed_part = format!("{signed_head}\n");
         let signature_bytes = hex_decode(signature_hex).ok_or("signature is not hex")?;
         let signature_array: [u8; 64] = signature_bytes
             .try_into()
@@ -77,43 +107,118 @@ impl Manifest {
         public_key
             .verify_strict(signed_part.as_bytes(), &signature)
             .map_err(|_| "manifest signature verification failed")?;
+        Self::parse_body_unverified(&signed_part)
+    }
 
+    /// Structural parse of the signed body (everything before the
+    /// `signature=` line) WITHOUT verifying any signature. Exists
+    /// for the fuzz target: a signature gate alone would reject
+    /// mutated inputs before the body parser ever runs (same
+    /// pattern as oxpkg's `*_body_unverified`). Never trust the
+    /// result for an update decision; use
+    /// [`Manifest::parse_and_verify`].
+    ///
+    /// Accepted bodies are exactly the canonical form `sign`
+    /// emits: header, one `version=` line, then 1..=
+    /// [`MAX_PAYLOAD_FILES`] `file=` lines with unique bare
+    /// filenames, lowercase-hex SHA-256 digests, and canonical
+    /// decimal sizes. Non-canonical spellings (extra blank lines
+    /// or tokens, duplicate version lines, `size=+001`, uppercase
+    /// digests) are refused even though a signature over them
+    /// would verify, so the bytes that were signed are the only
+    /// spelling of the manifest that exists. An empty file list
+    /// is refused: applying it would flip the pending slot
+    /// without writing any payload.
+    pub fn parse_body_unverified(signed_part: &str) -> Result<Manifest, String> {
+        if signed_part.len() > MAX_MANIFEST_BYTES {
+            return Err("manifest body over the size cap; refusing".to_string());
+        }
         let mut lines = signed_part.lines();
         if lines.next() != Some(HEADER) {
             return Err("bad manifest header".to_string());
         }
         let mut version = None;
-        let mut files = Vec::new();
+        let mut files: Vec<PayloadFile> = Vec::new();
         for line in lines {
             if let Some(v) = line.strip_prefix("version=") {
+                if version.is_some() {
+                    return Err("manifest has duplicate version lines".to_string());
+                }
+                if v.is_empty()
+                    || v.len() > 64
+                    || !v.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')
+                    })
+                {
+                    return Err(format!("invalid manifest version {v:?}"));
+                }
                 version = Some(v.to_string());
             } else if let Some(rest) = line.strip_prefix("file=") {
+                if files.len() >= MAX_PAYLOAD_FILES {
+                    return Err(format!(
+                        "manifest names more than {MAX_PAYLOAD_FILES} payload files"
+                    ));
+                }
                 let mut parts = rest.split_whitespace();
                 let name = parts.next().ok_or("file line missing name")?.to_string();
                 // Payload names are bare filenames: no path traversal
                 // into the ESP or slot directories.
-                if name.contains('/') || name.contains('\\') || name.contains("..") {
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
                     return Err(format!("unsafe payload name {name:?}"));
+                }
+                if files.iter().any(|f| f.name == name) {
+                    // check_payload finds the first entry, so a
+                    // duplicate's hash would never be checked.
+                    return Err(format!("duplicate payload name {name:?}"));
                 }
                 let sha256 = parts
                     .next()
                     .and_then(|p| p.strip_prefix("sha256="))
                     .ok_or("file line missing sha256")?
                     .to_string();
-                let size: u64 = parts
+                if sha256.len() != 64
+                    || !sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(format!(
+                        "payload {name} sha256 is not 64 lowercase hex chars"
+                    ));
+                }
+                let size_text = parts
                     .next()
                     .and_then(|p| p.strip_prefix("size="))
-                    .and_then(|s| s.parse().ok())
                     .ok_or("file line missing size")?;
+                let size: u64 = size_text
+                    .parse()
+                    .map_err(|_| "file line size is not a number".to_string())?;
+                if parts.next().is_some() {
+                    return Err(format!("file line for {name} has extra tokens"));
+                }
                 files.push(PayloadFile { name, sha256, size });
-            } else if !line.is_empty() {
+            } else {
                 return Err(format!("unknown manifest line {line:?}"));
             }
         }
-        Ok(Manifest {
+        let manifest = Manifest {
             version: version.ok_or("manifest missing version")?,
             files,
-        })
+        };
+        if manifest.files.is_empty() {
+            return Err("manifest names no payload files".to_string());
+        }
+        // Canonical-form gate: spacing, line order, blank lines,
+        // and number spellings must match `canonical()` exactly.
+        if manifest.canonical() != signed_part {
+            return Err("manifest is not in canonical form".to_string());
+        }
+        Ok(manifest)
     }
 
     /// Check a payload's bytes against its manifest entry.
@@ -154,6 +259,9 @@ pub fn build_manifest(version: &str, payloads: &[(&str, &[u8])]) -> Manifest {
 }
 
 pub fn signing_key_from_hex(hex: &str) -> Result<SigningKey, String> {
+    if hex.trim().len() != 64 {
+        return Err("signing key is not 32 bytes".to_string());
+    }
     let bytes = hex_decode(hex).ok_or("signing key is not hex")?;
     let array: [u8; 32] = bytes
         .try_into()
@@ -162,6 +270,9 @@ pub fn signing_key_from_hex(hex: &str) -> Result<SigningKey, String> {
 }
 
 pub fn verifying_key_from_hex(hex: &str) -> Result<VerifyingKey, String> {
+    if hex.trim().len() != 64 {
+        return Err("public key is not 32 bytes".to_string());
+    }
     let bytes = hex_decode(hex).ok_or("public key is not hex")?;
     let array: [u8; 32] = bytes.try_into().map_err(|_| "public key is not 32 bytes")?;
     VerifyingKey::from_bytes(&array).map_err(|_| "invalid ed25519 public key".to_string())
@@ -183,6 +294,67 @@ mod tests {
         assert_eq!(parsed, manifest);
         parsed.check_payload("vmlinuz", b"kernel").unwrap();
         assert!(parsed.check_payload("vmlinuz", b"tampered").is_err());
+    }
+
+    #[test]
+    fn noncanonical_and_degenerate_bodies_are_rejected() {
+        // Regression (run-0055 fuzz slice): the body parser
+        // accepted spellings `sign` never emits -- duplicate
+        // version (last won), extra tokens, blank lines,
+        // uppercase digests, `size=+001` -- and degenerate
+        // manifests (no payloads, duplicate payload names whose
+        // second hash check_payload would never reach). All are
+        // refused now, signed or not.
+        let digest = "a".repeat(64);
+        let good = format!("{HEADER}\nversion=1.2.0\nfile=vmlinuz sha256={digest} size=6\n");
+        assert!(Manifest::parse_body_unverified(&good).is_ok());
+        for bad in [
+            format!("{HEADER}\nversion=1.2.0\n"),
+            format!("{HEADER}\nversion=1.2.0\nversion=9.9.9\nfile=vmlinuz sha256={digest} size=6\n"),
+            format!("{HEADER}\nversion=\nfile=vmlinuz sha256={digest} size=6\n"),
+            format!("{HEADER}\nversion=1.2.0 x\nfile=vmlinuz sha256={digest} size=6\n"),
+            format!("{HEADER}\n\nversion=1.2.0\nfile=vmlinuz sha256={digest} size=6\n"),
+            format!("{HEADER}\nversion=1.2.0\nfile=vmlinuz sha256={digest} size=6 extra\n"),
+            format!("{HEADER}\nversion=1.2.0\nfile=vmlinuz sha256={digest} size=+006\n"),
+            format!("{HEADER}\nversion=1.2.0\nfile=vmlinuz sha256={} size=6\n", "A".repeat(64)),
+            format!("{HEADER}\nversion=1.2.0\nfile=vmlinuz sha256=abcd size=6\n"),
+            format!("{HEADER}\nversion=1.2.0\nfile=. sha256={digest} size=6\n"),
+            format!("{HEADER}\nversion=1.2.0\nfile=vmlinuz sha256={digest} size=6\nfile=vmlinuz sha256={digest} size=6\n"),
+            format!("{HEADER}\nfile=vmlinuz sha256={digest} size=6\nversion=1.2.0\n"),
+        ] {
+            assert!(
+                Manifest::parse_body_unverified(&bad).is_err(),
+                "accepted: {bad:?}"
+            );
+        }
+        // Oversize body and too many payloads.
+        assert!(Manifest::parse_body_unverified(&"x".repeat(MAX_MANIFEST_BYTES + 1)).is_err());
+        let mut many = format!("{HEADER}\nversion=1.2.0\n");
+        for i in 0..=MAX_PAYLOAD_FILES {
+            many.push_str(&format!("file=f{i} sha256={digest} size=1\n"));
+        }
+        assert!(Manifest::parse_body_unverified(&many).is_err());
+    }
+
+    #[test]
+    fn signature_line_must_be_final_and_exact() {
+        let manifest = build_manifest("1.2.0", &[("vmlinuz", b"kernel")]);
+        let text = manifest.sign(&test_key());
+        let vk = test_key().verifying_key();
+        assert!(Manifest::parse_and_verify(&text, &vk).is_ok());
+        // No trailing newline is the one tolerated variant.
+        assert!(Manifest::parse_and_verify(text.trim_end(), &vk).is_ok());
+        for bad in [
+            format!("{text}trailing\n"),
+            format!("{text}\n"),
+            text.replace("signature=", "signature= "),
+            text.to_uppercase().replace("OXIDATION", "oxidation"),
+        ] {
+            assert!(
+                Manifest::parse_and_verify(&bad, &vk).is_err(),
+                "accepted: {bad:?}"
+            );
+        }
     }
 
     #[test]
