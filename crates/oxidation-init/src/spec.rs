@@ -168,6 +168,13 @@ pub struct ServiceSpec {
     /// `EnvironmentFile=` paths read at each spawn, in order; `true` marks
     /// a `-` prefixed file whose absence is ignored.
     pub environment_files: Vec<(PathBuf, bool)>,
+    /// Spawn with a cleared environment: only `environment`,
+    /// `environment_files`, and the supervisor protocol variables
+    /// reach the child; nothing is inherited from the supervisor
+    /// process. Pure PID 1 sets this for every service (its own
+    /// environment carries kernel-cmdline-fed variables); the
+    /// container profile leaves it off, preserving inheritance.
+    pub clear_environment: bool,
     /// Absolute directory and whether a missing one is ignored (`-`).
     pub working_directory: Option<(PathBuf, bool)>,
     /// SELinux context the exec launcher transitions to before
@@ -250,6 +257,7 @@ impl ServiceSpec {
             restart_prevent_exit_status: ExitStatusSet::default(),
             environment: Environment::default(),
             environment_files: Vec::new(),
+            clear_environment: false,
             working_directory: None,
             selinux_context: None,
             user: None,
@@ -404,6 +412,26 @@ pub fn parse(input: &str) -> Result<Vec<ServiceSpec>, String> {
                     }
                     service.cgroup_parent = Some(value.to_owned());
                 }
+                "env_file" => {
+                    // EnvironmentFile= semantics in compact form:
+                    // a leading `-` makes a missing file non-fatal,
+                    // and the path must be absolute, as in unit
+                    // files. This is the operator-config route for
+                    // service environment knobs (OXIDATION_WEB_*,
+                    // OX_AGENT_*) on a cleared-environment spawn:
+                    // values come from a file the operator owns,
+                    // never from the supervisor's own environment.
+                    let (path, optional) = match value.strip_prefix('-') {
+                        Some(rest) => (rest, true),
+                        None => (value, false),
+                    };
+                    if !path.starts_with('/') {
+                        return Err(format!(
+                            "service {name:?} env_file {value:?} is not an absolute path"
+                        ));
+                    }
+                    service.environment_files.push((path.into(), optional));
+                }
                 "socket" if !value.is_empty() => service.socket = Some(value.into()),
                 "socket" => return Err(format!("service {name:?} has an empty socket path")),
                 "fdname" => {
@@ -511,6 +539,32 @@ mod tests {
             "x[cgroup_parent=/etc]:cmd",
             "x[cgroup_parent=../escape]:cmd",
             "x[cgroup_parent=]:cmd",
+        ] {
+            assert!(parse(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn env_file_attribute_is_absolute_with_optional_dash() {
+        let services =
+            parse("web[env_file=/var/lib/oxidation/web.env,env_file=-/etc/oxidation/web.env]:cmd")
+                .unwrap();
+        assert_eq!(
+            services[0].environment_files,
+            [
+                (PathBuf::from("/var/lib/oxidation/web.env"), false),
+                (PathBuf::from("/etc/oxidation/web.env"), true),
+            ]
+        );
+        // Cleared-environment spawning is a supervisor/Pure choice,
+        // never a compact-format attribute: parsing alone must not
+        // turn it on (container-profile inheritance is unchanged).
+        assert!(!services[0].clear_environment);
+        for input in [
+            "x[env_file=relative.env]:cmd",
+            "x[env_file=-relative.env]:cmd",
+            "x[env_file=]:cmd",
+            "x[env_file=-]:cmd",
         ] {
             assert!(parse(input).is_err(), "{input}");
         }

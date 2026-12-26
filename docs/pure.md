@@ -307,7 +307,26 @@ the builders refuse a binary carrying the removed override
 name). PID 1 spawns each getty with a cleared environment
 plus an explicit allowlist, so unknown cmdline parameters
 the kernel hands init as environment never reach the
-pre-auth login path. The built-in
+pre-auth login path.
+
+Services get the same treatment. PID 1 spawns each
+long-running service (agent, web, ssh, and any other
+`service=` line) and the Wi-Fi supplicant with a cleared
+environment plus an explicit allowlist: `HOME=/root`,
+`PATH=/bin:/usr/bin`, any `env_file=` assignments, and the
+supervisor protocol variables (`LISTEN_FDS`/`LISTEN_FDNAMES`,
+`NOTIFY_SOCKET`, `WATCHDOG_USEC`). The privileged firstboot
+and guard oneshots likewise spawn cleared, with only `PATH`.
+Nothing is inherited from PID 1, so a kernel-cmdline token
+cannot set service knobs such as `OXIDATION_WEB_ALLOW_LAN` or
+`OX_AGENT_ADDR`. Documented `OXIDATION_WEB_*`/`OX_AGENT_*`
+operator config remains available through argv flags on the
+service line or an `env_file=` attribute naming an
+operator-owned file (for example
+`service=agent[env_file=/var/lib/oxidation/agent.env]:/bin/oxidation-agent`;
+a leading `-` in the path makes a missing file non-fatal, and
+assignments overlay the `HOME`/`PATH` defaults). PID 1 never
+forwards its own environment to a service. The built-in
 oxsh fallback shell has no job control: Ctrl-C interrupts its
 foreground `run` child, Ctrl-Z is disabled for the oxsh
 session so it cannot wedge the shell.

@@ -1711,8 +1711,12 @@ fn run_oneshot(
     } else {
         Command::new(program)
     };
+    // Cleared like the getty and the services: firstboot and the
+    // guard are privileged and read no environment, so nothing
+    // cmdline-fed in PID 1's environment may reach them.
     match command
         .args(args)
+        .env_clear()
         .env("PATH", "/bin:/usr/bin:/sbin:/usr/sbin")
         .output()
     {
@@ -1977,6 +1981,10 @@ fn spawn_wifi_boot(selinux: &crate::selinux::Outcome) -> io::Result<Child> {
             "--ready-file",
             WIFI_READY_PATH,
         ])
+        // Cleared like the getty and the services: the
+        // supplicant takes its config path from argv and reads
+        // no environment, so nothing cmdline-fed may reach it.
+        .env_clear()
         .env("PATH", "/bin:/usr/bin")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2240,6 +2248,20 @@ fn build_services(
                 .set("PATH".into(), "/bin:/usr/bin".into());
         }
         services.extend(parsed);
+    }
+    // Every Pure service spawns with a cleared environment plus
+    // an explicit allowlist (HOME/PATH set above, any env_file=
+    // assignments, and the supervisor protocol variables),
+    // mirroring spawn_getty: PID 1's environment carries
+    // kernel-cmdline-fed variables, so inheritance would let the
+    // cmdline set service knobs such as OXIDATION_WEB_ALLOW_LAN
+    // or OX_AGENT_ADDR. Documented OXIDATION_WEB_*/OX_AGENT_*
+    // operator config stays available through argv flags or an
+    // env_file= on the service line (for example
+    // service=agent[env_file=/var/lib/oxidation/agent.env]:...),
+    // never by forwarding PID 1's environment.
+    for service in &mut services {
+        service.clear_environment = true;
     }
     // The ssh service is the admin's session entry point: it must
     // live inside the delegated user slice, sibling to the
@@ -4381,6 +4403,69 @@ pub fn read_trimmed(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn build_services_clears_every_service_environment() {
+        // agent/web/ssh (plain and uid-dropped forms) all spawn
+        // cleared with only the HOME/PATH allowlist configured;
+        // documented OXIDATION_WEB_*/OX_AGENT_* knobs arrive via
+        // argv or env_file=, never PID 1 inheritance.
+        let config = PureConfig::parse(
+            "service=agent:/bin/oxidation-agent\n\
+             service=web:/bin/oxidation-web --bind 127.0.0.1:9091\n\
+             service=ssh@1000:1000:/bin/oxidation-ssh-beta serve --listen 0.0.0.0:22\n",
+        )
+        .unwrap();
+        let services = build_services(
+            &config,
+            &crate::selinux::Outcome {
+                state: "permissive-fallback",
+                policy_loaded: false,
+                detail: String::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(services.len(), 3);
+        for service in &services {
+            assert!(service.clear_environment, "{}", service.name);
+            assert_eq!(
+                service.environment.0,
+                [
+                    ("HOME".to_owned(), "/root".to_owned()),
+                    ("PATH".to_owned(), "/bin:/usr/bin".to_owned()),
+                ],
+                "{}",
+                service.name
+            );
+        }
+    }
+
+    #[test]
+    fn run_oneshot_clears_the_environment() {
+        std::env::set_var("OX_TEST_ONESHOT_MARKER", "cmdline-fed");
+        let temp = crate::test_support::TempDir::new();
+        let out = temp.0.join("oneshot.out");
+        let script = format!(
+            "printf '%s|%s' \"${{OX_TEST_ONESHOT_MARKER-unset}}\" \"$PATH\" > {}",
+            out.display()
+        );
+        let ok = run_oneshot(
+            "test",
+            "/bin/sh",
+            &["-c", &script],
+            &crate::selinux::Outcome {
+                state: "permissive-fallback",
+                policy_loaded: false,
+                detail: String::new(),
+            },
+        );
+        std::env::remove_var("OX_TEST_ONESHOT_MARKER");
+        assert!(ok);
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            "unset|/bin:/usr/bin:/sbin:/usr/sbin"
+        );
+    }
 
     #[test]
     fn shutdown_authorizes_root_and_admin_only() {

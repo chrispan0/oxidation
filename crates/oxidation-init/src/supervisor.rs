@@ -294,6 +294,14 @@ impl Service {
             Command::new(program)
         };
         command.args(arguments);
+        if self.spec.clear_environment {
+            // Nothing inherited: Pure PID 1's environment carries
+            // kernel-cmdline-fed variables, and a service knob
+            // (OXIDATION_WEB_ALLOW_LAN, OX_AGENT_ADDR, ...) must
+            // come from the configured environment or an env_file,
+            // never from whoever controlled the cmdline.
+            command.env_clear();
+        }
         // Unit environment first so the protocol variables set below win
         // (reserved names are refused at parse and read time anyway).
         command.envs(environment);
@@ -1891,6 +1899,61 @@ mod tests {
             assert!(Instant::now() < deadline, "background worker survived");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn cleared_environment_service_inherits_nothing() {
+        // A marker only the supervisor process carries: a cleared
+        // spawn must not see it, an ordinary spawn still does
+        // (container-profile inheritance is unchanged), and an
+        // env_file assignment reaches the cleared spawn, which is
+        // the operator-config route for service knobs.
+        std::env::set_var("OX_TEST_PID1_MARKER", "cmdline-fed");
+        let temp = crate::test_support::TempDir::new();
+        let env_file = temp.0.join("web.env");
+        fs::write(&env_file, "OXIDATION_WEB_ALLOW_LAN=1\n").unwrap();
+        let run = |clear: bool, out_name: &str| -> String {
+            let out = temp.0.join(out_name);
+            let script = temp.0.join(format!("{out_name}.sh"));
+            fs::write(
+                &script,
+                format!(
+                    "printf '%s|%s|%s|%s' \"${{OX_TEST_PID1_MARKER-unset}}\" \
+                     \"${{OXIDATION_WEB_ALLOW_LAN-unset}}\" \"$HOME\" \"$PATH\" > {}\n",
+                    out.display()
+                ),
+            )
+            .unwrap();
+            let mut specs =
+                crate::spec::parse(&format!("worker:/bin/sh {}", script.display())).unwrap();
+            specs[0].clear_environment = clear;
+            specs[0].environment.set("HOME".into(), "/root".into());
+            specs[0]
+                .environment
+                .set("PATH".into(), "/bin:/usr/bin".into());
+            specs[0].environment_files.push((env_file.clone(), false));
+            let mut supervisor = Supervisor::new(
+                specs,
+                CgroupManager {
+                    root: temp.0.clone(),
+                },
+                JournalSink::Stderr,
+                None,
+            )
+            .unwrap();
+            supervisor.spawn_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !out.exists() {
+                assert!(Instant::now() < deadline, "worker never wrote {out_name}");
+                thread::sleep(Duration::from_millis(5));
+            }
+            fs::read_to_string(&out).unwrap()
+        };
+        let cleared = run(true, "cleared.out");
+        let inherited = run(false, "inherited.out");
+        std::env::remove_var("OX_TEST_PID1_MARKER");
+        assert_eq!(cleared, "unset|1|/root|/bin:/usr/bin");
+        assert_eq!(inherited, "cmdline-fed|1|/root|/bin:/usr/bin");
     }
 
     #[test]
