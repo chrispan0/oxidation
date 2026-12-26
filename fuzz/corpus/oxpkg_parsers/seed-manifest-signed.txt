@@ -1,0 +1,8 @@
+oxidation-oxpkg-package v1
+name=hello-ox
+version=1.0.0
+arch=any
+depends=libhello
+file=bin/hello-ox sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa size=3 mode=755
+file=share/hello-ox/README sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa size=12 mode=644
+signature=4916b98905e493fc2143d994a560848ca83b908a90493d9ff7bd68dfbaeed739f8f6732ce44d01fb74a52672acbe98e61d96e219366dd321f697aea33db2c800

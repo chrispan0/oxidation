@@ -836,7 +836,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oxidation-contain"
-version = "2.0.0-beta.1"
+version = "2.4.0-alpha.1"
 
 [[package]]
 name = "oxidation-fuzz"
@@ -850,15 +850,16 @@ dependencies = [
  "oxidation-ssh",
  "oxidation-telemetry",
  "oxidation-web",
+ "oxpkg",
 ]
 
 [[package]]
 name = "oxidation-fw"
-version = "2.0.0-beta"
+version = "2.4.0-alpha"
 
 [[package]]
 name = "oxidation-init"
-version = "0.1.0"
+version = "2.4.0-alpha"
 dependencies = [
  "argon2",
  "command-fds",
@@ -869,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "oxidation-log"
-version = "2.0.0-beta"
+version = "2.4.0-alpha"
 
 [[package]]
 name = "oxidation-ssh"
@@ -891,11 +892,24 @@ name = "oxidation-telemetry"
 version = "0.1.0"
 
 [[package]]
+name = "oxidation-update"
+version = "2.4.0-alpha"
+
+[[package]]
 name = "oxidation-web"
 version = "0.1.0"
 dependencies = [
  "listenfd",
  "nix 0.31.4",
+]
+
+[[package]]
+name = "oxpkg"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "oxidation-update",
+ "sha2",
 ]
 
 [[package]]

@@ -33,19 +33,17 @@
 //! redirect/cap/verification code path against a local test server
 //! without weakening the production HTTPS-only rule.
 
+use std::io::Read;
 #[cfg(any(feature = "https", test))]
-use std::io::{Read, Write};
-#[cfg(any(feature = "https", test))]
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 pub const MAX_REDIRECTS: usize = 5;
-#[cfg(any(feature = "https", test))]
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 #[cfg(feature = "https")]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(feature = "https")]
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
-#[cfg(any(feature = "https", test))]
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// A validated `https://` URL. Construction is the only way in, so
@@ -344,7 +342,6 @@ pub fn fetch<T: Transport + ?Sized>(
 
 // ---------- HTTP/1.1 response parsing over any stream ----------
 
-#[cfg(any(feature = "https", test))]
 struct Reader<'a, R: Read> {
     inner: &'a mut R,
     pending: std::collections::VecDeque<u8>,
@@ -352,7 +349,6 @@ struct Reader<'a, R: Read> {
     eof: bool,
 }
 
-#[cfg(any(feature = "https", test))]
 impl<R: Read> Reader<'_, R> {
     fn fill(&mut self) -> Result<bool, String> {
         if self.eof {
@@ -407,6 +403,9 @@ impl<R: Read> Reader<'_, R> {
         loop {
             let buffered: Vec<u8> = self.pending.iter().copied().collect();
             if let Some(end) = buffered.windows(2).position(|w| w == b"\r\n") {
+                if end > cap {
+                    return Err("malformed HTTP response: line too long".into());
+                }
                 let line = String::from_utf8(buffered[..end].to_vec())
                     .map_err(|_| "malformed HTTP response: line not UTF-8".to_string())?;
                 self.pending.drain(..end + 2);
@@ -425,7 +424,6 @@ impl<R: Read> Reader<'_, R> {
 /// Parse one HTTP response from `stream`. Shared by the production
 /// TLS transport and the test-server transport so both exercise
 /// identical framing/cap logic.
-#[cfg(any(feature = "https", test))]
 pub fn read_response<R: Read>(stream: &mut R, max_bytes: u64) -> Result<HttpResponse, String> {
     let mut reader = Reader {
         inner: stream,
@@ -437,6 +435,9 @@ pub fn read_response<R: Read>(stream: &mut R, max_bytes: u64) -> Result<HttpResp
     let head = loop {
         let buffered: Vec<u8> = reader.pending.iter().copied().collect();
         if let Some(end) = buffered.windows(4).position(|w| w == b"\r\n\r\n") {
+            if end > MAX_HEAD_BYTES {
+                return Err("malformed HTTP response: header block too large".into());
+            }
             let head = String::from_utf8(buffered[..end].to_vec())
                 .map_err(|_| "malformed HTTP response: headers not UTF-8".to_string())?;
             reader.pending.drain(..end + 4);
@@ -794,6 +795,26 @@ mod tests {
         assert!(read_response(&mut raw, 100).is_err());
 
         let mut raw = Cursor::new(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort".to_vec());
+        assert!(read_response(&mut raw, 100).is_err());
+
+        // Non-UTF-8 headers, conflicting Content-Length, both
+        // framings at once, and a header block past the cap all
+        // refuse (the fuzz target drives this parser with raw
+        // bytes, so these paths must never panic).
+        let mut raw = Cursor::new(b"HTTP/1.1 200 OK\r\nX-Bad: \xff\xfe\r\n\r\n".to_vec());
+        assert!(read_response(&mut raw, 100).is_err());
+        let mut raw = Cursor::new(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!".to_vec(),
+        );
+        assert!(read_response(&mut raw, 100).is_err());
+        let mut raw = Cursor::new(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello"
+                .to_vec(),
+        );
+        assert!(read_response(&mut raw, 100).is_err());
+        let mut raw = Cursor::new(
+            format!("HTTP/1.1 200 OK\r\nX-Pad: {}\r\n\r\n", "a".repeat(70_000)).into_bytes(),
+        );
         assert!(read_response(&mut raw, 100).is_err());
     }
 

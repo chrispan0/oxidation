@@ -1,0 +1,4 @@
+oxidation-oxpkg-index v1
+serial=7
+package=hello-ox version=1.0.0 manifest_sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+signature=b61f5ae602842e9d4c6bcc7b6be2b5862f8eade0126e65a64aef8789f885256428f0cca84022b4181e95d455d18416e32901d8261376dbe62fd2d82909b0ad0b

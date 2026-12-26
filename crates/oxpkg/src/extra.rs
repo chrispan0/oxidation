@@ -347,11 +347,17 @@ impl PackageManifest {
         let mut files = Vec::new();
         for line in lines {
             if let Some(v) = line.strip_prefix("name=") {
-                name = Some(v.to_string());
+                if name.replace(v.to_string()).is_some() {
+                    return Err("duplicate name= in manifest".into());
+                }
             } else if let Some(v) = line.strip_prefix("version=") {
-                version = Some(v.to_string());
+                if version.replace(v.to_string()).is_some() {
+                    return Err("duplicate version= in manifest".into());
+                }
             } else if let Some(v) = line.strip_prefix("arch=") {
-                arch = Some(v.to_string());
+                if arch.replace(v.to_string()).is_some() {
+                    return Err("duplicate arch= in manifest".into());
+                }
             } else if let Some(v) = line.strip_prefix("depends=") {
                 depends.push(v.to_string());
             } else if let Some(rest) = line.strip_prefix("file=") {
@@ -432,6 +438,14 @@ pub struct SignedIndex {
 
 fn parse_index_signed(text: &str, key: &VerifyingKey) -> Result<SignedIndex, String> {
     let signed = verify_signed(text, key, "repository index")?;
+    parse_index_body(signed)
+}
+
+/// Structural index parse without signature check. Only for an
+/// index already verified by `parse_index_signed`; never call
+/// this on repository input directly (see the public
+/// `parse_index_body_unverified` wrapper).
+fn parse_index_body(signed: &str) -> Result<SignedIndex, String> {
     let mut lines = signed.lines();
     if lines.next() != Some(INDEX_HEADER) {
         return Err("bad index header".into());
@@ -475,6 +489,12 @@ fn parse_index_signed(text: &str, key: &VerifyingKey) -> Result<SignedIndex, Str
         {
             return Err(format!("invalid index entry {line:?}"));
         }
+        if entries
+            .iter()
+            .any(|e: &IndexEntry| e.name == name && e.version == version)
+        {
+            return Err(format!("duplicate index entry for {name} {version}"));
+        }
         entries.push(IndexEntry {
             name,
             version,
@@ -504,6 +524,49 @@ fn parse_index_any_key(
         }
     }
     Err(last_err)
+}
+
+// ---------- public pure parsers (fuzz surface) ----------
+//
+// These wrappers are the library surface the fuzz crate drives.
+// They are pure: no filesystem, no network, no clock. Size caps
+// stay with the caller (the fetch/read layer enforces
+// INDEX_MAX_BYTES / MANIFEST_MAX_BYTES before parsing), and
+// UTF-8 validation likewise happens before a `&str` exists.
+
+/// Verify and parse a signed repository index under one trusted
+/// Ed25519 public key (raw 32 bytes, as listed by `parse_pubkeys`).
+pub fn parse_signed_index(text: &str, pubkey: &[u8; 32]) -> Result<SignedIndex, String> {
+    let key =
+        VerifyingKey::from_bytes(pubkey).map_err(|_| "invalid ed25519 public key".to_string())?;
+    parse_index_signed(text, &key)
+}
+
+/// Verify and parse a signed package manifest under one trusted
+/// Ed25519 public key (raw 32 bytes, as listed by `parse_pubkeys`).
+pub fn parse_signed_manifest(text: &str, pubkey: &[u8; 32]) -> Result<PackageManifest, String> {
+    let key =
+        VerifyingKey::from_bytes(pubkey).map_err(|_| "invalid ed25519 public key".to_string())?;
+    PackageManifest::parse_signed(text, &key)
+}
+
+/// Structural index parse **without** signature verification.
+///
+/// This exists so the fuzz target can reach the body parser (a
+/// signature gate would reject mutated inputs before the parser
+/// runs) and for indexes already vetted elsewhere. It must never
+/// be used to trust repository input: use `parse_signed_index`.
+pub fn parse_index_body_unverified(text: &str) -> Result<SignedIndex, String> {
+    parse_index_body(text)
+}
+
+/// Structural manifest parse **without** signature verification.
+///
+/// Same contract as `parse_index_body_unverified`: fuzzing and
+/// already-vetted stored manifests only, never repository input.
+/// Use `parse_signed_manifest` for anything untrusted.
+pub fn parse_manifest_body_unverified(text: &str) -> Result<PackageManifest, String> {
+    PackageManifest::parse_body(text)
 }
 
 fn check_index_freshness(index: &SignedIndex, cached_serial: Option<u64>) -> Result<(), String> {
@@ -536,10 +599,25 @@ fn verifying_key_from_hex(hex: &str) -> Result<VerifyingKey, String> {
     VerifyingKey::from_bytes(&array).map_err(|_| "invalid ed25519 public key".to_string())
 }
 
-/// Trusted keys file: one hex Ed25519 public key per line, blank
-/// lines and `#` comments ignored. Several keys = rotation
-/// overlap (see docs/oxpkg-key-ceremony.md); revocation is
-/// removing the line, delivered with the next signed OS image.
+/// Trusted keys file format: one hex Ed25519 public key per
+/// line, blank lines and `#` comments ignored. Several keys =
+/// rotation overlap (see docs/oxpkg-key-ceremony.md); revocation
+/// is removing the line, delivered with the next signed OS
+/// image. Pure text parse; an all-blank/comment file yields an
+/// empty list and the caller decides whether that is fatal
+/// (`load_pubkeys` refuses it).
+pub fn parse_pubkeys(text: &str) -> Result<Vec<[u8; 32]>, String> {
+    let mut keys = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        keys.push(verifying_key_from_hex(line)?.to_bytes());
+    }
+    Ok(keys)
+}
+
 fn load_pubkeys(path: &Path) -> Result<Vec<VerifyingKey>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| {
         format!(
@@ -547,14 +625,12 @@ fn load_pubkeys(path: &Path) -> Result<Vec<VerifyingKey>, String> {
             path.display()
         )
     })?;
-    let mut keys = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        keys.push(verifying_key_from_hex(line)?);
-    }
+    let keys: Vec<VerifyingKey> = parse_pubkeys(&text)?
+        .iter()
+        .map(|bytes| {
+            VerifyingKey::from_bytes(bytes).map_err(|_| "invalid ed25519 public key".to_string())
+        })
+        .collect::<Result<_, _>>()?;
     if keys.is_empty() {
         return Err(format!(
             "trusted public key file {} contains no keys (unsigned packages are refused)",
@@ -1935,6 +2011,169 @@ mod tests {
         assert!(!valid_extra_name("../hello"));
         assert!(!valid_extra_name("-hello"));
         assert_eq!(version_cmp("1.10.0", "1.9.0"), std::cmp::Ordering::Greater);
+    }
+
+    // ---------- pure parser edge cases (fuzz surface) ----------
+    //
+    // The signed-document parsers are exposed for fuzzing
+    // (parse_signed_* / parse_*_body_unverified / parse_pubkeys);
+    // these pin the structural rules the fuzzer explores around:
+    // duplicate singleton fields and duplicate index entries are
+    // refused (never silent last-wins), truncated/oversized
+    // fields fail closed, and signature metadata must be exact.
+
+    const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn manifest_body() -> String {
+        format!(
+            "{PACKAGE_HEADER}\nname=hello-ox\nversion=1.0.0\narch=any\n\
+             file=bin/hello-ox sha256={HASH} size=3 mode=755\n"
+        )
+    }
+
+    fn index_body() -> String {
+        format!(
+            "{INDEX_HEADER}\nserial=7\n\
+             package=hello-ox version=1.0.0 manifest_sha256={HASH}\n"
+        )
+    }
+
+    #[test]
+    fn parser_bodies_accept_canonical_and_reject_duplicates() {
+        assert!(parse_manifest_body_unverified(&manifest_body()).is_ok());
+        assert!(parse_index_body_unverified(&index_body()).is_ok());
+        for dup in [
+            format!("{}name=other\n", manifest_body()),
+            format!("{}version=2.0.0\n", manifest_body()),
+            format!("{}arch=x86_64\n", manifest_body()),
+            // Duplicate payload path (already refused by validate).
+            format!(
+                "{}file=bin/hello-ox sha256={HASH} size=3 mode=755\n",
+                manifest_body()
+            ),
+        ] {
+            assert!(parse_manifest_body_unverified(&dup).is_err(), "{dup}");
+        }
+        for dup in [
+            format!("{}serial=8\n", index_body()),
+            format!("{}expires=1\nexpires=2\n", index_body()),
+            // Same name+version twice, even with another hash:
+            // pick_entry must never silently take the later line.
+            format!(
+                "{}package=hello-ox version=1.0.0 manifest_sha256={}\n",
+                index_body(),
+                "b".repeat(64)
+            ),
+        ] {
+            assert!(parse_index_body_unverified(&dup).is_err(), "{dup}");
+        }
+        // Same name, different version is the normal multi-version
+        // index and stays accepted.
+        let multi = format!(
+            "{}package=hello-ox version=2.0.0 manifest_sha256={HASH}\n",
+            index_body()
+        );
+        assert_eq!(
+            parse_index_body_unverified(&multi).unwrap().entries.len(),
+            2
+        );
+    }
+
+    #[test]
+    fn parser_bodies_reject_truncated_and_oversized_fields() {
+        for bad in [
+            String::new(),
+            PACKAGE_HEADER.to_string(),
+            format!("{PACKAGE_HEADER}\nname=hello-ox\n"),
+            // Truncated file line: missing size/mode.
+            format!(
+                "{PACKAGE_HEADER}\nname=hello-ox\nversion=1.0.0\narch=any\n\
+                 file=bin/hello-ox sha256={HASH}\n"
+            ),
+            // Oversized size / mode numerals overflow their types.
+            format!(
+                "{PACKAGE_HEADER}\nname=hello-ox\nversion=1.0.0\narch=any\n\
+                 file=bin/hello-ox sha256={HASH} size={} mode=755\n",
+                "9".repeat(40)
+            ),
+            format!(
+                "{PACKAGE_HEADER}\nname=hello-ox\nversion=1.0.0\narch=any\n\
+                 file=bin/hello-ox sha256={HASH} size=3 mode={}\n",
+                "7".repeat(40)
+            ),
+            // Name past the 64-char cap.
+            format!(
+                "{PACKAGE_HEADER}\nname={}\nversion=1.0.0\narch=any\n\
+                 file=bin/hello-ox sha256={HASH} size=3 mode=755\n",
+                "a".repeat(65)
+            ),
+            // Unknown line is never ignored.
+            format!("{}surprise=1\n", manifest_body()),
+        ] {
+            assert!(parse_manifest_body_unverified(&bad).is_err(), "{bad}");
+        }
+        for bad in [
+            String::new(),
+            INDEX_HEADER.to_string() + "\nserial=" + &"9".repeat(40) + "\n",
+            format!("{INDEX_HEADER}\npackage=hello-ox version=1.0.0\n"),
+            format!("{INDEX_HEADER}\nunknown=1\n"),
+        ] {
+            assert!(parse_index_body_unverified(&bad).is_err(), "{bad}");
+        }
+        // Empty index (header only) is structurally valid; the
+        // install path reports the package as absent.
+        assert!(parse_index_body_unverified(&format!("{INDEX_HEADER}\n"))
+            .unwrap()
+            .entries
+            .is_empty());
+    }
+
+    #[test]
+    fn signed_parsers_require_exact_signature_metadata() {
+        let key = test_key();
+        let pubkey = key.verifying_key().to_bytes();
+        let signed_index = sign_canonical(&index_body(), &key);
+        let signed_manifest = sign_canonical(&manifest_body(), &key);
+        assert!(parse_signed_index(&signed_index, &pubkey).is_ok());
+        assert!(parse_signed_manifest(&signed_manifest, &pubkey).is_ok());
+        // Wrong key, missing signature, truncated signature,
+        // trailing data after the signature, and a body tampered
+        // after signing all refuse.
+        let wrong = SigningKey::from_bytes(&[7u8; 32])
+            .verifying_key()
+            .to_bytes();
+        assert!(parse_signed_index(&signed_index, &wrong).is_err());
+        assert!(parse_signed_index(&index_body(), &pubkey).is_err());
+        assert!(parse_signed_index(&signed_index[..signed_index.len() - 10], &pubkey).is_err());
+        assert!(parse_signed_index(&format!("{signed_index}extra\n"), &pubkey).is_err());
+        let tampered = signed_manifest.replace("version=1.0.0", "version=9.9.9");
+        assert!(parse_signed_manifest(&tampered, &pubkey).is_err());
+        // Non-hex and short signature values refuse before verify.
+        assert!(parse_signed_index(&format!("{}signature=zz\n", index_body()), &pubkey).is_err());
+        assert!(parse_signed_index(
+            &format!("{}signature={}\n", index_body(), "ab".repeat(32)),
+            &pubkey
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pubkeys_parse_is_strict_per_line() {
+        let key = test_key().verifying_key().to_bytes();
+        let hex = hex_encode(&key);
+        let text = format!("# rotation overlap\n\n{hex}\n  {hex}  \n");
+        assert_eq!(parse_pubkeys(&text).unwrap(), vec![key, key]);
+        assert!(parse_pubkeys("").unwrap().is_empty());
+        assert!(parse_pubkeys("# only comments\n").unwrap().is_empty());
+        for bad in [
+            "zz".to_string(),
+            hex[..62].to_string(),       // truncated key
+            format!("{hex}00"),          // oversized key
+            format!("{hex} trailing"),   // junk after key
+            format!("{hex}\nnot-a-key"), // one bad line poisons all
+        ] {
+            assert!(parse_pubkeys(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

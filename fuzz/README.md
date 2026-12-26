@@ -23,6 +23,11 @@ Targets:
 - `contain_dns` - compose gateway DNS packets (zone-only answers)
 - `contain_unpack` - OCI layer tar/gzip validation (traversal
   paths, symlink farms, decompression bombs under tight caps).
+- `oxpkg_parsers` - signed extra-package index/manifest
+  parsers (verified under a fixed test key, plus the
+  structural body parses a signature gate would starve),
+  trusted-keys file, repository URL, and HTTP response
+  framing under a tight body cap.
 
 Run one (nightly required by cargo-fuzz):
 
