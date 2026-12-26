@@ -37,7 +37,10 @@
 //! 1 (initramfs) mounts and verifies var + slot root, moves
 //! var/dev/proc/sys/run/tmp into the new root, deletes the
 //! initramfs contents, chroots, and execs stage 2 PID 1 from the
-//! persistent read-only root (`OX_PURE_STAGE=2`). A switch failure
+//! persistent read-only root (`OX_PURE_STAGE=2` plus a one-shot
+//! root-only handoff file on the moved `/run`; the env marker
+//! alone is never trusted, because the kernel copies unknown
+//! `NAME=value` cmdline tokens into init's environment). A switch failure
 //! before the chroot rolls the mounts back, fails closed for
 //! network services, and leaves the console as rescue;
 //! `ox.switch_root=off` is the explicit rescue escape. Direct
@@ -78,6 +81,19 @@ use std::{
 pub const PURE_CONFIG_PATH: &str = "/etc/oxidation/pure.conf";
 /// Where the shell records a requested shutdown action for PID 1.
 const SHUTDOWN_REQUEST_PATH: &str = "/run/oxidation/shutdown";
+/// One-shot stage-1 -> stage-2 handoff, written by stage 1 (root,
+/// mode 0600) on the `/run` tmpfs before switch_root moves it
+/// into the slot root, consumed and deleted by stage 2 before
+/// any service starts. `OX_PURE_STAGE=2` in the environment is
+/// NOT proof of stage 2 on its own: the kernel copies unknown
+/// `NAME=value` command-line tokens into init's environment, so
+/// a bootloader-edited cmdline could forge the marker and skip
+/// the persistent-var mount and switch_root while claiming a
+/// persistent root. Only stage 1, running as root before any
+/// unprivileged code, can create this file under the root-owned
+/// `/run/oxidation` (admin group access is granted only later,
+/// after the stage decision, for the shutdown channel).
+const STAGE2_HANDOFF_PATH: &str = "/run/oxidation/stage2-handoff";
 /// Append-only PID 1 log (also mirrored to the console).
 const PURE_LOG_PATH: &str = "/var/log/oxidation-init.log";
 /// Seed-written Wi-Fi config (0600, `ssid=` + `pmk_hex=`),
@@ -1521,6 +1537,98 @@ fn relabel_selinux(config: &PureConfig, outcome: &crate::selinux::Outcome, when:
     ));
 }
 
+/// What PID 1 may conclude from the stage marker. Fail closed:
+/// anything present but not exactly the legitimate stage-2
+/// handoff is `Refused` (stage 1 continues, network services
+/// withheld), never silently stage 2 and never silently ignored.
+#[derive(Debug, PartialEq, Eq)]
+enum StageDecision {
+    Stage1,
+    Stage2 {
+        root_device: String,
+        var_device: String,
+    },
+    Refused(String),
+}
+
+fn stage2_handoff_contents(root_device: &str, var_device: &str) -> String {
+    format!("root={root_device}\nvar={var_device}\n")
+}
+
+/// Device paths stage 1 hands over are the block devices it
+/// label-checked and mounted (`/dev/vda2` style). Anything else
+/// in the env/handoff pair is forged or corrupt.
+fn valid_handoff_device(device: &str) -> bool {
+    device.starts_with("/dev/")
+        && device.len() > "/dev/".len()
+        && device
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+        && !device.contains("..")
+}
+
+fn decide_stage(
+    pid: u32,
+    stage: Option<&str>,
+    root_device: Option<&str>,
+    var_device: Option<&str>,
+    handoff: Option<&str>,
+) -> StageDecision {
+    let Some(stage) = stage else {
+        return StageDecision::Stage1;
+    };
+    if stage != "2" {
+        return StageDecision::Refused(format!(
+            "unknown OX_PURE_STAGE value {stage:?}; refusing to guess the stage"
+        ));
+    }
+    if pid != 1 {
+        return StageDecision::Refused(format!(
+            "OX_PURE_STAGE=2 in a non-PID-1 process (pid {pid}); only PID 1 may be stage 2"
+        ));
+    }
+    let (Some(root_device), Some(var_device)) = (root_device, var_device) else {
+        return StageDecision::Refused(
+            "OX_PURE_STAGE=2 without OX_PURE_ROOT_DEVICE/OX_PURE_VAR_DEVICE".into(),
+        );
+    };
+    if !valid_handoff_device(root_device) || !valid_handoff_device(var_device) {
+        return StageDecision::Refused(format!(
+            "OX_PURE_STAGE=2 with implausible root/var devices {root_device:?}/{var_device:?}"
+        ));
+    }
+    // The env trio is forgeable via the kernel cmdline; the
+    // root-only handoff file stage 1 left on the moved /run is
+    // the actual proof, and it must name the same devices.
+    if handoff != Some(stage2_handoff_contents(root_device, var_device).as_str()) {
+        return StageDecision::Refused(
+            "OX_PURE_STAGE=2 without a matching stage-1 handoff on /run;              treating the marker as forged (cmdline-fed env is not proof)"
+                .into(),
+        );
+    }
+    StageDecision::Stage2 {
+        root_device: root_device.to_owned(),
+        var_device: var_device.to_owned(),
+    }
+}
+
+/// Write the one-shot handoff stage 2 will require. `create_new`
+/// after unlink so a pre-planted symlink at the path is never
+/// followed; mode 0600 root-only from creation.
+fn write_stage2_handoff(root_device: &str, var_device: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::create_dir_all("/run/oxidation").map_err(|e| format!("mkdir /run/oxidation: {e}"))?;
+    let _ = fs::remove_file(STAGE2_HANDOFF_PATH);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(STAGE2_HANDOFF_PATH)
+        .map_err(|e| format!("create {STAGE2_HANDOFF_PATH}: {e}"))?;
+    file.write_all(stage2_handoff_contents(root_device, var_device).as_bytes())
+        .map_err(|e| format!("write {STAGE2_HANDOFF_PATH}: {e}"))
+}
+
 /// switch_root into the verified slot root at /sysroot. On success
 /// this execs stage 2 PID 1 and never returns. On failure before
 /// the chroot, moved mounts are rolled back and the caller fails
@@ -1552,6 +1660,11 @@ fn switch_root(
             return Err(format!("{target} mountpoint missing in slot root"));
         }
     }
+    // Proof for stage 2, left on the /run tmpfs that is about
+    // to be moved into the slot root. Written before any mount
+    // moves so a failure here aborts cleanly in stage 1; the
+    // caller deletes it if the switch then fails.
+    write_stage2_handoff(root_device, var_device)?;
     // Private propagation so moves do not leak back to peers.
     let _ = rustix::mount::mount_change("/", rustix::mount::MountPropagationFlags::PRIVATE);
     let moves: [(&str, &str); 6] = [
@@ -2474,7 +2587,46 @@ pub fn run_pure() -> io::Result<()> {
     }
     set_log_consoles(config.consoles());
 
-    let stage2 = env::var("OX_PURE_STAGE").is_ok_and(|v| v == "2");
+    // Stage decision, before mount_pseudo_filesystems covers
+    // the moved /run with a fresh tmpfs. The env marker alone
+    // proves nothing (kernel cmdline tokens land in init's
+    // env); decide_stage requires PID 1 plus the one-shot
+    // root-only handoff stage 1 left on /run, consumed here
+    // whatever the outcome so it can never be replayed.
+    let stage_env = env::var("OX_PURE_STAGE").ok();
+    let root_env = env::var("OX_PURE_ROOT_DEVICE").ok();
+    let var_env = env::var("OX_PURE_VAR_DEVICE").ok();
+    let handoff = fs::read_to_string(STAGE2_HANDOFF_PATH).ok();
+    let _ = fs::remove_file(STAGE2_HANDOFF_PATH);
+    let stage_decision = decide_stage(
+        pid,
+        stage_env.as_deref(),
+        root_env.as_deref(),
+        var_env.as_deref(),
+        handoff.as_deref(),
+    );
+    let stage2 = matches!(stage_decision, StageDecision::Stage2 { .. });
+    let mut stage_refusal: Option<String> = None;
+    match &stage_decision {
+        StageDecision::Stage1 => {
+            if handoff.is_some() {
+                log("stage handoff present without OX_PURE_STAGE=2; ignoring stale handoff");
+            }
+        }
+        StageDecision::Stage2 { .. } => {}
+        StageDecision::Refused(reason) => {
+            log(&format!(
+                "OXIDATION_PURE_STAGE_REFUSED {reason}; running stage 1, network services withheld unless switch_root reaches a legitimate stage 2"
+            ));
+            stage_refusal = Some(format!("stage marker refused: {reason}"));
+        }
+    }
+    // Scrub the marker trio so no child or later code path can
+    // re-trust it; services/getty/oneshots already env_clear,
+    // this keeps PID 1's own environment honest too.
+    env::remove_var("OX_PURE_STAGE");
+    env::remove_var("OX_PURE_ROOT_DEVICE");
+    env::remove_var("OX_PURE_VAR_DEVICE");
     mount_pseudo_filesystems();
     // Re-read config/cmdline now that /proc exists (first read above
     // covers the initramfs case where /etc is already present).
@@ -2578,14 +2730,18 @@ pub fn run_pure() -> io::Result<()> {
     // Persistent identity + firewall before networking/services.
     // Stage 2 already runs from the persistent root with var
     // moved in by stage 1; it must not remount either.
-    let (var_outcome, root_device) = if stage2 {
-        let var_device = env::var("OX_PURE_VAR_DEVICE").unwrap_or_else(|_| "unknown".into());
-        let root_device = env::var("OX_PURE_ROOT_DEVICE").ok();
+    let (var_outcome, root_device) = if let StageDecision::Stage2 {
+        root_device,
+        var_device,
+    } = &stage_decision
+    {
         log(&format!(
-            "OXIDATION_PURE_SWITCH_ROOT_OK root={} var={var_device} root_persistent=yes stage=2",
-            root_device.as_deref().unwrap_or("unknown")
+            "OXIDATION_PURE_SWITCH_ROOT_OK root={root_device} var={var_device} root_persistent=yes stage=2"
         ));
-        (VarOutcome::Mounted(var_device), root_device)
+        (
+            VarOutcome::Mounted(var_device.clone()),
+            Some(root_device.clone()),
+        )
     } else {
         mount_persistent_var(&config)
     };
@@ -2614,6 +2770,9 @@ pub fn run_pure() -> io::Result<()> {
                 match switch_root(&config, var_device, root_device) {
                     Ok(never) => match never {},
                     Err(error) => {
+                        // No stage 2 will consume it; do not leave
+                        // a live handoff lying on /run.
+                        let _ = fs::remove_file(STAGE2_HANDOFF_PATH);
                         log(&format!(
                             "OXIDATION_PURE_SWITCH_ROOT_FAIL {error}; staying in initramfs, network services withheld, console is rescue"
                         ));
@@ -2780,6 +2939,12 @@ pub fn run_pure() -> io::Result<()> {
     }
     if fail_closed.is_none() {
         fail_closed = switch_fail_closed;
+    }
+    // A refused stage marker fails closed too, unless this
+    // process already exec'd into a legitimate stage 2 (in
+    // which case this stage-1 refusal never reaches here).
+    if fail_closed.is_none() {
+        fail_closed = stage_refusal;
     }
     if let Some(reason) = &fail_closed {
         log(&format!(
@@ -4422,6 +4587,102 @@ pub fn read_trimmed(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn stage2_requires_pid1_env_and_matching_handoff() {
+        let handoff = stage2_handoff_contents("/dev/vda2", "/dev/vda4");
+        // Legitimate stage-1 -> stage-2 handoff.
+        assert_eq!(
+            decide_stage(
+                1,
+                Some("2"),
+                Some("/dev/vda2"),
+                Some("/dev/vda4"),
+                Some(&handoff)
+            ),
+            StageDecision::Stage2 {
+                root_device: "/dev/vda2".into(),
+                var_device: "/dev/vda4".into(),
+            }
+        );
+        // No marker: ordinary stage 1 (initramfs / direct kernel).
+        assert_eq!(
+            decide_stage(1, None, None, None, None),
+            StageDecision::Stage1
+        );
+        // A stale handoff alone never promotes stage 1.
+        assert_eq!(
+            decide_stage(1, None, None, None, Some(&handoff)),
+            StageDecision::Stage1
+        );
+    }
+
+    #[test]
+    fn forged_stage2_marker_is_refused() {
+        let handoff = stage2_handoff_contents("/dev/vda2", "/dev/vda4");
+        // Cmdline-fed env trio, no handoff file: the kernel puts
+        // unknown NAME=value tokens in init's env, so this is
+        // exactly what a bootloader-edited cmdline produces.
+        assert!(matches!(
+            decide_stage(1, Some("2"), Some("/dev/vda2"), Some("/dev/vda4"), None),
+            StageDecision::Refused(_)
+        ));
+        // Handoff naming different devices than the env.
+        assert!(matches!(
+            decide_stage(
+                1,
+                Some("2"),
+                Some("/dev/sda2"),
+                Some("/dev/sda4"),
+                Some(&handoff)
+            ),
+            StageDecision::Refused(_)
+        ));
+        // Missing device env, implausible devices, empty handoff.
+        assert!(matches!(
+            decide_stage(1, Some("2"), None, Some("/dev/vda4"), Some(&handoff)),
+            StageDecision::Refused(_)
+        ));
+        assert!(matches!(
+            decide_stage(
+                1,
+                Some("2"),
+                Some("unknown"),
+                Some("/dev/vda4"),
+                Some(&handoff)
+            ),
+            StageDecision::Refused(_)
+        ));
+        assert!(matches!(
+            decide_stage(1, Some("2"), Some("/dev/vda2"), Some("/dev/vda4"), Some("")),
+            StageDecision::Refused(_)
+        ));
+        // Even a perfect trio+handoff is refused outside PID 1
+        // (an admin shell re-running --pure is not stage 2).
+        assert!(matches!(
+            decide_stage(
+                4242,
+                Some("2"),
+                Some("/dev/vda2"),
+                Some("/dev/vda4"),
+                Some(&handoff)
+            ),
+            StageDecision::Refused(_)
+        ));
+    }
+
+    #[test]
+    fn unknown_stage_value_fails_closed() {
+        for value in ["", "1", "3", "2 ", " 2", "true", "stage2"] {
+            assert!(
+                matches!(
+                    decide_stage(1, Some(value), None, None, None),
+                    StageDecision::Refused(_)
+                ),
+                "OX_PURE_STAGE={value:?} must be refused, not guessed"
+            );
+        }
+    }
 
     #[test]
     fn build_services_clears_every_service_environment() {

@@ -100,8 +100,13 @@ oxidation-pure-install --out disk.img --bootloader BOOTX64.EFI \
    runnable PID 1, parseable config and slot-release, move
    var/dev/proc/sys/run/tmp into it, delete the initramfs
    contents, chroot, and exec stage 2 PID 1 from the persistent
-   read-only root (`OX_PURE_STAGE=2`, `OXIDATION_PURE_SWITCH_ROOT_OK`,
-   ready `root=persistent`). Failure before the chroot rolls the
+   read-only root (`OX_PURE_STAGE=2` plus a one-shot root-only
+   handoff file stage 1 leaves on the moved `/run`, consumed by
+   stage 2; the env marker alone is never trusted because the
+   kernel copies unknown `NAME=value` cmdline tokens into init's
+   environment, so a forged `OX_PURE_STAGE=2` is refused
+   fail-closed with `OXIDATION_PURE_STAGE_REFUSED`,
+   `OXIDATION_PURE_SWITCH_ROOT_OK`, ready `root=persistent`). Failure before the chroot rolls the
    mounts back, withholds network services, and leaves the
    console as rescue; `ox.switch_root=off` is the explicit
    rescue escape. SELinux tries enforcing in alpha (own policy
