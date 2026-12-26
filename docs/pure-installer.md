@@ -298,7 +298,10 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
   udev rules engine and no firmware user-helper (kernel direct
   load from the optional bundle only).
 - Console login is the admin password (Argon2id shadow on var,
-  root locked by default, lockout + audit log); SSH is key-only
+  root locked by default, lockout + audit log; getty lines are
+  capped at 8192 bytes and non-UTF-8 or over-long lines are
+  refused whole as failed attempts, never truncated into a
+  credential to verify); SSH is key-only
   admin. Without `--console-password-file` at install, a seed,
   or a wizard password, the console is locked and SSH is the
   only login. A password-only first identity has no SSH key

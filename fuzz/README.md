@@ -10,7 +10,10 @@ Targets:
   config, and store lines, with a serialize/re-parse round-trip assert.
 - `web_mutation` - oxidation-web mutation body and allowlist parsers.
 - `init_parsers` - unit/spec/timer/condition parsers, sd_notify
-  payloads, and the supervisor control-socket line protocol.
+  payloads, the supervisor control-socket line protocol, and
+  the console getty's capped strict-UTF-8 line reader (accepted
+  lines within cap, over-long/non-UTF-8 refused whole) plus
+  the console shadow parser's user/name caps.
 - `log_parsers` - journal export and JSON log parsers.
 - `fw_export` - firewall zone export parser.
 - `ssh_privsep` - monitor/worker claim wire parser + monitor

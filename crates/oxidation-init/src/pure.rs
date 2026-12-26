@@ -3802,7 +3802,9 @@ fn install_console_signal_guards() {
 /// Read one line, retrying on EINTR: a guarded Ctrl-C can
 /// interrupt the read (signal-hook uses SA_RESTART, so this is
 /// belt-and-braces for any other caught signal), and that must
-/// not be mistaken for EOF and exit the getty/repl.
+/// not be mistaken for EOF and exit the repl. This is the
+/// post-auth oxsh repl only; pre-auth getty lines go through
+/// the capped strict-UTF-8 `console_auth::read_console_line`.
 fn read_line_retry(stdin: &io::Stdin, line: &mut String) -> io::Result<usize> {
     loop {
         match stdin.lock().read_line(line) {
@@ -3991,7 +3993,10 @@ fn exec_firstboot_setup(
 /// drop fails the spawn rather than running as root). oxsh is the
 /// authenticator and the documented fallback shell.
 fn run_console_login() -> io::Result<()> {
-    use crate::console_auth::{audit, failure_delay, read_password, shadow_path, ConsoleShadow};
+    use crate::console_auth::{
+        audit, failure_delay, read_console_line, read_password, shadow_path, wipe_secret,
+        ConsoleLine, ConsoleShadow, MAX_CONSOLE_LINE_BYTES,
+    };
 
     let admin_user = env::var("OX_ADMIN_USER").unwrap_or_else(|_| "oxidation".into());
     let admin_uid: u32 = env::var("OX_ADMIN_UID")
@@ -4031,10 +4036,15 @@ fn run_console_login() -> io::Result<()> {
                 println!("First-boot setup did not finish, so no console password exists yet.");
                 print!("Press Enter to run first-boot setup now: ");
                 io::stdout().flush()?;
-                let mut line = String::new();
-                match read_line_retry(&stdin, &mut line) {
-                    Ok(0) | Err(_) => return Ok(()),
-                    Ok(_) => {}
+                // Capped, strict-UTF-8 read like every getty
+                // line: only a clean line reruns setup; an
+                // over-long or non-UTF-8 paste re-prompts
+                // instead of triggering the rerun or killing
+                // the getty into PID 1's respawn backoff.
+                match read_console_line(&mut stdin.lock(), MAX_CONSOLE_LINE_BYTES) {
+                    Ok(ConsoleLine::Line(_)) => {}
+                    Ok(ConsoleLine::TooLong | ConsoleLine::InvalidUtf8) => continue,
+                    Ok(ConsoleLine::Eof) | Err(_) => return Ok(()),
                 }
                 audit(&admin_user, "setup-rerun");
                 return exec_firstboot_setup(
@@ -4063,10 +4073,11 @@ fn run_console_login() -> io::Result<()> {
             println!("or reboot with a seed / wizard password to enable console login.");
             print!("Press Enter to recheck: ");
             io::stdout().flush()?;
-            let mut line = String::new();
-            match read_line_retry(&stdin, &mut line) {
-                Ok(0) | Err(_) => return Ok(()),
-                Ok(_) => continue,
+            match read_console_line(&mut stdin.lock(), MAX_CONSOLE_LINE_BYTES) {
+                Ok(ConsoleLine::Line(_) | ConsoleLine::TooLong | ConsoleLine::InvalidUtf8) => {
+                    continue
+                }
+                Ok(ConsoleLine::Eof) | Err(_) => return Ok(()),
             }
         }
         if !announced_password_login {
@@ -4075,20 +4086,55 @@ fn run_console_login() -> io::Result<()> {
         }
         print!("oxidation login: ");
         io::stdout().flush()?;
-        let mut user_line = String::new();
-        match read_line_retry(&stdin, &mut user_line) {
-            Ok(0) | Err(_) => return Ok(()),
-            Ok(_) => {}
-        }
-        let user = user_line.trim().to_string();
+        // Bounded strict-UTF-8 username: an over-long or
+        // non-UTF-8 line is a failed attempt with the usual
+        // delay, not an unbounded allocation in the root
+        // getty and not a getty exit into respawn backoff
+        // (which is what read_line's UTF-8 error used to do).
+        // No password prompt follows a refused username; that
+        // reveals only that the line was malformed, never
+        // whether an account exists.
+        let user = match read_console_line(&mut stdin.lock(), MAX_CONSOLE_LINE_BYTES) {
+            Ok(ConsoleLine::Line(line)) => line.trim().to_string(),
+            Ok(ConsoleLine::TooLong | ConsoleLine::InvalidUtf8) => {
+                failures += 1;
+                audit("-", "failure");
+                println!("Login incorrect");
+                thread::sleep(failure_delay(failures));
+                continue;
+            }
+            Ok(ConsoleLine::Eof) | Err(_) => return Ok(()),
+        };
         if user.is_empty() {
             continue;
         }
-        let password = read_password("Password: ")?;
+        // Same refusal rule for the password: an over-long or
+        // non-UTF-8 line is never truncated or lossy-decoded
+        // into a credential to verify. It fails like a bad
+        // password, dummy verify included, so timing does not
+        // distinguish it from a wrong password.
+        let password = match read_password("Password: ")? {
+            ConsoleLine::Line(password) => password,
+            ConsoleLine::TooLong | ConsoleLine::InvalidUtf8 => {
+                let _ = shadow.verify(&user, "");
+                failures += 1;
+                audit(&user, "failure");
+                println!("Login incorrect");
+                thread::sleep(failure_delay(failures));
+                continue;
+            }
+            ConsoleLine::Eof => return Ok(()),
+        };
         // Only the admin account (or root with an explicit hash)
         // may use the console; other names fail like a bad password.
         let allowed = user == admin_user || (user == "root" && shadow.has_password("root"));
-        if allowed && shadow.verify(&user, &password) {
+        // Verify first, allow-list second: an unknown or locked
+        // name spends the dummy Argon2 verify
+        // instead of short-circuiting past it, so failure
+        // timing does not enumerate accounts.
+        let verified = shadow.verify(&user, &password) && allowed;
+        wipe_secret(password);
+        if verified {
             audit(&user, "success");
             println!("Welcome, {user}.");
             if user == "root" {

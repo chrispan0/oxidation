@@ -106,9 +106,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if args.first().map(String::as_str) == Some("--hash-console-password") {
         // Read the password from stdin (never argv), print the
-        // Argon2id PHC hash for a console shadow line.
-        let mut password = String::new();
-        std::io::Read::read_to_string(&mut std::io::stdin(), &mut password)?;
+        // Argon2id PHC hash for a console shadow line. Capped
+        // read: at most a 1024-byte password plus one CRLF is
+        // ever buffered, and anything longer is refused whole
+        // rather than hashed as its truncated prefix (a hash
+        // of a prefix is a credential nobody typed).
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take(oxidation_init::console_auth::MAX_CONSOLE_PASSWORD_BYTES as u64 + 3)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > oxidation_init::console_auth::MAX_CONSOLE_PASSWORD_BYTES + 2 {
+            return Err("console password is over 1024 bytes".into());
+        }
+        let password = String::from_utf8(bytes)
+            .map_err(|_| -> Box<dyn Error> { "console password is not valid UTF-8".into() })?;
         let hash =
             oxidation_init::console_auth::hash_password(password.trim_end_matches(['\r', '\n']))
                 .map_err(|error| -> Box<dyn Error> { error.into() })?;

@@ -280,7 +280,13 @@ job works). Until a brush upgrade fixes these, ending a
 resumed job means waiting for it or killing its pid from
 another session. Ctrl-C at the login
 prompt itself is caught by
-the getty and only flushes the typed line. The built-in oxsh
+the getty and only flushes the typed line. Getty username and
+password lines are capped at 8192 bytes and must be valid
+UTF-8: an over-long or non-UTF-8 line is refused whole and
+counted as a failed attempt (with the usual delay), never
+truncated or lossy-decoded into a different credential to
+verify, and its remainder is discarded so it cannot spill
+into the next prompt. The built-in oxsh
 fallback shell has no job control: Ctrl-C interrupts its
 foreground `run` child, Ctrl-Z is disabled for the oxsh
 session so it cannot wedge the shell.
