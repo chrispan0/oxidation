@@ -1059,13 +1059,19 @@ fn strip_comment(raw: &str) -> &str {
     raw
 }
 
+/// Nesting cap for the YAML subset reader: `parse_block` recurses
+/// per indentation level (and `Node` drop recurses with it), so a
+/// deeply indented compose file must be a named parse error, not
+/// a stack-overflow abort. Real compose files nest a few levels.
+const MAX_YAML_DEPTH: usize = 64;
+
 fn parse_yaml(text: &str) -> Result<Node, String> {
     let lines = lex_lines(text)?;
     if lines.is_empty() {
         return Err("compose: file is empty".into());
     }
     let mut pos = 0;
-    let node = parse_block(&lines, &mut pos, lines[0].indent)?;
+    let node = parse_block(&lines, &mut pos, lines[0].indent, 0)?;
     if pos != lines.len() {
         return Err(format!(
             "compose: line {}: unexpected indentation",
@@ -1075,18 +1081,26 @@ fn parse_yaml(text: &str) -> Result<Node, String> {
     Ok(node)
 }
 
-fn parse_block(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Node, String> {
+fn parse_block(
+    lines: &[Line],
+    pos: &mut usize,
+    indent: usize,
+    depth: usize,
+) -> Result<Node, String> {
+    if depth > MAX_YAML_DEPTH {
+        return Err("compose: YAML nesting too deep".into());
+    }
     if *pos >= lines.len() || lines[*pos].indent < indent {
         return Err("compose: expected a mapping or list".into());
     }
     if lines[*pos].text.starts_with("- ") || lines[*pos].text == "-" {
         parse_list(lines, pos, indent)
     } else {
-        parse_map(lines, pos, indent)
+        parse_map(lines, pos, indent, depth)
     }
 }
 
-fn parse_map(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Node, String> {
+fn parse_map(lines: &[Line], pos: &mut usize, indent: usize, depth: usize) -> Result<Node, String> {
     let mut entries: Vec<(String, Node)> = Vec::new();
     while *pos < lines.len() && lines[*pos].indent == indent {
         let line = &lines[*pos];
@@ -1104,7 +1118,7 @@ fn parse_map(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Node, Str
         *pos += 1;
         let value = if rest.is_empty() {
             if *pos < lines.len() && lines[*pos].indent > indent {
-                parse_block(lines, pos, lines[*pos].indent)?
+                parse_block(lines, pos, lines[*pos].indent, depth + 1)?
             } else if *pos < lines.len()
                 && lines[*pos].indent == indent
                 && (lines[*pos].text.starts_with("- ") || lines[*pos].text == "-")
@@ -1549,6 +1563,21 @@ services:
                 format!("services:\n  a:\n    image: busybox\n    ports:\n      - \"{port}\"\n");
             assert!(parse_compose(&text).is_err(), "{port}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_yaml_is_a_named_error() {
+        // Regression (run-1955 fuzz slice 2): parse_block recursed
+        // per indentation level with no cap, so a deeply indented
+        // compose file could abort the process on stack overflow
+        // instead of failing with a parse error.
+        let mut text = String::new();
+        for i in 0..200 {
+            text.push_str(&" ".repeat(i));
+            text.push_str("a:\n");
+        }
+        let err = parse_compose(&text).unwrap_err();
+        assert!(err.contains("nesting too deep"), "{err}");
     }
 
     #[test]

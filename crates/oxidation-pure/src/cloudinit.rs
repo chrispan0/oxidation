@@ -186,6 +186,18 @@ impl Json {
     }
 }
 
+/// Nesting cap for the metadata JSON parser: the value parser (and
+/// `Json` drop) recurse per level, so unbounded nesting in a
+/// metadata response is a stack-overflow abort at first boot, not
+/// a parse error. Same cap as oxidation-contain's JSON reader;
+/// real OCI metadata nests a handful of levels.
+const MAX_JSON_DEPTH: usize = 64;
+
+/// Cap on the fetched metadata response body, enforced while
+/// reading: link-local HTTP must not be able to exhaust memory
+/// before the parser even runs.
+const MAX_ORACLE_RESPONSE_BYTES: u64 = 1024 * 1024;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -204,7 +216,10 @@ impl JsonParser<'_> {
             .copied()
             .ok_or_else(|| "unexpected end of JSON".to_string())
     }
-    fn value(&mut self) -> Result<Json, String> {
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("JSON nesting too deep in cloud metadata".to_string());
+        }
         match self.peek()? {
             b'{' => {
                 self.pos += 1;
@@ -214,7 +229,7 @@ impl JsonParser<'_> {
                     return Ok(Json::Obj(entries));
                 }
                 loop {
-                    let key = match self.value()? {
+                    let key = match self.value(depth + 1)? {
                         Json::Str(s) => s,
                         _ => return Err("object key is not a string".to_string()),
                     };
@@ -222,7 +237,7 @@ impl JsonParser<'_> {
                         return Err("expected ':' in JSON object".to_string());
                     }
                     self.pos += 1;
-                    let value = self.value()?;
+                    let value = self.value(depth + 1)?;
                     entries.push((key, value));
                     match self.peek()? {
                         b',' => self.pos += 1,
@@ -242,7 +257,7 @@ impl JsonParser<'_> {
                     return Ok(Json::Arr(items));
                 }
                 loop {
-                    items.push(self.value()?);
+                    items.push(self.value(depth + 1)?);
                     match self.peek()? {
                         b',' => self.pos += 1,
                         b']' => {
@@ -344,7 +359,7 @@ pub fn parse_oracle_metadata(text: &str) -> Result<CloudConfig, String> {
         bytes: text.as_bytes(),
         pos: 0,
     };
-    let root = parser.value()?;
+    let root = parser.value(0)?;
     let mut config = CloudConfig {
         instance_id: root.get("id").and_then(Json::as_str).map(str::to_string),
         hostname: root
@@ -387,8 +402,14 @@ pub fn fetch_oracle_metadata() -> Result<CloudConfig, String> {
         .map_err(|e| format!("OCI metadata request failed: {e}"))?;
     let mut response = String::new();
     stream
+        .take(MAX_ORACLE_RESPONSE_BYTES + 1)
         .read_to_string(&mut response)
         .map_err(|e| format!("OCI metadata read failed: {e}"))?;
+    if response.len() as u64 > MAX_ORACLE_RESPONSE_BYTES {
+        return Err(format!(
+            "OCI metadata response over the {MAX_ORACLE_RESPONSE_BYTES} byte cap; refusing"
+        ));
+    }
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
@@ -571,6 +592,20 @@ mod tests {
         let config = parse_oracle_metadata(&json).unwrap();
         assert_eq!(config.hostname.as_deref(), Some("pure-oci"));
         assert_eq!(config.ssh_keys["admin"].len(), 1);
+    }
+
+    #[test]
+    fn oracle_metadata_rejects_deep_nesting() {
+        // Regression (run-1955 fuzz slice 2): the recursive JSON
+        // parser had no depth cap, so ~50k nested brackets in a
+        // metadata response aborted first boot with a stack
+        // overflow instead of returning a parse error.
+        let deep = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+        assert!(parse_oracle_metadata(&deep).is_err());
+        let deep_obj = format!("{}1{}", "{\"a\":".repeat(10_000), "}".repeat(10_000));
+        assert!(parse_oracle_metadata(&deep_obj).is_err());
+        // Ordinary nesting still parses.
+        assert!(parse_oracle_metadata(r#"{"a":{"b":{"c":[1,2,3]}}}"#).is_ok());
     }
 
     #[test]
