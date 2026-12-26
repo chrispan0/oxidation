@@ -79,11 +79,31 @@ impl ComposeFile {
 
     /// Start order honouring depends_on; cycles and unknown
     /// dependencies are errors, never a guess.
+    ///
+    /// Depth-first post-order in declaration order, dependencies
+    /// in listed order. Service lookup goes through a name index
+    /// built once, so this is O((services + depends_on edges)
+    /// log services); the previous per-visit linear `service()`
+    /// scan made it quadratic in the service count. The service
+    /// cap is re-checked here so a programmatically built file
+    /// is bounded too, not just a parsed one, which also bounds
+    /// the recursion depth.
     pub fn start_order(&self) -> Result<Vec<String>, String> {
-        let mut order = Vec::new();
+        if self.services.len() > MAX_SERVICES {
+            return Err(format!(
+                "compose: {} services exceed the alpha cap ({MAX_SERVICES})",
+                self.services.len()
+            ));
+        }
+        // First declaration wins, matching `service()`.
+        let mut index: BTreeMap<&str, &Service> = BTreeMap::new();
+        for service in &self.services {
+            index.entry(service.name.as_str()).or_insert(service);
+        }
+        let mut order = Vec::with_capacity(index.len());
         let mut state: BTreeMap<&str, u8> = BTreeMap::new(); // 1=visiting 2=done
         fn visit<'a>(
-            file: &'a ComposeFile,
+            index: &BTreeMap<&'a str, &'a Service>,
             name: &'a str,
             state: &mut BTreeMap<&'a str, u8>,
             order: &mut Vec<String>,
@@ -95,19 +115,20 @@ impl ComposeFile {
                 }
                 _ => {}
             }
-            let service = file
-                .service(name)
+            let service = index
+                .get(name)
+                .copied()
                 .ok_or_else(|| format!("compose: depends_on names unknown service {name:?}"))?;
             state.insert(name, 1);
             for dep in &service.depends_on {
-                visit(file, dep, state, order)?;
+                visit(index, dep, state, order)?;
             }
             state.insert(name, 2);
             order.push(name.to_string());
             Ok(())
         }
         for service in &self.services {
-            visit(self, &service.name, &mut state, &mut order)?;
+            visit(&index, &service.name, &mut state, &mut order)?;
         }
         Ok(order)
     }
@@ -152,10 +173,11 @@ const UNSUPPORTED_SERVICE_KEYS: &[&str] = &[
 /// the project subnet's capacity, not an arbitrary limit: the
 /// /24 below gives the gateway .1 and one address per service
 /// from .2, and `network_plan` already refuses more than 250,
-/// so a larger file could never run. Capping at parse also
-/// bounds the quadratic scans behind it (`start_order`'s
-/// per-dependency `service()` lookup, publish/volume checks):
-/// 250 services is trivial, 50k measured ~24 s (run-1955).
+/// so a larger file could never run. Capping at parse (and in
+/// `start_order`, for programmatically built files) also bounds
+/// the scans behind it (publish/volume checks) and
+/// `start_order`'s recursion depth: 250 services is trivial,
+/// 50k measured ~24 s before the cap (run-1955).
 pub const MAX_SERVICES: usize = 250;
 
 /// Largest compose file accepted, checked before the YAML
@@ -1634,6 +1656,115 @@ services:
         );
         let err = parse_compose(&big).unwrap_err();
         assert!(err.contains("byte cap"), "{err}");
+    }
+
+    fn bare_service(name: &str, depends_on: &[&str]) -> Service {
+        Service {
+            name: name.to_string(),
+            image: "busybox".to_string(),
+            command: None,
+            environment: Vec::new(),
+            ports: Vec::new(),
+            volumes: Vec::new(),
+            depends_on: depends_on.iter().map(|dep| dep.to_string()).collect(),
+        }
+    }
+
+    fn bare_file(services: Vec<Service>) -> ComposeFile {
+        ComposeFile {
+            name: None,
+            services,
+            volumes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn start_order_chain_diamond_and_listed_order() {
+        // Chain declared head-first still starts tail-first.
+        let chain = bare_file(vec![
+            bare_service("a", &["b"]),
+            bare_service("b", &["c"]),
+            bare_service("c", &["d"]),
+            bare_service("d", &[]),
+        ]);
+        assert_eq!(chain.start_order().unwrap(), vec!["d", "c", "b", "a"]);
+        // Diamond: shared dependency starts once, before both
+        // dependents, which keep declaration order.
+        let diamond = bare_file(vec![
+            bare_service("app", &["web", "worker"]),
+            bare_service("web", &["db"]),
+            bare_service("worker", &["db"]),
+            bare_service("db", &[]),
+        ]);
+        assert_eq!(
+            diamond.start_order().unwrap(),
+            vec!["db", "web", "worker", "app"]
+        );
+        // Dependencies are visited in listed order, not sorted:
+        // top lists b before a, so b starts first even though a
+        // is declared first.
+        let listed = bare_file(vec![
+            bare_service("top", &["b", "a"]),
+            bare_service("a", &[]),
+            bare_service("b", &[]),
+        ]);
+        assert_eq!(listed.start_order().unwrap(), vec!["b", "a", "top"]);
+        // Independent services keep declaration order, and a
+        // duplicate declaration is ordered once via the first
+        // declaration, as the old linear `service()` scan did.
+        let dup = bare_file(vec![
+            bare_service("a", &["b"]),
+            bare_service("a", &[]),
+            bare_service("b", &[]),
+            bare_service("z", &[]),
+        ]);
+        assert_eq!(dup.start_order().unwrap(), vec!["b", "a", "z"]);
+    }
+
+    #[test]
+    fn start_order_cycle_unknown_and_cap_still_error() {
+        // Cycle error names the service revisited, as before.
+        let cycle = bare_file(vec![bare_service("a", &["b"]), bare_service("b", &["a"])]);
+        assert_eq!(
+            cycle.start_order().unwrap_err(),
+            "compose: depends_on cycle involving \"a\""
+        );
+        let self_cycle = bare_file(vec![bare_service("a", &["a"])]);
+        assert!(self_cycle
+            .start_order()
+            .unwrap_err()
+            .contains("cycle involving \"a\""));
+        let unknown = bare_file(vec![bare_service("a", &["ghost"])]);
+        assert_eq!(
+            unknown.start_order().unwrap_err(),
+            "compose: depends_on names unknown service \"ghost\""
+        );
+        // The cap binds programmatically built files too: a chain
+        // of exactly MAX_SERVICES orders (tail first), one more
+        // service is refused by name.
+        let chain: Vec<Service> = (0..MAX_SERVICES)
+            .map(|i| {
+                let dep = format!("svc{}", i + 1);
+                let deps: Vec<&str> = if i + 1 < MAX_SERVICES {
+                    vec![dep.as_str()]
+                } else {
+                    Vec::new()
+                };
+                bare_service(&format!("svc{i}"), &deps)
+            })
+            .collect();
+        let order = bare_file(chain).start_order().unwrap();
+        assert_eq!(order.len(), MAX_SERVICES);
+        assert_eq!(
+            order.first().map(String::as_str),
+            Some(format!("svc{}", MAX_SERVICES - 1).as_str())
+        );
+        assert_eq!(order.last().map(String::as_str), Some("svc0"));
+        let over: Vec<Service> = (0..=MAX_SERVICES)
+            .map(|i| bare_service(&format!("svc{i}"), &[]))
+            .collect();
+        let err = bare_file(over).start_order().unwrap_err();
+        assert!(err.contains("exceed the alpha cap"), "{err}");
     }
 
     #[test]
