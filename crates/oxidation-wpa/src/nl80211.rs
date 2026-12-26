@@ -668,6 +668,15 @@ pub struct Bss {
     pub signal_mbm: Option<i32>,
     pub ssid: Option<Vec<u8>>,
     pub capability: u16,
+    /// The AP's RSN information element (id 48, header
+    /// included) from its beacon/probe IEs, verbatim. This is
+    /// the association RSN IE message 3 is compared against
+    /// (see `Supplicant::set_expected_rsn_ie`). None when the
+    /// scan carried no RSN element, or a duplicated one
+    /// (ambiguous over-air data is not trusted as the
+    /// comparison target; the supplicant then keeps its
+    /// fail-closed default).
+    pub rsn_ie: Option<Vec<u8>>,
 }
 
 pub fn parse_bss(msg: &ParsedMessage) -> Option<Bss> {
@@ -686,6 +695,9 @@ pub fn parse_bss(msg: &ParsedMessage) -> Option<Bss> {
         .map(|v| u16::from_ne_bytes(v[..2].try_into().expect("2")))
         .unwrap_or(0);
     let mut ssid = None;
+    let mut ssid_seen = false;
+    let mut rsn_ie = None;
+    let mut rsn_seen = false;
     if let Some(ies) = get(BSS_INFORMATION_ELEMENTS) {
         let mut offset = 0;
         while offset + 2 <= ies.len() {
@@ -693,17 +705,26 @@ pub fn parse_bss(msg: &ParsedMessage) -> Option<Bss> {
             if offset + 2 + len > ies.len() {
                 break;
             }
-            if id == 0 {
+            if id == 0 && !ssid_seen {
                 // The first SSID element decides. 802.11 caps
                 // SSIDs at 32 bytes; a longer element is
                 // malformed over-air data (beacon IEs reach us
                 // via the kernel), and a zero-length one is a
                 // hidden network. Neither falls through to a
                 // second SSID element.
+                ssid_seen = true;
                 if (1..=32).contains(&len) {
                     ssid = Some(ies[offset + 2..offset + 2 + len].to_vec());
                 }
-                break;
+            } else if id == crate::eapol::RSN_IE_ID {
+                if rsn_seen {
+                    // Duplicate RSN elements: neither is trusted
+                    // as the message-3 comparison target.
+                    rsn_ie = None;
+                } else {
+                    rsn_seen = true;
+                    rsn_ie = Some(ies[offset..offset + 2 + len].to_vec());
+                }
             }
             offset += 2 + len;
         }
@@ -714,6 +735,7 @@ pub fn parse_bss(msg: &ParsedMessage) -> Option<Bss> {
         signal_mbm,
         ssid,
         capability,
+        rsn_ie,
     })
 }
 
@@ -898,6 +920,7 @@ mod tests {
         let mut ies = vec![0u8, 13];
         ies.extend_from_slice(b"OxidationPure");
         ies.extend_from_slice(&[3, 1, 36]); // DS params, must be skipped
+        ies.extend_from_slice(&crate::eapol::rsn_ie());
         push_attr(&mut bss, BSS_INFORMATION_ELEMENTS, &ies);
         let msg = build_message(42, CMD_NEW_SCAN_RESULTS, 2, &[(ATTR_BSS, bss)]);
         let parsed = parse_message(&msg).expect("scan result");
@@ -906,6 +929,7 @@ mod tests {
         assert_eq!(bss.frequency_mhz, 5180);
         assert_eq!(bss.signal_mbm, Some(-4500));
         assert_eq!(bss.ssid.as_deref(), Some(&b"OxidationPure"[..]));
+        assert_eq!(bss.rsn_ie, Some(crate::eapol::rsn_ie()));
         // Truncated nested attrs fail closed, never panic.
         assert!(parse_attrs(&[8, 0, 1, 0, 1]).is_none());
     }
@@ -931,6 +955,20 @@ mod tests {
         let mut ies = vec![0u8, 32];
         ies.extend_from_slice(&[b'y'; 32]);
         assert_eq!(bss_with_ies(&ies).ssid.as_deref(), Some(&[b'y'; 32][..]));
+        // RSN element after the SSID is still found (the walk
+        // no longer stops at the SSID), verbatim with header.
+        let mut ies = vec![0u8, 4];
+        ies.extend_from_slice(b"late");
+        ies.extend_from_slice(&crate::eapol::rsn_ie());
+        let bss = bss_with_ies(&ies);
+        assert_eq!(bss.ssid.as_deref(), Some(&b"late"[..]));
+        assert_eq!(bss.rsn_ie, Some(crate::eapol::rsn_ie()));
+        // Duplicate RSN elements: neither is trusted.
+        let mut ies = crate::eapol::rsn_ie();
+        ies.extend_from_slice(&crate::eapol::rsn_ie());
+        assert_eq!(bss_with_ies(&ies).rsn_ie, None);
+        // No RSN element: None (open network or truncated IEs).
+        assert_eq!(bss_with_ies(&[0, 4, b'l', b'a', b't', b'e']).rsn_ie, None);
     }
 
     #[test]

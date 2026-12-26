@@ -11,7 +11,7 @@
 //! interop.
 use libfuzzer_sys::fuzz_target;
 use oxidation_wpa::boot::{parse_pmk_hex, parse_wifi_config};
-use oxidation_wpa::eapol::{parse_gtk_kde, EapolKeyFrame};
+use oxidation_wpa::eapol::{parse_gtk_kde, parse_rsn_ie, EapolKeyFrame, RSN_IE_ID};
 use oxidation_wpa::nl80211::{parse_attrs, parse_bss, parse_family_info, parse_message};
 use oxidation_wpa::packet::parse_ethernet_frame;
 use oxidation_wpa::transport::split_messages;
@@ -28,6 +28,9 @@ fuzz_target!(|data: &[u8]| {
     // bytes the authenticator actually sent.
     if let Ok(frame) = EapolKeyFrame::parse(data) {
         assert!(frame.key_data.len() <= 1024);
+        // key_length is range-checked at parse: only the legal
+        // RSN TK/GTK lengths survive.
+        assert!(frame.key_length == 16 || frame.key_length == 32);
         let serialized = frame.serialize();
         assert_eq!(serialized.len(), 99 + frame.key_data.len());
         assert_eq!(&data[..serialized.len()], &serialized[..]);
@@ -40,6 +43,13 @@ fuzz_target!(|data: &[u8]| {
 
     // GTK KDE walk over decrypted key data, and RFC 3394 unwrap
     // over raw key data (bounded to the EAPOL key-data cap).
+    // RSN IE extraction from key data: an accepted element is
+    // a well-formed id-48 element whose length field matches
+    // the slice exactly (it is compared byte-for-byte in M3).
+    if let Some(ie) = parse_rsn_ie(data) {
+        assert_eq!(ie[0], RSN_IE_ID);
+        assert_eq!(ie.len(), 2 + usize::from(ie[1]));
+    }
     if let Some((key_id, gtk)) = parse_gtk_kde(data) {
         assert!(key_id <= 3);
         assert!(gtk.len() == 16 || gtk.len() == 32);
@@ -64,6 +74,10 @@ fuzz_target!(|data: &[u8]| {
         if let Some(bss) = parse_bss(&msg) {
             if let Some(ssid) = &bss.ssid {
                 assert!(!ssid.is_empty() && ssid.len() <= 32);
+            }
+            if let Some(ie) = &bss.rsn_ie {
+                assert_eq!(ie[0], RSN_IE_ID);
+                assert_eq!(ie.len(), 2 + usize::from(ie[1]));
             }
         }
         for attr in &msg.attrs {

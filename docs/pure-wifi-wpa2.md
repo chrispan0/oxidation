@@ -23,7 +23,15 @@ chosen, option (2) is closed.
   failure / unwrap failure / missing-GTK / timeout all fail
   closed with the port deauthorized. Descriptor versions 1
   (WPA/TKIP/RC4) and 3 (WPA3/AES-CMAC) are refused, not
-  negotiated down.
+  negotiated down. Message 3's RSN IE (after MIC verification
+  and key unwrap) must byte-match the association RSN IE --
+  the AP's scan IE when the transport recorded one, else the
+  WPA2-PSK/CCMP element we associated with -- and a missing
+  or duplicated element fails the same way (downgrade
+  protection). EAPOL-Key `key_length` is range-checked at
+  parse (only 16/32 are legal RSN TK/GTK lengths), pinned to
+  the 16-byte CCMP TK on pairwise messages, and must equal
+  the delivered GTK length on group rekey.
 - Zero `unsafe` (`#![forbid(unsafe_code)]`, workspace lint) and
   **zero dependencies**: SHA-1/HMAC/PBKDF2 and AES-128 key wrap
   are in-tree safe Rust. Hand-rolled crypto is a deliberate

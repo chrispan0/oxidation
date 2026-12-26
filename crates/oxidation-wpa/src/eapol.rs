@@ -8,6 +8,11 @@ pub const KEY_DESCRIPTOR_RSN: u8 = 2;
 /// Descriptor version 2 = HMAC-SHA-1 MIC + AES key wrap (WPA2/CCMP).
 /// Version 1 (RC4/MD5, WPA/TKIP) and 3 (AES-CMAC, WPA3) are refused.
 pub const KEY_INFO_VERSION_HMAC_SHA1_AES: u16 = 2;
+/// Element ID of the RSN information element (802.11).
+pub const RSN_IE_ID: u8 = 48;
+/// CCMP temporal-key length: the only pairwise `key_length`
+/// this supplicant negotiates (WPA2-PSK/CCMP, see lib.rs).
+pub const CCMP_TK_LEN: u16 = 16;
 
 pub const HEADER_LEN: usize = 99;
 
@@ -99,6 +104,7 @@ pub enum ParseError {
     BadVersion,
     NotKeyFrame,
     BadDescriptor,
+    BadKeyLength,
     LengthMismatch,
     KeyDataTooLarge,
 }
@@ -108,7 +114,7 @@ impl EapolKeyFrame {
         Self {
             version: EAPOL_VERSION,
             key_info,
-            key_length: 16, // CCMP TK length
+            key_length: CCMP_TK_LEN,
             replay_counter,
             nonce: [0; 32],
             key_iv: [0; 16],
@@ -136,6 +142,18 @@ impl EapolKeyFrame {
         if bytes[4] != KEY_DESCRIPTOR_RSN {
             return Err(ParseError::BadDescriptor);
         }
+        // key_length is the TK length (pairwise) or GTK length
+        // (group). For RSN ciphers the only legal values are 16
+        // (CCMP/GCMP-128) and 32 (TKIP, CCMP-256/GCMP-256); 0 or
+        // anything larger is a malformed/hostile field, rejected
+        // here so the supplicant silently discards the frame like
+        // other parse errors. The supplicant additionally pins
+        // pairwise frames to exactly CCMP_TK_LEN and group frames
+        // to the unwrapped GTK length.
+        let key_length = u16::from_be_bytes([bytes[7], bytes[8]]);
+        if key_length != 16 && key_length != 32 {
+            return Err(ParseError::BadKeyLength);
+        }
         let key_data_len = usize::from(u16::from_be_bytes([bytes[97], bytes[98]]));
         // Exact: slack between the key data and the end of the
         // declared body would be dropped by serialize(), so the
@@ -162,7 +180,7 @@ impl EapolKeyFrame {
         Ok(Self {
             version: bytes[0],
             key_info: KeyInfo(u16::from_be_bytes([bytes[5], bytes[6]])),
-            key_length: u16::from_be_bytes([bytes[7], bytes[8]]),
+            key_length,
             replay_counter: u64::from_be_bytes(bytes[9..17].try_into().expect("8-byte slice")),
             nonce,
             key_iv,
@@ -218,10 +236,14 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// RSN information element for WPA2-PSK/CCMP, as carried in
-/// association and in message 2 key data.
+/// our association request and in message 2 key data. The
+/// authenticator's own RSN IE is expected back in message 3
+/// key data and compared against the association RSN IE (see
+/// `Supplicant::set_expected_rsn_ie`); by default that is this
+/// element, the only profile alpha negotiates.
 pub fn rsn_ie() -> Vec<u8> {
     vec![
-        48, 20, // element id, length
+        RSN_IE_ID, 20, // element id, length
         1, 0, // RSN version 1 (LE)
         0x00, 0x0f, 0xac, 4, // group cipher: CCMP
         1, 0, // pairwise count
@@ -230,6 +252,35 @@ pub fn rsn_ie() -> Vec<u8> {
         0x00, 0x0f, 0xac, 2, // AKM: PSK
         0, 0, // RSN capabilities: no preauth, no MFP (alpha)
     ]
+}
+
+/// Extract the RSN information element (id 48, header included)
+/// from decrypted message-3 key data, walking the same KDE/IE
+/// list as `parse_gtk_kde`. Returns None when the element is
+/// absent, duplicated, or the walk hits a malformed element
+/// before the 0xdd padding: all three are handshake failures at
+/// the supplicant, never a reason to skip the comparison.
+pub fn parse_rsn_ie(key_data: &[u8]) -> Option<&[u8]> {
+    let mut found: Option<&[u8]> = None;
+    let mut i = 0;
+    while i + 2 <= key_data.len() {
+        let id = key_data[i];
+        if id == 0xdd && key_data[i + 1] == 0xdd {
+            break; // padding
+        }
+        let len = usize::from(key_data[i + 1]);
+        if i + 2 + len > key_data.len() {
+            return None;
+        }
+        if id == RSN_IE_ID {
+            if found.is_some() {
+                return None; // duplicate RSN IE: ambiguous, refuse
+            }
+            found = Some(&key_data[i..i + 2 + len]);
+        }
+        i += 2 + len;
+    }
+    found
 }
 
 /// Extract the GTK from decrypted message-3 / group-message-1 key
@@ -354,5 +405,63 @@ mod tests {
         assert_eq!(id, 2);
         assert_eq!(parsed, gtk);
         assert!(parse_gtk_kde(&[0xdd, 4, 1, 2]).is_none());
+    }
+
+    #[test]
+    fn parse_rejects_bad_key_length() {
+        // Only 16 (CCMP TK/GTK) and 32 (TKIP / 256-bit ciphers)
+        // are legal RSN key lengths; everything else, including
+        // the 0 and >64 absurdities, is a parse error so the
+        // frame is discarded before the state machine sees it.
+        for bad in [0u16, 1, 15, 17, 31, 33, 64, 65, 1024, u16::MAX] {
+            let mut bytes = EapolKeyFrame::new(KeyInfo::new(), 1).serialize();
+            bytes[7..9].copy_from_slice(&bad.to_be_bytes());
+            assert_eq!(
+                EapolKeyFrame::parse(&bytes),
+                Err(ParseError::BadKeyLength),
+                "key_length {bad} must be rejected"
+            );
+        }
+        // Boundary controls: both legal values parse and are
+        // preserved verbatim (the MIC covers the field).
+        for good in [16u16, 32] {
+            let mut bytes = EapolKeyFrame::new(KeyInfo::new(), 1).serialize();
+            bytes[7..9].copy_from_slice(&good.to_be_bytes());
+            let parsed = EapolKeyFrame::parse(&bytes).expect("legal key_length");
+            assert_eq!(parsed.key_length, good);
+            assert_eq!(parsed.serialize(), bytes);
+        }
+    }
+
+    #[test]
+    fn rsn_ie_extract_from_key_data() {
+        // GTK KDE + RSN IE + 0xdd padding, the message-3 shape.
+        let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0];
+        kd.extend_from_slice(&[0x42; 16]);
+        kd.extend_from_slice(&rsn_ie());
+        while kd.len() % 8 != 0 {
+            kd.push(0xdd);
+        }
+        assert_eq!(parse_rsn_ie(&kd), Some(rsn_ie().as_slice()));
+        // RSN IE first, GTK after: order in the list is free.
+        let mut kd = rsn_ie();
+        kd.extend_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0]);
+        kd.extend_from_slice(&[0x42; 16]);
+        assert_eq!(parse_rsn_ie(&kd), Some(rsn_ie().as_slice()));
+        // Missing: GTK KDE + padding only.
+        let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 1, 1, 0];
+        kd.extend_from_slice(&[0x42; 16]);
+        kd.extend_from_slice(&[0xdd; 8]);
+        assert_eq!(parse_rsn_ie(&kd), None);
+        // Duplicate RSN IEs are ambiguous: refuse, don't pick one.
+        let mut kd = rsn_ie();
+        kd.extend_from_slice(&rsn_ie());
+        assert_eq!(parse_rsn_ie(&kd), None);
+        // Malformed element (length past the end) before the RSN
+        // IE: the walk cannot be trusted, so no extraction.
+        let mut kd = vec![0xdd, 200, 1, 2];
+        kd.extend_from_slice(&rsn_ie());
+        assert_eq!(parse_rsn_ie(&kd), None);
+        assert_eq!(parse_rsn_ie(&[]), None);
     }
 }

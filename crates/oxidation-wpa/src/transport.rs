@@ -645,6 +645,13 @@ impl<T: Transport> Session<T> {
         }
         let associated_at = Instant::now();
         let mut supplicant = make_supplicant(aa)?;
+        // Downgrade protection: message 3 must repeat the RSN
+        // IE this BSS advertised in scan. Without one in scan
+        // the supplicant keeps its fail-closed default (the IE
+        // we associated with).
+        if let Some(rsn_ie) = &bss.rsn_ie {
+            supplicant.set_expected_rsn_ie(rsn_ie.clone());
+        }
         let mut received_eapol = false;
         loop {
             if Instant::now() >= deadline {
@@ -1469,6 +1476,7 @@ mod tests {
             signal_mbm: None,
             ssid: Some(b"OxidationPure".to_vec()),
             capability: 0,
+            rsn_ie: None,
         };
         let started = Instant::now();
         let mut make = make_supplicant(b"correct horse battery staple");
