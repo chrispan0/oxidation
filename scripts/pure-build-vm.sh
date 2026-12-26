@@ -209,6 +209,14 @@ if grep -a -q "OX_GETTY_INPUT_TIMEOUT_MS" "$BIN/oxidation-init"; then
   echo "FAIL: oxidation-init carries the getty-test-timeout proof override; rebuild without --features getty-test-timeout" >&2
   exit 1
 fi
+# The console shadow path is fixed in shipped builds; the
+# former OX_CONSOLE_SHADOW env override is removed entirely.
+# Refuse a stale/prebuilt binary that still carries it, so a
+# pre-auth credential-file redirect can never ship by accident.
+if grep -a -q "OX_CONSOLE_SHADOW" "$BIN/oxidation-init"; then
+  echo "FAIL: oxidation-init carries the removed OX_CONSOLE_SHADOW override; rebuild from current source" >&2
+  exit 1
+fi
 
 # brush + coreutils are part of the shipped rootfs by default.
 # Prebuilt binaries win (CI / container builds); otherwise build

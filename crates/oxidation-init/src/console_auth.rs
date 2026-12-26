@@ -19,6 +19,16 @@
 //!   hash the same way SSH seed keys work: firstboot copies
 //!   `/etc/oxidation/console-shadow.seed` into var only when var
 //!   has none, and var always wins afterwards.
+//! - The shadow path is fixed (`CONSOLE_SHADOW_PATH`): no
+//!   environment variable, `pure.conf` key, seed field, or
+//!   kernel-cmdline token can redirect the getty to a different
+//!   credential file. The kernel passes unknown cmdline
+//!   parameters to init as environment and the getty is spawned
+//!   by PID 1, so an env override here would let whoever
+//!   controls PID 1's environment point pre-auth authentication
+//!   at a shadow they chose. Provisioning routes are the
+//!   installer hash injection and the firstboot seed copy
+//!   above; there is no runtime override, in any build.
 //! - After a successful login the shell runs **as the admin uid**,
 //!   not root. Reboot/poweroff from the console shell are allowed
 //!   for the authenticated admin (physical console presence is the
@@ -771,11 +781,19 @@ fn disable_echo(stdin: &io::Stdin) -> Option<rustix::termios::Termios> {
     Some(original)
 }
 
-/// Where the getty looks for the shadow, overridable for tests.
+/// Where the getty looks for the shadow: the fixed var path,
+/// full stop. There is deliberately no environment override
+/// (the former `OX_CONSOLE_SHADOW` test knob is removed, not
+/// feature-gated: nothing set it, and the seed/installer
+/// routes provision the real path). An override would be
+/// settable by whoever controls PID 1's environment -- the
+/// kernel passes unknown cmdline parameters to init as
+/// environment -- and would redirect pre-auth authentication
+/// to a credential file of their choosing. The shipped
+/// binary does not contain the env name, and the shipped
+/// image builders refuse a binary that does.
 pub fn shadow_path() -> PathBuf {
-    std::env::var_os("OX_CONSOLE_SHADOW")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(CONSOLE_SHADOW_PATH))
+    PathBuf::from(CONSOLE_SHADOW_PATH)
 }
 
 #[cfg(test)]
@@ -823,6 +841,15 @@ mod tests {
         }
         // The dummy-hash shape hash_password emits still parses.
         assert!(valid_argon2id_phc(DUMMY_HASH));
+    }
+
+    #[test]
+    fn shadow_path_is_the_fixed_var_path() {
+        // No env/config/seed/cmdline route may redirect the
+        // pre-auth getty to another credential file; the
+        // provisioning routes write this exact path.
+        assert_eq!(shadow_path(), PathBuf::from(CONSOLE_SHADOW_PATH));
+        assert_eq!(CONSOLE_SHADOW_PATH, "/var/lib/oxidation/console/shadow");
     }
 
     #[test]

@@ -304,7 +304,8 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
   credential to verify, and every prompt has a whole-line
   input deadline -- 600 s username/press-Enter, 180 s
   password, fixed in shipped builds with no env/config/seed/
-  cmdline override -- after which the partial line is
+  cmdline override, and the shadow path fixed on var with
+  no env/config/seed/cmdline redirect -- after which the partial line is
   discarded and the getty re-prompts without counting a
   failure); SSH is key-only admin. Without `--console-password-file` at install, a seed,
   or a wizard password, the console is locked and SSH is the

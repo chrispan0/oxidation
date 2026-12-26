@@ -137,6 +137,13 @@ if [ -f "$out/usr/bin/oxidation-init" ] && grep -a -q "OX_GETTY_INPUT_TIMEOUT_MS
   echo "ERROR: oxidation-init carries the getty-test-timeout proof override; rebuild without --features getty-test-timeout" >&2
   fail=1
 fi
+# The console shadow path is fixed; refuse a stale/prebuilt
+# binary carrying the removed OX_CONSOLE_SHADOW env override
+# (same guard as pure-build-vm.sh).
+if [ -f "$out/usr/bin/oxidation-init" ] && grep -a -q "OX_CONSOLE_SHADOW" "$out/usr/bin/oxidation-init"; then
+  echo "ERROR: oxidation-init carries the removed OX_CONSOLE_SHADOW override; rebuild from current source" >&2
+  fail=1
+fi
 
 # Containers (alpha): the pull CLI ships by default, next to
 # oxctl compose. It is behind oxidation-contain's `https`

@@ -297,7 +297,17 @@ fixed in shipped builds: no environment variable,
 `pure.conf` key, seed field, or kernel-cmdline token can
 move or disable them (a short-deadline override exists only
 in non-shipped `getty-test-timeout` proof builds, and the
-image builders refuse a binary carrying it). The built-in
+image builders refuse a binary carrying it). The shadow
+file the getty authenticates against is likewise fixed at
+`/var/lib/oxidation/console/shadow` on var: no environment
+variable, `pure.conf` key, seed field, or kernel-cmdline
+token can redirect it (provisioning is the installer hash
+injection or the firstboot seed copy into that path, and
+the builders refuse a binary carrying the removed override
+name). PID 1 spawns each getty with a cleared environment
+plus an explicit allowlist, so unknown cmdline parameters
+the kernel hands init as environment never reach the
+pre-auth login path. The built-in
 oxsh fallback shell has no job control: Ctrl-C interrupts its
 foreground `run` child, Ctrl-Z is disabled for the oxsh
 session so it cannot wedge the shell.

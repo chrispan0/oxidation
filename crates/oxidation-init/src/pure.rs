@@ -2339,6 +2339,17 @@ fn spawn_getty(
     } else {
         command.arg("--session-launch").arg("--ctty");
     }
+    // The getty is pre-auth and root: it must not inherit
+    // PID 1's environment. The kernel passes unknown cmdline
+    // parameters to init as environment, so inheritance would
+    // let whoever controls the cmdline (or any other PID 1
+    // env source) feed variables into the login path -- the
+    // class of knob the fixed getty deadlines and fixed
+    // shadow path close individually. Clear, then set exactly
+    // the allowlist below; the login shell and firstboot
+    // rerun exec from this cleaned environment plus their own
+    // explicit sets.
+    command.env_clear();
     command
         .arg("--")
         .arg("/bin/oxsh")
@@ -2359,7 +2370,18 @@ fn spawn_getty(
         )
         .env("HOME", format!("/var/home/{}", config.admin_user))
         .env("PATH", "/bin:/usr/bin")
-        .env("TERM", "linux")
+        .env("TERM", "linux");
+    // Non-shipped proof builds only: forward the short-deadline
+    // override the getty-test-timeout feature reads, so the
+    // QEMU timeout proof keeps working despite env_clear. In
+    // shipped builds neither the forwarding nor the env name
+    // is compiled in, and the builders refuse a binary
+    // carrying it.
+    #[cfg(feature = "getty-test-timeout")]
+    if let Ok(value) = env::var("OX_GETTY_INPUT_TIMEOUT_MS") {
+        command.env("OX_GETTY_INPUT_TIMEOUT_MS", value);
+    }
+    command
         .stdin(Stdio::from(console_in))
         .stdout(Stdio::from(console_out))
         .stderr(Stdio::from(console_err))
