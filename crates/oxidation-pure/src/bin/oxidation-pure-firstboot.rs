@@ -30,7 +30,8 @@ use oxidation_pure::wizard::{run_wizard, WizardError, WizardIo};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 struct Args {
@@ -269,46 +270,258 @@ fn wipe_seed_file(mounted: &MountedSeed) {
 
 // ---- Console wizard IO --------------------------------------------
 
-/// Real console IO: prompts mirrored to every wizard console
-/// (VGA tty0 and serial ttyS0 under the shipped config),
-/// answers read by one thread per console into a shared channel
-/// so the idle deadline can fire while reads block and an
-/// answer from either console counts. The deadline is
-/// per-answer idle time, reset after every answer: a human
-/// reading, photographing, or thinking between prompts must not
-/// lose the whole setup (E490, 2026-12-25, the old overall
-/// 120 s deadline aborted mid-password and left a getty with no
-/// shadow to log in against). On timeout this process exits
-/// (fail closed), which also ends the blocked reader threads;
-/// nothing was written.
-///
-/// Both consoles are local-console trust, the same principal as
-/// before: whoever can type on VGA or serial could already run
-/// the wizard when it was single-console. A console that EOFs
-/// or errors (serial node with no UART) is dropped from the
-/// live set; only when every console is gone does the wizard
-/// see EOF. Opens are O_NONBLOCK|O_NOCTTY so a carrier-less
-/// serial device can never hang first boot; writers stay
-/// non-blocking (a full serial buffer drops prompt bytes
-/// rather than stalling setup), readers are cleared back to
-/// blocking for their threads.
+// Real console IO: prompts mirrored to every wizard console
+// (VGA tty0 and serial ttyS0 under the shipped config),
+// answers read by one thread per console into a shared channel
+// so the idle deadline can fire while reads block and an
+// answer from either console counts. The deadline is
+// per-answer idle time, reset after every answer: a human
+// reading, photographing, or thinking between prompts must not
+// lose the whole setup (E490, 2026-12-25, the old overall
+// 120 s deadline aborted mid-password and left a getty with no
+// shadow to log in against). Timeout, EOF, or Ctrl-C abort
+// with nothing written; firstboot then fails closed.
+//
+// Ctrl-C: the consoles are opened `O_NOCTTY` and this process
+// has no controlling tty or foreground process group on either
+// console, so the line discipline has nobody to deliver SIGINT
+// to -- with stock termios Ctrl-C was silently swallowed (and
+// the same gap still applies to the getty/shell, whose job
+// control is a separate, documented gap; this fix is wizard
+// only). Acquiring a ctty could cover only one of the two
+// consoles, so instead the wizard takes over the line
+// discipline for its session on every console: `ISIG`,
+// `ICANON`, `ECHO`, and `IEXTEN` off, `VMIN=1`/`VTIME=0`, and
+// the reader thread interprets bytes itself -- 0x03 aborts
+// immediately (canonical mode would not deliver it until
+// Enter), backspace/Ctrl-U/Ctrl-W edit, Ctrl-D is ignored,
+// escape sequences are swallowed, and the reader echoes typed
+// input to its own console except while a secret prompt is
+// active (kernel echo is off for the whole session, so a
+// password is never echoed by either layer). Original termios
+// is restored when the wizard IO is dropped, on success,
+// abort, and timeout alike, so the getty that follows inherits
+// the console as it was found.
+//
+// Both consoles are local-console trust, the same principal as
+// before: whoever can type on VGA or serial could already run
+// the wizard when it was single-console. A console that EOFs
+// or errors (serial node with no UART) is dropped from the
+// live set; only when every console is gone does the wizard
+// see EOF. Opens are O_NONBLOCK|O_NOCTTY so a carrier-less
+// serial device can never hang first boot; writers stay
+// non-blocking (a full serial buffer drops prompt/echo bytes
+// rather than stalling setup), readers are cleared back to
+// blocking for their threads.
+
+/// One thing a console reader thread reports.
+#[derive(Debug, PartialEq, Eq)]
+enum ConsoleEvent {
+    /// A submitted answer line (newline stripped).
+    Line(String),
+    /// This console is gone (disconnect / persistent zero
+    /// reads / read error).
+    Eof,
+    /// Ctrl-C (0x03) on this console: abort the whole wizard.
+    Abort,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum EscapeState {
+    #[default]
+    None,
+    /// Saw ESC; next byte decides CSI (`[`) vs SS3 (`O`) vs
+    /// a bare Alt-key combination to swallow.
+    Esc,
+    /// Inside `ESC [ ...`, until a final byte (0x40..=0x7e).
+    Csi,
+    /// Inside `ESC O x` (function/arrow keys), one byte.
+    Ss3,
+}
+
+/// Byte-level line editor for one wizard console. Pure and
+/// scripted-reader tested: feed one byte, get back an optional
+/// event plus the echo bytes to write to that console (empty
+/// when echo is suppressed for a secret prompt).
+#[derive(Debug, Default)]
+struct LineEditor {
+    line: Vec<u8>,
+    /// A `\r` just submitted; swallow one immediately following
+    /// `\n` so a CRLF terminal does not submit a phantom empty
+    /// next answer.
+    swallow_lf: bool,
+    escape: EscapeState,
+}
+
+const MAX_LINE_BYTES: usize = 8192;
+const ERASE: &[u8] = b"\x08 \x08";
+
+impl LineEditor {
+    fn feed(&mut self, byte: u8, echo: bool) -> (Option<ConsoleEvent>, Vec<u8>) {
+        // Ctrl-C aborts from any state, mid-line included; the
+        // partial line is discarded and nothing is written.
+        if byte == 0x03 {
+            self.line.clear();
+            self.swallow_lf = false;
+            self.escape = EscapeState::None;
+            let echo = if echo { b"^C\n".to_vec() } else { Vec::new() };
+            return (Some(ConsoleEvent::Abort), echo);
+        }
+        if self.swallow_lf {
+            self.swallow_lf = false;
+            if byte == b'\n' {
+                return (None, Vec::new());
+            }
+        }
+        if self.escape != EscapeState::None && byte != b'\n' && byte != b'\r' {
+            self.escape = match self.escape {
+                EscapeState::Esc => match byte {
+                    b'[' => EscapeState::Csi,
+                    b'O' => EscapeState::Ss3,
+                    _ => EscapeState::None,
+                },
+                EscapeState::Csi => {
+                    if (0x40..=0x7e).contains(&byte) {
+                        EscapeState::None
+                    } else {
+                        EscapeState::Csi
+                    }
+                }
+                EscapeState::Ss3 | EscapeState::None => EscapeState::None,
+            };
+            return (None, Vec::new());
+        }
+        self.escape = EscapeState::None;
+        match byte {
+            b'\n' | b'\r' => {
+                self.swallow_lf = byte == b'\r';
+                let text = String::from_utf8_lossy(&self.line).into_owned();
+                self.line.clear();
+                let echo = if echo { b"\n".to_vec() } else { Vec::new() };
+                (Some(ConsoleEvent::Line(text)), echo)
+            }
+            // Backspace / DEL: erase one character (all bytes
+            // of a multi-byte UTF-8 character).
+            0x08 | 0x7f => {
+                let popped = self.pop_char();
+                let echo = if echo && popped {
+                    ERASE.to_vec()
+                } else {
+                    Vec::new()
+                };
+                (None, echo)
+            }
+            // Ctrl-U: kill the whole line.
+            0x15 => {
+                let chars = self.char_count();
+                self.line.clear();
+                (None, erase_echo(echo, chars))
+            }
+            // Ctrl-W: kill trailing blanks, then the last word.
+            0x17 => {
+                let mut chars = 0;
+                while matches!(self.line.last(), Some(b' ' | b'\t')) {
+                    self.pop_char();
+                    chars += 1;
+                }
+                while self.line.last().is_some_and(|b| *b != b' ' && *b != b'\t') {
+                    self.pop_char();
+                    chars += 1;
+                }
+                (None, erase_echo(echo, chars))
+            }
+            // Ctrl-D is ignored, never EOF and never a submit:
+            // one stray Ctrl-D must not drop or freeze a console
+            // (the canonical-mode zero-read tolerance this
+            // replaces, b2106da).
+            0x04 => (None, Vec::new()),
+            0x1b => {
+                self.escape = EscapeState::Esc;
+                (None, Vec::new())
+            }
+            // Other C0 controls (Ctrl-Z, Ctrl-\\, Ctrl-S, ...)
+            // are not answer text and are not echoed; with ISIG
+            // off they would otherwise land in the line.
+            0x00..=0x08 | 0x0b..=0x1f => (None, Vec::new()),
+            _ => {
+                // Printable bytes, tab, and UTF-8 continuation.
+                // Cap a pasted line well above any key.
+                if self.line.len() >= MAX_LINE_BYTES {
+                    return (None, Vec::new());
+                }
+                self.line.push(byte);
+                let echo = if echo { vec![byte] } else { Vec::new() };
+                (None, echo)
+            }
+        }
+    }
+
+    fn pop_char(&mut self) -> bool {
+        let Some(last) = self.line.pop() else {
+            return false;
+        };
+        if last >= 0x80 {
+            // Continuation bytes (0x80..=0xbf) belong to the
+            // character whose lead byte precedes them.
+            while matches!(self.line.last(), Some(0x80..=0xbf)) {
+                self.line.pop();
+            }
+            if matches!(self.line.last(), Some(0xc0..=0xff)) {
+                self.line.pop();
+            }
+        }
+        true
+    }
+
+    fn char_count(&self) -> usize {
+        self.line
+            .iter()
+            .filter(|b| !(0x80..=0xbf).contains(*b))
+            .count()
+    }
+}
+
+fn erase_echo(echo: bool, chars: usize) -> Vec<u8> {
+    if echo {
+        ERASE.repeat(chars)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Local modes for the wizard session: no signal generation,
+/// no canonical buffering, no kernel echo, no implementation
+/// extensions -- the reader thread owns all of it (see above).
+fn wizard_local_modes(modes: rustix::termios::LocalModes) -> rustix::termios::LocalModes {
+    use rustix::termios::LocalModes;
+    modes - (LocalModes::ISIG | LocalModes::ICANON | LocalModes::ECHO | LocalModes::IEXTEN)
+}
+
+/// Input modes for the wizard session: CR and LF both reach
+/// the reader as-is (it submits on either and coalesces CRLF),
+/// and XON/XOFF flow control cannot freeze the console or eat
+/// bytes.
+fn wizard_input_modes(modes: rustix::termios::InputModes) -> rustix::termios::InputModes {
+    use rustix::termios::InputModes;
+    modes - (InputModes::ICRNL | InputModes::INLCR | InputModes::IGNCR | InputModes::IXON)
+}
+
 /// Per-console wizard reader thread body. A zero-length read
-/// on a canonical TTY is Ctrl-D on an empty line, not a
-/// disconnect: the next read blocks for fresh input. Treating
-/// the first zero as EOF silently dropped that console from
-/// the wizard (prompts kept mirroring to it, answers were
-/// never read again) -- on bare metal, one stray Ctrl-D froze
-/// setup until the idle timeout. A real disconnect returns
-/// zero (or EIO) repeatedly, so only a run of consecutive
-/// zero reads declares EOF.
-fn console_reader<R: std::io::Read>(
+/// is not by itself a disconnect (it is what Ctrl-D produced
+/// in canonical mode, and a carrier-less serial node can
+/// produce it transiently): only a run of consecutive zero
+/// reads declares EOF, so one stray zero never drops a console
+/// whose prompts keep mirroring to it.
+fn console_reader<R: std::io::Read, W: std::io::Write>(
     mut reader: R,
+    mut echo_writer: W,
+    secret: Arc<AtomicBool>,
     index: usize,
-    tx: mpsc::Sender<(usize, Option<String>)>,
+    tx: mpsc::Sender<(usize, ConsoleEvent)>,
     zero_delay: Duration,
 ) {
     const MAX_ZERO_READS: u32 = 20;
-    let mut line = Vec::new();
+    let mut editor = LineEditor::default();
     let mut byte = [0u8; 1];
     let mut zero_reads = 0u32;
     loop {
@@ -316,28 +529,29 @@ fn console_reader<R: std::io::Read>(
             Ok(0) => {
                 zero_reads += 1;
                 if zero_reads >= MAX_ZERO_READS {
-                    let _ = tx.send((index, None));
+                    let _ = tx.send((index, ConsoleEvent::Eof));
                     return;
                 }
                 std::thread::sleep(zero_delay);
             }
             Ok(_) => {
                 zero_reads = 0;
-                if byte[0] == b'\n' {
-                    let text = String::from_utf8_lossy(&line).into_owned();
-                    line.clear();
-                    if tx.send((index, Some(text))).is_err() {
+                let (event, echo) = editor.feed(byte[0], !secret.load(Ordering::Relaxed));
+                if !echo.is_empty() {
+                    // Best effort: the writer is non-blocking, a
+                    // full serial buffer drops echo, never setup.
+                    let _ = echo_writer.write_all(&echo);
+                    let _ = echo_writer.flush();
+                }
+                if let Some(event) = event {
+                    let abort = event == ConsoleEvent::Abort;
+                    if tx.send((index, event)).is_err() || abort {
                         return;
-                    }
-                } else if byte[0] != b'\r' {
-                    // Cap a pasted line well above any key.
-                    if line.len() < 8192 {
-                        line.push(byte[0]);
                     }
                 }
             }
             Err(_) => {
-                let _ = tx.send((index, None));
+                let _ = tx.send((index, ConsoleEvent::Eof));
                 return;
             }
         }
@@ -346,23 +560,49 @@ fn console_reader<R: std::io::Read>(
 
 struct ConsoleIo {
     writers: Vec<File>,
-    answers: mpsc::Receiver<(usize, Option<String>)>,
+    answers: mpsc::Receiver<(usize, ConsoleEvent)>,
     /// Console indexes whose reader thread has not EOF'd.
     live: std::collections::BTreeSet<usize>,
     timeout: Duration,
     deadline: Instant,
-    /// One fd per console for termios (echo off for secrets on
-    /// every console, so a password typed on either is hidden).
+    /// One fd per console for termios, with the original state
+    /// to restore on drop.
     consoles: Vec<File>,
+    original_termios: Vec<Option<rustix::termios::Termios>>,
+    /// True while a secret prompt is active: reader threads
+    /// suppress echo (kernel echo is already off session-wide).
+    secret: Arc<AtomicBool>,
+}
+
+impl Drop for ConsoleIo {
+    fn drop(&mut self) {
+        // Reverse order: if two paths named the same device,
+        // the earliest saved state is the true original and
+        // must be the last one restored.
+        for (console, original) in self.consoles.iter().zip(&self.original_termios).rev() {
+            if let Some(termios) = original {
+                let _ = rustix::termios::tcsetattr(
+                    console,
+                    rustix::termios::OptionalActions::Now,
+                    termios,
+                );
+            }
+        }
+    }
 }
 
 impl ConsoleIo {
     fn open(paths: &[PathBuf], timeout: Duration) -> Option<Self> {
         let mut writers = Vec::new();
         let mut consoles = Vec::new();
+        let mut original_termios = Vec::new();
         let mut live = std::collections::BTreeSet::new();
-        let (tx, answers) = mpsc::channel::<(usize, Option<String>)>();
-        for path in paths {
+        let secret = Arc::new(AtomicBool::new(false));
+        let (tx, answers) = mpsc::channel::<(usize, ConsoleEvent)>();
+        // Exact duplicates would split input between two
+        // readers on one device; offer each path once.
+        let mut seen = std::collections::BTreeSet::new();
+        for path in paths.iter().filter(|path| seen.insert((*path).clone())) {
             let write_flags = rustix::fs::OFlags::WRONLY
                 | rustix::fs::OFlags::NONBLOCK
                 | rustix::fs::OFlags::NOCTTY
@@ -390,13 +630,47 @@ impl ConsoleIo {
             let Ok(console) = reader.try_clone() else {
                 continue;
             };
+            // Take over the line discipline (see the type
+            // comment). A console whose termios cannot be read
+            // or set is not offered: a wizard prompt there
+            // would have no working Ctrl-C.
+            let Ok(original) = rustix::termios::tcgetattr(&console) else {
+                continue;
+            };
+            let mut session = original.clone();
+            session.local_modes = wizard_local_modes(session.local_modes);
+            session.input_modes = wizard_input_modes(session.input_modes);
+            session.special_codes[rustix::termios::SpecialCodeIndex::VMIN] = 1;
+            session.special_codes[rustix::termios::SpecialCodeIndex::VTIME] = 0;
+            if rustix::termios::tcsetattr(&console, rustix::termios::OptionalActions::Now, &session)
+                .is_err()
+            {
+                continue;
+            }
+            let Ok(echo_writer) = writer.try_clone() else {
+                let _ = rustix::termios::tcsetattr(
+                    &console,
+                    rustix::termios::OptionalActions::Now,
+                    &original,
+                );
+                continue;
+            };
             let index = writers.len();
             let tx = tx.clone();
+            let secret = Arc::clone(&secret);
             std::thread::spawn(move || {
-                console_reader(reader, index, tx, Duration::from_millis(50));
+                console_reader(
+                    reader,
+                    echo_writer,
+                    secret,
+                    index,
+                    tx,
+                    Duration::from_millis(50),
+                );
             });
             writers.push(writer);
             consoles.push(console);
+            original_termios.push(Some(original));
             live.insert(index);
         }
         if writers.is_empty() {
@@ -409,6 +683,8 @@ impl ConsoleIo {
             timeout,
             deadline: Instant::now() + timeout,
             consoles,
+            original_termios,
+            secret,
         })
     }
 
@@ -422,11 +698,16 @@ impl ConsoleIo {
                 .checked_duration_since(Instant::now())
                 .ok_or(WizardError::Timeout)?;
             match self.answers.recv_timeout(remaining) {
-                Ok((_, Some(line))) => {
+                Ok((_, ConsoleEvent::Line(line))) => {
                     self.deadline = Instant::now() + self.timeout;
                     return Ok(line);
                 }
-                Ok((index, None)) => {
+                Ok((_, ConsoleEvent::Abort)) => {
+                    return Err(WizardError::Aborted(
+                        "Ctrl-C pressed; nothing was written".to_string(),
+                    ));
+                }
+                Ok((index, ConsoleEvent::Eof)) => {
                     // One console went away (dead serial node);
                     // keep waiting on the rest with the same
                     // deadline, never reset by an EOF.
@@ -453,40 +734,17 @@ impl WizardIo for ConsoleIo {
     }
 
     fn prompt_secret(&mut self, text: &str) -> Result<String, WizardError> {
+        // Kernel echo is off for the whole wizard session; the
+        // flag additionally stops the reader threads echoing
+        // typed bytes on either console. Set before the prompt
+        // is shown, cleared on every outcome (answer, Ctrl-C,
+        // timeout, EOF). The newline the operator's Enter would
+        // have echoed is printed here.
+        self.secret.store(true, Ordering::Relaxed);
         self.say(text);
-        // Echo off on every console for the secret, restored
-        // afterwards (and on timeout the process exits; the
-        // getty that follows sets its own termios state when it
-        // prompts for login).
-        let originals: Vec<Option<rustix::termios::Termios>> = self
-            .consoles
-            .iter()
-            .map(|console| rustix::termios::tcgetattr(console).ok())
-            .collect();
-        for (console, original) in self.consoles.iter().zip(&originals) {
-            if let Some(termios) = original {
-                let mut quiet = termios.clone();
-                quiet.local_modes.remove(rustix::termios::LocalModes::ECHO);
-                let _ = rustix::termios::tcsetattr(
-                    console,
-                    rustix::termios::OptionalActions::Now,
-                    &quiet,
-                );
-            }
-        }
         let result = self.read_answer();
-        for (console, original) in self.consoles.iter().zip(&originals) {
-            if let Some(termios) = original {
-                let _ = rustix::termios::tcsetattr(
-                    console,
-                    rustix::termios::OptionalActions::Now,
-                    termios,
-                );
-            }
-        }
-        if originals.iter().any(Option::is_some) {
-            self.say("\n");
-        }
+        self.secret.store(false, Ordering::Relaxed);
+        self.say("\n");
         result
     }
 }
@@ -573,7 +831,7 @@ fn main() {
                         .join(",")
                 )
             })?;
-        run_wizard(&mut io, &default_admin, "oxidation").map_err(|e| e.to_string())
+        run_wizard(&mut io, &default_admin, "oxidation", wizard_timeout).map_err(|e| e.to_string())
     };
 
     let mut options = SeedOptions {
@@ -640,7 +898,7 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn io_with_live(live: &[usize]) -> (mpsc::Sender<(usize, Option<String>)>, ConsoleIo) {
+    fn io_with_live(live: &[usize]) -> (mpsc::Sender<(usize, ConsoleEvent)>, ConsoleIo) {
         let (tx, answers) = mpsc::channel();
         (
             tx,
@@ -651,6 +909,8 @@ mod tests {
                 timeout: Duration::from_secs(60),
                 deadline: Instant::now() + Duration::from_secs(60),
                 consoles: Vec::new(),
+                original_termios: Vec::new(),
+                secret: Arc::new(AtomicBool::new(false)),
             },
         )
     }
@@ -658,7 +918,8 @@ mod tests {
     #[test]
     fn wizard_answer_from_either_console_counts() {
         let (tx, mut io) = io_with_live(&[0, 1]);
-        tx.send((1, Some("serial-answer".into()))).unwrap();
+        tx.send((1, ConsoleEvent::Line("serial-answer".into())))
+            .unwrap();
         assert_eq!(io.read_answer().unwrap(), "serial-answer");
     }
 
@@ -667,8 +928,9 @@ mod tests {
         // ttyS0 node with no UART EOFs at once; the VGA answer
         // that follows must still be accepted.
         let (tx, mut io) = io_with_live(&[0, 1]);
-        tx.send((1, None)).unwrap();
-        tx.send((0, Some("vga-answer".into()))).unwrap();
+        tx.send((1, ConsoleEvent::Eof)).unwrap();
+        tx.send((0, ConsoleEvent::Line("vga-answer".into())))
+            .unwrap();
         assert_eq!(io.read_answer().unwrap(), "vga-answer");
         assert_eq!(io.live.len(), 1);
     }
@@ -676,13 +938,26 @@ mod tests {
     #[test]
     fn all_consoles_gone_is_eof() {
         let (tx, mut io) = io_with_live(&[0, 1]);
-        tx.send((0, None)).unwrap();
-        tx.send((1, None)).unwrap();
+        tx.send((0, ConsoleEvent::Eof)).unwrap();
+        tx.send((1, ConsoleEvent::Eof)).unwrap();
         assert!(matches!(io.read_answer(), Err(WizardError::Eof)));
     }
 
+    #[test]
+    fn ctrl_c_event_aborts_immediately() {
+        // Ctrl-C on either console aborts even though the other
+        // console is still live; it is not an EOF to wait past.
+        let (tx, mut io) = io_with_live(&[0, 1]);
+        tx.send((1, ConsoleEvent::Abort)).unwrap();
+        assert!(matches!(
+            io.read_answer(),
+            Err(WizardError::Aborted(why)) if why.contains("Ctrl-C")
+        ));
+    }
+
     /// Scripted byte source: each step is one read() result
-    /// (empty step = zero-length read, as Ctrl-D produces).
+    /// (empty step = zero-length read, as Ctrl-D produced in
+    /// canonical mode / a transient carrier-less serial node).
     struct ScriptedReader(std::collections::VecDeque<Vec<u8>>);
 
     impl std::io::Read for ScriptedReader {
@@ -700,32 +975,173 @@ mod tests {
         }
     }
 
+    fn scripted(steps: Vec<Vec<u8>>) -> ScriptedReader {
+        ScriptedReader(steps.into_iter().collect())
+    }
+
     #[test]
     fn ctrl_d_zero_reads_do_not_drop_the_console() {
         let (tx, rx) = mpsc::channel();
-        let reader = ScriptedReader(
-            vec![Vec::new(), Vec::new(), b"chris\n".to_vec()]
-                .into_iter()
-                .collect(),
-        );
+        let reader = scripted(vec![Vec::new(), Vec::new(), b"chris\n".to_vec()]);
+        let secret = Arc::new(AtomicBool::new(false));
         let handle = std::thread::spawn(move || {
-            console_reader(reader, 0, tx, Duration::ZERO);
+            let mut echo = Vec::new();
+            console_reader(reader, &mut echo, secret, 0, tx, Duration::ZERO);
+            echo
         });
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            (0, Some("chris".to_string()))
+            (0, ConsoleEvent::Line("chris".to_string()))
         );
         // After the line the scripted source is all zeros: EOF.
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), (0, None));
-        handle.join().unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (0, ConsoleEvent::Eof)
+        );
+        let echo = handle.join().unwrap();
+        assert_eq!(echo, b"chris\n");
     }
 
     #[test]
     fn persistent_zero_reads_are_eof() {
         let (tx, rx) = mpsc::channel();
-        let reader = ScriptedReader(std::collections::VecDeque::new());
-        console_reader(reader, 1, tx, Duration::ZERO);
-        assert_eq!(rx.recv().unwrap(), (1, None));
+        let reader = scripted(Vec::new());
+        let mut echo = Vec::new();
+        console_reader(
+            reader,
+            &mut echo,
+            Arc::new(AtomicBool::new(false)),
+            1,
+            tx,
+            Duration::ZERO,
+        );
+        assert_eq!(rx.recv().unwrap(), (1, ConsoleEvent::Eof));
+        assert!(echo.is_empty());
+    }
+
+    #[test]
+    fn ctrl_c_byte_aborts_mid_line_without_submit() {
+        // Partial answer, then Ctrl-C: Abort, no Line, and the
+        // reader thread ends (the wizard is over).
+        let (tx, rx) = mpsc::channel();
+        let reader = scripted(vec![b"chr\x03is\n".to_vec()]);
+        let mut echo = Vec::new();
+        console_reader(
+            reader,
+            &mut echo,
+            Arc::new(AtomicBool::new(false)),
+            0,
+            tx,
+            Duration::ZERO,
+        );
+        assert_eq!(rx.recv().unwrap(), (0, ConsoleEvent::Abort));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(echo, b"chr^C\n");
+    }
+
+    #[test]
+    fn secret_input_is_never_echoed() {
+        // Secret flag on: the password line is delivered, but
+        // not one byte (not even the newline) is echoed; a
+        // Ctrl-C during a secret also echoes nothing.
+        let (tx, rx) = mpsc::channel();
+        let reader = scripted(vec![b"correct horse\n".to_vec(), vec![0x03]]);
+        let mut echo = Vec::new();
+        console_reader(
+            reader,
+            &mut echo,
+            Arc::new(AtomicBool::new(true)),
+            0,
+            tx,
+            Duration::ZERO,
+        );
+        assert_eq!(
+            rx.recv().unwrap(),
+            (0, ConsoleEvent::Line("correct horse".to_string()))
+        );
+        assert_eq!(rx.recv().unwrap(), (0, ConsoleEvent::Abort));
+        assert!(echo.is_empty(), "secret echo leaked: {echo:?}");
+    }
+
+    #[test]
+    fn normal_input_editing_is_unaffected() {
+        let mut editor = LineEditor::default();
+        let feed = |editor: &mut LineEditor, bytes: &[u8]| {
+            let mut events = Vec::new();
+            let mut echo = Vec::new();
+            for &byte in bytes {
+                let (event, bytes) = editor.feed(byte, true);
+                echo.extend(bytes);
+                if let Some(event) = event {
+                    events.push(event);
+                }
+            }
+            (events, echo)
+        };
+        // Typo + backspace, Ctrl-W, Ctrl-U, then the answer.
+        let (events, echo) = feed(&mut editor, b"chrsi\x7f\x7fis admin\x17pure-01\x15chris\n");
+        assert_eq!(events, vec![ConsoleEvent::Line("chris".to_string())]);
+        assert!(echo.windows(3).any(|w| w == ERASE));
+        // CRLF submits once; CR alone submits; LF alone submits.
+        let (events, _) = feed(&mut editor, b"one\r\ntwo\rtree\n");
+        assert_eq!(
+            events,
+            vec![
+                ConsoleEvent::Line("one".to_string()),
+                ConsoleEvent::Line("two".to_string()),
+                ConsoleEvent::Line("tree".to_string()),
+            ]
+        );
+        // Ctrl-D neither submits nor drops the partial line.
+        let (events, _) = feed(&mut editor, b"ab\x04c\n");
+        assert_eq!(events, vec![ConsoleEvent::Line("abc".to_string())]);
+        // Arrow/function escape sequences are swallowed, not
+        // inserted into the answer.
+        let (events, _) = feed(&mut editor, b"\x1b[A\x1bOBok\n");
+        assert_eq!(events, vec![ConsoleEvent::Line("ok".to_string())]);
+        // Other control bytes are filtered, tab and UTF-8 kept.
+        let (events, _) = feed(&mut editor, "a\x1a\x13b\tcaf\u{e9}\n".as_bytes());
+        assert_eq!(
+            events,
+            vec![ConsoleEvent::Line("ab\tcaf\u{e9}".to_string())]
+        );
+        // Backspace on an empty line and after UTF-8 is safe.
+        let (events, _) = feed(&mut editor, "\x7fcaf\u{e9}\x7f\n".as_bytes());
+        assert_eq!(events, vec![ConsoleEvent::Line("caf".to_string())]);
+    }
+
+    #[test]
+    fn prompt_secret_toggles_echo_flag_and_restores_it() {
+        let (tx, mut io) = io_with_live(&[0]);
+        tx.send((0, ConsoleEvent::Line("hunter2-hunter2".into())))
+            .unwrap();
+        assert_eq!(io.prompt_secret("Password: ").unwrap(), "hunter2-hunter2");
+        assert!(!io.secret.load(Ordering::Relaxed));
+        // Also on abort: the flag must not stick for later
+        // prompts (or the getty's own prompts).
+        tx.send((0, ConsoleEvent::Abort)).unwrap();
+        assert!(matches!(
+            io.prompt_secret("Password: "),
+            Err(WizardError::Aborted(_))
+        ));
+        assert!(!io.secret.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn wizard_termios_modes_drop_signal_canonical_echo() {
+        use rustix::termios::{InputModes, LocalModes};
+        let local = wizard_local_modes(LocalModes::all());
+        assert!(!local.contains(LocalModes::ISIG));
+        assert!(!local.contains(LocalModes::ICANON));
+        assert!(!local.contains(LocalModes::ECHO));
+        assert!(!local.contains(LocalModes::IEXTEN));
+        let input = wizard_input_modes(InputModes::all());
+        assert!(!input.contains(InputModes::ICRNL));
+        assert!(!input.contains(InputModes::INLCR));
+        assert!(!input.contains(InputModes::IGNCR));
+        assert!(!input.contains(InputModes::IXON));
+        // Unrelated modes are preserved, not blanket-cleared.
+        assert!(input.contains(InputModes::BRKINT));
     }
 
     #[test]

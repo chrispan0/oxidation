@@ -211,8 +211,9 @@ credential yet:
    `console-shadow.seed`): proof bundles only. Keyless images
    have neither; the installer strips both from installed roots.
 4. **Console wizard.** With no seed, firstboot prompts on the
-   local console TTY (`/dev/console` only, never the network;
-   networking is still withheld). It opens with Live / trial
+   local consoles (VGA and serial, prompts mirrored, answers
+   accepted from either; never the network, networking is
+   still withheld). It opens with Live / trial
    vs Install to disk; Install explains real-disk install is
    not enabled in alpha and offers to continue live. Then:
    admin username, hostname, then paste an SSH public key, or
@@ -220,11 +221,12 @@ credential yet:
    characters, typed twice). There is no generated or default
    password option. Nothing is
    written until the operator confirms the summary with `YES`.
-   The idle deadline is 600 s per answer
+   Ctrl-C at any prompt aborts with nothing written. The
+   intro states the idle deadline, 600 s per answer by default
    (`firstboot_wizard_timeout_secs` in pure.conf,
    `ox.wizard_timeout=` on the cmdline, `ox.wizard=off`
-   disables); timeout, EOF or abort writes nothing and the
-   machine stays fail-closed. The console getty then offers to
+   disables), resetting after every answer; timeout, EOF or
+   abort writes nothing and the machine stays fail-closed. The console getty then offers to
    rerun first-boot setup on Enter instead of a dead login
    prompt, so live media is recoverable without a reboot. An
    SSH-key-only identity materialises a locked console shadow

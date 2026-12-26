@@ -18,21 +18,25 @@
 //!   existed: no network services, console rescue only.
 //! - The state machine is IO-agnostic ([`WizardIo`]) so tests
 //!   drive it with scripted answers, including timeout/EOF at
-//!   every stage. The real console implementation (deadline,
-//!   echo suppression) lives in the firstboot binary.
+//!   every stage. The real console implementation (per-answer
+//!   idle deadline, Ctrl-C byte handling, echo suppression)
+//!   lives in the firstboot binary; the intro states the idle
+//!   limit the caller passed in and that Ctrl-C aborts.
 
 use crate::firstboot::{hash_console_password, valid_admin_user, validate_authorized_keys};
 use crate::seed::{valid_hostname, SeedConfig, SeedSource};
+use std::time::Duration;
 
 /// Why the wizard did not produce an identity. Every variant
 /// leaves var untouched and firstboot fail-closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WizardError {
-    /// No input before the overall deadline.
+    /// No answer before the per-answer idle deadline.
     Timeout,
-    /// Console closed / EOF (serial disconnect, Ctrl-D).
+    /// Console closed / EOF (serial disconnect).
     Eof,
-    /// Operator declined the confirmation or exhausted retries.
+    /// Operator pressed Ctrl-C, declined the confirmation, or
+    /// exhausted retries.
     Aborted(String),
     /// Console IO failure.
     Io(String),
@@ -148,21 +152,42 @@ fn prompt_set_password(io: &mut dyn WizardIo) -> Result<String, WizardError> {
     ))
 }
 
-/// Run the wizard state machine. On `Ok` the caller writes the
-/// identity to var; on any `Err` nothing has been written.
+/// Human form of the per-answer idle limit for the intro:
+/// seconds always (the configured unit), plus whole minutes
+/// when that is exact and reads better than a bare count.
+fn format_idle_limit(idle_timeout: Duration) -> String {
+    let secs = idle_timeout.as_secs();
+    if secs >= 120 && secs.is_multiple_of(60) {
+        format!("{secs} seconds ({} minutes)", secs / 60)
+    } else {
+        format!("{secs} seconds")
+    }
+}
+
+/// Run the wizard state machine. `idle_timeout` is the
+/// per-answer idle deadline the console IO enforces (reset
+/// after every answer); it is stated in the intro so the
+/// operator knows how long a prompt may sit unanswered. On
+/// `Ok` the caller writes the identity to var; on any `Err`
+/// nothing has been written.
 pub fn run_wizard(
     io: &mut dyn WizardIo,
     default_admin: &str,
     default_hostname: &str,
+    idle_timeout: Duration,
 ) -> Result<SeedConfig, WizardError> {
-    io.say(
+    io.say(&format!(
         "\nOxidation Pure first-boot setup\n\
          ===============================\n\
          No admin credential exists yet, so network services are\n\
          withheld. Set up the first admin here, or attach an OXSEED /\n\
-         cidata seed volume and reboot. Doing nothing (timeout) or\n\
-         aborting leaves the machine fail-closed: no network login.\n\n",
-    );
+         cidata seed volume and reboot. Press Ctrl-C at any prompt\n\
+         to abort; aborting or doing nothing leaves the machine\n\
+         fail-closed: no network login, nothing written.\n\
+         Each answer has a {} idle limit; the\n\
+         timer resets after every answer.\n\n",
+        format_idle_limit(idle_timeout)
+    ));
     // Live vs install, stated up front: this ISO is live media,
     // there is no Anaconda-style install yet. Offering a fake
     // install would be worse than saying so (E490, 2026-12-25).
@@ -304,6 +329,10 @@ mod tests {
         }
     }
 
+    fn run(io: &mut MockIo) -> Result<SeedConfig, WizardError> {
+        run_wizard(io, "oxidation", "oxidation", Duration::from_secs(600))
+    }
+
     impl WizardIo for MockIo {
         fn say(&mut self, text: &str) {
             self.said.push_str(text);
@@ -321,11 +350,13 @@ mod tests {
     #[test]
     fn ssh_key_path_with_defaults() {
         let mut io = MockIo::new(&["", "", "", "", TEST_PUB, "", "YES"], &[]);
-        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
+        let seed = run(&mut io).unwrap();
         assert_eq!(seed.admin_user.as_deref(), Some("oxidation"));
         assert_eq!(seed.authorized_keys.len(), 1);
         assert_eq!(seed.source, SeedSource::Wizard);
         assert!(io.said.contains("fail-closed"));
+        assert!(io.said.contains("Press Ctrl-C at any prompt"));
+        assert!(io.said.contains("600 seconds (10 minutes) idle limit"));
         assert!(io.said.contains("console login stays locked"));
         assert!(io.said.contains("console login locked (SSH only)"));
     }
@@ -336,7 +367,7 @@ mod tests {
             &["1", "chris", "pure-01", "2", "YES"],
             &["correct horse battery", "correct horse battery"],
         );
-        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
+        let seed = run(&mut io).unwrap();
         let hash = seed.console_password_hash.unwrap();
         assert!(hash.starts_with("$argon2id$"));
         assert!(!io.said.contains("correct horse"));
@@ -350,17 +381,14 @@ mod tests {
             &["2", "", "", "", "2", "YES"],
             &["correct horse battery", "correct horse battery"],
         );
-        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
+        let seed = run(&mut io).unwrap();
         assert!(seed.console_password_hash.is_some());
         assert!(io.said.contains("Live / trial"));
         assert!(io.said.contains("not enabled in this"));
         assert!(io.said.contains("disks have not been touched"));
 
         let mut io = MockIo::new(&["2", "n"], &[]);
-        assert!(matches!(
-            run_wizard(&mut io, "oxidation", "oxidation"),
-            Err(WizardError::Aborted(_))
-        ));
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
     }
 
     #[test]
@@ -368,22 +396,13 @@ mod tests {
         // Timeout on the first prompt.
         let mut io = MockIo::new(&[], &[]);
         io.answers.push_front(Err(WizardError::Timeout));
-        assert_eq!(
-            run_wizard(&mut io, "oxidation", "oxidation"),
-            Err(WizardError::Timeout)
-        );
+        assert_eq!(run(&mut io), Err(WizardError::Timeout));
         // EOF mid-flow.
         let mut io = MockIo::new(&["1", "chris"], &[]);
-        assert_eq!(
-            run_wizard(&mut io, "oxidation", "oxidation"),
-            Err(WizardError::Eof)
-        );
+        assert_eq!(run(&mut io), Err(WizardError::Eof));
         // Declined confirmation.
         let mut io = MockIo::new(&["", "", "", "1", TEST_PUB, "", "no"], &[]);
-        assert!(matches!(
-            run_wizard(&mut io, "oxidation", "oxidation"),
-            Err(WizardError::Aborted(_))
-        ));
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
     }
 
     #[test]
@@ -404,14 +423,11 @@ mod tests {
             ],
             &[],
         );
-        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
+        let seed = run(&mut io).unwrap();
         assert_eq!(seed.admin_user.as_deref(), Some("chris"));
 
         let mut io = MockIo::new(&["1", "root", "root", "root"], &[]);
-        assert!(matches!(
-            run_wizard(&mut io, "oxidation", "oxidation"),
-            Err(WizardError::Aborted(_))
-        ));
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
 
         // Short / mismatched passwords retry, then succeed.
         let mut io = MockIo::new(
@@ -426,7 +442,39 @@ mod tests {
         );
         // First attempt: short. Second: mismatch. Third succeeds
         // only if attempts allow; MAX_ATTEMPTS=3 covers it.
-        let seed = run_wizard(&mut io, "oxidation", "oxidation").unwrap();
+        let seed = run(&mut io).unwrap();
         assert!(seed.console_password_hash.is_some());
+    }
+
+    #[test]
+    fn intro_states_the_configured_idle_limit() {
+        let mut io = MockIo::new(&[], &[]);
+        io.answers.push_front(Err(WizardError::Timeout));
+        let _ = run_wizard(&mut io, "oxidation", "oxidation", Duration::from_secs(45));
+        assert!(io.said.contains("45 seconds idle limit"), "{}", io.said);
+        assert!(!io.said.contains("minutes) idle limit"));
+        assert_eq!(
+            format_idle_limit(Duration::from_secs(3600)),
+            "3600 seconds (60 minutes)"
+        );
+        assert_eq!(format_idle_limit(Duration::from_secs(90)), "90 seconds");
+    }
+
+    #[test]
+    fn ctrl_c_abort_propagates_from_any_prompt() {
+        // Ctrl-C at the first prompt (the console reader turns
+        // the 0x03 byte into this error; see firstboot tests).
+        let mut io = MockIo::new(&[], &[]);
+        io.answers.push_front(Err(WizardError::Aborted(
+            "Ctrl-C pressed; nothing was written".to_string(),
+        )));
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(why)) if why.contains("Ctrl-C")));
+        // Ctrl-C at the secret prompt aborts the same way and
+        // no identity is produced.
+        let mut io = MockIo::new(&["1", "chris", "pure-01", "2"], &[]);
+        io.secrets.push_front(Err(WizardError::Aborted(
+            "Ctrl-C pressed; nothing was written".to_string(),
+        )));
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
     }
 }
