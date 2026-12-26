@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Unit tests for the serial marker matcher and the console
-controlling-tty warning scanner in
-scripts/pure-alpha-boot-proof.py.
+"""Unit tests for the serial marker matcher, the console
+controlling-tty warning scanner, and the leg-6 corrupted
+slot.conf constants/helpers in scripts/pure-alpha-boot-proof.py.
 
 The alpha boot proof's no-seed leg flaked on 2026-12-25 when a kernel
 printk record (nft "oxidation-guard drop:" at loglevel=7) interleaved
@@ -101,6 +101,46 @@ class CttyWarningsTest(unittest.TestCase):
     def test_job_control_warning_detected_in_str(self):
         transcript = "sh: cannot set terminal process group\nno job control\n"
         self.assertEqual(len(proof.ctty_warnings(transcript)), 2)
+
+class SlotConfLegTest(unittest.TestCase):
+    """Leg 6 corrupt spellings and expected bootloader log lines.
+    The byte counts are load-bearing: the bootloader logs the
+    malformed file length, and the leg waits for that exact line.
+    Canonical slot.conf is 27 bytes (docs/pure-boot-update.md)."""
+
+    def test_crlf_spelling(self):
+        self.assertEqual(
+            proof.SLOT_CONF_CRLF,
+            b"active=a\r\npending=-\r\ntries=0\r\n")
+        self.assertEqual(len(proof.SLOT_CONF_CRLF), 30)
+        self.assertEqual(
+            proof.malformed_log(proof.SLOT_CONF_CRLF),
+            "slot.conf malformed (30 bytes), defaulting to slot a")
+
+    def test_pending_eq_active_spelling(self):
+        # Canonical length, illegal state: pending names the
+        # active slot. If the parser accepted it, B would boot.
+        self.assertEqual(proof.SLOT_CONF_PENDING_EQ_ACTIVE,
+                         b"active=b\npending=b\ntries=3\n")
+        self.assertEqual(len(proof.SLOT_CONF_PENDING_EQ_ACTIVE), 27)
+        self.assertEqual(
+            proof.malformed_log(proof.SLOT_CONF_PENDING_EQ_ACTIVE),
+            "slot.conf malformed (27 bytes), defaulting to slot a")
+
+    def test_fallback_persisted_state_is_canonical(self):
+        self.assertEqual(proof.SLOT_CONF_FALLBACK_B,
+                         b"active=b\npending=-\ntries=0\n")
+        self.assertEqual(len(proof.SLOT_CONF_FALLBACK_B), 27)
+        self.assertNotIn(b"\r", proof.SLOT_CONF_FALLBACK_B)
+
+    def test_esp_offset_is_gpt_first_usable(self):
+        # FIRST_USABLE_LBA 2048 x 512-byte sectors = 1 MiB; mtools
+        # addresses the ESP inside the disk image at this offset.
+        self.assertEqual(proof.ESP_OFFSET, 2048 * 512)
+        self.assertEqual(proof.esp_image("disk.img"),
+                         "disk.img@@1048576")
+        self.assertEqual(proof.SLOT_CONF_ESP_PATH,
+                         "::/EFI/oxidation/slot.conf")
 
 if __name__ == "__main__":
     unittest.main()

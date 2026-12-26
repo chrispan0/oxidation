@@ -88,7 +88,13 @@ the state to name it active. `oxidation-abupdate` refuses a
 malformed file with an error instead of guessing. Manual recovery
 from another system is rewriting the exact bytes, for example
 `printf 'active=a\npending=-\ntries=0\n'` onto the ESP, or using
-rescue/reinstall media.
+rescue/reinstall media. Leg 6 of `scripts/pure-alpha-boot-proof.py`
+proves this in QEMU: CRLF and `pending == active` spellings log the
+malformed default, boot slot A to SSH, and, with slot A's kernel
+replaced by junk, fall back to slot B in the same boot and persist
+it active (root-b is still empty there, so stage 1 then refuses
+switch_root and fails closed; a slot-B userspace boot is the A/B
+update proof's rollback legs).
 
 ## Atomic update and rollback (no bootc, no systemd)
 

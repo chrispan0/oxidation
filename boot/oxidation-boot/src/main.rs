@@ -237,7 +237,10 @@ fn main() -> Status {
     let (slot, next) = state.decide();
     logln!(
         "oxidation-boot: active={} pending={} tries={} -> booting {}",
-        state.active as char, state.pending as char, state.tries, slot as char
+        state.active as char,
+        state.pending as char,
+        state.tries,
+        slot as char
     );
     if next.render() != state.render() {
         write_slot_state(&mut fs, &next);

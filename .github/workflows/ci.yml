@@ -45,6 +45,12 @@ jobs:
       # clippy::all locally).
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
+      # boot/oxidation-boot is a standalone workspace (UEFI target
+      # only), so --all above never sees it; fmt it explicitly so
+      # the bootloader cannot drift unformatted again (run-0155
+      # follow-up). rustfmt needs no UEFI target installed.
+      - name: cargo fmt --check (boot)
+        run: cargo fmt --manifest-path boot/oxidation-boot/Cargo.toml -- --check
       - name: cargo clippy -D warnings
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo build

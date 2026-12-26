@@ -26,6 +26,24 @@ Legs, all against the keyless alpha bundle:
      the resumed job at brush 0.5.0 (it runs to completion); see
      docs/pure.md. VGA tty0 remains a bare-metal (E490) check;
      this leg proves the serial console only.
+  6. Copy of the installed disk with a corrupted slot.conf, the
+     run-0155 follow-up for the exact-canonical slot parser:
+     a. CRLF spelling: bootloader logs the malformed default,
+        boots slot A, READY + SSH answer.
+     b. pending == active spelling (active=b pending=b): same
+        malformed log and slot-A default -- the file naming B
+        must not boot B -- READY + SSH answer.
+     c. CRLF again with slot A's kernel replaced by junk and
+        slot B populated on the ESP from the bundle: the
+        malformed default (A) cannot start, so the bootloader
+        falls back to B in the same boot and persists
+        active=b pending=- tries=0. READY is deliberately NOT
+        asserted: root-b is still the installer's empty
+        partition (no update has been applied), so stage 1
+        refuses switch_root and fails closed; this sub-leg
+        proves the bootloader fallback and the persisted
+        state, not a slot-B userspace boot (that is the A/B
+        update proof's rollback legs).
 
 Usage: scripts/pure-alpha-boot-proof.py [bundle-dir] [work-dir]
   bundle-dir  keyless bundle: oxidation-pure.iso/.qcow2, vmlinuz,
@@ -258,6 +276,53 @@ def seed_wiped(disk):
     r = run(["mdir", "-i", disk, "::/"])
     return "oxidation-seed" not in (r.stdout + r.stderr).lower()
 
+# ---- leg 6: corrupted slot.conf (run-0155 follow-up) ----
+# The Pure GPT layout puts the ESP first at a fixed 1 MiB offset
+# (FIRST_USABLE_LBA 2048 x 512 in crates/oxidation-pure/src/gpt.rs),
+# so mtools can address the ESP inside the installed-disk image
+# rootlessly with the image@@offset syntax. The corrupt spellings
+# are the two the exact-canonical parser (both copies) must reject:
+# CRLF line endings (30 bytes) and pending == active (27 bytes,
+# canonical length, illegal state). Expected log lines are the
+# bootloader's own (boot/oxidation-boot/src/main.rs).
+ESP_OFFSET = 1024 * 1024
+SLOT_CONF_ESP_PATH = "::/EFI/oxidation/slot.conf"
+SLOT_CONF_CRLF = b"active=a\r\npending=-\r\ntries=0\r\n"
+SLOT_CONF_PENDING_EQ_ACTIVE = b"active=b\npending=b\ntries=3\n"
+SLOT_CONF_FALLBACK_B = b"active=b\npending=-\ntries=0\n"
+
+def esp_image(disk):
+    return f"{disk}@@{ESP_OFFSET}"
+
+def malformed_log(data):
+    """Bootloader log line for a malformed slot.conf of len(data)."""
+    return (f"slot.conf malformed ({len(data)} bytes), "
+            "defaulting to slot a")
+
+def esp_write_file(disk, src, esp_path):
+    r = run(["mcopy", "-o", "-i", esp_image(disk), src, esp_path])
+    return r.returncode == 0
+
+def esp_write_bytes(disk, data, esp_path, tmp_path):
+    with open(tmp_path, "wb") as h:
+        h.write(data)
+    return esp_write_file(disk, tmp_path, esp_path)
+
+def esp_read_bytes(disk, esp_path, tmp_path):
+    try:
+        os.unlink(tmp_path)
+    except FileNotFoundError:
+        pass
+    r = run(["mcopy", "-o", "-i", esp_image(disk), esp_path, tmp_path])
+    if r.returncode != 0 or not os.path.exists(tmp_path):
+        return None
+    with open(tmp_path, "rb") as h:
+        return h.read()
+
+def esp_mkdir(disk, esp_path):
+    r = run(["mmd", "-i", esp_image(disk), esp_path])
+    return r.returncode == 0
+
 def main():
     for name in ("oxidation-pure.iso", "oxidation-pure.qcow2", "vmlinuz",
                  "initramfs.cpio.zst", "rootfs"):
@@ -468,6 +533,100 @@ def main():
                      f"ready={t_ready and round(t_ready,2)}s shell={t_shell and round(t_shell,2)}s qemu_rc={rc}")
     finally:
         g.stop()
+
+    # ---- 6: corrupted slot.conf on a copy of the installed disk ----
+    # Sequential sub-legs on one copy: each overwrites slot.conf
+    # explicitly, and the leg 4/5 disk stays untouched as evidence.
+    slot_disk = os.path.join(WORK, "slotconf.img")
+    shutil.copyfile(disk, slot_disk)
+    slot_tmp = os.path.join(WORK, "slotconf-tmp.bin")
+
+    def boot_slotconf(name, corrupt):
+        """Write corrupt slot.conf bytes, boot, return (guest,
+        malformed_log_time, booting_a_time). Caller stops guest."""
+        wrote = esp_write_bytes(slot_disk, corrupt,
+                                SLOT_CONF_ESP_PATH, slot_tmp)
+        readback = esp_read_bytes(slot_disk, SLOT_CONF_ESP_PATH,
+                                  slot_tmp)
+        g = Guest(name, ["-drive", f"file={slot_disk},format=raw,if=virtio"],
+                  boot_order="c")
+        t_log = g.wait_marker(malformed_log(corrupt), 60)
+        t_boot_a = g.wait_marker(
+            "active=a pending=- tries=0 -> booting a", 60)
+        return g, wrote and readback == corrupt, t_log, t_boot_a
+
+    # 6a: CRLF spelling defaults to slot A and boots to SSH.
+    g, esp_ok, t_log, t_boot_a = boot_slotconf("slotconf-crlf",
+                                               SLOT_CONF_CRLF)
+    try:
+        t_ready = g.wait_marker("OXIDATION_PURE_READY")
+        r, _ = ssh_until(key, "oxidation", check_cmd, deadline_s=120)
+        print("slotconf-crlf ssh:", r.stdout.strip(),
+              r.stderr.strip()[:200])
+        ok &= record("slotconf-crlf-defaults-to-a",
+                     esp_ok and t_log is not None
+                     and t_boot_a is not None and t_ready is not None
+                     and r.returncode == 0 and "OXSSH_OK" in r.stdout
+                     and "headless-01" in r.stdout,
+                     f"malformed_log={t_log and round(t_log,2)}s "
+                     f"ready={t_ready and round(t_ready,2)}s")
+    finally:
+        g.stop()
+    time.sleep(2)
+
+    # 6b: pending == active (file names B) still defaults to A.
+    g, esp_ok, t_log, t_boot_a = boot_slotconf(
+        "slotconf-pending-eq-active", SLOT_CONF_PENDING_EQ_ACTIVE)
+    try:
+        t_ready = g.wait_marker("OXIDATION_PURE_READY")
+        r, _ = ssh_until(key, "oxidation", check_cmd, deadline_s=120)
+        print("slotconf-pending-eq-active ssh:", r.stdout.strip(),
+              r.stderr.strip()[:200])
+        ok &= record("slotconf-pending-eq-active-defaults-to-a",
+                     esp_ok and t_log is not None
+                     and t_boot_a is not None and t_ready is not None
+                     and r.returncode == 0 and "OXSSH_OK" in r.stdout
+                     and "headless-01" in r.stdout,
+                     f"malformed_log={t_log and round(t_log,2)}s "
+                     f"ready={t_ready and round(t_ready,2)}s")
+    finally:
+        g.stop()
+    time.sleep(2)
+
+    # 6c: malformed default (A) cannot start -> same-boot fallback
+    # to B, persisted as active. Slot B gets the bundle kernel and
+    # initramfs on the ESP; root-b stays empty (see header), so
+    # stage 1 must refuse switch_root and fail closed.
+    esp_ok = esp_mkdir(slot_disk, "::/EFI/oxidation/slot-b")
+    esp_ok &= esp_write_file(
+        slot_disk, os.path.join(BUNDLE, "vmlinuz"),
+        "::/EFI/oxidation/slot-b/vmlinuz")
+    esp_ok &= esp_write_file(
+        slot_disk, os.path.join(BUNDLE, "initramfs.cpio.zst"),
+        "::/EFI/oxidation/slot-b/initrd.img")
+    esp_ok &= esp_write_bytes(
+        slot_disk, b"not a kernel\n" * 64,
+        "::/EFI/oxidation/slot-a/vmlinuz", slot_tmp)
+    g, wrote, t_log, t_boot_a = boot_slotconf("slotconf-fallback",
+                                              SLOT_CONF_CRLF)
+    try:
+        t_fallback = g.wait_marker("falling back to b", 60)
+        t_start_b = g.wait_marker("starting slot b kernel", 60)
+        t_root_b = g.wait_marker("(root-b)", 120)
+        t_switch_fail = g.wait_marker(
+            "OXIDATION_PURE_SWITCH_ROOT_FAIL", 120)
+        t_fc = g.wait_marker("OXIDATION_PURE_FAIL_CLOSED", 60)
+    finally:
+        g.stop()
+    persisted = esp_read_bytes(slot_disk, SLOT_CONF_ESP_PATH, slot_tmp)
+    ok &= record("slotconf-broken-a-falls-back-to-b",
+                 esp_ok and wrote and t_log is not None
+                 and t_boot_a is not None and t_fallback is not None
+                 and t_start_b is not None and t_root_b is not None
+                 and t_switch_fail is not None and t_fc is not None
+                 and persisted == SLOT_CONF_FALLBACK_B,
+                 f"fallback={t_fallback and round(t_fallback,2)}s "
+                 f"persisted={persisted!r}")
 
     print("\n== summary ==")
     for name, passed, detail in RESULTS:
