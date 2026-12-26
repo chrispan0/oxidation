@@ -97,6 +97,14 @@ const WIFI_BOOT_WAIT: Duration = Duration::from_secs(45);
 /// the supplicant's own bounded reconnect). Exit 0 is the
 /// wired-only gate decision and is never restarted.
 const WIFI_MAX_RESTARTS: u32 = 3;
+/// Longest boot DHCP wait `dhcp_timeout_ms` may request. The
+/// shipped/default wait is 2500 ms and a single attempt is made
+/// before the static fallback, so 60 s (24x the default, longer
+/// than the 45 s Wi-Fi boot wait above) covers a slow server or
+/// a spanning-tree-delayed switch port; beyond it a value is a
+/// typo (an extra zero or two) that would stall boot networking
+/// for minutes to hours instead of failing closed at parse.
+const MAX_DHCP_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpMode {
@@ -248,7 +256,12 @@ impl PureConfig {
                 .ok_or_else(|| format!("pure.conf line {}: expected key=value", index + 1))?;
             let (key, value) = (key.trim(), value.trim());
             match key {
-                "hostname" => config.hostname = value.into(),
+                "hostname" => {
+                    if !valid_hostname(value) {
+                        return Err(format!("pure.conf: bad hostname {value:?}"));
+                    }
+                    config.hostname = value.into();
+                }
                 "ip_mode" => {
                     config.ip_mode = match value {
                         "dhcp" => IpMode::Dhcp,
@@ -264,11 +277,15 @@ impl PureConfig {
                     config.static_addr = addr
                         .parse()
                         .map_err(|_| format!("pure.conf: bad static_addr {addr:?}"))?;
+                    // /0 is refused, mirroring the seed parser
+                    // (oxidation-pure seed::validate_static): a
+                    // host address with no network bits is a
+                    // typo, not a usable static configuration.
                     config.static_prefix = prefix
                         .parse::<u8>()
                         .ok()
-                        .filter(|prefix| *prefix <= 32)
-                        .ok_or("pure.conf: static prefix out of range")?;
+                        .filter(|prefix| (1..=32).contains(prefix))
+                        .ok_or("pure.conf: static prefix must be 1..=32")?;
                 }
                 "gateway" => {
                     config.gateway = if value.is_empty() || value == "none" {
@@ -296,8 +313,15 @@ impl PureConfig {
                 "dhcp_timeout_ms" => {
                     config.dhcp_timeout = Duration::from_millis(
                         value
-                            .parse()
-                            .map_err(|_| "pure.conf: bad dhcp_timeout_ms".to_string())?,
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|ms| (1..=MAX_DHCP_TIMEOUT_MS).contains(ms))
+                            .ok_or_else(|| {
+                                format!(
+                                    "pure.conf: dhcp_timeout_ms must be \
+                                     1..={MAX_DHCP_TIMEOUT_MS}"
+                                )
+                            })?,
                     )
                 }
                 "shell" => config.shell = value.into(),
@@ -416,8 +440,14 @@ impl PureConfig {
                 "ox.guard" => self.guard = value != "off" && value != "0",
                 "ox.wifi" => self.wifi = value != "off" && value != "0",
                 "ox.hostname" => {
-                    self.hostname = value.into();
-                    self.hostname_from_cmdline = true;
+                    // Same validation as pure.conf hostname=; an
+                    // invalid token is ignored (the wizard-timeout
+                    // pattern), so it cannot replace a valid
+                    // hostname or suppress the var hostname.
+                    if valid_hostname(value) {
+                        self.hostname = value.into();
+                        self.hostname_from_cmdline = true;
+                    }
                 }
                 "ox.getty" => self.getty = value != "0",
                 "ox.wizard" => self.firstboot_wizard = value != "off" && value != "0",
@@ -454,9 +484,15 @@ impl PureConfig {
                                     if let (Ok(addr), Ok(prefix)) =
                                         (addr.parse(), prefix.parse::<u8>())
                                     {
-                                        self.static_addr = addr;
-                                        self.static_prefix = prefix;
-                                        self.ip_mode = IpMode::Static;
+                                        // /0 and >32 are ignored, as
+                                        // pure.conf parsing rejects
+                                        // them; the static fallback
+                                        // already configured stands.
+                                        if (1..=32).contains(&prefix) {
+                                            self.static_addr = addr;
+                                            self.static_prefix = prefix;
+                                            self.ip_mode = IpMode::Static;
+                                        }
                                     }
                                 }
                             }
@@ -1148,6 +1184,26 @@ fn parse_on_off(key: &str, value: &str) -> Result<bool, String> {
         "off" | "no" | "false" | "0" => Ok(false),
         other => Err(format!("pure.conf: {key} must be on/off, got {other:?}")),
     }
+}
+
+/// Hostname validation for `hostname=` / `ox.hostname=`: DNS
+/// labels, lowercase, no leading/trailing hyphen, FQDN allowed.
+/// Mirrors `oxidation_pure::seed::valid_hostname` (the seed,
+/// NoCloud and wizard check) exactly; PID 1 does not depend on
+/// oxidation-pure, so the check is duplicated here rather than
+/// pulling that crate into the init binary. Keep the two in step.
+fn valid_hostname(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
 }
 
 fn valid_admin_user(name: &str) -> bool {
@@ -4492,6 +4548,42 @@ mod tests {
     fn config_rejects_unknown_keys() {
         assert!(PureConfig::parse("ipmode=dhcp\n").is_err());
         assert!(PureConfig::parse("ip_mode=bogus\n").is_err());
+    }
+
+    #[test]
+    fn config_caps_network_and_hostname_values() {
+        // Regression (run-1955 fuzz slice 2): pure.conf accepted a
+        // /0 static prefix (the seed parser refuses it), an
+        // unbounded dhcp_timeout_ms (a typo stalls boot
+        // networking for hours), and any hostname= value.
+        for bad in [
+            "static_addr=192.168.1.50/0\n",
+            "static_addr=192.168.1.50/33\n",
+            "dhcp_timeout_ms=0\n",
+            "dhcp_timeout_ms=60001\n",
+            "dhcp_timeout_ms=20009500\n",
+            "hostname=\n",
+            "hostname=-bad-\n",
+            "hostname=Bad_Host\n",
+            "hostname=a..b\n",
+        ] {
+            assert!(PureConfig::parse(bad).is_err(), "should reject {bad:?}");
+        }
+        let config = PureConfig::parse(
+            "hostname=pure-01.example\nstatic_addr=192.168.1.50/32\n\
+             dhcp_timeout_ms=60000\n",
+        )
+        .unwrap();
+        assert_eq!(config.hostname, "pure-01.example");
+        assert_eq!(config.static_prefix, 32);
+        assert_eq!(config.dhcp_timeout, Duration::from_millis(60_000));
+        // The cmdline path applies the same bounds by ignoring an
+        // invalid token instead of replacing a valid value.
+        let mut config = PureConfig::parse("hostname=pure-01\n").unwrap();
+        config.apply_cmdline("ox.hostname=Bad_Host ox.ip=10.0.2.15/0");
+        assert_eq!(config.hostname, "pure-01");
+        assert_eq!(config.static_prefix, 24);
+        assert_eq!(config.ip_mode, IpMode::Dhcp);
     }
 
     #[test]

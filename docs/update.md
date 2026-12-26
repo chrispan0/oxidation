@@ -85,7 +85,7 @@ path is unproven; an unsigned local KVM lab passed on older commits.
 | `window_start` / `window_end` | commented | `02:00` / `04:00` | local-time reboot window; may wrap midnight |
 | `window_days` | commented | every day | weekdays the window starts on |
 | `defer_until_file` | commented | none | file with a unix-seconds "do not reboot before" timestamp; empty/garbage defers (fail closed), absent means no deferral |
-| `max_defer_hours` | commented | `168` | deferrals further out are ignored as typos |
+| `max_defer_hours` | commented | `168` | deferrals further out are ignored as typos; values over `720` (30 days) are a parse error |
 | `require_healthy` | `true` | `true` | require no failed systemd units before auto-reboot |
 
 ## CLI

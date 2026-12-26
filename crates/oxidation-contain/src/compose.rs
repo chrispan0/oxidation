@@ -148,7 +148,30 @@ const UNSUPPORTED_SERVICE_KEYS: &[&str] = &[
     "ulimits",
 ];
 
+/// Most services one alpha compose project may declare. This is
+/// the project subnet's capacity, not an arbitrary limit: the
+/// /24 below gives the gateway .1 and one address per service
+/// from .2, and `network_plan` already refuses more than 250,
+/// so a larger file could never run. Capping at parse also
+/// bounds the quadratic scans behind it (`start_order`'s
+/// per-dependency `service()` lookup, publish/volume checks):
+/// 250 services is trivial, 50k measured ~24 s (run-1955).
+pub const MAX_SERVICES: usize = 250;
+
+/// Largest compose file accepted, checked before the YAML
+/// reader runs so every caller (not just `oxctl compose`, which
+/// reads the file unbounded) is bounded. 1 MiB is ~4 KiB per
+/// service at the 250-service cap, far beyond the alpha subset's
+/// keys; a bigger file is not an alpha compose file.
+const MAX_COMPOSE_BYTES: usize = 1024 * 1024;
+
 pub fn parse_compose(text: &str) -> Result<ComposeFile, String> {
+    if text.len() > MAX_COMPOSE_BYTES {
+        return Err(format!(
+            "compose: file is {} bytes, over the {MAX_COMPOSE_BYTES} byte cap",
+            text.len()
+        ));
+    }
     let root = parse_yaml(text)?;
     let root = as_map(&root, "compose file")?;
     let mut name = None;
@@ -176,6 +199,12 @@ pub fn parse_compose(text: &str) -> Result<ComposeFile, String> {
     let services = as_map(services, "services")?;
     if services.is_empty() {
         return Err("compose: services is empty".into());
+    }
+    if services.len() > MAX_SERVICES {
+        return Err(format!(
+            "compose: {} services exceed the alpha cap ({MAX_SERVICES})",
+            services.len()
+        ));
     }
     let mut parsed = Vec::new();
     for (service_name, body) in services {
@@ -613,9 +642,9 @@ impl NetworkPlan {
 
 /// Assign gateway + one address per service in declaration order.
 pub fn network_plan(project: &str, file: &ComposeFile) -> Result<NetworkPlan, String> {
-    if file.services.len() > 250 {
+    if file.services.len() > MAX_SERVICES {
         return Err(format!(
-            "compose: {} services exceed the project subnet capacity (250)",
+            "compose: {} services exceed the project subnet capacity ({MAX_SERVICES})",
             file.services.len()
         ));
     }
@@ -1578,6 +1607,33 @@ services:
         }
         let err = parse_compose(&text).unwrap_err();
         assert!(err.contains("nesting too deep"), "{err}");
+    }
+
+    #[test]
+    fn service_count_and_input_size_are_capped() {
+        // Regression (run-1955 fuzz slice 2): no service-count or
+        // input-size cap bounded start_order's quadratic scan
+        // (50k services measured ~24 s). 250 is the project
+        // subnet capacity network_plan already enforced.
+        let mut text = String::from("services:\n");
+        for i in 0..=MAX_SERVICES {
+            text.push_str(&format!("  svc{i}:\n    image: busybox\n"));
+        }
+        let err = parse_compose(&text).unwrap_err();
+        assert!(err.contains("exceed the alpha cap"), "{err}");
+        // Exactly at the cap still parses and orders.
+        let mut text = String::from("services:\n");
+        for i in 0..MAX_SERVICES {
+            text.push_str(&format!("  svc{i}:\n    image: busybox\n"));
+        }
+        assert_eq!(parse_compose(&text).unwrap().services.len(), MAX_SERVICES);
+        // Oversized input is refused before YAML parsing.
+        let big = format!(
+            "# {}\nservices:\n  a:\n    image: busybox\n",
+            "x".repeat(MAX_COMPOSE_BYTES)
+        );
+        let err = parse_compose(&big).unwrap_err();
+        assert!(err.contains("byte cap"), "{err}");
     }
 
     #[test]

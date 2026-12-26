@@ -258,6 +258,14 @@ impl Default for RebootWindow {
     }
 }
 
+/// Largest `max_defer_hours` update.conf may set: 30 days. The
+/// default is 168 (7 days); a month covers a change freeze or a
+/// long absence, and a staged update deferred longer than that
+/// is effectively not applied. Beyond it the value is treated
+/// as a typo (e.g. an extra zero on 168) and parsing fails
+/// closed instead of silently disabling the sanity cap.
+pub const MAX_DEFER_HOURS: u64 = 24 * 30;
+
 /// Parsed `/etc/oxidation/update.conf` (key=value, `#` comments).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -276,6 +284,8 @@ pub struct Config {
     /// Sanity cap: a deferral further than this into the future is
     /// treated as a typo/stale file and ignored (with the reason
     /// reported), so one bad timestamp cannot defer forever.
+    /// Parsing caps it at [`MAX_DEFER_HOURS`] so the cap itself
+    /// cannot be typo'd into meaninglessness.
     pub max_defer_hours: u64,
     /// Require the health gate (no failed systemd units) to pass.
     pub require_healthy: bool,
@@ -362,9 +372,21 @@ impl Config {
                     config.defer_until_file = Some(PathBuf::from(value));
                 }
                 "max_defer_hours" => {
+                    // 0 stays allowed: it coherently means no
+                    // future deferral is honoured.
                     config.max_defer_hours = value
-                        .parse()
-                        .map_err(|_| format!("max_defer_hours: bad number {value:?}"))?;
+                        .parse::<u64>()
+                        .map_err(|_| format!("max_defer_hours: bad number {value:?}"))
+                        .and_then(|hours| {
+                            if hours <= MAX_DEFER_HOURS {
+                                Ok(hours)
+                            } else {
+                                Err(format!(
+                                    "max_defer_hours: {hours} exceeds the \
+                                     {MAX_DEFER_HOURS} hour (30 day) cap"
+                                ))
+                            }
+                        })?;
                 }
                 "require_healthy" => config.require_healthy = parse_bool(key, value)?,
                 _ => return Err(format!("line {}: unknown key {key:?}", index + 1)),

@@ -491,6 +491,13 @@ fn bridge_raw(
 }
 
 pub(crate) fn send_resize(writer: &Arc<Mutex<UnixStream>>, cols: u32, rows: u32) {
+    // Client window-change values are untrusted u32s; clamp into
+    // the frame's 1..=65535 wire range so SessionFrame::decode
+    // on the helper side never rejects a resize this side sent
+    // (a decode error there ends the session input loop). The
+    // helper applies its tighter PTY clamp on receipt.
+    let cols = cols.clamp(1, u32::from(u16::MAX));
+    let rows = rows.clamp(1, u32::from(u16::MAX));
     if let Ok(mut stream) = writer.lock() {
         let _ = write_session_frame(&mut *stream, &SessionFrame::Resize { cols, rows });
     }

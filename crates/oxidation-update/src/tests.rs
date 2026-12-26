@@ -108,6 +108,19 @@ fn config_parse_full_and_strict() {
         Some(Path::new("/run/oxidation/defer-until"))
     );
     assert_eq!(config.max_defer_hours, 48);
+    // At the cap, and 0 (no deferral honoured), both parse.
+    assert_eq!(
+        Config::parse("max_defer_hours=720\n")
+            .unwrap()
+            .max_defer_hours,
+        MAX_DEFER_HOURS
+    );
+    assert_eq!(
+        Config::parse("max_defer_hours=0\n")
+            .unwrap()
+            .max_defer_hours,
+        0
+    );
     assert!(!config.require_healthy);
 
     for bad in [
@@ -118,6 +131,8 @@ fn config_parse_full_and_strict() {
         "window_days=funday\n",                   // bad day
         "window_start=02:00\nwindow_end=02:00\n", // empty window
         "max_defer_hours=-1\n",                   // bad number
+        "max_defer_hours=721\n",                  // over the 30-day cap
+        "max_defer_hours=4294967295168\n",        // typo'd into meaninglessness
         "just some words\n",                      // no =
     ] {
         assert!(Config::parse(bad).is_err(), "should reject {bad:?}");

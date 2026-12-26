@@ -331,7 +331,9 @@ Fedora hosts, never a Pure dependency or a claim.
 
 `oxidation-contain::compose` (YAML subset parser, plan, OCI spec
 rendering) + `oxctl compose up/down/ps/config`. Unknown and
-unsupported keys error by name. Pull writes a ref index
+unsupported keys error by name. Input caps, also named errors:
+at most 250 services per project (the project subnet's capacity)
+and at most 1 MiB of compose file. Pull writes a ref index
 (`refs/<image>.json`, last, after manifest+blobs verify);
 compose resolves through it, re-hashes the manifest, streams
 size+SHA-256 verification of config and each layer immediately

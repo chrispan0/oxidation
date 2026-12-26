@@ -754,10 +754,23 @@ impl SessionFrame {
             b'R' => {
                 let text = std::str::from_utf8(rest).map_err(|_| "bad resize frame")?;
                 let (cols, rows) = text.split_once(' ').ok_or("bad resize frame")?;
-                Ok(SessionFrame::Resize {
-                    cols: cols.parse().map_err(|_| "bad resize cols")?,
-                    rows: rows.parse().map_err(|_| "bad resize rows")?,
-                })
+                // PTY winsize fields are u16; 0 is not a terminal
+                // size and anything past u16::MAX can only be
+                // truncated/clamped downstream, so neither is a
+                // well-formed frame. (The helper still clamps to
+                // its 1000x500 PTY policy; this bound is the wire
+                // sanity check, and send_resize clamps client
+                // values into it so a bogus window-change cannot
+                // kill the session via a decode error here.)
+                let cols: u32 = cols.parse().map_err(|_| "bad resize cols")?;
+                let rows: u32 = rows.parse().map_err(|_| "bad resize rows")?;
+                if !(1..=u32::from(u16::MAX)).contains(&cols) {
+                    return Err("resize cols out of range (1..=65535)".into());
+                }
+                if !(1..=u32::from(u16::MAX)).contains(&rows) {
+                    return Err("resize rows out of range (1..=65535)".into());
+                }
+                Ok(SessionFrame::Resize { cols, rows })
             }
             b'S' => {
                 let name = std::str::from_utf8(rest).map_err(|_| "bad signal frame")?;
@@ -1251,6 +1264,18 @@ mod tests {
         assert!(SessionFrame::decode(b"").is_err());
         assert!(SessionFrame::decode(b"Zjunk").is_err());
         assert!(SessionFrame::decode(b"Sint;rm").is_err());
+        // Resize bounds: winsize is u16 and 0 is not a size.
+        assert!(SessionFrame::decode(b"R0 24").is_err());
+        assert!(SessionFrame::decode(b"R80 0").is_err());
+        assert!(SessionFrame::decode(b"R65536 24").is_err());
+        assert!(SessionFrame::decode(b"R80 4294967295").is_err());
+        assert_eq!(
+            SessionFrame::decode(b"R65535 65535").unwrap(),
+            SessionFrame::Resize {
+                cols: 65535,
+                rows: 65535
+            }
+        );
     }
 
     #[test]
