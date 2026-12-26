@@ -6,22 +6,35 @@
 //! region of a disk image rootlessly, and on a real ESP block device
 //! with the same code. This removes the mkfs.vfat/mtools C gap; the
 //! remaining formatter gap is ext4 root partitions (`mke2fs -d`).
+//!
+//! [`RegionFile`] itself is dependency-free and always compiled (the
+//! fuzz crate drives it over an in-memory cursor); only the fatfs
+//! wrappers below need the default `esp` feature.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// A bounded region of a file (one partition inside a disk image),
-/// presented as its own Read+Write+Seek device for fatfs.
-pub struct RegionFile {
-    file: File,
+/// presented as its own Read+Write+Seek device for fatfs. Generic
+/// over the backing store so tests and the fuzz target can drive
+/// the bounds logic over an in-memory cursor; production uses
+/// `RegionFile<File>` (the default type parameter).
+///
+/// Invariant: reads and writes never touch bytes outside
+/// `[start, start + len)` of the backing store, whatever seek
+/// positions the caller (fatfs parsing a possibly hostile image)
+/// asks for. Seeking past the end is allowed (POSIX-style); reads
+/// there return 0 and writes fail with `StorageFull`.
+pub struct RegionFile<S = File> {
+    file: S,
     start: u64,
     len: u64,
     pos: u64,
 }
 
-impl RegionFile {
-    pub fn new(file: File, start: u64, len: u64) -> RegionFile {
+impl<S> RegionFile<S> {
+    pub fn new(file: S, start: u64, len: u64) -> RegionFile<S> {
         RegionFile {
             file,
             start,
@@ -30,25 +43,41 @@ impl RegionFile {
         }
     }
 
+    /// Recover the backing store (tests/fuzz model checks).
+    pub fn into_inner(self) -> S {
+        self.file
+    }
+
+    /// Absolute backing-store offset of the current position, or an
+    /// error if `start + pos` overflows (a region starting near
+    /// `u64::MAX` must fail, not wrap into the start of the disk).
+    fn absolute_pos(&self) -> io::Result<u64> {
+        self.start.checked_add(self.pos).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "ESP region offset overflow")
+        })
+    }
+}
+
+impl RegionFile<File> {
     pub fn sync(&self) -> io::Result<()> {
         self.file.sync_all()
     }
 }
 
-impl Read for RegionFile {
+impl<S: Read + Seek> Read for RegionFile<S> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.len {
             return Ok(0);
         }
         let want = buf.len().min((self.len - self.pos) as usize);
-        self.file.seek(SeekFrom::Start(self.start + self.pos))?;
+        self.file.seek(SeekFrom::Start(self.absolute_pos()?))?;
         let read = self.file.read(&mut buf[..want])?;
         self.pos += read as u64;
         Ok(read)
     }
 }
 
-impl Write for RegionFile {
+impl<S: Write + Seek> Write for RegionFile<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.pos >= self.len {
             return Err(io::Error::new(
@@ -57,7 +86,7 @@ impl Write for RegionFile {
             ));
         }
         let want = buf.len().min((self.len - self.pos) as usize);
-        self.file.seek(SeekFrom::Start(self.start + self.pos))?;
+        self.file.seek(SeekFrom::Start(self.absolute_pos()?))?;
         let written = self.file.write(&buf[..want])?;
         self.pos += written as u64;
         Ok(written)
@@ -67,17 +96,18 @@ impl Write for RegionFile {
     }
 }
 
-impl Seek for RegionFile {
+impl<S> Seek for RegionFile<S> {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
         let next = match from {
             SeekFrom::Start(n) => n as i128,
             SeekFrom::End(n) => self.len as i128 + i128::from(n),
             SeekFrom::Current(n) => self.pos as i128 + i128::from(n),
         };
-        if next < 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
-        }
-        self.pos = next as u64;
+        // Reject, never truncate: a seek past u64::MAX used to wrap
+        // to a small offset inside the region.
+        let next = u64::try_from(next)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek out of range"))?;
+        self.pos = next;
         Ok(self.pos)
     }
 }
@@ -94,6 +124,8 @@ pub fn open_esp_region(disk_image: &Path, offset: u64, len: u64) -> io::Result<R
 }
 
 /// Format a region as FAT32 with the Oxidation volume label.
+/// (fatfs wrapper; needs the default `esp` feature.)
+#[cfg(feature = "esp")]
 pub fn format_esp(region: RegionFile) -> io::Result<()> {
     let options = fatfs::FormatVolumeOptions::new()
         .fat_type(fatfs::FatType::Fat32)
@@ -103,6 +135,7 @@ pub fn format_esp(region: RegionFile) -> io::Result<()> {
 
 /// Write (create or replace) a file on the ESP, creating parent dirs.
 /// Paths use `/` separators, e.g. `EFI/BOOT/BOOTX64.EFI`.
+#[cfg(feature = "esp")]
 pub fn write_esp_file(region: RegionFile, path: &str, bytes: &[u8]) -> io::Result<()> {
     let fs = fatfs::FileSystem::new(region, fatfs::FsOptions::new())?;
     let root = fs.root_dir();
@@ -127,6 +160,7 @@ pub fn write_esp_file(region: RegionFile, path: &str, bytes: &[u8]) -> io::Resul
 }
 
 /// Read a file from the ESP.
+#[cfg(feature = "esp")]
 pub fn read_esp_file(region: RegionFile, path: &str) -> io::Result<Vec<u8>> {
     let fs = fatfs::FileSystem::new(region, fatfs::FsOptions::new())?;
     let root = fs.root_dir();
@@ -142,7 +176,50 @@ pub fn read_esp_file(region: RegionFile, path: &str) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
+    #[test]
+    fn region_bounds_are_never_crossed() {
+        // Backing store larger than the region on both sides;
+        // sentinel bytes outside [4, 12) must survive every op.
+        let backing = Cursor::new(vec![0xEEu8; 32]);
+        let mut region = RegionFile::new(backing, 4, 8);
+        region.write_all(b"0123456789ABCDEF").unwrap_err();
+        // write_all retries after the short write hits the bound;
+        // the first 8 bytes landed, the rest were refused.
+        region.seek(SeekFrom::Start(0)).unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(region.read(&mut buf).unwrap(), 8);
+        assert_eq!(&buf[..8], b"01234567");
+        // Seek past the end: read 0, write StorageFull.
+        region.seek(SeekFrom::Start(100)).unwrap();
+        assert_eq!(region.read(&mut buf).unwrap(), 0);
+        assert_eq!(
+            region.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        // Negative and overflowing seeks are errors, pos unchanged.
+        assert!(region.seek(SeekFrom::End(-100)).is_err());
+        assert_eq!(region.stream_position().unwrap(), 100);
+        region.seek(SeekFrom::Start(u64::MAX)).unwrap();
+        assert!(region.seek(SeekFrom::Current(1)).is_err());
+        assert_eq!(region.stream_position().unwrap(), u64::MAX);
+        let inner = region.file.into_inner();
+        assert!(inner[..4].iter().all(|b| *b == 0xEE));
+        assert!(inner[12..].iter().all(|b| *b == 0xEE));
+    }
+
+    #[test]
+    fn region_offset_overflow_is_an_error_not_a_wrap() {
+        let backing = Cursor::new(vec![0u8; 16]);
+        let mut region = RegionFile::new(backing, u64::MAX - 2, 8);
+        region.seek(SeekFrom::Start(4)).unwrap();
+        let mut buf = [0u8; 4];
+        assert!(region.read(&mut buf).is_err());
+        assert!(region.write(b"x").is_err());
+    }
+
+    #[cfg(feature = "esp")]
     #[test]
     fn format_write_read_round_trip_in_image_region() {
         let dir = std::env::temp_dir().join(format!("oxpure-esp-{}", std::process::id()));

@@ -33,7 +33,12 @@ fn arg_value(args: &[String], name: &str) -> Option<String> {
 }
 
 fn esp_region(disk: &Path, esp_mib: u64) -> Result<oxidation_pure::esp::RegionFile, String> {
-    open_esp_region(disk, ESP_OFFSET, esp_mib * 1024 * 1024).map_err(|e| e.to_string())
+    // --esp-mib is operator input: checked, so a huge value is an
+    // error instead of a wrapped (tiny) region over the GPT.
+    let len = esp_mib
+        .checked_mul(1024 * 1024)
+        .ok_or("--esp-mib too large")?;
+    open_esp_region(disk, ESP_OFFSET, len).map_err(|e| e.to_string())
 }
 
 fn read_state(disk: &Path, esp_mib: u64) -> Result<SlotState, String> {
@@ -171,9 +176,15 @@ fn apply(args: &[String]) -> Result<(), String> {
                 println!("wrote ESP {path} ({} bytes)", bytes.len());
             }
             "rootfs.img" => {
-                let root_offset = ESP_OFFSET
-                    + esp_mib * 1024 * 1024
-                    + (target.root_partition() as u64 - 2) * root_mib * 1024 * 1024;
+                let root_offset = esp_mib
+                    .checked_mul(1024 * 1024)
+                    .and_then(|esp| {
+                        root_mib
+                            .checked_mul(1024 * 1024)
+                            .and_then(|root| root.checked_mul(target.root_partition() as u64 - 2))
+                            .and_then(|roots| ESP_OFFSET.checked_add(esp)?.checked_add(roots))
+                    })
+                    .ok_or("--esp-mib/--root-mib too large")?;
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .open(&disk)

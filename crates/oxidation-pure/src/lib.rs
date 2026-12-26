@@ -8,8 +8,9 @@
 //! - [`gpt`]: pure-Rust GPT partition table writer for the installer.
 //! - [`slot`]: A/B slot state shared by bootloader, installer, updater.
 //! - [`manifest`]: ed25519-signed update manifests with SHA-256 payloads.
-//! - esp (default feature): ESP (FAT) access inside a disk image,
-//!   pure Rust via fatfs.
+//! - [`esp`]: ESP access inside a disk image: the bounded
+//!   `RegionFile` always, FAT formatting/population via fatfs
+//!   under the default `esp` feature.
 //! - [`cloudinit`]: NoCloud seed + Oracle (OCI) metadata subset.
 //! - [`cpio`]: initramfs (newc cpio) writer.
 //! - [`firstboot`]: persistent-var identity: first-boot host key
@@ -29,7 +30,6 @@
 
 pub mod cloudinit;
 pub mod cpio;
-#[cfg(feature = "esp")]
 pub mod esp;
 pub mod firstboot;
 pub mod gpt;

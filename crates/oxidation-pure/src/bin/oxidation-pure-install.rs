@@ -444,7 +444,10 @@ fn run(args: Args) -> Result<(), String> {
         None => None,
     };
 
-    let total_bytes = args.size_mib * 1024 * 1024;
+    let total_bytes = args
+        .size_mib
+        .checked_mul(1024 * 1024)
+        .ok_or("--size-mib too large")?;
     let seed = guid_seed(args.deterministic_guids)?;
     let layout = GptLayout::pure_layout(total_bytes, args.esp_mib, args.root_mib, &seed)?;
     for part in &layout.partitions {

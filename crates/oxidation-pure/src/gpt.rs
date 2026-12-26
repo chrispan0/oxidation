@@ -60,11 +60,17 @@ pub struct Partition {
 }
 
 impl Partition {
+    /// Saturating: a degenerate partition (`last_lba < first_lba`,
+    /// constructible through the public fields) has size 0, and a
+    /// huge one saturates instead of overflowing.
     pub fn size_bytes(&self, sector_size: u64) -> u64 {
-        (self.last_lba - self.first_lba + 1) * sector_size
+        self.last_lba
+            .saturating_sub(self.first_lba)
+            .saturating_add(u64::from(self.last_lba >= self.first_lba))
+            .saturating_mul(sector_size)
     }
     pub fn offset_bytes(&self, sector_size: u64) -> u64 {
-        self.first_lba * sector_size
+        self.first_lba.saturating_mul(sector_size)
     }
 }
 
@@ -77,7 +83,10 @@ pub const FIRST_USABLE_LBA: u64 = 2048;
 
 fn entries_bytes(partitions: &[Partition]) -> Vec<u8> {
     let mut out = vec![0u8; (ENTRIES * ENTRY_SIZE) as usize];
-    for (i, part) in partitions.iter().enumerate() {
+    // GPT holds at most ENTRIES partitions; extras (only reachable
+    // through the public fields, never from `pure_layout`) are
+    // dropped rather than panicking on the fixed-size array.
+    for (i, part) in partitions.iter().take(ENTRIES as usize).enumerate() {
         let base = i * ENTRY_SIZE as usize;
         out[base..base + 16].copy_from_slice(&part.type_guid);
         out[base + 16..base + 32].copy_from_slice(&part.unique_guid);
@@ -147,36 +156,53 @@ impl GptLayout {
         root_mib: u64,
         guid_seed: &[u8; 16],
     ) -> Result<GptLayout, String> {
+        // Sizes come from installer CLI arguments: every step is
+        // checked so a hostile or fat-fingered value is an error,
+        // never an overflow panic (debug) or a wrapped, degenerate
+        // layout (release). Zero-size ESP/root partitions are
+        // refused for the same reason.
+        if esp_mib == 0 || root_mib == 0 {
+            return Err(format!(
+                "ESP and root partitions must be at least 1 MiB (got ESP {esp_mib} MiB, root {root_mib} MiB)"
+            ));
+        }
         let mib = 1024 * 1024 / SECTOR; // LBAs per MiB
         let total_lbas = total_bytes / SECTOR;
+        // Backup GPT: 32 entry sectors + header, plus the last
+        // usable LBA itself.
+        let last_usable = total_lbas
+            .checked_sub(34)
+            .ok_or_else(|| format!("disk too small: {total_bytes} bytes cannot hold a GPT"))?;
         let mut next = FIRST_USABLE_LBA;
         let mut make = |name: &str, type_guid: [u8; 16], size_mib: u64, idx: u8| {
             let first = next;
-            let last = first + size_mib * mib - 1;
-            next = last + 1;
+            let span = size_mib.checked_mul(mib)?;
+            let last = first.checked_add(span)?.checked_sub(1)?;
+            next = last.checked_add(1)?;
             let mut unique = *guid_seed;
             unique[0] ^= idx;
             unique[15] ^= idx.wrapping_mul(0x5A);
-            Partition {
+            Some(Partition {
                 type_guid,
                 unique_guid: unique,
                 first_lba: first,
                 last_lba: last,
                 name: name.to_string(),
-            }
+            })
         };
-        let esp = make("ESP", type_guid::ESP, esp_mib, 1);
-        let root_a = make("root-a", type_guid::LINUX_FS, root_mib, 2);
-        let root_b = make("root-b", type_guid::LINUX_FS, root_mib, 3);
-        // Var partition: everything up to the backup GPT (33 LBAs +
-        // align), with a floor so identity/logs cannot starve.
-        let last_usable = total_lbas - 34;
+        let too_big = || {
+            format!(
+                "disk too small: need ESP {esp_mib} MiB + 2x root {root_mib} MiB + var >= 256 MiB"
+            )
+        };
+        let esp = make("ESP", type_guid::ESP, esp_mib, 1).ok_or_else(too_big)?;
+        let root_a = make("root-a", type_guid::LINUX_FS, root_mib, 2).ok_or_else(too_big)?;
+        let root_b = make("root-b", type_guid::LINUX_FS, root_mib, 3).ok_or_else(too_big)?;
+        // Var partition: everything up to the backup GPT, with a
+        // floor so identity/logs cannot starve.
         let var_lbas = last_usable.saturating_sub(next) + 1;
-        if next >= last_usable || var_lbas < 256 * mib {
-            return Err(format!(
-                "disk too small: need ESP {} MiB + 2x root {} MiB + var >= 256 MiB",
-                esp_mib, root_mib
-            ));
+        if next > last_usable || var_lbas < 256 * mib {
+            return Err(too_big());
         }
         let mut unique = *guid_seed;
         unique[0] ^= 4;
@@ -198,12 +224,16 @@ impl GptLayout {
     pub fn head_bytes(&self, disk_guid: [u8; 16]) -> Vec<u8> {
         let entries = entries_bytes(&self.partitions);
         let entries_crc = crc32(&entries);
-        let last_usable = self.total_lbas - 34;
+        // Saturating: `total_lbas` is a public field, so a layout
+        // too small to hold a GPT must still not panic here (the
+        // bytes are meaningless, but the caller gets bytes, not a
+        // crash). `pure_layout` never produces such a layout.
+        let last_usable = self.total_lbas.saturating_sub(34);
         let mut out = vec![0u8; (FIRST_USABLE_LBA * SECTOR) as usize];
         out[0..SECTOR as usize].copy_from_slice(&protective_mbr(self.total_lbas));
         let header = header_bytes(
             1,
-            self.total_lbas - 1,
+            self.total_lbas.saturating_sub(1),
             FIRST_USABLE_LBA,
             last_usable,
             disk_guid,
@@ -220,10 +250,10 @@ impl GptLayout {
     pub fn tail_bytes(&self, disk_guid: [u8; 16]) -> (u64, Vec<u8>) {
         let entries = entries_bytes(&self.partitions);
         let entries_crc = crc32(&entries);
-        let last_usable = self.total_lbas - 34;
-        let backup_entries_lba = self.total_lbas - 33;
+        let last_usable = self.total_lbas.saturating_sub(34);
+        let backup_entries_lba = self.total_lbas.saturating_sub(33);
         let header = header_bytes(
-            self.total_lbas - 1,
+            self.total_lbas.saturating_sub(1),
             1,
             FIRST_USABLE_LBA,
             last_usable,
@@ -233,7 +263,7 @@ impl GptLayout {
         );
         let mut out = entries;
         out.extend_from_slice(&header);
-        (backup_entries_lba * SECTOR, out)
+        (backup_entries_lba.saturating_mul(SECTOR), out)
     }
 }
 
@@ -274,5 +304,57 @@ mod tests {
     #[test]
     fn too_small_disk_is_rejected() {
         assert!(GptLayout::pure_layout(600 * 1024 * 1024, 512, 1024, &[0u8; 16]).is_err());
+    }
+    #[test]
+    fn degenerate_sizes_are_rejected_not_wrapped() {
+        // Zero-size ESP/root used to be accepted with
+        // last_lba < first_lba; tiny disks and huge sizes used to
+        // overflow (panic in debug, wrap in release).
+        assert!(GptLayout::pure_layout(4 * 1024 * 1024 * 1024, 0, 1024, &[0u8; 16]).is_err());
+        assert!(GptLayout::pure_layout(4 * 1024 * 1024 * 1024, 512, 0, &[0u8; 16]).is_err());
+        assert!(GptLayout::pure_layout(1024, 512, 1024, &[0u8; 16]).is_err());
+        assert!(GptLayout::pure_layout(0, 512, 1024, &[0u8; 16]).is_err());
+        assert!(
+            GptLayout::pure_layout(4 * 1024 * 1024 * 1024, u64::MAX / 1024, 1024, &[0u8; 16])
+                .is_err()
+        );
+        assert!(GptLayout::pure_layout(u64::MAX, u64::MAX, u64::MAX, &[0u8; 16]).is_err());
+    }
+
+    #[test]
+    fn public_field_degenerates_do_not_panic() {
+        let inverted = Partition {
+            type_guid: [0; 16],
+            unique_guid: [0; 16],
+            first_lba: 100,
+            last_lba: 50,
+            name: "x".to_string(),
+        };
+        assert_eq!(inverted.size_bytes(SECTOR), 0);
+        assert_eq!(inverted.offset_bytes(u64::MAX), u64::MAX);
+        // More partitions than the GPT array holds: extras drop.
+        let many: Vec<Partition> = (0..200u64)
+            .map(|i| Partition {
+                type_guid: type_guid::LINUX_FS,
+                unique_guid: [i as u8; 16],
+                first_lba: FIRST_USABLE_LBA + i,
+                last_lba: FIRST_USABLE_LBA + i,
+                name: format!("p{i}"),
+            })
+            .collect();
+        let layout = GptLayout {
+            partitions: many,
+            total_lbas: 1_000_000,
+        };
+        assert_eq!(layout.head_bytes([0u8; 16]).len(), 1024 * 1024);
+        // A layout too small for a GPT still renders without panic.
+        let tiny = GptLayout {
+            partitions: Vec::new(),
+            total_lbas: 0,
+        };
+        assert_eq!(tiny.head_bytes([0u8; 16]).len(), 1024 * 1024);
+        let (offset, tail) = tiny.tail_bytes([0u8; 16]);
+        assert_eq!(offset, 0);
+        assert_eq!(tail.len(), 33 * SECTOR as usize);
     }
 }

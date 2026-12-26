@@ -49,6 +49,13 @@ Targets:
   are byte-identical to their canonical form; verified parse
   under the unit-test key), and the ESP slot state (fixed-width
   render re-parses).
+- `pure_disk` - oxidation-pure disk-image writers and ESP bounds:
+  GPT layout/head/tail bytes and newc cpio archives checked by
+  independent structural checkers, degenerate sizes (zero/huge
+  partitions, >128 entries) refused or saturated, and the ESP
+  `RegionFile` read/write/seek bounds driven against a model.
+  No GPT/cpio parser exists in the crate and the FAT parser is
+  third-party fatfs, so this covers the disk-facing code we own.
 
 Run one (nightly required by cargo-fuzz):
 

@@ -72,7 +72,7 @@ fn main() {
                 data,
             })
             .collect();
-        let archive = build_newc(&entries);
+        let archive = build_newc(&entries)?;
         std::fs::write(&out, &archive).map_err(|e| e.to_string())?;
         println!(
             "OXIDATION_MKINITRD_OK out={} bytes={} version={}",

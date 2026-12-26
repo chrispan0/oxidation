@@ -7,10 +7,11 @@ description = "Oxidation Pure core path: TUI installer, A/B signed updates, clou
 
 [features]
 default = ["esp"]
-# ESP (FAT) access via fatfs. Default-on for the installer and
-# updater binaries; the fuzz crate builds with default features
-# off so fatfs stays out of the fuzz audit surface (the parsers
-# it drives do not touch the ESP).
+# ESP FAT formatting/population via fatfs. Default-on for the
+# installer and updater binaries; the fuzz crate builds with
+# default features off so fatfs stays out of the fuzz audit
+# surface. The dependency-free RegionFile bounds logic in
+# esp.rs is always compiled and is what the fuzz target drives.
 esp = ["dep:fatfs"]
 
 [[bin]]
