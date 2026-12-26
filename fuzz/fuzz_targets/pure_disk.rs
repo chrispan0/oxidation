@@ -4,9 +4,9 @@
 //! logic. There is no GPT/cpio *parser* in oxidation-pure (the
 //! kernel and firmware parse what these writers emit; the legacy
 //! installer's `verify_gpt` re-reads its own table), and the FAT
-//! parser is fatfs, a third-party crate kept out of this audit
-//! surface. So this target fuzzes the nearest disk-facing
-//! surface we own: writer inputs are operator/CLI supplied
+//! parser is fatfs, fuzzed separately by `pure_esp_fat`
+//! through the pre-validating esp wrappers. This target fuzzes
+//! the nearest disk-facing surface we own: writer inputs are operator/CLI supplied
 //! (disk sizes, partition lists, initramfs entries) and
 //! `RegionFile` positions are driven by fatfs walking a possibly
 //! hostile ESP image. Arbitrary values must never panic, wrap,

@@ -30,9 +30,10 @@ oxidation-net = { path = "../crates/oxidation-net" }
 # binary transport sockets) out of the fuzz audit surface; the
 # library is zero-dependency.
 oxidation-wpa = { path = "../crates/oxidation-wpa", default-features = false }
-# Parsers only: default features off keeps fatfs (ESP access)
-# out of the fuzz audit surface.
-oxidation-pure = { path = "../crates/oxidation-pure", default-features = false }
+# ESP access included on purpose: pure_esp_fat drives the fatfs
+# parser through oxidation-pure's pre-validating wrappers, so
+# fatfs and its deps are part of the fuzz audit surface now.
+oxidation-pure = { path = "../crates/oxidation-pure", default-features = false, features = ["esp"] }
 # Library surface only: the separable GPT verifier, not the
 # installer binary's host-facing modules. No dependencies.
 oxidation-installer = { path = "../crates/oxidation-installer" }
@@ -142,5 +143,11 @@ doc = false
 [[bin]]
 name = "installer_gpt"
 path = "fuzz_targets/installer_gpt.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "pure_esp_fat"
+path = "fuzz_targets/pure_esp_fat.rs"
 test = false
 doc = false

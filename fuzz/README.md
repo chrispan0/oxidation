@@ -62,8 +62,8 @@ Targets:
   independent structural checkers, degenerate sizes (zero/huge
   partitions, >128 entries) refused or saturated, and the ESP
   `RegionFile` read/write/seek bounds driven against a model.
-  No GPT/cpio parser exists in the crate and the FAT parser is
-  third-party fatfs, so this covers the disk-facing code we own.
+  No GPT/cpio parser exists in the crate, so this covers the
+  disk-facing code we own; the FAT parser is `pure_esp_fat`.
 
 - `installer_gpt` - legacy installer GPT writer and verifier
   (extracted from `disposable::verify_gpt` and its inline
@@ -79,6 +79,16 @@ Targets:
   overlapping/out-of-usable ranges, degenerate totals,
   zero/duplicate/disk-equal GUIDs) are refused with a bounded
   problem list or independently satisfy the gate shape.
+
+- `pure_esp_fat` - hostile-FAT parsing through the exact ESP
+  entry points the updater uses (`read_esp_file` /
+  `write_esp_file`): BPB pre-validation (claimed volume fits
+  the region, FAT large enough for the cluster count,
+  root/active-FAT indices in range) in front of third-party
+  fatfs, raw hostile images, byte mutations of a valid
+  formatted FAT32 ESP biased to boot/FAT/root-dir, and an
+  exact clean round-trip. Reads are asserted no larger than
+  the region.
 
 Run one (nightly required by cargo-fuzz):
 
