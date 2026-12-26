@@ -160,7 +160,9 @@ pub struct PureConfig {
     /// On by default; only ever runs on the local console TTY,
     /// and timeout/no-input stays fail-closed.
     pub firstboot_wizard: bool,
-    /// Overall wizard deadline in seconds (5..=3600).
+    /// Per-answer wizard idle deadline in seconds (5..=3600):
+    /// the timer resets after every answer, so this is not an
+    /// overall wizard deadline.
     pub firstboot_wizard_timeout_secs: u64,
     /// Boot-time Wi-Fi from the seeded `wifi.conf`. On by
     /// default; `wifi=off` / `ox.wifi=off` is the wired-only
@@ -2296,11 +2298,20 @@ fn spawn_getty(
     rustix::fs::fcntl_setfl(&console_in, rustix::fs::OFlags::empty()).map_err(io::Error::from)?;
     let console_out = console_in.try_clone()?;
     let console_err = console_in.try_clone()?;
-    // Session-launch through our own binary so the shell gets its
-    // own session (setsid) without any unsafe pre_exec hook. It does
-    // not acquire a controlling tty yet (no TIOCSCTTY in safe API
-    // use here), so job control is a documented gap; console I/O
-    // works through the inherited descriptors.
+    // Session-launch through our own binary so the getty gets its
+    // own session (setsid) without any unsafe pre_exec hook, then
+    // acquires this console as its controlling tty (--ctty:
+    // rustix's safe ioctl_tiocsctty + tcsetpgrp in the launcher,
+    // best-effort). Each console has its own getty/session, so
+    // VGA and serial each get a controlling tty of their own --
+    // unlike the dual-console wizard, which is one process and
+    // handles Ctrl-C itself. The ctty and foreground process
+    // group survive the exec into the login shell, which is what
+    // makes Ctrl-C/Ctrl-Z and brush job control work there. If
+    // the kernel refuses (aliased console already another
+    // session's ctty, stdin not a tty), the launcher warns on the
+    // console and the getty still runs, just without job
+    // control on that console.
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("/init"));
     // The getty program is always oxsh: it is the only component
     // that understands OX_GETTY console authentication. The
@@ -2316,9 +2327,10 @@ fn spawn_getty(
         command
             .arg("--selinux-launch")
             .arg(crate::selinux::GETTY_CONTEXT)
-            .arg("--setsid");
+            .arg("--setsid")
+            .arg("--ctty");
     } else {
-        command.arg("--session-launch");
+        command.arg("--session-launch").arg("--ctty");
     }
     command
         .arg("--")
@@ -2330,6 +2342,14 @@ fn spawn_getty(
         .env("OX_ADMIN_USER", &config.admin_user)
         .env("OX_ADMIN_UID", config.admin_uid.to_string())
         .env("OX_ADMIN_GID", config.admin_gid.to_string())
+        // Same parsed config (pure.conf + cmdline overrides) the
+        // boot-time firstboot run got, so a getty rerun of
+        // first-boot setup uses the configured per-answer idle
+        // limit, not a hardcoded one.
+        .env(
+            "OX_WIZARD_TIMEOUT_SECS",
+            config.firstboot_wizard_timeout_secs.to_string(),
+        )
         .env("HOME", format!("/var/home/{}", config.admin_user))
         .env("PATH", "/bin:/usr/bin")
         .env("TERM", "linux")
@@ -3585,6 +3605,19 @@ pub fn run_shell(args: &[String]) -> io::Result<()> {
 }
 
 fn shell_repl() -> io::Result<()> {
+    // Interactive oxsh (configured login shell or brush-failure
+    // fallback): with a controlling tty, Ctrl-C must interrupt
+    // the foreground `run` child, not kill the shell, and
+    // Ctrl-Z must not stop the shell itself (oxsh has no job
+    // control to resume it with). The guards are caught-signal
+    // handlers, so they reset to default on exec and never leak
+    // into a real login shell. VSUSP is disabled for the repl
+    // session (restored on exit) so Ctrl-Z cannot stop a `run`
+    // child either and wedge the shell in waitpid with no fg;
+    // Ctrl-C still interrupts it. Brush, the shipped shell,
+    // does full job control and is unaffected.
+    install_console_signal_guards();
+    let _suspend_guard = disable_oxsh_suspend();
     println!("oxsh: type `help` for commands");
     let stdin = io::stdin();
     loop {
@@ -3599,7 +3632,7 @@ fn shell_repl() -> io::Result<()> {
         print!("oxsh:{cwd}{sigil} ");
         io::stdout().flush()?;
         let mut line = String::new();
-        match stdin.lock().read_line(&mut line) {
+        match read_line_retry(&stdin, &mut line) {
             Ok(0) | Err(_) => return Ok(()),
             Ok(_) => {
                 if !shell_command(line.trim()) {
@@ -3738,6 +3771,177 @@ fn exec_login_shell(
     }
 }
 
+/// Caught-signal guards for the console getty and the oxsh
+/// repl: SIGINT/SIGQUIT/SIGTSTP set a flag and do nothing else,
+/// so Ctrl-C/Ctrl-\\/Ctrl-Z at the login prompt (or in oxsh)
+/// flush the typed line via the line discipline instead of
+/// killing/stopping the getty -- a killed getty would also
+/// trip PID 1's respawn backoff and lock the console for up
+/// to 30 s. Caught handlers reset to default on exec, so the
+/// brush login shell and the firstboot rerun start with stock
+/// dispositions; only SIG_IGN would have leaked across, which
+/// is why this is a handler and not an ignore. Safe API only
+/// (signal-hook flag registration, already a dependency).
+static CONSOLE_SIGNAL_SEEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn install_console_signal_guards() {
+    use signal_hook::consts::signal::{SIGINT, SIGQUIT, SIGTSTP};
+    for signal in [SIGINT, SIGQUIT, SIGTSTP] {
+        let _ = signal_hook::flag::register(signal, &CONSOLE_SIGNAL_SEEN);
+    }
+}
+
+/// Read one line, retrying on EINTR: a guarded Ctrl-C can
+/// interrupt the read (signal-hook uses SA_RESTART, so this is
+/// belt-and-braces for any other caught signal), and that must
+/// not be mistaken for EOF and exit the getty/repl.
+fn read_line_retry(stdin: &io::Stdin, line: &mut String) -> io::Result<usize> {
+    loop {
+        match stdin.lock().read_line(line) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Local modes a fresh getty forces on its console, agetty
+/// style: signal generation, canonical input, and echo back
+/// on, whatever a previous session (or a SIGKILLed wizard,
+/// whose termios restore cannot run) left behind. Without
+/// ISIG the controlling tty alone would not make Ctrl-C work.
+fn sane_console_local_modes(modes: rustix::termios::LocalModes) -> rustix::termios::LocalModes {
+    use rustix::termios::LocalModes;
+    modes
+        | LocalModes::ISIG
+        | LocalModes::ICANON
+        | LocalModes::ECHO
+        | LocalModes::ECHOE
+        | LocalModes::ECHOK
+        | LocalModes::IEXTEN
+}
+
+/// Best-effort sane termios for the getty's console (see
+/// `sane_console_local_modes`); the special codes are reset
+/// too, so a VSUSP left disabled by a killed oxsh repl does
+/// not silently break brush job control for the next login.
+/// Baud/control modes are untouched. A non-tty stdin is left
+/// alone.
+fn ensure_sane_console_termios() {
+    use rustix::termios::SpecialCodeIndex as Code;
+    let stdin = io::stdin();
+    let Ok(mut termios) = rustix::termios::tcgetattr(&stdin) else {
+        return;
+    };
+    termios.local_modes = sane_console_local_modes(termios.local_modes);
+    termios.special_codes[Code::VINTR] = 3; // Ctrl-C
+    termios.special_codes[Code::VQUIT] = 28; // Ctrl-\\
+    termios.special_codes[Code::VSUSP] = 26; // Ctrl-Z
+    termios.special_codes[Code::VERASE] = 127; // DEL
+    termios.special_codes[Code::VKILL] = 21; // Ctrl-U
+    termios.special_codes[Code::VEOF] = 4; // Ctrl-D
+    let _ = rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &termios);
+}
+
+/// Restores the console termios saved by `disable_oxsh_suspend`
+/// when the oxsh repl exits, so the next getty/login shell on
+/// this console inherits stock VSUSP (Ctrl-Z) again.
+struct OxshSuspendGuard(Option<rustix::termios::Termios>);
+
+impl Drop for OxshSuspendGuard {
+    fn drop(&mut self) {
+        if let Some(termios) = &self.0 {
+            let _ = rustix::termios::tcsetattr(
+                io::stdin(),
+                rustix::termios::OptionalActions::Now,
+                termios,
+            );
+        }
+    }
+}
+
+/// Disable VSUSP (Ctrl-Z) for the oxsh repl session; see
+/// `shell_repl`. 0 is _POSIX_VDISABLE on Linux. Best-effort:
+/// a non-tty stdin keeps the guard empty.
+fn disable_oxsh_suspend() -> OxshSuspendGuard {
+    let stdin = io::stdin();
+    let Ok(original) = rustix::termios::tcgetattr(&stdin) else {
+        return OxshSuspendGuard(None);
+    };
+    let mut session = original.clone();
+    session.special_codes[rustix::termios::SpecialCodeIndex::VSUSP] = 0;
+    if rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &session).is_err()
+    {
+        return OxshSuspendGuard(None);
+    }
+    OxshSuspendGuard(Some(original))
+}
+
+/// Per-answer wizard idle limit for a getty rerun of
+/// first-boot setup. PID 1 passes the value it already parsed
+/// (pure.conf `firstboot_wizard_timeout_secs` plus any
+/// `ox.wizard_timeout=` cmdline override -- the exact value
+/// the boot-time run used) in `OX_WIZARD_TIMEOUT_SECS`, the
+/// same channel as the admin identity. The pure.conf re-read
+/// covers a manually started getty; an invalid value at
+/// either layer falls through instead of reaching firstboot,
+/// which would reject an out-of-range timeout and fail the
+/// rerun outright.
+fn wizard_timeout_secs(env_value: Option<&str>, pure_conf: Option<&str>) -> u64 {
+    env_value
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| (5..=3600).contains(secs))
+        .or_else(|| {
+            pure_conf
+                .and_then(|text| PureConfig::parse(text).ok())
+                .map(|config| config.firstboot_wizard_timeout_secs)
+        })
+        .unwrap_or_else(|| PureConfig::default().firstboot_wizard_timeout_secs)
+}
+
+fn configured_wizard_timeout_secs() -> u64 {
+    wizard_timeout_secs(
+        env::var("OX_WIZARD_TIMEOUT_SECS").ok().as_deref(),
+        fs::read_to_string(PURE_CONFIG_PATH).ok().as_deref(),
+    )
+}
+
+/// Arguments for the getty's first-boot setup rerun. Pure
+/// function so the configured timeout (not a hardcoded 600)
+/// reaching `--wizard-timeout-secs` is unit-tested.
+fn firstboot_setup_args(
+    admin_user: &str,
+    admin_uid: u32,
+    admin_gid: u32,
+    wizard_timeout_secs: u64,
+    console: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--var".into(),
+        "/var".into(),
+        "--admin-user".into(),
+        admin_user.into(),
+        "--admin-uid".into(),
+        admin_uid.to_string(),
+        "--admin-gid".into(),
+        admin_gid.to_string(),
+        "--wizard".into(),
+        "--wizard-timeout-secs".into(),
+        wizard_timeout_secs.to_string(),
+        "--seed-wait-secs".into(),
+        "0".into(),
+    ];
+    // Rerun setup on this getty's own console (serial getty ->
+    // serial wizard), not /dev/console, which is the other
+    // console under the shipped cmdline. The other console's
+    // getty keeps running untouched.
+    if let Some(console) = console {
+        args.push("--wizard-console".into());
+        args.push(console.into());
+    }
+    args
+}
+
 /// Exec first-boot setup from the getty when no console identity
 /// exists yet (live ISO, wizard aborted/timed out). Physical
 /// console presence is the authorization, same as the wizard at
@@ -3745,7 +3949,12 @@ fn exec_login_shell(
 /// getty when setup exits, and the shadow then exists. Network
 /// services withheld by a failed first boot stay withheld until
 /// reboot; setup says so on completion via the normal report.
-fn exec_firstboot_setup(admin_user: &str, admin_uid: u32, admin_gid: u32) -> io::Result<()> {
+fn exec_firstboot_setup(
+    admin_user: &str,
+    admin_uid: u32,
+    admin_gid: u32,
+    wizard_timeout_secs: u64,
+) -> io::Result<()> {
     use std::os::unix::process::CommandExt as _;
     if let Err(error) = crate::selinux::set_exec_context("system_u:system_r:firstboot_t") {
         if crate::selinux::is_enforcing() {
@@ -3756,28 +3965,13 @@ fn exec_firstboot_setup(admin_user: &str, admin_uid: u32, admin_gid: u32) -> io:
         println!("first-boot setup: SELinux transition unavailable ({error}); permissive fallback");
     }
     let mut command = Command::new("/bin/oxidation-pure-firstboot");
-    command.args([
-        "--var",
-        "/var",
-        "--admin-user",
+    command.args(firstboot_setup_args(
         admin_user,
-        "--admin-uid",
-        &admin_uid.to_string(),
-        "--admin-gid",
-        &admin_gid.to_string(),
-        "--wizard",
-        "--wizard-timeout-secs",
-        "600",
-        "--seed-wait-secs",
-        "0",
-    ]);
-    // Rerun setup on this getty's own console (serial getty ->
-    // serial wizard), not /dev/console, which is the other
-    // console under the shipped cmdline. The other console's
-    // getty keeps running untouched.
-    if let Ok(console) = env::var("OX_CONSOLE") {
-        command.arg("--wizard-console").arg(console);
-    }
+        admin_uid,
+        admin_gid,
+        wizard_timeout_secs,
+        env::var("OX_CONSOLE").ok().as_deref(),
+    ));
     let error = command.exec();
     println!("first-boot setup failed to start: {error}");
     thread::sleep(Duration::from_secs(5));
@@ -3802,6 +3996,15 @@ fn run_console_login() -> io::Result<()> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(1000);
 
+    // Ctrl-C/Ctrl-Z at the login prompt must not kill or stop
+    // the getty (see install_console_signal_guards), and the
+    // console termios must generate those signals in the
+    // first place (see ensure_sane_console_termios). Both are
+    // undone by the exec into the login shell / firstboot:
+    // caught handlers reset on exec, and the shell sets its
+    // own termios.
+    install_console_signal_guards();
+    ensure_sane_console_termios();
     println!();
     println!("Oxidation Pure {} Bronze", env!("CARGO_PKG_VERSION"));
     let stdin = io::stdin();
@@ -3822,12 +4025,17 @@ fn run_console_login() -> io::Result<()> {
                 print!("Press Enter to run first-boot setup now: ");
                 io::stdout().flush()?;
                 let mut line = String::new();
-                match stdin.lock().read_line(&mut line) {
+                match read_line_retry(&stdin, &mut line) {
                     Ok(0) | Err(_) => return Ok(()),
                     Ok(_) => {}
                 }
                 audit(&admin_user, "setup-rerun");
-                return exec_firstboot_setup(&admin_user, admin_uid, admin_gid);
+                return exec_firstboot_setup(
+                    &admin_user,
+                    admin_uid,
+                    admin_gid,
+                    configured_wizard_timeout_secs(),
+                );
             }
         };
         if !shadow.has_password(&admin_user) && !shadow.has_password("root") {
@@ -3849,7 +4057,7 @@ fn run_console_login() -> io::Result<()> {
             print!("Press Enter to recheck: ");
             io::stdout().flush()?;
             let mut line = String::new();
-            match stdin.lock().read_line(&mut line) {
+            match read_line_retry(&stdin, &mut line) {
                 Ok(0) | Err(_) => return Ok(()),
                 Ok(_) => continue,
             }
@@ -3861,7 +4069,7 @@ fn run_console_login() -> io::Result<()> {
         print!("oxidation login: ");
         io::stdout().flush()?;
         let mut user_line = String::new();
-        match stdin.lock().read_line(&mut user_line) {
+        match read_line_retry(&stdin, &mut user_line) {
             Ok(0) | Err(_) => return Ok(()),
             Ok(_) => {}
         }
@@ -4245,6 +4453,54 @@ mod tests {
             "out-of-range cmdline timeout is ignored, not clamped silently"
         );
         assert!(PureConfig::parse("firstboot_wizard_timeout_secs=1\n").is_err());
+    }
+
+    #[test]
+    fn getty_rerun_uses_configured_wizard_timeout() {
+        // PID 1's env value (pure.conf + cmdline override, the
+        // boot-time value) wins over the file.
+        assert_eq!(
+            wizard_timeout_secs(Some("45"), Some("firstboot_wizard_timeout_secs=30\n")),
+            45
+        );
+        // Manually started getty: pure.conf is the source.
+        assert_eq!(
+            wizard_timeout_secs(None, Some("firstboot_wizard_timeout_secs=30\n")),
+            30
+        );
+        // Invalid values fall through, never reach firstboot
+        // (it rejects out-of-range timeouts outright).
+        assert_eq!(
+            wizard_timeout_secs(Some("1"), Some("firstboot_wizard_timeout_secs=30\n")),
+            30
+        );
+        assert_eq!(wizard_timeout_secs(Some("soon"), Some("bogus")), 600);
+        assert_eq!(wizard_timeout_secs(None, None), 600);
+        // The rerun argv carries the configured value, on this
+        // getty's own console.
+        let args = firstboot_setup_args("oxidation", 1000, 1000, 45, Some("/dev/ttyS0"));
+        let timeout_at = args
+            .iter()
+            .position(|arg| arg == "--wizard-timeout-secs")
+            .unwrap();
+        assert_eq!(args[timeout_at + 1], "45");
+        assert_eq!(args[args.len() - 2], "--wizard-console");
+        assert_eq!(args[args.len() - 1], "/dev/ttyS0");
+        let args = firstboot_setup_args("oxidation", 1000, 1000, 600, None);
+        assert!(!args.iter().any(|arg| arg == "--wizard-console"));
+    }
+
+    #[test]
+    fn sane_console_modes_restore_signal_canonical_echo() {
+        use rustix::termios::LocalModes;
+        // A wizard/oxsh leftover: no ISIG/ICANON/ECHO.
+        let modes = sane_console_local_modes(LocalModes::empty());
+        assert!(modes.contains(LocalModes::ISIG));
+        assert!(modes.contains(LocalModes::ICANON));
+        assert!(modes.contains(LocalModes::ECHO));
+        assert!(modes.contains(LocalModes::IEXTEN));
+        // Unrelated modes are preserved, not blanket-set.
+        assert!(!modes.contains(LocalModes::NOFLSH));
     }
 
     #[test]

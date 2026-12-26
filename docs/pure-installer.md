@@ -228,7 +228,10 @@ credential yet:
    disables), resetting after every answer; timeout, EOF or
    abort writes nothing and the machine stays fail-closed. The console getty then offers to
    rerun first-boot setup on Enter instead of a dead login
-   prompt, so live media is recoverable without a reboot. An
+   prompt, so live media is recoverable without a reboot; the
+   rerun uses the same configured per-answer idle limit as
+   the boot-time run (PID 1 passes it to the getty), so the
+   wizard intro states the real limit there too. An
    SSH-key-only identity materialises a locked console shadow
    (`admin:!` / `root:!`), so the getty can tell that state
    apart from unfinished setup: it says console login is

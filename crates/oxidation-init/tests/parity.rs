@@ -876,6 +876,54 @@ fn launcher_does_not_exec_when_setsid_fails() {
 }
 
 #[test]
+fn launcher_ctty_is_best_effort_and_needs_a_session() {
+    // --ctty on a non-tty stdin (the test harness pipe) warns
+    // and still execs: a console whose ctty the kernel
+    // refuses must still offer login, just without job
+    // control. The real-tty path is PTY-proven manually
+    // (run-2055 track B report); there is no PTY helper in
+    // this crate's dev-dependencies.
+    let output = Command::new(BIN)
+        .args(["--session-launch", "--ctty", "--", "/bin/echo", "ctty-ok"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ctty-ok");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("controlling tty unavailable"),
+        "{output:?}"
+    );
+    // --ctty without --setsid can never acquire a ctty (only a
+    // session leader can); refuse loudly instead of silently
+    // running without one. The check fires before any SELinux
+    // transition is attempted.
+    let output = Command::new(BIN)
+        .args([
+            "--selinux-launch",
+            "system_u:system_r:getty_t",
+            "--ctty",
+            "--",
+            "/bin/echo",
+            "unexpected exec",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--ctty needs --setsid"),
+        "{output:?}"
+    );
+    // Services never get a controlling tty.
+    let output = Command::new(BIN)
+        .args(["--activation-launch", "--ctty", "--", "/bin/echo", "nope"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn supervisor_catches_sigterm_delivered_to_itself() {
     // Subprocess so registering a SIGTERM handler cannot disturb other
     // tests in this process. Proves signal-hook catching + rustix sending.

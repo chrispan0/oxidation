@@ -257,7 +257,17 @@ pub fn read_password(prompt: &str) -> io::Result<String> {
     let stdin = io::stdin();
     let restore = disable_echo(&stdin);
     let mut line = String::new();
-    let result = stdin.lock().read_line(&mut line);
+    // Retry on EINTR: Ctrl-C at the password prompt is guarded
+    // in the getty (caught handler, line flushed by the line
+    // discipline), so an interrupted read means "retype", not
+    // EOF -- exiting here would drop the getty into PID 1's
+    // respawn backoff. Echo stays disabled across the retry.
+    let result = loop {
+        match stdin.lock().read_line(&mut line) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            other => break other,
+        }
+    };
     if let Some(termios) = restore {
         let _ = rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &termios);
         println!();

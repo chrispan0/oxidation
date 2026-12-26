@@ -260,6 +260,19 @@ overrides (`ox.hostname=`, `ox.ip=`, `ox.getty=`). Services are
 declared in the same file, optionally privilege-dropped as
 `service=name@uid:gid:argv...`.
 
+Each console getty runs in its own session and acquires its
+console as controlling tty (best-effort: if the kernel refuses,
+e.g. an aliased console that is already another session's
+controlling tty, the getty warns on that console and still
+offers login, without job control there). The controlling tty
+and foreground process group carry through the exec into the
+login shell, so Ctrl-C/Ctrl-Z and brush job control work on
+the console; Ctrl-C at the login prompt itself is caught by
+the getty and only flushes the typed line. The built-in oxsh
+fallback shell has no job control: Ctrl-C interrupts its
+foreground `run` child, Ctrl-Z is disabled for the oxsh
+session so it cannot wedge the shell.
+
 Zero `unsafe` in Oxidation code remains a hard rule (workspace lint
 `unsafe_code = "deny"`, no exceptions added for Pure). Syscalls go
 through rustix's safe API. Dependencies (rustix, tokio, russh,

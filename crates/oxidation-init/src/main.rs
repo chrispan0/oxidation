@@ -37,6 +37,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Acquire stdin as this session's controlling tty
+/// (`TIOCSCTTY`, rustix safe wrapper, steal arg 0) and make
+/// our process group the foreground group. Caller must have
+/// just `setsid`ed: only a session leader without a ctty can
+/// acquire one, and a tty that is already another session's
+/// ctty is refused (no stealing). Best-effort by design --
+/// the console getty must still offer login on a console
+/// whose ctty the kernel refuses (aliased device, non-tty
+/// stdin in tests); it just runs without Ctrl-C/job control
+/// there, and says so on the console instead of failing
+/// silently. Used only for the getty (`--ctty`); services
+/// never get a controlling tty.
+fn acquire_controlling_tty() {
+    let stdin = std::io::stdin();
+    match rustix::process::ioctl_tiocsctty(&stdin) {
+        Ok(()) => {
+            if let Err(error) = rustix::termios::tcsetpgrp(&stdin, rustix::process::getpgrp()) {
+                eprintln!(
+                    "oxidation-init: foreground process group unavailable ({error}); Ctrl-C and job control disabled on this console"
+                );
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "oxidation-init: controlling tty unavailable ({error}); Ctrl-C and job control disabled on this console"
+            );
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().skip(1).collect();
     // Pure image: /init and /bin/oxsh are this binary (argv0 dispatch),
@@ -164,19 +194,27 @@ fn main() -> Result<(), Box<dyn Error>> {
             // running the service in init_t would be silent
             // unconfined execution, which the alpha permissive
             // fallback must never become.
-            let context = args
-                .get(1)
-                .ok_or("--selinux-launch needs CONTEXT [--activation] [--setsid] -- PROGRAM")?;
+            let context = args.get(1).ok_or(
+                "--selinux-launch needs CONTEXT [--activation] [--setsid] [--ctty] -- PROGRAM",
+            )?;
             let mut rest = &args[2..];
             let mut activation = false;
             let mut session = false;
+            let mut ctty = false;
             loop {
                 match rest.first().map(String::as_str) {
                     Some("--activation") => activation = true,
                     Some("--setsid") => session = true,
+                    Some("--ctty") => ctty = true,
                     _ => break,
                 }
                 rest = &rest[1..];
+            }
+            if ctty && !session {
+                // TIOCSCTTY only works for a session leader;
+                // without setsid it could never succeed, and a
+                // silent no-op would hide a spawn bug.
+                return Err("--selinux-launch --ctty needs --setsid".into());
             }
             if rest.first().is_some_and(|arg| arg == "--") {
                 rest = &rest[1..];
@@ -190,6 +228,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 rustix::process::setsid()
                     .map_err(|error| format!("--selinux-launch: setsid failed: {error}"))?;
             }
+            if ctty {
+                // Before the domain transition: the launcher is
+                // still in init_t, so acquiring the console does
+                // not depend on getty_t tty-ioctl policy. The
+                // ctty survives setexeccon + exec.
+                acquire_controlling_tty();
+            }
             oxidation_init::selinux::set_exec_context(context)
                 .map_err(|error| format!("--selinux-launch {context}: {error}"))?;
             let mut command = std::process::Command::new(program);
@@ -202,6 +247,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(mode @ ("--activation-launch" | "--session-launch")) => {
             let activation = mode == "--activation-launch";
             let mut rest = &args[1..];
+            let mut ctty = false;
+            if activation {
+                if rest.first().is_some_and(|arg| arg == "--ctty") {
+                    return Err(
+                        "--activation-launch does not support --ctty (services get no controlling tty)"
+                            .into(),
+                    );
+                }
+            } else {
+                while rest.first().is_some_and(|arg| arg == "--ctty") {
+                    ctty = true;
+                    rest = &rest[1..];
+                }
+            }
             let activation_session = activation
                 && rest.first().is_some_and(|arg| arg == "--setsid")
                 && rest.get(1).is_some_and(|arg| arg == "--");
@@ -219,6 +278,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             if !activation || activation_session {
                 rustix::process::setsid()
                     .map_err(|error| format!("{mode}: setsid failed: {error}"))?;
+            }
+            if ctty {
+                acquire_controlling_tty();
             }
             let mut command = std::process::Command::new(program);
             command.args(arguments);
