@@ -296,6 +296,8 @@ if [ -f "$out/usr/bin/oxidation-init" ]; then
   ln -s oxidation-init "$out/usr/bin/reboot"
   ln -s oxidation-init "$out/usr/bin/ps"
   ln -s oxidation-init "$out/usr/bin/services"
+  ln -s oxidation-init "$out/usr/bin/ip"
+  ln -s oxidation-init "$out/usr/bin/oxhelp"
 fi
 echo "shell: /bin/sh -> brush (login shell); oxsh fallback linked"
 mkdir -p "$out/usr/share/oxidation"
@@ -436,6 +438,12 @@ install -m 0644 "$repo_root/packaging/pure/pure.conf" \
   "$out/etc/oxidation/pure.conf"
 install -m 0644 "$repo_root/packaging/pure/guard.conf" \
   "$out/etc/oxidation/guard.conf"
+# Login shell defaults + banner: canonical packaging/pure/profile
+# and motd, same files the VM builder installs. Without them a
+# brush login got no prompt identity, a truncated console PATH,
+# and no hostname/address/web-UI pointer.
+install -m 0644 "$repo_root/packaging/pure/profile" "$out/etc/profile"
+install -m 0644 "$repo_root/packaging/pure/motd" "$out/etc/motd"
 # Version source of truth: [workspace.package] version in the
 # root Cargo.toml (same derivation as pure-build-vm.sh).
 pure_version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' \
@@ -456,7 +464,7 @@ EOF
 # Fail loudly instead of shipping a non-bootable tarball: every
 # file switch_root and the service list require must be here.
 for required in etc/oxidation/pure.conf etc/oxidation/guard.conf \
-    etc/oxidation/slot-release etc/os-release \
+    etc/oxidation/slot-release etc/os-release etc/profile etc/motd \
     usr/bin/oxidation-init usr/bin/oxidation-agent \
     usr/bin/oxidation-web usr/bin/oxidation-ssh-beta \
     usr/bin/oxidation-guard usr/bin/oxidation-pure-firstboot; do

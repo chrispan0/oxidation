@@ -1,0 +1,64 @@
+# Oxidation Pure login profile: canonical copy in packaging/pure/,
+# installed verbatim as /etc/profile by BOTH rootfs builders
+# (scripts/pure-build-vm.sh, scripts/pure-build-rootfs.sh).
+# brush is /bin/sh and the login shell; it sources this file for
+# login shells (console and SSH alike). POSIX sh only, builtins
+# only, no forks: login cost is two small file reads, so the
+# banner never slows boot or login. Per-user overrides belong in
+# ~/.profile, which brush reads after this file.
+
+# Canonical PATH. The console getty historically handed brush
+# only /bin:/usr/bin, so /usr/local/bin and the sbin dirs (where
+# visudo/ntpd-rs live) were undiscoverable; SSH already used
+# this exact value. One value everywhere.
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+umask 022
+: "${LANG:=C.UTF-8}"
+export LANG
+# No editor or pager ships in alpha; do not point at absent
+# binaries. cat is the honest pager until one is packaged.
+: "${PAGER:=cat}"
+export PAGER
+
+# user@host:cwd prompt (brush expands \u \h \w \$). Without this
+# brush falls back to a bare default that hides which box and
+# directory a headless operator is on.
+PS1='\u@\h:\w\$ '
+export PS1
+
+alias ll='ls -l'
+alias la='ls -la'
+
+# Interactive logins only: `sh -l -c ...` and SSH exec channels
+# also source this file, and banner text there would corrupt
+# script output. The dynamic lines read the hostname and the
+# primary address PID 1 recorded at network setup
+# (/run/oxidation/address); /etc/motd is the static fallback.
+case $- in
+*i*)
+  _ox_host=oxidation
+  read -r _ox_host < /proc/sys/kernel/hostname 2>/dev/null || _ox_host=oxidation
+  _ox_addr=
+  read -r _ox_addr < /run/oxidation/address 2>/dev/null || _ox_addr=
+  printf '\nOxidation Pure on %s' "$_ox_host"
+  if [ -n "$_ox_addr" ]; then
+    printf ' (%s)\n' "$_ox_addr"
+    printf '  SSH:    ssh %s@%s\n' "${USER:-oxidation}" "$_ox_addr"
+  else
+    printf '\n  Address not assigned yet; run: ip\n'
+  fi
+  # Web UI binds loopback by default (pure.conf); say so and give
+  # the tunnel instead of printing a LAN URL that will not answer.
+  printf '  Web UI: http://127.0.0.1:9091 (loopback; from another machine:\n'
+  if [ -n "$_ox_addr" ]; then
+    printf '          ssh -L 9091:127.0.0.1:9091 %s@%s, then open that URL)\n' \
+      "${USER:-oxidation}" "$_ox_addr"
+  else
+    printf '          ssh -L 9091:127.0.0.1:9091 to this host, then open that URL)\n'
+  fi
+  printf '  Help:   oxhelp   Services: services   Processes: ps aux\n\n'
+  unset _ox_host _ox_addr
+  ;;
+esac

@@ -512,6 +512,10 @@ ln "$ROOTFS/init" "$ROOTFS/bin/reboot"
 # PID, RSS) is the same binary's other argv0 mode.
 ln "$ROOTFS/init" "$ROOTFS/bin/ps"
 ln "$ROOTFS/init" "$ROOTFS/bin/services"
+# ip: no iproute2 in Pure; oxhelp: operator cheat sheet the
+# login banner points at. Same binary, hardlinks, no extra space.
+ln "$ROOTFS/init" "$ROOTFS/bin/ip"
+ln "$ROOTFS/init" "$ROOTFS/bin/oxhelp"
 # Merged-usr layout: /bin is the real directory in this builder,
 # so /usr/bin, /usr/sbin and /sbin are symlinks into it. Scripts
 # and harnesses assuming /usr/bin broke on the /bin-only alpha
@@ -670,6 +674,10 @@ sed -i "s|^shell=.*|shell=$LOGIN_SHELL|" "$ROOTFS/etc/oxidation/pure.conf"
 # Guard default policy: canonical packaging/pure/guard.conf.
 install -m 0644 packaging/pure/guard.conf \
   "$ROOTFS/etc/oxidation/guard.conf"
+# Login shell defaults + banner: canonical packaging/pure/profile
+# and motd, same files the tarball builder installs.
+install -m 0644 packaging/pure/profile "$ROOTFS/etc/profile"
+install -m 0644 packaging/pure/motd "$ROOTFS/etc/motd"
 # SELinux: compile the Pure policy on the build host (checkpolicy
 # never ships) and install it for PID 1 to load. Fail closed when
 # checkpolicy is missing; OX_PURE_ALLOW_NO_SELINUX_POLICY=1 is the

@@ -3256,6 +3256,7 @@ fn shell_help() {
     println!("  free                 memory from /proc/meminfo");
     println!("  uptime               seconds since boot");
     println!("  services             Pure services: state, PID, RSS");
+    println!("  oxhelp               operator cheat sheet (also a command)");
     println!("  echo <text>          print text");
     println!("  cd <path> / pwd      working directory");
     println!("  env                  environment");
@@ -3653,6 +3654,10 @@ fn shell_services() -> bool {
 }
 
 fn shell_ip() {
+    // One write, broken pipe ignored (see shell_ps): as the `ip`
+    // command this output is routinely piped to head/grep, and
+    // println! would panic on EPIPE.
+    let mut out = String::new();
     for name in std::iter::once("lo".to_string()).chain(interfaces()) {
         let mac = fs::read_to_string(format!("/sys/class/net/{name}/address"))
             .map(|text| text.trim().to_owned())
@@ -3660,25 +3665,26 @@ fn shell_ip() {
         let state = fs::read_to_string(format!("/sys/class/net/{name}/operstate"))
             .map(|text| text.trim().to_owned())
             .unwrap_or_default();
-        println!("{name}: state {state} mac {mac}");
+        out.push_str(&format!("{name}: state {state} mac {mac}\n"));
     }
     if let Ok(address) = fs::read_to_string("/run/oxidation/address") {
-        println!("primary address: {}", address.trim());
+        out.push_str(&format!("primary address: {}\n", address.trim()));
     }
     if let Ok(routes) = fs::read_to_string("/proc/net/route") {
         for line in routes.lines().skip(1) {
             let fields: Vec<&str> = line.split_whitespace().collect();
             if fields.len() >= 3 && fields[1] == "00000000" {
                 if let Ok(gateway) = u32::from_str_radix(fields[2], 16) {
-                    println!(
-                        "default via {} dev {}",
+                    out.push_str(&format!(
+                        "default via {} dev {}\n",
                         Ipv4Addr::from(gateway.to_be()),
                         fields[0]
-                    );
+                    ));
                 }
             }
         }
     }
+    let _ = io::stdout().write_all(out.as_bytes());
 }
 
 fn shell_http_get(target: &str) {
@@ -3771,6 +3777,117 @@ pub fn services_command(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+/// Canonical login PATH: same value SSH sessions get and
+/// /etc/profile sets, so console, SSH and scripts agree and the
+/// sbin/local dirs are discoverable even if profile is missing.
+const LOGIN_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+const IP_USAGE: &str = "usage: ip [addr|link|route] [--help]";
+const OXHELP_USAGE: &str = "usage: oxhelp [--help]";
+
+/// Accepted `ip` forms. brush + coreutils ship no iproute2, so the
+/// first command every operator types on a headless box failed
+/// with "not found" even though oxsh had an `ip` builtin. This
+/// argv0 mode runs that same reader (interfaces, primary address
+/// from /run/oxidation/address, default route). The common
+/// subcommands all print the one listing -- there is no netlink
+/// writer behind this, so mutating forms (`ip addr add ...`) are
+/// refused loudly instead of being silently ignored.
+fn parse_ip_args(args: &[String]) -> Result<bool, String> {
+    // Ok(true) = print usage, Ok(false) = list.
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        [] => Ok(false),
+        ["--help" | "-h" | "help"] => Ok(true),
+        ["addr" | "address" | "a" | "link" | "l" | "route" | "r"] => Ok(false),
+        ["addr" | "address" | "a" | "link" | "l" | "route" | "r", "show" | "list" | "ls"] => {
+            Ok(false)
+        }
+        _ => Err(format!("ip: unsupported arguments {:?}", args.join(" "))),
+    }
+}
+
+/// `ip` argv0 entry point (see `parse_ip_args`). Exit codes match
+/// `ps`/`services`: 0 listed or help, 2 bad usage.
+pub fn ip_command(args: &[String]) -> i32 {
+    match parse_ip_args(args) {
+        Ok(true) => {
+            println!("{IP_USAGE}");
+            println!("  list interfaces, primary address and default route");
+            println!("  (read-only; address changes go in pure.conf + reboot)");
+            0
+        }
+        Ok(false) => {
+            shell_ip();
+            0
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            eprintln!("{IP_USAGE}");
+            2
+        }
+    }
+}
+
+/// The operator cheat sheet behind `oxhelp` and the login banner:
+/// where this box is, how to reach the web UI, and the handful of
+/// commands that replace systemctl/procps/iproute2 habits. Pure
+/// function of (hostname, address, user) so the wording -- in
+/// particular that the web UI is loopback-only by default and
+/// needs an SSH tunnel from the LAN -- is unit-tested, not
+/// rediscovered on a headless console.
+fn format_oxhelp(hostname: &str, address: Option<&str>, user: &str) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("Oxidation Pure on {hostname}"));
+    match address {
+        Some(addr) => {
+            out.push_str(&format!(" ({addr})\n"));
+            out.push_str(&format!("  SSH:    ssh {user}@{addr}\n"));
+        }
+        None => out.push_str("\n  Address not assigned yet; run: ip\n"),
+    }
+    out.push_str("  Web UI: http://127.0.0.1:9091 (loopback by default;\n");
+    match address {
+        Some(addr) => out.push_str(&format!(
+            "          from another machine: ssh -L 9091:127.0.0.1:9091 {user}@{addr},\n          then open that URL)\n"
+        )),
+        None => out.push_str(
+            "          tunnel in with ssh -L 9091:127.0.0.1:9091, then open that URL)\n",
+        ),
+    }
+    out.push_str(
+        "Commands that matter here (no systemctl, procps or iproute2 in Pure):\n           services        list Pure services: state, PID, RSS\n           ps aux          processes from /proc\n           ip              interfaces, primary address, default route\n           oxctl help      admin CLI (status, doctor, net, disk, compose)\n           oxpkg help      package manager\n           reboot          ask PID 1 to restart (poweroff stops)\n           oxsh            rescue shell (help lists its builtins)\n         Services are supervised by PID 1 from /etc/oxidation/pure.conf;\n         there is no start/stop command yet -- edit pure.conf and reboot.\n",
+    );
+    out
+}
+
+/// `oxhelp` argv0 entry point: the login banner's pointer, as a
+/// real command so it works from any shell, not only a login one.
+pub fn oxhelp_command(args: &[String]) -> i32 {
+    match args {
+        [] => print_oxhelp(),
+        [arg] if matches!(arg.as_str(), "--help" | "-h" | "help") => print_oxhelp(),
+        _ => {
+            eprintln!("oxhelp: unsupported argument {:?}", args[0]);
+            eprintln!("{OXHELP_USAGE}");
+            2
+        }
+    }
+}
+
+fn print_oxhelp() -> i32 {
+    let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+        .map(|name| name.trim().to_string())
+        .unwrap_or_else(|_| "oxidation".into());
+    let address = fs::read_to_string("/run/oxidation/address")
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let user = env::var("USER").unwrap_or_else(|_| "oxidation".into());
+    print!("{}", format_oxhelp(&hostname, address.as_deref(), &user));
+    0
 }
 
 /// Who may ask PID 1 to stop: root, or the configured admin uid.
@@ -3934,7 +4051,7 @@ fn exec_login_shell(
         .env("USER", user)
         .env("LOGNAME", user)
         .env("SHELL", &shell)
-        .env("PATH", "/bin:/usr/bin")
+        .env("PATH", LOGIN_PATH)
         .env("TERM", "linux")
         .current_dir(home);
     if let Some((uid, gid)) = uid_gid {
@@ -3990,7 +4107,7 @@ fn exec_login_shell(
         .env("HOME", home)
         .env("USER", user)
         .env("SHELL", "/bin/oxsh")
-        .env("PATH", "/bin:/usr/bin")
+        .env("PATH", LOGIN_PATH)
         .env("TERM", "linux")
         .current_dir(home);
     if let Some((uid, gid)) = uid_gid {
@@ -5116,6 +5233,68 @@ mod tests {
         assert_eq!(config.selinux, "permissive");
         assert!(PureConfig::parse("admin_uid=0\n").is_err());
         assert!(PureConfig::parse("admin_user=root\n").is_err());
+    }
+
+    #[test]
+    fn ip_args_accept_read_only_forms_and_refuse_mutation() {
+        let v = |x: &[&str]| x.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        for args in [
+            &[][..],
+            &["addr"][..],
+            &["a"][..],
+            &["link", "show"][..],
+            &["route"][..],
+            &["r", "list"][..],
+        ] {
+            assert_eq!(parse_ip_args(&v(args)), Ok(false), "{args:?}");
+        }
+        assert_eq!(parse_ip_args(&v(&["--help"])), Ok(true));
+        // No netlink writer behind this: mutating forms fail loudly.
+        for args in [
+            &["addr", "add", "10.0.0.2/24", "dev", "eth0"][..],
+            &["link", "set", "eth0", "up"][..],
+            &["-j", "addr"][..],
+            &["neigh"][..],
+        ] {
+            assert!(parse_ip_args(&v(args)).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn oxhelp_names_host_address_web_tunnel_and_service_truth() {
+        let text = format_oxhelp("pure-01", Some("192.168.1.50"), "oxidation");
+        assert!(
+            text.contains("Oxidation Pure on pure-01 (192.168.1.50)"),
+            "{text}"
+        );
+        assert!(text.contains("ssh oxidation@192.168.1.50"), "{text}");
+        // Web UI is loopback by default: the tunnel, never a LAN URL.
+        assert!(text.contains("http://127.0.0.1:9091"), "{text}");
+        assert!(
+            text.contains("ssh -L 9091:127.0.0.1:9091 oxidation@192.168.1.50"),
+            "{text}"
+        );
+        assert!(!text.contains("http://192.168.1.50:9091"), "{text}");
+        for cmd in [
+            "services",
+            "ps aux",
+            "ip",
+            "oxctl help",
+            "oxpkg help",
+            "reboot",
+        ] {
+            assert!(text.contains(cmd), "missing {cmd}: {text}");
+        }
+        // Honest about the missing start/stop surface.
+        assert!(text.contains("no start/stop command yet"), "{text}");
+    }
+
+    #[test]
+    fn oxhelp_without_address_points_at_ip_not_a_guess() {
+        let text = format_oxhelp("oxidation", None, "oxidation");
+        assert!(text.contains("Address not assigned yet; run: ip"), "{text}");
+        assert!(text.contains("http://127.0.0.1:9091"), "{text}");
+        assert!(!text.contains("ssh oxidation@"), "{text}");
     }
 
     #[test]

@@ -48,6 +48,25 @@ shipped image, and scripts must not assume them.
   reads `not running`, never a guess. The supervisor control
   socket stays root-only; this listing does not widen it. The
   oxsh `ps`/`services` builtins run the same code.
+- **Login defaults and banner.** `packaging/pure/profile` is
+  installed verbatim as `/etc/profile` by both rootfs builders
+  (with `packaging/pure/motd` as `/etc/motd`). It sets the
+  canonical PATH (`/usr/local/sbin:/usr/local/bin:/usr/sbin:
+  /usr/bin:/sbin:/bin`, the same value SSH sessions and the
+  console getty hand the shell), `PS1='\u@\h:\w\$ '`, umask,
+  LANG and `ll`/`la` aliases, then -- interactive logins only,
+  so `sh -l -c` and SSH exec output stay clean -- prints the
+  hostname, the primary address PID 1 recorded in
+  `/run/oxidation/address`, the SSH line, and the web UI
+  address with its loopback-by-default SSH-tunnel form. Builtins
+  only, no forks: login cost is two small file reads.
+- **`ip` and `oxhelp` are argv0 modes** of oxidation-init, like
+  `ps`/`services`: no iproute2 ships, so `ip` (also `ip addr`,
+  `ip route`; mutating forms refused) runs the oxsh reader, and
+  `oxhelp` prints the operator cheat sheet (host, address, web
+  UI tunnel, service/process/package commands, and the honest
+  note that services have no start/stop command yet -- edit
+  pure.conf and reboot).
 - **No `/bin/bash`.** Brush's bash compatibility is a bonus for
   scripts that happen to use it, not a contract: Pure scripts
   are POSIX `sh`, and shipping a bash symlink would invite

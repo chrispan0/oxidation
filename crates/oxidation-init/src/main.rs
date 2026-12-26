@@ -96,6 +96,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     if argv0_name == "services" {
         std::process::exit(oxidation_init::pure::services_command(&args));
     }
+    // `ip` likewise: no iproute2 in Pure, so the oxsh builtin's
+    // reader is an argv0 mode. `oxhelp` is the operator cheat
+    // sheet the login banner points at.
+    if argv0_name == "ip" {
+        std::process::exit(oxidation_init::pure::ip_command(&args));
+    }
+    if argv0_name == "oxhelp" {
+        std::process::exit(oxidation_init::pure::oxhelp_command(&args));
+    }
     if argv0_name == "oxsh" || args.first().map(String::as_str) == Some("--pure-shell") {
         let shell_args: Vec<String> = if argv0_name == "oxsh" {
             args.clone()
