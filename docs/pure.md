@@ -266,8 +266,20 @@ e.g. an aliased console that is already another session's
 controlling tty, the getty warns on that console and still
 offers login, without job control there). The controlling tty
 and foreground process group carry through the exec into the
-login shell, so Ctrl-C/Ctrl-Z and brush job control work on
-the console; Ctrl-C at the login prompt itself is caught by
+login shell, so Ctrl-C interrupts a foreground job, Ctrl-Z
+stops one, and brush background jobs / `jobs` / `fg` resume
+work on the console (serial-console boot-proof leg;
+`scripts/pure-alpha-boot-proof.py`). One pinned-brush gap,
+measured 2026-12-25 on the serial console: at brush 0.5.0,
+Ctrl-C/Ctrl-Z *after* `fg` do not interrupt the resumed job
+(it runs to completion; `set -m`, `TERM=xterm`, and the basic
+input backend do not change this), `$!` expands empty for a
+background job, and `kill %1` on a running background job
+fails ("failed to send signal to process"; killing a stopped
+job works). Until a brush upgrade fixes these, ending a
+resumed job means waiting for it or killing its pid from
+another session. Ctrl-C at the login
+prompt itself is caught by
 the getty and only flushes the typed line. The built-in oxsh
 fallback shell has no job control: Ctrl-C interrupts its
 foreground `run` child, Ctrl-Z is disabled for the oxsh

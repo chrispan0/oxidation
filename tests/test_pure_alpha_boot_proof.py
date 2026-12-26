@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for the serial marker matcher in
+"""Unit tests for the serial marker matcher and the console
+controlling-tty warning scanner in
 scripts/pure-alpha-boot-proof.py.
 
 The alpha boot proof's no-seed leg flaked on 2026-12-25 when a kernel
@@ -81,6 +82,25 @@ class MarkerSeenTest(unittest.TestCase):
         transcript = b"[oxidation] starting\n" + PRINTK + b"login: "
         self.assertEqual(proof.normalize_serial(transcript),
                          b"[oxidation] starting\nlogin: ")
+
+class CttyWarningsTest(unittest.TestCase):
+    def test_clean_console_transcript(self):
+        transcript = (b"Oxidation Pure 2.4.0-alpha Bronze\n"
+                      b"oxidation login: oxidation\nWelcome, oxidation.\n"
+                      b"[1]+Stopped\tsleep 30\n[1]+Running\tsleep 30\n")
+        self.assertEqual(proof.ctty_warnings(transcript), [])
+
+    def test_getty_ctty_warning_detected(self):
+        transcript = (b"oxidation-init[pure]: getty: could not acquire "
+                      b"controlling tty on /dev/ttyS0 (TIOCSCTTY refused)\n"
+                      b"oxidation login: \n")
+        warnings = proof.ctty_warnings(transcript)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("TIOCSCTTY", warnings[0])
+
+    def test_job_control_warning_detected_in_str(self):
+        transcript = "sh: cannot set terminal process group\nno job control\n"
+        self.assertEqual(len(proof.ctty_warnings(transcript)), 2)
 
 if __name__ == "__main__":
     unittest.main()
