@@ -62,6 +62,14 @@ Targets:
   No GPT/cpio parser exists in the crate and the FAT parser is
   third-party fatfs, so this covers the disk-facing code we own.
 
+- `installer_gpt` - legacy installer GPT verifier (extracted
+  from `disposable::verify_gpt` into a separable slice parser):
+  canonical-image mutations with optional CRC repair and
+  backup-copy, sampled single-byte flips all refused, raw
+  hostile regions/plans (>128 entries, degenerate totals), and
+  checked MiB-to-LBA plan conversion. Header-claimed LBAs are
+  compared, never seeked to.
+
 Run one (nightly required by cargo-fuzz):
 
 ```sh

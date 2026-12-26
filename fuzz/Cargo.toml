@@ -33,6 +33,9 @@ oxidation-wpa = { path = "../crates/oxidation-wpa", default-features = false }
 # Parsers only: default features off keeps fatfs (ESP access)
 # out of the fuzz audit surface.
 oxidation-pure = { path = "../crates/oxidation-pure", default-features = false }
+# Library surface only: the separable GPT verifier, not the
+# installer binary's host-facing modules. No dependencies.
+oxidation-installer = { path = "../crates/oxidation-installer" }
 
 [[bin]]
 name = "telemetry_payload"
@@ -133,5 +136,11 @@ doc = false
 [[bin]]
 name = "pure_wizard"
 path = "fuzz_targets/pure_wizard.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "installer_gpt"
+path = "fuzz_targets/installer_gpt.rs"
 test = false
 doc = false

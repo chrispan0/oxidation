@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [telemetry_payload, web_mutation, init_parsers, log_parsers, fw_export, contain_unpack, contain_dns, ssh_privsep, ssh_authfiles, web_auth, oxpkg_parsers, net_parsers, contain_pull, wpa_parsers, pure_parsers, pure_disk, pure_wizard]
+        target: [telemetry_payload, web_mutation, init_parsers, log_parsers, fw_export, contain_unpack, contain_dns, ssh_privsep, ssh_authfiles, web_auth, oxpkg_parsers, net_parsers, contain_pull, wpa_parsers, pure_parsers, pure_disk, pure_wizard, installer_gpt]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

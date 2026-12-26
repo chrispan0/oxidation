@@ -25,12 +25,15 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::exec_plan::{self, BackupEvidence, Sha256};
+use crate::gpt::{
+    crc32, expected_lbas, verify_gpt_regions, ExpectedPartition, GptRegions, ESP_TYPE_GUID,
+    GPT_ENTRIES, GPT_ENTRIES_BYTES, GPT_ENTRY_BYTES, LINUX_FS_TYPE_GUID, MIN_TOTAL_SECTORS,
+    SECTOR_BYTES,
+};
 use crate::safety::{self, unescape_mount, PartitionPlanEntry};
 use crate::Answers;
 
-const SECTOR: u64 = 512;
-const GPT_ENTRIES: u32 = 128;
-const GPT_ENTRY_BYTES: u32 = 128;
+const SECTOR: u64 = SECTOR_BYTES as u64;
 const QCOW2_MAGIC: [u8; 4] = [0x51, 0x46, 0x49, 0xfb]; // "QFI\xfb"
 const ESP_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
 const LINUX_FS_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
@@ -785,17 +788,6 @@ pub fn render_check(a: &Answers, report: &GateReport) -> String {
 
 // ------------------------------------------------------------ GPT write
 
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
-        }
-    }
-    !crc
-}
-
 fn guid_bytes(guid: &str) -> [u8; 16] {
     let hex: String = guid.chars().filter(|c| *c != '-').collect();
     let mut raw = [0u8; 16];
@@ -823,9 +815,8 @@ fn derived_guid(seed: &str) -> [u8; 16] {
 fn partition_lbas(plan: &[PartitionPlanEntry]) -> Vec<(u64, u64)> {
     plan.iter()
         .map(|part| {
-            let start = part.start_mib * safety::MIB / SECTOR;
-            let end = (part.start_mib + part.size_mib) * safety::MIB / SECTOR - 1;
-            (start, end)
+            expected_lbas(part.start_mib, part.size_mib)
+                .expect("gate-validated partition plan range")
         })
         .collect()
 }
@@ -909,104 +900,86 @@ fn read_at(file: &mut File, offset: u64, data: &mut [u8]) -> Result<(), String> 
         .map_err(|error| format!("read at byte {offset} failed: {error}"))
 }
 
-/// Re-read and verify the GPT just written: signatures, header and
-/// entry CRCs (primary and backup), protective MBR, partition LBAs.
+/// Re-read and verify the GPT just written. The five fixed GPT
+/// regions are read at offsets derived from the expected disk
+/// size and handed to the separable parser in `crate::gpt`;
+/// header-claimed LBAs are compared there, never seeked to.
 pub fn verify_gpt(file: &mut File, target: &DisposableTarget) -> Vec<String> {
-    let mut problems = Vec::new();
     let total_sectors = target.virtual_size / SECTOR;
-    let entries_bytes = (GPT_ENTRIES * GPT_ENTRY_BYTES) as usize;
-    let entries_sectors = u64::from(GPT_ENTRIES * GPT_ENTRY_BYTES) / SECTOR;
-    let mut check_header = |file: &mut File,
-                            lba: u64,
-                            expected_backup: u64,
-                            expected_entries: u64,
-                            label: &str|
-     -> Option<Vec<u8>> {
-        let mut header = [0u8; SECTOR as usize];
-        if let Err(error) = read_at(file, lba * SECTOR, &mut header) {
-            problems.push(format!("{label} GPT header: {error}"));
-            return None;
-        }
-        if &header[0..8] != b"EFI PART" {
-            problems.push(format!("{label} GPT header: bad signature"));
-            return None;
-        }
-        let stored_crc = u32::from_le_bytes(header[16..20].try_into().unwrap());
-        let mut zeroed = header;
-        zeroed[16..20].copy_from_slice(&[0; 4]);
-        if crc32(&zeroed[..92]) != stored_crc {
-            problems.push(format!("{label} GPT header: CRC mismatch"));
-        }
-        let current_lba = u64::from_le_bytes(header[24..32].try_into().unwrap());
-        let backup_lba = u64::from_le_bytes(header[32..40].try_into().unwrap());
-        let first_usable = u64::from_le_bytes(header[40..48].try_into().unwrap());
-        let last_usable = u64::from_le_bytes(header[48..56].try_into().unwrap());
-        if current_lba != lba
-            || backup_lba != expected_backup
-            || first_usable != entries_sectors + 2
-            || last_usable != total_sectors - entries_sectors - 2
-        {
-            problems.push(format!(
-                "{label} GPT header: LBA pointers current={current_lba} \
-                 backup={backup_lba} usable={first_usable}..={last_usable} \
-                 do not match the plan"
-            ));
-        }
-        let entries_lba = u64::from_le_bytes(header[72..80].try_into().unwrap());
-        if entries_lba != expected_entries {
-            problems.push(format!(
-                "{label} GPT header: entries at LBA {entries_lba}, \
-                 expected {expected_entries}"
-            ));
-        }
-        let stored_entries_crc = u32::from_le_bytes(header[88..92].try_into().unwrap());
-        let mut entries = vec![0u8; entries_bytes];
-        if let Err(error) = read_at(file, entries_lba * SECTOR, &mut entries) {
-            problems.push(format!("{label} GPT entries: {error}"));
-            return None;
-        }
-        if crc32(&entries) != stored_entries_crc {
-            problems.push(format!("{label} GPT entries: CRC mismatch"));
-        }
-        Some(entries)
-    };
-    let primary = check_header(file, 1, total_sectors - 1, 2, "primary");
-    let backup = check_header(
-        file,
-        total_sectors - 1,
-        1,
-        total_sectors - 1 - entries_sectors,
-        "backup",
-    );
-    if let (Some(primary_entries), Some(backup_entries)) = (&primary, &backup) {
-        if primary_entries != backup_entries {
-            problems.push("backup GPT entries diverge from primary entries".into());
-        }
+    if total_sectors < MIN_TOTAL_SECTORS {
+        return vec![format!(
+            "disk of {total_sectors} sectors is too small for a GPT \
+             (needs at least {MIN_TOTAL_SECTORS})"
+        )];
     }
-    let mut mbr = [0u8; SECTOR as usize];
-    match read_at(file, 0, &mut mbr) {
-        Ok(()) => {
-            if mbr[450] != 0xee || mbr[510..512] != [0x55, 0xaa] {
-                problems.push("protective MBR: missing 0xEE partition or signature".into());
-            }
-        }
-        Err(error) => problems.push(format!("protective MBR: {error}")),
+    let mut expected = Vec::new();
+    for part in &target.partition_plan {
+        let (name, type_guid) = match part.role {
+            "efi" => ("EFI System", ESP_TYPE_GUID),
+            "boot" => ("boot", LINUX_FS_TYPE_GUID),
+            "root" => ("root", LINUX_FS_TYPE_GUID),
+            role => return vec![format!("partition plan role {role:?} has no GPT name")],
+        };
+        let Some((first_lba, last_lba)) = expected_lbas(part.start_mib, part.size_mib) else {
+            return vec![format!(
+                "partition {} plan range {} MiB + {} MiB overflows or is empty",
+                part.role, part.start_mib, part.size_mib
+            )];
+        };
+        expected.push(ExpectedPartition {
+            first_lba,
+            last_lba,
+            type_guid,
+            name,
+        });
     }
-    if let Some(entries) = primary {
-        for (i, (start, end)) in partition_lbas(&target.partition_plan).iter().enumerate() {
-            let offset = i * GPT_ENTRY_BYTES as usize;
-            let got_start =
-                u64::from_le_bytes(entries[offset + 32..offset + 40].try_into().unwrap());
-            let got_end = u64::from_le_bytes(entries[offset + 40..offset + 48].try_into().unwrap());
-            if got_start != *start || got_end != *end {
-                problems.push(format!(
-                    "partition {} LBAs {got_start}..={got_end}, plan is {start}..={end}",
-                    i + 1
-                ));
+    // Region offsets come from the expected size only, checked.
+    let region_offsets = [
+        ("protective MBR", Some(0u64), SECTOR_BYTES),
+        ("primary GPT header", Some(SECTOR), SECTOR_BYTES),
+        ("primary GPT entries", Some(2 * SECTOR), GPT_ENTRIES_BYTES),
+        (
+            "backup GPT entries",
+            (total_sectors - 33).checked_mul(SECTOR),
+            GPT_ENTRIES_BYTES,
+        ),
+        (
+            "backup GPT header",
+            (total_sectors - 1).checked_mul(SECTOR),
+            SECTOR_BYTES,
+        ),
+    ];
+    let mut regions: Vec<Vec<u8>> = Vec::new();
+    let mut problems = Vec::new();
+    for (label, offset, len) in region_offsets {
+        let Some(offset) = offset else {
+            problems.push(format!("{label}: region offset overflows"));
+            regions.push(Vec::new());
+            continue;
+        };
+        let mut buf = vec![0u8; len];
+        match read_at(file, offset, &mut buf) {
+            Ok(()) => regions.push(buf),
+            Err(error) => {
+                problems.push(format!("{label}: {error}"));
+                regions.push(Vec::new());
             }
         }
     }
-    problems
+    if !problems.is_empty() {
+        return problems;
+    }
+    verify_gpt_regions(
+        total_sectors,
+        &GptRegions {
+            mbr: &regions[0],
+            primary_header: &regions[1],
+            primary_entries: &regions[2],
+            backup_entries: &regions[3],
+            backup_header: &regions[4],
+        },
+        &expected,
+    )
 }
 
 fn hash_file(path: &Path) -> Result<String, String> {
@@ -1308,6 +1281,44 @@ mod tests {
         let mut file = File::open(&image).unwrap();
         assert!(verify_gpt(&mut file, &target).is_empty());
         assert_eq!(std::fs::metadata(&image).unwrap().len(), VIRTUAL);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpt_wire_guids_match_writer_strings() {
+        assert_eq!(guid_bytes(ESP_GUID), ESP_TYPE_GUID);
+        assert_eq!(guid_bytes(LINUX_FS_GUID), LINUX_FS_TYPE_GUID);
+    }
+
+    #[test]
+    fn verify_gpt_refuses_hostile_header_without_seeking_to_it() {
+        // A header claiming entries at u64::MAX used to overflow
+        // the verifier's read offset; now it is a plain problem.
+        let dir = temp_dir("hostile-gpt");
+        let image = make_raw(&dir, "vm.img");
+        let (backup, evidence) = make_backup(&dir);
+        let mut a = answers(&image, &backup, &evidence);
+        let report = pinned(&mut a, &sys_for(&image));
+        assert!(report.ready(), "{:?}", report.blockers);
+        execute_rehearsal(&a, NOW).unwrap();
+        let target = report.target.unwrap();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&image)
+            .unwrap();
+        let mut header = [0u8; SECTOR as usize];
+        read_at(&mut file, SECTOR, &mut header).unwrap();
+        header[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
+        header[16..20].copy_from_slice(&[0; 4]);
+        let crc = crc32(&header[..92]);
+        header[16..20].copy_from_slice(&crc.to_le_bytes());
+        write_at(&mut file, SECTOR, &header).unwrap();
+        let problems = verify_gpt(&mut file, &target);
+        assert!(
+            problems.iter().any(|p| p.contains("entries at LBA")),
+            "{problems:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

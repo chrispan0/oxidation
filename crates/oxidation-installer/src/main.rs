@@ -15,6 +15,7 @@ use std::process::ExitCode;
 
 mod disposable;
 mod exec_plan;
+mod gpt;
 mod gui;
 #[cfg(test)]
 mod parity;
