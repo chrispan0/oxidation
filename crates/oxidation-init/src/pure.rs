@@ -3804,7 +3804,8 @@ fn install_console_signal_guards() {
 /// belt-and-braces for any other caught signal), and that must
 /// not be mistaken for EOF and exit the repl. This is the
 /// post-auth oxsh repl only; pre-auth getty lines go through
-/// the capped strict-UTF-8 `console_auth::read_console_line`.
+/// the capped strict-UTF-8 deadline reader in
+/// `console_auth` (`GettyInput`).
 fn read_line_retry(stdin: &io::Stdin, line: &mut String) -> io::Result<usize> {
     loop {
         match stdin.lock().read_line(line) {
@@ -3994,8 +3995,8 @@ fn exec_firstboot_setup(
 /// authenticator and the documented fallback shell.
 fn run_console_login() -> io::Result<()> {
     use crate::console_auth::{
-        audit, failure_delay, read_console_line, read_password, shadow_path, wipe_secret,
-        ConsoleLine, ConsoleShadow, MAX_CONSOLE_LINE_BYTES,
+        audit, failure_delay, getty_timeouts, read_password, shadow_path, wipe_secret, ConsoleLine,
+        ConsoleShadow, GettyInput, MAX_CONSOLE_LINE_BYTES,
     };
 
     let admin_user = env::var("OX_ADMIN_USER").unwrap_or_else(|_| "oxidation".into());
@@ -4019,7 +4020,19 @@ fn run_console_login() -> io::Result<()> {
     ensure_sane_console_termios();
     println!();
     println!("Oxidation Pure {} Bronze", env!("CARGO_PKG_VERSION"));
-    let stdin = io::stdin();
+    // One buffered deadline reader for every prompt, so
+    // typeahead past a newline survives to the next prompt
+    // and every prompt is bounded (see console_auth for the
+    // policy: 600 s username / press-Enter, 180 s password,
+    // bounded operator override). A timeout re-prompts in
+    // this loop rather than exiting into PID 1's respawn
+    // backoff: the console stays immediately available, the
+    // shadow is reloaded on the next pass, and no respawn
+    // churn or banner reprint is needed to clear a stale
+    // partial line.
+    let mut input = GettyInput::new(io::stdin());
+    let (username_timeout, password_timeout) =
+        getty_timeouts(env::var("OX_GETTY_INPUT_TIMEOUT_MS").ok().as_deref());
     let mut failures: u32 = 0;
     let mut announced_password_login = false;
     loop {
@@ -4036,14 +4049,22 @@ fn run_console_login() -> io::Result<()> {
                 println!("First-boot setup did not finish, so no console password exists yet.");
                 print!("Press Enter to run first-boot setup now: ");
                 io::stdout().flush()?;
-                // Capped, strict-UTF-8 read like every getty
-                // line: only a clean line reruns setup; an
-                // over-long or non-UTF-8 paste re-prompts
-                // instead of triggering the rerun or killing
-                // the getty into PID 1's respawn backoff.
-                match read_console_line(&mut stdin.lock(), MAX_CONSOLE_LINE_BYTES) {
+                // Capped, strict-UTF-8, deadline-bounded read
+                // like every getty line: only a clean line
+                // reruns setup; an over-long or non-UTF-8
+                // paste re-prompts instead of triggering the
+                // rerun, and a timeout re-prompts (rechecking
+                // the shadow) instead of holding this prompt
+                // forever or triggering setup by itself.
+                // Neither is a failed attempt or audit-logged:
+                // an idle unfinished-setup console must not
+                // grow the audit log by sitting there.
+                match input.read_line(MAX_CONSOLE_LINE_BYTES, username_timeout) {
                     Ok(ConsoleLine::Line(_)) => {}
-                    Ok(ConsoleLine::TooLong | ConsoleLine::InvalidUtf8) => continue,
+                    Ok(ConsoleLine::TooLong | ConsoleLine::InvalidUtf8 | ConsoleLine::Timeout) => {
+                        println!();
+                        continue;
+                    }
                     Ok(ConsoleLine::Eof) | Err(_) => return Ok(()),
                 }
                 audit(&admin_user, "setup-rerun");
@@ -4073,9 +4094,18 @@ fn run_console_login() -> io::Result<()> {
             println!("or reboot with a seed / wizard password to enable console login.");
             print!("Press Enter to recheck: ");
             io::stdout().flush()?;
-            match read_console_line(&mut stdin.lock(), MAX_CONSOLE_LINE_BYTES) {
-                Ok(ConsoleLine::Line(_) | ConsoleLine::TooLong | ConsoleLine::InvalidUtf8) => {
-                    continue
+            // A timeout here is just the periodic recheck
+            // happening on its own: same re-prompt, no
+            // failure count, no audit line (see above).
+            match input.read_line(MAX_CONSOLE_LINE_BYTES, username_timeout) {
+                Ok(
+                    ConsoleLine::Line(_)
+                    | ConsoleLine::TooLong
+                    | ConsoleLine::InvalidUtf8
+                    | ConsoleLine::Timeout,
+                ) => {
+                    println!();
+                    continue;
                 }
                 Ok(ConsoleLine::Eof) | Err(_) => return Ok(()),
             }
@@ -4093,14 +4123,24 @@ fn run_console_login() -> io::Result<()> {
         // (which is what read_line's UTF-8 error used to do).
         // No password prompt follows a refused username; that
         // reveals only that the line was malformed, never
-        // whether an account exists.
-        let user = match read_console_line(&mut stdin.lock(), MAX_CONSOLE_LINE_BYTES) {
+        // whether an account exists. A timeout is different:
+        // nobody completed a line, so it is not a failed
+        // attempt, feeds no lockout delay, and is not
+        // audit-logged (an idle console would otherwise log
+        // forever); the partial line is already discarded
+        // and flushed by the reader, and the fresh prompt
+        // starts on its own line.
+        let user = match input.read_line(MAX_CONSOLE_LINE_BYTES, username_timeout) {
             Ok(ConsoleLine::Line(line)) => line.trim().to_string(),
             Ok(ConsoleLine::TooLong | ConsoleLine::InvalidUtf8) => {
                 failures += 1;
                 audit("-", "failure");
                 println!("Login incorrect");
                 thread::sleep(failure_delay(failures));
+                continue;
+            }
+            Ok(ConsoleLine::Timeout) => {
+                println!();
                 continue;
             }
             Ok(ConsoleLine::Eof) | Err(_) => return Ok(()),
@@ -4112,8 +4152,19 @@ fn run_console_login() -> io::Result<()> {
         // non-UTF-8 line is never truncated or lossy-decoded
         // into a credential to verify. It fails like a bad
         // password, dummy verify included, so timing does not
-        // distinguish it from a wrong password.
-        let password = match read_password("Password: ")? {
+        // distinguish it from a wrong password. A timeout
+        // verifies nothing (there is no complete credential
+        // to check, and a dummy verify would only pretend
+        // otherwise), counts as no failure, and takes no
+        // lockout delay: a slow typist or a walk-away must
+        // not grief the account into the growing delay, and
+        // echo is already restored by read_password. It is
+        // audit-logged with the typed username (sanitized by
+        // audit) because a half-authenticated prompt expiring
+        // is a real event, unlike an idle username prompt;
+        // reaching it costs a full password deadline, so it
+        // cannot be spammed faster than that.
+        let password = match read_password("Password: ", &mut input, password_timeout)? {
             ConsoleLine::Line(password) => password,
             ConsoleLine::TooLong | ConsoleLine::InvalidUtf8 => {
                 let _ = shadow.verify(&user, "");
@@ -4121,6 +4172,11 @@ fn run_console_login() -> io::Result<()> {
                 audit(&user, "failure");
                 println!("Login incorrect");
                 thread::sleep(failure_delay(failures));
+                continue;
+            }
+            ConsoleLine::Timeout => {
+                audit(&user, "timeout");
+                println!("Login timed out");
                 continue;
             }
             ConsoleLine::Eof => return Ok(()),

@@ -36,6 +36,14 @@
 //!   first-boot wizard applies when the password is set). The
 //!   remainder of a refused line is discarded up to its newline
 //!   so it cannot spill into the next prompt as a second attempt.
+//! - Every getty prompt also has a whole-line input deadline
+//!   (see `GETTY_USERNAME_TIMEOUT` / `GETTY_PASSWORD_TIMEOUT`):
+//!   a sender that never completes a line cannot hold the
+//!   prompt, the half-typed line is discarded (the tty input
+//!   queue is flushed, so a partial password cannot leak into
+//!   the next prompt), and the getty re-prompts. A timeout is
+//!   never a failed attempt: it does not feed the lockout
+//!   delay, so walking away mid-line cannot lock anyone out.
 //!
 //! Zero `unsafe`: Argon2id is the pure-Rust `argon2` crate, echo
 //! suppression is rustix termios. No C shim, no PAM.
@@ -44,8 +52,9 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Read as _, Write as _},
+    os::fd::AsFd,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Guest path of the console shadow file on persistent var.
@@ -65,6 +74,55 @@ pub const CONSOLE_AUDIT_LOG: &str = "/var/log/oxidation-console.log";
 /// root getty never allocates without bound on console input
 /// and never verifies a truncated prefix of a longer line.
 pub const MAX_CONSOLE_LINE_BYTES: usize = 8192;
+
+/// Whole-line deadline for the username and press-Enter
+/// prompts, from the moment the prompt is shown. Ten minutes
+/// matches the first-boot wizard's per-answer idle deadline
+/// (`firstboot_wizard_timeout_secs` default), so the console
+/// never demands faster typing than setup did, and an idle
+/// prompt reprints at most that often. The point is not
+/// brute-force defence (the failure delay does that) but
+/// clearing a half-typed line nobody is finishing: agetty's
+/// `--timeout` exists for the same reason, and a stale
+/// partial username should not sit on a shared console
+/// indefinitely waiting to prefix the next person's line.
+pub const GETTY_USERNAME_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Whole-line deadline for the password prompt. Shorter than
+/// the username deadline because this prompt is
+/// half-authenticated with echo off: a partial password in
+/// the tty queue and a dark prompt are exactly what a
+/// walk-away should not leave behind, and `login`'s
+/// traditional `LOGIN_TIMEOUT` is 60 s for the same state.
+/// Three minutes is triple that, for slow typists and
+/// switch/keyboard accessibility aids typing a long
+/// passphrase with no echo to check against, while still
+/// bounding how long the echo-off state can be held. It is
+/// a whole-line deadline, not an idle one: canonical tty
+/// input delivers nothing until Enter, so per-keystroke
+/// idle reset is not observable without taking over the
+/// line discipline the way the wizard does, and a dribble
+/// sender must not be able to extend the hold either.
+pub const GETTY_PASSWORD_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// The getty prompt deadlines, with an operator/test
+/// override: `OX_GETTY_INPUT_TIMEOUT_MS` (set by PID 1 or
+/// root, the same trust as `OX_CONSOLE_SHADOW`) replaces
+/// both deadlines when it parses to 100 ms..=1 h. Anything
+/// else -- absent, malformed, zero, absurd -- falls through
+/// to the defaults, so the override can never disable the
+/// deadline or make it unbounded, only move it within
+/// bounds an operator chose. Pure function so the policy is
+/// unit-tested, not just described.
+pub fn getty_timeouts(env_value: Option<&str>) -> (Duration, Duration) {
+    if let Some(ms) = env_value.and_then(|value| value.parse::<u64>().ok()) {
+        if (100..=3_600_000).contains(&ms) {
+            let timeout = Duration::from_millis(ms);
+            return (timeout, timeout);
+        }
+    }
+    (GETTY_USERNAME_TIMEOUT, GETTY_PASSWORD_TIMEOUT)
+}
 
 /// Cap on a password `hash_password` will hash, matching
 /// oxidation-pure's `hash_console_password`: a longer plaintext
@@ -359,12 +417,90 @@ pub fn audit(user: &str, outcome: &str) {
 /// typed. `Eof` is a clean end of input with no partial line;
 /// a partial line at EOF is returned as `Line` (or refused),
 /// matching what `BufRead::read_line` used to deliver.
+/// `Timeout` is the deadline reader's whole-line deadline
+/// expiring with no complete line: the partial line is
+/// discarded whole, exactly like a refusal, but the caller
+/// must not count it as a failed attempt (see the module
+/// contract). The untimed `read_console_line` never returns
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleLine {
     Line(String),
     TooLong,
     InvalidUtf8,
     Eof,
+    Timeout,
+}
+
+/// Accumulates one console line under the cap: stores at
+/// most `max_bytes + 1` bytes (enough to decide the cap
+/// after stripping one trailing CR), counts and discards
+/// the rest, so memory stays bounded however long the line
+/// is. Shared by the untimed reader and the deadline
+/// reader so both classify a line identically.
+#[derive(Default)]
+struct LineAccumulator {
+    stored: Vec<u8>,
+    total: usize,
+    saw_any: bool,
+}
+
+impl LineAccumulator {
+    /// Feed one newline-free segment of the line.
+    fn feed(&mut self, segment: &[u8], max_bytes: usize) {
+        if segment.is_empty() {
+            return;
+        }
+        self.saw_any = true;
+        let room = max_bytes
+            .saturating_add(1)
+            .saturating_sub(self.stored.len());
+        let copy = segment.len().min(room);
+        self.stored.extend_from_slice(&segment[..copy]);
+        // Saturating: the count only has to stay above the
+        // cap once it passes it.
+        self.total = self.total.saturating_add(segment.len());
+    }
+
+    /// Classify the finished line. `terminated` is true when
+    /// a newline ended it; at EOF a pending partial line is
+    /// still delivered (or refused), and no partial line at
+    /// all is a clean `Eof`. Exactly one trailing CR is
+    /// stripped; other trailing whitespace, including spaces
+    /// in a password, is preserved.
+    fn finish(mut self, max_bytes: usize, terminated: bool) -> ConsoleLine {
+        if !terminated && !self.saw_any {
+            return ConsoleLine::Eof;
+        }
+        if self.stored.last() == Some(&b'\r') && self.total <= max_bytes.saturating_add(1) {
+            // One CR of a CRLF terminator is not content. When
+            // the line overflowed storage the last stored byte
+            // is not the line's last byte, so this only runs
+            // when the whole line fit in `stored`.
+            self.stored.pop();
+            self.total -= 1;
+        }
+        if self.total > max_bytes {
+            self.stored.fill(0);
+            return ConsoleLine::TooLong;
+        }
+        match String::from_utf8(self.stored) {
+            Ok(line) => ConsoleLine::Line(line),
+            Err(error) => {
+                let mut bytes = error.into_bytes();
+                bytes.fill(0);
+                ConsoleLine::InvalidUtf8
+            }
+        }
+    }
+
+    /// Discard a partial line without handing any of it back.
+    fn wipe(&mut self) {
+        self.stored.fill(0);
+        self.stored.clear();
+        self.total = 0;
+        self.saw_any = false;
+    }
 }
 
 /// Best-effort wipe of a plaintext password copy before it is
@@ -391,64 +527,180 @@ pub fn read_console_line<R: io::BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<ConsoleLine> {
-    let mut stored: Vec<u8> = Vec::new();
-    // Content bytes seen, excluding the newline but including
-    // a possible trailing CR. Saturating: the count only has
-    // to stay above the cap once it passes it.
-    let mut total: usize = 0;
-    let mut saw_any = false;
+    let mut line = LineAccumulator::default();
     loop {
         let chunk = match reader.fill_buf() {
             Ok(chunk) => chunk,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
-                stored.fill(0);
+                line.wipe();
                 return Err(error);
             }
         };
         if chunk.is_empty() {
             // EOF: clean only when no partial line is pending.
-            if !saw_any {
-                return Ok(ConsoleLine::Eof);
-            }
-            break;
+            return Ok(line.finish(max_bytes, false));
         }
-        saw_any = true;
         let (take, terminated) = match chunk.iter().position(|&byte| byte == b'\n') {
             Some(index) => (index, true),
             None => (chunk.len(), false),
         };
-        // Keep at most max_bytes + 1 bytes: enough to decide
-        // the cap after stripping one trailing CR, never the
-        // whole of an over-long line.
-        let room = max_bytes.saturating_add(1).saturating_sub(stored.len());
-        let copy = take.min(room);
-        stored.extend_from_slice(&chunk[..copy]);
-        total = total.saturating_add(take);
+        line.feed(&chunk[..take], max_bytes);
         reader.consume(take + usize::from(terminated));
         if terminated {
-            break;
+            return Ok(line.finish(max_bytes, true));
         }
     }
-    if stored.last() == Some(&b'\r') && total <= max_bytes.saturating_add(1) {
-        // One CR of a CRLF terminator is not content. When the
-        // line overflowed storage the last stored byte is not
-        // the line's last byte, so this only runs when the
-        // whole line fit in `stored`.
-        stored.pop();
-        total -= 1;
-    }
-    if total > max_bytes {
-        stored.fill(0);
-        return Ok(ConsoleLine::TooLong);
-    }
-    match String::from_utf8(stored) {
-        Ok(line) => Ok(ConsoleLine::Line(line)),
-        Err(error) => {
-            let mut bytes = error.into_bytes();
-            bytes.fill(0);
-            Ok(ConsoleLine::InvalidUtf8)
+}
+
+/// The getty's console input: a buffered reader over the
+/// console fd that reads one line under a whole-line
+/// deadline. This is the deadline half of the wizard's
+/// mechanism (reader thread + `recv_timeout` per answer)
+/// adapted to a single canonical-mode console: rustix
+/// `poll` is a safe wrapper, so no new unchecked code and no new
+/// dependency, and unlike a reader thread nothing is left
+/// blocked on the fd after a timeout to steal bytes from
+/// the next prompt or race the echo restore. Bytes read
+/// past a newline are kept for the next prompt, so
+/// typeahead and pasted `user\npassword\n` still work and
+/// a line already buffered is delivered without waiting.
+pub struct GettyInput<R> {
+    inner: R,
+    /// Bytes read from the fd but not yet consumed (the
+    /// remainder of a chunk past a newline). Bounded by the
+    /// read chunk size; over-long lines are counted and
+    /// discarded by the accumulator, never buffered whole.
+    pending: Vec<u8>,
+    /// The fd reached EOF; a pending partial line is still
+    /// delivered first, then every read is a clean `Eof`.
+    eof: bool,
+}
+
+impl<R: io::Read + AsFd> GettyInput<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+            eof: false,
         }
+    }
+
+    /// Read one line, giving up with `ConsoleLine::Timeout`
+    /// when no complete line has arrived within `timeout`
+    /// of the call. Activity does not extend the deadline:
+    /// a dribble of bytes with no newline times out on the
+    /// same schedule as silence. On timeout the partial
+    /// line is wiped and the tty input queue is flushed
+    /// (best-effort; a pipe has no queue to flush), so a
+    /// half-typed password still sitting in the canonical
+    /// line buffer cannot prefix -- or be audit-logged as
+    /// part of -- the next prompt's line. Typeahead queued
+    /// behind the partial line is discarded with it, the
+    /// agetty flush behaviour. EINTR retries against the
+    /// same deadline; Ctrl-C at the prompt is guarded in
+    /// the getty, so an interrupted wait means "retype",
+    /// not EOF and not a deadline extension.
+    pub fn read_line(&mut self, max_bytes: usize, timeout: Duration) -> io::Result<ConsoleLine> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut line = LineAccumulator::default();
+        loop {
+            if !self.pending.is_empty() {
+                let chunk = std::mem::take(&mut self.pending);
+                match chunk.iter().position(|&byte| byte == b'\n') {
+                    Some(index) => {
+                        line.feed(&chunk[..index], max_bytes);
+                        self.pending = chunk[index + 1..].to_vec();
+                        return Ok(line.finish(max_bytes, true));
+                    }
+                    None => line.feed(&chunk, max_bytes),
+                }
+                continue;
+            }
+            if self.eof {
+                return Ok(line.finish(max_bytes, false));
+            }
+            let Some(deadline) = deadline else {
+                // No deadline arithmetic overflow is possible
+                // with the bounded timeouts above; treat an
+                // unrepresentable deadline as expired rather
+                // than waiting unbounded.
+                line.wipe();
+                self.flush_input_queue();
+                return Ok(ConsoleLine::Timeout);
+            };
+            if !self.wait_readable(deadline)? {
+                line.wipe();
+                self.flush_input_queue();
+                return Ok(ConsoleLine::Timeout);
+            }
+            let mut chunk = [0u8; 4096];
+            match self.inner.read(&mut chunk) {
+                Ok(0) => self.eof = true,
+                Ok(read) => self.pending = chunk[..read].to_vec(),
+                // EINTR and a WouldBlock race (poll said
+                // ready, another reader or a mode change got
+                // there first) both retry against the same
+                // deadline rather than exiting the getty.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    line.wipe();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Wait until `deadline` for the fd to become readable.
+    /// `Ok(false)` is the deadline expiring; HUP/ERR count
+    /// as readable so the following read reports EOF or the
+    /// real error instead of the wait masking it as a
+    /// timeout. The remaining time is recomputed after
+    /// every wakeup, so EINTR (Ctrl-C at the prompt) and
+    /// spurious wakeups can never extend the deadline.
+    fn wait_readable(&self, deadline: Instant) -> io::Result<bool> {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(false);
+            };
+            let timespec = Timespec {
+                tv_sec: remaining.as_secs().min(i64::MAX as u64) as i64,
+                tv_nsec: i64::from(remaining.subsec_nanos()),
+            };
+            let mut fds = [PollFd::new(&self.inner, PollFlags::IN)];
+            match poll(&mut fds, Some(&timespec)) {
+                Ok(0) => return Ok(false),
+                Ok(_) => {
+                    let revents = fds[0].revents();
+                    if revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+                        return Ok(true);
+                    }
+                    if revents.contains(PollFlags::NVAL) {
+                        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                    }
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Discard input the kernel is still holding (the
+    /// canonical-mode partial line) after a timeout.
+    /// Best-effort: a non-tty stdin has no input queue and
+    /// the error is ignored; bytes a pipe sender sends
+    /// after the timeout are simply the next line.
+    fn flush_input_queue(&self) {
+        let _ = rustix::termios::tcflush(&self.inner, rustix::termios::QueueSelector::IFlush);
     }
 }
 
@@ -458,13 +710,18 @@ pub fn read_console_line<R: io::BufRead>(
 /// prompt starts on a fresh line. Over-long and non-UTF-8 lines
 /// come back as whole-line refusals (see `ConsoleLine`), never
 /// as a truncated or lossy password to verify; echo is restored
-/// on every path, including a read error.
-pub fn read_password(prompt: &str) -> io::Result<ConsoleLine> {
+/// on every path, including a read error and a timeout, so a
+/// timed-out password prompt never leaves the console dark.
+pub fn read_password(
+    prompt: &str,
+    input: &mut GettyInput<io::Stdin>,
+    timeout: Duration,
+) -> io::Result<ConsoleLine> {
     print!("{prompt}");
     io::stdout().flush()?;
     let stdin = io::stdin();
     let restore = disable_echo(&stdin);
-    let result = read_console_line(&mut stdin.lock(), MAX_CONSOLE_LINE_BYTES);
+    let result = input.read_line(MAX_CONSOLE_LINE_BYTES, timeout);
     if let Some(termios) = restore {
         let _ = rustix::termios::tcsetattr(&stdin, rustix::termios::OptionalActions::Now, &termios);
         println!();
@@ -841,5 +1098,150 @@ mod tests {
         assert_eq!(audit_field(""), "-");
         assert_eq!(audit_field(&"u".repeat(200)).len(), 64);
         assert_eq!(audit_field("x\u{202e}y"), "x?y");
+    }
+
+    #[test]
+    fn getty_timeout_policy_defaults_and_bounded_override() {
+        assert_eq!(
+            getty_timeouts(None),
+            (GETTY_USERNAME_TIMEOUT, GETTY_PASSWORD_TIMEOUT)
+        );
+        assert_eq!(GETTY_USERNAME_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(GETTY_PASSWORD_TIMEOUT, Duration::from_secs(180));
+        // A valid override moves both deadlines together.
+        assert_eq!(
+            getty_timeouts(Some("2000")),
+            (Duration::from_secs(2), Duration::from_secs(2))
+        );
+        assert_eq!(
+            getty_timeouts(Some("100")),
+            (Duration::from_millis(100), Duration::from_millis(100))
+        );
+        // Malformed, zero, and absurd values can never
+        // disable the deadline or make it unbounded.
+        for bad in ["", "soon", "0", "99", "3600001", "-5", " 2000"] {
+            assert_eq!(
+                getty_timeouts(Some(bad)),
+                (GETTY_USERNAME_TIMEOUT, GETTY_PASSWORD_TIMEOUT),
+                "{bad:?}"
+            );
+        }
+    }
+
+    fn getty_pair() -> (
+        GettyInput<std::os::unix::net::UnixStream>,
+        std::os::unix::net::UnixStream,
+    ) {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        (GettyInput::new(reader), writer)
+    }
+
+    #[test]
+    fn getty_line_times_out_discards_partial_then_recovers() {
+        let (mut input, mut writer) = getty_pair();
+        writer.write_all(b"partial-no-newline").unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            input.read_line(64, Duration::from_millis(150)).unwrap(),
+            ConsoleLine::Timeout
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The partial line is gone, not a prefix of the next
+        // prompt's line (the password-into-username leak).
+        writer.write_all(b"oxidation\n").unwrap();
+        assert_eq!(
+            input.read_line(64, Duration::from_secs(5)).unwrap(),
+            ConsoleLine::Line("oxidation".into())
+        );
+        // Silence alone times out the same way.
+        assert_eq!(
+            input.read_line(64, Duration::from_millis(100)).unwrap(),
+            ConsoleLine::Timeout
+        );
+    }
+
+    #[test]
+    fn getty_line_slow_typing_within_deadline_still_works() {
+        let (mut input, mut writer) = getty_pair();
+        let sender = std::thread::spawn(move || {
+            for part in [&b"correct "[..], b"horse", b"\n"] {
+                writer.write_all(part).unwrap();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            writer
+        });
+        assert_eq!(
+            input.read_line(64, Duration::from_secs(5)).unwrap(),
+            ConsoleLine::Line("correct horse".into())
+        );
+        drop(sender.join().unwrap());
+        assert_eq!(
+            input.read_line(64, Duration::from_secs(5)).unwrap(),
+            ConsoleLine::Eof
+        );
+    }
+
+    #[test]
+    fn getty_line_dribble_does_not_extend_deadline() {
+        // Whole-line deadline: activity without a newline
+        // must not keep the prompt alive indefinitely.
+        let (mut input, mut writer) = getty_pair();
+        let sender = std::thread::spawn(move || {
+            for _ in 0..20 {
+                if writer.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        });
+        let started = Instant::now();
+        assert_eq!(
+            input.read_line(64, Duration::from_millis(250)).unwrap(),
+            ConsoleLine::Timeout
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "dribble extended the deadline: {:?}",
+            started.elapsed()
+        );
+        drop(input);
+        sender.join().unwrap();
+    }
+
+    #[test]
+    fn getty_line_buffered_typeahead_cap_and_refusals() {
+        let (mut input, mut writer) = getty_pair();
+        // Typeahead read past the first newline is kept for
+        // the next prompt and delivered without waiting.
+        writer.write_all(b"user\npass word\n").unwrap();
+        assert_eq!(
+            input.read_line(64, Duration::from_millis(100)).unwrap(),
+            ConsoleLine::Line("user".into())
+        );
+        assert_eq!(
+            input.read_line(64, Duration::from_millis(100)).unwrap(),
+            ConsoleLine::Line("pass word".into())
+        );
+        // Same cap / strict-UTF-8 classification as the
+        // untimed reader, and a partial line at EOF.
+        writer.write_all(b"toolongline\n\xff\npartial").unwrap();
+        drop(writer);
+        assert_eq!(
+            input.read_line(4, Duration::from_secs(5)).unwrap(),
+            ConsoleLine::TooLong
+        );
+        assert_eq!(
+            input.read_line(4, Duration::from_secs(5)).unwrap(),
+            ConsoleLine::InvalidUtf8
+        );
+        assert_eq!(
+            input.read_line(64, Duration::from_secs(5)).unwrap(),
+            ConsoleLine::Line("partial".into())
+        );
+        assert_eq!(
+            input.read_line(64, Duration::from_secs(5)).unwrap(),
+            ConsoleLine::Eof
+        );
     }
 }

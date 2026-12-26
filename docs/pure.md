@@ -286,7 +286,13 @@ UTF-8: an over-long or non-UTF-8 line is refused whole and
 counted as a failed attempt (with the usual delay), never
 truncated or lossy-decoded into a different credential to
 verify, and its remainder is discarded so it cannot spill
-into the next prompt. The built-in oxsh
+into the next prompt. Every getty prompt also has a
+whole-line input deadline (600 s at the username and
+press-Enter prompts, 180 s at the password prompt): a line
+nobody finishes is discarded, the tty input queue is
+flushed so a partial password cannot leak into the next
+prompt, and the getty re-prompts without counting a failed
+attempt or feeding the lockout delay. The built-in oxsh
 fallback shell has no job control: Ctrl-C interrupts its
 foreground `run` child, Ctrl-Z is disabled for the oxsh
 session so it cannot wedge the shell.

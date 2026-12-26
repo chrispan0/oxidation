@@ -301,8 +301,11 @@ and keyless ISO + NoCloud cidata seed disk to SSH login.
   root locked by default, lockout + audit log; getty lines are
   capped at 8192 bytes and non-UTF-8 or over-long lines are
   refused whole as failed attempts, never truncated into a
-  credential to verify); SSH is key-only
-  admin. Without `--console-password-file` at install, a seed,
+  credential to verify, and every prompt has a whole-line
+  input deadline -- 600 s username/press-Enter, 180 s
+  password -- after which the partial line is discarded and
+  the getty re-prompts without counting a failure); SSH is
+  key-only admin. Without `--console-password-file` at install, a seed,
   or a wizard password, the console is locked and SSH is the
   only login. A password-only first identity has no SSH key
   until the operator adds one from the console; there is no
