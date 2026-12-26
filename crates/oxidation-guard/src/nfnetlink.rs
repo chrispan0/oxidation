@@ -81,14 +81,31 @@ const TYPE_ICMPV6_TYPE: u32 = 29;
 
 const REG1: u32 = 1; // NFT_REG_1, the one data register we use
 
-fn attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
-    let len = (4 + payload.len()) as u16;
+/// Append one nfnetlink attribute. Fallible: the attribute
+/// length field is u16, so a payload that does not fit --
+/// reachable here through a nested set-element list built
+/// from an unbounded port/source count in `Config`, not just
+/// a long name -- is refused instead of truncating the
+/// length, which would make the kernel parse the payload
+/// tail as attributes and could silently widen the policy.
+fn attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) -> Result<(), String> {
+    let len = payload
+        .len()
+        .checked_add(4)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| {
+            format!(
+                "guard: nfnetlink attribute kind {kind} payload {} bytes exceeds u16 length field",
+                payload.len()
+            )
+        })?;
     out.extend_from_slice(&len.to_ne_bytes());
     out.extend_from_slice(&kind.to_ne_bytes());
     out.extend_from_slice(payload);
     while !out.len().is_multiple_of(4) {
         out.push(0);
     }
+    Ok(())
 }
 
 // nfnetlink attribute integers are big-endian (libnftnl encodes
@@ -96,29 +113,29 @@ fn attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 // with ntohl). This is the one place that differs from rtnetlink.
 // Register *data* values (cmp/bitwise operands) are not attributes
 // and keep their in-register byte order at their call sites.
-fn attr_u32(out: &mut Vec<u8>, kind: u16, value: u32) {
-    attr(out, kind, &value.to_be_bytes());
+fn attr_u32(out: &mut Vec<u8>, kind: u16, value: u32) -> Result<(), String> {
+    attr(out, kind, &value.to_be_bytes())
 }
 
-fn attr_u64(out: &mut Vec<u8>, kind: u16, value: u64) {
-    attr(out, kind, &value.to_be_bytes());
+fn attr_u64(out: &mut Vec<u8>, kind: u16, value: u64) -> Result<(), String> {
+    attr(out, kind, &value.to_be_bytes())
 }
 
-fn attr_str(out: &mut Vec<u8>, kind: u16, value: &str) {
+fn attr_str(out: &mut Vec<u8>, kind: u16, value: &str) -> Result<(), String> {
     let mut bytes = value.as_bytes().to_vec();
     bytes.push(0);
-    attr(out, kind, &bytes);
+    attr(out, kind, &bytes)
 }
 
-fn attr_nested(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
-    attr(out, kind | NLA_F_NESTED, payload);
+fn attr_nested(out: &mut Vec<u8>, kind: u16, payload: &[u8]) -> Result<(), String> {
+    attr(out, kind | NLA_F_NESTED, payload)
 }
 
 /// nft_data: nested { NFTA_DATA_VALUE = bytes }.
-fn data_attr(out: &mut Vec<u8>, kind: u16, bytes: &[u8]) {
+fn data_attr(out: &mut Vec<u8>, kind: u16, bytes: &[u8]) -> Result<(), String> {
     let mut inner = Vec::new();
-    attr(&mut inner, 1, bytes); // NFTA_DATA_VALUE
-    attr_nested(out, kind, &inner);
+    attr(&mut inner, 1, bytes)?; // NFTA_DATA_VALUE
+    attr_nested(out, kind, &inner)
 }
 
 struct Batch {
@@ -182,24 +199,24 @@ impl Batch {
     }
 }
 
-fn table_attrs() -> Vec<u8> {
+fn table_attrs() -> Result<Vec<u8>, String> {
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, TABLE); // NFTA_TABLE_NAME
-    attr_u32(&mut attrs, 2, 0); // NFTA_TABLE_FLAGS: not dormant
-    attrs
+    attr_str(&mut attrs, 1, TABLE)?; // NFTA_TABLE_NAME
+    attr_u32(&mut attrs, 2, 0)?; // NFTA_TABLE_FLAGS: not dormant
+    Ok(attrs)
 }
 
-fn chain_attrs(name: &str, hook: u32, policy: u32) -> Vec<u8> {
+fn chain_attrs(name: &str, hook: u32, policy: u32) -> Result<Vec<u8>, String> {
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, TABLE); // NFTA_CHAIN_TABLE
-    attr_str(&mut attrs, 3, name); // NFTA_CHAIN_NAME
+    attr_str(&mut attrs, 1, TABLE)?; // NFTA_CHAIN_TABLE
+    attr_str(&mut attrs, 3, name)?; // NFTA_CHAIN_NAME
     let mut hook_attrs = Vec::new();
-    attr_u32(&mut hook_attrs, 1, hook); // NFTA_HOOK_HOOKNUM
-    attr_u32(&mut hook_attrs, 2, 0); // NFTA_HOOK_PRIORITY: filter
-    attr_nested(&mut attrs, 4, &hook_attrs); // NFTA_CHAIN_HOOK
-    attr_u32(&mut attrs, 5, policy); // NFTA_CHAIN_POLICY
-    attr_str(&mut attrs, 7, "filter"); // NFTA_CHAIN_TYPE
-    attrs
+    attr_u32(&mut hook_attrs, 1, hook)?; // NFTA_HOOK_HOOKNUM
+    attr_u32(&mut hook_attrs, 2, 0)?; // NFTA_HOOK_PRIORITY: filter
+    attr_nested(&mut attrs, 4, &hook_attrs)?; // NFTA_CHAIN_HOOK
+    attr_u32(&mut attrs, 5, policy)?; // NFTA_CHAIN_POLICY
+    attr_str(&mut attrs, 7, "filter")?; // NFTA_CHAIN_TYPE
+    Ok(attrs)
 }
 
 /// One anonymous constant set plus its elements. Returns the set id
@@ -211,7 +228,7 @@ fn add_anon_set(
     key_len: u32,
     interval: bool,
     elements: &[(Vec<u8>, Option<Vec<u8>>)], // (key, inclusive key_end)
-) -> (String, u32) {
+) -> Result<(String, u32), String> {
     *next_id += 1;
     let id = *next_id;
     let name = format!("__set{id}");
@@ -220,29 +237,31 @@ fn add_anon_set(
         flags |= NFT_SET_INTERVAL;
     }
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, TABLE); // NFTA_SET_TABLE
-    attr_str(&mut attrs, 2, &name); // NFTA_SET_NAME
-    attr_u32(&mut attrs, 3, flags); // NFTA_SET_FLAGS
-    attr_u32(&mut attrs, 4, key_type); // NFTA_SET_KEY_TYPE
-    attr_u32(&mut attrs, 5, key_len); // NFTA_SET_KEY_LEN
+    attr_str(&mut attrs, 1, TABLE)?; // NFTA_SET_TABLE
+    attr_str(&mut attrs, 2, &name)?; // NFTA_SET_NAME
+    attr_u32(&mut attrs, 3, flags)?; // NFTA_SET_FLAGS
+    attr_u32(&mut attrs, 4, key_type)?; // NFTA_SET_KEY_TYPE
+    attr_u32(&mut attrs, 5, key_len)?; // NFTA_SET_KEY_LEN
     let mut desc = Vec::new();
+    let desc_size = elements
+        .iter()
+        .map(|(_, end)| if end.is_some() { 2usize } else { 1 })
+        .sum::<usize>();
     attr_u32(
         &mut desc,
         1,
-        elements
-            .iter()
-            .map(|(_, end)| if end.is_some() { 2 } else { 1 })
-            .sum::<usize>() as u32,
-    ); // NFTA_SET_DESC_SIZE
-    attr_nested(&mut attrs, 9, &desc); // NFTA_SET_DESC
-    attr_u32(&mut attrs, 10, id); // NFTA_SET_ID
+        u32::try_from(desc_size)
+            .map_err(|_| "guard: set element count exceeds u32 desc size".to_string())?,
+    )?; // NFTA_SET_DESC_SIZE
+    attr_nested(&mut attrs, 9, &desc)?; // NFTA_SET_DESC
+    attr_u32(&mut attrs, 10, id)?; // NFTA_SET_ID
     batch.nft(NFT_MSG_NEWSET, NLM_F_CREATE, &attrs);
 
     let mut list = Vec::new();
     for (key, key_end) in elements {
         let mut elem = Vec::new();
-        data_attr(&mut elem, 1, key); // NFTA_SET_ELEM_KEY
-        attr_nested(&mut list, 1, &elem); // NFTA_LIST_ELEM
+        data_attr(&mut elem, 1, key)?; // NFTA_SET_ELEM_KEY
+        attr_nested(&mut list, 1, &elem)?; // NFTA_LIST_ELEM
         if let Some(end) = key_end {
             // Interval sets encode [start, end] as a start element
             // plus an exclusive-end element (end + 1) flagged
@@ -261,138 +280,145 @@ fn add_anon_set(
             }
             if !carry {
                 let mut elem = Vec::new();
-                data_attr(&mut elem, 1, &exclusive);
-                attr_u32(&mut elem, 3, 1); // NFTA_SET_ELEM_FLAGS = INTERVAL_END
-                attr_nested(&mut list, 1, &elem);
+                data_attr(&mut elem, 1, &exclusive)?;
+                attr_u32(&mut elem, 3, 1)?; // NFTA_SET_ELEM_FLAGS = INTERVAL_END
+                attr_nested(&mut list, 1, &elem)?;
             }
         }
     }
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, TABLE); // NFTA_SET_ELEM_LIST_TABLE
-    attr_str(&mut attrs, 2, &name); // NFTA_SET_ELEM_LIST_SET
-    attr_nested(&mut attrs, 3, &list); // NFTA_SET_ELEM_LIST_ELEMENTS
-    attr_u32(&mut attrs, 4, id); // NFTA_SET_ELEM_LIST_SET_ID
+    attr_str(&mut attrs, 1, TABLE)?; // NFTA_SET_ELEM_LIST_TABLE
+    attr_str(&mut attrs, 2, &name)?; // NFTA_SET_ELEM_LIST_SET
+    attr_nested(&mut attrs, 3, &list)?; // NFTA_SET_ELEM_LIST_ELEMENTS
+    attr_u32(&mut attrs, 4, id)?; // NFTA_SET_ELEM_LIST_SET_ID
     batch.nft(NFT_MSG_NEWSETELEM, NLM_F_CREATE, &attrs);
-    (name, id)
+    Ok((name, id))
 }
 
 /// Named dynamic meter set (ssh_rate4/6): elements are added by the
 /// dynset expression at packet time, each carrying a limit.
-fn add_meter_set(batch: &mut Batch, next_id: &mut u32, name: &str, key_type: u32, key_len: u32) {
+fn add_meter_set(
+    batch: &mut Batch,
+    next_id: &mut u32,
+    name: &str,
+    key_type: u32,
+    key_len: u32,
+) -> Result<(), String> {
     *next_id += 1;
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, TABLE);
-    attr_str(&mut attrs, 2, name);
-    attr_u32(&mut attrs, 3, NFT_SET_EVAL);
-    attr_u32(&mut attrs, 4, key_type);
-    attr_u32(&mut attrs, 5, key_len);
+    attr_str(&mut attrs, 1, TABLE)?;
+    attr_str(&mut attrs, 2, name)?;
+    attr_u32(&mut attrs, 3, NFT_SET_EVAL)?;
+    attr_u32(&mut attrs, 4, key_type)?;
+    attr_u32(&mut attrs, 5, key_len)?;
     // No NFTA_SET_DESC: a dynamic meter set has no fixed size (the
     // kernel rejects a desc size here); nft list renders size 65535
     // as the dynamic-set default.
-    attr_u32(&mut attrs, 10, *next_id); // NFTA_SET_ID
+    attr_u32(&mut attrs, 10, *next_id)?; // NFTA_SET_ID
     batch.nft(NFT_MSG_NEWSET, NLM_F_CREATE, &attrs);
+    Ok(())
 }
 
 // --- expressions -------------------------------------------------------
 // Each returns the NFTA_LIST_ELEM payload for one expression:
 // { NFTA_EXPR_NAME, NFTA_EXPR_DATA { ... } }.
 
-fn expr(name: &str, data: &[u8]) -> Vec<u8> {
+fn expr(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut inner = Vec::new();
-    attr_str(&mut inner, 1, name); // NFTA_EXPR_NAME
-    attr_nested(&mut inner, 2, data); // NFTA_EXPR_DATA
-    inner
+    attr_str(&mut inner, 1, name)?; // NFTA_EXPR_NAME
+    attr_nested(&mut inner, 2, data)?; // NFTA_EXPR_DATA
+    Ok(inner)
 }
 
-fn expr_meta(key: u32) -> Vec<u8> {
+fn expr_meta(key: u32) -> Result<Vec<u8>, String> {
     // nft_meta_keys: NFPROTO=15, L4PROTO=16, IIFNAME=6
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, REG1); // NFTA_META_DREG
-    attr_u32(&mut data, 2, key); // NFTA_META_KEY
+    attr_u32(&mut data, 1, REG1)?; // NFTA_META_DREG
+    attr_u32(&mut data, 2, key)?; // NFTA_META_KEY
     expr("meta", &data)
 }
 
-fn expr_cmp(op: u32, bytes: &[u8]) -> Vec<u8> {
+fn expr_cmp(op: u32, bytes: &[u8]) -> Result<Vec<u8>, String> {
     // nft_cmp_ops: EQ=0, NEQ=1
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, REG1); // NFTA_CMP_SREG
-    attr_u32(&mut data, 2, op); // NFTA_CMP_OP
-    data_attr(&mut data, 3, bytes); // NFTA_CMP_DATA
+    attr_u32(&mut data, 1, REG1)?; // NFTA_CMP_SREG
+    attr_u32(&mut data, 2, op)?; // NFTA_CMP_OP
+    data_attr(&mut data, 3, bytes)?; // NFTA_CMP_DATA
     expr("cmp", &data)
 }
 
-fn expr_payload(base: u32, offset: u32, len: u32) -> Vec<u8> {
+fn expr_payload(base: u32, offset: u32, len: u32) -> Result<Vec<u8>, String> {
     // nft_payload_bases: NETWORK=1, TRANSPORT=2
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, REG1); // NFTA_PAYLOAD_DREG
-    attr_u32(&mut data, 2, base); // NFTA_PAYLOAD_BASE
-    attr_u32(&mut data, 3, offset); // NFTA_PAYLOAD_OFFSET
-    attr_u32(&mut data, 4, len); // NFTA_PAYLOAD_LEN
+    attr_u32(&mut data, 1, REG1)?; // NFTA_PAYLOAD_DREG
+    attr_u32(&mut data, 2, base)?; // NFTA_PAYLOAD_BASE
+    attr_u32(&mut data, 3, offset)?; // NFTA_PAYLOAD_OFFSET
+    attr_u32(&mut data, 4, len)?; // NFTA_PAYLOAD_LEN
     expr("payload", &data)
 }
 
-fn expr_ct_state_bitwise_cmp(mask: u32) -> Vec<Vec<u8>> {
+fn expr_ct_state_bitwise_cmp(mask: u32) -> Result<Vec<Vec<u8>>, String> {
     // ct load state; bitwise reg &= mask; cmp neq 0. This is how
     // `ct state established,related` (mask 0x6), `invalid` (0x1)
     // and `new` (0x8) are encoded; bits are ip_conntrack_info.
     let mut ct = Vec::new();
-    attr_u32(&mut ct, 1, REG1); // NFTA_CT_DREG
-    attr_u32(&mut ct, 2, 0); // NFTA_CT_KEY = NFT_CT_STATE
+    attr_u32(&mut ct, 1, REG1)?; // NFTA_CT_DREG
+    attr_u32(&mut ct, 2, 0)?; // NFTA_CT_KEY = NFT_CT_STATE
     let mut bitwise = Vec::new();
-    attr_u32(&mut bitwise, 1, REG1); // SREG
-    attr_u32(&mut bitwise, 2, REG1); // DREG
-    attr_u32(&mut bitwise, 3, 4); // LEN
-    data_attr(&mut bitwise, 4, &mask.to_ne_bytes()); // MASK
-    data_attr(&mut bitwise, 5, &0u32.to_ne_bytes()); // XOR
-    vec![
-        expr("ct", &ct),
-        expr("bitwise", &bitwise),
-        expr_cmp(1, &0u32.to_ne_bytes()),
-    ]
+    attr_u32(&mut bitwise, 1, REG1)?; // SREG
+    attr_u32(&mut bitwise, 2, REG1)?; // DREG
+    attr_u32(&mut bitwise, 3, 4)?; // LEN
+    data_attr(&mut bitwise, 4, &mask.to_ne_bytes())?; // MASK
+    data_attr(&mut bitwise, 5, &0u32.to_ne_bytes())?; // XOR
+    Ok(vec![
+        expr("ct", &ct)?,
+        expr("bitwise", &bitwise)?,
+        expr_cmp(1, &0u32.to_ne_bytes())?,
+    ])
 }
 
-fn expr_verdict(code: u32) -> Vec<u8> {
+fn expr_verdict(code: u32) -> Result<Vec<u8>, String> {
     let mut verdict = Vec::new();
-    attr_u32(&mut verdict, 1, code); // NFTA_VERDICT_CODE
+    attr_u32(&mut verdict, 1, code)?; // NFTA_VERDICT_CODE
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, 0); // NFTA_IMMEDIATE_DREG = verdict reg
+    attr_u32(&mut data, 1, 0)?; // NFTA_IMMEDIATE_DREG = verdict reg
     let mut immediate_data = Vec::new();
-    attr_nested(&mut immediate_data, 2, &verdict); // NFTA_DATA_VERDICT
-    attr_nested(&mut data, 2, &immediate_data); // NFTA_IMMEDIATE_DATA
+    attr_nested(&mut immediate_data, 2, &verdict)?; // NFTA_DATA_VERDICT
+    attr_nested(&mut data, 2, &immediate_data)?; // NFTA_IMMEDIATE_DATA
     expr("immediate", &data)
 }
 
-fn expr_lookup(set_name: &str, set_id: u32) -> Vec<u8> {
+fn expr_lookup(set_name: &str, set_id: u32) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
-    attr_str(&mut data, 1, set_name); // NFTA_LOOKUP_SET
-    attr_u32(&mut data, 2, REG1); // NFTA_LOOKUP_SREG
-    attr_u32(&mut data, 4, set_id); // NFTA_LOOKUP_SET_ID
+    attr_str(&mut data, 1, set_name)?; // NFTA_LOOKUP_SET
+    attr_u32(&mut data, 2, REG1)?; // NFTA_LOOKUP_SREG
+    attr_u32(&mut data, 4, set_id)?; // NFTA_LOOKUP_SET_ID
     expr("lookup", &data)
 }
 
-fn limit_data(rate: u64, unit_secs: u64, burst: u32, invert: bool) -> Vec<u8> {
+fn limit_data(rate: u64, unit_secs: u64, burst: u32, invert: bool) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
-    attr_u64(&mut data, 1, rate); // NFTA_LIMIT_RATE
-    attr_u64(&mut data, 2, unit_secs); // NFTA_LIMIT_UNIT (seconds)
-    attr_u32(&mut data, 3, burst); // NFTA_LIMIT_BURST
-    attr_u32(&mut data, 4, 0); // NFTA_LIMIT_TYPE = packets
+    attr_u64(&mut data, 1, rate)?; // NFTA_LIMIT_RATE
+    attr_u64(&mut data, 2, unit_secs)?; // NFTA_LIMIT_UNIT (seconds)
+    attr_u32(&mut data, 3, burst)?; // NFTA_LIMIT_BURST
+    attr_u32(&mut data, 4, 0)?; // NFTA_LIMIT_TYPE = packets
     if invert {
-        attr_u32(&mut data, 5, 1); // NFTA_LIMIT_FLAGS = F_INV ("over")
+        attr_u32(&mut data, 5, 1)?; // NFTA_LIMIT_FLAGS = F_INV ("over")
     }
-    data
+    Ok(data)
 }
 
-fn expr_limit(rate: u64, unit_secs: u64, burst: u32) -> Vec<u8> {
-    expr("limit", &limit_data(rate, unit_secs, burst, false))
+fn expr_limit(rate: u64, unit_secs: u64, burst: u32) -> Result<Vec<u8>, String> {
+    expr("limit", &limit_data(rate, unit_secs, burst, false)?)
 }
 
-fn expr_dynset_meter(set_name: &str, rate_per_minute: u32) -> Vec<u8> {
+fn expr_dynset_meter(set_name: &str, rate_per_minute: u32) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
-    attr_str(&mut data, 1, set_name); // NFTA_DYNSET_SET_NAME
-    attr_u32(&mut data, 3, 0); // NFTA_DYNSET_OP = ADD
-    attr_u32(&mut data, 4, REG1); // NFTA_DYNSET_SREG_KEY
-                                  // NFTA_DYNSET_EXPR: one nested expression (the per-source limit,
-                                  // inverted: it "matches" when the source is over the rate).
+    attr_str(&mut data, 1, set_name)?; // NFTA_DYNSET_SET_NAME
+    attr_u32(&mut data, 3, 0)?; // NFTA_DYNSET_OP = ADD
+    attr_u32(&mut data, 4, REG1)?; // NFTA_DYNSET_SREG_KEY
+                                   // NFTA_DYNSET_EXPR: one nested expression (the per-source limit,
+                                   // inverted: it "matches" when the source is over the rate).
     let inner = expr(
         "limit",
         &limit_data(
@@ -400,65 +426,66 @@ fn expr_dynset_meter(set_name: &str, rate_per_minute: u32) -> Vec<u8> {
             60,
             crate::meter_burst(rate_per_minute),
             true,
-        ),
-    );
-    attr_nested(&mut data, 7, &inner);
+        )?,
+    )?;
+    attr_nested(&mut data, 7, &inner)?;
     expr("dynset", &data)
 }
 
-fn expr_log_drop() -> Vec<u8> {
+fn expr_log_drop() -> Result<Vec<u8>, String> {
     // log prefix "..." flags all: NF_LOG_TCPSEQ|TCPOPT|IPOPT|UID|
     // MACDECODE = 0x01|0x02|0x04|0x08|0x10.
     let mut data = Vec::new();
-    attr_str(&mut data, 2, "oxidation-guard drop: "); // NFTA_LOG_PREFIX
-    attr_u32(&mut data, 6, 0x2f); // NFTA_LOG_FLAGS: flags all
+    attr_str(&mut data, 2, "oxidation-guard drop: ")?; // NFTA_LOG_PREFIX
+    attr_u32(&mut data, 6, 0x2f)?; // NFTA_LOG_FLAGS: flags all
     expr("log", &data)
 }
 
-fn expr_reject_admin_prohibited() -> Vec<u8> {
+fn expr_reject_admin_prohibited() -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, 2); // NFTA_REJECT_TYPE = ICMPX_UNREACH
-    attr(&mut data, 2, &[3]); // NFTA_REJECT_ICMP_CODE = ADMIN_PROHIBITED
+    attr_u32(&mut data, 1, 2)?; // NFTA_REJECT_TYPE = ICMPX_UNREACH
+    attr(&mut data, 2, &[3])?; // NFTA_REJECT_ICMP_CODE = ADMIN_PROHIBITED
     expr("reject", &data)
 }
 
-fn add_rule(batch: &mut Batch, chain: &str, exprs: &[Vec<u8>]) {
+fn add_rule(batch: &mut Batch, chain: &str, exprs: &[Vec<u8>]) -> Result<(), String> {
     let mut list = Vec::new();
     for e in exprs {
-        attr_nested(&mut list, 1, e); // NFTA_LIST_ELEM
+        attr_nested(&mut list, 1, e)?; // NFTA_LIST_ELEM
     }
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, TABLE); // NFTA_RULE_TABLE
-    attr_str(&mut attrs, 2, chain); // NFTA_RULE_CHAIN
-    attr_nested(&mut attrs, 4, &list); // NFTA_RULE_EXPRESSIONS
+    attr_str(&mut attrs, 1, TABLE)?; // NFTA_RULE_TABLE
+    attr_str(&mut attrs, 2, chain)?; // NFTA_RULE_CHAIN
+    attr_nested(&mut attrs, 4, &list)?; // NFTA_RULE_EXPRESSIONS
     batch.nft(NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, &attrs);
+    Ok(())
 }
 
 // Match fragments shared by several rules.
-fn match_l4proto(proto: u32) -> Vec<Vec<u8>> {
-    vec![expr_meta(16), expr_cmp(0, &proto.to_ne_bytes())]
+fn match_l4proto(proto: u32) -> Result<Vec<Vec<u8>>, String> {
+    Ok(vec![expr_meta(16)?, expr_cmp(0, &proto.to_ne_bytes())?])
 }
 
-fn match_nfproto(family: u32) -> Vec<Vec<u8>> {
+fn match_nfproto(family: u32) -> Result<Vec<Vec<u8>>, String> {
     // NFPROTO_IPV4=2, NFPROTO_IPV6=10
-    vec![expr_meta(15), expr_cmp(0, &family.to_ne_bytes())]
+    Ok(vec![expr_meta(15)?, expr_cmp(0, &family.to_ne_bytes())?])
 }
 
-fn match_tcp_dport(port: u16) -> Vec<Vec<u8>> {
-    let mut v = match_l4proto(6);
-    v.push(expr_payload(2, 2, 2));
-    v.push(expr_cmp(0, &port.to_be_bytes()));
-    v
+fn match_tcp_dport(port: u16) -> Result<Vec<Vec<u8>>, String> {
+    let mut v = match_l4proto(6)?;
+    v.push(expr_payload(2, 2, 2)?);
+    v.push(expr_cmp(0, &port.to_be_bytes())?);
+    Ok(v)
 }
 
-fn match_saddr(v6: bool) -> Vec<Vec<u8>> {
-    let mut v = match_nfproto(if v6 { 10 } else { 2 });
+fn match_saddr(v6: bool) -> Result<Vec<Vec<u8>>, String> {
+    let mut v = match_nfproto(if v6 { 10 } else { 2 })?;
     if v6 {
-        v.push(expr_payload(1, 8, 16));
+        v.push(expr_payload(1, 8, 16)?);
     } else {
-        v.push(expr_payload(1, 12, 4));
+        v.push(expr_payload(1, 12, 4)?);
     }
-    v
+    Ok(v)
 }
 
 /// Parse "addr[/prefix]" into an inclusive interval element.
@@ -557,9 +584,9 @@ fn add_port_rules(
         if rate_per_minute > 0 {
             for (v6, _, meter) in &families {
                 if *v6 {
-                    add_meter_set(batch, next_set_id, meter, TYPE_IP6ADDR, 16);
+                    add_meter_set(batch, next_set_id, meter, TYPE_IP6ADDR, 16)?;
                 } else {
-                    add_meter_set(batch, next_set_id, meter, TYPE_IPADDR, 4);
+                    add_meter_set(batch, next_set_id, meter, TYPE_IPADDR, 4)?;
                 }
             }
         }
@@ -567,24 +594,27 @@ fn add_port_rules(
         // rule, so the meter rule and the accept rule each get their
         // own copy (this is also what nft emits for the rendered
         // ruleset). Meter copies only exist when the meter does.
-        let make_source_sets =
-            |batch: &mut Batch, next_set_id: &mut u32| -> Vec<Option<(String, u32)>> {
-                families
-                    .iter()
-                    .map(|(v6, elements, _)| {
-                        elements.as_ref().map(|elements| {
-                            let (key_type, key_len) = if *v6 {
-                                (TYPE_IP6ADDR, 16)
-                            } else {
-                                (TYPE_IPADDR, 4)
-                            };
-                            add_anon_set(batch, next_set_id, key_type, key_len, true, elements)
-                        })
-                    })
-                    .collect()
-            };
+        let make_source_sets = |batch: &mut Batch,
+                                next_set_id: &mut u32|
+         -> Result<Vec<Option<(String, u32)>>, String> {
+            families
+                .iter()
+                .map(|(v6, elements, _)| match elements {
+                    Some(elements) => {
+                        let (key_type, key_len) = if *v6 {
+                            (TYPE_IP6ADDR, 16)
+                        } else {
+                            (TYPE_IPADDR, 4)
+                        };
+                        add_anon_set(batch, next_set_id, key_type, key_len, true, elements)
+                            .map(Some)
+                    }
+                    None => Ok(None),
+                })
+                .collect()
+        };
         let meter_source_sets = if rate_per_minute > 0 {
-            make_source_sets(batch, next_set_id)
+            make_source_sets(batch, next_set_id)?
         } else {
             families.iter().map(|_| None).collect()
         };
@@ -610,37 +640,38 @@ fn add_port_rules(
                         (TYPE_IPADDR, 4)
                     };
                     let (set, id) =
-                        add_anon_set(batch, next_set_id, key_type, key_len, true, &elements);
+                        add_anon_set(batch, next_set_id, key_type, key_len, true, &elements)?;
                     exempt_sets.push((v6, set, id));
                 }
             }
         }
-        let accept_source_sets = make_source_sets(batch, next_set_id);
-        let port_match = |v6: bool, source_set: &Option<(String, u32)>| -> Vec<Vec<u8>> {
-            let mut rule = Vec::new();
-            if let Some((set, id)) = source_set {
-                rule.extend(match_saddr(v6));
-                rule.push(expr_lookup(set, *id));
-            }
-            rule.extend(match_tcp_dport(port));
-            rule
-        };
+        let accept_source_sets = make_source_sets(batch, next_set_id)?;
+        let port_match =
+            |v6: bool, source_set: &Option<(String, u32)>| -> Result<Vec<Vec<u8>>, String> {
+                let mut rule = Vec::new();
+                if let Some((set, id)) = source_set {
+                    rule.extend(match_saddr(v6)?);
+                    rule.push(expr_lookup(set, *id)?);
+                }
+                rule.extend(match_tcp_dport(port)?);
+                Ok(rule)
+            };
         for (v6, set, id) in &exempt_sets {
             let mut rule = Vec::new();
-            rule.extend(match_saddr(*v6));
-            rule.push(expr_lookup(set, *id));
-            rule.extend(match_tcp_dport(port));
-            rule.push(expr_verdict(NF_ACCEPT));
-            add_rule(batch, "input", &rule);
+            rule.extend(match_saddr(*v6)?);
+            rule.push(expr_lookup(set, *id)?);
+            rule.extend(match_tcp_dport(port)?);
+            rule.push(expr_verdict(NF_ACCEPT)?);
+            add_rule(batch, "input", &rule)?;
         }
         if rate_per_minute > 0 {
             for ((v6, _, meter), source_set) in families.iter().zip(&meter_source_sets) {
-                let mut rule = port_match(*v6, source_set);
-                rule.extend(expr_ct_state_bitwise_cmp(0x8)); // ct state new
-                rule.extend(match_saddr(*v6));
-                rule.push(expr_dynset_meter(meter, rate_per_minute));
-                rule.push(expr_verdict(NF_DROP));
-                add_rule(batch, "input", &rule);
+                let mut rule = port_match(*v6, source_set)?;
+                rule.extend(expr_ct_state_bitwise_cmp(0x8)?); // ct state new
+                rule.extend(match_saddr(*v6)?);
+                rule.push(expr_dynset_meter(meter, rate_per_minute)?);
+                rule.push(expr_verdict(NF_DROP)?);
+                add_rule(batch, "input", &rule)?;
             }
         }
         for ((v6, _, _), source_set) in families.iter().zip(&accept_source_sets) {
@@ -650,9 +681,9 @@ fn add_port_rules(
             if source_set.is_none() && *v6 {
                 continue;
             }
-            let mut rule = port_match(*v6, source_set);
-            rule.push(expr_verdict(NF_ACCEPT));
-            add_rule(batch, "input", &rule);
+            let mut rule = port_match(*v6, source_set)?;
+            rule.push(expr_verdict(NF_ACCEPT)?);
+            add_rule(batch, "input", &rule)?;
         }
     }
 
@@ -668,13 +699,13 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
     // delete cannot fail on first boot, delete, recreate. All inside
     // one batch, so no packet ever sees a half-applied policy and
     // other tables are never touched.
-    batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs());
-    batch.nft(NFT_MSG_DELTABLE, 0, &table_attrs());
-    batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs());
+    batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs()?);
+    batch.nft(NFT_MSG_DELTABLE, 0, &table_attrs()?);
+    batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs()?);
     batch.nft(
         NFT_MSG_NEWCHAIN,
         NLM_F_CREATE,
-        &chain_attrs("input", NF_INET_LOCAL_IN, NF_DROP),
+        &chain_attrs("input", NF_INET_LOCAL_IN, NF_DROP)?,
     );
     let forward_policy = if config.forward_drop {
         NF_DROP
@@ -684,12 +715,12 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
     batch.nft(
         NFT_MSG_NEWCHAIN,
         NLM_F_CREATE,
-        &chain_attrs("forward", NF_INET_FORWARD, forward_policy),
+        &chain_attrs("forward", NF_INET_FORWARD, forward_policy)?,
     );
     batch.nft(
         NFT_MSG_NEWCHAIN,
         NLM_F_CREATE,
-        &chain_attrs("output", NF_INET_LOCAL_OUT, NF_ACCEPT),
+        &chain_attrs("output", NF_INET_LOCAL_OUT, NF_ACCEPT)?,
     );
 
     // input: loopback
@@ -699,26 +730,26 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
         &mut batch,
         "input",
         &[
-            expr_meta(6), // IIFNAME
-            expr_cmp(0, &lo),
-            expr_verdict(NF_ACCEPT),
+            expr_meta(6)?, // IIFNAME
+            expr_cmp(0, &lo)?,
+            expr_verdict(NF_ACCEPT)?,
         ],
-    );
+    )?;
     // input: established,related accept; invalid drop
-    let mut rule = expr_ct_state_bitwise_cmp(0x6);
-    rule.push(expr_verdict(NF_ACCEPT));
-    add_rule(&mut batch, "input", &rule);
-    let mut rule = expr_ct_state_bitwise_cmp(0x1);
-    rule.push(expr_verdict(NF_DROP));
-    add_rule(&mut batch, "input", &rule);
+    let mut rule = expr_ct_state_bitwise_cmp(0x6)?;
+    rule.push(expr_verdict(NF_ACCEPT)?);
+    add_rule(&mut batch, "input", &rule)?;
+    let mut rule = expr_ct_state_bitwise_cmp(0x1)?;
+    rule.push(expr_verdict(NF_DROP)?);
+    add_rule(&mut batch, "input", &rule)?;
 
     if config.dhcp_client {
         // udp sport 67 dport 68: one 4-byte transport payload load.
-        let mut rule = match_l4proto(17);
-        rule.push(expr_payload(2, 0, 4));
-        rule.push(expr_cmp(0, &[0, 67, 0, 68]));
-        rule.push(expr_verdict(NF_ACCEPT));
-        add_rule(&mut batch, "input", &rule);
+        let mut rule = match_l4proto(17)?;
+        rule.push(expr_payload(2, 0, 4)?);
+        rule.push(expr_cmp(0, &[0, 67, 0, 68])?);
+        rule.push(expr_verdict(NF_ACCEPT)?);
+        add_rule(&mut batch, "input", &rule)?;
     }
 
     if config.icmp {
@@ -733,21 +764,21 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
             1,
             false,
             &elements,
-        );
-        let mut rule = match_nfproto(2);
-        rule.extend(match_l4proto(1));
-        rule.push(expr_payload(2, 0, 1));
-        rule.push(expr_lookup(&set, id));
-        rule.push(expr_verdict(NF_ACCEPT));
-        add_rule(&mut batch, "input", &rule);
+        )?;
+        let mut rule = match_nfproto(2)?;
+        rule.extend(match_l4proto(1)?);
+        rule.push(expr_payload(2, 0, 1)?);
+        rule.push(expr_lookup(&set, id)?);
+        rule.push(expr_verdict(NF_ACCEPT)?);
+        add_rule(&mut batch, "input", &rule)?;
         // icmp echo-request, rate limited
-        let mut rule = match_nfproto(2);
-        rule.extend(match_l4proto(1));
-        rule.push(expr_payload(2, 0, 1));
-        rule.push(expr_cmp(0, &[8]));
-        rule.push(expr_limit(10, 1, 5));
-        rule.push(expr_verdict(NF_ACCEPT));
-        add_rule(&mut batch, "input", &rule);
+        let mut rule = match_nfproto(2)?;
+        rule.extend(match_l4proto(1)?);
+        rule.push(expr_payload(2, 0, 1)?);
+        rule.push(expr_cmp(0, &[8])?);
+        rule.push(expr_limit(10, 1, 5)?);
+        rule.push(expr_verdict(NF_ACCEPT)?);
+        add_rule(&mut batch, "input", &rule)?;
         // icmpv6 type { dest-unreach(1), packet-too-big(2),
         // time-exceeded(3), parameter-problem(4), mld-query(130),
         // nd-router-advert(134), nd-neighbor-solicit(135),
@@ -763,21 +794,21 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
             1,
             false,
             &elements,
-        );
-        let mut rule = match_nfproto(10);
-        rule.extend(match_l4proto(58));
-        rule.push(expr_payload(2, 0, 1));
-        rule.push(expr_lookup(&set, id));
-        rule.push(expr_verdict(NF_ACCEPT));
-        add_rule(&mut batch, "input", &rule);
+        )?;
+        let mut rule = match_nfproto(10)?;
+        rule.extend(match_l4proto(58)?);
+        rule.push(expr_payload(2, 0, 1)?);
+        rule.push(expr_lookup(&set, id)?);
+        rule.push(expr_verdict(NF_ACCEPT)?);
+        add_rule(&mut batch, "input", &rule)?;
         // icmpv6 echo-request (128), rate limited
-        let mut rule = match_nfproto(10);
-        rule.extend(match_l4proto(58));
-        rule.push(expr_payload(2, 0, 1));
-        rule.push(expr_cmp(0, &[128]));
-        rule.push(expr_limit(10, 1, 5));
-        rule.push(expr_verdict(NF_ACCEPT));
-        add_rule(&mut batch, "input", &rule);
+        let mut rule = match_nfproto(10)?;
+        rule.extend(match_l4proto(58)?);
+        rule.push(expr_payload(2, 0, 1)?);
+        rule.push(expr_cmp(0, &[128])?);
+        rule.push(expr_limit(10, 1, 5)?);
+        rule.push(expr_verdict(NF_ACCEPT)?);
+        add_rule(&mut batch, "input", &rule)?;
     }
 
     // SSH: optional source restriction + per-source meter, then accept.
@@ -823,11 +854,11 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
             continue;
         }
         if ports.len() == 1 {
-            let mut rule = match_l4proto(proto);
-            rule.push(expr_payload(2, 2, 2));
-            rule.push(expr_cmp(0, &ports[0].to_be_bytes()));
-            rule.push(expr_verdict(NF_ACCEPT));
-            add_rule(&mut batch, "input", &rule);
+            let mut rule = match_l4proto(proto)?;
+            rule.push(expr_payload(2, 2, 2)?);
+            rule.push(expr_cmp(0, &ports[0].to_be_bytes())?);
+            rule.push(expr_verdict(NF_ACCEPT)?);
+            add_rule(&mut batch, "input", &rule)?;
         } else {
             let elements: Vec<(Vec<u8>, Option<Vec<u8>>)> = ports
                 .iter()
@@ -840,12 +871,12 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
                 2,
                 false,
                 &elements,
-            );
-            let mut rule = match_l4proto(proto);
-            rule.push(expr_payload(2, 2, 2));
-            rule.push(expr_lookup(&set, id));
-            rule.push(expr_verdict(NF_ACCEPT));
-            add_rule(&mut batch, "input", &rule);
+            )?;
+            let mut rule = match_l4proto(proto)?;
+            rule.push(expr_payload(2, 2, 2)?);
+            rule.push(expr_lookup(&set, id)?);
+            rule.push(expr_verdict(NF_ACCEPT)?);
+            add_rule(&mut batch, "input", &rule)?;
         }
     }
 
@@ -853,28 +884,28 @@ pub fn encode_apply_batch(config: &Config) -> Result<Vec<u8>, String> {
         add_rule(
             &mut batch,
             "input",
-            &[expr_limit(5, 60, 5), expr_log_drop()],
-        );
+            &[expr_limit(5, 60, 5)?, expr_log_drop()?],
+        )?;
     }
-    add_rule(&mut batch, "input", &[expr_reject_admin_prohibited()]);
+    add_rule(&mut batch, "input", &[expr_reject_admin_prohibited()?])?;
 
     if config.forward_drop {
-        let mut rule = expr_ct_state_bitwise_cmp(0x6);
-        rule.push(expr_verdict(NF_ACCEPT));
-        add_rule(&mut batch, "forward", &rule);
-        add_rule(&mut batch, "forward", &[expr_reject_admin_prohibited()]);
+        let mut rule = expr_ct_state_bitwise_cmp(0x6)?;
+        rule.push(expr_verdict(NF_ACCEPT)?);
+        add_rule(&mut batch, "forward", &rule)?;
+        add_rule(&mut batch, "forward", &[expr_reject_admin_prohibited()?])?;
     }
 
     let (bytes, _end_seq) = batch.finish();
     Ok(bytes)
 }
 
-pub fn encode_remove_batch() -> Vec<u8> {
+pub fn encode_remove_batch() -> Result<Vec<u8>, String> {
     let mut batch = Batch::new();
     // Idempotent: create-if-absent, then delete.
-    batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs());
-    batch.nft(NFT_MSG_DELTABLE, 0, &table_attrs());
-    batch.finish().0
+    batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs()?);
+    batch.nft(NFT_MSG_DELTABLE, 0, &table_attrs()?);
+    Ok(batch.finish().0)
 }
 
 // --- socket transport --------------------------------------------------
@@ -976,7 +1007,7 @@ fn dump(msg: u16) -> Result<Vec<Vec<u8>>, String> {
     // Dump filters by table name only; carrying NFTA_TABLE_FLAGS
     // here makes the kernel reject the dump with ERANGE.
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, TABLE);
+    attr_str(&mut attrs, 1, TABLE)?;
     let total = 16 + 4 + attrs.len();
     request.extend_from_slice(&(total as u32).to_ne_bytes());
     request.extend_from_slice(&((NFNL_SUBSYS_NFTABLES << 8) | msg).to_ne_bytes());
@@ -1061,7 +1092,7 @@ pub fn apply(config: &Config) -> Result<(), String> {
 }
 
 pub fn remove() -> Result<(), String> {
-    send_batch(&encode_remove_batch())
+    send_batch(&encode_remove_batch()?)
 }
 
 /// Live status from the kernel, no `nft` binary: table presence plus
@@ -1169,10 +1200,10 @@ mod tests {
         // the old hardcoded burst 5 SYN-dropped rapid sequential
         // SSH (2026-12-25 churn). limit_data is the exact bytes
         // the dynset meter embeds.
-        let data = limit_data(60, 60, crate::meter_burst(60), true);
+        let data = limit_data(60, 60, crate::meter_burst(60), true).unwrap();
         let burst_attr: Vec<u8> = {
             let mut v = Vec::new();
-            attr_u32(&mut v, 3, 60);
+            attr_u32(&mut v, 3, 60).unwrap();
             v
         };
         assert!(
@@ -1250,7 +1281,7 @@ mod tests {
 
     #[test]
     fn remove_batch_is_idempotent_shape() {
-        let messages = walk_messages(&encode_remove_batch());
+        let messages = walk_messages(&encode_remove_batch().unwrap());
         assert_eq!(messages.len(), 4); // begin, newtable, deltable, end
     }
 
@@ -1261,5 +1292,66 @@ mod tests {
         // Rendering must not panic/wrap either.
         let _ = kernel_os_error(i32::MIN);
         assert_eq!(kernel_os_error(-95).raw_os_error(), Some(95));
+    }
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    }
+
+    #[test]
+    fn oversized_set_lists_are_refused_not_truncated() {
+        // The reachable overflow is not a name: an anonymous
+        // set's element list is one nested attribute, so an
+        // unbounded port/source count in Config overflows its
+        // u16 length. Each port element encodes to 16 bytes
+        // in the list, so 4095 other-ports is the exact
+        // boundary (4 + 16*4095 = 65524) and 4096 refuses.
+        let mut config = Config {
+            allow_tcp: (0..4096u16).collect(),
+            ..Config::default()
+        };
+        assert!(encode_apply_batch(&config).is_ok());
+        config.allow_tcp = (0..4097u16).collect();
+        let error = encode_apply_batch(&config).unwrap_err();
+        assert!(error.contains("exceeds u16 length field"), "{error}");
+        // Same shape via SSH source intervals: a v4 source is
+        // a 16-byte start element plus a 24-byte interval-end
+        // element (it carries the flags attribute), so 1638
+        // sources is the exact boundary (40*1638 = 65520) and
+        // 1639 refuses.
+        let mut config = Config {
+            ssh_sources: vec!["192.168.1.0/24".to_string(); 1639],
+            ..Config::default()
+        };
+        assert!(encode_apply_batch(&config).is_err());
+        config.ssh_sources = vec!["192.168.1.0/24".to_string(); 1638];
+        assert!(encode_apply_batch(&config).is_ok());
+    }
+
+    #[test]
+    fn valid_encodings_are_byte_identical() {
+        // Golden FNV-1a hashes captured from the pre-fallible
+        // encoders at the base commit.
+        let default = encode_apply_batch(&Config::default()).unwrap();
+        assert_eq!(
+            (default.len(), fnv1a(&default)),
+            (5904, 0xcd95_aea9_a3af_903f)
+        );
+        let config = Config {
+            allow_tcp: [22, 80, 443, 8080].into_iter().collect(),
+            ssh_sources: vec!["192.168.1.0/24".into(), "fd00::/64".into()],
+            ..Config::default()
+        };
+        let sources = encode_apply_batch(&config).unwrap();
+        assert_eq!(
+            (sources.len(), fnv1a(&sources)),
+            (8244, 0x2f66_466d_241e_44ce)
+        );
+        let remove = encode_remove_batch().unwrap();
+        assert_eq!((remove.len(), fnv1a(&remove)), (136, 0xa71c_b206_0caa_1d96));
     }
 }

@@ -1713,7 +1713,7 @@ impl Netlink {
         use nix::sys::socket::{recv, send, MsgFlags};
         use std::os::fd::AsRawFd;
         let seq = self.next_seq();
-        let message = netlink::get_link(seq, name);
+        let message = netlink::get_link(seq, name).map_err(|e| format!("ifindex {name}: {e}"))?;
         send(self.fd.as_raw_fd(), &message, MsgFlags::empty())
             .map_err(|e| format!("ifindex {name}: netlink send: {e}"))?;
         let mut buffer = vec![0u8; 8192];
@@ -1807,7 +1807,7 @@ fn apply_guard(state_dir: &Path, plan: &PlanFile) -> Result<String, String> {
         NetworkGuard::default(),
     )
     .map_err(|e| format!("nft guard plan: {e}"))?;
-    send_nfnetlink_batch(&guard_plan.encode_apply_batch()).map_err(|e| {
+    send_nfnetlink_batch(&guard_plan.encode_apply_batch()?).map_err(|e| {
         format!(
             "apply nft guard inet {} in holder netns: {e}",
             guard_plan.table()
@@ -1992,17 +1992,17 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
 
     let mut nl = Netlink::new()?;
     let seq = nl.next_seq();
-    nl.apply("create bridge", netlink::new_bridge(seq, &plan.bridge))?;
+    nl.apply("create bridge", netlink::new_bridge(seq, &plan.bridge)?)?;
     let bridge_index = nl.ifindex(&plan.bridge)?;
     let seq = nl.next_seq();
     nl.apply(
         "gateway address",
-        netlink::add_addr(seq, bridge_index, plan.gateway, plan.prefix_len),
+        netlink::add_addr(seq, bridge_index, plan.gateway, plan.prefix_len)?,
     )?;
     let seq = nl.next_seq();
     nl.apply(
         "gateway IPv6 address",
-        netlink::add_addr6(seq, bridge_index, plan.gateway6, plan.prefix6_len),
+        netlink::add_addr6(seq, bridge_index, plan.gateway6, plan.prefix6_len)?,
     )?;
     let lo = nl.ifindex("lo")?;
     let seq = nl.next_seq();
@@ -2044,13 +2044,13 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
         let seq = nl.next_seq();
         nl.apply(
             &format!("veth for {name}"),
-            netlink::new_veth(seq, veth, "eth0", *child_pid),
+            netlink::new_veth(seq, veth, "eth0", *child_pid)?,
         )?;
         let veth_index = nl.ifindex(veth)?;
         let seq = nl.next_seq();
         nl.apply(
             &format!("attach {veth} to bridge"),
-            netlink::set_master_up(seq, veth_index, bridge_index),
+            netlink::set_master_up(seq, veth_index, bridge_index)?,
         )?;
     }
     for (name, _, _, _) in &plan.services {
@@ -2140,12 +2140,12 @@ fn net_child(state_dir: &Path, service: &str) -> Result<String, String> {
     let seq = nl.next_seq();
     nl.apply(
         "service address",
-        netlink::add_addr(seq, eth0, ip, plan.prefix_len),
+        netlink::add_addr(seq, eth0, ip, plan.prefix_len)?,
     )?;
     let seq = nl.next_seq();
     nl.apply(
         "service IPv6 address",
-        netlink::add_addr6(seq, eth0, ip6, plan.prefix6_len),
+        netlink::add_addr6(seq, eth0, ip6, plan.prefix6_len)?,
     )?;
     let seq = nl.next_seq();
     nl.apply("eth0 up", netlink::link_up(seq, eth0))?;
@@ -2155,12 +2155,12 @@ fn net_child(state_dir: &Path, service: &str) -> Result<String, String> {
     let seq = nl.next_seq();
     nl.apply(
         "default route via gateway",
-        netlink::add_default_route(seq, eth0, plan.gateway),
+        netlink::add_default_route(seq, eth0, plan.gateway)?,
     )?;
     let seq = nl.next_seq();
     nl.apply(
         "IPv6 default route via gateway",
-        netlink::add_default_route6(seq, eth0, plan.gateway6),
+        netlink::add_default_route6(seq, eth0, plan.gateway6)?,
     )?;
     fs::write(state_dir.join(format!("net-{service}.ready")), "1\n")
         .map_err(|e| format!("write ready marker: {e}"))?;

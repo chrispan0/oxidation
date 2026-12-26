@@ -12,7 +12,7 @@
 //! well-formed nlmsg sequences; accepted syscall/cap names are
 //! on their allowlists.
 use libfuzzer_sys::fuzz_target;
-use oxidation_contain::guard::GuardApplyPlan;
+use oxidation_contain::guard::{encode_guard_remove_batch, GuardApplyPlan};
 use oxidation_contain::idmap::{
     extents_allowed, parse_args, sub_ranges, user_name, validate_extents, Extent, Target,
 };
@@ -158,8 +158,7 @@ fuzz_target!(|data: &[u8]| {
     // Compose guard plan: operator-supplied table/bridge names
     // (first two tokens) plus policy bits from the input. An
     // accepted plan encodes well-formed batches and renders a
-    // ruleset naming its own table; the removal batch is only
-    // driven with the validated table name.
+    // ruleset naming its own table.
     let table = tokens
         .first()
         .map_or("oxidation_compose_guard", String::as_str);
@@ -178,9 +177,18 @@ fuzz_target!(|data: &[u8]| {
         Ipv6Addr::new(0xfd10, 0x9977, 0, 0, 0, 0, 0, 1),
         guard,
     ) {
-        assert_batch_well_formed(&plan.encode_apply_batch());
-        assert_batch_well_formed(&plan.encode_remove_batch());
+        // A validated plan always encodes: table/bridge names
+        // are length-capped at construction, so the fallible
+        // encoders cannot refuse here.
+        assert_batch_well_formed(&plan.encode_apply_batch().expect("validated plan encodes"));
+        assert_batch_well_formed(&plan.encode_remove_batch().expect("validated plan encodes"));
         assert!(plan.ruleset().contains(plan.table()));
+    }
+    // The unvalidated removal encoder over the raw first token:
+    // it must either refuse (name too long for the u16 attr
+    // length) or emit a well-formed batch, never truncate.
+    if let Ok(bytes) = encode_guard_remove_batch(table) {
+        assert_batch_well_formed(&bytes);
     }
     // The auditable DNAT rendering over the same names plus a
     // publish rule built from input bytes.

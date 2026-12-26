@@ -867,14 +867,33 @@ fn nl_header(message: &mut Vec<u8>, kind: u16, flags: u16, seq: u32) {
     message.extend_from_slice(&0u32.to_ne_bytes());
 }
 
-fn nl_attr(message: &mut Vec<u8>, kind: u16, payload: &[u8]) {
-    let length = (4 + payload.len()) as u16;
+/// Append one rtnetlink attribute. Fallible: the attribute
+/// length field is u16, so a payload that does not fit is
+/// refused instead of truncating the length. Every caller
+/// today passes a fixed 4-byte payload; the check keeps a
+/// future unbounded payload from silently corrupting the
+/// message PID 1 sends the kernel.
+fn nl_attr(message: &mut Vec<u8>, kind: u16, payload: &[u8]) -> io::Result<()> {
+    let length = payload
+        .len()
+        .checked_add(4)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "netlink attribute kind {kind} payload {} bytes exceeds u16 length field",
+                    payload.len()
+                ),
+            )
+        })?;
     message.extend_from_slice(&length.to_ne_bytes());
     message.extend_from_slice(&kind.to_ne_bytes());
     message.extend_from_slice(payload);
     while !message.len().is_multiple_of(4) {
         message.push(0);
     }
+    Ok(())
 }
 
 fn nl_finish(mut message: Vec<u8>) -> Vec<u8> {
@@ -964,8 +983,8 @@ fn addr_add(index: u32, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
     message.push(0);
     message.push(0); // RT_SCOPE_UNIVERSE
     message.extend_from_slice(&index.to_ne_bytes());
-    nl_attr(&mut message, 2, &addr.octets()); // IFA_LOCAL
-    nl_attr(&mut message, 1, &addr.octets()); // IFA_ADDRESS
+    nl_attr(&mut message, 2, &addr.octets())?; // IFA_LOCAL
+    nl_attr(&mut message, 1, &addr.octets())?; // IFA_ADDRESS
     netlink_request(&nl_finish(message))
 }
 
@@ -977,8 +996,8 @@ fn addr_del(index: u32, addr: Ipv4Addr, prefix: u8) -> io::Result<()> {
     message.push(0);
     message.push(0);
     message.extend_from_slice(&index.to_ne_bytes());
-    nl_attr(&mut message, 2, &addr.octets());
-    nl_attr(&mut message, 1, &addr.octets());
+    nl_attr(&mut message, 2, &addr.octets())?;
+    nl_attr(&mut message, 1, &addr.octets())?;
     netlink_request(&nl_finish(message))
 }
 
@@ -995,8 +1014,8 @@ fn route_broadcast(index: u32, add: bool) -> io::Result<()> {
     );
     message.extend_from_slice(&[2, 32, 0, 0, 254, 3, 253, 1]);
     message.extend_from_slice(&0u32.to_ne_bytes());
-    nl_attr(&mut message, 1, &Ipv4Addr::BROADCAST.octets()); // RTA_DST
-    nl_attr(&mut message, 4, &index.to_ne_bytes()); // RTA_OIF
+    nl_attr(&mut message, 1, &Ipv4Addr::BROADCAST.octets())?; // RTA_DST
+    nl_attr(&mut message, 4, &index.to_ne_bytes())?; // RTA_OIF
     netlink_request(&nl_finish(message))
 }
 
@@ -1012,8 +1031,8 @@ fn route_default(index: u32, gateway: Ipv4Addr) -> io::Result<()> {
     // u8 table; u8 protocol; u8 scope; u8 type; u32 flags; }
     message.extend_from_slice(&[2, 0, 0, 0, 254, 3, 0, 1]);
     message.extend_from_slice(&0u32.to_ne_bytes());
-    nl_attr(&mut message, 5, &gateway.octets()); // RTA_GATEWAY
-    nl_attr(&mut message, 4, &index.to_ne_bytes()); // RTA_OIF
+    nl_attr(&mut message, 5, &gateway.octets())?; // RTA_GATEWAY
+    nl_attr(&mut message, 4, &index.to_ne_bytes())?; // RTA_OIF
     netlink_request(&nl_finish(message))
 }
 
@@ -5065,7 +5084,7 @@ mod tests {
         nl_header(&mut message, RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK, 7);
         message.extend_from_slice(&[2, 24, 0, 0]);
         message.extend_from_slice(&2u32.to_ne_bytes());
-        nl_attr(&mut message, 2, &[10, 0, 2, 15]);
+        nl_attr(&mut message, 2, &[10, 0, 2, 15]).unwrap();
         let message = nl_finish(message);
         assert_eq!(
             u32::from_ne_bytes([message[0], message[1], message[2], message[3]]) as usize,
@@ -5086,5 +5105,16 @@ mod tests {
     fn kernel_os_error_min_does_not_overflow() {
         assert_eq!(kernel_os_error(-17).raw_os_error(), Some(17));
         let _ = kernel_os_error(i32::MIN);
+    }
+    #[test]
+    fn nl_attr_refuses_oversized_payload() {
+        // Exact u16 boundary: 65531 payload bytes + 4-byte
+        // header = 65535. One more must refuse, not truncate.
+        let mut message = Vec::new();
+        nl_attr(&mut message, 2, &vec![0u8; 65_531]).unwrap();
+        assert_eq!(u16::from_ne_bytes([message[0], message[1]]), u16::MAX);
+        let mut message = Vec::new();
+        assert!(nl_attr(&mut message, 2, &vec![0u8; 65_532]).is_err());
+        assert!(message.is_empty(), "refused attr must not be half-written");
     }
 }

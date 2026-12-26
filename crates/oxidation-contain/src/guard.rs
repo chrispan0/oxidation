@@ -183,113 +183,113 @@ impl GuardApplyPlan {
     /// sends the bytes over NETLINK_NETFILTER in the holder
     /// netns and must treat a kernel rejection as failure
     /// (nothing was applied; the transaction rolls back).
-    pub fn encode_apply_batch(&self) -> Vec<u8> {
+    pub fn encode_apply_batch(&self) -> Result<Vec<u8>, String> {
         let mut batch = Batch::new();
         // Atomic replace of our own table only: create-if-absent
         // so the delete cannot fail on first up, delete,
         // recreate. One batch, so no packet sees a half-applied
         // policy and re-apply is idempotent.
-        batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs(&self.table));
-        batch.nft(NFT_MSG_DELTABLE, 0, &table_attrs(&self.table));
-        batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs(&self.table));
+        batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs(&self.table)?);
+        batch.nft(NFT_MSG_DELTABLE, 0, &table_attrs(&self.table)?);
+        batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs(&self.table)?);
         batch.nft(
             NFT_MSG_NEWCHAIN,
             NLM_F_CREATE,
-            &chain_attrs(&self.table, "forward", NF_INET_FORWARD),
+            &chain_attrs(&self.table, "forward", NF_INET_FORWARD)?,
         );
         batch.nft(
             NFT_MSG_NEWCHAIN,
             NLM_F_CREATE,
-            &chain_attrs(&self.table, "input", NF_INET_LOCAL_IN),
+            &chain_attrs(&self.table, "input", NF_INET_LOCAL_IN)?,
         );
 
-        let iif_bridge = match_ifname(META_IIFNAME, CMP_EQ, &self.bridge);
-        let iif_not_bridge = match_ifname(META_IIFNAME, CMP_NEQ, &self.bridge);
-        let oif_bridge = match_ifname(META_OIFNAME, CMP_EQ, &self.bridge);
-        let oif_not_bridge = match_ifname(META_OIFNAME, CMP_NEQ, &self.bridge);
+        let iif_bridge = match_ifname(META_IIFNAME, CMP_EQ, &self.bridge)?;
+        let iif_not_bridge = match_ifname(META_IIFNAME, CMP_NEQ, &self.bridge)?;
+        let oif_bridge = match_ifname(META_OIFNAME, CMP_EQ, &self.bridge)?;
+        let oif_not_bridge = match_ifname(META_OIFNAME, CMP_NEQ, &self.bridge)?;
 
         // forward: published/egress replies first, then peer,
         // then the egress drop, then unsolicited inbound. Same
         // order as the rendered ruleset.
         let mut rule = iif_bridge.clone();
         rule.extend(oif_not_bridge.clone());
-        rule.extend(match_ct_state(CT_ESTABLISHED_RELATED, true));
-        rule.push(expr_counter());
-        rule.push(expr_verdict(NF_ACCEPT));
-        add_rule(&mut batch, &self.table, "forward", &rule);
+        rule.extend(match_ct_state(CT_ESTABLISHED_RELATED, true)?);
+        rule.push(expr_counter()?);
+        rule.push(expr_verdict(NF_ACCEPT)?);
+        add_rule(&mut batch, &self.table, "forward", &rule)?;
 
         let mut rule = iif_bridge.clone();
         rule.extend(oif_bridge.clone());
-        rule.push(expr_counter());
+        rule.push(expr_counter()?);
         rule.push(expr_verdict(if self.guard.allow_peer {
             NF_ACCEPT
         } else {
             NF_DROP
-        }));
-        add_rule(&mut batch, &self.table, "forward", &rule);
+        })?);
+        add_rule(&mut batch, &self.table, "forward", &rule)?;
 
         if !self.guard.allow_egress {
             let mut rule = iif_bridge.clone();
             rule.extend(oif_not_bridge);
-            rule.push(expr_counter());
-            rule.push(expr_verdict(NF_DROP));
-            add_rule(&mut batch, &self.table, "forward", &rule);
+            rule.push(expr_counter()?);
+            rule.push(expr_verdict(NF_DROP)?);
+            add_rule(&mut batch, &self.table, "forward", &rule)?;
         }
 
         let mut rule = iif_not_bridge;
         rule.extend(oif_bridge);
-        rule.extend(match_ct_state(CT_ESTABLISHED_RELATED, false));
-        rule.push(expr_counter());
-        rule.push(expr_verdict(NF_DROP));
-        add_rule(&mut batch, &self.table, "forward", &rule);
+        rule.extend(match_ct_state(CT_ESTABLISHED_RELATED, false)?);
+        rule.push(expr_counter()?);
+        rule.push(expr_verdict(NF_DROP)?);
+        add_rule(&mut batch, &self.table, "forward", &rule)?;
 
         // input: replies to holder-initiated connections (proxy
         // backend) first, then gateway services, then drop.
         let mut rule = iif_bridge.clone();
-        rule.extend(match_ct_state(CT_ESTABLISHED_RELATED, true));
-        rule.push(expr_counter());
-        rule.push(expr_verdict(NF_ACCEPT));
-        add_rule(&mut batch, &self.table, "input", &rule);
+        rule.extend(match_ct_state(CT_ESTABLISHED_RELATED, true)?);
+        rule.push(expr_counter()?);
+        rule.push(expr_verdict(NF_ACCEPT)?);
+        add_rule(&mut batch, &self.table, "input", &rule)?;
 
         if self.guard.gateway_dns {
             for proto in [17u32, 6] {
                 // udp, then tcp, as rendered.
                 let mut rule = iif_bridge.clone();
-                rule.extend(match_gateway_daddr(self.gateway));
-                rule.extend(match_l4proto(proto));
-                rule.extend(match_transport_dport(53));
-                rule.push(expr_counter());
-                rule.push(expr_verdict(NF_ACCEPT));
-                add_rule(&mut batch, &self.table, "input", &rule);
+                rule.extend(match_gateway_daddr(self.gateway)?);
+                rule.extend(match_l4proto(proto)?);
+                rule.extend(match_transport_dport(53)?);
+                rule.push(expr_counter()?);
+                rule.push(expr_verdict(NF_ACCEPT)?);
+                add_rule(&mut batch, &self.table, "input", &rule)?;
             }
             for proto in [17u32, 6] {
                 let mut rule = iif_bridge.clone();
-                rule.extend(match_gateway6_daddr(self.gateway6));
-                rule.extend(match_l4proto(proto));
-                rule.extend(match_transport_dport(53));
-                rule.push(expr_counter());
-                rule.push(expr_verdict(NF_ACCEPT));
-                add_rule(&mut batch, &self.table, "input", &rule);
+                rule.extend(match_gateway6_daddr(self.gateway6)?);
+                rule.extend(match_l4proto(proto)?);
+                rule.extend(match_transport_dport(53)?);
+                rule.push(expr_counter()?);
+                rule.push(expr_verdict(NF_ACCEPT)?);
+                add_rule(&mut batch, &self.table, "input", &rule)?;
             }
         }
         if self.guard.gateway_icmp_echo {
             let mut rule = iif_bridge.clone();
-            rule.extend(match_gateway_daddr(self.gateway));
-            rule.extend(match_l4proto(1)); // icmp
-            rule.push(expr_payload(PAYLOAD_TRANSPORT, 0, 1));
-            rule.push(expr_cmp(CMP_EQ, &[8])); // echo-request
-            rule.push(expr_counter());
-            rule.push(expr_verdict(NF_ACCEPT));
-            add_rule(&mut batch, &self.table, "input", &rule);
+            rule.extend(match_gateway_daddr(self.gateway)?);
+            rule.extend(match_l4proto(1)?); // icmp
+            rule.push(expr_payload(PAYLOAD_TRANSPORT, 0, 1)?);
+            rule.push(expr_cmp(CMP_EQ, &[8])?); // echo-request
+            rule.push(expr_counter()?);
+            rule.push(expr_verdict(NF_ACCEPT)?);
+            add_rule(&mut batch, &self.table, "input", &rule)?;
 
             let mut rule = iif_bridge.clone();
-            rule.extend(match_gateway6_daddr(self.gateway6));
-            rule.extend(match_l4proto(58)); // icmpv6
-            rule.push(expr_payload(PAYLOAD_TRANSPORT, 0, 1));
-            rule.push(expr_cmp(CMP_EQ, &[128])); // echo-request
-            rule.push(expr_counter());
-            rule.push(expr_verdict(NF_ACCEPT));
-            add_rule(&mut batch, &self.table, "input", &rule);
+            rule.extend(match_gateway6_daddr(self.gateway6)?);
+            rule.extend(match_l4proto(58)?); // icmpv6
+            rule.push(expr_payload(PAYLOAD_TRANSPORT, 0, 1)?);
+            rule.push(expr_cmp(CMP_EQ, &[128])?); // echo-request
+            rule.push(expr_counter()?);
+            rule.push(expr_verdict(NF_ACCEPT)?);
+            add_rule(&mut batch, &self.table, "input", &rule)?;
         }
         if self.guard.gateway_dns || self.guard.gateway_icmp_echo {
             // Neighbour discovery for the gateway ULA (see the
@@ -299,73 +299,91 @@ impl GuardApplyPlan {
             for nd_type in [135u8, 136] {
                 // nd-neighbor-solicit, nd-neighbor-advert
                 let mut rule = iif_bridge.clone();
-                rule.extend(match_nfproto6());
-                rule.extend(match_l4proto(58)); // icmpv6
-                rule.push(expr_payload(PAYLOAD_TRANSPORT, 0, 1));
-                rule.push(expr_cmp(CMP_EQ, &[nd_type]));
-                rule.push(expr_counter());
-                rule.push(expr_verdict(NF_ACCEPT));
-                add_rule(&mut batch, &self.table, "input", &rule);
+                rule.extend(match_nfproto6()?);
+                rule.extend(match_l4proto(58)?); // icmpv6
+                rule.push(expr_payload(PAYLOAD_TRANSPORT, 0, 1)?);
+                rule.push(expr_cmp(CMP_EQ, &[nd_type])?);
+                rule.push(expr_counter()?);
+                rule.push(expr_verdict(NF_ACCEPT)?);
+                add_rule(&mut batch, &self.table, "input", &rule)?;
             }
         }
 
         let mut rule = iif_bridge;
-        rule.push(expr_counter());
-        rule.push(expr_verdict(NF_DROP));
-        add_rule(&mut batch, &self.table, "input", &rule);
+        rule.push(expr_counter()?);
+        rule.push(expr_verdict(NF_DROP)?);
+        add_rule(&mut batch, &self.table, "input", &rule)?;
 
-        batch.finish().0
+        Ok(batch.finish().0)
     }
 
     /// Encode the idempotent removal batch for this plan's
     /// table (create-if-absent, then delete).
-    pub fn encode_remove_batch(&self) -> Vec<u8> {
+    pub fn encode_remove_batch(&self) -> Result<Vec<u8>, String> {
         encode_guard_remove_batch(&self.table)
     }
 }
 
 /// Idempotent removal batch for a guard table by name, for
-/// teardown paths that hold only the name.
-pub fn encode_guard_remove_batch(table: &str) -> Vec<u8> {
+/// teardown paths that hold only the name. The name is not
+/// validated here (teardown may hold a name the plan never
+/// saw), so a name too long for the u16 attribute length
+/// field is refused rather than truncated.
+pub fn encode_guard_remove_batch(table: &str) -> Result<Vec<u8>, String> {
     let mut batch = Batch::new();
-    batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs(table));
-    batch.nft(NFT_MSG_DELTABLE, 0, &table_attrs(table));
-    batch.finish().0
+    batch.nft(NFT_MSG_NEWTABLE, 0, &table_attrs(table)?);
+    batch.nft(NFT_MSG_DELTABLE, 0, &table_attrs(table)?);
+    Ok(batch.finish().0)
 }
 
 // --- attribute / batch framing (mirrors oxidation-guard) ---------------
 
-fn attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
-    let len = (4 + payload.len()) as u16;
+/// Append one nfnetlink attribute. Fallible: the attribute
+/// length field is u16, so a payload that does not fit (an
+/// unvalidated table name, or a nested attribute wrapping
+/// one) is refused instead of truncating the length, which
+/// would make the kernel parse the payload tail as attributes.
+fn attr(out: &mut Vec<u8>, kind: u16, payload: &[u8]) -> Result<(), String> {
+    let len = payload
+        .len()
+        .checked_add(4)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| {
+            format!(
+                "guard: nfnetlink attribute kind {kind} payload {} bytes exceeds u16 length field",
+                payload.len()
+            )
+        })?;
     out.extend_from_slice(&len.to_ne_bytes());
     out.extend_from_slice(&kind.to_ne_bytes());
     out.extend_from_slice(payload);
     while !out.len().is_multiple_of(4) {
         out.push(0);
     }
+    Ok(())
 }
 
 // nfnetlink attribute integers are big-endian; register data
 // values keep their in-register byte order at their call sites.
-fn attr_u32(out: &mut Vec<u8>, kind: u16, value: u32) {
-    attr(out, kind, &value.to_be_bytes());
+fn attr_u32(out: &mut Vec<u8>, kind: u16, value: u32) -> Result<(), String> {
+    attr(out, kind, &value.to_be_bytes())
 }
 
-fn attr_str(out: &mut Vec<u8>, kind: u16, value: &str) {
+fn attr_str(out: &mut Vec<u8>, kind: u16, value: &str) -> Result<(), String> {
     let mut bytes = value.as_bytes().to_vec();
     bytes.push(0);
-    attr(out, kind, &bytes);
+    attr(out, kind, &bytes)
 }
 
-fn attr_nested(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
-    attr(out, kind | NLA_F_NESTED, payload);
+fn attr_nested(out: &mut Vec<u8>, kind: u16, payload: &[u8]) -> Result<(), String> {
+    attr(out, kind | NLA_F_NESTED, payload)
 }
 
 /// nft_data: nested { NFTA_DATA_VALUE = bytes }.
-fn data_attr(out: &mut Vec<u8>, kind: u16, bytes: &[u8]) {
+fn data_attr(out: &mut Vec<u8>, kind: u16, bytes: &[u8]) -> Result<(), String> {
     let mut inner = Vec::new();
-    attr(&mut inner, 1, bytes); // NFTA_DATA_VALUE
-    attr_nested(out, kind, &inner);
+    attr(&mut inner, 1, bytes)?; // NFTA_DATA_VALUE
+    attr_nested(out, kind, &inner)
 }
 
 struct Batch {
@@ -426,160 +444,166 @@ impl Batch {
     }
 }
 
-fn table_attrs(table: &str) -> Vec<u8> {
+fn table_attrs(table: &str) -> Result<Vec<u8>, String> {
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, table); // NFTA_TABLE_NAME
-    attr_u32(&mut attrs, 2, 0); // NFTA_TABLE_FLAGS: not dormant
-    attrs
+    attr_str(&mut attrs, 1, table)?; // NFTA_TABLE_NAME
+    attr_u32(&mut attrs, 2, 0)?; // NFTA_TABLE_FLAGS: not dormant
+    Ok(attrs)
 }
 
-fn chain_attrs(table: &str, name: &str, hook: u32) -> Vec<u8> {
+fn chain_attrs(table: &str, name: &str, hook: u32) -> Result<Vec<u8>, String> {
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, table); // NFTA_CHAIN_TABLE
-    attr_str(&mut attrs, 3, name); // NFTA_CHAIN_NAME
+    attr_str(&mut attrs, 1, table)?; // NFTA_CHAIN_TABLE
+    attr_str(&mut attrs, 3, name)?; // NFTA_CHAIN_NAME
     let mut hook_attrs = Vec::new();
-    attr_u32(&mut hook_attrs, 1, hook); // NFTA_HOOK_HOOKNUM
-                                        // NFTA_HOOK_PRIORITY is a signed be32.
-    attr(&mut hook_attrs, 2, &GUARD_PRIORITY.to_be_bytes());
-    attr_nested(&mut attrs, 4, &hook_attrs); // NFTA_CHAIN_HOOK
-    attr_u32(&mut attrs, 5, NF_ACCEPT); // NFTA_CHAIN_POLICY
-    attr_str(&mut attrs, 7, "filter"); // NFTA_CHAIN_TYPE
-    attrs
+    attr_u32(&mut hook_attrs, 1, hook)?; // NFTA_HOOK_HOOKNUM
+                                         // NFTA_HOOK_PRIORITY is a signed be32.
+    attr(&mut hook_attrs, 2, &GUARD_PRIORITY.to_be_bytes())?;
+    attr_nested(&mut attrs, 4, &hook_attrs)?; // NFTA_CHAIN_HOOK
+    attr_u32(&mut attrs, 5, NF_ACCEPT)?; // NFTA_CHAIN_POLICY
+    attr_str(&mut attrs, 7, "filter")?; // NFTA_CHAIN_TYPE
+    Ok(attrs)
 }
 
-fn add_rule(batch: &mut Batch, table: &str, chain: &str, exprs: &[Vec<u8>]) {
+fn add_rule(batch: &mut Batch, table: &str, chain: &str, exprs: &[Vec<u8>]) -> Result<(), String> {
     let mut list = Vec::new();
     for e in exprs {
-        attr_nested(&mut list, 1, e); // NFTA_LIST_ELEM
+        attr_nested(&mut list, 1, e)?; // NFTA_LIST_ELEM
     }
     let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, table); // NFTA_RULE_TABLE
-    attr_str(&mut attrs, 2, chain); // NFTA_RULE_CHAIN
-    attr_nested(&mut attrs, 4, &list); // NFTA_RULE_EXPRESSIONS
+    attr_str(&mut attrs, 1, table)?; // NFTA_RULE_TABLE
+    attr_str(&mut attrs, 2, chain)?; // NFTA_RULE_CHAIN
+    attr_nested(&mut attrs, 4, &list)?; // NFTA_RULE_EXPRESSIONS
     batch.nft(NFT_MSG_NEWRULE, NLM_F_CREATE | NLM_F_APPEND, &attrs);
+    Ok(())
 }
 
 // --- expressions -------------------------------------------------------
 // Each returns the NFTA_LIST_ELEM payload for one expression:
 // { NFTA_EXPR_NAME, NFTA_EXPR_DATA { ... } }.
 
-fn expr(name: &str, data: &[u8]) -> Vec<u8> {
+fn expr(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut inner = Vec::new();
-    attr_str(&mut inner, 1, name); // NFTA_EXPR_NAME
-    attr_nested(&mut inner, 2, data); // NFTA_EXPR_DATA
-    inner
+    attr_str(&mut inner, 1, name)?; // NFTA_EXPR_NAME
+    attr_nested(&mut inner, 2, data)?; // NFTA_EXPR_DATA
+    Ok(inner)
 }
 
-fn expr_meta(key: u32) -> Vec<u8> {
+fn expr_meta(key: u32) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, REG1); // NFTA_META_DREG
-    attr_u32(&mut data, 2, key); // NFTA_META_KEY
+    attr_u32(&mut data, 1, REG1)?; // NFTA_META_DREG
+    attr_u32(&mut data, 2, key)?; // NFTA_META_KEY
     expr("meta", &data)
 }
 
-fn expr_cmp(op: u32, bytes: &[u8]) -> Vec<u8> {
+fn expr_cmp(op: u32, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, REG1); // NFTA_CMP_SREG
-    attr_u32(&mut data, 2, op); // NFTA_CMP_OP
-    data_attr(&mut data, 3, bytes); // NFTA_CMP_DATA
+    attr_u32(&mut data, 1, REG1)?; // NFTA_CMP_SREG
+    attr_u32(&mut data, 2, op)?; // NFTA_CMP_OP
+    data_attr(&mut data, 3, bytes)?; // NFTA_CMP_DATA
     expr("cmp", &data)
 }
 
-fn expr_payload(base: u32, offset: u32, len: u32) -> Vec<u8> {
+fn expr_payload(base: u32, offset: u32, len: u32) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, REG1); // NFTA_PAYLOAD_DREG
-    attr_u32(&mut data, 2, base); // NFTA_PAYLOAD_BASE
-    attr_u32(&mut data, 3, offset); // NFTA_PAYLOAD_OFFSET
-    attr_u32(&mut data, 4, len); // NFTA_PAYLOAD_LEN
+    attr_u32(&mut data, 1, REG1)?; // NFTA_PAYLOAD_DREG
+    attr_u32(&mut data, 2, base)?; // NFTA_PAYLOAD_BASE
+    attr_u32(&mut data, 3, offset)?; // NFTA_PAYLOAD_OFFSET
+    attr_u32(&mut data, 4, len)?; // NFTA_PAYLOAD_LEN
     expr("payload", &data)
 }
 
-fn expr_counter() -> Vec<u8> {
+fn expr_counter() -> Result<Vec<u8>, String> {
     // Anonymous counter: no packets/bytes attributes, the kernel
     // counts from zero. Matches the rendered bare `counter`.
     expr("counter", &[])
 }
 
-fn expr_verdict(code: u32) -> Vec<u8> {
+fn expr_verdict(code: u32) -> Result<Vec<u8>, String> {
     let mut verdict = Vec::new();
-    attr_u32(&mut verdict, 1, code); // NFTA_VERDICT_CODE
+    attr_u32(&mut verdict, 1, code)?; // NFTA_VERDICT_CODE
     let mut data = Vec::new();
-    attr_u32(&mut data, 1, 0); // NFTA_IMMEDIATE_DREG = verdict reg
+    attr_u32(&mut data, 1, 0)?; // NFTA_IMMEDIATE_DREG = verdict reg
     let mut immediate_data = Vec::new();
-    attr_nested(&mut immediate_data, 2, &verdict); // NFTA_DATA_VERDICT
-    attr_nested(&mut data, 2, &immediate_data); // NFTA_IMMEDIATE_DATA
+    attr_nested(&mut immediate_data, 2, &verdict)?; // NFTA_DATA_VERDICT
+    attr_nested(&mut data, 2, &immediate_data)?; // NFTA_IMMEDIATE_DATA
     expr("immediate", &data)
 }
 
 // --- match fragments ---------------------------------------------------
 
-fn match_ifname(key: u32, op: u32, name: &str) -> Vec<Vec<u8>> {
+fn match_ifname(key: u32, op: u32, name: &str) -> Result<Vec<Vec<u8>>, String> {
     // Interface names compare as a fixed 16-byte field
     // (IFNAMSIZ), NUL-padded, as nft encodes iifname/oifname.
+    if name.len() > 15 {
+        return Err(format!(
+            "guard: interface name {name:?} exceeds 15 bytes (IFNAMSIZ)"
+        ));
+    }
     let mut field = [0u8; 16];
     field[..name.len()].copy_from_slice(name.as_bytes());
-    vec![expr_meta(key), expr_cmp(op, &field)]
+    Ok(vec![expr_meta(key)?, expr_cmp(op, &field)?])
 }
 
-fn match_ct_state(mask: u32, present: bool) -> Vec<Vec<u8>> {
+fn match_ct_state(mask: u32, present: bool) -> Result<Vec<Vec<u8>>, String> {
     // ct load state; bitwise reg &= mask; cmp neq 0 for
     // `ct state established,related`, cmp eq 0 for its negation.
     let mut ct = Vec::new();
-    attr_u32(&mut ct, 1, REG1); // NFTA_CT_DREG
-    attr_u32(&mut ct, 2, 0); // NFTA_CT_KEY = NFT_CT_STATE
+    attr_u32(&mut ct, 1, REG1)?; // NFTA_CT_DREG
+    attr_u32(&mut ct, 2, 0)?; // NFTA_CT_KEY = NFT_CT_STATE
     let mut bitwise = Vec::new();
-    attr_u32(&mut bitwise, 1, REG1); // SREG
-    attr_u32(&mut bitwise, 2, REG1); // DREG
-    attr_u32(&mut bitwise, 3, 4); // LEN
-    data_attr(&mut bitwise, 4, &mask.to_ne_bytes()); // MASK
-    data_attr(&mut bitwise, 5, &0u32.to_ne_bytes()); // XOR
-    vec![
-        expr("ct", &ct),
-        expr("bitwise", &bitwise),
-        expr_cmp(if present { CMP_NEQ } else { CMP_EQ }, &0u32.to_ne_bytes()),
-    ]
+    attr_u32(&mut bitwise, 1, REG1)?; // SREG
+    attr_u32(&mut bitwise, 2, REG1)?; // DREG
+    attr_u32(&mut bitwise, 3, 4)?; // LEN
+    data_attr(&mut bitwise, 4, &mask.to_ne_bytes())?; // MASK
+    data_attr(&mut bitwise, 5, &0u32.to_ne_bytes())?; // XOR
+    Ok(vec![
+        expr("ct", &ct)?,
+        expr("bitwise", &bitwise)?,
+        expr_cmp(if present { CMP_NEQ } else { CMP_EQ }, &0u32.to_ne_bytes())?,
+    ])
 }
 
-fn match_l4proto(proto: u32) -> Vec<Vec<u8>> {
-    vec![
-        expr_meta(META_L4PROTO),
-        expr_cmp(CMP_EQ, &proto.to_ne_bytes()),
-    ]
+fn match_l4proto(proto: u32) -> Result<Vec<Vec<u8>>, String> {
+    Ok(vec![
+        expr_meta(META_L4PROTO)?,
+        expr_cmp(CMP_EQ, &proto.to_ne_bytes())?,
+    ])
 }
 
-fn match_gateway_daddr(gateway: Ipv4Addr) -> Vec<Vec<u8>> {
+fn match_gateway_daddr(gateway: Ipv4Addr) -> Result<Vec<Vec<u8>>, String> {
     // nfproto ipv4 first so the network payload load is only
     // evaluated for IPv4; daddr is offset 16 in the IPv4 header.
-    vec![
-        expr_meta(META_NFPROTO),
-        expr_cmp(CMP_EQ, &2u32.to_ne_bytes()), // NFPROTO_IPV4
-        expr_payload(PAYLOAD_NETWORK, 16, 4),
-        expr_cmp(CMP_EQ, &gateway.octets()),
-    ]
+    Ok(vec![
+        expr_meta(META_NFPROTO)?,
+        expr_cmp(CMP_EQ, &2u32.to_ne_bytes())?, // NFPROTO_IPV4
+        expr_payload(PAYLOAD_NETWORK, 16, 4)?,
+        expr_cmp(CMP_EQ, &gateway.octets())?,
+    ])
 }
 
-fn match_nfproto6() -> Vec<Vec<u8>> {
-    vec![
-        expr_meta(META_NFPROTO),
-        expr_cmp(CMP_EQ, &10u32.to_ne_bytes()), // NFPROTO_IPV6
-    ]
+fn match_nfproto6() -> Result<Vec<Vec<u8>>, String> {
+    Ok(vec![
+        expr_meta(META_NFPROTO)?,
+        expr_cmp(CMP_EQ, &10u32.to_ne_bytes())?, // NFPROTO_IPV6
+    ])
 }
 
-fn match_gateway6_daddr(gateway: Ipv6Addr) -> Vec<Vec<u8>> {
+fn match_gateway6_daddr(gateway: Ipv6Addr) -> Result<Vec<Vec<u8>>, String> {
     // nfproto ipv6 first; daddr is offset 24, 16 bytes, in the
     // IPv6 header.
-    let mut fragment = match_nfproto6();
-    fragment.push(expr_payload(PAYLOAD_NETWORK, 24, 16));
-    fragment.push(expr_cmp(CMP_EQ, &gateway.octets()));
-    fragment
+    let mut fragment = match_nfproto6()?;
+    fragment.push(expr_payload(PAYLOAD_NETWORK, 24, 16)?);
+    fragment.push(expr_cmp(CMP_EQ, &gateway.octets())?);
+    Ok(fragment)
 }
 
-fn match_transport_dport(port: u16) -> Vec<Vec<u8>> {
+fn match_transport_dport(port: u16) -> Result<Vec<Vec<u8>>, String> {
     // TCP and UDP both carry dport at transport offset 2.
-    vec![
-        expr_payload(PAYLOAD_TRANSPORT, 2, 2),
-        expr_cmp(CMP_EQ, &port.to_be_bytes()),
-    ]
+    Ok(vec![
+        expr_payload(PAYLOAD_TRANSPORT, 2, 2)?,
+        expr_cmp(CMP_EQ, &port.to_be_bytes())?,
+    ])
 }
 
 #[cfg(test)]
@@ -622,7 +646,7 @@ mod tests {
     #[test]
     fn apply_batch_framing_order_and_rule_count() {
         let plan = default_plan();
-        let bytes = plan.encode_apply_batch();
+        let bytes = plan.encode_apply_batch().unwrap();
         let messages = walk_messages(&bytes);
         let kinds: Vec<u16> = messages.iter().map(|(k, _)| *k).collect();
         assert_eq!(kinds.first(), Some(&NFNL_MSG_BATCH_BEGIN));
@@ -686,13 +710,13 @@ mod tests {
             },
         )
         .unwrap();
-        let messages = walk_messages(&open.encode_apply_batch());
+        let messages = walk_messages(&open.encode_apply_batch().unwrap());
         // forward established/peer-drop/unsolicited (3, no egress
         // drop) + input established/drop (2, no DNS/ICMP/ND).
         assert_eq!(count_kind(&messages, NFT_MSG_NEWRULE), 5);
         assert_ne!(
-            open.encode_apply_batch(),
-            default_plan().encode_apply_batch()
+            open.encode_apply_batch().unwrap(),
+            default_plan().encode_apply_batch().unwrap()
         );
     }
 
@@ -723,11 +747,45 @@ mod tests {
     #[test]
     fn remove_batch_is_idempotent_shape() {
         let plan = default_plan();
-        let messages = walk_messages(&plan.encode_remove_batch());
+        let messages = walk_messages(&plan.encode_remove_batch().unwrap());
         assert_eq!(messages.len(), 4); // begin, newtable, deltable, end
         assert_eq!(
-            plan.encode_remove_batch(),
-            encode_guard_remove_batch(COMPOSE_GUARD_TABLE)
+            plan.encode_remove_batch().unwrap(),
+            encode_guard_remove_batch(COMPOSE_GUARD_TABLE).unwrap()
         );
+    }
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    }
+
+    #[test]
+    fn oversized_table_name_is_refused_not_truncated() {
+        // encode_guard_remove_batch takes an unvalidated name:
+        // 65530 bytes + NUL is the exact u16 attr boundary,
+        // anything longer must refuse instead of truncating
+        // the nfnetlink attribute length.
+        let boundary = "a".repeat(65_530);
+        let bytes = encode_guard_remove_batch(&boundary).unwrap();
+        // Batch-begin (20) + message header (20), then the
+        // table-name attribute header.
+        assert_eq!(u16::from_ne_bytes([bytes[40], bytes[41]]), u16::MAX);
+        assert!(encode_guard_remove_batch(&"a".repeat(65_531)).is_err());
+        assert!(encode_guard_remove_batch(&"a".repeat(200_000)).is_err());
+    }
+
+    #[test]
+    fn valid_encodings_are_byte_identical() {
+        // Golden FNV-1a hashes captured from the pre-fallible
+        // encoders at the base commit.
+        let plan = default_plan();
+        let apply = plan.encode_apply_batch().unwrap();
+        assert_eq!((apply.len(), fnv1a(&apply)), (7004, 0x897a_8b08_ee19_a969));
+        let remove = plan.encode_remove_batch().unwrap();
+        assert_eq!((remove.len(), fnv1a(&remove)), (152, 0x0d21_6498_d5e6_0336));
     }
 }

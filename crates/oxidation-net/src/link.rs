@@ -137,14 +137,29 @@ fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
 
-fn push_attr(out: &mut Vec<u8>, kind: u16, value: &[u8]) {
-    let len = 4 + value.len();
-    out.extend_from_slice(&(len as u16).to_ne_bytes());
+/// Append one rtnetlink attribute. Fallible: the attribute
+/// length field is u16, so a payload that does not fit (an
+/// unbounded interface label) is refused instead of
+/// truncating the length, which would make the kernel parse
+/// the payload tail as attributes.
+fn push_attr(out: &mut Vec<u8>, kind: u16, value: &[u8]) -> Result<(), String> {
+    let len = value
+        .len()
+        .checked_add(4)
+        .and_then(|n| u16::try_from(n).ok())
+        .ok_or_else(|| {
+            format!(
+                "netlink: attribute kind {kind} payload {} bytes exceeds u16 length field",
+                value.len()
+            )
+        })?;
+    out.extend_from_slice(&len.to_ne_bytes());
     out.extend_from_slice(&kind.to_ne_bytes());
     out.extend_from_slice(value);
     while !out.len().is_multiple_of(4) {
         out.push(0);
     }
+    Ok(())
 }
 
 fn nlmsg(kind: u16, flags: u16, seq: u32, body: &[u8]) -> Vec<u8> {
@@ -175,6 +190,7 @@ pub fn encode_link_up(index: u32, seq: u32) -> Vec<u8> {
 }
 
 /// RTM_NEWADDR: add/replace address/prefix on an interface.
+/// Refuses a label too long for the u16 attribute length field.
 pub fn encode_add_address(
     index: u32,
     address: Ipv4Addr,
@@ -182,25 +198,25 @@ pub fn encode_add_address(
     broadcast: Option<Ipv4Addr>,
     label: Option<&str>,
     seq: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut body = vec![AF_INET, prefix_len, IFA_F_PERMANENT, RT_SCOPE_UNIVERSE];
     body.extend_from_slice(&index.to_ne_bytes());
-    push_attr(&mut body, IFA_LOCAL, &address.octets());
-    push_attr(&mut body, IFA_ADDRESS, &address.octets());
+    push_attr(&mut body, IFA_LOCAL, &address.octets())?;
+    push_attr(&mut body, IFA_ADDRESS, &address.octets())?;
     if let Some(broadcast) = broadcast {
-        push_attr(&mut body, IFA_BROADCAST, &broadcast.octets());
+        push_attr(&mut body, IFA_BROADCAST, &broadcast.octets())?;
     }
     if let Some(label) = label {
         let mut value = label.as_bytes().to_vec();
         value.push(0);
-        push_attr(&mut body, IFA_LABEL, &value);
+        push_attr(&mut body, IFA_LABEL, &value)?;
     }
-    nlmsg(
+    Ok(nlmsg(
         RTM_NEWADDR,
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
         seq,
         &body,
-    )
+    ))
 }
 
 /// RTM_NEWROUTE: default route via gateway (or connected route when
@@ -211,7 +227,7 @@ pub fn encode_add_route(
     prefix_len: u8,
     gateway: Option<Ipv4Addr>,
     seq: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     body.push(AF_INET); // rtm_family
     body.push(prefix_len); // rtm_dst_len
@@ -227,32 +243,41 @@ pub fn encode_add_route(
     body.push(RTN_UNICAST);
     body.extend_from_slice(&0u32.to_ne_bytes()); // rtm_flags
     if prefix_len > 0 {
-        push_attr(&mut body, RTA_DST, &destination.octets());
+        push_attr(&mut body, RTA_DST, &destination.octets())?;
     }
     if let Some(gateway) = gateway {
-        push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
+        push_attr(&mut body, RTA_GATEWAY, &gateway.octets())?;
     }
-    push_attr(&mut body, RTA_OIF, &index.to_ne_bytes());
+    push_attr(&mut body, RTA_OIF, &index.to_ne_bytes())?;
     let _ = IFLA_IFNAME; // (name attrs are for dumps; index is authoritative)
-    nlmsg(
+    Ok(nlmsg(
         RTM_NEWROUTE,
         NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
         seq,
         &body,
-    )
+    ))
 }
 
 /// RTM_DELADDR: remove an address (lease expired or changed).
-pub fn encode_remove_address(index: u32, address: Ipv4Addr, prefix_len: u8, seq: u32) -> Vec<u8> {
+pub fn encode_remove_address(
+    index: u32,
+    address: Ipv4Addr,
+    prefix_len: u8,
+    seq: u32,
+) -> Result<Vec<u8>, String> {
     let mut body = vec![AF_INET, prefix_len, 0, RT_SCOPE_UNIVERSE];
     body.extend_from_slice(&index.to_ne_bytes());
-    push_attr(&mut body, IFA_LOCAL, &address.octets());
-    push_attr(&mut body, IFA_ADDRESS, &address.octets());
-    nlmsg(RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK, seq, &body)
+    push_attr(&mut body, IFA_LOCAL, &address.octets())?;
+    push_attr(&mut body, IFA_ADDRESS, &address.octets())?;
+    Ok(nlmsg(RTM_DELADDR, NLM_F_REQUEST | NLM_F_ACK, seq, &body))
 }
 
 /// RTM_DELROUTE: remove the DHCP default route via `gateway`.
-pub fn encode_remove_default_route(index: u32, gateway: Ipv4Addr, seq: u32) -> Vec<u8> {
+pub fn encode_remove_default_route(
+    index: u32,
+    gateway: Ipv4Addr,
+    seq: u32,
+) -> Result<Vec<u8>, String> {
     let mut body = vec![
         AF_INET,
         0, // dst_len: default
@@ -264,9 +289,9 @@ pub fn encode_remove_default_route(index: u32, gateway: Ipv4Addr, seq: u32) -> V
         RTN_UNICAST,
     ];
     body.extend_from_slice(&0u32.to_ne_bytes());
-    push_attr(&mut body, RTA_GATEWAY, &gateway.octets());
-    push_attr(&mut body, RTA_OIF, &index.to_ne_bytes());
-    nlmsg(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, seq, &body)
+    push_attr(&mut body, RTA_GATEWAY, &gateway.octets())?;
+    push_attr(&mut body, RTA_OIF, &index.to_ne_bytes())?;
+    Ok(nlmsg(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, seq, &body))
 }
 
 /// Parse a netlink ACK: Ok(()) on success (error field 0),
@@ -359,9 +384,9 @@ impl Step {
         }
     }
 
-    fn encode(&self, seq: u32) -> Vec<u8> {
+    fn encode(&self, seq: u32) -> Result<Vec<u8>, String> {
         match self {
-            Self::LinkUp { index, .. } => encode_link_up(*index, seq),
+            Self::LinkUp { index, .. } => Ok(encode_link_up(*index, seq)),
             Self::AddAddress {
                 index,
                 name,
@@ -483,7 +508,9 @@ impl NetlinkExecutor {
         use std::os::fd::AsRawFd;
         self.seq += 1;
         let seq = self.seq;
-        let message = step.encode(seq);
+        let message = step
+            .encode(seq)
+            .map_err(|error| format!("{}: {error}", step.describe()))?;
         send(self.fd.as_raw_fd(), &message, MsgFlags::empty())
             .map_err(|error| format!("{}: send: {error}", step.describe()))?;
         let mut buffer = [0u8; 4096];
@@ -530,7 +557,8 @@ mod tests {
             Some(Ipv4Addr::new(192, 168, 7, 255)),
             Some("eth0"),
             8,
-        );
+        )
+        .unwrap();
         assert_eq!(addr.len() % 4, 0);
         assert_eq!(u16::from_ne_bytes([addr[4], addr[5]]), RTM_NEWADDR);
         // ifaddrmsg: family, prefixlen
@@ -543,7 +571,8 @@ mod tests {
             0,
             Some(Ipv4Addr::new(192, 168, 7, 1)),
             9,
-        );
+        )
+        .unwrap();
         assert_eq!(u16::from_ne_bytes([route[4], route[5]]), RTM_NEWROUTE);
         assert_eq!(route[17], 0, "default route dst_len");
     }
@@ -614,5 +643,75 @@ mod tests {
             "route add default via 192.168.7.1 dev eth0"
         );
         assert!(interface.dhcp_candidate());
+    }
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+        hash
+    }
+
+    #[test]
+    fn oversized_label_is_refused_not_truncated() {
+        // 65530-byte label + NUL is the exact u16 attr
+        // boundary; longer must refuse, including through a
+        // lease Step carrying an unbounded interface name.
+        let boundary = "a".repeat(65_530);
+        assert!(encode_add_address(
+            2,
+            Ipv4Addr::new(192, 168, 7, 42),
+            24,
+            None,
+            Some(&boundary),
+            8,
+        )
+        .is_ok());
+        let oversized = "a".repeat(65_531);
+        assert!(encode_add_address(
+            2,
+            Ipv4Addr::new(192, 168, 7, 42),
+            24,
+            None,
+            Some(&oversized),
+            8,
+        )
+        .is_err());
+        let step = Step::AddAddress {
+            index: 2,
+            name: oversized,
+            address: Ipv4Addr::new(192, 168, 7, 42),
+            prefix_len: 24,
+            broadcast: None,
+        };
+        assert!(step.encode(8).is_err());
+    }
+
+    #[test]
+    fn valid_encodings_are_byte_identical() {
+        // Golden FNV-1a hashes captured from the pre-fallible
+        // encoders at the base commit.
+        let addr = encode_add_address(
+            2,
+            Ipv4Addr::new(192, 168, 7, 42),
+            24,
+            Some(Ipv4Addr::new(192, 168, 7, 255)),
+            Some("eth0"),
+            8,
+        )
+        .unwrap();
+        assert_eq!((addr.len(), fnv1a(&addr)), (60, 0xb3aa_0db3_86fd_fd5d));
+        let route = encode_add_route(
+            2,
+            Ipv4Addr::UNSPECIFIED,
+            0,
+            Some(Ipv4Addr::new(192, 168, 7, 1)),
+            9,
+        )
+        .unwrap();
+        assert_eq!((route.len(), fnv1a(&route)), (44, 0x2aa8_8eb2_a70d_b8d6));
+        let remove = encode_remove_address(2, Ipv4Addr::new(192, 168, 7, 42), 24, 10).unwrap();
+        assert_eq!((remove.len(), fnv1a(&remove)), (40, 0x8ed0_098e_f289_fbac));
     }
 }

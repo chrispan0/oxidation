@@ -975,6 +975,10 @@ mod tests {
             // push_attr is private to nl80211; build via build_message
             // attr encoding by hand: len/kind/value padded to 4.
             let push = |out: &mut Vec<u8>, kind: u16, value: &[u8]| {
+                // Test-only kernel-reply builder with fixed small
+                // values; fail loud rather than truncate the u16
+                // attr length if a future fixture grows one.
+                assert!(value.len() <= usize::from(u16::MAX) - 4);
                 out.extend_from_slice(&((4 + value.len()) as u16).to_ne_bytes());
                 out.extend_from_slice(&kind.to_ne_bytes());
                 out.extend_from_slice(value);
@@ -1164,6 +1168,9 @@ mod tests {
                 nl80211::CMD_GET_SCAN => {
                     let mut bss = Vec::new();
                     let push = |out: &mut Vec<u8>, kind: u16, value: &[u8]| {
+                        // Test-only kernel-reply builder; see the
+                        // family_reply push closure.
+                        assert!(value.len() <= usize::from(u16::MAX) - 4);
                         out.extend_from_slice(&((4 + value.len()) as u16).to_ne_bytes());
                         out.extend_from_slice(&kind.to_ne_bytes());
                         out.extend_from_slice(value);
