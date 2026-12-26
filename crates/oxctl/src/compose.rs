@@ -1724,6 +1724,19 @@ impl Netlink {
     }
 }
 
+/// NLMSG_ERROR carries `-errno` in an `i32`. Negating it
+/// directly overflows for `i32::MIN` (panic in debug, a
+/// negative "errno" in release), so report the magnitude as
+/// `u32` and clamp only the `io::Error` rendering, which
+/// cannot represent 2147483648.
+fn kernel_errno(error: i32) -> u32 {
+    error.unsigned_abs()
+}
+
+fn kernel_os_error(error: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(error.checked_neg().unwrap_or(i32::MAX))
+}
+
 /// Send one nfnetlink batch and wait for the batch-end ACK.
 /// Any NLMSG_ERROR with a nonzero errno fails the apply; the
 /// kernel has already rolled the transaction back, so a
@@ -1762,8 +1775,8 @@ fn send_nfnetlink_batch(bytes: &[u8]) -> Result<(), String> {
                         }
                         return Err(format!(
                             "kernel rejected guard batch: {} (errno {})",
-                            std::io::Error::from_raw_os_error(-error),
-                            -error
+                            kernel_os_error(error),
+                            kernel_errno(error)
                         ));
                     }
                     offset += (msg_len + 3) & !3;
@@ -2439,5 +2452,14 @@ mod tests {
     fn project_names_sanitised() {
         assert_eq!(sanitise_project("My Project!"), "my-project");
         assert_eq!(sanitise_project("..."), "oxidation");
+    }
+
+    #[test]
+    fn kernel_errno_min_does_not_overflow() {
+        assert_eq!(kernel_errno(-95), 95);
+        assert_eq!(kernel_errno(i32::MIN), 2147483648);
+        // Rendering must not panic/wrap either.
+        let _ = kernel_os_error(i32::MIN);
+        assert_eq!(kernel_os_error(-95).raw_os_error(), Some(95));
     }
 }

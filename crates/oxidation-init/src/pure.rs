@@ -883,6 +883,13 @@ fn nl_finish(mut message: Vec<u8>) -> Vec<u8> {
     message
 }
 
+/// NLMSG_ERROR carries `-errno` in an `i32`; negating it
+/// directly overflows for `i32::MIN`. Clamp that one
+/// unrepresentable magnitude instead of panicking/wrapping.
+fn kernel_os_error(error: i32) -> io::Error {
+    io::Error::from_raw_os_error(error.checked_neg().unwrap_or(i32::MAX))
+}
+
 /// Send one netlink request and wait for its ACK. `EEXIST` counts as
 /// success (address/route already configured).
 fn netlink_request(message: &[u8]) -> io::Result<()> {
@@ -911,7 +918,7 @@ fn netlink_request(message: &[u8]) -> io::Result<()> {
                     return if error == 0 || error == -17 {
                         Ok(())
                     } else {
-                        Err(io::Error::from_raw_os_error(-error))
+                        Err(kernel_os_error(error))
                     };
                 }
                 return Ok(());
@@ -4863,5 +4870,11 @@ mod tests {
         // grows mode-aware listing later.
         let mode = fs::metadata(".").unwrap().permissions().mode();
         assert!(mode > 0);
+    }
+
+    #[test]
+    fn kernel_os_error_min_does_not_overflow() {
+        assert_eq!(kernel_os_error(-17).raw_os_error(), Some(17));
+        let _ = kernel_os_error(i32::MIN);
     }
 }

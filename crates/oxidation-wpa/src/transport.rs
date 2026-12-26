@@ -78,6 +78,19 @@ pub enum EapolMode<'a> {
 /// M1 immediately after association; 4 s is generous.
 pub const AUTO_FALLBACK_FIRST_FRAME: Duration = Duration::from_secs(4);
 
+/// NLMSG_ERROR carries `-errno` in an `i32`. Negating it
+/// directly overflows for `i32::MIN` (panic in debug, a
+/// negative "errno" in release), so report the magnitude as
+/// `u32` and clamp only the `io::Error` rendering, which
+/// cannot represent 2147483648.
+fn kernel_errno(error: i32) -> u32 {
+    error.unsigned_abs()
+}
+
+fn kernel_os_error(error: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(error.checked_neg().unwrap_or(i32::MAX))
+}
+
 /// A kernel ACK rejection, with the errno kept structured so the
 /// auto fallback can key on EOPNOTSUPP instead of matching text.
 struct AckError {
@@ -182,8 +195,8 @@ impl<T: Transport> Session<T> {
                     if error != 0 {
                         return Err(format!(
                             "nl80211 family resolve rejected: {} (errno {})",
-                            std::io::Error::from_raw_os_error(-error),
-                            -error
+                            kernel_os_error(error),
+                            kernel_errno(error)
                         ));
                     }
                     continue;
@@ -265,10 +278,10 @@ impl<T: Transport> Session<T> {
                     return Err(AckError {
                         message: format!(
                             "{what} rejected by kernel: {} (errno {})",
-                            std::io::Error::from_raw_os_error(-error),
-                            -error
+                            kernel_os_error(error),
+                            kernel_errno(error)
                         ),
-                        errno: Some(-error),
+                        errno: error.checked_neg(),
                     });
                 }
             }
@@ -301,10 +314,10 @@ impl<T: Transport> Session<T> {
                                     return Err(AckError {
                                         message: format!(
                                             "{what} rejected by kernel: {} (errno {})",
-                                            std::io::Error::from_raw_os_error(-error),
-                                            -error
+                                            kernel_os_error(error),
+                                            kernel_errno(error)
                                         ),
-                                        errno: Some(-error),
+                                        errno: error.checked_neg(),
                                     });
                                 }
                             }
@@ -369,8 +382,8 @@ impl<T: Transport> Session<T> {
                     if error != 0 {
                         return Err(format!(
                             "scan dump rejected: {} (errno {})",
-                            std::io::Error::from_raw_os_error(-error),
-                            -error
+                            kernel_os_error(error),
+                            kernel_errno(error)
                         ));
                     }
                     continue;
@@ -1587,5 +1600,14 @@ mod tests {
                 format!("nl:{}", nl80211::CMD_SET_STATION),
             ]
         );
+    }
+
+    #[test]
+    fn kernel_errno_min_does_not_overflow() {
+        assert_eq!(kernel_errno(-95), 95);
+        assert_eq!(kernel_errno(i32::MIN), 2147483648);
+        // Rendering must not panic/wrap either.
+        let _ = kernel_os_error(i32::MIN);
+        assert_eq!(kernel_os_error(-95).raw_os_error(), Some(95));
     }
 }

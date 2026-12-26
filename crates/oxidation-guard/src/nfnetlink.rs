@@ -935,8 +935,8 @@ fn send_batch(bytes: &[u8]) -> Result<(), String> {
                         };
                         return Err(format!(
                             "nfnetlink batch rejected by kernel: {} (errno {}, at batch seq {seq}, msg type {msg_type:#x})",
-                            std::io::Error::from_raw_os_error(-error),
-                            -error
+                            kernel_os_error(error),
+                            kernel_errno(error)
                         ));
                     }
                     offset += (msg_len + 3) & !3;
@@ -951,6 +951,19 @@ fn send_batch(bytes: &[u8]) -> Result<(), String> {
             Err(error) => return Err(format!("nfnetlink recv: {error}")),
         }
     }
+}
+
+/// NLMSG_ERROR carries `-errno` in an `i32`. Negating it
+/// directly overflows for `i32::MIN` (panic in debug, a
+/// negative "errno" in release), so report the magnitude as
+/// `u32` and clamp only the `io::Error` rendering, which
+/// cannot represent 2147483648.
+fn kernel_errno(error: i32) -> u32 {
+    error.unsigned_abs()
+}
+
+fn kernel_os_error(error: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(error.checked_neg().unwrap_or(i32::MAX))
 }
 
 /// One dump request (GETTABLE/GETCHAIN/GETRULE/GETSET for our table);
@@ -1004,8 +1017,8 @@ fn dump(msg: u16) -> Result<Vec<Vec<u8>>, String> {
                         }
                         return Err(format!(
                             "nfnetlink dump rejected: {} (errno {})",
-                            std::io::Error::from_raw_os_error(-error),
-                            -error
+                            kernel_os_error(error),
+                            kernel_errno(error)
                         ));
                     }
                     messages.push(buffer[offset..offset + msg_len].to_vec());
@@ -1239,5 +1252,14 @@ mod tests {
     fn remove_batch_is_idempotent_shape() {
         let messages = walk_messages(&encode_remove_batch());
         assert_eq!(messages.len(), 4); // begin, newtable, deltable, end
+    }
+
+    #[test]
+    fn kernel_errno_min_does_not_overflow() {
+        assert_eq!(kernel_errno(-95), 95);
+        assert_eq!(kernel_errno(i32::MIN), 2147483648);
+        // Rendering must not panic/wrap either.
+        let _ = kernel_os_error(i32::MIN);
+        assert_eq!(kernel_os_error(-95).raw_os_error(), Some(95));
     }
 }
