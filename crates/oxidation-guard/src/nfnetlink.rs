@@ -81,6 +81,26 @@ const TYPE_ICMPV6_TYPE: u32 = 29;
 
 const REG1: u32 = 1; // NFT_REG_1, the one data register we use
 
+/// Largest payload the nested NFTA_SET_ELEM_LIST_ELEMENTS
+/// attribute can carry: its length field is u16 and includes
+/// the 4-byte attribute header. A set whose encoded elements
+/// exceed this is split across several NFT_MSG_NEWSETELEM
+/// messages inside the same batch (see `add_anon_set`), never
+/// truncated and never split across batches, so the batch
+/// stays atomic and the single batch-end ACK still proves
+/// commit of every element.
+const MAX_SET_ELEM_LIST_PAYLOAD: usize = u16::MAX as usize - 4;
+
+/// Largest slice of a batch handed to one `sendmsg`. A batch
+/// may span several datagrams -- BATCH_BEGIN in the first,
+/// BATCH_END in the last; the kernel accumulates the
+/// transaction per socket until BATCH_END -- so a huge set
+/// does not need one unbounded datagram (which the socket
+/// send buffer would refuse). Chunks are cut only on nlmsg
+/// boundaries; a single message larger than this (a maximal
+/// NEWSETELEM is ~64 KiB) is sent alone.
+const MAX_BATCH_SEND_CHUNK: usize = 128 * 1024;
+
 /// Append one nfnetlink attribute. Fallible: the attribute
 /// length field is u16, so a payload that does not fit --
 /// reachable here through a nested set-element list built
@@ -257,11 +277,17 @@ fn add_anon_set(
     attr_u32(&mut attrs, 10, id)?; // NFTA_SET_ID
     batch.nft(NFT_MSG_NEWSET, NLM_F_CREATE, &attrs);
 
-    let mut list = Vec::new();
+    // Encode each logical element on its own first: an
+    // interval's start element and its exclusive-end element
+    // are one unit and are never split across messages, so
+    // the kernel never sees a dangling interval start in one
+    // message and its end in the next.
+    let mut entries = Vec::with_capacity(elements.len());
     for (key, key_end) in elements {
+        let mut entry = Vec::new();
         let mut elem = Vec::new();
         data_attr(&mut elem, 1, key)?; // NFTA_SET_ELEM_KEY
-        attr_nested(&mut list, 1, &elem)?; // NFTA_LIST_ELEM
+        attr_nested(&mut entry, 1, &elem)?; // NFTA_LIST_ELEM
         if let Some(end) = key_end {
             // Interval sets encode [start, end] as a start element
             // plus an exclusive-end element (end + 1) flagged
@@ -282,17 +308,55 @@ fn add_anon_set(
                 let mut elem = Vec::new();
                 data_attr(&mut elem, 1, &exclusive)?;
                 attr_u32(&mut elem, 3, 1)?; // NFTA_SET_ELEM_FLAGS = INTERVAL_END
-                attr_nested(&mut list, 1, &elem)?;
+                attr_nested(&mut entry, 1, &elem)?;
             }
         }
+        entries.push(entry);
     }
-    let mut attrs = Vec::new();
-    attr_str(&mut attrs, 1, TABLE)?; // NFTA_SET_ELEM_LIST_TABLE
-    attr_str(&mut attrs, 2, &name)?; // NFTA_SET_ELEM_LIST_SET
-    attr_nested(&mut attrs, 3, &list)?; // NFTA_SET_ELEM_LIST_ELEMENTS
-    attr_u32(&mut attrs, 4, id)?; // NFTA_SET_ELEM_LIST_SET_ID
-    batch.nft(NFT_MSG_NEWSETELEM, NLM_F_CREATE, &attrs);
+    // One NEWSETELEM per chunk, all inside this batch, in
+    // element order, each with the same flags and its own
+    // seq. No per-message ACK is requested (as before): the
+    // batch-end ACK covers all of them, and a kernel error
+    // on any chunk rejects and rolls back the whole batch,
+    // so a partial element list can never commit. A set
+    // that fits in one chunk encodes byte-identically to
+    // the pre-splitting encoder.
+    for list in split_set_elem_lists(entries, MAX_SET_ELEM_LIST_PAYLOAD)? {
+        let mut attrs = Vec::new();
+        attr_str(&mut attrs, 1, TABLE)?; // NFTA_SET_ELEM_LIST_TABLE
+        attr_str(&mut attrs, 2, &name)?; // NFTA_SET_ELEM_LIST_SET
+        attr_nested(&mut attrs, 3, &list)?; // NFTA_SET_ELEM_LIST_ELEMENTS
+        attr_u32(&mut attrs, 4, id)?; // NFTA_SET_ELEM_LIST_SET_ID
+        batch.nft(NFT_MSG_NEWSETELEM, NLM_F_CREATE, &attrs);
+    }
     Ok((name, id))
+}
+
+/// Greedily pack encoded set-element entries, in order, into
+/// element-list payloads of at most `max_payload` bytes.
+/// Every entry is kept whole (an interval pair travels
+/// together); an entry larger than `max_payload` can never
+/// be encoded and is refused, as before, instead of being
+/// truncated. An empty entry list yields one empty payload,
+/// preserving the single empty NEWSETELEM the encoder has
+/// always emitted for an empty set.
+fn split_set_elem_lists(entries: Vec<Vec<u8>>, max_payload: usize) -> Result<Vec<Vec<u8>>, String> {
+    let mut lists = Vec::new();
+    let mut list = Vec::new();
+    for entry in entries {
+        if entry.len() > max_payload {
+            return Err(format!(
+                "guard: single set element encodes to {} bytes, exceeding the {max_payload}-byte nfnetlink element-list limit",
+                entry.len()
+            ));
+        }
+        if list.len() + entry.len() > max_payload {
+            lists.push(std::mem::take(&mut list));
+        }
+        list.extend_from_slice(&entry);
+    }
+    lists.push(list);
+    Ok(lists)
 }
 
 /// Named dynamic meter set (ssh_rate4/6): elements are added by the
@@ -922,16 +986,74 @@ fn open_socket() -> Result<std::os::fd::OwnedFd, String> {
     .map_err(|error| format!("nfnetlink socket: {error}"))
 }
 
+/// Cut a batch into sendmsg-sized chunks on nlmsg
+/// boundaries. Returns byte ranges covering `bytes` exactly,
+/// in order; a message larger than `max_chunk` forms a chunk
+/// of its own rather than being cut. Malformed framing is an
+/// error, never a guess -- the bytes come from `Batch`, so
+/// this only fires on an encoder bug.
+fn batch_send_chunks(
+    bytes: &[u8],
+    max_chunk: usize,
+) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let mut chunks = Vec::new();
+    let mut chunk_start = 0;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        if offset + 16 > bytes.len() {
+            return Err("nfnetlink: truncated nlmsg header in batch".into());
+        }
+        let msg_len = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        if msg_len < 16 || offset + msg_len > bytes.len() {
+            return Err("nfnetlink: bad nlmsg length in batch".into());
+        }
+        if offset > chunk_start && offset - chunk_start + msg_len > max_chunk {
+            chunks.push(chunk_start..offset);
+            chunk_start = offset;
+        }
+        offset += (msg_len + 3) & !3;
+        if offset > bytes.len() {
+            return Err("nfnetlink: nlmsg padding overruns batch".into());
+        }
+    }
+    if chunk_start < bytes.len() {
+        chunks.push(chunk_start..bytes.len());
+    }
+    Ok(chunks)
+}
+
 /// Send one batch and wait for the batch-end ACK. Any NLMSG_ERROR
 /// with a nonzero errno fails the whole apply (the kernel has
 /// already rolled the transaction back).
+///
+/// Partial-failure semantics: the batch is sent as one or
+/// more datagrams cut on message boundaries (see
+/// `MAX_BATCH_SEND_CHUNK`), BATCH_BEGIN first and BATCH_END
+/// last, with the only ACK requested on BATCH_END. If a send
+/// fails before BATCH_END is queued, the error returns and
+/// the socket closes with the transaction uncommitted, so
+/// nothing applies. If every send succeeds, the batch-end
+/// ACK (errno 0) proves the whole batch committed; a
+/// nonzero errno proves it rolled back. The one unknown is
+/// an ACK timeout after BATCH_END was queued: the batch may
+/// or may not have committed, and the caller must re-read
+/// live status rather than assume either way.
 fn send_batch(bytes: &[u8]) -> Result<(), String> {
     use nix::sys::socket::{recv, send, MsgFlags};
     use std::os::fd::AsRawFd;
     let fd = open_socket()?;
-    send(fd.as_raw_fd(), bytes, MsgFlags::empty())
-        .map_err(|error| format!("nfnetlink send: {error}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    for chunk in batch_send_chunks(bytes, MAX_BATCH_SEND_CHUNK)? {
+        loop {
+            match send(fd.as_raw_fd(), &bytes[chunk.clone()], MsgFlags::empty()) {
+                Ok(_) => break,
+                Err(nix::errno::Errno::EAGAIN) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(format!("nfnetlink send: {error}")),
+            }
+        }
+    }
     let mut buffer = [0u8; 8192];
     loop {
         match recv(fd.as_raw_fd(), &mut buffer, MsgFlags::empty()) {
@@ -1302,34 +1424,223 @@ mod tests {
         hash
     }
 
+    fn newsetelem_count(bytes: &[u8]) -> usize {
+        walk_messages(bytes)
+            .iter()
+            .filter(|(k, _)| *k == (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSETELEM)
+            .count()
+    }
+
+    /// Every NEWSETELEM message's ELEMENTS payload, in order,
+    /// asserting each attribute length fits its u16 field and
+    /// seqs are consecutive from 1 across the whole batch.
+    fn set_elem_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut payloads = Vec::new();
+        let mut offset = 0;
+        let mut expected_seq = 1;
+        while offset < bytes.len() {
+            let len = u32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+            let kind = u16::from_ne_bytes([bytes[offset + 4], bytes[offset + 5]]);
+            let seq = u32::from_ne_bytes(bytes[offset + 8..offset + 12].try_into().unwrap());
+            assert_eq!(seq, expected_seq, "seqs must be consecutive");
+            expected_seq += 1;
+            if kind == (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSETELEM {
+                let mut attr_offset = offset + 20;
+                let mut found = None;
+                while attr_offset + 4 <= offset + len {
+                    let attr_len =
+                        u16::from_ne_bytes([bytes[attr_offset], bytes[attr_offset + 1]]) as usize;
+                    let attr_kind =
+                        u16::from_ne_bytes([bytes[attr_offset + 2], bytes[attr_offset + 3]])
+                            & 0x3fff;
+                    assert!(attr_len >= 4 && attr_offset + attr_len <= offset + len);
+                    if attr_kind == 3 {
+                        // NFTA_SET_ELEM_LIST_ELEMENTS
+                        assert!(attr_len - 4 <= MAX_SET_ELEM_LIST_PAYLOAD);
+                        found = Some(bytes[attr_offset + 4..attr_offset + attr_len].to_vec());
+                    }
+                    attr_offset += (attr_len + 3) & !3;
+                }
+                payloads.push(found.expect("NEWSETELEM without ELEMENTS"));
+            }
+            offset += len;
+        }
+        payloads
+    }
+
     #[test]
-    fn oversized_set_lists_are_refused_not_truncated() {
+    fn split_set_elem_lists_packs_in_order() {
+        let entry = |byte: u8, len: usize| vec![byte; len];
+        // Empty: one empty payload, as the encoder always emitted.
+        assert_eq!(
+            split_set_elem_lists(vec![], 16).unwrap(),
+            vec![Vec::<u8>::new()]
+        );
+        // Single, and exactly at the boundary: one payload.
+        assert_eq!(
+            split_set_elem_lists(vec![entry(1, 16)], 16).unwrap(),
+            vec![entry(1, 16)]
+        );
+        assert_eq!(
+            split_set_elem_lists(vec![entry(1, 8), entry(2, 8)], 16).unwrap(),
+            vec![[entry(1, 8), entry(2, 8)].concat()]
+        );
+        // One over: the last entry moves whole to a second
+        // payload; order and bytes are preserved exactly.
+        assert_eq!(
+            split_set_elem_lists(vec![entry(1, 8), entry(2, 8), entry(3, 1)], 16).unwrap(),
+            vec![[entry(1, 8), entry(2, 8)].concat(), entry(3, 1)]
+        );
+        // Many: concatenation of the payloads is the entries
+        // concatenated, each payload within the cap.
+        let entries: Vec<Vec<u8>> = (0..10_000u32).map(|i| entry((i % 251) as u8, 16)).collect();
+        let lists = split_set_elem_lists(entries.clone(), MAX_SET_ELEM_LIST_PAYLOAD).unwrap();
+        assert!(lists.iter().all(|l| l.len() <= MAX_SET_ELEM_LIST_PAYLOAD));
+        assert_eq!(lists.concat(), entries.concat());
+        // A single entry over the cap still refuses.
+        let error = split_set_elem_lists(vec![entry(1, 17)], 16).unwrap_err();
+        assert!(error.contains("single set element"), "{error}");
+    }
+
+    #[test]
+    fn huge_set_lists_split_across_messages() {
         // The reachable overflow is not a name: an anonymous
         // set's element list is one nested attribute, so an
         // unbounded port/source count in Config overflows its
         // u16 length. Each port element encodes to 16 bytes
         // in the list, so 4095 other-ports is the exact
-        // boundary (4 + 16*4095 = 65524) and 4096 refuses.
+        // one-message boundary (4 + 16*4095 = 65524) and 4096
+        // other-ports now splits into two NEWSETELEM messages
+        // in the same batch instead of refusing.
         let mut config = Config {
             allow_tcp: (0..4096u16).collect(),
             ..Config::default()
         };
-        assert!(encode_apply_batch(&config).is_ok());
+        let boundary = encode_apply_batch(&config).unwrap();
+        set_elem_payloads(&boundary);
         config.allow_tcp = (0..4097u16).collect();
-        let error = encode_apply_batch(&config).unwrap_err();
-        assert!(error.contains("exceeds u16 length field"), "{error}");
+        let split = encode_apply_batch(&config).unwrap();
+        set_elem_payloads(&split);
+        assert_eq!(newsetelem_count(&split), newsetelem_count(&boundary) + 1);
         // Same shape via SSH source intervals: a v4 source is
         // a 16-byte start element plus a 24-byte interval-end
         // element (it carries the flags attribute), so 1638
         // sources is the exact boundary (40*1638 = 65520) and
-        // 1639 refuses.
+        // 1639 splits. The source set exists twice (meter and
+        // accept rules), so the split adds two messages.
         let mut config = Config {
-            ssh_sources: vec!["192.168.1.0/24".to_string(); 1639],
+            ssh_sources: vec!["192.168.1.0/24".to_string(); 1638],
             ..Config::default()
         };
-        assert!(encode_apply_batch(&config).is_err());
-        config.ssh_sources = vec!["192.168.1.0/24".to_string(); 1638];
-        assert!(encode_apply_batch(&config).is_ok());
+        let boundary = encode_apply_batch(&config).unwrap();
+        set_elem_payloads(&boundary);
+        config.ssh_sources = vec!["192.168.1.0/24".to_string(); 1639];
+        let split = encode_apply_batch(&config).unwrap();
+        let payloads = set_elem_payloads(&split);
+        assert_eq!(newsetelem_count(&split), newsetelem_count(&boundary) + 2);
+        // Interval pairs are never split: every payload is a
+        // whole number of 40-byte source entries or belongs
+        // to another (icmp) set, and no payload ends with a
+        // lone 16-byte start element.
+        for payload in &payloads {
+            assert_ne!(payload.len() % 40, 16, "interval pair split");
+        }
+        // Many: 10k ports encode, split, and stay framed.
+        let config = Config {
+            allow_tcp: (0..10_002u16)
+                .filter(|port| *port != crate::WEB_PORT)
+                .collect(),
+            ..Config::default()
+        };
+        let bytes = encode_apply_batch(&config).unwrap();
+        walk_messages(&bytes);
+        let payloads = set_elem_payloads(&bytes);
+        // 9999 other-ports at 4095 per message = 3 messages
+        // for the port set alone.
+        assert!(payloads.iter().filter(|p| p.len() > 60_000).count() >= 2);
+        // The whole batch cuts into send chunks on message
+        // boundaries, covering every byte exactly once.
+        let chunks = batch_send_chunks(&bytes, MAX_BATCH_SEND_CHUNK).unwrap();
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.first().unwrap().start, 0);
+        assert_eq!(chunks.last().unwrap().end, bytes.len());
+        for pair in chunks.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start);
+        }
+        for chunk in &chunks {
+            assert!(chunk.len() <= MAX_BATCH_SEND_CHUNK);
+            walk_messages(&bytes[chunk.clone()]);
+        }
+    }
+
+    #[test]
+    fn empty_and_oversized_single_sets() {
+        // Empty set: still exactly one NEWSETELEM, empty list.
+        let mut batch = Batch::new();
+        let mut next_id = 0;
+        add_anon_set(&mut batch, &mut next_id, TYPE_IPADDR, 4, false, &[]).unwrap();
+        let (bytes, _) = batch.finish();
+        assert_eq!(set_elem_payloads(&bytes), vec![Vec::<u8>::new()]);
+        // Single element: one message carrying it.
+        let mut batch = Batch::new();
+        let mut next_id = 0;
+        add_anon_set(
+            &mut batch,
+            &mut next_id,
+            TYPE_IPADDR,
+            4,
+            false,
+            &[(vec![192, 0, 2, 1], None)],
+        )
+        .unwrap();
+        let (bytes, _) = batch.finish();
+        assert_eq!(set_elem_payloads(&bytes).len(), 1);
+        // A single element too large for one message still
+        // refuses instead of truncating: one huge key, and an
+        // interval pair whose halves fit alone but not together.
+        let mut batch = Batch::new();
+        let mut next_id = 0;
+        assert!(add_anon_set(
+            &mut batch,
+            &mut next_id,
+            TYPE_IPADDR,
+            4,
+            false,
+            &[(vec![0u8; 70_000], None)],
+        )
+        .is_err());
+        let mut batch = Batch::new();
+        let mut next_id = 0;
+        let error = add_anon_set(
+            &mut batch,
+            &mut next_id,
+            TYPE_IPADDR,
+            4,
+            true,
+            &[(vec![0u8; 40_000], Some(vec![1u8; 40_000]))],
+        )
+        .unwrap_err();
+        assert!(error.contains("single set element"), "{error}");
+    }
+
+    #[test]
+    fn batch_send_chunks_cut_on_message_boundaries() {
+        let bytes = encode_apply_batch(&Config::default()).unwrap();
+        // Small batch: one chunk, byte-identical send.
+        assert_eq!(
+            batch_send_chunks(&bytes, MAX_BATCH_SEND_CHUNK).unwrap(),
+            vec![0..bytes.len()]
+        );
+        // Tiny cap: every message alone, still exact cover.
+        let chunks = batch_send_chunks(&bytes, 1).unwrap();
+        assert_eq!(chunks.len(), walk_messages(&bytes).len());
+        assert_eq!(chunks.iter().map(|c| c.len()).sum::<usize>(), bytes.len());
+        // Malformed framing refuses.
+        assert!(batch_send_chunks(&bytes[..10], 128).is_err());
+        let mut bad = bytes.clone();
+        bad[0..4].copy_from_slice(&u32::MAX.to_ne_bytes());
+        assert!(batch_send_chunks(&bad, 128).is_err());
+        assert_eq!(batch_send_chunks(&[], 128).unwrap().len(), 0);
     }
 
     #[test]
