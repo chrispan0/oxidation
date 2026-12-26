@@ -28,6 +28,9 @@ Targets:
   structural body parses a signature gate would starve),
   trusted-keys file, repository URL, and HTTP response
   framing under a tight body cap.
+- `net_parsers` - DHCPv4 packet codec (accepted packets
+  round-trip), DNS stub-resolver response parser, and the
+  rtnetlink ACK / MAC parsers.
 
 Run one (nightly required by cargo-fuzz):
 

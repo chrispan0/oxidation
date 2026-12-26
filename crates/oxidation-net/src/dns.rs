@@ -204,6 +204,20 @@ fn decode_name(bytes: &[u8], offset: usize) -> Result<(String, usize), String> {
     Ok((labels.join("."), next.unwrap_or(pos)))
 }
 
+/// Decode a name that lives inside one record's rdata. The
+/// uncompressed stream portion (labels, or the 2-byte compression
+/// pointer) must end within the rdata: a name spilling past
+/// `rdlen` into the next record is malformed even when the bytes
+/// happen to be present in the packet. The pointer *target* may
+/// of course point elsewhere in the packet.
+fn decode_rdata_name(bytes: &[u8], offset: usize, rdata_end: usize) -> Result<String, String> {
+    let (name, next) = decode_name(bytes, offset)?;
+    if next > rdata_end {
+        return Err("rdata name overruns rdlen".into());
+    }
+    Ok(name)
+}
+
 fn parse_records(
     bytes: &[u8],
     mut pos: usize,
@@ -230,6 +244,7 @@ fn parse_records(
         let Some(record_type) = RecordType::from_u16(type_value) else {
             continue; // unknown types are skipped, not fatal
         };
+        let rdata_end = rdata_offset + rdlen;
         let data = match record_type {
             RecordType::A if rdlen == 4 => {
                 RData::A(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]))
@@ -240,17 +255,17 @@ fn parse_records(
                 RData::Aaaa(Ipv6Addr::from(octets))
             }
             RecordType::Cname | RecordType::Ns | RecordType::Ptr => {
-                RData::Name(decode_name(bytes, rdata_offset)?.0)
+                RData::Name(decode_rdata_name(bytes, rdata_offset, rdata_end)?)
             }
             RecordType::Mx if rdlen >= 3 => RData::Mx {
                 preference: u16::from_be_bytes([rdata[0], rdata[1]]),
-                exchange: decode_name(bytes, rdata_offset + 2)?.0,
+                exchange: decode_rdata_name(bytes, rdata_offset + 2, rdata_end)?,
             },
             RecordType::Srv if rdlen >= 7 => RData::Srv {
                 priority: u16::from_be_bytes([rdata[0], rdata[1]]),
                 weight: u16::from_be_bytes([rdata[2], rdata[3]]),
                 port: u16::from_be_bytes([rdata[4], rdata[5]]),
-                target: decode_name(bytes, rdata_offset + 6)?.0,
+                target: decode_rdata_name(bytes, rdata_offset + 6, rdata_end)?,
             },
             RecordType::Txt => {
                 let mut strings = Vec::new();
@@ -268,11 +283,19 @@ fn parse_records(
             }
             RecordType::Soa => {
                 // MNAME, RNAME, then 5 u32s; MINIMUM is the last.
+                // All of it must fit inside rdlen, not just the packet.
                 let (_, after_mname) = decode_name(bytes, rdata_offset)?;
+                if after_mname > rdata_end {
+                    return Err("SOA mname overruns rdlen".into());
+                }
                 let (_, after_rname) = decode_name(bytes, after_mname)?;
+                if after_rname > rdata_end {
+                    return Err("SOA rname overruns rdlen".into());
+                }
                 let tail = bytes
                     .get(after_rname..after_rname + 20)
-                    .ok_or("SOA tail overruns packet")?;
+                    .filter(|_| after_rname + 20 <= rdata_end)
+                    .ok_or("SOA tail overruns rdlen")?;
                 RData::Soa {
                     minimum_ttl: u32::from_be_bytes([tail[16], tail[17], tail[18], tail[19]]),
                 }
@@ -306,6 +329,9 @@ pub fn parse_response(
     if flags & 0x8000 == 0 {
         return Err("not a response (QR clear)".into());
     }
+    if flags & 0x7800 != 0 {
+        return Err("non-standard opcode".into());
+    }
     let truncated = flags & 0x0200 != 0;
     let rcode = (flags & 0x000f) as u8;
     let qd = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
@@ -319,8 +345,9 @@ pub fn parse_response(
         .get(after_name..after_name + 4)
         .ok_or("question tail overruns packet")?;
     let qtype = u16::from_be_bytes([qtail[0], qtail[1]]);
+    let qclass = u16::from_be_bytes([qtail[2], qtail[3]]);
     let expected = expected_name.strip_suffix('.').unwrap_or(expected_name);
-    if !qname.eq_ignore_ascii_case(expected) || qtype != expected_type as u16 {
+    if !qname.eq_ignore_ascii_case(expected) || qtype != expected_type as u16 || qclass != 1 {
         return Err("question echo mismatch".into());
     }
     let mut pos = after_name + 4;
@@ -724,6 +751,48 @@ mod tests {
         assert!(rendered.contains("search lan.example\n"));
         assert!(rendered.contains("nameserver 1.1.1.1\n"));
         assert!(!rendered.contains("bad domain"));
+    }
+
+    #[test]
+    fn rejects_opcode_qclass_and_rdata_overrun() {
+        let good = sample_response();
+        // Non-standard opcode (flags bits 11-14).
+        let mut opcode = good.clone();
+        opcode[2] |= 0x08;
+        assert!(parse_response(&opcode, 0x1234, "example.com", RecordType::A).is_err());
+        // Question class other than IN.
+        let mut qclass = good.clone();
+        let qclass_offset = 12 + 13 + 2; // header + name wire + qtype
+        qclass[qclass_offset + 1] = 3; // CH
+        assert!(parse_response(&qclass, 0x1234, "example.com", RecordType::A).is_err());
+
+        // CNAME whose rdata name spills past rdlen into trailing
+        // bytes that are present in the packet.
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x1234u16.to_be_bytes());
+        out.extend_from_slice(&0x8180u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        encode_name(&mut out, "example.com").unwrap();
+        out.extend_from_slice(&5u16.to_be_bytes()); // CNAME
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&5u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&60u32.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // rdlen = 1
+        out.push(3); // label length 3, but rdata ends here
+        out.extend_from_slice(b"www");
+        out.push(0);
+        assert!(parse_response(&out, 0x1234, "example.com", RecordType::Cname).is_err());
+        // Same packet with an honest rdlen parses.
+        let rdlen_offset = out.len() - 7;
+        out[rdlen_offset] = 0;
+        out[rdlen_offset + 1] = 5;
+        let parsed = parse_response(&out, 0x1234, "example.com", RecordType::Cname).unwrap();
+        assert_eq!(parsed.answers[0].data, RData::Name("www".into()));
     }
 
     #[test]

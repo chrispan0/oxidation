@@ -60,6 +60,12 @@ pub fn parse_mac(text: &str) -> Option<[u8; 6]> {
         return None;
     }
     for (slot, part) in mac.iter_mut().zip(parts) {
+        // Exactly two hex digits: from_str_radix alone would also
+        // accept a leading '+' or a single digit, neither of which
+        // sysfs emits.
+        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         *slot = u8::from_str_radix(part, 16).ok()?;
     }
     Some(mac)
@@ -272,7 +278,10 @@ pub fn parse_ack(bytes: &[u8], expected_seq: u32) -> Result<(), String> {
     let len = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
     let kind = u16::from_ne_bytes([bytes[4], bytes[5]]);
     let seq = u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-    if len < 16 || len > bytes.len() {
+    // An NLMSG_ERROR ack carries a 4-byte error field after the
+    // 16-byte header; a shorter message must be refused here, not
+    // read past its end below.
+    if len < 20 || len > bytes.len() {
         return Err("bad netlink length".into());
     }
     if seq != expected_seq {
@@ -287,7 +296,8 @@ pub fn parse_ack(bytes: &[u8], expected_seq: u32) -> Result<(), String> {
     if error == 0 {
         Ok(())
     } else {
-        Err(format!("netlink error {}", -error))
+        // unsigned_abs: -error overflows for i32::MIN.
+        Err(format!("netlink error {}", error.unsigned_abs()))
     }
 }
 
@@ -551,6 +561,22 @@ mod tests {
         let error = parse_ack(&ack, 7).unwrap_err();
         assert!(error.contains("netlink error 1"), "{error}");
         assert!(parse_ack(&[0u8; 4], 7).is_err());
+        // Regression: a 16-19 byte NLMSG_ERROR with a self-consistent
+        // length used to read the error field past the end (panic).
+        for short_len in [16usize, 17, 19] {
+            let mut short = vec![0u8; short_len];
+            short[0..4].copy_from_slice(&(short_len as u32).to_ne_bytes());
+            short[4..6].copy_from_slice(&NLMSG_ERROR.to_ne_bytes());
+            short[8..12].copy_from_slice(&7u32.to_ne_bytes());
+            assert!(parse_ack(&short, 7).is_err(), "len {short_len}");
+        }
+        // i32::MIN error must format, not overflow on negation.
+        ack[16..20].copy_from_slice(&i32::MIN.to_ne_bytes());
+        let error = parse_ack(&ack, 7).unwrap_err();
+        assert!(error.contains("2147483648"), "{error}");
+        // MACs are exactly two hex digits per octet.
+        assert_eq!(parse_mac("5:54:00:12:34:56"), None);
+        assert_eq!(parse_mac("+5:54:00:12:34:56"), None);
     }
 
     #[test]

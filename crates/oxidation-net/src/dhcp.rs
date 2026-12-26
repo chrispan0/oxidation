@@ -101,15 +101,17 @@ pub struct Packet {
 
 impl Packet {
     pub fn message_type(&self) -> Option<MessageType> {
-        self.options
-            .get(&opt::MESSAGE_TYPE)
-            .and_then(|value| value.first())
-            .and_then(|byte| MessageType::from_byte(*byte))
+        // Exact lengths only (RFC 2132): a 2-byte message type or a
+        // 5-byte subnet mask is malformed, not a value with trailing
+        // junk another parser might read differently.
+        let value = self.options.get(&opt::MESSAGE_TYPE)?;
+        let byte: [u8; 1] = value.as_slice().try_into().ok()?;
+        MessageType::from_byte(byte[0])
     }
 
     pub fn option_ipv4(&self, code: u8) -> Option<Ipv4Addr> {
         let value = self.options.get(&code)?;
-        let bytes: [u8; 4] = value.get(..4)?.try_into().ok()?;
+        let bytes: [u8; 4] = value.as_slice().try_into().ok()?;
         Some(Ipv4Addr::from(bytes))
     }
 
@@ -117,6 +119,9 @@ impl Packet {
         let Some(value) = self.options.get(&code) else {
             return Vec::new();
         };
+        if value.is_empty() || !value.len().is_multiple_of(4) {
+            return Vec::new();
+        }
         value
             .as_chunks::<4>()
             .0
@@ -127,7 +132,7 @@ impl Packet {
 
     pub fn option_u32(&self, code: u8) -> Option<u32> {
         let value = self.options.get(&code)?;
-        let bytes: [u8; 4] = value.get(..4)?.try_into().ok()?;
+        let bytes: [u8; 4] = value.as_slice().try_into().ok()?;
         Some(u32::from_be_bytes(bytes))
     }
 
@@ -279,9 +284,12 @@ impl Lease {
             .option_u32(opt::T1)
             .unwrap_or(lease_secs / 2)
             .clamp(t1_floor, lease_secs);
+        // u64 math: lease_secs * 7 overflows u32 for a hostile
+        // near-max lease time (panic in debug, wrap in release).
+        let t2_default = u32::try_from(u64::from(lease_secs) * 7 / 8).unwrap_or(lease_secs);
         let t2 = packet
             .option_u32(opt::T2)
-            .unwrap_or(lease_secs * 7 / 8)
+            .unwrap_or(t2_default)
             .clamp(t1, lease_secs);
         Ok(Self {
             address: packet.yiaddr,
@@ -300,15 +308,16 @@ impl Lease {
     }
 
     pub fn renew_at_unix(&self) -> u64 {
-        self.acquired_unix + u64::from(self.t1_secs)
+        self.acquired_unix.saturating_add(u64::from(self.t1_secs))
     }
 
     pub fn rebind_at_unix(&self) -> u64 {
-        self.acquired_unix + u64::from(self.t2_secs)
+        self.acquired_unix.saturating_add(u64::from(self.t2_secs))
     }
 
     pub fn expires_unix(&self) -> u64 {
-        self.acquired_unix + u64::from(self.lease_secs)
+        self.acquired_unix
+            .saturating_add(u64::from(self.lease_secs))
     }
 }
 
@@ -934,6 +943,57 @@ mod tests {
         assert_eq!(lease.t1_secs, 2);
         assert_eq!(lease.t2_secs, 4);
         assert_eq!(renewal_action(&lease, 102), RenewalAction::Renew);
+    }
+
+    #[test]
+    fn malformed_option_lengths_are_not_values() {
+        let mut packet = client(false).base_packet(1, MessageType::Ack);
+        packet.options.insert(opt::MESSAGE_TYPE, vec![5, 5]);
+        assert_eq!(packet.message_type(), None);
+        packet
+            .options
+            .insert(opt::SUBNET_MASK, vec![255, 255, 255, 0, 0]);
+        assert_eq!(packet.option_ipv4(opt::SUBNET_MASK), None);
+        packet
+            .options
+            .insert(opt::LEASE_TIME, vec![0, 0, 0x1c, 0x20, 0]);
+        assert_eq!(packet.option_u32(opt::LEASE_TIME), None);
+        // A router list with a trailing partial address is refused
+        // whole, not silently truncated to the complete entries.
+        packet
+            .options
+            .insert(opt::ROUTER, vec![192, 168, 7, 1, 10, 0]);
+        assert!(packet.option_ipv4_list(opt::ROUTER).is_empty());
+        packet.options.insert(opt::ROUTER, Vec::new());
+        assert!(packet.option_ipv4_list(opt::ROUTER).is_empty());
+    }
+
+    #[test]
+    fn max_lease_time_does_not_overflow_t2_default() {
+        let mut options = BTreeMap::new();
+        options.insert(opt::MESSAGE_TYPE, vec![MessageType::Ack as u8]);
+        options.insert(opt::SERVER_ID, vec![192, 168, 7, 1]);
+        options.insert(opt::SUBNET_MASK, vec![255, 255, 255, 0]);
+        options.insert(opt::LEASE_TIME, u32::MAX.to_be_bytes().to_vec());
+        let packet = Packet {
+            op: 2,
+            xid: 1,
+            secs: 0,
+            broadcast: false,
+            ciaddr: Ipv4Addr::UNSPECIFIED,
+            yiaddr: Ipv4Addr::new(192, 168, 7, 42),
+            siaddr: Ipv4Addr::new(192, 168, 7, 1),
+            giaddr: Ipv4Addr::UNSPECIFIED,
+            chaddr: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+            options,
+        };
+        let lease = Lease::from_ack(&packet, u64::MAX - 10).unwrap();
+        assert_eq!(lease.t1_secs, u32::MAX / 2);
+        assert_eq!(
+            lease.t2_secs,
+            u32::try_from(u64::from(u32::MAX) * 7 / 8).unwrap()
+        );
+        assert_eq!(lease.expires_unix(), u64::MAX);
     }
 
     #[test]

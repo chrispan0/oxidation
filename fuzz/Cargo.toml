@@ -25,6 +25,7 @@ oxidation-contain = { path = "../crates/oxidation-contain" }
 # Parsers only: default-features off keeps rustls (the https
 # transport) out of the fuzz audit surface.
 oxpkg = { path = "../crates/oxpkg", default-features = false }
+oxidation-net = { path = "../crates/oxidation-net" }
 
 [[bin]]
 name = "telemetry_payload"
@@ -89,5 +90,11 @@ doc = false
 [[bin]]
 name = "oxpkg_parsers"
 path = "fuzz_targets/oxpkg_parsers.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "net_parsers"
+path = "fuzz_targets/net_parsers.rs"
 test = false
 doc = false

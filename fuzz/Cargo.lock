@@ -727,6 +727,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -805,6 +814,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -847,6 +857,7 @@ dependencies = [
  "oxidation-fw",
  "oxidation-init",
  "oxidation-log",
+ "oxidation-net",
  "oxidation-ssh",
  "oxidation-telemetry",
  "oxidation-web",
@@ -871,6 +882,13 @@ dependencies = [
 [[package]]
 name = "oxidation-log"
 version = "2.4.0-alpha"
+
+[[package]]
+name = "oxidation-net"
+version = "2.4.0-alpha"
+dependencies = [
+ "nix 0.31.4",
+]
 
 [[package]]
 name = "oxidation-ssh"
