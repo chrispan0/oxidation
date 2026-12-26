@@ -26,9 +26,12 @@
 //! expected type GUID, name, LBAs, zero attributes, and a unique
 //! non-zero partition GUID distinct from the disk GUID. Anything
 //! malformed is reported in the returned problem list; this
-//! module never panics on hostile input and the problem list is
-//! bounded by construction (one entry per failed check, entry
-//! checks capped at the 128-entry array).
+//! module never panics on hostile input and the verifier's
+//! problem list is capped (see `MAX_PROBLEMS`): a hostile plan
+//! or entry array can fail hundreds of checks, so past the cap
+//! problems are counted, not formatted or stored, and a
+//! truncation summary closes the list. Capping never empties
+//! the list, so refusal stays fail-closed.
 
 /// Logical sector size the rehearsal writer assumes.
 pub const SECTOR_BYTES: usize = 512;
@@ -51,6 +54,12 @@ const HEADER_BYTES: usize = 92;
 const REVISION: u32 = 0x0001_0000;
 /// MiB, the partition plan's unit.
 const MIB: u64 = 1024 * 1024;
+/// Most problems `verify_gpt_regions` returns, truncation
+/// summary included. The checks below can fail hundreds of
+/// times on hostile input (128 entries, several fields each,
+/// plus an over-long plan), so the list is capped well below
+/// that; see `ProblemList`.
+const MAX_PROBLEMS: usize = 64;
 
 /// EFI System Partition type GUID in GPT wire byte order
 /// (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`, first three fields
@@ -364,6 +373,43 @@ fn expected_mbr(total_sectors: u64) -> [u8; SECTOR_BYTES] {
     mbr
 }
 
+/// Bounded problem collector for the verifier. Keeping every
+/// failed check would let a hostile plan or entry array dictate
+/// how many strings are formatted and stored (and how large the
+/// caller's error output grows), so only the first
+/// `MAX_PROBLEMS - 1` problems are kept; the rest are counted
+/// without being formatted, and `finish` closes the list with a
+/// truncation summary naming that count. The list is non-empty
+/// exactly when a check failed, so capping can never turn a
+/// refusal into an acceptance.
+#[derive(Default)]
+struct ProblemList {
+    problems: Vec<String>,
+    suppressed: usize,
+}
+
+impl ProblemList {
+    /// Record a problem, formatting it only if it will be kept.
+    fn push(&mut self, problem: impl FnOnce() -> String) {
+        if self.problems.len() < MAX_PROBLEMS - 1 {
+            self.problems.push(problem());
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.suppressed > 0 {
+            self.problems.push(format!(
+                "... and {} more GPT problems (list truncated at \
+                 {MAX_PROBLEMS} entries)",
+                self.suppressed
+            ));
+        }
+        self.problems
+    }
+}
+
 struct HeaderExpect {
     label: &'static str,
     current_lba: u64,
@@ -376,38 +422,42 @@ fn check_header(
     entries: &[u8],
     expect: &HeaderExpect,
     last_usable: u64,
-    problems: &mut Vec<String>,
+    problems: &mut ProblemList,
 ) -> [u8; 16] {
     let label = expect.label;
     if &header[0..8] != b"EFI PART" {
-        problems.push(format!("{label} GPT header: bad signature"));
+        problems.push(|| format!("{label} GPT header: bad signature"));
     }
     if u32_at(header, 8) != REVISION {
-        problems.push(format!(
-            "{label} GPT header: revision {:#010x}, expected {REVISION:#010x}",
-            u32_at(header, 8)
-        ));
+        problems.push(|| {
+            format!(
+                "{label} GPT header: revision {:#010x}, expected {REVISION:#010x}",
+                u32_at(header, 8)
+            )
+        });
     }
     if u32_at(header, 12) as usize != HEADER_BYTES {
-        problems.push(format!(
-            "{label} GPT header: header size {}, expected {HEADER_BYTES}",
-            u32_at(header, 12)
-        ));
+        problems.push(|| {
+            format!(
+                "{label} GPT header: header size {}, expected {HEADER_BYTES}",
+                u32_at(header, 12)
+            )
+        });
     }
     if header[20..24] != [0; 4] {
-        problems.push(format!("{label} GPT header: reserved field is not zero"));
+        problems.push(|| format!("{label} GPT header: reserved field is not zero"));
     }
     if header[HEADER_BYTES..].iter().any(|&byte| byte != 0) {
-        problems.push(format!(
-            "{label} GPT header: bytes past the {HEADER_BYTES}-byte header are not zero"
-        ));
+        problems.push(|| {
+            format!("{label} GPT header: bytes past the {HEADER_BYTES}-byte header are not zero")
+        });
     }
     let stored_crc = u32_at(header, 16);
     let mut zeroed = [0u8; HEADER_BYTES];
     zeroed.copy_from_slice(&header[..HEADER_BYTES]);
     zeroed[16..20].copy_from_slice(&[0; 4]);
     if crc32(&zeroed) != stored_crc {
-        problems.push(format!("{label} GPT header: CRC mismatch"));
+        problems.push(|| format!("{label} GPT header: CRC mismatch"));
     }
     let current_lba = u64_at(header, 24);
     let backup_lba = u64_at(header, 32);
@@ -418,82 +468,101 @@ fn check_header(
         || first_usable != FIRST_USABLE_LBA
         || got_last_usable != last_usable
     {
-        problems.push(format!(
-            "{label} GPT header: LBA pointers current={current_lba} \
+        problems.push(|| {
+            format!(
+                "{label} GPT header: LBA pointers current={current_lba} \
              backup={backup_lba} usable={first_usable}..={got_last_usable} \
              do not match the plan"
-        ));
+            )
+        });
     }
     let entries_lba = u64_at(header, 72);
     if entries_lba != expect.entries_lba {
-        problems.push(format!(
-            "{label} GPT header: entries at LBA {entries_lba}, \
+        problems.push(|| {
+            format!(
+                "{label} GPT header: entries at LBA {entries_lba}, \
              expected {}",
-            expect.entries_lba
-        ));
+                expect.entries_lba
+            )
+        });
     }
     if u32_at(header, 80) != GPT_ENTRIES || u32_at(header, 84) != GPT_ENTRY_BYTES {
-        problems.push(format!(
-            "{label} GPT header: {} entries of {} bytes, expected \
+        problems.push(|| {
+            format!(
+                "{label} GPT header: {} entries of {} bytes, expected \
              {GPT_ENTRIES} of {GPT_ENTRY_BYTES}",
-            u32_at(header, 80),
-            u32_at(header, 84)
-        ));
+                u32_at(header, 80),
+                u32_at(header, 84)
+            )
+        });
     }
     if crc32(entries) != u32_at(header, 88) {
-        problems.push(format!("{label} GPT entries: CRC mismatch"));
+        problems.push(|| format!("{label} GPT entries: CRC mismatch"));
     }
     let mut disk_guid = [0u8; 16];
     disk_guid.copy_from_slice(&header[56..72]);
     if disk_guid == [0; 16] {
-        problems.push(format!("{label} GPT header: disk GUID is zero"));
+        problems.push(|| format!("{label} GPT header: disk GUID is zero"));
     }
     disk_guid
 }
 
-fn check_plan(expected: &[ExpectedPartition<'_>], last_usable: u64, problems: &mut Vec<String>) {
+fn check_plan(expected: &[ExpectedPartition<'_>], last_usable: u64, problems: &mut ProblemList) {
     if expected.is_empty() {
-        problems.push("partition plan is empty".into());
+        problems.push(|| "partition plan is empty".into());
     }
     if expected.len() > GPT_ENTRIES as usize {
-        problems.push(format!(
-            "partition plan has {} entries, GPT holds {GPT_ENTRIES}",
-            expected.len()
-        ));
+        problems.push(|| {
+            format!(
+                "partition plan has {} entries, GPT holds {GPT_ENTRIES}",
+                expected.len()
+            )
+        });
     }
     let mut previous_last: Option<u64> = None;
-    for (i, part) in expected.iter().enumerate() {
+    // Only the first GPT_ENTRIES plan entries are checked in
+    // detail: anything past capacity is already refused by the
+    // count check above and has no on-disk entry, so scanning an
+    // arbitrarily long caller plan would only let its length
+    // dictate the verifier's work.
+    for (i, part) in expected.iter().take(GPT_ENTRIES as usize).enumerate() {
         if part.first_lba > part.last_lba
             || part.first_lba < FIRST_USABLE_LBA
             || part.last_lba > last_usable
         {
-            problems.push(format!(
-                "partition {} plan LBAs {}..={} are outside the usable \
+            problems.push(|| {
+                format!(
+                    "partition {} plan LBAs {}..={} are outside the usable \
                  range {FIRST_USABLE_LBA}..={last_usable}",
-                i + 1,
-                part.first_lba,
-                part.last_lba
-            ));
+                    i + 1,
+                    part.first_lba,
+                    part.last_lba
+                )
+            });
         }
         if let Some(previous) = previous_last {
             if part.first_lba <= previous {
-                problems.push(format!(
-                    "partition {} plan overlaps or is out of order \
+                problems.push(|| {
+                    format!(
+                        "partition {} plan overlaps or is out of order \
                      (starts {}, previous ends {previous})",
-                    i + 1,
-                    part.first_lba
-                ));
+                        i + 1,
+                        part.first_lba
+                    )
+                });
             }
         }
         previous_last = Some(part.last_lba);
-        if part.name.is_empty() || part.name.encode_utf16().count() > 36 {
-            problems.push(format!(
-                "partition {} plan name does not fit the 36-unit GPT name field",
-                i + 1
-            ));
+        if part.name.is_empty() || part.name.encode_utf16().take(37).count() > 36 {
+            problems.push(|| {
+                format!(
+                    "partition {} plan name does not fit the 36-unit GPT name field",
+                    i + 1
+                )
+            });
         }
         if part.type_guid == [0; 16] {
-            problems.push(format!("partition {} plan type GUID is zero", i + 1));
+            problems.push(|| format!("partition {} plan type GUID is zero", i + 1));
         }
     }
 }
@@ -502,47 +571,50 @@ fn check_entries(
     entries: &[u8],
     expected: &[ExpectedPartition<'_>],
     disk_guid: [u8; 16],
-    problems: &mut Vec<String>,
+    problems: &mut ProblemList,
 ) {
     let mut unique_guids: Vec<[u8; 16]> = Vec::new();
     for (i, part) in expected.iter().take(GPT_ENTRIES as usize).enumerate() {
         let offset = i * GPT_ENTRY_BYTES as usize;
         let entry = &entries[offset..offset + GPT_ENTRY_BYTES as usize];
         if entry[0..16] != part.type_guid {
-            problems.push(format!(
-                "partition {} type GUID does not match the plan",
-                i + 1
-            ));
+            problems.push(|| format!("partition {} type GUID does not match the plan", i + 1));
         }
         let mut unique_guid = [0u8; 16];
         unique_guid.copy_from_slice(&entry[16..32]);
         if unique_guid == [0; 16] {
-            problems.push(format!("partition {} unique GUID is zero", i + 1));
+            problems.push(|| format!("partition {} unique GUID is zero", i + 1));
         } else if unique_guid == disk_guid || unique_guids.contains(&unique_guid) {
-            problems.push(format!(
-                "partition {} unique GUID duplicates the disk or an \
+            problems.push(|| {
+                format!(
+                    "partition {} unique GUID duplicates the disk or an \
                  earlier partition GUID",
-                i + 1
-            ));
+                    i + 1
+                )
+            });
         }
         unique_guids.push(unique_guid);
         let got_first = u64_at(entry, 32);
         let got_last = u64_at(entry, 40);
         if got_first != part.first_lba || got_last != part.last_lba {
-            problems.push(format!(
-                "partition {} LBAs {got_first}..={got_last}, plan is \
+            problems.push(|| {
+                format!(
+                    "partition {} LBAs {got_first}..={got_last}, plan is \
                  {}..={}",
-                i + 1,
-                part.first_lba,
-                part.last_lba
-            ));
+                    i + 1,
+                    part.first_lba,
+                    part.last_lba
+                )
+            });
         }
         if u64_at(entry, 48) != 0 {
-            problems.push(format!(
-                "partition {} attributes {:#018x}, expected zero",
-                i + 1,
-                u64_at(entry, 48)
-            ));
+            problems.push(|| {
+                format!(
+                    "partition {} attributes {:#018x}, expected zero",
+                    i + 1,
+                    u64_at(entry, 48)
+                )
+            });
         }
         // Name: expected UTF-16LE units, then zero padding only.
         let mut expected_name = [0u8; 72];
@@ -555,7 +627,7 @@ fn check_entries(
             expected_name[j * 2..j * 2 + 2].copy_from_slice(&unit.to_le_bytes());
         }
         if !fits || entry[56..128] != expected_name {
-            problems.push(format!("partition {} name does not match the plan", i + 1));
+            problems.push(|| format!("partition {} name does not match the plan", i + 1));
         }
     }
     // Every entry past the plan must be all zero; report the
@@ -567,29 +639,33 @@ fn check_entries(
             .iter()
             .any(|&byte| byte != 0)
         {
-            problems.push(format!("unused GPT entry {} is not zero", i + 1));
+            problems.push(|| format!("unused GPT entry {} is not zero", i + 1));
             break;
         }
     }
 }
 
 /// Verify the five GPT regions of a disk of `total_sectors`
-/// against the expected plan. Returns every problem found; an
-/// empty list means the regions are exactly the canonical GPT
-/// for that plan (modulo the disk/partition GUID values, which
-/// must be non-zero and mutually distinct).
+/// against the expected plan. Returns the problems found,
+/// capped at `MAX_PROBLEMS` entries including a truncation
+/// summary when more were found; an empty list means the
+/// regions are exactly the canonical GPT for that plan (modulo
+/// the disk/partition GUID values, which must be non-zero and
+/// mutually distinct).
 pub fn verify_gpt_regions(
     total_sectors: u64,
     regions: &GptRegions<'_>,
     expected: &[ExpectedPartition<'_>],
 ) -> Vec<String> {
-    let mut problems = Vec::new();
+    let mut problems = ProblemList::default();
     if total_sectors < MIN_TOTAL_SECTORS {
-        problems.push(format!(
-            "disk of {total_sectors} sectors is too small for a GPT \
+        problems.push(|| {
+            format!(
+                "disk of {total_sectors} sectors is too small for a GPT \
              (needs at least {MIN_TOTAL_SECTORS})"
-        ));
-        return problems;
+            )
+        });
+        return problems.finish();
     }
     let mut lengths_ok = true;
     for (label, region, want) in [
@@ -608,15 +684,12 @@ pub fn verify_gpt_regions(
         ("backup GPT header", regions.backup_header, SECTOR_BYTES),
     ] {
         if region.len() != want {
-            problems.push(format!(
-                "{label}: {} bytes read, expected {want}",
-                region.len()
-            ));
+            problems.push(|| format!("{label}: {} bytes read, expected {want}", region.len()));
             lengths_ok = false;
         }
     }
     if !lengths_ok {
-        return problems;
+        return problems.finish();
     }
     let last_usable = total_sectors - FIRST_USABLE_LBA;
     check_plan(expected, last_usable, &mut problems);
@@ -629,10 +702,12 @@ pub fn verify_gpt_regions(
             .zip(mbr.iter())
             .position(|(got, want)| got != want)
             .unwrap_or(0);
-        problems.push(format!(
-            "protective MBR: byte {offset} is {:#04x}, expected {:#04x}",
-            regions.mbr[offset], mbr[offset]
-        ));
+        problems.push(|| {
+            format!(
+                "protective MBR: byte {offset} is {:#04x}, expected {:#04x}",
+                regions.mbr[offset], mbr[offset]
+            )
+        });
     }
 
     let primary_guid = check_header(
@@ -660,10 +735,10 @@ pub fn verify_gpt_regions(
         &mut problems,
     );
     if primary_guid != backup_guid {
-        problems.push("backup GPT disk GUID diverges from primary".into());
+        problems.push(|| "backup GPT disk GUID diverges from primary".into());
     }
     if regions.primary_entries != regions.backup_entries {
-        problems.push("backup GPT entries diverge from primary entries".into());
+        problems.push(|| "backup GPT entries diverge from primary entries".into());
     }
     check_entries(
         regions.primary_entries,
@@ -671,7 +746,7 @@ pub fn verify_gpt_regions(
         primary_guid,
         &mut problems,
     );
-    problems
+    problems.finish()
 }
 
 #[cfg(test)]
@@ -835,6 +910,50 @@ mod tests {
         };
         let problems = verify_gpt_regions(TOTAL, &truncated, &expected);
         assert_eq!(problems.len(), 3, "{problems:?}");
+    }
+
+    #[test]
+    fn hostile_plan_problem_list_is_capped_with_truncation_summary() {
+        // Regression (installer_gpt fuzz): a 200-entry plan of
+        // degenerate partitions against zeroed regions fails
+        // hundreds of plan, header, and entry checks. The
+        // returned list must stay capped instead of growing per
+        // failed check, and must stay non-empty (fail-closed).
+        let expected = vec![
+            ExpectedPartition {
+                first_lba: 0,
+                last_lba: 0,
+                type_guid: [0; 16],
+                name: "",
+            };
+            200
+        ];
+        let sector = vec![0u8; SECTOR_BYTES];
+        let entries = vec![0u8; GPT_ENTRIES_BYTES];
+        let regions = GptRegions {
+            mbr: &sector,
+            primary_header: &sector,
+            primary_entries: &entries,
+            backup_entries: &entries,
+            backup_header: &sector,
+        };
+        let problems = verify_gpt_regions(TOTAL, &regions, &expected);
+        assert_eq!(problems.len(), MAX_PROBLEMS, "{problems:?}");
+        assert!(
+            problems[0].contains("partition plan has 200 entries"),
+            "{problems:?}"
+        );
+        let summary = problems.last().unwrap();
+        assert!(
+            summary.contains("more GPT problems") && summary.contains("truncated"),
+            "{problems:?}"
+        );
+        // Deterministic, with no empty or control-character
+        // entries (the fuzz target's invariants).
+        assert_eq!(problems, verify_gpt_regions(TOTAL, &regions, &expected));
+        assert!(problems
+            .iter()
+            .all(|p| !p.is_empty() && !p.chars().any(char::is_control)));
     }
 
     #[test]
