@@ -65,19 +65,53 @@ pub trait Runner {
 
 pub struct SystemRunner;
 
+/// Effective uid is root, from `/proc/self/status` (`Uid:` is
+/// real, effective, saved, fs). An unreadable or unparsable status
+/// counts as root: the override below is then ignored, which is
+/// the fail-closed direction for an env-selected executable.
+fn effective_uid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| status_euid_is_root(&text))
+        .unwrap_or(true)
+}
+
+fn status_euid_is_root(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().nth(1))
+        .is_none_or(|euid| euid == "0")
+}
+
+/// The executable `SystemRunner` runs. `OX_FW_FIREWALL_CMD` is a
+/// documented test substitute, honoured only for unprivileged
+/// runs (mirroring oxpkg's `find_binary` root guard): a root
+/// process must never exec an env-selected binary, since sudo
+/// `env_keep`, a privileged wrapper, or a service unit could
+/// otherwise inject one into e.g. `sudo oxidation-fw --apply`.
+/// Root always resolves `firewall-cmd` from PATH.
+fn firewall_program(override_path: Option<OsString>, euid_is_root: bool) -> OsString {
+    match override_path {
+        Some(path) if !euid_is_root => path,
+        _ => OsString::from("firewall-cmd"),
+    }
+}
+
 impl Runner for SystemRunner {
     fn run(&self, args: &[String]) -> Result<RunOutput, String> {
+        let euid_is_root = effective_uid_is_root();
         let override_path = std::env::var_os("OX_FW_FIREWALL_CMD");
-        let program = override_path.as_deref().unwrap_or("firewall-cmd".as_ref());
+        let program = firewall_program(override_path.clone(), euid_is_root);
+        let program = &program;
         let output = Command::new(program)
             .args(args)
             .output()
             .map_err(|err| match err.kind() {
                 ErrorKind::NotFound => match override_path {
-                    Some(path) => {
+                    Some(path) if !euid_is_root => {
                         format!("firewall-cmd not found at {path:?} (OX_FW_FIREWALL_CMD)")
                     }
-                    None => "firewall-cmd not found in PATH".to_owned(),
+                    _ => "firewall-cmd not found in PATH".to_owned(),
                 },
                 _ => format!("could not run firewall-cmd: {err}"),
             })?;

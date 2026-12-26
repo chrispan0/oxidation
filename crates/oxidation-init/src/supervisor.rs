@@ -582,7 +582,13 @@ impl Supervisor {
             started: false,
             stop_policy: StopPolicy::default(),
             sender: RustixSender,
-            launcher: std::env::var_os("OX_INIT_LAUNCHER").map(PathBuf::from),
+            // No environment override for the exec launcher: it is
+            // exec'd (as root, in the Pure/container profiles) for
+            // every session/activation service, so an inherited-env
+            // path would be an exec redirect. Callers set it
+            // explicitly via `set_launcher(current_exe)`; without
+            // one, session/SELinux services fail loudly at spawn.
+            launcher: None,
             control: None,
             orphans: OrphanRegistry::new(),
             ticks: 0,
@@ -1805,6 +1811,23 @@ mod tests {
         assert_eq!(restart_backoff(ms(1), u32::MAX), Duration::from_secs(5));
         let max = crate::spec::MAX_RESTART_DELAY;
         assert_eq!(restart_backoff(max, 31), max);
+    }
+
+    #[test]
+    fn new_supervisor_has_no_launcher_until_set_explicitly() {
+        let mut supervisor = Supervisor::new(
+            crate::spec::parse("worker:/bin/true").unwrap(),
+            CgroupManager::default(),
+            JournalSink::Stderr,
+            None,
+        )
+        .unwrap();
+        assert!(supervisor.launcher.is_none());
+        supervisor.set_launcher(PathBuf::from("/bin/oxidation-init"));
+        assert_eq!(
+            supervisor.launcher.as_deref(),
+            Some(std::path::Path::new("/bin/oxidation-init"))
+        );
     }
 
     #[test]

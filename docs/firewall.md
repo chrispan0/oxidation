@@ -71,7 +71,11 @@ Risk flags come from the two zone listings and do not affect the exit code.
 | 2 | Invalid usage, unavailable or failed `firewall-cmd`, or unreadable listing output. |
 
 Tests can set `OX_FW_FIREWALL_CMD` to a substitute executable path.
-The wrapper passes arguments directly to that executable.
+The wrapper passes arguments directly to that executable. The
+override is honoured only for unprivileged runs: when the effective
+uid is root (for example under `sudo ... --apply`) it is ignored and
+`firewall-cmd` is resolved from `PATH`, so inherited environment
+cannot redirect a privileged run to an env-selected binary.
 
 ## Runtime and permanent changes
 

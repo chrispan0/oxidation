@@ -288,10 +288,13 @@ fn loadavg(input: &str) -> LoadAvg {
     }
 }
 
+/// Fixed staged-reboot config path. There is deliberately no
+/// environment override: nothing set or documented one, and the
+/// agent inherits its supervisor's environment, so an override
+/// would let inherited env redirect the auto-reboot policy read
+/// to an attacker-chosen file. Operators edit the fixed file.
 fn update_config_path() -> PathBuf {
-    std::env::var_os("OX_UPDATE_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH))
+    PathBuf::from(DEFAULT_CONFIG_PATH)
 }
 
 /// Current staged-reboot decision. Config errors defer (fail closed).
@@ -1552,6 +1555,15 @@ mod tests {
         assert_eq!(uptime_seconds("inf 0"), None);
         assert_eq!(failed_json(None), "null");
         assert_eq!(failed_json(Some(0)), "0");
+    }
+
+    #[test]
+    fn update_config_path_is_the_fixed_default() {
+        assert_eq!(update_config_path(), PathBuf::from(DEFAULT_CONFIG_PATH));
+        assert_eq!(
+            update_config_path(),
+            PathBuf::from("/etc/oxidation/update.conf")
+        );
     }
 
     #[test]

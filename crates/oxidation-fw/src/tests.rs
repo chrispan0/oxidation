@@ -599,3 +599,35 @@ fn wide_range_override_is_add_port_only_and_not_repeatable() {
     assert_eq!(cli(&runner, &["remove-port", "1000-5000/tcp"]).exit_code, 0);
     assert!(runner.calls.borrow().is_empty());
 }
+
+#[test]
+fn firewall_cmd_override_is_ignored_for_root() {
+    let substitute = OsString::from("/tmp/fake-firewall-cmd");
+    // Unprivileged test runs keep the documented substitute route.
+    assert_eq!(
+        firewall_program(Some(substitute.clone()), false),
+        substitute
+    );
+    // Root never execs an env-selected binary.
+    assert_eq!(
+        firewall_program(Some(substitute), true),
+        OsString::from("firewall-cmd")
+    );
+    assert_eq!(
+        firewall_program(None, false),
+        OsString::from("firewall-cmd")
+    );
+    assert_eq!(firewall_program(None, true), OsString::from("firewall-cmd"));
+}
+
+#[test]
+fn status_euid_parsing_fails_closed() {
+    assert!(status_euid_is_root("Name:\tfoo\nUid:\t0\t0\t0\t0\n"));
+    // Real uid 1000, effective uid 0 (setuid/sudo shape): root.
+    assert!(status_euid_is_root("Uid:\t1000\t0\t0\t0\n"));
+    assert!(!status_euid_is_root("Uid:\t1000\t1000\t1000\t1000\n"));
+    // Missing or garbled Uid line: treat as root, ignore override.
+    assert!(status_euid_is_root("Name:\tfoo\n"));
+    assert!(status_euid_is_root("Uid:\t\n"));
+    assert!(status_euid_is_root(""));
+}
