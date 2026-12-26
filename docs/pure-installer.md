@@ -219,7 +219,11 @@ credential yet:
    admin username, hostname, then paste an SSH public key, or
    set your own console password (echo off, at least 12
    characters, typed twice). There is no generated or default
-   password option. Nothing is
+   password option. Answers are bounded and strict: an
+   over-long or non-UTF-8 line is refused and re-prompted
+   rather than truncated into a different answer, passwords
+   are 12-256 characters with no control characters, and at
+   most four SSH keys are taken. Nothing is
    written until the operator confirms the summary with `YES`.
    Ctrl-C at any prompt aborts with nothing written. The
    intro states the idle deadline, 600 s per answer by default

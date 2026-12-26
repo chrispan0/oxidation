@@ -63,10 +63,30 @@ pub trait WizardIo {
 
 const MAX_ATTEMPTS: usize = 3;
 const MAX_KEYS: usize = 4;
+/// Bound on "Another key" prompts, invalid answers included:
+/// without it a console that keeps answering garbage (or a
+/// stuck paste source) loops forever, each answer resetting
+/// the idle deadline, and setup never aborts or completes.
+const MAX_KEY_PROMPTS: usize = 8;
 /// Wizard-set console passwords are the only credential on the
 /// password path, so the floor is higher than the installer's
-/// historical 8.
+/// historical 8. Counted in characters, as the prompt says,
+/// not bytes: a 4-character multibyte password is not 12.
 pub const MIN_WIZARD_PASSWORD: usize = 12;
+/// Ceiling on a wizard-set password, in characters. Generous
+/// for a passphrase; bounds the Argon2 input and keeps the
+/// password typeable at the getty, whose line discipline is
+/// not the wizard's editor.
+pub const MAX_WIZARD_PASSWORD: usize = 256;
+
+/// Best-effort wipe of a plaintext password copy. Safe Rust
+/// cannot promise the compiler keeps the fill, but the buffer
+/// is overwritten before it is freed rather than returned to
+/// the allocator intact.
+fn wipe(secret: String) {
+    let mut bytes = secret.into_bytes();
+    bytes.fill(0);
+}
 
 fn prompt_validated<F>(
     io: &mut dyn WizardIo,
@@ -98,13 +118,18 @@ where
 fn prompt_keys(io: &mut dyn WizardIo) -> Result<Vec<String>, WizardError> {
     let mut keys = Vec::new();
     for attempt in 0..MAX_ATTEMPTS {
-        let _ = attempt;
         let answer = io.prompt("Paste SSH public key (ssh-ed25519 ...): ")?;
         match validate_authorized_keys(answer.trim()) {
-            Ok(validated) => {
-                keys.extend(validated);
+            // One answer may carry several keys (multi-line
+            // paste through a non-console WizardIo); the
+            // wizard cap applies to the total, not per paste.
+            Ok(validated) if validated.len() <= MAX_KEYS => {
+                keys = validated;
                 break;
             }
+            Ok(_) => io.say(&format!(
+                "  Too many keys in one answer (at most {MAX_KEYS}); try again.\n"
+            )),
             Err(why) => io.say(&format!("  {why}; try again.\n")),
         }
         if attempt == MAX_ATTEMPTS - 1 {
@@ -113,7 +138,9 @@ fn prompt_keys(io: &mut dyn WizardIo) -> Result<Vec<String>, WizardError> {
             ));
         }
     }
-    while keys.len() < MAX_KEYS {
+    let mut prompts = 0;
+    while keys.len() < MAX_KEYS && prompts < MAX_KEY_PROMPTS {
+        prompts += 1;
         let answer = io.prompt("Another key, or Enter to finish: ")?;
         if answer.trim().is_empty() {
             break;
@@ -121,12 +148,24 @@ fn prompt_keys(io: &mut dyn WizardIo) -> Result<Vec<String>, WizardError> {
         match validate_authorized_keys(answer.trim()) {
             Ok(validated) => {
                 for key in validated {
+                    if keys.len() >= MAX_KEYS {
+                        io.say(&format!(
+                            "  At most {MAX_KEYS} keys; extra keys were not added.\n"
+                        ));
+                        break;
+                    }
                     if !keys.contains(&key) {
                         keys.push(key);
                     }
                 }
             }
             Err(why) => io.say(&format!("  {why}; that key was not added.\n")),
+        }
+        if prompts == MAX_KEY_PROMPTS && keys.len() < MAX_KEYS {
+            io.say(&format!(
+                "  Continuing with the {} key(s) already added.\n",
+                keys.len()
+            ));
         }
     }
     Ok(keys)
@@ -137,14 +176,36 @@ fn prompt_set_password(io: &mut dyn WizardIo) -> Result<String, WizardError> {
         let first = io.prompt_secret(&format!(
             "Console password (at least {MIN_WIZARD_PASSWORD} characters): "
         ))?;
-        if first.len() < MIN_WIZARD_PASSWORD {
+        // Character count, as prompted; byte length would let
+        // a short multibyte password under the floor. Control
+        // characters are refused: the getty line discipline
+        // cannot reliably reproduce them at login, so a
+        // password containing one is a lockout being set up.
+        let chars = first.chars().count();
+        if chars < MIN_WIZARD_PASSWORD {
+            wipe(first);
             io.say("  Too short; try again.\n");
+            continue;
+        }
+        if chars > MAX_WIZARD_PASSWORD {
+            wipe(first);
+            io.say(&format!(
+                "  Too long (at most {MAX_WIZARD_PASSWORD} characters); try again.\n"
+            ));
+            continue;
+        }
+        if first.chars().any(char::is_control) {
+            wipe(first);
+            io.say("  Control characters are not allowed; try again.\n");
             continue;
         }
         let second = io.prompt_secret("Repeat console password: ")?;
         if first == second {
+            wipe(second);
             return Ok(first);
         }
+        wipe(first);
+        wipe(second);
         io.say("  Passwords did not match; try again.\n");
     }
     Err(WizardError::Aborted(
@@ -176,6 +237,18 @@ pub fn run_wizard(
     default_hostname: &str,
     idle_timeout: Duration,
 ) -> Result<SeedConfig, WizardError> {
+    // Defaults are rendered into prompts and accepted on an
+    // empty answer, so they must pass the same validation as
+    // typed answers before either happens: an unvalidated
+    // default (e.g. from a firstboot --admin-user argument)
+    // could otherwise inject terminal escapes into the
+    // prompt or smuggle `root` past the username rule, only
+    // failing later when the identity is applied.
+    if !valid_admin_user(default_admin) || !valid_hostname(default_hostname) {
+        return Err(WizardError::Aborted(
+            "invalid default admin user or hostname; nothing was written".to_string(),
+        ));
+    }
     io.say(&format!(
         "\nOxidation Pure first-boot setup\n\
          ===============================\n\
@@ -266,8 +339,9 @@ pub fn run_wizard(
             }
             "2" => {
                 let password = prompt_set_password(io)?;
-                console_password_hash =
-                    Some(hash_console_password(&password).map_err(WizardError::Io)?);
+                let hashed = hash_console_password(&password);
+                wipe(password);
+                console_password_hash = Some(hashed.map_err(WizardError::Io)?);
                 credential_summary = "console password (set); SSH key login locked".to_string();
                 break;
             }
@@ -304,6 +378,269 @@ pub fn run_wizard(
         wifi: None,
         source: SeedSource::Wizard,
     })
+}
+
+// ---- Console line editor -------------------------------------------
+//
+// Byte-level line editor for one wizard console, shared by the
+// firstboot binary's reader threads and the fuzz target. The
+// binary owns termios (ISIG/ICANON/ECHO off, VMIN=1); this
+// editor owns byte interpretation: 0x03 aborts immediately
+// (canonical mode would not deliver it until Enter),
+// backspace/Ctrl-U/Ctrl-W edit, Ctrl-D is ignored, escape
+// sequences are swallowed, and echo bytes are returned for the
+// caller to write to that console (empty when echo is
+// suppressed for a secret prompt, so a password is never
+// echoed by either layer).
+
+/// One thing a console reader reports to the wizard.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConsoleEvent {
+    /// A submitted answer line (newline stripped), valid
+    /// UTF-8 and within the line cap.
+    Line(String),
+    /// This console is gone (disconnect / persistent zero
+    /// reads / read error). Produced by the reader thread,
+    /// never by the editor.
+    Eof,
+    /// Ctrl-C (0x03) on this console: abort the whole wizard.
+    Abort,
+    /// A submitted line was refused rather than silently
+    /// mangled: over the byte cap (truncation would set a
+    /// password different from the one typed, and the repeat
+    /// would truncate identically and match) or not valid
+    /// UTF-8 (lossy replacement would do the same). The
+    /// caller tells the operator and keeps waiting; the
+    /// reason is a fixed string, never the input.
+    InvalidLine(&'static str),
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum EscapeState {
+    #[default]
+    None,
+    /// Saw ESC; next byte decides CSI (`[`) vs SS3 (`O`) vs
+    /// a bare Alt-key combination to swallow.
+    Esc,
+    /// Inside `ESC [ ...`, until a final byte (0x40..=0x7e).
+    Csi,
+    /// Inside `ESC O x` (function/arrow keys), one byte.
+    Ss3,
+}
+
+/// Cap on one wizard answer line, well above any key. Bytes
+/// past the cap are dropped and the line is refused on
+/// submit (see [`ConsoleEvent::InvalidLine`]) instead of
+/// being truncated into a different answer.
+pub const MAX_WIZARD_LINE_BYTES: usize = 8192;
+const ERASE: &[u8] = b"\x08 \x08";
+
+/// Byte-level line editor for one wizard console. Pure and
+/// scripted-reader tested: feed one byte, get back an optional
+/// event plus the echo bytes to write to that console (empty
+/// when echo is suppressed for a secret prompt).
+#[derive(Debug, Default)]
+pub struct LineEditor {
+    line: Vec<u8>,
+    /// A `\r` just submitted; swallow one immediately following
+    /// `\n` so a CRLF terminal does not submit a phantom empty
+    /// next answer.
+    swallow_lf: bool,
+    escape: EscapeState,
+    /// A byte was dropped at the line cap; refuse on submit.
+    overflowed: bool,
+}
+
+impl LineEditor {
+    pub fn feed(&mut self, byte: u8, echo: bool) -> (Option<ConsoleEvent>, Vec<u8>) {
+        // Ctrl-C aborts from any state, mid-line included; the
+        // partial line is discarded and nothing is written.
+        if byte == 0x03 {
+            self.line.clear();
+            self.swallow_lf = false;
+            self.escape = EscapeState::None;
+            self.overflowed = false;
+            let echo = if echo { b"^C\n".to_vec() } else { Vec::new() };
+            return (Some(ConsoleEvent::Abort), echo);
+        }
+        if self.swallow_lf {
+            self.swallow_lf = false;
+            if byte == b'\n' {
+                return (None, Vec::new());
+            }
+        }
+        if self.escape != EscapeState::None && byte != b'\n' && byte != b'\r' {
+            self.escape = match self.escape {
+                EscapeState::Esc => match byte {
+                    b'[' => EscapeState::Csi,
+                    b'O' => EscapeState::Ss3,
+                    _ => EscapeState::None,
+                },
+                EscapeState::Csi => {
+                    if (0x40..=0x7e).contains(&byte) {
+                        EscapeState::None
+                    } else {
+                        EscapeState::Csi
+                    }
+                }
+                EscapeState::Ss3 | EscapeState::None => EscapeState::None,
+            };
+            return (None, Vec::new());
+        }
+        self.escape = EscapeState::None;
+        match byte {
+            b'\n' | b'\r' => {
+                self.swallow_lf = byte == b'\r';
+                let overflowed = std::mem::take(&mut self.overflowed);
+                let bytes = std::mem::take(&mut self.line);
+                let echo = if echo { b"\n".to_vec() } else { Vec::new() };
+                let event = if overflowed {
+                    ConsoleEvent::InvalidLine("answer is too long; it was not used")
+                } else {
+                    match String::from_utf8(bytes) {
+                        // Multibyte C1 controls are valid UTF-8
+                        // but still controls: refuse the line
+                        // rather than hand them to a parser or
+                        // a password hash.
+                        Ok(text) if text.chars().any(|c| c.is_control() && c != '\t') => {
+                            ConsoleEvent::InvalidLine(
+                                "answer contains control characters; it was not used",
+                            )
+                        }
+                        Ok(text) => ConsoleEvent::Line(text),
+                        Err(_) => {
+                            ConsoleEvent::InvalidLine("answer is not valid UTF-8; it was not used")
+                        }
+                    }
+                };
+                (Some(event), echo)
+            }
+            // Backspace / DEL: erase one character (all bytes
+            // of a multi-byte UTF-8 character). Erasing also
+            // clears the overflow flag: the operator is
+            // editing the line back into shape deliberately.
+            0x08 | 0x7f => {
+                let popped = self.pop_char();
+                if popped {
+                    self.overflowed = false;
+                }
+                let echo = if echo && popped {
+                    ERASE.to_vec()
+                } else {
+                    Vec::new()
+                };
+                (None, echo)
+            }
+            // Ctrl-U: kill the whole line.
+            0x15 => {
+                let chars = self.char_count();
+                self.line.clear();
+                self.overflowed = false;
+                (None, erase_echo(echo, chars))
+            }
+            // Ctrl-W: kill trailing blanks, then the last word.
+            0x17 => {
+                let mut chars = 0;
+                while matches!(self.line.last(), Some(b' ' | b'\t')) {
+                    self.pop_char();
+                    chars += 1;
+                }
+                while self.line.last().is_some_and(|b| *b != b' ' && *b != b'\t') {
+                    self.pop_char();
+                    chars += 1;
+                }
+                if chars > 0 {
+                    self.overflowed = false;
+                }
+                (None, erase_echo(echo, chars))
+            }
+            // Ctrl-D is ignored, never EOF and never a submit:
+            // one stray Ctrl-D must not drop or freeze a console
+            // (the canonical-mode zero-read tolerance this
+            // replaces, b2106da).
+            0x04 => (None, Vec::new()),
+            0x1b => {
+                self.escape = EscapeState::Esc;
+                (None, Vec::new())
+            }
+            // Other C0 controls (Ctrl-Z, Ctrl-\\, Ctrl-S, ...)
+            // are not answer text and are not echoed; with ISIG
+            // off they would otherwise land in the line.
+            0x00..=0x08 | 0x0b..=0x1f => (None, Vec::new()),
+            _ => {
+                // Printable bytes, tab, and UTF-8 continuation.
+                if self.line.len() >= MAX_WIZARD_LINE_BYTES {
+                    self.overflowed = true;
+                    return (None, Vec::new());
+                }
+                self.line.push(byte);
+                // Echo only while the line stays a valid UTF-8
+                // prefix: raw C1 controls and other invalid
+                // bytes must not reach the terminal, where
+                // some emulators interpret them. The byte is
+                // still stored, so submit refuses the line
+                // instead of silently changing it.
+                let echo = if echo && utf8_prefix(&self.line) && !decoded_control(&self.line) {
+                    vec![byte]
+                } else {
+                    Vec::new()
+                };
+                (None, echo)
+            }
+        }
+    }
+
+    fn pop_char(&mut self) -> bool {
+        let Some(last) = self.line.pop() else {
+            return false;
+        };
+        if last >= 0x80 {
+            // Continuation bytes (0x80..=0xbf) belong to the
+            // character whose lead byte precedes them.
+            while matches!(self.line.last(), Some(0x80..=0xbf)) {
+                self.line.pop();
+            }
+            if matches!(self.line.last(), Some(0xc0..=0xff)) {
+                self.line.pop();
+            }
+        }
+        true
+    }
+
+    fn char_count(&self) -> usize {
+        self.line
+            .iter()
+            .filter(|b| !(0x80..=0xbf).contains(*b))
+            .count()
+    }
+}
+
+/// True when `bytes` is valid UTF-8 or a prefix of a valid
+/// UTF-8 string (ends mid-character).
+fn utf8_prefix(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(error) => error.error_len().is_none(),
+    }
+}
+
+/// True when the decodable prefix of `bytes` contains a
+/// control character other than tab (multibyte C1 controls
+/// pass the UTF-8 prefix check but must not be echoed raw).
+fn decoded_control(bytes: &[u8]) -> bool {
+    let valid = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or(""),
+    };
+    valid.chars().any(|c| c.is_control() && c != '\t')
+}
+
+fn erase_echo(echo: bool, chars: usize) -> Vec<u8> {
+    if echo {
+        ERASE.repeat(chars)
+    } else {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -476,5 +813,204 @@ mod tests {
             "Ctrl-C pressed; nothing was written".to_string(),
         )));
         assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
+    }
+    #[test]
+    fn invalid_defaults_abort_before_any_prompt() {
+        // Regression (run-0155 fuzz slice): defaults were
+        // rendered into prompts and accepted on Enter without
+        // validation, so a hostile --admin-user could inject
+        // terminal escapes or smuggle `root` past the rule.
+        for (admin, host) in [
+            ("root", "oxidation"),
+            ("Bad\x1b[31mName", "oxidation"),
+            ("oxidation", "bad host"),
+            ("oxidation", "-bad-"),
+        ] {
+            let mut io = MockIo::new(&[], &[]);
+            let err = run_wizard(&mut io, admin, host, Duration::from_secs(600)).unwrap_err();
+            assert!(matches!(err, WizardError::Aborted(_)), "{admin} {host}");
+            assert!(io.said.is_empty(), "nothing rendered: {:?}", io.said);
+        }
+    }
+
+    #[test]
+    fn additional_key_prompts_are_bounded() {
+        // Regression: the "Another key" loop had no attempt
+        // bound; garbage answers looped forever, each one
+        // resetting the idle deadline.
+        let mut answers = vec!["1", "", "", "1", TEST_PUB];
+        answers.extend(std::iter::repeat_n("not a key", MAX_KEY_PROMPTS));
+        answers.push("YES");
+        let mut io = MockIo::new(&answers, &[]);
+        let seed = run(&mut io).unwrap();
+        assert_eq!(seed.authorized_keys.len(), 1);
+        assert!(io.said.contains("Continuing with the 1 key(s)"));
+    }
+
+    #[test]
+    fn multi_key_paste_cannot_exceed_the_wizard_cap() {
+        // A multi-line answer carrying more than MAX_KEYS
+        // distinct keys is refused as an answer, not silently
+        // accepted past the cap (or truncated).
+        let line = |i: u8| {
+            let signing = ed25519_dalek::SigningKey::from_bytes(&[i; 32]);
+            let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from(signing));
+            key.public_key().to_openssh().unwrap()
+        };
+        let many: Vec<String> = (0..MAX_KEYS as u8 + 1).map(line).collect();
+        let paste = many.join("\n");
+        let mut io = MockIo::new(&["1", "", "", "1", &paste, TEST_PUB, "", "YES"], &[]);
+        let seed = run(&mut io).unwrap();
+        assert_eq!(seed.authorized_keys.len(), 1);
+        assert!(io.said.contains("Too many keys in one answer"));
+    }
+
+    #[test]
+    fn password_floor_counts_characters_and_refuses_controls() {
+        // 4 multibyte characters = 12 bytes: under the
+        // 12-character floor even though the byte length is
+        // not. Then a control character, then a good one.
+        let mut io = MockIo::new(
+            &["", "", "", "2", "YES"],
+            &[
+                "\u{1f510}\u{1f510}\u{1f510}\u{1f510}",
+                "long enough\tpassword",
+                "correct horse battery",
+                "correct horse battery",
+            ],
+        );
+        let seed = run(&mut io).unwrap();
+        assert!(seed.console_password_hash.is_some());
+        assert!(io.said.contains("Too short"));
+        assert!(io.said.contains("Control characters are not allowed"));
+        // Over the character ceiling is refused, not hashed.
+        let long = "x".repeat(MAX_WIZARD_PASSWORD + 1);
+        let mut io = MockIo::new(
+            &["", "", "", "2", "YES"],
+            &[&long, "correct horse battery", "correct horse battery"],
+        );
+        let seed = run(&mut io).unwrap();
+        assert!(seed.console_password_hash.is_some());
+        assert!(io.said.contains("Too long"));
+    }
+
+    #[test]
+    fn editor_normal_input_editing_is_unaffected() {
+        let mut editor = LineEditor::default();
+        let feed = |editor: &mut LineEditor, bytes: &[u8]| {
+            let mut events = Vec::new();
+            let mut echo = Vec::new();
+            for &byte in bytes {
+                let (event, bytes) = editor.feed(byte, true);
+                echo.extend(bytes);
+                if let Some(event) = event {
+                    events.push(event);
+                }
+            }
+            (events, echo)
+        };
+        let (events, echo) = feed(&mut editor, b"chrsi\x7f\x7fis admin\x17pure-01\x15chris\n");
+        assert_eq!(events, vec![ConsoleEvent::Line("chris".to_string())]);
+        assert!(echo.windows(3).any(|w| w == ERASE));
+        let (events, _) = feed(&mut editor, b"one\r\ntwo\rtree\n");
+        assert_eq!(
+            events,
+            vec![
+                ConsoleEvent::Line("one".to_string()),
+                ConsoleEvent::Line("two".to_string()),
+                ConsoleEvent::Line("tree".to_string()),
+            ]
+        );
+        let (events, _) = feed(&mut editor, b"ab\x04c\n");
+        assert_eq!(events, vec![ConsoleEvent::Line("abc".to_string())]);
+        let (events, _) = feed(&mut editor, b"\x1b[A\x1bOBok\n");
+        assert_eq!(events, vec![ConsoleEvent::Line("ok".to_string())]);
+        let (events, _) = feed(&mut editor, "a\x1a\x13b\tcaf\u{e9}\n".as_bytes());
+        assert_eq!(
+            events,
+            vec![ConsoleEvent::Line("ab\tcaf\u{e9}".to_string())]
+        );
+        let (events, _) = feed(&mut editor, "\x7fcaf\u{e9}\x7f\n".as_bytes());
+        assert_eq!(events, vec![ConsoleEvent::Line("caf".to_string())]);
+    }
+
+    #[test]
+    fn editor_refuses_overlong_and_non_utf8_lines() {
+        // Regression: over-cap input was silently truncated
+        // (a long password and its repeat truncate identically
+        // and match, then never match at the getty) and
+        // non-UTF-8 was lossy-replaced the same way.
+        let mut editor = LineEditor::default();
+        let mut event = None;
+        for &byte in vec![b'x'; MAX_WIZARD_LINE_BYTES + 1].iter().chain(b"\n") {
+            let (e, _) = editor.feed(byte, false);
+            if e.is_some() {
+                event = e;
+            }
+        }
+        assert!(matches!(event, Some(ConsoleEvent::InvalidLine(_))));
+        // Exactly at the cap is still a line.
+        let mut editor = LineEditor::default();
+        let mut event = None;
+        for &byte in vec![b'x'; MAX_WIZARD_LINE_BYTES].iter().chain(b"\n") {
+            let (e, _) = editor.feed(byte, false);
+            if e.is_some() {
+                event = e;
+            }
+        }
+        assert!(
+            matches!(event, Some(ConsoleEvent::Line(ref s)) if s.len() == MAX_WIZARD_LINE_BYTES)
+        );
+        // Backspacing after overflow edits deliberately and
+        // the shortened line is accepted.
+        let mut editor = LineEditor::default();
+        let mut event = None;
+        for &byte in vec![b'x'; MAX_WIZARD_LINE_BYTES + 5]
+            .iter()
+            .chain(b"\x7f\n")
+        {
+            let (e, _) = editor.feed(byte, false);
+            if e.is_some() {
+                event = e;
+            }
+        }
+        assert!(matches!(event, Some(ConsoleEvent::Line(_))));
+        // Invalid UTF-8 is refused, and its bytes are not
+        // echoed raw to the terminal.
+        let mut editor = LineEditor::default();
+        let mut event = None;
+        let mut echo = Vec::new();
+        for &byte in b"bad\xff\x9bname\n" {
+            let (e, bytes) = editor.feed(byte, true);
+            echo.extend(bytes);
+            if e.is_some() {
+                event = e;
+            }
+        }
+        assert!(matches!(event, Some(ConsoleEvent::InvalidLine(_))));
+        assert!(!echo.contains(&0xff) && !echo.contains(&0x9b), "{echo:?}");
+        // Multibyte C1 controls are valid UTF-8 but still
+        // refused, and not echoed.
+        let mut editor = LineEditor::default();
+        let mut event = None;
+        let mut echo = Vec::new();
+        for &byte in "bad\u{99}name\n".as_bytes() {
+            let (e, bytes) = editor.feed(byte, true);
+            echo.extend(bytes);
+            if e.is_some() {
+                event = e;
+            }
+        }
+        assert!(matches!(event, Some(ConsoleEvent::InvalidLine(_))));
+        assert!(!echo.windows(2).any(|w| w == [0xc2, 0x99]), "{echo:?}");
+        // The next line after a refusal is clean.
+        let mut event = None;
+        for &byte in b"ok\n" {
+            let (e, _) = editor.feed(byte, true);
+            if e.is_some() {
+                event = e;
+            }
+        }
+        assert_eq!(event, Some(ConsoleEvent::Line("ok".to_string())));
     }
 }

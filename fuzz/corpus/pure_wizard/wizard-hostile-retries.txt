@@ -1,0 +1,13 @@
+3
+2
+yes
+root
+Bad Name
+chris
+pure-01
+9
+1
+not a key
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example
+
+YES

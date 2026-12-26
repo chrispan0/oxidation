@@ -119,7 +119,10 @@ pub struct FirstbootReport {
     pub seed_source: Option<String>,
 }
 
-pub(crate) fn valid_admin_user(name: &str) -> bool {
+/// Admin username rule shared by seed, NoCloud, wizard and
+/// shadow validation: lowercase, starts with a letter or
+/// underscore, never `root`.
+pub fn valid_admin_user(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name != "root"
@@ -141,8 +144,20 @@ pub(crate) fn valid_admin_user(name: &str) -> bool {
 /// input. One admin needs a handful; an unbounded list bloats
 /// `authorized_keys` and the dedup scan at first boot.
 pub const MAX_AUTHORIZED_KEYS: usize = 32;
+/// Byte cap on authorized_keys text from any seed/installer/
+/// wizard input, and on one key line (an Ed25519 line is ~120
+/// bytes plus comment; the SSH daemon refuses lines over
+/// 8192). Bounds parse work before any trust is established.
+pub const MAX_AUTHORIZED_KEYS_BYTES: usize = 64 * 1024;
+pub const MAX_AUTHORIZED_KEY_LINE_BYTES: usize = 2048;
 
 pub fn validate_authorized_keys(text: &str) -> Result<Vec<String>, String> {
+    if text.len() > MAX_AUTHORIZED_KEYS_BYTES {
+        return Err(format!(
+            "authorized_keys is {} bytes, over the {MAX_AUTHORIZED_KEYS_BYTES} byte cap; refusing",
+            text.len()
+        ));
+    }
     if text.contains("PRIVATE KEY") {
         return Err("authorized_keys contains private key material; refusing".to_string());
     }
@@ -153,14 +168,39 @@ pub fn validate_authorized_keys(text: &str) -> Result<Vec<String>, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        if line.len() > MAX_AUTHORIZED_KEY_LINE_BYTES {
+            return Err(format!(
+                "authorized_keys line {}: over the {MAX_AUTHORIZED_KEY_LINE_BYTES} byte cap",
+                index + 1
+            ));
+        }
+        // No control characters anywhere in the line, comment
+        // included: the stored line is later printed by admin
+        // tooling, and an ESC/CR in a key comment is terminal
+        // escape injection staged from seed media. Tabs are
+        // refused too; conforming keys are space-separated.
+        if line.chars().any(char::is_control) {
+            return Err(format!(
+                "authorized_keys line {}: control character in key line",
+                index + 1
+            ));
+        }
         if !line.starts_with("ssh-ed25519 ") {
             return Err(format!(
                 "authorized_keys line {}: only plain ssh-ed25519 keys are accepted",
                 index + 1
             ));
         }
-        let key = ssh_key::PublicKey::from_openssh(line)
-            .map_err(|e| format!("authorized_keys line {}: {e}", index + 1))?;
+        // The ssh-key error Display echoes decoded label
+        // bytes from the key material (including CR/ESC), so
+        // it must never reach wizard output or logs: static
+        // reason only.
+        let key = ssh_key::PublicKey::from_openssh(line).map_err(|_| {
+            format!(
+                "authorized_keys line {}: not a valid ssh-ed25519 key",
+                index + 1
+            )
+        })?;
         if key.algorithm() != ssh_key::Algorithm::Ed25519 {
             return Err(format!(
                 "authorized_keys line {}: not an Ed25519 key",
@@ -175,7 +215,15 @@ pub fn validate_authorized_keys(text: &str) -> Result<Vec<String>, String> {
                 ));
             }
             seen.push(fingerprint);
-            lines.push(line.to_string());
+            // Store the canonical rendering, not the raw
+            // paste: one spelling per key, no doubled spaces
+            // or trailing junk for the daemon to reinterpret.
+            lines.push(key.to_openssh().map_err(|_| {
+                format!(
+                    "authorized_keys line {}: not a valid ssh-ed25519 key",
+                    index + 1
+                )
+            })?);
         }
     }
     if lines.is_empty() {
@@ -188,7 +236,61 @@ pub fn validate_authorized_keys(text: &str) -> Result<Vec<String>, String> {
 /// explicit locks (`user:!` / `user:*`). Plaintext and other hash
 /// formats are refused so a weak credential can never be staged.
 /// Returns true when the admin user has a usable password.
+pub const MAX_CONSOLE_SHADOW_BYTES: usize = 64 * 1024;
+/// Cap on shadow accounts: one admin plus locked root is the
+/// shipped shape; a seed naming hundreds of users is not a
+/// shadow, it is bloat staged for the pre-auth getty.
+pub const MAX_CONSOLE_SHADOW_USERS: usize = 32;
+
+/// Strict Argon2id PHC shape with bounded cost parameters,
+/// kept in sync with oxidation-init's `valid_argon2id_phc`
+/// (the getty's parser): firstboot must not stage a hash the
+/// getty will refuse (a bricked console login that firstboot
+/// reported as a password identity) or one whose `m=` claims
+/// gigabytes in the pre-auth login path.
+fn valid_argon2id_phc(hash: &str) -> bool {
+    let parts: Vec<&str> = hash.split('$').collect();
+    if parts.len() != 6
+        || !parts[0].is_empty()
+        || parts[1] != "argon2id"
+        || parts[2] != "v=19"
+        || parts[4].is_empty()
+        || parts[4].len() > 64
+        || parts[5].is_empty()
+        || parts[5].len() > 128
+        || !hash.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '$' | '=' | ',' | '+' | '/' | '.' | '-' | '_')
+        })
+    {
+        return false;
+    }
+    let mut m = None;
+    let mut t = None;
+    let mut p = None;
+    for param in parts[3].split(',') {
+        let Some((key, value)) = param.split_once('=') else {
+            return false;
+        };
+        let Ok(value) = value.parse::<u32>() else {
+            return false;
+        };
+        match key {
+            "m" if m.is_none() => m = Some(value),
+            "t" if t.is_none() => t = Some(value),
+            "p" if p.is_none() => p = Some(value),
+            _ => return false,
+        }
+    }
+    matches!(m, Some(1024..=131_072)) && matches!(t, Some(1..=10)) && matches!(p, Some(1..=8))
+}
+
 pub fn validate_console_shadow(text: &str, admin_user: &str) -> Result<bool, String> {
+    if text.len() > MAX_CONSOLE_SHADOW_BYTES {
+        return Err(format!(
+            "console shadow is {} bytes, over the {MAX_CONSOLE_SHADOW_BYTES} byte cap; refusing",
+            text.len()
+        ));
+    }
     if text.contains("PRIVATE KEY") {
         return Err("console shadow contains private key material; refusing".to_string());
     }
@@ -202,21 +304,36 @@ pub fn validate_console_shadow(text: &str, admin_user: &str) -> Result<bool, Str
         let (user, hash) = line
             .split_once(':')
             .ok_or_else(|| format!("console shadow line {}: expected user:hash", index + 1))?;
+        // Usernames are the admin rule or locked root only.
+        // Anything else (spaces, escapes, system accounts) is
+        // refused here rather than echoed into logs or staged
+        // for the getty to interpret; root may never carry a
+        // hash, so no seed can enable a root console login.
+        if user != "root" && !valid_admin_user(user) {
+            return Err(format!(
+                "console shadow line {}: invalid user name",
+                index + 1
+            ));
+        }
         if seen.iter().any(|s| s == user) {
             return Err(format!("console shadow: duplicate user {user}"));
+        }
+        if seen.len() >= MAX_CONSOLE_SHADOW_USERS {
+            return Err(format!(
+                "console shadow names more than {MAX_CONSOLE_SHADOW_USERS} users"
+            ));
         }
         seen.push(user.to_string());
         if hash == "!" || hash == "*" {
             continue;
         }
-        let parts: Vec<&str> = hash.split('$').collect();
-        let phc = parts.len() == 6
-            && parts[1] == "argon2id"
-            && parts[2].starts_with("v=")
-            && parts[3].contains("m=")
-            && !parts[4].is_empty()
-            && !parts[5].is_empty();
-        if !phc {
+        if user == "root" {
+            return Err(
+                "console shadow: root must stay locked (! or *), refusing a root password"
+                    .to_string(),
+            );
+        }
+        if !valid_argon2id_phc(hash) {
             return Err(format!(
                 "console shadow line {}: hash for {user} is not Argon2id PHC",
                 index + 1
@@ -239,6 +356,15 @@ pub fn hash_console_password(password: &str) -> Result<String, String> {
     if password.len() < 8 {
         return Err("console password must be at least 8 characters".to_string());
     }
+    // Bound the Argon2 input and refuse controls (a password
+    // file with an embedded newline is two passwords, not
+    // one; the getty cannot reproduce control bytes either).
+    if password.len() > 1024 {
+        return Err("console password is over 1024 bytes".to_string());
+    }
+    if password.chars().any(char::is_control) {
+        return Err("console password contains control characters".to_string());
+    }
     let mut salt_bytes = [0u8; 16];
     fs::File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut salt_bytes))
@@ -259,6 +385,50 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// Read a var-side identity file with a byte cap. `Ok(None)`
+/// only when the file is absent: a present but oversize or
+/// non-UTF-8 file is a hard error, never "no identity", so a
+/// corrupt var file cannot be silently replaced by seed
+/// material and a planted huge file cannot exhaust memory in
+/// the root firstboot.
+pub(crate) fn read_capped_text(
+    path: &Path,
+    what: &str,
+    cap: usize,
+) -> Result<Option<String>, String> {
+    let bytes = match read_capped_bytes(path, what, cap)? {
+        Some(bytes) => bytes,
+        None => return Ok(None),
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| format!("{what} {} is not valid UTF-8; refusing", path.display()))
+}
+
+pub(crate) fn read_capped_bytes(
+    path: &Path,
+    what: &str,
+    cap: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("read {what} {}: {e}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(cap as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {what} {}: {e}", path.display()))?;
+    if bytes.len() > cap {
+        return Err(format!(
+            "{what} {} is over the {cap} byte cap; refusing",
+            path.display()
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 pub(crate) fn ensure_dir(path: &Path, mode: u32, owner: Option<(u32, u32)>) -> Result<(), String> {
@@ -358,9 +528,12 @@ fn generate_host_key() -> Result<ssh_key::PrivateKey, String> {
 
 fn load_host_key(path: &Path) -> Result<ssh_key::PrivateKey, String> {
     refuse_symlink(path)?;
-    let bytes = fs::read(path).map_err(|e| format!("read host key {}: {e}", path.display()))?;
+    let bytes = read_capped_bytes(path, "host key", 64 * 1024)?
+        .ok_or_else(|| format!("read host key {}: vanished", path.display()))?;
+    // Static reason: the ssh-key error echoes decoded bytes
+    // from the (possibly planted) key file into the log.
     let key = ssh_key::PrivateKey::from_openssh(&bytes)
-        .map_err(|e| format!("existing host key is invalid ({e}); refusing to rotate identity"))?;
+        .map_err(|_| "existing host key is invalid; refusing to rotate identity".to_string())?;
     if key.is_encrypted() || key.algorithm() != ssh_key::Algorithm::Ed25519 {
         return Err(
             "existing host key is encrypted or not Ed25519; refusing to rotate identity"
@@ -384,6 +557,14 @@ pub fn stage_var_identity(
     if !valid_admin_user(admin_user) {
         return Err(format!("invalid admin user {admin_user:?}"));
     }
+    // The hostname is rendered into the hostname file, the
+    // seed-applied marker and the firstboot report line; an
+    // unvalidated one is newline/escape injection into all
+    // three. Every constructor path validates already; this
+    // is the staging gate that cannot be bypassed.
+    if !crate::seed::valid_hostname(hostname) {
+        return Err(format!("invalid hostname {hostname:?}"));
+    }
     let home = var_dir.join("home").join(admin_user);
     ensure_dir(&home.join(".ssh"), 0o700, None)?;
     ensure_dir(&home, 0o700, None)?;
@@ -401,7 +582,7 @@ pub fn stage_var_identity(
     }
     write_if_drifted(
         &var_dir.join("lib/oxidation/hostname"),
-        format!("{}\n", hostname.trim()).as_bytes(),
+        format!("{hostname}\n").as_bytes(),
         0o644,
     )?;
     // Record which admin this identity belongs to, so firstboot
@@ -443,8 +624,8 @@ fn ensure_web_token(config: &FirstbootConfig) -> Result<bool, String> {
     let path = config.var_dir.join("lib/oxidation/web-token");
     refuse_symlink(&path)?;
     let generated = if path.exists() {
-        let existing = fs::read_to_string(&path)
-            .map_err(|e| format!("read web token {}: {e}", path.display()))?;
+        let existing = read_capped_text(&path, "web token", 4096)?
+            .ok_or_else(|| format!("read web token {}: vanished", path.display()))?;
         if !valid_web_token(&existing) {
             return Err(
                 "existing web token is invalid; refusing to silently rotate it                  (replace /var/lib/oxidation/web-token and restart oxidation-web)"
@@ -524,15 +705,17 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
     ensure_dir(&config.var_dir.join("lib/oxidation/console"), 0o700, None)?;
     let shadow_path = config.console_shadow();
     refuse_symlink(&shadow_path)?;
-    let existing_shadow = fs::read_to_string(&shadow_path).unwrap_or_default();
+    let existing_shadow =
+        read_capped_text(&shadow_path, "console shadow", MAX_CONSOLE_SHADOW_BYTES)?
+            .unwrap_or_default();
     let (console_password, seeded_console_shadow) = if !existing_shadow.trim().is_empty() {
         (
             validate_console_shadow(&existing_shadow, &config.admin_user)?,
             false,
         )
     } else if let Some(seed) = &config.seed_console_shadow {
-        match fs::read_to_string(seed) {
-            Ok(text) if !text.trim().is_empty() => {
+        match read_capped_text(seed, "seed console shadow", MAX_CONSOLE_SHADOW_BYTES) {
+            Ok(Some(text)) if !text.trim().is_empty() => {
                 let has = validate_console_shadow(&text, &config.admin_user)?;
                 write_if_drifted(&shadow_path, format!("{}\n", text.trim()).as_bytes(), 0o600)?;
                 (has, true)
@@ -553,12 +736,19 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
     // nobody could log in and firstboot fails closed.
     let authorized_path = config.authorized_keys();
     refuse_symlink(&authorized_path)?;
-    let existing = fs::read_to_string(&authorized_path).unwrap_or_default();
+    let existing = read_capped_text(
+        &authorized_path,
+        "authorized_keys",
+        MAX_AUTHORIZED_KEYS_BYTES,
+    )?
+    .unwrap_or_default();
     let (keys, seeded) = if !existing.trim().is_empty() {
         (validate_authorized_keys(&existing)?, false)
     } else if let Some(seed) = &config.seed_authorized_keys {
-        match fs::read_to_string(seed) {
-            Ok(text) if !text.trim().is_empty() => (validate_authorized_keys(&text)?, true),
+        match read_capped_text(seed, "seed authorized_keys", MAX_AUTHORIZED_KEYS_BYTES) {
+            Ok(Some(text)) if !text.trim().is_empty() => {
+                (validate_authorized_keys(&text)?, true)
+            }
             _ if console_password => (Vec::new(), false),
             _ => {
                 return Err(
@@ -629,10 +819,17 @@ pub fn run(config: &FirstbootConfig) -> Result<FirstbootReport, String> {
 
     let web_token_generated = ensure_web_token(config)?;
 
-    let hostname = fs::read_to_string(config.var_dir.join("lib/oxidation/hostname"))
-        .ok()
-        .map(|text| text.trim().to_string())
-        .filter(|text| !text.is_empty());
+    // Only a valid hostname is reported: the value lands in
+    // the machine-readable OXIDATION_FIRSTBOOT_OK line, and a
+    // planted hostname file must not inject fields or
+    // newlines into it.
+    let hostname = read_capped_text(
+        &config.var_dir.join("lib/oxidation/hostname"),
+        "hostname",
+        1024,
+    )?
+    .map(|text| text.trim().to_string())
+    .filter(|text| crate::seed::valid_hostname(text));
 
     Ok(FirstbootReport {
         host_key_generated: generated,
@@ -758,14 +955,18 @@ pub fn run_with_options(
         // Image seed files (proof bundles) count as a seed only
         // when they actually carry a credential; keyless release
         // images have neither file and fall through to the wizard.
-        let image_key = effective
-            .seed_authorized_keys
-            .as_ref()
-            .is_some_and(|path| fs::read_to_string(path).is_ok_and(|text| !text.trim().is_empty()));
+        let image_key = effective.seed_authorized_keys.as_ref().is_some_and(|path| {
+            read_capped_text(path, "seed authorized_keys", MAX_AUTHORIZED_KEYS_BYTES)
+                .is_ok_and(|text| text.is_some_and(|text| !text.trim().is_empty()))
+        });
         let image_shadow = effective.seed_console_shadow.as_ref().is_some_and(|path| {
-            fs::read_to_string(path).is_ok_and(|text| {
-                validate_console_shadow(&text, &effective.admin_user).unwrap_or(false)
-            })
+            read_capped_text(path, "seed console shadow", MAX_CONSOLE_SHADOW_BYTES).is_ok_and(
+                |text| {
+                    text.is_some_and(|text| {
+                        validate_console_shadow(&text, &effective.admin_user).unwrap_or(false)
+                    })
+                },
+            )
         });
         if image_key || image_shadow {
             applied_source = Some(crate::seed::SeedSource::ImageSeed.as_str().to_string());
@@ -1156,5 +1357,102 @@ mod tests {
         assert!(run_with_options(&config(var.clone()), &mut options).is_err());
         assert!(!crate::seed::identity_exists(&var, "oxidation"));
         let _ = fs::remove_dir_all(&var);
+    }
+    #[test]
+    fn authorized_keys_refuse_control_injection_and_store_canonical() {
+        // Regression (run-0155 fuzz slice): a key comment
+        // carrying ESC/CR was stored verbatim in
+        // authorized_keys, terminal escape injection staged
+        // from seed media for whoever later cats the file.
+        for bad in [
+            format!("{TEST_PUB}\x1b[31mred"),
+            format!("{TEST_PUB}\rroot"),
+            format!("ssh-ed25519\t{}", TEST_PUB.split(' ').nth(1).unwrap()),
+            format!("{TEST_PUB} {}", "x".repeat(MAX_AUTHORIZED_KEY_LINE_BYTES)),
+        ] {
+            assert!(validate_authorized_keys(&bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_authorized_keys(&"x".repeat(MAX_AUTHORIZED_KEYS_BYTES + 1)).is_err());
+        // Stored form is the canonical rendering (comment
+        // preserved, exactly one spelling per key).
+        let keys = validate_authorized_keys(TEST_PUB).unwrap();
+        assert_eq!(keys, vec![TEST_PUB.to_string()]);
+    }
+
+    #[test]
+    fn console_shadow_strictness_matches_the_getty() {
+        // Regression: firstboot staged hashes the getty's
+        // strict parser refuses (absurd Argon2 costs, v!=19,
+        // extra colon fields), reporting a password identity
+        // whose console login could never work; a root hash
+        // or escape-carrying user was staged verbatim.
+        let hash = hash_console_password("a long console password").unwrap();
+        assert!(
+            validate_console_shadow(&format!("oxidation:{hash}\nroot:!\n"), "oxidation").unwrap()
+        );
+        for bad in [
+            format!("root:{hash}\n"),
+            "oxidation:$argon2id$v=19$m=4294967295,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG\n".to_string(),
+            "oxidation:$argon2id$v=16$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG\n".to_string(),
+            format!("oxidation:{hash}:extra:fields\n"),
+            format!("Bad\x1b[31mUser:{hash}\n"),
+        ] {
+            assert!(validate_console_shadow(&bad, "oxidation").is_err(), "{bad:?}");
+        }
+        // User cap.
+        let many: Vec<String> = (0..MAX_CONSOLE_SHADOW_USERS + 1)
+            .map(|i| format!("user{i}:!"))
+            .collect();
+        assert!(validate_console_shadow(&many.join("\n"), "oxidation").is_err());
+        assert!(hash_console_password("long enough\npassword").is_err());
+        assert!(hash_console_password(&"x".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn stage_refuses_hostname_injection() {
+        let var = temp_var("hostname-inject");
+        for bad in ["pure-01\nadmin_user=root", "pure 01", "\x1b[31mpure", ""] {
+            assert!(
+                stage_var_identity(&var, "oxidation", bad, Some(TEST_PUB), None).is_err(),
+                "{bad:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn corrupt_existing_identity_is_not_replaced_by_seed() {
+        // Regression: non-UTF-8 existing authorized_keys /
+        // shadow read as "absent" (unwrap_or_default), so a
+        // seed silently overwrote the var credential.
+        let var = temp_var("corrupt-identity");
+        stage_var_identity(&var, "oxidation", "pure-01", Some(TEST_PUB), None).unwrap();
+        fs::write(
+            var.join("home/oxidation/.ssh/authorized_keys"),
+            [0xff, 0xfe, b'\n'],
+        )
+        .unwrap();
+        let seed = var.join("seed.pub");
+        fs::write(&seed, format!("{TEST_PUB}\n")).unwrap();
+        let mut cfg = config(var.clone());
+        cfg.seed_authorized_keys = Some(seed);
+        assert!(run(&cfg).is_err());
+        assert_eq!(
+            fs::read(var.join("home/oxidation/.ssh/authorized_keys")).unwrap(),
+            vec![0xff, 0xfe, b'\n'],
+            "corrupt var keys left in place, not seed-replaced"
+        );
+        let _ = fs::remove_dir_all(&var);
+    }
+    #[test]
+    fn authorized_keys_errors_never_echo_key_material() {
+        // Regression (run-0155 smoke): the ssh-key error for
+        // a mutated key body echoed decoded label bytes
+        // including CR into wizard output/logs.
+        let err =
+            validate_authorized_keys("ssh-ed25519 AAAAC3NzaC1lZDINTE5AAAAIOMqqnkVzrnot a key")
+                .unwrap_err();
+        assert!(!err.chars().any(char::is_control), "{err:?}");
+        assert!(err.contains("not a valid ssh-ed25519 key"), "{err}");
     }
 }

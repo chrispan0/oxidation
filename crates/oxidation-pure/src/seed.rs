@@ -149,8 +149,18 @@ impl WifiSeed {
 /// SSID validation for the seed: 1-32 bytes (802.11 limit), no
 /// control characters. Non-UTF-8 SSIDs cannot be spelled in the
 /// TOML seed and are a documented limit, not silently mangled.
+/// Leading/trailing whitespace is refused: `wifi.conf` is a
+/// trimmed `key=value` file, so an SSID spelled with edge
+/// spaces would render and re-parse as a different network
+/// name. Bidi format characters are refused for the same
+/// reason controls are: the SSID lands in logs and reports.
 pub fn valid_ssid(ssid: &str) -> bool {
-    !ssid.is_empty() && ssid.len() <= 32 && !ssid.chars().any(char::is_control)
+    !ssid.is_empty()
+        && ssid.len() <= 32
+        && ssid.trim() == ssid
+        && !ssid.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
 /// Parse a 64-hex WPA PMK. Errors never echo the value.
@@ -299,6 +309,14 @@ fn parse_toml_string(text: &str, line_no: usize) -> Result<(String, &str), Strin
         let end = rest
             .find('\'')
             .ok_or_else(|| format!("seed line {line_no}: unterminated string"))?;
+        // Literal strings get the same control-character rule
+        // as basic strings; otherwise `'...<ESC>...'` smuggles
+        // escapes into values the basic form refuses.
+        if rest[..end].chars().any(char::is_control) {
+            return Err(format!(
+                "seed line {line_no}: control character in string value"
+            ));
+        }
         return Ok((rest[..end].to_string(), &rest[end + 1..]));
     }
     let rest = text
@@ -588,12 +606,31 @@ pub fn parse_seed_toml(text: &str) -> Result<SeedConfig, String> {
             }
             "ssh_authorized_key" | "ssh_authorized_keys" => {
                 let keys = as_arr(&value)?;
+                // One array element is one key: an embedded
+                // newline (TOML `\n` escape) must not smuggle
+                // extra keys past the per-element spelling.
+                if keys.iter().any(|k| k.chars().any(char::is_control)) {
+                    return Err(format!(
+                        "seed line {line_no}: control character in ssh_authorized_keys"
+                    ));
+                }
                 let validated = validate_authorized_keys(&keys.join("\n"))
                     .map_err(|e| format!("seed line {line_no}: {e}"))?;
                 seed.authorized_keys = validated;
             }
             "console_password_hash" => {
                 let hash = as_str(&value)?;
+                // A hash is one line: an embedded newline
+                // (TOML `\n` escape) would inject extra shadow
+                // lines (a duplicate root lock bricks the
+                // getty parse; a root hash is refused by
+                // validate_console_shadow, but neither may be
+                // staged in the first place).
+                if hash.chars().any(char::is_control) {
+                    return Err(format!(
+                        "seed line {line_no}: control character in console_password_hash"
+                    ));
+                }
                 // Validate against a placeholder user now; the real
                 // admin name is checked again when staging shadow.
                 validate_console_shadow(&format!("seedcheck:{hash}"), "seedcheck")
@@ -711,7 +748,12 @@ fn lib_dir(var_dir: &Path) -> PathBuf {
 /// The admin user recorded on var by a seed/wizard/installer, if
 /// any. PID 1 and firstboot both adopt it over the image default.
 pub fn recorded_admin_user(var_dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(lib_dir(var_dir).join("admin-user")).ok()?;
+    let text = crate::firstboot::read_capped_text(
+        &lib_dir(var_dir).join("admin-user"),
+        "admin-user",
+        1024,
+    )
+    .ok()??;
     let name = text.trim();
     valid_admin_user(name).then(|| name.to_string())
 }
@@ -729,19 +771,66 @@ pub fn identity_exists(var_dir: &Path, admin_user: &str) -> bool {
     }
     for user in &candidates {
         let keys = var_dir.join("home").join(user).join(".ssh/authorized_keys");
-        if fs::read_to_string(&keys).is_ok_and(|text| !text.trim().is_empty()) {
+        // Any non-whitespace byte counts, valid UTF-8 or not:
+        // a corrupt keys file is an existing identity to fail
+        // closed on, not an absence a seed may overwrite.
+        if file_has_non_whitespace(&keys) {
             return true;
         }
     }
     let shadow = lib_dir(var_dir).join("console/shadow");
-    if let Ok(text) = fs::read_to_string(&shadow) {
+    if let Ok(Some(text)) = crate::firstboot::read_capped_text(
+        &shadow,
+        "console shadow",
+        crate::firstboot::MAX_CONSOLE_SHADOW_BYTES,
+    ) {
         for user in &candidates {
             if validate_console_shadow(&text, user).unwrap_or(false) {
                 return true;
             }
         }
+        // A shadow carrying any non-locked hash line is an
+        // existing identity even when the hash is malformed:
+        // firstboot then fails closed on it instead of a seed
+        // silently replacing the credential. A locked-only
+        // shadow (key-only identity, keys since removed) is
+        // not a credential and does not block re-setup.
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((_, hash)) = line.split_once(':') {
+                if hash != "!" && hash != "*" && !hash.is_empty() {
+                    return true;
+                }
+            }
+        }
+    } else if file_has_non_whitespace(&shadow) {
+        // Present but unreadable/oversize/non-UTF-8: existing
+        // identity material, fail closed.
+        return true;
     }
     false
+}
+
+/// True when `path` exists and holds a non-whitespace byte in
+/// its first chunk, or is larger than the chunk (a huge
+/// identity file is identity material, not an absence).
+fn file_has_non_whitespace(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    match file.read(&mut buf) {
+        Ok(0) => false,
+        Ok(n) => {
+            buf[..n].iter().any(|b| !b.is_ascii_whitespace())
+                || (n == buf.len() && file.read(&mut [0u8; 1]).is_ok_and(|m| m > 0))
+        }
+        Err(_) => true,
+    }
 }
 
 /// True when a seed was already applied to this var (marker
@@ -785,6 +874,37 @@ pub fn apply_seed_to_var(
         .unwrap_or_else(|| default_admin.to_string());
     if !valid_admin_user(&admin_user) {
         return Err(format!("invalid admin user {admin_user:?}"));
+    }
+    // Re-validate everything that is rendered into var files,
+    // whatever constructor built the SeedConfig: hostname and
+    // SSID into config/marker/report lines, the hash into the
+    // shadow, the digest into the marker. Parsers validate
+    // already; apply is the gate that cannot be bypassed.
+    if let Some(name) = &seed.hostname {
+        if !valid_hostname(name) {
+            return Err(format!("invalid hostname {name:?}"));
+        }
+    }
+    if let Some(wifi) = &seed.wifi {
+        if !valid_ssid(&wifi.ssid) {
+            return Err("invalid wifi ssid".to_string());
+        }
+    }
+    if let Some(hash) = &seed.console_password_hash {
+        if hash.chars().any(char::is_control) {
+            return Err("console password hash contains control characters".to_string());
+        }
+        validate_console_shadow(&format!("{admin_user}:{hash}"), &admin_user)?;
+    }
+    if let Some(digest) = seed_digest {
+        let ok = !digest.is_empty()
+            && digest.len() <= 128
+            && digest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'));
+        if !ok {
+            return Err("invalid seed reference".to_string());
+        }
     }
     let hostname = match &seed.hostname {
         Some(name) => name.clone(),
@@ -1143,5 +1263,95 @@ mod tests {
         ))
         .unwrap();
         assert!(seed.wifi.is_some() && seed.static_ipv4.is_some());
+    }
+    #[test]
+    fn seed_refuses_newline_injection_in_hash_and_keys() {
+        // Regression (run-0155 fuzz slice): a TOML \n escape
+        // in console_password_hash injected extra shadow
+        // lines; in a key element it smuggled extra keys.
+        let hash = hash_console_password("a long console password").unwrap();
+        let err =
+            parse_seed_toml(&format!("console_password_hash = \"{hash}\\nroot:!\"\n")).unwrap_err();
+        assert!(err.contains("control character"), "{err}");
+        let err = parse_seed_toml(&format!(
+            "ssh_authorized_keys = [\"{TEST_PUB}\\n{TEST_PUB}\"]\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains("control character"), "{err}");
+        // Literal strings refuse controls too.
+        assert!(parse_seed_toml(&format!(
+            "hostname = 'pure\x1b[31m-01'\nssh_authorized_keys = [\"{TEST_PUB}\"]\n"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn ssid_edge_whitespace_and_bidi_refused() {
+        // wifi.conf is trimmed key=value: an edge-space SSID
+        // would re-parse as a different network name.
+        for bad in [" HomeNet", "HomeNet ", "Home\u{202e}Net", "\tHomeNet"] {
+            assert!(!valid_ssid(bad), "{bad:?}");
+            assert!(parse_seed_toml(&format!(
+                "ssh_authorized_keys = [\"{TEST_PUB}\"]\n[wifi]\nssid = \"{bad}\"\npmk_hex = \"{TEST_PMK_HEX}\"\n"
+            ))
+            .is_err());
+        }
+        assert!(valid_ssid("Home Net 5G"));
+    }
+
+    #[test]
+    fn apply_revalidates_rendered_fields() {
+        // SeedConfig is a pub struct; apply must not render
+        // an unvalidated hostname/hash/digest/SSID into var
+        // files whatever constructor built it.
+        let var = temp_var("apply-revalidate");
+        let base = parse_seed_toml(&format!(
+            "admin_user = \"chris\"\nhostname = \"pure-01\"\nssh_authorized_keys = [\"{TEST_PUB}\"]\n"
+        ))
+        .unwrap();
+        let mut seed = base.clone();
+        seed.hostname = Some("pure-01\nseed_ref=forged".to_string());
+        assert!(apply_seed_to_var(&var, &seed, "oxidation", None).is_err());
+        let mut seed = base.clone();
+        seed.console_password_hash = Some("$argon2id$bad\nroot:!".to_string());
+        assert!(apply_seed_to_var(&var, &seed, "oxidation", None).is_err());
+        assert!(apply_seed_to_var(&var, &base, "oxidation", Some("abc\nsource=wizard")).is_err());
+        let mut seed = base.clone();
+        seed.wifi = Some(WifiSeed {
+            ssid: " HomeNet".to_string(),
+            pmk: [0u8; 32],
+        });
+        assert!(apply_seed_to_var(&var, &seed, "oxidation", None).is_err());
+        assert!(!identity_exists(&var, "chris"));
+        let _ = fs::remove_dir_all(&var);
+    }
+
+    #[test]
+    fn invalid_existing_credential_still_counts_as_identity() {
+        // A malformed hash / non-UTF-8 keys file is existing
+        // identity material: seeds must not replace it. A
+        // locked-only shadow is not a credential.
+        let var = temp_var("identity-invalid");
+        fs::create_dir_all(var.join("lib/oxidation/console")).unwrap();
+        fs::write(
+            var.join("lib/oxidation/console/shadow"),
+            "oxidation:$argon2id$garbage\nroot:!\n",
+        )
+        .unwrap();
+        assert!(identity_exists(&var, "oxidation"));
+        fs::write(
+            var.join("lib/oxidation/console/shadow"),
+            "oxidation:!\nroot:!\n",
+        )
+        .unwrap();
+        assert!(!identity_exists(&var, "oxidation"));
+        fs::create_dir_all(var.join("home/oxidation/.ssh")).unwrap();
+        fs::write(
+            var.join("home/oxidation/.ssh/authorized_keys"),
+            [0xff, 0xfe],
+        )
+        .unwrap();
+        assert!(identity_exists(&var, "oxidation"));
+        let _ = fs::remove_dir_all(&var);
     }
 }

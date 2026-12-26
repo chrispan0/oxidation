@@ -26,7 +26,7 @@
 
 use oxidation_pure::firstboot::{run_with_options, FirstbootConfig, SeedOptions};
 use oxidation_pure::seed;
-use oxidation_pure::wizard::{run_wizard, WizardError, WizardIo};
+use oxidation_pure::wizard::{run_wizard, ConsoleEvent, LineEditor, WizardError, WizardIo};
 use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -91,14 +91,27 @@ fn parse_args() -> Args {
                 std::process::exit(2);
             })
         };
+        // uid/gid parse as u32 directly: parsing u64 and
+        // casting truncated 4294967296 to 0, silently making
+        // the admin files root-owned. Zero is refused too:
+        // the admin is never root.
+        let id_number = |name: &str, raw: String| {
+            raw.parse::<u32>()
+                .ok()
+                .filter(|id| *id != 0)
+                .unwrap_or_else(|| {
+                    eprintln!("oxidation-pure-firstboot: bad {name}");
+                    std::process::exit(2);
+                })
+        };
         match arg.as_str() {
             "--var" => args.var_dir = PathBuf::from(value("--var")),
             "--admin-user" => args.admin_user = value("--admin-user"),
             "--admin-uid" => {
-                args.admin_uid = number("--admin-uid", value("--admin-uid")) as u32;
+                args.admin_uid = id_number("--admin-uid", value("--admin-uid"));
             }
             "--admin-gid" => {
-                args.admin_gid = number("--admin-gid", value("--admin-gid")) as u32;
+                args.admin_gid = id_number("--admin-gid", value("--admin-gid"));
             }
             "--seed-authorized-keys" => {
                 args.seed_authorized_keys = Some(PathBuf::from(value("--seed-authorized-keys")));
@@ -141,6 +154,21 @@ fn parse_args() -> Args {
     }
     if !(5..=3600).contains(&args.wizard_timeout_secs) {
         eprintln!("oxidation-pure-firstboot: --wizard-timeout-secs must be 5..=3600");
+        std::process::exit(2);
+    }
+    // Bounded like the wizard timeout: an unbounded wait
+    // overflows the Instant deadline arithmetic and panics
+    // first boot instead of failing closed.
+    if args.seed_wait_secs > 3600 {
+        eprintln!("oxidation-pure-firstboot: --seed-wait-secs must be 0..=3600");
+        std::process::exit(2);
+    }
+    if args.wizard_consoles.len() > 8 {
+        eprintln!("oxidation-pure-firstboot: at most 8 --wizard-console paths");
+        std::process::exit(2);
+    }
+    if !oxidation_pure::firstboot::valid_admin_user(&args.admin_user) {
+        eprintln!("oxidation-pure-firstboot: bad --admin-user");
         std::process::exit(2);
     }
     args
@@ -313,181 +341,6 @@ fn wipe_seed_file(mounted: &MountedSeed) {
 // non-blocking (a full serial buffer drops prompt/echo bytes
 // rather than stalling setup), readers are cleared back to
 // blocking for their threads.
-
-/// One thing a console reader thread reports.
-#[derive(Debug, PartialEq, Eq)]
-enum ConsoleEvent {
-    /// A submitted answer line (newline stripped).
-    Line(String),
-    /// This console is gone (disconnect / persistent zero
-    /// reads / read error).
-    Eof,
-    /// Ctrl-C (0x03) on this console: abort the whole wizard.
-    Abort,
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-enum EscapeState {
-    #[default]
-    None,
-    /// Saw ESC; next byte decides CSI (`[`) vs SS3 (`O`) vs
-    /// a bare Alt-key combination to swallow.
-    Esc,
-    /// Inside `ESC [ ...`, until a final byte (0x40..=0x7e).
-    Csi,
-    /// Inside `ESC O x` (function/arrow keys), one byte.
-    Ss3,
-}
-
-/// Byte-level line editor for one wizard console. Pure and
-/// scripted-reader tested: feed one byte, get back an optional
-/// event plus the echo bytes to write to that console (empty
-/// when echo is suppressed for a secret prompt).
-#[derive(Debug, Default)]
-struct LineEditor {
-    line: Vec<u8>,
-    /// A `\r` just submitted; swallow one immediately following
-    /// `\n` so a CRLF terminal does not submit a phantom empty
-    /// next answer.
-    swallow_lf: bool,
-    escape: EscapeState,
-}
-
-const MAX_LINE_BYTES: usize = 8192;
-const ERASE: &[u8] = b"\x08 \x08";
-
-impl LineEditor {
-    fn feed(&mut self, byte: u8, echo: bool) -> (Option<ConsoleEvent>, Vec<u8>) {
-        // Ctrl-C aborts from any state, mid-line included; the
-        // partial line is discarded and nothing is written.
-        if byte == 0x03 {
-            self.line.clear();
-            self.swallow_lf = false;
-            self.escape = EscapeState::None;
-            let echo = if echo { b"^C\n".to_vec() } else { Vec::new() };
-            return (Some(ConsoleEvent::Abort), echo);
-        }
-        if self.swallow_lf {
-            self.swallow_lf = false;
-            if byte == b'\n' {
-                return (None, Vec::new());
-            }
-        }
-        if self.escape != EscapeState::None && byte != b'\n' && byte != b'\r' {
-            self.escape = match self.escape {
-                EscapeState::Esc => match byte {
-                    b'[' => EscapeState::Csi,
-                    b'O' => EscapeState::Ss3,
-                    _ => EscapeState::None,
-                },
-                EscapeState::Csi => {
-                    if (0x40..=0x7e).contains(&byte) {
-                        EscapeState::None
-                    } else {
-                        EscapeState::Csi
-                    }
-                }
-                EscapeState::Ss3 | EscapeState::None => EscapeState::None,
-            };
-            return (None, Vec::new());
-        }
-        self.escape = EscapeState::None;
-        match byte {
-            b'\n' | b'\r' => {
-                self.swallow_lf = byte == b'\r';
-                let text = String::from_utf8_lossy(&self.line).into_owned();
-                self.line.clear();
-                let echo = if echo { b"\n".to_vec() } else { Vec::new() };
-                (Some(ConsoleEvent::Line(text)), echo)
-            }
-            // Backspace / DEL: erase one character (all bytes
-            // of a multi-byte UTF-8 character).
-            0x08 | 0x7f => {
-                let popped = self.pop_char();
-                let echo = if echo && popped {
-                    ERASE.to_vec()
-                } else {
-                    Vec::new()
-                };
-                (None, echo)
-            }
-            // Ctrl-U: kill the whole line.
-            0x15 => {
-                let chars = self.char_count();
-                self.line.clear();
-                (None, erase_echo(echo, chars))
-            }
-            // Ctrl-W: kill trailing blanks, then the last word.
-            0x17 => {
-                let mut chars = 0;
-                while matches!(self.line.last(), Some(b' ' | b'\t')) {
-                    self.pop_char();
-                    chars += 1;
-                }
-                while self.line.last().is_some_and(|b| *b != b' ' && *b != b'\t') {
-                    self.pop_char();
-                    chars += 1;
-                }
-                (None, erase_echo(echo, chars))
-            }
-            // Ctrl-D is ignored, never EOF and never a submit:
-            // one stray Ctrl-D must not drop or freeze a console
-            // (the canonical-mode zero-read tolerance this
-            // replaces, b2106da).
-            0x04 => (None, Vec::new()),
-            0x1b => {
-                self.escape = EscapeState::Esc;
-                (None, Vec::new())
-            }
-            // Other C0 controls (Ctrl-Z, Ctrl-\\, Ctrl-S, ...)
-            // are not answer text and are not echoed; with ISIG
-            // off they would otherwise land in the line.
-            0x00..=0x08 | 0x0b..=0x1f => (None, Vec::new()),
-            _ => {
-                // Printable bytes, tab, and UTF-8 continuation.
-                // Cap a pasted line well above any key.
-                if self.line.len() >= MAX_LINE_BYTES {
-                    return (None, Vec::new());
-                }
-                self.line.push(byte);
-                let echo = if echo { vec![byte] } else { Vec::new() };
-                (None, echo)
-            }
-        }
-    }
-
-    fn pop_char(&mut self) -> bool {
-        let Some(last) = self.line.pop() else {
-            return false;
-        };
-        if last >= 0x80 {
-            // Continuation bytes (0x80..=0xbf) belong to the
-            // character whose lead byte precedes them.
-            while matches!(self.line.last(), Some(0x80..=0xbf)) {
-                self.line.pop();
-            }
-            if matches!(self.line.last(), Some(0xc0..=0xff)) {
-                self.line.pop();
-            }
-        }
-        true
-    }
-
-    fn char_count(&self) -> usize {
-        self.line
-            .iter()
-            .filter(|b| !(0x80..=0xbf).contains(*b))
-            .count()
-    }
-}
-
-fn erase_echo(echo: bool, chars: usize) -> Vec<u8> {
-    if echo {
-        ERASE.repeat(chars)
-    } else {
-        Vec::new()
-    }
-}
 
 /// Local modes for the wizard session: no signal generation,
 /// no canonical buffering, no kernel echo, no implementation
@@ -706,6 +559,16 @@ impl ConsoleIo {
                     return Err(WizardError::Aborted(
                         "Ctrl-C pressed; nothing was written".to_string(),
                     ));
+                }
+                Ok((_, ConsoleEvent::InvalidLine(reason))) => {
+                    // Refused line (too long / non-UTF-8): tell
+                    // the operator on every console and keep
+                    // waiting with a fresh idle deadline; the
+                    // prompt itself is not re-printed, the
+                    // reason plus the still-open prompt is the
+                    // cue to retype. Never echoes the input.
+                    self.say(&format!("\n  {reason}; try again.\n"));
+                    self.deadline = Instant::now() + self.timeout;
                 }
                 Ok((index, ConsoleEvent::Eof)) => {
                     // One console went away (dead serial node);
@@ -1064,53 +927,6 @@ mod tests {
     }
 
     #[test]
-    fn normal_input_editing_is_unaffected() {
-        let mut editor = LineEditor::default();
-        let feed = |editor: &mut LineEditor, bytes: &[u8]| {
-            let mut events = Vec::new();
-            let mut echo = Vec::new();
-            for &byte in bytes {
-                let (event, bytes) = editor.feed(byte, true);
-                echo.extend(bytes);
-                if let Some(event) = event {
-                    events.push(event);
-                }
-            }
-            (events, echo)
-        };
-        // Typo + backspace, Ctrl-W, Ctrl-U, then the answer.
-        let (events, echo) = feed(&mut editor, b"chrsi\x7f\x7fis admin\x17pure-01\x15chris\n");
-        assert_eq!(events, vec![ConsoleEvent::Line("chris".to_string())]);
-        assert!(echo.windows(3).any(|w| w == ERASE));
-        // CRLF submits once; CR alone submits; LF alone submits.
-        let (events, _) = feed(&mut editor, b"one\r\ntwo\rtree\n");
-        assert_eq!(
-            events,
-            vec![
-                ConsoleEvent::Line("one".to_string()),
-                ConsoleEvent::Line("two".to_string()),
-                ConsoleEvent::Line("tree".to_string()),
-            ]
-        );
-        // Ctrl-D neither submits nor drops the partial line.
-        let (events, _) = feed(&mut editor, b"ab\x04c\n");
-        assert_eq!(events, vec![ConsoleEvent::Line("abc".to_string())]);
-        // Arrow/function escape sequences are swallowed, not
-        // inserted into the answer.
-        let (events, _) = feed(&mut editor, b"\x1b[A\x1bOBok\n");
-        assert_eq!(events, vec![ConsoleEvent::Line("ok".to_string())]);
-        // Other control bytes are filtered, tab and UTF-8 kept.
-        let (events, _) = feed(&mut editor, "a\x1a\x13b\tcaf\u{e9}\n".as_bytes());
-        assert_eq!(
-            events,
-            vec![ConsoleEvent::Line("ab\tcaf\u{e9}".to_string())]
-        );
-        // Backspace on an empty line and after UTF-8 is safe.
-        let (events, _) = feed(&mut editor, "\x7fcaf\u{e9}\x7f\n".as_bytes());
-        assert_eq!(events, vec![ConsoleEvent::Line("caf".to_string())]);
-    }
-
-    #[test]
     fn prompt_secret_toggles_echo_flag_and_restores_it() {
         let (tx, mut io) = io_with_live(&[0]);
         tx.send((0, ConsoleEvent::Line("hunter2-hunter2".into())))
@@ -1147,5 +963,19 @@ mod tests {
     #[test]
     fn non_tty_consoles_open_as_none() {
         assert!(ConsoleIo::open(&[PathBuf::from("/dev/null")], Duration::from_secs(5)).is_none());
+    }
+    #[test]
+    fn invalid_line_is_refused_and_reprompted_not_submitted() {
+        // Overlong / non-UTF-8 answers are refused with a
+        // reason and the wizard keeps waiting on the same
+        // prompt; the next valid line is the answer.
+        let (tx, mut io) = io_with_live(&[0]);
+        tx.send((
+            0,
+            ConsoleEvent::InvalidLine("answer is too long; it was not used"),
+        ))
+        .unwrap();
+        tx.send((0, ConsoleEvent::Line("chris".into()))).unwrap();
+        assert_eq!(io.read_answer().unwrap(), "chris");
     }
 }
