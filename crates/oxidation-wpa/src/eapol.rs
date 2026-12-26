@@ -15,6 +15,11 @@ pub const RSN_IE_ID: u8 = 48;
 pub const CCMP_TK_LEN: u16 = 16;
 
 pub const HEADER_LEN: usize = 99;
+/// Largest EAPOL-Key key-data payload accepted off the air (and
+/// the largest `serialize` will emit). Real message-3 key data
+/// is a GTK KDE plus an RSN IE, well under 100 bytes; the cap
+/// bounds allocation from a hostile length field.
+pub const MAX_KEY_DATA_LEN: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyInfo(pub u16);
@@ -164,7 +169,7 @@ impl EapolKeyFrame {
         if HEADER_LEN + key_data_len != 4 + body_len {
             return Err(ParseError::LengthMismatch);
         }
-        if key_data_len > 1024 {
+        if key_data_len > MAX_KEY_DATA_LEN {
             return Err(ParseError::KeyDataTooLarge);
         }
         let mut nonce = [0u8; 32];
@@ -192,6 +197,16 @@ impl EapolKeyFrame {
     }
 
     pub fn serialize(&self) -> Vec<u8> {
+        // Programmer error, never attacker input: parsed frames
+        // are capped at MAX_KEY_DATA_LEN and our own messages
+        // carry at most an RSN IE. Refuse loudly instead of
+        // silently truncating the u16 length fields, which
+        // would emit a frame whose declared lengths lie about
+        // the bytes that follow (and MIC over the lie).
+        assert!(
+            self.key_data.len() <= MAX_KEY_DATA_LEN,
+            "EAPOL key_data exceeds MAX_KEY_DATA_LEN"
+        );
         let body_len = HEADER_LEN - 4 + self.key_data.len();
         let mut out = Vec::with_capacity(HEADER_LEN + self.key_data.len());
         out.push(self.version);
@@ -254,62 +269,97 @@ pub fn rsn_ie() -> Vec<u8> {
     ]
 }
 
+/// Walk a decrypted key-data element list (KDEs/IEs, then
+/// optional 0xdd padding to an 8-byte boundary), calling
+/// `visit(id, element_with_header)` per element. Returns false
+/// -- the list cannot be trusted -- on a malformed element
+/// (length past the end), a single trailing byte that is not
+/// padding, non-padding bytes after the padding starts, or
+/// `visit` returning false (duplicate/ambiguous element).
+/// Walking the whole list, not stopping at the first element
+/// of interest, is the point: a second conflicting element or
+/// malformed tail after the first must not be invisible to
+/// the check that consumes the first.
+fn walk_key_data<'a>(key_data: &'a [u8], mut visit: impl FnMut(u8, &'a [u8]) -> bool) -> bool {
+    let mut i = 0;
+    while i < key_data.len() {
+        // Padding is a run of 0xdd to the end (1-7 bytes to the
+        // 8-byte boundary). A 0xdd run followed by anything
+        // else is not padding; it falls through to the element
+        // parse, where its 0xdd length byte overruns any real
+        // key data and fails the walk.
+        if key_data[i..].iter().all(|b| *b == 0xdd) {
+            return true;
+        }
+        if i + 2 > key_data.len() {
+            return false; // single trailing non-padding byte
+        }
+        let (id, len) = (key_data[i], usize::from(key_data[i + 1]));
+        if i + 2 + len > key_data.len() {
+            return false;
+        }
+        if !visit(id, &key_data[i..i + 2 + len]) {
+            return false;
+        }
+        i += 2 + len;
+    }
+    true
+}
+
 /// Extract the RSN information element (id 48, header included)
 /// from decrypted message-3 key data, walking the same KDE/IE
 /// list as `parse_gtk_kde`. Returns None when the element is
 /// absent, duplicated, or the walk hits a malformed element
-/// before the 0xdd padding: all three are handshake failures at
-/// the supplicant, never a reason to skip the comparison.
+/// or trailing garbage: all are handshake failures at the
+/// supplicant, never a reason to skip the comparison.
 pub fn parse_rsn_ie(key_data: &[u8]) -> Option<&[u8]> {
     let mut found: Option<&[u8]> = None;
-    let mut i = 0;
-    while i + 2 <= key_data.len() {
-        let id = key_data[i];
-        if id == 0xdd && key_data[i + 1] == 0xdd {
-            break; // padding
-        }
-        let len = usize::from(key_data[i + 1]);
-        if i + 2 + len > key_data.len() {
-            return None;
-        }
+    let ok = walk_key_data(key_data, |id, element| {
         if id == RSN_IE_ID {
             if found.is_some() {
-                return None; // duplicate RSN IE: ambiguous, refuse
+                return false; // duplicate RSN IE: ambiguous, refuse
             }
-            found = Some(&key_data[i..i + 2 + len]);
+            found = Some(element);
         }
-        i += 2 + len;
+        true
+    });
+    if ok {
+        found
+    } else {
+        None
     }
-    found
 }
 
-/// Extract the GTK from decrypted message-3 / group-message-1 key
-/// data: a vendor KDE (0xdd, OUI 00-0f-ac, type 1) whose body is
-/// key-id byte, reserved byte, then the GTK. Other KDEs/IEs and
-/// 0xdd padding are skipped.
+/// Extract the GTK from decrypted message-3 / group-message-1
+/// key data: a vendor KDE (0xdd, OUI 00-0f-ac, type 1) whose
+/// body is key-id byte, reserved byte, then the GTK. Other
+/// KDEs/IEs and 0xdd padding are skipped. A duplicate GTK KDE,
+/// a GTK of illegal length, or a malformed/trailing element
+/// anywhere in the list refuses the whole key data: the
+/// group-rekey path consumes this without the message-3 RSN
+/// walk beside it, so it must not stop at the first GTK and
+/// ignore a conflicting second one.
 pub fn parse_gtk_kde(key_data: &[u8]) -> Option<(u8, Vec<u8>)> {
-    let mut i = 0;
-    while i + 2 <= key_data.len() {
-        let id = key_data[i];
-        if id == 0xdd && i + 1 < key_data.len() && key_data[i + 1] == 0xdd {
-            break; // padding
-        }
-        let len = usize::from(key_data[i + 1]);
-        if i + 2 + len > key_data.len() {
-            return None;
-        }
-        let body = &key_data[i + 2..i + 2 + len];
+    let mut found: Option<(u8, Vec<u8>)> = None;
+    let ok = walk_key_data(key_data, |id, element| {
+        let body = &element[2..];
         if id == 0xdd && body.len() >= 6 && body[0..3] == [0x00, 0x0f, 0xac] && body[3] == 1 {
-            let key_id = body[4] & 0x03;
-            let gtk = body[6..].to_vec();
-            if gtk.len() == 16 || gtk.len() == 32 {
-                return Some((key_id, gtk));
+            if found.is_some() {
+                return false; // duplicate GTK KDE: ambiguous, refuse
             }
-            return None;
+            let gtk = &body[6..];
+            if gtk.len() != 16 && gtk.len() != 32 {
+                return false;
+            }
+            found = Some((body[4] & 0x03, gtk.to_vec()));
         }
-        i += 2 + len;
+        true
+    });
+    if ok {
+        found
+    } else {
+        None
     }
-    None
 }
 
 #[cfg(test)]
@@ -463,5 +513,59 @@ mod tests {
         kd.extend_from_slice(&rsn_ie());
         assert_eq!(parse_rsn_ie(&kd), None);
         assert_eq!(parse_rsn_ie(&[]), None);
+    }
+
+    #[test]
+    fn kde_walk_rejects_duplicates_and_trailing_garbage() {
+        let kde = |id: u8, gtk: u8| {
+            let mut kd = vec![0xdd, 22, 0x00, 0x0f, 0xac, 1, id, 0];
+            kd.extend_from_slice(&[gtk; 16]);
+            kd
+        };
+        // Duplicate GTK KDEs with different keys/ids: the first
+        // must not silently win (group rekey has no RSN walk
+        // beside this one to catch the tail).
+        let mut kd = kde(1, 0x42);
+        kd.extend_from_slice(&kde(2, 0x43));
+        assert_eq!(parse_gtk_kde(&kd), None);
+        // Malformed element after a good GTK.
+        let mut kd = kde(1, 0x42);
+        kd.extend_from_slice(&[0xdd, 200, 1, 2]);
+        assert_eq!(parse_gtk_kde(&kd), None);
+        // Single trailing non-padding byte after GTK or RSN IE.
+        let mut kd = kde(1, 0x42);
+        kd.push(0x42);
+        assert_eq!(parse_gtk_kde(&kd), None);
+        let mut kd = rsn_ie();
+        kd.push(0x42);
+        assert_eq!(parse_rsn_ie(&kd), None);
+        // Padding run followed by garbage is not padding.
+        let mut kd = kde(1, 0x42);
+        kd.extend_from_slice(&[0xdd, 0xdd, 0x00]);
+        assert_eq!(parse_gtk_kde(&kd), None);
+        let mut kd = rsn_ie();
+        kd.extend_from_slice(&[0xdd, 0xdd, 0x00, 0x30]);
+        assert_eq!(parse_rsn_ie(&kd), None);
+        // Controls: 1-7 bytes of pure 0xdd padding still parse
+        // (the 8-byte-boundary pad can be a single byte), and a
+        // lone GTK / RSN IE with no padding still parses.
+        for pad in 0..8 {
+            let mut kd = kde(1, 0x42);
+            kd.extend_from_slice(&vec![0xdd; pad]);
+            assert_eq!(parse_gtk_kde(&kd).map(|(id, _)| id), Some(1), "pad {pad}");
+            let mut kd = rsn_ie();
+            kd.extend_from_slice(&vec![0xdd; pad]);
+            assert_eq!(parse_rsn_ie(&kd), Some(rsn_ie().as_slice()), "pad {pad}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MAX_KEY_DATA_LEN")]
+    fn serialize_refuses_oversized_key_data() {
+        // Oversized key_data must fail loud, not truncate the
+        // u16 body/key-data length fields into a lying frame.
+        let mut frame = EapolKeyFrame::new(KeyInfo::new(), 1);
+        frame.key_data = vec![0u8; MAX_KEY_DATA_LEN + 1];
+        let _ = frame.serialize();
     }
 }

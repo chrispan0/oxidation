@@ -109,6 +109,14 @@ pub struct Attr {
 }
 
 fn push_attr(out: &mut Vec<u8>, kind: u16, value: &[u8]) {
+    // Programmer error, never wire input: every value built
+    // here is an SSID, key, MAC or our own EAPOL frame. Refuse
+    // loudly instead of truncating the u16 attr length, which
+    // would make the kernel parse the value tail as attrs.
+    assert!(
+        value.len() <= usize::from(u16::MAX) - 4,
+        "nl80211 attr value exceeds u16 length field"
+    );
     let len = 4 + value.len();
     out.extend_from_slice(&(len as u16).to_ne_bytes());
     out.extend_from_slice(&kind.to_ne_bytes());
@@ -505,6 +513,14 @@ pub struct ParsedMessage {
     pub error: Option<i32>,
 }
 
+/// Cap on attributes accepted in one message / nested list.
+/// Real nl80211 messages carry a few dozen at most; the cap
+/// bounds allocation amplification from a hostile datagram
+/// (each 4-byte empty attr would otherwise become a heap
+/// `Attr` plus a value copy, ~6x the input, unbounded in the
+/// count the sender chooses).
+pub const MAX_ATTRS: usize = 512;
+
 pub fn parse_message(bytes: &[u8]) -> Option<ParsedMessage> {
     if bytes.len() < 16 {
         return None;
@@ -539,7 +555,7 @@ pub fn parse_message(bytes: &[u8]) -> Option<ParsedMessage> {
             bytes[offset..offset + 2].try_into().expect("2"),
         ));
         let kind = u16::from_ne_bytes(bytes[offset + 2..offset + 4].try_into().expect("2"));
-        if attr_len < 4 || offset + attr_len > len {
+        if attr_len < 4 || offset + attr_len > len || attrs.len() >= MAX_ATTRS {
             return None;
         }
         attrs.push(Attr {
@@ -547,6 +563,9 @@ pub fn parse_message(bytes: &[u8]) -> Option<ParsedMessage> {
             value: bytes[offset + 4..offset + attr_len].to_vec(),
         });
         offset += (attr_len + 3) & !3;
+    }
+    if offset < len {
+        return None; // 1-3 trailing bytes: not an attr, not padding
     }
     Some(ParsedMessage {
         family_id,
@@ -597,7 +616,7 @@ pub fn parse_attrs(bytes: &[u8]) -> Option<Vec<Attr>> {
             bytes[offset..offset + 2].try_into().expect("2"),
         ));
         let kind = u16::from_ne_bytes(bytes[offset + 2..offset + 4].try_into().expect("2"));
-        if attr_len < 4 || offset + attr_len > bytes.len() {
+        if attr_len < 4 || offset + attr_len > bytes.len() || attrs.len() >= MAX_ATTRS {
             return None;
         }
         attrs.push(Attr {
@@ -605,6 +624,9 @@ pub fn parse_attrs(bytes: &[u8]) -> Option<Vec<Attr>> {
             value: bytes[offset + 4..offset + attr_len].to_vec(),
         });
         offset += (attr_len + 3) & !3;
+    }
+    if offset < bytes.len() {
+        return None; // 1-3 trailing bytes: not an attr, not padding
     }
     Some(attrs)
 }
@@ -703,6 +725,12 @@ pub fn parse_bss(msg: &ParsedMessage) -> Option<Bss> {
         while offset + 2 <= ies.len() {
             let (id, len) = (ies[offset], usize::from(ies[offset + 1]));
             if offset + 2 + len > ies.len() {
+                // Malformed element: the rest of the list is
+                // unwalkable, so it could hide a second RSN
+                // element the duplicate check never sees. The
+                // RSN element found so far is not trusted as
+                // the message-3 comparison target.
+                rsn_ie = None;
                 break;
             }
             if id == 0 && !ssid_seen {
@@ -727,6 +755,11 @@ pub fn parse_bss(msg: &ParsedMessage) -> Option<Bss> {
                 }
             }
             offset += 2 + len;
+        }
+        if offset < ies.len() {
+            // Single trailing byte: same unwalkable-tail
+            // refusal as a malformed element above.
+            rsn_ie = None;
         }
     }
     Some(Bss {
@@ -998,5 +1031,55 @@ mod tests {
         assert_eq!(info.id, 42);
         assert_eq!(info.group_mask(&["scan", "mlme"]), (1 << 4) | (1 << 5));
         assert_eq!(info.group_mask(&["nope"]), 0);
+    }
+
+    #[test]
+    fn attr_parsers_reject_trailing_and_flood() {
+        // 1-3 trailing bytes after the last attr are neither an
+        // attr header nor alignment padding.
+        assert!(parse_attrs(&[4, 0, 1, 0, 9, 9, 9]).is_none());
+        let mut msg = build_message(42, 1, 7, &[(ATTR_IFINDEX, 3u32.to_ne_bytes().to_vec())]);
+        let declared = msg.len() as u32 + 2;
+        msg.extend_from_slice(&[9, 9]);
+        msg[0..4].copy_from_slice(&declared.to_ne_bytes());
+        assert!(parse_message(&msg).is_none());
+        // Attr flood: MAX_ATTRS empty attrs parse, one more is
+        // refused instead of allocating without bound.
+        let flood = |n: usize| -> Vec<u8> { (0..n).flat_map(|_| [4u8, 0, 1, 0]).collect() };
+        assert_eq!(
+            parse_attrs(&flood(MAX_ATTRS)).map(|a| a.len()),
+            Some(MAX_ATTRS)
+        );
+        assert!(parse_attrs(&flood(MAX_ATTRS + 1)).is_none());
+        // Control: a normal message still parses.
+        let msg = build_message(42, 1, 7, &[(ATTR_IFINDEX, 3u32.to_ne_bytes().to_vec())]);
+        assert!(parse_message(&msg).is_some());
+    }
+
+    #[test]
+    fn bss_rsn_not_trusted_behind_malformed_ie() {
+        let bss_with_ies = |ies: &[u8]| {
+            let mut bss = Vec::new();
+            push_attr(&mut bss, BSS_BSSID, &[0, 0x13, 0x18, 0x2a, 0x4b, 0x5c]);
+            push_attr(&mut bss, BSS_INFORMATION_ELEMENTS, ies);
+            let msg = build_message(42, CMD_NEW_SCAN_RESULTS, 2, &[(ATTR_BSS, bss)]);
+            parse_bss(&parse_message(&msg).expect("parse")).expect("bss")
+        };
+        // RSN, then a malformed element whose claimed length
+        // swallows a second RSN: the duplicate check cannot
+        // see the tail, so the first RSN is not trusted.
+        let mut ies = crate::eapol::rsn_ie();
+        ies.extend_from_slice(&[0xdd, 200]);
+        ies.extend_from_slice(&crate::eapol::rsn_ie());
+        assert_eq!(bss_with_ies(&ies).rsn_ie, None);
+        // RSN plus a single trailing byte: same refusal.
+        let mut ies = crate::eapol::rsn_ie();
+        ies.push(0x42);
+        assert_eq!(bss_with_ies(&ies).rsn_ie, None);
+        // Control: clean RSN still trusted verbatim.
+        assert_eq!(
+            bss_with_ies(&crate::eapol::rsn_ie()).rsn_ie,
+            Some(crate::eapol::rsn_ie())
+        );
     }
 }

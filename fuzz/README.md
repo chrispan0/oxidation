@@ -46,7 +46,9 @@ Targets:
   plans encode well-formed nlmsg batches).
 - `wpa_parsers` - WPA2 supplicant untrusted-frame parsers:
   EAPOL-Key codec (accepted frames re-serialize to the exact
-  wire prefix, so MICs cover received bytes), GTK KDE walk,
+  wire prefix, so MICs cover received bytes), GTK KDE / RSN IE
+  walks (duplicate elements and trailing garbage refuse the
+  whole key data),
   AES key unwrap, AF_PACKET Ethernet filter, nl80211
   message/attr/BSS/family parsers, the supplicant state
   machine fed raw frames, and the boot wifi.conf parser.

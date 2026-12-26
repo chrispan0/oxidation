@@ -11,8 +11,10 @@
 //! interop.
 use libfuzzer_sys::fuzz_target;
 use oxidation_wpa::boot::{parse_pmk_hex, parse_wifi_config};
-use oxidation_wpa::eapol::{parse_gtk_kde, parse_rsn_ie, EapolKeyFrame, RSN_IE_ID};
-use oxidation_wpa::nl80211::{parse_attrs, parse_bss, parse_family_info, parse_message};
+use oxidation_wpa::eapol::{
+    parse_gtk_kde, parse_rsn_ie, EapolKeyFrame, MAX_KEY_DATA_LEN, RSN_IE_ID,
+};
+use oxidation_wpa::nl80211::{parse_attrs, parse_bss, parse_family_info, parse_message, MAX_ATTRS};
 use oxidation_wpa::packet::parse_ethernet_frame;
 use oxidation_wpa::transport::split_messages;
 use oxidation_wpa::{Action, Supplicant};
@@ -27,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
     // itself. This is what makes MIC verification cover the
     // bytes the authenticator actually sent.
     if let Ok(frame) = EapolKeyFrame::parse(data) {
-        assert!(frame.key_data.len() <= 1024);
+        assert!(frame.key_data.len() <= MAX_KEY_DATA_LEN);
         // key_length is range-checked at parse: only the legal
         // RSN TK/GTK lengths survive.
         assert!(frame.key_length == 16 || frame.key_length == 32);
@@ -49,10 +51,29 @@ fuzz_target!(|data: &[u8]| {
     if let Some(ie) = parse_rsn_ie(data) {
         assert_eq!(ie[0], RSN_IE_ID);
         assert_eq!(ie.len(), 2 + usize::from(ie[1]));
+        // The walk is strict: one trailing non-padding byte, or
+        // a second RSN element, refuses the whole key data
+        // instead of being invisible after the first element.
+        let mut trailed = data.to_vec();
+        trailed.push(0x42);
+        assert_eq!(parse_rsn_ie(&trailed), None);
+        let mut duplicated = data.to_vec();
+        duplicated.extend_from_slice(ie);
+        assert_eq!(parse_rsn_ie(&duplicated), None);
     }
     if let Some((key_id, gtk)) = parse_gtk_kde(data) {
         assert!(key_id <= 3);
         assert!(gtk.len() == 16 || gtk.len() == 32);
+        // Same strictness for the GTK KDE (the group-rekey
+        // path has no RSN walk beside it): trailing garbage
+        // or a duplicate GTK KDE refuses the key data.
+        let mut trailed = data.to_vec();
+        trailed.push(0x42);
+        assert_eq!(parse_gtk_kde(&trailed), None);
+        let mut duplicated = data.to_vec();
+        duplicated.extend_from_slice(&[0xdd, 6 + gtk.len() as u8, 0x00, 0x0f, 0xac, 1, 1, 0]);
+        duplicated.extend_from_slice(&gtk);
+        assert_eq!(parse_gtk_kde(&duplicated), None);
     }
     let _ = oxidation_wpa::aes::key_unwrap(&[7u8; 16], &data[..data.len().min(1032)]);
 
@@ -80,14 +101,19 @@ fuzz_target!(|data: &[u8]| {
                 assert_eq!(ie.len(), 2 + usize::from(ie[1]));
             }
         }
+        assert!(msg.attrs.len() <= MAX_ATTRS);
         for attr in &msg.attrs {
-            let _ = parse_attrs(&attr.value);
+            if let Some(nested) = parse_attrs(&attr.value) {
+                assert!(nested.len() <= MAX_ATTRS);
+            }
         }
         let _ = msg.attr_u16(1);
         let _ = msg.attr_u32(3);
         let _ = msg.attr_mac(6);
     }
-    let _ = parse_attrs(data);
+    if let Some(attrs) = parse_attrs(data) {
+        assert!(attrs.len() <= MAX_ATTRS);
+    }
 
     // Supplicant state machine: fixed PMK (no PBKDF2 cost per
     // input), the same frame fed twice (retransmit / state
