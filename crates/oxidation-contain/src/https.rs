@@ -463,7 +463,12 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(out);
         }
-        if pos + size + 2 > raw.len() {
+        // size > remaining, not pos + size: the sum can overflow
+        // usize for a hostile near-usize::MAX chunk size after a
+        // valid first chunk (pos > 0). pos <= raw.len() here:
+        // it sits just past a CRLF found inside raw.
+        let remaining = raw.len() - pos;
+        if size > remaining || remaining - size < 2 {
             return Err("chunked body: truncated chunk".into());
         }
         out.extend_from_slice(&raw[pos..pos + size]);
@@ -503,6 +508,13 @@ mod tests {
     fn rejects_truncated_and_malformed() {
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort").is_err());
         assert!(parse_response(b"nonsense").is_err());
+        // Regression: a near-usize::MAX chunk size after a valid
+        // first chunk overflowed `pos + size + 2`.
+        let hostile = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n{:x}\r\nx",
+            usize::MAX
+        );
+        assert!(parse_response(hostile.as_bytes()).is_err());
         assert!(parse_response(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n"
         )

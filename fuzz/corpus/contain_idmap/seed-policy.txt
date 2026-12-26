@@ -1,0 +1,1 @@
+read write openat CAP_NET_RAW CAP_CHOWN

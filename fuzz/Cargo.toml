@@ -111,6 +111,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "contain_idmap"
+path = "fuzz_targets/contain_idmap.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "contain_pull"
 path = "fuzz_targets/contain_pull.rs"
 test = false

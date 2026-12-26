@@ -38,6 +38,12 @@ Targets:
   JSON, image reference (canonical form re-parses), compose
   YAML (start order covers every service, dependencies
   first), and the contain rtnetlink ACK parser.
+- `contain_idmap` - setuid newuidmap/newgidmap argument,
+  subuid and passwd parsers (accepted extents positive,
+  in-range, non-overlapping; allowed mappings reach only
+  granted ids or the self id), seccomp/capability allowlist
+  validators, and the compose guard plan encoder (accepted
+  plans encode well-formed nlmsg batches).
 - `wpa_parsers` - WPA2 supplicant untrusted-frame parsers:
   EAPOL-Key codec (accepted frames re-serialize to the exact
   wire prefix, so MICs cover received bytes), GTK KDE walk,

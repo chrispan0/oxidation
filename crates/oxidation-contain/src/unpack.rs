@@ -564,7 +564,10 @@ fn parse_pax(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let len: usize = len_text
             .parse()
             .map_err(|_| "tar: pax record length is not a number".to_string())?;
-        if len < space + 2 || pos + len > data.len() {
+        // len > remaining, not pos + len: the sum can overflow
+        // usize for a hostile near-usize::MAX record length
+        // after a valid first record (pos > 0).
+        if len < space + 2 || len > data.len() - pos {
             return Err("tar: pax record length out of bounds".into());
         }
         let record = &data[pos + space + 1..pos + len];
@@ -1158,6 +1161,32 @@ mod tests {
         unpack(&tar.finish(), &dest).unwrap();
         assert_eq!(fs::read(dest.join(&long)).unwrap(), b"gnu");
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn pax_hostile_record_length_is_refused_not_overflow() {
+        // Regression: parse_pax checked `pos + len > data.len()`
+        // with a registry-controlled len. A valid first record
+        // (pos > 0) followed by a near-usize::MAX length wrapped
+        // the sum and panicked on the record slice instead of
+        // returning the out-of-bounds error.
+        let mut data = String::from("32 path=deep/pax/named/file.txt\n");
+        data.push_str(&format!("{} path=x\n", usize::MAX));
+        let mut tar = TarBuilder::new();
+        tar.entry("paxhdr", b'x', 0o644, "", data.as_bytes());
+        tar.file("short", b"pax");
+        let err = validate_tar(&tar.finish()[..], &UnpackPolicy::default()).unwrap_err();
+        assert!(err.contains("out of bounds"), "{err}");
+        // Same shape at pos 0 and with a merely-too-large length.
+        for hostile in [
+            format!("{} path=x\n", usize::MAX),
+            "999999 path=x\n".to_string(),
+        ] {
+            let mut tar = TarBuilder::new();
+            tar.entry("paxhdr", b'x', 0o644, "", hostile.as_bytes());
+            tar.file("short", b"pax");
+            assert!(validate_tar(&tar.finish()[..], &UnpackPolicy::default()).is_err());
+        }
     }
 
     #[test]

@@ -1,0 +1,6 @@
+oxidation:100000:65536
+1000:200000:65536
+# comment
+other:300000:65536
+bad:line
+oxidation:4294967290:100
