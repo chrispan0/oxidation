@@ -35,6 +35,12 @@ Targets:
   JSON, image reference (canonical form re-parses), compose
   YAML (start order covers every service, dependencies
   first), and the contain rtnetlink ACK parser.
+- `wpa_parsers` - WPA2 supplicant untrusted-frame parsers:
+  EAPOL-Key codec (accepted frames re-serialize to the exact
+  wire prefix, so MICs cover received bytes), GTK KDE walk,
+  AES key unwrap, AF_PACKET Ethernet filter, nl80211
+  message/attr/BSS/family parsers, the supplicant state
+  machine fed raw frames, and the boot wifi.conf parser.
 
 Run one (nightly required by cargo-fuzz):
 

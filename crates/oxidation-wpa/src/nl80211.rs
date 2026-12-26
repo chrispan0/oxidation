@@ -693,8 +693,16 @@ pub fn parse_bss(msg: &ParsedMessage) -> Option<Bss> {
             if offset + 2 + len > ies.len() {
                 break;
             }
-            if id == 0 && len > 0 {
-                ssid = Some(ies[offset + 2..offset + 2 + len].to_vec());
+            if id == 0 {
+                // The first SSID element decides. 802.11 caps
+                // SSIDs at 32 bytes; a longer element is
+                // malformed over-air data (beacon IEs reach us
+                // via the kernel), and a zero-length one is a
+                // hidden network. Neither falls through to a
+                // second SSID element.
+                if (1..=32).contains(&len) {
+                    ssid = Some(ies[offset + 2..offset + 2 + len].to_vec());
+                }
                 break;
             }
             offset += 2 + len;
@@ -900,6 +908,29 @@ mod tests {
         assert_eq!(bss.ssid.as_deref(), Some(&b"OxidationPure"[..]));
         // Truncated nested attrs fail closed, never panic.
         assert!(parse_attrs(&[8, 0, 1, 0, 1]).is_none());
+    }
+
+    #[test]
+    fn bss_ssid_ie_is_first_wins_and_capped() {
+        let bss_with_ies = |ies: &[u8]| {
+            let mut bss = Vec::new();
+            push_attr(&mut bss, BSS_BSSID, &[0, 0x13, 0x18, 0x2a, 0x4b, 0x5c]);
+            push_attr(&mut bss, BSS_INFORMATION_ELEMENTS, ies);
+            let msg = build_message(42, CMD_NEW_SCAN_RESULTS, 2, &[(ATTR_BSS, bss)]);
+            parse_bss(&parse_message(&msg).expect("parse")).expect("bss")
+        };
+        // Oversized SSID element (33 bytes): malformed, no SSID.
+        let mut ies = vec![0u8, 33];
+        ies.extend_from_slice(&[b'x'; 33]);
+        assert_eq!(bss_with_ies(&ies).ssid, None);
+        // Hidden (zero-length) first, named second: still hidden.
+        let mut ies = vec![0u8, 0, 0, 4];
+        ies.extend_from_slice(b"late");
+        assert_eq!(bss_with_ies(&ies).ssid, None);
+        // 32 bytes exactly is the legal maximum.
+        let mut ies = vec![0u8, 32];
+        ies.extend_from_slice(&[b'y'; 32]);
+        assert_eq!(bss_with_ies(&ies).ssid.as_deref(), Some(&[b'y'; 32][..]));
     }
 
     #[test]

@@ -26,6 +26,10 @@ oxidation-contain = { path = "../crates/oxidation-contain" }
 # transport) out of the fuzz audit surface.
 oxpkg = { path = "../crates/oxpkg", default-features = false }
 oxidation-net = { path = "../crates/oxidation-net" }
+# Library only: default features off keeps nix/smoltcp (the
+# binary transport sockets) out of the fuzz audit surface; the
+# library is zero-dependency.
+oxidation-wpa = { path = "../crates/oxidation-wpa", default-features = false }
 
 [[bin]]
 name = "telemetry_payload"
@@ -102,5 +106,11 @@ doc = false
 [[bin]]
 name = "contain_pull"
 path = "fuzz_targets/contain_pull.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wpa_parsers"
+path = "fuzz_targets/wpa_parsers.rs"
 test = false
 doc = false

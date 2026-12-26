@@ -861,6 +861,7 @@ dependencies = [
  "oxidation-ssh",
  "oxidation-telemetry",
  "oxidation-web",
+ "oxidation-wpa",
  "oxpkg",
 ]
 
@@ -920,6 +921,10 @@ dependencies = [
  "listenfd",
  "nix 0.31.4",
 ]
+
+[[package]]
+name = "oxidation-wpa"
+version = "2.4.0-alpha"
 
 [[package]]
 name = "oxpkg"

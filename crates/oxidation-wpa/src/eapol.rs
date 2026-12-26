@@ -77,6 +77,11 @@ impl KeyInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EapolKeyFrame {
+    /// EAPOL protocol version as received (1-3 accepted). Kept
+    /// verbatim: the MIC covers the whole frame, so re-serializing
+    /// a received frame under a normalized version would verify
+    /// the MIC over bytes the authenticator never sent.
+    pub version: u8,
     pub key_info: KeyInfo,
     pub key_length: u16,
     pub replay_counter: u64,
@@ -101,6 +106,7 @@ pub enum ParseError {
 impl EapolKeyFrame {
     pub fn new(key_info: KeyInfo, replay_counter: u64) -> Self {
         Self {
+            version: EAPOL_VERSION,
             key_info,
             key_length: 16, // CCMP TK length
             replay_counter,
@@ -131,7 +137,13 @@ impl EapolKeyFrame {
             return Err(ParseError::BadDescriptor);
         }
         let key_data_len = usize::from(u16::from_be_bytes([bytes[97], bytes[98]]));
-        if HEADER_LEN + key_data_len > 4 + body_len {
+        // Exact: slack between the key data and the end of the
+        // declared body would be dropped by serialize(), so the
+        // MIC would be verified over a normalized frame instead
+        // of the wire bytes. Trailing bytes past the body (e.g.
+        // Ethernet padding) stay allowed; the length field
+        // delimits the frame.
+        if HEADER_LEN + key_data_len != 4 + body_len {
             return Err(ParseError::LengthMismatch);
         }
         if key_data_len > 1024 {
@@ -148,6 +160,7 @@ impl EapolKeyFrame {
         let mut mic = [0u8; 16];
         mic.copy_from_slice(&bytes[81..97]);
         Ok(Self {
+            version: bytes[0],
             key_info: KeyInfo(u16::from_be_bytes([bytes[5], bytes[6]])),
             key_length: u16::from_be_bytes([bytes[7], bytes[8]]),
             replay_counter: u64::from_be_bytes(bytes[9..17].try_into().expect("8-byte slice")),
@@ -163,7 +176,7 @@ impl EapolKeyFrame {
     pub fn serialize(&self) -> Vec<u8> {
         let body_len = HEADER_LEN - 4 + self.key_data.len();
         let mut out = Vec::with_capacity(HEADER_LEN + self.key_data.len());
-        out.push(EAPOL_VERSION);
+        out.push(self.version);
         out.push(EAPOL_TYPE_KEY);
         out.extend_from_slice(&(body_len as u16).to_be_bytes());
         out.push(KEY_DESCRIPTOR_RSN);
@@ -281,6 +294,54 @@ mod tests {
         let mut bytes = EapolKeyFrame::new(KeyInfo::new(), 1).serialize();
         bytes[4] = 254;
         assert_eq!(EapolKeyFrame::parse(&bytes), Err(ParseError::BadDescriptor));
+    }
+
+    #[test]
+    fn parse_rejects_key_data_length_slack() {
+        // Body declares 8 key-data bytes; the key-data length
+        // field then claims 0. The 8 slack bytes must not be
+        // silently dropped (they are inside the MIC'd body).
+        let mut frame = EapolKeyFrame::new(KeyInfo::new(), 1);
+        frame.key_data = vec![0xdd; 8];
+        let mut bytes = frame.serialize();
+        bytes[97] = 0;
+        bytes[98] = 0;
+        assert_eq!(
+            EapolKeyFrame::parse(&bytes),
+            Err(ParseError::LengthMismatch)
+        );
+        // And the reverse: key-data length past the body end.
+        let mut bytes = EapolKeyFrame::new(KeyInfo::new(), 1).serialize();
+        bytes[98] = 8;
+        assert_eq!(
+            EapolKeyFrame::parse(&bytes),
+            Err(ParseError::LengthMismatch)
+        );
+        // Trailing padding past the declared body is still fine.
+        let mut bytes = EapolKeyFrame::new(KeyInfo::new(), 1).serialize();
+        bytes.extend_from_slice(&[0; 18]);
+        assert!(EapolKeyFrame::parse(&bytes).is_ok());
+    }
+
+    #[test]
+    fn received_version_is_preserved_for_mic() {
+        // An AP speaking EAPOL version 1: its MIC covers the
+        // version byte, so parse/serialize must not normalize
+        // it to 2 before verifying.
+        let mut frame = EapolKeyFrame::new(KeyInfo::new(), 7);
+        frame.version = 1;
+        let kck = [3u8; 16];
+        frame.mic = frame.compute_mic(&kck);
+        let bytes = frame.serialize();
+        assert_eq!(bytes[0], 1);
+        let parsed = EapolKeyFrame::parse(&bytes).expect("parse v1");
+        assert_eq!(parsed, frame);
+        assert!(parsed.verify_mic(&kck));
+        // Flipping the version byte in flight breaks the MIC.
+        let mut tampered = bytes.clone();
+        tampered[0] = 2;
+        let parsed = EapolKeyFrame::parse(&tampered).expect("parse v2");
+        assert!(!parsed.verify_mic(&kck));
     }
 
     #[test]

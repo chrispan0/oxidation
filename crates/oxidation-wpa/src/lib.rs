@@ -239,7 +239,7 @@ impl Supplicant {
         self.message1_replay = Some(frame.replay_counter);
         self.ptk = Some(self.derive_ptk(&frame.nonce));
         self.state = State::AwaitMessage3;
-        self.deadline_secs = Some(now_secs + HANDSHAKE_TIMEOUT_SECS);
+        self.deadline_secs = Some(now_secs.saturating_add(HANDSHAKE_TIMEOUT_SECS));
         self.retries = 0;
         vec![Action::SendEapol(self.build_message2(frame.replay_counter))]
     }
@@ -327,6 +327,11 @@ impl Supplicant {
         if !frame.verify_mic(&kck) {
             return self.fail(FailReason::MicFailure);
         }
+        // Same gate as message 3: group key data must arrive
+        // encrypted, never as plaintext KDEs.
+        if !frame.key_info.encrypted_key_data() {
+            return self.fail(FailReason::Protocol("group key data not encrypted"));
+        }
         let kek: [u8; 16] = ptk[16..32].try_into().expect("KEK");
         let plain = match aes::key_unwrap(&kek, &frame.key_data) {
             Some(p) => p,
@@ -368,7 +373,7 @@ impl Supplicant {
                 if self.retries > MAX_RETRIES {
                     return self.fail(FailReason::Timeout);
                 }
-                self.deadline_secs = Some(now_secs + HANDSHAKE_TIMEOUT_SECS);
+                self.deadline_secs = Some(now_secs.saturating_add(HANDSHAKE_TIMEOUT_SECS));
             }
         }
         Vec::new()
@@ -631,6 +636,46 @@ mod tests {
         }
         assert_eq!(sup.state(), State::Failed);
         assert_eq!(last[1], Action::Failed(FailReason::Timeout));
+    }
+
+    #[test]
+    fn group_rekey_requires_encrypted_key_data() {
+        let (mut sup, mut auth) = pair();
+        let actions = sup.on_eapol(&auth.message1(), 0);
+        let m2 = match &actions[0] {
+            Action::SendEapol(b) => b.clone(),
+            other => panic!("expected M2, got {other:?}"),
+        };
+        assert!(auth.accept_message2(&m2));
+        sup.on_eapol(&auth.message3(), 1);
+        assert_eq!(sup.state(), State::Connected);
+        // Valid MIC, but the encrypted-key-data bit is clear:
+        // refuse instead of unwrapping plaintext-shaped data.
+        let bytes = auth.group_message1([0x77; 16], 2);
+        let mut frame = EapolKeyFrame::parse(&bytes).expect("group m1");
+        frame.key_info.set_encrypted_key_data(false);
+        let ptk = auth.ptk.expect("ptk");
+        frame.mic = frame.compute_mic(ptk[..16].try_into().expect("kck"));
+        let actions = sup.on_eapol(&frame.serialize(), 10);
+        assert_eq!(sup.state(), State::Failed);
+        assert_eq!(
+            actions[1],
+            Action::Failed(FailReason::Protocol("group key data not encrypted"))
+        );
+    }
+
+    #[test]
+    fn extreme_clock_does_not_overflow_deadline() {
+        // now_secs is caller-supplied; a clock near u64::MAX
+        // must saturate the handshake deadline, not panic
+        // (debug) or wrap into the past (release).
+        let (mut sup, mut auth) = pair();
+        let actions = sup.on_eapol(&auth.message1(), u64::MAX);
+        assert!(matches!(actions[0], Action::SendEapol(_)));
+        for _ in 0..8 {
+            sup.tick(u64::MAX);
+        }
+        assert_eq!(sup.state(), State::Failed);
     }
 
     #[test]
