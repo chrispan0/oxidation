@@ -334,7 +334,7 @@ inventoried per pin in [pure-unsafe-ledger.md](pure-unsafe-ledger.md)
 | SELinux | own monolithic policy (selinux/pure), PID 1 load + service domains + known-path relabel; alpha tries enforcing, permissive fallback documented | policy + Rust | 0 | gap: enforcing soak/AVC-clean beta gate, contain/netd/wpa/installer transition wiring | selinux track |
 | Firmware | optional Intel bundle at `/lib/firmware`, absent by default (decided 2026-12-24) | binary | n/a | gap: optional package + licensing inventory | kernel track |
 | Persistent rootfs | A/B ext4 slot root ro + ext4 var rw, switch_root stage 2 (install-proof proven) | Rust | 0 | done (alpha); encryption gap, A/B update wiring into shipped image gap (staged proof passes) | track A |
-| Backup / restore | oxidation-backup (ships in Pure rootfs as `/bin/oxidation-backup`) | Rust | 0 | in-progress: user-files-only snapshot/wipe/restore drill proven 2026-12-25 as uid 1000; identity-file (host key/web token) restore still owed and unproven, whole-`/var` needs a root shell | unassigned |
+| Backup / restore | oxidation-backup (ships in Pure rootfs as `/bin/oxidation-backup`) | Rust | 0 | in-progress: user-files-only snapshot/wipe/restore drill proven 2026-12-25 as uid 1000, defaults aligned to user files (home directory into `$HOME/backups`) and whole-`/var` refused for non-root with a root-only message; identity-file (host key/web token) restore still owed and unproven, whole-`/var` is root-shell only by decision, no sudo/doas | unassigned |
 | Crash handling | kernel panic reboot only | n/a | n/a | gap: kdump equivalent, watchdog | unassigned |
 | Entropy / RNG | kernel CRNG | C | n/a | done via kernel; seed persistence gap | track A |
 

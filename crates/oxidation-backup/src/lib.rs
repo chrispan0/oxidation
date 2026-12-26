@@ -25,10 +25,20 @@ use std::time::SystemTime;
 
 use sha256::{copy_and_hash, hash_reader, to_hex};
 
-/// Source paths used by the CLI when no sources are specified.
-pub const DEFAULT_SOURCES: &[&str] = &["/etc", "/var/lib"];
-/// Directory for timestamped snapshots by default.
-pub const DEFAULT_DEST_PARENT: &str = "/var/lib/oxidation/backups";
+/// Fallback source when `$HOME` is unset or unusable: the user-files
+/// tree. Backup scope for the admin account is user files only
+/// (decision, 2026-12-25); system trees are never a default.
+pub const FALLBACK_SOURCE: &str = "/var/home";
+/// Fallback parent for timestamped snapshots when `$HOME` is unset or
+/// unusable. With a usable `$HOME` the parent is `$HOME/backups`.
+pub const FALLBACK_DEST_PARENT: &str = "/var/home/backups";
+/// Pre-2026-12-25 root-scoped default destination. Still excluded from
+/// snapshot walks so old snapshots there are never copied recursively.
+const LEGACY_DEST_PARENT: &str = "/var/lib/oxidation/backups";
+/// Whole-system sources only root may snapshot. The image ships no
+/// sudo/doas, so a non-root attempt is refused up front with a clear
+/// message instead of failing partway on root-only files.
+const ROOT_ONLY_SOURCES: &[&str] = &["/", "/var"];
 /// Manifest filename at the root of a snapshot.
 pub const MANIFEST_NAME: &str = "MANIFEST.oxb";
 
@@ -170,9 +180,74 @@ fn unix_secs() -> Result<u64> {
         .map_err(|error| invalid(format!("system clock precedes the Unix epoch: {error}")))
 }
 
+fn valid_home(home: &Path) -> bool {
+    home.is_absolute()
+        && home != Path::new("/")
+        && !home.components().any(|c| c == Component::ParentDir)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| valid_home(home))
+}
+
+fn default_sources_for(home: Option<&Path>) -> Vec<PathBuf> {
+    vec![home.map_or_else(|| PathBuf::from(FALLBACK_SOURCE), Path::to_owned)]
+}
+
+/// Sources used when the CLI gets no `--source`: the invoking user's
+/// home directory (`$HOME`, which SSH sets to `/var/home/<admin>` on
+/// Pure), else [`FALLBACK_SOURCE`]. User files only, by decision.
+pub fn default_sources() -> Vec<PathBuf> {
+    default_sources_for(home_dir().as_deref())
+}
+
+fn default_dest_parent_for(home: Option<&Path>) -> PathBuf {
+    home.map_or_else(
+        || PathBuf::from(FALLBACK_DEST_PARENT),
+        |home| home.join("backups"),
+    )
+}
+
+/// Parent directory for default timestamped snapshots:
+/// `$HOME/backups`, else [`FALLBACK_DEST_PARENT`]. It sits inside the
+/// default source and is excluded from the walk, so earlier snapshots
+/// are not copied into later ones. It is on the same disk; pass an
+/// explicit `--dest` on separate storage for real backups.
+pub fn default_dest_parent() -> PathBuf {
+    default_dest_parent_for(home_dir().as_deref())
+}
+
 /// Return the default destination for the current Unix second.
 pub fn default_destination() -> Result<PathBuf> {
-    Ok(Path::new(DEFAULT_DEST_PARENT).join(format!("snapshot-{}", unix_secs()?)))
+    Ok(default_dest_parent().join(format!("snapshot-{}", unix_secs()?)))
+}
+
+/// Effective UID from `/proc/self/status` (std-only; no unsafe).
+/// `None` when unreadable, in which case no refusal is made and the
+/// walk itself reports any permission failure.
+fn effective_uid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    })
+}
+
+fn root_only_refusal(source: &Path, euid: Option<u32>) -> Option<Error> {
+    let root_only = ROOT_ONLY_SOURCES
+        .iter()
+        .any(|path| source == Path::new(path));
+    (root_only && euid.is_some_and(|uid| uid != 0)).then(|| {
+        invalid(format!(
+            "{} snapshot is root-only: backup scope for the admin account is user files only, and no sudo/doas ships. Snapshot your home directory (the default) or run from a root shell (console/rescue)",
+            source.display()
+        ))
+    })
 }
 
 fn metadata(path: &Path) -> io::Result<Option<Metadata>> {
@@ -286,11 +361,16 @@ pub fn plan_snapshot(sources: &[impl AsRef<Path>], dest: impl AsRef<Path>) -> Re
     let dest = prospective(parent(&dest)?)?.join(name);
     reject_existing_dest(&dest)?;
     let partial = partial_path(&dest);
-    let default_parent = Path::new(DEFAULT_DEST_PARENT);
     // Resolve ancestor aliases while preserving a possible symlink at the backup path itself.
-    let default_parent = prospective(parent(default_parent)?)
-        .map(|path| path.join("backups"))
-        .unwrap_or_else(|_| default_parent.to_owned());
+    let backup_parents: Vec<PathBuf> = [default_dest_parent(), PathBuf::from(LEGACY_DEST_PARENT)]
+        .into_iter()
+        .map(|backup_parent| {
+            parent(&backup_parent)
+                .and_then(prospective)
+                .map(|path| path.join("backups"))
+                .unwrap_or(backup_parent)
+        })
+        .collect();
     let mut plan = SnapshotPlan {
         dest,
         sources: Vec::new(),
@@ -315,13 +395,21 @@ pub fn plan_snapshot(sources: &[impl AsRef<Path>], dest: impl AsRef<Path>) -> Re
         } else {
             fs::canonicalize(&absolute)?
         };
+        if let Some(error) = root_only_refusal(&root, effective_uid()) {
+            return Err(error);
+        }
         plan.sources.push(source.to_owned());
         let meta = required_metadata(&root)?;
         if root.starts_with(&plan.dest) || root.starts_with(&partial) {
             continue;
         }
         let mut excluded = vec![plan.dest.clone(), partial.clone()];
-        excluded.extend(default_backup_exclusion(&root, &default_parent).map(Path::to_owned));
+        excluded.extend(
+            backup_parents
+                .iter()
+                .filter_map(|backup_parent| default_backup_exclusion(&root, backup_parent))
+                .map(Path::to_owned),
+        );
         collect_source(&root, &relative, meta, &excluded, &mut plan)?;
     }
     Ok(plan)

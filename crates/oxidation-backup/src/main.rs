@@ -3,16 +3,16 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use oxidation_backup::{
-    apply_prune, apply_restore, apply_snapshot, default_destination, diff_snapshots, plan_prune,
-    plan_restore_pinned, plan_snapshot, scan_snapshots, verify_snapshot_pinned, Error,
-    RestoreAction, Totals, DEFAULT_DEST_PARENT, DEFAULT_SOURCES,
+    apply_prune, apply_restore, apply_snapshot, default_dest_parent, default_destination,
+    default_sources, diff_snapshots, plan_prune, plan_restore_pinned, plan_snapshot,
+    scan_snapshots, verify_snapshot_pinned, Error, RestoreAction, Totals,
 };
 
 const GENERAL: &str =
     "Usage: oxidation-backup <snapshot|verify|diff|restore|list-sources|list|prune> [options]";
 const LIST_SNAPSHOTS: &str = "Usage: oxidation-backup list --dest DIR [--json]\nLists snapshot-<unix_secs> directories containing a manifest, oldest first.";
 const PRUNE: &str = "Usage: oxidation-backup prune --dest DIR --keep N [--apply]\nN must be at least 1. Defaults to a dry-run; --apply deletes the oldest snapshots beyond N.";
-const SNAPSHOT: &str = "Usage: oxidation-backup snapshot [--source PATH]... [--dest DIR] [--apply]\nDefaults to a dry-run of /etc and /var/lib.";
+const SNAPSHOT: &str = "Usage: oxidation-backup snapshot [--source PATH]... [--dest DIR] [--apply]\nDefaults to a dry-run of your home directory (user files only) into $HOME/backups/snapshot-<unix_secs>. Whole-/var snapshots are root-only; no sudo/doas ships.";
 const VERIFY: &str = "Usage: oxidation-backup verify --snapshot DIR [--expect-manifest-sha256 HEX] [--json]\nThe manifest is unauthenticated; pass the digest printed by snapshot --apply to detect a rewritten manifest.";
 const DIFF: &str = "Usage: oxidation-backup diff --from SNAPSHOT --to SNAPSHOT";
 const RESTORE: &str = "Usage: oxidation-backup restore --snapshot DIR [--target-root DIR] [--expect-manifest-sha256 HEX] [--force]\n       oxidation-backup restore --snapshot DIR --target-root DIR --apply [--expect-manifest-sha256 HEX] [--force]\nDefaults to a dry-run under /.";
@@ -138,7 +138,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, (String, &
         Some("list-sources") => Ok(Command::List),
         Some("snapshot") => {
             if sources.is_empty() {
-                sources.extend(DEFAULT_SOURCES.iter().map(PathBuf::from));
+                sources = default_sources();
             }
             Ok(Command::Snapshot {
                 sources,
@@ -210,11 +210,15 @@ fn run(command: Command) -> oxidation_backup::Result<ExitCode> {
     match command {
         Command::Help(usage) => println!("{usage}"),
         Command::List => {
-            println!("Default sources");
-            for source in DEFAULT_SOURCES {
-                println!("  {source}");
+            println!("Default sources (user files only)");
+            for source in default_sources() {
+                println!("  {}", source.display());
             }
-            println!("Default destination parent  {DEFAULT_DEST_PARENT}");
+            println!(
+                "Default destination parent  {}",
+                default_dest_parent().display()
+            );
+            println!("Whole-/var snapshots are root-only (root shell; no sudo/doas ships).");
         }
         Command::Snapshot {
             sources,
@@ -479,6 +483,23 @@ mod tests {
                 Err((_, DIFF))
             ));
         }
+    }
+
+    #[test]
+    fn snapshot_defaults_to_user_files() {
+        assert!(matches!(
+            parse(["snapshot"].map(OsString::from)),
+            Ok(Command::Snapshot { sources, dest: None, apply: false })
+                if sources == default_sources()
+                    && !sources.iter().any(|source| source == Path::new("/etc")
+                        || source == Path::new("/var")
+                        || source == Path::new("/var/lib"))
+        ));
+        assert!(matches!(
+            parse(["snapshot", "--source", "/var/home/oxidation"].map(OsString::from)),
+            Ok(Command::Snapshot { sources, .. })
+                if sources == [PathBuf::from("/var/home/oxidation")]
+        ));
     }
 
     #[test]

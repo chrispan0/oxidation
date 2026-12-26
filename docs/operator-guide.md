@@ -495,13 +495,15 @@ A reinstall erases the target disk. There is no in-place repair installer.
 
 `oxidation-backup` is a prototype. The `Containerfile` installs it at
 `/usr/libexec/oxidation-backup` (not on `PATH`), with no timer, so nothing
-is backed up unless you run it. Reading all of `/etc` and `/var/lib` needs
-root, which a proof install does not offer.
+is backed up unless you run it. Backup scope for a normal account is
+user files only: with no `--source` it snapshots your home directory,
+and whole-`/var` (or `/etc`, `/var/lib`) snapshots need a root shell,
+which a proof install does not offer. No sudo/doas ships, by decision.
 
 ```sh
-sudo /usr/libexec/oxidation-backup snapshot --source /etc --source /var/lib --dest /mnt/backup/host-a
-sudo /usr/libexec/oxidation-backup snapshot --source /etc --source /var/lib --dest /mnt/backup/host-a --apply
-sudo /usr/libexec/oxidation-backup verify --snapshot /mnt/backup/host-a
+/usr/libexec/oxidation-backup snapshot --dest /mnt/backup/host-a
+/usr/libexec/oxidation-backup snapshot --dest /mnt/backup/host-a --apply
+/usr/libexec/oxidation-backup verify --snapshot /mnt/backup/host-a
 ```
 
 The first command is a dry run. Put `--dest` on separate storage: the
@@ -510,8 +512,8 @@ default destination is on the same disk and does not survive a reinstall.
 Restore into an empty directory, then inspect it:
 
 ```sh
-sudo /usr/libexec/oxidation-backup restore --snapshot /mnt/backup/host-a --target-root /mnt/recovery
-sudo /usr/libexec/oxidation-backup restore --snapshot /mnt/backup/host-a --target-root /mnt/recovery --apply
+/usr/libexec/oxidation-backup restore --snapshot /mnt/backup/host-a --target-root /mnt/recovery
+/usr/libexec/oxidation-backup restore --snapshot /mnt/backup/host-a --target-root /mnt/recovery --apply
 ```
 
 Ownership, ACLs, xattrs, and SELinux labels are **not** restored, and

@@ -11,9 +11,17 @@ subcommand, so a Pure host had no backup path). The
 user-files wipe/restore drill has run and passed
 (2026-12-25, evidence at the bottom of this page); the
 identity-file / whole-`/var` restore drill below is still
-owed, and this page does not claim it has run.
+owed, and this page does not claim it has run. Scope is
+settled (Chris, 2026-12-25): backup for the admin account is
+user files only, and the tool defaults now match that — no
+privilege path is planned or shipped.
 
-## What must survive
+## What must survive (root-shell scope)
+
+The identity files in this section are **not** in the admin
+account's backup scope. They are listed so the root-shell
+procedure below has a checklist, not because the default
+snapshot covers them: it does not, by decision.
 
 Everything that makes the machine itself lives on the persistent
 `var` partition (label `oxidation-var`), which updates and
@@ -42,15 +50,26 @@ by design, and stated here so it is not a surprise.
 
 ## Snapshot
 
-Whole-`/var` snapshots need root: measured in-guest
-2026-12-25, the admin account (uid 1000) gets
-`Permission denied` on root-only files and the image ships no
-sudo/doas, so today an operator can snapshot user-scoped
-sources (e.g. `/var/home/oxidation`, verified) but not the
-identity files above from the admin account. A privilege path
-(or a root-run snapshot service) is an open alpha decision;
-until then this page's whole-`/var` procedure assumes a root
-shell (console/rescue).
+The default snapshot is user files only: with no `--source`
+the tool snapshots the invoking user's home directory (`$HOME`,
+which SSH sets to `/var/home/<admin>`; `/var/home` if `$HOME`
+is unset or unusable) into `$HOME/backups/snapshot-<unix_secs>`
+(`list-sources` prints the resolved defaults). The destination
+parent is excluded from the walk, so earlier snapshots are not
+copied into later ones. That default destination is on the
+same disk; for a backup that survives losing it, pass an
+explicit `--dest` on separate storage.
+
+Whole-`/var` snapshots are root-only, permanently: measured
+in-guest 2026-12-25, the admin account (uid 1000) cannot read
+root-only files and the image ships no sudo/doas. That is the
+accepted behaviour, not a gap to close with a privilege path.
+The tool now refuses `--source /var` (and `--source /`) for a
+non-root user up front, with a message saying so, instead of
+failing partway on the first root-only file. Explicit
+root-scoped sources such as `/etc` or `/var/lib` likewise need
+a root shell (console/rescue); the procedure below assumes
+one.
 
 Quiesce writers first where consistency matters (stop containers
 or use their own dump); the tool's live-`/var` consistency is
@@ -65,10 +84,11 @@ oxidation-backup snapshot --source /var --dest /mnt/backup/host-a --apply
 oxidation-backup verify --snapshot /mnt/backup/host-a
 ```
 
-Note the tool excludes `/var/lib/oxidation/backups` from a `/var`
-walk, so default-destination snapshots are not recursively
-copied; an explicit `--dest` on separate storage is still the
-recommended form. Verify before trusting: checksums detect
+Note the tool excludes the default destination parent
+(`$HOME/backups`, and the legacy `/var/lib/oxidation/backups`)
+from a walk that strictly contains it, so earlier snapshots
+are not recursively copied; an explicit `--dest` on separate
+storage is still the recommended form. Verify before trusting: checksums detect
 corruption, but the manifest is unsigned, so snapshots are only
 as trustworthy as the storage they sit on.
 
@@ -156,9 +176,15 @@ Appending one byte to a copy of the snapshot payload made
 `verify` exit 1. The whole-`/var` leg reproduced the
 expected uid-1000 `Permission denied` (exit 1).
 
-Note the defaults are root-scoped (`list-sources` shows
-`/etc` and `/var/lib`, default destination
-`/var/lib/oxidation/backups`), so the user-files form above
-needs the explicit `--source` and a user-writable `--dest`
-on separate storage. This updates the status line at the
-top of this page for the user-files scope only.
+At drill time the defaults were root-scoped (`/etc` and
+`/var/lib`, destination `/var/lib/oxidation/backups`), which
+is why the drill used an explicit `--source` and `--dest`.
+The defaults have since been aligned with the decision:
+`list-sources` now shows the invoking user's home directory
+and `$HOME/backups`, and a bare `oxidation-backup snapshot`
+is the user-files form (an explicit `--dest` on separate
+storage is still recommended). The whole-`/var` leg above
+now fails fast with a root-only refusal message instead of a
+mid-walk `Permission denied`; both are the expected result
+for uid 1000. This updates the status line at the top of
+this page for the user-files scope only.

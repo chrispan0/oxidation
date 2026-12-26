@@ -279,7 +279,9 @@ otherwise would strand people. The appliance and Pure have different
 boot chains, partition layouts and update systems. Migration is a
 reinstall with data carry-over:
 
-1. **Export from 1.1:** `oxidation-backup` snapshot of `/var` and
+1. **Export from 1.1:** from a root shell there (whole-`/var` is
+   root-only; the admin-account default is user files only),
+   `oxidation-backup` snapshot of `/var` and
    service data, plus `/etc` config inventory (hostname, SSH keys,
    users, firewall, update policy). The backup crate is donor code
    for exactly this.

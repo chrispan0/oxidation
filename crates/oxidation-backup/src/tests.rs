@@ -370,6 +370,69 @@ fn default_backup_parent_is_excluded_only_from_strict_ancestors() {
 }
 
 #[test]
+fn defaults_are_user_files_only() {
+    let home = Path::new("/var/home/oxidation");
+    assert_eq!(default_sources_for(Some(home)), [home.to_owned()]);
+    assert_eq!(default_sources_for(None), [PathBuf::from("/var/home")]);
+    assert_eq!(
+        default_dest_parent_for(Some(home)),
+        PathBuf::from("/var/home/oxidation/backups")
+    );
+    assert_eq!(
+        default_dest_parent_for(None),
+        PathBuf::from("/var/home/backups")
+    );
+    for path in default_sources_for(Some(home))
+        .into_iter()
+        .chain(default_sources_for(None))
+        .chain([
+            default_dest_parent_for(Some(home)),
+            default_dest_parent_for(None),
+        ])
+    {
+        assert!(
+            !path.starts_with("/etc") && !path.starts_with("/var/lib"),
+            "default path {path:?} is root-scoped"
+        );
+    }
+}
+
+#[test]
+fn home_must_be_absolute_and_not_root() {
+    for home in ["/var/home/oxidation", "/home/user", "/root"] {
+        assert!(valid_home(Path::new(home)), "{home}");
+    }
+    for home in ["", "relative/home", "/", "/var/home/../etc"] {
+        assert!(!valid_home(Path::new(home)), "{home}");
+    }
+}
+
+#[test]
+fn whole_var_and_root_refused_for_non_root_only() {
+    for source in ["/var", "/"] {
+        let error = root_only_refusal(Path::new(source), Some(1000))
+            .unwrap_or_else(|| panic!("{source} as uid 1000 must be refused"));
+        let message = error.to_string();
+        assert!(message.contains("root-only"), "{message}");
+        assert!(message.contains("user files only"), "{message}");
+        assert!(root_only_refusal(Path::new(source), Some(0)).is_none());
+        assert!(root_only_refusal(Path::new(source), None).is_none());
+    }
+    for source in ["/var/home", "/var/home/oxidation", "/var/lib", "/etc"] {
+        assert!(
+            root_only_refusal(Path::new(source), Some(1000)).is_none(),
+            "{source} is not a whole-system source"
+        );
+    }
+    // End to end through plan_snapshot when this test runs non-root.
+    if effective_uid().is_some_and(|uid| uid != 0) {
+        let f = Fixture::new();
+        let error = plan_snapshot(&[Path::new("/var")], &f.snapshot).unwrap_err();
+        assert!(error.to_string().contains("root-only"), "{error}");
+    }
+}
+
+#[test]
 fn differing_file_requires_force_and_identical_is_skipped() {
     let f = Fixture::new();
     f.snapshot();
