@@ -109,6 +109,43 @@ fn read_opt(p: &str) -> Option<String> {
 fn read(p: &str) -> String {
     read_opt(p).unwrap_or_default()
 }
+/// Directories a root run may take probe helpers (`bootc`,
+/// `systemctl`, `df`) from, in order — the same fixed list
+/// oxidation-fw uses. The shipped unit is DynamicUser, but a
+/// manual root start must not resolve helpers through a spoofed
+/// inherited `PATH` either.
+const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Effective uid is root, from `/proc/self/status`; unreadable or
+/// unparsable counts as root (fail closed).
+fn euid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// Resolve a helper name to the path that will be exec'd. Root
+/// takes the first existing candidate in [`TRUSTED_DIRS`] only,
+/// or a deliberately nonexistent absolute path when none exists
+/// so the probe fails closed instead of falling back to `PATH`.
+/// Unprivileged runs keep the plain name (PATH lookup), as
+/// before. `exists` is the filesystem seam for tests.
+fn helper_program(name: &str, root: bool, exists: impl Fn(&std::path::Path) -> bool) -> PathBuf {
+    if !root {
+        return PathBuf::from(name);
+    }
+    TRUSTED_DIRS
+        .iter()
+        .map(|dir| std::path::Path::new(dir).join(name))
+        .find(|candidate| exists(candidate))
+        .unwrap_or_else(|| PathBuf::from(format!("/nonexistent/{name}")))
+}
+
 fn cmd(program: &str, args: &[&str]) -> Option<String> {
     let output = run_probe(program, args);
     if output.is_none() {
@@ -118,7 +155,8 @@ fn cmd(program: &str, args: &[&str]) -> Option<String> {
 }
 fn run_probe(program: &str, args: &[&str]) -> Option<String> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
-    let mut child = Command::new(program)
+    let resolved = helper_program(program, euid_is_root(), |candidate| candidate.is_file());
+    let mut child = Command::new(&resolved)
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -314,10 +352,12 @@ fn reboot_decision() -> Decision {
         &config,
         &SystemClock,
         &BootcProbe {
-            program: PathBuf::from("bootc"),
+            program: helper_program("bootc", euid_is_root(), |candidate| candidate.is_file()),
         },
         &SystemdHealth {
-            program: Some(PathBuf::from("systemctl")),
+            program: Some(helper_program("systemctl", euid_is_root(), |candidate| {
+                candidate.is_file()
+            })),
         },
         config.defer_until(),
     )
@@ -1058,6 +1098,24 @@ fn spawn_reboot_reporter(secs: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_resolves_helpers_from_trusted_dirs_only() {
+        assert_eq!(
+            helper_program("bootc", true, |candidate| {
+                candidate == std::path::Path::new("/usr/bin/bootc")
+            }),
+            PathBuf::from("/usr/bin/bootc")
+        );
+        assert_eq!(
+            helper_program("bootc", true, |_| false),
+            PathBuf::from("/nonexistent/bootc")
+        );
+        assert_eq!(
+            helper_program("bootc", false, |_| false),
+            PathBuf::from("bootc")
+        );
+    }
 
     #[test]
     fn probe_cache_serves_ttl_then_refreshes() {

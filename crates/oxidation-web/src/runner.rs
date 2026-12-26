@@ -41,12 +41,63 @@ enum Drain {
     Closed,
 }
 
+/// Directories a root run may take bare-name helpers
+/// (`systemctl`, `journalctl`, `bootc`, `df`) from, in order —
+/// the same fixed list oxidation-fw and this crate's mutation
+/// executor use. The shipped unit is DynamicUser, but a manual
+/// root start must not resolve helpers through a spoofed
+/// inherited `PATH` either.
+const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Effective uid is root, from `/proc/self/status`; unreadable or
+/// unparsable counts as root (fail closed).
+fn euid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// Resolve `program` to the path that will be exec'd. A program
+/// already carrying a path separator (the mutation executor's
+/// trusted absolute paths) is used as given. A bare name as root
+/// takes the first existing candidate in [`TRUSTED_DIRS`] only
+/// and fails closed when none exists; unprivileged it stays a
+/// plain `PATH` lookup, as before. `exists` is the test seam.
+fn resolve_program(
+    program: &str,
+    root: bool,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Result<String, String> {
+    if program.contains('/') || !root {
+        return Ok(program.to_owned());
+    }
+    TRUSTED_DIRS
+        .iter()
+        .map(|dir| std::path::Path::new(dir).join(program))
+        .find(|candidate| exists(candidate))
+        .map(|candidate| candidate.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            format!(
+                "{program} not found in a trusted system directory; \
+                 refusing to resolve it from PATH as root"
+            )
+        })
+}
+
 pub(crate) fn run(
     program: &str,
     args: &[&str],
     timeout: Duration,
     stdout_cap: usize,
 ) -> Result<Captured, String> {
+    let root = euid_is_root();
+    let resolved = resolve_program(program, root, |candidate| candidate.is_file())?;
+    let program = resolved.as_str();
     let socket = || -> io::Result<_> {
         let (reader, writer) = UnixStream::pair()?;
         reader.set_nonblocking(true)?;
@@ -65,7 +116,11 @@ pub(crate) fn run(
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
-    if let Some(path) = std::env::var_os("PATH") {
+    if root {
+        // Pin the child's PATH too: the helper's own lookups must
+        // not inherit a spoofed search path.
+        command.env("PATH", TRUSTED_DIRS.join(":"));
+    } else if let Some(path) = std::env::var_os("PATH") {
         command.env("PATH", path);
     }
     let start = Instant::now();
@@ -154,6 +209,29 @@ fn reap_detached(mut child: Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_resolves_bare_helpers_from_trusted_dirs_only() {
+        assert_eq!(
+            resolve_program("systemctl", true, |candidate| {
+                candidate == std::path::Path::new("/usr/bin/systemctl")
+            })
+            .unwrap(),
+            "/usr/bin/systemctl"
+        );
+        // No trusted candidate as root: fail closed, never PATH.
+        assert!(resolve_program("systemctl", true, |_| false).is_err());
+        // Absolute programs (mutation executor) pass through.
+        assert_eq!(
+            resolve_program("/usr/bin/systemctl", true, |_| false).unwrap(),
+            "/usr/bin/systemctl"
+        );
+        // Unprivileged bare name: plain PATH lookup, unchanged.
+        assert_eq!(
+            resolve_program("systemctl", false, |_| false).unwrap(),
+            "systemctl"
+        );
+    }
 
     #[test]
     fn command_limits_output_and_times_out() {

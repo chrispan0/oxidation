@@ -150,10 +150,12 @@ pub fn run(rest: &[String], json: bool) -> (String, u8) {
     if !crate::valid_package_name(pkg) {
         return (format!("oxpkg history: invalid package name {pkg:?}"), 2);
     }
-    if crate::which("rpm").is_none() {
+    // Exec the resolved path: as root `which` only returns trusted
+    // system directories, never an inherited-PATH hit.
+    let Some(rpm) = crate::which("rpm") else {
         return ("oxpkg history: rpm not found on this host".into(), 2);
-    }
-    let out = match Command::new("rpm")
+    };
+    let out = match Command::new(&rpm)
         .args(["-q", "--queryformat", QUERYFORMAT, pkg])
         .output()
     {

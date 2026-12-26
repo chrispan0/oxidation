@@ -137,10 +137,12 @@ pub fn info_json(fields: &[(String, String)]) -> String {
 }
 
 pub fn dnf_info_json(args: &[&str]) -> (String, u8) {
-    if crate::which("dnf").is_none() {
+    // Exec the resolved path: as root `which` only returns trusted
+    // system directories, never an inherited-PATH hit.
+    let Some(dnf) = crate::which("dnf") else {
         return ("oxpkg: dnf not found on this host".into(), 1);
-    }
-    match Command::new("dnf")
+    };
+    match Command::new(&dnf)
         .args(args)
         .stderr(Stdio::inherit())
         .output()

@@ -353,15 +353,23 @@ pub fn parse_stty_size(text: &str) -> Option<(usize, usize)> {
     (rows > 0 && cols > 0).then_some((cols, rows))
 }
 
+/// Resolved `stty` path: as root `which` only returns trusted
+/// system directories, never an inherited-PATH hit.
+fn stty() -> Option<String> {
+    which("stty")
+}
+
 fn terminal_size() -> (usize, usize) {
-    if let Ok(out) = Command::new("stty")
-        .arg("size")
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::null())
-        .output()
-    {
-        if let Some(size) = parse_stty_size(&String::from_utf8_lossy(&out.stdout)) {
-            return size;
+    if let Some(stty) = stty() {
+        if let Ok(out) = Command::new(&stty)
+            .arg("size")
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if let Some(size) = parse_stty_size(&String::from_utf8_lossy(&out.stdout)) {
+                return size;
+            }
         }
     }
     let env = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok());
@@ -371,12 +379,14 @@ fn terminal_size() -> (usize, usize) {
 /// Raw-mode guard: restores the exact saved `stty -g` settings and
 /// leaves the alternate screen on drop (normal exit and unwind).
 struct RawGuard {
+    stty: String,
     saved: String,
 }
 
 impl RawGuard {
     fn enter() -> Option<Self> {
-        let out = Command::new("stty")
+        let stty = stty()?;
+        let out = Command::new(&stty)
             .arg("-g")
             .stdin(Stdio::inherit())
             .stderr(Stdio::null())
@@ -389,7 +399,7 @@ impl RawGuard {
         if saved.is_empty() || !saved.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
             return None;
         }
-        let ok = Command::new("stty")
+        let ok = Command::new(&stty)
             .args(["raw", "-echo"])
             .stdin(Stdio::inherit())
             .stdout(Stdio::null())
@@ -403,7 +413,7 @@ impl RawGuard {
         let mut stdout = std::io::stdout();
         let _ = write!(stdout, "\x1b[?1049h\x1b[?25l");
         let _ = stdout.flush();
-        Some(Self { saved })
+        Some(Self { stty, saved })
     }
 }
 
@@ -412,7 +422,7 @@ impl Drop for RawGuard {
         let mut stdout = std::io::stdout();
         let _ = write!(stdout, "\x1b[?25h\x1b[?1049l");
         let _ = stdout.flush();
-        let _ = Command::new("stty")
+        let _ = Command::new(&self.stty)
             .arg(&self.saved)
             .stdin(Stdio::inherit())
             .stdout(Stdio::null())

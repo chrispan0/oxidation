@@ -24,6 +24,44 @@ options:\n  \
 -h, --help      show this help\n  \
 -V, --version   show version\n";
 
+/// Directories a root run may take `bootc`/`systemctl` from, in
+/// order — the same fixed list oxidation-fw uses.
+const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Effective uid is root, from `/proc/self/status`; unreadable or
+/// unparsable counts as root (fail closed).
+fn euid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// Resolve a helper name for the status probes. Root never
+/// resolves through the inherited `PATH` — a spoofed `PATH`
+/// could redirect a root `oxidation-update status` to an
+/// attacker binary — and takes the first existing candidate in
+/// [`TRUSTED_DIRS`]. When no trusted candidate exists the bare
+/// name is kept only unprivileged; as root a deliberately
+/// nonexistent absolute path is returned so the probe fails
+/// closed instead of falling back to `PATH`. Unprivileged runs
+/// keep the plain name (PATH lookup), as before. `exists` is
+/// the filesystem seam for tests.
+fn helper_program(name: &str, root: bool, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    if !root {
+        return PathBuf::from(name);
+    }
+    TRUSTED_DIRS
+        .iter()
+        .map(|dir| Path::new(dir).join(name))
+        .find(|candidate| exists(candidate))
+        .unwrap_or_else(|| PathBuf::from(format!("/nonexistent/{name}")))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Cmd {
     Help,
@@ -168,10 +206,14 @@ fn run(args: &[String]) -> (u8, String, String) {
                 &cfg,
                 &SystemClock,
                 &BootcProbe {
-                    program: PathBuf::from("bootc"),
+                    program: helper_program("bootc", euid_is_root(), |candidate| {
+                        candidate.is_file()
+                    }),
                 },
                 &SystemdHealth {
-                    program: Some(PathBuf::from("systemctl")),
+                    program: Some(helper_program("systemctl", euid_is_root(), |candidate| {
+                        candidate.is_file()
+                    })),
                 },
                 cfg.deferral(),
             );
@@ -216,6 +258,27 @@ mod cli_tests {
             std::fs::write(&path, body).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn root_resolves_helpers_from_trusted_dirs_only() {
+        assert_eq!(
+            helper_program("bootc", true, |candidate| {
+                candidate == Path::new("/usr/bin/bootc")
+            }),
+            PathBuf::from("/usr/bin/bootc")
+        );
+        // No trusted candidate as root: a nonexistent absolute
+        // path, so the probe fails closed instead of using PATH.
+        assert_eq!(
+            helper_program("bootc", true, |_| false),
+            PathBuf::from("/nonexistent/bootc")
+        );
+        // Unprivileged: plain name, PATH lookup as before.
+        assert_eq!(
+            helper_program("bootc", false, |_| false),
+            PathBuf::from("bootc")
+        );
     }
 
     #[test]

@@ -205,11 +205,13 @@ fn load_context(options: &Options) -> Result<Context, (String, u8)> {
             // pull writes refs/blobs there and compose reads them.
             home.join(".local/share/oxidation/containers")
         });
-    let youki = options
-        .youki
-        .clone()
-        .or_else(|| std::env::var("OXCTL_YOUKI").ok())
-        .unwrap_or_else(|| "youki".into());
+    let youki = resolve_youki(
+        options.youki.clone(),
+        std::env::var("OXCTL_YOUKI").ok(),
+        crate::root_for_exec(),
+        crate::which("youki"),
+    )
+    .map_err(|e| (e, 1))?;
     let plan = network_plan(&project, &compose).map_err(|e| (e, 1))?;
     Ok(Context {
         compose,
@@ -426,6 +428,42 @@ fn default_cgroups_path(cgroup_root: &Path, uid: u32, project: &str, service: &s
         format!("/oxidation.slice/user-{uid}.slice/app.slice/oxcompose-{project}-{service}")
     } else {
         format!("/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/oxcompose-{project}-{service}")
+    }
+}
+
+/// The youki executable compose will exec. An explicit `--youki`
+/// is the operator's own choice and is kept as given. The
+/// `OXCTL_YOUKI` env override is honoured only unprivileged
+/// (mirroring oxidation-fw's `OX_FW_FIREWALL_CMD` root guard):
+/// root must never exec an env-selected binary. With neither, the
+/// default is the `which("youki")` resolution — trusted system
+/// directories only as root, plain `PATH` otherwise — and root
+/// fails closed when no trusted candidate exists instead of
+/// falling back to a bare-name `PATH` lookup at spawn time.
+fn resolve_youki(
+    cli: Option<String>,
+    env_override: Option<String>,
+    root: bool,
+    resolved_default: Option<String>,
+) -> Result<String, String> {
+    if let Some(cli) = cli {
+        return Ok(cli);
+    }
+    if !root {
+        if let Some(env_override) = env_override {
+            return Ok(env_override);
+        }
+    }
+    match resolved_default {
+        Some(resolved) => Ok(resolved),
+        None if root => Err(
+            "oxctl compose: youki not found in a trusted system directory; \
+             refusing to resolve it from PATH as root (pass --youki PATH to choose explicitly)"
+                .into(),
+        ),
+        // Unprivileged and not on PATH: keep the bare name so the
+        // spawn error names what is missing, as before.
+        None => Ok("youki".into()),
     }
 }
 
@@ -2305,6 +2343,35 @@ fn proxy_backend(mut stream: UnixStream, publish: &[PublishEntry]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youki_resolution_root_guards_env_and_default() {
+        // Explicit --youki is the operator's choice, kept even as root.
+        assert_eq!(
+            resolve_youki(Some("/opt/youki".into()), None, true, None).unwrap(),
+            "/opt/youki"
+        );
+        // OXCTL_YOUKI honoured unprivileged, ignored as root.
+        assert_eq!(
+            resolve_youki(None, Some("/tmp/evil/youki".into()), false, None).unwrap(),
+            "/tmp/evil/youki"
+        );
+        assert_eq!(
+            resolve_youki(
+                None,
+                Some("/tmp/evil/youki".into()),
+                true,
+                Some("/usr/bin/youki".into())
+            )
+            .unwrap(),
+            "/usr/bin/youki"
+        );
+        // Root with no trusted candidate fails closed.
+        assert!(resolve_youki(None, Some("/tmp/evil/youki".into()), true, None).is_err());
+        // Unprivileged missing default keeps the bare name for the
+        // spawn error, as before.
+        assert_eq!(resolve_youki(None, None, false, None).unwrap(), "youki");
+    }
 
     #[test]
     fn option_parsing_and_usage() {

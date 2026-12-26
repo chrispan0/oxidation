@@ -4,6 +4,11 @@
 # remains the supported login path and the rollback.
 set -eu
 
+# Root-required script: never resolve systemctl/firewall-cmd
+# through an inherited PATH.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
 CONF_DIR=/etc/oxidation/ssh-beta
 CONFIG=$CONF_DIR/config
 HOST_KEY=$CONF_DIR/host_key

@@ -605,19 +605,53 @@ fn firewall_cmd_override_is_ignored_for_root() {
     let substitute = OsString::from("/tmp/fake-firewall-cmd");
     // Unprivileged test runs keep the documented substitute route.
     assert_eq!(
-        firewall_program(Some(substitute.clone()), false),
-        substitute
+        firewall_program(Some(substitute.clone()), false, |_| false),
+        Ok(substitute.clone())
     );
-    // Root never execs an env-selected binary.
+    // Root never execs an env-selected binary, even one that exists.
     assert_eq!(
-        firewall_program(Some(substitute), true),
-        OsString::from("firewall-cmd")
+        firewall_program(Some(substitute), true, |candidate| {
+            candidate == Path::new("/usr/bin/firewall-cmd")
+        }),
+        Ok(OsString::from("/usr/bin/firewall-cmd"))
+    );
+    // Unprivileged without the override: plain PATH lookup, unchanged.
+    assert_eq!(
+        firewall_program(None, false, |_| false),
+        Ok(OsString::from("firewall-cmd"))
+    );
+}
+
+#[test]
+fn root_resolves_firewall_cmd_from_trusted_dirs_only() {
+    // A hostile PATH entry is never consulted: the resolver takes
+    // no PATH input at all, only the fixed trusted candidates.
+    // First existing candidate wins, in TRUSTED_DIRS order.
+    assert_eq!(
+        firewall_program(None, true, |candidate| {
+            candidate == Path::new("/usr/sbin/firewall-cmd")
+                || candidate == Path::new("/sbin/firewall-cmd")
+        }),
+        Ok(OsString::from("/usr/sbin/firewall-cmd"))
     );
     assert_eq!(
-        firewall_program(None, false),
-        OsString::from("firewall-cmd")
+        firewall_program(None, true, |candidate| {
+            candidate == Path::new("/bin/firewall-cmd")
+        }),
+        Ok(OsString::from("/bin/firewall-cmd"))
     );
-    assert_eq!(firewall_program(None, true), OsString::from("firewall-cmd"));
+    // No trusted candidate: fail closed with a clear error rather
+    // than falling back to the inherited PATH.
+    let err = firewall_program(None, true, |_| false).unwrap_err();
+    assert!(
+        err.contains("not found in trusted system directories"),
+        "{err}"
+    );
+    assert!(err.contains("/usr/bin"), "{err}");
+    assert!(
+        err.contains("refusing to resolve it from PATH as root"),
+        "{err}"
+    );
 }
 
 #[test]

@@ -11,6 +11,9 @@
 # bundle, and sshd exits "no hostkeys available" in a restart
 # loop. No-op (two test -s checks) on healthy installs.
 set -u
+# Root service: never resolve helpers through an inherited PATH.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
 bundle=/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem
 if [ ! -s "$bundle" ]; then
   echo "oxidation-etc-repair: CA bundle empty/missing, rebuilding"

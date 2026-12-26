@@ -250,6 +250,19 @@ fn cli_stats_and_follow_are_a_usage_error() {
         .contains("--stats cannot be combined with --follow"));
 }
 
+/// The fake-journalctl-on-PATH route is honoured only unprivileged:
+/// as root the binary takes journalctl from trusted system
+/// directories and never from PATH (root guard), so these tests
+/// cannot drive it under a root test runner.
+fn euid_is_root() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().nth(1))
+        .is_none_or(|euid| euid == "0")
+}
+
 /// A fake `journalctl` for PATH. It records its argv and prints `lines`,
 /// or an endless stream of `Hit` messages when `lines` is empty.
 fn fake_journalctl(name: &str, lines: &[&str]) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -281,6 +294,9 @@ fn fake_journalctl(name: &str, lines: &[&str]) -> (std::path::PathBuf, std::path
 
 #[test]
 fn follow_composes_filters_and_passes_argv_literally() {
+    if euid_is_root() {
+        return;
+    }
     let (dir, args) = fake_journalctl(
         "follow",
         &[
@@ -329,6 +345,9 @@ fn follow_composes_filters_and_passes_argv_literally() {
 #[test]
 fn follow_exits_zero_when_reader_closes_pipe() {
     use std::io::BufRead;
+    if euid_is_root() {
+        return;
+    }
     let (dir, _) = fake_journalctl("pipe", &[]);
     let mut child = Command::new(env!("CARGO_BIN_EXE_oxidation-log"))
         .args(["--follow", "--grep", "Hit"])

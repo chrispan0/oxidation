@@ -73,9 +73,15 @@ Risk flags come from the two zone listings and do not affect the exit code.
 Tests can set `OX_FW_FIREWALL_CMD` to a substitute executable path.
 The wrapper passes arguments directly to that executable. The
 override is honoured only for unprivileged runs: when the effective
-uid is root (for example under `sudo ... --apply`) it is ignored and
-`firewall-cmd` is resolved from `PATH`, so inherited environment
-cannot redirect a privileged run to an env-selected binary.
+uid is root (for example under `sudo ... --apply`) it is ignored, and
+`firewall-cmd` is taken from a fixed trusted directory list
+(`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin` — the Pure image ships it at
+`/usr/bin/firewall-cmd`), never from the inherited `PATH`, so neither
+an env-selected binary nor a spoofed search path can redirect a
+privileged run. If no trusted candidate exists, the root run fails
+closed with an error instead of falling back to `PATH`; the child's
+own `PATH` is pinned to the trusted list as well. Unprivileged runs
+without the override resolve `firewall-cmd` from `PATH` as before.
 
 ## Runtime and permanent changes
 

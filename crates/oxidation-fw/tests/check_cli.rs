@@ -4,7 +4,8 @@ use std::process::Command;
 #[test]
 fn check_reports_missing_firewall_cmd_with_exit_code_two() {
     // OX_FW_FIREWALL_CMD is honoured only unprivileged (root guard);
-    // a root test runner would resolve firewall-cmd from PATH instead.
+    // a root test runner would take firewall-cmd from the trusted
+    // system directories instead.
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let euid_is_root = status
         .lines()

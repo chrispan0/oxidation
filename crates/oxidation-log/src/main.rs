@@ -418,11 +418,60 @@ fn journal_args(options: &Options) -> Vec<String> {
     args
 }
 
+/// Directories a root run may take `journalctl` from, in order —
+/// the same fixed list oxidation-fw uses.
+const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Effective uid is root, from `/proc/self/status`; unreadable or
+/// unparsable counts as root (fail closed).
+fn euid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// The `journalctl` executable to run. Root never resolves it
+/// through the inherited `PATH` — a spoofed `PATH` could redirect
+/// `sudo oxidation-log` to an attacker binary — and takes the
+/// first existing candidate in [`TRUSTED_DIRS`], failing closed
+/// when none exists. Unprivileged runs keep the plain `PATH`
+/// lookup (the integration tests' fake-journalctl route).
+/// `exists` is the filesystem seam for tests.
+fn journalctl_program(
+    root: bool,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> io::Result<OsString> {
+    if !root {
+        return Ok(OsString::from("journalctl"));
+    }
+    TRUSTED_DIRS
+        .iter()
+        .map(|dir| std::path::PathBuf::from(dir).join("journalctl"))
+        .find(|candidate| exists(candidate))
+        .map(std::path::PathBuf::into_os_string)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "journalctl not found in trusted system directories ({}); \
+                     refusing to resolve it from PATH as root",
+                    TRUSTED_DIRS.join(", ")
+                ),
+            )
+        })
+}
+
 fn read_journal(
     options: &Options,
     accept: &mut impl FnMut(Entry) -> io::Result<()>,
 ) -> io::Result<usize> {
-    let mut command = Command::new("journalctl");
+    let program = journalctl_program(euid_is_root(), |candidate| candidate.is_file())?;
+    let mut command = Command::new(&program);
     command.args(journal_args(options));
     let mut child = command
         .stdin(Stdio::null())
@@ -457,6 +506,28 @@ mod tests {
             Action::Run(options) => Ok(options),
             _ => Err("not a run action".into()),
         }
+    }
+
+    #[test]
+    fn root_resolves_journalctl_from_trusted_dirs_only() {
+        assert_eq!(
+            journalctl_program(true, |candidate| {
+                candidate == std::path::Path::new("/usr/bin/journalctl")
+            })
+            .unwrap(),
+            OsString::from("/usr/bin/journalctl")
+        );
+        // No trusted candidate: fail closed, never PATH.
+        let err = journalctl_program(true, |_| false).unwrap_err();
+        assert!(
+            err.to_string().contains("trusted system directories"),
+            "{err}"
+        );
+        // Unprivileged: plain PATH lookup, unchanged.
+        assert_eq!(
+            journalctl_program(false, |_| false).unwrap(),
+            OsString::from("journalctl")
+        );
     }
 
     #[test]

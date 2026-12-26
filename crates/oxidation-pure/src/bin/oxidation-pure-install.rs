@@ -256,6 +256,47 @@ fn write_region(disk: &Path, offset: u64, image: &Path) -> Result<(), String> {
     dst.sync_all().map_err(|e| e.to_string())
 }
 
+/// Directories a root run may take `mke2fs` from, in order — the
+/// same fixed list oxidation-fw uses (`/usr/sbin/mke2fs` is the
+/// usual e2fsprogs location).
+const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Effective uid is root, from `/proc/self/status`; unreadable or
+/// unparsable counts as root (fail closed).
+fn euid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// The `mke2fs` executable to run. Root never resolves it through
+/// the inherited `PATH` — a spoofed `PATH` could redirect a root
+/// install/build run to an attacker binary — and takes the first
+/// existing candidate in [`TRUSTED_DIRS`], failing closed when
+/// none exists. Unprivileged build-host runs keep the plain
+/// `PATH` lookup. `exists` is the filesystem seam for tests.
+fn mke2fs_program(root: bool, exists: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
+    if !root {
+        return Ok(PathBuf::from("mke2fs"));
+    }
+    TRUSTED_DIRS
+        .iter()
+        .map(|dir| Path::new(dir).join("mke2fs"))
+        .find(|candidate| exists(candidate))
+        .ok_or_else(|| {
+            format!(
+                "mke2fs not found in trusted system directories ({}); \
+                 refusing to resolve it from PATH as root",
+                TRUSTED_DIRS.join(", ")
+            )
+        })
+}
+
 /// Format an ext4 partition image, optionally populated from a directory.
 ///
 /// C EXCEPTION: mke2fs (e2fsprogs), build-host/installer only.
@@ -285,7 +326,9 @@ fn make_ext4(
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     file.set_len(size_bytes).map_err(|e| e.to_string())?;
     drop(file);
-    let mut cmd = Command::new("mke2fs");
+    let mut cmd = Command::new(mke2fs_program(euid_is_root(), |candidate| {
+        candidate.is_file()
+    })?);
     cmd.args(["-q", "-t", "ext4", "-F", "-L", label]);
     if populate.is_some() {
         // Never copy host xattrs into the image: a build host with
@@ -660,5 +703,28 @@ fn main() {
     if let Err(e) = run(args) {
         eprintln!("oxidation-pure-install: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_resolves_mke2fs_from_trusted_dirs_only() {
+        assert_eq!(
+            mke2fs_program(true, |candidate| {
+                candidate == Path::new("/usr/sbin/mke2fs")
+            })
+            .unwrap(),
+            PathBuf::from("/usr/sbin/mke2fs")
+        );
+        // No trusted candidate as root: fail closed, never PATH.
+        assert!(mke2fs_program(true, |_| false).is_err());
+        // Unprivileged build host: plain PATH lookup, unchanged.
+        assert_eq!(
+            mke2fs_program(false, |_| false).unwrap(),
+            PathBuf::from("mke2fs")
+        );
     }
 }

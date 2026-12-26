@@ -26,20 +26,73 @@ fn read_trim(p: &str) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
-pub(crate) fn which(prog: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(prog);
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().into_owned());
-        }
+/// Directories a root run may take helper binaries (`bootc`,
+/// `systemctl`, `stty`, …) from, in order — the same fixed list
+/// oxidation-fw and oxidation-web's mutation executor use.
+pub(crate) const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Effective uid is root for exec-resolution purposes. Unlike
+/// [`euid_root`] (the `--apply` gate, where unreadable status must
+/// refuse), unreadable/unparsable status counts as root here so
+/// the trusted-directory restriction applies (fail closed).
+pub(crate) fn root_for_exec() -> bool {
+    read_trim("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// Resolve `prog` to the path that will be exec'd. Root never
+/// resolves through the inherited `PATH` — a spoofed `PATH` could
+/// redirect e.g. `sudo oxctl update --apply`'s `bootc` — and
+/// takes the first existing candidate in [`TRUSTED_DIRS`] only,
+/// failing closed (`None`) when none exists. Unprivileged runs
+/// keep the plain `PATH` lookup. `exists` is the test seam.
+pub(crate) fn resolve_program(
+    prog: &str,
+    root: bool,
+    path_var: Option<&std::ffi::OsStr>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    if root {
+        return TRUSTED_DIRS
+            .iter()
+            .map(|dir| Path::new(dir).join(prog))
+            .find(|candidate| exists(candidate))
+            .map(|candidate| candidate.to_string_lossy().into_owned());
     }
-    None
+    std::env::split_paths(path_var?)
+        .map(|dir| dir.join(prog))
+        .find(|candidate| exists(candidate))
+        .map(|candidate| candidate.to_string_lossy().into_owned())
+}
+
+pub(crate) fn which(prog: &str) -> Option<String> {
+    resolve_program(
+        prog,
+        root_for_exec(),
+        std::env::var_os("PATH").as_deref(),
+        |candidate| candidate.is_file(),
+    )
 }
 
 /// Run a probe with a hard timeout; a hung systemctl/bootc must not hang
 /// oxctl. Returns (success, combined stdout+stderr trimmed).
 pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    // Exec the resolved path, never the bare name: spawn-time PATH
+    // lookup would undo `which`'s root trusted-directory rule.
+    // A prog already carrying a path separator is used as given.
+    let resolved;
+    let prog = if prog.contains('/') {
+        prog
+    } else {
+        resolved = which(prog)?;
+        &resolved
+    };
     let mut child = Command::new(prog)
         .args(args)
         .stdout(Stdio::piped())
@@ -1456,6 +1509,34 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_resolves_helpers_from_trusted_dirs_only() {
+        let hostile = std::ffi::OsString::from("/tmp/evil:/usr/bin");
+        assert_eq!(
+            resolve_program("bootc", true, Some(&hostile), |candidate| {
+                candidate == Path::new("/usr/bin/bootc")
+                    || candidate == Path::new("/tmp/evil/bootc")
+            })
+            .as_deref(),
+            Some("/usr/bin/bootc")
+        );
+        // Only the hostile copy exists: fail closed, never PATH.
+        assert_eq!(
+            resolve_program("bootc", true, Some(&hostile), |candidate| {
+                candidate == Path::new("/tmp/evil/bootc")
+            }),
+            None
+        );
+        // Unprivileged: plain PATH lookup, first hit wins as before.
+        assert_eq!(
+            resolve_program("bootc", false, Some(&hostile), |candidate| {
+                candidate == Path::new("/tmp/evil/bootc")
+            })
+            .as_deref(),
+            Some("/tmp/evil/bootc")
+        );
+    }
 
     #[test]
     fn run_probe_drains_output_larger_than_the_pipe_buffer() {

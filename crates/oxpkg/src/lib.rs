@@ -33,15 +33,63 @@ pub use extra::{
 };
 pub use extra_net::{read_response, HttpResponse, Url};
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// Directories a root run may take helper binaries (`dnf`, `rpm`,
+/// …) from, in order — the same fixed list oxidation-fw and
+/// oxidation-web's mutation executor use.
+const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// Effective uid is root, from `/proc/self/status`. Unreadable or
+/// unparsable counts as root (fail closed, as in oxidation-fw):
+/// the trusted-directory restriction below then applies.
+fn euid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// Resolve `prog` to the path that will be exec'd. Root never
+/// resolves through the inherited `PATH` — a spoofed `PATH` could
+/// redirect e.g. `sudo oxpkg search` to an attacker binary — and
+/// takes the first existing candidate in [`TRUSTED_DIRS`] only,
+/// failing closed (`None`) when none exists. Unprivileged runs
+/// keep the plain `PATH` lookup. Callers must exec the returned
+/// path, not the bare name, or the lookup is repeated against
+/// `PATH` at spawn time. `exists` is the filesystem seam for tests.
+fn resolve_program(
+    prog: &str,
+    root: bool,
+    path_var: Option<&OsStr>,
+    exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    if root {
+        return TRUSTED_DIRS
+            .iter()
+            .map(|dir| Path::new(dir).join(prog))
+            .find(|candidate| exists(candidate))
+            .map(|candidate| candidate.to_string_lossy().into_owned());
+    }
+    std::env::split_paths(path_var?)
+        .map(|dir| dir.join(prog))
+        .find(|candidate| exists(candidate))
+        .map(|candidate| candidate.to_string_lossy().into_owned())
+}
+
 fn which(prog: &str) -> Option<String> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join(prog))
-        .find(|c| c.is_file())
-        .map(|c| c.to_string_lossy().into_owned())
+    resolve_program(
+        prog,
+        euid_is_root(),
+        std::env::var_os("PATH").as_deref(),
+        |candidate| candidate.is_file(),
+    )
 }
 
 /// /usr mounted read-only? (longest mountpoint match, as in oxctl)
@@ -142,10 +190,10 @@ pub fn immutable_guidance(verb: &str, pkgs: &[String], host: &Host) -> String {
 
 /// Stream a read-only command's output straight through; return its code.
 fn passthrough(prog: &str, args: &[&str]) -> (String, u8) {
-    if which(prog).is_none() {
+    let Some(resolved) = which(prog) else {
         return (format!("oxpkg: {prog} not found on this host"), 1);
-    }
-    match Command::new(prog).args(args).status() {
+    };
+    match Command::new(&resolved).args(args).status() {
         Ok(st) => (String::new(), st.code().unwrap_or(1) as u8),
         Err(e) => (format!("oxpkg: cannot run {prog}: {e}"), 1),
     }
@@ -158,8 +206,8 @@ fn capture(prog: &str, args: &[&str]) -> Option<(bool, String)> {
 }
 
 fn capture_output(prog: &str, args: &[&str], c_locale: bool) -> Option<Output> {
-    which(prog)?;
-    let mut command = Command::new(prog);
+    let resolved = which(prog)?;
+    let mut command = Command::new(&resolved);
     if c_locale {
         command.env("LC_ALL", "C");
     }
@@ -501,6 +549,37 @@ mod tests {
         let mounts = "/dev/vda3 / xfs rw 0 0\n/dev/vda3 /usr xfs ro 0 0\n";
         assert_eq!(mount_readonly(mounts, "/usr"), Some(true));
         assert_eq!(mount_readonly(mounts, "/var"), Some(false));
+    }
+
+    #[test]
+    fn root_resolves_helpers_from_trusted_dirs_only() {
+        use std::ffi::OsString;
+        let hostile = OsString::from("/tmp/evil:/usr/bin");
+        // Root ignores the hostile PATH entry entirely and takes
+        // the first trusted candidate that exists.
+        assert_eq!(
+            resolve_program("dnf", true, Some(&hostile), |candidate| {
+                candidate == Path::new("/usr/bin/dnf") || candidate == Path::new("/tmp/evil/dnf")
+            })
+            .as_deref(),
+            Some("/usr/bin/dnf")
+        );
+        // Only the hostile copy exists: fail closed, never PATH.
+        assert_eq!(
+            resolve_program("dnf", true, Some(&hostile), |candidate| {
+                candidate == Path::new("/tmp/evil/dnf")
+            }),
+            None
+        );
+        // Unprivileged: plain PATH lookup, first hit wins as before.
+        assert_eq!(
+            resolve_program("dnf", false, Some(&hostile), |candidate| {
+                candidate == Path::new("/tmp/evil/dnf")
+            })
+            .as_deref(),
+            Some("/tmp/evil/dnf")
+        );
+        assert_eq!(resolve_program("dnf", false, None, |_| true), None);
     }
 
     #[test]
