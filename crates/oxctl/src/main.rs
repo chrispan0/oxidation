@@ -367,6 +367,7 @@ fn status(json: bool) -> (String, u8) {
     if let Some(b) = &s.bootc_summary {
         out += &format!("\nbootc status:\n{}", indent(b));
     }
+    out += "\nhealth:    not checked here - run `oxctl doctor` for what is OK, what is broken, and the next step";
     (out, 0)
 }
 
@@ -567,14 +568,24 @@ fn pending_reboot(bootc_present: bool, bootc: Option<&(bool, String)>) -> (Level
 fn failed_units_check(probe: Option<&(bool, String)>) -> (Level, String) {
     match probe {
         Some((true, t)) if t.trim().is_empty() => (Level::Pass, "no failed systemd units".into()),
-        Some((true, t)) => (
-            Level::Fail,
-            format!(
-                "{} failed unit(s): {}",
-                t.lines().count(),
-                t.lines().next().unwrap_or("").trim()
-            ),
-        ),
+        Some((true, t)) => {
+            // Name the units (first field, bullet stripped) so the
+            // reader knows what to inspect without re-running systemctl.
+            let names: Vec<&str> = t
+                .lines()
+                .filter_map(|l| l.split_whitespace().find(|w| *w != "\u{25cf}"))
+                .collect();
+            let shown = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+            let more = names.len().saturating_sub(3);
+            (
+                Level::Fail,
+                if more > 0 {
+                    format!("{} failed unit(s): {shown}, +{more} more", names.len())
+                } else {
+                    format!("{} failed unit(s): {shown}", names.len())
+                },
+            )
+        }
         Some((false, t)) => (
             Level::Unknown,
             format!("systemctl probe failed: {}", t.lines().next().unwrap_or("")),
@@ -1006,9 +1017,41 @@ fn doctor_exit_code(checks: &[Check], strict: bool) -> u8 {
     )
 }
 
+/// One-line verdict plus the single most useful next step, so a
+/// reader does not have to scan every check to know where to start.
+/// FAIL outranks WARN; UNKNOWN alone is "could not tell", not healthy.
+fn health_summary(checks: &[Check]) -> String {
+    let count = |level: Level| checks.iter().filter(|c| c.level == level).count();
+    let (fails, warns, unknowns) = (
+        count(Level::Fail),
+        count(Level::Warn),
+        count(Level::Unknown),
+    );
+    let first = |level: Level| checks.iter().find(|c| c.level == level);
+    if let Some(c) = first(Level::Fail) {
+        let hint = hint_for(c.name, c.level).unwrap_or("see the FAIL line below");
+        format!(
+            "health: BROKEN - {fails} check(s) failed. Fix first: {} ({}). Next step: {hint}",
+            c.name, c.detail
+        )
+    } else if let Some(c) = first(Level::Warn) {
+        let hint = hint_for(c.name, c.level).unwrap_or("see the WARN line below");
+        format!(
+            "health: DEGRADED - nothing failed, {warns} warning(s). Look first: {} ({}). Next step: {hint}",
+            c.name, c.detail
+        )
+    } else if unknowns > 0 {
+        format!(
+            "health: UNKNOWN - no failures found, but {unknowns} check(s) could not run (probe missing or timed out), so this is not a clean bill of health. Next step: check the ???? lines below; on a Pure/container host some probes are expected to be absent."
+        )
+    } else {
+        "health: OK - all checks passed. No action needed.".into()
+    }
+}
+
 fn doctor_text(checks: &[Check]) -> String {
     let count = |level: Level| checks.iter().filter(|c| c.level == level).count();
-    let mut out = String::from("oxctl doctor\n");
+    let mut out = format!("oxctl doctor\n{}\n", health_summary(checks));
     for c in checks {
         out += &format!("[{}] {:<14} {}\n", c.level.tag(), c.name, c.detail);
         if let Some(h) = hint_for(c.name, c.level) {
@@ -1016,10 +1059,11 @@ fn doctor_text(checks: &[Check]) -> String {
         }
     }
     out += &format!(
-        "summary: {} fail, {} warn, {} pass",
+        "summary: {} fail, {} warn, {} pass, {} unknown",
         count(Level::Fail),
         count(Level::Warn),
-        count(Level::Pass)
+        count(Level::Pass),
+        count(Level::Unknown)
     );
     out
 }
@@ -1310,10 +1354,13 @@ fn format_net(interfaces: &[(String, String, String)], has_default: bool, json: 
     for (name, state, mac) in interfaces {
         out += &format!("{name:<12} {state:<8} {mac}\n");
     }
+    if interfaces.is_empty() {
+        out += "no network interfaces found in /sys/class/net - likely no NIC driver loaded or running in a container without network. Next step: `oxctl doctor` (default-route/dns checks), then check the cable/VM network adapter.\n";
+    }
     out += if has_default {
         "default route: present"
     } else {
-        "default route: none (IPv4)"
+        "default route: none (IPv4) - this host cannot reach other networks; likely DHCP got no lease or the link is down. Next step: check the interface state above is up, then `oxctl doctor` and re-check cabling/DHCP."
     };
     out
 }
@@ -1388,8 +1435,17 @@ fn service(args: &[String]) -> (String, u8) {
         return ("usage: oxctl service <unit>".into(), 2);
     }
     match probe("systemctl", &["status", unit, "--no-pager", "-n", "20"]) {
-        Some((ok, t)) => (t, u8::from(!ok)),
-        None => ("systemctl not available on this host".into(), 1),
+        Some((ok, t)) if !t.trim().is_empty() => (t, u8::from(!ok)),
+        Some((_, _)) => (
+            format!(
+                "oxctl service: no status for {unit:?} - the unit may not exist or systemd did not answer. Next step: `systemctl list-units --all | grep {unit}` to check the exact name, then `oxctl doctor`."
+            ),
+            1,
+        ),
+        None => (
+            "oxctl service: systemctl not available on this host, so unit status cannot be shown (expected on Oxidation Pure, which has no systemd). Next step: run `oxctl doctor` for a health summary and `oxctl status` for host state.".into(),
+            1,
+        ),
     }
 }
 
@@ -1404,8 +1460,15 @@ fn log(args: &[String]) -> (String, u8) {
         a.push(u.as_str());
     }
     match probe("journalctl", &a) {
-        Some((ok, t)) => (t, u8::from(!ok)),
-        None => ("journalctl not available on this host".into(), 1),
+        Some((ok, t)) if !t.trim().is_empty() => (t, u8::from(!ok)),
+        Some((_, _)) => (
+            "oxctl log: journal returned nothing - the unit may not exist or has not logged this boot. Next step: `oxctl log` for the whole journal, or `oxctl doctor` if a service is failing.".into(),
+            1,
+        ),
+        None => (
+            "oxctl log: journalctl not available on this host, so logs cannot be shown (expected on Oxidation Pure, which has no systemd journal). Next step: run `oxctl doctor` for a health summary; boot messages are on the console.".into(),
+            1,
+        ),
     }
 }
 
@@ -1945,7 +2008,52 @@ mod tests {
         assert!(lines
             .last()
             .unwrap()
-            .starts_with("summary: 2 fail, 1 warn, 1 pass"));
+            .starts_with("summary: 2 fail, 1 warn, 1 pass, 0 unknown"));
+    }
+
+    #[test]
+    fn health_summary_verdict_and_next_step() {
+        let ok = health_summary(&[chk("dns", Level::Pass)]);
+        assert!(ok.starts_with("health: OK"), "{ok}");
+        let broken = health_summary(&[chk("dns", Level::Warn), chk("failed-units", Level::Fail)]);
+        assert!(broken.starts_with("health: BROKEN"), "{broken}");
+        assert!(broken.contains("Fix first: failed-units"), "{broken}");
+        assert!(broken.contains("systemctl --failed"), "{broken}");
+        let degraded = health_summary(&[chk("tpm", Level::Warn), chk("dns", Level::Pass)]);
+        assert!(degraded.starts_with("health: DEGRADED"), "{degraded}");
+        assert!(degraded.contains("Look first: tpm"), "{degraded}");
+        // Unknown alone must not read as healthy.
+        let unknown = health_summary(&[chk("selinux", Level::Unknown)]);
+        assert!(unknown.starts_with("health: UNKNOWN"), "{unknown}");
+        assert!(unknown.contains("not a clean bill of health"), "{unknown}");
+        // Doctor text leads with the verdict, before the check list.
+        let out = doctor_text(&[chk("failed-units", Level::Fail)]);
+        assert!(
+            out.lines().nth(1).unwrap().starts_with("health: BROKEN"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn failed_units_detail_names_units() {
+        let (_, detail) = failed_units_check(Some(&(
+            true,
+            "\u{25cf} a.service loaded failed failed A\nb.service loaded failed failed B\nc.service loaded failed failed C\nd.service loaded failed failed D".into(),
+        )));
+        assert_eq!(
+            detail,
+            "4 failed unit(s): a.service, b.service, c.service, +1 more"
+        );
+    }
+
+    #[test]
+    fn net_text_explains_missing_route_and_interfaces() {
+        let out = format_net(&[], false, false);
+        assert!(out.contains("no network interfaces found"), "{out}");
+        assert!(out.contains("oxctl doctor"), "{out}");
+        assert!(out.contains("DHCP got no lease"), "{out}");
+        // JSON shape is unchanged by the text guidance.
+        assert!(!format_net(&[], false, true).contains("Next step"));
     }
 
     #[test]
