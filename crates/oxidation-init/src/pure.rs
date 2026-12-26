@@ -4023,16 +4023,17 @@ fn run_console_login() -> io::Result<()> {
     // One buffered deadline reader for every prompt, so
     // typeahead past a newline survives to the next prompt
     // and every prompt is bounded (see console_auth for the
-    // policy: 600 s username / press-Enter, 180 s password,
-    // bounded operator override). A timeout re-prompts in
-    // this loop rather than exiting into PID 1's respawn
-    // backoff: the console stays immediately available, the
-    // shadow is reloaded on the next pass, and no respawn
+    // policy: fixed 600 s username / press-Enter, 180 s
+    // password in shipped builds; only a non-shipped
+    // getty-test-timeout proof build can shorten them). A
+    // timeout re-prompts in this loop rather than exiting
+    // into PID 1's respawn backoff: the console stays
+    // immediately available, the shadow is reloaded on the
+    // next pass, and no respawn
     // churn or banner reprint is needed to clear a stale
     // partial line.
     let mut input = GettyInput::new(io::stdin());
-    let (username_timeout, password_timeout) =
-        getty_timeouts(env::var("OX_GETTY_INPUT_TIMEOUT_MS").ok().as_deref());
+    let (username_timeout, password_timeout) = getty_timeouts();
     let mut failures: u32 = 0;
     let mut announced_password_login = false;
     loop {

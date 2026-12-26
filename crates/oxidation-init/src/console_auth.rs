@@ -44,6 +44,15 @@
 //!   the next prompt), and the getty re-prompts. A timeout is
 //!   never a failed attempt: it does not feed the lockout
 //!   delay, so walking away mid-line cannot lock anyone out.
+//!   The deadlines are fixed in shipped builds: no environment
+//!   variable, `pure.conf` key, seed field, or kernel-cmdline
+//!   token can move them (the config/cmdline parsers accept a
+//!   fixed key set with no deadline key, and the shipped binary
+//!   does not read the environment for this). Only a non-shipped
+//!   proof build with the `getty-test-timeout` cargo feature
+//!   honours `OX_GETTY_INPUT_TIMEOUT_MS`, so a QEMU proof can
+//!   observe the timeout/re-prompt path in seconds; the shipped
+//!   image builders refuse a binary carrying that override.
 //!
 //! Zero `unsafe`: Argon2id is the pure-Rust `argon2` crate, echo
 //! suppression is rustix termios. No C shim, no PAM.
@@ -105,16 +114,41 @@ pub const GETTY_USERNAME_TIMEOUT: Duration = Duration::from_secs(600);
 /// sender must not be able to extend the hold either.
 pub const GETTY_PASSWORD_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// The getty prompt deadlines, with an operator/test
-/// override: `OX_GETTY_INPUT_TIMEOUT_MS` (set by PID 1 or
-/// root, the same trust as `OX_CONSOLE_SHADOW`) replaces
-/// both deadlines when it parses to 100 ms..=1 h. Anything
-/// else -- absent, malformed, zero, absurd -- falls through
-/// to the defaults, so the override can never disable the
-/// deadline or make it unbounded, only move it within
-/// bounds an operator chose. Pure function so the policy is
-/// unit-tested, not just described.
-pub fn getty_timeouts(env_value: Option<&str>) -> (Duration, Duration) {
+/// The getty prompt deadlines in a shipped build: the fixed
+/// 600 s / 180 s constants, full stop. There is deliberately
+/// no runtime override on this pre-auth path -- an environment
+/// variable would be settable by whoever controls PID 1's
+/// environment (the kernel passes unknown cmdline parameters
+/// to init as environment, and the getty inherits it), and a
+/// config/seed knob would put a pre-auth security deadline in
+/// shipped configuration. Neither an unauthenticated console
+/// user nor shipped config can move these deadlines, and they
+/// can never be disabled.
+#[cfg(not(feature = "getty-test-timeout"))]
+pub fn getty_timeouts() -> (Duration, Duration) {
+    (GETTY_USERNAME_TIMEOUT, GETTY_PASSWORD_TIMEOUT)
+}
+
+/// The getty prompt deadlines in a non-shipped proof build
+/// (`getty-test-timeout` cargo feature, never enabled by the
+/// shipped build scripts/workflows, and refused by the shipped
+/// image builders if present in the binary):
+/// `OX_GETTY_INPUT_TIMEOUT_MS` replaces both deadlines when it
+/// parses to 100 ms..=1 h, so a QEMU proof can observe the
+/// timeout/re-prompt path without waiting 600 s. Anything else
+/// falls through to the shipped defaults, so even a proof build
+/// cannot disable the deadline or make it unbounded.
+#[cfg(feature = "getty-test-timeout")]
+pub fn getty_timeouts() -> (Duration, Duration) {
+    getty_timeouts_with_override(std::env::var("OX_GETTY_INPUT_TIMEOUT_MS").ok().as_deref())
+}
+
+/// Bounded override parse, compiled only into proof builds and
+/// unit tests: the shipped binary contains neither this code
+/// nor the environment-variable name. Pure function so the
+/// bounds are unit-tested in every build, not just described.
+#[cfg(any(test, feature = "getty-test-timeout"))]
+fn getty_timeouts_with_override(env_value: Option<&str>) -> (Duration, Duration) {
     if let Some(ms) = env_value.and_then(|value| value.parse::<u64>().ok()) {
         if (100..=3_600_000).contains(&ms) {
             let timeout = Duration::from_millis(ms);
@@ -1101,27 +1135,37 @@ mod tests {
     }
 
     #[test]
-    fn getty_timeout_policy_defaults_and_bounded_override() {
-        assert_eq!(
-            getty_timeouts(None),
-            (GETTY_USERNAME_TIMEOUT, GETTY_PASSWORD_TIMEOUT)
-        );
+    fn getty_timeout_policy_fixed_defaults_and_bounded_proof_override() {
         assert_eq!(GETTY_USERNAME_TIMEOUT, Duration::from_secs(600));
         assert_eq!(GETTY_PASSWORD_TIMEOUT, Duration::from_secs(180));
-        // A valid override moves both deadlines together.
+        // The shipped entry point is the fixed constants. (In a
+        // proof build it reads the environment, so only assert
+        // this where the override is compiled out.)
+        #[cfg(not(feature = "getty-test-timeout"))]
         assert_eq!(
-            getty_timeouts(Some("2000")),
+            getty_timeouts(),
+            (GETTY_USERNAME_TIMEOUT, GETTY_PASSWORD_TIMEOUT)
+        );
+        // The proof-build override parse: absent or malformed
+        // falls through to the shipped defaults, a valid value
+        // moves both deadlines together, and malformed, zero,
+        // or absurd values can never disable the deadline or
+        // make it unbounded.
+        assert_eq!(
+            getty_timeouts_with_override(None),
+            (GETTY_USERNAME_TIMEOUT, GETTY_PASSWORD_TIMEOUT)
+        );
+        assert_eq!(
+            getty_timeouts_with_override(Some("2000")),
             (Duration::from_secs(2), Duration::from_secs(2))
         );
         assert_eq!(
-            getty_timeouts(Some("100")),
+            getty_timeouts_with_override(Some("100")),
             (Duration::from_millis(100), Duration::from_millis(100))
         );
-        // Malformed, zero, and absurd values can never
-        // disable the deadline or make it unbounded.
         for bad in ["", "soon", "0", "99", "3600001", "-5", " 2000"] {
             assert_eq!(
-                getty_timeouts(Some(bad)),
+                getty_timeouts_with_override(Some(bad)),
                 (GETTY_USERNAME_TIMEOUT, GETTY_PASSWORD_TIMEOUT),
                 "{bad:?}"
             );

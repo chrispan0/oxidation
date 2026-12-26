@@ -292,8 +292,13 @@ press-Enter prompts, 180 s at the password prompt): a line
 nobody finishes is discarded, the tty input queue is
 flushed so a partial password cannot leak into the next
 prompt, and the getty re-prompts without counting a failed
-attempt or feeding the lockout delay. The built-in oxsh
-fallback shell has no job control: Ctrl-C interrupts its
+attempt or feeding the lockout delay. The deadlines are
+fixed in shipped builds: no environment variable,
+`pure.conf` key, seed field, or kernel-cmdline token can
+move or disable them (a short-deadline override exists only
+in non-shipped `getty-test-timeout` proof builds, and the
+image builders refuse a binary carrying it). The built-in
+oxsh fallback shell has no job control: Ctrl-C interrupts its
 foreground `run` child, Ctrl-Z is disabled for the oxsh
 session so it cannot wedge the shell.
 

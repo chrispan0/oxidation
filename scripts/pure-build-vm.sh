@@ -200,6 +200,15 @@ for bin in oxidation-init oxidation-web oxidation-agent \
     *) echo "FAIL: $bin is not static musl: $desc" >&2; exit 1 ;;
   esac
 done
+# The getty input deadlines are fixed in shipped builds; the
+# OX_GETTY_INPUT_TIMEOUT_MS override exists only in non-shipped
+# getty-test-timeout proof builds. Refuse a proof binary here
+# (e.g. via OX_PURE_BIN_DIR) so it can never ship by accident:
+# the shipped binary must not even carry the env name.
+if grep -a -q "OX_GETTY_INPUT_TIMEOUT_MS" "$BIN/oxidation-init"; then
+  echo "FAIL: oxidation-init carries the getty-test-timeout proof override; rebuild without --features getty-test-timeout" >&2
+  exit 1
+fi
 
 # brush + coreutils are part of the shipped rootfs by default.
 # Prebuilt binaries win (CI / container builds); otherwise build

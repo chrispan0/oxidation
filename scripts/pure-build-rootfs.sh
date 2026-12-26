@@ -129,6 +129,14 @@ for b in "$oxidation_bin"/oxidation-* "$oxidation_bin"/oxctl "$oxidation_bin"/ox
 done
 # PID 1 entry point: Track A owns boot; this is the handoff symlink.
 ln -s ../usr/bin/oxidation-init "$out/sbin/init"
+# The getty input deadlines are fixed in shipped builds; the
+# OX_GETTY_INPUT_TIMEOUT_MS override exists only in non-shipped
+# getty-test-timeout proof builds. Refuse a proof binary so it
+# can never ship by accident (same guard as pure-build-vm.sh).
+if [ -f "$out/usr/bin/oxidation-init" ] && grep -a -q "OX_GETTY_INPUT_TIMEOUT_MS" "$out/usr/bin/oxidation-init"; then
+  echo "ERROR: oxidation-init carries the getty-test-timeout proof override; rebuild without --features getty-test-timeout" >&2
+  fail=1
+fi
 
 # Containers (alpha): the pull CLI ships by default, next to
 # oxctl compose. It is behind oxidation-contain's `https`

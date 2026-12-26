@@ -4,6 +4,18 @@ version.workspace=true
 edition.workspace=true
 license.workspace=true
 description="PID 1 service manager: container profile plus Oxidation Pure host profile"
+[features]
+# Proof/test builds ONLY: lets a QEMU proof shorten the console
+# getty input deadlines via OX_GETTY_INPUT_TIMEOUT_MS so the
+# timeout/re-prompt path is observable without waiting 600 s.
+# Never enable in a shipped image: the shipped builders
+# (scripts/pure-build-vm.sh, scripts/pure-build-rootfs.sh)
+# refuse an oxidation-init binary that carries the override,
+# and no shipped build script or workflow enables this feature.
+# Without it the env name is not compiled into the binary at
+# all and the deadlines are the fixed 600 s / 180 s constants.
+getty-test-timeout = []
+
 [dependencies]
 command-fds = "0.3.4"
 listenfd = "1.0.2"

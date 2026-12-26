@@ -67,6 +67,13 @@ jobs:
         run: cargo clippy -p oxidation-telemetry --all-targets --features rustls --locked -- -D warnings
       - name: cargo test (telemetry rustls)
         run: cargo test -p oxidation-telemetry --features rustls --locked
+      # The getty-test-timeout proof feature is never shipped,
+      # but its cfg path must not rot: clippy + test it here so
+      # the short-deadline proof route stays buildable.
+      - name: cargo clippy (init getty-test-timeout proof feature)
+        run: cargo clippy -p oxidation-init --all-targets --features getty-test-timeout --locked -- -D warnings
+      - name: cargo test (init getty-test-timeout proof feature)
+        run: cargo test -p oxidation-init --features getty-test-timeout --locked
       - name: Binary smoke probes
         run: tests/smoke.sh target/debug
 
