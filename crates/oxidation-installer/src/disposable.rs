@@ -25,18 +25,17 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::exec_plan::{self, BackupEvidence, Sha256};
+#[cfg(test)]
+use crate::gpt::crc32;
 use crate::gpt::{
-    crc32, expected_lbas, verify_gpt_regions, ExpectedPartition, GptRegions, ESP_TYPE_GUID,
-    GPT_ENTRIES, GPT_ENTRIES_BYTES, GPT_ENTRY_BYTES, LINUX_FS_TYPE_GUID, MIN_TOTAL_SECTORS,
-    SECTOR_BYTES,
+    expected_lbas, role_gpt_identity, verify_gpt_regions, write_gpt, ExpectedPartition, GptImage,
+    GptRegions, GptWritePartition, GPT_ENTRIES_BYTES, MIN_TOTAL_SECTORS, SECTOR_BYTES,
 };
 use crate::safety::{self, unescape_mount, PartitionPlanEntry};
 use crate::Answers;
 
 const SECTOR: u64 = SECTOR_BYTES as u64;
 const QCOW2_MAGIC: [u8; 4] = [0x51, 0x46, 0x49, 0xfb]; // "QFI\xfb"
-const ESP_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
-const LINUX_FS_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 
 // Linux fcntl ABI values. Keep this crate dependency-free.
 const O_NONBLOCK: i32 = if cfg!(any(
@@ -788,19 +787,6 @@ pub fn render_check(a: &Answers, report: &GateReport) -> String {
 
 // ------------------------------------------------------------ GPT write
 
-fn guid_bytes(guid: &str) -> [u8; 16] {
-    let hex: String = guid.chars().filter(|c| *c != '-').collect();
-    let mut raw = [0u8; 16];
-    for (i, byte) in raw.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
-    }
-    // GPT stores the first three GUID fields little-endian.
-    raw[0..4].reverse();
-    raw[4..6].reverse();
-    raw[6..8].reverse();
-    raw
-}
-
 fn derived_guid(seed: &str) -> [u8; 16] {
     let digest = sha256_hex(seed.as_bytes());
     let mut guid = [0u8; 16];
@@ -812,80 +798,59 @@ fn derived_guid(seed: &str) -> [u8; 16] {
     guid
 }
 
-fn partition_lbas(plan: &[PartitionPlanEntry]) -> Vec<(u64, u64)> {
-    plan.iter()
-        .map(|part| {
-            expected_lbas(part.start_mib, part.size_mib)
-                .expect("gate-validated partition plan range")
-        })
-        .collect()
-}
-
-fn gpt_entries(target: &DisposableTarget) -> Vec<u8> {
-    let mut entries = vec![0u8; (GPT_ENTRIES * GPT_ENTRY_BYTES) as usize];
-    let names = ["EFI System", "boot", "root"];
-    for (i, (part, (start, end))) in target
-        .partition_plan
-        .iter()
-        .zip(partition_lbas(&target.partition_plan))
-        .enumerate()
-    {
-        let offset = i * GPT_ENTRY_BYTES as usize;
-        let type_guid = if part.role == "efi" {
-            ESP_GUID
-        } else {
-            LINUX_FS_GUID
+/// Build the GPT regions for a gated target. Plan conversion is
+/// checked and the writer in `crate::gpt` validates the whole
+/// plan, so a target that somehow bypassed the gate (wrong
+/// partition count, unknown role, overflowing range, degenerate
+/// size) is refused with problems instead of panicking on a
+/// name-table index or wrapping arithmetic. GUID derivation is
+/// unchanged, so conforming gate plans produce byte-identical
+/// regions to the old inline writer.
+fn gpt_image(target: &DisposableTarget) -> Result<GptImage, Vec<String>> {
+    let mut plan = Vec::new();
+    for part in &target.partition_plan {
+        let Some((first_lba, last_lba)) = expected_lbas(part.start_mib, part.size_mib) else {
+            return Err(vec![format!(
+                "partition {} plan range {} MiB + {} MiB overflows or is empty",
+                part.role, part.start_mib, part.size_mib
+            )]);
         };
-        entries[offset..offset + 16].copy_from_slice(&guid_bytes(type_guid));
-        entries[offset + 16..offset + 32]
-            .copy_from_slice(&derived_guid(&format!("{}:{}", target.serial, part.role)));
-        entries[offset + 32..offset + 40].copy_from_slice(&start.to_le_bytes());
-        entries[offset + 40..offset + 48].copy_from_slice(&end.to_le_bytes());
-        for (j, unit) in names[i].encode_utf16().enumerate() {
-            entries[offset + 56 + j * 2..offset + 58 + j * 2].copy_from_slice(&unit.to_le_bytes());
-        }
+        plan.push(GptWritePartition {
+            role: part.role,
+            first_lba,
+            last_lba,
+            unique_guid: derived_guid(&format!("{}:{}", target.serial, part.role)),
+        });
     }
-    entries
-}
-
-fn gpt_header(
-    target: &DisposableTarget,
-    current_lba: u64,
-    backup_lba: u64,
-    entries_lba: u64,
-    entries_crc: u32,
-) -> [u8; SECTOR as usize] {
     let total_sectors = target.virtual_size / SECTOR;
-    let mut header = [0u8; SECTOR as usize];
-    header[0..8].copy_from_slice(b"EFI PART");
-    header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // revision 1.0
-    header[12..16].copy_from_slice(&92u32.to_le_bytes()); // header size
-    header[24..32].copy_from_slice(&current_lba.to_le_bytes());
-    header[32..40].copy_from_slice(&backup_lba.to_le_bytes());
-    header[40..48].copy_from_slice(&34u64.to_le_bytes()); // first usable
-    header[48..56].copy_from_slice(&(total_sectors - 34).to_le_bytes()); // last usable
-    header[56..72].copy_from_slice(&derived_guid(&format!("{}:disk", target.serial)));
-    header[72..80].copy_from_slice(&entries_lba.to_le_bytes());
-    header[80..84].copy_from_slice(&GPT_ENTRIES.to_le_bytes());
-    header[84..88].copy_from_slice(&GPT_ENTRY_BYTES.to_le_bytes());
-    header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-    let crc = crc32(&header[..92]);
-    header[16..20].copy_from_slice(&crc.to_le_bytes());
-    header
-}
-
-fn protective_mbr(target: &DisposableTarget) -> [u8; SECTOR as usize] {
-    let mut mbr = [0u8; SECTOR as usize];
-    let sectors = (target.virtual_size / SECTOR - 1).min(u64::from(u32::MAX)) as u32;
-    mbr[446] = 0x00; // not bootable
-    mbr[447..450].copy_from_slice(&[0x00, 0x02, 0x00]); // starting CHS
-    mbr[450] = 0xee; // GPT protective
-    mbr[451..454].copy_from_slice(&[0xff, 0xff, 0xff]); // ending CHS
-    mbr[454..458].copy_from_slice(&1u32.to_le_bytes()); // starting LBA
-    mbr[458..462].copy_from_slice(&sectors.to_le_bytes());
-    mbr[510] = 0x55;
-    mbr[511] = 0xaa;
-    mbr
+    let image = write_gpt(
+        total_sectors,
+        derived_guid(&format!("{}:disk", target.serial)),
+        &plan,
+    )?;
+    // Round-trip self-check before any byte reaches the file:
+    // writer output must verify clean for the same plan.
+    let expected: Vec<ExpectedPartition<'_>> = plan
+        .iter()
+        .map(|part| {
+            let (name, type_guid) = role_gpt_identity(part.role).unwrap_or(("", [0; 16]));
+            ExpectedPartition {
+                first_lba: part.first_lba,
+                last_lba: part.last_lba,
+                type_guid,
+                name,
+            }
+        })
+        .collect();
+    let problems = verify_gpt_regions(total_sectors, &image.regions(), &expected);
+    if problems.is_empty() {
+        Ok(image)
+    } else {
+        Err(problems
+            .into_iter()
+            .map(|problem| format!("GPT writer self-check: {problem}"))
+            .collect())
+    }
 }
 
 fn write_at(file: &mut File, offset: u64, data: &[u8]) -> Result<(), String> {
@@ -914,11 +879,11 @@ pub fn verify_gpt(file: &mut File, target: &DisposableTarget) -> Vec<String> {
     }
     let mut expected = Vec::new();
     for part in &target.partition_plan {
-        let (name, type_guid) = match part.role {
-            "efi" => ("EFI System", ESP_TYPE_GUID),
-            "boot" => ("boot", LINUX_FS_TYPE_GUID),
-            "root" => ("root", LINUX_FS_TYPE_GUID),
-            role => return vec![format!("partition plan role {role:?} has no GPT name")],
+        let Some((name, type_guid)) = role_gpt_identity(part.role) else {
+            return vec![format!(
+                "partition plan role {:?} has no GPT name",
+                part.role
+            )];
         };
         let Some((first_lba, last_lba)) = expected_lbas(part.start_mib, part.size_mib) else {
             return vec![format!(
@@ -1103,8 +1068,10 @@ fn execute_with_probe(
                     .into()]);
             }
             let total_sectors = target.virtual_size / SECTOR;
-            let entries = gpt_entries(&target);
-            let entries_crc = crc32(&entries);
+            // The writer validates the plan and total before any
+            // byte is built; a refusal here writes nothing.
+            let image = gpt_image(&target)?;
+            let entries = &image.entries;
             let zeros = vec![0u8; safety::MIB as usize];
             let write = |file: &mut File| -> Result<(), String> {
                 let sync = |file: &mut File| {
@@ -1114,38 +1081,44 @@ fn execute_with_probe(
                 // Clear stale filesystem magic at each planned
                 // partition head first; this touches neither GPT copy.
                 for part in &target.partition_plan {
-                    write_at(file, part.start_mib * safety::MIB, &zeros)?;
+                    let offset = part
+                        .start_mib
+                        .checked_mul(safety::MIB)
+                        .ok_or_else(|| "partition head offset overflows".to_string())?;
+                    write_at(file, offset, &zeros)?;
                 }
                 // Backup GPT first, synced, then primary: an
                 // interruption leaves at least one complete GPT copy
                 // (the old primary, then the new backup) usable.
-                write_at(file, (total_sectors - 33) * SECTOR, &entries)?;
+                // Offsets derive from the writer-validated total
+                // (>= 68 sectors, and total * SECTOR <= virtual
+                // size), but stay checked regardless.
+                let sector_offset = |lba: u64| {
+                    lba.checked_mul(SECTOR)
+                        .ok_or_else(|| "GPT region offset overflows".to_string())
+                };
+                write_at(file, sector_offset(total_sectors - 33)?, entries)?;
                 write_at(
                     file,
-                    (total_sectors - 1) * SECTOR,
-                    &gpt_header(
-                        &target,
-                        total_sectors - 1,
-                        1,
-                        total_sectors - 33,
-                        entries_crc,
-                    ),
+                    sector_offset(total_sectors - 1)?,
+                    &image.backup_header,
                 )?;
                 sync(file)?;
-                write_at(file, 2 * SECTOR, &entries)?;
-                write_at(
-                    file,
-                    SECTOR,
-                    &gpt_header(&target, 1, total_sectors - 1, 2, entries_crc),
-                )?;
-                write_at(file, 0, &protective_mbr(&target))?;
+                write_at(file, 2 * SECTOR, entries)?;
+                write_at(file, SECTOR, &image.primary_header)?;
+                write_at(file, 0, &image.mbr)?;
                 sync(file)?;
                 // Finally clear the reserve space around both GPTs
                 // (stale signatures) without touching either copy.
                 let head_reserve = safety::MIB - 34 * SECTOR;
                 write_at(file, 34 * SECTOR, &zeros[..head_reserve as usize])?;
-                let tail_start = target.virtual_size - safety::MIB;
-                let tail_reserve = (total_sectors - 33) * SECTOR - tail_start;
+                let tail_start = target
+                    .virtual_size
+                    .checked_sub(safety::MIB)
+                    .ok_or_else(|| "image is smaller than the GPT tail reserve".to_string())?;
+                let tail_reserve = sector_offset(total_sectors - 33)?
+                    .checked_sub(tail_start)
+                    .ok_or_else(|| "GPT tail reserve underflows".to_string())?;
                 write_at(file, tail_start, &zeros[..tail_reserve as usize])?;
                 sync(file)
             };
@@ -1284,10 +1257,82 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn golden_target() -> DisposableTarget {
+        DisposableTarget {
+            canonical: PathBuf::from("/tmp/vm.img"),
+            kind: ImageKind::Raw,
+            file_size: VIRTUAL,
+            virtual_size: VIRTUAL,
+            dev: 1,
+            ino: 2,
+            serial: "DISP-0123456789abcdef".into(),
+            expected_wipe_phrase: String::new(),
+            partition_plan: vec![
+                PartitionPlanEntry {
+                    role: "efi",
+                    start_mib: 1,
+                    size_mib: 512,
+                    filesystem: "vfat",
+                },
+                PartitionPlanEntry {
+                    role: "boot",
+                    start_mib: 513,
+                    size_mib: 1024,
+                    filesystem: "ext4",
+                },
+                PartitionPlanEntry {
+                    role: "root",
+                    start_mib: 1537,
+                    size_mib: 10750,
+                    filesystem: "xfs",
+                },
+            ],
+            had_gpt: false,
+        }
+    }
+
     #[test]
-    fn gpt_wire_guids_match_writer_strings() {
-        assert_eq!(guid_bytes(ESP_GUID), ESP_TYPE_GUID);
-        assert_eq!(guid_bytes(LINUX_FS_GUID), LINUX_FS_TYPE_GUID);
+    fn gpt_writer_output_is_byte_identical_to_inline_writer() {
+        // Golden values captured from the pre-extraction inline
+        // writer (gpt_entries/gpt_header/protective_mbr) at the
+        // base commit for this exact target.
+        let image = gpt_image(&golden_target()).unwrap();
+        assert_eq!(crc32(&image.mbr), 0x9098_98e0);
+        assert_eq!(crc32(&image.primary_header), 0xf397_191b);
+        assert_eq!(crc32(&image.backup_header), 0x06f9_b570);
+        assert_eq!(crc32(&image.entries), 0xdc4c_6a83);
+        assert_eq!(
+            sha256_hex(&image.entries),
+            "4b02bd01592fe40f1f890d93cc495b369046e7ebb3b0cac4eb9a5bb321af50ed"
+        );
+        assert_eq!(
+            sha256_hex(&image.primary_header),
+            "01a916d7de09a1c025e51abfcd2ea2e33c7b8eb10428bf550260642cbb820bc7"
+        );
+    }
+
+    #[test]
+    fn gpt_image_refuses_ungated_targets_without_panicking() {
+        // A fourth partition panicked the old writer's name-table
+        // index; an unknown role was silently misnamed; a
+        // degenerate size underflowed the header arithmetic.
+        let mut target = golden_target();
+        target.partition_plan.push(PartitionPlanEntry {
+            role: "swap",
+            start_mib: 12287,
+            size_mib: 1,
+            filesystem: "swap",
+        });
+        assert!(gpt_image(&target).is_err());
+        let mut target = golden_target();
+        target.partition_plan[2].role = "swap";
+        assert!(gpt_image(&target).is_err());
+        let mut target = golden_target();
+        target.virtual_size = 0;
+        assert!(gpt_image(&target).is_err());
+        let mut target = golden_target();
+        target.partition_plan[0].size_mib = u64::MAX;
+        assert!(gpt_image(&target).is_err());
     }
 
     #[test]

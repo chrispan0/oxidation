@@ -65,13 +65,20 @@ Targets:
   No GPT/cpio parser exists in the crate and the FAT parser is
   third-party fatfs, so this covers the disk-facing code we own.
 
-- `installer_gpt` - legacy installer GPT verifier (extracted
-  from `disposable::verify_gpt` into a separable slice parser):
-  canonical-image mutations with optional CRC repair and
-  backup-copy, sampled single-byte flips all refused, raw
-  hostile regions/plans (>128 entries, degenerate totals), and
-  checked MiB-to-LBA plan conversion. Header-claimed LBAs are
-  compared, never seeked to.
+- `installer_gpt` - legacy installer GPT writer and verifier
+  (extracted from `disposable::verify_gpt` and its inline
+  writer into separable pure logic): canonical-image mutations
+  with optional CRC repair and backup-copy, sampled
+  single-byte flips all refused, raw hostile regions/plans
+  (>128 entries, degenerate totals), and checked MiB-to-LBA
+  plan conversion. Header-claimed LBAs are compared, never
+  seeked to. Every iteration also round-trips the writer: a
+  conforming efi/boot/root plan is accepted, deterministic,
+  and verifies clean under the parser, while arbitrary plans
+  (wrong count, unknown/duplicate roles, zero/huge/
+  overlapping/out-of-usable ranges, degenerate totals,
+  zero/duplicate/disk-equal GUIDs) are refused with a bounded
+  problem list or independently satisfy the gate shape.
 
 Run one (nightly required by cargo-fuzz):
 

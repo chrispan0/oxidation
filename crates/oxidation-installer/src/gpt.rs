@@ -1,7 +1,11 @@
-//! Separable GPT verifier for the disposable-image rehearsal.
+//! Separable GPT writer and verifier for the disposable-image
+//! rehearsal.
 //!
 //! This module is pure slice logic: no file, plan, or host state.
-//! The caller (`disposable::verify_gpt`) reads the five fixed
+//! `write_gpt` builds the five fixed regions for a validated
+//! plan and refuses hostile or degenerate plans with a problem
+//! list instead of panicking; the caller
+//! (`disposable::verify_gpt`) reads the five fixed
 //! regions a GPT occupies -- protective MBR, primary header,
 //! primary entries, backup entries, backup header -- at offsets
 //! derived from the *expected* disk size, and this module decides
@@ -118,6 +122,225 @@ pub fn expected_lbas(start_mib: u64, size_mib: u64) -> Option<(u64, u64)> {
     Some((first, last))
 }
 
+/// GPT name and type GUID for a plan role, or `None` for a role
+/// the writer does not emit. The single role mapping shared by
+/// the writer and the rehearsal verifier.
+pub fn role_gpt_identity(role: &str) -> Option<(&'static str, [u8; 16])> {
+    match role {
+        "efi" => Some(("EFI System", ESP_TYPE_GUID)),
+        "boot" => Some(("boot", LINUX_FS_TYPE_GUID)),
+        "root" => Some(("root", LINUX_FS_TYPE_GUID)),
+        _ => None,
+    }
+}
+
+/// The exact role sequence the writer emits, in plan order. The
+/// old writer indexed a fixed name table by plan position, so a
+/// plan with more than three entries panicked and a reordered or
+/// unknown role was silently misnamed; the sequence is now
+/// validated before any byte is built.
+const WRITE_ROLES: [&str; 3] = ["efi", "boot", "root"];
+
+/// One partition to write, in plan order. GUIDs are supplied by
+/// the caller (the rehearsal derives them from the image
+/// serial); the writer validates them like the verifier does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GptWritePartition<'a> {
+    /// Plan role: exactly `efi`, `boot`, `root` in that order.
+    pub role: &'a str,
+    /// First LBA of the partition.
+    pub first_lba: u64,
+    /// Last LBA of the partition (inclusive).
+    pub last_lba: u64,
+    /// Unique partition GUID, GPT wire byte order.
+    pub unique_guid: [u8; 16],
+}
+
+/// The GPT regions `write_gpt` built. Primary and backup entry
+/// arrays are byte-identical by construction, so one array is
+/// stored and `regions` borrows it for both copies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GptImage {
+    /// LBA 0, the protective MBR.
+    pub mbr: [u8; SECTOR_BYTES],
+    /// LBA 1.
+    pub primary_header: [u8; SECTOR_BYTES],
+    /// LBAs 2..=33 and `total-33..=total-2`.
+    pub entries: Vec<u8>,
+    /// LBA `total-1`.
+    pub backup_header: [u8; SECTOR_BYTES],
+}
+
+impl GptImage {
+    /// Borrow as the five regions `verify_gpt_regions` checks.
+    pub fn regions(&self) -> GptRegions<'_> {
+        GptRegions {
+            mbr: &self.mbr,
+            primary_header: &self.primary_header,
+            primary_entries: &self.entries,
+            backup_entries: &self.entries,
+            backup_header: &self.backup_header,
+        }
+    }
+}
+
+fn gpt_header(
+    total_sectors: u64,
+    disk_guid: [u8; 16],
+    current_lba: u64,
+    backup_lba: u64,
+    entries_lba: u64,
+    entries_crc: u32,
+) -> [u8; SECTOR_BYTES] {
+    let mut header = [0u8; SECTOR_BYTES];
+    header[0..8].copy_from_slice(b"EFI PART");
+    header[8..12].copy_from_slice(&REVISION.to_le_bytes());
+    header[12..16].copy_from_slice(&(HEADER_BYTES as u32).to_le_bytes());
+    header[24..32].copy_from_slice(&current_lba.to_le_bytes());
+    header[32..40].copy_from_slice(&backup_lba.to_le_bytes());
+    header[40..48].copy_from_slice(&FIRST_USABLE_LBA.to_le_bytes());
+    // Caller validated total_sectors >= MIN_TOTAL_SECTORS.
+    header[48..56].copy_from_slice(&(total_sectors - FIRST_USABLE_LBA).to_le_bytes());
+    header[56..72].copy_from_slice(&disk_guid);
+    header[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    header[80..84].copy_from_slice(&GPT_ENTRIES.to_le_bytes());
+    header[84..88].copy_from_slice(&GPT_ENTRY_BYTES.to_le_bytes());
+    header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
+    let crc = crc32(&header[..HEADER_BYTES]);
+    header[16..20].copy_from_slice(&crc.to_le_bytes());
+    header
+}
+
+/// Build the canonical GPT for a disk of `total_sectors` and the
+/// gate plan (exactly `efi`, `boot`, `root`, in order, ranges
+/// inside the usable LBAs and non-overlapping, GUIDs non-zero
+/// and mutually distinct). Anything else is refused with every
+/// problem found and no bytes built; this never panics, indexes
+/// by plan position unchecked, or wraps arithmetic on hostile
+/// totals, counts, roles, ranges, or GUIDs. Accepted output
+/// verifies clean under `verify_gpt_regions` for the same plan.
+pub fn write_gpt(
+    total_sectors: u64,
+    disk_guid: [u8; 16],
+    plan: &[GptWritePartition<'_>],
+) -> Result<GptImage, Vec<String>> {
+    let mut problems = Vec::new();
+    if total_sectors < MIN_TOTAL_SECTORS {
+        problems.push(format!(
+            "disk of {total_sectors} sectors is too small for a GPT \
+             (needs at least {MIN_TOTAL_SECTORS})"
+        ));
+    }
+    if plan.len() != WRITE_ROLES.len() {
+        problems.push(format!(
+            "partition plan has {} entries, the GPT writer emits \
+             exactly {} (efi, boot, root)",
+            plan.len(),
+            WRITE_ROLES.len()
+        ));
+    }
+    if !problems.is_empty() {
+        // Degenerate total or count: refuse without touching
+        // ranges or GUIDs, so a hostile plan length costs O(1).
+        return Err(problems);
+    }
+    let last_usable = total_sectors - FIRST_USABLE_LBA;
+    if disk_guid == [0; 16] {
+        problems.push("disk GUID is zero".into());
+    }
+    let mut previous_last: Option<u64> = None;
+    for (i, part) in plan.iter().enumerate() {
+        if part.role != WRITE_ROLES[i] {
+            // The role value itself is not echoed: it is
+            // caller-controlled and could be huge or carry
+            // control characters into logs.
+            problems.push(format!(
+                "partition {} role is not {:?} (plan must be exactly \
+                 efi, boot, root, in order)",
+                i + 1,
+                WRITE_ROLES[i]
+            ));
+        }
+        if part.first_lba > part.last_lba
+            || part.first_lba < FIRST_USABLE_LBA
+            || part.last_lba > last_usable
+        {
+            problems.push(format!(
+                "partition {} LBAs {}..={} are outside the usable \
+                 range {FIRST_USABLE_LBA}..={last_usable}",
+                i + 1,
+                part.first_lba,
+                part.last_lba
+            ));
+        }
+        if let Some(previous) = previous_last {
+            if part.first_lba <= previous {
+                problems.push(format!(
+                    "partition {} overlaps or is out of order \
+                     (starts {}, previous ends {previous})",
+                    i + 1,
+                    part.first_lba
+                ));
+            }
+        }
+        previous_last = Some(part.last_lba);
+        if part.unique_guid == [0; 16] {
+            problems.push(format!("partition {} unique GUID is zero", i + 1));
+        } else if part.unique_guid == disk_guid
+            || plan[..i]
+                .iter()
+                .any(|earlier| earlier.unique_guid == part.unique_guid)
+        {
+            problems.push(format!(
+                "partition {} unique GUID duplicates the disk or an \
+                 earlier partition GUID",
+                i + 1
+            ));
+        }
+    }
+    if !problems.is_empty() {
+        return Err(problems);
+    }
+
+    let mut entries = vec![0u8; GPT_ENTRIES_BYTES];
+    for (i, part) in plan.iter().enumerate() {
+        let offset = i * GPT_ENTRY_BYTES as usize;
+        // Roles were validated above, so the identity exists;
+        // fall back to refusing rather than indexing blindly.
+        let Some((name, type_guid)) = role_gpt_identity(part.role) else {
+            return Err(vec![format!("partition {} role has no GPT name", i + 1)]);
+        };
+        entries[offset..offset + 16].copy_from_slice(&type_guid);
+        entries[offset + 16..offset + 32].copy_from_slice(&part.unique_guid);
+        entries[offset + 32..offset + 40].copy_from_slice(&part.first_lba.to_le_bytes());
+        entries[offset + 40..offset + 48].copy_from_slice(&part.last_lba.to_le_bytes());
+        for (j, unit) in name.encode_utf16().enumerate() {
+            entries[offset + 56 + j * 2..offset + 58 + j * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+    let entries_crc = crc32(&entries);
+    Ok(GptImage {
+        mbr: expected_mbr(total_sectors),
+        primary_header: gpt_header(
+            total_sectors,
+            disk_guid,
+            1,
+            total_sectors - 1,
+            2,
+            entries_crc,
+        ),
+        backup_header: gpt_header(
+            total_sectors,
+            disk_guid,
+            total_sectors - 1,
+            1,
+            total_sectors - 1 - GPT_ENTRIES_SECTORS,
+            entries_crc,
+        ),
+        entries,
+    })
+}
+
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]))
 }
@@ -126,8 +349,8 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap_or([0; 8]))
 }
 
-/// The protective MBR the writer emits for a disk of
-/// `total_sectors`, byte for byte.
+/// The protective MBR for a disk of `total_sectors`, byte for
+/// byte: emitted by `write_gpt`, expected by the verifier.
 fn expected_mbr(total_sectors: u64) -> [u8; SECTOR_BYTES] {
     let mut mbr = [0u8; SECTOR_BYTES];
     let sectors = total_sectors.saturating_sub(1).min(u64::from(u32::MAX)) as u32;
@@ -674,6 +897,134 @@ mod tests {
         assert_eq!(expected_lbas(u64::MAX, 1), None);
         assert_eq!(expected_lbas(1, u64::MAX), None);
         assert_eq!(expected_lbas(u64::MAX / MIB + 1, 1), None);
+    }
+
+    fn write_plan() -> Vec<GptWritePartition<'static>> {
+        plan()
+            .iter()
+            .enumerate()
+            .map(|(i, part)| GptWritePartition {
+                role: WRITE_ROLES[i],
+                first_lba: part.first_lba,
+                last_lba: part.last_lba,
+                unique_guid: {
+                    let mut guid = [0u8; 16];
+                    guid[0] = 0xa0 + i as u8;
+                    guid
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn writer_output_matches_canonical_and_verifies_clean() {
+        let expected = plan();
+        let mut disk_guid = [0u8; 16];
+        disk_guid[0] = 0xd1;
+        let image = write_gpt(TOTAL, disk_guid, &write_plan()).unwrap();
+        // Byte-identical to the verifier tests' canonical builder.
+        let (mbr, primary, entries) = canonical(TOTAL, &expected);
+        assert_eq!(image.mbr.as_slice(), mbr.as_slice());
+        assert_eq!(image.primary_header.as_slice(), primary.as_slice());
+        assert_eq!(image.entries, entries);
+        assert_eq!(
+            image.backup_header.as_slice(),
+            backup_header(TOTAL, &entries).as_slice()
+        );
+        assert!(verify_gpt_regions(TOTAL, &image.regions(), &expected).is_empty());
+        // Deterministic.
+        assert_eq!(image, write_gpt(TOTAL, disk_guid, &write_plan()).unwrap());
+    }
+
+    #[test]
+    fn writer_refuses_hostile_and_degenerate_plans() {
+        let mut disk_guid = [0u8; 16];
+        disk_guid[0] = 0xd1;
+        let good = write_plan();
+        let refuse = |total: u64, disk: [u8; 16], plan: &[GptWritePartition<'_>]| {
+            let problems = write_gpt(total, disk, plan).unwrap_err();
+            assert!(!problems.is_empty() && problems.len() <= 16, "{problems:?}");
+        };
+        // Degenerate and huge totals.
+        for total in [0, 1, 33, MIN_TOTAL_SECTORS - 1] {
+            refuse(total, disk_guid, &good);
+        }
+        // Three partitions cannot fit the smallest legal disk
+        // (one usable LBA), but do fit at 71 sectors.
+        refuse(MIN_TOTAL_SECTORS, disk_guid, &good);
+        let tiny: Vec<_> = (0..3)
+            .map(|i| GptWritePartition {
+                role: WRITE_ROLES[i],
+                first_lba: FIRST_USABLE_LBA + i as u64,
+                last_lba: FIRST_USABLE_LBA + i as u64,
+                unique_guid: [0xa0 + i as u8; 16],
+            })
+            .collect();
+        let image = write_gpt(71, disk_guid, &tiny).unwrap();
+        let expected: Vec<_> = tiny
+            .iter()
+            .map(|part| {
+                let (name, type_guid) = role_gpt_identity(part.role).unwrap();
+                ExpectedPartition {
+                    first_lba: part.first_lba,
+                    last_lba: part.last_lba,
+                    type_guid,
+                    name,
+                }
+            })
+            .collect();
+        assert!(verify_gpt_regions(71, &image.regions(), &expected).is_empty());
+        // A huge total is fine when the ranges fit.
+        assert!(write_gpt(u64::MAX, disk_guid, &good).is_ok());
+        // Wrong counts, including past the 128-entry array: the
+        // old writer panicked indexing its name table at 4.
+        refuse(TOTAL, disk_guid, &[]);
+        refuse(TOTAL, disk_guid, &good[..2]);
+        let mut four = good.clone();
+        four.push(good[2]);
+        refuse(TOTAL, disk_guid, &four);
+        refuse(TOTAL, disk_guid, &vec![good[0]; 200]);
+        // Unknown, duplicate, empty, and reordered roles.
+        for roles in [
+            ["efi", "boot", "swap"],
+            ["efi", "efi", "root"],
+            ["", "boot", "root"],
+            ["root", "boot", "efi"],
+            ["EFI", "boot", "root"],
+        ] {
+            let mut plan = good.clone();
+            for (part, role) in plan.iter_mut().zip(roles) {
+                part.role = role;
+            }
+            refuse(TOTAL, disk_guid, &plan);
+        }
+        // Zero, inverted, overlapping, out-of-usable, and huge
+        // ranges.
+        for (i, first, last) in [
+            (0usize, 0u64, 0u64),
+            (0, 2048, 2047),
+            (0, FIRST_USABLE_LBA - 1, 4095),
+            (2, good[2].first_lba, TOTAL - FIRST_USABLE_LBA + 1),
+            (2, good[2].first_lba, u64::MAX),
+            (1, good[0].last_lba, good[1].last_lba),
+            (1, good[0].first_lba, good[1].last_lba),
+        ] {
+            let mut plan = good.clone();
+            plan[i].first_lba = first;
+            plan[i].last_lba = last;
+            refuse(TOTAL, disk_guid, &plan);
+        }
+        // GUID edge cases.
+        refuse(TOTAL, [0; 16], &good);
+        let mut plan = good.clone();
+        plan[1].unique_guid = [0; 16];
+        refuse(TOTAL, disk_guid, &plan);
+        let mut plan = good.clone();
+        plan[1].unique_guid = plan[0].unique_guid;
+        refuse(TOTAL, disk_guid, &plan);
+        let mut plan = good.clone();
+        plan[2].unique_guid = disk_guid;
+        refuse(TOTAL, disk_guid, &plan);
     }
 
     #[test]

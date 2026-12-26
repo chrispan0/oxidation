@@ -1,14 +1,16 @@
 #![no_main]
-//! Legacy installer GPT verifier (`oxidation-installer::gpt`,
-//! extracted from `disposable::verify_gpt`): the five fixed GPT
-//! regions of a disposable image checked against the expected
-//! partition plan. The image bytes are hostile -- a corrupt or
-//! crafted header must never become a seek offset, a length, or
-//! an index, and acceptance must mean the regions are exactly
-//! the canonical GPT for the plan (protective MBR byte for
-//! byte, header geometry/reserved bytes exact, entry CRCs and
-//! header CRCs valid, planned entries exact, unused entries
-//! zero, GUIDs non-zero and distinct, backup identical).
+//! Legacy installer GPT writer and verifier
+//! (`oxidation-installer::gpt`, extracted from
+//! `disposable::verify_gpt` and its inline writer): the five
+//! fixed GPT regions of a disposable image checked against the
+//! expected partition plan, and the writer that builds them.
+//! The image bytes are hostile -- a corrupt or crafted header
+//! must never become a seek offset, a length, or an index, and
+//! acceptance must mean the regions are exactly the canonical
+//! GPT for the plan (protective MBR byte for byte, header
+//! geometry/reserved bytes exact, entry CRCs and header CRCs
+//! valid, planned entries exact, unused entries zero, GUIDs
+//! non-zero and distinct, backup identical).
 //!
 //! Structured input builds a canonical image for a chosen disk
 //! size, applies byte mutations, and optionally repairs the
@@ -20,11 +22,23 @@
 //! `expected_lbas` MiB-to-LBA conversion is checked against
 //! u128 arithmetic. The builder's CRC-32 is an independent
 //! table implementation cross-checked against the crate's.
+//!
+//! Every iteration also runs the writer round-trip: a
+//! conforming gate plan (efi/boot/root) must be accepted,
+//! verify clean under the parser for the same plan, and be
+//! deterministic; an arbitrary plan (wrong count, unknown or
+//! duplicate roles, zero/huge/overlapping/out-of-usable
+//! ranges, degenerate totals, zero/duplicate/disk-equal GUIDs)
+//! must either be refused with a bounded problem list or, if
+//! accepted, independently satisfy the gate shape and verify
+//! clean. The old writer indexed a fixed name table by plan
+//! position, so a fourth partition panicked.
 
 use libfuzzer_sys::fuzz_target;
 use oxidation_installer::gpt::{
-    crc32, expected_lbas, verify_gpt_regions, ExpectedPartition, GptRegions, ESP_TYPE_GUID,
-    GPT_ENTRIES, GPT_ENTRIES_BYTES, GPT_ENTRY_BYTES, LINUX_FS_TYPE_GUID, SECTOR_BYTES,
+    crc32, expected_lbas, role_gpt_identity, verify_gpt_regions, write_gpt, ExpectedPartition,
+    GptRegions, GptWritePartition, ESP_TYPE_GUID, GPT_ENTRIES, GPT_ENTRIES_BYTES, GPT_ENTRY_BYTES,
+    LINUX_FS_TYPE_GUID, SECTOR_BYTES,
 };
 
 const NAMES: [&str; 3] = ["EFI System", "boot", "root"];
@@ -281,6 +295,183 @@ fn assert_accepted_is_canonical(
     }
 }
 
+const WRITE_ROLES: [&str; 3] = ["efi", "boot", "root"];
+
+fn guid_from(cursor: &mut Cursor<'_>, disk_guid: [u8; 16], index: usize) -> [u8; 16] {
+    match cursor.byte() % 5 {
+        0 => [0; 16],
+        1 => disk_guid,
+        2 => [0xa0 + (index % 16) as u8; 16],
+        3 => {
+            let mut guid = [0u8; 16];
+            guid[0] = 0xa0 + (index % 16) as u8;
+            guid
+        }
+        _ => cursor.take(16).try_into().unwrap(),
+    }
+}
+
+/// Writer round-trip, run every iteration: a conforming plan is
+/// always accepted and verifies clean; an arbitrary plan is
+/// refused cleanly or independently satisfies the gate shape.
+fn writer_round_trip(cursor: &mut Cursor<'_>) {
+    // Conforming gate plan on a chosen total.
+    let totals = [
+        2048u64,
+        12 * 1024 * 2048,
+        u64::from(u32::MAX) + 4096,
+        u64::MAX,
+    ];
+    let total = totals[usize::from(cursor.byte()) % totals.len()];
+    let last_usable = total - 34;
+    let efi_last = 34 + u64::from(cursor.byte() % 100);
+    let boot_last = efi_last + 1 + u64::from(cursor.byte() % 100);
+    let root_last = (boot_last + 1 + u64::from(cursor.u16() % 500)).min(last_usable);
+    let ranges = [
+        (34, efi_last),
+        (efi_last + 1, boot_last),
+        (boot_last + 1, root_last),
+    ];
+    let mut disk_guid = [0u8; 16];
+    disk_guid[0] = 0xd1;
+    disk_guid[1] = cursor.byte();
+    let plan: Vec<GptWritePartition<'_>> = WRITE_ROLES
+        .iter()
+        .zip(ranges)
+        .enumerate()
+        .map(|(i, (role, (first_lba, last_lba)))| GptWritePartition {
+            role,
+            first_lba,
+            last_lba,
+            unique_guid: [0xa0 + i as u8; 16],
+        })
+        .collect();
+    let image = write_gpt(total, disk_guid, &plan).expect("conforming plan refused");
+    assert_eq!(image, write_gpt(total, disk_guid, &plan).unwrap());
+    let expected: Vec<ExpectedPartition<'_>> = plan
+        .iter()
+        .map(|part| {
+            let (name, type_guid) = role_gpt_identity(part.role).unwrap();
+            ExpectedPartition {
+                first_lba: part.first_lba,
+                last_lba: part.last_lba,
+                type_guid,
+                name,
+            }
+        })
+        .collect();
+    let problems = verify_gpt_regions(total, &image.regions(), &expected);
+    assert!(problems.is_empty(), "writer output refused: {problems:?}");
+
+    // Arbitrary, possibly hostile plan.
+    let total = match cursor.byte() % 6 {
+        0 => u64::from(cursor.byte()),
+        1 => [0u64, 1, 33, 67, 68, 71][usize::from(cursor.byte()) % 6],
+        2 => cursor.u64(),
+        3 => u64::MAX - u64::from(cursor.byte()),
+        _ => totals[usize::from(cursor.byte()) % totals.len()],
+    };
+    let count = if cursor.byte().is_multiple_of(2) {
+        usize::from(cursor.byte()) % 6
+    } else {
+        usize::from(cursor.byte()) % 140
+    };
+    let role_pool = ["efi", "boot", "root", "swap", "", "EFI", "efi"];
+    let disk_guid = match cursor.byte() % 3 {
+        0 => [0; 16],
+        1 => [0xd1; 16],
+        _ => cursor.take(16).try_into().unwrap(),
+    };
+    let mut plan: Vec<GptWritePartition<'_>> = Vec::new();
+    for i in 0..count {
+        let (first_lba, last_lba) = match cursor.byte() % 4 {
+            0 => (cursor.u64(), cursor.u64()),
+            1 => {
+                let first = 34 + u64::from(cursor.u16() % 2000);
+                (first, first + u64::from(cursor.u16() % 2000))
+            }
+            2 => (
+                [0u64, 33, 34, u64::MAX][usize::from(cursor.byte()) % 4],
+                [0u64, 34, u64::MAX][usize::from(cursor.byte()) % 3],
+            ),
+            _ => {
+                // Near-conforming sequential ranges.
+                let first = 34 + (i as u64) * 100;
+                (first, first + 99)
+            }
+        };
+        plan.push(GptWritePartition {
+            role: if cursor.byte().is_multiple_of(2) {
+                WRITE_ROLES.get(i).copied().unwrap_or("swap")
+            } else {
+                role_pool[usize::from(cursor.byte()) % role_pool.len()]
+            },
+            first_lba,
+            last_lba,
+            unique_guid: guid_from(cursor, disk_guid, i),
+        });
+    }
+    let first = write_gpt(total, disk_guid, &plan);
+    let second = write_gpt(total, disk_guid, &plan);
+    assert_eq!(first, second, "writer is not deterministic");
+    match first {
+        Ok(image) => {
+            // Acceptance independently implies the gate shape.
+            assert!(total >= 68);
+            assert_eq!(plan.len(), 3);
+            assert!(disk_guid != [0; 16]);
+            let mut previous_last = None;
+            let mut expected = Vec::new();
+            for (i, part) in plan.iter().enumerate() {
+                assert_eq!(part.role, WRITE_ROLES[i]);
+                assert!(part.first_lba >= 34 && part.first_lba <= part.last_lba);
+                assert!(part.last_lba <= total - 34);
+                if let Some(previous) = previous_last {
+                    assert!(part.first_lba > previous);
+                }
+                previous_last = Some(part.last_lba);
+                assert!(part.unique_guid != [0; 16] && part.unique_guid != disk_guid);
+                assert!(plan[..i]
+                    .iter()
+                    .all(|earlier| earlier.unique_guid != part.unique_guid));
+                let (name, type_guid) = role_gpt_identity(part.role).unwrap();
+                expected.push(ExpectedPartition {
+                    first_lba: part.first_lba,
+                    last_lba: part.last_lba,
+                    type_guid,
+                    name,
+                });
+            }
+            let problems = verify_gpt_regions(total, &image.regions(), &expected);
+            assert!(
+                problems.is_empty(),
+                "accepted plan does not verify: {problems:?}"
+            );
+            assert_accepted_is_canonical(
+                total,
+                &{
+                    Image {
+                        mbr: image.mbr.to_vec(),
+                        primary_header: image.primary_header.to_vec(),
+                        primary_entries: image.entries.clone(),
+                        backup_entries: image.entries.clone(),
+                        backup_header: image.backup_header.to_vec(),
+                    }
+                },
+                &expected,
+                &problems,
+            );
+        }
+        Err(problems) => {
+            assert!(!problems.is_empty() && problems.len() <= 16, "{problems:?}");
+            for problem in &problems {
+                assert!(!problem.is_empty());
+                assert!(!problem.chars().any(char::is_control), "{problem:?}");
+            }
+        }
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     // The two CRC implementations must agree on arbitrary data.
     assert_eq!(crc32(data), table_crc32(data));
@@ -337,6 +528,7 @@ fuzz_target!(|data: &[u8]| {
         let problems = verify_gpt_regions(total, &image.regions(), &plan);
         assert_accepted_is_canonical(total, &image, &plan, &problems);
         assert_eq!(problems, verify_gpt_regions(total, &image.regions(), &plan));
+        writer_round_trip(&mut cursor);
         return;
     }
 
@@ -409,4 +601,6 @@ fuzz_target!(|data: &[u8]| {
             "single flip region {region} offset {index} accepted"
         );
     }
+
+    writer_round_trip(&mut cursor);
 });
