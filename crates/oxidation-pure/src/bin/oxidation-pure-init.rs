@@ -12,8 +12,79 @@
 //! cloud-init contract that PID 1 will inherit: `oxidation.slot=`
 //! cmdline from the bootloader, slot root partition, seed application,
 //! health marker semantics.
+//!
+//! Report lines go to stdout (`/dev/console`) and are mirrored to
+//! every other kernel `console=` device, the same contract the
+//! real PID 1 (`oxidation-init`) implements. The shipped
+//! bootloader puts `console=tty0` last so `/dev/console` is the
+//! VGA console an operator is looking at; without mirroring, the
+//! `OXIDATION_PURE_BOOT_OK` / `OXIDATION_CLOUDINIT_OK` /
+//! `OXIDATION_PURE_BOOT_FAIL` markers never reach the serial log
+//! the boot/update proof asserts on.
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Kernel `console=` devices other than the last one. The last
+/// `console=` device is `/dev/console`, which stdout already
+/// reaches, so mirroring targets the rest (with the shipped
+/// `console=ttyS0,115200 console=tty0` order: serial). Only plain
+/// alphanumeric device names are accepted, so a hostile or
+/// malformed token can never turn into a path outside `/dev`.
+fn mirror_consoles(cmdline: &str) -> Vec<PathBuf> {
+    let mut consoles: Vec<&str> = Vec::new();
+    for part in cmdline.split_whitespace() {
+        let Some(value) = part.strip_prefix("console=") else {
+            continue;
+        };
+        // `console=ttyS0,115200` names ttyS0; the rest is options.
+        let name = value.split(',').next().unwrap_or_default();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        if !consoles.contains(&name) {
+            consoles.push(name);
+        }
+    }
+    consoles.pop();
+    consoles
+        .into_iter()
+        .map(|name| PathBuf::from(format!("/dev/{name}")))
+        .collect()
+}
+
+/// Print one report line to stdout and mirror it to the other
+/// consoles, best-effort. Mirror opens are non-blocking with no
+/// controlling tty, so an absent or full serial port drops the
+/// copy instead of stalling boot. Parsed per line rather than
+/// cached: the first line prints before proc/devtmpfs are
+/// mounted, when neither `/proc/cmdline` nor `/dev/ttyS0` exists
+/// yet, and caching that empty result would silence every later
+/// marker. In `--test` mode stdout is the captured channel, so
+/// no mirroring happens.
+fn report_line(line: &str) {
+    println!("{line}");
+    if std::env::args().any(|a| a == "--test") {
+        return;
+    }
+    let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    for device in mirror_consoles(&cmdline) {
+        let flags = rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOCTTY
+            | rustix::fs::OFlags::CLOEXEC;
+        if let Ok(fd) = rustix::fs::open(&device, flags, rustix::fs::Mode::empty()) {
+            let mut file = std::fs::File::from(fd);
+            let _ = writeln!(file, "{line}");
+        }
+    }
+}
+
+macro_rules! report {
+    ($($arg:tt)*) => {
+        report_line(&format!($($arg)*))
+    };
+}
 
 fn mount(source: &str, target: &str, fstype: &str, readonly: bool) {
     let flags = if readonly {
@@ -22,8 +93,8 @@ fn mount(source: &str, target: &str, fstype: &str, readonly: bool) {
         rustix::mount::MountFlags::empty()
     };
     match rustix::mount::mount(source, target, fstype, flags, None::<&std::ffi::CStr>) {
-        Ok(()) => println!("pure-init: mounted {fstype} on {target}"),
-        Err(e) => println!("pure-init: mount {fstype} on {target} failed: {e}"),
+        Ok(()) => report!("pure-init: mounted {fstype} on {target}"),
+        Err(e) => report!("pure-init: mount {fstype} on {target} failed: {e}"),
     }
 }
 
@@ -37,7 +108,7 @@ fn cmdline_value(key: &str) -> Option<String> {
 
 fn main() {
     let test_mode = std::env::args().any(|a| a == "--test");
-    println!("OXIDATION_PURE_INIT_START pid={}", std::process::id());
+    report!("OXIDATION_PURE_INIT_START pid={}", std::process::id());
 
     if !test_mode {
         mount("proc", "/proc", "proc", false);
@@ -48,7 +119,7 @@ fn main() {
     let slot = cmdline_value("oxidation.slot").unwrap_or_else(|| "a".to_string());
     let version = std::fs::read_to_string("/etc/oxidation/slot-release")
         .unwrap_or_else(|_| "unknown\n".to_string());
-    println!("pure-init: slot={} release={}", slot, version.trim());
+    report!("pure-init: slot={} release={}", slot, version.trim());
 
     // Mount this slot's root partition (p2 = root-a, p3 = root-b).
     let root_partition = if slot == "b" { 3 } else { 2 };
@@ -69,7 +140,7 @@ fn main() {
         let root_release =
             std::fs::read_to_string("/sysroot/etc/oxidation/slot-release").unwrap_or_default();
         if !root_release.is_empty() {
-            println!("pure-init: root partition release={}", root_release.trim());
+            report!("pure-init: root partition release={}", root_release.trim());
         }
     }
 
@@ -103,22 +174,22 @@ fn main() {
                                     oxidation_pure::sha256_hex(key.as_bytes())[..16].to_string();
                             }
                         }
-                        println!(
+                        report!(
                             "OXIDATION_CLOUDINIT_OK hostname={} keys_injected={} key_sha256_prefix={}",
                             report.hostname.as_deref().unwrap_or("-"),
                             report.keys_injected,
                             fingerprint
                         );
                     }
-                    Err(e) => println!("pure-init: cloud-init apply failed: {e}"),
+                    Err(e) => report!("pure-init: cloud-init apply failed: {e}"),
                 }
             }
-            Err(e) => println!("pure-init: seed parse failed: {e}"),
+            Err(e) => report!("pure-init: seed parse failed: {e}"),
         }
     }
 
     if Path::new("/etc/oxidation/fail").exists() {
-        println!(
+        report!(
             "OXIDATION_PURE_BOOT_FAIL slot={} (simulated bad update)",
             slot
         );
@@ -131,7 +202,7 @@ fn main() {
         return;
     }
 
-    println!(
+    report!(
         "OXIDATION_PURE_BOOT_OK slot={} version={}",
         slot,
         version.trim().rsplit(' ').next().unwrap_or("unknown")
@@ -141,4 +212,42 @@ fn main() {
     }
     let _ = rustix::system::reboot(rustix::system::RebootCommand::PowerOff);
     std::thread::sleep(std::time::Duration::from_secs(5));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrors_to_serial_when_tty0_is_preferred() {
+        // The shipped bootloader order: /dev/console is tty0, so
+        // the serial console is the mirror target.
+        assert_eq!(
+            mirror_consoles(
+                "console=ttyS0,115200 console=tty0 earlyprintk=serial oxidation.slot=a"
+            ),
+            vec![PathBuf::from("/dev/ttyS0")]
+        );
+    }
+
+    #[test]
+    fn no_mirror_to_the_preferred_console_itself() {
+        assert_eq!(
+            mirror_consoles("console=tty0 console=ttyS0,115200"),
+            vec![PathBuf::from("/dev/tty0")]
+        );
+        assert!(mirror_consoles("console=ttyS0,115200").is_empty());
+        assert!(mirror_consoles("oxidation.slot=b").is_empty());
+    }
+
+    #[test]
+    fn dedupes_and_ignores_hostile_tokens() {
+        assert_eq!(
+            mirror_consoles(
+                "console=ttyS0 console=../../etc/passwd console=ttyS0,115200 console=tty0"
+            ),
+            vec![PathBuf::from("/dev/ttyS0")]
+        );
+        assert!(mirror_consoles("console= console=tty0").is_empty());
+    }
 }

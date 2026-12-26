@@ -62,7 +62,11 @@ Boot flow: firmware loads `oxidation-boot` from the ESP. It reads
 `slot.conf`, decrements `tries` when booting a pending slot, persists
 the state, then chainloads that slot's kernel by full device path
 (ESP device path + file-path node) with load options
-`console=ttyS0,115200 initrd=\EFI\oxidation\slot-<x>\initrd.img oxidation.slot=<x>`.
+`console=ttyS0,115200 console=tty0 earlyprintk=serial loglevel=7
+initrd=\EFI\oxidation\slot-<x>\initrd.img oxidation.slot=<x>`
+(`console=tty0` last, so `/dev/console` is the VGA console an
+operator is looking at; PID 1 mirrors its log lines to the
+other consoles, serial included).
 Loading by device path matters twice: the Linux EFI stub resolves
 `initrd=` relative to the volume in the loaded image's device path,
 and firmware Secure Boot verification applies to the on-disk image.
@@ -72,6 +76,14 @@ the running system marking the slot good, the next boot rolls back.
 
 There is no boot menu, no shell, no config language. Rescue is a
 signed rescue slot or reinstall media, not an editable command line.
+
+The proof init (`oxidation-pure-init`) follows the same console
+contract as the real PID 1: report lines go to `/dev/console` and
+are mirrored to every other `console=` device. That is what puts
+its `OXIDATION_PURE_BOOT_OK`, `OXIDATION_CLOUDINIT_OK`, and
+`OXIDATION_PURE_BOOT_FAIL` markers in the serial log
+`scripts/pure-boot-update-proof.sh` asserts on, even though
+`console=tty0` last makes VGA the preferred console.
 
 `slot.conf` parsing is exact: the 27-byte form above, `pending`
 either `-` or the slot that is not `active`, `tries` a single

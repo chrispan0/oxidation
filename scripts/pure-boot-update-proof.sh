@@ -68,6 +68,13 @@ say "install slot A to disk image (GPT+ESP pure Rust, ext4 via mke2fs)"
 "$BIN/oxidation-abupdate" status --disk disk.img | tee logs/status-initial.log
 
 cp "$OVMF_VARS" vars.fd
+# Serial is the assertion channel. The bootloader puts
+# console=tty0 last (VGA is /dev/console for a bare-metal
+# operator), so the proof init mirrors its report lines to the
+# other console= devices, exactly like the real PID 1; kernel
+# printk and bootloader lines reach serial on their own. The
+# OXIDATION_* markers below therefore prove the same boot,
+# cloud-init, and rollback behaviour they always did.
 boot_vm() { # logfile [code vars]
     timeout 120 qemu-system-x86_64 -machine accel=kvm:tcg -m 1024 -smp 2 \
         -drive "if=pflash,format=raw,readonly=on,file=${2:-$OVMF_CODE}" \
