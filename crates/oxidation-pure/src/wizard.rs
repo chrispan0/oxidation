@@ -88,6 +88,19 @@ fn wipe(secret: String) {
     bytes.fill(0);
 }
 
+/// Retry wording that stays true on the last try: "try again"
+/// with no tries left reads as a dead end on a bare console,
+/// so the final failure names the rerun instead (the recovery
+/// line in `run_wizard` then says how).
+fn retry_hint(attempt: usize) -> String {
+    let left = MAX_ATTEMPTS - attempt - 1;
+    match left {
+        0 => "no tries left in this run; setup will stop, nothing written".to_string(),
+        1 => "try again (1 try left)".to_string(),
+        _ => format!("try again ({left} tries left)"),
+    }
+}
+
 fn prompt_validated<F>(
     io: &mut dyn WizardIo,
     label: &str,
@@ -97,7 +110,7 @@ fn prompt_validated<F>(
 where
     F: Fn(&str) -> Result<String, String>,
 {
-    for _ in 0..MAX_ATTEMPTS {
+    for attempt in 0..MAX_ATTEMPTS {
         let answer = io.prompt(&format!("{label} [{default}]: "))?;
         let answer = answer.trim();
         let candidate = if answer.is_empty() {
@@ -107,7 +120,7 @@ where
         };
         match validate(&candidate) {
             Ok(value) => return Ok(value),
-            Err(why) => io.say(&format!("  {why}; try again.\n")),
+            Err(why) => io.say(&format!("  {why}; {}.\n", retry_hint(attempt))),
         }
     }
     Err(WizardError::Aborted(format!(
@@ -116,6 +129,11 @@ where
 }
 
 fn prompt_keys(io: &mut dyn WizardIo) -> Result<Vec<String>, WizardError> {
+    io.say(
+        "Paste one SSH *public* key line (starts with ssh-ed25519,\n\
+         ssh-rsa, or ecdsa-...; never a private key). Next you can\n\
+         add more keys, then review and confirm.\n",
+    );
     let mut keys = Vec::new();
     for attempt in 0..MAX_ATTEMPTS {
         let answer = io.prompt("Paste SSH public key (ssh-ed25519 ...): ")?;
@@ -128,9 +146,10 @@ fn prompt_keys(io: &mut dyn WizardIo) -> Result<Vec<String>, WizardError> {
                 break;
             }
             Ok(_) => io.say(&format!(
-                "  Too many keys in one answer (at most {MAX_KEYS}); try again.\n"
+                "  Too many keys in one answer (at most {MAX_KEYS}); {}.\n",
+                retry_hint(attempt)
             )),
-            Err(why) => io.say(&format!("  {why}; try again.\n")),
+            Err(why) => io.say(&format!("  {why}; {}.\n", retry_hint(attempt))),
         }
         if attempt == MAX_ATTEMPTS - 1 {
             return Err(WizardError::Aborted(
@@ -172,9 +191,22 @@ fn prompt_keys(io: &mut dyn WizardIo) -> Result<Vec<String>, WizardError> {
 }
 
 fn prompt_set_password(io: &mut dyn WizardIo) -> Result<String, WizardError> {
-    for _ in 0..MAX_ATTEMPTS {
+    // Rules before entry, not after a refusal: on tty0 the
+    // operator cannot scroll back to a doc, and a hidden-input
+    // prompt with no stated floor/max reads as broken when a
+    // short password is silently bounced (E490, 2026-12-25).
+    io.say(&format!(
+        "Choose the console password for the admin user. Rules:\n\
+         \x20 {MIN_WIZARD_PASSWORD}-{MAX_WIZARD_PASSWORD} characters; spaces are fine,\
+         \x20 control characters are not. Typing is hidden: nothing\
+         \x20 appears on screen as you type. You will type it twice;\
+         \x20 a short or mismatched password is not set, you just\
+         \x20 retry ({MAX_ATTEMPTS} tries, then setup stops with nothing\
+         \x20 written and can be rerun). Next: review and confirm.\n"
+    ));
+    for attempt in 0..MAX_ATTEMPTS {
         let first = io.prompt_secret(&format!(
-            "Console password (at least {MIN_WIZARD_PASSWORD} characters): "
+            "Console password ({MIN_WIZARD_PASSWORD}-{MAX_WIZARD_PASSWORD} characters, hidden): "
         ))?;
         // Character count, as prompted; byte length would let
         // a short multibyte password under the floor. Control
@@ -184,29 +216,40 @@ fn prompt_set_password(io: &mut dyn WizardIo) -> Result<String, WizardError> {
         let chars = first.chars().count();
         if chars < MIN_WIZARD_PASSWORD {
             wipe(first);
-            io.say("  Too short; try again.\n");
+            io.say(&format!(
+                "  Too short: need at least {MIN_WIZARD_PASSWORD} characters; {}.\n",
+                retry_hint(attempt)
+            ));
             continue;
         }
         if chars > MAX_WIZARD_PASSWORD {
             wipe(first);
             io.say(&format!(
-                "  Too long (at most {MAX_WIZARD_PASSWORD} characters); try again.\n"
+                "  Too long: at most {MAX_WIZARD_PASSWORD} characters; {}.\n",
+                retry_hint(attempt)
             ));
             continue;
         }
         if first.chars().any(char::is_control) {
             wipe(first);
-            io.say("  Control characters are not allowed; try again.\n");
+            io.say(&format!(
+                "  Control characters are not allowed; {}.\n",
+                retry_hint(attempt)
+            ));
             continue;
         }
-        let second = io.prompt_secret("Repeat console password: ")?;
+        let second = io.prompt_secret("Repeat console password (hidden): ")?;
         if first == second {
             wipe(second);
+            io.say("  Password accepted; it is set only if you confirm below.\n");
             return Ok(first);
         }
         wipe(first);
         wipe(second);
-        io.say("  Passwords did not match; try again.\n");
+        io.say(&format!(
+            "  Passwords did not match; nothing is set yet, {}.\n",
+            retry_hint(attempt)
+        ));
     }
     Err(WizardError::Aborted(
         "console password was not confirmed".to_string(),
@@ -249,6 +292,31 @@ pub fn run_wizard(
             "invalid default admin user or hostname; nothing was written".to_string(),
         ));
     }
+    match run_wizard_steps(io, default_admin, default_hostname, idle_timeout) {
+        Ok(seed) => Ok(seed),
+        Err(error) => {
+            // The caller only logs OXIDATION_FIRSTBOOT_FAIL; on
+            // a bare tty0 that is not a recovery path. State it
+            // here, on the console the operator is looking at:
+            // the getty offers Enter-to-rerun, a seed + reboot
+            // also works, and nothing was written either way.
+            io.say(&format!(
+                "\nSetup did not finish ({error}). Nothing was written;\n\
+                 network login stays off. Recovery: at the console prompt\n\
+                 press Enter to run first-boot setup again, or attach an\n\
+                 OXSEED / cidata seed volume and reboot.\n"
+            ));
+            Err(error)
+        }
+    }
+}
+
+fn run_wizard_steps(
+    io: &mut dyn WizardIo,
+    default_admin: &str,
+    default_hostname: &str,
+    idle_timeout: Duration,
+) -> Result<SeedConfig, WizardError> {
     io.say(&format!(
         "\nOxidation Pure first-boot setup\n\
          ===============================\n\
@@ -258,7 +326,10 @@ pub fn run_wizard(
          to abort; aborting or doing nothing leaves the machine\n\
          fail-closed: no network login, nothing written.\n\
          Each answer has a {} idle limit; the\n\
-         timer resets after every answer.\n\n",
+         timer resets after every answer.\n\
+         Steps: 1) live or install, 2) admin name + hostname,\n\
+         3) first credential, 4) review and confirm. Nothing is\n\
+         written until step 4.\n\n",
         format_idle_limit(idle_timeout)
     ));
     // Live vs install, stated up front: this ISO is live media,
@@ -266,11 +337,13 @@ pub fn run_wizard(
     // install would be worse than saying so (E490, 2026-12-25).
     for attempt in 0..MAX_ATTEMPTS {
         io.say(
-            "How do you want to run Oxidation Pure?\n\
-             \x20 1) Live / trial: set up now, nothing is installed\n\
-             \x20    to disk; identity lives on ephemeral var and\n\
-             \x20    is gone on reboot\n\
-             \x20 2) Install to disk\n",
+            "Step 1 of 4: how do you want to run Oxidation Pure?\n\
+             \x20 1) Live / trial (alpha): set up now and use it until\n\
+             \x20    reboot -- console/SSH login and network services\n\
+             \x20    for this boot only. Nothing is installed to disk,\n\
+             \x20    your disks are not touched, and the identity is\n\
+             \x20    gone on reboot (setup runs again next boot)\n\
+             \x20 2) Install to disk (not enabled in this alpha)\n",
         );
         let choice = io.prompt("Choose 1 or 2 [1]: ")?;
         match choice.trim() {
@@ -278,10 +351,13 @@ pub fn run_wizard(
             "2" => {
                 io.say(
                     "\nInstall to a real disk is not enabled in this\n\
-                     alpha yet. The installer currently writes disk\n\
-                     images only; installing onto a physical disk\n\
-                     (disk picker, erase warnings, payload) is a\n\
-                     beta gate. Your disks have not been touched.\n\n",
+                     alpha yet -- there is no disk picker and nothing\n\
+                     will be erased or written. The installer currently\n\
+                     writes disk images only; installing onto a physical\n\
+                     disk is a beta gate.\n\
+                     Your disks have not been touched. Live / trial\n\
+                     still gives you a full\n\
+                     login and network services until reboot.\n\n",
                 );
                 let cont = io.prompt("Continue with live / trial setup? [Y/n]: ")?;
                 if matches!(cont.trim(), "" | "y" | "Y" | "yes" | "YES") {
@@ -292,7 +368,7 @@ pub fn run_wizard(
                 ));
             }
             _ => {
-                io.say("  Enter 1 or 2.\n");
+                io.say(&format!("  Enter 1 or 2; {}.\n", retry_hint(attempt)));
                 if attempt == MAX_ATTEMPTS - 1 {
                     return Err(WizardError::Aborted(
                         "no live/install choice was made".to_string(),
@@ -301,6 +377,10 @@ pub fn run_wizard(
             }
         }
     }
+    io.say(
+        "\nStep 2 of 4: names. Press Enter to accept the [default].\n\
+         Next: choose the first credential.\n",
+    );
     let admin_user = prompt_validated(io, "Admin username", default_admin, |candidate| {
         if valid_admin_user(candidate) {
             Ok(candidate.to_string())
@@ -321,7 +401,8 @@ pub fn run_wizard(
     let mut credential_summary = String::new();
     for attempt in 0..MAX_ATTEMPTS {
         io.say(
-            "\nFirst credential:\n\
+            "\nStep 3 of 4: first credential. Next: review and confirm;\n\
+             nothing is written until you confirm.\n\
              \x20 1) Paste an SSH public key (recommended;\n\
              \x20    console login stays locked, SSH only)\n\
              \x20 2) Set a console password (SSH key login\n\
@@ -346,7 +427,7 @@ pub fn run_wizard(
                 break;
             }
             _ => {
-                io.say("  Enter 1 or 2.\n");
+                io.say(&format!("  Enter 1 or 2; {}.\n", retry_hint(attempt)));
                 if attempt == MAX_ATTEMPTS - 1 {
                     return Err(WizardError::Aborted(
                         "no credential type was chosen".to_string(),
@@ -357,11 +438,14 @@ pub fn run_wizard(
     }
 
     io.say(&format!(
-        "\nAbout to write first-boot identity:\n\
+        "\nStep 4 of 4: review. About to write first-boot identity:\n\
          \x20 admin user: {admin_user}\n\
          \x20 hostname:   {hostname}\n\
          \x20 credential: {credential_summary}\n\
-         Network services start after this is written.\n"
+         Type YES and this identity is written for this boot,\n\
+         network services start, and a login prompt follows.\n\
+         Anything else aborts with nothing written; setup can\n\
+         be rerun from the console prompt.\n"
     ));
     let confirm = io.prompt("Type YES to write this identity: ")?;
     if confirm.trim() != "YES" {
@@ -892,6 +976,87 @@ mod tests {
         let seed = run(&mut io).unwrap();
         assert!(seed.console_password_hash.is_some());
         assert!(io.said.contains("Too long"));
+    }
+
+    #[test]
+    fn password_rules_stated_before_entry_and_retries_count_down() {
+        // Short, then mismatch, then good: rules precede the
+        // first secret prompt, errors restate the rule and the
+        // tries left instead of a bare "try again".
+        let mut io = MockIo::new(
+            &["", "", "", "2", "YES"],
+            &[
+                "short",
+                "long enough password",
+                "different password",
+                "long enough password",
+                "long enough password",
+            ],
+        );
+        let seed = run(&mut io).unwrap();
+        assert!(seed.console_password_hash.is_some());
+        let rules = io.said.find("Rules:").unwrap();
+        let first_prompt = io.said.find("Console password (").unwrap();
+        assert!(rules < first_prompt, "{}", io.said);
+        assert!(io.said.contains(&format!(
+            "{MIN_WIZARD_PASSWORD}-{MAX_WIZARD_PASSWORD} characters; spaces are fine"
+        )));
+        assert!(io.said.contains("Typing is hidden"));
+        assert!(io.said.contains(&format!(
+            "Too short: need at least {MIN_WIZARD_PASSWORD} characters; try again (2 tries left)"
+        )));
+        assert!(io
+            .said
+            .contains("did not match; nothing is set yet, try again (1 try left)"));
+        assert!(io
+            .said
+            .contains("Password accepted; it is set only if you confirm"));
+    }
+
+    #[test]
+    fn exhausted_password_tries_state_recovery_not_try_again() {
+        let mut io = MockIo::new(&["", "", "", "2"], &["short", "short", "short"]);
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
+        assert!(io.said.contains("no tries left in this run"), "{}", io.said);
+        assert!(io.said.contains("Setup did not finish"));
+        assert!(io
+            .said
+            .contains("press Enter to run first-boot setup again"));
+        assert!(io.said.contains("OXSEED / cidata seed volume and reboot"));
+    }
+
+    #[test]
+    fn every_failure_states_recovery_and_steps_are_framed() {
+        // Timeout at the first prompt still gets the recovery line.
+        let mut io = MockIo::new(&[], &[]);
+        io.answers.push_front(Err(WizardError::Timeout));
+        assert_eq!(run(&mut io), Err(WizardError::Timeout));
+        assert!(io.said.contains("Setup did not finish"));
+        assert!(io.said.contains("Nothing was written"));
+        // Declining live after install: recovery, not a dead end.
+        let mut io = MockIo::new(&["2", "n"], &[]);
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
+        assert!(io
+            .said
+            .contains("Install to disk (not enabled in this alpha)"));
+        assert!(io
+            .said
+            .contains("press Enter to run first-boot setup again"));
+        // Happy path frames each step and what Live gives.
+        let mut io = MockIo::new(&["", "", "", "", TEST_PUB, "", "YES"], &[]);
+        run(&mut io).unwrap();
+        for needle in [
+            "Step 1 of 4",
+            "Step 2 of 4: names. Press Enter to accept the [default]",
+            "Step 3 of 4: first credential",
+            "Step 4 of 4: review",
+            "console/SSH login and network services",
+            "gone on reboot (setup runs again next boot)",
+            "never a private key",
+            "a login prompt follows",
+        ] {
+            assert!(io.said.contains(needle), "missing {needle}: {}", io.said);
+        }
     }
 
     #[test]

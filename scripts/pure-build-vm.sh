@@ -855,11 +855,11 @@ insmod iso9660
 insmod part_gpt
 insmod part_msdos
 search --no-floppy --file --set=root /boot/initrd.zst
-menuentry "Oxidation Pure" {
+menuentry "Oxidation Pure (live alpha - install to disk not enabled)" {
   linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0
   initrd /boot/initrd.zst
 }
-menuentry "Oxidation Pure (rescue: SELinux permissive)" {
+menuentry "Oxidation Pure live alpha (rescue: SELinux permissive)" {
   linux /boot/vmlinuz console=ttyS0,115200 console=tty0 loglevel=7 panic=0 ox.selinux=permissive
   initrd /boot/initrd.zst
 }
