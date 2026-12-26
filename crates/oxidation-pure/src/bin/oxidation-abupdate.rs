@@ -39,8 +39,13 @@ fn esp_region(disk: &Path, esp_mib: u64) -> Result<oxidation_pure::esp::RegionFi
 fn read_state(disk: &Path, esp_mib: u64) -> Result<SlotState, String> {
     let bytes = read_esp_file(esp_region(disk, esp_mib)?, "EFI/oxidation/slot.conf")
         .map_err(|e| e.to_string())?;
-    SlotState::parse(std::str::from_utf8(&bytes).map_err(|_| "slot.conf not UTF-8")?)
-        .ok_or_else(|| "slot.conf is malformed".to_string())
+    SlotState::parse(std::str::from_utf8(&bytes).map_err(|_| "slot.conf not UTF-8")?).ok_or_else(
+        || {
+            "slot.conf is malformed (expected the exact 27-byte form: \
+             active=<a|b>, pending=<-|a|b>, tries=<0-9>, one per line)"
+                .to_string()
+        },
+    )
 }
 
 fn write_state(disk: &Path, esp_mib: u64, state: &SlotState) -> Result<(), String> {

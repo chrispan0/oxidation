@@ -24,7 +24,7 @@ use oxidation_pure::seed::{
     parse_pmk_hex, parse_seed_toml, seed_from_cloud_config, valid_hostname, valid_ssid,
     MAX_SEED_DNS_SERVERS,
 };
-use oxidation_pure::slot::SlotState;
+use oxidation_pure::slot::{SlotState, SLOT_CONF_LEN};
 
 /// Signing seed `[42u8; 32]`, the manifest unit-test fixture key.
 /// Test-only; the signed corpus seed verifies under it.
@@ -163,20 +163,31 @@ fuzz_target!(|data: &[u8]| {
     let _ = verifying_key_from_hex(&text);
     let _ = signing_key_from_hex(&text);
 
-    // ESP slot state: an accepted state renders to the fixed
-    // 27-byte form and re-parses to itself; decide() boots the
-    // active or the pending slot, never a third state.
+    // ESP slot state: the parser accepts exactly the canonical
+    // 27-byte form, so accepted input is byte-identical to its
+    // rendering (no duplicate/missing/reordered keys, no CRLF or
+    // trailing junk, pending never equals active); decide()
+    // boots the active or the pending slot, never a third state,
+    // and every state the system writes next re-parses.
     if let Some(state) = SlotState::parse(&text) {
         assert!(state.tries <= 9);
+        assert_ne!(state.pending, Some(state.active));
         let rendered = state.render();
-        assert_eq!(rendered.len(), 27);
+        assert_eq!(rendered.len(), SLOT_CONF_LEN);
+        assert_eq!(rendered, text.as_ref());
         assert_eq!(SlotState::parse(&rendered), Some(state));
         let (boot, next) = state.decide();
         assert!(boot == state.active || Some(boot) == state.pending);
-        assert!(next.tries <= 9);
-        let _ = state.mark_good();
-        let _ = state.rollback();
-        let _ = state.stage_update(state.tries);
+        for written in [
+            next,
+            state.mark_good(),
+            state.rollback(),
+            state.stage_update(state.tries).1,
+        ] {
+            assert!(written.tries <= 9);
+            assert_ne!(written.pending, Some(written.active));
+            assert_eq!(SlotState::parse(&written.render()), Some(written));
+        }
     }
 
     // Hex codec round-trip on a bounded slice.

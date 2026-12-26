@@ -1,6 +1,7 @@
 //! A/B slot state: the single source of truth shared by the UEFI
 //! bootloader (`boot/oxidation-boot`, which carries a no_std copy of the
-//! parse/decide logic), the installer, and `oxidation-abupdate`.
+//! parse/decide logic in its `slot` module), the installer, and
+//! `oxidation-abupdate`.
 //!
 //! On-disk format is fixed width (27 bytes) so the bootloader can update
 //! it in place without changing file length:
@@ -17,8 +18,37 @@
 //! The running system confirms health (`mark_good`): `active=pending`,
 //! `pending=-`. If tries run out first, the bootloader rolls back to
 //! `active` and clears `pending`. No bootc, no systemd, no OSTree.
+//!
+//! # Parse strictness
+//!
+//! [`SlotState::parse`] accepts exactly one spelling: the 27-byte
+//! canonical form [`SlotState::render`] emits, with `pending` either
+//! `-` or the slot that is not `active`, and `tries` a single digit.
+//! Duplicate, missing, reordered, or unknown keys, whitespace or CRLF
+//! line endings, a missing final newline, trailing junk, oversize
+//! input, and `pending == active` are all malformed. This file is
+//! machine state, not a config language (see
+//! `docs/pure-boot-update.md`): every writer in the tree emits the
+//! canonical form, so strictness rejects only hand-edited, torn, or
+//! corrupted state, and the two parser copies can never disagree
+//! about what a given file means. The bootloader copy in
+//! `boot/oxidation-boot/src/slot.rs` implements the identical grammar
+//! and carries the identical accept/reject test vectors; keep them
+//! in lockstep.
+//!
+//! One deliberate leniency: `pending=-` with `tries > 0` stays legal.
+//! No writer emits it, but it is unambiguous (both copies' `decide`
+//! ignores `tries` when nothing is pending, and `mark_good` /
+//! `rollback` clear it), and accepting it salvages a torn in-place
+//! overwrite of a `mark_good` state instead of discarding the
+//! promoted slot. `pending == active` gets no such pass: it would
+//! let a health confirmation "promote" the slot that was already
+//! active and mask a staging error.
 
 use std::fmt;
+
+/// Exact length of the canonical `slot.conf` form, in bytes.
+pub const SLOT_CONF_LEN: usize = 27;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
@@ -80,37 +110,47 @@ impl Default for SlotState {
 }
 
 impl SlotState {
+    /// Parse the canonical 27-byte form, and nothing else.
+    ///
+    /// Byte layout: `active=<a|b>\npending=<-|a|b>\ntries=<0-9>\n`
+    /// with `pending != active`. The length check runs first, so
+    /// oversize input is rejected without scanning it. Callers hand
+    /// in `&str`, so non-UTF-8 file content is rejected at the
+    /// caller's `from_utf8` before this is reached. Identical
+    /// grammar to the bootloader copy in
+    /// `boot/oxidation-boot/src/slot.rs`.
     pub fn parse(text: &str) -> Option<SlotState> {
-        let mut state = SlotState::default();
-        let mut seen_active = false;
-        for line in text.lines() {
-            let (key, value) = line.split_once('=')?;
-            match (key, value) {
-                ("active", "a") => {
-                    state.active = Slot::A;
-                    seen_active = true;
-                }
-                ("active", "b") => {
-                    state.active = Slot::B;
-                    seen_active = true;
-                }
-                ("pending", "a") => state.pending = Some(Slot::A),
-                ("pending", "b") => state.pending = Some(Slot::B),
-                ("pending", "-") => state.pending = None,
-                ("tries", v) => {
-                    state.tries = v.parse().ok()?;
-                    if state.tries > 9 {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
+        let b = text.as_bytes();
+        if b.len() != SLOT_CONF_LEN
+            || &b[0..7] != b"active="
+            || b[8] != b'\n'
+            || &b[9..17] != b"pending="
+            || b[18] != b'\n'
+            || &b[19..25] != b"tries="
+            || b[26] != b'\n'
+            || !b[25].is_ascii_digit()
+        {
+            return None;
         }
-        if seen_active {
-            Some(state)
-        } else {
-            None
+        let active = match b[7] {
+            b'a' => Slot::A,
+            b'b' => Slot::B,
+            _ => return None,
+        };
+        let pending = match b[17] {
+            b'-' => None,
+            b'a' => Some(Slot::A),
+            b'b' => Some(Slot::B),
+            _ => return None,
+        };
+        if pending == Some(active) {
+            return None;
         }
+        Some(SlotState {
+            active,
+            pending,
+            tries: b[25] - b'0',
+        })
     }
 
     /// Fixed-width rendering, always 27 bytes.
@@ -181,6 +221,27 @@ impl SlotState {
 mod tests {
     use super::*;
 
+    /// Every state `parse` can accept: active x pending x tries,
+    /// minus `pending == active`.
+    fn all_valid_states() -> Vec<SlotState> {
+        let mut states = Vec::new();
+        for active in [Slot::A, Slot::B] {
+            for pending in [None, Some(Slot::A), Some(Slot::B)] {
+                if pending == Some(active) {
+                    continue;
+                }
+                for tries in 0..=9 {
+                    states.push(SlotState {
+                        active,
+                        pending,
+                        tries,
+                    });
+                }
+            }
+        }
+        states
+    }
+
     #[test]
     fn render_is_fixed_width_and_round_trips() {
         for state in [
@@ -192,8 +253,38 @@ mod tests {
             },
         ] {
             let text = state.render();
-            assert_eq!(text.len(), 27);
+            assert_eq!(text.len(), SLOT_CONF_LEN);
             assert_eq!(SlotState::parse(&text), Some(state));
+        }
+    }
+
+    #[test]
+    fn every_valid_state_round_trips_and_transitions_stay_parseable() {
+        // 2 active x 2 legal pending values x 10 tries.
+        assert_eq!(all_valid_states().len(), 40);
+        for state in all_valid_states() {
+            let text = state.render();
+            assert_eq!(text.len(), SLOT_CONF_LEN);
+            assert_eq!(SlotState::parse(&text), Some(state));
+            // Every state the system can write next must parse too:
+            // the bootloader persists decide()'s state, the updater
+            // persists stage_update/mark_good/rollback states.
+            let (boot, next) = state.decide();
+            assert!(boot == state.active || Some(boot) == state.pending);
+            for written in [
+                next,
+                state.stage_update(3).1,
+                state.stage_update(0).1,
+                state.stage_update(99).1,
+                state.mark_good(),
+                state.rollback(),
+            ] {
+                assert_eq!(
+                    SlotState::parse(&written.render()),
+                    Some(written),
+                    "transition from {state:?} wrote unparseable {written:?}"
+                );
+            }
         }
     }
 
@@ -220,9 +311,122 @@ mod tests {
     }
 
     #[test]
+    fn parse_accepts_only_canonical_spelling() {
+        // Shared accept vectors: keep identical to the bootloader
+        // copy's table in boot/oxidation-boot/src/slot.rs.
+        for (text, active, pending, tries) in [
+            ("active=a\npending=-\ntries=0\n", Slot::A, None, 0),
+            ("active=a\npending=b\ntries=2\n", Slot::A, Some(Slot::B), 2),
+            ("active=b\npending=a\ntries=9\n", Slot::B, Some(Slot::A), 9),
+            ("active=b\npending=-\ntries=0\n", Slot::B, None, 0),
+            // Deliberate leniency: no pending, tries ignored.
+            ("active=b\npending=-\ntries=5\n", Slot::B, None, 5),
+        ] {
+            let state = SlotState::parse(text).expect("canonical form parses");
+            assert_eq!(
+                (state.active, state.pending, state.tries),
+                (active, pending, tries)
+            );
+            // Accepted input is byte-identical to its rendering.
+            assert_eq!(state.render(), text);
+        }
+    }
+
+    #[test]
     fn parse_rejects_garbage() {
-        assert_eq!(SlotState::parse("active=x\n"), None);
-        assert_eq!(SlotState::parse("pending=b\n"), None);
-        assert_eq!(SlotState::parse("active=a\ntries=99\n"), None);
+        // Shared reject vectors: keep identical to the bootloader
+        // copy's table in boot/oxidation-boot/src/slot.rs.
+        for text in [
+            "",
+            "active=x\n",
+            "pending=b\n",
+            "active=a\ntries=99\n",
+            // Missing fields.
+            "active=a\n",
+            "active=a\npending=-\n",
+            "active=a\ntries=0\n",
+            "pending=-\ntries=0\n",
+            // Duplicate keys, either value winning.
+            "active=a\nactive=b\npending=-\ntries=0\n",
+            "active=b\nactive=a\npending=-\ntries=0\n",
+            "active=a\npending=b\npending=-\ntries=0\n",
+            "active=a\npending=-\ntries=0\ntries=1\n",
+            // Unknown keys and reordered keys.
+            "active=a\npending=-\ntries=0\nextra=1\n",
+            "pending=-\nactive=a\ntries=0\n",
+            "active=a\ntries=0\npending=-\n",
+            // pending == active.
+            "active=a\npending=a\ntries=3\n",
+            "active=b\npending=b\ntries=0\n",
+            // Whitespace, CRLF, blank lines, missing final newline.
+            "active=a\r\npending=-\r\ntries=0\r\n",
+            "active=a\npending=-\ntries=0",
+            "active=a\npending=-\ntries=0\n\n",
+            "\nactive=a\npending=-\ntries=0\n",
+            " active=a\npending=-\ntries=0\n",
+            "active =a\npending=-\ntries=0\n",
+            "active= a\npending=-\ntries=0\n",
+            "active=a \npending=-\ntries=0\n",
+            "active=a\npending=-\ntries=0 \n",
+            "\u{feff}active=a\npending=-\ntries=0\n",
+            // Trailing junk after a value (the old bootloader copy
+            // read only the first value byte and accepted these).
+            "active=abc\npending=-\ntries=0\n",
+            "active=a\npending=bjunk\ntries=0\n",
+            "active=a\npending=-\ntries=0junk\n",
+            "active=a\npending=-\ntries=99\n",
+            // Value spellings: case, empty, signed, zero-padded.
+            "active=A\npending=-\ntries=0\n",
+            "active=\npending=-\ntries=0\n",
+            "active=a\npending=\ntries=0\n",
+            "active=a\npending=-\ntries=\n",
+            "active=a\npending=-\ntries=+3\n",
+            "active=a\npending=-\ntries=-1\n",
+            "active=a\npending=-\ntries=03\n",
+            // Oversize: canonical form plus padding.
+            "active=a\npending=-\ntries=0\npadding padding padding\n",
+        ] {
+            assert_eq!(SlotState::parse(text), None, "must reject {text:?}");
+        }
+    }
+
+    #[test]
+    fn single_byte_mutations_of_canonical_form_are_rejected_or_canonical() {
+        // Every one-byte substitution in a canonical file either
+        // produces another valid canonical state or is rejected;
+        // there is no third, laxly-parsed outcome. This is the
+        // torn/corrupted-write surface the strict grammar closes.
+        let canonical = b"active=a\npending=b\ntries=2\n";
+        for pos in 0..canonical.len() {
+            for replacement in [b'a', b'b', b'-', b'0', b'9', b'\n', b'\r', b' ', b'=', 0] {
+                let mut mutated = canonical.to_vec();
+                mutated[pos] = replacement;
+                let Ok(text) = std::str::from_utf8(&mutated) else {
+                    continue;
+                };
+                if let Some(state) = SlotState::parse(text) {
+                    assert_eq!(state.render(), text, "accepted non-canonical {text:?}");
+                    assert_ne!(state.pending, Some(state.active));
+                }
+            }
+        }
+        // Truncations and extensions of the canonical form.
+        let text = std::str::from_utf8(canonical).unwrap();
+        for cut in 0..text.len() {
+            assert_eq!(SlotState::parse(&text[..cut]), None);
+        }
+        assert_eq!(SlotState::parse(&format!("{text}\n")), None);
+        assert_eq!(SlotState::parse(&format!("{text} ")), None);
+    }
+
+    #[test]
+    fn pending_none_with_tries_is_ignored_not_fatal() {
+        // Documented leniency (see module docs): decide boots the
+        // active slot, rollback clears the stale count.
+        let state = SlotState::parse("active=b\npending=-\ntries=5\n").unwrap();
+        let (boot, next) = state.decide();
+        assert_eq!(boot, Slot::B);
+        assert_eq!(next, state);
+        assert_eq!(state.rollback().tries, 0);
     }
 }

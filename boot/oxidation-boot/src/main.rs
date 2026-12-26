@@ -53,7 +53,6 @@
 extern crate alloc;
 
 use alloc::format;
-use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use uefi::boot::{self, LoadImageSource};
@@ -63,6 +62,10 @@ use uefi::proto::device_path::{build, DevicePath};
 use uefi::proto::loaded_image::LoadedImage;
 use uefi::proto::BootPolicy;
 use uefi::{cstr16, CString16};
+
+mod slot;
+
+use slot::SlotState;
 
 /// Best-effort console log line.
 ///
@@ -79,80 +82,6 @@ macro_rules! logln {
     };
 }
 
-/// Parsed `slot.conf`. Slots are `b'a'` / `b'b'`; `pending` may be `b'-'`.
-#[derive(Clone, Copy, Debug)]
-struct SlotState {
-    active: u8,
-    pending: u8,
-    tries: u8,
-}
-
-impl Default for SlotState {
-    fn default() -> Self {
-        SlotState {
-            active: b'a',
-            pending: b'-',
-            tries: 0,
-        }
-    }
-}
-
-impl SlotState {
-    fn parse(text: &str) -> Option<SlotState> {
-        let mut state = SlotState::default();
-        let mut seen_active = false;
-        for line in text.lines() {
-            let (key, value) = line.split_once('=')?;
-            let byte = *value.as_bytes().first()?;
-            match key {
-                "active" if byte == b'a' || byte == b'b' => {
-                    state.active = byte;
-                    seen_active = true;
-                }
-                "pending" if byte == b'a' || byte == b'b' || byte == b'-' => {
-                    state.pending = byte;
-                }
-                "tries" if byte.is_ascii_digit() => {
-                    state.tries = byte - b'0';
-                }
-                _ => return None,
-            }
-        }
-        if seen_active {
-            Some(state)
-        } else {
-            None
-        }
-    }
-
-    /// Fixed-width rendering: always 27 bytes, so an in-place overwrite
-    /// never changes the file length.
-    fn render(&self) -> String {
-        format!(
-            "active={}\npending={}\ntries={}\n",
-            self.active as char,
-            self.pending as char,
-            self.tries.min(9)
-        )
-    }
-
-    /// Decide which slot to boot and the state to persist before booting.
-    /// Returns `(slot_to_boot, new_state)`.
-    fn decide(&self) -> (u8, SlotState) {
-        let mut next = *self;
-        if self.pending == b'a' || self.pending == b'b' {
-            if self.tries == 0 {
-                // Pending slot never proved healthy: roll back.
-                next.pending = b'-';
-                return (self.active, next);
-            }
-            next.tries = self.tries - 1;
-            return (self.pending, next);
-        }
-        (self.active, next)
-    }
-}
-
 fn slot_dir(slot: u8) -> &'static str {
     if slot == b'b' {
         "slot-b"
@@ -162,12 +91,27 @@ fn slot_dir(slot: u8) -> &'static str {
 }
 
 fn read_slot_state(fs: &mut FileSystem) -> SlotState {
+    // A missing or malformed slot.conf defaults to slot a with no
+    // pending update instead of stranding the machine: slot a is
+    // the installer-populated slot, and if it cannot start either,
+    // main() falls back to the other slot in the same boot. The
+    // log line is the operator's cue that the file needs rewriting
+    // in the exact canonical form (docs/pure-boot-update.md).
     match fs.read(cstr16!("\\EFI\\oxidation\\slot.conf")) {
-        Ok(bytes) => core::str::from_utf8(&bytes)
-            .ok()
-            .and_then(SlotState::parse)
-            .unwrap_or_default(),
-        Err(_) => SlotState::default(),
+        Ok(bytes) => match core::str::from_utf8(&bytes).ok().and_then(SlotState::parse) {
+            Some(state) => state,
+            None => {
+                logln!(
+                    "oxidation-boot: slot.conf malformed ({} bytes), defaulting to slot a",
+                    bytes.len()
+                );
+                SlotState::default()
+            }
+        },
+        Err(_) => {
+            logln!("oxidation-boot: slot.conf unreadable, defaulting to slot a");
+            SlotState::default()
+        }
     }
 }
 
@@ -302,24 +246,34 @@ fn main() -> Status {
     match boot_slot(&mut fs, slot) {
         Ok(()) => Status::SUCCESS,
         Err(status) => {
-            // Same-boot fallback: a pending slot that cannot even start
-            // must not strand the machine when the active slot is fine.
-            if slot != state.active {
-                logln!(
-                    "oxidation-boot: slot {} failed ({status:?}), falling back to {}",
-                    slot as char, state.active as char
-                );
-                let mut cleared = next;
-                cleared.pending = b'-';
-                cleared.tries = 0;
-                write_slot_state(&mut fs, &cleared);
-                match boot_slot(&mut fs, state.active) {
-                    Ok(()) => return Status::SUCCESS,
-                    Err(s) => return s,
+            // Same-boot fallback: a chosen slot that cannot even
+            // start must not strand the machine when the other
+            // slot may boot. This covers a pending slot that fails
+            // to load, and the malformed-slot.conf default pointing
+            // at a stale slot a while slot b is the healthy one.
+            // The persisted state names the fallback slot active
+            // with nothing pending, so the next boot agrees with
+            // the slot that actually ran; Secure Boot still
+            // verifies whichever kernel is loaded.
+            let fallback = if slot == b'b' { b'a' } else { b'b' };
+            logln!(
+                "oxidation-boot: slot {} failed ({status:?}), falling back to {}",
+                slot as char,
+                fallback as char
+            );
+            let cleared = SlotState {
+                active: fallback,
+                pending: b'-',
+                tries: 0,
+            };
+            write_slot_state(&mut fs, &cleared);
+            match boot_slot(&mut fs, fallback) {
+                Ok(()) => Status::SUCCESS,
+                Err(s) => {
+                    logln!("oxidation-boot: fallback slot failed: {s:?}");
+                    s
                 }
             }
-            logln!("oxidation-boot: boot failed: {status:?}");
-            status
         }
     }
 }

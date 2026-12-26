@@ -73,6 +73,23 @@ the running system marking the slot good, the next boot rolls back.
 There is no boot menu, no shell, no config language. Rescue is a
 signed rescue slot or reinstall media, not an editable command line.
 
+`slot.conf` parsing is exact: the 27-byte form above, `pending`
+either `-` or the slot that is not `active`, `tries` a single
+digit, LF line endings, final newline present. Duplicate, missing,
+reordered, or unknown keys, CRLF endings, whitespace, and trailing
+junk are malformed; both parser copies (the `oxidation-pure` crate
+and the bootloader) implement the identical grammar. Every writer
+in the tree emits the canonical form, so strictness only bites
+hand-edited, torn, or corrupted state. A malformed or missing
+`slot.conf` does not strand the machine: the bootloader logs it,
+defaults to slot A with nothing pending, and if that slot cannot
+start, falls back to the other slot in the same boot and rewrites
+the state to name it active. `oxidation-abupdate` refuses a
+malformed file with an error instead of guessing. Manual recovery
+from another system is rewriting the exact bytes, for example
+`printf 'active=a\npending=-\ntries=0\n'` onto the ESP, or using
+rescue/reinstall media.
+
 ## Atomic update and rollback (no bootc, no systemd)
 
 An update bundle is a directory: `manifest.txt` (canonical line
