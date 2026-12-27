@@ -187,7 +187,7 @@
              let iter = std::iter::once(Ok(ParsedDateTime::InRange(date)));
              Box::new(iter)
          }
-@@ -829,6 +982,53 @@
+@@ -829,6 +982,164 @@
      Cow::Owned(substitute_epoch_seconds_value(fmt, seconds))
  }
  
@@ -238,18 +238,131 @@
 +    }))
 +}
 +
++/// Expand `%z`/`%:z`/`%::z`/`%:::z` before jiff sees them. For
++/// historical LMT offsets with a seconds component (such as
++/// America/Toronto's -05:17:32 before 1895) jiff renders the
++/// seconds in every spelling (`-051732`, `-05:17:32`), while GNU
++/// truncates them away except in the `::`/`:::` spellings
++/// (`-0517`, `-05:17`, `-05:17:32`, `-05:17:32`); the modifier
++/// path also space-pads `%+10z` where GNU zero-pads. Rendering the
++/// whole family here keeps both cases on GNU's rules.
++fn substitute_tz_offset<'a>(fmt: &'a str, date: &Zoned) -> Cow<'a, str> {
++    let offset = date.offset().seconds();
++    if !fmt.contains('%') || !fmt.contains('z') {
++        return Cow::Borrowed(fmt);
++    }
++    let mut output = String::with_capacity(fmt.len());
++    let bytes = fmt.as_bytes();
++    let mut index = 0;
++    while index < bytes.len() {
++        if bytes[index] == b'%' {
++            if bytes.get(index + 1) == Some(&b'%') {
++                output.push_str("%%");
++                index += 2;
++                continue;
++            }
++            if let Some(parsed) = format_modifiers::parse_format_spec(&fmt[index..]) {
++                if matches!(parsed.spec, "z" | ":z" | "::z" | ":::z") {
++                    if let Some(value) =
++                        format_tz_offset(offset, parsed.spec, parsed.flags, parsed.width)
++                    {
++                        output.push_str(&value);
++                        index += parsed.len;
++                        continue;
++                    }
++                    // Oversized width: leave the specifier for the
++                    // modifier path, which reports the bounded-
++                    // allocation error instead of allocating here.
++                }
++            }
++        }
++        let ch = fmt[index..].chars().next().unwrap_or_default();
++        output.push(ch);
++        index += ch.len_utf8();
++    }
++    Cow::Owned(output)
++}
++
++/// Render one `%z`-family conversion, following GNU's truncation
++/// and padding rules: the
++/// last of `-`/`_`/`0`/`+` wins, `-` strips the hour's zero pad and
++/// ignores any width, `_` space-pads the stripped form to the width
++/// (defaulting to the full form's length), and `0`/`+`/a bare width
++/// zero-pad after the sign. Returns `None` for a width too large to
++/// allocate, matching `substitute_tz_abbreviation`.
++fn format_tz_offset(offset: i32, spec: &str, flags: &str, width: Option<usize>) -> Option<String> {
++    if width.is_some_and(|width| width > u16::MAX as usize) {
++        return None;
++    }
++    let sign = if offset < 0 { '-' } else { '+' };
++    let magnitude = offset.unsigned_abs();
++    let (hours, minutes, seconds) = (magnitude / 3600, (magnitude % 3600) / 60, magnitude % 60);
++    let mode = flags
++        .chars()
++        .rfind(|flag| matches!(flag, '-' | '_' | '0' | '+'));
++    let strip = matches!(mode, Some('-' | '_'));
++    let hour = if strip {
++        hours.to_string()
++    } else {
++        format!("{hours:02}")
++    };
++    let value = match spec {
++        // `%z` is one numeric field: `-`/`_` strip the leading
++        // zeros of the whole HHMM body (`-0025` becomes `-25`,
++        // `+0000` becomes `+0`), unlike the colon spellings, which
++        // strip only the hour component.
++        "z" if strip => {
++            let body = format!("{hours:02}{minutes:02}");
++            let body = body.trim_start_matches('0');
++            format!("{sign}{}", if body.is_empty() { "0" } else { body })
++        }
++        "z" => format!("{sign}{hour}{minutes:02}"),
++        ":z" => format!("{sign}{hour}:{minutes:02}"),
++        "::z" => format!("{sign}{hour}:{minutes:02}:{seconds:02}"),
++        // `:::` is GNU's minimal spelling: seconds, then minutes,
++        // are dropped when zero.
++        _ if seconds != 0 => format!("{sign}{hour}:{minutes:02}:{seconds:02}"),
++        _ if minutes != 0 => format!("{sign}{hour}:{minutes:02}"),
++        _ => format!("{sign}{hour}"),
++    };
++    if mode == Some('-') {
++        return Some(value);
++    }
++    let default_width = match spec {
++        "z" => 5,
++        ":z" => 6,
++        "::z" => 9,
++        _ if seconds != 0 => 9,
++        _ if minutes != 0 => 6,
++        _ => 3,
++    };
++    let width = width.unwrap_or(default_width);
++    if width <= value.len() {
++        return Some(value);
++    }
++    let padding = width - value.len();
++    Some(if mode == Some('_') {
++        format!("{}{value}", " ".repeat(padding))
++    } else {
++        // Zero padding goes after the sign: `%10z` is `-000000517`.
++        format!("{sign}{}{}", "0".repeat(padding), &value[1..])
++    })
++}
++
  fn timestamp_seconds_floor(timestamp: Timestamp) -> i64 {
      timestamp.as_second() - i64::from(timestamp.subsec_nanosecond() < 0)
  }
-@@ -1451,6 +1651,7 @@
+@@ -1451,7 +1762,9 @@
      // produces already agrees with GNU, so only `%s` needs correcting; rewrite it
      // to the floored epoch second before jiff sees the format string.
      let fmt = &*substitute_epoch_seconds(fmt, date);
 +    let fmt = &*substitute_tz_abbreviation(fmt, date);
      let fmt = &*strip_o_modifier(fmt);
++    let fmt = &*substitute_tz_offset(fmt, date);
  
      // Check if format string has GNU modifiers (width/flags) and format if present
-@@ -2244,7 +2445,10 @@
+     if let Some(result) = format_modifiers::format_with_modifiers_if_present(date, fmt, config) {
+@@ -2244,7 +2557,10 @@
              Ok(ParsedDateTime::InRange(result))
          }
          Ok(ParsedDateTime::Extended(date)) => Ok(ParsedDateTime::Extended(date)),
@@ -261,7 +374,7 @@
      }
  }
  
-@@ -2422,6 +2626,49 @@
+@@ -2422,6 +2738,112 @@
          assert_eq!(parse_military_timezone_with_offset("9m"), None); // Starts with digit
      }
  
@@ -306,6 +419,69 @@
 +            assert_eq!(info.offset().seconds(), 0, "TZ={value}");
 +        }
 +        assert!(glibc_tz_fallback("").is_none());
++    }
++
++    #[test]
++    fn test_format_tz_offset_lmt_seconds() {
++        // America/Toronto LMT is -05:17:32; GNU truncates the
++        // seconds except in the `::`/`:::` spellings.
++        let toronto = -(5 * 3600 + 17 * 60 + 32);
++        for (spec, flags, width, expected) in [
++            ("z", "", None, "-0517"),
++            (":z", "", None, "-05:17"),
++            ("::z", "", None, "-05:17:32"),
++            (":::z", "", None, "-05:17:32"),
++            ("z", "-", None, "-517"),
++            ("z", "_", None, " -517"),
++            ("z", "0", None, "-0517"),
++            ("z", "", Some(10), "-000000517"),
++            ("z", "-", Some(10), "-517"),
++            ("z", "_", Some(10), "      -517"),
++            (":z", "-", Some(10), "-5:17"),
++            ("::z", "_", None, " -5:17:32"),
++            (":::z", "_", None, " -5:17:32"),
++            (":::z", "", Some(12), "-00005:17:32"),
++            ("z", "+", Some(10), "-000000517"),
++            ("z", "-_", Some(10), "      -517"),
++            ("z", "_-", Some(10), "-517"),
++        ] {
++            assert_eq!(
++                format_tz_offset(toronto, spec, flags, width).as_deref(),
++                Some(expected),
++                "%{flags}{spec} width {width:?}"
++            );
++        }
++        // Europe/Paris LMT +00:09:21 and Europe/Dublin -00:25:21.
++        assert_eq!(
++            format_tz_offset(9 * 60 + 21, "z", "", None).as_deref(),
++            Some("+0009")
++        );
++        assert_eq!(
++            format_tz_offset(-(25 * 60 + 21), "::z", "", None).as_deref(),
++            Some("-00:25:21")
++        );
++        // Modern whole-minute offsets keep GNU's forms, including
++        // the minimal `:::` spelling and `%+` zero padding.
++        for (offset, spec, flags, width, expected) in [
++            (-4 * 3600, "z", "", None, "-0400"),
++            (-4 * 3600, ":::z", "", None, "-04"),
++            (-4 * 3600, ":::z", "_", None, " -4"),
++            (-4 * 3600, "z", "+", Some(10), "-000000400"),
++            (5 * 3600 + 45 * 60, ":::z", "", None, "+05:45"),
++            (5 * 3600 + 45 * 60, ":::z", "_", None, " +5:45"),
++            (0, "z", "-", None, "+0"),
++            (0, "z", "_", None, "   +0"),
++            (0, ":z", "-", None, "+0:00"),
++            (-(25 * 60 + 21), "z", "-", None, "-25"),
++        ] {
++            assert_eq!(
++                format_tz_offset(offset, spec, flags, width).as_deref(),
++                Some(expected),
++                "offset {offset} %{flags}{spec} width {width:?}"
++            );
++        }
++        // Oversized widths stay with the modifier path's error.
++        assert_eq!(format_tz_offset(toronto, "z", "", Some(usize::MAX)), None);
 +    }
 +
      #[test]

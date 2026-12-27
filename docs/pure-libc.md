@@ -423,7 +423,14 @@ formatter; and `TZ=Bogus/Zone` printed `UTC` for `%Z` where glibc
 falls back to a POSIX rule keeping the leading name at a zero
 offset (`Bogus +0000`), which uu_date now reproduces for any TZ
 naming no zoneinfo file and no complete POSIX rule. Date is
-85/85 in that corpus after the patch (376/376 overall).
+85/85 in that corpus after the patch (376/376 overall). The
+same uu_date patch also covers historical LMT offsets with a
+seconds component (e.g. America/Toronto -05:17:32 before 1895):
+jiff renders the seconds in every `%z` spelling (`-051732`),
+where GNU truncates them except in `%::z`/`%:::z` (`-0517`,
+`-05:17`, `-05:17:32`); uu_date now renders the `%z` family
+itself, GNU padding flags included (which also zero-pads
+`%+10z` like GNU instead of space-padding it).
 
 Still waiting on libselinux/rsguard, and not shipped at all
 (command not found, not silently wrong): `chcon`, `runcon`

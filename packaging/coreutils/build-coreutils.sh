@@ -94,8 +94,11 @@
 # zoneinfo file and no complete POSIX rule) glibc falls back to a
 # POSIX rule keeping the leading name at a zero offset, so GNU
 # prints `Bogus +0000` for %Z/%z where the system-zone fallback
-# printed UTC; uu_date now reproduces glibc's fallback. Date's
-# locales ride OX_PURE_EXTRA_LOCALES too (date= below).
+# printed UTC; uu_date now reproduces glibc's fallback. The same
+# patch truncates LMT offset seconds in %z/%:z like GNU (Toronto
+# -05:17:32 prints -0517/-05:17, seconds kept only in %::z/%:::z),
+# where jiff rendered them in every spelling. Date's locales ride
+# OX_PURE_EXTRA_LOCALES too (date= below).
 set -eu
 
 COREUTILS_VERSION=${COREUTILS_VERSION:-0.13.0}
