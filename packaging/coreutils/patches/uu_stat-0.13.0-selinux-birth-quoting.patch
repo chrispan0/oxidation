@@ -1,0 +1,256 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -74,6 +74,7 @@
+     "fsext",
+     "time",
+     "quoting-style",
++    "fsxattr",
+     "i18n-common",
+ ]
+ 
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -27,6 +27,7 @@
+   "fsext",
+   "time",
+   "quoting-style",
++  "fsxattr",
+   "i18n-common",
+ ] }
+ 
+--- a/locales/en-US.ftl
++++ b/locales/en-US.ftl
+@@ -106,6 +106,8 @@
+ stat-word-modify = Modify
+ stat-word-change = Change
+ stat-word-birth = Birth
++stat-word-context = Context
++stat-word-type-lower = type
+ 
+ ## SELinux context messages
+ 
+--- a/src/stat.rs
++++ b/src/stat.rs
+@@ -1096,7 +1096,7 @@
+     fn quoting_style(&self) -> QuotingStyle {
+         *self.quoting_style.get_or_init(|| {
+             quoting_style_from_env()
+-                .unwrap_or(QuotingStyle::SHELL_ESCAPE)
++                .unwrap_or(QuotingStyle::SHELL_ESCAPE_ALWAYS)
+                 .show_control(true)
+         })
+     }
+@@ -1146,10 +1146,7 @@
+         display_name: &str,
+         file: &OsString,
+         file_type: FileType,
+-        #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+         follow_symbolic_links: bool,
+-        #[cfg(not(all(feature = "selinux", any(target_os = "linux", target_os = "android"))))]
+-        _: bool,
+     ) -> Result<(), i32> {
+         match *t {
+             Token::Byte(byte) => print_raw_byte(byte),
+@@ -1196,10 +1193,28 @@
+                                 OutputType::Str(translate!("stat-selinux-unsupported-system"))
+                             }
+                         }
+-                        #[cfg(not(all(
+-                            feature = "selinux",
++                        #[cfg(all(
++                            not(feature = "selinux"),
+                             any(target_os = "linux", target_os = "android")
+-                        )))]
++                        ))]
++                        {
++                            if uucore::fsxattr::is_selinux_enabled() {
++                                match uucore::fsxattr::get_selinux_context(
++                                    Path::new(file),
++                                    follow_symbolic_links,
++                                ) {
++                                    Ok(Some(ctx)) => OutputType::Str(
++                                        String::from_utf8_lossy(&ctx).into_owned(),
++                                    ),
++                                    Ok(None) | Err(_) => OutputType::Str(translate!(
++                                        "stat-selinux-failed-get-context"
++                                    )),
++                                }
++                            } else {
++                                OutputType::Str(translate!("stat-selinux-unsupported-system"))
++                            }
++                        }
++                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                         {
+                             OutputType::Str(translate!("stat-selinux-unsupported-os"))
+                         }
+@@ -1240,12 +1255,16 @@
+                     'n' => OutputType::Str(display_name.to_string()),
+                     // quoted file name with dereference if symbolic link
+                     'N' => {
+-                        let file_name = get_quoted_file_name(
+-                            display_name,
+-                            file,
+-                            file_type,
+-                            self.quoting_style(),
+-                        )?;
++                        // GNU: a user %N is shell-escape-always
++                        // (QUOTING_STYLE wins), but the default
++                        // format's File: name is literal.
++                        let style = if self.from_user {
++                            self.quoting_style()
++                        } else {
++                            QuotingStyle::LITERAL
++                        };
++                        let file_name =
++                            get_quoted_file_name(display_name, file, file_type, style)?;
+                         OutputType::Str(file_name)
+                     }
+                     // optimal I/O transfer size hint
+@@ -1268,11 +1287,14 @@
+                     }
+ 
+                     // time of file birth, human-readable; - if unknown
+-                    'w' => OutputType::Str(pretty_time(meta, MetadataTimeField::Birth)),
++                    'w' => OutputType::Str(pretty_time_value(birth_time(
++                        file,
++                        follow_symbolic_links,
++                    ))),
+ 
+                     // time of file birth, seconds since Epoch; 0 if unknown
+                     'W' => OutputType::Integer(
+-                        metadata_get_time(meta, MetadataTimeField::Birth)
++                        birth_time(file, follow_symbolic_links)
+                             .map_or(0, |x| system_time_to_timestamp(x).0),
+                     ),
+ 
+@@ -1349,7 +1371,7 @@
+                     // Usage
+                     for t in tokens {
+                         process_token_filesystem(t, &meta, &display_name, |name| {
+-                            quote_file_name(OsStr::new(name), self.quoting_style())
++                            quote_file_name(OsStr::new(name), QuotingStyle::C_ALWAYS)
+                         });
+                     }
+                     self.raise_format_error()?;
+@@ -1413,11 +1435,13 @@
+     }
+ 
+     fn default_format(show_fs: bool, terse: bool, show_dev_type: bool) -> String {
+-        // SELinux related format is *ignored*
++        // GNU prints the SELinux context (a Context: line, and a
++        // trailing terse field) only when SELinux is enabled.
++        let selinux = selinux_enabled();
+ 
+         if show_fs {
+             if terse {
+-                "%Qn %i %l %t %s %S %b %f %a %c %d\n".into()
++                "%n %i %l %t %s %S %b %f %a %c %d\n".into()
+             } else {
+                 format!(
+                     "  {}: %Qn\n    {}: %-8i {}: %-7l {}: %T\n{}: %-10s \
+@@ -1440,7 +1464,11 @@
+                 )
+             }
+         } else if terse {
+-            "%Qn %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o\n".into()
++            if selinux {
++                "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o %C\n".into()
++            } else {
++                "%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %W %o\n".into()
++            }
+         } else {
+             let device_line = if show_dev_type {
+                 format!(
+@@ -1449,7 +1477,7 @@
+                     translate!("stat-word-inode"),
+                     translate!("stat-word-links"),
+                     translate!("stat-word-device"),
+-                    translate!("stat-word-type")
++                    translate!("stat-word-type-lower")
+                 )
+             } else {
+                 format!(
+@@ -1460,8 +1488,13 @@
+                 )
+             };
+ 
++            let context_line = if selinux {
++                format!("{}: %C\n", translate!("stat-word-context"))
++            } else {
++                String::new()
++            };
+             format!(
+-                "  {}: %N\n  {}: %-10s\t{}: %-10b {} {}: %-6o %F\n{device_line}{}: (%04a/%10.10A)  {}: (%5u/%8U)   {}: (%5g/%8G)\n{}: %x\n{}: %y\n{}: %z\n {}: %w\n",
++                "  {}: %N\n  {}: %-10s\t{}: %-10b {} {}: %-6o %F\n{device_line}{}: (%04a/%10.10A)  {}: (%5u/%8U)   {}: (%5g/%8G)\n{context_line}{}: %x\n{}: %y\n{}: %z\n {}: %w\n",
+                 translate!("stat-word-file"),
+                 translate!("stat-word-size"),
+                 translate!("stat-word-blocks"),
+@@ -1553,10 +1586,67 @@
+         )
+ }
+ 
++/// Whether SELinux is enabled, for the default format context
++/// line/field. The fsxattr helper is Linux/Android-only in uucore.
++#[cfg(any(target_os = "linux", target_os = "android"))]
++fn selinux_enabled() -> bool {
++    uucore::fsxattr::is_selinux_enabled()
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "android")))]
++fn selinux_enabled() -> bool {
++    false
++}
++
++/// File birth time from statx(2) `stx_btime`; `None` when the
++/// filesystem/kernel does not report one (GNU prints `-`/`0` then).
++/// std `Metadata::created` is unsupported on Linux, so without this
++/// %w/%W always claimed the birth time was unknown.
++#[cfg(target_os = "linux")]
++fn birth_time(file: &OsString, follow_symbolic_links: bool) -> Option<SystemTime> {
++    let flags = if follow_symbolic_links {
++        rustix::fs::AtFlags::empty()
++    } else {
++        rustix::fs::AtFlags::SYMLINK_NOFOLLOW
++    };
++    let st = rustix::fs::statx(
++        rustix::fs::CWD,
++        Path::new(file),
++        flags,
++        rustix::fs::StatxFlags::BTIME,
++    )
++    .ok()?;
++    if st.stx_mask & rustix::fs::StatxFlags::BTIME.bits() == 0 {
++        return None;
++    }
++    let sec = st.stx_btime.tv_sec;
++    let nsec = st.stx_btime.tv_nsec;
++    if sec == 0 && nsec == 0 {
++        return None;
++    }
++    if sec >= 0 {
++        UNIX_EPOCH.checked_add(std::time::Duration::new(sec as u64, nsec))
++    } else {
++        // tv_nsec is always non-negative, even before the epoch.
++        UNIX_EPOCH
++            .checked_sub(std::time::Duration::new(sec.unsigned_abs(), 0))?
++            .checked_add(std::time::Duration::new(0, nsec))
++    }
++}
++
++#[cfg(not(target_os = "linux"))]
++fn birth_time(_file: &OsString, _follow_symbolic_links: bool) -> Option<SystemTime> {
++    None
++}
++
+ const PRETTY_DATETIME_FORMAT: &str = "%Y-%m-%d %H:%M:%S.%N %z";
+ 
+ fn pretty_time(meta: &Metadata, md_time_field: MetadataTimeField) -> String {
+-    if let Some(time) = metadata_get_time(meta, md_time_field) {
++    pretty_time_value(metadata_get_time(meta, md_time_field))
++}
++
++fn pretty_time_value(time: Option<SystemTime>) -> String {
++    if let Some(time) = time {
+         let mut tmp = Vec::new();
+         if format_system_time(
+             &mut tmp,

@@ -398,6 +398,25 @@ explicit error before copying, instead of silently leaving the
 creation label. The SELinux gate checks `ls -Z` and the bare
 `cp -Z` refusal in the guest.
 
+stat/du got the same treatment (2026-12-27) after a GNU
+differential of uniq/cut/stat/du/date (376 cases against GNU
+coreutils 9.6 on an enforcing host; uniq 83/83 and cut 72/72
+already identical): shipped `stat` printed "unsupported for
+this operating system" for `%C`, omitted the `Context:` line
+and the terse context field GNU prints when SELinux is
+enabled, always claimed birth time unknown for `%w`/`%W`
+(std `created()` is unsupported on Linux; statx `stx_btime`
+is not), and quoted `%N`/terse/statfs names unlike GNU.
+Local uu_stat patch
+(`packaging/coreutils/patches/uu_stat-*-selinux-birth-quoting.patch`)
+reads the context via the same `security.selinux` xattr
+helper as ls/cp and birth time via statx; `du --time=birth`/
+`creation`, which GNU rejects and uutils accepted while
+printing `???` for every entry, is now rejected like GNU
+(uu_du patch). After: stat 64/64, du 72/72 identical to GNU
+in that corpus (date 83/85 remains: `@253402300799` rejected,
+bogus-TZ name; not yet fixed).
+
 Still waiting on libselinux/rsguard, and not shipped at all
 (command not found, not silently wrong): `chcon`, `runcon`
 (uutils applets exist but hard-depend on the C libselinux

@@ -1,6 +1,6 @@
 --- a/build.rs
 +++ b/build.rs
-@@ -294,21 +294,85 @@
+@@ -294,25 +294,91 @@
          Path::new(&manifest_dir).join(format!("locales/errors/{locale}.ftl"))
      })?;
  
@@ -9,6 +9,16 @@
 -        .filter_map(Result::ok)
 -        .collect();
 -    entries.sort_by_key(std::fs::DirEntry::file_name);
+-
+-    for entry in entries {
+-        let file_name = entry.file_name();
+-        if let Some(dir_name) = file_name.to_str() &&
+-            // Match uu_<util>-<version>
+-            let Some((util_part, _)) = dir_name.split_once('-') &&
+-                let Some(util_name) = util_part.strip_prefix("uu_")
+-        {
+-            embed_component_locales(embedded_file, locales_to_embed, util_name, |locale| {
+-                entry.path().join(format!("locales/{locale}.ftl"))
 +    // Oxidation Pure local patch (packaging/coreutils/patches/
 +    // uucore-0.13.0-pure.patch): Pure vendors uucore itself
 +    // via [patch.crates-io] (see below), so this manifest is not
@@ -32,6 +42,41 @@
 +
 +    let mut embedded_utils: std::collections::HashSet<String> =
 +        std::collections::HashSet::new();
++
++    // Oxidation Pure local patch, continued: Pure builds coreutils
++    // with locally patched applets via [patch.crates-io]. The
++    // packaging script points OX_PURE_EXTRA_LOCALES at each patched
++    // crate's locales/ directory. Embed those FIRST and let them
++    // win over the registry scan below: a reused CARGO_HOME still
++    // holds pristine registry copies of the patched applets, and
++    // scanning those first would silently embed stale locales (new
++    // message ids printing raw). Unset (any other consumer): no-op.
++    println!("cargo:rerun-if-env-changed=OX_PURE_ID_LOCALES_DIR");
++    println!("cargo:rerun-if-env-changed=OX_PURE_EXTRA_LOCALES");
++    // OX_PURE_EXTRA_LOCALES is a ";"-separated list of
++    // "util=/path/to/locales" for every locally patched applet
++    // (id, ls, cp, sort, stat, du as of 2026-12-27);
++    // OX_PURE_ID_LOCALES_DIR is the original single-applet form
++    // and still honoured.
++    let mut extra_locales: Vec<(String, PathBuf)> = Vec::new();
++    if let Some(id_locales_dir) = env::var_os("OX_PURE_ID_LOCALES_DIR") {
++        extra_locales.push(("id".to_string(), PathBuf::from(id_locales_dir)));
++    }
++    if let Some(extra) = env::var_os("OX_PURE_EXTRA_LOCALES") {
++        for entry in extra.to_string_lossy().split(';') {
++            if let Some((util, dir)) = entry.split_once('=') {
++                extra_locales.push((util.to_string(), PathBuf::from(dir)));
++            }
++        }
++    }
++    for (util, locales_dir) in extra_locales {
++        if embedded_utils.insert(util.clone()) {
++            embed_component_locales(embedded_file, locales_to_embed, &util, |locale| {
++                locales_dir.join(format!("{locale}.ftl"))
+             })?;
+         }
+     }
+ 
 +    for scan_dir in &scan_dirs {
 +        // Collect and sort for deterministic builds
 +        let Ok(read_dir) = std::fs::read_dir(scan_dir) else {
@@ -39,16 +84,7 @@
 +        };
 +        let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
 +        entries.sort_by_key(std::fs::DirEntry::file_name);
- 
--    for entry in entries {
--        let file_name = entry.file_name();
--        if let Some(dir_name) = file_name.to_str() &&
--            // Match uu_<util>-<version>
--            let Some((util_part, _)) = dir_name.split_once('-') &&
--                let Some(util_name) = util_part.strip_prefix("uu_")
--        {
--            embed_component_locales(embedded_file, locales_to_embed, util_name, |locale| {
--                entry.path().join(format!("locales/{locale}.ftl"))
++
 +        for entry in entries {
 +            let file_name = entry.file_name();
 +            // Directories only: the vendored layout's parent also
@@ -68,38 +104,9 @@
 +        }
 +    }
 +
-+    // Oxidation Pure local patch, continued: Pure builds coreutils
-+    // with locally patched applets via [patch.crates-io], so no
-+    // uu_<util>-<version> directory exists in the registry for the
-+    // scan above and their messages would print as raw message
-+    // ids. The packaging script points OX_PURE_EXTRA_LOCALES at
-+    // each patched crate's locales/ directory; embed those
-+    // components unless the scan already found them. Unset (any
-+    // other consumer): no-op.
-+    println!("cargo:rerun-if-env-changed=OX_PURE_ID_LOCALES_DIR");
-+    println!("cargo:rerun-if-env-changed=OX_PURE_EXTRA_LOCALES");
-+    // OX_PURE_EXTRA_LOCALES is a ";"-separated list of
-+    // "util=/path/to/locales" for every locally patched applet
-+    // (id, ls, cp, sort as of 2026-12-27); OX_PURE_ID_LOCALES_DIR
-+    // is the original single-applet form and still honoured.
-+    let mut extra_locales: Vec<(String, PathBuf)> = Vec::new();
-+    if let Some(id_locales_dir) = env::var_os("OX_PURE_ID_LOCALES_DIR") {
-+        extra_locales.push(("id".to_string(), PathBuf::from(id_locales_dir)));
-+    }
-+    if let Some(extra) = env::var_os("OX_PURE_EXTRA_LOCALES") {
-+        for entry in extra.to_string_lossy().split(';') {
-+            if let Some((util, dir)) = entry.split_once('=') {
-+                extra_locales.push((util.to_string(), PathBuf::from(dir)));
-+            }
-+        }
-+    }
-+    for (util, locales_dir) in extra_locales {
-+        if embedded_utils.insert(util.clone()) {
-+            embed_component_locales(embedded_file, locales_to_embed, &util, |locale| {
-+                locales_dir.join(format!("{locale}.ftl"))
-             })?;
-         }
-     }
+     Ok(())
+ }
+ 
 --- a/src/lib/features/fsxattr.rs
 +++ b/src/lib/features/fsxattr.rs
 @@ -241,6 +241,73 @@

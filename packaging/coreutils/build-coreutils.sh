@@ -68,6 +68,20 @@
 # the new uu_sort dependency adds no new crate. Sort's locales
 # ride the same OX_PURE_EXTRA_LOCALES mechanism as id/ls/cp
 # (sort=... below), for the same registry-scan reason.
+#
+# stat/du (2026-12-27, patches/uu_stat-0.13.0-selinux-birth-
+# quoting.patch, uu_du-0.13.0-time-validation.patch): a GNU
+# differential of uniq/cut/stat/du/date (376 cases,
+# docs/pure-libc.md) found stat silently wrong on an enforcing
+# system -- %C printed "unsupported for this operating system"
+# and the default/terse formats omitted the Context GNU prints,
+# %w/%W always claimed birth time unknown (std created() is
+# unsupported on Linux; statx stx_btime is not), and %N/terse/
+# statfs name quoting diverged from GNU. Same xattr helper as
+# ls/cp for the context; no libselinux. du accepted
+# --time=birth/creation, which GNU rejects, and printed ???
+# for every entry; now rejected like GNU. Their locales ride
+# OX_PURE_EXTRA_LOCALES too (stat=/du= below).
 set -eu
 
 COREUTILS_VERSION=${COREUTILS_VERSION:-0.13.0}
@@ -78,7 +92,7 @@ mkdir -p "$OUT"
 
 if [ "$COREUTILS_VERSION" != "0.13.0" ]; then
     echo "FAIL: COREUTILS_VERSION=$COREUTILS_VERSION has no reviewed" >&2
-    echo "local uu_id/uu_ls/uu_cp/uu_sort/uucore patches/sha256" >&2
+    echo "local uu_id/uu_ls/uu_cp/uu_sort/uu_stat/uu_du/uucore patches/sha256" >&2
     echo "pins in packaging/coreutils/build-coreutils.sh; update" >&2
     echo "all (or drop a patch if upstream fixed that applet" >&2
     echo "without libselinux) in the same change as the pin bump." >&2
@@ -89,6 +103,8 @@ UU_ID_CRATE_SHA256=${UU_ID_CRATE_SHA256:-4dc4aed890dfdcff87357074645de11b454f0cb
 UU_LS_CRATE_SHA256=${UU_LS_CRATE_SHA256:-a9b575f96c61d07c470056bb8aa415b65a31edba8fa5ca51f325ea5fab090cec}
 UU_CP_CRATE_SHA256=${UU_CP_CRATE_SHA256:-0b5bb40f891520c77dceb1acc73865d959dd017c4cad524224873aa7fa17b5f0}
 UU_SORT_CRATE_SHA256=${UU_SORT_CRATE_SHA256:-409ec5edf13e9530c66518776c0c68ee1f3b96235d013f2891c9835d7d1df6da}
+UU_STAT_CRATE_SHA256=${UU_STAT_CRATE_SHA256:-75a0bc4028673347c0fc64a123a65e89af112a5daebd8a034de1abdd8efd0999}
+UU_DU_CRATE_SHA256=${UU_DU_CRATE_SHA256:-dc60f3fb4007ca7733f63622bdac3416079d700ea0fc6adba562e37e5965c45c}
 UUCORE_CRATE_SHA256=${UUCORE_CRATE_SHA256:-90cf14b33aa0368fd2842ef436d8890219dea9be20b2594836f0bba903533cca}
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -96,8 +112,10 @@ patch_file="$script_dir/patches/uu_id-$COREUTILS_VERSION-procfs-context.patch"
 ls_patch_file="$script_dir/patches/uu_ls-$COREUTILS_VERSION-selinux-xattr.patch"
 cp_patch_file="$script_dir/patches/uu_cp-$COREUTILS_VERSION-selinux-xattr.patch"
 sort_patch_file="$script_dir/patches/uu_sort-$COREUTILS_VERSION-gnu-legacy-parallel-random.patch"
+stat_patch_file="$script_dir/patches/uu_stat-$COREUTILS_VERSION-selinux-birth-quoting.patch"
+du_patch_file="$script_dir/patches/uu_du-$COREUTILS_VERSION-time-validation.patch"
 uucore_patch_file="$script_dir/patches/uucore-$COREUTILS_VERSION-pure.patch"
-for check_patch in "$patch_file" "$ls_patch_file" "$cp_patch_file" "$sort_patch_file" "$uucore_patch_file"; do
+for check_patch in "$patch_file" "$ls_patch_file" "$cp_patch_file" "$sort_patch_file" "$stat_patch_file" "$du_patch_file" "$uucore_patch_file"; do
     if [ ! -f "$check_patch" ]; then
         echo "FAIL: missing coreutils patch: $check_patch" >&2
         exit 1
@@ -132,30 +150,40 @@ fetch_crate uu_id "$COREUTILS_VERSION" "$UU_ID_CRATE_SHA256"
 fetch_crate uu_ls "$COREUTILS_VERSION" "$UU_LS_CRATE_SHA256"
 fetch_crate uu_cp "$COREUTILS_VERSION" "$UU_CP_CRATE_SHA256"
 fetch_crate uu_sort "$COREUTILS_VERSION" "$UU_SORT_CRATE_SHA256"
+fetch_crate uu_stat "$COREUTILS_VERSION" "$UU_STAT_CRATE_SHA256"
+fetch_crate uu_du "$COREUTILS_VERSION" "$UU_DU_CRATE_SHA256"
 fetch_crate uucore "$COREUTILS_VERSION" "$UUCORE_CRATE_SHA256"
 
 rm -rf "$OUT/src-coreutils" "$OUT/src-uu_id" "$OUT/src-uu_ls" \
-    "$OUT/src-uu_cp" "$OUT/src-uu_sort" "$OUT/src-uucore" \
+    "$OUT/src-uu_cp" "$OUT/src-uu_sort" "$OUT/src-uu_stat" \
+    "$OUT/src-uu_du" "$OUT/src-uucore" \
     "$OUT/coreutils-$COREUTILS_VERSION" "$OUT/uu_id-$COREUTILS_VERSION" \
     "$OUT/uu_ls-$COREUTILS_VERSION" "$OUT/uu_cp-$COREUTILS_VERSION" \
-    "$OUT/uu_sort-$COREUTILS_VERSION" \
+    "$OUT/uu_sort-$COREUTILS_VERSION" "$OUT/uu_stat-$COREUTILS_VERSION" \
+    "$OUT/uu_du-$COREUTILS_VERSION" \
     "$OUT/uucore-$COREUTILS_VERSION" "$OUT/root"
 tar xzf "$OUT/coreutils-$COREUTILS_VERSION.crate" -C "$OUT"
 tar xzf "$OUT/uu_id-$COREUTILS_VERSION.crate" -C "$OUT"
 tar xzf "$OUT/uu_ls-$COREUTILS_VERSION.crate" -C "$OUT"
 tar xzf "$OUT/uu_cp-$COREUTILS_VERSION.crate" -C "$OUT"
 tar xzf "$OUT/uu_sort-$COREUTILS_VERSION.crate" -C "$OUT"
+tar xzf "$OUT/uu_stat-$COREUTILS_VERSION.crate" -C "$OUT"
+tar xzf "$OUT/uu_du-$COREUTILS_VERSION.crate" -C "$OUT"
 tar xzf "$OUT/uucore-$COREUTILS_VERSION.crate" -C "$OUT"
 mv "$OUT/coreutils-$COREUTILS_VERSION" "$OUT/src-coreutils"
 mv "$OUT/uu_id-$COREUTILS_VERSION" "$OUT/src-uu_id"
 mv "$OUT/uu_ls-$COREUTILS_VERSION" "$OUT/src-uu_ls"
 mv "$OUT/uu_cp-$COREUTILS_VERSION" "$OUT/src-uu_cp"
 mv "$OUT/uu_sort-$COREUTILS_VERSION" "$OUT/src-uu_sort"
+mv "$OUT/uu_stat-$COREUTILS_VERSION" "$OUT/src-uu_stat"
+mv "$OUT/uu_du-$COREUTILS_VERSION" "$OUT/src-uu_du"
 mv "$OUT/uucore-$COREUTILS_VERSION" "$OUT/src-uucore"
 (cd "$OUT/src-uu_id" && patch -p1 < "$patch_file")
 (cd "$OUT/src-uu_ls" && patch -p1 < "$ls_patch_file")
 (cd "$OUT/src-uu_cp" && patch -p1 < "$cp_patch_file")
 (cd "$OUT/src-uu_sort" && patch -p1 < "$sort_patch_file")
+(cd "$OUT/src-uu_stat" && patch -p1 < "$stat_patch_file")
+(cd "$OUT/src-uu_du" && patch -p1 < "$du_patch_file")
 (cd "$OUT/src-uucore" && patch -p1 < "$uucore_patch_file")
 # Absolute paths: cargo resolves [patch] paths relative to the
 # manifest, and $OUT may be relative to the caller's cwd.
@@ -163,27 +191,31 @@ uu_id_abs=$(CDPATH= cd -- "$OUT/src-uu_id" && pwd)
 uu_ls_abs=$(CDPATH= cd -- "$OUT/src-uu_ls" && pwd)
 uu_cp_abs=$(CDPATH= cd -- "$OUT/src-uu_cp" && pwd)
 uu_sort_abs=$(CDPATH= cd -- "$OUT/src-uu_sort" && pwd)
+uu_stat_abs=$(CDPATH= cd -- "$OUT/src-uu_stat" && pwd)
+uu_du_abs=$(CDPATH= cd -- "$OUT/src-uu_du" && pwd)
 uucore_abs=$(CDPATH= cd -- "$OUT/src-uucore" && pwd)
 {
     echo ""
-    echo "# Oxidation Pure local uu_id/uu_ls/uu_cp/uu_sort/uucore"
+    echo "# Oxidation Pure local uu_id/uu_ls/uu_cp/uu_sort/uu_stat/uu_du/uucore"
     echo "# patches; see build-coreutils.sh."
     echo "[patch.crates-io]"
     echo "uu_id = { path = \"$uu_id_abs\" }"
     echo "uu_ls = { path = \"$uu_ls_abs\" }"
     echo "uu_cp = { path = \"$uu_cp_abs\" }"
     echo "uu_sort = { path = \"$uu_sort_abs\" }"
+    echo "uu_stat = { path = \"$uu_stat_abs\" }"
+    echo "uu_du = { path = \"$uu_du_abs\" }"
     echo "uucore = { path = \"$uucore_abs\" }"
 } >> "$OUT/src-coreutils/Cargo.toml"
 # Rewrite only the patched crates' lock entries (source/checksum
 # lines, plus uu_sort's md-5 dependency edge to the md-5 0.11
 # already in the pinned lockfile), then install --locked against
 # the pinned lockfile.
-(cd "$OUT/src-coreutils" && cargo update -p uu_id -p uu_ls -p uu_cp -p uu_sort -p uucore)
+(cd "$OUT/src-coreutils" && cargo update -p uu_id -p uu_ls -p uu_cp -p uu_sort -p uu_stat -p uu_du -p uucore)
 # uucore's build script embeds the patched applets' locales from
 # here (see header); a path-patched applet is not in the registry
 # its locale scan walks.
-OX_PURE_EXTRA_LOCALES="id=$uu_id_abs/locales;ls=$uu_ls_abs/locales;cp=$uu_cp_abs/locales;sort=$uu_sort_abs/locales"
+OX_PURE_EXTRA_LOCALES="id=$uu_id_abs/locales;ls=$uu_ls_abs/locales;cp=$uu_cp_abs/locales;sort=$uu_sort_abs/locales;stat=$uu_stat_abs/locales;du=$uu_du_abs/locales"
 export OX_PURE_EXTRA_LOCALES
 
 # feat_os_unix_musl is the full Unix applet set that builds for
