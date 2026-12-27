@@ -24,6 +24,19 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Sleep between root-partition enumeration polls on attempt
+/// `attempt` (0-based): 100us doubling to the previous flat
+/// 100 ms poll. The caller clamps to the 5 s window, so the
+/// window still ends on the same deadline; a partition that
+/// enumerates just after devtmpfs mounts is mounted promptly
+/// instead of up to 100 ms later.
+fn root_poll_delay(attempt: u32) -> Duration {
+    Duration::from_micros(100)
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(Duration::from_millis(100))
+}
 
 /// Kernel `console=` devices other than the last one. The last
 /// `console=` device is `/dev/console`, which stdout already
@@ -125,11 +138,21 @@ fn main() {
     let root_partition = if slot == "b" { 3 } else { 2 };
     if !test_mode {
         // devtmpfs may need a moment for virtio-blk partitions.
-        for _ in 0..50 {
-            if Path::new(&format!("/dev/vda{root_partition}")).exists() {
+        // Same 5 s window as the old 50x100 ms poll, adaptive
+        // (see root_poll_delay) and clamped to the deadline.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut poll_attempt = 0u32;
+        loop {
+            if Path::new(&format!("/dev/vda{root_partition}")).exists()
+                || Instant::now() >= deadline
+            {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(
+                root_poll_delay(poll_attempt)
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            );
+            poll_attempt = poll_attempt.saturating_add(1);
         }
         mount(
             &format!("/dev/vda{root_partition}"),
@@ -217,6 +240,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_poll_delay_backs_off_to_the_old_flat_poll() {
+        assert_eq!(root_poll_delay(0), Duration::from_micros(100));
+        assert!(root_poll_delay(3) < Duration::from_millis(1));
+        for attempt in 0..32 {
+            assert!(root_poll_delay(attempt) <= root_poll_delay(attempt + 1));
+            assert!(root_poll_delay(attempt) <= Duration::from_millis(100));
+        }
+        assert_eq!(root_poll_delay(10), Duration::from_millis(100));
+        assert_eq!(root_poll_delay(u32::MAX), Duration::from_millis(100));
+    }
 
     #[test]
     fn mirrors_to_serial_when_tty0_is_preferred() {

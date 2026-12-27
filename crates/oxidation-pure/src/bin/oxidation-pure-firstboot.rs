@@ -202,6 +202,21 @@ impl Drop for MountedSeed {
     }
 }
 
+/// Sleep between seed-enumeration polls on attempt `attempt`
+/// (0-based): 100us doubling to the previous flat 200 ms poll, so
+/// a seed volume enumerating just after the wait starts is mounted
+/// promptly while a slow USB stick still gets the full window.
+/// Callers clamp to the remaining window, so it ends on (never
+/// before) the same deadline. Measured 2026-12-27 on BITSoc,
+/// interleaved loop-shape harness, n=51: a label appearing 5 ms
+/// into the wait was seen at 200.19 ms median (flat) vs 6.88 ms;
+/// at 50 ms, 200.20 vs 52.01 ms.
+fn seed_poll_delay(attempt: u32) -> Duration {
+    Duration::from_micros(100)
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(Duration::from_millis(200))
+}
+
 fn by_label(label: &str) -> Option<PathBuf> {
     let link = Path::new("/dev/disk/by-label").join(label);
     // The link target is the real device; mounting through the
@@ -238,6 +253,7 @@ fn record_mount_failure(failures: &mut Vec<SeedMountFailure>, failure: SeedMount
 /// the plain-English outcome if setup then fails).
 fn mount_seed_volume(label: &str, wait: Duration) -> Result<Option<MountedSeed>, SeedMountFailure> {
     let deadline = Instant::now() + wait;
+    let mut poll_attempt = 0u32;
     let device = loop {
         if let Some(device) = by_label(label) {
             break device;
@@ -245,7 +261,10 @@ fn mount_seed_volume(label: &str, wait: Duration) -> Result<Option<MountedSeed>,
         if Instant::now() >= deadline {
             return Ok(None);
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(
+            seed_poll_delay(poll_attempt).min(deadline.saturating_duration_since(Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     };
     let dir = PathBuf::from(format!("/run/oxidation/seed-{label}"));
     if let Err(error) = fs::create_dir_all(&dir) {
@@ -1016,6 +1035,7 @@ fn main() {
         // a cidata-only boot does not sit out the OXSEED timeout
         // (and vice versa). OXSEED wins when both are present.
         let deadline = Instant::now() + Duration::from_secs(args.seed_wait_secs);
+        let mut poll_attempt = 0u32;
         loop {
             if oxseed_dir.is_none() && by_label(seed::OXSEED_LABEL).is_some() {
                 match mount_seed_volume(seed::OXSEED_LABEL, Duration::ZERO) {
@@ -1053,7 +1073,16 @@ fn main() {
             if oxseed_done || nocloud_done {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(200));
+            // Adaptive to the old flat 200 ms (see seed_poll_delay),
+            // clamped to the shared window. A present-but-
+            // unmountable volume is retried on the same schedule
+            // as before once the ramp settles; the ramp only adds
+            // retries inside the first 200 ms.
+            std::thread::sleep(
+                seed_poll_delay(poll_attempt)
+                    .min(deadline.saturating_duration_since(Instant::now())),
+            );
+            poll_attempt = poll_attempt.saturating_add(1);
         }
     }
 
@@ -1263,6 +1292,18 @@ mod tests {
                 secret: Arc::new(AtomicBool::new(false)),
             },
         )
+    }
+
+    #[test]
+    fn seed_poll_delay_backs_off_to_the_old_flat_poll() {
+        assert_eq!(seed_poll_delay(0), Duration::from_micros(100));
+        assert!(seed_poll_delay(3) < Duration::from_millis(1));
+        for attempt in 0..32 {
+            assert!(seed_poll_delay(attempt) <= seed_poll_delay(attempt + 1));
+            assert!(seed_poll_delay(attempt) <= Duration::from_millis(200));
+        }
+        assert_eq!(seed_poll_delay(11), Duration::from_millis(200));
+        assert_eq!(seed_poll_delay(u32::MAX), Duration::from_millis(200));
     }
 
     #[test]

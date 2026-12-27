@@ -58,6 +58,29 @@ fn backoff_cap(base: Duration) -> Duration {
     MAX_BACKOFF.max(base)
 }
 
+/// Sleep between `stop_all` polls on attempt `attempt` (0-based):
+/// 100us doubling to the previous flat 10 ms poll, clamped to the
+/// nearest grace/abandon deadline so escalation fires at (never
+/// before, and no longer up to 10 ms after) its deadline. A leader
+/// that exits promptly on the stop signal is reaped promptly
+/// instead of at the next 10 ms tick; a long grace wait wakes no
+/// more often than before once the ramp settles. The interrupt
+/// (second termination signal) check runs every iteration, so it
+/// is polled at least as often as with the flat sleep. Measured
+/// 2026-12-27 on BITSoc, interleaved loop-shape harness, n=51: a
+/// child exiting 1 ms after the stop signal was seen at 10.19 ms
+/// median (flat) vs 1.87 ms; exiting at 5 ms, 10.18 vs 6.86 ms;
+/// a 37 ms grace deadline escalated at 40.52 vs 37.11 ms.
+fn stop_poll_delay(attempt: u32, until_deadline: Option<Duration>) -> Duration {
+    let delay = Duration::from_micros(100)
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(Duration::from_millis(10));
+    match until_deadline {
+        Some(until) => delay.min(until),
+        None => delay,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum SupervisorEvent {
     Spawned {
@@ -1158,9 +1181,14 @@ impl Supervisor {
         // SIGKILL (uninterruptible sleep) is reported and abandoned
         // rather than hanging shutdown forever.
         let mut interrupted = false;
+        let mut poll_attempt = 0u32;
         while pending.iter().any(|entry| !entry.done) {
             if !interrupted && interrupt() {
                 interrupted = true;
+                // SIGKILL lands below; deaths are expected promptly,
+                // so restart the poll ramp instead of sitting out a
+                // settled 10 ms interval.
+                poll_attempt = 0;
                 let _ = self.journal.log(
                     4,
                     "oxidation-init",
@@ -1168,6 +1196,7 @@ impl Supervisor {
                     "second termination signal during shutdown; escalating to SIGKILL now",
                 );
             }
+            let mut escalated_this_round = false;
             for entry in &mut pending {
                 if entry.done {
                     continue;
@@ -1187,6 +1216,7 @@ impl Supervisor {
                         };
                         service.stop_phase = phase;
                         if action == StopAction::SendKill {
+                            escalated_this_round = true;
                             entry.escalated = true;
                             entry.escalated_at = Some(Instant::now());
                             events.push(SupervisorEvent::StopEscalated {
@@ -1233,7 +1263,24 @@ impl Supervisor {
                 }
             }
             if pending.iter().any(|entry| !entry.done) {
-                thread::sleep(Duration::from_millis(10));
+                if escalated_this_round {
+                    poll_attempt = 0;
+                }
+                // Wake at the nearest grace deadline (or the 5 s
+                // post-SIGKILL abandon point) rather than up to a
+                // full poll interval after it.
+                let now = Instant::now();
+                let until_deadline = pending
+                    .iter()
+                    .filter(|entry| !entry.done)
+                    .filter_map(|entry| match self.services[entry.index].stop_phase {
+                        StopPhase::GracePeriod { deadline } => Some(deadline),
+                        _ => entry.escalated_at.map(|at| at + Duration::from_secs(5)),
+                    })
+                    .min()
+                    .map(|deadline| deadline.saturating_duration_since(now));
+                thread::sleep(stop_poll_delay(poll_attempt, until_deadline));
+                poll_attempt = poll_attempt.saturating_add(1);
             }
         }
 
@@ -1336,6 +1383,7 @@ impl Supervisor {
         // earlier in the run are reaped by tick/SIGCHLD as before.
         if !leftover_pids.is_empty() && is_orphan_adopter() {
             let deadline = Instant::now() + Duration::from_millis(500);
+            let mut poll_attempt = 0u32;
             loop {
                 let reaped =
                     reap_specific_zombies(Path::new("/proc"), std::process::id(), &leftover_pids)
@@ -1356,7 +1404,14 @@ impl Supervisor {
                 if leftover_pids.is_empty() || Instant::now() >= deadline {
                     break;
                 }
-                thread::sleep(Duration::from_millis(10));
+                // SIGKILLed leftovers usually die and reparent
+                // within a few ms; ramp from 100us to the old flat
+                // 10 ms, clamped so the 500 ms window ends on time.
+                thread::sleep(stop_poll_delay(
+                    poll_attempt,
+                    Some(deadline.saturating_duration_since(Instant::now())),
+                ));
+                poll_attempt = poll_attempt.saturating_add(1);
             }
         }
         events
@@ -1882,6 +1937,29 @@ mod tests {
         assert_eq!(restart_backoff(ms(1), u32::MAX), Duration::from_secs(5));
         let max = crate::spec::MAX_RESTART_DELAY;
         assert_eq!(restart_backoff(max, 31), max);
+    }
+
+    #[test]
+    fn stop_poll_delay_ramps_to_old_flat_poll_and_clamps_to_deadline() {
+        assert_eq!(stop_poll_delay(0, None), Duration::from_micros(100));
+        assert!(stop_poll_delay(3, None) < Duration::from_millis(1));
+        for attempt in 0..32 {
+            assert!(stop_poll_delay(attempt, None) <= stop_poll_delay(attempt + 1, None));
+            assert!(stop_poll_delay(attempt, None) <= Duration::from_millis(10));
+        }
+        assert_eq!(stop_poll_delay(7, None), Duration::from_millis(10));
+        assert_eq!(stop_poll_delay(u32::MAX, None), Duration::from_millis(10));
+        // Deadline clamp: never sleep past the grace deadline, and
+        // a reached deadline sleeps zero so escalation fires now.
+        assert_eq!(
+            stop_poll_delay(7, Some(Duration::from_millis(3))),
+            Duration::from_millis(3)
+        );
+        assert_eq!(stop_poll_delay(7, Some(Duration::ZERO)), Duration::ZERO);
+        assert_eq!(
+            stop_poll_delay(0, Some(Duration::from_secs(5))),
+            Duration::from_micros(100)
+        );
     }
 
     #[test]

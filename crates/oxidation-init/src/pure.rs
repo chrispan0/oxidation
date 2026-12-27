@@ -1430,6 +1430,7 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
     // partition 4 enumerating first must not end the search),
     // the deadline passes, or no block device exists at all
     // (direct-kernel proof boot stays fast).
+    let mut poll_attempt = 0u32;
     let present = loop {
         let present: Vec<(String, Option<String>)> = candidates
             .iter()
@@ -1453,7 +1454,18 @@ fn mount_persistent_var(config: &PureConfig) -> (VarOutcome, Option<String>) {
         if !any_block || Instant::now() >= deadline {
             break present;
         }
-        thread::sleep(Duration::from_millis(100));
+        // Adaptive to the old flat 100 ms (see poll_delay): a var
+        // partition enumerating just after module load is mounted
+        // without sitting out the interval, while a slow USB disk
+        // still gets the full 5 s window ending on the deadline.
+        // Each check re-reads ext4 labels of present candidates
+        // only (open + two small reads); the ramp adds at most
+        // ~10 such checks in the first 100 ms.
+        thread::sleep(
+            poll_delay(poll_attempt, Duration::from_millis(100))
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     };
     let device = match choose_var_device(&present, config.var_required) {
         VarChoice::Mount(device) => device,
@@ -1839,6 +1851,7 @@ fn wait_for_seed_labels(devmgr: Option<&mut DeviceManager>) -> bool {
         return false;
     };
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut poll_attempt = 0u32;
     loop {
         for event in manager.drain_uevents() {
             log(&format!(
@@ -1860,7 +1873,18 @@ fn wait_for_seed_labels(devmgr: Option<&mut DeviceManager>) -> bool {
             log("no seed volume enumerated before firstboot (wizard/fail-closed decides)");
             return true;
         }
-        thread::sleep(Duration::from_millis(200));
+        // Adaptive to the old flat 200 ms (see poll_delay): a seed
+        // disk enumerating just after coldplug is seen (and its
+        // uevents drained, loading late drivers) without sitting
+        // out the interval; the 5 s window still ends on the
+        // deadline. The ramp adds at most ~11 drain/refresh scans
+        // in the first 200 ms, each over the handful of block
+        // devices present this early in boot.
+        thread::sleep(
+            poll_delay(poll_attempt, Duration::from_millis(200))
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     }
 }
 
@@ -4940,7 +4964,11 @@ mod tests {
 
     #[test]
     fn poll_delay_backs_off_to_the_old_flat_poll() {
-        for cap in [Duration::from_millis(10), Duration::from_millis(100)] {
+        for cap in [
+            Duration::from_millis(10),
+            Duration::from_millis(100),
+            Duration::from_millis(200),
+        ] {
             assert_eq!(poll_delay(0, cap), Duration::from_micros(100));
             assert!(poll_delay(3, cap) < Duration::from_millis(1));
             for attempt in 0..32 {
@@ -4956,6 +4984,10 @@ mod tests {
         assert_eq!(
             poll_delay(10, Duration::from_millis(100)),
             Duration::from_millis(100)
+        );
+        assert_eq!(
+            poll_delay(11, Duration::from_millis(200)),
+            Duration::from_millis(200)
         );
     }
 
