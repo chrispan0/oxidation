@@ -127,10 +127,14 @@ build_grep() {
         --target "$TARGET" --root "$OUT/root-uu_grep" --bin grep
 }
 
-# find carries one local patch (patches/): findutils 0.11.0
+# find/xargs carry two local patches (patches/): findutils 0.11.0
 # -newerXY/-anewer/-cnewer compared the wrong pair of timestamps
 # (candidate X and Y both against the reference mtime), silently
-# missing files GNU find reports. Same pinned-.crate pattern as
+# missing files GNU find reports; and xargs dropped empty
+# -0/-d items, mangled non-UTF-8 items to U+FFFD, consumed the
+# command word for bare -l/-e, rejected -iXX/-d '\\0', and split
+# -L lines over the -s limit instead of erroring, all exit 0.
+# Same pinned-.crate pattern as
 # grep below: fetch the exact .crate, verify its sha256, apply the
 # patch, install from path (--locked). A FINDUTILS_VERSION bump
 # must update the sha256 and re-check the patch in the same
@@ -147,8 +151,9 @@ build_findutils() {
     fi
     script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
     patch_file="$script_dir/patches/findutils-$FINDUTILS_VERSION-newerxy.patch"
-    if [ ! -f "$patch_file" ]; then
-        echo "FAIL: missing findutils patch: $patch_file" >&2
+    patch_file2="$script_dir/patches/findutils-$FINDUTILS_VERSION-xargs-gnu.patch"
+    if [ ! -f "$patch_file" ] || [ ! -f "$patch_file2" ]; then
+        echo "FAIL: missing findutils patch: $patch_file / $patch_file2" >&2
         exit 1
     fi
     if ! command -v patch >/dev/null 2>&1; then
@@ -176,7 +181,7 @@ build_findutils() {
     rm -rf "$OUT/src-findutils" "$OUT/findutils-$FINDUTILS_VERSION" "$OUT/root-findutils"
     tar xzf "$crate_file" -C "$OUT"
     mv "$OUT/findutils-$FINDUTILS_VERSION" "$OUT/src-findutils"
-    (cd "$OUT/src-findutils" && patch -p1 < "$patch_file")
+    (cd "$OUT/src-findutils" && patch -p1 < "$patch_file" && patch -p1 < "$patch_file2")
     cargo install --path "$OUT/src-findutils" --locked \
         --target "$TARGET" --root "$OUT/root-findutils" --bin find --bin xargs
 }
@@ -306,7 +311,7 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
 # Manifest: pin + hash + size per binary, recorded beside the build
 # so the rootfs builders and SBOM work can cite exact inputs.
 {
-    echo "findutils $FINDUTILS_VERSION (find, xargs, +patches/findutils-$FINDUTILS_VERSION-newerxy.patch)"
+    echo "findutils $FINDUTILS_VERSION (find, xargs, +patches/findutils-$FINDUTILS_VERSION-newerxy.patch +patches/findutils-$FINDUTILS_VERSION-xargs-gnu.patch)"
     echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch)"
     echo "sed $SED_VERSION (sed, +patches/sed-$SED_VERSION-case-word-boundaries.patch)"
     echo "awk $AWK_VERSION (awk, hakuxyz/awk, +patches/awk-$AWK_VERSION-exit-rs-crlf.patch)"

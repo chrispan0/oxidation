@@ -85,6 +85,27 @@ b
 check_pipe "xargs -n2" "1 2
 3 4" "1 2 3 4
 " "$T/xargs" -n2 echo
+# xargs GNU fixes (local patch, packaging/tools/patches/): empty
+# -0/-d items kept, non-UTF-8 bytes preserved, bare -l/-e do not
+# consume the command, -iXX attached form, -d '\0', and an -L line
+# over the -s limit errors instead of splitting silently.
+check "xargs -0 empty item" "a||" sh -c "printf 'a\0\0' | \"$T/xargs\" -0 sh -c 'for a; do printf \"%s|\" \"\$a\"; done' sh"
+check "xargs -d empty item" "a||b|" sh -c "printf 'a::b' | \"$T/xargs\" -d : sh -c 'for a; do printf \"%s|\" \"\$a\"; done' sh"
+check "xargs non-UTF-8 item" "61ff62" sh -c "printf 'a\377b\0' | \"$T/xargs\" -0 sh -c 'printf %s \"\$1\" | od -An -tx1 | tr -d \" \n\"' sh"
+check_pipe "xargs -l bare" "a b
+c d" "a b
+c d
+" "$T/xargs" -l echo
+check_pipe "xargs -e bare" "a STOP b" "a
+STOP
+b
+" "$T/xargs" -e echo
+check_pipe "xargs -iXX" "x-a" "a
+" "$T/xargs" -iXX echo 'x-XX'
+check "xargs -d backslash-zero" "a b" sh -c "printf 'a\0b\0' | \"$T/xargs\" -d '\0' echo"
+check_rc "xargs -L line over -s exits 1" 1 sh -c "printf 'aaaa bbbb cccc dddd eeee\n' | \"$T/xargs\" -L 1 -s 20 echo"
+note "xargs --show-limits" sh -c "printf 'a\n' | \"$T/xargs\" --show-limits echo"
+note "xargs --process-slot-var" sh -c "printf 'a\n' | \"$T/xargs\" --process-slot-var=SLOT echo"
 # Wider find surface (GNU differential 2026-12-26, docs/pure-tools.md):
 # case-insensitive name, path, empty, size, mtime, types, depth bounds,
 # and the error contract (missing path / unknown predicate fail loudly).

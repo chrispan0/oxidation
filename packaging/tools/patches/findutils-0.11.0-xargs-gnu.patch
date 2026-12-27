@@ -1,0 +1,634 @@
+--- a/src/xargs/mod.rs
++++ b/src/xargs/mod.rs
+@@ -192,6 +192,43 @@
+     s.as_encoded_bytes().len() + 1
+ }
+ 
++/// Build an OsString from raw input bytes without lossy UTF-8
++/// conversion: file names are bytes on Unix, and GNU xargs passes
++/// non-UTF-8 items through unchanged (upstream 0.11.0 replaced
++/// them with U+FFFD, silently renaming the file).
++#[cfg(unix)]
++fn os_string_from_bytes(bytes: &[u8]) -> OsString {
++    use std::os::unix::ffi::OsStringExt;
++    OsString::from_vec(bytes.to_vec())
++}
++
++#[cfg(not(unix))]
++fn os_string_from_bytes(bytes: &[u8]) -> OsString {
++    String::from_utf8_lossy(bytes).into_owned().into()
++}
++
++#[cfg(unix)]
++fn os_str_bytes(s: &OsStr) -> std::borrow::Cow<'_, [u8]> {
++    use std::os::unix::ffi::OsStrExt;
++    std::borrow::Cow::Borrowed(s.as_bytes())
++}
++
++#[cfg(not(unix))]
++fn os_str_bytes(s: &OsStr) -> std::borrow::Cow<'_, [u8]> {
++    std::borrow::Cow::Borrowed(s.as_encoded_bytes())
++}
++
++fn warn_nul_once(warned: &mut bool) {
++    if !*warned {
++        *warned = true;
++        eprintln!(
++            "xargs: WARNING: a NUL character occurred in the input.  \
++             It cannot be passed through in the argument list.  \
++             Did you mean to use the --null option?"
++        );
++    }
++}
++
+ #[derive(Clone)]
+ struct MaxCharsCommandSizeLimiter {
+     current_size: usize,
+@@ -472,12 +509,30 @@
+         if let Some(replace_str) = &self.options.replace {
+             // Replace all occurrences in initial args with the extra arg,
+             // Thanks to `MaxArgsCommandSizeLimiter`, we only process a single extra arg here.
+-            let replacement = self.extra_args[0].to_string_lossy();
++            // Byte-wise, so a non-UTF-8 item (or initial arg) survives.
++            let replacement = os_str_bytes(&self.extra_args[0]).into_owned();
++            let needle = replace_str.as_bytes();
+             let initial_args: Vec<OsString> = initial_args
+                 .iter()
+                 .map(|arg| {
+-                    let arg_str = arg.to_string_lossy();
+-                    OsString::from(arg_str.replace(replace_str, &replacement))
++                    let hay = os_str_bytes(arg);
++                    let mut out: Vec<u8> = Vec::with_capacity(hay.len());
++                    let mut rest: &[u8] = &hay;
++                    while !needle.is_empty() {
++                        match rest
++                            .windows(needle.len())
++                            .position(|window| window == needle)
++                        {
++                            Some(pos) => {
++                                out.extend_from_slice(&rest[..pos]);
++                                out.extend_from_slice(&replacement);
++                                rest = &rest[pos + needle.len()..];
++                            }
++                            None => break,
++                        }
++                    }
++                    out.extend_from_slice(rest);
++                    os_string_from_bytes(&out)
+                 })
+                 .collect();
+ 
+@@ -534,14 +589,18 @@
+                 Err(e) => Err(CommandExecutionError::CannotRun(e)),
+             },
+             ExecAction::Echo => {
+-                println!(
+-                    "{}",
+-                    self.extra_args
+-                        .iter()
+-                        .map(|arg| arg.to_string_lossy())
+-                        .collect::<Vec<_>>()
+-                        .join(" ")
+-                );
++                // Byte-wise like the command path: the default echo
++                // must not mangle non-UTF-8 items either.
++                use std::io::Write;
++                let mut out: Vec<u8> = Vec::new();
++                for (i, arg) in self.extra_args.iter().enumerate() {
++                    if i > 0 {
++                        out.push(b' ');
++                    }
++                    out.extend_from_slice(&os_str_bytes(arg));
++                }
++                out.push(b'\n');
++                let _ = io::stdout().lock().write_all(&out);
+                 Ok(CommandResult::Success)
+             }
+         }
+@@ -595,6 +654,7 @@
+     pending: Vec<u8>,
+     // -I: each line is one argument, blanks inside it included.
+     whole_lines: bool,
++    warned_nul: bool,
+ }
+ 
+ impl<R> WhitespaceDelimitedArgumentReader<R>
+@@ -606,6 +666,7 @@
+             rd: NonFatalPipeReader::new(rd),
+             pending: vec![],
+             whole_lines: false,
++            warned_nul: false,
+         }
+     }
+ 
+@@ -639,6 +700,12 @@
+         std::mem::swap(&mut pending, &mut self.pending);
+ 
+         let mut escape: Option<Escape> = None;
++        // After a NUL byte GNU xargs warns once, ends the current
++        // argument at the NUL, and discards the rest of that token
++        // up to the next blank/newline. `discarding` is that state;
++        // the truncated argument (possibly empty) is still emitted.
++        let mut discarding = false;
++        let mut nul_terminated = false;
+         let mut i = 0;
+         loop {
+             if i == pending.len() {
+@@ -654,8 +721,9 @@
+                         ));
+                     }
+                     // Anything we skipped over was a delimiter, not an
+-                    // argument, so there is nothing left to emit.
+-                    if result.is_empty() {
++                    // argument, so there is nothing left to emit. A
++                    // NUL-truncated argument is emitted even if empty.
++                    if result.is_empty() && !nul_terminated {
+                         return Ok(None);
+                     }
+                     pending.clear();
+@@ -666,7 +734,27 @@
+                 i = 0;
+             }
+ 
++            if discarding {
++                match pending[i] {
++                    c @ (b' ' | b'\t' | b'\n') => {
++                        terminated_by_newline = c == b'\n';
++                        break;
++                    }
++                    _ => {
++                        i += 1;
++                        continue;
++                    }
++                }
++            }
++
+             match (&escape, pending[i]) {
++                (_, 0) => {
++                    warn_nul_once(&mut self.warned_nul);
++                    escape = None;
++                    in_argument = true;
++                    nul_terminated = true;
++                    discarding = true;
++                }
+                 (Some(Escape::Quote(quote)), c) if c == *quote => escape = None,
+                 (Some(Escape::Quote(q)), b'\n') => {
+                     return Err(io::Error::new(
+@@ -710,7 +798,7 @@
+         }
+ 
+         Ok(Some(Argument {
+-            arg: String::from_utf8_lossy(&result[..]).into_owned().into(),
++            arg: os_string_from_bytes(&result[..]),
+             kind: if terminated_by_newline {
+                 ArgumentKind::HardTerminated
+             } else {
+@@ -723,6 +811,7 @@
+ struct ByteDelimitedArgumentReader<R: Read> {
+     rd: BufReader<NonFatalPipeReader<R>>,
+     delimiter: u8,
++    warned_nul: bool,
+ }
+ 
+ impl<R> ByteDelimitedArgumentReader<R>
+@@ -733,6 +822,7 @@
+         Self {
+             rd: BufReader::new(NonFatalPipeReader::new(rd)),
+             delimiter,
++            warned_nul: false,
+         }
+     }
+ }
+@@ -742,29 +832,34 @@
+     R: Read,
+ {
+     fn next(&mut self) -> io::Result<Option<Argument>> {
+-        Ok(loop {
+-            let mut buf = vec![];
+-            let bytes_read = self.rd.read_until(self.delimiter, &mut buf)?;
+-            if bytes_read > 0 {
+-                let need_to_trim_delimiter = buf[buf.len() - 1] == self.delimiter;
+-                let bytes = if need_to_trim_delimiter {
+-                    if buf.len() == 1 {
+-                        // This was *only* a delimiter, so we didn't actually
+-                        // read anything interesting. Try again.
+-                        continue;
+-                    }
+-
+-                    &buf[..buf.len() - 1]
+-                } else {
+-                    &buf[..]
+-                };
+-                break Some(Argument {
+-                    arg: String::from_utf8_lossy(bytes).into_owned().into(),
+-                    kind: ArgumentKind::HardTerminated,
+-                });
++        let mut buf = vec![];
++        let bytes_read = self.rd.read_until(self.delimiter, &mut buf)?;
++        if bytes_read == 0 {
++            return Ok(None);
++        }
++        // An empty item between two delimiters (or before the first)
++        // is a genuine empty argument, as in GNU xargs: `printf
++        // 'a\\0\\0'` is two items, `a` and ``. Upstream 0.11.0
++        // silently dropped empty items. A trailing delimiter does
++        // not add an item: the next read hits EOF above.
++        let bytes = if buf[buf.len() - 1] == self.delimiter {
++            &buf[..buf.len() - 1]
++        } else {
++            &buf[..]
++        };
++        // A NUL inside a non-NUL-delimited item truncates it (the
++        // rest of the item is discarded), with one warning, as GNU.
++        let bytes = match bytes.iter().position(|&b| b == 0) {
++            Some(pos) if self.delimiter != 0 => {
++                warn_nul_once(&mut self.warned_nul);
++                &bytes[..pos]
+             }
+-            break None;
+-        })
++            _ => bytes,
++        };
++        Ok(Some(Argument {
++            arg: os_string_from_bytes(bytes),
++            kind: ArgumentKind::HardTerminated,
++        }))
+     }
+ }
+ 
+@@ -851,6 +946,8 @@
+     max_args: Option<usize>,
+     max_lines: Option<usize>,
+     no_run_if_empty: bool,
++    // -L/-I: one logical line must stay in one command invocation.
++    line_mode: bool,
+ }
+ 
+ impl InputProcessOptions {
+@@ -859,12 +956,14 @@
+         max_args: Option<usize>,
+         max_lines: Option<usize>,
+         no_run_if_empty: bool,
++        line_mode: bool,
+     ) -> Self {
+         Self {
+             exit_if_pass_char_limit,
+             max_args,
+             max_lines,
+             no_run_if_empty,
++            line_mode,
+         }
+     }
+ }
+@@ -877,8 +976,12 @@
+     let mut current_builder = CommandBuilder::new(builder_options);
+     let mut have_pending_command = false;
+     let mut result = CommandResult::Success;
++    // Whether the builder already holds arguments from the logical
++    // line currently being read (not yet hard-terminated).
++    let mut line_in_builder = false;
+ 
+     while let Some(arg) = args.next()? {
++        let hard_terminated = arg.kind == ArgumentKind::HardTerminated;
+         if let Err(ExhaustedCommandSpace { arg, out_of_chars }) = current_builder.add_arg(arg) {
+             if out_of_chars
+                 && options.exit_if_pass_char_limit
+@@ -886,6 +989,15 @@
+             {
+                 return Err(XargsError::ArgumentTooLarge);
+             }
++            // With -L/-I a logical line that does not fit the size
++            // limit is an error (GNU: "argument list too long",
++            // exit 1), never a silently split line. Upstream
++            // 0.11.0 split the line across invocations, exit 0.
++            // Only the partial line is dropped; complete lines
++            // already executed stay executed.
++            if out_of_chars && options.line_mode && line_in_builder {
++                return Err(XargsError::ArgumentTooLarge);
++            }
+             if have_pending_command {
+                 result.combine(current_builder.execute()?);
+             }
+@@ -894,6 +1006,9 @@
+             if let Err(ExhaustedCommandSpace { .. }) = current_builder.add_arg(arg) {
+                 return Err(XargsError::ArgumentTooLarge);
+             }
++            line_in_builder = !hard_terminated;
++        } else {
++            line_in_builder = !hard_terminated;
+         }
+ 
+         have_pending_command = true;
+@@ -907,6 +1022,15 @@
+ }
+ 
+ fn parse_delimiter(s: &str) -> Result<u8, String> {
++    // GNU: -d '\\0' is the NUL delimiter and -d '\\' is a literal
++    // backslash. Upstream 0.11.0 rejected both (the octal branch
++    // below swallowed "\\0" and the empty escape was an error).
++    if s == "\\0" {
++        return Ok(b'\0');
++    }
++    if s == "\\" {
++        return Ok(b'\\');
++    }
+     match s.strip_prefix('\\') {
+         Some(hex) if hex.starts_with('x') => {
+             u8::from_str_radix(&hex[1..], 16).map_err(|e| format!("Invalid hex sequence: {e}"))
+@@ -993,10 +1117,16 @@
+         (None, false) => None,
+     };
+ 
+-    let eof_delimiter = if delimiter.is_some() {
+-        None
+-    } else {
+-        options.eof_delimiter
++    // An empty EOF string (-E '', bare -e/--eof) means no logical
++    // EOF, as in GNU. With -0/-d the EOF string has no effect and
++    // GNU warns; do the same instead of silently ignoring it.
++    let eof_delimiter = match options.eof_delimiter {
++        Some(eof) if eof.is_empty() => None,
++        Some(_) if delimiter.is_some() => {
++            eprintln!("xargs: warning: the -E option has no effect if -0 or -d is used.");
++            None
++        }
++        other => other,
+     };
+ 
+     Options {
+@@ -1014,7 +1144,95 @@
+     }
+ }
+ 
++/// GNU getopt treats the argument of -l/-i/-e as optional and
++/// attached-only: `-l` alone means -L 1 and the next word is the
++/// command, `-l2` means -L 2, `-iXX`/`-eSTOP` likewise, and a bare
++/// `-e`/`--eof` clears the EOF string. Clap's optional values
++/// instead consume the next word (so `xargs -l echo` tried to run
++/// a command parsed from `echo` as a line count, and `xargs -e
++/// echo` consumed the command as the EOF string and ran the input
++/// as a command), and with `require_equals` clap rejects the
++/// attached short form entirely. Rewrite those forms to the
++/// `=` spelling clap accepts before parsing. Scanning stops at
++/// the first non-option word (the command) or `--`.
++fn rewrite_optional_short_options(args: &[&str]) -> Vec<String> {
++    // Short options that take a required argument.
++    const REQUIRED: &[u8] = b"adnLPsIE";
++    let mut out: Vec<String> = Vec::with_capacity(args.len());
++    // args[0] is the program name; options follow it.
++    let mut i = 0;
++    if !args.is_empty() {
++        out.push(args[0].to_owned());
++        i = 1;
++    }
++    let mut options_done = false;
++    while i < args.len() {
++        let arg = args[i];
++        i += 1;
++        if options_done || arg == "--" || !arg.starts_with('-') || arg == "-" {
++            options_done = true;
++            out.push(arg.to_owned());
++            continue;
++        }
++        if let Some(long) = arg.strip_prefix("--") {
++            if long == "eof" {
++                // Bare --eof: no EOF string (empty sentinel).
++                out.push("--eof=".to_owned());
++            } else {
++                out.push(arg.to_owned());
++            }
++            continue;
++        }
++        // Short-option cluster, e.g. -0r, -rl2, -eSTOP.
++        let cluster = &arg[1..];
++        let bytes = cluster.as_bytes();
++        let mut j = 0;
++        let mut plain = String::new();
++        let mut rewritten: Vec<String> = Vec::new();
++        let mut consumes_next = false;
++        while j < bytes.len() {
++            let c = bytes[j];
++            if REQUIRED.contains(&c) {
++                // Rest of the cluster is its argument, else the
++                // next word is; either way the cluster ends here.
++                plain.push_str(&cluster[j..]);
++                consumes_next = j + 1 == bytes.len();
++                j = bytes.len();
++            } else if c == b'l' || c == b'i' || c == b'e' {
++                if !plain.is_empty() {
++                    rewritten.push(format!("-{plain}"));
++                    plain.clear();
++                }
++                let rest = &cluster[j + 1..];
++                if rest.is_empty() {
++                    rewritten.push(format!("-{}", c as char));
++                } else if let Some(value) = rest.strip_prefix('=') {
++                    rewritten.push(format!("-{}={value}", c as char));
++                } else {
++                    rewritten.push(format!("-{}={rest}", c as char));
++                }
++                j = bytes.len();
++            } else {
++                plain.push(c as char);
++                j += 1;
++            }
++        }
++        if !plain.is_empty() {
++            rewritten.push(format!("-{plain}"));
++        }
++        out.extend(rewritten);
++        if consumes_next && i < args.len() {
++            out.push(args[i].to_owned());
++            i += 1;
++        }
++    }
++    out
++}
++
+ fn do_xargs(args: &[&str]) -> Result<CommandResult, XargsError> {
++    let rewritten = rewrite_optional_short_options(args);
++    let args: Vec<&str> = rewritten.iter().map(String::as_str).collect();
++    let args = &args[..];
+     let matches = clap::Command::new("xargs")
+         .version(crate_version!())
+         .about("Run commands using arguments derived from standard input")
+@@ -1072,6 +1290,8 @@
+             Arg::new(options::MAX_LINES_L)
+                 .short('l')
+                 .num_args(0..=1)
++                .require_equals(true)
++                .default_missing_value("1")
+                 .help(
+                     "Equivalent to -L, but with a default value of 1 if max-lines \
+                     is unspecified",
+@@ -1123,6 +1343,7 @@
+                 .short('i')
+                 .num_args(0..=1)
+                 .require_equals(true)
++                .default_missing_value("{}")
+                 .value_parser(clap::value_parser!(String))
+                 .value_name("R")
+                 .help("If R is specified, the same as -I R; otherwise, the same as -I {}"),
+@@ -1158,7 +1379,8 @@
+                 .short('e')
+                 .long(options::EOF)
+                 .num_args(0..=1)
+-                .allow_hyphen_values(true)
++                .require_equals(true)
++                .default_missing_value("")
+                 .value_name("eof-string")
+                 .help("Alias for -E")
+                 .overrides_with(options::EOF)
+@@ -1209,16 +1431,25 @@
+             }),
+         verbose: matches.get_flag(options::VERBOSE),
+         eof_delimiter: [options::EOF_E, options::EOF].iter().find_map(|&option| {
++            // A bare -e/--eof carries the empty sentinel (no EOF
++            // string); upstream defaulted it to "{}", so input
++            // lines equal to {} silently ended the input.
+             matches.contains_id(option).then(|| {
+                 matches
+                     .get_one::<String>(option)
+-                    .map_or_else(|| "{}".to_string(), std::borrow::ToOwned::to_owned)
++                    .map_or_else(String::new, std::borrow::ToOwned::to_owned)
+             })
+         }),
+     };
+ 
+     let options = normalize_options(options, &matches);
+ 
++    if options.replace.as_deref() == Some("") {
++        // GNU rejects an empty replacement string (exit 1);
++        // upstream substituted it between every character.
++        return Err(XargsError::from("empty replacement string for -I/-i"));
++    }
++
+     let action = match matches.get_many::<OsString>(options::COMMAND) {
+         Some(args) if args.len() > 0 => {
+             ExecAction::Command(args.map(std::borrow::ToOwned::to_owned).collect())
+@@ -1278,6 +1509,7 @@
+             options.max_args,
+             options.max_lines,
+             options.no_run_if_empty || options.replace.is_some(),
++            options.max_lines.is_some() || options.replace.is_some(),
+         ),
+     )?;
+     Ok(result)
+@@ -1701,7 +1933,10 @@
+ 
+         assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("abc"));
+         assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("de"));
++        // Empty items between delimiters are kept, as in GNU xargs.
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard(""));
+         assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("ef"));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard(""));
+         assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("gh"));
+         assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("ij"));
+         assert_eq!(reader.next().unwrap(), None);
+@@ -1749,6 +1984,94 @@
+     }
+ 
+     #[test]
++    fn test_byte_delimited_reader_empty_items() {
++        // Empty items are genuine empty arguments (GNU); a trailing
++        // delimiter adds none.
++        let mut reader = ByteDelimitedArgumentReader::new(
++            ChunkReader::new(vec![Chunk::Data(b"!a!!b!")]),
++            b'!',
++        );
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard(""));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("a"));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard(""));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("b"));
++        assert_eq!(reader.next().unwrap(), None);
++
++        let mut reader =
++            ByteDelimitedArgumentReader::new(ChunkReader::new(vec![Chunk::Data(b"\0\0")]), b'\0');
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard(""));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard(""));
++        assert_eq!(reader.next().unwrap(), None);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn test_readers_preserve_non_utf8() {
++        use std::os::unix::ffi::OsStrExt;
++        let mut reader = ByteDelimitedArgumentReader::new(
++            ChunkReader::new(vec![Chunk::Data(b"a\xffb\0")]),
++            b'\0',
++        );
++        assert_eq!(
++            reader.next().unwrap().unwrap().arg.as_bytes(),
++            b"a\xffb"
++        );
++        let mut reader = WhitespaceDelimitedArgumentReader::new(ChunkReader::new(vec![
++            Chunk::Data(b"a\xffb c\n"),
++        ]));
++        assert_eq!(reader.next().unwrap().unwrap().arg.as_bytes(), b"a\xffb");
++        assert_eq!(reader.next().unwrap().unwrap().arg.as_bytes(), b"c");
++    }
++
++    #[test]
++    fn test_whitespace_reader_nul_truncates() {
++        let mut reader = WhitespaceDelimitedArgumentReader::new(ChunkReader::new(vec![
++            Chunk::Data(b"a\0b c\n\0d e\n"),
++        ]));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_soft("a"));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("c"));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_soft(""));
++        assert_eq!(reader.next().unwrap().unwrap(), make_arg_hard("e"));
++        assert_eq!(reader.next().unwrap(), None);
++    }
++
++    #[test]
++    fn test_rewrite_optional_short_options() {
++        assert_eq!(
++            rewrite_optional_short_options(&["xargs", "-l", "echo"]),
++            ["xargs", "-l", "echo"]
++        );
++        assert_eq!(
++            rewrite_optional_short_options(&["xargs", "-l2", "echo"]),
++            ["xargs", "-l=2", "echo"]
++        );
++        assert_eq!(
++            rewrite_optional_short_options(&["xargs", "-iXX", "echo", "XX"]),
++            ["xargs", "-i=XX", "echo", "XX"]
++        );
++        assert_eq!(
++            rewrite_optional_short_options(&["xargs", "-e", "echo", "-l"]),
++            ["xargs", "-e", "echo", "-l"]
++        );
++        assert_eq!(
++            rewrite_optional_short_options(&["xargs", "--eof", "echo"]),
++            ["xargs", "--eof=", "echo"]
++        );
++        assert_eq!(
++            rewrite_optional_short_options(&["xargs", "-0rl", "echo"]),
++            ["xargs", "-0r", "-l", "echo"]
++        );
++        assert_eq!(
++            rewrite_optional_short_options(&["xargs", "-n", "1", "-l", "echo"]),
++            ["xargs", "-n", "1", "-l", "echo"]
++        );
++        assert_eq!(
++            rewrite_optional_short_options(&["xargs", "-I", "{}", "echo", "{}"]),
++            ["xargs", "-I", "{}", "echo", "{}"]
++        );
++    }
++
++    #[test]
+     fn test_delimiter_parsing() {
+         assert_eq!(parse_delimiter("a").unwrap(), b'a');
+         assert_eq!(parse_delimiter("\\x61").unwrap(), b'a');
+@@ -1757,9 +2080,9 @@
+         assert_eq!(parse_delimiter("\\0000141").unwrap(), b'a');
+         assert_eq!(parse_delimiter("\\n").unwrap(), b'\n');
+ 
+-        assert!(parse_delimiter("\\0").is_err());
++        assert_eq!(parse_delimiter("\\0").unwrap(), b'\0');
++        assert_eq!(parse_delimiter("\\").unwrap(), b'\\');
+         assert!(parse_delimiter("\\x").is_err());
+-        assert!(parse_delimiter("\\").is_err());
+         assert!(parse_delimiter("abc").is_err());
+     }
+ }

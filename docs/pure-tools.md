@@ -20,7 +20,7 @@ total matches the laptop LTO measurement in
 | Binary | Implementation | Pin | Stripped size | Budget |
 |---|---|---|---|---|
 | `find` | uutils findutils | 0.11.0 (crates.io, + local patch below) | 3,543,800 B | 4,500,000 B |
-| `xargs` | uutils findutils | 0.11.0 (crates.io) | 815,864 B | 1,000,000 B |
+| `xargs` | uutils findutils | 0.11.0 (crates.io, + local patch below) | 815,864 B | 1,000,000 B |
 | `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io, + local patches below) | 1,851,992 B | 2,750,000 B |
 | `sed` | uutils sed | 0.3.0 (crates.io, + local patch below) | 2,827,352 B | 3,500,000 B |
 | `awk` | hakuxyz/awk | 0.1.2 (crates.io, + local patch below) | 2,483,080 B | 3,250,000 B |
@@ -215,7 +215,36 @@ Six layers, all recorded, none overstated:
    `rand()` sequence differs. No other silently-wrong sed/awk/tar
    result remains in this corpus; that is a measured statement
    about these 219 cases, not a GNU-parity claim.
-6. **Shipped gate:** `scripts/pure-tools-conformance.sh` (core
+6. **xargs differential (2026-12-26, BITSoc, host GNU findutils
+   4.10 vs the pinned binary):** 152 cases — default quoting/
+   backslash, `-0`/`-d` (incl. empty items, escapes), `-I`/`-i`,
+   `-L`/`-l`, `-n`, `-s`/`-x`, `-E`/`-e`, `-r`, `-a`, `-P`, `-t`,
+   `-o`, `--process-slot-var`, `--show-limits`, exit codes
+   0/1/123/124/125/126/127, non-UTF-8 and NUL input — stdout and
+   exit code compared exactly, stderr empty/non-empty class.
+   143/152 identical after the local patch below (118/152
+   before). The silently-wrong results found and fixed
+   (`packaging/tools/patches/findutils-0.11.0-xargs-gnu.patch`):
+   empty `-0`/`-d` items dropped, non-UTF-8 items mangled to
+   U+FFFD (also in `-I` substitution and the default echo), bare
+   `-l`/`-e`/`--eof` consuming the command word as their
+   argument (and bare `-e` defaulting the EOF string to `{}`),
+   `-iXX` rejected, `-d '\0'` and `-d '\'` rejected, an `-L`
+   line over the `-s` limit split across invocations at exit 0
+   instead of GNU's exit-1 error, a NUL byte in non-`-0` input
+   failing the exec (126) instead of GNU's warn-and-truncate,
+   and `-I ''` substituting between every character instead of
+   erroring. Remaining differences are loud or cosmetic:
+   `--show-limits` and `--process-slot-var` exit 1 unknown
+   (NOTE-gated), `-P` runs serially (help says NOT IMPLEMENTED;
+   corpus output matches but there is no parallelism or slot
+   variable), `-o`/`-p` exit 1 where GNU exits 125 without a
+   tty, huge `-n`/`-s` values exit 1 where GNU clamps,
+   `--help`/`--version` text, and a NUL warning GNU suppresses
+   when `-0` preceded `-d`. No other silently-wrong xargs
+   result remains in this corpus; that is a measured statement
+   about these 152 cases, not a GNU-parity claim.
+7. **Shipped gate:** `scripts/pure-tools-conformance.sh` (core
    cases: find/xargs predicates, `-exec`/`-printf` and error exit
    codes, grep BRE/-E/-F/-r/-R/-c/-n/-v/-l/-L/-A/-B/-C/-w/
    `--include`, stdin, binary notice, 0/1/2 exit codes and
