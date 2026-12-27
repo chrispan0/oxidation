@@ -5,7 +5,9 @@
 //! small Rust replacement for that slice of udev/kmod in Pure:
 //!
 //! - Coldplug: walk sysfs for `modalias` files, resolve each alias
-//!   through `modules.alias` (fnmatch-style patterns, as kmod does),
+//!   through `modules.alias` (fnmatch-style patterns, as kmod does;
+//!   a literal-gram index, [`AliasIndex`], keeps that off the
+//!   scan-every-rule path),
 //!   expand dependencies through `modules.dep`, and load the closure
 //!   in dependency order with `finit_module`. The static module list
 //!   in `pure.conf` still runs first (storage for the var/root
@@ -150,6 +152,11 @@ pub fn alias_matches(pattern: &str, value: &str) -> bool {
 
 /// Module names (as in `modules.alias`, e.g. `virtio_net`) whose
 /// pattern matches `modalias`, in file order, deduplicated.
+///
+/// This is the brute-force reference: it runs the fnmatch matcher
+/// against every rule. Coldplug/hotplug go through [`AliasIndex`]
+/// instead; the two are kept result-identical by the equivalence
+/// tests below.
 pub fn modules_for_modalias(rules: &[AliasRule], modalias: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     rules
@@ -158,6 +165,250 @@ pub fn modules_for_modalias(rules: &[AliasRule], modalias: &str) -> Vec<String> 
         .map(|rule| rule.module.clone())
         .filter(|module| seen.insert(module.clone()))
         .collect()
+}
+
+/// Length of the literal gram [`AliasIndex`] buckets rules by.
+/// Four bytes is short enough that nearly every real pattern has
+/// a literal run that long (`pci:v`, `acpi`, `i2c:`) and long
+/// enough that a gram taken from the ID-bearing part of a
+/// pattern (`8086`, `A03:`, `bc02`) names a small bucket.
+const ALIAS_GRAM_LEN: usize = 4;
+
+/// Above this many rules the index is not built at all and
+/// lookups fall back to the brute-force scan. A donor
+/// `modules.alias` is ~12k rules; this cap only guards PID 1
+/// memory against a pathological alias file, at the cost of the
+/// old scan behaviour (never a different result).
+const MAX_INDEXED_ALIAS_RULES: usize = 262_144;
+
+/// Modaliases longer than this fall back to the scan: real
+/// modaliases are well under 200 bytes, and the cap bounds the
+/// per-lookup gram enumeration against a pathological sysfs
+/// value. Result-identical either way.
+const MAX_INDEXED_MODALIAS_LEN: usize = 1024;
+
+/// If a lookup's candidate set is both larger than this and more
+/// than half of all rules (e.g. an alias file of mostly `*`
+/// patterns), sorting candidates back into file order costs more
+/// than the scan it replaced, so the lookup falls back to the
+/// scan. Result-identical either way.
+const ALIAS_CANDIDATE_SCAN_FLOOR: usize = 128;
+
+/// End (exclusive) of the `[...]` class starting at `start`, or
+/// `None` if it is unterminated -- in which case `alias_matches`
+/// treats the `[` as a literal byte, and so does the gram
+/// picker. Mirrors the class grammar in `alias_matches`: an
+/// optional `!`/`^` negation, a `]` immediately after that is a
+/// class member, then members up to the closing `]`.
+fn alias_class_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if matches!(bytes.get(i), Some(b'!') | Some(b'^')) {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b']') {
+        i += 1;
+    }
+    while i < bytes.len() && bytes[i] != b']' {
+        i += 1;
+    }
+    (i < bytes.len()).then_some(i + 1)
+}
+
+/// The gram a pattern is indexed by, or `None` if it has no
+/// literal run of [`ALIAS_GRAM_LEN`] bytes.
+///
+/// A literal run is a maximal stretch of pattern bytes that
+/// `alias_matches` consumes one-for-one: everything except `*`,
+/// `?` and a terminated `[...]` class (there is no escape
+/// mechanism, and an unterminated `[` is itself literal). In
+/// any match, the run's bytes appear consecutively in the
+/// value, so every gram of the run is a substring of every
+/// value the pattern matches -- which is what makes the gram a
+/// safe index key. Bytes inside a class are never used: the
+/// class consumes one value byte chosen from the set, so no
+/// class byte is guaranteed to appear.
+///
+/// The gram comes from the pattern's longest literal run,
+/// scored by ASCII digits plus distinct bytes (latest on
+/// ties): modalias IDs are numeric, so `pci:v00008086d...`
+/// indexes under a device-ID gram rather than the `pci:` every
+/// PCI rule shares, and `acpi*:PNP0A03:*` under `A03:` rather
+/// than the `acpi` prefix a prefix index would bucket all ACPI
+/// rules under. The distinct-byte term keeps zero padding
+/// (`d0000ABCD`) from winning on digit count alone: `0000` is
+/// the gram thousands of PCI rules would otherwise share. The
+/// choice only affects bucket sizes, never results.
+fn alias_index_gram(pattern: &str) -> Option<[u8; ALIAS_GRAM_LEN]> {
+    let bytes = pattern.as_bytes();
+    let (mut best_start, mut best_len) = (0usize, 0usize);
+    let (mut run_start, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        let meta_end = match bytes[i] {
+            b'*' | b'?' => Some(i + 1),
+            b'[' => alias_class_end(bytes, i),
+            _ => None,
+        };
+        match meta_end {
+            Some(end) => {
+                if i - run_start > best_len {
+                    (best_start, best_len) = (run_start, i - run_start);
+                }
+                i = end;
+                run_start = end;
+            }
+            None => i += 1,
+        }
+    }
+    if bytes.len() - run_start > best_len {
+        (best_start, best_len) = (run_start, bytes.len() - run_start);
+    }
+    if best_len < ALIAS_GRAM_LEN {
+        return None;
+    }
+    let run = &bytes[best_start..best_start + best_len];
+    let mut chosen: Option<[u8; ALIAS_GRAM_LEN]> = None;
+    let mut chosen_score = 0usize;
+    for window in run.windows(ALIAS_GRAM_LEN) {
+        let digits = window.iter().filter(|byte| byte.is_ascii_digit()).count();
+        let distinct = window
+            .iter()
+            .enumerate()
+            .filter(|(index, byte)| !window[..*index].contains(byte))
+            .count();
+        let score = digits + distinct;
+        if chosen.is_none() || score >= chosen_score {
+            if let Ok(gram) = <[u8; ALIAS_GRAM_LEN]>::try_from(window) {
+                chosen = Some(gram);
+                chosen_score = score;
+            }
+        }
+    }
+    chosen
+}
+
+/// Literal-gram index over `modules.alias` rules, built once
+/// when the device manager loads the alias file.
+///
+/// Coldplug resolves every sysfs modalias, and stage 2 repeats
+/// the pass after switch_root, so scanning ~12k rules per
+/// modalias is paid twice per installed boot. Here each rule is
+/// bucketed by one gram of its longest literal run (see
+/// [`alias_index_gram`]); a lookup collects the buckets for
+/// every gram of the modalias plus every rule too literal-poor
+/// to index (patterns like `*`, `?`, `a?c`, which can match
+/// anything the matcher says), restores file order, and
+/// re-checks each candidate with the full `alias_matches`. A
+/// rule that is not a candidate cannot match: its gram is not
+/// a substring of the modalias. Candidates are then filtered
+/// and deduplicated exactly as [`modules_for_modalias`] does,
+/// so results and order are identical to the scan; on any
+/// doubt (rule-count cap, modalias-length cap, candidate-set
+/// cap) the lookup is the scan.
+pub struct AliasIndex {
+    rules: Vec<AliasRule>,
+    /// `(gram, start, len)` into `bucket_rules`, sorted by gram:
+    /// a flat table built with one sort, so building the index
+    /// allocates three vectors total instead of a map node and
+    /// a vector per bucket. That matters because the build is
+    /// paid once per boot stage, against the same ~60 lookups.
+    buckets: Vec<([u8; ALIAS_GRAM_LEN], usize, usize)>,
+    bucket_rules: Vec<usize>,
+    unindexed: Vec<usize>,
+    indexed: bool,
+}
+
+impl AliasIndex {
+    pub fn new(rules: Vec<AliasRule>) -> Self {
+        Self::with_cap(rules, MAX_INDEXED_ALIAS_RULES)
+    }
+
+    fn with_cap(rules: Vec<AliasRule>, cap: usize) -> Self {
+        if rules.len() > cap {
+            return Self {
+                rules,
+                buckets: Vec::new(),
+                bucket_rules: Vec::new(),
+                unindexed: Vec::new(),
+                indexed: false,
+            };
+        }
+        let mut pairs: Vec<([u8; ALIAS_GRAM_LEN], usize)> = Vec::new();
+        let mut unindexed = Vec::new();
+        for (index, rule) in rules.iter().enumerate() {
+            match alias_index_gram(&rule.pattern) {
+                Some(gram) => pairs.push((gram, index)),
+                None => unindexed.push(index),
+            }
+        }
+        pairs.sort_unstable();
+        let mut buckets: Vec<([u8; ALIAS_GRAM_LEN], usize, usize)> = Vec::new();
+        let mut bucket_rules: Vec<usize> = Vec::with_capacity(pairs.len());
+        for (gram, index) in pairs {
+            match buckets.last_mut() {
+                Some((last_gram, _, len)) if *last_gram == gram => *len += 1,
+                _ => buckets.push((gram, bucket_rules.len(), 1)),
+            }
+            bucket_rules.push(index);
+        }
+        Self {
+            rules,
+            buckets,
+            bucket_rules,
+            unindexed,
+            indexed: true,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// Same contract as [`modules_for_modalias`]: matching
+    /// module names in file order, deduplicated.
+    pub fn modules_for(&self, modalias: &str) -> Vec<String> {
+        if !self.indexed || modalias.len() > MAX_INDEXED_MODALIAS_LEN {
+            return modules_for_modalias(&self.rules, modalias);
+        }
+        let bytes = modalias.as_bytes();
+        // Each rule sits in exactly one bucket (or `unindexed`),
+        // so deduplicating the modalias's grams first keeps
+        // candidates repeat-free; they only need reordering.
+        let mut candidates = self.unindexed.clone();
+        if bytes.len() >= ALIAS_GRAM_LEN {
+            let mut grams: Vec<[u8; ALIAS_GRAM_LEN]> = bytes
+                .windows(ALIAS_GRAM_LEN)
+                .filter_map(|window| <[u8; ALIAS_GRAM_LEN]>::try_from(window).ok())
+                .collect();
+            grams.sort_unstable();
+            grams.dedup();
+            for gram in grams {
+                if let Ok(position) = self
+                    .buckets
+                    .binary_search_by(|(bucket_gram, _, _)| bucket_gram.cmp(&gram))
+                {
+                    let (_, start, len) = self.buckets[position];
+                    candidates.extend_from_slice(&self.bucket_rules[start..start + len]);
+                }
+            }
+        }
+        if candidates.len() > ALIAS_CANDIDATE_SCAN_FLOOR && candidates.len() * 2 > self.rules.len()
+        {
+            return modules_for_modalias(&self.rules, modalias);
+        }
+        candidates.sort_unstable();
+        let mut seen = BTreeSet::new();
+        candidates
+            .into_iter()
+            .map(|index| &self.rules[index])
+            .filter(|rule| alias_matches(&rule.pattern, modalias))
+            .map(|rule| rule.module.clone())
+            .filter(|module| seen.insert(module.clone()))
+            .collect()
+    }
 }
 
 /// Resolve a module name to its path under the module root. The
@@ -447,7 +698,7 @@ pub struct ColdplugReport {
 /// are cheap), and the uevent socket.
 pub struct DeviceManager {
     module_root: PathBuf,
-    aliases: Vec<AliasRule>,
+    aliases: AliasIndex,
     dep: BTreeMap<String, Vec<String>>,
     /// Module names compiled into the kernel (`modules.builtin`):
     /// coldplug must not try to load a `.ko` for these.
@@ -463,9 +714,11 @@ impl DeviceManager {
     /// Load alias/dep data from `module_root` (`/lib/modules` in
     /// Pure). Missing files are an empty database, not an error.
     pub fn new(module_root: PathBuf) -> Self {
-        let aliases = fs::read_to_string(module_root.join("modules.alias"))
-            .map(|text| parse_modules_alias(&text))
-            .unwrap_or_default();
+        let aliases = AliasIndex::new(
+            fs::read_to_string(module_root.join("modules.alias"))
+                .map(|text| parse_modules_alias(&text))
+                .unwrap_or_default(),
+        );
         let dep = fs::read_to_string(module_root.join("modules.dep"))
             .map(|text| parse_modules_dep(&text))
             .unwrap_or_default();
@@ -527,7 +780,7 @@ impl DeviceManager {
 
     /// Resolve and load the closure for one modalias.
     pub fn load_for_modalias(&mut self, modalias: &str, report: &mut ColdplugReport) {
-        for module in modules_for_modalias(&self.aliases, modalias) {
+        for module in self.aliases.modules_for(modalias) {
             if !report.matched_modules.contains(&module) {
                 report.matched_modules.push(module.clone());
             }
@@ -775,6 +1028,307 @@ mod tests {
                 "kernel/drivers/net/virtio_net.ko.xz".to_string(),
             ]
         );
+    }
+
+    fn rule(pattern: &str, module: &str) -> AliasRule {
+        AliasRule {
+            pattern: pattern.to_string(),
+            module: module.to_string(),
+        }
+    }
+
+    /// The index must be indistinguishable from the scan: same
+    /// modules, same order, same deduplication, for every probe.
+    fn assert_index_matches_scan(rules: Vec<AliasRule>, probes: &[&str]) {
+        let index = AliasIndex::new(rules.clone());
+        for probe in probes {
+            assert_eq!(
+                index.modules_for(probe),
+                modules_for_modalias(&rules, probe),
+                "probe {probe:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_index_matches_scan_on_wildcards_and_duplicates() {
+        let rules = vec![
+            rule("pci:v00008086d0000100Esv*sd*bc*sc*i*", "e1000e"),
+            rule("pci:v00008086d*", "intel_pci"),
+            rule("pci:v*d0000100E*", "any_vendor_e"),
+            rule("virtio:d00000001v*", "virtio_net"),
+            rule("virtio:d00000001v00001AF4", "virtio_net"),
+            rule("acpi*:PNP0A03:*", "acpi_pci"),
+            rule("pci:v00001AF4d0000100[12]*", "virtio_pci"),
+            rule("pci:v00001AF4d0000100[!12]*", "virtio_pci_other"),
+            rule("pci:v00001AF4d0000100[a-z]*", "virtio_pci_alpha"),
+            rule("of:N*T*Cqcom,foo", "qcom_foo"),
+            rule("*", "catch_all"),
+            rule("?", "one_char"),
+            rule("[a-z]*", "starts_lower"),
+            rule("[!a-z]*", "starts_not_lower"),
+            rule("", "empty_pattern"),
+            rule("a?c", "a_c"),
+            rule("a[c", "unterminated_class"),
+            rule("[", "open_bracket"),
+            rule("a]b*", "close_bracket_literal"),
+            rule("PCI:V*", "upper_case"),
+            // Exact duplicate rule, and a second pattern for an
+            // already-seen module late in the file.
+            rule("virtio:d00000001v*", "virtio_net"),
+            rule("pci:*", "e1000e"),
+        ];
+        assert_index_matches_scan(
+            rules,
+            &[
+                "pci:v00008086d0000100Esv000015ADsd00000740bc02sc00i00",
+                "pci:v00008086d0000100E",
+                "pci:v00001AF4d00001001sv00000000",
+                "pci:v00001AF4d00001003sv00000000",
+                "pci:v00001AF4d0000100xsv00000000",
+                "virtio:d00000001v00001AF4",
+                "virtio:d00000002v00001AF4",
+                "acpi:PNP0A03:",
+                "acpi:PNP0A03",
+                "of:NpciT*Cqcom,foo",
+                "of:NT*Cqcom,foo",
+                "",
+                "a",
+                "abc",
+                "a[c",
+                "[",
+                "a]bxyz",
+                "PCI:V0000",
+                "pci:v00008086",
+                "usb:v1234p5678d0100",
+            ],
+        );
+    }
+
+    #[test]
+    fn alias_index_preserves_file_order_across_buckets() {
+        // Interleave unindexed and gram-indexed
+        // rules, with a module recurring after another module
+        // has matched: first-match file order must survive.
+        let rules = vec![
+            rule("*", "first"),
+            rule("pci:v00008086d0000100E*", "second"),
+            rule("pci:v*", "first"),
+            rule("pci:*", "third"),
+            rule("pci:v00008086d0000100Esv*", "second"),
+            rule("[p]*", "fourth"),
+        ];
+        let index = AliasIndex::new(rules.clone());
+        let probe = "pci:v00008086d0000100Esv000015AD";
+        assert_eq!(
+            index.modules_for(probe),
+            vec![
+                "first".to_string(),
+                "second".to_string(),
+                "third".to_string(),
+                "fourth".to_string()
+            ]
+        );
+        assert_eq!(
+            index.modules_for(probe),
+            modules_for_modalias(&rules, probe)
+        );
+    }
+
+    #[test]
+    fn alias_index_gram_boundaries() {
+        // Literal runs at and below the gram length, a run
+        // longer than the probe, an exact no-wildcard pattern,
+        // multi-byte UTF-8 runs (grams are bytes, and may split
+        // a character), and a gram that occurs in the probe at
+        // the wrong place (candidate, but the matcher rejects).
+        let rules = vec![
+            rule("abc*", "run_3_unindexed"),
+            rule("abcd*", "run_4"),
+            rule("12345678901234567890", "exact_20"),
+            rule("ééééééééé*", "utf8_run"),
+            rule("aéééééééé*", "utf8_split_gram"),
+            rule("é*", "utf8_short"),
+            rule("x", "single_exact"),
+            rule("pci:v00008086d*", "intel"),
+        ];
+        assert_index_matches_scan(
+            rules,
+            &[
+                "abc",
+                "abcd",
+                "abcde",
+                "12345678901234567890",
+                "123456789012345678901",
+                "1234",
+                "ééééééééé",
+                "ééééééééézzz",
+                "aéééééééé",
+                "aéééééééézzz",
+                "é",
+                "x",
+                "xy",
+                "",
+                // Contains the intel gram but is not a PCI
+                // modalias; and a PCI modalias with the gram
+                // only in the subsystem field.
+                "usb:v8086p0001",
+                "pci:v00001AF4d00001000sv00008086",
+            ],
+        );
+    }
+
+    #[test]
+    fn alias_index_gram_never_comes_from_a_class() {
+        // Bytes inside [...] are a choice, not a guarantee: a
+        // pattern whose only long stretch is inside a class has
+        // no gram and must stay unindexed, and a pattern with a
+        // literal run after a class indexes on that run. An
+        // unterminated class is literal text, gram included.
+        assert_eq!(alias_index_gram("[wxyz]ab*"), None);
+        assert_eq!(alias_index_gram("[!wxyz]ab*"), None);
+        assert_eq!(alias_index_gram("[]wxyz]ab*"), None);
+        assert_eq!(alias_index_gram("[abcd]wxyz*"), Some(*b"wxyz"));
+        assert_eq!(alias_index_gram("ab[cd]wxyz"), Some(*b"wxyz"));
+        assert_eq!(alias_index_gram("[wxyz"), Some(*b"wxyz"));
+        assert_eq!(alias_index_gram("acpi*:PNP0A03:*"), Some(*b"A03:"));
+        // Zero padding must not win the gram: `0000` would put
+        // thousands of PCI rules in one bucket.
+        assert_ne!(
+            alias_index_gram("pci:v00008086d0000ABCDsv*sd*bc*sc*i*"),
+            Some(*b"0000")
+        );
+        let rules = vec![
+            rule("[wxyz]ab*", "class_only"),
+            rule("[abcd]wxyz*", "class_then_run"),
+            rule("[wxyz*", "unterminated"),
+            rule("[]a]bcde*", "bracket_member"),
+        ];
+        assert_index_matches_scan(
+            rules,
+            &[
+                "xab", "wab", "awxyz", "dwxyz9", "ewxyz", "[wxyz", "]bcde", "abcde", "xbcde",
+            ],
+        );
+    }
+
+    #[test]
+    fn alias_index_malformed_lines_and_caps() {
+        // Malformed lines are dropped by the parser before the
+        // index ever sees them; extra tokens keep today's
+        // meaning (third token is the module).
+        let rules = parse_modules_alias(
+            "# comment\n\
+             alias pci:v00001AF4d* virtio_net\n\
+             bogus line here\n\
+             alias\n\
+             alias onlypattern\n\
+             alias virtio:d00000001v* virtio_net trailing\n\
+             \n\
+             alias * catch_all\n",
+        );
+        assert_eq!(rules.len(), 3);
+        assert_index_matches_scan(
+            rules,
+            &["pci:v00001AF4d00001000", "virtio:d00000001v00001AF4", ""],
+        );
+
+        // Rule-count cap: no index is built and lookups are the
+        // scan, with identical results.
+        let many: Vec<AliasRule> = (0..64)
+            .map(|i| rule(&format!("pci:v{i:04X}d*"), &format!("mod_{i}")))
+            .collect();
+        let capped = AliasIndex::with_cap(many.clone(), 63);
+        assert!(!capped.indexed);
+        assert_eq!(capped.len(), 64);
+        assert_eq!(
+            capped.modules_for("pci:v0007d0001"),
+            modules_for_modalias(&many, "pci:v0007d0001")
+        );
+        assert!(AliasIndex::with_cap(many, 64).indexed);
+
+        // Candidate-set cap: an alias file of mostly `*` rules
+        // makes nearly every rule a candidate; the lookup falls
+        // back to the scan and still answers identically.
+        let mut stars: Vec<AliasRule> = (0..300)
+            .map(|i| rule("*", &format!("star_{}", i % 7)))
+            .collect();
+        stars.push(rule("pci:v00008086d*", "e1000e"));
+        assert_index_matches_scan(stars, &["pci:v00008086d0000100E", "anything", ""]);
+
+        // Empty rule set.
+        let empty = AliasIndex::new(Vec::new());
+        assert!(empty.is_empty());
+        assert_eq!(empty.modules_for("pci:v0000"), Vec::<String>::new());
+
+        // Over-long modalias: gram enumeration is capped and
+        // the lookup is the scan, with identical results.
+        let long_probe = format!("pci:v0007d0001{}", "x".repeat(MAX_INDEXED_MODALIAS_LEN));
+        let many: Vec<AliasRule> = (0..64)
+            .map(|i| rule(&format!("pci:v{i:04X}d*"), &format!("mod_{i}")))
+            .collect();
+        let index = AliasIndex::new(many.clone());
+        assert_eq!(
+            index.modules_for(&long_probe),
+            modules_for_modalias(&many, &long_probe)
+        );
+    }
+
+    #[test]
+    fn alias_index_matches_scan_on_generated_corpus() {
+        // Deterministic pseudo-random patterns/probes from
+        // fragments that mix literal runs, every wildcard
+        // kind, malformed classes and duplicate modules.
+        let pattern_fragments = [
+            "pci:", "v00", "*", "?", "[0-9]", "d*", "acpi:", "", "[", "]", "é", "a", ":PNP",
+            "[!a]", "virtio:d",
+        ];
+        let probe_fragments = [
+            "pci:",
+            "v001",
+            "acpi:",
+            ":PNP",
+            "a",
+            "é",
+            "9",
+            "d123",
+            "",
+            "]",
+            "[",
+            "virtio:d01",
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let rules: Vec<AliasRule> = (0..800)
+            .map(|i| {
+                let parts = 1 + (next() % 4) as usize;
+                let pattern: String = (0..parts)
+                    .map(|_| pattern_fragments[(next() as usize) % pattern_fragments.len()])
+                    .collect();
+                rule(&pattern, &format!("mod_{}", i % 37))
+            })
+            .collect();
+        let probes: Vec<String> = (0..60)
+            .map(|_| {
+                let parts = 1 + (next() % 4) as usize;
+                (0..parts)
+                    .map(|_| probe_fragments[(next() as usize) % probe_fragments.len()])
+                    .collect()
+            })
+            .collect();
+        let index = AliasIndex::new(rules.clone());
+        for probe in &probes {
+            assert_eq!(
+                index.modules_for(probe),
+                modules_for_modalias(&rules, probe),
+                "probe {probe:?}"
+            );
+        }
     }
 
     #[test]
