@@ -1,0 +1,48 @@
+Report recursive traversal errors instead of silently skipping them
+
+Upstream uu_grep 0.2.0 `process_dir` discarded every walkdir error
+(`let Ok(entry) = entry else { continue }`), so `grep -R` over a tree
+with a dangling symlink, `grep -r` into an unreadable directory, and
+symlink loops all exited 0/1 with no diagnostic. GNU grep reports
+each such path on stderr and exits 2 (message suppressed by
+-s/--no-messages, status never). A script using the exit code to
+detect a broken tree saw a clean result.
+
+Fix: record the error, report it through the existing
+report_io_error path (which already honours -s and -q), and keep
+walking so matches elsewhere are still printed, as GNU does.
+
+Oxidation Pure local patch, applied by packaging/tools/build-tools.sh
+to the pinned crates.io uu_grep 0.2.0 source (sha256-verified).
+Drop it when a pin bump carries the fix upstream; the conformance
+gate (scripts/pure-tools-conformance.sh) checks the behaviour.
+
+--- a/src/searcher.rs
++++ b/src/searcher.rs
+@@ -161,8 +161,24 @@ impl<'a> Searcher<'a> {
+             .into_iter();
+ 
+         while let Some(entry) = walker.next() {
+-            let Ok(entry) = entry else {
+-                continue;
++            let entry = match entry {
++                Ok(entry) => entry,
++                Err(err) => {
++                    // Traversal errors (dangling symlink under -R,
++                    // unreadable directory, symlink loop) are errors,
++                    // not empty results: GNU grep reports the path and
++                    // exits 2. report_io_error honours -s/-q for the
++                    // message; the exit status is never suppressed.
++                    self.had_error = true;
++                    if let Some(path) = err.path() {
++                        let io_err = match err.io_error().and_then(|e| e.raw_os_error()) {
++                            Some(code) => io::Error::from_raw_os_error(code),
++                            None => io::Error::other(err.to_string()),
++                        };
++                        self.writer.report_io_error(path.as_os_str(), &io_err);
++                    }
++                    continue;
++                }
+             };
+ 
+             let file_type = entry.file_type();

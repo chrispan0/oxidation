@@ -8,7 +8,8 @@
 # with a fresh conformance run, never a floating "latest"):
 #   findutils 0.11.0   crates.io (find + xargs only; locate/updatedb
 #                      are not shipped, see docs/pure-tools.md)
-#   uu_grep   0.2.0    crates.io (binary: grep)
+#   uu_grep   0.2.0    crates.io (binary: grep; sha256-verified
+#                      .crate + local patch in patches/, see below)
 #   sed       0.3.0    crates.io (uutils sed)
 #   awk       0.1.2    crates.io (hakuxyz/awk; uutils awk at the
 #                      evaluated rev panicked on printf/split/gsub/
@@ -73,8 +74,63 @@ build_crate() { # crate version bins...
         --target "$TARGET" --root "$OUT/root-$crate" "$@"
 }
 
+# grep carries one local patch (patches/): uu_grep 0.2.0 silently
+# swallows recursive traversal errors (dangling symlink under -R,
+# unreadable directory, symlink loop), exiting 0/1 where GNU grep
+# reports the path and exits 2. cargo install cannot patch a
+# registry crate, so fetch the exact .crate, verify its sha256
+# against the pin below, apply the patch, and install from path
+# (--locked against the crate's own Cargo.lock). A GREP_VERSION
+# bump must update the sha256 and re-check the patch in the same
+# reviewed change; anything else fails closed here.
+GREP_CRATE_SHA256=${GREP_CRATE_SHA256:-a18a870d686d45359362ac917b64941f11dbf2d58a3735fa3c96442460b74b40}
+build_grep() {
+    echo "== uu_grep $GREP_VERSION (patched) =="
+    if [ "$GREP_VERSION" != "0.2.0" ]; then
+        echo "FAIL: GREP_VERSION=$GREP_VERSION has no reviewed local" >&2
+        echo "patch/sha256 pin in packaging/tools/build-tools.sh;" >&2
+        echo "update both (or drop the patch if upstream fixed it)" >&2
+        echo "in the same change as the pin bump." >&2
+        exit 1
+    fi
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    patch_file="$script_dir/patches/uu_grep-$GREP_VERSION-recursive-errors.patch"
+    if [ ! -f "$patch_file" ]; then
+        echo "FAIL: missing grep patch: $patch_file" >&2
+        exit 1
+    fi
+    if ! command -v patch >/dev/null 2>&1; then
+        echo "FAIL: no patch(1) on PATH (needed to apply the local" >&2
+        echo "uu_grep patch; in a rust:alpine builder: apk add patch)." >&2
+        exit 1
+    fi
+    crate_file="$OUT/uu_grep-$GREP_VERSION.crate"
+    crate_url="https://static.crates.io/crates/uu_grep/uu_grep-$GREP_VERSION.crate"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$crate_file" "$crate_url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$crate_file" "$crate_url"
+    else
+        echo "FAIL: need curl or wget to fetch the pinned uu_grep" >&2
+        echo ".crate from crates.io." >&2
+        exit 1
+    fi
+    if ! echo "$GREP_CRATE_SHA256  $crate_file" | sha256sum -c - >/dev/null; then
+        echo "FAIL: uu_grep $GREP_VERSION .crate sha256 mismatch" >&2
+        echo "(expected $GREP_CRATE_SHA256); refusing to build an" >&2
+        echo "unverified grep." >&2
+        exit 1
+    fi
+    rm -rf "$OUT/src-uu_grep" "$OUT/uu_grep-$GREP_VERSION" "$OUT/root-uu_grep"
+    tar xzf "$crate_file" -C "$OUT"
+    mv "$OUT/uu_grep-$GREP_VERSION" "$OUT/src-uu_grep"
+    (cd "$OUT/src-uu_grep" && patch -p1 < "$patch_file")
+    cargo install --path "$OUT/src-uu_grep" --locked \
+        --target "$TARGET" --root "$OUT/root-uu_grep" --bin grep
+}
+
 build_crate findutils "$FINDUTILS_VERSION" --bin find --bin xargs
-build_crate uu_grep "$GREP_VERSION" --bin grep
+build_grep
 build_crate sed "$SED_VERSION" --bin sed
 build_crate awk "$AWK_VERSION" --bin awk
 
@@ -101,7 +157,7 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
 # so the rootfs builders and SBOM work can cite exact inputs.
 {
     echo "findutils $FINDUTILS_VERSION (find, xargs)"
-    echo "uu_grep $GREP_VERSION (grep)"
+    echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch)"
     echo "sed $SED_VERSION (sed)"
     echo "awk $AWK_VERSION (awk, hakuxyz/awk)"
     echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar)"

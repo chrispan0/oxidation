@@ -21,7 +21,7 @@ total matches the laptop LTO measurement in
 |---|---|---|---|---|
 | `find` | uutils findutils | 0.11.0 (crates.io) | 3,543,800 B | 4,500,000 B |
 | `xargs` | uutils findutils | 0.11.0 (crates.io) | 815,864 B | 1,000,000 B |
-| `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io) | 1,851,992 B | 2,750,000 B |
+| `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io, + local patch below) | 1,851,992 B | 2,750,000 B |
 | `sed` | uutils sed | 0.3.0 (crates.io) | 2,827,352 B | 3,500,000 B |
 | `awk` | hakuxyz/awk | 0.1.2 (crates.io) | 2,483,080 B | 3,250,000 B |
 | `tar` | uutils tar (`tarapp`) | git `c7d45d2cbb35cacf0efd16e9a746579463bc37ab` | 2,085,848 B | 2,500,000 B |
@@ -99,7 +99,8 @@ Three layers, all recorded, none overstated:
    tar 15/27. The 19 differences: 12 unsupported tar flags (named
    below, all fail loudly with exit 64, none silently ignored),
    sed `\U`/`\L` and missing-file handling (below), grep `-R`
-   dangling-symlink handling (below), `find -ls` differing only in
+   dangling-symlink handling (since fixed by local patch, below),
+   `find -ls` differing only in
    the inode column (separate fixture copies; format identical),
    awk accepting an unparenthesized ternary GNU rejects (the
    parenthesized form matches), and awk `rand()` after `srand(42)`
@@ -109,9 +110,40 @@ Three layers, all recorded, none overstated:
    hardlink/symlink members written by the Rust tar and listed by
    GNU tar. Stderr wording was identical in 150/177 cases; the
    rest are the wording differences below.
-3. **Shipped gate:** `scripts/pure-tools-conformance.sh` (36 core
-   cases: find/xargs predicates and `-exec`/`-printf`, grep
-   BRE/-E/-F/-r/-c/-n/-v/-A/-w, sed s///groups/-i, awk
+3. **grep/find differential (2026-12-26, BITSoc, host GNU grep
+   3.11/findutils 4.10 vs the pinned binaries):** 326 cases over a
+   fixture tree (symlinks incl. dangling and loop, binary, empty,
+   unreadable file/dir, old mtime/atime, CRLF, no trailing newline),
+   stdout (sorted where traversal order is unspecified) and exit
+   code compared exactly (312/326 identical with the patched grep
+   below; the `-anewer`/`-cnewer` pair differed only by atime
+   mutation between the two runs and matched on isolated retest).
+   grep: `-r/-R/-i/-n/-v/-l/-L/-c/-E/-F/-G/
+   -P/-w/-x/-o/-q/-s/-h/-H/-b/-a/-I/-z/-U/-m/-e/-f`, `-A/-B/-C`,
+   `--include/--exclude/--exclude-dir`, long forms, stdin, binary,
+   missing file, bad regex, unknown flag, 0/1/2 exit codes. find:
+   `-name/-iname/-path/-ipath/-wholename/-lname/-type/-empty/-size/
+   -mtime/-mmin/-atime/-amin/-ctime/-cmin/-newer/-newerXY/-perm/
+   -links/-samefile/-regex/-iregex/-regextype/-uid/-gid/-user/
+   -group/-nouser/-nogroup/-readable/-writable/-executable/
+   -maxdepth/-mindepth/-depth/-prune/-mount/-xdev/-daystart/-L/-H/
+   -P/-follow/-xtype`, `-exec/-execdir/-ok/-okdir` (`;` and `+`),
+   `-print/-print0/-printf/-ls/-fls/-fprint/-fprint0/-fprintf/
+   -quit/-true/-false`, operators (`-o/-a/-and/-or/-not/!`/parens/
+   comma), missing path, unknown predicate. 310/326 identical
+   before the fix below. The differences: grep recursive traversal
+   errors silently swallowed (fixed, below — that was also the
+   `-R` dangling-symlink difference in layer 2), `find -ls`/`-fls`
+   leading-space difference in the inode column, `--help`/
+   `--version` text (expected; not GNU), and the loud unsupported
+   find predicates below. No silently-wrong grep/find result
+   remains in this corpus; that is a measured statement about
+   these 326 cases, not a GNU-parity claim.
+4. **Shipped gate:** `scripts/pure-tools-conformance.sh` (core
+   cases: find/xargs predicates, `-exec`/`-printf` and error exit
+   codes, grep BRE/-E/-F/-r/-R/-c/-n/-v/-l/-L/-A/-B/-C/-w/
+   `--include`, stdin, binary notice, 0/1/2 exit codes and
+   recursive-traversal errors, sed s///groups/-i, awk
    fields/printf/split/gsub/functions/assoc, tar
    create/list/extract/gzip/zstd) ships in the rootfs
    (`/etc/oxidation/` in the VM image, `/usr/share/oxidation/` in
@@ -157,12 +189,30 @@ Three layers, all recorded, none overstated:
   processes `b.txt`, exit 1. GNU processes both files and exits 2.
   Scripts feeding sed a file list that may contain a missing path
   will silently lose the tail of the list — filter first.
-- **grep `-R` silently skips dangling symlinks.** GNU reports
-  `tree/broken.txt: No such file or directory` and exits 2; the
-  pinned grep prints nothing for it and the exit code reflects
-  matches only (0 with a match elsewhere, 1 without). `-r` matches
-  GNU (no follow, no error). A script using `-R` exit 2 to detect
-  a broken tree will not see it.
+- **grep recursive traversal errors are reported (local patch).**
+  Upstream uu_grep 0.2.0 silently swallowed every walkdir error:
+  `grep -R` over a dangling symlink, `grep -r` into an unreadable
+  directory, and symlink loops all exited 0/1 with no diagnostic,
+  where GNU reports the path and exits 2. `build-tools.sh` now
+  builds grep from the sha256-verified pinned .crate plus
+  `packaging/tools/patches/uu_grep-0.2.0-recursive-errors.patch`,
+  which reports the path (suppressed by `-s`/`-q`, as GNU) and
+  sets exit 2 while still printing matches elsewhere. The
+  conformance gate checks `-R` dangling, `-s -R`, and (non-root)
+  `-r` unreadable directory. Drop the patch when a pin bump
+  carries the fix upstream; a `GREP_VERSION` bump without
+  updating the patch/sha256 pin fails the build closed.
+- **Some GNU find predicates are not implemented, and fail
+  loudly.** Measured 2026-12-26 against findutils 0.11.0:
+  `-warn`, `-nowarn`, `-ignore_readdir_race`, `-used`, `-context`
+  (SELinux), and `-D` (debug) each exit 1 with
+  `find: unknown predicate` — never silently ignored, so a script
+  using one fails visibly rather than searching wrong. `-warn`/
+  `-nowarn`/`-ignore_readdir_race` run as NOTE cases in the
+  conformance gate. Everything in the layer-3 corpus above
+  matched GNU, including `-exec`/`-printf`/`-prune` actions tested
+  there; `--help`/`--version` text is uutils', not
+  GNU's.
 - **No `egrep`/`fgrep` symlinks.** The pinned grep does not honour
   argv0 for them (measured: `fgrep 'f.o'` matched `foo` as a
   regex), so a symlink would silently run the wrong matcher.
@@ -187,8 +237,9 @@ Three layers, all recorded, none overstated:
   path, grep binary match, bad regex/script diagnostics). Exit
   codes matched in the first differential and in 158/177 wider
   cases, with the measured exceptions named above (sed missing
-  file 1 vs 2, grep `-R` dangling symlink, tar unsupported flag
-  64). Scripts must key on exit codes, not message text — true
+  file 1 vs 2, tar unsupported flag 64; the grep `-R` exception
+  is fixed by the local patch above). Scripts must key on exit
+  codes, not message text — true
   with GNU too, stated here because it will bite someone diffing
   output.
 - **Upstream unsafe is inventoried, not audited.**
