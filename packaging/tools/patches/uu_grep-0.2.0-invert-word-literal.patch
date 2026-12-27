@@ -1,0 +1,527 @@
+Route inverted and word-match literals to the substring-scan fast path
+
+Upstream uu_grep 0.2.0 (with the literal-alternation and
+case-insensitive-literal local patches) only takes its
+buffer-at-a-time memmem path for plain literal selection: `-v` and
+`-w` were excluded from eligibility, so `grep -vc INFO` and
+`grep -wc error` ran one Oniguruma search per line. Measured
+2026-12-27 on BITSoc over a 153 MB / 1.5M-line synthetic log
+(interleaved medians of 5, GNU grep 3.11, output byte-identical
+before/after/GNU on every row): -vc INFO 364 ms vs GNU 112,
+-vc ERROR 280 vs 78, -wc error 1391 vs 1274 (the corpus carries an
+errors= field on every line, so most occurrences are non-word),
+-wc ERROR 529 vs 101, -wc timeout 395 vs 133, -ivc info 701 vs
+142, -iwc error 2371 vs 5567.
+
+Fix: eligibility no longer excludes `-v`/`-w` for literal needles
+(including `-i` literals and alternations). Matching lines are
+still found by memmem; `-w` additionally requires the bytes either
+side of an occurrence to be non-word (`[0-9A-Za-z_]` is the
+engine's UTF-8 word table restricted to ASCII, and every needle
+starting at the same position is tried, since a longer needle can
+be a word match where a shorter one is not). `-v` selects the
+complement: locate modes count whole lines in the gaps between
+matching lines by their terminators, print mode prints the gap
+lines, with the ordinary path's binary detection and `-m`
+stopping mirrored. A chunk holding any non-ASCII byte keeps the
+regex fallback under `-i`/`-w` (folded code points / word-ness of
+a non-ASCII neighbour are the engine's table); plain `-v` needs
+no fallback because an ASCII needle cannot hide inside a
+multi-byte sequence. Terminator-bearing fixed-string needles,
+`-x`/`-o`/colour/context keep the ordinary path, as before.
+Selection also stops reading at `-m` exactly as the ordinary
+path does, so binary bytes past the limit no longer turn a
+completed `-m` search into a binary notice.
+
+Measured after (same corpus): -vc INFO 364 -> 87 ms (GNU 112),
+-v print 505 -> 200 (GNU 214), -vc ERROR 280 -> 51 (GNU 78),
+-v ERROR print 633 -> 311 (GNU 303, still slightly slower),
+-wc error 1391 -> 97 (GNU 1274), -w print 1433 -> 141 (GNU
+1368), -wc ERROR 529 -> 43 (GNU 101), -wc timeout 395 -> 38
+(GNU 133), -vwc error 1419 -> 106 (GNU 1281), -ivc info
+701 -> 124 (GNU 142), -iwc error 2371 -> 113 (GNU 5567),
+-rvc over a 2000-file tree 40 -> 23 (GNU 21), -rwc 117 -> 24
+(GNU 101). Non-literal rows unchanged and still trailing GNU
+(anchored ^2026-12-27T03: 188 vs 83 ms, ERROR.*timeout 302 vs
+133, -Ec 'ms=[0-9]{3}$' 564 vs 221). A 24,769-case differential
+against the before binary (BRE/ERE/Perl/Fixed, -i/-v/-w/-x/-o/
+-c/-l/-L/-n/-q/-m/-b/-h/-H/-a/-I/-s/-r/-R/colour/context,
+binary NUL, invalid UTF-8, unicode folds, every ASCII neighbour
+byte around the needle, chunk-boundary-sized files, no trailing
+newline, empty, missing file, stdin) showed zero stdout/exit
+differences; lib tests 19/19 including 2 new word-filter tests.
+
+Oxidation Pure local patch, applied by
+packaging/tools/build-tools.sh to the pinned crates.io uu_grep
+0.2.0 source (sha256-verified), after the case-insensitive
+literal patch. Drop it when a pin bump carries the fix upstream.
+
+--- a/src/searcher.rs
++++ b/src/searcher.rs
+@@ -290,16 +290,29 @@
+ 
+     /// Whether the current configuration can use the buffer-at-a-time fast
+     /// path. It applies only to pure-literal patterns and the simpler output
+-    /// modes — anything needing match positions, context, inversion, or special
++    /// modes — anything needing match positions, context, or special
+     /// binary handling falls back to the line-at-a-time [`Self::session_run`].
++    /// Inversion (`-v`) selects the complement lines and word match (`-w`)
++    /// filters occurrences by their neighbouring bytes; both are exact for
++    /// literal needles, so they stay on the fast path.
+     fn eligible_for_fast_path(&self) -> bool {
+         // On Windows the line-at-a-time path strips a trailing CR before
+         // matching; the fast path mirrors that only for printed output, so a
+         // literal needle still behaves the same. Nothing else differs.
+         (self.matcher.literal_searchers().is_some()
+             || self.matcher.ci_literal_searchers().is_some())
+-            && !self.config.invert_match
+-            && !self.config.word_regexp
++            // A fixed-string needle holding a terminator can never match
++            // a single line; the complement/word logic below assumes
++            // occurrences lie inside one line, so keep those on the
++            // ordinary path when `-v`/`-w` is set.
++            && (!self.config.invert_match && !self.config.word_regexp
++                || self
++                    .matcher
++                    .literal_searchers()
++                    .or_else(|| self.matcher.ci_literal_searchers())
++                    .is_some_and(|finders| {
++                        finders.iter().all(|f| !f.needle().contains(&b'\n'))
++                    }))
+             && !self.config.line_regexp
+             && !self.config.only_matching
+             && !self.config.use_color
+@@ -344,6 +357,8 @@
+         reader: &mut File,
+     ) -> io::Result<bool> {
+         let ci = self.matcher.ci_literal_searchers().is_some();
++        let invert = self.config.invert_match;
++        let word = self.config.word_regexp;
+         // Cloned so the non-ASCII fallback can borrow `self` mutably.
+         let finders: Vec<Finder<'static>> = self
+             .matcher
+@@ -360,11 +375,14 @@
+         let mut matched = false;
+         let mut lowered: Vec<u8> = Vec::new();
+         'outer: while let Some((chunk, chunk_off)) = lb.read_chunk(reader)? {
+-            // `-i` byte scan is exact only on all-ASCII chunks; a chunk
+-            // with non-ASCII bytes may hold code points the engine folds
+-            // (long s, Kelvin sign), so test its lines with the regex.
+-            if ci && !chunk.is_ascii() {
+-                if self.ci_fallback_locate(chunk, chunk_off, max, stop_at_first, &mut count) {
++            // A byte scan is exact only on all-ASCII chunks for `-i`
++            // (the engine folds non-ASCII code points, long s, Kelvin
++            // sign) and for `-w` (word-ness of a non-ASCII neighbour is
++            // the engine's UTF-8 table); such chunks go through the
++            // regex engine line by line. Plain `-v` needs no fallback:
++            // an ASCII needle cannot hide inside a multi-byte sequence.
++            if (ci || word) && !chunk.is_ascii() {
++                if self.fallback_locate(chunk, chunk_off, max, stop_at_first, &mut count) {
+                     matched = count > 0;
+                     break 'outer;
+                 }
+@@ -379,22 +397,84 @@
+             } else {
+                 chunk
+             };
+-            let mut p = 0;
+-            while p < chunk.len() {
+-                let Some(rel) = leftmost_match(&finders, &hay[p..]) else {
+-                    break;
+-                };
+-                if max.is_some_and(|mx| count >= mx) {
+-                    break 'outer;
++            if !invert {
++                let mut p = 0;
++                while let Some((_, line_end)) = next_matching_line(&finders, hay, p, word) {
++                    if max.is_some_and(|mx| count >= mx) {
++                        break 'outer;
++                    }
++                    count += 1;
++                    matched = true;
++                    // Each line counts once: resume past this line's terminator.
++                    p = line_end + 1;
++                    self.session_last_match_end = chunk_off + p as u64;
++                    if stop_at_first {
++                        break 'outer;
++                    }
+                 }
+-                let (_, line_end) = line_bounds(chunk, p + rel);
+-                count += 1;
+-                matched = true;
+-                // Each line counts once: resume past this line's terminator.
+-                p = line_end + 1;
+-                self.session_last_match_end = chunk_off + p as u64;
+-                if stop_at_first {
+-                    break 'outer;
++                continue;
++            }
++            // `-v`: selected lines are the complement of the matching
++            // lines. Walk the gaps between matching lines and count
++            // whole lines in each gap by their terminators; only a gap
++            // that exhausts `-m` (or the first gap, for `-q`/`-l`/`-L`)
++            // needs the exact line where selection stopped.
++            let mut cursor = 0;
++            loop {
++                let next = next_matching_line(&finders, hay, cursor, word);
++                let gap_end = next.map_or(chunk.len(), |(beg, _)| beg);
++                if gap_end > cursor {
++                    let gap = &chunk[cursor..gap_end];
++                    let terminators = count_terminators(gap);
++                    // A gap before a matching line ends on a terminator,
++                    // so its lines are exactly its terminators. The tail
++                    // gap may also hold a final unterminated line.
++                    let gap_lines = if next.is_some() || gap.ends_with(b"\n") {
++                        terminators
++                    } else {
++                        terminators + 1
++                    };
++                    if gap_lines > 0 {
++                        let allowance = if stop_at_first {
++                            1
++                        } else {
++                            max.map_or(u64::MAX, |mx| mx.saturating_sub(count))
++                        };
++                        if allowance == 0 {
++                            break 'outer;
++                        }
++                        if gap_lines >= allowance && (stop_at_first || max.is_some()) {
++                            // Selection stops inside this gap: locate the
++                            // allowance-th line for the stdin rewind offset.
++                            let mut seen = 0u64;
++                            let mut end = gap.len() + 1;
++                            for rel in memchr_iter(b'\n', gap) {
++                                seen += 1;
++                                if seen == allowance {
++                                    end = rel + 1;
++                                    break;
++                                }
++                            }
++                            count += allowance;
++                            matched = true;
++                            self.session_last_match_end = chunk_off + (cursor + end) as u64;
++                            break 'outer;
++                        }
++                        count += gap_lines;
++                        matched = true;
++                        // Past the last selected line's terminator; a
++                        // final unterminated line counts one past its end,
++                        // matching the ordinary path's rewind offset.
++                        let tail_extra = u64::from(next.is_none() && !gap.ends_with(b"\n"));
++                        self.session_last_match_end = chunk_off + gap_end as u64 + tail_extra;
++                    }
++                }
++                match next {
++                    Some((_, line_end)) => cursor = line_end + 1,
++                    None => break,
++                }
++                if cursor > chunk.len() {
++                    break;
+                 }
+             }
+         }
+@@ -428,6 +508,8 @@
+         reader: &mut File,
+     ) -> io::Result<bool> {
+         let ci = self.matcher.ci_literal_searchers().is_some();
++        let invert = self.config.invert_match;
++        let word = self.config.word_regexp;
+         // Cloned so the non-ASCII fallback can borrow `self` mutably.
+         let finders: Vec<Finder<'static>> = self
+             .matcher
+@@ -448,8 +530,10 @@
+         let mut lowered: Vec<u8> = Vec::new();
+ 
+         'outer: while let Some((chunk, chunk_off)) = lb.read_chunk(reader)? {
+-            if ci && !chunk.is_ascii() {
+-                let stop = self.ci_fallback_print(
++            // See `fast_locate`: `-i`/`-w` byte scans are exact only on
++            // all-ASCII chunks; plain `-v` needs no fallback.
++            if (ci || word) && !chunk.is_ascii() {
++                let stop = self.fallback_print(
+                     chunk,
+                     chunk_off,
+                     path,
+@@ -477,20 +561,108 @@
+             } else {
+                 chunk
+             };
++            if invert {
++                // Selected lines are the gaps between matching lines.
++                // Print each gap line; a matching line only contributes
++                // binary detection (a NUL anywhere before a selected
++                // line marks the file binary, as in the ordinary path).
++                let chunk_ascii = chunk.is_ascii();
++                let chunk_has_nul = detect_binary && memchr(0, chunk).is_some();
++                let mut cursor = 0;
++                let mut nl_cursor = 0;
++                let mut nl_before = 0u64;
++                loop {
++                    let next = next_matching_line(&finders, hay, cursor, word);
++                    let gap_end = next.map_or(chunk.len(), |(beg, _)| beg);
++                    let mut beg = cursor;
++                    while beg < gap_end {
++                        let end = memchr(b'\n', &chunk[beg..gap_end]).map_or(gap_end, |i| beg + i);
++                        if max.is_some_and(|mx| count >= mx) {
++                            break 'outer;
++                        }
++                        let line = &chunk[beg..end];
++                        if detect_binary && !binary && chunk_has_nul && memchr(0, line).is_some() {
++                            binary = true;
++                        }
++                        if detect_binary
++                            && !binary
++                            && !chunk_ascii
++                            && std::str::from_utf8(line).is_err()
++                        {
++                            binary = true;
++                        }
++                        if binary {
++                            // First selected line in a binary file: stop
++                            // and emit the notice instead of printing it.
++                            matched = true;
++                            break 'outer;
++                        }
++                        #[cfg(windows)]
++                        let line = if self.config.strip_cr && line.last() == Some(&b'\r') {
++                            &line[..line.len() - 1]
++                        } else {
++                            line
++                        };
++                        let line_number = if want_lineno {
++                            nl_before += count_terminators(&chunk[nl_cursor..beg]);
++                            nl_cursor = beg;
++                            base_lines + nl_before + 1
++                        } else {
++                            0
++                        };
++                        self.writer.write_line(
++                            &LineView {
++                                line,
++                                line_number,
++                                byte_offset: chunk_off + beg as u64,
++                                is_match: true,
++                                match_positions: &[],
++                            },
++                            path,
++                        )?;
++                        count += 1;
++                        matched = true;
++                        self.session_last_match_end = chunk_off + (end + 1) as u64;
++                        if max.is_some_and(|mx| count >= mx) {
++                            // The ordinary path stops at `-m` without
++                            // reading further, so later binary bytes
++                            // must not turn this into a binary notice.
++                            break 'outer;
++                        }
++                        beg = end + 1;
++                    }
++                    match next {
++                        Some((match_beg, match_end)) => {
++                            if detect_binary
++                                && !binary
++                                && chunk_has_nul
++                                && memchr(0, &chunk[match_beg..match_end]).is_some()
++                            {
++                                binary = true;
++                            }
++                            cursor = match_end + 1;
++                            if cursor > chunk.len() {
++                                break;
++                            }
++                        }
++                        None => break,
++                    }
++                }
++                if want_lineno {
++                    base_lines += nl_before + count_terminators(&chunk[nl_cursor..]);
++                }
++                continue;
++            }
+             let mut p = 0;
+             // NUL scanned up to here; terminators counted up to `nl_cursor`.
+             let mut nul_scanned = 0;
+             let mut nl_cursor = 0;
+             let mut nl_before = 0u64;
+ 
+-            while p < chunk.len() {
+-                let Some(rel) = leftmost_match(&finders, &hay[p..]) else {
+-                    break;
+-                };
++            while let Some((line_beg, line_end)) = next_matching_line(&finders, hay, p, word) {
+                 if max.is_some_and(|mx| count >= mx) {
+                     break 'outer;
+                 }
+-                let (line_beg, line_end) = line_bounds(chunk, p + rel);
+ 
+                 // A NUL anywhere up to this line marks the file binary, as does
+                 // an invalid-UTF-8 matching line.
+@@ -541,6 +713,9 @@
+                 matched = true;
+                 p = line_end + 1;
+                 self.session_last_match_end = chunk_off + p as u64;
++                if max.is_some_and(|mx| count >= mx) {
++                    break 'outer;
++                }
+             }
+ 
+             // Carry NUL detection and the line tally across the chunk boundary.
+@@ -560,10 +735,13 @@
+         Ok(matched)
+     }
+ 
+-    /// Line-at-a-time `-i` fallback for one non-ASCII chunk in locate
+-    /// modes. Returns true when the whole search should stop (first-match
++    /// Line-at-a-time fallback for one non-ASCII chunk in locate modes,
++    /// used where a byte scan cannot decide (`-i` folds non-ASCII code
++    /// points; `-w` word-ness of a non-ASCII neighbour is the engine's
++    /// UTF-8 table). The regex matcher applies `-v`/`-w`/`-i` itself.
++    /// Returns true when the whole search should stop (first-match
+     /// modes, or `-m` reached).
+-    fn ci_fallback_locate(
++    fn fallback_locate(
+         &mut self,
+         chunk: &[u8],
+         chunk_off: u64,
+@@ -580,7 +758,7 @@
+                 }
+                 *count += 1;
+                 self.session_last_match_end = chunk_off + (end + 1) as u64;
+-                if stop_at_first {
++                if stop_at_first || max.is_some_and(|mx| *count >= mx) {
+                     return true;
+                 }
+             }
+@@ -589,12 +767,13 @@
+         false
+     }
+ 
+-    /// Line-at-a-time `-i` fallback for one non-ASCII chunk in print mode,
+-    /// mirroring the ordinary path's binary handling. Returns true when
+-    /// the whole search should stop (`-m` reached, or first selected line
+-    /// in a binary file, which reports the notice instead of printing).
++    /// Line-at-a-time fallback for one non-ASCII chunk in print mode
++    /// (see [`Self::fallback_locate`]), mirroring the ordinary path's
++    /// binary handling. Returns true when the whole search should stop
++    /// (`-m` reached, or first selected line in a binary file, which
++    /// reports the notice instead of printing).
+     #[allow(clippy::too_many_arguments)]
+-    fn ci_fallback_print(
++    fn fallback_print(
+         &mut self,
+         chunk: &[u8],
+         chunk_off: u64,
+@@ -626,6 +805,9 @@
+                 if *binary {
+                     return Ok(true);
+                 }
++                if max.is_some_and(|mx| *count >= mx) {
++                    return Ok(true);
++                }
+                 #[cfg(windows)]
+                 let line = if self.config.strip_cr && line.last() == Some(&b'\r') {
+                     &line[..line.len() - 1]
+@@ -904,6 +1086,57 @@
+     }
+ }
+ 
++/// Whether `b` is a word byte for `-w` on all-ASCII input: the regex
++/// engine's UTF-8 word table restricted to ASCII is `[0-9A-Za-z_]`.
++/// Non-ASCII chunks never reach the byte scan under `-w` (they take the
++/// regex fallback), so this byte check is exact where it is used.
++fn is_word_byte(b: u8) -> bool {
++    b.is_ascii_alphanumeric() || b == b'_'
++}
++
++/// Byte range of the next line at or after `from` that contains a needle
++/// occurrence, or `None`. With `word`, an occurrence only counts when
++/// the bytes either side of it are non-word (or line boundaries),
++/// mirroring the matcher's `-w` filter; every needle starting at the
++/// same position is tried, since a longer needle can be a word match
++/// where a shorter one is not (`error` vs `errors`). Needles hold no
++/// terminator on this path, so an occurrence lies inside one line.
++fn next_matching_line(
++    finders: &[Finder<'static>],
++    hay: &[u8],
++    from: usize,
++    word: bool,
++) -> Option<(usize, usize)> {
++    let mut p = from;
++    let mut bounds: Option<(usize, usize)> = None;
++    while p <= hay.len() {
++        let pos = p + leftmost_match(finders, &hay[p..])?;
++        let (line_beg, line_end) = match bounds {
++            Some((beg, end)) if pos >= beg && pos < end => (beg, end),
++            _ => {
++                let b = line_bounds(hay, pos);
++                bounds = Some(b);
++                b
++            }
++        };
++        if !word {
++            return Some((line_beg, line_end));
++        }
++        let before_ok = pos == line_beg || !is_word_byte(hay[pos - 1]);
++        if before_ok
++            && finders.iter().any(|finder| {
++                let needle = finder.needle();
++                hay[pos..].starts_with(needle)
++                    && (pos + needle.len() >= line_end || !is_word_byte(hay[pos + needle.len()]))
++            })
++        {
++            return Some((line_beg, line_end));
++        }
++        p = pos + 1;
++    }
++    None
++}
++
+ /// Offset of the earliest occurrence of any needle in `hay`, or `None`.
+ fn leftmost_match(finders: &[Finder<'static>], hay: &[u8]) -> Option<usize> {
+     let mut best: Option<usize> = None;
+@@ -931,3 +1164,45 @@
+     let end = memchr(b'\n', &buf[pos..]).map_or(buf.len(), |i| pos + i);
+     (start, end)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{is_word_byte, next_matching_line};
++    use memchr::memmem::Finder;
++
++    fn finders(needles: &[&[u8]]) -> Vec<Finder<'static>> {
++        needles
++            .iter()
++            .map(|n| Finder::new(n).into_owned())
++            .collect()
++    }
++
++    #[test]
++    fn word_bytes_are_ascii_alnum_and_underscore() {
++        for b in b"azAZ09_" {
++            assert!(is_word_byte(*b));
++        }
++        for b in b" -.,/:=\t" {
++            assert!(!is_word_byte(*b));
++        }
++    }
++
++    #[test]
++    fn next_matching_line_word_filter() {
++        let hay = b"errors here\nno match\nan error!\nerror\n";
++        let f = finders(&[b"error"]);
++        // Substring mode takes the first line; word mode skips `errors`.
++        assert_eq!(next_matching_line(&f, hay, 0, false), Some((0, 11)));
++        assert_eq!(next_matching_line(&f, hay, 0, true), Some((21, 30)));
++        assert_eq!(next_matching_line(&f, hay, 31, true), Some((31, 36)));
++        assert_eq!(next_matching_line(&f, hay, 37, true), None);
++        // A longer needle at the same position can pass where the
++        // shorter fails.
++        let f = finders(&[b"error", b"errors"]);
++        assert_eq!(next_matching_line(&f, hay, 0, true), Some((0, 11)));
++        // Underscore and digit neighbours are word bytes.
++        let hay = b"x_error\nerror2\n error \n";
++        let f = finders(&[b"error"]);
++        assert_eq!(next_matching_line(&f, hay, 0, true), Some((15, 22)));
++    }
++}

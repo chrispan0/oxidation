@@ -445,13 +445,46 @@ Six layers, all recorded, none overstated:
   are unchanged. Non-literal shapes are unchanged and still
   trail GNU on this corpus (anchored `^2026-12-27T03:` 478 vs
   96 ms, `ERROR.*timeout` 262 vs 138 ms, `-Ec 'ms=[0-9]{3}$'`
-  604 vs 226 ms, `-vc INFO` 362 vs 115 ms, `-wc error` 467 vs
-  185 ms). `packaging/tools/patches/uu_grep-0.2.0-case-insensitive-literal.patch`
+  604 vs 226 ms; `-v`/`-w` literals are covered by the next
+  patch). `packaging/tools/patches/uu_grep-0.2.0-case-insensitive-literal.patch`
   reuses the alternation patch's literal parser; terminator/NUL
   needles and any regex syntax keep the regex path. A 7696-case
   differential against the before binary showed zero
   stdout/exit-code differences. Same drop/fail-closed rule as
   the patches above.
+- **grep inverted and word-match literals take the substring
+  fast path (local patch).** `-v` and `-w` were excluded from
+  the literal fast path, so `grep -vc INFO` and `grep -wc error`
+  ran one regex search per line. Measured 2026-12-27 on BITSoc
+  over a 153 MB / 1.5M-line synthetic log (interleaved medians
+  of 5, GNU grep 3.11, output identical before/after/GNU on
+  every row; the corpus carries an `errors=` field on every
+  line, so most `error` occurrences are non-word): `-vc INFO`
+  364 ms before, 87 ms patched, GNU 112 ms; `-v` print
+  505 -> 200 ms (GNU 214); `-vc ERROR` 280 -> 51 ms (GNU 78);
+  `-v ERROR` print 633 -> 311 ms (GNU 303, still slightly
+  slower); `-wc error` 1391 -> 97 ms (GNU 1274); `-w` print
+  1433 -> 141 ms (GNU 1368); `-wc ERROR` 529 -> 43 ms (GNU
+  101); `-wc timeout` 395 -> 38 ms (GNU 133); `-vwc error`
+  1419 -> 106 ms (GNU 1281); `-ivc info` 701 -> 124 ms (GNU
+  142); `-iwc error` 2371 -> 113 ms (GNU 5567); `-rvc` over a
+  2000-file tree 40 -> 23 ms (GNU 21); `-rwc` 117 -> 24 ms
+  (GNU 101). Matching lines are still found by substring scan;
+  `-w` checks the bytes either side of each occurrence (every
+  needle at the same position is tried), and `-v` selects the
+  complement lines between matching lines. A chunk with any
+  non-ASCII byte keeps the regex path under `-i`/`-w`, where
+  folded code points and word-ness are the engine's table;
+  plain `-v` needs no fallback. Non-literal shapes are
+  unchanged and still trail GNU on this corpus (anchored
+  `^2026-12-27T03:` 188 vs 83 ms, `ERROR.*timeout` 302 vs
+  133 ms, `-Ec 'ms=[0-9]{3}$'` 564 vs 221 ms).
+  `packaging/tools/patches/uu_grep-0.2.0-invert-word-literal.patch`
+  reuses the existing literal needles; terminator-bearing
+  fixed-string needles and `-x`/`-o`/colour/context keep the
+  ordinary path. A 24769-case differential against the before
+  binary showed zero stdout/exit-code differences. Same
+  drop/fail-closed rule as the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
