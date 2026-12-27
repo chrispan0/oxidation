@@ -23,9 +23,9 @@ total matches the laptop LTO measurement in
 | `xargs` | uutils findutils | 0.11.0 (crates.io, + local patch below) | 815,864 B | 1,000,000 B |
 | `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io, + local patches below) | 1,851,992 B | 2,750,000 B |
 | `sed` | uutils sed | 0.3.0 (crates.io, + local patch below) | 2,827,352 B | 3,500,000 B |
-| `awk` | hakuxyz/awk | 0.1.2 (crates.io, + local patch below) | 2,483,080 B | 3,250,000 B |
+| `awk` | hakuxyz/awk | 0.1.2 (crates.io, + local patch below) | 2,474,888 B | 3,250,000 B |
 | `tar` | uutils tar (`tarapp`) | git `c7d45d2cbb35cacf0efd16e9a746579463bc37ab` (+ local patch below) | 2,085,848 B | 2,500,000 B |
-| **total** | | | **13,607,936 B** | **16,000,000 B** |
+| **total** | | | **13,599,744 B** | **16,000,000 B** |
 
 Budgets are enforced by both rootfs builders
 (`scripts/pure-build-rootfs.sh --tools-dir`, required, and
@@ -335,17 +335,27 @@ Six layers, all recorded, none overstated:
   unchanged, as `for (k in a)` order is semantic-adjacent),
   borrows `$0` for pattern match/print/`length`, reuses the
   line buffer, and adds literal field-index, plain-variable
-  `+=`, and exact short-integer parse fast paths, all
-  preserving the existing semantics (66-case differential vs
-  the previous build byte-identical, crate tests 39/39).
+  `+=`, and exact short-integer parse fast paths. A third step
+  borrows numeric field/variable reads in arithmetic (no
+  Scalar clone per read), borrows `print $n` field slots, and
+  makes number-to-string lazy (a numeric result's string form
+  is formatted on demand by the print/concat/compare paths
+  instead of allocated per operation; mixed number/string
+  ordering formats exactly the string that used to be stored).
+  All steps preserve the existing semantics (82-case
+  differential vs the previous build byte-identical in stdout
+  and exit code, crate tests 39/39).
   Measured 2026-12-27 on the BITSoc host (400,000-line /
   12.36 MB corpus, `{s+=$2} END{print s}`, median of 18
-  interleaved runs): 1397 -> 449 -> 394 ms across the two
-  steps, gawk 5.3.1 ~112-130 ms on the same corpus — the gap
-  narrows from ~10.8x to ~3.5x, still slower than gawk, no
-  parity claim. `{print $1,$2}` improved a further 1.18x and
-  the regex-pattern count 1.09x in the Vec step; pure
-  BEGIN-loop arithmetic is interpreter-bound and barely moved.
+  interleaved runs, host under parallel load): 1397 -> 449 ->
+  394 -> 303 ms across the three steps (425 -> 303 ms, 1.40x,
+  within the third step's own bench), gawk 5.3.1 ~113 ms on
+  the same corpus — the gap narrows from ~10.8x to ~2.7x,
+  still slower than gawk, no parity claim. In the third step
+  `{print $1,$2}` improved 1.21x (495 -> 407 ms, gawk ~137 ms)
+  and the regex-pattern count 1.26x (846 -> 673 ms, gawk
+  ~77 ms, still regex-engine bound); pure BEGIN-loop
+  arithmetic is interpreter-bound and barely moved.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on

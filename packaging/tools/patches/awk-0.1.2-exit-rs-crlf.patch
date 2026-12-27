@@ -1,5 +1,5 @@
 diff --git a/src/interp.rs b/src/interp.rs
-index 1f5266f..e4f7051 100644
+index 1f5266f..a62b857 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
 @@ -21,7 +21,7 @@ pub struct Interp {
@@ -278,7 +278,7 @@ index 1f5266f..e4f7051 100644
      }
  
      /// Join the current fields with OFS into $0 (after a field assignment).
-@@ -377,34 +417,85 @@ impl Interp {
+@@ -377,34 +417,134 @@ impl Interp {
              if i > 1 {
                  out.push_str(&self.ofs);
              }
@@ -336,6 +336,55 @@ index 1f5266f..e4f7051 100644
 +        }
 +    }
 +
++    /// Resolve a field index expression exactly as eval of
++    /// Expr::Field did (literal fast path, array/negative errors),
++    /// without cloning the field itself.
++    fn field_index(&mut self, idx: &Expr) -> Result<usize, String> {
++        if let Expr::Num(n) = *idx {
++            if n < 0.0 {
++                return Err("negative field".into());
++            }
++            return Ok(n as usize);
++        }
++        let i = self.eval(idx)?;
++        if i.is_array() {
++            return Err("field reference on array".into());
++        }
++        let n = i.to_num();
++        if n < 0.0 {
++            return Err("negative field".into());
++        }
++        Ok(n as usize)
++    }
++
++    /// Numeric value of an expression without cloning the Scalar
++    /// behind it: field reads borrow the slot (get_field cloned
++    /// the string per read), plain variables borrow globals, and
++    /// numeric literals need no Value at all. Everything else
++    /// keeps the general eval path, so side effects, evaluation
++    /// order and errors (incl. array-as-scalar) are unchanged.
++    fn eval_num(&mut self, e: &Expr) -> Result<f64, String> {
++        match e {
++            Expr::Num(n) => Ok(*n),
++            Expr::Field(idx) => {
++                let i = self.field_index(idx)?;
++                Ok(self.fields.get(i).map(|sc| sc.num()).unwrap_or(0.0))
++            }
++            Expr::Var(name)
++                if name != "length"
++                    && !is_special_var(name)
++                    && (self.arrays.is_empty() || !self.arrays.contains_key(name)) =>
++            {
++                match self.globals.get(name) {
++                    Some(Value::Scalar(sc)) => Ok(sc.num()),
++                    Some(_) => Ok(self.eval(e)?.to_num()),
++                    None => Ok(0.0),
++                }
++            }
++            _ => Ok(self.eval(e)?.to_num()),
++        }
++    }
++
 +    /// $0 as a borrowed string. Slot 0 is only ever written by
 +    /// set_field_str (input string, never numval), so as_str is
 +    /// exactly to_str/conv_str/out_str for $0, without cloning.
@@ -378,7 +427,7 @@ index 1f5266f..e4f7051 100644
                              continue;
                          }
                      }
-@@ -423,8 +514,10 @@ impl Interp {
+@@ -423,8 +563,10 @@ impl Interp {
                              }
                              self.rng_active.insert(idx, true);
                          }
@@ -391,7 +440,7 @@ index 1f5266f..e4f7051 100644
                          let end = self.eval(b)?;
                          if self.truthy(&end) {
                              self.rng_active.insert(idx, false);
-@@ -433,8 +526,11 @@ impl Interp {
+@@ -433,8 +575,11 @@ impl Interp {
                      }
                  }
              }
@@ -405,7 +454,7 @@ index 1f5266f..e4f7051 100644
                  Flow::Next => return Ok(Flow::Next),
                  Flow::Exit(c) => {
                      self.exit_code = Some(c);
-@@ -653,8 +749,7 @@ impl Interp {
+@@ -653,15 +798,23 @@ impl Interp {
              Stmt::Print(args, redir) => {
                  let mut out = String::new();
                  if args.is_empty() {
@@ -415,7 +464,25 @@ index 1f5266f..e4f7051 100644
                  } else {
                      for (i, a) in args.iter().enumerate() {
                          if i > 0 {
-@@ -759,11 +854,19 @@ impl Interp {
+                             out.push_str(&self.ofs);
+                         }
+-                        let v = self.eval(a)?;
+-                        out.push_str(&self.out_str(&v));
++                        // print $n borrows the field slot: no
++                        // Scalar clone, no intermediate String.
++                        if let Expr::Field(idx) = a {
++                            let fi = self.field_index(idx)?;
++                            if let Some(sc) = self.fields.get(fi) {
++                                self.push_out_scalar(&mut out, sc);
++                            }
++                        } else {
++                            let v = self.eval(a)?;
++                            self.push_out_value(&mut out, &v);
++                        }
+                     }
+                 }
+                 out.push_str(&self.ors);
+@@ -759,20 +912,12 @@ impl Interp {
              Expr::Str(s) => Ok(Value::str(s.clone())),
              Expr::Regex(r) => {
                  // a regexp constant used as a value is `$0 ~ /re/`
@@ -425,22 +492,26 @@ index 1f5266f..e4f7051 100644
              }
              Expr::Var(name) => self.get_var(name),
              Expr::Field(idx) => {
-+                // $2 and friends: a literal index needs no Value
-+                // round-trip (identical: eval of Num is Value::num(n)
-+                // and to_num of that is n)
-+                if let Expr::Num(n) = **idx {
-+                    if n < 0.0 {
-+                        return Err("negative field".into());
-+                    }
-+                    return Ok(self.get_field(n as usize));
-+                }
-                 let i = self.eval(idx)?;
-                 if i.is_array() {
-                     return Err("field reference on array".into());
-@@ -810,6 +913,35 @@ impl Interp {
+-                let i = self.eval(idx)?;
+-                if i.is_array() {
+-                    return Err("field reference on array".into());
+-                }
+-                let n = i.to_num();
+-                if n < 0.0 {
+-                    return Err("negative field".into());
+-                }
+-                Ok(self.get_field(n as usize))
++                let i = self.field_index(idx)?;
++                Ok(self.get_field(i))
+             }
+             // multi subscript: parts joined with SUBSEP
+             Expr::Sublist(list) => {
+@@ -810,29 +955,58 @@ impl Interp {
                  Ok(v)
              }
              Expr::PlusAssign(t, r) => {
+-                let cur = self.eval(t)?.to_num();
+-                let rhs = self.eval(r)?.to_num();
 +                // s += x on a plain variable: same value and same
 +                // stored scalar as eval+assign, without cloning the
 +                // old value out of globals and the new one back in.
@@ -452,7 +523,7 @@ index 1f5266f..e4f7051 100644
 +                    && matches!(self.globals.get(name), None | Some(Value::Scalar(_)))
 +                {
 +                    let cur = self.globals.get(name).map(|v| v.to_num()).unwrap_or(0.0);
-+                    let rhs = self.eval(r)?.to_num();
++                    let rhs = self.eval_num(r)?;
 +                    let total = cur + rhs;
 +                    // The RHS may have turned the variable into an
 +                    // array (function side effect); the general
@@ -470,10 +541,237 @@ index 1f5266f..e4f7051 100644
 +                    }
 +                    return Ok(Value::num(total));
 +                }
-                 let cur = self.eval(t)?.to_num();
-                 let rhs = self.eval(r)?.to_num();
++                let cur = self.eval_num(t)?;
++                let rhs = self.eval_num(r)?;
                  let v = Value::num(cur + rhs);
-@@ -1069,7 +1201,9 @@ impl Interp {
+                 self.assign(t, v.clone())?;
+                 Ok(v)
+             }
+             Expr::MinusAssign(t, r) => {
+-                let cur = self.eval(t)?.to_num();
+-                let rhs = self.eval(r)?.to_num();
++                let cur = self.eval_num(t)?;
++                let rhs = self.eval_num(r)?;
+                 let v = Value::num(cur - rhs);
+                 self.assign(t, v.clone())?;
+                 Ok(v)
+             }
+             Expr::MulAssign(t, r) => {
+-                let cur = self.eval(t)?.to_num();
+-                let rhs = self.eval(r)?.to_num();
++                let cur = self.eval_num(t)?;
++                let rhs = self.eval_num(r)?;
+                 let v = Value::num(cur * rhs);
+                 self.assign(t, v.clone())?;
+                 Ok(v)
+             }
+             Expr::DivAssign(t, r) => {
+-                let cur = self.eval(t)?.to_num();
+-                let rhs = self.eval(r)?.to_num();
++                let cur = self.eval_num(t)?;
++                let rhs = self.eval_num(r)?;
+                 if rhs == 0.0 {
+                     return Err("division by zero attempted".into());
+                 }
+@@ -841,8 +1015,8 @@ impl Interp {
+                 Ok(v)
+             }
+             Expr::ModAssign(t, r) => {
+-                let cur = self.eval(t)?.to_num();
+-                let rhs = self.eval(r)?.to_num();
++                let cur = self.eval_num(t)?;
++                let rhs = self.eval_num(r)?;
+                 if rhs == 0.0 {
+                     return Err("division by zero attempted in %".into());
+                 }
+@@ -851,81 +1025,83 @@ impl Interp {
+                 Ok(v)
+             }
+             Expr::PowAssign(t, r) => {
+-                let cur = self.eval(t)?.to_num();
+-                let rhs = self.eval(r)?.to_num();
++                let cur = self.eval_num(t)?;
++                let rhs = self.eval_num(r)?;
+                 let v = Value::num(cur.powf(rhs));
+                 self.assign(t, v.clone())?;
+                 Ok(v)
+             }
+             Expr::PostInc(t) => {
+-                let old = self.eval(t)?.to_num();
++                let old = self.eval_num(t)?;
+                 let v = Value::num(old + 1.0);
+                 self.assign(t, v)?;
+                 Ok(Value::num(old))
+             }
+             Expr::PostDec(t) => {
+-                let old = self.eval(t)?.to_num();
++                let old = self.eval_num(t)?;
+                 let v = Value::num(old - 1.0);
+                 self.assign(t, v)?;
+                 Ok(Value::num(old))
+             }
+             Expr::PreInc(t) => {
+-                let old = self.eval(t)?.to_num();
++                let old = self.eval_num(t)?;
+                 let v = Value::num(old + 1.0);
+                 self.assign(t, v.clone())?;
+                 Ok(v)
+             }
+             Expr::PreDec(t) => {
+-                let old = self.eval(t)?.to_num();
++                let old = self.eval_num(t)?;
+                 let v = Value::num(old - 1.0);
+                 self.assign(t, v.clone())?;
+                 Ok(v)
+             }
+-            Expr::Neg(a) => Ok(Value::num(-self.eval(a)?.to_num())),
++            Expr::Neg(a) => Ok(Value::num(-self.eval_num(a)?)),
+             Expr::Not(a) => {
+                 let v = self.eval(a)?;
+                 Ok(Value::num(if self.truthy(&v) { 0.0 } else { 1.0 }))
+             }
+             Expr::Add(a, b) => {
+-                let x = self.eval(a)?.to_num();
+-                let y = self.eval(b)?.to_num();
++                let x = self.eval_num(a)?;
++                let y = self.eval_num(b)?;
+                 Ok(Value::num(x + y))
+             }
+             Expr::Sub(a, b) => {
+-                let x = self.eval(a)?.to_num();
+-                let y = self.eval(b)?.to_num();
++                let x = self.eval_num(a)?;
++                let y = self.eval_num(b)?;
+                 Ok(Value::num(x - y))
+             }
+             Expr::Mul(a, b) => {
+-                let x = self.eval(a)?.to_num();
+-                let y = self.eval(b)?.to_num();
++                let x = self.eval_num(a)?;
++                let y = self.eval_num(b)?;
+                 Ok(Value::num(x * y))
+             }
+             Expr::Div(a, b) => {
+-                let x = self.eval(a)?.to_num();
+-                let y = self.eval(b)?.to_num();
++                let x = self.eval_num(a)?;
++                let y = self.eval_num(b)?;
+                 if y == 0.0 {
+                     return Err("division by zero attempted".into());
+                 }
+                 Ok(Value::num(x / y))
+             }
+             Expr::Mod(a, b) => {
+-                let x = self.eval(a)?.to_num();
+-                let y = self.eval(b)?.to_num();
++                let x = self.eval_num(a)?;
++                let y = self.eval_num(b)?;
+                 if y == 0.0 {
+                     return Err("division by zero attempted in %".into());
+                 }
+                 Ok(Value::num(x % y))
+             }
+             Expr::Pow(a, b) => {
+-                let x = self.eval(a)?.to_num();
+-                let y = self.eval(b)?.to_num();
++                let x = self.eval_num(a)?;
++                let y = self.eval_num(b)?;
+                 Ok(Value::num(x.powf(y)))
+             }
+             Expr::Concat(a, b) => {
+                 let x = self.eval(a)?;
+                 let y = self.eval(b)?;
+-                let s = format!("{}{}", self.conv_str(&x), self.conv_str(&y));
++                let mut s = String::new();
++                self.push_conv_str(&mut s, &x);
++                self.push_conv_str(&mut s, &y);
+                 Ok(Value::str(s))
+             }
+             Expr::Lt(a, b) => self.cmp_op(a, b, |o| o == std::cmp::Ordering::Less),
+@@ -936,13 +1112,13 @@ impl Interp {
+             Expr::Ne(a, b) => self.cmp_op(a, b, |o| o != std::cmp::Ordering::Equal),
+             Expr::Match(a, b) => {
+                 let x = self.eval(a)?;
+-                let s = self.conv_str(&x);
++                let s = self.conv_cow(&x);
+                 let re = self.regex_of(b)?;
+                 Ok(Value::num(if self.match_re(&re, &s) { 1.0 } else { 0.0 }))
+             }
+             Expr::NoMatch(a, b) => {
+                 let x = self.eval(a)?;
+-                let s = self.conv_str(&x);
++                let s = self.conv_cow(&x);
+                 let re = self.regex_of(b)?;
+                 Ok(Value::num(if self.match_re(&re, &s) { 0.0 } else { 1.0 }))
+             }
+@@ -995,31 +1171,53 @@ impl Interp {
+         sstr(v, &self.convfmt)
+     }
+ 
+-    /// String form for print: integers as integers, other numbers with OFMT.
+-    fn out_str(&self, v: &Value) -> String {
+-        if v.is_array() {
+-            return String::new();
++    /// String form for print, appended: integers as integers,
++    /// other numbers with OFMT.
++    fn push_out_value(&self, out: &mut String, v: &Value) {
++        if let Value::Scalar(s) = v {
++            self.push_out_scalar(out, s);
+         }
+-        let s = v.as_scalar();
++    }
++
++    /// Print form appended in place: a string-valued scalar is
++    /// copied straight into the output buffer, never cloned
++    /// into an intermediate String first.
++    fn push_out_scalar(&self, out: &mut String, s: &Scalar) {
+         if s.uninit {
+-            return String::new();
++            return;
+         }
+         if s.numval {
+             let n = s.n;
+             if !n.is_finite() {
+-                return inf_str(n);
+-            }
+-            if n == n.trunc() && n.is_finite() {
++                out.push_str(&inf_str(n));
++            } else if n == n.trunc() && n.is_finite() {
+                 if n == 0.0 {
+-                    "0".to_string()
++                    out.push('0');
+                 } else {
+-                    format!("{:.0}", n)
++                    use std::fmt::Write as _;
++                    let _ = write!(out, "{:.0}", n);
+                 }
+             } else {
+-                self.fmt_num(n, &self.ofmt)
++                out.push_str(&self.fmt_num(n, &self.ofmt));
+             }
+         } else {
+-            s.s.clone()
++            out.push_str(&s.s);
++        }
++    }
++
++    /// conv_str without cloning a string-valued scalar.
++    fn conv_cow<'a>(&self, v: &'a Value) -> std::borrow::Cow<'a, str> {
++        match v {
++            Value::Scalar(s) if !s.uninit && !s.numval => std::borrow::Cow::Borrowed(&s.s),
++            _ => std::borrow::Cow::Owned(self.conv_str(v)),
++        }
++    }
++
++    /// conv_str appended in place (concat path).
++    fn push_conv_str(&self, out: &mut String, v: &Value) {
++        match v {
++            Value::Scalar(s) if !s.uninit && !s.numval => out.push_str(&s.s),
++            _ => out.push_str(&self.conv_str(v)),
+         }
+     }
+ 
+@@ -1069,7 +1267,9 @@ impl Interp {
      }
  
      fn ensure_array(&mut self, name: &str) -> ArrayRef {
@@ -484,7 +782,7 @@ index 1f5266f..e4f7051 100644
              if name == "ENVIRON" && a.borrow().is_empty() {
                  for (k, v) in std::env::vars() {
                      a.borrow_mut().insert(k, Value::str(v));
-@@ -1100,6 +1234,7 @@ impl Interp {
+@@ -1100,6 +1300,7 @@ impl Interp {
              "FS" => return Ok(Value::str(self.fs.clone())),
              "OFS" => return Ok(Value::str(self.ofs.clone())),
              "ORS" => return Ok(Value::str(self.ors.clone())),
@@ -492,7 +790,7 @@ index 1f5266f..e4f7051 100644
              "FILENAME" => return Ok(Value::str(self.filename.clone())),
              "SUBSEP" => return Ok(Value::str(self.subsep.clone())),
              "RSTART" => return Ok(Value::num(self.match_start as f64 + 1.0)),
-@@ -1147,15 +1282,14 @@ impl Interp {
+@@ -1147,15 +1348,14 @@ impl Interp {
                          v.to_num() as usize
                      };
                      self.nf = n as f64;
@@ -510,7 +808,7 @@ index 1f5266f..e4f7051 100644
                  "FILENAME" => self.filename = self.conv_str(&v),
                  "SUBSEP" => self.subsep = self.conv_str(&v),
                  "RSTART" => self.match_start = (v.to_num() - 1.0) as usize,
-@@ -1181,8 +1315,14 @@ impl Interp {
+@@ -1181,8 +1381,14 @@ impl Interp {
                              },
                          );
                      } else {
@@ -527,7 +825,7 @@ index 1f5266f..e4f7051 100644
                      }
                  }
              },
-@@ -1195,7 +1335,7 @@ impl Interp {
+@@ -1195,7 +1401,7 @@ impl Interp {
                      if v.is_array() {
                          return Err("array in field assign".into());
                      }
@@ -536,7 +834,7 @@ index 1f5266f..e4f7051 100644
                      if (i as f64) > self.nf {
                          self.nf = i as f64;
                      }
-@@ -1264,8 +1404,7 @@ impl Interp {
+@@ -1264,8 +1470,7 @@ impl Interp {
          match name {
              "length" => {
                  if args.is_empty() {
@@ -546,7 +844,7 @@ index 1f5266f..e4f7051 100644
                  }
                  let v = self.eval(&args[0])?;
                  if let Value::Array(a) = v {
-@@ -1339,10 +1478,8 @@ impl Interp {
+@@ -1339,10 +1544,8 @@ impl Interp {
                  a.borrow_mut().clear();
                  let parts = split_fields(&s, &fs, self.ignorecase);
                  for (i, p) in parts.iter().enumerate() {
@@ -559,7 +857,7 @@ index 1f5266f..e4f7051 100644
                  }
                  Ok(Value::num(parts.len() as f64))
              }
-@@ -1958,29 +2095,112 @@ thread_local! {
+@@ -1958,29 +2161,112 @@ thread_local! {
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -677,7 +975,7 @@ index 1f5266f..e4f7051 100644
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +2208,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1988,7 +2274,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -686,7 +984,7 @@ index 1f5266f..e4f7051 100644
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +2217,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1997,8 +2283,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
          }
          cache.insert(pat, built.clone());
          match built {
@@ -697,7 +995,7 @@ index 1f5266f..e4f7051 100644
          }
      })
  }
-@@ -2030,33 +2250,37 @@ fn inf_str(n: f64) -> String {
+@@ -2030,33 +2316,37 @@ fn inf_str(n: f64) -> String {
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {
@@ -760,10 +1058,26 @@ index 1f5266f..e4f7051 100644
  }
  
 diff --git a/src/value.rs b/src/value.rs
-index 3e324db..94a9388 100644
+index 3e324db..107981b 100644
 --- a/src/value.rs
 +++ b/src/value.rs
-@@ -53,9 +53,11 @@ impl Scalar {
+@@ -42,8 +42,14 @@ impl Scalar {
+     }
+ 
+     pub fn from_num(n: f64) -> Self {
++        // Lazy number-to-string: a numval's string form is derived
++        // from `n` on demand (conv_str/out_str/scalar_str format it,
++        // cmp_scalar/to_str format via num_to_str), so formatting
++        // and allocating it here was pure waste on every arithmetic
++        // result. `s` stays empty for numvals; as_str is only for
++        // string-valued scalars (see its doc).
+         Scalar {
+-            s: num_to_str(n),
++            s: String::new(),
+             n,
+             strnum: false,
+             uninit: false,
+@@ -53,9 +59,11 @@ impl Scalar {
  
      pub fn from_input(s: impl Into<String>) -> Self {
          let s = s.into();
@@ -777,7 +1091,26 @@ index 3e324db..94a9388 100644
          Scalar {
              s,
              n,
-@@ -84,9 +86,49 @@ impl Scalar {
+@@ -70,23 +78,58 @@ impl Scalar {
+         if self.uninit { 0.0 } else { self.n }
+     }
+ 
+-    /// String value for concatenation/print (uninit -> "").
++    /// String value of a string-valued scalar (uninit -> "").
++    /// A numval's string form is not stored (lazy, see from_num);
++    /// callers that can hold a numval must format from `n` instead
++    /// (conv_str/out_str in interp, to_str/cmp_scalar here).
+     pub fn as_str(&self) -> &str {
+         if self.uninit { "" } else { &self.s }
+     }
+ 
+     /// Comparison class per POSIX awk.
+     pub fn is_str(&self) -> bool {
+-        self.uninit || !self.strnum && !self.looks_numeric()
++        self.uninit || !self.numval && !self.strnum && !self.looks_numeric()
+     }
+ 
+     fn looks_numeric(&self) -> bool {
          num_strict(&self.s)
      }
  
@@ -815,20 +1148,22 @@ index 3e324db..94a9388 100644
      pub fn set_num(&mut self, n: f64) {
          self.n = n;
 -        self.s = num_to_str(n);
++        // lazy string form, as in from_num; buffer capacity kept
 +        self.s.clear();
-+        if n == n.trunc() && n.abs() < 1e15 {
-+            use std::fmt::Write as _;
-+            let _ = write!(self.s, "{}", n as i64);
-+        } else if n == 0.0 {
-+            self.s.push('0');
-+        } else {
-+            use std::fmt::Write as _;
-+            let _ = write!(self.s, "{}", n);
-+        }
          self.strnum = false;
          self.uninit = false;
          self.numval = true;
-@@ -159,6 +201,30 @@ impl Value {
+@@ -155,10 +198,39 @@ impl Value {
+     }
+ 
+     pub fn to_str(&self) -> String {
+-        self.as_scalar().as_str().to_string()
++        let s = self.as_scalar();
++        if !s.uninit && s.numval {
++            num_to_str(s.n)
++        } else {
++            s.as_str().to_string()
++        }
      }
  }
  
@@ -859,3 +1194,51 @@ index 3e324db..94a9388 100644
  /// Parse awk numeric string: longest valid numeric prefix (POSIX).
  pub(crate) fn parse_num(s: &str) -> f64 {
      let t = s.trim_start();
+@@ -259,6 +331,20 @@ pub fn is_numlike(s: &Scalar) -> bool {
+     !s.uninit && (s.numval || s.strnum)
+ }
+ 
++/// Effective string for the string branch of cmp_scalar: a numval
++/// formats on demand exactly as the eagerly stored string did
++/// (num_to_str was the from_num/set_num format), so mixed
++/// number/string ordering (e.g. asort) is unchanged.
++fn cmp_str(s: &Scalar) -> std::borrow::Cow<'_, str> {
++    if s.uninit {
++        std::borrow::Cow::Borrowed("")
++    } else if s.numval {
++        std::borrow::Cow::Owned(num_to_str(s.n))
++    } else {
++        std::borrow::Cow::Borrowed(&s.s)
++    }
++}
++
+ /// Compare two scalars per awk rules: uninit equals 0 and "", numbers
+ /// compare numerically, everything else compares as string.
+ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
+@@ -270,7 +356,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
+                     .partial_cmp(&b.num())
+                     .unwrap_or(std::cmp::Ordering::Equal)
+             } else {
+-                "".cmp(b.as_str())
++                "".cmp(&cmp_str(b))
+             }
+         }
+         (false, true) => {
+@@ -279,7 +365,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
+                     .partial_cmp(&0.0)
+                     .unwrap_or(std::cmp::Ordering::Equal)
+             } else {
+-                a.as_str().cmp("")
++                cmp_str(a).as_ref().cmp("")
+             }
+         }
+         (false, false) => {
+@@ -288,7 +374,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
+                     .partial_cmp(&b.num())
+                     .unwrap_or(std::cmp::Ordering::Equal)
+             } else {
+-                a.as_str().cmp(b.as_str())
++                cmp_str(a).cmp(&cmp_str(b))
+             }
+         }
+     }

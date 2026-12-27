@@ -209,16 +209,20 @@ build_findutils() {
 # exit, ignored RS, and stripped CR from CRLF records/fields.
 # The awk patch also carries record-path speed work (measured
 # 2026-12-27, BITSoc host, 400k-line corpus, median of 18
-# interleaved runs: `{s+=$2} END{print s}` 1397 -> 449 -> 394 ms
-# vs gawk 5.3.1 at ~112-130 ms, output byte-identical; still
-# ~3.5x slower than gawk on that workload, no parity claim):
+# interleaved runs: `{s+=$2} END{print s}` 1397 -> 449 -> 394 ->
+# 303 ms vs gawk 5.3.1 at ~113 ms, output byte-identical; still
+# ~2.7x slower than gawk on that workload, no parity claim):
 # rules held in Rc instead of deep-cloned per record, slice-based
 # field splitting, fields $0..$NF in a Vec<Scalar> instead of
 # "$n" entries in the globals HashMap (slots above a shrunken NF
 # cleared to uninit, buffers kept), borrowed $0 for pattern
 # match/print/length, reused line buffer, literal field-index
 # and plain-variable `+=` fast paths, exact short-integer
-# input parsing. The globals/user-array hasher is unchanged
+# input parsing, borrowed numeric field/variable reads in
+# arithmetic (no Scalar clone per read), borrowed `print $n`,
+# and lazy number-to-string (a numeric result's string form is
+# formatted on demand, not allocated per operation). The
+# globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
 SED_CRATE_SHA256=${SED_CRATE_SHA256:-b908cd347ea83fee7c9fdb621e4dccdd6612d9962da2be03a846be2e6d83f758}
