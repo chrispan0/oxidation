@@ -1191,7 +1191,81 @@ fn doctor(json: bool, strict: bool) -> (String, u8) {
 
 // ------------------------------------------------- update / rollback
 
+/// Current A/B slot (`"a"`/`"b"`) from PID 1's ready marker text,
+/// or `None` when the marker is absent, unparsable, or names
+/// anything else — never guessed, never echoed unsanitized.
+fn pure_slot_from_marker(text: &str) -> Option<&'static str> {
+    let ready = doctor_pure::parse_ready(text)?;
+    match ready.fields.get("slot").map(String::as_str) {
+        Some("a") => Some("a"),
+        Some("b") => Some("b"),
+        _ => None,
+    }
+}
+
+fn pure_slot(root: &Path) -> Option<&'static str> {
+    // Bounded read: the real marker is one short line; anything
+    // larger is broken, not parsed.
+    let text = std::fs::read_to_string(root.join("run/oxidation/ready")).ok()?;
+    if text.len() > 16 * 1024 {
+        return None;
+    }
+    pure_slot_from_marker(&text)
+}
+
+/// `oxctl update*` / `rollback*` on Oxidation Pure. Pure has no
+/// bootc (and no dnf/rpm for the old hint to point at): updates
+/// are signed A/B slot bundles. Doctor/service/log/net already
+/// speak Pure; these four verbs used to dead-end with "bootc not
+/// found" and exit 1 on a healthy host, which reads as a broken
+/// install and names no next step. Fail-closed: check/apply/
+/// rollback-apply still exit 1 and change nothing (a script must
+/// not read "not checked / not staged" as success);
+/// rollback-list exits 0 only when it can name the current slot.
+fn pure_update_message(verb: &str, slot: Option<&str>) -> (String, u8) {
+    let current = match slot {
+        Some(slot) => format!("current slot: {slot} (from PID 1's ready marker)"),
+        None => "current slot: unknown (ready marker missing or unparsable; check `cat /run/oxidation/ready`)".into(),
+    };
+    let abupdate = "apply a signed A/B bundle with `oxidation-abupdate apply` if that tool is installed on this image (`command -v oxidation-abupdate`), otherwise boot the newer Pure installer image";
+    match verb {
+        "update-check" => (
+            format!("oxctl update-check: this is Oxidation Pure, so there is no bootc update to check - Pure updates are signed A/B slot bundles, and bootc/dnf/rpm are not part of Pure. Nothing was checked or changed.\n{current}. Next step: `oxctl doctor` for slot and health; to move to a newer release, {abupdate}."),
+            1,
+        ),
+        "update --apply" => (
+            format!("oxctl update --apply: refused on Oxidation Pure - there is no bootc deployment to stage, and re-running with sudo does not change that (the Pure admin has no sudo/root shell). Nothing was staged or changed.\n{current}. Next step: {abupdate}; the new slot boots on your next reboot and a slot that fails its health checks rolls back automatically."),
+            1,
+        ),
+        "rollback-list" => match slot {
+            Some(slot) => {
+                let other = if slot == "a" { "b" } else { "a" };
+                (
+                    format!("Pure A/B slots (no bootc deployments here):\n  current slot: {slot}\n  other slot: {other} (kept intact until the next update overwrites it; its contents and any pending state are not readable from the ready marker)\nNext step: `oxctl doctor` for slot and health. A new slot that fails its health checks rolls back to this one automatically (bootloader try-count)."),
+                    0,
+                )
+            }
+            None => (
+                format!("oxctl rollback-list: this is Oxidation Pure (A/B slots, no bootc deployments), but the {current} - so the slots cannot be listed. Next step: `oxctl doctor`, then `tail -n 50 /var/log/oxidation-init.log`."),
+                1,
+            ),
+        },
+        _ => (
+            format!("oxctl rollback --apply: refused on Oxidation Pure - there is no bootc deployment to roll back, and nothing was changed. Do not hand-edit slot.conf.\n{current}. Next step: a new slot that fails its health checks already rolls back automatically (bootloader try-count); for a manual flip use `oxidation-abupdate rollback --disk <disk>` if that tool is installed (`command -v oxidation-abupdate`) and you are certain of the disk device, then reboot. `oxctl doctor` shows slot and health first."),
+            1,
+        ),
+    }
+}
+
+fn pure_update(verb: &str) -> Option<(String, u8)> {
+    let root = Path::new("/");
+    doctor_pure::is_pure(root).then(|| pure_update_message(verb, pure_slot(root)))
+}
+
 fn update_check() -> (String, u8) {
+    if let Some(out) = pure_update("update-check") {
+        return out;
+    }
     if which("bootc").is_none() {
         return (
             "update-check: bootc not found on this host, so there is no staged\n\
@@ -1226,6 +1300,9 @@ fn update_check() -> (String, u8) {
 }
 
 fn update_apply() -> (String, u8) {
+    if let Some(out) = pure_update("update --apply") {
+        return out;
+    }
     if which("bootc").is_none() {
         return (
             "update --apply: bootc not found; nothing to apply on this host".into(),
@@ -1268,6 +1345,9 @@ pub fn bootc_image_lines(text: &str) -> Vec<String> {
 }
 
 fn rollback_list() -> (String, u8) {
+    if let Some(out) = pure_update("rollback-list") {
+        return out;
+    }
     if which("bootc").is_some() {
         return match bootc_status() {
             Some((true, t)) => {
@@ -1307,6 +1387,9 @@ fn rollback_list() -> (String, u8) {
 }
 
 fn rollback_apply() -> (String, u8) {
+    if let Some(out) = pure_update("rollback --apply") {
+        return out;
+    }
     if which("bootc").is_none() {
         return ("rollback --apply: bootc not found on this host".into(), 1);
     }
@@ -2275,6 +2358,74 @@ mod tests {
         // Help interception must not swallow real usage errors.
         assert_eq!(run(&["doctor".into(), "--bogus".into()]).1, 2);
         assert_eq!(run(&["net".into(), "--bogus".into()]).1, 2);
+    }
+
+    #[test]
+    fn pure_update_verbs_explain_ab_slots_and_change_nothing() {
+        // Healthy Pure: no bootc dead-end, no dnf/rpm hint, the
+        // current slot and one next step are named, and only
+        // rollback-list (which did list) exits 0.
+        for (verb, code) in [
+            ("update-check", 1),
+            ("update --apply", 1),
+            ("rollback-list", 0),
+            ("rollback --apply", 1),
+        ] {
+            let (out, got) = pure_update_message(verb, Some("a"));
+            assert_eq!(got, code, "{verb}: {out}");
+            assert!(out.contains("Pure"), "{verb}: {out}");
+            assert!(
+                out.contains("slot: a") || out.contains("current slot: a"),
+                "{verb}: {out}"
+            );
+            assert!(!out.contains("bootc not found"), "{verb}: {out}");
+            assert!(!out.contains("via dnf/rpm"), "{verb}: {out}");
+        }
+        let (out, _) = pure_update_message("update --apply", Some("b"));
+        assert!(out.contains("Nothing was staged or changed"), "{out}");
+        assert!(out.contains("oxidation-abupdate apply"), "{out}");
+        let (out, code) = pure_update_message("rollback-list", Some("b"));
+        assert_eq!(code, 0);
+        assert!(out.contains("other slot: a"), "{out}");
+        // Unknown slot: rollback-list must not claim success.
+        let (out, code) = pure_update_message("rollback-list", None);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("unknown"), "{out}");
+        let (out, code) = pure_update_message("update-check", None);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("Nothing was checked or changed"), "{out}");
+    }
+
+    #[test]
+    fn pure_slot_from_marker_accepts_only_a_or_b() {
+        assert_eq!(
+            pure_slot_from_marker("ready pid=1 services=ssh slot=a root=persistent"),
+            Some("a")
+        );
+        assert_eq!(
+            pure_slot_from_marker("not-ready pid=1 services= slot=b root=initramfs"),
+            Some("b")
+        );
+        // Planted/hostile values are never echoed or guessed.
+        for text in [
+            "ready slot=c",
+            "ready slot=\u{1b}[31ma",
+            "ready services=ssh",
+            "garbage slot=a",
+            "",
+        ] {
+            assert_eq!(pure_slot_from_marker(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn update_help_names_pure_ab_slots() {
+        for cmd in ["update-check", "update", "rollback-list", "rollback"] {
+            let (out, code) = run(&["help".into(), cmd.into()]);
+            assert_eq!(code, 0, "{cmd}: {out}");
+            assert!(out.contains("Pure"), "{cmd}: {out}");
+            assert!(out.contains("A/B"), "{cmd}: {out}");
+        }
     }
 
     #[test]

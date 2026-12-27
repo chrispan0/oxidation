@@ -31,22 +31,22 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
     (
         "update-check",
         Argument::None,
-        "bootc upgrade --check (image-mode hosts)",
+        "check for an update (bootc hosts; Pure: A/B slot explanation)",
     ),
     (
         "update",
         Flag("--apply"),
-        "check, or stage the update (root + bootc)",
+        "check, or stage the update (root + bootc; Pure: refused, A/B bundles)",
     ),
     (
         "rollback-list",
         Argument::None,
-        "booted/staged/rollback deployments",
+        "booted/staged/rollback deployments (Pure: A/B slots)",
     ),
     (
         "rollback",
         Flag("--apply"),
-        "list, or roll back (root + bootc)",
+        "list, or roll back (root + bootc; Pure: automatic A/B rollback)",
     ),
     (
         "service",
@@ -135,6 +135,9 @@ pub(super) fn subcommand_help(name: &str) -> Option<String> {
         ),
         "compose" => out.push_str(
             "\n  usage: oxctl compose [--file FILE] [--project NAME] [--state-dir DIR]\n  [--store DIR] [--youki PATH] <up|down [--volumes]|ps|config>",
+        ),
+        "update-check" | "update" | "rollback-list" | "rollback" => out.push_str(
+            "\n  On Oxidation Pure there is no bootc: updates are signed\n  A/B slot bundles. These verbs explain that, name the current\n  slot and the next step, and change nothing (exit 1, except\n  rollback-list naming the slots).",
         ),
         "log" => out.push_str(
             "\n  Exit 1 when no lines are returned or the log source is\n  unavailable on this host.",

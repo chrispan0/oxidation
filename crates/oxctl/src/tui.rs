@@ -21,8 +21,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use crate::{
-    bootc_image_lines, collect_status, doctor_checks, fmt_uptime, run_probe, which, Check, Level,
+    bootc_image_lines, collect_status, doctor_checks, doctor_pure, fmt_uptime, run_probe, which,
+    Check, Level,
 };
+use std::path::Path;
 
 /// One dashboard snapshot: pre-rendered lines per panel. Collection is
 /// separate from rendering so `render` is a pure function of
@@ -97,7 +99,15 @@ fn services_lines() -> Vec<String> {
     out
 }
 
-fn update_lines(bootc_present: bool, ostree_booted: bool) -> Vec<String> {
+fn update_lines(bootc_present: bool, ostree_booted: bool, pure: bool) -> Vec<String> {
+    if pure {
+        return vec![
+            "Oxidation Pure: signed A/B slot bundles,".into(),
+            "no bootc deployments here.".into(),
+            "Slot and health: oxctl doctor".into(),
+            "Slots: oxctl rollback-list".into(),
+        ];
+    }
     if !bootc_present {
         return vec![
             "bootc not found: no atomic deployments here".into(),
@@ -204,7 +214,11 @@ pub fn collect() -> Snapshot {
             ),
         ],
         services: services_lines(),
-        update: update_lines(s.bootc_present, s.ostree_booted),
+        update: update_lines(
+            s.bootc_present,
+            s.ostree_booted,
+            doctor_pure::is_pure(Path::new("/")),
+        ),
         health: health_lines(&doctor_checks()),
     }
 }

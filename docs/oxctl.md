@@ -17,10 +17,13 @@ oxctl doctor [--json] [--strict]
                            health checks (below); exit 1 on any FAIL,
                            with --strict also on any WARN
 oxctl tui [--once]         read-only dashboard (below)
-oxctl update-check         bootc upgrade --check
-oxctl update [--apply]     check, or stage the update (root + bootc)
+oxctl update-check         check for an update (bootc hosts; Pure: A/B)
+oxctl update [--apply]     check, or stage the update (root + bootc;
+                           Pure: refused, signed A/B bundles)
 oxctl rollback-list        booted/staged/rollback deployments
-oxctl rollback [--apply]   list, or bootc rollback (root + bootc)
+                           (Pure: current/other A/B slot)
+oxctl rollback [--apply]   list, or bootc rollback (root + bootc;
+                           Pure: automatic A/B rollback)
 oxctl service [list]       list services with state/PID
 oxctl service [status] <name>
                            one service: state, PID, program
@@ -97,7 +100,19 @@ systemd-manager youki build with `--cgroups-path none`; the
 no-systemd Pure build takes the default delegated
 `app.slice` cgroupsPath. See docs/pure-containers.md.
 
-`--apply` is the only mutating path. It refuses without root and
+On Oxidation Pure there is no bootc (and no dnf/rpm): updates are
+signed A/B slot bundles. `update-check`, `update --apply` and
+`rollback --apply` there explain that in plain English, name the
+current slot from PID 1's ready marker and the next step
+(`oxidation-abupdate apply`/`rollback` if installed on the image,
+otherwise the newer Pure installer image; a failed new slot rolls
+back automatically by bootloader try-count), change nothing, and
+exit 1 so scripts do not read "not checked/not staged" as success.
+`rollback-list` on Pure lists the current and other slot and exits
+0 only when the current slot is known. The TUI update panel says
+the same instead of "bootc not found".
+
+`--apply` is the only mutating path (bootc hosts). It refuses without root and
 without `bootc`, prints the exact command it runs (`bootc upgrade` /
 `bootc rollback`), and reminds that a reboot applies the staged
 deployment. `oxctl` itself never reboots silently; automatic staging
