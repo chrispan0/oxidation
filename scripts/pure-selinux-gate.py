@@ -227,6 +227,14 @@ def main() -> int:
             # SELinux system (procfs fallback in the shipped
             # coreutils build; it exited 1 before 2026-12-26).
             "id -Z; echo IDZ_RC=$?",
+            # ls -Z must show real file contexts, not the "?"
+            # column the no-libselinux build printed for every
+            # file (exit 0) before 2026-12-27.
+            "ls -Z /etc/oxidation; echo LSZ_RC=$?",
+            # A bare cp -Z needs the file_contexts default-context
+            # lookup (libselinux/rsguard, not shipped); it must
+            # fail closed, not exit 0 having set nothing.
+            "cp -Z /etc/hostname /tmp/ox-gate-cp-z; echo CPZ_RC=$?",
             "cat /run/oxidation/ready",
             "cat /proc/net/tcp",
             "oxctl status --json",
@@ -246,6 +254,12 @@ def main() -> int:
               marker_seen(shell_out, "admin_t"))
         check("id -Z exits 0 in admin shell",
               marker_seen(shell_out, "IDZ_RC=0"))
+        check("ls -Z exits 0 in admin shell",
+              marker_seen(shell_out, "LSZ_RC=0"))
+        check("ls -Z shows a real file context (not ?)",
+              re.search(r":[a-z0-9_]+_t:", shell_out) is not None)
+        check("bare cp -Z fails closed in admin shell",
+              marker_seen(shell_out, "CPZ_RC=1"))
         if PERMISSIVE:
             check("ready marker selinux=permissive",
                   marker_seen(shell_out, "selinux=permissive"))

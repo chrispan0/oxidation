@@ -1,0 +1,216 @@
+--- a/build.rs
++++ b/build.rs
+@@ -294,21 +294,85 @@
+         Path::new(&manifest_dir).join(format!("locales/errors/{locale}.ftl"))
+     })?;
+ 
+-    // Collect and sort for deterministic builds
+-    let mut entries: Vec<_> = std::fs::read_dir(registry_dir)?
+-        .filter_map(Result::ok)
+-        .collect();
+-    entries.sort_by_key(std::fs::DirEntry::file_name);
++    // Oxidation Pure local patch (packaging/coreutils/patches/
++    // uucore-0.13.0-pure.patch): Pure vendors uucore itself
++    // via [patch.crates-io] (see below), so this manifest is not
++    // inside the cargo registry and scanning only the parent
++    // directory finds no uu_* crates at all -- every applet would
++    // print raw message ids. Scan the parent directory (the
++    // upstream registry layout) plus every
++    // $CARGO_HOME/registry/src/<index>/ directory (the vendored
++    // layout), deduplicating by utility name.
++    let mut scan_dirs: Vec<PathBuf> = vec![registry_dir.to_path_buf()];
++    let cargo_home = env::var_os("CARGO_HOME")
++        .map(PathBuf::from)
++        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
++    if let Some(cargo_home) = cargo_home {
++        if let Ok(index_dirs) = std::fs::read_dir(cargo_home.join("registry/src")) {
++            let mut index_dirs: Vec<_> = index_dirs.filter_map(Result::ok).collect();
++            index_dirs.sort_by_key(std::fs::DirEntry::file_name);
++            scan_dirs.extend(index_dirs.into_iter().map(|entry| entry.path()));
++        }
++    }
++
++    let mut embedded_utils: std::collections::HashSet<String> =
++        std::collections::HashSet::new();
++    for scan_dir in &scan_dirs {
++        // Collect and sort for deterministic builds
++        let Ok(read_dir) = std::fs::read_dir(scan_dir) else {
++            continue;
++        };
++        let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
++        entries.sort_by_key(std::fs::DirEntry::file_name);
+ 
+-    for entry in entries {
+-        let file_name = entry.file_name();
+-        if let Some(dir_name) = file_name.to_str() &&
+-            // Match uu_<util>-<version>
+-            let Some((util_part, _)) = dir_name.split_once('-') &&
+-                let Some(util_name) = util_part.strip_prefix("uu_")
+-        {
+-            embed_component_locales(embedded_file, locales_to_embed, util_name, |locale| {
+-                entry.path().join(format!("locales/{locale}.ftl"))
++        for entry in entries {
++            let file_name = entry.file_name();
++            // Directories only: the vendored layout's parent also
++            // holds uu_id-<version>.crate files, which must not
++            // count as the unpacked uu_id crate.
++            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) &&
++                let Some(dir_name) = file_name.to_str() &&
++                // Match uu_<util>-<version>
++                let Some((util_part, _)) = dir_name.split_once('-') &&
++                    let Some(util_name) = util_part.strip_prefix("uu_") &&
++                        embedded_utils.insert(util_name.to_string())
++            {
++                embed_component_locales(embedded_file, locales_to_embed, util_name, |locale| {
++                    entry.path().join(format!("locales/{locale}.ftl"))
++                })?;
++            }
++        }
++    }
++
++    // Oxidation Pure local patch, continued: Pure builds coreutils
++    // with locally patched applets via [patch.crates-io], so no
++    // uu_<util>-<version> directory exists in the registry for the
++    // scan above and their messages would print as raw message
++    // ids. The packaging script points OX_PURE_EXTRA_LOCALES at
++    // each patched crate's locales/ directory; embed those
++    // components unless the scan already found them. Unset (any
++    // other consumer): no-op.
++    println!("cargo:rerun-if-env-changed=OX_PURE_ID_LOCALES_DIR");
++    println!("cargo:rerun-if-env-changed=OX_PURE_EXTRA_LOCALES");
++    // OX_PURE_EXTRA_LOCALES is a ";"-separated list of
++    // "util=/path/to/locales" for every locally patched applet
++    // (id, ls, cp as of 2026-12-27); OX_PURE_ID_LOCALES_DIR is the
++    // original single-applet form and still honoured.
++    let mut extra_locales: Vec<(String, PathBuf)> = Vec::new();
++    if let Some(id_locales_dir) = env::var_os("OX_PURE_ID_LOCALES_DIR") {
++        extra_locales.push(("id".to_string(), PathBuf::from(id_locales_dir)));
++    }
++    if let Some(extra) = env::var_os("OX_PURE_EXTRA_LOCALES") {
++        for entry in extra.to_string_lossy().split(';') {
++            if let Some((util, dir)) = entry.split_once('=') {
++                extra_locales.push((util.to_string(), PathBuf::from(dir)));
++            }
++        }
++    }
++    for (util, locales_dir) in extra_locales {
++        if embedded_utils.insert(util.clone()) {
++            embed_component_locales(embedded_file, locales_to_embed, &util, |locale| {
++                locales_dir.join(format!("{locale}.ftl"))
+             })?;
+         }
+     }
+--- a/src/lib/features/fsxattr.rs
++++ b/src/lib/features/fsxattr.rs
+@@ -241,6 +241,73 @@
+     }
+ }
+ 
++/// Oxidation Pure local patch: SELinux file contexts without the C
++/// libselinux. getfilecon(3)/setfilecon(3) are getxattr/setxattr of
++/// `security.selinux` on Linux; the `selinux` crate is only bindings
++/// to the C library, which the static-musl Pure build cannot link.
++/// These helpers give ls/cp the same kernel interface libselinux
++/// uses. They do NOT compute default contexts (matchpathcon needs
++/// the file_contexts database) -- callers must fail closed there.
++
++/// True when an selinuxfs is mounted (libselinux's
++/// is_selinux_enabled() test), so LSM-less or AppArmor-only systems
++/// keep their existing behaviour instead of reading a foreign
++/// `security.selinux` xattr that some other LSM may have left.
++#[cfg(target_os = "linux")]
++pub fn is_selinux_enabled() -> bool {
++    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
++    selinuxfs_mounted(&mounts) || Path::new("/sys/fs/selinux/enforce").exists()
++}
++
++#[cfg(not(target_os = "linux"))]
++pub fn is_selinux_enabled() -> bool {
++    false
++}
++
++/// Whether /proc/mounts content lists an selinuxfs mount. Mount
++/// fields are space-separated with octal escapes; the fstype is the
++/// third field and never contains spaces.
++fn selinuxfs_mounted(mounts: &str) -> bool {
++    mounts
++        .lines()
++        .any(|line| line.split_whitespace().nth(2) == Some("selinuxfs"))
++}
++
++/// The SELinux context of `path` (getfilecon/lgetfilecon), without
++/// the trailing NUL the kernel stores. `Ok(None)` when the file has
++/// no context (ENODATA); other errors propagate.
++pub fn get_selinux_context<P: AsRef<Path>>(
++    path: P,
++    dereference: bool,
++) -> std::io::Result<Option<Vec<u8>>> {
++    let value = if dereference {
++        xattr::get_deref(&path, "security.selinux")
++    } else {
++        xattr::get(&path, "security.selinux")
++    }?;
++    Ok(value.map(|mut v| {
++        if v.last() == Some(&0) {
++            v.pop();
++        }
++        v
++    }))
++}
++
++/// Set the SELinux context of `path` (setfilecon/lsetfilecon). The
++/// kernel validates the context against the loaded policy, so an
++/// invalid context fails here with EINVAL rather than being stored.
++pub fn set_selinux_context<P: AsRef<Path>>(
++    path: P,
++    context: &[u8],
++    dereference: bool,
++) -> std::io::Result<()> {
++    if dereference {
++        xattr::set_deref(&path, "security.selinux", context)
++    } else {
++        xattr::set(&path, "security.selinux", context)
++    }
++}
++
+ /// Checks if a file has an Access Control List (ACL).
+ ///
+ /// On macOS this asks the ACL API; elsewhere it looks at the file's extended
+@@ -485,6 +552,37 @@
+     use tempfile::tempdir;
+ 
+     #[test]
++    fn test_selinuxfs_mounted() {
++        assert!(selinuxfs_mounted(
++            "selinuxfs /sys/fs/selinux selinuxfs rw,nosuid 0 0\n"
++        ));
++        assert!(!selinuxfs_mounted(
++            "proc /proc proc rw 0 0\ntmpfs /run tmpfs rw 0 0\n"
++        ));
++        // A path merely containing the word is not an selinuxfs mount.
++        assert!(!selinuxfs_mounted(
++            "tmpfs /run/selinuxfs tmpfs rw 0 0\n"
++        ));
++        assert!(!selinuxfs_mounted(""));
++    }
++
++    #[test]
++    fn test_get_selinux_context_no_context() {
++        // On a system without SELinux labels a fresh file has no
++        // security.selinux xattr: Ok(None), never a fabricated label.
++        // (On an SELinux system the kernel labels it, so only assert
++        // the call succeeds and any value is NUL-free.)
++        let temp_dir = tempdir().unwrap();
++        let path = temp_dir.path().join("plain.txt");
++        File::create(&path).unwrap();
++        match get_selinux_context(&path, false) {
++            Ok(Some(ctx)) => assert!(!ctx.contains(&0)),
++            Ok(None) => {}
++            Err(e) => assert!(is_xattr_unsupported(&e), "unexpected error: {e}"),
++        }
++    }
++
++    #[test]
+     fn test_copy_xattrs() {
+         let temp_dir = tempdir().unwrap();
+         let source_path = temp_dir.path().join("source.txt");

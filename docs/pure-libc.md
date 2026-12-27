@@ -263,9 +263,11 @@ Differences found:
   breaks `find -mtime` cleanup patterns. Workaround until fixed
   upstream: `cp -a` + `rm`, which preserved mtime in this suite.
 - `cp -Z` (SELinux context) behaved identically here only because
-  neither side could set a context in the test environment; real
-  context preservation needs the `selinux` coreutils feature plus
-  a libselinux, i.e. the rsguard evaluation.
+  neither side could set a context in the test environment. That
+  reading was too kind: on an enforcing system the shipped build
+  exited 0 having set nothing (see the SELinux gap update below);
+  a bare `-Z` now fails closed, and explicit/preserved contexts
+  work via the security.selinux xattr.
 - In a chroot where `/` is not a mount-table entry, uutils `df /`
   reports "no file systems processed" (the June 2026 Ubuntu df
   regression class). The same happens on the initramfs root
@@ -280,9 +282,11 @@ Known upstream issue classes to keep testing (from Ubuntu's
 rollout): cross-filesystem `mv` resetting mtime, `cp -a` combined
 with `-L` recursion, `df` on empty/odd mount tables, `df -m`
 acceptance, TOCTOU races in tree-walking tools. SELinux context
-preservation (`cp -Z`, `--preserve=context`) depends on the
-coreutils `selinux` feature and a libselinux to call; in Pure that
-waits on the rsguard evaluation below.
+preservation (`--preserve=context`) no longer depends on the
+coreutils `selinux` feature: the local uu_cp patch copies the
+security.selinux xattr directly (below). A bare `cp -Z` default
+context still waits on the rsguard evaluation below and fails
+closed until then.
 
 ## SELinux gap
 
@@ -336,10 +340,39 @@ process context from `/proc/self/attr/current` -- which is all
 getcon(3) does -- gated on an selinuxfs/smackfs mount the way
 libselinux's is_selinux_enabled() gates, so LSM-less systems
 keep the honest error. The SELinux gate checks `id -Z` in the
-guest. Still waiting on libselinux/rsguard: `ls -Z`, `cp -Z` /
-`--preserve=context`, `chcon`, `runcon`, restorecon and file
-labeling; those applets/options remain unavailable or
-context-blind in the shipped build, not silently correct.
+guest.
+
+More of the gap closed the same way (2026-12-27), because the
+remaining options were not merely unavailable but silently
+wrong on an enforcing system (measured against GNU on an
+enforcing host): shipped `ls -Z` printed `?` for every file and
+exited 0, `ls -l` never showed the `.` context marker, bare
+`cp -Z` exited 0 having set nothing (the destination kept its
+creation-time label, not the default-context label GNU sets),
+and `cp --context=CTX` warned "ignoring --context" and copied
+anyway, exit 0. (`cp --preserve=context` at least errored
+honestly.) getfilecon/setfilecon are getxattr/setxattr of
+`security.selinux`, so local uu_ls/uu_cp patches
+(`packaging/coreutils/patches/uu_ls-*-selinux-xattr.patch`,
+`uu_cp-*-selinux-xattr.patch`, helpers in the uucore patch)
+read/write that xattr directly, gated on selinuxfs being
+mounted like libselinux's is_selinux_enabled(): `ls -Z`/`ls -l`
+show the real context, `cp --context=CTX` sets it
+(kernel-validated), and `cp --preserve=context` / `-a` copy it.
+A bare `cp -Z`/`--context` asks for the destination's *default*
+context, which is a file_contexts/matchpathcon lookup -- real
+libselinux/rsguard territory -- so it now fails closed with an
+explicit error before copying, instead of silently leaving the
+creation label. The SELinux gate checks `ls -Z` and the bare
+`cp -Z` refusal in the guest.
+
+Still waiting on libselinux/rsguard, and not shipped at all
+(command not found, not silently wrong): `chcon`, `runcon`
+(uutils applets exist but hard-depend on the C libselinux
+bindings, so feat_os_unix_musl excludes them), `getenforce`,
+`sestatus`, `setenforce`, restorecon and file labeling. For the
+enforcing mode today: `oxctl status` or
+`cat /sys/fs/selinux/enforce`.
 
 ## Unsafe audit (2026-12-24)
 

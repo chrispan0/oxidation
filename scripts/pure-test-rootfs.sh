@@ -185,7 +185,15 @@ run_case "cp -n no-clobber" 'echo old > dst; echo new > src' @BIN@/cp -n src dst
 run_case "cp --parents" "$setup_tree" @BIN@/cp --parents src/sub/b.txt out
 run_case "cp -t target dir" 'mkdir out; echo x > f' @BIN@/cp -t out f
 run_case "cp missing source" ':' @BIN@/cp nosuch dst
+# Bare cp -Z: GNU sets the file_contexts default context; the Pure
+# build has no libselinux/rsguard for that lookup and fails closed
+# (rc 1, explicit error) on an SELinux system -- an expected DIFF
+# there, SAME (both no-op) where SELinux is off. Explicit and
+# preserved contexts work via the security.selinux xattr and must
+# match GNU; ls -Z must show the real context, not "?".
 run_case "cp -Z selinux context" 'echo x > f' @BIN@/cp -Z f g
+run_case "cp --preserve=context" 'echo x > f' @BIN@/cp --preserve=context f g
+run_case "ls -Z selinux context" 'echo x > f' @BIN@/ls -Z f
 run_case "mv file" 'echo x > f' @BIN@/mv f g
 run_case "mv -n no-clobber" 'echo old > g; echo new > f' @BIN@/mv -n f g
 run_case "mv dir into dir" 'mkdir -p a b; echo x > a/f' @BIN@/mv a b

@@ -1,0 +1,75 @@
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -239,7 +239,15 @@
+     pub(crate) time_format_recent: String, // Time format for recent dates
+     pub(crate) time_format_older: Option<String>, // Time format for older dates (optional, if not present, time_format_recent is used)
+     pub(crate) context: bool,
+-    #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
++    // Oxidation Pure local patch: without the `selinux` feature
++    // (which links the C libselinux) on Linux, ls still reads file
++    // contexts via the security.selinux xattr -- see
++    // get_security_context in ls.rs. Before this, `ls -Z` printed
++    // "?" for every file on an enforcing system, exit 0.
++    #[cfg(any(
++        all(feature = "selinux", any(target_os = "linux", target_os = "android")),
++        all(not(feature = "selinux"), not(feature = "smack"), target_os = "linux")
++    ))]
+     pub(crate) selinux_supported: bool,
+     #[cfg(all(feature = "smack", target_os = "linux"))]
+     pub(crate) smack_supported: bool,
+@@ -978,6 +986,8 @@
+             context,
+             #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+             selinux_supported: uucore::selinux::is_selinux_enabled(),
++            #[cfg(all(not(feature = "selinux"), not(feature = "smack"), target_os = "linux"))]
++            selinux_supported: uucore::fsxattr::is_selinux_enabled(),
+             #[cfg(all(feature = "smack", target_os = "linux"))]
+             smack_supported: uucore::smack::is_smack_enabled(),
+             group_directories_first: options.get_flag(options::GROUP_DIRECTORIES_FIRST),
+--- a/src/ls.rs
++++ b/src/ls.rs
+@@ -1691,7 +1691,8 @@
+ #[cfg_attr(
+     not(any(
+         all(feature = "selinux", any(target_os = "linux", target_os = "android")),
+-        all(feature = "smack", target_os = "linux")
++        all(feature = "smack", target_os = "linux"),
++        all(not(feature = "selinux"), not(feature = "smack"), target_os = "linux")
+     )),
+     allow(unused_variables)
+ )]
+@@ -1743,6 +1744,34 @@
+             }
+         }
+     }
++
++    // Oxidation Pure local patch: no-libselinux fallback.
++    // getfilecon(3) is getxattr("security.selinux"); read it
++    // directly (uucore::fsxattr) instead of printing "?" for every
++    // file on an SELinux system. Gated on selinuxfs being mounted,
++    // like libselinux's is_selinux_enabled(), so LSM-less systems
++    // keep the "?" substitute GNU also prints there.
++    #[cfg(all(not(feature = "selinux"), not(feature = "smack"), target_os = "linux"))]
++    if config.selinux_supported {
++        use uucore::show_warning;
++
++        match uucore::fsxattr::get_selinux_context(path, must_dereference) {
++            Err(_) => {
++                show_warning!(
++                    "{}",
++                    translate!(
++                        "ls-warning-failed-to-get-security-context",
++                        "path" => path.quote()
++                    )
++                );
++                return Cow::Borrowed(SUBSTITUTE_STRING);
++            }
++            Ok(None) => return Cow::Borrowed(SUBSTITUTE_STRING),
++            Ok(Some(context)) => {
++                return Cow::Owned(String::from_utf8_lossy(&context).into_owned());
++            }
++        }
++    }
+ 
+     #[cfg(all(feature = "smack", target_os = "linux"))]
+     if config.smack_supported {

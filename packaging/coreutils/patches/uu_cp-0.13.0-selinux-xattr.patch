@@ -1,0 +1,175 @@
+--- a/locales/en-US.ftl
++++ b/locales/en-US.ftl
+@@ -86,6 +86,7 @@
+ cp-error-sparse-not-supported = --sparse is only supported on linux
+ cp-error-not-a-directory = { $path } is not a directory
+ cp-error-selinux-not-enabled = SELinux was not enabled during the compile time!
++cp-error-selinux-default-context-unsupported = cp -Z/--context without a value (default SELinux context) is not supported in this build: it needs the file_contexts default-context lookup from libselinux/rsguard, which this build does not ship; use --context=CTX to set an explicit context
+ cp-error-selinux-set-context = failed to set the security context of { $path }
+ cp-error-selinux-get-context = failed to get security context of { $path }
+ cp-error-selinux-error = SELinux error: { $error }
+--- a/src/copydir.rs
++++ b/src/copydir.rs
+@@ -28,7 +28,7 @@
+ use uucore::translate;
+ use walkdir::{DirEntry, WalkDir};
+ 
+-#[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
++#[cfg(any(all(feature = "selinux", any(target_os = "linux", target_os = "android")), all(not(feature = "selinux"), target_os = "linux")))]
+ use crate::set_selinux_context;
+ use crate::{
+     CopyMode, CopyResult, CpError, Options, aligned_ancestors, copy_attributes, copy_file,
+@@ -590,7 +590,7 @@
+                 options.set_selinux_context,
+             )?;
+ 
+-            #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
++            #[cfg(any(all(feature = "selinux", any(target_os = "linux", target_os = "android")), all(not(feature = "selinux"), target_os = "linux")))]
+             if options.set_selinux_context {
+                 set_selinux_context(&dir.dest, options.context.as_ref())?;
+             }
+@@ -602,7 +602,7 @@
+ 
+     // Even after a failed copy, so that no `--parents` directory stays owner-only.
+     let fixed = set_parent_dirs_attributes(&parent_dirs, options);
+-    #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
++    #[cfg(any(all(feature = "selinux", any(target_os = "linux", target_os = "android")), all(not(feature = "selinux"), target_os = "linux")))]
+     let fixed = fixed.and_then(|()| {
+         if !options.set_selinux_context {
+             return Ok(());
+--- a/src/cp.rs
++++ b/src/cp.rs
+@@ -915,11 +915,15 @@
+         mode: Preserve::Yes { required: true },
+         timestamps: Preserve::Yes { required: true },
+         context: {
+-            #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
++            // Oxidation Pure local patch: the no-libselinux Linux
++            // fallback below preserves contexts via the
++            // security.selinux xattr, so -a/--preserve=all include
++            // context (best-effort) exactly as the selinux build does.
++            #[cfg(any(all(feature = "selinux", any(target_os = "linux", target_os = "android")), all(not(feature = "selinux"), target_os = "linux")))]
+             {
+                 Preserve::Yes { required: false }
+             }
+-            #[cfg(not(all(feature = "selinux", any(target_os = "linux", target_os = "android"))))]
++            #[cfg(not(any(all(feature = "selinux", any(target_os = "linux", target_os = "android")), all(not(feature = "selinux"), target_os = "linux"))))]
+             {
+                 Preserve::No { explicit: false }
+             }
+@@ -1213,7 +1217,7 @@
+             }
+         }
+ 
+-        #[cfg(not(all(feature = "selinux", any(target_os = "linux", target_os = "android"))))]
++        #[cfg(not(any(all(feature = "selinux", any(target_os = "linux", target_os = "android")), all(not(feature = "selinux"), target_os = "linux"))))]
+         if let Preserve::Yes { required } = attributes.context {
+             let selinux_disabled_error = CpError::Error(translate!("cp-error-selinux-not-enabled"));
+             if required {
+@@ -1229,11 +1233,28 @@
+ 
+         #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
+         let selinux_enabled = uucore::selinux::is_selinux_enabled();
+-        #[cfg(not(all(feature = "selinux", any(target_os = "linux", target_os = "android"))))]
++        #[cfg(all(not(feature = "selinux"), target_os = "linux"))]
++        let selinux_enabled = uucore::fsxattr::is_selinux_enabled();
++        #[cfg(not(any(all(feature = "selinux", any(target_os = "linux", target_os = "android")), all(not(feature = "selinux"), target_os = "linux"))))]
+         let selinux_enabled = false;
+         if context.is_some() && !selinux_enabled {
+             show_warning!("{}", translate!("cp-warning-context-ignored"));
+         }
++        // Oxidation Pure local patch: a bare -Z/--context asks for
++        // the *default* context of the destination, which is a
++        // file_contexts (matchpathcon) lookup -- that database
++        // logic is libselinux/rsguard territory and this build has
++        // neither. It used to exit 0 having set nothing, leaving
++        // the creation-time label in place. Fail closed before
++        // copying anything; --context=CTX (explicit) works via
++        // setxattr below. On a non-SELinux system -Z stays the
++        // no-op GNU makes it.
++        #[cfg(all(not(feature = "selinux"), target_os = "linux"))]
++        if set_selinux_context && context.is_none() && selinux_enabled {
++            return Err(CpError::Error(translate!(
++                "cp-error-selinux-default-context-unsupported"
++            )));
++        }
+ 
+         // -Z/--context conflicts with explicit --preserve=context but overrides implicit (from -a)
+         if set_selinux_context {
+@@ -1814,6 +1835,34 @@
+     }
+ }
+ 
++/// Oxidation Pure local patch: explicit `--context=CTX` without the
++/// C libselinux. setfilecon(3) is setxattr("security.selinux"); the
++/// kernel validates CTX against the loaded policy. A bare -Z
++/// (context None, default-context lookup) is rejected in
++/// Options::from_matches before any copying, so None here only
++/// happens on a non-SELinux system, where it is a no-op like GNU.
++#[cfg(all(not(feature = "selinux"), target_os = "linux"))]
++pub(crate) fn set_selinux_context(path: &Path, context: Option<&String>) -> CopyResult<()> {
++    if !uucore::fsxattr::is_selinux_enabled() {
++        return Ok(());
++    }
++    let Some(context) = context else {
++        return Err(CpError::Error(translate!(
++            "cp-error-selinux-default-context-unsupported"
++        )));
++    };
++    match uucore::fsxattr::set_selinux_context(path, context.as_bytes(), false) {
++        Ok(()) => Ok(()),
++        // A fixed-context mount cannot hold a label; GNU -Z stays
++        // quiet there, and so does the selinux-feature build above.
++        Err(e) if uucore::fsxattr::is_xattr_unsupported(&e) => Ok(()),
++        Err(e) => Err(CpError::SelinuxContextIoErr(
++            e,
++            translate!("cp-error-selinux-set-context", "path" => path.quote()),
++        )),
++    }
++}
++
+ /// Copies extended attributes (xattrs) from `source` to `dest`, ensuring that `dest` is temporarily
+ /// user-writable if needed and restoring its original permissions afterward. This avoids "Operation
+ /// not permitted" errors on read-only files. Returns an error if permission or metadata operations fail,
+@@ -2064,6 +2113,32 @@
+         Ok(())
+     })?;
+ 
++    // Oxidation Pure local patch: --preserve=context / -a context
++    // preservation without the C libselinux: copy the
++    // security.selinux xattr from source to dest, mirroring the
++    // selinux-feature block above (including keeping the errno so
++    // ENOTSUP on a fixed-context mount stays quiet for -a).
++    #[cfg(all(not(feature = "selinux"), target_os = "linux"))]
++    handle_preserve(attributes.context, || -> CopyResult<()> {
++        if !uucore::fsxattr::is_selinux_enabled() {
++            return Ok(());
++        }
++        let context = uucore::fsxattr::get_selinux_context(source, false).map_err(|_| {
++            CpError::SelinuxContext(
++                translate!("cp-error-selinux-get-context", "path" => source.quote()),
++            )
++        })?;
++        if let Some(context) = context {
++            uucore::fsxattr::set_selinux_context(dest, &context, false).map_err(|e| {
++                CpError::SelinuxContextIoErr(
++                    e,
++                    translate!("cp-error-selinux-set-context", "path" => dest.quote()),
++                )
++            })?;
++        }
++        Ok(())
++    })?;
++
+     handle_preserve(attributes.xattr, || -> CopyResult<()> {
+         #[cfg(any(
+             target_os = "freebsd",
+@@ -3048,7 +3123,7 @@
+         }
+     })?;
+ 
+-    #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
++    #[cfg(any(all(feature = "selinux", any(target_os = "linux", target_os = "android")), all(not(feature = "selinux"), target_os = "linux")))]
+     if options.set_selinux_context {
+         set_selinux_context(dest, options.context.as_ref())?;
+     }
