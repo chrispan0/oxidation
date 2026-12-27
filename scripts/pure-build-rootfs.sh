@@ -127,6 +127,14 @@ for b in "$oxidation_bin"/oxidation-* "$oxidation_bin"/oxctl "$oxidation_bin"/ox
   install -s -m 0755 "$b" "$out/usr/bin/$name"
   check_static "$b" "$name" 0
 done
+# Read-only SELinux operator tools: bare getenforce/sestatus are
+# oxctl argv0 symlinks (crates/oxctl/src/selinux_status.rs), so
+# runbooks and scripts calling getenforce work in-guest with no
+# libselinux and no extra binary. Same in pure-build-vm.sh.
+if [ -f "$out/usr/bin/oxctl" ]; then
+  ln -s oxctl "$out/usr/bin/getenforce"
+  ln -s oxctl "$out/usr/bin/sestatus"
+fi
 # PID 1 entry point: Track A owns boot; this is the handoff symlink.
 ln -s ../usr/bin/oxidation-init "$out/sbin/init"
 # The getty input deadlines are fixed in shipped builds; the

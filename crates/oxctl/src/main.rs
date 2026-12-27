@@ -20,6 +20,7 @@ mod completions;
 mod compose;
 mod doctor_pure;
 mod net_diag;
+mod selinux_status;
 mod service_pure;
 mod tui;
 
@@ -1090,7 +1091,7 @@ const HINTS: &[(&str, &str)] = &[
     ("immutable /usr", "Image-mode hosts mount /usr read-only. If it is read-write, check for a manual remount or a non-image install."),
     ("bootc", "Run `bootc status` for details; on a bootc host a failure usually means the deployment or its registry config is broken. Without bootc, atomic update/rollback is unavailable."),
     ("ostree-booted", "Not booted from an OSTree deployment: update and rollback are unavailable. Informational on dev hosts and containers."),
-    ("selinux", "Check `getenforce`; to enforce now run `sudo setenforce 1` and set SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."),
+    ("selinux", "Check `oxctl getenforce` (or bare `getenforce`); on Pure there is no setenforce (policy neverallow: only PID 1 flips enforcement) - set selinux=enforcing in /etc/oxidation/pure.conf and reboot; on systemd hosts `sudo setenforce 1` plus SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."),
     ("secure-boot", "Check `mokutil --sb-state`; enable Secure Boot in firmware setup. Unknown is normal on non-UEFI hosts and VMs."),
     ("tpm", "No TPM device node found; enable the TPM/fTPM in firmware, or ignore on hosts without one."),
     ("failed-units", "Run `systemctl --failed`, then `journalctl -u <unit> -b` for the cause; after fixing, `sudo systemctl reset-failed`. On Oxidation Pure there is no systemd: run `oxctl service list` and `oxctl service logs <name>`, fix the cause, then reboot."),
@@ -1892,6 +1893,9 @@ fn run(args: &[String]) -> (String, u8) {
         Some("disk") => disk(json),
         Some("net") => net(json),
         Some("user") => users(json),
+        Some(tool @ ("getenforce" | "sestatus")) => {
+            selinux_status::run(tool, tail, false)
+        }
         Some("completions") => completions::run(&args[1..]),
         Some("compose") => compose::run(tail),
         Some("--help" | "-h" | "help") | None => (completions::usage(), 0),
@@ -1906,6 +1910,28 @@ fn run(args: &[String]) -> (String, u8) {
 }
 
 fn main() -> ExitCode {
+    // Bare-name SELinux tools: the rootfs builders install
+    // `getenforce`/`sestatus` symlinks to oxctl, and invoked
+    // under those names oxctl follows the GNU tools' argument
+    // and exit-code behaviour (selinux_status.rs). argv0
+    // dispatch is the established Pure pattern (coreutils
+    // applets, oxsh).
+    let argv0 = std::env::args().next().unwrap_or_default();
+    let tool = Path::new(&argv0)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if matches!(tool.as_str(), "getenforce" | "sestatus") {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let (out, err, code) = selinux_status::run_argv0(&tool, &args);
+        if !out.is_empty() {
+            println!("{out}");
+        }
+        if !err.is_empty() {
+            eprintln!("{err}");
+        }
+        return ExitCode::from(code);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("tui") {
         return tui::main(&args[1..]);
@@ -2268,7 +2294,7 @@ mod tests {
         };
         assert_eq!(
             doctor_json(&checks, &facts),
-            r#"{"schema_version":2,"fails":0,"warns":0,"passes":1,"unknowns":1,"facts":{"os_id":"oxidation","selinux_mode":"enforcing","failed_units":0,"bootc_present":true,"root_disk_free_bytes":614400,"root_disk_total_bytes":1024000,"root_disk_used_percent":40},"checks":[{"check":"os-release","level":"PASS","detail":"ID=oxidation","hint":null},{"check":"selinux","level":"????","detail":"none","hint":"Check `getenforce`; to enforce now run `sudo setenforce 1` and set SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."}]}"#
+            r#"{"schema_version":2,"fails":0,"warns":0,"passes":1,"unknowns":1,"facts":{"os_id":"oxidation","selinux_mode":"enforcing","failed_units":0,"bootc_present":true,"root_disk_free_bytes":614400,"root_disk_total_bytes":1024000,"root_disk_used_percent":40},"checks":[{"check":"os-release","level":"PASS","detail":"ID=oxidation","hint":null},{"check":"selinux","level":"????","detail":"none","hint":"Check `oxctl getenforce` (or bare `getenforce`); on Pure there is no setenforce (policy neverallow: only PID 1 flips enforcement) - set selinux=enforcing in /etc/oxidation/pure.conf and reboot; on systemd hosts `sudo setenforce 1` plus SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."}]}"#
         );
         let unknown = DoctorFacts {
             os_id: None,

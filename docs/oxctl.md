@@ -37,7 +37,32 @@ oxctl compose [--file F] [--project N] [--state-dir D] [--store D]
               [--youki PATH] [--cgroups-path P|none]
               <up|down [--volumes]|ps|config>
                            compose subset (below)
+oxctl getenforce [--json]  SELinux mode (Enforcing/Permissive/Disabled)
+oxctl sestatus [-v] [-b] [--json]
+                           SELinux status block (-v process contexts,
+                           -b policy booleans)
 ```
+
+`getenforce`/`sestatus` are the read-only SELinux operator
+tools, pure Rust with no libselinux: they read selinuxfs
+(`/sys/fs/selinux/enforce`, `policyvers`, `mls`,
+`deny_unknown`, `checkreqprot`, `booleans/*`),
+`/proc/{self,1}/attr/current`, and the mode config
+(`/etc/selinux/config`, or `/etc/oxidation/pure.conf` on Pure,
+where the root directory and loaded policy name report Pure's
+own `/etc/oxidation/selinux` / `oxidation-pure`). Both rootfs
+builders also install bare `getenforce` and `sestatus`
+symlinks to `oxctl`; under those names the output, flags and
+exit codes follow the GNU tools for the common cases
+(`getenforce` ignores arguments and exits 0, `sestatus`
+unknown option exits 255, disabled SELinux prints `Disabled` /
+`SELinux status: disabled` and exits 0). `sestatus -v` prints
+process contexts only, not GNU's `/etc/sestatus.conf`
+file-context list. There is no `setenforce`/`chcon`/`runcon`/
+`restorecon`: the Pure policy neverallows enforcement flips
+outside PID 1 and `admin_t` holds no relabel grants; the
+design notes for that write side are in
+docs/pure-selinux-gates.md.
 
 On Oxidation Pure (no systemd) `service list`/`status`/`logs`
 and `log` read PID 1's own state instead: the

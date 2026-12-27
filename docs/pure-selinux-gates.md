@@ -111,6 +111,68 @@ loudly instead of failing closed.
    fallback. Marketing copy is
    part of the gate, not an afterthought.
 
+## Operator tools: read side shipped, write side designed
+
+Shipped (2026-12-27): `oxctl getenforce` / `oxctl sestatus`
+plus bare `getenforce`/`sestatus` symlinks to `oxctl` in both
+rootfs builders (`crates/oxctl/src/selinux_status.rs`). Pure
+Rust, no libselinux: selinuxfs + `/proc/{self,1}/attr/current`
++ `pure.conf`. GNU-compatible output/exit codes for the common
+cases (byte-identical `sestatus`, `sestatus -b` and
+`getenforce` against GNU on an enforcing targeted-policy host;
+`sestatus -v` prints process contexts but not GNU's
+`/etc/sestatus.conf` file-context list). No policy change was
+needed: every domain already reads selinuxfs and `proc_t`.
+Before this the operator had only `oxctl doctor`'s selinux
+check (`oxctl status` has no SELinux line) and
+`cat /sys/fs/selinux/enforce`.
+
+Not shipped, deliberately, with what each would need:
+
+- `setenforce`: writing `/sys/fs/selinux/enforce` needs
+  `security_t:security setenforce` plus selinuxfs write, and
+  the policy neverallows it for every domain except
+  `init_t`/`kernel_t` ("only init_t may load policy or flip
+  enforcement"), so `admin_t` and even `root_t` are barred at
+  policy-compile time; the kernel also requires
+  `CAP_MAC_ADMIN`, which the uid-1000 admin does not hold.
+  Shipping it means a policy decision to carve a domain out of
+  that neverallow, not just a tool. Until then the supported
+  flip is `selinux=` in `pure.conf` (or `ox.selinux=` on the
+  kernel command line) plus reboot, which PID 1 applies.
+- `chcon`: setxattr `security.selinux` needs
+  `relabelfrom` on the old type and `relabelto` on the new
+  type per file class. `admin_t` holds neither (only `init_t`,
+  `root_t` and `installer_t` carry relabel grants, each
+  over `file_type`). A broad `file_type` grant would
+  let the admin shell strip labels off crown-jewel files
+  (host key, shadow, Wi-Fi passphrase) and read them under a
+  friendly type, defeating the crown-jewel neverallows, which
+  cover read/write but not relabel; any grant must exclude
+  those types in both directions and add matching neverallows.
+  Partial-context forms (`-t`/`-u`/`-r`) also need getfilecon
+  plus context validation (`check_context`/`compute_relabel`
+  are already granted to every domain).
+- `runcon`: write `/proc/self/attr/exec` then exec. `admin_t`
+  already holds `self:process setexec` and `validate_trans`,
+  but a transition also needs `admin_t -> <target>:process
+  transition` (today only `contain_t`) and `entrypoint` on the
+  executable's type (`rootfs_t` entrypoint is granted to every
+  domain). So `runcon` to arbitrary domains is policy-barred;
+  to `contain_t` it may already work and should be proven
+  in-guest before any tool claims it.
+- `restorecon`: needs a `file_contexts` matcher (regex,
+  specificity/stem rules) over the shipped text file at
+  `/etc/oxidation/selinux/file_contexts` (no compiled
+  `file_contexts.bin` ships), getfilecon/setfilecon, and the
+  same relabelfrom/relabelto grants as `chcon`. Note the
+  shipped `file_contexts` covers only the writable trees; the
+  read-only slot root intentionally keeps the `rootfs_t`
+  default and PID 1's known-path relabel map is authoritative
+  at boot, so a `restorecon` that disagreed with PID 1 would
+  be a bug source, not a repair tool, until the two share one
+  source of truth.
+
 ## What enforcing does not mean
 
 Enforcing with a permissive-everything policy is theatre. The

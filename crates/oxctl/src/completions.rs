@@ -81,6 +81,16 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
         "compose subset over oxidation-contain + youki",
     ),
     (
+        "getenforce",
+        Flag("--json"),
+        "SELinux mode: Enforcing/Permissive/Disabled (bare getenforce symlink too)",
+    ),
+    (
+        "sestatus",
+        Flags(&["-v", "-b", "--json"]),
+        "SELinux status block (bare sestatus symlink too; -v contexts, -b booleans)",
+    ),
+    (
         "completions",
         Argument::Shell,
         "print a shell completion script",
@@ -147,6 +157,9 @@ pub(super) fn subcommand_help(name: &str) -> Option<String> {
         "update-check" | "update" | "rollback-list" | "rollback" => out.push_str(
             "\n  On Oxidation Pure there is no bootc: updates are signed\n  A/B slot bundles. These verbs explain that, name the current\n  slot and the next step, and change nothing (exit 1, except\n  rollback-list naming the slots).",
         ),
+        "getenforce" | "sestatus" => out.push_str(
+            "\n  Read-only, no libselinux: reads selinuxfs and /proc attr/current.\n  The rootfs also installs bare getenforce/sestatus symlinks to oxctl\n  with GNU output/exit codes. There is no setenforce/chcon/runcon/\n  restorecon: the Pure policy neverallows enforcement flips outside\n  PID 1 and admin_t holds no relabel grants (docs/pure-selinux-gates.md).",
+        ),
         "log" => out.push_str(
             "\n  Exit 1 when no lines are returned or the log source is\n  unavailable on this host.",
         ),
@@ -204,7 +217,11 @@ fn script(shell: Shell) -> String {
                     Flag(flag) => format!("-l {}", flag.trim_start_matches("--")),
                     Flags(flags) => flags
                         .iter()
-                        .map(|f| format!("-l {}", f.trim_start_matches("--")))
+                        .map(|f| match f.strip_prefix("--") {
+                            Some(long) => format!("-l {long}"),
+                            // Short flag (-v): fish -s, not -l.
+                            None => format!("-s {}", f.trim_start_matches("-")),
+                        })
                         .collect::<Vec<_>>()
                         .join(" "),
                     Argument::Shell => format!("-a '{shells}'"),

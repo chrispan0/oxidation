@@ -390,6 +390,12 @@ install -m 0755 "$BIN/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-pure-firs
 install -m 0755 "$BIN/oxidation-guard" "$ROOTFS/bin/oxidation-guard"
 install -m 0755 "$BIN/oxidation-netd" "$ROOTFS/bin/oxidation-netd"
 install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
+# Read-only SELinux operator tools: bare getenforce/sestatus are
+# oxctl argv0 symlinks (crates/oxctl/src/selinux_status.rs), so
+# runbooks and scripts calling getenforce work in-guest with no
+# libselinux and no extra binary. Same in pure-build-rootfs.sh.
+ln -s oxctl "$ROOTFS/bin/getenforce"
+ln -s oxctl "$ROOTFS/bin/sestatus"
 # A/B update/rollback (docs/pure-boot-update.md): oxctl update/
 # rollback on Pure point at this tool, and pure-build-rootfs.sh
 # ships it via its oxidation-* glob (/usr/bin, stripped, 0755);
