@@ -168,6 +168,76 @@ pub(super) fn subcommand_help(name: &str) -> Option<String> {
     Some(out)
 }
 
+/// Error text for an unrecognised command (exit 2 at the call site):
+/// the same full usage as before, but a near-miss typo first names the
+/// likely intended command instead of leaving the operator to scan
+/// the whole table. Candidates come from COMMANDS, so a new command
+/// is suggestible with no second list to update. Nothing is run or
+/// auto-corrected; the suggestion is advice only.
+pub(super) fn unknown_command(name: &str) -> String {
+    match suggest_command(name) {
+        Some(candidate) => format!(
+            "oxctl: unknown command {name:?}\n\ndid you mean `oxctl {candidate}`?\n\n{}",
+            usage()
+        ),
+        None => format!("oxctl: unknown command {name:?}\n\n{}", usage()),
+    }
+}
+
+/// Closest command to a typo, if one is plausibly meant: edit
+/// distance at most 2, or one is a prefix of the other (a truncated
+/// `stat`, an over-typed `logs` is distance 1 anyway). Ties break to
+/// the smaller distance, then the shorter name, so `updat` suggests
+/// `update`, not `update-check`. Short inputs need an exact prefix:
+/// at distance 2 almost every 3-letter string is near `log`/`net`.
+fn suggest_command(name: &str) -> Option<&'static str> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for &(candidate, _, _) in COMMANDS {
+        if candidate == name {
+            continue;
+        }
+        let prefix = name.chars().count() >= 3
+            && (candidate.starts_with(name) || name.starts_with(candidate));
+        let distance = edit_distance(name, candidate);
+        if !prefix && (distance > 2 || name.chars().count() < 4) {
+            continue;
+        }
+        // A prefix match ranks by the length gap, same scale as edits.
+        let score = if prefix {
+            name.len().abs_diff(candidate.len())
+        } else {
+            distance
+        };
+        let better = match best {
+            None => true,
+            Some((best_score, best_name)) => {
+                score < best_score || (score == best_score && candidate.len() < best_name.len())
+            }
+        };
+        if better {
+            best = Some((score, candidate));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// Levenshtein distance over chars (command names are ASCII, but the
+/// typo need not be). Two rows, no allocation beyond them.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0; b.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let substitute = prev[j] + usize::from(ca != cb);
+            cur[j + 1] = substitute.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
 pub(super) fn usage() -> String {
     let commands = COMMANDS
         .iter()
@@ -347,6 +417,49 @@ mod tests {
                 run(&args),
                 ("usage: oxctl completions <fish|bash|zsh>".into(), 2)
             );
+        }
+    }
+
+    #[test]
+    fn unknown_command_suggests_near_miss_only() {
+        // Typos, transpositions and truncations name the likely verb.
+        for (typo, expected) in [
+            ("doctr", "doctor"),
+            ("stauts", "status"),
+            ("stat", "status"),
+            ("logs", "log"),
+            ("updat", "update"),
+            ("rollback-lis", "rollback-list"),
+            ("servce", "service"),
+            ("metric", "metrics"),
+        ] {
+            assert_eq!(suggest_command(typo), Some(expected), "{typo}");
+            let text = unknown_command(typo);
+            assert!(
+                text.starts_with(&format!(
+                    "oxctl: unknown command {typo:?}\n\ndid you mean `oxctl {expected}`?\n\n"
+                )),
+                "{text}"
+            );
+            assert!(text.contains("USAGE:"), "{text}");
+        }
+        // Nothing plausible: no suggestion, usage unchanged in shape.
+        for typo in ["xyz", "frobnicate", "restart", ""] {
+            assert_eq!(suggest_command(typo), None, "{typo}");
+            assert_eq!(
+                unknown_command(typo),
+                format!("oxctl: unknown command {typo:?}\n\n{}", usage())
+            );
+        }
+        // A real command is never suggested back at itself.
+        for &(name, _, _) in COMMANDS {
+            assert_ne!(suggest_command(name), Some(name));
+        }
+        // Both call sites surface the suggestion with exit 2.
+        for args in [vec!["doctr".into()], vec!["help".into(), "doctr".into()]] {
+            let (out, code) = crate::run(&args);
+            assert_eq!(code, 2, "{args:?}");
+            assert!(out.contains("did you mean `oxctl doctor`?"), "{out}");
         }
     }
 

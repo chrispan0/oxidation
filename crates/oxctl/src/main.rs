@@ -1917,13 +1917,7 @@ fn run(args: &[String]) -> (String, u8) {
         [cmd, topic] if cmd == "help" => {
             return match completions::subcommand_help(topic) {
                 Some(text) => (text, 0),
-                None => (
-                    format!(
-                        "oxctl: unknown command {topic:?}\n\n{}",
-                        completions::usage()
-                    ),
-                    2,
-                ),
+                None => (completions::unknown_command(topic), 2),
             };
         }
         [cmd, ..] if cmd == "help" && args.len() > 2 => {
@@ -1996,13 +1990,7 @@ fn run(args: &[String]) -> (String, u8) {
         Some("completions") => completions::run(&args[1..]),
         Some("compose") => compose::run(tail),
         Some("--help" | "-h" | "help") | None => (completions::usage(), 0),
-        Some(other) => (
-            format!(
-                "oxctl: unknown command {other:?}\n\n{}",
-                completions::usage()
-            ),
-            2,
-        ),
+        Some(other) => (completions::unknown_command(other), 2),
     }
 }
 

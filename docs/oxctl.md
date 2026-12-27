@@ -219,7 +219,10 @@ A name starting with `-` is rejected. `start`/`stop`/`restart`
 with a name refuse with exit 1 (above); any other shape is a
 usage error with exit 2. These positional arguments are
 intentional. `oxctl <command> --help` and `oxctl help <command>`
-print that command's usage and exit-code notes and exit 0.
+print that command's usage and exit-code notes and exit 0. An
+unknown command exits 2 with the full usage; a near-miss typo
+(`doctr`, `stat`) first names the likely command
+(`did you mean \`oxctl doctor\`?`) and runs nothing.
 
 ### JSON stability
 
