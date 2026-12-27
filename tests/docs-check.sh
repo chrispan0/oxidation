@@ -125,6 +125,17 @@ tree reflinkok '[guide][g]
 [g]: docs/other.md#some-heading'
 expect "reference link ok"       0 '0 problem' "$script" "$tmp/reflinkok"
 
+# Web-token policy-vs-wording drift (check 5): consistent tree
+# passes, a policy that neverallows the promised read fails.
+tree webtoken 'ok'
+mkdir -p "$tmp/webtoken/selinux/pure" "$tmp/webtoken/crates/oxidation-web/src"
+printf 'allow admin_t web_token_t:file { getattr open read };\nneverallow admin_t web_token_t:file { write append map };\n' >"$tmp/webtoken/selinux/pure/policy.conf"
+printf 'cat /var/lib/oxidation/web-token as the admin\n' >"$tmp/webtoken/docs/web-ui-auth-tls.md"
+printf 'read /var/lib/oxidation/web-token as the admin\n' >"$tmp/webtoken/crates/oxidation-web/src/auth.rs"
+expect "web-token wording/policy agree" 0 '0 problem' "$script" "$tmp/webtoken"
+printf 'neverallow admin_t web_token_t:file { read open write append map };\n' >"$tmp/webtoken/selinux/pure/policy.conf"
+expect "web-token policy drift caught" 1 'admin_t must be allowed to read web_token_t' "$script" "$tmp/webtoken"
+
 expect "real checkout is clean"    0 'docs-check: [0-9]+ files, 0 problem' "$script"
 
 echo "docs-check: $pass passed, $fail failed"

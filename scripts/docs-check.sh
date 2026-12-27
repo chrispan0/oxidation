@@ -13,7 +13,15 @@
 #      production signing, Secure Boot readiness or enforcement, and
 #      unproven speed or size comparisons (faster/smaller than, fast
 #      boot). Measured comparisons belong in docs/benchmarks.md with
-#      the numbers on the same line or a negation.
+#      the numbers on the same line or a negation;
+#   5. web-token policy-vs-wording drift: the login page and
+#      docs/web-ui-auth-tls.md tell the admin to read
+#      /var/lib/oxidation/web-token, so selinux/pure/policy.conf
+#      must allow admin_t to read web_token_t (and neverallow
+#      writing it). Checked only when all three files exist, so
+#      fixture trees without them are unaffected. (Run-2255
+#      found page/docs promising a read the policy neverallowed;
+#      no human could sign in. Run-2355.)
 # It checks that references resolve, not that prose is true. Exit: 0
 # clean, 1 problems found, 2 usage / python3 missing.
 set -euo pipefail
@@ -141,6 +149,35 @@ for rel in files:
         # A question ("Is it faster than Debian?") claims nothing.
         if OVERCLAIM.search(line) and not NEGATION.search(line) and not line.rstrip().endswith("?"):
             problems.append(f"{rel}:{n}: unqualified overclaim: {line.strip()[:100]}")
+
+# Check 5: web-token wording vs SELinux policy (see header).
+_policy = os.path.join(root, "selinux/pure/policy.conf")
+_wording = [os.path.join(root, "docs/web-ui-auth-tls.md"),
+            os.path.join(root, "crates/oxidation-web/src/auth.rs")]
+if os.path.isfile(_policy) and all(os.path.isfile(p) for p in _wording):
+    _pol = open(_policy, encoding="utf-8").read()
+    _allow = re.search(
+        r"(?m)^allow\s+admin_t\s+web_token_t:file\s*\{([^}]*)\}", _pol)
+    _never = re.search(
+        r"(?m)^neverallow\s+admin_t\s+web_token_t:file\s*\{([^}]*)\}",
+        _pol)
+    if not _allow or not {"open", "read"} <= set(_allow.group(1).split()):
+        problems.append(
+            "selinux/pure/policy.conf: admin_t must be allowed to "
+            "read web_token_t (login page/docs tell the admin to "
+            "read /var/lib/oxidation/web-token)")
+    if not _never or not {"write", "append"} <= set(_never.group(1).split()) \
+            or {"open", "read"} & set(_never.group(1).split()):
+        problems.append(
+            "selinux/pure/policy.conf: admin_t web_token_t must be "
+            "neverallow write/append only, not read/open")
+    for _p in _wording:
+        _text = open(_p, encoding="utf-8").read()
+        if "/var/lib/oxidation/web-token" not in _text or "admin" not in _text:
+            problems.append(
+                f"{os.path.relpath(_p, root)}: must name the admin "
+                "read route for /var/lib/oxidation/web-token "
+                "(policy grants admin_t read; wording must match)")
 
 for p in problems:
     print(p, file=sys.stderr)

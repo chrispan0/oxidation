@@ -61,9 +61,10 @@ OUT = os.path.join(BUNDLE, "selinux-soak")
 
 # Same explained set as the gate's --strict-avc: the gate's own
 # crown-jewel read attempts from the admin shell.
+# admin_t -> web_token_t absent on purpose: admin-readable by
+# design, so a denial there is unexplained (run-2355).
 EXPLAINED = {
     ("admin_t", "ssh_host_key_t"),
-    ("admin_t", "web_token_t"),
     ("admin_t", "shadow_t"),
     ("admin_t", "ssh_conf_t"),
 }

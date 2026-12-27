@@ -256,7 +256,10 @@ def main() -> int:
             "id",
             "cat /proc/self/status",
             "cat /var/lib/oxidation/ssh/host_key",
-            "cat /var/lib/oxidation/web-token",
+            # Web token is admin-readable by design (dashboard
+            # sign-in); wc proves readability without printing
+            # the token into the gate transcript.
+            "wc -c /var/lib/oxidation/web-token",
             "cat /var/lib/oxidation/console/shadow",
         ], "crown jewels")
         if not PERMISSIVE:
@@ -264,6 +267,11 @@ def main() -> int:
                   not marker_seen(jewel_out, "PRIVATE KEY"))
             check("console shadow unreadable from admin shell",
                   not marker_seen(jewel_out, "$argon2"))
+            # 64 hex chars + newline; the count proves the read
+            # worked without the token entering the transcript.
+            check("web token readable from admin shell (wc only)",
+                  re.search(r"(?m)^\s*65\s+/var/lib/oxidation/web-token",
+                            jewel_out) is not None)
 
         # SSH key login: shell context and host-key denial there.
         ssh_cmd = [
@@ -333,9 +341,11 @@ def main() -> int:
         # The gate itself attempts crown-jewel reads from the
         # admin shell; those denials are the proof, explained
         # here, not unexplained AVCs.
+        # admin_t -> web_token_t is deliberately absent: the
+        # token is admin-readable, so any denial there is a
+        # real regression, not an explained gate attempt.
         explained = {
             ("admin_t", "ssh_host_key_t"),
-            ("admin_t", "web_token_t"),
             ("admin_t", "shadow_t"),
             ("admin_t", "ssh_conf_t"),
         }

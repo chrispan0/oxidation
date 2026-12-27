@@ -628,7 +628,7 @@ fn ensure_web_token(config: &FirstbootConfig) -> Result<bool, String> {
             .ok_or_else(|| format!("read web token {}: vanished", path.display()))?;
         if !valid_web_token(&existing) {
             return Err(
-                "existing web token is invalid; refusing to silently rotate it                  (replace /var/lib/oxidation/web-token and restart oxidation-web)"
+                "existing web token is invalid; refusing to silently rotate it                  (the admin shell cannot replace /var/lib/oxidation/web-token under the SELinux policy; fix it from a rescue/offline var edit, then reboot)"
                     .to_string(),
             );
         }
