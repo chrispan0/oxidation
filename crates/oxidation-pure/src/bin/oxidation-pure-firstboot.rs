@@ -31,7 +31,11 @@
 //! watching a console for a seed boot to fail. A seed volume
 //! that is present but cannot be mounted gets the same plain-
 //! English treatment when setup then fails, instead of only
-//! the `OXIDATION_SEED_MOUNT_FAIL` log line.
+//! the `OXIDATION_SEED_MOUNT_FAIL` log line, and so does a
+//! mounted seed volume whose seed file cannot be checked or
+//! read (an unlabelled ext4 seed under SELinux enforcing):
+//! that is a hard failure with the seed recovery message,
+//! never a silent fall-through to the wizard.
 
 use oxidation_pure::firstboot::{run_with_options, FirstbootConfig, SeedOptions};
 use oxidation_pure::seed;
@@ -772,14 +776,28 @@ fn seed_attempt_label(
     oxseed_dir: Option<&Path>,
     nocloud_dir: Option<&Path>,
 ) -> Option<&'static str> {
-    if oxseed_dir.is_some_and(|dir| dir.join(seed::SEED_FILE).exists()) {
+    if oxseed_dir.is_some_and(|dir| seed_file_attempted(&dir.join(seed::SEED_FILE))) {
         Some("OXSEED")
-    } else if nocloud_dir
-        .is_some_and(|dir| dir.join("meta-data").exists() || dir.join("user-data").exists())
-    {
+    } else if nocloud_dir.is_some_and(|dir| {
+        seed_file_attempted(&dir.join("meta-data")) || seed_file_attempted(&dir.join("user-data"))
+    }) {
         Some("NoCloud cidata")
     } else {
         None
+    }
+}
+
+/// Mirror of the library's seed presence probe
+/// (`seed_file_present` in `oxidation_pure::firstboot`): a
+/// seed file that cannot even be checked (EACCES on an
+/// unlabelled ext4 seed root under SELinux enforcing) counts
+/// as an attempted seed, so `main` labels the failure with
+/// the plain-English seed outcome instead of reporting a
+/// bare firstboot failure. Only `NotFound` means no seed.
+fn seed_file_attempted(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
@@ -1581,6 +1599,31 @@ mod tests {
         assert_eq!(
             seed_attempt_label(Some(&oxseed), Some(&cidata)),
             Some("OXSEED")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_attempt_label_counts_uncheckable_seed_file() {
+        // Regression (run-1955): unlabelled ext4 OXSEED under
+        // SELinux enforcing denied `search` on the seed root,
+        // `exists()` read that as "no seed", and no seed
+        // message was printed. A seed path that cannot be
+        // checked (here: under a regular file, NotADirectory,
+        // standing in for EACCES) must still label the attempt
+        // so the plain-English seed failure is printed.
+        let dir = std::env::temp_dir().join(format!(
+            "oxpure-seedlabel-uncheckable-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let not_a_dir = dir.join("volume");
+        fs::write(&not_a_dir, "not a directory").unwrap();
+        assert_eq!(seed_attempt_label(Some(&not_a_dir), None), Some("OXSEED"));
+        assert_eq!(
+            seed_attempt_label(None, Some(&not_a_dir)),
+            Some("NoCloud cidata")
         );
         let _ = fs::remove_dir_all(&dir);
     }

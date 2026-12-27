@@ -882,7 +882,41 @@ impl SeedOptions<'_> {
 /// already applied (marker on var) is ignored on later boots. A
 /// present-but-invalid seed is a hard error, not a silent fall
 /// through to the wizard: the operator fixes or removes it and
-/// reboots, and the boot log says why.
+/// reboots, and the boot log says why. A present-but-unreadable
+/// seed is the same hard error (see `seed_file_present`).
+/// Whether a seed file is there, distinguishing "absent" from
+/// "present but cannot be checked". `Path::exists` conflates
+/// the two (it returns false on any error), which silently
+/// ignored an unlabelled ext4 OXSEED volume under SELinux
+/// enforcing: the mount succeeded, firstboot was denied
+/// `search` on the unlabeled_t seed root, the seed looked
+/// absent, and the wizard was offered with no seed message
+/// (run-1955 gate proof, 2026-12-26). Only `NotFound` means
+/// absent (an empty seed volume, or no volume at that path);
+/// any other error is a hard, plain-English failure, exactly
+/// like a present-but-invalid seed, so the operator fixes or
+/// removes the volume instead of unknowingly setting the
+/// machine up by hand. The error names only our own mount
+/// path and the OS error: no seed contents are read, so no
+/// seed values can appear in it. A broken symlink counts as
+/// present and then fails the read, also loudly.
+fn seed_file_present(path: &Path, source: &str) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!(
+            "{source} seed volume is present but its seed file {} \
+             could not be checked: {error}. This happens when the \
+             volume's files carry no SELinux label first boot may \
+             read (an unlabelled ext4 seed volume under SELinux \
+             enforcing); refusing to ignore the seed. Re-create \
+             the seed volume as FAT (vfat), or remove it and \
+             reboot for console setup.",
+            path.display()
+        )),
+    }
+}
+
 pub fn run_with_options(
     config: &FirstbootConfig,
     options: &mut SeedOptions<'_>,
@@ -901,7 +935,7 @@ pub fn run_with_options(
     if !crate::seed::seed_already_applied(&effective.var_dir) {
         if let Some(dir) = &options.oxseed_dir {
             let seed_file = dir.join(crate::seed::SEED_FILE);
-            if seed_file.exists() {
+            if seed_file_present(&seed_file, "OXSEED")? {
                 let bytes = fs::read(&seed_file)
                     .map_err(|e| format!("read {}: {e}", seed_file.display()))?;
                 if bytes.len() > crate::seed::MAX_SEED_BYTES {
@@ -928,8 +962,8 @@ pub fn run_with_options(
         }
         if applied_source.is_none() {
             if let Some(dir) = &options.nocloud_dir {
-                let has_seed_files =
-                    dir.join("meta-data").exists() || dir.join("user-data").exists();
+                let has_seed_files = seed_file_present(&dir.join("meta-data"), "NoCloud cidata")?
+                    || seed_file_present(&dir.join("user-data"), "NoCloud cidata")?;
                 if has_seed_files {
                     let cloud = crate::cloudinit::load_nocloud_seed(dir)
                         .map_err(|e| format!("NoCloud seed invalid: {e}"))?;
@@ -1129,6 +1163,57 @@ mod tests {
         let mut over = at_cap;
         over.push(line(200));
         assert!(validate_authorized_keys(&over.join("\n")).is_err());
+    }
+
+    #[test]
+    fn seed_file_present_distinguishes_absent_from_uncheckable() {
+        let dir = temp_var("seed-probe");
+        // Absent file in a readable dir: no seed, fall through.
+        assert!(!seed_file_present(&dir.join("oxidation-seed.toml"), "OXSEED").unwrap());
+        // Present file: seed attempted.
+        fs::write(dir.join("oxidation-seed.toml"), "# seed\n").unwrap();
+        assert!(seed_file_present(&dir.join("oxidation-seed.toml"), "OXSEED").unwrap());
+        // Seed path under a regular file: metadata fails with
+        // NotADirectory, standing in for the EACCES an
+        // unlabelled ext4 seed root gives under SELinux
+        // enforcing (root in the test container bypasses DAC,
+        // so chmod cannot reproduce EACCES here). That must be
+        // a loud error, never "absent".
+        let not_a_dir = dir.join("volume");
+        fs::write(&not_a_dir, "not a directory").unwrap();
+        let error =
+            seed_file_present(&not_a_dir.join("oxidation-seed.toml"), "OXSEED").unwrap_err();
+        assert!(error.contains("present but its seed file"), "{error}");
+        assert!(error.contains("refusing to ignore the seed"), "{error}");
+        assert!(error.contains("FAT (vfat)"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_seed_volume_fails_closed_not_wizard() {
+        // Regression (run-1955): an unlabelled ext4 OXSEED
+        // volume mounted fine but was unreadable under SELinux
+        // enforcing, and firstboot silently offered the wizard
+        // as if no seed existed. A seed path that cannot be
+        // checked must hard-fail before the wizard is reached,
+        // for both seed sources.
+        for (label, oxseed) in [("oxseed-unreadable", true), ("cidata-unreadable", false)] {
+            let var = temp_var(label);
+            let not_a_dir = var.join("volume");
+            fs::write(&not_a_dir, "not a directory").unwrap();
+            let mut wizard = || -> Result<crate::seed::SeedConfig, String> {
+                Err("wizard must not run for an unreadable seed".to_string())
+            };
+            let mut options = SeedOptions {
+                oxseed_dir: oxseed.then(|| not_a_dir.clone()),
+                nocloud_dir: (!oxseed).then(|| not_a_dir.clone()),
+                wizard: Some(&mut wizard),
+            };
+            let error = run_with_options(&config(var.clone()), &mut options).unwrap_err();
+            assert!(error.contains("present but its seed file"), "{error}");
+            assert!(error.contains("refusing to ignore the seed"), "{error}");
+            let _ = fs::remove_dir_all(&var);
+        }
     }
 
     #[test]
