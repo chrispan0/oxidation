@@ -314,6 +314,33 @@ impl RetentionSchedule {
         }
         self.last_purged_day = day;
     }
+
+    /// True while a day rollover still owes a successful purge.
+    fn purge_pending(&self, day: u64) -> bool {
+        day != self.last_purged_day
+    }
+}
+
+/// How long the retention thread sleeps between schedule checks.
+/// A pending purge (failed persist) retries on the same 60s throttle
+/// `maybe_purge` enforces. Otherwise sleep until the next UTC day
+/// boundary, capped at an hour so a forward wall-clock jump delays
+/// the purge by at most that cap instead of a full day. This replaces
+/// checking on every 200ms accept poll: the purge still runs at the
+/// day rollover while idle, without quantizing connection accepts.
+fn retention_check_delay(epoch_secs: u64, purge_pending: bool) -> Duration {
+    if purge_pending {
+        return Duration::from_secs(60);
+    }
+    let to_boundary = 86_400 - (epoch_secs % 86_400);
+    Duration::from_secs(to_boundary.min(3_600))
+}
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn main() -> ExitCode {
@@ -350,11 +377,6 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Non-blocking accept so the retention schedule runs while idle.
-    if let Err(e) = listener.set_nonblocking(true) {
-        eprintln!("listen {listen_addr}: {e}");
-        return ExitCode::FAILURE;
-    }
     eprintln!(
         "oxidation-telemetry-receiver listening on {listen_addr} (retention {}d, per-id {}/day, global {}/day; peer addresses are not logged)",
         opts.retention_days, opts.per_id_per_day, opts.global_per_day
@@ -369,15 +391,35 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Accept loop: one thread per connection (bounded), retention purge on
-/// the accept thread while idle. Peer addresses are never read or logged.
+/// Accept loop: one thread per connection (bounded). Blocking accept,
+/// so a connection is served as soon as it arrives instead of up to a
+/// 200ms poll later (host harness, BITSoc, idle healthz connect-to-
+/// response: median 90.52ms, p95 193.00ms, n=51 before this change).
+/// The retention schedule that used to ride the accept poll runs on
+/// its own thread (see `retention_check_delay`), so records still
+/// expire at the day rollover while idle. There is no in-process
+/// shutdown path to preserve: the receiver stops by process signal,
+/// which blocking accept does not impede. Peer addresses are never
+/// read or logged.
 fn serve(listener: &TcpListener, shared: &Arc<Shared>) {
-    let mut retention = RetentionSchedule::new(today());
-    loop {
-        {
-            let mut store = lock(&shared.store);
-            retention.maybe_purge(&mut store, &shared.store_path, today());
+    let retention_shared = Arc::clone(shared);
+    std::thread::spawn(move || {
+        let mut retention = RetentionSchedule::new(today());
+        loop {
+            let day = today();
+            {
+                let mut store = lock(&retention_shared.store);
+                retention.maybe_purge(&mut store, &retention_shared.store_path, day);
+            }
+            std::thread::sleep(retention_check_delay(
+                epoch_secs(),
+                retention.purge_pending(day),
+            ));
         }
+    });
+    // Blocking accept even if a caller left the listener non-blocking.
+    let _ = listener.set_nonblocking(false);
+    loop {
         match listener.accept() {
             // Peer address is deliberately never read, logged, or stored.
             Ok((mut stream, _peer)) => {
@@ -395,10 +437,12 @@ fn serve(listener: &TcpListener, shared: &Arc<Shared>) {
                     shared.active.fetch_sub(1, Ordering::SeqCst);
                 });
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            Err(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            // EMFILE/ENFILE and friends return at once from a blocking
+            // accept too; back off instead of spinning (same 100ms
+            // anti-spin the agent/web accept loops use). The old loop
+            // spun on these errors with no sleep at all.
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
     }
 }
@@ -431,7 +475,6 @@ mod tests {
         // Regression: the synchronous accept loop let one stalled
         // connection time out every queued POST (public ingest timeout).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let shared = Arc::new(Shared {
             store: Mutex::new(Store::new(90)),
@@ -518,5 +561,74 @@ mod tests {
         assert!(store.records.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn retention_check_delay_wakes_at_rollover_and_retries_pending() {
+        let day = 86_400 * 100;
+        // Pending purge retries on the 60s throttle, whenever it is.
+        assert_eq!(retention_check_delay(day, true), Duration::from_secs(60));
+        assert_eq!(
+            retention_check_delay(day + 86_399, true),
+            Duration::from_secs(60)
+        );
+        // Settled schedule sleeps to the boundary, capped at an hour
+        // so a forward clock jump cannot defer the purge a full day.
+        assert_eq!(
+            retention_check_delay(day + 3_600, false),
+            Duration::from_secs(3_600)
+        );
+        assert_eq!(
+            retention_check_delay(day + 86_300, false),
+            Duration::from_secs(100)
+        );
+        assert_eq!(
+            retention_check_delay(day + 86_399, false),
+            Duration::from_secs(1)
+        );
+        // Pending state tracks the last successful purge day.
+        let schedule = RetentionSchedule::new(100);
+        assert!(!schedule.purge_pending(100));
+        assert!(schedule.purge_pending(101));
+    }
+
+    #[test]
+    fn idle_accept_is_not_quantized_to_a_poll() {
+        // Regression: non-blocking accept + flat 200ms WouldBlock sleep
+        // delayed an idle connection's response by up to 200ms
+        // (median ~90ms on the BITSoc host harness).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Shared {
+            store: Mutex::new(Store::new(90)),
+            limiter: Mutex::new(RateLimiter::new(4, 100)),
+            store_path: None,
+            active: AtomicUsize::new(0),
+        });
+        let server = Arc::clone(&shared);
+        std::thread::spawn(move || serve(&listener, &server));
+        let mut samples = Vec::new();
+        for i in 0..5 {
+            // Idle past the old poll interval, at a shifting phase.
+            std::thread::sleep(Duration::from_millis(210 + i * 37));
+            let started = Instant::now();
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            assert!(resp.contains("200"), "healthz did not return 200");
+            samples.push(started.elapsed());
+        }
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        assert!(
+            median < Duration::from_millis(25),
+            "idle accept median {median:?} still looks poll-quantized"
+        );
     }
 }
