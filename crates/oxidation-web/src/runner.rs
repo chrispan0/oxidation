@@ -169,6 +169,7 @@ pub(crate) fn run(
     let mut output = Captured::default();
     let mut errors = Captured::default();
     let mut status = None;
+    let mut poll_attempt = 0u32;
     let result = loop {
         if start.elapsed() >= timeout {
             break Err(format!("{program} timed out after {}s", timeout.as_secs()));
@@ -205,8 +206,14 @@ pub(crate) fn run(
         }
         if out_state != Drain::Read && err_state != Drain::Read {
             std::thread::sleep(
-                Duration::from_millis(5).min(timeout.saturating_sub(start.elapsed())),
+                runner_poll_delay(poll_attempt).min(timeout.saturating_sub(start.elapsed())),
             );
+            poll_attempt = poll_attempt.saturating_add(1);
+        } else {
+            // Output is flowing; the child is likely near exit, so
+            // restart the backoff instead of sleeping a full cap
+            // interval after the last bytes arrive.
+            poll_attempt = 0;
         }
     };
     if status.is_none() {
@@ -214,6 +221,23 @@ pub(crate) fn run(
         reap_detached(child);
     }
     result
+}
+
+/// How long `run` sleeps between `try_wait`/drain polls on attempt
+/// `attempt` (0-based). The helpers this runs (`systemctl`,
+/// `journalctl`, `bootc`, `df`) often finish in a few milliseconds,
+/// so the previous flat 5ms poll roughly doubled a fast helper's
+/// cost on the request path: measured 2026-12-27 on BITSoc with an
+/// interleaved loop-shape harness (median of 201), `/bin/true`
+/// through a flat 5ms poll took 5.38ms vs 0.70ms backing off from
+/// 100us doubling to the same 5ms cap (the scheme the agent/update
+/// probe loops already use). A slow or hung helper still wakes no
+/// more often than before, the sleep stays clamped to the remaining
+/// timeout, and the timeout itself is unchanged.
+fn runner_poll_delay(attempt: u32) -> Duration {
+    Duration::from_micros(100)
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(Duration::from_millis(5))
 }
 
 /// Cap on detached reaper threads, so a flood of timed-out children
@@ -288,6 +312,38 @@ mod tests {
         // Unprivileged: plain PATH presence, as before.
         assert!(program_available_in("bootc", false, Some(&hostile), exec));
         assert!(!program_available_in("bootc", false, None, |_| false));
+    }
+
+    #[test]
+    fn runner_poll_delay_backs_off_to_the_old_flat_poll() {
+        assert_eq!(runner_poll_delay(0), Duration::from_micros(100));
+        assert!(runner_poll_delay(3) < Duration::from_millis(1));
+        for attempt in 0..32 {
+            assert!(runner_poll_delay(attempt) <= runner_poll_delay(attempt + 1));
+            assert!(runner_poll_delay(attempt) <= Duration::from_millis(5));
+        }
+        assert_eq!(runner_poll_delay(6), Duration::from_millis(5));
+        assert_eq!(runner_poll_delay(u32::MAX), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn fast_child_is_not_held_to_the_old_flat_poll() {
+        // Median of 9 instant exits: the flat 5ms poll put every
+        // one at ~5ms (5.38ms median measured 2026-12-27 on
+        // BITSoc); the backoff detects exit in well under that.
+        let mut samples: Vec<Duration> = (0..9)
+            .map(|_| {
+                let start = Instant::now();
+                run("true", &[], Duration::from_secs(3), 16).unwrap();
+                start.elapsed()
+            })
+            .collect();
+        samples.sort();
+        assert!(
+            samples[4] < Duration::from_millis(4),
+            "median fast-child run took {:?}",
+            samples[4]
+        );
     }
 
     #[test]

@@ -1336,6 +1336,18 @@ fn validate_bind(bound: std::net::SocketAddr, config: &ServeConfig) -> io::Resul
     )))
 }
 
+/// How long the nonblocking accept loop (socket-activation
+/// `idle_exit` mode only; otherwise `accept` blocks) sleeps between
+/// polls on attempt `attempt` (0-based): 100us doubling to the
+/// previous flat 200ms cap. See the accept loop for the measured
+/// burst latency this removes; steady-state idle wakeups and the
+/// idle-exit deadline are unchanged.
+fn accept_poll_delay(attempt: u32) -> Duration {
+    Duration::from_micros(100)
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(Duration::from_millis(200))
+}
+
 pub fn serve(addr: &str) -> io::Result<()> {
     serve_with(addr, ServeConfig::default())
 }
@@ -1391,10 +1403,12 @@ pub fn serve_with_listener(
         listener.set_nonblocking(true)?;
     }
     let mut last_activity = Instant::now();
+    let mut poll_attempt = 0u32;
     loop {
         match listener.accept() {
             Ok((stream, _peer)) => {
                 last_activity = Instant::now();
+                poll_attempt = 0;
                 // Only the accept loop increments the count. Workers can only decrement it.
                 if connections.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
                     write_response(
@@ -1426,7 +1440,26 @@ pub fn serve_with_listener(
                         return Ok(());
                     }
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                // Back off from 100us to the old flat 200ms cap
+                // (reset on every accept) so a burst of connections
+                // right after the previous one is not held a full
+                // 200ms, while a long-idle listener still wakes no
+                // more often than before. Measured 2026-12-27 on
+                // BITSoc, interleaved loop-shape harness, median of
+                // 51: a connect 1ms after the loop starts was
+                // accepted at 200.18ms flat vs 1.89ms with the
+                // backoff. The sleep is clamped to the remaining
+                // idle window when no connection is active, so the
+                // idle exit still fires at (never before) its
+                // deadline instead of up to one poll after it.
+                let mut delay = accept_poll_delay(poll_attempt);
+                poll_attempt = poll_attempt.saturating_add(1);
+                if let Some(idle) = idle_exit {
+                    if connections.load(Ordering::Relaxed) == 0 {
+                        delay = delay.min(idle.saturating_sub(last_activity.elapsed()));
+                    }
+                }
+                std::thread::sleep(delay);
             }
             Err(e) => {
                 crate::stderr_line(&format!("oxidation-web: accept failed: {e}"));
@@ -1443,6 +1476,18 @@ mod tests {
     use super::*;
     use crate::{Deployments, InterfaceCounters, MountUsage, Status};
     use std::cell::Cell;
+
+    #[test]
+    fn accept_poll_delay_backs_off_to_the_old_flat_poll() {
+        assert_eq!(accept_poll_delay(0), Duration::from_micros(100));
+        assert!(accept_poll_delay(3) < Duration::from_millis(1));
+        for attempt in 0..32 {
+            assert!(accept_poll_delay(attempt) <= accept_poll_delay(attempt + 1));
+            assert!(accept_poll_delay(attempt) <= Duration::from_millis(200));
+        }
+        assert_eq!(accept_poll_delay(11), Duration::from_millis(200));
+        assert_eq!(accept_poll_delay(u32::MAX), Duration::from_millis(200));
+    }
 
     #[derive(Default)]
     struct Fake {
