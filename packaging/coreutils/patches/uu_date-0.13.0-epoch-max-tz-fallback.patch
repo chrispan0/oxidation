@@ -1,0 +1,313 @@
+--- a/src/date.rs
++++ b/src/date.rs
+@@ -67,6 +67,159 @@
+     jiff::tz::TimeZone::UTC
+ }
+ 
++/// The local time zone for display and for parsing zone-less input.
++///
++/// `TimeZone::try_system` already handles IANA names, TZif paths and
++/// valid POSIX TZ strings. What it rejects -- and glibc accepts -- is
++/// a `TZ` value that names no zoneinfo file and is not a complete
++/// POSIX rule, such as `TZ=Bogus/Zone` or `TZ=Bogus`: glibc then
++/// falls back to parsing it as a POSIX rule with a zero offset, so
++/// GNU `date` prints the leading name for `%Z` (`Bogus +0000`) where
++/// a plain system-zone fallback prints `UTC`. Reproduce that
++/// fallback instead of silently renaming the zone.
++#[cfg(not(target_env = "ohos"))]
++fn system_time_zone() -> TimeZone {
++    if let Ok(tz) = TimeZone::try_system() {
++        return tz;
++    }
++    if let Ok(tz_env) = std::env::var("TZ") {
++        if let Some(tz) = glibc_tz_fallback(&tz_env) {
++            return tz;
++        }
++    }
++    TimeZone::system()
++}
++
++/// glibc's fallback for a `TZ` value that is neither a zoneinfo file
++/// nor a complete POSIX rule: take the standard-time name (a run of
++/// letters, or a `<...>` quoted name) and the offset that follows it
++/// if there is one (zero otherwise), and ignore the rest. A name
++/// shorter than three letters is not a name at all to glibc, which
++/// then uses UTC with an empty abbreviation. Absolute paths that do
++/// not name a readable TZif file get the same empty-abbreviation
++/// UTC. Returns `None` for an empty value (the caller's default
++/// applies, as it does for glibc).
++#[cfg(not(target_env = "ohos"))]
++fn glibc_tz_fallback(tz_env: &str) -> Option<TimeZone> {
++    let value = tz_env.strip_prefix(':').unwrap_or(tz_env);
++    if value.is_empty() {
++        return None;
++    }
++    if let Ok(tz) = TimeZone::posix(value) {
++        return Some(tz);
++    }
++    // jiff has no empty-abbreviation zone; use a sentinel name
++    // that `substitute_tz_abbreviation` renders as empty, so a
++    // genuine UTC zone (including `-u`) still prints `UTC`.
++    let empty_abbreviation_utc = || {
++        TimeZone::posix("<-00>0")
++            .ok()
++            .or(Some(TimeZone::UTC))
++    };
++    if value.starts_with('/') {
++        return empty_abbreviation_utc();
++    }
++    let (name, rest) = if let Some(quoted) = value.strip_prefix('<') {
++        let end = quoted.find('>')?;
++        (&value[..end + 2], &quoted[end + 1..])
++    } else {
++        let end = value
++            .find(|c: char| !c.is_ascii_alphabetic())
++            .unwrap_or(value.len());
++        if end < 3 {
++            return empty_abbreviation_utc();
++        }
++        (&value[..end], &value[end..])
++    };
++    // Optional POSIX offset: [+-]hh[:mm[:ss]]. Anything else after
++    // the name (a `/`, a DST name with no rule, ...) means glibc
++    // keeps the zero offset.
++    let offset_len = {
++        let bytes = rest.as_bytes();
++        let mut i = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
++        let digits_start = i;
++        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b':') {
++            i += 1;
++        }
++        if i > digits_start && bytes[digits_start].is_ascii_digit() {
++            i
++        } else {
++            0
++        }
++    };
++    let offset = if offset_len == 0 { "0" } else { &rest[..offset_len] };
++    let rest = &rest[offset_len..];
++    // A DST name with no transition rule gets glibc's default
++    // (post-2007 US) rules: `ABC5DEF` is DEF at UTC-4 in June.
++    let dst_end = rest
++        .find(|c: char| !c.is_ascii_alphabetic())
++        .unwrap_or(rest.len());
++    if dst_end >= 3 && offset_len > 0 {
++        let dst = &rest[..dst_end];
++        if let Ok(tz) = TimeZone::posix(&format!("{name}{offset}{dst},M3.2.0,M11.1.0")) {
++            return Some(tz);
++        }
++    }
++    TimeZone::posix(&format!("{name}{offset}"))
++        .ok()
++        .or_else(empty_abbreviation_utc)
++}
++
++/// A pure `@<seconds>[.<fraction>]` input that the general parser
++/// rejected only because the instant is outside `jiff::Timestamp`'s
++/// range (whose maximum, chosen so any offset still lands in the
++/// civil range, is 9999-12-30 22:00:00 UTC -- before the end of
++/// 9999). GNU accepts `@253402300799` (9999-12-31 23:59:59 UTC) and
++/// beyond, so route those instants through the extended-year
++/// representation the formatter already handles. Instants whose
++/// year is negative stay rejected: the extended representation
++/// cannot hold them.
++fn parse_pure_epoch(input: &str, now: &Zoned) -> Option<ParsedDateTime> {
++    let rest = input.trim().strip_prefix('@')?;
++    let (negative, rest) = match rest.strip_prefix('-') {
++        Some(rest) => (true, rest),
++        None => (false, rest.strip_prefix('+').unwrap_or(rest)),
++    };
++    let (seconds, fraction) = match rest.split_once('.') {
++        Some((seconds, fraction)) => (seconds, fraction),
++        None => (rest, ""),
++    };
++    if seconds.is_empty()
++        || !seconds.bytes().all(|b| b.is_ascii_digit())
++        || !fraction.bytes().all(|b| b.is_ascii_digit())
++    {
++        return None;
++    }
++    let magnitude: i64 = seconds.parse().ok()?;
++    let mut nanos: u32 = {
++        let mut digits = fraction.as_bytes().to_vec();
++        digits.truncate(9);
++        while digits.len() < 9 {
++            digits.push(b'0');
++        }
++        std::str::from_utf8(&digits).ok()?.parse().ok()?
++    };
++    // Floor, like the general parser: @-1.5 is 1969-12-31 23:59:58.5.
++    let unix_seconds = if negative {
++        if nanos == 0 {
++            magnitude.checked_neg()?
++        } else {
++            nanos = 1_000_000_000 - nanos;
++            magnitude.checked_neg()?.checked_sub(1)?
++        }
++    } else {
++        magnitude
++    };
++    if let Ok(timestamp) = Timestamp::new(unix_seconds, nanos as i32) {
++        return Some(ParsedDateTime::InRange(
++            timestamp.to_zoned(now.time_zone().clone()),
++        ));
++    }
++    ExtendedDateTime::from_unix_seconds(unix_seconds, nanos, 0)
++        .ok()
++        .map(ParsedDateTime::Extended)
++}
++
+ // Options
+ const DATE: &str = "date";
+ const HOURS: &str = "hours";
+@@ -476,7 +629,7 @@
+         }
+         #[cfg(not(target_env = "ohos"))]
+         {
+-            Zoned::now()
++            Timestamp::now().to_zoned(system_time_zone())
+         }
+     };
+ 
+@@ -643,7 +796,7 @@
+             #[cfg(target_env = "ohos")]
+             let date = ts.to_zoned(ohos_system_zone());
+             #[cfg(not(target_env = "ohos"))]
+-            let date = ts.to_zoned(TimeZone::try_system().unwrap_or(TimeZone::UTC));
++            let date = ts.to_zoned(system_time_zone());
+             let iter = std::iter::once(Ok(ParsedDateTime::InRange(date)));
+             Box::new(iter)
+         }
+@@ -652,7 +805,7 @@
+             #[cfg(target_env = "ohos")]
+             let date = resolution.to_zoned(ohos_system_zone());
+             #[cfg(not(target_env = "ohos"))]
+-            let date = resolution.to_zoned(TimeZone::system());
++            let date = resolution.to_zoned(system_time_zone());
+             let iter = std::iter::once(Ok(ParsedDateTime::InRange(date)));
+             Box::new(iter)
+         }
+@@ -829,6 +982,53 @@
+     Cow::Owned(substitute_epoch_seconds_value(fmt, seconds))
+ }
+ 
++
++/// Expand `%Z` before jiff sees it: jiff's strtime always uppercases
++/// the abbreviation, but GNU prints the zone name as-is (`Bogus` for
++/// `TZ=Bogus/Zone`, see `glibc_tz_fallback`), with `%#Z` lowercasing
++/// and `%^Z` uppercasing. Width and the `-`/`_`/`0` padding flags
++/// follow GNU's string padding.
++fn substitute_tz_abbreviation<'a>(fmt: &'a str, date: &Zoned) -> Cow<'a, str> {
++    if !fmt.contains('%') || !fmt.contains('Z') {
++        return Cow::Borrowed(fmt);
++    }
++    let abbreviation = date
++        .time_zone()
++        .to_offset_info(date.timestamp())
++        .abbreviation()
++        .to_string();
++    // Sentinel for glibc's empty abbreviation (see
++    // `glibc_tz_fallback`); GNU prints nothing for `%Z` there.
++    let abbreviation = if abbreviation == "-00" {
++        String::new()
++    } else {
++        abbreviation
++    };
++    Cow::Owned(rewrite_format_specifiers(fmt, |_, specifier, spec| {
++        if specifier != b'Z' || spec.width.is_some_and(|width| width > u16::MAX as usize) {
++            return None;
++        }
++        let mut value = if spec.flags.contains('#') {
++            abbreviation.to_lowercase()
++        } else if spec.flags.contains('^') {
++            abbreviation.to_uppercase()
++        } else {
++            abbreviation.clone()
++        };
++        if let Some(width) = spec.width {
++            if width > value.len() && !spec.flags.contains('-') {
++                let pad = if spec.flags.contains('0') && !spec.flags.contains('_') {
++                    '0'
++                } else {
++                    ' '
++                };
++                value = format!("{}{value}", pad.to_string().repeat(width - value.len()));
++            }
++        }
++        Some(value.replace('%', "%%"))
++    }))
++}
++
+ fn timestamp_seconds_floor(timestamp: Timestamp) -> i64 {
+     timestamp.as_second() - i64::from(timestamp.subsec_nanosecond() < 0)
+ }
+@@ -1451,6 +1651,7 @@
+     // produces already agrees with GNU, so only `%s` needs correcting; rewrite it
+     // to the floored epoch second before jiff sees the format string.
+     let fmt = &*substitute_epoch_seconds(fmt, date);
++    let fmt = &*substitute_tz_abbreviation(fmt, date);
+     let fmt = &*strip_o_modifier(fmt);
+ 
+     // Check if format string has GNU modifiers (width/flags) and format if present
+@@ -2244,7 +2445,10 @@
+             Ok(ParsedDateTime::InRange(result))
+         }
+         Ok(ParsedDateTime::Extended(date)) => Ok(ParsedDateTime::Extended(date)),
+-        Err(e) => Err((escape_for_error(input_str.as_bytes()), e)),
++        Err(e) => match parse_pure_epoch(input_str, now) {
++            Some(parsed) => Ok(parsed),
++            None => Err((escape_for_error(input_str.as_bytes()), e)),
++        },
+     }
+ }
+ 
+@@ -2422,6 +2626,49 @@
+         assert_eq!(parse_military_timezone_with_offset("9m"), None); // Starts with digit
+     }
+ 
++
++    #[test]
++    fn test_parse_pure_epoch_beyond_timestamp_range() {
++        let now = "2025-03-15T20:00:00+00:00[UTC]".parse::<Zoned>().unwrap();
++        // 9999-12-31 23:59:59 UTC: past jiff::Timestamp::MAX, which
++        // GNU accepts; must come back as an extended date, not error.
++        for input in ["@253402300799", "@253402300800", "@253402300799.5"] {
++            let parsed = parse_date(input, &now, DebugOptions::new(false, false))
++                .unwrap_or_else(|_| panic!("{input} should parse"));
++            assert!(
++                matches!(parsed, ParsedDateTime::Extended(_)),
++                "{input} should be extended"
++            );
++        }
++        // Genuinely invalid inputs stay invalid.
++        for input in ["@bogus", "@253402300799x", "@"] {
++            assert!(
++                parse_date(input, &now, DebugOptions::new(false, false)).is_err(),
++                "{input} should not parse"
++            );
++        }
++    }
++
++    #[cfg(not(target_env = "ohos"))]
++    #[test]
++    fn test_glibc_tz_fallback_names() {
++        // glibc: an unknown zone name becomes a POSIX rule with a
++        // zero offset, keeping the leading name as abbreviation.
++        for (value, abbreviation) in [
++            ("Bogus/Zone", "Bogus"),
++            ("Bogus", "Bogus"),
++            (":Bogus/Zone", "Bogus"),
++            ("America/Bogus", "America"),
++            ("ABC", "ABC"),
++        ] {
++            let tz = glibc_tz_fallback(value).unwrap();
++            let info = tz.to_offset_info(Timestamp::UNIX_EPOCH);
++            assert_eq!(info.abbreviation(), abbreviation, "TZ={value}");
++            assert_eq!(info.offset().seconds(), 0, "TZ={value}");
++        }
++        assert!(glibc_tz_fallback("").is_none());
++    }
++
+     #[test]
+     fn test_abbreviation_resolves_relative_date_against_now() {
+         let now = "2025-03-15T20:00:00+00:00[UTC]".parse::<Zoned>().unwrap();

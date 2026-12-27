@@ -414,8 +414,16 @@ helper as ls/cp and birth time via statx; `du --time=birth`/
 `creation`, which GNU rejects and uutils accepted while
 printing `???` for every entry, is now rejected like GNU
 (uu_du patch). After: stat 64/64, du 72/72 identical to GNU
-in that corpus (date 83/85 remains: `@253402300799` rejected,
-bogus-TZ name; not yet fixed).
+in that corpus. The last two date cases closed the same day
+(uu_date patch): `@253402300799` (9999-12-31 23:59:59 UTC) was
+rejected because jiff's timestamp maximum is 9999-12-30 22:00 UTC
+and the parser's extended-year fallback does not run for @-forms,
+so pure @-inputs past that maximum now use the extended-year
+formatter; and `TZ=Bogus/Zone` printed `UTC` for `%Z` where glibc
+falls back to a POSIX rule keeping the leading name at a zero
+offset (`Bogus +0000`), which uu_date now reproduces for any TZ
+naming no zoneinfo file and no complete POSIX rule. Date is
+85/85 in that corpus after the patch (376/376 overall).
 
 Still waiting on libselinux/rsguard, and not shipped at all
 (command not found, not silently wrong): `chcon`, `runcon`
