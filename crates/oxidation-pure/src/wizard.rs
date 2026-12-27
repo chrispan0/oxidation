@@ -12,8 +12,11 @@
 //!   console password (echo off, typed twice). Passwords are
 //!   Argon2id-hashed in memory; plaintext is never written.
 //! - Nothing is written until the operator confirms the summary
-//!   with `YES`. Timeout, EOF, Ctrl-C, too many bad answers, or a
-//!   non-`YES` confirmation all abort with nothing written, and
+//!   with `YES`. A mistyped confirmation (`yes`, empty, a typo)
+//!   retries in place, bounded, so answers already entered are
+//!   not thrown away; an explicit `NO` aborts at once. Timeout,
+//!   EOF, Ctrl-C, too many bad answers, or an explicit decline
+//!   all abort with nothing written, and
 //!   firstboot then fails closed exactly as before this wizard
 //!   existed: no network services, console rescue only.
 //! - The state machine is IO-agnostic ([`WizardIo`]) so tests
@@ -359,8 +362,25 @@ fn run_wizard_steps(
                      still gives you a full\n\
                      login and network services until reboot.\n\n",
                 );
-                let cont = io.prompt("Continue with live / trial setup? [Y/n]: ")?;
-                if matches!(cont.trim(), "" | "y" | "Y" | "yes" | "YES") {
+                // A typo here ("live", "ok") is not a decline:
+                // retry in place, bounded, instead of aborting
+                // the whole setup. Only an explicit no declines.
+                let mut continued = false;
+                for cont_attempt in 0..MAX_ATTEMPTS {
+                    let cont = io.prompt("Continue with live / trial setup? [Y/n]: ")?;
+                    match cont.trim().to_ascii_lowercase().as_str() {
+                        "" | "y" | "yes" => {
+                            continued = true;
+                            break;
+                        }
+                        "n" | "no" => break,
+                        _ => io.say(&format!(
+                            "  Answer y to continue live, or n to stop; {}.\n",
+                            retry_hint(cont_attempt)
+                        )),
+                    }
+                }
+                if continued {
                     break;
                 }
                 return Err(WizardError::Aborted(
@@ -442,13 +462,44 @@ fn run_wizard_steps(
          \x20 admin user: {admin_user}\n\
          \x20 hostname:   {hostname}\n\
          \x20 credential: {credential_summary}\n\
-         Type YES and this identity is written for this boot,\n\
-         network services start, and a login prompt follows.\n\
-         Anything else aborts with nothing written; setup can\n\
-         be rerun from the console prompt.\n"
+         Type YES (capitals) and this identity is written for\n\
+         this boot, network services start, and\n\
+         a login prompt follows. Type NO to abort, nothing\n\
+         written. A\n\
+         mistyped answer just asks again; the names and\n\
+         credential above are kept.\n"
     ));
-    let confirm = io.prompt("Type YES to write this identity: ")?;
-    if confirm.trim() != "YES" {
+    // The costliest typo in the wizard used to be here: every
+    // answer (including a pasted key or a twice-typed password)
+    // was discarded because "yes" is not "YES". Retry in place,
+    // bounded like every other prompt; only an explicit NO, or
+    // exhausting the tries, aborts -- still nothing written.
+    let mut confirmed = false;
+    for attempt in 0..MAX_ATTEMPTS {
+        let confirm = io.prompt("Type YES to write this identity, or NO to abort: ")?;
+        let confirm = confirm.trim();
+        if confirm == "YES" {
+            confirmed = true;
+            break;
+        }
+        if confirm.eq_ignore_ascii_case("no") || confirm.eq_ignore_ascii_case("n") {
+            return Err(WizardError::Aborted(
+                "confirmation declined (NO); nothing was written".to_string(),
+            ));
+        }
+        let why = if confirm.eq_ignore_ascii_case("yes") || confirm.eq_ignore_ascii_case("y") {
+            "That was not YES in capitals; nothing is written yet"
+        } else if confirm.is_empty() {
+            "Empty answer; nothing is written yet"
+        } else {
+            "Not YES or NO; nothing is written yet"
+        };
+        io.say(&format!(
+            "  {why}; your answers above are kept, {}.\n",
+            retry_hint(attempt)
+        ));
+    }
+    if !confirmed {
         return Err(WizardError::Aborted(
             "confirmation was not YES; nothing was written".to_string(),
         ));
@@ -1057,6 +1108,57 @@ mod tests {
         ] {
             assert!(io.said.contains(needle), "missing {needle}: {}", io.said);
         }
+    }
+
+    #[test]
+    fn mistyped_confirmation_retries_without_losing_answers() {
+        // Regression: "yes" (or an empty/typo answer) at the
+        // final prompt aborted the wizard and discarded the
+        // username, hostname and credential already entered.
+        let mut io = MockIo::new(
+            &["1", "chris", "pure-01", "1", TEST_PUB, "", "yes", "", "YES"],
+            &[],
+        );
+        let seed = run(&mut io).unwrap();
+        assert_eq!(seed.admin_user.as_deref(), Some("chris"));
+        assert_eq!(seed.hostname.as_deref(), Some("pure-01"));
+        assert_eq!(seed.authorized_keys.len(), 1);
+        assert!(io.said.contains("not YES in capitals"), "{}", io.said);
+        assert!(io.said.contains("Empty answer"), "{}", io.said);
+        assert!(
+            io.said.contains("your answers above are kept"),
+            "{}",
+            io.said
+        );
+        assert!(io.said.contains("Type YES (capitals)"), "{}", io.said);
+        // Explicit NO still aborts at once, nothing produced.
+        let mut io = MockIo::new(&["", "", "", "1", TEST_PUB, "", "NO"], &[]);
+        assert!(matches!(
+            run(&mut io),
+            Err(WizardError::Aborted(why)) if why.contains("declined (NO)")
+        ));
+        // Bounded: three mistypes exhaust and abort, with the
+        // recovery line, rather than looping forever.
+        let mut io = MockIo::new(&["", "", "", "1", TEST_PUB, "", "maybe", "ok", "sure"], &[]);
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
+        assert!(io.said.contains("no tries left in this run"), "{}", io.said);
+        assert!(io.said.contains("Setup did not finish"), "{}", io.said);
+    }
+
+    #[test]
+    fn mistyped_live_continue_retries_instead_of_declining() {
+        // "live"/"ok" at Continue-live is a typo, not a decline.
+        let mut io = MockIo::new(&["2", "live", "y", "", "", "1", TEST_PUB, "", "YES"], &[]);
+        let seed = run(&mut io).unwrap();
+        assert_eq!(seed.authorized_keys.len(), 1);
+        assert!(
+            io.said.contains("Answer y to continue live, or n to stop"),
+            "{}",
+            io.said
+        );
+        // Explicit n still declines immediately.
+        let mut io = MockIo::new(&["2", "no"], &[]);
+        assert!(matches!(run(&mut io), Err(WizardError::Aborted(_))));
     }
 
     #[test]
