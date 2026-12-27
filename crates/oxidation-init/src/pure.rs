@@ -814,6 +814,15 @@ fn mount_pseudo_filesystems() {
 
 fn load_modules(modules: &[PathBuf]) {
     for path in modules {
+        // Stage 2 re-runs this list after switch_root with every
+        // module already live; a /sys/module check replaces
+        // re-reading each .ko for the kernel's EEXIST (see
+        // devmgr::module_already_loaded). First-boot behaviour is
+        // unchanged: nothing is loaded yet, so nothing skips.
+        if crate::devmgr::module_already_loaded(Path::new("/sys/module"), path) {
+            log(&format!("module {} already present", path.display()));
+            continue;
+        }
         match File::open(path) {
             Ok(file) => match rustix::system::finit_module(&file, c"", 0) {
                 Ok(()) => log(&format!("loaded module {}", path.display())),

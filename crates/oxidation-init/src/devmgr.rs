@@ -12,6 +12,11 @@
 //!   partitions must not depend on alias data being present), so
 //!   coldplug is additive: a missing alias file degrades to the old
 //!   behaviour, loudly logged, never to a failed boot.
+//! - Already-loaded modules are skipped via `/sys/module`
+//!   (`module_already_loaded`): stage 2 PID 1 re-runs the static
+//!   list and coldplug after switch_root, and re-`finit_module`-ing
+//!   the whole closure only to collect `EEXIST` re-reads every
+//!   `.ko` on the boot path.
 //! - Hotplug: a `NETLINK_KOBJECT_UEVENT` socket (group 1) drained by
 //!   PID 1's main loop. `add` events with a `MODALIAS` load the same
 //!   closure; every event is logged with action/subsystem/devname.
@@ -378,6 +383,56 @@ pub fn volume_label(device: &Path) -> Option<String> {
         .or_else(|| iso9660_label(device))
 }
 
+/// Kernel module name for a module file path: basename with the
+/// compression and `.ko` suffixes stripped and `-` normalised to
+/// `_`, exactly as the kernel names `/sys/module/<name>` (and as
+/// kmod derives the name from the file). `None` for a basename
+/// that cannot be a module name, so callers fall back to the
+/// plain `finit_module` path instead of guessing.
+pub fn module_name_for_path(path: &Path) -> Option<String> {
+    let base = path.file_name()?.to_string_lossy();
+    let base = base
+        .strip_suffix(".xz")
+        .or_else(|| base.strip_suffix(".zst"))
+        .or_else(|| base.strip_suffix(".gz"))
+        .unwrap_or(&base);
+    let base = base.strip_suffix(".ko").unwrap_or(base);
+    let name: String = base
+        .chars()
+        .map(|c| if c == '-' { '_' } else { c })
+        .collect();
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some(name)
+}
+
+/// Is the module `path` names already in the kernel, per
+/// `/sys/module` (passed in for fixtures)? Stage 2 PID 1 re-runs
+/// the whole static list and coldplug after switch_root, and
+/// every one of those `finit_module` calls just re-reads the
+/// `.ko` (36 files / ~7.5 MB in the shipped closure) for the
+/// kernel to answer `EEXIST`; a sysfs stat answers the same
+/// question. Only a `live` module (or a built-in's parameter
+/// directory, which has no `initstate`) counts: `coming`/`going`
+/// fall through to `finit_module`, preserving today's behaviour
+/// for a module still loading or unloading. Absent or unreadable
+/// evidence also falls through -- this can only skip work the
+/// kernel would have refused as a duplicate.
+pub fn module_already_loaded(sys_module: &Path, path: &Path) -> bool {
+    let Some(name) = module_name_for_path(path) else {
+        return false;
+    };
+    let dir = sys_module.join(name);
+    if !dir.is_dir() {
+        return false;
+    }
+    match fs::read_to_string(dir.join("initstate")) {
+        Ok(state) => state.trim() == "live",
+        Err(_) => true,
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ColdplugReport {
     pub modaliases: usize,
@@ -397,6 +452,9 @@ pub struct DeviceManager {
     /// Module names compiled into the kernel (`modules.builtin`):
     /// coldplug must not try to load a `.ko` for these.
     builtin: BTreeSet<String>,
+    /// `/sys/module`, for the already-loaded skip in `load_file`
+    /// (a field so tests can point it at a fixture).
+    sys_module: PathBuf,
     attempted: BTreeSet<String>,
     uevent_socket: Option<OwnedFd>,
 }
@@ -424,6 +482,7 @@ impl DeviceManager {
             aliases,
             dep,
             builtin,
+            sys_module: PathBuf::from("/sys/module"),
             attempted: BTreeSet::new(),
             uevent_socket: None,
         }
@@ -431,6 +490,12 @@ impl DeviceManager {
 
     pub fn alias_rules(&self) -> usize {
         self.aliases.len()
+    }
+
+    #[cfg(test)]
+    fn with_sys_module(mut self, sys_module: PathBuf) -> Self {
+        self.sys_module = sys_module;
+        self
     }
 
     /// Load one module file. `EEXIST` (built-in or already loaded)
@@ -441,6 +506,13 @@ impl DeviceManager {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         if !self.attempted.insert(path.display().to_string()) {
+            return;
+        }
+        // Stage 2 coldplug re-resolves every device stage 1
+        // already handled; do not re-read each `.ko` for an
+        // `EEXIST` (see module_already_loaded).
+        if module_already_loaded(&self.sys_module, path) {
+            report.already_present.push(name);
             return;
         }
         match File::open(path) {
@@ -723,6 +795,90 @@ mod tests {
         manager.load_for_modalias("virtio:d00000001v00001AF4", &mut report);
         assert_eq!(report.already_present, vec!["virtio_net".to_string()]);
         assert!(report.failed.is_empty(), "{:?}", report.failed);
+    }
+
+    #[test]
+    fn module_names_normalise_like_the_kernel() {
+        assert_eq!(
+            module_name_for_path(Path::new("/lib/modules/virtio_net.ko")).as_deref(),
+            Some("virtio_net")
+        );
+        assert_eq!(
+            module_name_for_path(Path::new("kernel/drivers/net/virtio-net.ko.xz")).as_deref(),
+            Some("virtio_net")
+        );
+        // Shipped static-list entry: the hyphen in the file name
+        // is an underscore in /sys/module.
+        assert_eq!(
+            module_name_for_path(Path::new("/lib/modules/nls_iso8859-1.ko")).as_deref(),
+            Some("nls_iso8859_1")
+        );
+        assert_eq!(
+            module_name_for_path(Path::new("/lib/modules/ext4")).as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(module_name_for_path(Path::new("/lib/modules/.ko")), None);
+        assert_eq!(
+            module_name_for_path(Path::new("/lib/modules/bad name.ko")),
+            None
+        );
+        assert_eq!(
+            module_name_for_path(Path::new("/lib/modules/../ext4.ko")).as_deref(),
+            Some("ext4")
+        );
+    }
+
+    #[test]
+    fn already_loaded_needs_live_sysfs_evidence() {
+        let root = crate::test_support::TempDir::new();
+        let sys_module = root.0.join("sys/module");
+        let ext4 = Path::new("/lib/modules/ext4.ko");
+        // No sysfs entry: not loaded, finit path runs.
+        assert!(!module_already_loaded(&sys_module, ext4));
+        // Live loadable module: skip.
+        fs::create_dir_all(sys_module.join("ext4")).unwrap();
+        fs::write(sys_module.join("ext4/initstate"), "live\n").unwrap();
+        assert!(module_already_loaded(&sys_module, ext4));
+        // Still loading/unloading: fall through to finit, as
+        // before this skip existed.
+        for state in ["coming\n", "going\n"] {
+            fs::write(sys_module.join("ext4/initstate"), state).unwrap();
+            assert!(!module_already_loaded(&sys_module, ext4), "{state}");
+        }
+        // Built-in parameter directory (no initstate): skip.
+        fs::remove_file(sys_module.join("ext4/initstate")).unwrap();
+        assert!(module_already_loaded(&sys_module, ext4));
+        // A plain file where the directory belongs is not
+        // evidence of a loaded module.
+        fs::write(sys_module.join("fat"), "not a dir").unwrap();
+        assert!(!module_already_loaded(
+            &sys_module,
+            Path::new("/lib/modules/fat.ko")
+        ));
+    }
+
+    #[test]
+    fn load_file_skips_opening_an_already_loaded_module() {
+        let root = crate::test_support::TempDir::new();
+        let sys_module = root.0.join("sys/module");
+        fs::create_dir_all(sys_module.join("ext4")).unwrap();
+        fs::write(sys_module.join("ext4/initstate"), "live\n").unwrap();
+        let mut manager = DeviceManager::new(root.0.clone()).with_sys_module(sys_module);
+        let mut report = ColdplugReport::default();
+        // The .ko does not exist: a skip proves load_file never
+        // opened it (the stage 2 case, where the file may even
+        // be absent from the slot root but the module is live).
+        manager.load_file(Path::new("/nonexistent/ext4.ko"), &mut report);
+        assert_eq!(report.already_present, vec!["ext4.ko".to_string()]);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        // Not loaded and unreadable still reports the failure.
+        manager.load_file(Path::new("/nonexistent/fat.ko"), &mut report);
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert!(
+            report.failed[0].starts_with("fat.ko:"),
+            "{:?}",
+            report.failed
+        );
     }
 
     #[test]
