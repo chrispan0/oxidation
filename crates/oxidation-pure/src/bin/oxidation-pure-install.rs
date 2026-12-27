@@ -32,6 +32,7 @@ use oxidation_pure::firstboot::stage_var_identity;
 use oxidation_pure::gpt::{GptLayout, SECTOR};
 use oxidation_pure::slot::SlotState;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -473,6 +474,122 @@ fn read_efi_image(label: &str, path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Remove the staging tree without ever following a symlink into
+/// deletion: if the staging path itself was swapped for a symlink
+/// or a plain file, only that link/file is removed, never its
+/// target. Symlinks inside the tree are unlinked by
+/// `remove_dir_all`, not followed. A path that is already gone
+/// counts as removed.
+fn remove_staging_dir(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        std::fs::remove_file(path)
+    } else {
+        std::fs::remove_dir_all(path)
+    }
+}
+
+fn staging_cleanup_error(path: &Path, error: &std::io::Error) -> String {
+    format!(
+        "could not remove staging dir {}: {error}; it may hold a rootfs copy, \
+         partition images and the staged console-password hash -- remove it \
+         manually: rm -rf -- {:?}",
+        path.display(),
+        path
+    )
+}
+
+/// Temporary staging directory, removed on every exit path.
+///
+/// The tree holds a full rootfs copy, the staged var identity
+/// (admin keys, console-password hash) and the root-a/root-b/var
+/// partition images, so leaving it behind on failure leaks
+/// gigabytes into the shared temp dir. Creation is exclusive
+/// (`create_dir`, never `create_dir_all`) under an unpredictable
+/// name with mode 0700: a pre-created `oxpure-install-<pid>`
+/// symlink or leftover from a crashed run with a reused pid can
+/// neither redirect the staging writes nor merge stale files into
+/// the image. Dropping the guard removes the tree; a removal
+/// failure only warns (naming the path and the manual `rm`), so
+/// it never masks the install error that triggered the cleanup.
+/// A hard kill or power loss can still strand the directory --
+/// the 0700 mode and unpredictable name bound that case.
+struct StagingDir {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl StagingDir {
+    fn create() -> Result<Self, String> {
+        Self::create_in(&std::env::temp_dir())
+    }
+
+    fn create_in(parent: &Path) -> Result<Self, String> {
+        for _ in 0..16 {
+            let mut suffix = [0u8; 8];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut file| file.read_exact(&mut suffix))
+                .map_err(|e| format!("read /dev/urandom for staging dir name: {e}"))?;
+            let path = parent.join(format!(
+                "oxpure-install-{}-{:016x}",
+                std::process::id(),
+                u64::from_le_bytes(suffix)
+            ));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    // Pin the mode exactly; the create mode is
+                    // still subject to the process umask.
+                    let permissions = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+                    if let Err(e) = std::fs::set_permissions(&path, permissions) {
+                        let _ = remove_staging_dir(&path);
+                        return Err(format!(
+                            "set permissions on staging dir {}: {e}",
+                            path.display()
+                        ));
+                    }
+                    return Ok(Self { path, armed: true });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("create staging dir {}: {e}", path.display()));
+                }
+            }
+        }
+        Err(format!(
+            "create staging dir in {}: could not find an unused name after 16 tries",
+            parent.display()
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Remove the tree now (success path) and report a failure
+    /// instead of silently leaving gigabytes behind.
+    fn cleanup(mut self) -> Result<(), String> {
+        self.armed = false;
+        remove_staging_dir(&self.path).map_err(|e| staging_cleanup_error(&self.path, &e))
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Err(e) = remove_staging_dir(&self.path) {
+                eprintln!(
+                    "oxidation-pure-install: warning: {}",
+                    staging_cleanup_error(&self.path, &e)
+                );
+            }
+        }
+    }
+}
+
 fn run(args: Args) -> Result<(), String> {
     let out = args.out.clone().ok_or("--out is required")?;
     let bootloader = args.bootloader.clone().ok_or("--bootloader is required")?;
@@ -605,8 +722,11 @@ fn run(args: Args) -> Result<(), String> {
         );
     }
 
-    // Stage rootfs with installer-injected identity.
-    let staging = std::env::temp_dir().join(format!("oxpure-install-{}", std::process::id()));
+    // Stage rootfs with installer-injected identity. The guard
+    // removes the staging tree on success and on every failure
+    // return below; see StagingDir.
+    let staging_guard = StagingDir::create()?;
+    let staging = staging_guard.path();
     let staged_root = staging.join("root-a");
     copy_dir(&rootfs_a, &staged_root)?;
     refuse_baked_secrets(&staged_root)?;
@@ -774,7 +894,9 @@ fn run(args: Args) -> Result<(), String> {
     write_region(&out, layout.partitions[3].offset_bytes(SECTOR), &var_img)?;
     println!("ext4 root-a/root-b/var written (C exception: mke2fs -d, installer only, see docs/pure-boot-update.md)");
 
-    std::fs::remove_dir_all(&staging).ok();
+    if let Err(e) = staging_guard.cleanup() {
+        println!("WARNING: install succeeded but {e}");
+    }
     println!(
         "OXIDATION_PURE_INSTALL_OK disk={} hostname={} slot=a admin_user={} \
          admin_keys={} host_key=firstboot console={} var=ext4 secure_boot={}",
@@ -820,7 +942,10 @@ const TUI_NEXT_STEP: &str = "nothing was written; re-run --interactive in a term
                              or pass the settings as flags (see --help)";
 const RUN_NEXT_STEP: &str = "the install did not finish; if the --out image was created it may \
                              be incomplete, so do not boot it -- fix the cause above and \
-                             re-run (re-running with a regular-file --out overwrites it)";
+                             re-run (re-running with a regular-file --out overwrites it); \
+                             the temporary staging dir is removed automatically, so paths \
+                             inside it above no longer exist (a warning names it if \
+                             removal failed)";
 
 fn main() {
     let mut args = match parse_args() {
@@ -907,7 +1032,83 @@ mod tests {
         assert!(run.contains("did not finish"), "{run}");
         assert!(run.contains("do not boot"), "{run}");
         assert!(run.contains("re-run"), "{run}");
+        assert!(run.contains("staging dir is removed"), "{run}");
         // No persistence/completion promise for the failed image.
         assert!(!run.contains("safe to boot"), "{run}");
+    }
+
+    #[test]
+    fn staging_dir_is_private_unique_and_removed_on_drop() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = std::env::temp_dir();
+        let first = StagingDir::create_in(&parent).unwrap();
+        let second = StagingDir::create_in(&parent).unwrap();
+        assert_ne!(first.path(), second.path(), "names must not collide");
+        let name = first.path().file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("oxpure-install-"), "{name}");
+        // Unpredictable suffix beyond the pid, and owner-only: the
+        // tree holds the staged console-password hash.
+        assert!(name.len() > "oxpure-install-".len() + 16, "{name}");
+        let mode = std::fs::metadata(first.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "staging dir must be 0700");
+        std::fs::write(first.path().join("root-a.img"), b"image").unwrap();
+        let first_path = first.path().to_path_buf();
+        drop(first);
+        assert!(!first_path.exists(), "drop must remove the staging tree");
+        assert!(second.path().exists(), "sibling staging dir untouched");
+        let second_path = second.path().to_path_buf();
+        second.cleanup().unwrap();
+        assert!(
+            !second_path.exists(),
+            "cleanup must remove the staging tree"
+        );
+    }
+
+    #[test]
+    fn staging_cleanup_never_follows_symlinks() {
+        let sandbox = StagingDir::create_in(&std::env::temp_dir()).unwrap();
+        let victim = sandbox.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("keep.txt"), b"keep").unwrap();
+        // Staging path swapped for a symlink: only the link goes.
+        let link = sandbox.path().join("swapped");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        remove_staging_dir(&link).unwrap();
+        assert!(!link.exists(), "the symlink itself is removed");
+        assert_eq!(
+            std::fs::read(victim.join("keep.txt")).unwrap(),
+            b"keep",
+            "symlink target must survive staging cleanup"
+        );
+        // Symlink inside a real staging tree: unlinked, not followed.
+        let tree = sandbox.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        std::os::unix::fs::symlink(&victim, tree.join("escape")).unwrap();
+        remove_staging_dir(&tree).unwrap();
+        assert!(!tree.exists());
+        assert!(victim.join("keep.txt").exists(), "nested target survives");
+        // Already gone counts as removed.
+        remove_staging_dir(&tree).unwrap();
+    }
+
+    #[test]
+    fn staging_cleanup_failure_names_path_and_manual_removal() {
+        let sandbox = StagingDir::create_in(&std::env::temp_dir()).unwrap();
+        let blocker = sandbox.path().join("blocker");
+        std::fs::write(&blocker, b"file").unwrap();
+        // Parent is a plain file, so removal fails; the error must
+        // name the exact path and how to remove it by hand rather
+        // than masking whatever failure triggered the cleanup.
+        let guard = StagingDir {
+            path: blocker.join("staging"),
+            armed: true,
+        };
+        let error = guard.cleanup().unwrap_err();
+        assert!(error.contains("could not remove staging dir"), "{error}");
+        assert!(error.contains("rm -rf"), "{error}");
+        assert!(error.contains("staging"), "{error}");
     }
 }
