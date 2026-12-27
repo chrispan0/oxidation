@@ -110,6 +110,14 @@ update proof's rollback legs).
 
 ## Atomic update and rollback (no bootc, no systemd)
 
+`oxidation-abupdate` ships in the Pure image at
+`/bin/oxidation-abupdate` (0755): both `scripts/pure-build-vm.sh`
+and `scripts/pure-build-rootfs.sh` install it and fail the build
+if it is missing, so `oxctl update` / `oxctl rollback` can name
+it as the next step. (Oxctl still checks the tool is present
+before naming it, so an older image without it gets the
+installer-image next step instead of a dead end.)
+
 An update bundle is a directory: `manifest.txt` (canonical line
 format, ed25519 signature over every byte before the signature line)
 plus payloads (`vmlinuz`, `initrd.img`, optionally `rootfs.img`), each

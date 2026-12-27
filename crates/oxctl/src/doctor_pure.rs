@@ -574,13 +574,29 @@ fn host_key_check(root: &Path, config: &BTreeMap<String, String>) -> (Level, Str
         );
     };
     // Metadata only: doctor never reads private key material.
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return (
-            Level::Fail,
-            format!(
-                "SSH host key {guest} is missing: first boot should have generated it, so SSH identity is broken. Next step: `ls -l /var/lib/oxidation/ssh/` and `tail -n 50 /var/log/oxidation-init.log`"
-            ),
-        );
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (
+                Level::Fail,
+                format!(
+                    "SSH host key {guest} is missing: first boot should have generated it, so SSH identity is broken. Next step: `ls -l /var/lib/oxidation/ssh/` and `tail -n 50 /var/log/oxidation-init.log`"
+                ),
+            );
+        }
+        // Not missing: the stat itself was refused (e.g. SELinux
+        // enforcing without the admin getattr grant, run-1955
+        // proof boot where SSH worked but doctor claimed the key
+        // was missing). Could-not-verify is WARN, never a false
+        // "missing" FAIL and never a PASS.
+        Err(error) => {
+            return (
+                Level::Warn,
+                format!(
+                    "SSH host key {guest} could not be verified: doctor could not stat it ({error}), so this does not prove it is missing or healthy. Next step: check SSH itself works, then `ls -l /var/lib/oxidation/ssh/` from the console"
+                ),
+            );
+        }
     };
     if meta.file_type().is_symlink() {
         return (
@@ -1426,6 +1442,31 @@ mod tests {
             assert_eq!(check.level, Level::Pass, "{}: {}", check.name, check.detail);
             assert!(!check.detail.contains(KEY_BLOB), "key material leaked");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_key_stat_refusal_is_warn_not_missing() {
+        // ssh path component is a regular file, so stat fails
+        // with ENOTDIR, not ENOENT: doctor must not claim the
+        // host key is missing (the SELinux EACCES case).
+        let root = fixture("hostkey-stat");
+        healthy_pure(&root);
+        std::fs::remove_dir_all(root.join("var/lib/oxidation/ssh")).unwrap();
+        write(&root, "var/lib/oxidation/ssh", "not a directory\n");
+        let checks = pure_checks(&root, None);
+        let check = checks
+            .extra
+            .iter()
+            .find(|c| c.name == "ssh-host-key")
+            .unwrap();
+        assert_eq!(check.level, Level::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("could not be verified"),
+            "{}",
+            check.detail
+        );
+        assert!(!check.detail.contains("host_key is missing"), "{}", check.detail);
         let _ = std::fs::remove_dir_all(&root);
     }
 

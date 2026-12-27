@@ -193,6 +193,18 @@ else
   echo "Build it with: cargo build -p oxpkg --features https" >&2
   fail=1
 fi
+# A/B update/rollback: installed via the oxidation-* glob above
+# (/usr/bin, stripped, 0755 -- same path/mode pure-build-vm.sh
+# now installs); fail closed when absent, like oxidation-wpa,
+# so neither builder can ship an image whose oxctl update/
+# rollback next step names a tool that is not there.
+if [ -f "$out/usr/bin/oxidation-abupdate" ]; then
+  echo "oxidation-abupdate installed size: $(stat -c%s "$out/usr/bin/oxidation-abupdate") bytes"
+else
+  echo "ERROR: oxidation-abupdate missing from $oxidation_bin" >&2
+  echo "Build it with: cargo build -p oxidation-pure" >&2
+  fail=1
+fi
 # Setuid-root id-mapping helpers (rootless range mapping for
 # oxctl compose / youki). Required like oxidation-contain-pull:
 # a rootfs without them silently degrades to single-ID mapping.

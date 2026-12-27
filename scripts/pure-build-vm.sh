@@ -192,7 +192,7 @@ fi
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
   oxidation-netd oxctl oxpkg oxidation-contain-pull oxidation-wpa oxidation-backup \
-  newuidmap newgidmap; do
+  oxidation-abupdate newuidmap newgidmap; do
   [ -x "$BIN/$bin" ] || { echo "FAIL: missing binary $BIN/$bin" >&2; exit 1; }
   desc=$(file -b "$BIN/$bin")
   case "$desc" in
@@ -390,6 +390,15 @@ install -m 0755 "$BIN/oxidation-pure-firstboot" "$ROOTFS/bin/oxidation-pure-firs
 install -m 0755 "$BIN/oxidation-guard" "$ROOTFS/bin/oxidation-guard"
 install -m 0755 "$BIN/oxidation-netd" "$ROOTFS/bin/oxidation-netd"
 install -m 0755 "$BIN/oxctl" "$ROOTFS/bin/oxctl"
+# A/B update/rollback (docs/pure-boot-update.md): oxctl update/
+# rollback on Pure point at this tool, and pure-build-rootfs.sh
+# ships it via its oxidation-* glob (/usr/bin, stripped, 0755);
+# it was built (-p oxidation-pure) but never installed here, so
+# the VM/qcow2/ISO image had no way to apply or roll back a
+# signed bundle in-guest. Same path/mode as the rootfs builder:
+# /bin is the guest bin dir (usr/bin, usr/sbin, sbin symlink in).
+install -s -m 0755 "$BIN/oxidation-abupdate" "$ROOTFS/bin/oxidation-abupdate"
+echo "update: oxidation-abupdate ($(stat -c%s "$ROOTFS/bin/oxidation-abupdate") bytes installed, stripped)"
 # /var backup/restore (docs/pure-var-backup.md): without this the
 # Pure rootfs ships no backup tool at all (oxctl has none).
 install -m 0755 "$BIN/oxidation-backup" "$ROOTFS/bin/oxidation-backup"
@@ -448,7 +457,7 @@ done
 for bin in oxidation-init oxidation-web oxidation-agent \
   oxidation-ssh-beta oxidation-pure-firstboot oxidation-guard \
   oxidation-netd oxctl oxpkg oxidation-contain-pull oxidation-wpa oxidation-backup \
-  newuidmap newgidmap; do
+  oxidation-abupdate newuidmap newgidmap; do
   [ -x "$ROOTFS/bin/$bin" ] || {
     echo "FAIL: $bin is required but not installed in the rootfs" >&2
     exit 1
