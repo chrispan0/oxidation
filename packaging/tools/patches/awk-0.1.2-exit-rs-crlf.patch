@@ -265,3 +265,505 @@ index 1f5266f..a78e90f 100644
      }
      if fs.len() >= 2 && fs.starts_with('/') && fs.ends_with('/') {
          let src = &fs[1..fs.len() - 1];
+diff --git a/src/interp.rs b/src/interp.rs
+index a78e90f..df03685 100644
+--- a/src/interp.rs
++++ b/src/interp.rs
+@@ -21,7 +21,7 @@ pub struct Interp {
+     pub globals: HashMap<String, Value>,
+     pub arrays: HashMap<String, ArrayRef>,
+     pub funcs: HashMap<String, FuncDef>,
+-    pub rules: Vec<Rule>,
++    pub rules: Rc<Vec<Rule>>,
+     // awk specials
+     pub nr: f64,
+     pub fnr: f64,
+@@ -50,6 +50,10 @@ pub struct Interp {
+     pub match_len: usize,
+     // set by nextfile: drop the current input file after this record
+     nextfile: bool,
++    // cached "$n" globals keys, grown on demand (field slots are
++    // rewritten per record; formatting+allocating the key each time
++    // was pure overhead)
++    field_keys: Vec<String>,
+     // compiled patterns are reused across records instead of recompiled
+     re_cache: RefCell<HashMap<String, Regex>>,
+     // ARGV/ARGC were seeded from the command line
+@@ -80,7 +84,7 @@ impl Interp {
+             globals: HashMap::new(),
+             arrays: HashMap::new(),
+             funcs: f,
+-            rules,
++            rules: Rc::new(rules),
+             nr: 0.0,
+             fnr: 0.0,
+             nf: 0.0,
+@@ -109,6 +113,7 @@ impl Interp {
+             match_start: 0,
+             match_len: 0,
+             nextfile: false,
++            field_keys: Vec::new(),
+             re_cache: RefCell::new(HashMap::new()),
+             rand_seeded: false,
+             rand_seed: 1.0,
+@@ -275,10 +280,13 @@ impl Interp {
+     }
+ 
+     fn run_begin(&mut self) -> Result<(), String> {
+-        for rule in self.rules.clone() {
++        for rule in self.rules.clone().iter() {
+             if matches!(rule.pattern, Some(Pattern::Begin)) {
+-                let action = rule.action.clone().unwrap_or_else(default_print);
+-                if let Flow::Exit(c) = self.exec_stmt(&action)? {
++                let flow = match &rule.action {
++                    Some(action) => self.exec_stmt(action)?,
++                    None => self.exec_stmt(&default_print())?,
++                };
++                if let Flow::Exit(c) = flow {
+                     self.exit_code = Some(c);
+                     return Ok(());
+                 }
+@@ -288,10 +296,13 @@ impl Interp {
+     }
+ 
+     fn run_end(&mut self) -> Result<(), String> {
+-        for rule in self.rules.clone() {
++        for rule in self.rules.clone().iter() {
+             if matches!(rule.pattern, Some(Pattern::End)) {
+-                let action = rule.action.unwrap_or_else(default_print);
+-                if let Flow::Exit(c) = self.exec_stmt(&action)? {
++                let flow = match &rule.action {
++                    Some(action) => self.exec_stmt(action)?,
++                    None => self.exec_stmt(&default_print())?,
++                };
++                if let Flow::Exit(c) = flow {
+                     self.exit_code = Some(c);
+                     return Ok(());
+                 }
+@@ -309,8 +320,9 @@ impl Interp {
+                 .map_err(|e| e.to_string())?;
+             return self.run_records(&text);
+         }
++        let mut line = String::new();
+         loop {
+-            let mut line = String::new();
++            line.clear();
+             let n = self.input.read_line(&mut line).map_err(|e| e.to_string())?;
+             if n == 0 {
+                 break;
+@@ -336,8 +348,9 @@ impl Interp {
+                 .map_err(|e| e.to_string())?;
+             return self.run_records(&text);
+         }
++        let mut line = String::new();
+         loop {
+-            let mut line = String::new();
++            line.clear();
+             let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+             if n == 0 {
+                 break;
+@@ -392,7 +405,8 @@ impl Interp {
+         }
+         // drop fields that the previous record left behind
+         for i in fields.len() + 1..=old_nf.max(fields.len()) {
+-            self.globals.remove(&format!("${}", i));
++            self.ensure_field_key(i);
++            self.globals.remove(&self.field_keys[i]);
+         }
+     }
+ 
+@@ -407,26 +421,53 @@ impl Interp {
+             let f = self.get_field(i);
+             out.push_str(&self.conv_str(&f));
+         }
+-        self.globals
+-            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
++        self.set_field_str(0, &out);
++    }
++
++    fn ensure_field_key(&mut self, i: usize) {
++        while self.field_keys.len() <= i {
++            let n = self.field_keys.len();
++            self.field_keys.push(format!("${}", n));
++        }
+     }
+ 
+     fn set_field_str(&mut self, i: usize, s: &str) {
+-        let key = format!("${}", i);
++        self.ensure_field_key(i);
++        if let Some(Value::Scalar(sc)) = self.globals.get_mut(&self.field_keys[i]) {
++            sc.assign_input(s);
++            return;
++        }
++        let key = self.field_keys[i].clone();
+         self.globals
+             .insert(key, Value::Scalar(Scalar::from_input(s)));
+     }
+ 
++    fn set_field_value(&mut self, i: usize, v: Value) {
++        self.ensure_field_key(i);
++        if let Some(slot) = self.globals.get_mut(&self.field_keys[i]) {
++            *slot = v;
++            return;
++        }
++        let key = self.field_keys[i].clone();
++        self.globals.insert(key, v);
++    }
++
+     fn get_field(&self, i: usize) -> Value {
+-        let key = format!("${}", i);
++        if i < self.field_keys.len() {
++            return self
++                .globals
++                .get(&self.field_keys[i])
++                .cloned()
++                .unwrap_or_else(Value::uninit);
++        }
+         self.globals
+-            .get(&key)
++            .get(&format!("${}", i))
+             .cloned()
+             .unwrap_or_else(Value::uninit)
+     }
+ 
+     fn exec_main_rules(&mut self) -> Result<Flow, String> {
+-        for (idx, rule) in self.rules.clone().iter().enumerate() {
++        for (idx, rule) in Rc::clone(&self.rules).iter().enumerate() {
+             if let Some(p) = &rule.pattern {
+                 match p {
+                     Pattern::Begin | Pattern::End => continue,
+@@ -450,8 +491,10 @@ impl Interp {
+                             }
+                             self.rng_active.insert(idx, true);
+                         }
+-                        let action = rule.action.clone().unwrap_or_else(default_print);
+-                        self.exec_stmt(&action)?;
++                        match &rule.action {
++                            Some(action) => self.exec_stmt(action)?,
++                            None => self.exec_stmt(&default_print())?,
++                        };
+                         let end = self.eval(b)?;
+                         if self.truthy(&end) {
+                             self.rng_active.insert(idx, false);
+@@ -460,8 +503,11 @@ impl Interp {
+                     }
+                 }
+             }
+-            let action = rule.action.clone().unwrap_or_else(default_print);
+-            match self.exec_stmt(&action)? {
++            let flow = match &rule.action {
++                Some(action) => self.exec_stmt(action)?,
++                None => self.exec_stmt(&default_print())?,
++            };
++            match flow {
+                 Flow::Next => return Ok(Flow::Next),
+                 Flow::Exit(c) => {
+                     self.exit_code = Some(c);
+@@ -791,6 +837,15 @@ impl Interp {
+             }
+             Expr::Var(name) => self.get_var(name),
+             Expr::Field(idx) => {
++                // $2 and friends: a literal index needs no Value
++                // round-trip (identical: eval of Num is Value::num(n)
++                // and to_num of that is n)
++                if let Expr::Num(n) = **idx {
++                    if n < 0.0 {
++                        return Err("negative field".into());
++                    }
++                    return Ok(self.get_field(n as usize));
++                }
+                 let i = self.eval(idx)?;
+                 if i.is_array() {
+                     return Err("field reference on array".into());
+@@ -837,6 +892,35 @@ impl Interp {
+                 Ok(v)
+             }
+             Expr::PlusAssign(t, r) => {
++                // s += x on a plain variable: same value and same
++                // stored scalar as eval+assign, without cloning the
++                // old value out of globals and the new one back in.
++                // Special variables, arrays and non-Var targets keep
++                // the general path below.
++                if let Expr::Var(name) = &**t
++                    && !is_special_var(name)
++                    && (self.arrays.is_empty() || !self.arrays.contains_key(name))
++                    && matches!(self.globals.get(name), None | Some(Value::Scalar(_)))
++                {
++                    let cur = self.globals.get(name).map(|v| v.to_num()).unwrap_or(0.0);
++                    let rhs = self.eval(r)?.to_num();
++                    let total = cur + rhs;
++                    // The RHS may have turned the variable into an
++                    // array (function side effect); the general
++                    // assign path removes that entry, so use it.
++                    if !self.arrays.is_empty() && self.arrays.contains_key(name) {
++                        let v = Value::num(total);
++                        self.assign(t, v.clone())?;
++                        return Ok(v);
++                    }
++                    match self.globals.get_mut(name) {
++                        Some(Value::Scalar(sc)) => sc.set_num(total),
++                        _ => {
++                            self.globals.insert(name.clone(), Value::num(total));
++                        }
++                    }
++                    return Ok(Value::num(total));
++                }
+                 let cur = self.eval(t)?.to_num();
+                 let rhs = self.eval(r)?.to_num();
+                 let v = Value::num(cur + rhs);
+@@ -1096,7 +1180,9 @@ impl Interp {
+     }
+ 
+     fn ensure_array(&mut self, name: &str) -> ArrayRef {
+-        if let Some(a) = self.arrays.get(name) {
++        if !self.arrays.is_empty()
++            && let Some(a) = self.arrays.get(name)
++        {
+             if name == "ENVIRON" && a.borrow().is_empty() {
+                 for (k, v) in std::env::vars() {
+                     a.borrow_mut().insert(k, Value::str(v));
+@@ -1176,7 +1262,8 @@ impl Interp {
+                     };
+                     self.nf = n as f64;
+                     for i in n + 1..=old.max(n) {
+-                        self.globals.remove(&format!("${}", i));
++                        self.ensure_field_key(i);
++                        self.globals.remove(&self.field_keys[i]);
+                     }
+                     self.rebuild_record();
+                 }
+@@ -1210,8 +1297,14 @@ impl Interp {
+                             },
+                         );
+                     } else {
+-                        self.arrays.remove(name);
+-                        self.globals.insert(name.clone(), v);
++                        if !self.arrays.is_empty() {
++                            self.arrays.remove(name);
++                        }
++                        if let Some(slot) = self.globals.get_mut(name) {
++                            *slot = v;
++                        } else {
++                            self.globals.insert(name.clone(), v);
++                        }
+                     }
+                 }
+             },
+@@ -1224,7 +1317,7 @@ impl Interp {
+                     if v.is_array() {
+                         return Err("array in field assign".into());
+                     }
+-                    self.globals.insert(format!("${}", i), v);
++                    self.set_field_value(i, v);
+                     if (i as f64) > self.nf {
+                         self.nf = i as f64;
+                     }
+@@ -1368,10 +1461,8 @@ impl Interp {
+                 a.borrow_mut().clear();
+                 let parts = split_fields(&s, &fs, self.ignorecase);
+                 for (i, p) in parts.iter().enumerate() {
+-                    a.borrow_mut().insert(
+-                        (i + 1).to_string(),
+-                        Value::Scalar(Scalar::from_input(p.clone())),
+-                    );
++                    a.borrow_mut()
++                        .insert((i + 1).to_string(), Value::Scalar(Scalar::from_input(*p)));
+                 }
+                 Ok(Value::num(parts.len() as f64))
+             }
+@@ -2022,36 +2113,77 @@ fn split_records(text: &str, rs: &str) -> Vec<String> {
+     }
+ }
+ 
+-fn split_fields(rec: &str, fs: &str, ignorecase: bool) -> Vec<String> {
++/// Variables with dedicated storage or read semantics in
++/// get_var/assign; compound assignment to them must not take the
++/// plain-globals fast path.
++fn is_special_var(name: &str) -> bool {
++    matches!(
++        name,
++        "NR" | "NF"
++            | "FNR"
++            | "FS"
++            | "OFS"
++            | "ORS"
++            | "RS"
++            | "FILENAME"
++            | "SUBSEP"
++            | "RSTART"
++            | "RLENGTH"
++            | "CONVFMT"
++            | "OFMT"
++            | "IGNORECASE"
++            | "ARGIND"
++            | "ARGC"
++            | "ARGV"
++            | "ENVIRON"
++            | "length"
++    )
++}
++
++fn split_fields<'a>(rec: &'a str, fs: &str, ignorecase: bool) -> Vec<&'a str> {
+     if rec.is_empty() {
+         return Vec::new();
+     }
+     if fs.is_empty() {
+-        return rec.chars().map(|c| c.to_string()).collect();
++        return rec
++            .char_indices()
++            .map(|(i, c)| &rec[i..i + c.len_utf8()])
++            .collect();
+     }
+     if fs == " " {
+         // POSIX default FS: runs of space/tab/newline. Other
+         // whitespace (e.g. a CR from a CRLF file) stays in the
+         // field, as in gawk; split_whitespace would strip it.
+-        return rec
+-            .split(|c| c == ' ' || c == '\t' || c == '\n')
+-            .filter(|f| !f.is_empty())
+-            .map(|s| s.to_string())
+-            .collect();
++        let b = rec.as_bytes();
++        let mut out = Vec::new();
++        let mut i = 0;
++        while i < b.len() {
++            while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n') {
++                i += 1;
++            }
++            let start = i;
++            while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n') {
++                i += 1;
++            }
++            if start < i {
++                out.push(&rec[start..i]);
++            }
++        }
++        return out;
+     }
+     if fs.len() >= 2 && fs.starts_with('/') && fs.ends_with('/') {
+         let src = &fs[1..fs.len() - 1];
+         return split_ere(rec, src, ignorecase);
+     }
+     if fs.chars().count() == 1 {
+-        return rec.split(fs).map(|s| s.to_string()).collect();
++        return rec.split(fs).collect();
+     }
+     // multi-character FS is an ERE
+     split_ere(rec, fs, ignorecase)
+ }
+ 
+ /// Split with an ERE separator, reusing a compiled pattern from the cache.
+-fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
++fn split_ere<'a>(rec: &'a str, src: &str, ignorecase: bool) -> Vec<&'a str> {
+     let pat = if ignorecase {
+         format!("(?i){}", src)
+     } else {
+@@ -2059,7 +2191,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+     };
+     SPLIT_RE_CACHE.with(|c| {
+         if let Some(Some(rx)) = c.borrow().get(&pat) {
+-            return rx.split(rec).map(|s| s.to_string()).collect();
++            return rx.split(rec).collect();
+         }
+         let built = Regex::new(&pat).ok();
+         let mut cache = c.borrow_mut();
+@@ -2068,8 +2200,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+         }
+         cache.insert(pat, built.clone());
+         match built {
+-            Some(rx) => rx.split(rec).map(|s| s.to_string()).collect(),
+-            None => vec![rec.to_string()],
++            Some(rx) => rx.split(rec).collect(),
++            None => vec![rec],
+         }
+     })
+ }
+diff --git a/src/value.rs b/src/value.rs
+index 3e324db..6156061 100644
+--- a/src/value.rs
++++ b/src/value.rs
+@@ -53,9 +53,11 @@ impl Scalar {
+ 
+     pub fn from_input(s: impl Into<String>) -> Self {
+         let s = s.into();
+-        let n = parse_num(&s);
+         // input values keep leading/trailing blanks and still count as strnum
+-        let looks = num_strict(s.trim());
++        let (n, looks) = match fast_int(s.trim()) {
++            Some(n) => (n, true),
++            None => (parse_num(&s), num_strict(s.trim())),
++        };
+         Scalar {
+             s,
+             n,
+@@ -84,9 +86,38 @@ impl Scalar {
+         num_strict(&self.s)
+     }
+ 
++    /// Overwrite with an input value, exactly as `from_input`, but
++    /// reusing the existing string buffer (field slots are rewritten
++    /// for every record).
++    pub fn assign_input(&mut self, s: &str) {
++        match fast_int(s.trim()) {
++            Some(n) => {
++                self.n = n;
++                self.strnum = true;
++            }
++            None => {
++                self.n = parse_num(s);
++                self.strnum = num_strict(s.trim());
++            }
++        }
++        self.s.clear();
++        self.s.push_str(s);
++        self.uninit = false;
++        self.numval = false;
++    }
++
+     pub fn set_num(&mut self, n: f64) {
+         self.n = n;
+-        self.s = num_to_str(n);
++        self.s.clear();
++        if n == n.trunc() && n.abs() < 1e15 {
++            use std::fmt::Write as _;
++            let _ = write!(self.s, "{}", n as i64);
++        } else if n == 0.0 {
++            self.s.push('0');
++        } else {
++            use std::fmt::Write as _;
++            let _ = write!(self.s, "{}", n);
++        }
+         self.strnum = false;
+         self.uninit = false;
+         self.numval = true;
+@@ -159,6 +190,30 @@ impl Value {
+     }
+ }
+ 
++/// Exact value of a short signed-integer string, or None. At most
++/// 15 digits keeps every intermediate below 2^53, so the result is
++/// bit-identical to parsing the same string as f64, and such a
++/// string is exactly what `num_strict` accepts as an integer.
++fn fast_int(t: &str) -> Option<f64> {
++    let b = t.as_bytes();
++    let (sign, digits) = match b.first() {
++        Some(b'+') => (1.0, &b[1..]),
++        Some(b'-') => (-1.0, &b[1..]),
++        _ => (1.0, b),
++    };
++    if digits.is_empty() || digits.len() > 15 {
++        return None;
++    }
++    let mut v = 0.0f64;
++    for &d in digits {
++        if !d.is_ascii_digit() {
++            return None;
++        }
++        v = v * 10.0 + (d - b'0') as f64;
++    }
++    Some(sign * v)
++}
++
+ /// Parse awk numeric string: longest valid numeric prefix (POSIX).
+ pub(crate) fn parse_num(s: &str) -> f64 {
+     let t = s.trim_start();

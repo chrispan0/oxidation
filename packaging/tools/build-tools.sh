@@ -194,6 +194,15 @@ build_findutils() {
 # (\U/\L/\u/\l/\E) and decoded regex \b as backspace so word
 # boundaries never matched; awk 0.1.2 skipped END rules after
 # exit, ignored RS, and stripped CR from CRLF records/fields.
+# The awk patch also carries record-path speed work (measured
+# 2026-12-27, BITSoc host, 400k-line corpus, median of 18
+# interleaved runs: `{s+=$2} END{print s}` 1397 -> 449 ms vs
+# gawk 5.3.1 at 130 ms, output byte-identical; still ~3.5x
+# slower than gawk on that workload, no parity claim): rules
+# held in Rc instead of deep-cloned per record, slice-based
+# field splitting, cached "$n" keys with in-place field slots,
+# reused line buffer, literal field-index and plain-variable
+# `+=` fast paths, exact short-integer input parsing.
 # A version bump without updating patch+sha256 fails closed.
 SED_CRATE_SHA256=${SED_CRATE_SHA256:-b908cd347ea83fee7c9fdb621e4dccdd6612d9962da2be03a846be2e6d83f758}
 AWK_CRATE_SHA256=${AWK_CRATE_SHA256:-41e3d09b1fe9de9656651da5b1e2b7a1e631a82ec3f520cd4b387fc995c39ce5}
