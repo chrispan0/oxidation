@@ -464,14 +464,47 @@ pub(crate) const LOGIN_SCRIPT: &str = r#"
 document.getElementById("login").addEventListener("submit", async event => {
   event.preventDefault();
   const note = document.getElementById("note");
+  const button = document.getElementById("signin");
   const token = document.getElementById("token").value.trim();
+  button.disabled = true;
+  note.textContent = "Signing in…";
+  let response;
   try {
-    const response = await fetch("/api/login", {method: "POST",
+    response = await fetch("/api/login", {method: "POST",
       headers: {Authorization: "Bearer " + token}});
-    if (!response.ok) throw new Error("token rejected");
-    location.reload();
   } catch (error) {
-    note.textContent = "Sign-in failed — " + error.message + ".";
+    // No answer at all: the token was never checked, so do not
+    // blame it. The usual causes are the host being down or the
+    // browser being on the wrong network/address.
+    note.textContent = "Could not reach the dashboard, so your token " +
+      "was not checked. Check the host is up and this browser is on " +
+      "the right network, then try again.";
+    button.disabled = false;
+    return;
+  }
+  if (response.ok) { location.reload(); return; }
+  button.disabled = false;
+  if (response.status === 429) {
+    // Lockout: even the correct token is refused until it ends
+    // (see throttle.rs). Blaming the token here sends the
+    // operator re-copying a token that was never the problem.
+    const wait = parseInt(response.headers.get("Retry-After"), 10);
+    note.textContent = "Too many failed sign-in attempts from this " +
+      "address, so sign-in is locked" +
+      (wait > 0 ? " for about " + wait + " more seconds" : "") +
+      ". Even the correct token is refused until the lockout ends; " +
+      "wait, then try once with the token re-copied from the host.";
+  } else if (response.status === 401) {
+    note.textContent = "That token was not accepted. Re-copy the whole " +
+      "token from the host — on Oxidation Pure it is in " +
+      "/var/lib/oxidation/web-token, read as the admin on the console " +
+      "or over SSH. Careful: 5 failed attempts within a minute lock " +
+      "sign-in from this address for 5 minutes.";
+  } else {
+    note.textContent = "Sign-in failed (HTTP " + response.status + "). " +
+      "The dashboard answered but did not sign you in; your token may " +
+      "not have been checked. Try once more, and if it repeats check " +
+      "the web service on the host console.";
   }
 });
 "#;
@@ -498,7 +531,7 @@ border:0;cursor:pointer}#note{min-height:1.2em}
 <p>This host dashboard requires its access token.</p>
 <form id="login"><label for="token">Access token</label>
 <input id="token" type="password" autocomplete="current-password" required>
-<button type="submit">Sign in</button><p id="note" role="status"></p></form>
+<button id="signin" type="submit">Sign in</button><p id="note" role="status"></p></form>
 <script>@@script@@</script></main></body></html>
 "#
     .replace("@@script@@", LOGIN_SCRIPT)
@@ -844,6 +877,25 @@ mod tests {
         assert!(page.contains("/api/login"));
         assert!(!page.contains(GOOD));
         assert!(!page.contains("gradient"), "brand rule: no gradients");
+        // Failure wording must match what the server actually did:
+        // a 429 lockout refuses even the correct token, so the page
+        // must never report it as a rejected token, and a network
+        // failure must not blame the token either.
+        assert!(
+            !page.contains("token rejected"),
+            "generic rejection wording hides lockouts"
+        );
+        for needle in [
+            "response.status === 429",
+            "Retry-After",
+            "Even the correct token is refused",
+            "response.status === 401",
+            "/var/lib/oxidation/web-token",
+            "5 failed attempts within a minute lock",
+            "was not checked. Check the host is up",
+        ] {
+            assert!(page.contains(needle), "login page missing: {needle}");
+        }
     }
 
     #[test]

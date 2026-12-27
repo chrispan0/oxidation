@@ -91,6 +91,15 @@ header and the cookie) is rejected as ambiguous. Cookies issued
 by older versions carried the raw token and are no longer
 accepted; sign in again to get a session cookie.
 
+A failed sign-in says which kind of failure it was. A wrong token
+(401) points at re-copying the token from the host and warns that
+5 failures within a minute lock sign-in from that address for
+5 minutes. During that lockout the server answers 429 with
+`Retry-After` and refuses even the correct token; the page says
+so and gives the wait, instead of reporting the token as
+rejected. If the dashboard cannot be reached at all, the page
+says the token was not checked.
+
 Without a token the server **refuses non-loopback binds** instead of
 warning, and `--allow-lan` does not change that: the flag never
 replaces auth. With a token, a non-loopback bind is still refused
