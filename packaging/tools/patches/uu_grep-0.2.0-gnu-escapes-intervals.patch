@@ -1,0 +1,186 @@
+Match GNU grep escapes and interval validation in BRE/ERE
+
+Measured against GNU grep 3.11 (2026-12-26 differential, docs/
+pure-tools.md): uu_grep 0.2.0 silently returned wrong results for
+common patterns. BRE `\s`/`\S` matched nothing (oniguruma grep
+syntax leaves them literal), ERE `\d` was a digit class and
+`\A`/`\z`/`\G` were buffer anchors where GNU treats them as the
+literal letters, an interval with lower bound above its upper
+bound (`a{2,1}`, `a\{2,1\}`) compiled and matched instead of
+exiting 2, and `{,}`/`\{,\}` (GNU: `{0,}`) matched nothing or
+errored.
+
+Fix in matcher.rs only: enable the white-space escape operator
+for BRE, disable the digit/anchor escape operators for ERE, and
+validate/normalize interval repeats outside bracket expressions
+before compiling (lower > upper is the GNU exit-2 error).
+
+Oxidation Pure local patch, applied by packaging/tools/build-tools.sh
+to the pinned crates.io uu_grep 0.2.0 source (sha256-verified).
+Drop it when a pin bump carries the fix upstream; the conformance
+gate (scripts/pure-tools-conformance.sh) checks the behaviour.
+
+--- a/src/matcher.rs
++++ b/src/matcher.rs
+@@ -277,6 +277,23 @@
+             // GNU grep supports \` and \' as buffer anchors in BRE and ERE.
+             syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_GNU_BUF_ANCHOR);
+         }
++        if config.regex_mode == RegexMode::Basic {
++            // GNU grep supports \s and \S in BRE as well as ERE, but
++            // oniguruma's grep syntax leaves them as literal s/S, so
++            // `grep 'hello\sworld'` silently matched nothing.
++            syntax.enable_operators(SyntaxOperator::SYNTAX_OPERATOR_ESC_S_WHITE_SPACE);
++        }
++        if config.regex_mode == RegexMode::Extended {
++            // GNU grep treats \d, \A, \z and \G in ERE as the literal
++            // letters (with a stray-backslash warning for \d); the
++            // oniguruma gnu_regex syntax instead makes them a digit
++            // class and buffer anchors, silently matching other lines.
++            syntax.disable_operators(
++                SyntaxOperator::SYNTAX_OPERATOR_ESC_D_DIGIT
++                    | SyntaxOperator::SYNTAX_OPERATOR_ESC_AZ_BUF_ANCHOR
++                    | SyntaxOperator::SYNTAX_OPERATOR_ESC_CAPITAL_G_BEGIN_ANCHOR,
++            );
++        }
+ 
+         if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
+             && has_confusing_bracket(pattern.as_bytes())
+@@ -287,15 +304,34 @@
+             ));
+         }
+ 
++        // GNU grep rejects an interval whose lower bound exceeds its
++        // upper bound (`a{2,1}`, `a\{2,1\}`) with exit 2; oniguruma
++        // silently compiles it, matching lines GNU never would. GNU
++        // also accepts `{,}` / `\{,\}` as `{0,}`.
++        let interval_normalized = if matches!(config.regex_mode, RegexMode::Basic | RegexMode::Extended)
++        {
++            match normalize_intervals(pattern, config.regex_mode == RegexMode::Basic) {
++                Ok(normalized) => normalized,
++                Err(()) => {
++                    return Err(USimpleError::new(
++                        2,
++                        "Invalid content of \\{\\}".to_string(),
++                    ));
++                }
++            }
++        } else {
++            None
++        };
++        let base_pattern = interval_normalized.as_deref().unwrap_or(pattern);
+         let mut normalized_pattern = None;
+         let pattern = if config.regex_mode == RegexMode::Extended {
+-            if let Some((op, rest)) = strip_leading_repeat_operator(pattern) {
++            if let Some((op, rest)) = strip_leading_repeat_operator(base_pattern) {
+                 show_warning!("{op} at start of expression");
+                 normalized_pattern = Some(rest.to_string());
+             }
+-            normalized_pattern.as_deref().unwrap_or(pattern)
++            normalized_pattern.as_deref().unwrap_or(base_pattern)
+         } else {
+-            pattern
++            base_pattern
+         };
+ 
+         if config.regex_mode == RegexMode::Perl {
+@@ -532,6 +568,99 @@
+         && body.bytes().all(|b| b.is_ascii_digit() || b == b',')
+         && body.bytes().any(|b| b.is_ascii_digit());
+     is_interval.then_some(&pattern[close + 1..])
++}
++
++/// Validate interval repeats outside bracket expressions, returning a
++/// rewritten pattern only when a `{,}` / `\{,\}` had to become `{0,}` /
++/// `\{0,\}`. `Err(())` when a lower bound exceeds its upper bound, which
++/// GNU grep rejects and oniguruma silently compiles. In BRE only the
++/// escaped `\{...\}` form is an interval; in ERE only the bare `{...}`
++/// form is, and `\{` is a literal brace.
++fn normalize_intervals(pattern: &str, basic: bool) -> Result<Option<String>, ()> {
++    let bytes = pattern.as_bytes();
++    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
++    let mut changed = false;
++    let mut i = 0;
++    while i < bytes.len() {
++        match bytes[i] {
++            b'[' => {
++                let (_, next) = scan_bracket(bytes, i + 1);
++                out.extend_from_slice(&bytes[i..next]);
++                i = next;
++            }
++            b'\\' if basic && bytes.get(i + 1) == Some(&b'{') => {
++                // BRE interval: \{ body \}
++                let Some(close) = (i + 2..bytes.len().saturating_sub(1))
++                    .find(|&j| bytes[j] == b'\\' && bytes[j + 1] == b'}')
++                else {
++                    out.extend_from_slice(&bytes[i..i + 2]);
++                    i += 2;
++                    continue;
++                };
++                let body = &pattern[i + 2..close];
++                match parse_interval_body(body)? {
++                    Some(true) => {
++                        out.extend_from_slice(b"\\{0,\\}");
++                        changed = true;
++                    }
++                    Some(false) => out.extend_from_slice(&bytes[i..close + 2]),
++                    None => out.extend_from_slice(&bytes[i..close + 2]),
++                }
++                i = close + 2;
++            }
++            b'\\' => {
++                let next = (i + 2).min(bytes.len());
++                out.extend_from_slice(&bytes[i..next]);
++                i = next;
++            }
++            b'{' if !basic => {
++                let Some(close) = (i + 1..bytes.len()).find(|&j| bytes[j] == b'}') else {
++                    out.push(bytes[i]);
++                    i += 1;
++                    continue;
++                };
++                let body = &pattern[i + 1..close];
++                match parse_interval_body(body)? {
++                    Some(true) => {
++                        out.extend_from_slice(b"{0,}");
++                        changed = true;
++                    }
++                    _ => out.extend_from_slice(&bytes[i..close + 1]),
++                }
++                i = close + 1;
++            }
++            _ => {
++                out.push(bytes[i]);
++                i += 1;
++            }
++        }
++    }
++    Ok(changed.then(|| String::from_utf8(out).expect("pattern was valid UTF-8")))
++}
++
++/// Classify an interval body: `Ok(Some(true))` for the empty-bounds form
++/// `{,}`, `Ok(Some(false))` for a well-formed interval, `Ok(None)` when
++/// the body is not an interval at all (literal braces), and `Err(())`
++/// when the lower bound exceeds the upper bound.
++fn parse_interval_body(body: &str) -> Result<Option<bool>, ()> {
++    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit() || b == b',') {
++        return Ok(None);
++    }
++    let Some((lower, upper)) = body.split_once(',') else {
++        return Ok(Some(false));
++    };
++    if upper.contains(',') {
++        return Ok(None);
++    }
++    if lower.is_empty() && upper.is_empty() {
++        return Ok(Some(true));
++    }
++    if let (Ok(lower), Ok(upper)) = (lower.parse::<u64>(), upper.parse::<u64>()) {
++        if lower > upper {
++            return Err(());
++        }
++    }
++    Ok(Some(false))
+ }
+ 
+ /// True when `pattern` holds a bracket expression that looks like a misspelled

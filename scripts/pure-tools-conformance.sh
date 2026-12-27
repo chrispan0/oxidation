@@ -110,6 +110,24 @@ check_rc "find unknown predicate exits 1" 1 "$T/find" tree -frobnicate
 check "find -exec false suppresses -print" "" \
     "$T/find" tree -name a.txt -exec false {} \; -print
 
+# find -newerXY/-anewer/-cnewer (local patch, packaging/tools/
+# patches/): candidate X time vs reference Y time. Reference atime
+# and mtime are both 2023-11-14 13:13:20; target atime is 100 s
+# later, mtime 100 s earlier, ctime is now. Upstream 0.11.0
+# required both candidate times to beat the reference mtime and
+# silently missed this file for -anewer/-cnewer/-neweram.
+printf 'x\n' > newer-ref
+printf 'x\n' > newer-tgt
+touch -a -t 202311141313.20 newer-ref
+touch -m -t 202311141313.20 newer-ref
+touch -a -t 202311141315.00 newer-tgt
+touch -m -t 202311141311.40 newer-tgt
+check "find -anewer" "newer-tgt" "$T/find" newer-tgt -anewer newer-ref
+check "find -neweram" "newer-tgt" "$T/find" newer-tgt -neweram newer-ref
+check "find -cnewer" "newer-tgt" "$T/find" newer-tgt -cnewer newer-ref
+check "find -newermm excludes older mtime" "" \
+    "$T/find" newer-tgt -newermm newer-ref
+
 # grep (uutils grep; BRE default, -E/-F explicit)
 check "grep basic" "foo bar" "$T/grep" foo tree/a.txt
 check "grep -i" "hello world
@@ -148,6 +166,24 @@ check_rc "grep missing file exits 2" 2 "$T/grep" foo no-such.txt
 check_rc "grep match+missing exits 2" 2 "$T/grep" foo tree/a.txt no-such.txt
 check_rc "grep unknown flag exits 2" 2 "$T/grep" --frobnicate foo tree/a.txt
 check_rc "grep bad regex exits 2" 2 "$T/grep" '[' tree/a.txt
+
+# grep BRE/ERE escapes and intervals (local patch, packaging/tools/
+# patches/): BRE \s/\S are GNU whitespace classes, ERE \d is the
+# literal letter d, an interval with lower bound above its upper
+# bound is exit 2, and {,} is {0,}. Upstream 0.2.0 silently
+# matched the wrong lines (or none) for each of these.
+printf 'a1\nad\n' > esc.txt
+check "grep BRE \\s" "hello world" "$T/grep" 'hello\sworld' tree/a.txt
+check "grep BRE \\S" "hello world" "$T/grep" 'hell\S' tree/a.txt
+check "grep -E \\d is literal d" "ad" "$T/grep" -E '\d' esc.txt
+check "grep BRE \\d is literal d" "ad" "$T/grep" '\d' esc.txt
+check_rc "grep -E interval lower>upper exits 2" 2 \
+    "$T/grep" -E 'a{2,1}' tree/a.txt
+check_rc "grep BRE interval lower>upper exits 2" 2 \
+    "$T/grep" 'a\{2,1\}' tree/a.txt
+check "grep -E {,} empty interval" "hello world
+foo bar
+HELLO again" "$T/grep" -E 'a{,}' tree/a.txt
 # Recursive traversal errors are errors, not empty results (local
 # uu_grep patch, packaging/tools/patches/): -R over a dangling
 # symlink and -r into an unreadable directory report the path and
@@ -239,6 +275,17 @@ world\" ]"
 note "find -warn/-nowarn" "$T/find" tree -warn -name a.txt
 note "find -ignore_readdir_race" "$T/find" tree -ignore_readdir_race -name a.txt
 note "find -used" "$T/find" tree -used 0
+note "find -regextype posix-awk" \
+    "$T/find" tree -regextype posix-awk -regex '.*/a\.txt'
+note "find -regextype gnu-awk" \
+    "$T/find" tree -regextype gnu-awk -regex '.*/a\.txt'
+# grep -c on a binary file: GNU counts 2 for this fixture (the
+# matching line holds two matches around a NUL), the pinned grep
+# counts matching lines (1); -a -c agrees with GNU. Documented in
+# docs/pure-tools.md; the note succeeds only on GNU counting.
+printf 'hello\0binary hello\nmore\0\n' > count.bin
+note "grep -c binary counts like GNU" sh -c \
+    "[ \$(\"$T/grep\" -c hello count.bin) = 2 ]"
 # Audit 2026-12-25: silent gaps (exit 0, wrong result) are the
 # dangerous class; each note succeeds only on GNU behaviour.
 note "tar member selection on list" sh -c \

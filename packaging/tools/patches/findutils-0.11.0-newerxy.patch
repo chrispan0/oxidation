@@ -1,0 +1,120 @@
+Fix find -newerXY / -anewer / -cnewer comparison
+
+Measured against GNU findutils 4.10 (2026-12-26 differential, docs/
+pure-tools.md): findutils 0.11.0 `NewerOptionMatcher` stored only
+the reference file's mtime and required both the candidate's X
+time and its Y time to be newer than that, so `-anewer` (accessed
+more recently than the reference was modified) and `-cnewer`
+silently missed files whose mtime was older than the reference,
+and every `-newerXY` form with X != Y or Y != m compared the
+wrong pair of timestamps. It also always followed a symlinked
+reference; GNU stats the link itself under -P and its target
+under -H/-L.
+
+Fix: store the reference file's Y time (stat following the same
+-P/-H/-L rule as `-newer`, via Follow::root_metadata) and match
+when the candidate's X time is strictly newer than it.
+
+Oxidation Pure local patch, applied by packaging/tools/build-tools.sh
+to the pinned crates.io findutils 0.11.0 source (sha256-verified).
+Drop it when a pin bump carries the fix upstream; the conformance
+gate (scripts/pure-tools-conformance.sh) checks the behaviour.
+
+--- a/src/find/matchers/time.rs
++++ b/src/find/matchers/time.rs
+@@ -5,7 +5,7 @@
+ // https://opensource.org/licenses/MIT.
+ 
+ use std::error::Error;
+-use std::fs::{self, Metadata};
++use std::fs::Metadata;
+ use std::io::{stderr, Write};
+ use std::time::{Duration, SystemTime, UNIX_EPOCH};
+ 
+@@ -115,38 +115,35 @@
+     }
+ }
+ 
+-/// This matcher checks whether the file is newer than the file time of any combination of
+-/// two comparison types from the target file's `NewerOptionType`.
++/// `-newerXY reference`: the file's X time (a/c/m/B) is strictly newer
++/// than the reference file's Y time. That includes `-anewer`
++/// (`-neweram`) and `-cnewer` (`-newercm`): accessed/changed more
++/// recently than the reference was modified.
+ pub struct NewerOptionMatcher {
+     x_option: NewerOptionType,
+-    y_option: NewerOptionType,
+-    given_modification_time: SystemTime,
++    reference_time: SystemTime,
+ }
+ 
+ impl NewerOptionMatcher {
+-    pub fn new(x_option: &str, y_option: &str, path_to_file: &str) -> Result<Self, Box<dyn Error>> {
+-        let metadata = fs::metadata(path_to_file)?;
+-        let x_option = NewerOptionType::from_str(x_option);
++    pub fn new(
++        x_option: &str,
++        y_option: &str,
++        path_to_file: &str,
++        follow: Follow,
++    ) -> Result<Self, Box<dyn Error>> {
++        // GNU find stats the reference like a starting point: the link
++        // itself under -P, its target under -H/-L.
++        let metadata = follow.root_metadata(path_to_file)?;
+         let y_option = NewerOptionType::from_str(y_option);
+         Ok(Self {
+-            x_option,
+-            y_option,
+-            given_modification_time: metadata.modified()?,
++            x_option: NewerOptionType::from_str(x_option),
++            reference_time: y_option.get_file_time(&metadata)?,
+         })
+     }
+ 
+     fn matches_impl(&self, file_info: &WalkEntry) -> Result<bool, Box<dyn Error>> {
+         let x_option_time = self.x_option.get_file_time(file_info.metadata()?)?;
+-        let y_option_time = self.y_option.get_file_time(file_info.metadata()?)?;
+-
+-        Ok(self
+-            .given_modification_time
+-            .duration_since(x_option_time)
+-            .is_err()
+-            && self
+-                .given_modification_time
+-                .duration_since(y_option_time)
+-                .is_err())
++        Ok(x_option_time > self.reference_time)
+     }
+ }
+ 
+@@ -156,9 +153,8 @@
+             Err(e) => {
+                 writeln!(
+                     &mut stderr(),
+-                    "Error getting {:?} and {:?} time for {}: {}",
++                    "Error getting {:?} time for {}: {}",
+                     self.x_option,
+-                    self.y_option,
+                     file_info.path().to_string_lossy(),
+                     e
+                 )
+@@ -736,7 +732,7 @@
+                 let old_file = get_dir_entry_for("test_data", "simple");
+                 let deps = FakeDependencies::new();
+                 let matcher =
+-                    NewerOptionMatcher::new(x_option, y_option, &old_file.path().to_string_lossy());
++                    NewerOptionMatcher::new(x_option, y_option, &old_file.path().to_string_lossy(), Follow::Never);
+ 
+                 assert!(
+                     matcher
+--- a/src/find/matchers/mod.rs
++++ b/src/find/matchers/mod.rs
+@@ -1216,7 +1216,7 @@
+                 } else {
+                     let file_path = args[i + 1];
+                     i += 1;
+-                    Some(NewerOptionMatcher::new(&x_option, &y_option, file_path)?.into_box())
++                    Some(NewerOptionMatcher::new(&x_option, &y_option, file_path, config.follow)?.into_box())
+                 }
+             }
+         };

@@ -7,9 +7,10 @@
 # Pins (exact, --locked everywhere; a pin bump is a reviewed change
 # with a fresh conformance run, never a floating "latest"):
 #   findutils 0.11.0   crates.io (find + xargs only; locate/updatedb
-#                      are not shipped, see docs/pure-tools.md)
+#                      are not shipped, see docs/pure-tools.md;
+#                      sha256-verified .crate + local patch below)
 #   uu_grep   0.2.0    crates.io (binary: grep; sha256-verified
-#                      .crate + local patch in patches/, see below)
+#                      .crate + local patches in patches/, see below)
 #   sed       0.3.0    crates.io (uutils sed)
 #   awk       0.1.2    crates.io (hakuxyz/awk; uutils awk at the
 #                      evaluated rev panicked on printf/split/gsub/
@@ -74,7 +75,7 @@ build_crate() { # crate version bins...
         --target "$TARGET" --root "$OUT/root-$crate" "$@"
 }
 
-# grep carries one local patch (patches/): uu_grep 0.2.0 silently
+# grep carries two local patches (patches/): uu_grep 0.2.0 silently
 # swallows recursive traversal errors (dangling symlink under -R,
 # unreadable directory, symlink loop), exiting 0/1 where GNU grep
 # reports the path and exits 2. cargo install cannot patch a
@@ -95,10 +96,13 @@ build_grep() {
     fi
     script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
     patch_file="$script_dir/patches/uu_grep-$GREP_VERSION-recursive-errors.patch"
-    if [ ! -f "$patch_file" ]; then
-        echo "FAIL: missing grep patch: $patch_file" >&2
-        exit 1
-    fi
+    patch_file2="$script_dir/patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch"
+    for patch_file_check in "$patch_file" "$patch_file2"; do
+        if [ ! -f "$patch_file_check" ]; then
+            echo "FAIL: missing grep patch: $patch_file_check" >&2
+            exit 1
+        fi
+    done
     if ! command -v patch >/dev/null 2>&1; then
         echo "FAIL: no patch(1) on PATH (needed to apply the local" >&2
         echo "uu_grep patch; in a rust:alpine builder: apk add patch)." >&2
@@ -124,12 +128,66 @@ build_grep() {
     rm -rf "$OUT/src-uu_grep" "$OUT/uu_grep-$GREP_VERSION" "$OUT/root-uu_grep"
     tar xzf "$crate_file" -C "$OUT"
     mv "$OUT/uu_grep-$GREP_VERSION" "$OUT/src-uu_grep"
-    (cd "$OUT/src-uu_grep" && patch -p1 < "$patch_file")
+    (cd "$OUT/src-uu_grep" && patch -p1 < "$patch_file" && patch -p1 < "$patch_file2")
     cargo install --path "$OUT/src-uu_grep" --locked \
         --target "$TARGET" --root "$OUT/root-uu_grep" --bin grep
 }
 
-build_crate findutils "$FINDUTILS_VERSION" --bin find --bin xargs
+# find carries one local patch (patches/): findutils 0.11.0
+# -newerXY/-anewer/-cnewer compared the wrong pair of timestamps
+# (candidate X and Y both against the reference mtime), silently
+# missing files GNU find reports. Same pinned-.crate pattern as
+# grep below: fetch the exact .crate, verify its sha256, apply the
+# patch, install from path (--locked). A FINDUTILS_VERSION bump
+# must update the sha256 and re-check the patch in the same
+# reviewed change; anything else fails closed here.
+FINDUTILS_CRATE_SHA256=${FINDUTILS_CRATE_SHA256:-999509a3ca9a9cdc156820463ce2e10cf406dd8e9c39d4bd5c9ae420c8ad7699}
+build_findutils() {
+    echo "== findutils $FINDUTILS_VERSION (patched) =="
+    if [ "$FINDUTILS_VERSION" != "0.11.0" ]; then
+        echo "FAIL: FINDUTILS_VERSION=$FINDUTILS_VERSION has no reviewed" >&2
+        echo "local patch/sha256 pin in packaging/tools/build-tools.sh;" >&2
+        echo "update both (or drop the patch if upstream fixed it) in" >&2
+        echo "the same change as the pin bump." >&2
+        exit 1
+    fi
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    patch_file="$script_dir/patches/findutils-$FINDUTILS_VERSION-newerxy.patch"
+    if [ ! -f "$patch_file" ]; then
+        echo "FAIL: missing findutils patch: $patch_file" >&2
+        exit 1
+    fi
+    if ! command -v patch >/dev/null 2>&1; then
+        echo "FAIL: no patch(1) on PATH (needed to apply the local" >&2
+        echo "findutils patch; in a rust:alpine builder: apk add patch)." >&2
+        exit 1
+    fi
+    crate_file="$OUT/findutils-$FINDUTILS_VERSION.crate"
+    crate_url="https://static.crates.io/crates/findutils/findutils-$FINDUTILS_VERSION.crate"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$crate_file" "$crate_url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$crate_file" "$crate_url"
+    else
+        echo "FAIL: need curl or wget to fetch the pinned findutils" >&2
+        echo ".crate from crates.io." >&2
+        exit 1
+    fi
+    if ! echo "$FINDUTILS_CRATE_SHA256  $crate_file" | sha256sum -c - >/dev/null; then
+        echo "FAIL: findutils $FINDUTILS_VERSION .crate sha256 mismatch" >&2
+        echo "(expected $FINDUTILS_CRATE_SHA256); refusing to build an" >&2
+        echo "unverified find." >&2
+        exit 1
+    fi
+    rm -rf "$OUT/src-findutils" "$OUT/findutils-$FINDUTILS_VERSION" "$OUT/root-findutils"
+    tar xzf "$crate_file" -C "$OUT"
+    mv "$OUT/findutils-$FINDUTILS_VERSION" "$OUT/src-findutils"
+    (cd "$OUT/src-findutils" && patch -p1 < "$patch_file")
+    cargo install --path "$OUT/src-findutils" --locked \
+        --target "$TARGET" --root "$OUT/root-findutils" --bin find --bin xargs
+}
+
+build_findutils
 build_grep
 build_crate sed "$SED_VERSION" --bin sed
 build_crate awk "$AWK_VERSION" --bin awk
@@ -156,8 +214,8 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
 # Manifest: pin + hash + size per binary, recorded beside the build
 # so the rootfs builders and SBOM work can cite exact inputs.
 {
-    echo "findutils $FINDUTILS_VERSION (find, xargs)"
-    echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch)"
+    echo "findutils $FINDUTILS_VERSION (find, xargs, +patches/findutils-$FINDUTILS_VERSION-newerxy.patch)"
+    echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch)"
     echo "sed $SED_VERSION (sed)"
     echo "awk $AWK_VERSION (awk, hakuxyz/awk)"
     echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar)"

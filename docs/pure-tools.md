@@ -19,9 +19,9 @@ total matches the laptop LTO measurement in
 
 | Binary | Implementation | Pin | Stripped size | Budget |
 |---|---|---|---|---|
-| `find` | uutils findutils | 0.11.0 (crates.io) | 3,543,800 B | 4,500,000 B |
+| `find` | uutils findutils | 0.11.0 (crates.io, + local patch below) | 3,543,800 B | 4,500,000 B |
 | `xargs` | uutils findutils | 0.11.0 (crates.io) | 815,864 B | 1,000,000 B |
-| `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io, + local patch below) | 1,851,992 B | 2,750,000 B |
+| `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io, + local patches below) | 1,851,992 B | 2,750,000 B |
 | `sed` | uutils sed | 0.3.0 (crates.io) | 2,827,352 B | 3,500,000 B |
 | `awk` | hakuxyz/awk | 0.1.2 (crates.io) | 2,483,080 B | 3,250,000 B |
 | `tar` | uutils tar (`tarapp`) | git `c7d45d2cbb35cacf0efd16e9a746579463bc37ab` | 2,085,848 B | 2,500,000 B |
@@ -139,11 +139,49 @@ Three layers, all recorded, none overstated:
    find predicates below. No silently-wrong grep/find result
    remains in this corpus; that is a measured statement about
    these 326 cases, not a GNU-parity claim.
-4. **Shipped gate:** `scripts/pure-tools-conformance.sh` (core
+4. **grep/find expanded differential (2026-12-26, BITSoc, host GNU
+   grep 3.11/findutils 4.10 vs the pinned binaries):** 208 further
+   cases aimed at surface layer 3 did not cover — grep
+   `--label`/`-Z`/`-T`/`--binary-files`/`--color`/`-d`/`-D`/
+   `--exclude-from`/`--group-separator`, `-m`/`-A` argument errors,
+   BRE/ERE GNU escapes (`\s \S \w \W \b \B \< \> \d \A \z \G`),
+   interval forms, `-o` with context, directory/unreadable/`-q`/`-l`
+   exit-code ordering, stdin reuse; find `-noleaf`/`-O`/
+   `-files0-from`, `-printf` `%A@ %T@ %C@ %a %c %t %D %H %S %Y %Z`
+   and field widths, `-newermt`/`-newerXY`/`-anewer`/`-cnewer` with
+   controlled atime/mtime, `-size` block/word units, symbolic
+   `-perm`, `-type p`, `-inum`, `-fstype`, multiple/duplicate/
+   symlinked starting points, `-regextype` variants, `-ok` yes/no,
+   `-delete` on separate fixture copies, SIGPIPE. 191/208
+   identical stdout+exit code after the two local patches below
+   (188/208 before them). The silently-wrong results found and
+   fixed: grep BRE `\s`/`\S` matched nothing, ERE `\d` was a digit
+   class and `\A`/`\z`/`\G` buffer anchors where GNU treats them
+   as literal letters, `a{2,1}`/`a\{2,1\}` compiled and matched
+   instead of exiting 2, `{,}`/`\{,\}` did not mean `{0,}`, and
+   find `-newerXY`/`-anewer`/`-cnewer` compared the wrong pair of
+   timestamps (below). Remaining differences are the loud/cosmetic
+   set: find `-used`/`-context`/`-D` and `-regextype posix-awk`/
+   `gnu-awk` exit 1 unknown/invalid (NOTE-gated), `find -ls`/`-fls`
+   leading space, `-printf %S` prints `64.0` for GNU `64` and `%Z`
+   warns and prints literally, grep `-T` column alignment, `-o`
+   with `-A` omits the `--` group separator, grep argument errors
+   exit 1 where GNU exits 2 (`--binary-files=bogus`, missing `-e`/
+   `-m` argument; `--color=bogus` prints GNU usage with exit 0),
+   `grep -m -1` is rejected where GNU treats it as unlimited, and
+   `grep -c` on a binary file counts matching lines where GNU
+   counts differently (below), and `grep -R` with no file argument
+   over a symlink loop, where GNU keeps descending past the
+   harness timeout and the pinned grep reports the loop and
+   exits 2. No other silently-wrong grep/find
+   result remains in this corpus; that is a measured statement
+   about these 208 cases, not a GNU-parity claim.
+5. **Shipped gate:** `scripts/pure-tools-conformance.sh` (core
    cases: find/xargs predicates, `-exec`/`-printf` and error exit
    codes, grep BRE/-E/-F/-r/-R/-c/-n/-v/-l/-L/-A/-B/-C/-w/
    `--include`, stdin, binary notice, 0/1/2 exit codes and
-   recursive-traversal errors, sed s///groups/-i, awk
+   recursive-traversal errors, BRE `\s`, interval errors,
+   find `-anewer`/`-cnewer`/`-newerXY`, sed s///groups/-i, awk
    fields/printf/split/gsub/functions/assoc, tar
    create/list/extract/gzip/zstd) ships in the rootfs
    (`/etc/oxidation/` in the VM image, `/usr/share/oxidation/` in
@@ -202,13 +240,51 @@ Three layers, all recorded, none overstated:
   `-r` unreadable directory. Drop the patch when a pin bump
   carries the fix upstream; a `GREP_VERSION` bump without
   updating the patch/sha256 pin fails the build closed.
+- **grep BRE/ERE escapes and intervals match GNU (local patch).**
+  Upstream uu_grep 0.2.0 silently matched the wrong lines for
+  common patterns, measured 2026-12-26: BRE `\s`/`\S` matched
+  nothing (GNU whitespace classes), ERE `\d` was a digit class
+  and `\A`/`\z`/`\G` buffer anchors where GNU treats them as
+  the literal letters, an interval with lower bound above its
+  upper bound (`a{2,1}`, `a\{2,1\}`) compiled and matched
+  instead of exiting 2, and `{,}`/`\{,\}` did not mean `{0,}`.
+  `packaging/tools/patches/uu_grep-0.2.0-gnu-escapes-intervals.patch`
+  fixes all five in the matcher (syntax operators plus interval
+  validation outside bracket expressions); the conformance gate
+  checks each one. Same drop/fail-closed rule as the patch above.
+- **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
+  (local patch).** Upstream findutils 0.11.0 stored only the
+  reference file's mtime and required both the candidate's X and
+  Y times to beat it, so `-anewer`/`-cnewer` silently missed
+  files accessed/changed after the reference was modified when
+  their own mtime was older, and every `-newerXY` form with
+  X != Y or Y != m compared the wrong pair; it also always
+  followed a symlinked reference, where GNU stats the link under
+  `-P` and its target under `-H`/`-L`, measured 2026-12-26 with
+  controlled atime/mtime. `build-tools.sh` now builds findutils
+  from the sha256-verified pinned .crate plus
+  `packaging/tools/patches/findutils-0.11.0-newerxy.patch`
+  (candidate X time strictly newer than reference Y time); the
+  conformance gate checks `-anewer`/`-neweram`/`-cnewer`/
+  `-newermm`. A `FINDUTILS_VERSION` bump without updating the
+  patch/sha256 pin fails the build closed; drop the patch when
+  a pin bump carries the fix upstream.
+- **`grep -c` on a binary file counts matching lines, not GNU's
+  count.** Measured 2026-12-26: for a file whose one matching
+  line holds two matches around a NUL, GNU `grep -c` prints 2
+  and the pinned grep prints 1 (`-v -c` differs likewise);
+  `grep -a -c` agrees with GNU and is the line count to use in
+  scripts. Runs as a NOTE case in the conformance gate.
 - **Some GNU find predicates are not implemented, and fail
   loudly.** Measured 2026-12-26 against findutils 0.11.0:
   `-warn`, `-nowarn`, `-ignore_readdir_race`, `-used`, `-context`
   (SELinux), and `-D` (debug) each exit 1 with
-  `find: unknown predicate` — never silently ignored, so a script
-  using one fails visibly rather than searching wrong. `-warn`/
-  `-nowarn`/`-ignore_readdir_race` run as NOTE cases in the
+  `find: unknown predicate`, and `-regextype posix-awk`/`gnu-awk`
+  exit 1 as an invalid regex type (the `emacs`, `posix-basic` and
+  `posix-extended` types match GNU) — never silently ignored, so
+  a script using one fails visibly rather than searching wrong.
+  `-warn`/`-nowarn`/`-ignore_readdir_race` and the two awk
+  regextypes run as NOTE cases in the
   conformance gate. Everything in the layer-3 corpus above
   matched GNU, including `-exec`/`-printf`/`-prune` actions tested
   there; `--help`/`--version` text is uutils', not
