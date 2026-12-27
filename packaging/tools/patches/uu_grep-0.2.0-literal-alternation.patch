@@ -1,0 +1,286 @@
+Route alternations of literals to the substring-scan fast path
+
+Upstream uu_grep 0.2.0 only takes its buffer-at-a-time memmem path
+when every pattern is a single metacharacter-free literal. An
+alternation of literals (grep -E 'timeout|rollback|canary', the
+common log-triage shape) fell back to one Oniguruma search per
+line: measured 2026-12-27 on BITSoc over a 183 MB / 1.5M-line log,
+1703 ms vs GNU grep 3.11 at 383 ms for -Ec, and 629 ms vs 190 ms
+for -rEc over a 2000-file tree, while a plain literal already beat
+GNU (40 ms vs 111 ms).
+
+Fix: literal_needles() also accepts shapes that are still pure
+literals once the syntax is accounted for - an alternation of
+literal branches (ERE/Perl a|b, BRE a\|b), optionally wrapped in
+one group ((ERROR|WARN), (?:ERROR|WARN), \(ERROR\|WARN\)), branches
+whose only metacharacters are escaped literals (error\.log), and
+BRE branches using bytes that are literal there (a+b, a|b). Each
+branch becomes one memmem needle for the existing fast path; a
+line matches iff it contains any needle, which is exactly the
+regex semantics for these shapes. ASCII and case-sensitive only,
+as before: -i stays on the regex path because the engine folds
+non-ASCII code points (long s for s, Kelvin sign for k) that a
+byte search cannot see. Classes, anchors, quantifiers, word
+boundaries, empty branches and control bytes reject to the regex
+path, and one pattern yields at most 64 needles so a huge
+alternation cannot turn into hundreds of substring scans.
+
+Measured after (same corpus, interleaved medians of 5): -Ec
+1703 -> 159 ms, print 1934 -> 398 ms, -rEc 629 -> 56 ms; plain
+literal and non-literal regex workloads unchanged within noise.
+A 2622-case differential against the unpatched binary (BRE/ERE/
+Perl/Fixed, -i/-v/-w/-x/-o/-c/-l/-L/-n/-q/-m/-b/-h/-H/-a/-I/-s/-r/
+-R, binary, no trailing newline, empty, missing file, stdin)
+showed zero stdout/exit-code differences.
+
+Oxidation Pure local patch, applied by packaging/tools/build-tools.sh
+to the pinned crates.io uu_grep 0.2.0 source (sha256-verified).
+Drop it when a pin bump carries the fix upstream.
+
+--- a/src/matcher.rs
++++ b/src/matcher.rs
+@@ -36,11 +36,14 @@
+ 
+         // If we can reduce the whole pattern set to literal needles, keep a
+         // searcher for each so the driver can take a bulk substring-scan path.
++        // A pattern may yield several needles (an alternation of literals);
++        // a line matches iff it contains at least one needle from the union.
+         let needles: Option<Vec<Vec<u8>>> = config
+             .patterns
+             .iter()
+-            .map(|p| plain_literal(p, config.ignore_case, config.regex_mode))
+-            .collect();
++            .map(|p| literal_needles(p, config.ignore_case, config.regex_mode))
++            .collect::<Option<Vec<_>>>()
++            .map(|per_pattern| per_pattern.into_iter().flatten().collect());
+         let literal_searchers = needles.filter(|n| !n.is_empty()).map(|n| {
+             n.iter()
+                 .map(|w| memmem::Finder::new(w).into_owned())
+@@ -252,6 +255,124 @@
+     plain.then(|| pattern.as_bytes().to_vec())
+ }
+ 
++/// Cap on needles from one pattern. The bulk driver probes every finder at
++/// each candidate position, so an alternation with hundreds of branches is
++/// better left to the regex engine than to hundreds of substring scans.
++const MAX_LITERAL_NEEDLES: usize = 64;
++
++/// Return the literal needles of `pattern` when "the line contains one of
++/// these byte strings" is *exactly* equivalent to matching it, otherwise
++/// `None`. This extends [`plain_literal`] to the other shapes that are
++/// still pure literals once the syntax is accounted for:
++///
++/// - an alternation of literal branches (`timeout|rollback` in ERE/Perl,
++///   `timeout\|rollback` in BRE), optionally wrapped in one group
++///   (`(ERROR|WARN)`, `(?:ERROR|WARN)`, `\(ERROR\|WARN\)`);
++/// - branches whose only metacharacters are escaped literals
++///   (`error\.log|warn\.log`);
++/// - BRE branches using bytes that are literal there (`a+b`, `a|b`).
++///
++/// The same ASCII, case-sensitive restriction as [`plain_literal`] applies:
++/// `-i` is excluded because the regex engine folds non-ASCII code points
++/// (e.g. `ſ` for `s`, `K` for `k`) that a byte search cannot see. Anything
++/// not provably a literal here — classes, anchors, quantifiers, word
++/// boundaries, empty branches, control bytes — returns `None` and keeps
++/// the regex path.
++fn literal_needles(pattern: &str, ignore_case: bool, mode: RegexMode) -> Option<Vec<Vec<u8>>> {
++    if let Some(needle) = plain_literal(pattern, ignore_case, mode) {
++        return Some(vec![needle]);
++    }
++    if ignore_case || pattern.is_empty() || !pattern.is_ascii() || mode == RegexMode::Fixed {
++        return None;
++    }
++    // Unwrap one whole-pattern group, if present. If the unwrap is wrong
++    // (unbalanced, or a group in the middle), the branch parser below sees
++    // the parentheses and rejects, so this cannot widen what matches.
++    let inner = match mode {
++        RegexMode::Basic => pattern
++            .strip_prefix("\\(")
++            .and_then(|p| p.strip_suffix("\\)")),
++        RegexMode::Extended | RegexMode::Perl => pattern
++            .strip_prefix("(?:")
++            .or_else(|| pattern.strip_prefix('('))
++            .and_then(|p| p.strip_suffix(')')),
++        RegexMode::Fixed => None,
++    }
++    .unwrap_or(pattern);
++
++    // Split into alternation branches, keeping escape pairs intact.
++    let bytes = inner.as_bytes();
++    let mut branches: Vec<&[u8]> = Vec::new();
++    let mut start = 0;
++    let mut i = 0;
++    while i < bytes.len() {
++        match bytes[i] {
++            b'\\' => {
++                if mode == RegexMode::Basic && bytes.get(i + 1) == Some(&b'|') {
++                    branches.push(&bytes[start..i]);
++                    i += 2;
++                    start = i;
++                } else {
++                    i += 2; // skip the escaped byte (may run past the end)
++                }
++            }
++            b'|' if mode != RegexMode::Basic => {
++                branches.push(&bytes[start..i]);
++                i += 1;
++                start = i;
++            }
++            _ => i += 1,
++        }
++    }
++    branches.push(&bytes[start..]);
++    if branches.len() > MAX_LITERAL_NEEDLES {
++        return None;
++    }
++    branches
++        .iter()
++        .map(|branch| literal_branch(branch, mode))
++        .collect()
++}
++
++/// Parse one alternation branch as a pure literal, or `None` if any byte
++/// in it could act as regex syntax in `mode`.
++fn literal_branch(branch: &[u8], mode: RegexMode) -> Option<Vec<u8>> {
++    // Escapes that denote the escaped byte itself in each syntax. Anything
++    // else after a backslash is an operator or class (`\+`, `\?`, `\(`
++    // in BRE; `\d`, `\s`, `\b`, `\<`, `\>`, `` \` ``, `\'` everywhere)
++    // and rejects the branch.
++    let escaped_literals: &[u8] = match mode {
++        RegexMode::Basic => b".*[^$\\-]",
++        _ => b".*+?()[]{}|^$\\-",
++    };
++    // Unescaped bytes that carry syntax in each mode. In BRE `+?(){}|`
++    // and `]` are ordinary bytes; `^`/`$`/`*` are rejected even where a
++    // given position would make them literal, to stay conservative.
++    let specials: &[u8] = match mode {
++        RegexMode::Basic => b".*[^$",
++        _ => b".*+?()[]{}^$",
++    };
++    let mut needle = Vec::with_capacity(branch.len());
++    let mut i = 0;
++    while i < branch.len() {
++        let b = branch[i];
++        if b == b'\\' {
++            let escaped = *branch.get(i + 1)?;
++            if !escaped_literals.contains(&escaped) {
++                return None;
++            }
++            needle.push(escaped);
++            i += 2;
++        } else if specials.contains(&b) || !(0x20..0x7f).contains(&b) {
++            return None;
++        } else {
++            needle.push(b);
++            i += 1;
++        }
++    }
++    (!needle.is_empty()).then_some(needle)
++}
++
+ struct CompiledPattern {
+     /// Default semantics. It's decently fast and used for searching.
+     leftmost: OnigRegex,
+@@ -747,7 +868,7 @@
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{has_confusing_bracket, plain_literal};
++    use super::{has_confusing_bracket, literal_needles, plain_literal};
+     use crate::RegexMode;
+ 
+     fn lit(p: &str, ic: bool, mode: RegexMode) -> Option<Vec<u8>> {
+@@ -790,6 +911,93 @@
+         assert_eq!(lit("naïve", false, RegexMode::Basic), None);
+     }
+ 
++    fn needles(p: &str, mode: RegexMode) -> Option<Vec<Vec<u8>>> {
++        literal_needles(p, false, mode)
++    }
++
++    #[test]
++    fn alternation_of_literals_yields_one_needle_per_branch() {
++        for mode in [RegexMode::Extended, RegexMode::Perl] {
++            assert_eq!(
++                needles("timeout|rollback|canary", mode),
++                Some(vec![
++                    b"timeout".to_vec(),
++                    b"rollback".to_vec(),
++                    b"canary".to_vec()
++                ])
++            );
++            assert_eq!(
++                needles("(ERROR|WARN)", mode),
++                Some(vec![b"ERROR".to_vec(), b"WARN".to_vec()])
++            );
++        }
++        assert_eq!(
++            needles("(?:ERROR|WARN)", RegexMode::Perl),
++            Some(vec![b"ERROR".to_vec(), b"WARN".to_vec()])
++        );
++        // BRE alternation is \| and its group is \(...\); a bare | is literal.
++        assert_eq!(
++            needles(r"timeout\|rollback", RegexMode::Basic),
++            Some(vec![b"timeout".to_vec(), b"rollback".to_vec()])
++        );
++        assert_eq!(
++            needles(r"\(ERROR\|WARN\)", RegexMode::Basic),
++            Some(vec![b"ERROR".to_vec(), b"WARN".to_vec()])
++        );
++        assert_eq!(
++            needles("a|b", RegexMode::Basic),
++            Some(vec![b"a|b".to_vec()])
++        );
++        assert_eq!(
++            needles("a+b", RegexMode::Basic),
++            Some(vec![b"a+b".to_vec()])
++        );
++    }
++
++    #[test]
++    fn escaped_literals_unescape_to_needles() {
++        assert_eq!(
++            needles(r"error\.log|warn\.log", RegexMode::Extended),
++            Some(vec![b"error.log".to_vec(), b"warn.log".to_vec()])
++        );
++        assert_eq!(
++            needles(r"a\+b", RegexMode::Extended),
++            Some(vec![b"a+b".to_vec()])
++        );
++        assert_eq!(
++            needles(r"a\|b", RegexMode::Extended),
++            Some(vec![b"a|b".to_vec()])
++        );
++        assert_eq!(
++            needles(r"error\.log", RegexMode::Basic),
++            Some(vec![b"error.log".to_vec()])
++        );
++    }
++
++    #[test]
++    fn non_literal_alternations_stay_on_the_regex_path() {
++        for mode in [RegexMode::Extended, RegexMode::Perl] {
++            // Dot/anchor/quantifier/class/boundary in a branch, an empty
++            // branch (matches every line), a quantified group, two groups,
++            // and a non-ASCII branch all stay on the regex path.
++            for p in [
++                "a|b.c", "a|", "|a", "a|[bc]", "^a|b", "a|b$", "a+|b", "(a|b)+", "(a)|(b)",
++                r"a|\d", r"a|\<b", "a|café",
++            ] {
++                assert_eq!(needles(p, mode), None, "pattern {p:?} in {mode:?}");
++            }
++        }
++        for p in [r"a\+b", r"a\?b", r"a\{2\}", r"a\|b.c", r"a\|", "^a"] {
++            assert_eq!(needles(p, RegexMode::Basic), None, "pattern {p:?} in Basic");
++        }
++        // -i folds non-ASCII code points a byte search cannot see.
++        assert_eq!(literal_needles("a|b", true, RegexMode::Extended), None);
++        assert_eq!(
++            literal_needles("a|b", false, RegexMode::Fixed),
++            Some(vec![b"a|b".to_vec()])
++        );
++    }
++
+     #[test]
+     fn detects_misspelled_character_classes() {
+         for p in [

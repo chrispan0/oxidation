@@ -396,6 +396,28 @@ Six layers, all recorded, none overstated:
   fixes all five in the matcher (syntax operators plus interval
   validation outside bracket expressions); the conformance gate
   checks each one. Same drop/fail-closed rule as the patch above.
+- **grep alternations of literals take the substring fast path
+  (local patch).** Upstream uu_grep 0.2.0 only used its
+  buffer-at-a-time substring scan for a single metacharacter-free
+  literal, so `grep -E 'timeout|rollback|canary'` ran one regex
+  search per line. Measured 2026-12-27 on BITSoc over a 183 MB /
+  1.5M-line log (interleaved medians of 5, GNU grep 3.11):
+  `-Ec` 1703 ms before, 159 ms patched, GNU 383 ms; printing
+  1934 -> 398 ms (GNU 503 ms); `-rEc` over a 2000-file tree
+  629 -> 56 ms (GNU 190 ms). Plain literals already beat GNU
+  (40 vs 111 ms sparse `-c`); non-literal regex shapes are
+  unchanged and still trail GNU on this corpus (anchored
+  `^2026-12-27T03:` 164 vs 118 ms, `ERROR.*timeout` 267 vs
+  198 ms, `-Ec 'ms=[0-9]{3}$'` 644 vs 392 ms, `-ic error`
+  1400 vs 341 ms — `-i` stays on the regex path because the
+  engine folds non-ASCII code points a byte search cannot see).
+  `packaging/tools/patches/uu_grep-0.2.0-literal-alternation.patch`
+  accepts only provably-literal shapes (alternation branches,
+  one optional group wrap, escaped literals, BRE-literal bytes;
+  ASCII, case-sensitive, at most 64 needles); everything else
+  keeps the regex path. A 2622-case differential against the
+  unpatched binary showed zero stdout/exit-code differences.
+  Same drop/fail-closed rule as the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
