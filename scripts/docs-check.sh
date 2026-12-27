@@ -18,7 +18,9 @@
 #      docs/web-ui-auth-tls.md tell the admin to read
 #      /var/lib/oxidation/web-token, so selinux/pure/policy.conf
 #      must allow admin_t to read web_token_t (and neverallow
-#      writing it). Checked only when all three files exist, so
+#      writing it), and the docs must name the rotation route
+#      (`oxctl web-token rotate` via PID 1) that the read-only
+#      policy makes necessary. Checked only when all three files exist, so
 #      fixture trees without them are unaffected. (Run-2255
 #      found page/docs promising a read the policy neverallowed;
 #      no human could sign in. Run-2355.)
@@ -178,6 +180,12 @@ if os.path.isfile(_policy) and all(os.path.isfile(p) for p in _wording):
                 f"{os.path.relpath(_p, root)}: must name the admin "
                 "read route for /var/lib/oxidation/web-token "
                 "(policy grants admin_t read; wording must match)")
+    _auth_doc = open(_wording[0], encoding="utf-8").read()
+    if "oxctl web-token rotate" not in _auth_doc:
+        problems.append(
+            "docs/web-ui-auth-tls.md: must name the rotation route "
+            "`oxctl web-token rotate` (admin_t cannot write "
+            "web_token_t, so PID 1 rotates on request)")
 
 for p in problems:
     print(p, file=sys.stderr)

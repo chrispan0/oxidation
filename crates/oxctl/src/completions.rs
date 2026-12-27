@@ -54,6 +54,11 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
         "list, status <name>, logs <name> (read-only; start/stop/restart refused)",
     ),
     (
+        "web-token",
+        Flags(&["rotate"]),
+        "rotate the Pure web dashboard token via PID 1 (admin)",
+    ),
+    (
         "log",
         OptionalUnit,
         "last 50 log lines (Pure: init log; systemd: journalctl)",
@@ -132,6 +137,9 @@ pub(super) fn subcommand_help(name: &str) -> Option<String> {
         ),
         "service" => out.push_str(
             "\n  Bare `oxctl service` lists. Exit is nonzero when anything\n  listed is not running, or the name is unknown. There is no\n  start/stop/restart: those verbs refuse and change nothing;\n  check `oxctl service logs <name>`, fix the cause, then reboot\n  (Pure) or use `sudo systemctl ...` (systemd hosts).",
+        ),
+        "web-token" => out.push_str(
+            "\n  Pure only. PID 1 generates the replacement token and\n  restarts the web service, so the old token and dashboard\n  sessions stop working. The new token is never printed;\n  read it with `cat /var/lib/oxidation/web-token` as the admin.",
         ),
         "compose" => out.push_str(
             "\n  usage: oxctl compose [--file FILE] [--project NAME] [--state-dir DIR]\n  [--store DIR] [--youki PATH] <up|down [--volumes]|ps|config>",

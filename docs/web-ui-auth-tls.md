@@ -11,12 +11,18 @@ proxied port must still meet the token and the HMAC session cookie
 below. Read the token over SSH/console
 (`cat /var/lib/oxidation/web-token` as the admin) to sign in.
 In Pure the admin shell's SELinux domain (`admin_t`) may read
-that file but not write it, so in-place rotation from the
-shell is not currently possible; replacing the token there
-needs a rescue/offline edit of the var partition and a reboot
-(known limitation, not a silent promise). On the systemd
-appliance, rotate by replacing the token file and restarting
-the service. TLS is
+that file but not write it, and there is no service-restart
+verb, so rotation is an explicit request to PID 1:
+`oxctl web-token rotate` (as the admin, console or SSH) writes
+a request file in `/run/oxidation/` — the same channel shape as
+the shutdown request — and PID 1 generates the replacement
+(0600, admin-owned, `web_token_t`), restarts the web service so
+the old token and session cookies keyed by it stop working,
+and reports the result back to oxctl. The shell never chooses
+or prints the new value; read it with
+`cat /var/lib/oxidation/web-token` as the admin, as above. On
+the systemd appliance, rotate by replacing the token file and
+restarting the service. TLS is
 **not** terminated by `oxidation-web` itself and must not be
 hand-rolled: the crate is std-only, and a from-scratch TLS stack is
 exactly the kind of code that looks fine and fails open. TLS belongs

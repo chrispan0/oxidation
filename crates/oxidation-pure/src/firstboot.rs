@@ -18,8 +18,9 @@
 //!   only and still requires this token, so a forwarded or proxied
 //!   port is never an unauthenticated dashboard. An existing token
 //!   is kept; an invalid one is a hard error, never a silent
-//!   rotation (rotation is an operator action: replace the file and
-//!   restart oxidation-web, which also kills session cookies).
+//!   rotation (rotation is an operator action: `oxctl web-token
+//!   rotate` asks PID 1 to replace the file and restart the web
+//!   service, which also kills session cookies).
 //! - The russh daemon config is system-managed and rewritten when it
 //!   drifts: Pure profile, port 22, host key + authorized_keys +
 //!   audit log all on var.
@@ -628,7 +629,7 @@ fn ensure_web_token(config: &FirstbootConfig) -> Result<bool, String> {
             .ok_or_else(|| format!("read web token {}: vanished", path.display()))?;
         if !valid_web_token(&existing) {
             return Err(
-                "existing web token is invalid; refusing to silently rotate it                  (the admin shell cannot replace /var/lib/oxidation/web-token under the SELinux policy; fix it from a rescue/offline var edit, then reboot)"
+                "existing web token is invalid; refusing to silently rotate it (fix it from a rescue/offline var edit, then reboot; a valid token is rotated with `oxctl web-token rotate`)"
                     .to_string(),
             );
         }

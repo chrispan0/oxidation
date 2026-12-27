@@ -81,6 +81,19 @@ use std::{
 pub const PURE_CONFIG_PATH: &str = "/etc/oxidation/pure.conf";
 /// Where the shell records a requested shutdown action for PID 1.
 const SHUTDOWN_REQUEST_PATH: &str = "/run/oxidation/shutdown";
+/// Where `oxctl web-token rotate` records a rotation request for
+/// PID 1, and where PID 1 leaves the result for oxctl to read.
+/// Same channel shape as the shutdown request: the directory is
+/// root:admin 0770 and admin_t may create files there, but the
+/// admin shell still cannot write the token itself (neverallow
+/// write/append/map on web_token_t) or restart the web service.
+/// PID 1 generates the replacement, so the shell never chooses or
+/// sees a value it did not already have read access to.
+const WEB_TOKEN_ROTATE_REQUEST_PATH: &str = "/run/oxidation/web-token-rotate";
+const WEB_TOKEN_ROTATE_DONE_PATH: &str = "/run/oxidation/web-token-rotate.done";
+/// The Pure web dashboard token (firstboot-generated, 0600,
+/// admin-owned, web_token_t). Rotated only by PID 1 on request.
+const WEB_TOKEN_PATH: &str = "/var/lib/oxidation/web-token";
 /// One-shot stage-1 -> stage-2 handoff, written by stage 1 (root,
 /// mode 0600) on the `/run` tmpfs before switch_root moves it
 /// into the slot root, consumed and deleted by stage 2 before
@@ -3006,6 +3019,10 @@ pub fn run_pure() -> io::Result<()> {
     // write a root-owned /run nor signal PID 1. Directory is
     // root:admin 0770 so only the admin group can ask.
     let _ = fs::remove_file(SHUTDOWN_REQUEST_PATH);
+    // A rotation request left over from before a crash/reboot must
+    // not fire unattended after boot; the admin re-asks explicitly.
+    let _ = fs::remove_file(WEB_TOKEN_ROTATE_REQUEST_PATH);
+    let _ = fs::remove_file(WEB_TOKEN_ROTATE_DONE_PATH);
     {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::os::unix::fs::chown("/run/oxidation", Some(0), Some(config.admin_gid));
@@ -3168,6 +3185,7 @@ pub fn run_pure() -> io::Result<()> {
                 shutdown(action);
             }
         }
+        poll_web_token_rotation(&config, &selinux, &mut supervisor);
         supervisor.tick(Instant::now());
         wifi_tick(&mut wifi_boot, &config, &selinux);
 
@@ -3277,6 +3295,152 @@ pub fn run_pure() -> io::Result<()> {
             }
         }
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Generate a fresh web token and atomically replace `path`:
+/// temp file in the same directory (0600 from creation), fsync,
+/// admin ownership, explicit `web_token_t` relabel when SELinux
+/// transitions are active (the temp name does not match the
+/// policy's filename transition, so rename alone would install a
+/// var_lib_t token the web domain could not read as web_token_t),
+/// rename, directory fsync. A symlink at `path` is refused, like
+/// firstboot: var is operator-writable storage and PID 1 must not
+/// follow a planted link when writing credential material. The
+/// token value is never returned, logged or printed.
+fn rotate_web_token(
+    path: &Path,
+    admin_uid: u32,
+    admin_gid: u32,
+    relabel: bool,
+) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to rotate {}: it is a symlink",
+                path.display()
+            ));
+        }
+    }
+    let parent = path.parent().ok_or("web token path has no parent")?;
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|e| format!("read /dev/urandom for web token: {e}"))?;
+    if bytes.iter().all(|b| *b == 0) {
+        return Err("/dev/urandom returned zero bytes; refusing web token".into());
+    }
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let tmp = parent.join(format!(".web-token.tmp-{}", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let install = (|| -> Result<(), String> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        file.write_all(format!("{token}\n").as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        drop(file);
+        // Ownership like firstboot: enforced as root, skipped only
+        // where chown is impossible (host-side tests/staging).
+        match std::os::unix::fs::chown(&tmp, Some(admin_uid), Some(admin_gid)) {
+            Ok(()) => {}
+            Err(e) if !running_as_root() => {
+                let _ = e;
+            }
+            Err(e) => {
+                return Err(format!(
+                    "chown {} to {admin_uid}:{admin_gid}: {e}",
+                    tmp.display()
+                ))
+            }
+        }
+        if relabel {
+            rustix::fs::setxattr(
+                &tmp,
+                "security.selinux",
+                b"system_u:object_r:web_token_t",
+                rustix::fs::XattrFlags::empty(),
+            )
+            .map_err(|e| format!("relabel {} web_token_t: {e}", tmp.display()))?;
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("rename to {}: {e}", path.display()))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+        if let Ok(dir) = fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if install.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    install
+}
+
+/// True when the effective uid is root (PID 1 in the guest).
+fn running_as_root() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("Uid:"))
+                .and_then(|line| line.split_whitespace().nth(2).map(str::to_owned))
+        })
+        .is_some_and(|euid| euid == "0")
+}
+
+/// Service one web-token rotation request, if present. Called from
+/// the PID 1 main loop beside the shutdown-request poll. The
+/// request file is consumed before acting so a failure cannot
+/// loop; the result lands in the done file for `oxctl web-token
+/// rotate` to report. Rotation replaces the token first and then
+/// restarts the web service, so the old token (and session cookies
+/// keyed by it) stop working once the new incarnation is up; if
+/// the web service is not configured, the new token simply takes
+/// effect at its next start.
+fn poll_web_token_rotation(
+    config: &PureConfig,
+    selinux: &crate::selinux::Outcome,
+    supervisor: &mut Supervisor,
+) {
+    let Ok(requested) = fs::read_to_string(WEB_TOKEN_ROTATE_REQUEST_PATH) else {
+        return;
+    };
+    let _ = fs::remove_file(WEB_TOKEN_ROTATE_REQUEST_PATH);
+    let done = |text: &str| {
+        let _ = fs::write(WEB_TOKEN_ROTATE_DONE_PATH, text);
+    };
+    if requested.trim() != "rotate" {
+        log("web token rotation request ignored: unexpected content");
+        done("error: unexpected rotation request content\n");
+        return;
+    }
+    match rotate_web_token(
+        Path::new(WEB_TOKEN_PATH),
+        config.admin_uid,
+        config.admin_gid,
+        selinux.transitions_active(),
+    ) {
+        Ok(()) => {
+            if supervisor.restart_service("web", Instant::now()) {
+                log("web token rotated by operator request; web service restarting");
+                done("ok\n");
+            } else {
+                log("web token rotated by operator request; no web service configured");
+                done("ok-no-web-service\n");
+            }
+        }
+        Err(error) => {
+            log(&format!("web token rotation failed: {error}"));
+            done(&format!("error: {error}\n"));
+        }
     }
 }
 
@@ -4921,6 +5085,44 @@ mod tests {
             fs::read_to_string(&out).unwrap(),
             "unset|/bin:/usr/bin:/sbin:/usr/sbin"
         );
+    }
+
+    #[test]
+    fn rotate_web_token_replaces_value_and_keeps_0600() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = crate::test_support::TempDir::new();
+        let path = temp.0.join("web-token");
+        std::fs::write(&path, format!("{}\n", "a".repeat(64))).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        rotate_web_token(&path, 1000, 1000, false).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(first.len(), 65, "64 hex chars + newline");
+        assert!(first.trim().bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first.trim(), "a".repeat(64));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        rotate_web_token(&path, 1000, 1000, false).unwrap();
+        let second = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(first, second, "rotation must change the token");
+        // No temp file is left behind.
+        assert!(!temp
+            .0
+            .join(format!(".web-token.tmp-{}", std::process::id()))
+            .exists());
+    }
+
+    #[test]
+    fn rotate_web_token_refuses_symlink() {
+        let temp = crate::test_support::TempDir::new();
+        let target = temp.0.join("elsewhere");
+        std::fs::write(&target, "keep me\n").unwrap();
+        let path = temp.0.join("web-token");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let error = rotate_web_token(&path, 1000, 1000, false).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep me\n");
     }
 
     #[test]

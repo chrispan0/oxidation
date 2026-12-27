@@ -2,8 +2,10 @@
 //!
 //! Std-only. Read-only probes by default (status/doctor/update-check/
 //! rollback-list read /proc, /sys and, when present, bootc/systemctl).
-//! The only mutating paths are `update --apply` and `rollback --apply`,
-//! which require root + bootc and say exactly what they run. On a
+//! The only mutating paths are `update --apply` and `rollback --apply`
+//! (root + bootc) and, on Pure, `web-token rotate`, which only asks
+//! PID 1 to rotate the dashboard token (the admin shell cannot write
+//! the token file or restart the web service itself). On a
 //! non-bootc host (dev laptop, container) every probe reports that
 //! plainly instead of faking an atomic-update state.
 
@@ -1728,6 +1730,81 @@ fn flags_ok(args: &[String], allowed: &[&str]) -> bool {
         .all(|(i, a)| allowed.contains(&a.as_str()) && !args[..i].contains(a))
 }
 
+/// `oxctl web-token rotate` (Pure only): ask PID 1 to rotate the
+/// web dashboard token. The admin shell may read
+/// /var/lib/oxidation/web-token but SELinux neverallows writing it,
+/// and there is no service-restart verb, so rotation goes through
+/// the same request-file channel as shutdown: oxctl writes
+/// /run/oxidation/web-token-rotate, PID 1 generates the replacement
+/// (0600, admin-owned, web_token_t), restarts the web service so
+/// the old token and its session cookies stop working, and leaves
+/// the result in web-token-rotate.done. The token value is never
+/// printed here; the admin reads the new one the usual way.
+fn web_token(args: &[String]) -> (String, u8) {
+    match args {
+        [verb] if verb == "rotate" => web_token_rotate(Path::new("/"), Duration::from_secs(30)),
+        _ => ("usage: oxctl web-token rotate".into(), 2),
+    }
+}
+
+fn web_token_rotate(root: &Path, wait: Duration) -> (String, u8) {
+    if !doctor_pure::is_pure(root) {
+        return (
+            "oxctl web-token rotate: this is not an Oxidation Pure host, so there is no PID 1 rotation channel - nothing was changed. Next step: replace the token file (oxidation-web --generate-token) and restart the oxidation-web service.".into(),
+            1,
+        );
+    }
+    let dir = root.join("run/oxidation");
+    let request = dir.join("web-token-rotate");
+    let done = dir.join("web-token-rotate.done");
+    // A stale result from an earlier rotation must not be read as
+    // this request's outcome.
+    let _ = std::fs::remove_file(&done);
+    if let Err(error) = std::fs::write(&request, "rotate\n") {
+        return (
+            format!(
+                "oxctl web-token rotate: cannot write {}: {error} - nothing was changed. Next step: run this as the admin user on the console or over SSH.",
+                request.display()
+            ),
+            1,
+        );
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Ok(result) = std::fs::read_to_string(&done) {
+            let _ = std::fs::remove_file(&done);
+            let result = result.trim();
+            return match result {
+                "ok" => (
+                    "web token rotated; the web service is restarting with the new token, so the old token and existing dashboard sessions no longer work. Read the new token with: cat /var/lib/oxidation/web-token".into(),
+                    0,
+                ),
+                "ok-no-web-service" => (
+                    "web token rotated; no web service is configured, so the new token takes effect when it next starts. Read it with: cat /var/lib/oxidation/web-token".into(),
+                    0,
+                ),
+                other => (
+                    format!(
+                        "oxctl web-token rotate: PID 1 reported a failure ({}) - the old token is still in place. Next step: check `oxctl service logs web` and the init log.",
+                        other.strip_prefix("error: ").unwrap_or(other)
+                    ),
+                    1,
+                ),
+            };
+        }
+        if Instant::now() >= deadline {
+            // Withdraw the request so a late-polling PID 1 cannot
+            // rotate unattended after the operator gave up waiting.
+            let _ = std::fs::remove_file(&request);
+            return (
+                "oxctl web-token rotate: PID 1 did not answer in time and the request was withdrawn - rotation is not confirmed. Next step: check `oxctl service web`, then try again.".into(),
+                1,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn run(args: &[String]) -> (String, u8) {
     // `oxctl <cmd> --help` / `oxctl help <cmd>`: help, exit 0, like
     // oxhelp/ip/ps. Before this, doctor/net/service --help were
@@ -1809,6 +1886,7 @@ fn run(args: &[String]) -> (String, u8) {
             }
         }
         Some("service") => service(tail),
+        Some("web-token") => web_token(tail),
         Some("log") => log(tail),
         Some("metrics") => metrics(json),
         Some("disk") => disk(json),
@@ -2449,6 +2527,53 @@ mod tests {
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("could not be understood"), "{out}");
         assert!(!out.contains("no A/B slot"), "{out}");
+    }
+
+    #[test]
+    #[test]
+    fn web_token_rotate_refuses_non_pure_and_times_out_cleanly() {
+        let temp =
+            std::env::temp_dir().join(format!(
+                "oxctl-web-token-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(temp.join("run/oxidation")).unwrap();
+        // Not Pure: plain refusal, no request file written.
+        let (out, code) = web_token_rotate(&temp, Duration::from_millis(200));
+        assert_eq!(code, 1);
+        assert!(out.contains("not an Oxidation Pure host"), "{out}");
+        assert!(!temp.join("run/oxidation/web-token-rotate").exists());
+        // Pure marker but no PID 1 answering: timeout withdraws the
+        // request so it cannot fire later unattended.
+        std::fs::write(temp.join("run/oxidation/ready"), "ready\n").unwrap();
+        let (out, code) = web_token_rotate(&temp, Duration::from_millis(300));
+        assert_eq!(code, 1);
+        assert!(out.contains("did not answer"), "{out}");
+        assert!(!temp.join("run/oxidation/web-token-rotate").exists());
+        // PID 1 answers ok: success, request consumed by the fake
+        // PID 1, done file cleaned up, token never printed.
+        let dir = temp.join("run/oxidation");
+        let fake = std::thread::spawn(move || {
+            for _ in 0..100 {
+                if dir.join("web-token-rotate").exists() {
+                    let _ = std::fs::remove_file(dir.join("web-token-rotate"));
+                    std::fs::write(dir.join("web-token-rotate.done"), "ok\n").unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let (out, code) = web_token_rotate(&temp, Duration::from_secs(5));
+        fake.join().unwrap();
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("cat /var/lib/oxidation/web-token"), "{out}");
+        assert!(!temp.join("run/oxidation/web-token-rotate.done").exists());
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]

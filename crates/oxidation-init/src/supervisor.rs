@@ -217,6 +217,12 @@ struct Service {
     start_attempts: VecDeque<Instant>,
     /// During tick, a non-running phase means watchdog shutdown is in progress.
     stop_phase: StopPhase,
+    /// An operator restart (see `Supervisor::restart_service`) is in
+    /// flight: when this incarnation exits, respawn immediately,
+    /// bypassing the restart policy and the crash-loop backoff. The
+    /// operator asked explicitly; a service that exhausted its
+    /// automatic budget must still come back on request.
+    restart_requested: bool,
     /// This supervisor successfully placed a spawn of this service in
     /// `oxidation.slice/<name>.service`, so cgroup kill/populated
     /// checks target a cgroup we own. Sticky across restarts: the
@@ -570,6 +576,7 @@ impl Supervisor {
                     next_restart: None,
                     start_attempts: VecDeque::new(),
                     stop_phase: StopPhase::Running,
+                    restart_requested: false,
                     cgroup_placed: false,
                 }
             })
@@ -720,7 +727,12 @@ impl Supervisor {
                                 }
                             }
                         }
-                        if watchdog_stopping {
+                        if service.restart_requested {
+                            service.restart_requested = false;
+                            service.backoff_step = 0;
+                            service.up_since = None;
+                            service.next_restart = Some(now);
+                        } else if watchdog_stopping {
                             if !service.spec.restart_prevent_exit_status.matches(status) {
                                 service.schedule_restart(now);
                             }
@@ -1618,6 +1630,65 @@ impl Supervisor {
     pub fn is_running(&self, name: &str) -> bool {
         self.child_pid(name).is_some()
     }
+
+    /// Operator-requested restart of one service, by name. Returns
+    /// false when no such service is configured. A running service
+    /// gets its stop signal (unit `stop_signal=` or the supervisor
+    /// policy signal) and the usual grace-then-SIGKILL escalation
+    /// from `tick`; on exit it respawns immediately, bypassing the
+    /// restart policy and crash-loop backoff (an explicit request
+    /// also resets the backoff budget). A service that is not
+    /// running is scheduled to respawn on the next tick. This is
+    /// deliberately not a general start/stop verb: the only caller
+    /// is PID 1 acting on an authenticated admin request channel
+    /// (web-token rotation), never the control socket or a shell.
+    pub fn restart_service(&mut self, name: &str, now: Instant) -> bool {
+        let policy = self.stop_policy;
+        let Some(service) = self
+            .services
+            .iter_mut()
+            .find(|service| service.spec.name == name)
+        else {
+            return false;
+        };
+        service.backoff_step = 0;
+        match &mut service.child {
+            Some(child) => {
+                service.restart_requested = true;
+                if service.stop_phase == StopPhase::Running {
+                    let signal = service.spec.stop_signal.unwrap_or(policy.signal);
+                    let grace = service.spec.stop_timeout.unwrap_or(policy.grace);
+                    let result = signal_child_group(child, &self.sender, signal);
+                    service.stop_phase = StopPhase::GracePeriod {
+                        deadline: result
+                            .as_ref()
+                            .ok()
+                            .and_then(|_| now.checked_add(grace))
+                            .unwrap_or(now),
+                    };
+                    service.notify = None;
+                    let detail = match result {
+                        Ok(()) => {
+                            format!("operator restart requested; sent {}", signal.name())
+                        }
+                        Err(error) => {
+                            format!("operator restart signal failed, escalating: {error}")
+                        }
+                    };
+                    service.log(&self.journal, 6, &detail);
+                }
+            }
+            None => {
+                service.next_restart = Some(now);
+                service.log(
+                    &self.journal,
+                    6,
+                    "operator restart requested; service not running, respawning",
+                );
+            }
+        }
+        true
+    }
 }
 
 impl Drop for Supervisor {
@@ -1891,6 +1962,74 @@ mod tests {
                 "{prevent:?}"
             );
         }
+    }
+
+    #[test]
+    fn operator_restart_respawns_running_service_immediately() {
+        let temp = crate::test_support::TempDir::new();
+        // restart=No via a hand-built spec: automatic policy would
+        // never respawn this service, the operator request must.
+        let mut spec = ServiceSpec::new("worker");
+        spec.argv = vec!["/bin/sleep".into(), "30".into()];
+        spec.restart = crate::spec::RestartPolicy::No;
+        let mut supervisor = Supervisor::new(
+            vec![spec],
+            CgroupManager {
+                root: temp.0.clone(),
+            },
+            JournalSink::Stderr,
+            None,
+        )
+        .unwrap();
+        supervisor.spawn_all();
+        let first_pid = supervisor.child_pid("worker").expect("worker running");
+        assert!(!supervisor.restart_service("mystery", Instant::now()));
+        assert!(supervisor.restart_service("worker", Instant::now()));
+        // Tick with real time until the replacement incarnation is up.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            supervisor.tick(Instant::now());
+            if let Some(pid) = supervisor.child_pid("worker") {
+                if pid != first_pid {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "worker never respawned");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(supervisor.is_running("worker"));
+    }
+
+    #[test]
+    fn operator_restart_revives_stopped_service() {
+        let temp = crate::test_support::TempDir::new();
+        let mut spec = ServiceSpec::new("worker");
+        spec.argv = vec!["/bin/sleep".into(), "30".into()];
+        spec.restart = crate::spec::RestartPolicy::No;
+        let mut supervisor = Supervisor::new(
+            vec![spec],
+            CgroupManager {
+                root: temp.0.clone(),
+            },
+            JournalSink::Stderr,
+            None,
+        )
+        .unwrap();
+        supervisor.spawn_all();
+        assert!(supervisor.is_running("worker"));
+        // Kill it out from under the supervisor; restart=No keeps
+        // it down until the operator request revives it.
+        supervisor.services[0]
+            .child
+            .as_mut()
+            .unwrap()
+            .kill()
+            .unwrap();
+        wait_until_exited(&mut supervisor, Instant::now);
+        assert!(!supervisor.is_running("worker"));
+        assert!(supervisor.restart_service("worker", Instant::now()));
+        supervisor.tick(Instant::now());
+        assert!(supervisor.is_running("worker"));
     }
 
     #[test]

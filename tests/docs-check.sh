@@ -130,11 +130,14 @@ expect "reference link ok"       0 '0 problem' "$script" "$tmp/reflinkok"
 tree webtoken 'ok'
 mkdir -p "$tmp/webtoken/selinux/pure" "$tmp/webtoken/crates/oxidation-web/src"
 printf 'allow admin_t web_token_t:file { getattr open read };\nneverallow admin_t web_token_t:file { write append map };\n' >"$tmp/webtoken/selinux/pure/policy.conf"
-printf 'cat /var/lib/oxidation/web-token as the admin\n' >"$tmp/webtoken/docs/web-ui-auth-tls.md"
+printf 'cat /var/lib/oxidation/web-token as the admin; rotate with oxctl web-token rotate\n' >"$tmp/webtoken/docs/web-ui-auth-tls.md"
 printf 'read /var/lib/oxidation/web-token as the admin\n' >"$tmp/webtoken/crates/oxidation-web/src/auth.rs"
 expect "web-token wording/policy agree" 0 '0 problem' "$script" "$tmp/webtoken"
 printf 'neverallow admin_t web_token_t:file { read open write append map };\n' >"$tmp/webtoken/selinux/pure/policy.conf"
 expect "web-token policy drift caught" 1 'admin_t must be allowed to read web_token_t' "$script" "$tmp/webtoken"
+printf 'allow admin_t web_token_t:file { getattr open read };\nneverallow admin_t web_token_t:file { write append map };\n' >"$tmp/webtoken/selinux/pure/policy.conf"
+printf 'cat /var/lib/oxidation/web-token as the admin\n' >"$tmp/webtoken/docs/web-ui-auth-tls.md"
+expect "web-token rotation wording drift caught" 1 'must name the rotation route' "$script" "$tmp/webtoken"
 
 expect "real checkout is clean"    0 'docs-check: [0-9]+ files, 0 problem' "$script"
 
