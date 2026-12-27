@@ -223,6 +223,21 @@ check_pipe "sed y" "xyz" "abc
 echo hello > sed-i.txt
 "$T/sed" -i 's/hello/world/' sed-i.txt 2>/dev/null
 check "sed -i" "world" cat sed-i.txt
+# GNU case conversion + word boundaries (local patch, packaging/
+# tools/patches/): upstream 0.3.0 printed Uhello / \LHELLO for
+# \U/\L and decoded regex \b as backspace, never matching.
+check_pipe "sed \\U..\\E case" "HELLO world" "hello world
+" "$T/sed" 's/hello/\U&\E/'
+check_pipe "sed \\L case" "hello" "HELLO
+" "$T/sed" 's/HELLO/\L&/'
+check_pipe "sed \\u case" "Hello" "hello
+" "$T/sed" 's/\(hello\)/\u\1/'
+check_pipe "sed \\l case" "hELLO" "HELLO
+" "$T/sed" 's/HELLO/\l&/'
+check_pipe "sed \\b word boundary" "HI world" "hello world
+" "$T/sed" 's/\bhello\b/HI/'
+check_pipe "sed \\< word start" "xhello HI" "xhello hello
+" "$T/sed" 's/\<hello\>/HI/'
 
 # awk (hakuxyz/awk 0.1.2; POSIX surface)
 check_pipe "awk field" "b" "a b c
@@ -242,6 +257,27 @@ check_pipe "awk assoc" "2 1" "x
 x
 y
 " "$T/awk" '{c[$1]++} END{print c["x"], c["y"]}'
+# exit/RS/CRLF (local patch): upstream 0.1.2 skipped END after
+# exit, ignored RS, and stripped CR from CRLF records and fields.
+check_pipe "awk exit runs END" "one
+end" "one
+two
+" "$T/awk" '{print; exit 0} END{print "end"}'
+check "awk exit in BEGIN runs END, keeps code" "end" \
+    sh -c "\"$T/awk\" 'BEGIN{exit 5} END{print \"end\"}'; [ \$? = 5 ]"
+check_pipe "awk RS char" "1:a
+2:b
+3:c" "aXbXc" "$T/awk" 'BEGIN{RS="X"}{print NR":"$0}'
+check_pipe "awk RS paragraph" "1:a
+2:b" "a
+
+b
+" "$T/awk" 'BEGIN{RS=""}{print NR":"$0}'
+printf 'one\r\ntwo\r\n' > crlf.txt
+check "awk CRLF keeps CR in field" "one" \
+    sh -c "\"$T/awk\" '{print \$1}' crlf.txt | tr -d '\r' | head -1"
+check "awk CRLF CR present" "yes" \
+    sh -c "\"$T/awk\" '{print \$1}' crlf.txt | grep -q \"$(printf 'one\r')\" && echo yes"
 
 # tar (uutils tar alpha subset: create/list/extract, gzip, zstd)
 "$T/tar" -cf out.tar tree/a.txt tree/sub/b.log 2>/dev/null
@@ -254,11 +290,26 @@ check "tar extract" "foo baz
 check "tar gzip list" "tree/a.txt" "$T/tar" -tzf out.tgz
 "$T/tar" --zstd -cf out.tar.zst tree/a.txt 2>/dev/null
 check "tar zstd list" "tree/a.txt" "$T/tar" --zstd -tf out.tar.zst
+# Member selection (local patch): upstream silently listed and
+# extracted the whole archive for a named member, exit 0, even
+# when the member did not exist.
+check "tar member list" "tree/a.txt" "$T/tar" -tf out.tar tree/a.txt
+check "tar member list dir" "tree/sub/b.log" "$T/tar" -tf out.tar tree/sub
+check_rc "tar member list missing exits 2" 2 "$T/tar" -tf out.tar tree/nope.txt
+mkdir -p extract-one && (cd extract-one && "$T/tar" -xf ../out.tar tree/a.txt 2>/dev/null)
+check "tar member extract only named" "hello world
+foo bar
+HELLO again" cat extract-one/tree/a.txt
+check "tar member extract skips others" "absent" \
+    sh -c "[ -e extract-one/tree/sub/b.log ] || echo absent"
+check_rc "tar member extract missing exits 2" 2 \
+    sh -c "mkdir -p extract-missing && cd extract-missing && \"$T/tar\" -xf ../out.tar tree/nope.txt"
+: > zero.tar
+check_rc "tar zero-byte archive exits 2" 2 "$T/tar" -tf zero.tar
 
 # Known alpha gaps (docs/pure-tools.md): reported, not gated.
 note "tar -C (change directory)" "$T/tar" -tf out.tar -C tree
 note "tar -J (xz)" "$T/tar" -cJf out.tar.xz tree/a.txt
-note "sed \\U case conversion" sh -c "echo hello | \"$T/sed\" 's/hello/\\\\U&/' | grep -q HELLO"
 
 # Wider-differential gaps (2026-12-25): error-path semantics, not
 # just missing flags. Each note succeeds only when the GNU
@@ -288,12 +339,14 @@ note "grep -c binary counts like GNU" sh -c \
     "[ \$(\"$T/grep\" -c hello count.bin) = 2 ]"
 # Audit 2026-12-25: silent gaps (exit 0, wrong result) are the
 # dangerous class; each note succeeds only on GNU behaviour.
-note "tar member selection on list" sh -c \
-    "[ \$(\"$T/tar\" -tf out.tar tree/a.txt | wc -l) = 1 ]"
 note "awk BEGINFILE/ENDFILE run" sh -c \
     "\"$T/awk\" 'BEGINFILE{print \"start\"} {print} ENDFILE{print \"end\"}' tree/a.txt | grep -q start"
-note "sed \\u case conversion" sh -c \
-    "echo hello | \"$T/sed\" 's/\\(hello\\)/\\\\u\\1/' | grep -q Hello"
+# Remaining silently-wrong gawk-extension surface (docs): each
+# note succeeds only on GNU behaviour.
+note "awk match 3-arg fills array" sh -c \
+    "\"$T/awk\" 'BEGIN{match(\"abc123\", /([0-9]+)/, m); print m[1]}' | grep -q 123"
+note "sed { } command group" sh -c \
+    "echo hello | \"$T/sed\" '1{s/hello/HI/}' | grep -q HI"
 
 if [ "$FAIL" = 0 ]; then
     echo "pure tools conformance: PASS"

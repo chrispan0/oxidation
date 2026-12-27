@@ -11,12 +11,15 @@
 #                      sha256-verified .crate + local patch below)
 #   uu_grep   0.2.0    crates.io (binary: grep; sha256-verified
 #                      .crate + local patches in patches/, see below)
-#   sed       0.3.0    crates.io (uutils sed)
+#   sed       0.3.0    crates.io (uutils sed; sha256-verified
+#                      .crate + local patch below)
 #   awk       0.1.2    crates.io (hakuxyz/awk; uutils awk at the
 #                      evaluated rev panicked on printf/split/gsub/
-#                      getline, see docs/pure-tools.md)
+#                      getline, see docs/pure-tools.md;
+#                      sha256-verified .crate + local patch below)
 #   tar       uutils/tar git rev below (no crates.io release exists;
-#             binary tarapp, installed as tar)
+#             binary tarapp, installed as tar; local patch below,
+#             applied only at the exact pinned rev)
 #
 # Named C exceptions in this set, stated not hidden: oniguruma
 # (find/grep regex engine, unconditional upstream dependency) and
@@ -65,15 +68,6 @@ if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
         exit 1
     fi
 fi
-
-build_crate() { # crate version bins...
-    crate=$1; version=$2; shift 2
-    echo "== $crate $version =="
-    rm -rf "$OUT/root-$crate"
-    # shellcheck disable=SC2086 # bin flags are fixed literals below
-    cargo install "$crate" --version "$version" --locked \
-        --target "$TARGET" --root "$OUT/root-$crate" "$@"
-}
 
 # grep carries two local patches (patches/): uu_grep 0.2.0 silently
 # swallows recursive traversal errors (dangling symlink under -R,
@@ -187,10 +181,81 @@ build_findutils() {
         --target "$TARGET" --root "$OUT/root-findutils" --bin find --bin xargs
 }
 
+
+# sed and awk each carry one local patch (patches/), same pinned
+# .crate pattern as grep/findutils above: fetch the exact .crate,
+# verify its sha256, apply the patch, install from path (--locked).
+# sed 0.3.0 silently mis-converted replacement case operators
+# (\U/\L/\u/\l/\E) and decoded regex \b as backspace so word
+# boundaries never matched; awk 0.1.2 skipped END rules after
+# exit, ignored RS, and stripped CR from CRLF records/fields.
+# A version bump without updating patch+sha256 fails closed.
+SED_CRATE_SHA256=${SED_CRATE_SHA256:-b908cd347ea83fee7c9fdb621e4dccdd6612d9962da2be03a846be2e6d83f758}
+AWK_CRATE_SHA256=${AWK_CRATE_SHA256:-41e3d09b1fe9de9656651da5b1e2b7a1e631a82ec3f520cd4b387fc995c39ce5}
+build_patched_crate() { # crate version sha256 patch-name bin
+    crate=$1; version=$2; sha256=$3; patch_name=$4; bin=$5
+    echo "== $crate $version (patched) =="
+    script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    patch_file="$script_dir/patches/$patch_name"
+    if [ ! -f "$patch_file" ]; then
+        echo "FAIL: missing $crate patch: $patch_file" >&2
+        exit 1
+    fi
+    if ! command -v patch >/dev/null 2>&1; then
+        echo "FAIL: no patch(1) on PATH (needed to apply the local" >&2
+        echo "$crate patch; in a rust:alpine builder: apk add patch)." >&2
+        exit 1
+    fi
+    crate_file="$OUT/$crate-$version.crate"
+    crate_url="https://static.crates.io/crates/$crate/$crate-$version.crate"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -o "$crate_file" "$crate_url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$crate_file" "$crate_url"
+    else
+        echo "FAIL: need curl or wget to fetch the pinned $crate" >&2
+        echo ".crate from crates.io." >&2
+        exit 1
+    fi
+    if ! echo "$sha256  $crate_file" | sha256sum -c - >/dev/null; then
+        echo "FAIL: $crate $version .crate sha256 mismatch" >&2
+        echo "(expected $sha256); refusing to build unverified." >&2
+        exit 1
+    fi
+    rm -rf "$OUT/src-$crate" "$OUT/$crate-$version" "$OUT/root-$crate"
+    tar xzf "$crate_file" -C "$OUT"
+    mv "$OUT/$crate-$version" "$OUT/src-$crate"
+    (cd "$OUT/src-$crate" && patch -p1 < "$patch_file")
+    cargo install --path "$OUT/src-$crate" --locked \
+        --target "$TARGET" --root "$OUT/root-$crate" --bin "$bin"
+}
+build_sed() {
+    if [ "$SED_VERSION" != "0.3.0" ]; then
+        echo "FAIL: SED_VERSION=$SED_VERSION has no reviewed local" >&2
+        echo "patch/sha256 pin in packaging/tools/build-tools.sh;" >&2
+        echo "update both (or drop the patch if upstream fixed it)" >&2
+        echo "in the same change as the pin bump." >&2
+        exit 1
+    fi
+    build_patched_crate sed "$SED_VERSION" "$SED_CRATE_SHA256" \
+        "sed-$SED_VERSION-case-word-boundaries.patch" sed
+}
+build_awk() {
+    if [ "$AWK_VERSION" != "0.1.2" ]; then
+        echo "FAIL: AWK_VERSION=$AWK_VERSION has no reviewed local" >&2
+        echo "patch/sha256 pin in packaging/tools/build-tools.sh;" >&2
+        echo "update both (or drop the patch if upstream fixed it)" >&2
+        echo "in the same change as the pin bump." >&2
+        exit 1
+    fi
+    build_patched_crate awk "$AWK_VERSION" "$AWK_CRATE_SHA256" \
+        "awk-$AWK_VERSION-exit-rs-crlf.patch" awk
+}
+
 build_findutils
 build_grep
-build_crate sed "$SED_VERSION" --bin sed
-build_crate awk "$AWK_VERSION" --bin awk
+build_sed
+build_awk
 
 echo "== uutils tar $TAR_GIT_REV =="
 SRC="$OUT/src-tar"
@@ -200,6 +265,33 @@ fi
 git -C "$SRC" fetch --quiet origin
 git -C "$SRC" checkout --quiet "$TAR_GIT_REV"
 test "$(git -C "$SRC" rev-parse HEAD)" = "$TAR_GIT_REV"
+# tar carries one local patch (patches/): member selection on
+# list/extract was silently ignored (a named member, even a
+# nonexistent one, listed/extracted the whole archive, exit 0),
+# and a zero-byte file listed as an empty archive. The patch is
+# reviewed only against the exact pinned rev; any other rev
+# fails closed until the patch is re-checked in the same change.
+if [ "$TAR_GIT_REV" != "c7d45d2cbb35cacf0efd16e9a746579463bc37ab" ]; then
+    echo "FAIL: TAR_GIT_REV=$TAR_GIT_REV has no reviewed local" >&2
+    echo "patch in packaging/tools/build-tools.sh; re-check" >&2
+    echo "patches/tar-member-selection.patch (or drop it if" >&2
+    echo "upstream fixed member selection) in the same change." >&2
+    exit 1
+fi
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+tar_patch_file="$script_dir/patches/tar-member-selection.patch"
+if [ ! -f "$tar_patch_file" ]; then
+    echo "FAIL: missing tar patch: $tar_patch_file" >&2
+    exit 1
+fi
+if ! command -v patch >/dev/null 2>&1; then
+    echo "FAIL: no patch(1) on PATH (needed to apply the local" >&2
+    echo "tar patch; in a rust:alpine builder: apk add patch)." >&2
+    exit 1
+fi
+# The checkout above resets tracked files, so re-applying on a
+# reused source tree is idempotent.
+(cd "$SRC" && patch -p1 < "$tar_patch_file")
 cargo build --release --locked --manifest-path "$SRC/Cargo.toml" \
     --target "$TARGET" --bin tarapp
 
@@ -216,9 +308,9 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
 {
     echo "findutils $FINDUTILS_VERSION (find, xargs, +patches/findutils-$FINDUTILS_VERSION-newerxy.patch)"
     echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch)"
-    echo "sed $SED_VERSION (sed)"
-    echo "awk $AWK_VERSION (awk, hakuxyz/awk)"
-    echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar)"
+    echo "sed $SED_VERSION (sed, +patches/sed-$SED_VERSION-case-word-boundaries.patch)"
+    echo "awk $AWK_VERSION (awk, hakuxyz/awk, +patches/awk-$AWK_VERSION-exit-rs-crlf.patch)"
+    echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar, +patches/tar-member-selection.patch)"
 } > "$OUT/tools.pins"
 : > "$OUT/tools.sizes"
 total=0

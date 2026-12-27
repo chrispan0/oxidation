@@ -22,9 +22,9 @@ total matches the laptop LTO measurement in
 | `find` | uutils findutils | 0.11.0 (crates.io, + local patch below) | 3,543,800 B | 4,500,000 B |
 | `xargs` | uutils findutils | 0.11.0 (crates.io) | 815,864 B | 1,000,000 B |
 | `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io, + local patches below) | 1,851,992 B | 2,750,000 B |
-| `sed` | uutils sed | 0.3.0 (crates.io) | 2,827,352 B | 3,500,000 B |
-| `awk` | hakuxyz/awk | 0.1.2 (crates.io) | 2,483,080 B | 3,250,000 B |
-| `tar` | uutils tar (`tarapp`) | git `c7d45d2cbb35cacf0efd16e9a746579463bc37ab` | 2,085,848 B | 2,500,000 B |
+| `sed` | uutils sed | 0.3.0 (crates.io, + local patch below) | 2,827,352 B | 3,500,000 B |
+| `awk` | hakuxyz/awk | 0.1.2 (crates.io, + local patch below) | 2,483,080 B | 3,250,000 B |
+| `tar` | uutils tar (`tarapp`) | git `c7d45d2cbb35cacf0efd16e9a746579463bc37ab` (+ local patch below) | 2,085,848 B | 2,500,000 B |
 | **total** | | | **13,607,936 B** | **16,000,000 B** |
 
 Budgets are enforced by both rootfs builders
@@ -80,7 +80,7 @@ adds two, statically linked, no dynamic library in the rootfs:
 
 ## Conformance evidence
 
-Three layers, all recorded, none overstated:
+Six layers, all recorded, none overstated:
 
 1. **GNU differential (2026-12-25, laptop, host GNU vs candidates):**
    55 cases across the five families; 51 byte-identical stdout+exit
@@ -176,7 +176,46 @@ Three layers, all recorded, none overstated:
    exits 2. No other silently-wrong grep/find
    result remains in this corpus; that is a measured statement
    about these 208 cases, not a GNU-parity claim.
-5. **Shipped gate:** `scripts/pure-tools-conformance.sh` (core
+5. **sed/awk/tar differential (2026-12-26, BITSoc, host GNU sed
+   4.9/gawk 5.3.1/tar 1.35 vs the pinned binaries):** 219 cases —
+   sed s/// flags/groups/case operators/word escapes, addresses,
+   ranges, hold space, branching, `a`/`i`/`c`/`r`/`e`/`w`, `-i`
+   (incl. backup suffix), multiple/missing files, binary/CRLF/
+   no-trailing-newline, `-z`, script errors; awk fields, `FS`/`OFS`/
+   `RS`, printf, string/array functions, `getline`, `exit`, operand
+   assignment, gawk extensions, binary/CRLF; tar create/list/extract
+   round-trips (symlinks, hardlinks, permissions, spaces, empty
+   dirs), gzip/bzip2/xz/zstd, member selection, `--exclude`/
+   `--transform`/`--strip-components`, append/update/diff/delete,
+   formats, corrupt/truncated/empty archives, `..` members —
+   stdout (tar listings sorted; traversal order is unspecified),
+   exit code, stderr class, and the resulting file tree (archive
+   contents compared through GNU tar's listing) compared exactly.
+   165/219 identical after the three local patches below (154/219
+   before). The silently-wrong results found and fixed: sed
+   `\U`/`\L`/`\u`/`\l`/`\E` case conversion, sed regex `\b`/`\<`
+   decoded as backspace/literal and never matching, awk skipping
+   `END` after `exit`, awk ignoring `RS` and stripping CR from CRLF
+   records/fields, tar member selection on list/extract silently
+   ignored, and a zero-byte file listing as an empty tar archive.
+   Remaining differences are loud or cosmetic: tar unsupported
+   flags exit 64 (named below; `-C` among them, so member-extract
+   cases that also used `-C` still differ loudly while member
+   selection itself now matches), tar verbose listings show
+   numeric owner/group where GNU shows names when the archive
+   carries none, tar create stores hardlinks as regular files
+   (contents identical, link identity lost), truncated archives
+   exit 2 where GNU exits 0, `--help`/`--version` text; sed `{ }`
+   command groups and `s///2g` exit 1, `v` aborts, missing-file
+   handling below, `N` at a no-trailing-newline EOF adds the
+   newline; awk gawk-extension gaps below, `switch`/`fflush`/
+   four-argument `split` error loudly, division by zero exits 2
+   vs GNU 1, invalid-UTF-8 input exits 2 after partial output,
+   octal constants are decimal (POSIX; gawk reads `010` as 8),
+   `rand()` sequence differs. No other silently-wrong sed/awk/tar
+   result remains in this corpus; that is a measured statement
+   about these 219 cases, not a GNU-parity claim.
+6. **Shipped gate:** `scripts/pure-tools-conformance.sh` (core
    cases: find/xargs predicates, `-exec`/`-printf` and error exit
    codes, grep BRE/-E/-F/-r/-R/-c/-n/-v/-l/-L/-A/-B/-C/-w/
    `--include`, stdin, binary notice, 0/1/2 exit codes and
@@ -193,35 +232,78 @@ Three layers, all recorded, none overstated:
 
 ## Known alpha gaps (named, not hidden)
 
-- **tar is a subset, and member selection on list/extract is
-  silently ignored** (audit-measured 2026-12-25, the worst gap in
-  this set): `tar -tf in.tar tree/a.txt` lists every member, and
-  `tar -xf in.tar tree/a.txt` — or even a member name that does
-  not exist — extracts the whole archive, exit 0. A script that
-  extracts one named file gets all of them. Extract into a scratch
-  directory and pick the file, or list first and check. Supported:
+- **tar is a subset; member selection works (local patch).**
+  Upstream at the pinned rev silently ignored member operands on
+  list/extract — `tar -tf in.tar tree/a.txt` listed every member
+  and `tar -xf in.tar tree/nope.txt` extracted the whole archive,
+  exit 0, measured 2026-12-25/26 — and listed a zero-byte file as
+  an empty archive. `packaging/tools/patches/
+  tar-member-selection.patch` (applied only at the exact pinned
+  rev; any other `TAR_GIT_REV` fails the build closed until the
+  patch is re-checked) selects named members and named-directory
+  contents on `-t`/`-x`, reports each missing member and exits 2,
+  and exits 2 for a zero-byte archive file. The conformance gate
+  checks list/extract selection and both exit-2 cases. Supported:
   `-c/-t/-x`, `-f`, `-v`, `-z` gzip, `--zstd`, `-P`, `-T`,
-  `--no-recursion`, old-style `tar cf/tf/xf`, `-` for stdin/stdout.
-  Missing flags, all measured exiting 64 with a usage error (loud,
-  never a silently wrong archive): `-C` (change directory;
-  extract into a directory by `cd` first), `-J` xz, `-j` bzip2,
-  `-a` auto-compress, `--strip-components`, `--exclude`, `-O`,
-  append/update modes (`-r`/`-u`), `--transform`,
-  `--owner`/`--group`/`--numeric-owner`, `--mode`, `--mtime`,
-  `--sort`, `-h` dereference, `--format`, `-S` sparse, `--acls`,
-  `--xattrs`, `--wildcards`, `--totals`, `-k`/`--skip-old-files`,
-  `-m`, `--no-same-owner`, `--no-same-permissions`, `-d`/`--diff`,
+  `--no-recursion`, old-style `tar cf/tf/xf`, `-` for stdin/stdout,
+  member operands on list/extract. Missing flags, all measured
+  exiting 64 with a usage error (loud, never a silently wrong
+  archive): `-C` (change directory; extract into a directory by
+  `cd` first), `-J` xz, `-j` bzip2, `-a` auto-compress,
+  `--strip-components`, `--exclude`, `-O`, append/update modes
+  (`-r`/`-u`), `--transform`, `--owner`/`--group`/
+  `--numeric-owner`, `--mode`, `--mtime`, `--sort`, `-h`
+  dereference, `--format`, `-S` sparse, `--acls`, `--xattrs`,
+  `--wildcards`, `--totals`, `-k`/`--skip-old-files`, `-m`,
+  `--no-same-owner`, `--no-same-permissions`, `-d`/`--diff`,
   `--delete`, `--occurrence`. Archives it writes are readable by
   GNU tar and vice versa (differential-proven both ways for
-  plain/gzip/zstd).
-- **sed case conversion is broken** at 0.3.0: `\U`/`\L`/`\u`/`\l`
-  and the `\E` terminator all misbehave (`s/hello/\U&/` prints
-  `Uhello`; `s/HELLO/\L&/` prints `\LHELLO`;
-  `s/\(hello\)/\u\1/` prints `uhello`; `s/hello/\U&\E/` prints
-  `Uhello\E`). Common s///, addressing (incl. `a`/`i`/`c`
-  one-line forms, `r`, `e`), hold space, `-z`, `-i` (incl.
-  suffix backup and `--follow-symlinks`), `-E` groups all matched
-  GNU in the wider differential and the 2026-12-25 audit probe.
+  plain/gzip/zstd); hardlinks are stored as regular files, so
+  link identity is lost on create (contents identical), and
+  verbose listings show numeric owner/group where GNU shows
+  names when the archive carries none.
+- **sed case conversion and word boundaries match GNU (local
+  patch).** Upstream 0.3.0 silently mis-converted replacement
+  case operators (`s/hello/\U&/` printed `Uhello`;
+  `s/HELLO/\L&/` printed `\LHELLO`) and decoded regex `\b` as
+  backspace, so `\bhello\b` and `\<hello\>` never matched,
+  measured 2026-12-26. `build-tools.sh` now builds sed from the
+  sha256-verified pinned .crate plus `packaging/tools/patches/
+  sed-0.3.0-case-word-boundaries.patch`: `\U`/`\L`/`\u`/`\l`/`\E`
+  in replacements (Unicode case conversion on UTF-8 chunks,
+  ASCII-only on binary chunks; the operators win over
+  `\uXXXX`/`\UXXXXXXXX` escapes in a replacement, as in GNU),
+  and regex `\b`/`\B`/`\w`/`\W`/`\s`/`\S` passed to the RE
+  engine with `\<`/`\>` as `\b` (exact when the adjacent pattern
+  character is a word character, the usual case; the engine has
+  no look-around). Inside a bracket expression `\b` stays
+  backspace, as in GNU. The conformance gate checks each
+  operator and both boundary forms. A `SED_VERSION` bump without
+  updating the patch/sha256 pin fails the build closed; drop the
+  patch when a pin bump carries the fix upstream. Remaining sed
+  gaps are loud: `{ }` command groups and `s///2g` exit 1, the
+  `v` command aborts, and `N` joining a final line with no
+  trailing newline adds one.
+- **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
+  0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
+  a main rule), ignored `RS` entirely (records always split on
+  newline), and stripped CR from CRLF records and fields,
+  measured 2026-12-26. `build-tools.sh` now builds awk from the
+  sha256-verified pinned .crate plus `packaging/tools/patches/
+  awk-0.1.2-exit-rs-crlf.patch`: `exit` still runs `END` and
+  keeps its code (fatal errors — missing file, runtime error —
+  still skip `END`, as in gawk), `RS` splits records (single
+  character literal, `""` paragraph mode, longer values as a
+  gawk-style ERE; the remaining input is read whole, so changing
+  `RS` mid-stream, `getline` with a custom `RS`, and the `RT`
+  variable are not honored), and only the newline is stripped
+  from CRLF records with default `FS` splitting on space/tab/
+  newline only, so the CR stays in the last field as in gawk.
+  The conformance gate checks exit-in-main, exit-in-BEGIN with
+  code, `RS` character and paragraph modes, and CRLF. An
+  `AWK_VERSION` bump without updating the patch/sha256 pin fails
+  the build closed; drop the patch when a pin bump carries the
+  fix upstream.
 - **sed stops at a missing input file.** `sed s/hello/HI/ a.txt
   no-such.txt b.txt` prints the first file, then errors and never
   processes `b.txt`, exit 1. GNU processes both files and exits 2.

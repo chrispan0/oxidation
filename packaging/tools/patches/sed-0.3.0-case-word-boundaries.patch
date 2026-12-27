@@ -1,0 +1,211 @@
+diff --git a/src/sed/command.rs b/src/sed/command.rs
+index 7083ba3..c4f8f6f 100644
+--- a/src/sed/command.rs
++++ b/src/sed/command.rs
+@@ -120,6 +120,78 @@ pub enum ReplacementPart {
+     Literal(Vec<u8>), // Normal text
+     WholeMatch,       // &
+     Group(u32),       // \1 to \9
++    Case(CaseOp),     // GNU \U \L \u \l \E
++}
++
++/// GNU sed replacement case-conversion operators.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CaseOp {
++    Upper,     // \U: uppercase until \E
++    Lower,     // \L: lowercase until \E
++    UpperNext, // \u: uppercase the next character
++    LowerNext, // \l: lowercase the next character
++    End,       // \E: end \U/\L
++}
++
++/// Applies GNU replacement case operators to the bytes appended so far
++/// statefully across replacement parts.
++#[derive(Default)]
++struct CaseState {
++    mode: Option<CaseOp>, // Upper or Lower
++    next: Option<CaseOp>, // UpperNext or LowerNext, one character only
++}
++
++impl CaseState {
++    fn apply_op(&mut self, op: CaseOp) {
++        match op {
++            CaseOp::Upper | CaseOp::Lower => self.mode = Some(op),
++            CaseOp::UpperNext | CaseOp::LowerNext => self.next = Some(op),
++            CaseOp::End => {
++                self.mode = None;
++                self.next = None;
++            }
++        }
++    }
++
++    fn push(&mut self, result: &mut Vec<u8>, bytes: &[u8]) {
++        if self.mode.is_none() && self.next.is_none() {
++            result.extend_from_slice(bytes);
++            return;
++        }
++        // Case-convert per character when the chunk is valid UTF-8;
++        // otherwise fall back to ASCII-only byte conversion so binary
++        // data passes through unchanged apart from ASCII letters.
++        match std::str::from_utf8(bytes) {
++            Ok(text) => {
++                for ch in text.chars() {
++                    let op = self.next.take().or(self.mode);
++                    match op {
++                        Some(CaseOp::Upper) | Some(CaseOp::UpperNext) => {
++                            result.extend(ch.to_uppercase().collect::<String>().as_bytes());
++                        }
++                        Some(CaseOp::Lower) | Some(CaseOp::LowerNext) => {
++                            result.extend(ch.to_lowercase().collect::<String>().as_bytes());
++                        }
++                        _ => result.extend(ch.to_string().as_bytes()),
++                    }
++                }
++            }
++            Err(_) => {
++                for &b in bytes {
++                    let op = self.next.take().or(self.mode);
++                    result.push(match op {
++                        Some(CaseOp::Upper) | Some(CaseOp::UpperNext) => {
++                            b.to_ascii_uppercase()
++                        }
++                        Some(CaseOp::Lower) | Some(CaseOp::LowerNext) => {
++                            b.to_ascii_lowercase()
++                        }
++                        _ => b,
++                    });
++                }
++            }
++        }
++    }
+ }
+ 
+ // The maximum value allowed in regex quantifier
+@@ -184,20 +256,27 @@ impl ReplacementTemplate {
+             );
+         }
+ 
++        let mut case = CaseState::default();
+         for part in &self.parts {
+             match part {
+-                ReplacementPart::Literal(s) => result.extend_from_slice(s),
++                ReplacementPart::Literal(s) => case.push(&mut result, s),
+ 
+                 ReplacementPart::WholeMatch => {
+-                    result
+-                        .extend_from_slice(caps.get(0)?.map(|m| m.as_bytes()).unwrap_or_default());
++                    case.push(
++                        &mut result,
++                        caps.get(0)?.map(|m| m.as_bytes()).unwrap_or_default(),
++                    );
+                 }
+ 
+                 ReplacementPart::Group(n) => {
+                     let i: usize = (*n).try_into().unwrap();
+-                    result
+-                        .extend_from_slice(caps.get(i)?.map(|m| m.as_bytes()).unwrap_or_default());
++                    case.push(
++                        &mut result,
++                        caps.get(i)?.map(|m| m.as_bytes()).unwrap_or_default(),
++                    );
+                 }
++
++                ReplacementPart::Case(op) => case.apply_op(*op),
+             }
+         }
+ 
+@@ -208,15 +287,18 @@ impl ReplacementTemplate {
+     pub fn apply_match(&self, m: &Match) -> Vec<u8> {
+         let mut result = Vec::new();
+ 
++        let mut case = CaseState::default();
+         for part in &self.parts {
+             match part {
+-                ReplacementPart::Literal(s) => result.extend_from_slice(s),
++                ReplacementPart::Literal(s) => case.push(&mut result, s),
+ 
+-                ReplacementPart::WholeMatch => result.extend_from_slice(m.as_bytes()),
++                ReplacementPart::WholeMatch => case.push(&mut result, m.as_bytes()),
+ 
+                 ReplacementPart::Group(_) => {
+                     panic!("unexpected Regex group replacement")
+                 }
++
++                ReplacementPart::Case(op) => case.apply_op(*op),
+             }
+         }
+         result
+diff --git a/src/sed/compiler.rs b/src/sed/compiler.rs
+index 65b6c99..4950e4b 100644
+--- a/src/sed/compiler.rs
++++ b/src/sed/compiler.rs
+@@ -10,7 +10,7 @@
+ 
+ use crate::sed::command::{
+     Address, CharacterMode, Command, CommandData, ParsedTransliteration, ProcessingContext,
+-    RegexMode, ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
++    CaseOp, RegexMode, ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
+ };
+ use crate::sed::delimited_parser::{
+     os_string_from_bytes, parse_char_escape, parse_regex_for_mode, parse_transliteration_for_mode,
+@@ -769,6 +769,25 @@ pub fn compile_replacement(
+                             line.advance();
+                         }
+ 
++                        // GNU case conversion: \U \L \u \l \E.
++                        // These win over the \uXXXX/\UXXXXXXXX char
++                        // escapes in a replacement, as in GNU sed.
++                        c @ ('U' | 'L' | 'u' | 'l' | 'E') => {
++                            if !literal.is_empty() {
++                                parts.push(ReplacementPart::Literal(std::mem::take(
++                                    &mut literal,
++                                )));
++                            }
++                            parts.push(ReplacementPart::Case(match c {
++                                'U' => CaseOp::Upper,
++                                'L' => CaseOp::Lower,
++                                'u' => CaseOp::UpperNext,
++                                'l' => CaseOp::LowerNext,
++                                _ => CaseOp::End,
++                            }));
++                            line.advance();
++                        }
++
+                         // Literal \ and &
+                         '\\' | '&' => {
+                             literal.push(line.current_byte());
+diff --git a/src/sed/delimited_parser.rs b/src/sed/delimited_parser.rs
+index b6a9b2d..11dc18a 100644
+--- a/src/sed/delimited_parser.rs
++++ b/src/sed/delimited_parser.rs
+@@ -403,6 +403,30 @@ pub fn parse_regex_for_mode(
+                     line.advance();
+                     continue;
+                 }
++                // GNU word escapes: \b/\B word boundaries, \</\>
++                // word start/end, \w/\W/\s/\S character classes.
++                // parse_char_escape would decode \b as backspace,
++                // silently never matching; translate to the RE
++                // engine's equivalents instead. (Inside a bracket
++                // expression \b stays backspace, as in GNU.)
++                match line.current() {
++                    'b' | 'B' | 'w' | 'W' | 's' | 'S' => {
++                        result.push(b'\\');
++                        result.push(line.current_byte());
++                        line.advance();
++                        continue;
++                    }
++                    // The regex engine has no look-around, so
++                    // \< and \> become \b: exact when the adjacent
++                    // pattern character is a word character (the
++                    // usual case), an approximation otherwise.
++                    '<' | '>' => {
++                        result.extend_from_slice(br"\b");
++                        line.advance();
++                        continue;
++                    }
++                    _ => {}
++                }
+                 if let Some(decoded) = parse_char_escape(line) {
+                     push_script_char(&mut result, decoded, character_mode);
+                 } else {

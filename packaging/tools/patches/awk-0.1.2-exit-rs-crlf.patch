@@ -1,0 +1,267 @@
+diff --git a/src/interp.rs b/src/interp.rs
+index 1f5266f..a78e90f 100644
+--- a/src/interp.rs
++++ b/src/interp.rs
+@@ -29,6 +29,7 @@ pub struct Interp {
+     pub fs: String,
+     pub ofs: String,
+     pub ors: String,
++    pub rs: String,
+     pub filename: String,
+     pub subsep: String,
+     pub convfmt: String,
+@@ -86,6 +87,7 @@ impl Interp {
+             fs: " ".into(),
+             ofs: " ".into(),
+             ors: "\n".into(),
++            rs: "\n".into(),
+             filename: String::new(),
+             subsep: "\u{1c}".into(),
+             convfmt: "%.6g".into(),
+@@ -174,17 +176,17 @@ impl Interp {
+         if let Err(e) = self.run_begin() {
+             return self.fail(&e);
+         }
+-        if let Some(c) = self.exit_code {
+-            return c;
+-        }
+-
+-        // a program made of BEGIN rules only never touches the input
++        // POSIX: exit in BEGIN or in a main rule still runs the END
++        // rules (exit in BEGIN skips the input); only a fatal error
++        // (missing file, runtime error) skips END, as in gawk.
+         let begin_only = self
+             .rules
+             .iter()
+             .all(|r| matches!(r.pattern, Some(Pattern::Begin)));
+-        if !begin_only && let Some(c) = self.run_input_phase() {
+-            return c;
++        if self.exit_code.is_none() && !begin_only {
++            if let Err(c) = self.run_input_phase() {
++                return c;
++            }
+         }
+ 
+         if let Err(e) = self.run_end() {
+@@ -196,7 +198,7 @@ impl Interp {
+     /// Walk ARGV[1..ARGC): `name=value` operands assign variables, the rest
+     /// are files. Operands apply in order while input is read, so BEGIN sees
+     /// them unset. With no file operand the standard input is read.
+-    fn run_input_phase(&mut self) -> Option<i32> {
++    fn run_input_phase(&mut self) -> Result<(), i32> {
+         let mut read_file = false;
+         let mut i = 1i64;
+         while (i as f64) < self.argc {
+@@ -232,15 +234,15 @@ impl Interp {
+                         let _ = self.flush_out();
+                         let _ = writeln!(self.stderr, "awk: cannot open {}: {}", s, e);
+                         self.exit_code = Some(2);
+-                        return Some(2);
++                        return Err(2);
+                     }
+                 }
+             };
+             if let Err(e) = res {
+-                return Some(self.fail(&e));
++                return Err(self.fail(&e));
+             }
+-            if let Some(c) = self.exit_code {
+-                return Some(c);
++            if self.exit_code.is_some() {
++                return Ok(());
+             }
+         }
+         if !read_file {
+@@ -249,13 +251,10 @@ impl Interp {
+             self.filename = "-".into();
+             self.fnr = 0.0;
+             if let Err(e) = self.run_input() {
+-                return Some(self.fail(&e));
+-            }
+-            if let Some(c) = self.exit_code {
+-                return Some(c);
++                return Err(self.fail(&e));
+             }
+         }
+-        None
++        Ok(())
+     }
+ 
+     /// Flush and close every file/pipe opened by print redirections.
+@@ -303,24 +302,25 @@ impl Interp {
+ 
+     /// Read main input from the shared stdin handle (same as getline).
+     fn run_input(&mut self) -> Result<(), String> {
++        if self.rs != "\n" {
++            let mut text = String::new();
++            self.input
++                .read_to_string(&mut text)
++                .map_err(|e| e.to_string())?;
++            return self.run_records(&text);
++        }
+         loop {
+             let mut line = String::new();
+             let n = self.input.read_line(&mut line).map_err(|e| e.to_string())?;
+             if n == 0 {
+                 break;
+             }
+-            while line.ends_with('\n') || line.ends_with('\r') {
++            // Only the record separator is stripped; a CR before it
++            // is part of $0, as in gawk.
++            if line.ends_with('\n') {
+                 line.pop();
+             }
+-            self.nr += 1.0;
+-            self.fnr += 1.0;
+-            self.set_record(&line);
+-            let _ = self.exec_main_rules()?;
+-            if self.exit_code.is_some() {
+-                return Ok(());
+-            }
+-            if self.nextfile {
+-                self.nextfile = false;
++            if self.process_record(&line)? {
+                 break;
+             }
+         }
+@@ -329,30 +329,57 @@ impl Interp {
+ 
+     fn run_stream<R: Read>(&mut self, r: R) -> Result<(), String> {
+         let mut reader = BufReader::new(r);
++        if self.rs != "\n" {
++            let mut text = String::new();
++            reader
++                .read_to_string(&mut text)
++                .map_err(|e| e.to_string())?;
++            return self.run_records(&text);
++        }
+         loop {
+             let mut line = String::new();
+             let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+             if n == 0 {
+                 break;
+             }
+-            while line.ends_with('\n') || line.ends_with('\r') {
++            if line.ends_with('\n') {
+                 line.pop();
+             }
+-            self.nr += 1.0;
+-            self.fnr += 1.0;
+-            self.set_record(&line);
+-            let _ = self.exec_main_rules()?;
+-            if self.exit_code.is_some() {
+-                return Ok(());
++            if self.process_record(&line)? {
++                break;
+             }
+-            if self.nextfile {
+-                self.nextfile = false;
++        }
++        Ok(())
++    }
++
++    /// Records split by a non-default RS. The whole remaining input
++    /// is read first, so RS changes mid-stream and getline with a
++    /// custom RS are not honored (documented limit).
++    fn run_records(&mut self, text: &str) -> Result<(), String> {
++        for rec in split_records(text, &self.rs) {
++            if self.process_record(&rec)? {
+                 break;
+             }
+         }
+         Ok(())
+     }
+ 
++    /// Run the main rules for one record; true means stop this input.
++    fn process_record(&mut self, line: &str) -> Result<bool, String> {
++        self.nr += 1.0;
++        self.fnr += 1.0;
++        self.set_record(line);
++        let _ = self.exec_main_rules()?;
++        if self.exit_code.is_some() {
++            return Ok(true);
++        }
++        if self.nextfile {
++            self.nextfile = false;
++            return Ok(true);
++        }
++        Ok(false)
++    }
++
+     /// Split $0 into fields per FS and set NF.
+     fn set_record(&mut self, rec: &str) {
+         // store $0
+@@ -1100,6 +1127,7 @@ impl Interp {
+             "FS" => return Ok(Value::str(self.fs.clone())),
+             "OFS" => return Ok(Value::str(self.ofs.clone())),
+             "ORS" => return Ok(Value::str(self.ors.clone())),
++            "RS" => return Ok(Value::str(self.rs.clone())),
+             "FILENAME" => return Ok(Value::str(self.filename.clone())),
+             "SUBSEP" => return Ok(Value::str(self.subsep.clone())),
+             "RSTART" => return Ok(Value::num(self.match_start as f64 + 1.0)),
+@@ -1156,6 +1184,7 @@ impl Interp {
+                 "FS" => self.fs = self.conv_str(&v),
+                 "OFS" => self.ofs = self.conv_str(&v),
+                 "ORS" => self.ors = self.conv_str(&v),
++                "RS" => self.rs = self.conv_str(&v),
+                 "FILENAME" => self.filename = self.conv_str(&v),
+                 "SUBSEP" => self.subsep = self.conv_str(&v),
+                 "RSTART" => self.match_start = (v.to_num() - 1.0) as usize,
+@@ -1958,6 +1987,41 @@ thread_local! {
+ 
+ /// Split a record into fields per FS. An empty record yields no fields,
+ /// FS="" splits into single characters and FS=" " strips whitespace runs.
++/// Split input into records by RS: "" is paragraph mode (records
++/// separated by blank lines), a single character is a literal
++/// separator, anything longer is a gawk-style ERE separator. A
++/// trailing separator does not produce a final empty record.
++fn split_records(text: &str, rs: &str) -> Vec<String> {
++    if text.is_empty() {
++        return Vec::new();
++    }
++    if rs.is_empty() {
++        let sep = Regex::new(r"\n[ \t]*\n+").expect("static regex");
++        return sep
++            .split(text)
++            .map(|r| r.trim_matches('\n').to_string())
++            .filter(|r| !r.is_empty())
++            .collect();
++    }
++    if rs.chars().count() == 1 {
++        let mut recs: Vec<String> = text.split(rs).map(|r| r.to_string()).collect();
++        if text.ends_with(rs) {
++            recs.pop();
++        }
++        return recs;
++    }
++    match Regex::new(rs) {
++        Ok(rx) => {
++            let mut recs: Vec<String> = rx.split(text).map(|r| r.to_string()).collect();
++            if recs.last().is_some_and(|r| r.is_empty()) {
++                recs.pop();
++            }
++            recs
++        }
++        Err(_) => vec![text.to_string()],
++    }
++}
++
+ fn split_fields(rec: &str, fs: &str, ignorecase: bool) -> Vec<String> {
+     if rec.is_empty() {
+         return Vec::new();
+@@ -1966,7 +2030,14 @@ fn split_fields(rec: &str, fs: &str, ignorecase: bool) -> Vec<String> {
+         return rec.chars().map(|c| c.to_string()).collect();
+     }
+     if fs == " " {
+-        return rec.split_whitespace().map(|s| s.to_string()).collect();
++        // POSIX default FS: runs of space/tab/newline. Other
++        // whitespace (e.g. a CR from a CRLF file) stays in the
++        // field, as in gawk; split_whitespace would strip it.
++        return rec
++            .split(|c| c == ' ' || c == '\t' || c == '\n')
++            .filter(|f| !f.is_empty())
++            .map(|s| s.to_string())
++            .collect();
+     }
+     if fs.len() >= 2 && fs.starts_with('/') && fs.ends_with('/') {
+         let src = &fs[1..fs.len() - 1];

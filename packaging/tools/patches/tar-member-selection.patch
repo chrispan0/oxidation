@@ -1,0 +1,267 @@
+diff --git a/src/uu/tar/src/errors.rs b/src/uu/tar/src/errors.rs
+index cfcd6c2..2abb5e8 100644
+--- a/src/uu/tar/src/errors.rs
++++ b/src/uu/tar/src/errors.rs
+@@ -84,6 +84,10 @@ pub enum TarError {
+     #[error("{path}: Member name contains '..'")]
+     MemberNameContainsDotDot { path: PathBuf },
+ 
++    /// A member named on the command line is not in the archive
++    #[error("{path}: Not found in archive")]
++    MemberNotFound { path: PathBuf },
++
+     /// Errors that were reported earlier and recovered from
+     #[error("Exiting with failure status due to previous errors")]
+     PreviousErrors,
+diff --git a/src/uu/tar/src/operations/extract.rs b/src/uu/tar/src/operations/extract.rs
+index 192e04a..1a83f6f 100644
+--- a/src/uu/tar/src/operations/extract.rs
++++ b/src/uu/tar/src/operations/extract.rs
+@@ -29,6 +29,7 @@ pub fn extract_archive(
+     input: impl Read,
+     verbose: bool,
+     compression: CompressionMode,
++    members: &[PathBuf],
+ ) -> UResult<()> {
+     let reader = open_archive_reader(input, compression)?;
+     let mut archive = Archive::new(reader);
+@@ -43,6 +44,7 @@ pub fn extract_archive(
+     let mut directories = Vec::new();
+ 
+     let mut warned_slashes = HashSet::new();
++    let mut found = vec![false; members.len()];
+ 
+     // Iterate through entries for verbose output and error handling
+     for entry_result in archive.entries().map_err(TarError::CannotReadEntries)? {
+@@ -54,6 +56,14 @@ pub fn extract_archive(
+             .map_err(TarError::CannotReadEntryPath)?
+             .to_path_buf();
+ 
++        match super::selected_member(&path, members) {
++            Some(idx) => {
++                if idx != usize::MAX {
++                    found[idx] = true;
++                }
++            }
++            None => continue,
++        }
+         warn_leading_slashes(&path, &mut warned_slashes, &mut out)?;
+         if verbose {
+             writeln!(out, "{}", path.display()).map_err(TarError::Io)?;
+@@ -77,6 +87,14 @@ pub fn extract_archive(
+     }
+ 
+     out.flush().map_err(TarError::Io)?;
++    for (member, was_found) in members.iter().zip(&found) {
++        if !was_found {
++            report_recoverable(&TarError::MemberNotFound {
++                path: member.clone(),
++            })?;
++            refused_member = true;
++        }
++    }
+     if refused_member {
+         return finish_after_previous_errors();
+     }
+diff --git a/src/uu/tar/src/operations/extract_tests.rs b/src/uu/tar/src/operations/extract_tests.rs
+index 9332d45..80da19a 100644
+--- a/src/uu/tar/src/operations/extract_tests.rs
++++ b/src/uu/tar/src/operations/extract_tests.rs
+@@ -31,7 +31,7 @@ fn test_extract_archive_with_zstd() {
+ 
+     let _guard = crate::operations::TestDirGuard::enter(tempdir.path());
+     let input = fs::File::open(&archive_path).unwrap();
+-    let result = extract_archive(input, true, CompressionMode::Zstd);
++    let result = extract_archive(input, true, CompressionMode::Zstd, &[]);
+ 
+     result.unwrap();
+     assert_eq!(
+diff --git a/src/uu/tar/src/operations/list.rs b/src/uu/tar/src/operations/list.rs
+index 69f7b02..c9cc467 100644
+--- a/src/uu/tar/src/operations/list.rs
++++ b/src/uu/tar/src/operations/list.rs
+@@ -4,12 +4,12 @@
+ // file that was distributed with this source code.
+ 
+ use crate::compression::open_archive_reader;
+-use crate::errors::TarError;
++use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
+ use crate::CompressionMode;
+ use chrono::{Local, TimeZone};
+ use std::io::Read;
+ use std::io::{self, BufWriter, Write};
+-use std::path::Path;
++use std::path::{Path, PathBuf};
+ use tar::Archive;
+ use uucore::error::UResult;
+ use uucore::fs::display_permissions_unix;
+@@ -20,9 +20,10 @@ const MIN_OWNER_SIZE_WIDTH: usize = 19;
+ /// List the contents of a tar archive, printing one entry per line.
+ pub fn list_archive(
+     input: impl Read,
+-    _archive_path: &Path,
++    archive_path: &Path,
+     verbose: bool,
+     compression: CompressionMode,
++    members: &[PathBuf],
+ ) -> UResult<()> {
+     let reader = open_archive_reader(input, compression)?;
+     let mut archive = Archive::new(reader);
+@@ -31,8 +32,20 @@ pub fn list_archive(
+     // stays wide for the rest of the listing, as in GNU tar.
+     let mut owner_size_width = MIN_OWNER_SIZE_WIDTH;
+ 
++    let mut found = vec![false; members.len()];
++    let mut seen_any = false;
+     for entry_result in archive.entries().map_err(TarError::CannotReadEntries)? {
+         let entry = entry_result.map_err(TarError::CannotReadEntry)?;
++        seen_any = true;
++        let entry_path = entry.path().map_err(TarError::CannotReadEntryPath)?;
++        match super::selected_member(&entry_path, members) {
++            Some(idx) => {
++                if idx != usize::MAX {
++                    found[idx] = true;
++                }
++            }
++            None => continue,
++        }
+ 
+         if verbose {
+             let formatted = format_verbose_entry(&entry, &mut owner_size_width)?;
+@@ -44,6 +57,29 @@ pub fn list_archive(
+     }
+ 
+     out.flush().map_err(TarError::Io)?;
++    // A zero-byte file is not a tar archive (a valid empty archive
++    // still has its zero blocks); GNU tar exits 2 for it.
++    if !seen_any
++        && archive_path != Path::new("-")
++        && std::fs::metadata(archive_path).is_ok_and(|m| m.len() == 0)
++    {
++        return Err(TarError::InvalidArchive(
++            "This does not look like a tar archive".to_string(),
++        )
++        .into());
++    }
++    let mut missing = false;
++    for (member, was_found) in members.iter().zip(&found) {
++        if !was_found {
++            report_recoverable(&TarError::MemberNotFound {
++                path: member.clone(),
++            })?;
++            missing = true;
++        }
++    }
++    if missing {
++        return finish_after_previous_errors();
++    }
+     Ok(())
+ }
+ 
+diff --git a/src/uu/tar/src/operations/list_tests.rs b/src/uu/tar/src/operations/list_tests.rs
+index 0bdb442..0c8495f 100644
+--- a/src/uu/tar/src/operations/list_tests.rs
++++ b/src/uu/tar/src/operations/list_tests.rs
+@@ -33,7 +33,7 @@ fn test_list_archive_with_zstd_non_verbose() {
+     write_zstd_tar(&archive_path);
+ 
+     let input = fs::File::open(&archive_path).unwrap();
+-    list_archive(input, &archive_path, false, CompressionMode::Zstd).unwrap();
++    list_archive(input, &archive_path, false, CompressionMode::Zstd, &[]).unwrap();
+ }
+ 
+ #[test]
+@@ -43,5 +43,5 @@ fn test_list_archive_with_zstd_verbose() {
+     write_zstd_tar(&archive_path);
+ 
+     let input = fs::File::open(&archive_path).unwrap();
+-    list_archive(input, &archive_path, true, CompressionMode::Zstd).unwrap();
++    list_archive(input, &archive_path, true, CompressionMode::Zstd, &[]).unwrap();
+ }
+diff --git a/src/uu/tar/src/operations/mod.rs b/src/uu/tar/src/operations/mod.rs
+index 9ed33c3..8730adf 100644
+--- a/src/uu/tar/src/operations/mod.rs
++++ b/src/uu/tar/src/operations/mod.rs
+@@ -4,6 +4,7 @@
+ // file that was distributed with this source code.
+ 
+ use std::fmt::Display;
++use std::path::Path;
+ use std::io::{self, Write};
+ #[cfg(test)]
+ use std::path::{Path, PathBuf};
+@@ -54,3 +55,23 @@ impl Drop for TestDirGuard {
+         let _ = std::env::set_current_dir(&self.old_dir);
+     }
+ }
++
++/// Member selection for list/extract: with no member operands every
++/// member is selected; otherwise a member is selected when it is
++/// named exactly or lives under a named directory, as in GNU tar.
++/// Trailing slashes and a leading `./` are ignored on both sides.
++/// Returns the index of the operand that selected `path`, if any.
++pub(crate) fn selected_member(path: &Path, members: &[std::path::PathBuf]) -> Option<usize> {
++    if members.is_empty() {
++        return Some(usize::MAX);
++    }
++    let norm = |p: &Path| {
++        let s = p.to_string_lossy();
++        s.trim_start_matches("./").trim_end_matches('/').to_string()
++    };
++    let path = norm(path);
++    members.iter().position(|m| {
++        let m = norm(m);
++        path == m || path.starts_with(&format!("{m}/"))
++    })
++}
+diff --git a/src/uu/tar/src/tar.rs b/src/uu/tar/src/tar.rs
+index 65e9177..1ac5ddf 100644
+--- a/src/uu/tar/src/tar.rs
++++ b/src/uu/tar/src/tar.rs
+@@ -191,12 +191,16 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+         })?;
+ 
+         let compression = explicit_compression.unwrap_or(CompressionMode::Auto);
++        let members: Vec<PathBuf> = matches
++            .get_many::<PathBuf>("files")
++            .map(|f| f.cloned().collect())
++            .unwrap_or_default();
+         return if archive_path == Path::new("-") {
+-            operations::extract::extract_archive(io::stdin(), verbose, compression)
++            operations::extract::extract_archive(io::stdin(), verbose, compression, &members)
+         } else {
+             let file =
+                 File::open(archive_path).map_err(|e| TarError::from_io_error(e, archive_path))?;
+-            operations::extract::extract_archive(file, verbose, compression)
++            operations::extract::extract_archive(file, verbose, compression, &members)
+         };
+     }
+ 
+@@ -249,12 +253,16 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+         })?;
+ 
+         let compression = explicit_compression.unwrap_or(CompressionMode::Auto);
++        let members: Vec<PathBuf> = matches
++            .get_many::<PathBuf>("files")
++            .map(|f| f.cloned().collect())
++            .unwrap_or_default();
+         return if archive_path == Path::new("-") {
+-            operations::list::list_archive(io::stdin(), archive_path, verbose, compression)
++            operations::list::list_archive(io::stdin(), archive_path, verbose, compression, &members)
+         } else {
+             let file =
+                 File::open(archive_path).map_err(|e| TarError::from_io_error(e, archive_path))?;
+-            operations::list::list_archive(file, archive_path, verbose, compression)
++            operations::list::list_archive(file, archive_path, verbose, compression, &members)
+         };
+     }
+ 
+@@ -345,7 +353,7 @@ pub fn uu_app() -> Command {
+             // Common options
+             arg!(-v --verbose "Verbosely list files processed"),
+             arg!(--"no-recursion" "Avoid descending automatically in directories"),
+-            // Member selection for -x/-t is not supported yet, so refuse it there.
++            // -T names files to archive; member selection for -x/-t uses operands.
+             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
+                 .conflicts_with_all(["extract", "list"])
+                 .action(ArgAction::Append)
