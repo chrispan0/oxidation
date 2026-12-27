@@ -123,6 +123,7 @@ fn run_bounded_inner(
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let deadline = Instant::now() + timeout;
+    let mut poll_attempt = 0u32;
     let status: ExitStatus = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -130,7 +131,13 @@ fn run_bounded_inner(
                 kill_and_reap(&mut child);
                 return Err(format!("{text} timed out after {}s", timeout.as_secs()));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                // Never sleep past the deadline: a hung child is
+                // killed at the deadline, not up to one poll after it.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(probe_poll_delay(poll_attempt).min(remaining));
+                poll_attempt = poll_attempt.saturating_add(1);
+            }
             Err(err) => {
                 kill_and_reap(&mut child);
                 return Err(format!("cannot wait for {text}: {err}"));
@@ -142,6 +149,25 @@ fn run_bounded_inner(
         stdout: collect(&stdout, "stdout").map_err(|err| format!("{text}: {err}"))?,
         stderr: collect(&stderr, "stderr").map_err(|err| format!("{text}: {err}"))?,
     })
+}
+
+/// How long the wait loop sleeps between `try_wait` polls on attempt
+/// `attempt` (0-based). Fast commands (`date`, `systemctl --failed`)
+/// finish in well under a millisecond of child time, so the previous
+/// flat 10ms poll made ~10ms the floor for every call: measured
+/// 2026-12-27 on BITSoc, median 10.35ms for `/bin/true` through this
+/// loop shape vs 0.50ms for a blocking wait. Backing off from 100us
+/// doubling to the same 10ms cap (the scheme oxctl's `run_probe`
+/// already uses) detects fast exits promptly — 0.67ms median in the
+/// same measurement — while a long `bootc` run wakes no more often
+/// than it did under the flat poll, and the worst-case detection
+/// delay stays bounded by that same 10ms cap.
+fn probe_poll_delay(attempt: u32) -> Duration {
+    const FIRST: Duration = Duration::from_micros(100);
+    const CAP: Duration = Duration::from_millis(10);
+    FIRST
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(CAP)
 }
 
 #[cfg(test)]
@@ -203,7 +229,46 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // Killed at the 300ms deadline: not before it, and not a
+        // whole flat poll (or worse) after it.
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn probe_poll_delay_backs_off_to_the_old_flat_poll() {
+        // Fast commands are re-checked sub-millisecond at first...
+        assert_eq!(probe_poll_delay(0), Duration::from_micros(100));
+        assert!(probe_poll_delay(3) < Duration::from_millis(1));
+        // ...the delay only ever grows...
+        for attempt in 0..16 {
+            assert!(probe_poll_delay(attempt) <= probe_poll_delay(attempt + 1));
+        }
+        // ...and it caps at the previous flat 10ms poll, so long
+        // runs wake no more often than they used to.
+        assert_eq!(probe_poll_delay(7), Duration::from_millis(10));
+        assert_eq!(probe_poll_delay(u32::MAX), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn fast_child_is_not_held_to_the_old_flat_poll() {
+        // Median of 9 instant exits: the flat 10ms poll put every
+        // one of these at ~10ms; the backoff returns in ~1ms.
+        let mut elapsed: Vec<Duration> = (0..9)
+            .map(|_| {
+                let started = Instant::now();
+                let out =
+                    run_bounded(Path::new(SH), &["-c", "exit 0"], Duration::from_secs(10)).unwrap();
+                assert!(out.status.success());
+                started.elapsed()
+            })
+            .collect();
+        elapsed.sort();
+        assert!(
+            elapsed[4] < Duration::from_millis(8),
+            "median fast-child latency {:?}",
+            elapsed[4]
+        );
     }
 
     #[test]

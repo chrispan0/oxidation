@@ -197,13 +197,17 @@ fn run_probe(program: &str, args: &[&str]) -> Option<String> {
         );
     });
     if reader.is_ok() {
+        let mut poll_attempt = 0u32;
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => {
                     let output = receiver.recv_timeout(remaining).ok()??;
                     return Some(String::from_utf8_lossy(&output).trim().to_owned());
                 }
-                Ok(None) => std::thread::sleep(remaining.min(Duration::from_millis(10))),
+                Ok(None) => {
+                    std::thread::sleep(remaining.min(probe_poll_delay(poll_attempt)));
+                    poll_attempt = poll_attempt.saturating_add(1);
+                }
                 _ => break,
             }
         }
@@ -211,6 +215,26 @@ fn run_probe(program: &str, args: &[&str]) -> Option<String> {
     let _ = child.kill();
     let _ = child.wait();
     None
+}
+
+/// How long `run_probe` sleeps between `try_wait` polls on attempt
+/// `attempt` (0-based). Probes are TTL-cached, but a cache miss runs
+/// on the `/healthz`/`/readyz` request path with the cache lock held,
+/// and the helpers (`df`, `systemctl --failed`) finish in a few
+/// milliseconds, so the previous flat 10ms poll added ~10ms to every
+/// miss: measured 2026-12-27 on BITSoc, median 10.38ms for
+/// `/bin/true` through this loop shape vs 0.50ms for a blocking
+/// wait. Backing off from 100us doubling to the same 10ms cap (the
+/// scheme oxctl's `run_probe` already uses) detects fast probes
+/// promptly — 0.68ms median in the same measurement — while a hung
+/// probe still wakes no more often than before and is killed at the
+/// same `PROBE_TIMEOUT` deadline.
+fn probe_poll_delay(attempt: u32) -> Duration {
+    const FIRST: Duration = Duration::from_micros(100);
+    const CAP: Duration = Duration::from_millis(10);
+    FIRST
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(CAP)
 }
 
 /// TTL cache for subprocess probes. Measured 2026-12-20
@@ -1143,6 +1167,21 @@ mod tests {
         let mut user_cmd = Command::new("bootc");
         pin_child_path(&mut user_cmd, false);
         assert_eq!(user_cmd.get_envs().count(), 0, "non-root inherits PATH");
+    }
+
+    #[test]
+    fn probe_poll_delay_backs_off_to_the_old_flat_poll() {
+        // Fast probes are re-checked sub-millisecond at first...
+        assert_eq!(probe_poll_delay(0), Duration::from_micros(100));
+        assert!(probe_poll_delay(3) < Duration::from_millis(1));
+        // ...the delay only ever grows...
+        for attempt in 0..16 {
+            assert!(probe_poll_delay(attempt) <= probe_poll_delay(attempt + 1));
+        }
+        // ...and it caps at the previous flat 10ms poll, so a hung
+        // probe wakes no more often than it used to.
+        assert_eq!(probe_poll_delay(7), Duration::from_millis(10));
+        assert_eq!(probe_poll_delay(u32::MAX), Duration::from_millis(10));
     }
 
     #[test]
