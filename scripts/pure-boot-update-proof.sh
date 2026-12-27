@@ -12,20 +12,24 @@
 # Logs land in <workdir>/logs; the script exits non-zero on any failed
 # assertion. The Secure Boot section runs when its firmware exists.
 #
-# youki leg: the binary is resolved in this order --
-#   $OX_YOUKI, $OX_PURE_YOUKI_BIN (explicit override; set-but-not-
-#   executable is a FAIL, never a silent skip), youki on PATH,
-#   output/youki-host/bin/youki, output/youki/bin/youki,
-#   youki-build/bin/youki, ../youki-build/bin/youki (bundle-cache
-#   layout), ~/.cargo/bin/youki.
+# youki leg: discovery lives in scripts/pure-youki-discovery.sh
+# (regression tests: scripts/pure-youki-discovery-test.sh). Order:
+# explicit $OX_YOUKI / $OX_PURE_YOUKI_BIN (set-but-not-executable, or
+# stamped no-systemd on a systemd host, is an early FAIL, never a
+# silent skip), then output/youki-host/bin/youki, youki on PATH,
+# ~/.cargo/bin/youki, then the known shipped-build locations
+# (output/youki, youki-build, ../youki-build bundle-cache layout).
 # On a systemd dev host the shipped no-systemd youki build cannot run
-# rootless (measured 2026-12-26 on BITSoc: omitted cgroupsPath needs
-# the systemd cgroup feature; an explicit delegated cgroupsPath gets
-# cgroup.procs EPERM from the intermediate process). Build the
-# host-proof variant instead (never shipped; Pure has no systemd):
+# this leg rootless (measured 2026-12-26 on BITSoc: omitted
+# cgroupsPath needs the systemd cgroup feature; an explicit delegated
+# cgroupsPath gets cgroup.procs EPERM from the intermediate process),
+# so known/stamped no-systemd candidates are rejected there instead
+# of failing late. Build the host-proof variant instead (never
+# shipped; Pure has no systemd):
 #   YOUKI_MUSL=1 YOUKI_SYSTEMD=1 packaging/youki/build-youki.sh output/youki-host
-# which the search above then finds with no env needed. If no youki
-# is found the leg prints a loud SKIP naming every path searched.
+# which discovery then finds with no env needed. If no usable youki
+# is found the leg prints a loud SKIP naming every path searched
+# and rejected.
 set -eu
 
 REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
@@ -40,31 +44,15 @@ OVMF_CODE_SB=${OVMF_CODE_SB:-/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd}
 OVMF_VARS_SB=${OVMF_VARS_SB:-/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd}
 
 # Resolve youki up front so a bad override fails before any QEMU boot.
-YOUKI=
-YOUKI_SEARCHED=
-if [ -n "${OX_YOUKI:-}" ] || [ -n "${OX_PURE_YOUKI_BIN:-}" ]; then
-    YOUKI=${OX_YOUKI:-$OX_PURE_YOUKI_BIN}
-    if [ ! -x "$YOUKI" ]; then
-        echo "FAIL: youki override $YOUKI is not executable (OX_YOUKI/OX_PURE_YOUKI_BIN set); refusing to skip silently" >&2
-        exit 1
-    fi
-else
-    for cand in "$(command -v youki 2>/dev/null || true)" \
-        "$REPO/output/youki-host/bin/youki" \
-        "$REPO/output/youki/bin/youki" \
-        "$REPO/youki-build/bin/youki" \
-        "$REPO/../youki-build/bin/youki" \
-        "${HOME:-/nonexistent}/.cargo/bin/youki"; do
-        [ -n "$cand" ] || continue
-        YOUKI_SEARCHED="$YOUKI_SEARCHED $cand"
-        if [ -x "$cand" ]; then YOUKI=$cand; break; fi
-    done
-fi
+# shellcheck disable=SC1091
+. "$REPO/scripts/pure-youki-discovery.sh"
+resolve_youki_for_proof "$REPO" || exit 1
 if [ -n "$YOUKI" ]; then
     echo "youki: $YOUKI"
     "$YOUKI" --version
 else
     echo "youki: not found (leg below will SKIP loudly); searched:$YOUKI_SEARCHED"
+    [ -z "$YOUKI_REJECTED" ] || echo "youki: rejected for this host:$YOUKI_REJECTED"
 fi
 
 mkdir -p "$WORK/logs" "$WORK/rootfs-a/etc/oxidation" "$WORK/rootfs-b/etc/oxidation" \
@@ -223,6 +211,7 @@ JSON
 else
     echo "SKIP: youki not found -- container leg NOT run, this proof is incomplete without it"
     echo "       searched:$YOUKI_SEARCHED"
+    [ -z "$YOUKI_REJECTED" ] || echo "       rejected:$YOUKI_REJECTED"
     echo "       build the host-proof youki (systemd dev hosts need the systemd"
     echo "       cgroup feature; the shipped no-systemd build fails rootless there):"
     echo "         YOUKI_MUSL=1 YOUKI_SYSTEMD=1 packaging/youki/build-youki.sh output/youki-host"

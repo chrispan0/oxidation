@@ -253,13 +253,26 @@ namespaces, read-only root, no capabilities, `noNewPrivileges`
   with an unconfined control pair); the default profile still
   allows nested user namespaces and ~479 syscalls.
 - Proof-script discovery (2026-12-26): `pure-boot-update-proof.sh`
-  no longer relies on PATH alone. It resolves youki from
+  no longer relies on PATH alone. Discovery
+  (`scripts/pure-youki-discovery.sh`, tests in
+  `scripts/pure-youki-discovery-test.sh`) resolves youki from
   `$OX_YOUKI` / `$OX_PURE_YOUKI_BIN` (set-but-not-executable is a
-  FAIL, not a skip), then PATH, then `output/youki-host/bin/youki`,
-  `output/youki/bin/youki`, `youki-build/bin/youki`,
-  `../youki-build/bin/youki` (bundle-cache layout), and
-  `~/.cargo/bin/youki`, printing the resolved path and
-  `youki --version` before any boot. Measured the same day on
+  FAIL, not a skip), then `output/youki-host/bin/youki`, PATH,
+  `~/.cargo/bin/youki`, then the known shipped-build locations
+  `output/youki/bin/youki`, `youki-build/bin/youki`, and
+  `../youki-build/bin/youki` (bundle-cache layout), printing the
+  resolved path and `youki --version` before any boot.
+  `build-youki.sh` stamps `youki-features.txt` beside `bin/youki`
+  (`--version` does not report features); on a systemd host,
+  known/stamped no-systemd candidates are rejected in
+  auto-discovery (loud SKIP below) and an explicit override of one
+  fails early with the host-proof build command, instead of the leg
+  failing late with the systemd-feature error. The shipped build
+  itself stays `v2,seccomp`: Pure PID 1 is Rust, delegates
+  `/oxidation.slice/user-<uid>.slice`, and `oxctl compose` sets an
+  explicit cgroupfs `linux.cgroupsPath` there; the systemd feature
+  would pull libbpf-sys (C) and a systemd cgroup manager that does
+  not exist in Pure. Measured the same day on
   BITSoc (systemd host): the shipped no-systemd build
   (`v2,seccomp`, static musl) cannot run this leg rootless --
   omitted `cgroupsPath` fails with "systemd cgroup feature is

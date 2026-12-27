@@ -21,7 +21,8 @@
 #   The systemd feature pulls libbpf-sys, so this variant also needs
 #   libelf/zlib dev files at build time (Alpine container used for
 #   the 2026-12-26 proof: apk add elfutils-dev zlib-dev zlib-static
-#   argp-standalone; the musl+systemd static link fails without
+#   argp-standalone make (libbpf-sys build script requires make;
+#   measured 2026-12-26 run-1855); the musl+systemd static link fails without
 #   zlib-static).
 # - YOUKI_MUSL=1: static-musl build for the shipped rootfs.
 #   libseccomp is the one C dependency; it is linked statically
@@ -81,4 +82,11 @@ else
     --root "$OUT"
 fi
 install -m 0644 "$(dirname "$0")/seccomp.json" "$OUT/seccomp.json"
+# Feature stamp: `youki --version` does not report compiled features,
+# and the shipped (no-systemd) vs host-proof (systemd) variants must
+# be distinguishable wherever the binary is copied
+# (scripts/pure-youki-discovery.sh reads this).
+printf 'youki %s features=%s\n' "$YOUKI_VERSION" "$YOUKI_FEATURES" \
+  > "$OUT/youki-features.txt"
+cat "$OUT/youki-features.txt"
 "$OUT/bin/youki" --version
