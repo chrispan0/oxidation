@@ -2706,7 +2706,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn web_token_rotate_refuses_non_pure_and_times_out_cleanly() {
         let temp =
             std::env::temp_dir().join(format!(

@@ -580,8 +580,10 @@ mod tests {
         assert!(disabled.contains("\"mode\":\"disabled\""), "{disabled}");
         assert!(disabled.contains("\"enabled\":false"), "{disabled}");
         // Container: host context present, selinuxfs absent.
-        let mut container = State::default();
-        container.current_context = Some("system_u:system_r:container_t:s0".into());
+        let container = State {
+            current_context: Some("system_u:system_r:container_t:s0".into()),
+            ..Default::default()
+        };
         assert!(json(&container).unwrap().contains("\"policy_loaded\":false"));
         assert!(disabled.contains("\"current_context\":null"), "{disabled}");
     }
