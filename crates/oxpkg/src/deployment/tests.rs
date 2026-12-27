@@ -1047,6 +1047,9 @@ fn staged_images_are_not_taken_from_bootc_output_into_state_files() {
 #[test]
 fn root_binary_resolution_ignores_relative_and_untrusted_entries() {
     let dir = std::env::temp_dir().join(format!("oxpkg-resolve-{}", std::process::id()));
+    // A previous failed run can leave this pid-named directory behind
+    // (pids repeat quickly in containers); start from a clean slate.
+    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let bin = dir.join("tool");
     fs::write(&bin, "#!/bin/sh\n").unwrap();
@@ -1064,6 +1067,12 @@ fn root_binary_resolution_ignores_relative_and_untrusted_entries() {
     // A symlink in an untrusted directory to the real root-owned binary
     // passes a target-only check, but its directory entry can be swapped
     // before root execs it: the supplying directory must be trusted too.
+    // Make the supplying directory untrusted deterministically: a temp
+    // directory is not automatically untrusted (as root under a
+    // root-owned, non-writable TMPDIR the whole chain is trusted, and
+    // this assertion inverted). Group/world-writable is untrusted in
+    // every environment, whoever owns the ancestors.
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
     let link = dir.join("systemctl");
     std::os::unix::fs::symlink("/bin/sh", &link).unwrap();
     assert!(!trusted_for_root(&link), "untrusted supplying directory");
