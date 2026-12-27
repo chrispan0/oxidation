@@ -25,7 +25,10 @@
 //! or missing identity. A wizard confirmed with `YES` also gets
 //! its outcome on the wizard consoles themselves: how to reach
 //! the box on success, or what failed, what state remains, and
-//! the reboot recovery on an identity-write failure.
+//! the reboot recovery on an identity-write failure. A seed
+//! (OXSEED/cidata) failure gets the same plain-English treatment
+//! on the consoles and in the log, since no operator need be
+//! watching a console for a seed boot to fail.
 
 use oxidation_pure::firstboot::{run_with_options, FirstbootConfig, SeedOptions};
 use oxidation_pure::seed;
@@ -705,6 +708,112 @@ fn format_setup_success(outcome: &WizardOutcome) -> String {
     }
 }
 
+// ---- Seed failure console/log outcome ---------------------------
+//
+// A seed boot has no operator at a console by design, so an
+// OXSEED/cidata failure used to surface only as the
+// OXIDATION_FIRSTBOOT_FAIL log line: correct, fail-closed, and
+// useless to whoever later reads the serial log or walks up to
+// the VGA console. `main` labels the seed source that was about
+// to be attempted (before the run, while the mounted dirs are
+// known) and, on failure with no wizard run in between, prints
+// the plain-English outcome below on the consoles and to stderr
+// (init logs stderr line by line). The wizard-ran gate matters:
+// a cidata volume with no credential in it falls through to the
+// wizard by design, and that failure is the wizard's to report,
+// not the seed's. No seed contents are ever printed; the error
+// string is the same path/key-named one the FAIL line carries
+// (seed parsers name keys and lines, never values).
+
+/// Which seed source `run_with_options` will attempt first, by
+/// the same precedence and file-presence checks it uses. Label
+/// only; the caller additionally gates on an identity actually
+/// being needed and no applied marker existing yet, matching
+/// when the library reads seed media at all.
+fn seed_attempt_label(
+    oxseed_dir: Option<&Path>,
+    nocloud_dir: Option<&Path>,
+) -> Option<&'static str> {
+    if oxseed_dir.is_some_and(|dir| dir.join(seed::SEED_FILE).exists()) {
+        Some("OXSEED")
+    } else if nocloud_dir
+        .is_some_and(|dir| dir.join("meta-data").exists() || dir.join("user-data").exists())
+    {
+        Some("NoCloud cidata")
+    } else {
+        None
+    }
+}
+
+/// Seed failure outcome. `credential_written` and `seed_applied`
+/// are the caller's post-failure re-checks (`identity_exists`,
+/// which also looks under any recorded admin, and the applied
+/// marker), so the state and re-apply wording is measured, not
+/// assumed. The apply order in `apply_seed_to_var` is credential
+/// first and marker last, and next boot decides from exactly
+/// these two facts: existing credential wins and the seed is
+/// ignored; a marker without a credential blocks the seed and
+/// offers the wizard; neither means the seed is read again.
+/// Either way init withholds network services (fail closed).
+fn format_seed_failure(
+    source: &str,
+    error: &str,
+    credential_written: bool,
+    seed_applied: bool,
+) -> String {
+    let (state, recovery) = match (credential_written, seed_applied) {
+        (true, true) => (
+            "The seed was applied and the login credential was\n\
+             written, but a later setup step failed, so setup\n\
+             did not finish.",
+            "Recovery: fix the cause above (for example free disk\n\
+             space or make /var writable), then reboot. On a\n\
+             persistent /var the seed will not be applied again\n\
+             (its applied marker is written); first-boot setup\n\
+             retries the remaining steps against the credential\n\
+             already there, so the seed volume can be removed.",
+        ),
+        (true, false) => (
+            "The login credential was written, but the seed apply\n\
+             did not finish (no applied marker yet), so setup\n\
+             did not finish.",
+            "Recovery: fix the cause above (for example free disk\n\
+             space or make /var writable), then reboot. The\n\
+             existing credential wins on the next boot, so the\n\
+             seed is not applied again while it remains;\n\
+             seed-only settings that had not landed yet (static\n\
+             network / Wi-Fi) are not re-applied either.",
+        ),
+        (false, true) => (
+            "The seed applied marker is on /var, but no usable\n\
+             login credential was found, so setup did not finish.",
+            "Recovery: fix the cause above, then reboot. The seed\n\
+             will not be applied again while its marker remains;\n\
+             console setup is offered instead where a console\n\
+             is attached.",
+        ),
+        (false, false) => (
+            "No usable login credential was written. Some setup\n\
+             files may exist, but they do not let anyone log in.",
+            "Recovery: fix the seed or the cause above (correct\n\
+             the seed file, free disk space, or make /var\n\
+             writable), then reboot: no applied marker was\n\
+             written, so the seed is read and applied again. Or\n\
+             remove the seed volume and reboot for console\n\
+             setup instead, where a console is attached.",
+        ),
+    };
+    format!(
+        "\nSeed setup could not finish ({source} seed).\n\
+         What failed: {error}\n\
+         {state}\n\
+         Network login stays off; nothing is half-open.\n\
+         {recovery}\n\
+         On live / trial media, rebooting starts setup from\n\
+         scratch either way, so keep the seed volume attached.\n"
+    )
+}
+
 /// Best-effort write to every wizard console (the operator may
 /// be on VGA or serial), falling back to /dev/console when none
 /// of the named paths opens. Console output must never fail
@@ -789,6 +898,17 @@ fn main() {
         }
     }
 
+    // Label the seed source about to be attempted, for the
+    // plain-English failure outcome below. Only when the library
+    // will actually read seed media: an existing identity or an
+    // already-applied marker means seeds are ignored, and a
+    // later failure is not the seed's to report.
+    let seed_attempt = if needs_seed && !seed::seed_already_applied(&args.var_dir) {
+        seed_attempt_label(oxseed_dir.as_deref(), nocloud_dir.as_deref())
+    } else {
+        None
+    };
+
     let wizard_timeout = Duration::from_secs(args.wizard_timeout_secs);
     let wizard_consoles = if args.wizard_consoles.is_empty() {
         vec![PathBuf::from("/dev/tty0"), PathBuf::from("/dev/ttyS0")]
@@ -799,7 +919,14 @@ fn main() {
     let outcome_consoles = wizard_consoles.clone();
     let wizard_outcome: Arc<Mutex<Option<WizardOutcome>>> = Arc::new(Mutex::new(None));
     let outcome_slot = Arc::clone(&wizard_outcome);
+    // Set the moment the wizard is invoked at all (even if it
+    // then aborts/times out): a credential-less cidata seed
+    // falls through to the wizard, and that failure must not be
+    // reported as a seed failure.
+    let wizard_ran = Arc::new(AtomicBool::new(false));
+    let wizard_ran_flag = Arc::clone(&wizard_ran);
     let mut wizard = move || -> Result<seed::SeedConfig, String> {
+        wizard_ran_flag.store(true, Ordering::Relaxed);
         let mut io = ConsoleIo::open(&wizard_consoles, wizard_timeout)
             .or_else(|| ConsoleIo::open(&[PathBuf::from("/dev/console")], wizard_timeout))
             .ok_or_else(|| {
@@ -859,7 +986,13 @@ fn main() {
     // A confirmed wizard gets its outcome on the consoles it
     // ran on, not only in the init log: the reach-the-box hint
     // on success, the plain-English recovery on a write
-    // failure. Seed/existing-identity boots print neither.
+    // failure. A seed failure with no wizard run in between
+    // gets the same treatment on the consoles and in the log
+    // (stderr, which init captures line by line), because a
+    // seed boot may have nobody watching a console. Existing-
+    // identity boots and seed successes print neither. The
+    // machine-readable OK/FAIL line and exit codes below are
+    // unchanged either way.
     let confirmed = wizard_outcome.lock().ok().and_then(|slot| slot.clone());
     if let Some(outcome) = &confirmed {
         match &result {
@@ -871,6 +1004,19 @@ fn main() {
                     &format_identity_write_failure(error, credential_written),
                 );
             }
+        }
+    } else if let (Some(source), Err(error)) = (seed_attempt, &result) {
+        if !wizard_ran.load(Ordering::Relaxed) {
+            // Measured state, re-checked after the failure:
+            // identity_exists also looks under any admin the
+            // seed recorded on var, and the marker is written
+            // last in the apply, so these two facts decide what
+            // the next boot does with the seed.
+            let credential_written = seed::identity_exists(&args.var_dir, &args.admin_user);
+            let seed_applied = seed::seed_already_applied(&args.var_dir);
+            let text = format_seed_failure(source, error, credential_written, seed_applied);
+            say_on_consoles(&outcome_consoles, &text);
+            eprint!("{}", text.trim_start_matches('\n'));
         }
     }
 
@@ -1186,6 +1332,89 @@ mod tests {
         assert!(password.contains("oxhelp"));
         assert!(!password.contains("ssh -L"));
         assert!(!password.contains("ssh chris@"));
+    }
+
+    #[test]
+    fn seed_failure_says_state_recovery_and_reapply_rule() {
+        // Nothing landed (invalid seed / early write failure):
+        // no credential, no marker, so the seed is read again
+        // after a fix, and removing it offers console setup.
+        let text = format_seed_failure(
+            "OXSEED",
+            "OXSEED seed invalid: seed line 3: unknown key",
+            false,
+            false,
+        );
+        assert!(text.contains("Seed setup could not finish (OXSEED seed)"));
+        assert!(text.contains("seed line 3"));
+        assert!(text.contains("No usable login credential was written"));
+        assert!(text.contains("Network login stays off"));
+        assert!(text.contains("seed is read and applied again"));
+        assert!(text.contains("remove the seed volume"));
+        assert!(text.contains("keep the seed volume attached"));
+
+        // Credential landed, marker did not: existing identity
+        // wins next boot, seed (and its unlanded settings) is
+        // not re-applied while the credential remains.
+        let text = format_seed_failure(
+            "NoCloud cidata",
+            "write /var/lib/oxidation/network.conf: No space left on device",
+            true,
+            false,
+        );
+        assert!(text.contains("(NoCloud cidata seed)"));
+        assert!(text.contains("network.conf"));
+        assert!(text.contains("no applied marker yet"));
+        assert!(text.contains("existing credential wins"));
+        assert!(text.contains("not re-applied either"));
+        assert!(!text.contains("read and applied again"));
+
+        // Applied, later step failed: marker blocks re-apply,
+        // remaining steps retry against the written credential.
+        let text = format_seed_failure(
+            "OXSEED",
+            "chmod web token: Read-only file system",
+            true,
+            true,
+        );
+        assert!(text.contains("seed was applied"));
+        assert!(text.contains("will not be applied again"));
+        assert!(text.contains("retries the remaining steps"));
+        assert!(!text.contains("No usable login credential"));
+
+        // Marker without a credential: seed stays blocked,
+        // console setup is the way back.
+        let text = format_seed_failure("OXSEED", "host key: io error", false, true);
+        assert!(text.contains("applied marker is on /var"));
+        assert!(text.contains("no usable"));
+        assert!(text.contains("console setup is offered instead"));
+        assert!(text.contains("Network login stays off"));
+    }
+
+    #[test]
+    fn seed_attempt_label_matches_precedence_and_presence() {
+        let dir = std::env::temp_dir().join(format!("oxpure-seedlabel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let oxseed = dir.join("oxseed");
+        let cidata = dir.join("cidata");
+        fs::create_dir_all(&oxseed).unwrap();
+        fs::create_dir_all(&cidata).unwrap();
+        // Empty dirs: nothing will be attempted.
+        assert_eq!(seed_attempt_label(Some(&oxseed), Some(&cidata)), None);
+        assert_eq!(seed_attempt_label(None, None), None);
+        // cidata files only.
+        fs::write(cidata.join("meta-data"), "instance-id: x\n").unwrap();
+        assert_eq!(
+            seed_attempt_label(Some(&oxseed), Some(&cidata)),
+            Some("NoCloud cidata")
+        );
+        // OXSEED file wins over cidata, matching the library.
+        fs::write(oxseed.join(seed::SEED_FILE), "# seed\n").unwrap();
+        assert_eq!(
+            seed_attempt_label(Some(&oxseed), Some(&cidata)),
+            Some("OXSEED")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
