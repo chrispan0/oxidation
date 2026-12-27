@@ -22,7 +22,10 @@
 //! web_token=generated|existing admin=NAME seed=SOURCE|-`
 //! Any failure exits 1; init then refuses to start network
 //! services (fail closed) rather than booting with an ephemeral
-//! or missing identity.
+//! or missing identity. A wizard confirmed with `YES` also gets
+//! its outcome on the wizard consoles themselves: how to reach
+//! the box on success, or what failed, what state remains, and
+//! the reboot recovery on an identity-write failure.
 
 use oxidation_pure::firstboot::{run_with_options, FirstbootConfig, SeedOptions};
 use oxidation_pure::seed;
@@ -31,7 +34,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct Args {
@@ -612,6 +615,119 @@ impl WizardIo for ConsoleIo {
     }
 }
 
+// ---- Post-wizard console outcome ----------------------------------
+//
+// The wizard itself only collects answers; the identity write
+// happens afterwards in `run_with_options`, after the wizard
+// console IO has been dropped. Without this, a write failure
+// after the operator typed YES surfaced only as the
+// OXIDATION_FIRSTBOOT_FAIL log line, and a success said nothing
+// about how to reach the box. The closure records a confirmed
+// wizard outcome (never the credential itself); `main` then
+// prints the matching plain-English outcome back on the wizard
+// consoles. A wizard that aborted/timed out already printed its
+// own recovery line and records nothing here.
+
+/// What a confirmed wizard asked to write. No secret material:
+/// the key/password choice is a bool, names are the ones the
+/// operator just reviewed on screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WizardOutcome {
+    admin_user: String,
+    hostname: String,
+    key_login: bool,
+}
+
+/// Identity-write failure after YES. `credential_written` is the
+/// caller's `identity_exists` re-check, so the state wording is
+/// measured, not assumed: the write is a sequence of files and
+/// can stop part-way. Either way the machine stays fail-closed
+/// (init withholds network services on a firstboot failure) and
+/// the one recovery step is fix-the-cause plus reboot, when
+/// firstboot runs again and either finishes the remaining steps
+/// or offers setup again. No persistence is promised: on live
+/// media the identity is gone on reboot by design.
+fn format_identity_write_failure(error: &str, credential_written: bool) -> String {
+    let state = if credential_written {
+        "Your login credential was written, but a later setup\n\
+         step failed, so setup did not finish."
+    } else {
+        "No usable login credential was written. Some setup\n\
+         files may exist, but they do not let anyone log in."
+    };
+    format!(
+        "\nSetup could not finish writing this machine's identity.\n\
+         What failed: {error}\n\
+         {state}\n\
+         Network login stays off; nothing is half-open.\n\
+         Recovery: fix the cause above (for example free disk\n\
+         space or make /var writable), then reboot. First-boot\n\
+         setup runs again and finishes, or asks again if no\n\
+         credential survived. On live / trial media, rebooting\n\
+         starts setup from scratch either way.\n"
+    )
+}
+
+/// Success hint after a confirmed wizard, worded to match
+/// `oxhelp`/the login banner. Firstboot runs before networking,
+/// so no address exists yet to print: name the hostname, say
+/// where the address will appear, and never print a secret
+/// (the web token stays in its 0600 file). A password identity
+/// gets no SSH/tunnel instruction it cannot use: SSH key login
+/// is locked until a key is added.
+fn format_setup_success(outcome: &WizardOutcome) -> String {
+    let admin = &outcome.admin_user;
+    let hostname = &outcome.hostname;
+    if outcome.key_login {
+        format!(
+            "\nSetup complete: {hostname} is configured for {admin}.\n\
+             Network services start next; the address appears in\n\
+             the boot log and login banner (run oxhelp or ip\n\
+             after login if you miss it). Then, from another\n\
+             machine:\n\
+             \x20 SSH:    ssh {admin}@<address>  (or {admin}@{hostname}\n\
+             \x20         if your network resolves that name)\n\
+             \x20 Web UI: loopback only by default; tunnel with\n\
+             \x20         ssh -L 9091:127.0.0.1:9091 {admin}@<address>,\n\
+             \x20         then open http://127.0.0.1:9091\n\
+             Console login is locked for this key-only identity.\n"
+        )
+    } else {
+        format!(
+            "\nSetup complete: {hostname} is configured for {admin}.\n\
+             Network services start next. Log in at this console\n\
+             as {admin} with the password you just set; SSH key\n\
+             login stays locked until a key is added. After\n\
+             login, oxhelp shows the address and commands, and\n\
+             the web UI is at http://127.0.0.1:9091 on this\n\
+             machine (loopback only by default).\n"
+        )
+    }
+}
+
+/// Best-effort write to every wizard console (the operator may
+/// be on VGA or serial), falling back to /dev/console when none
+/// of the named paths opens. Console output must never fail
+/// firstboot, so errors are ignored exactly like wizard `say`.
+fn say_on_consoles(paths: &[PathBuf], text: &str) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut wrote = false;
+    for path in paths.iter().filter(|path| seen.insert((*path).clone())) {
+        if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
+            if file.write_all(text.as_bytes()).is_ok() {
+                let _ = file.flush();
+                wrote = true;
+            }
+        }
+    }
+    if !wrote {
+        if let Ok(mut file) = OpenOptions::new().write(true).open("/dev/console") {
+            let _ = file.write_all(text.as_bytes());
+            let _ = file.flush();
+        }
+    }
+}
+
 fn main() {
     let args = parse_args();
     let config = FirstbootConfig {
@@ -680,6 +796,9 @@ fn main() {
         args.wizard_consoles.clone()
     };
     let default_admin = args.admin_user.clone();
+    let outcome_consoles = wizard_consoles.clone();
+    let wizard_outcome: Arc<Mutex<Option<WizardOutcome>>> = Arc::new(Mutex::new(None));
+    let outcome_slot = Arc::clone(&wizard_outcome);
     let mut wizard = move || -> Result<seed::SeedConfig, String> {
         let mut io = ConsoleIo::open(&wizard_consoles, wizard_timeout)
             .or_else(|| ConsoleIo::open(&[PathBuf::from("/dev/console")], wizard_timeout))
@@ -694,7 +813,25 @@ fn main() {
                         .join(",")
                 )
             })?;
-        run_wizard(&mut io, &default_admin, "oxidation", wizard_timeout).map_err(|e| e.to_string())
+        let config = run_wizard(&mut io, &default_admin, "oxidation", wizard_timeout)
+            .map_err(|e| e.to_string())?;
+        // Confirmed with YES: record what was asked for (names
+        // and credential kind only) so main can report the
+        // identity-write outcome on these consoles afterwards.
+        if let Ok(mut slot) = outcome_slot.lock() {
+            *slot = Some(WizardOutcome {
+                admin_user: config
+                    .admin_user
+                    .clone()
+                    .unwrap_or_else(|| default_admin.clone()),
+                hostname: config
+                    .hostname
+                    .clone()
+                    .unwrap_or_else(|| "oxidation".to_string()),
+                key_login: !config.authorized_keys.is_empty(),
+            });
+        }
+        Ok(config)
     };
 
     let mut options = SeedOptions {
@@ -718,6 +855,24 @@ fn main() {
     // Unmount seed volumes before exiting either way.
     drop(mounted_oxseed);
     drop(mounted_cidata);
+
+    // A confirmed wizard gets its outcome on the consoles it
+    // ran on, not only in the init log: the reach-the-box hint
+    // on success, the plain-English recovery on a write
+    // failure. Seed/existing-identity boots print neither.
+    let confirmed = wizard_outcome.lock().ok().and_then(|slot| slot.clone());
+    if let Some(outcome) = &confirmed {
+        match &result {
+            Ok(_) => say_on_consoles(&outcome_consoles, &format_setup_success(outcome)),
+            Err(error) => {
+                let credential_written = seed::identity_exists(&args.var_dir, &outcome.admin_user);
+                say_on_consoles(
+                    &outcome_consoles,
+                    &format_identity_write_failure(error, credential_written),
+                );
+            }
+        }
+    }
 
     match result {
         Ok(report) => {
@@ -977,5 +1132,79 @@ mod tests {
         .unwrap();
         tx.send((0, ConsoleEvent::Line("chris".into()))).unwrap();
         assert_eq!(io.read_answer().unwrap(), "chris");
+    }
+
+    #[test]
+    fn identity_write_failure_says_state_and_recovery() {
+        // No credential landed: say so exactly, without
+        // claiming nothing at all was written (the write is a
+        // sequence of files and may have stopped part-way).
+        let text = format_identity_write_failure(
+            "write /var/home/chris/.ssh/authorized_keys: No space left on device",
+            false,
+        );
+        assert!(text.contains("could not finish writing"));
+        assert!(text.contains("No space left on device"));
+        assert!(text.contains("No usable login credential was written"));
+        assert!(text.contains("do not let anyone log in"));
+        assert!(text.contains("Network login stays off"));
+        assert!(text.contains("free disk"));
+        assert!(text.contains("then reboot"));
+        // Credential landed, later step failed: different state,
+        // same fail-closed recovery, no persistence promise
+        // (live media loses the identity on reboot by design).
+        let text = format_identity_write_failure("chmod web token: Read-only file system", true);
+        assert!(text.contains("Your login credential was written"));
+        assert!(text.contains("a later setup"));
+        assert!(!text.contains("No usable login credential"));
+        assert!(text.contains("then reboot"));
+        assert!(text.contains("live / trial media"));
+    }
+
+    #[test]
+    fn setup_success_hint_matches_credential_kind() {
+        let key = format_setup_success(&WizardOutcome {
+            admin_user: "chris".into(),
+            hostname: "pure-01".into(),
+            key_login: true,
+        });
+        assert!(key.contains("Setup complete: pure-01 is configured for chris"));
+        assert!(key.contains("ssh chris@<address>"));
+        assert!(key.contains("chris@pure-01"));
+        assert!(key.contains("ssh -L 9091:127.0.0.1:9091 chris@<address>"));
+        assert!(key.contains("http://127.0.0.1:9091"));
+        assert!(key.contains("Console login is locked"));
+        // Password identity: console login, and no SSH/tunnel
+        // instruction it cannot use while key login is locked.
+        let password = format_setup_success(&WizardOutcome {
+            admin_user: "chris".into(),
+            hostname: "pure-01".into(),
+            key_login: false,
+        });
+        assert!(password.contains("Log in at this console"));
+        assert!(password.contains("SSH key"));
+        assert!(password.contains("oxhelp"));
+        assert!(!password.contains("ssh -L"));
+        assert!(!password.contains("ssh chris@"));
+    }
+
+    #[test]
+    fn outcome_is_written_to_each_console_once() {
+        let dir = std::env::temp_dir().join(format!("oxpure-outcome-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("tty0");
+        let b = dir.join("ttyS0");
+        fs::write(&a, "").unwrap();
+        fs::write(&b, "").unwrap();
+        // Duplicate path (same console named twice) writes once;
+        // a missing path is skipped, not fatal.
+        say_on_consoles(
+            &[a.clone(), a.clone(), dir.join("missing"), b.clone()],
+            "outcome text\n",
+        );
+        assert_eq!(fs::read_to_string(&a).unwrap(), "outcome text\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "outcome text\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
