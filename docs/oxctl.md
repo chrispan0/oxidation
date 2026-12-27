@@ -28,7 +28,7 @@ oxctl service logs <name>  last 50 log lines for one service
 oxctl log [unit]           last 50 log lines (whole log, or one unit)
 oxctl metrics [--json]     metrics from /proc (text by default)
 oxctl disk [--json]        block devices and filesystem usage
-oxctl net [--json]         interfaces and IPv4 default route
+oxctl net [--json]         network diagnosis (link/address/route/DNS/Wi-Fi)
 oxctl user [--json]        human users from /etc/passwd
 oxctl compose [--file F] [--project N] [--state-dir D] [--store D]
               [--youki PATH] [--cgroups-path P|none]
@@ -53,6 +53,17 @@ never fake success. On systemd hosts the same verbs delegate
 to `systemctl`/`journalctl`, and start/stop/restart point at
 `sudo systemctl …` because oxctl is read-only apart from
 `--apply`.
+
+`oxctl net` names the first broken link — no interface, no link,
+Wi-Fi configured but not joined (wrong passphrase looks like
+this), no address (DHCP/static), no default route, or no DNS —
+with one next step, and exits 1 unless the configuration is
+complete. It reads recorded state only (sysfs, /proc/net,
+resolv.conf, wifi-ready; wifi.conf contents are never read), so
+"ok" means configured, not probed: gateway/nameserver
+reachability is not claimed. JSON keeps the v1
+`interfaces`/`has_default_route` fields; address, route,
+nameservers, wifi and diagnosis fields are additive.
 
 ### compose subset
 

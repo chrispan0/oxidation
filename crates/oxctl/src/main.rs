@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod completions;
 mod compose;
 mod doctor_pure;
+mod net_diag;
 mod service_pure;
 mod tui;
 
@@ -359,7 +360,6 @@ pub(crate) fn collect_status() -> Status {
 const STATUS_SCHEMA_VERSION: u32 = 1;
 const METRICS_SCHEMA_VERSION: u32 = 1;
 const DISK_SCHEMA_VERSION: u32 = 1;
-const NET_SCHEMA_VERSION: u32 = 1;
 const USER_SCHEMA_VERSION: u32 = 1;
 
 fn status_json(s: &Status) -> String {
@@ -1443,60 +1443,12 @@ fn disk(json: bool) -> (String, u8) {
     (format_disk(&devices, df.as_deref(), json), 0)
 }
 
-fn format_net(interfaces: &[(String, String, String)], has_default: bool, json: bool) -> String {
-    if json {
-        let items: Vec<String> = interfaces
-            .iter()
-            .map(|(name, state, mac)| {
-                format!(
-                    "{{\"name\":\"{}\",\"state\":\"{}\",\"mac\":\"{}\"}}",
-                    json_escape(name),
-                    json_escape(state),
-                    json_escape(mac),
-                )
-            })
-            .collect();
-        return format!(
-            "{{\"schema_version\":{NET_SCHEMA_VERSION},\"interfaces\":[{}],\"has_default_route\":{has_default}}}",
-            items.join(","),
-        );
-    }
-
-    let mut out = String::new();
-    for (name, state, mac) in interfaces {
-        out += &format!("{name:<12} {state:<8} {mac}\n");
-    }
-    if interfaces.is_empty() {
-        out += "no network interfaces found in /sys/class/net - likely no NIC driver loaded or running in a container without network. Next step: `oxctl doctor` (default-route/dns checks), then check the cable/VM network adapter.\n";
-    }
-    out += if has_default {
-        "default route: present"
-    } else {
-        "default route: none (IPv4) - this host cannot reach other networks; likely DHCP got no lease or the link is down. Next step: check the interface state above is up, then `oxctl doctor` and re-check cabling/DHCP."
-    };
-    out
-}
-
+/// `oxctl net`: interfaces, address, route, DNS and Wi-Fi state
+/// plus one diagnosis and next step (see net_diag). Exit 1 when
+/// the diagnosis is not ok, so scripts do not see a dead network
+/// as success.
 fn net(json: bool) -> (String, u8) {
-    let mut interfaces = Vec::new();
-    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
-        let mut names: Vec<String> = rd
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        for n in names {
-            let state = read_trim(&format!("/sys/class/net/{n}/operstate")).unwrap_or_default();
-            let mac = read_trim(&format!("/sys/class/net/{n}/address")).unwrap_or_default();
-            interfaces.push((n, state, mac));
-        }
-    }
-    let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let has_default = routes
-        .lines()
-        .skip(1)
-        .any(|l| l.split_whitespace().nth(1).is_some_and(|d| d == "00000000"));
-    (format_net(&interfaces, has_default, json), 0)
+    net_diag::format(&net_diag::collect(Path::new("/")), json)
 }
 
 fn format_users(passwd: &str, json: bool) -> String {
@@ -1989,23 +1941,6 @@ mod tests {
     }
 
     #[test]
-    fn net_formats_interfaces_and_default_route() {
-        let interfaces = [("eth\\0".into(), "up".into(), "00:11:22:33:44:55".into())];
-        assert_eq!(
-            format_net(&interfaces, true, true),
-            r#"{"schema_version":1,"interfaces":[{"name":"eth\\0","state":"up","mac":"00:11:22:33:44:55"}],"has_default_route":true}"#,
-        );
-        assert_eq!(
-            format_net(&interfaces, true, false),
-            "eth\\0        up       00:11:22:33:44:55\ndefault route: present",
-        );
-        assert_eq!(
-            format_net(&[], false, true),
-            r#"{"schema_version":1,"interfaces":[],"has_default_route":false}"#,
-        );
-    }
-
-    #[test]
     fn users_format_selected_passwd_entries() {
         let passwd = "root:x:0:0::/root:/bin/sh\n\
                       daemon:x:999:0::/:/bin/false\n\
@@ -2231,16 +2166,6 @@ mod tests {
             detail,
             "4 failed unit(s): a.service, b.service, c.service, +1 more"
         );
-    }
-
-    #[test]
-    fn net_text_explains_missing_route_and_interfaces() {
-        let out = format_net(&[], false, false);
-        assert!(out.contains("no network interfaces found"), "{out}");
-        assert!(out.contains("oxctl doctor"), "{out}");
-        assert!(out.contains("DHCP got no lease"), "{out}");
-        // JSON shape is unchanged by the text guidance.
-        assert!(!format_net(&[], false, true).contains("Next step"));
     }
 
     #[test]
@@ -2602,16 +2527,37 @@ mod tests {
 
     #[test]
     fn net_json_shape_parses() {
-        let ifs = [("lo".into(), "unknown".into(), "00:00:00:00:00:00".into())];
+        // Schema v1 fields kept, diagnosis fields additive.
+        let facts = net_diag::Facts {
+            interfaces: vec![net_diag::Iface {
+                name: "lo".into(),
+                state: "unknown".into(),
+                mac: "00:00:00:00:00:00".into(),
+                carrier: Some(true),
+                wireless: false,
+            }],
+            ..net_diag::Facts::default()
+        };
+        let (out, code) = net_diag::format(&facts, true);
+        assert_eq!(code, 1, "loopback only is not a working network");
         let j = assert_shape(
-            &format_net(&ifs, false, true),
+            &out,
             1,
-            &["interfaces", "has_default_route"],
+            &[
+                "interfaces",
+                "has_default_route",
+                "addresses",
+                "primary_address",
+                "default_route",
+                "nameservers",
+                "wifi",
+                "diagnosis",
+            ],
         );
         let Some(J::Arr(a)) = j.get("interfaces") else {
             panic!("interfaces not array")
         };
-        assert_eq!(a[0].keys(), ["name", "state", "mac"]);
+        assert_eq!(a[0].keys(), ["name", "state", "mac", "carrier", "wireless"]);
         assert_eq!(j.get("has_default_route"), Some(&J::Bool(false)));
     }
 
@@ -2649,7 +2595,7 @@ mod tests {
             status_json(&fixture_status()),
             format_metrics_json(None, None, None, None),
             format_disk(&[], None, true),
-            format_net(&[], false, true),
+            net_diag::format(&net_diag::Facts::default(), true).0,
             format_users("", true),
         ] {
             assert!(out.starts_with("{\"schema_version\":1,"), "{out}");

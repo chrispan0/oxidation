@@ -64,7 +64,11 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
         "metrics from /proc (text by default)",
     ),
     ("disk", Flag("--json"), "block devices and filesystem usage"),
-    ("net", Flag("--json"), "interfaces and IPv4 default route"),
+    (
+        "net",
+        Flag("--json"),
+        "network diagnosis: link, address, route, DNS, Wi-Fi",
+    ),
     ("user", Flag("--json"), "human users from /etc/passwd"),
     (
         "compose",
