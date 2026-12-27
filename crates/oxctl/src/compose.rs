@@ -1384,6 +1384,7 @@ fn ensure_network(ctx: &Context) -> Result<NetInfo, String> {
         .spawn()
         .map_err(|e| format!("spawn network daemon: {e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut poll_attempt = 0u32;
     loop {
         if let Some(info) = read_ready(&ctx.state_dir) {
             if network_reusable(&rendered, &rendered, &info, &service_names) {
@@ -1399,11 +1400,18 @@ fn ensure_network(ctx: &Context) -> Result<NetInfo, String> {
                 tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
             ));
         }
-        if std::time::Instant::now() > deadline {
+        if std::time::Instant::now() >= deadline {
             let _ = child.kill();
             return Err("network daemon did not become ready in 15s (see network.log)".into());
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // Adaptive backoff to the old flat 50ms poll, clamped to
+        // the deadline (see poll_delay): the daemon usually
+        // reports ready long before the first flat re-check.
+        std::thread::sleep(
+            crate::poll_delay(poll_attempt, std::time::Duration::from_millis(50))
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     }
 }
 
@@ -1427,13 +1435,22 @@ fn stop_network(ctx: &Context) -> Result<Option<String>, String> {
             killed.push(format!("daemon {pid}"));
         }
     }
-    for _ in 0..50 {
+    // Same 5s budget as the old 50 x 100ms flat poll, but a
+    // holder/daemon that dies at once is noticed promptly
+    // instead of a full poll later (see poll_delay).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut poll_attempt = 0u32;
+    loop {
         let holder_gone = ready.as_ref().is_none_or(|i| !pid_alive(i.holder_pid));
         let daemon_gone = daemon_pid.is_none_or(|pid| !pid_alive(pid));
-        if holder_gone && daemon_gone {
+        if (holder_gone && daemon_gone) || std::time::Instant::now() >= deadline {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(
+            crate::poll_delay(poll_attempt, std::time::Duration::from_millis(100))
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     }
     for name in [
         "network.ready",
@@ -1612,15 +1629,13 @@ fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
         std::thread::spawn(move || proxy_udp(socket, &sock_path, &entry));
     }
 
-    // Park until the holder dies (down kills it) or we are killed.
-    loop {
-        match holder.try_wait() {
-            Ok(Some(status)) => {
-                return Err(format!("net-holder exited ({status})"));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
-            Err(e) => return Err(format!("wait net-holder: {e}")),
-        }
+    // Park until the holder dies (down kills it) or we are
+    // killed. A blocking wait notices the exit at once and
+    // never wakes in between; the proxy threads above are
+    // independent of this thread.
+    match holder.wait() {
+        Ok(status) => Err(format!("net-holder exited ({status})")),
+        Err(e) => Err(format!("wait net-holder: {e}")),
     }
 }
 
@@ -1798,6 +1813,7 @@ fn send_nfnetlink_batch(bytes: &[u8]) -> Result<(), String> {
     .map_err(|e| format!("nfnetlink socket: {e}"))?;
     send(fd.as_raw_fd(), bytes, MsgFlags::empty()).map_err(|e| format!("nfnetlink send: {e}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut poll_attempt = 0u32;
     let mut buffer = [0u8; 8192];
     loop {
         match recv(fd.as_raw_fd(), &mut buffer, MsgFlags::empty()) {
@@ -1831,7 +1847,15 @@ fn send_nfnetlink_batch(bytes: &[u8]) -> Result<(), String> {
                 if std::time::Instant::now() >= deadline {
                     return Err("nfnetlink: timed out waiting for guard batch ACK".into());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                // Adaptive backoff to the old flat 5ms poll,
+                // clamped to the deadline (see poll_delay); the
+                // guard crate's copy of this loop already does
+                // this, this one was missed.
+                std::thread::sleep(
+                    crate::poll_delay(poll_attempt, std::time::Duration::from_millis(5))
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+                poll_attempt = poll_attempt.saturating_add(1);
             }
             Err(e) => return Err(format!("nfnetlink recv: {e}")),
         }
@@ -1866,11 +1890,19 @@ fn apply_guard(state_dir: &Path, plan: &PlanFile) -> Result<String, String> {
 
 fn wait_for(path: &Path, what: &str, timeout_secs: u64) -> Result<(), String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut poll_attempt = 0u32;
     while !path.exists() {
-        if std::time::Instant::now() > deadline {
+        if std::time::Instant::now() >= deadline {
             return Err(format!("timed out waiting for {what} ({})", path.display()));
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Adaptive backoff to the old flat 20ms poll, clamped to
+        // the deadline (see poll_delay): handshake files usually
+        // appear long before the first flat re-check.
+        std::thread::sleep(
+            crate::poll_delay(poll_attempt, std::time::Duration::from_millis(20))
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     }
     Ok(())
 }
@@ -1902,14 +1934,19 @@ fn map_holder_ids(
 ) -> Result<(), String> {
     let unshared = state_dir.join("net-holder.unshared");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut poll_attempt = 0u32;
     while !unshared.exists() {
         if let Ok(Some(status)) = holder.try_wait() {
             return Err(format!("net-holder exited ({status}) before unshare"));
         }
-        if std::time::Instant::now() > deadline {
+        if std::time::Instant::now() >= deadline {
             return Err("timed out waiting for net-holder unshare".to_string());
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(
+            crate::poll_delay(poll_attempt, std::time::Duration::from_millis(20))
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     }
     let (uid, gid) = current_ids();
     let range = if uid != 0 && on_path("newuidmap") && on_path("newgidmap") {
@@ -2012,14 +2049,19 @@ fn net_holder(state_dir: &Path, _project: &str) -> Result<String, String> {
         .map_err(|e| format!("write net-holder.unshared: {e}"))?;
     let mapped_path = state_dir.join("net-holder.mapped");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut poll_attempt = 0u32;
     let verdict = loop {
         if let Ok(text) = fs::read_to_string(&mapped_path) {
             break text.trim().to_string();
         }
-        if std::time::Instant::now() > deadline {
+        if std::time::Instant::now() >= deadline {
             return Err("timed out waiting for daemon id mapping".to_string());
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(
+            crate::poll_delay(poll_attempt, std::time::Duration::from_millis(20))
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     };
     if verdict == "single" {
         // Single-ID fallback: holder root = admin user.
@@ -2175,11 +2217,16 @@ fn net_child(state_dir: &Path, service: &str) -> Result<String, String> {
     // (netlink query: sysfs would show the mount's netns).
     let mut nl = Netlink::new()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut poll_attempt = 0u32;
     while nl.ifindex("eth0").is_err() {
-        if std::time::Instant::now() > deadline {
+        if std::time::Instant::now() >= deadline {
             return Err(format!("net-child {service}: eth0 never appeared"));
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::thread::sleep(
+            crate::poll_delay(poll_attempt, std::time::Duration::from_millis(20))
+                .min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     }
     let eth0 = nl.ifindex("eth0")?;
     let seq = nl.next_seq();
@@ -2350,6 +2397,39 @@ fn proxy_backend(mut stream: UnixStream, publish: &[PublishEntry]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_for_notices_a_fast_handshake_file() {
+        // The old flat 20ms poll held every handshake to ~20ms
+        // even when the file appeared at once; the adaptive
+        // backoff (shape pinned by poll_delay's test in main.rs)
+        // must notice a 1ms file well inside one flat poll.
+        // Median of 5 so a loaded CI host cannot flake it.
+        let dir = std::env::temp_dir().join(format!("oxctl-wait-for-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut elapsed = Vec::new();
+        for round in 0..5 {
+            let path = dir.join(format!("ready-{round}"));
+            let writer = path.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                fs::write(&writer, "1\n").unwrap();
+            });
+            let start = std::time::Instant::now();
+            wait_for(&path, "test handshake", 10).unwrap();
+            elapsed.push(start.elapsed());
+        }
+        elapsed.sort();
+        assert!(
+            elapsed[2] < std::time::Duration::from_millis(15),
+            "median wait_for took {:?}",
+            elapsed[2]
+        );
+        // An already-expired deadline still errors, never hangs.
+        assert!(wait_for(&dir.join("never"), "test handshake", 0).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn youki_resolution_root_guards_env_and_default() {

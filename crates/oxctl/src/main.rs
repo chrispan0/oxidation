@@ -186,7 +186,7 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
 /// still bounded by PID 1's tick in production). The cap keeps
 /// long waits (`bootc upgrade`, 1800s timeout; a hung rotation,
 /// 30s) waking no more often than before.
-fn poll_delay(attempt: u32, cap: Duration) -> Duration {
+pub(crate) fn poll_delay(attempt: u32, cap: Duration) -> Duration {
     Duration::from_micros(100)
         .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
         .min(cap)
@@ -2091,8 +2091,10 @@ mod tests {
 
     #[test]
     fn poll_delay_backs_off_to_the_old_flat_poll() {
-        // Both callers' caps: run_probe's 25ms, web-token's 100ms.
-        for cap in [Duration::from_millis(25), Duration::from_millis(100)] {
+        // Every caller's cap: compose nfnetlink ACK 5ms, compose
+        // handshake files 20ms, run_probe 25ms, compose daemon
+        // ready 50ms, web-token / compose stop 100ms.
+        for cap in [5, 20, 25, 50, 100].map(Duration::from_millis) {
             // Fast completions are re-checked sub-millisecond...
             assert_eq!(poll_delay(0, cap), Duration::from_micros(100));
             assert!(poll_delay(3, cap) < Duration::from_millis(1));
