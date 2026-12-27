@@ -328,19 +328,24 @@ Six layers, all recorded, none overstated:
   deep-cloned the whole rule AST for every record, allocated a
   String per field plus a formatted `"$n"` HashMap key per field
   slot, and re-parsed numbers through the general path. The
-  patch holds rules in `Rc`, splits fields into slices, caches
-  field keys and rewrites field slots in place, reuses the line
-  buffer, and adds literal field-index, plain-variable `+=`,
-  and exact short-integer parse fast paths, all preserving the
-  existing semantics (59-case differential vs the unpatched
-  build byte-identical, crate tests 39/39). Measured
-  2026-12-27 on the BITSoc host (400,000-line / 12.36 MB corpus,
-  `{s+=$2} END{print s}`, median of 18 interleaved runs):
-  1397 -> 449 ms, gawk 5.3.1 130 ms on the same corpus — the
-  gap narrows from ~10.8x to ~3.5x, still slower than gawk, no
-  parity claim. Print/regex/array record workloads improved
-  2.0-2.9x in the same session; pure BEGIN-loop arithmetic is
-  interpreter-bound and barely moved.
+  patch holds rules in `Rc`, splits fields into slices, stores
+  fields `$0..$NF` in a `Vec<Scalar>` instead of `"$n"` entries
+  in the globals HashMap (slots above a shrunken NF cleared to
+  uninit, buffers kept for reuse; the user-array hasher is
+  unchanged, as `for (k in a)` order is semantic-adjacent),
+  borrows `$0` for pattern match/print/`length`, reuses the
+  line buffer, and adds literal field-index, plain-variable
+  `+=`, and exact short-integer parse fast paths, all
+  preserving the existing semantics (66-case differential vs
+  the previous build byte-identical, crate tests 39/39).
+  Measured 2026-12-27 on the BITSoc host (400,000-line /
+  12.36 MB corpus, `{s+=$2} END{print s}`, median of 18
+  interleaved runs): 1397 -> 449 -> 394 ms across the two
+  steps, gawk 5.3.1 ~112-130 ms on the same corpus — the gap
+  narrows from ~10.8x to ~3.5x, still slower than gawk, no
+  parity claim. `{print $1,$2}` improved a further 1.18x and
+  the regex-pattern count 1.09x in the Vec step; pure
+  BEGIN-loop arithmetic is interpreter-bound and barely moved.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
