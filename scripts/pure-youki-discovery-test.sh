@@ -38,7 +38,7 @@ stub "$WORK/pathbin" "v2,seccomp"
 
 run_case() { # host_systemd repo path_extra
     OX_YOUKI_HOST_SYSTEMD=$1 HOME="$WORK/home" PATH="$3:/usr/bin:/bin" \
-        OX_YOUKI= OX_PURE_YOUKI_BIN= resolve_youki_for_proof "$2"
+        OX_YOUKI='' OX_PURE_YOUKI_BIN='' resolve_youki_for_proof "$2"
 }
 
 # 1. systemd host, only shipped build: no selection, rejected named.
@@ -65,9 +65,11 @@ check "non-systemd selects shipped" \
 OX_YOUKI_HOST_SYSTEMD=1 OX_YOUKI="$WORK/only-shipped/output/youki/bin/youki" \
     resolve_youki_for_proof "$WORK/empty" 2>"$WORK/err5"
 check "explicit no-systemd on systemd fails" 1 "$?"
-grep -q "YOUKI_SYSTEMD=1" "$WORK/err5" \
-    && check "explicit failure names build fix" yes yes \
-    || check "explicit failure names build fix" yes no
+if grep -q "YOUKI_SYSTEMD=1" "$WORK/err5"; then
+    check "explicit failure names build fix" yes yes
+else
+    check "explicit failure names build fix" yes no
+fi
 
 # 6. Explicit override not executable: FAIL (unchanged semantics).
 OX_YOUKI_HOST_SYSTEMD=1 OX_YOUKI="$WORK/nope/youki" \

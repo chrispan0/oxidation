@@ -105,8 +105,7 @@ resolve_youki_for_proof() {
         YOUKI_SEARCHED="$YOUKI_SEARCHED $_ry_cand"
         [ -x "$_ry_cand" ] || continue
         if youki_host_is_systemd; then
-            youki_systemd_feature "$_ry_cand"
-            if [ $? -ne 0 ]; then
+            if ! youki_systemd_feature "$_ry_cand"; then
                 YOUKI_REJECTED="$YOUKI_REJECTED $_ry_cand(shipped-no-systemd)"
                 continue
             fi
