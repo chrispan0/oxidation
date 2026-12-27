@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod completions;
 mod compose;
 mod doctor_pure;
+mod service_pure;
 mod tui;
 
 // ------------------------------------------------------------- utilities
@@ -1090,8 +1091,8 @@ const HINTS: &[(&str, &str)] = &[
     ("selinux", "Check `getenforce`; to enforce now run `sudo setenforce 1` and set SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."),
     ("secure-boot", "Check `mokutil --sb-state`; enable Secure Boot in firmware setup. Unknown is normal on non-UEFI hosts and VMs."),
     ("tpm", "No TPM device node found; enable the TPM/fTPM in firmware, or ignore on hosts without one."),
-    ("failed-units", "Run `systemctl --failed`, then `journalctl -u <unit> -b` for the cause; after fixing, `sudo systemctl reset-failed`. On Oxidation Pure there is no systemd: run `services` and `tail -n 50 /var/log/oxidation-init.log`, fix the cause, then reboot."),
-    ("sshd", "If remote access is expected: `sudo systemctl enable --now sshd`. Ignore on hosts that should not accept SSH. On Oxidation Pure: `services` (ssh row) and `tail -n 50 /var/log/oxidation-init.log`; fix the cause and reboot."),
+    ("failed-units", "Run `systemctl --failed`, then `journalctl -u <unit> -b` for the cause; after fixing, `sudo systemctl reset-failed`. On Oxidation Pure there is no systemd: run `oxctl service list` and `oxctl service logs <name>`, fix the cause, then reboot."),
+    ("sshd", "If remote access is expected: `sudo systemctl enable --now sshd`. Ignore on hosts that should not accept SSH. On Oxidation Pure: `oxctl service ssh` and `oxctl service logs ssh`; fix the cause and reboot."),
     ("firewalld", "If a firewall is expected: `sudo systemctl enable --now firewalld`. On Oxidation Pure the guard is the firewall: `oxidation-guard status` and `oxidation-guard check`."),
     ("root-disk", "Find what is using space with `du -xh / --max-depth=1`; `sudo journalctl --vacuum-size=200M` frees journal space."),
     ("dns", "Add a nameserver to /etc/resolv.conf or check your resolver service (`resolvectl status`)."),
@@ -1538,23 +1539,82 @@ fn users(json: bool) -> (String, u8) {
     (format_users(&passwd, json), 0)
 }
 
+const SERVICE_USAGE: &str =
+    "usage: oxctl service [list] | oxctl service [status] <name> | oxctl service logs <name>";
+
+/// `oxctl service …`: on Pure (no systemd) list/status/logs read
+/// PID 1's own state via [`service_pure`]; on systemd hosts they
+/// delegate to systemctl/journalctl as before. Start/stop/
+/// restart are refused plainly on both — oxctl is read-only
+/// apart from `--apply`, and Pure has no start command yet —
+/// never faked.
 fn service(args: &[String]) -> (String, u8) {
-    let [unit] = args else {
-        return ("usage: oxctl service <unit>".into(), 2);
-    };
-    if unit.starts_with('-') {
-        return ("usage: oxctl service <unit>".into(), 2);
+    let pure = doctor_pure::is_pure(Path::new("/"));
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        [] | ["list"] => {
+            if pure {
+                service_pure::list(Path::new("/"))
+            } else {
+                match probe(
+                    "systemctl",
+                    &["list-units", "--type=service", "--all", "--no-pager"],
+                ) {
+                    Some((ok, t)) if !t.trim().is_empty() => (t, u8::from(!ok)),
+                    _ => (
+                        "oxctl service: systemctl not available on this host, so services cannot be listed. Next step: run `oxctl doctor` for a health summary and `oxctl status` for host state.".into(),
+                        1,
+                    ),
+                }
+            }
+        }
+        ["logs", name] if !name.starts_with('-') => {
+            if pure {
+                service_pure::logs(Path::new("/"), Some(name))
+            } else {
+                log(&[name.to_string()])
+            }
+        }
+        [verb @ ("start" | "stop" | "restart"), name] if !name.starts_with('-') => {
+            if pure {
+                service_pure::mutate_refusal(verb, name)
+            } else {
+                (
+                    format!(
+                        "oxctl service: {verb} is not done by oxctl (read-only apart from `update --apply` / `rollback --apply`) - nothing was {verb}ed. Next step: `sudo systemctl {verb} {name}`, then `oxctl service {name}` to check it."
+                    ),
+                    1,
+                )
+            }
+        }
+        ["status", name] if !name.starts_with('-') => service_status(name, pure),
+        [name]
+            if !name.starts_with('-')
+                && !matches!(
+                    *name,
+                    "list" | "status" | "logs" | "start" | "stop" | "restart"
+                ) =>
+        {
+            service_status(name, pure)
+        }
+        _ => (SERVICE_USAGE.into(), 2),
+    }
+}
+
+fn service_status(unit: &str, pure: bool) -> (String, u8) {
+    if pure {
+        return service_pure::status(Path::new("/"), unit);
     }
     match probe("systemctl", &["status", unit, "--no-pager", "-n", "20"]) {
         Some((ok, t)) if !t.trim().is_empty() => (t, u8::from(!ok)),
         Some((_, _)) => (
             format!(
-                "oxctl service: no status for {unit:?} - the unit may not exist or systemd did not answer. Next step: `systemctl list-units --all | grep {unit}` to check the exact name, then `oxctl doctor`."
+                "oxctl service: no status for {unit:?} - the unit may not exist or systemd did not answer. Next step: `oxctl service list` to check the exact name, then `oxctl doctor`."
             ),
             1,
         ),
         None => (
-            "oxctl service: systemctl not available on this host, so unit status cannot be shown (expected on Oxidation Pure, which has no systemd). Next step: run `oxctl doctor` for a health summary and `oxctl status` for host state.".into(),
+            "oxctl service: systemctl not available on this host, so unit status cannot be shown. Next step: run `oxctl doctor` for a health summary and `oxctl status` for host state.".into(),
             1,
         ),
     }
@@ -1565,6 +1625,9 @@ fn log(args: &[String]) -> (String, u8) {
         return ("usage: oxctl log [unit]".into(), 2);
     }
     let unit = args.first();
+    if doctor_pure::is_pure(Path::new("/")) {
+        return service_pure::logs(Path::new("/"), unit.map(String::as_str));
+    }
     let mut a = vec!["--no-pager", "-n", "50"];
     if let Some(u) = unit {
         a.push("-u");
@@ -1577,7 +1640,7 @@ fn log(args: &[String]) -> (String, u8) {
             1,
         ),
         None => (
-            "oxctl log: journalctl not available on this host, so logs cannot be shown (expected on Oxidation Pure, which has no systemd journal). Next step: run `oxctl doctor` for a health summary; boot messages are on the console.".into(),
+            "oxctl log: journalctl not available on this host, so logs cannot be shown. Next step: run `oxctl doctor` for a health summary; boot messages are on the console.".into(),
             1,
         ),
     }
@@ -2626,13 +2689,16 @@ mod tests {
     #[test]
     fn service_and_log_validate_positionals() {
         for a in [
-            &["service"][..],
-            &["service", "a", "b"],
+            &["service", "a", "b", "c"][..],
             &["service", "--json"],
             &["service", "-x"],
+            &["service", "logs"],
+            &["service", "status"],
+            &["service", "restart"],
+            &["service", "list", "extra"],
         ] {
             let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();
-            assert_eq!(run(&a), ("usage: oxctl service <unit>".into(), 2));
+            assert_eq!(run(&a), (SERVICE_USAGE.to_string(), 2), "{a:?}");
         }
         for a in [&["log", "a", "b"][..], &["log", "--json"], &["log", "-f"]] {
             let a: Vec<String> = a.iter().map(|s| s.to_string()).collect();

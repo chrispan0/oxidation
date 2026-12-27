@@ -48,8 +48,16 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
         Flag("--apply"),
         "list, or roll back (root + bootc)",
     ),
-    ("service", Unit, "systemctl status"),
-    ("log", OptionalUnit, "journalctl, last 50 lines"),
+    (
+        "service",
+        Unit,
+        "list/status/logs services (Pure: PID 1 state; systemd: systemctl)",
+    ),
+    (
+        "log",
+        OptionalUnit,
+        "last 50 log lines (Pure: init log; systemd: journalctl)",
+    ),
     (
         "metrics",
         Flag("--json"),

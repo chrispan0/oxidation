@@ -21,8 +21,11 @@ oxctl update-check         bootc upgrade --check
 oxctl update [--apply]     check, or stage the update (root + bootc)
 oxctl rollback-list        booted/staged/rollback deployments
 oxctl rollback [--apply]   list, or bootc rollback (root + bootc)
-oxctl service <unit>       systemctl status (20 log lines)
-oxctl log [unit]           journalctl, last 50 lines
+oxctl service [list]       list services with state/PID
+oxctl service [status] <name>
+                           one service: state, PID, program
+oxctl service logs <name>  last 50 log lines for one service
+oxctl log [unit]           last 50 log lines (whole log, or one unit)
 oxctl metrics [--json]     metrics from /proc (text by default)
 oxctl disk [--json]        block devices and filesystem usage
 oxctl net [--json]         interfaces and IPv4 default route
@@ -32,6 +35,24 @@ oxctl compose [--file F] [--project N] [--state-dir D] [--store D]
               <up|down [--volumes]|ps|config>
                            compose subset (below)
 ```
+
+On Oxidation Pure (no systemd) `service list`/`status`/`logs`
+and `log` read PID 1's own state instead: the
+`/run/oxidation/ready` marker, `service=` lines in
+`/etc/oxidation/pure.conf`, live `/proc` state, and a bounded
+tail of `/var/log/oxidation-init.log` (plain PID 1 lines plus
+the supervisor's journal-native entries, filtered by unit).
+Configured-but-not-started and started-but-not-running services
+are stated as such, unknown names list the known services, and
+exit is nonzero when anything listed is not running. There is
+no start/stop/restart command yet (the supervisor control
+socket is root-only and Pure has no sudo/root shell for the
+admin): those verbs refuse plainly, name the recovery path
+(`oxctl service logs <name>`, edit `pure.conf`, reboot), and
+never fake success. On systemd hosts the same verbs delegate
+to `systemctl`/`journalctl`, and start/stop/restart point at
+`sudo systemctl …` because oxctl is read-only apart from
+`--apply`.
 
 ### compose subset
 
