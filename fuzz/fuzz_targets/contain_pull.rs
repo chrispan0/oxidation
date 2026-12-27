@@ -66,7 +66,14 @@ fuzz_target!(|data: &[u8]| {
         assert!(file.services.len() <= MAX_SERVICES);
         let order = file.start_order().expect("parsed compose orders");
         assert_eq!(order.len(), file.services.len());
+        assert!(file.volumes.len() <= 256);
         for service in &file.services {
+            // Per-service list caps (bounded diagnostics/work).
+            assert!(service.ports.len() <= 256);
+            assert!(service.volumes.len() <= 256);
+            assert!(service.environment.len() <= 512);
+            assert!(service.depends_on.len() <= MAX_SERVICES);
+            assert!(service.command.as_ref().is_none_or(|c| c.len() <= 256));
             assert!(ImageRef::parse(&service.image).is_ok());
             // Every dependency starts before its dependent.
             let position = order.iter().position(|n| n == &service.name).unwrap();

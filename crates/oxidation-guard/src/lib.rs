@@ -173,12 +173,14 @@ fn parse_ports(key: &str, value: &str) -> Result<BTreeSet<u16>, String> {
         if !ports.insert(port) {
             return Err(format!("{key}: duplicate port {port}"));
         }
-    }
-    if ports.len() > 64 {
-        return Err(format!(
-            "{key}: {} ports is not a guard policy; cap is 64",
-            ports.len()
-        ));
+        // Cap inside the scan, not after it: a hostile value
+        // must not dictate how many items are parsed/stored
+        // before the refusal.
+        if ports.len() > 64 {
+            return Err(format!(
+                "{key}: more than 64 ports is not a guard policy; cap is 64"
+            ));
+        }
     }
     Ok(ports)
 }
@@ -215,12 +217,14 @@ fn parse_sources(key: &str, value: &str) -> Result<Vec<String>, String> {
             return Err(format!("{key}: duplicate \"{item}\""));
         }
         sources.push(item.to_owned());
-    }
-    if sources.len() > 64 {
-        return Err(format!(
-            "{key}: {} networks is not a guard policy; cap is 64",
-            sources.len()
-        ));
+        // Cap inside the scan: the duplicate check above is
+        // linear per item, so checking the cap only at the end
+        // made a long source list quadratic work.
+        if sources.len() > 64 {
+            return Err(format!(
+                "{key}: more than 64 networks is not a guard policy; cap is 64"
+            ));
+        }
     }
     Ok(sources)
 }
@@ -868,6 +872,32 @@ mod tests {
         assert!(parse_config("allow_tcp=22,22\n").is_err());
         assert!(parse_config("allow_tcp=0\n").is_err());
         assert!(parse_config("allow_tcp=70000\n").is_err());
+    }
+
+    #[test]
+    fn port_and_source_caps_refuse_overlong_lists() {
+        // 65 distinct ports / sources refuse; exactly 64 parse.
+        // The cap is checked inside the scan, so a far longer
+        // list refuses at the 65th entry instead of after a
+        // quadratic duplicate scan over all of it.
+        let ports = |n: usize| {
+            (0..n)
+                .map(|i| (10000 + i).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert!(parse_config(&format!("allow_tcp={}\n", ports(64))).is_ok());
+        let err = parse_config(&format!("allow_tcp={}\n", ports(5000))).unwrap_err();
+        assert!(err.contains("cap is 64"), "{err}");
+        let sources = |n: usize| {
+            (0..n)
+                .map(|i| format!("10.{}.{}.0/24", i / 256, i % 256))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert!(parse_config(&format!("ssh_sources={}\n", sources(64))).is_ok());
+        let err = parse_config(&format!("ssh_sources={}\n", sources(5000))).unwrap_err();
+        assert!(err.contains("cap is 64"), "{err}");
     }
 
     #[test]

@@ -34,9 +34,13 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     if let Ok(text) = std::str::from_utf8(data) {
-        let _ = oxidation_init::unit::parse_unit("fuzz.service", text);
+        if let Ok(outcome) = oxidation_init::unit::parse_unit("fuzz.service", text) {
+            assert!(outcome.warnings.len() <= 64, "unit warnings unbounded");
+        }
         let _ = oxidation_init::spec::parse(text);
-        let _ = oxidation_init::timer::parse_timer("fuzz.timer", text);
+        if let Ok(outcome) = oxidation_init::timer::parse_timer("fuzz.timer", text) {
+            assert!(outcome.warnings.len() <= 64, "timer warnings unbounded");
+        }
         let _ = oxidation_init::condition::parse_condition("ConditionPathExists", text);
         if let Ok(shadow) = ConsoleShadow::parse(text) {
             assert!(shadow.users().len() <= 32);

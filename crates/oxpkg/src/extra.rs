@@ -451,6 +451,9 @@ fn parse_index_body(signed: &str) -> Result<SignedIndex, String> {
         return Err("bad index header".into());
     }
     let mut entries = Vec::new();
+    // Set lookup for duplicates: scanning `entries` per line
+    // made a large (but in-cap) index quadratic to parse.
+    let mut seen: std::collections::BTreeSet<(String, String)> = std::collections::BTreeSet::new();
     let (mut serial, mut expires) = (None, None);
     for line in lines {
         if line.is_empty() {
@@ -489,10 +492,7 @@ fn parse_index_body(signed: &str) -> Result<SignedIndex, String> {
         {
             return Err(format!("invalid index entry {line:?}"));
         }
-        if entries
-            .iter()
-            .any(|e: &IndexEntry| e.name == name && e.version == version)
-        {
+        if !seen.insert((name.clone(), version.clone())) {
             return Err(format!("duplicate index entry for {name} {version}"));
         }
         entries.push(IndexEntry {
@@ -606,12 +606,23 @@ fn verifying_key_from_hex(hex: &str) -> Result<VerifyingKey, String> {
 /// image. Pure text parse; an all-blank/comment file yields an
 /// empty list and the caller decides whether that is fatal
 /// (`load_pubkeys` refuses it).
+/// Most trusted keys one file may list. Rotation overlap needs
+/// a handful; each listed key is tried against the index
+/// signature, so an uncapped list is uncapped verification
+/// work chosen by whoever wrote the file.
+const MAX_TRUSTED_KEYS: usize = 16;
+
 pub fn parse_pubkeys(text: &str) -> Result<Vec<[u8; 32]>, String> {
     let mut keys = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if keys.len() >= MAX_TRUSTED_KEYS {
+            return Err(format!(
+                "trusted public key file lists more than {MAX_TRUSTED_KEYS} keys; refusing"
+            ));
         }
         keys.push(verifying_key_from_hex(line)?.to_bytes());
     }
@@ -2174,6 +2185,31 @@ mod tests {
         ] {
             assert!(parse_pubkeys(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn pubkeys_and_index_duplicates_are_bounded() {
+        let hex = hex_encode(&test_key().verifying_key().to_bytes());
+        let at_cap = format!("{hex}\n").repeat(MAX_TRUSTED_KEYS);
+        assert_eq!(parse_pubkeys(&at_cap).unwrap().len(), MAX_TRUSTED_KEYS);
+        let over_cap = format!("{hex}\n").repeat(MAX_TRUSTED_KEYS + 1);
+        let err = parse_pubkeys(&over_cap).unwrap_err();
+        assert!(err.contains("more than"), "{err}");
+        // A large index parses, and a duplicate at the very end
+        // is still refused (set lookup, not a linear scan).
+        let sha = "a".repeat(64);
+        let mut body = String::from("oxidation-oxpkg-index v1\n");
+        for i in 0..5000 {
+            body.push_str(&format!(
+                "package=pkg{i} version=1.0.0 manifest_sha256={sha}\n"
+            ));
+        }
+        assert_eq!(parse_index_body(&body).unwrap().entries.len(), 5000);
+        body.push_str(&format!(
+            "package=pkg0 version=1.0.0 manifest_sha256={sha}\n"
+        ));
+        let err = parse_index_body(&body).unwrap_err();
+        assert!(err.contains("duplicate index entry"), "{err}");
     }
 
     #[test]

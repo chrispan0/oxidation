@@ -334,13 +334,35 @@ pub(crate) fn example_answers() -> Result<Answers, String> {
     parse_answer_file(EXAMPLE).and_then(|m| answers_from_as(&m, true).map_err(|e| e.join("; ")))
 }
 
+/// Most individually listed keys in one diagnostic category
+/// (plaintext-password keys, unknown keys). A hostile answer
+/// file can carry arbitrarily many keys; past this many the
+/// rest are counted, not formatted or stored, and a truncation
+/// summary closes the category (same shape as the GPT
+/// verifier's `MAX_PROBLEMS`). The list stays non-empty, so
+/// refusal stays fail-closed.
+const MAX_LISTED_KEYS: usize = 32;
+
 fn answers_from_as(map: &BTreeMap<String, Value>, example: bool) -> Result<Answers, Vec<String>> {
     let mut a = Answers::default();
     let mut errs: Vec<String> = Vec::new();
     // Plaintext passwords must never land in an answer file.
+    let mut listed = 0usize;
+    let mut suppressed = 0usize;
     for k in map.keys().filter(|k| plaintext_password_key(k)) {
+        if listed < MAX_LISTED_KEYS {
+            errs.push(format!(
+                "{k}: plaintext passwords are rejected; use user.password_hash or SSH keys"
+            ));
+            listed += 1;
+        } else {
+            suppressed = suppressed.saturating_add(1);
+        }
+    }
+    if suppressed > 0 {
         errs.push(format!(
-            "{k}: plaintext passwords are rejected; use user.password_hash or SSH keys"
+            "... and {suppressed} more plaintext-password keys (list truncated at \
+             {MAX_LISTED_KEYS} entries)"
         ));
     }
     let get_str = |k: &str, dst: &mut String, errs: &mut Vec<String>| match map.get(k) {
@@ -482,10 +504,23 @@ fn answers_from_as(map: &BTreeMap<String, Value>, example: bool) -> Result<Answe
         "safety.backup_restore_tested",
         "safety.rollback_plan",
     ];
+    let mut listed = 0usize;
+    let mut suppressed = 0usize;
     for k in map.keys() {
         if !KNOWN.contains(&k.as_str()) && !plaintext_password_key(k) {
-            errs.push(format!("unknown key {k} (typo? see --print-example)"));
+            if listed < MAX_LISTED_KEYS {
+                errs.push(format!("unknown key {k} (typo? see --print-example)"));
+                listed += 1;
+            } else {
+                suppressed = suppressed.saturating_add(1);
+            }
         }
+    }
+    if suppressed > 0 {
+        errs.push(format!(
+            "... and {suppressed} more unknown keys (list truncated at \
+             {MAX_LISTED_KEYS} entries)"
+        ));
     }
     errs.extend(validate_as(&a, example));
     if errs.is_empty() {
@@ -867,7 +902,15 @@ fn validate_ssh_as(a: &Answers, e: &mut Vec<String>, example: bool) {
             rules::MAX_SSH_KEYS
         ));
     }
-    for (i, k) in a.ssh_authorized_keys.iter().enumerate() {
+    // Past the cap the verdict is already refusal; scanning the
+    // rest would let a hostile key list dictate the error count
+    // and the duplicate check's quadratic work.
+    for (i, k) in a
+        .ssh_authorized_keys
+        .iter()
+        .take(rules::MAX_SSH_KEYS)
+        .enumerate()
+    {
         if rules::is_placeholder_key(k) && !example {
             e.push(format!(
                 "user.ssh_authorized_keys[{i}]: the shipped example placeholder key; \
@@ -944,7 +987,10 @@ pub(crate) fn validate_network(a: &Answers, e: &mut Vec<String>) {
         e.push(format!("network.dns: at most {} servers", rules::MAX_DNS));
     }
     let mut seen = Vec::new();
-    for d in &a.dns {
+    // Same bound as the SSH keys: over-cap DNS is already a
+    // refusal, so only the first MAX_DNS entries are scanned
+    // (the duplicate scan stays trivially small).
+    for d in a.dns.iter().take(rules::MAX_DNS) {
         match d.parse::<IpAddr>() {
             Err(_) => e.push("network.dns: not an IP address".into()),
             Ok(ip) => {
@@ -2514,6 +2560,53 @@ mod tests {
         // duplicate section is fine; unknown key is not
         let errs = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
         assert!(errs.iter().any(|e| e.contains("unknown key")), "{errs:?}");
+    }
+
+    #[test]
+    fn hostile_answer_file_diagnostics_are_bounded() {
+        // Hundreds of unknown keys: listed ones are capped and a
+        // truncation summary counts the rest; never empty.
+        let mut text = String::from("[system]\n");
+        for i in 0..500 {
+            text.push_str(&format!("bogus{i} = 1\n"));
+        }
+        let errs = answers_from(&parse_answer_file(&text).unwrap()).unwrap_err();
+        let unknown: Vec<_> = errs
+            .iter()
+            .filter(|e| e.starts_with("unknown key"))
+            .collect();
+        assert_eq!(unknown.len(), MAX_LISTED_KEYS, "{errs:?}");
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("more unknown keys") && e.contains("truncated")),
+            "{errs:?}"
+        );
+        // Over-cap SSH keys / DNS servers: one at-most error plus
+        // at most cap-many per-entry errors, however many follow.
+        let mut a = Answers {
+            ssh_authorized_keys: (0..5000).map(|i| format!("bogus-key-{i}")).collect(),
+            dhcp: false,
+            address: Some("192.0.2.10/24".into()),
+            gateway: Some("192.0.2.1".into()),
+            dns: (0..5000).map(|i| format!("not-an-ip-{i}")).collect(),
+            ..Default::default()
+        };
+        let errs = validate(&a);
+        assert!(
+            errs.iter()
+                .filter(|e| e.contains("ssh_authorized_keys["))
+                .count()
+                <= rules::MAX_SSH_KEYS,
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().filter(|e| e.contains("network.dns")).count() <= rules::MAX_DNS + 1,
+            "{errs:?}"
+        );
+        assert!(errs.iter().any(|e| e.contains("at most")), "{errs:?}");
+        a.ssh_authorized_keys.clear();
+        a.dns.clear();
+        assert!(validate(&a).iter().all(|e| !e.contains("at most")));
     }
 
     #[test]

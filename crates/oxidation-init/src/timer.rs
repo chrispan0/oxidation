@@ -1,6 +1,6 @@
 //! Validation for an explicitly loaded systemd timer unit subset.
 
-use crate::unit::parse_directives;
+use crate::unit::{parse_directives, BoundedWarnings};
 use std::time::Duration;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub fn parse_timer(name: &str, text: &str) -> Result<TimerParseOutcome, String> 
         return Err(format!("invalid timer name {name:?}"));
     }
     let mut timer = TimerUnit::default();
-    let mut warnings = Vec::new();
+    let mut warnings = BoundedWarnings::default();
     parse_directives(name, text, |line, section, key, value| {
         let invalid = || format!("invalid {key}={value:?}");
         match (section, key) {
@@ -76,9 +76,7 @@ pub fn parse_timer(name: &str, text: &str) -> Result<TimerParseOutcome, String> 
                 }
                 timer.unit = Some(value.to_owned());
             }
-            _ => warnings.push(format!(
-                "{name}:{line}: ignored [{section}] directive {key}"
-            )),
+            _ => warnings.push(|| format!("{name}:{line}: ignored [{section}] directive {key}")),
         }
         Ok(())
     })?;
@@ -90,7 +88,10 @@ pub fn parse_timer(name: &str, text: &str) -> Result<TimerParseOutcome, String> 
             "{name}: missing [Timer] OnCalendar, OnBootSec, or OnUnitActiveSec"
         ));
     }
-    Ok(TimerParseOutcome { timer, warnings })
+    Ok(TimerParseOutcome {
+        timer,
+        warnings: warnings.finish(name),
+    })
 }
 
 fn parse_time_span(value: &str) -> Option<Duration> {
@@ -205,6 +206,30 @@ WantedBy=multi-user.target
         assert_eq!(
             outcome.warnings,
             ["backup:11: ignored [Timer] directive AccuracySec"]
+        );
+    }
+
+    #[test]
+    fn ignored_directive_warnings_are_bounded() {
+        let mut text = String::from("[Timer]\nOnCalendar=daily\n");
+        for i in 0..500 {
+            text.push_str(&format!("Bogus{i}=x\n"));
+        }
+        let outcome = parse_timer("backup.timer", &text).unwrap();
+        assert_eq!(
+            outcome.warnings.len(),
+            crate::unit::MAX_WARNINGS,
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(
+            outcome
+                .warnings
+                .last()
+                .unwrap()
+                .contains("more ignored directives"),
+            "{:?}",
+            outcome.warnings
         );
     }
 

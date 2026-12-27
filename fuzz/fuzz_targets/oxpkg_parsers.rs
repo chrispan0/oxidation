@@ -33,7 +33,9 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(text) = std::str::from_utf8(data) {
         let _ = parse_index_body_unverified(text);
         let _ = parse_manifest_body_unverified(text);
-        let _ = parse_pubkeys(text);
+        if let Ok(keys) = parse_pubkeys(text) {
+            assert!(keys.len() <= 16, "trusted-key list unbounded");
+        }
         if parse_signed_index(text, &TEST_PUBKEY).is_ok() {
             // Verified implies the signed part parses structurally.
             let signed = text.rsplit_once("signature=").unwrap().0;

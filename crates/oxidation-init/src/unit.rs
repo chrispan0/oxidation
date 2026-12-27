@@ -21,6 +21,40 @@ pub struct ParseOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Most ignored-directive warnings a unit/timer parse returns,
+/// truncation summary included. One warning per ignored line
+/// would let a hostile unit file dictate the diagnostic count
+/// (and the caller's stderr volume); past the cap warnings are
+/// counted, not formatted or stored.
+pub(crate) const MAX_WARNINGS: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct BoundedWarnings {
+    warnings: Vec<String>,
+    suppressed: usize,
+}
+
+impl BoundedWarnings {
+    pub(crate) fn push(&mut self, warning: impl FnOnce() -> String) {
+        if self.warnings.len() < MAX_WARNINGS - 1 {
+            self.warnings.push(warning());
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn finish(mut self, name: &str) -> Vec<String> {
+        if self.suppressed > 0 {
+            self.warnings.push(format!(
+                "{name}: ... and {} more ignored directives (warnings truncated at \
+                 {MAX_WARNINGS} entries)",
+                self.suppressed
+            ));
+        }
+        self.warnings
+    }
+}
+
 /// Parse one unit, using its filename or service name as the supervisor name.
 pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
     let name = name.strip_suffix(".service").unwrap_or(name);
@@ -28,7 +62,7 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
         return Err(format!("invalid service name {name:?}"));
     }
     let mut spec = ServiceSpec::new(name);
-    let mut warnings = Vec::new();
+    let mut warnings = BoundedWarnings::default();
     parse_directives(name, text, |line, section, key, value| {
         let timeout = |validate: fn(Duration) -> Result<Duration, String>| {
             let duration = parse_duration(value).ok_or_else(|| format!("invalid {key}={value}"))?;
@@ -195,9 +229,7 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
                     "unsupported [{section}] {key}=: ignoring it would run the service with fewer restrictions or guards than requested"
                 ));
             }
-            _ => warnings.push(format!(
-                "{name}:{line}: ignored [{section}] directive {key}"
-            )),
+            _ => warnings.push(|| format!("{name}:{line}: ignored [{section}] directive {key}")),
         }
         Ok(())
     })?;
@@ -209,7 +241,10 @@ pub fn parse_unit(name: &str, text: &str) -> Result<ParseOutcome, String> {
     if spec.user.is_some_and(|uid| uid != 0) && spec.group.is_none() {
         return Err(format!("{name}: User= needs an explicit numeric Group="));
     }
-    Ok(ParseOutcome { spec, warnings })
+    Ok(ParseOutcome {
+        spec,
+        warnings: warnings.finish(name),
+    })
 }
 
 /// Directives outside the subset that restrict credentials, sandboxing,
@@ -471,6 +506,26 @@ WantedBy=multi-user.target
         assert_eq!(service.environment.0, [("DEMO".to_owned(), "1".to_owned())]);
         assert_eq!(outcome.warnings.len(), 1);
         assert!(outcome.warnings[0].contains("ignored [Service] directive SyslogIdentifier"));
+    }
+
+    #[test]
+    fn ignored_directive_warnings_are_bounded() {
+        let mut text = String::from("[Service]\nExecStart=cmd\n");
+        for i in 0..500 {
+            text.push_str(&format!("Bogus{i}=x\n"));
+        }
+        let outcome = parse_unit("worker", &text).unwrap();
+        assert_eq!(
+            outcome.warnings.len(),
+            MAX_WARNINGS,
+            "{:?}",
+            outcome.warnings
+        );
+        let summary = outcome.warnings.last().unwrap();
+        assert!(
+            summary.contains("more ignored directives") && summary.contains("truncated"),
+            "{summary}"
+        );
     }
 
     fn unit_error(directives: &str) -> String {

@@ -17,11 +17,11 @@
 //! try-count rollback. The running system calls `mark-good` once its
 //! health checks pass.
 
-use oxidation_pure::esp::{open_esp_region, read_esp_file, write_esp_file};
+use oxidation_pure::esp::{open_esp_region, read_esp_file_capped, write_esp_file};
 use oxidation_pure::manifest::{
     build_manifest, signing_key_from_hex, verifying_key_from_hex, Manifest,
 };
-use oxidation_pure::slot::SlotState;
+use oxidation_pure::slot::{SlotState, SLOT_CONF_LEN};
 use oxidation_pure::{hex_encode, sha256_hex};
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -42,8 +42,15 @@ fn esp_region(disk: &Path, esp_mib: u64) -> Result<oxidation_pure::esp::RegionFi
 }
 
 fn read_state(disk: &Path, esp_mib: u64) -> Result<SlotState, String> {
-    let bytes = read_esp_file(esp_region(disk, esp_mib)?, "EFI/oxidation/slot.conf")
-        .map_err(|e| e.to_string())?;
+    // slot.conf has one exact 27-byte form; cap the read there
+    // so a corrupt ESP cannot make us allocate the whole region
+    // before the parser rejects the length.
+    let bytes = read_esp_file_capped(
+        esp_region(disk, esp_mib)?,
+        "EFI/oxidation/slot.conf",
+        SLOT_CONF_LEN as u64,
+    )
+    .map_err(|e| e.to_string())?;
     SlotState::parse(std::str::from_utf8(&bytes).map_err(|_| "slot.conf not UTF-8")?).ok_or_else(
         || {
             "slot.conf is malformed (expected the exact 27-byte form: \

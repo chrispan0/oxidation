@@ -365,22 +365,41 @@ pub fn write_esp_file<S: Read + Write + Seek>(
 /// (no file on the volume can legitimately exceed the volume).
 #[cfg(feature = "esp")]
 pub fn read_esp_file<S: Read + Write + Seek>(
-    mut region: RegionFile<S>,
+    region: RegionFile<S>,
     path: &str,
 ) -> io::Result<Vec<u8>> {
+    read_esp_file_capped(region, path, u64::MAX)
+}
+
+/// [`read_esp_file`] with a caller cap below the region length,
+/// for fixed-form files (`slot.conf` is exactly 27 bytes): a
+/// hostile or corrupt directory entry must not make the reader
+/// allocate up to the whole ESP before the parser rejects the
+/// length. Reading stops one byte past the cap.
+#[cfg(feature = "esp")]
+pub fn read_esp_file_capped<S: Read + Write + Seek>(
+    mut region: RegionFile<S>,
+    path: &str,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
     let region_len = region.region_len();
+    let cap = region_len.min(max_bytes);
     prevalidate_region(&mut region)?;
     let fs = fatfs::FileSystem::new(region, fatfs::FsOptions::new())?;
     let root = fs.root_dir();
     let mut file = root.open_file(path)?;
     let mut bytes = Vec::new();
     (&mut file)
-        .take(region_len.saturating_add(1))
+        .take(cap.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > region_len {
+    if bytes.len() as u64 > cap {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "ESP file larger than ESP region (corrupt directory or cluster chain)",
+            if max_bytes < region_len {
+                "ESP file larger than the caller's cap (corrupt or hostile file)"
+            } else {
+                "ESP file larger than ESP region (corrupt directory or cluster chain)"
+            },
         ));
     }
     drop(file);
@@ -466,6 +485,23 @@ mod tests {
         let region = open_esp_region(&image, 1024 * 1024, 32 * 1024 * 1024).unwrap();
         let bytes = read_esp_file(region, "EFI/oxidation/slot.conf").unwrap();
         assert_eq!(bytes, b"active=b\npending=-\ntries=0\n");
+        // Capped read: exactly-at-cap passes, over-cap refuses
+        // without allocating the whole file/region first.
+        let region = open_esp_region(&image, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let bytes = read_esp_file_capped(region, "EFI/oxidation/slot.conf", 27).unwrap();
+        assert_eq!(bytes.len(), 27);
+        let region = open_esp_region(&image, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        write_esp_file(region, "EFI/oxidation/big.conf", &[b'x'; 4096]).unwrap();
+        let region = open_esp_region(&image, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        let err = read_esp_file_capped(region, "EFI/oxidation/big.conf", 27).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let region = open_esp_region(&image, 1024 * 1024, 32 * 1024 * 1024).unwrap();
+        assert_eq!(
+            read_esp_file(region, "EFI/oxidation/big.conf")
+                .unwrap()
+                .len(),
+            4096
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

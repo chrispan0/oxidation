@@ -24,6 +24,13 @@ use std::time::{Duration, Instant};
 use crate::nl80211::{self, Bss, ParsedMessage};
 use crate::{Action, Supplicant};
 
+/// Most BSS entries one scan dump may return. The pending-event
+/// queue is already flood-capped, but the result list itself
+/// grew for the whole dump deadline; a hostile driver/kernel
+/// reply stream must not dictate allocation. Real scans see
+/// tens of APs, dense ones a few hundred.
+const MAX_SCAN_RESULTS: usize = 1024;
+
 /// One netlink datagram each way. `recv` returns `Ok(None)` on
 /// timeout so the driver can drive supplicant timers; a datagram
 /// may contain several netlink messages (dump replies do).
@@ -390,6 +397,11 @@ impl<T: Transport> Session<T> {
                 }
                 if msg.cmd == Some(nl80211::CMD_NEW_SCAN_RESULTS) {
                     if let Some(bss) = nl80211::parse_bss(&msg) {
+                        if results.len() >= MAX_SCAN_RESULTS {
+                            return Err(format!(
+                                "scan dump: more than {MAX_SCAN_RESULTS} results; refusing"
+                            ));
+                        }
                         results.push(bss);
                     }
                     continue;
@@ -1104,6 +1116,7 @@ mod tests {
         verify_m2_mic: bool,
         assoc_status: Option<u16>,
         eapol_sent: Vec<Vec<u8>>,
+        scan_results: usize,
     }
 
     impl Mock {
@@ -1119,6 +1132,7 @@ mod tests {
                 verify_m2_mic: true,
                 assoc_status: None,
                 eapol_sent: Vec::new(),
+                scan_results: 1,
             }
         }
 
@@ -1190,7 +1204,10 @@ mod tests {
                         &[(nl80211::ATTR_BSS, bss)],
                     );
                     // Dump reply + DONE in ONE datagram, like the kernel.
-                    let mut datagram = one;
+                    let mut datagram = Vec::new();
+                    for _ in 0..self.scan_results {
+                        datagram.extend_from_slice(&one);
+                    }
                     datagram.extend_from_slice(&done(msg.seq));
                     self.inbox.push_back(datagram);
                 }
@@ -1309,6 +1326,23 @@ mod tests {
                 nl80211::CMD_TRIGGER_SCAN,
                 nl80211::CMD_GET_SCAN
             ]
+        );
+    }
+
+    #[test]
+    fn scan_dump_result_flood_is_refused() {
+        let mut mock = Mock::new();
+        mock.scan_results = MAX_SCAN_RESULTS + 1;
+        let mut session = Session::open(mock, 3).expect("open");
+        let err = session.scan(None, Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("more than"), "{err}");
+        // Exactly at the cap still returns.
+        let mut mock = Mock::new();
+        mock.scan_results = MAX_SCAN_RESULTS;
+        let mut session = Session::open(mock, 3).expect("open");
+        assert_eq!(
+            session.scan(None, Duration::from_secs(5)).unwrap().len(),
+            MAX_SCAN_RESULTS
         );
     }
 

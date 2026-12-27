@@ -187,6 +187,17 @@ pub const MAX_SERVICES: usize = 250;
 /// keys; a bigger file is not an alpha compose file.
 const MAX_COMPOSE_BYTES: usize = 1024 * 1024;
 
+/// Most entries in one service list (ports, volumes, command
+/// argv) or the top-level volume declarations. The 1 MiB file
+/// cap alone still admits ~100k tiny list entries, and the
+/// duplicate/overlap scans behind ports and volumes are
+/// pairwise, so an uncapped list is quadratic work inside a
+/// nominally bounded file. 256 is far beyond an alpha service.
+const MAX_SERVICE_LIST: usize = 256;
+/// Most environment entries per service; the duplicate-key
+/// scan is linear per entry, so this also bounds that scan.
+const MAX_ENVIRONMENT: usize = 512;
+
 pub fn parse_compose(text: &str) -> Result<ComposeFile, String> {
     if text.len() > MAX_COMPOSE_BYTES {
         return Err(format!(
@@ -250,19 +261,21 @@ impl ComposeFile {
     /// All fail closed by name: a typo'd volume name must never
     /// silently become a fresh empty directory.
     pub fn validate_volumes(&self) -> Result<(), String> {
+        // Set lookups, not linear scans: a programmatically
+        // built file with many volumes/declarations must not
+        // turn validation quadratic.
+        let declared: std::collections::BTreeSet<&str> =
+            self.volumes.iter().map(String::as_str).collect();
         for service in &self.services {
-            let mut targets: Vec<&str> = Vec::new();
+            let mut targets: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
             for volume in &service.volumes {
-                if targets.contains(&volume.target.as_str()) {
+                if !targets.insert(volume.target.as_str()) {
                     return Err(format!(
                         "compose: service {} mounts two volumes at {}",
                         service.name, volume.target
                     ));
                 }
-                targets.push(&volume.target);
-                if volume.kind == VolumeKind::Named
-                    && !self.volumes.iter().any(|v| v == &volume.source)
-                {
+                if volume.kind == VolumeKind::Named && !declared.contains(volume.source.as_str()) {
                     return Err(format!(
                         "compose: service {} uses named volume {:?} which is not declared under top-level volumes:",
                         service.name, volume.source
@@ -290,6 +303,12 @@ pub fn validate_volume_name(name: &str) -> Result<(), String> {
 
 fn parse_volume_declarations(value: &Node) -> Result<Vec<String>, String> {
     let entries = as_map(value, "volumes")?;
+    if entries.len() > MAX_SERVICE_LIST {
+        return Err(format!(
+            "compose: {} volume declarations exceed the alpha cap ({MAX_SERVICE_LIST})",
+            entries.len()
+        ));
+    }
     let mut names = Vec::new();
     for (name, body) in entries {
         validate_volume_name(name)?;
@@ -344,10 +363,18 @@ fn parse_service(name: &str, body: &Node) -> Result<Service, String> {
             "command" => {
                 service.command = Some(match value {
                     Node::Scalar(text) => vec!["/bin/sh".into(), "-c".into(), text.clone()],
-                    Node::List(items) => items
-                        .iter()
-                        .map(|item| as_scalar(item, "command").map(str::to_string))
-                        .collect::<Result<_, _>>()?,
+                    Node::List(items) => {
+                        if items.len() > MAX_SERVICE_LIST {
+                            return Err(format!(
+                                "compose: service {name} command has {} entries, over the alpha cap ({MAX_SERVICE_LIST})",
+                                items.len()
+                            ));
+                        }
+                        items
+                            .iter()
+                            .map(|item| as_scalar(item, "command").map(str::to_string))
+                            .collect::<Result<_, _>>()?
+                    }
                     Node::Map(_) => {
                         return Err(format!(
                             "compose: service {name} command must be a string or list"
@@ -357,12 +384,26 @@ fn parse_service(name: &str, body: &Node) -> Result<Service, String> {
             }
             "environment" => service.environment = parse_environment(name, value)?,
             "ports" => {
-                for item in as_list(value, "ports")? {
+                let items = as_list(value, "ports")?;
+                if items.len() > MAX_SERVICE_LIST {
+                    return Err(format!(
+                        "compose: service {name} publishes {} ports, over the alpha cap ({MAX_SERVICE_LIST})",
+                        items.len()
+                    ));
+                }
+                for item in items {
                     service.ports.push(parse_port(as_scalar(item, "ports")?)?);
                 }
             }
             "volumes" => {
-                for item in as_list(value, "volumes")? {
+                let items = as_list(value, "volumes")?;
+                if items.len() > MAX_SERVICE_LIST {
+                    return Err(format!(
+                        "compose: service {name} mounts {} volumes, over the alpha cap ({MAX_SERVICE_LIST})",
+                        items.len()
+                    ));
+                }
+                for item in items {
                     service
                         .volumes
                         .push(parse_volume(as_scalar(item, "volumes")?)?);
@@ -370,6 +411,14 @@ fn parse_service(name: &str, body: &Node) -> Result<Service, String> {
             }
             "depends_on" => match value {
                 Node::List(items) => {
+                    // More dependencies than services can exist
+                    // is never a real project; cap before copying.
+                    if items.len() > MAX_SERVICES {
+                        return Err(format!(
+                            "compose: service {name} depends_on has {} entries, over the alpha cap ({MAX_SERVICES})",
+                            items.len()
+                        ));
+                    }
                     for item in items {
                         service
                             .depends_on
@@ -410,6 +459,11 @@ fn parse_service(name: &str, body: &Node) -> Result<Service, String> {
 fn parse_environment(service: &str, value: &Node) -> Result<Vec<(String, String)>, String> {
     let mut env = Vec::new();
     let mut push = |key: &str, val: &str| -> Result<(), String> {
+        if env.len() >= MAX_ENVIRONMENT {
+            return Err(format!(
+                "compose: service {service} environment exceeds the alpha cap ({MAX_ENVIRONMENT} entries)"
+            ));
+        }
         if key.is_empty()
             || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             || key.as_bytes()[0].is_ascii_digit()
@@ -1656,6 +1710,41 @@ services:
         );
         let err = parse_compose(&big).unwrap_err();
         assert!(err.contains("byte cap"), "{err}");
+    }
+
+    #[test]
+    fn per_service_lists_are_capped() {
+        // The 1 MiB file cap alone admits ~100k tiny entries;
+        // the pairwise duplicate/overlap scans behind these
+        // lists must see a capped count, not a hostile one.
+        let mut ports = String::from("services:\n  a:\n    image: busybox\n    ports:\n");
+        for i in 0..=MAX_SERVICE_LIST {
+            ports.push_str(&format!("      - \"{}:80\"\n", 10000 + i));
+        }
+        let err = parse_compose(&ports).unwrap_err();
+        assert!(err.contains("alpha cap"), "{err}");
+        let mut env = String::from("services:\n  a:\n    image: busybox\n    environment:\n");
+        for i in 0..=MAX_ENVIRONMENT {
+            env.push_str(&format!("      - K{i}=v\n"));
+        }
+        let err = parse_compose(&env).unwrap_err();
+        assert!(err.contains("alpha cap"), "{err}");
+        let mut deps = String::from("services:\n  a:\n    image: busybox\n    depends_on:\n");
+        for i in 0..=MAX_SERVICES {
+            deps.push_str(&format!("      - svc{i}\n"));
+        }
+        let err = parse_compose(&deps).unwrap_err();
+        assert!(err.contains("alpha cap"), "{err}");
+        // At the caps still parses (ports here; env/deps at cap
+        // are covered by the service-count test's shape).
+        let mut ports = String::from("services:\n  a:\n    image: busybox\n    ports:\n");
+        for i in 0..MAX_SERVICE_LIST {
+            ports.push_str(&format!("      - \"{}:80\"\n", 10000 + i));
+        }
+        assert_eq!(
+            parse_compose(&ports).unwrap().services[0].ports.len(),
+            MAX_SERVICE_LIST
+        );
     }
 
     fn bare_service(name: &str, depends_on: &[&str]) -> Service {
