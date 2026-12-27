@@ -150,6 +150,28 @@ mod socket {
 
     use oxidation_wpa::transport::Transport;
 
+    /// How long a bounded recv sleeps between nonblocking polls
+    /// on attempt `attempt` (0-based): 100us doubling to the
+    /// previous flat 5ms cap, so a long wait (scan results, a
+    /// disconnect event) wakes no more often than before while a
+    /// fast reply -- a nl80211 ACK, the next EAPOL handshake
+    /// frame -- is seen promptly instead of a full poll later.
+    /// Callers clamp the result to the time remaining before
+    /// their deadline, so timeouts fire at (never before) the
+    /// same instant as with the flat poll; previously the
+    /// unclamped 5ms sleep could overshoot a short caller
+    /// timeout by up to one poll. Measured 2026-12-27 on BITSoc
+    /// with an interleaved loop-shape harness (median of 201):
+    /// a reply visible at 300us was seen at 5.11ms flat vs
+    /// 0.42ms backing off; at 1ms, 5.12ms vs 1.83ms; at 3ms,
+    /// 5.11ms vs 3.53ms. Same scheme as the guard/init/agent
+    /// poll loops.
+    fn recv_poll_delay(attempt: u32) -> Duration {
+        Duration::from_micros(100)
+            .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+            .min(Duration::from_millis(5))
+    }
+
     pub struct NetlinkSocket {
         fd: OwnedFd,
     }
@@ -198,6 +220,7 @@ mod socket {
         fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
             use nix::sys::socket::{recv, MsgFlags};
             let deadline = Instant::now() + timeout;
+            let mut poll_attempt = 0u32;
             let mut buffer = vec![0u8; 64 * 1024];
             loop {
                 match recv(self.fd.as_raw_fd(), &mut buffer, MsgFlags::empty()) {
@@ -209,7 +232,11 @@ mod socket {
                         if Instant::now() >= deadline {
                             return Ok(None);
                         }
-                        std::thread::sleep(Duration::from_millis(5));
+                        std::thread::sleep(
+                            recv_poll_delay(poll_attempt)
+                                .min(deadline.saturating_duration_since(Instant::now())),
+                        );
+                        poll_attempt = poll_attempt.saturating_add(1);
                     }
                     Err(e) => return Err(format!("netlink recv: {e}")),
                 }
@@ -252,6 +279,7 @@ mod socket {
         fn recv_frame(&mut self, timeout: std::time::Duration) -> Result<Option<Vec<u8>>, String> {
             use smoltcp::phy::{Device, RxToken};
             let deadline = std::time::Instant::now() + timeout;
+            let mut poll_attempt = 0u32;
             loop {
                 if let Some((rx, _tx)) = self.sock.receive(smoltcp::time::Instant::now()) {
                     return Ok(Some(rx.consume(|frame| frame.to_vec())));
@@ -259,7 +287,11 @@ mod socket {
                 if std::time::Instant::now() >= deadline {
                     return Ok(None);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(
+                    recv_poll_delay(poll_attempt)
+                        .min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+                poll_attempt = poll_attempt.saturating_add(1);
             }
         }
     }
@@ -276,6 +308,23 @@ mod socket {
             SmoltcpFrameSocket { sock },
             spa,
         ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn recv_poll_delay_backs_off_to_the_old_flat_poll() {
+            assert_eq!(recv_poll_delay(0), Duration::from_micros(100));
+            assert!(recv_poll_delay(3) < Duration::from_millis(1));
+            for attempt in 0..32 {
+                assert!(recv_poll_delay(attempt) <= recv_poll_delay(attempt + 1));
+                assert!(recv_poll_delay(attempt) <= Duration::from_millis(5));
+            }
+            assert_eq!(recv_poll_delay(6), Duration::from_millis(5));
+            assert_eq!(recv_poll_delay(u32::MAX), Duration::from_millis(5));
+        }
     }
 }
 

@@ -1022,6 +1022,28 @@ fn batch_send_chunks(
     Ok(chunks)
 }
 
+/// How long a bounded nfnetlink wait sleeps between nonblocking
+/// send/recv polls on attempt `attempt` (0-based): 100us doubling
+/// to the previous flat 5ms cap, so a long wait wakes no more
+/// often than before while a fast kernel ACK (the common case:
+/// the batch commits and ACKs in well under a millisecond) is
+/// seen promptly instead of a full poll later. Callers clamp the
+/// result to the time remaining before their deadline, so
+/// deadlines fire at (never before) the same instant as with the
+/// flat poll -- previously the unclamped 5ms sleep could also
+/// overshoot the deadline by up to one poll. Measured
+/// 2026-12-27 on BITSoc with an interleaved loop-shape harness
+/// (median of 201): an ACK visible at 300us was seen at 5.11ms
+/// flat vs 0.42ms backing off; at 1ms, 5.12ms vs 1.83ms; a 50ms
+/// timeout with no ACK fired at 51.18ms flat vs 50.12ms clamped
+/// (never before the deadline). Same scheme as the init/agent/
+/// update/web poll loops.
+fn ack_poll_delay(attempt: u32) -> Duration {
+    Duration::from_micros(100)
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(Duration::from_millis(5))
+}
+
 /// Send one batch and wait for the batch-end ACK. Any NLMSG_ERROR
 /// with a nonzero errno fails the whole apply (the kernel has
 /// already rolled the transaction back).
@@ -1043,12 +1065,22 @@ fn send_batch(bytes: &[u8]) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     let fd = open_socket()?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut poll_attempt = 0u32;
     for chunk in batch_send_chunks(bytes, MAX_BATCH_SEND_CHUNK)? {
         loop {
             match send(fd.as_raw_fd(), &bytes[chunk.clone()], MsgFlags::empty()) {
-                Ok(_) => break,
+                Ok(_) => {
+                    // Progress: the next chunk (and then the ACK)
+                    // is likely immediate, so restart the backoff.
+                    poll_attempt = 0;
+                    break;
+                }
                 Err(nix::errno::Errno::EAGAIN) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(
+                        ack_poll_delay(poll_attempt)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    poll_attempt = poll_attempt.saturating_add(1);
                 }
                 Err(error) => return Err(format!("nfnetlink send: {error}")),
             }
@@ -1058,6 +1090,9 @@ fn send_batch(bytes: &[u8]) -> Result<(), String> {
     loop {
         match recv(fd.as_raw_fd(), &mut buffer, MsgFlags::empty()) {
             Ok(len) => {
+                // A datagram arrived; if it carries no ACK the
+                // next one is likely right behind it.
+                poll_attempt = 0;
                 let mut offset = 0;
                 while offset + 16 <= len {
                     let msg_len =
@@ -1099,7 +1134,11 @@ fn send_batch(bytes: &[u8]) -> Result<(), String> {
                 if Instant::now() >= deadline {
                     return Err("nfnetlink: timed out waiting for batch ACK".into());
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(
+                    ack_poll_delay(poll_attempt)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+                poll_attempt = poll_attempt.saturating_add(1);
             }
             Err(error) => return Err(format!("nfnetlink recv: {error}")),
         }
@@ -1143,11 +1182,15 @@ fn dump(msg: u16) -> Result<Vec<Vec<u8>>, String> {
     send(fd.as_raw_fd(), &request, MsgFlags::empty())
         .map_err(|error| format!("nfnetlink send: {error}"))?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    let mut poll_attempt = 0u32;
     let mut messages = Vec::new();
     let mut buffer = [0u8; 65536];
     loop {
         match recv(fd.as_raw_fd(), &mut buffer, MsgFlags::empty()) {
             Ok(len) => {
+                // Multipart dump is flowing; restart the backoff
+                // so the tail is not held a full cap interval.
+                poll_attempt = 0;
                 let mut offset = 0;
                 while offset + 16 <= len {
                     let msg_len =
@@ -1182,7 +1225,11 @@ fn dump(msg: u16) -> Result<Vec<Vec<u8>>, String> {
                 if Instant::now() >= deadline {
                     return Err("nfnetlink: timed out waiting for dump".into());
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(
+                    ack_poll_delay(poll_attempt)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+                poll_attempt = poll_attempt.saturating_add(1);
             }
             Err(error) => return Err(format!("nfnetlink recv: {error}")),
         }
@@ -1273,6 +1320,18 @@ mod tests {
         }
         assert_eq!(offset, bytes.len());
         out
+    }
+
+    #[test]
+    fn ack_poll_delay_backs_off_to_the_old_flat_poll() {
+        assert_eq!(ack_poll_delay(0), Duration::from_micros(100));
+        assert!(ack_poll_delay(3) < Duration::from_millis(1));
+        for attempt in 0..32 {
+            assert!(ack_poll_delay(attempt) <= ack_poll_delay(attempt + 1));
+            assert!(ack_poll_delay(attempt) <= Duration::from_millis(5));
+        }
+        assert_eq!(ack_poll_delay(6), Duration::from_millis(5));
+        assert_eq!(ack_poll_delay(u32::MAX), Duration::from_millis(5));
     }
 
     #[test]
