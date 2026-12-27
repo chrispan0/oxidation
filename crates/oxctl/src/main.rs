@@ -1093,7 +1093,7 @@ const HINTS: &[(&str, &str)] = &[
     ("tpm", "No TPM device node found; enable the TPM/fTPM in firmware, or ignore on hosts without one."),
     ("failed-units", "Run `systemctl --failed`, then `journalctl -u <unit> -b` for the cause; after fixing, `sudo systemctl reset-failed`. On Oxidation Pure there is no systemd: run `oxctl service list` and `oxctl service logs <name>`, fix the cause, then reboot."),
     ("sshd", "If remote access is expected: `sudo systemctl enable --now sshd`. Ignore on hosts that should not accept SSH. On Oxidation Pure: `oxctl service ssh` and `oxctl service logs ssh`; fix the cause and reboot."),
-    ("firewalld", "If a firewall is expected: `sudo systemctl enable --now firewalld`. On Oxidation Pure the guard is the firewall: `oxidation-guard status` and `oxidation-guard check`."),
+    ("firewalld", "If a firewall is expected: `sudo systemctl enable --now firewalld`. On Oxidation Pure the guard is the firewall: `oxidation-guard check` validates the config, and live `oxidation-guard status` needs root (console), so a non-root doctor WARN there means unverified, not down."),
     ("root-disk", "Find what is using space with `du -xh / --max-depth=1`; `sudo journalctl --vacuum-size=200M` frees journal space."),
     ("dns", "Add a nameserver to /etc/resolv.conf or check your resolver service (`resolvectl status`)."),
     ("default-route", "Check link and addressing with `ip -4 route` and `ip addr`; verify DHCP or static gateway configuration."),

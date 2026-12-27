@@ -1038,6 +1038,57 @@ fn guard_config_check(root: &Path) -> (Level, String) {
     }
 }
 
+/// True only when the guard itself positively reported the table
+/// absent: oxidation-guard `status` prints "table inet
+/// oxidation_guard is not loaded (apply it first)" for kernel
+/// ENOENT / an empty table dump (nfnetlink.rs `dump`/`status`).
+/// Every other probe failure (EPERM for a non-root doctor, a
+/// kernel without nfnetlink, a timeout) proves nothing about the
+/// table and must not be reported as "not loaded".
+fn guard_table_absent(status_text: &str) -> bool {
+    status_text
+        .lines()
+        .next()
+        .is_some_and(|first| first.contains("is not loaded"))
+}
+
+/// Plain-English reason a guard status probe could not verify the
+/// live table, keeping the guard's own first line for the record.
+fn guard_probe_reason(status_text: &str) -> String {
+    let raw = status_text.lines().next().unwrap_or("status failed").trim();
+    let first = sanitize_display(raw.strip_prefix("oxidation-guard: ").unwrap_or(raw), 200);
+    if first.contains("(errno 1)")
+        || first.contains("(errno 13)")
+        || first.contains("Operation not permitted")
+        || first.contains("Permission denied")
+    {
+        format!(
+            "the kernel refused the read ({first}); that usually means doctor is not running as root, because reading the live guard table needs CAP_NET_ADMIN"
+        )
+    } else if first.contains("(errno 93)")
+        || first.contains("(errno 97)")
+        || first.contains("Protocol not supported")
+        || first.contains("Address family not supported")
+    {
+        format!("this kernel appears to have no nfnetlink/nftables support ({first})")
+    } else if first.contains("timed out") {
+        format!("the probe timed out ({first})")
+    } else {
+        format!("the probe failed ({first})")
+    }
+}
+
+/// Live guard state, honestly graded:
+/// - PASS only on a live kernel readback showing the table loaded.
+/// - FAIL only on positive evidence the table is absent.
+/// - Anything else is could-not-verify, never healthy and never
+///   "not loaded": WARN when the ready marker says the guard was
+///   on at boot (DEGRADED, exit 0, `--strict` exit 1), UNKNOWN
+///   with no marker to fall back on (health UNKNOWN, exit 0),
+///   matching how the other doctor probes treat a probe that
+///   could not run. On Pure the admin has no sudo/root shell, so
+///   a non-root doctor hitting EPERM is the normal case, not a
+///   broken guard; the console is where root verification happens.
 fn guard_live_check(ready: Option<&Ready>, status: Option<&(bool, String)>) -> (Level, String) {
     match status {
         Some((true, text)) => {
@@ -1049,27 +1100,37 @@ fn guard_live_check(ready: Option<&Ready>, status: Option<&(bool, String)>) -> (
                 format!("firewall guard live in the kernel: {first}"),
             )
         }
-        Some((false, text)) => (
+        Some((false, text)) if guard_table_absent(text) => (
             Level::Fail,
             format!(
                 "firewall guard table is NOT loaded ({}): inbound traffic is not default-deny. Next step: `oxidation-guard status`, check /etc/oxidation/guard.conf with `oxidation-guard check`, then reboot",
                 sanitize_display(text.lines().next().unwrap_or("status failed"), 200)
             ),
         ),
-        None => match ready.and_then(|r| r.fields.get("guard")).map(String::as_str) {
-            Some("on") => (
-                Level::Warn,
-                "guard was on at boot (ready marker) but doctor could not read the live ruleset. Manual check: `oxidation-guard status`".into(),
-            ),
-            Some("off") => (
-                Level::Warn,
-                "guard is OFF (ready marker guard=off, rescue setting): inbound traffic is not default-deny. Next step: remove ox.guard=off / set guard=on in /etc/oxidation/pure.conf, then reboot".into(),
-            ),
-            _ => (
-                Level::Unknown,
-                "guard state unknown (no live readback, no ready marker). Manual check: `oxidation-guard status`".into(),
-            ),
-        },
+        unverified => {
+            let reason = match unverified {
+                Some((false, text)) => guard_probe_reason(text),
+                _ => "the `oxidation-guard status` probe could not run (binary missing or failed to start)".into(),
+            };
+            match ready.and_then(|r| r.fields.get("guard")).map(String::as_str) {
+                Some("on") => (
+                    Level::Warn,
+                    format!(
+                        "firewall guard was on at boot (ready marker guard=on) but doctor could not verify the live table: {reason}. That does not mean the guard is down, and it is not proof it is still up. Next step: run `oxidation-guard status` as root from the console to verify live; `cat /run/oxidation/ready` shows the boot state"
+                    ),
+                ),
+                Some("off") => (
+                    Level::Warn,
+                    "guard is OFF (ready marker guard=off, rescue setting): inbound traffic is not default-deny. Next step: remove ox.guard=off / set guard=on in /etc/oxidation/pure.conf, then reboot".into(),
+                ),
+                _ => (
+                    Level::Unknown,
+                    format!(
+                        "guard state unknown: doctor could not verify the live table ({reason}) and there is no ready marker to fall back on, so this is not a clean bill of health. Next step: run `oxidation-guard status` as root from the console"
+                    ),
+                ),
+            }
+        }
     }
 }
 
@@ -1478,6 +1539,89 @@ mod tests {
             "ssh-ed25519 {KEY_BLOB} a\nssh-rsa AAAA b\n# comment\n\n"
         ));
         assert_eq!((valid, invalid), (1, 1));
+    }
+
+    #[test]
+    fn guard_probe_eperm_is_unverified_not_broken() {
+        // The in-guest eyeball case: healthy Pure, doctor run as
+        // the non-root admin (Pure has no sudo), kernel refuses
+        // the nfnetlink dump with EPERM. That is could-not-verify
+        // (WARN off the guard=on ready marker), never FAIL
+        // "table NOT loaded" and never PASS.
+        let root = fixture("guardeperm");
+        healthy_pure(&root);
+        let status = (
+            false,
+            "oxidation-guard: nfnetlink dump rejected: Operation not permitted (errno 1)".into(),
+        );
+        let checks = pure_checks(&root, Some(&status));
+        assert_eq!(checks.firewalld.0, Level::Warn, "{}", checks.firewalld.1);
+        assert!(
+            checks
+                .firewalld
+                .1
+                .contains("could not verify the live table"),
+            "{}",
+            checks.firewalld.1
+        );
+        assert!(
+            checks.firewalld.1.contains("CAP_NET_ADMIN"),
+            "{}",
+            checks.firewalld.1
+        );
+        assert!(
+            checks.firewalld.1.contains("as root from the console"),
+            "{}",
+            checks.firewalld.1
+        );
+        assert!(
+            !checks.firewalld.1.contains("NOT loaded"),
+            "{}",
+            checks.firewalld.1
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn guard_probe_failures_without_marker_are_unknown() {
+        // No ready marker to fall back on: every could-not-run
+        // flavour (no nfnetlink in kernel, probe timeout, socket
+        // error) is UNKNOWN, while the guard's own positive
+        // "is not loaded" report stays FAIL.
+        let root = fixture("guardunknown");
+        write(&root, "etc/oxidation/pure.conf", "guard=on\n");
+        for text in [
+            "oxidation-guard: nfnetlink socket: Protocol not supported (os error 93)",
+            "oxidation-guard timed out after 10s",
+            "oxidation-guard: nfnetlink recv: Connection reset by peer (os error 104)",
+        ] {
+            let status = (false, text.into());
+            let checks = pure_checks(&root, Some(&status));
+            assert_eq!(
+                checks.firewalld.0,
+                Level::Unknown,
+                "{text} -> {}",
+                checks.firewalld.1
+            );
+            assert!(
+                checks.firewalld.1.contains("not a clean bill of health"),
+                "{}",
+                checks.firewalld.1
+            );
+            assert!(
+                !checks.firewalld.1.contains("NOT loaded"),
+                "{}",
+                checks.firewalld.1
+            );
+        }
+        let absent = (
+            false,
+            "oxidation-guard: table inet oxidation_guard is not loaded (apply it first)".into(),
+        );
+        let checks = pure_checks(&root, Some(&absent));
+        assert_eq!(checks.firewalld.0, Level::Fail, "{}", checks.firewalld.1);
+        assert!(checks.firewalld.1.contains("NOT loaded"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
