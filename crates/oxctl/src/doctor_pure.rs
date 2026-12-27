@@ -1466,7 +1466,11 @@ mod tests {
             "{}",
             check.detail
         );
-        assert!(!check.detail.contains("host_key is missing"), "{}", check.detail);
+        assert!(
+            !check.detail.contains("host_key is missing"),
+            "{}",
+            check.detail
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

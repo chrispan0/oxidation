@@ -1984,9 +1984,7 @@ fn run(args: &[String]) -> (String, u8) {
         Some("disk") => disk(json),
         Some("net") => net(json),
         Some("user") => users(json),
-        Some(tool @ ("getenforce" | "sestatus")) => {
-            selinux_status::run(tool, tail, false)
-        }
+        Some(tool @ ("getenforce" | "sestatus")) => selinux_status::run(tool, tail, false),
         Some("completions") => completions::run(&args[1..]),
         Some("compose") => compose::run(tail),
         Some("--help" | "-h" | "help") | None => (completions::usage(), 0),
@@ -2697,15 +2695,14 @@ mod tests {
 
     #[test]
     fn web_token_rotate_refuses_non_pure_and_times_out_cleanly() {
-        let temp =
-            std::env::temp_dir().join(format!(
-                "oxctl-web-token-test-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
+        let temp = std::env::temp_dir().join(format!(
+            "oxctl-web-token-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let _ = std::fs::remove_dir_all(&temp);
         std::fs::create_dir_all(temp.join("run/oxidation")).unwrap();
         // Not Pure: plain refusal, no request file written.

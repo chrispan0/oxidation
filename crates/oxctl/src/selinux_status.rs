@@ -99,7 +99,10 @@ impl State {
         let read = |rel: &str| {
             std::fs::read_to_string(root.join(rel))
                 .ok()
-                .map(|s| s.trim_matches(|c| c == '\0' || char::is_whitespace(c)).to_string())
+                .map(|s| {
+                    s.trim_matches(|c| c == '\0' || char::is_whitespace(c))
+                        .to_string()
+                })
                 .filter(|s| !s.is_empty())
         };
         let selinux_config = read("etc/selinux/config");
@@ -111,7 +114,13 @@ impl State {
                 pure_config
                     .as_deref()
                     .and_then(|c| config_value(c, "selinux="))
-                    .map(|m| if m == "off" { "disabled".to_string() } else { m })
+                    .map(|m| {
+                        if m == "off" {
+                            "disabled".to_string()
+                        } else {
+                            m
+                        }
+                    })
             });
         let mut booleans = Vec::new();
         if let Ok(entries) = std::fs::read_dir(root.join("sys/fs/selinux/booleans")) {
@@ -156,9 +165,9 @@ impl State {
             Some(other) => Err(format!(
                 "unrecognised /sys/fs/selinux/enforce value {other:?}"
             )),
-            None if self.selinuxfs => Err(
-                "selinuxfs is mounted but /sys/fs/selinux/enforce is not readable".into(),
-            ),
+            None if self.selinuxfs => {
+                Err("selinuxfs is mounted but /sys/fs/selinux/enforce is not readable".into())
+            }
             None => Ok(Mode::Disabled),
         }
     }
@@ -531,10 +540,22 @@ mod tests {
         pure.mls = Some("0".into());
         pure.current_context = Some("user_u:user_r:admin_t".into());
         let out = sestatus(&pure, true, true).unwrap();
-        assert!(out.contains("SELinux root directory:         /etc/oxidation/selinux"), "{out}");
-        assert!(out.contains("Loaded policy name:             oxidation-pure"), "{out}");
-        assert!(out.contains("Policy MLS status:              disabled"), "{out}");
-        assert!(out.contains("Current context:                user_u:user_r:admin_t"), "{out}");
+        assert!(
+            out.contains("SELinux root directory:         /etc/oxidation/selinux"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Loaded policy name:             oxidation-pure"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Policy MLS status:              disabled"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Current context:                user_u:user_r:admin_t"),
+            "{out}"
+        );
         assert!(out.ends_with("Policy booleans:\nabrt_anon_write                             off\nabrt_handle_event                           on"), "{out}");
     }
 
@@ -554,7 +575,12 @@ mod tests {
     fn gnu_argument_behaviour() {
         let state = enforcing();
         // GNU getenforce ignores arguments, exit 0.
-        let (out, code) = run_state("getenforce", &["--help".into(), "extra".into()], true, &state);
+        let (out, code) = run_state(
+            "getenforce",
+            &["--help".into(), "extra".into()],
+            true,
+            &state,
+        );
         assert_eq!((out.as_str(), code), ("Enforcing", 0));
         // GNU sestatus: unknown option exits 255, usage on the
         // error channel (run() callers print nonzero to stderr).
@@ -564,10 +590,19 @@ mod tests {
         // Combined -vb and a stray non-option argument are fine.
         let (out, code) = run_state("sestatus", &["-vb".into(), "extra".into()], true, &state);
         assert_eq!(code, 0);
-        assert!(out.contains("Process contexts:") && out.contains("Policy booleans:"), "{out}");
+        assert!(
+            out.contains("Process contexts:") && out.contains("Policy booleans:"),
+            "{out}"
+        );
         // oxctl subcommand conventions: usage error exit 2.
-        assert_eq!(run_state("sestatus", &["--bogus".into()], false, &state).1, 2);
-        assert_eq!(run_state("getenforce", &["extra".into()], false, &state).1, 2);
+        assert_eq!(
+            run_state("sestatus", &["--bogus".into()], false, &state).1,
+            2
+        );
+        assert_eq!(
+            run_state("getenforce", &["extra".into()], false, &state).1,
+            2
+        );
     }
 
     #[test]
@@ -584,7 +619,9 @@ mod tests {
             current_context: Some("system_u:system_r:container_t:s0".into()),
             ..Default::default()
         };
-        assert!(json(&container).unwrap().contains("\"policy_loaded\":false"));
+        assert!(json(&container)
+            .unwrap()
+            .contains("\"policy_loaded\":false"));
         assert!(disabled.contains("\"current_context\":null"), "{disabled}");
     }
 
@@ -600,8 +637,17 @@ mod tests {
     #[test]
     fn config_parsing_skips_comments() {
         let config = "# SELINUX=disabled\nSELINUX=permissive\nSELINUXTYPE=targeted\n";
-        assert_eq!(config_value(config, "SELINUX=").as_deref(), Some("permissive"));
-        assert_eq!(config_value(config, "SELINUXTYPE=").as_deref(), Some("targeted"));
-        assert_eq!(config_value("selinux=off\n", "selinux=").as_deref(), Some("off"));
+        assert_eq!(
+            config_value(config, "SELINUX=").as_deref(),
+            Some("permissive")
+        );
+        assert_eq!(
+            config_value(config, "SELINUXTYPE=").as_deref(),
+            Some("targeted")
+        );
+        assert_eq!(
+            config_value("selinux=off\n", "selinux=").as_deref(),
+            Some("off")
+        );
     }
 }
