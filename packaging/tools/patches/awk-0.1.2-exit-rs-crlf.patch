@@ -1,5 +1,5 @@
 diff --git a/src/interp.rs b/src/interp.rs
-index 1f5266f..a62b857 100644
+index 1f5266f..ac49753 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
 @@ -21,7 +21,7 @@ pub struct Interp {
@@ -19,20 +19,27 @@ index 1f5266f..a62b857 100644
      pub filename: String,
      pub subsep: String,
      pub convfmt: String,
-@@ -49,6 +50,12 @@ pub struct Interp {
+@@ -49,8 +50,17 @@ pub struct Interp {
      pub match_len: usize,
      // set by nextfile: drop the current input file after this record
      nextfile: bool,
+-    // compiled patterns are reused across records instead of recompiled
+-    re_cache: RefCell<HashMap<String, Regex>>,
 +    // fields $0..$NF in a Vec (index = field number), not in the
 +    // globals HashMap: per-record field writes/reads were SipHash
 +    // lookups on "$n" keys. Slots above NF are cleared to uninit
 +    // (buffer kept for reuse) whenever NF shrinks, so a later NF
 +    // grow or field read above NF sees uninit, as before.
 +    fields: Vec<Scalar>,
-     // compiled patterns are reused across records instead of recompiled
-     re_cache: RefCell<HashMap<String, Regex>>,
++    // compiled patterns are reused across records instead of
++    // recompiled; Rc because Regex::clone does not share the
++    // DFA cache pool, so a cloned Regex rebuilds its DFA (with
++    // fresh mmap-backed cache) on every search
++    re_cache: RefCell<HashMap<String, Rc<Regex>>>,
      // ARGV/ARGC were seeded from the command line
-@@ -79,13 +86,14 @@ impl Interp {
+     args_seeded: bool,
+     rand_seeded: bool,
+@@ -79,13 +89,14 @@ impl Interp {
              globals: HashMap::new(),
              arrays: HashMap::new(),
              funcs: f,
@@ -48,7 +55,7 @@ index 1f5266f..a62b857 100644
              filename: String::new(),
              subsep: "\u{1c}".into(),
              convfmt: "%.6g".into(),
-@@ -107,6 +115,7 @@ impl Interp {
+@@ -107,6 +118,7 @@ impl Interp {
              match_start: 0,
              match_len: 0,
              nextfile: false,
@@ -56,7 +63,7 @@ index 1f5266f..a62b857 100644
              re_cache: RefCell::new(HashMap::new()),
              rand_seeded: false,
              rand_seed: 1.0,
-@@ -174,17 +183,17 @@ impl Interp {
+@@ -174,17 +186,17 @@ impl Interp {
          if let Err(e) = self.run_begin() {
              return self.fail(&e);
          }
@@ -81,7 +88,7 @@ index 1f5266f..a62b857 100644
          }
  
          if let Err(e) = self.run_end() {
-@@ -196,7 +205,7 @@ impl Interp {
+@@ -196,7 +208,7 @@ impl Interp {
      /// Walk ARGV[1..ARGC): `name=value` operands assign variables, the rest
      /// are files. Operands apply in order while input is read, so BEGIN sees
      /// them unset. With no file operand the standard input is read.
@@ -90,7 +97,7 @@ index 1f5266f..a62b857 100644
          let mut read_file = false;
          let mut i = 1i64;
          while (i as f64) < self.argc {
-@@ -232,15 +241,15 @@ impl Interp {
+@@ -232,15 +244,15 @@ impl Interp {
                          let _ = self.flush_out();
                          let _ = writeln!(self.stderr, "awk: cannot open {}: {}", s, e);
                          self.exit_code = Some(2);
@@ -110,7 +117,7 @@ index 1f5266f..a62b857 100644
              }
          }
          if !read_file {
-@@ -249,13 +258,10 @@ impl Interp {
+@@ -249,13 +261,10 @@ impl Interp {
              self.filename = "-".into();
              self.fnr = 0.0;
              if let Err(e) = self.run_input() {
@@ -126,7 +133,7 @@ index 1f5266f..a62b857 100644
      }
  
      /// Flush and close every file/pipe opened by print redirections.
-@@ -276,10 +282,13 @@ impl Interp {
+@@ -276,10 +285,13 @@ impl Interp {
      }
  
      fn run_begin(&mut self) -> Result<(), String> {
@@ -143,7 +150,7 @@ index 1f5266f..a62b857 100644
                      self.exit_code = Some(c);
                      return Ok(());
                  }
-@@ -289,10 +298,13 @@ impl Interp {
+@@ -289,10 +301,13 @@ impl Interp {
      }
  
      fn run_end(&mut self) -> Result<(), String> {
@@ -160,7 +167,7 @@ index 1f5266f..a62b857 100644
                      self.exit_code = Some(c);
                      return Ok(());
                  }
-@@ -303,24 +315,26 @@ impl Interp {
+@@ -303,24 +318,26 @@ impl Interp {
  
      /// Read main input from the shared stdin handle (same as getline).
      fn run_input(&mut self) -> Result<(), String> {
@@ -198,7 +205,7 @@ index 1f5266f..a62b857 100644
                  break;
              }
          }
-@@ -329,30 +343,58 @@ impl Interp {
+@@ -329,30 +346,58 @@ impl Interp {
  
      fn run_stream<R: Read>(&mut self, r: R) -> Result<(), String> {
          let mut reader = BufReader::new(r);
@@ -267,7 +274,7 @@ index 1f5266f..a62b857 100644
      /// Split $0 into fields per FS and set NF.
      fn set_record(&mut self, rec: &str) {
          // store $0
-@@ -364,9 +406,7 @@ impl Interp {
+@@ -364,9 +409,7 @@ impl Interp {
              self.set_field_str(i + 1, f);
          }
          // drop fields that the previous record left behind
@@ -278,7 +285,7 @@ index 1f5266f..a62b857 100644
      }
  
      /// Join the current fields with OFS into $0 (after a field assignment).
-@@ -377,34 +417,134 @@ impl Interp {
+@@ -377,34 +420,166 @@ impl Interp {
              if i > 1 {
                  out.push_str(&self.ofs);
              }
@@ -287,7 +294,9 @@ index 1f5266f..a62b857 100644
 +            if let Some(sc) = self.fields.get(i) {
 +                out.push_str(&scalar_str(sc, &self.convfmt));
 +            }
-+        }
+         }
+-        self.globals
+-            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
 +        self.set_field_str(0, &out);
 +    }
 +
@@ -304,9 +313,7 @@ index 1f5266f..a62b857 100644
 +    fn field_slot(&mut self, i: usize) -> &mut Scalar {
 +        if self.fields.len() <= i {
 +            self.fields.resize_with(i + 1, Scalar::empty);
-         }
--        self.globals
--            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
++        }
 +        &mut self.fields[i]
      }
  
@@ -397,22 +404,54 @@ index 1f5266f..a62b857 100644
 +
 +    /// match_re against $0 without cloning the record.
 +    fn match_record(&mut self, re_src: &str) -> bool {
-+        let re = match self.compile_re(re_src) {
-+            Ok(r) => r,
-+            Err(_) => return false,
++        // compute the span while $0 is borrowed, then store it
++        let span = {
++            let s = self.record_str();
++            self.match_span(re_src, s)
 +        };
-+        let s = self.record_str();
-+        let (start, len, found) = match re.find(s) {
-+            Some(m) => (
-+                s[..m.start()].chars().count(),
-+                s[m.start()..m.end()].chars().count(),
-+                true,
-+            ),
-+            None => (0, 0, false),
-+        };
-+        self.match_start = start;
-+        self.match_len = len;
-+        found
++        self.apply_span(span)
++    }
++
++    /// Leftmost match of `re_src` in `s` as (char start, char
++    /// len); None for no match, and Err for a pattern the regex
++    /// engine rejects (callers keep the previous RSTART/RLENGTH
++    /// then, as before). Plain-literal patterns (optionally
++    /// ^/$-anchored, or an alternation of literals) take a
++    /// substring-search path with exactly the regex engine's
++    /// leftmost-first span; everything else, and every pattern
++    /// under IGNORECASE, keeps the regex engine.
++    fn match_span(&self, re_src: &str, s: &str) -> Result<Option<(usize, usize)>, ()> {
++        if !self.ignorecase {
++            if let Some(span) = literal_span(re_src, s) {
++                return Ok(span.map(|(start, len)| {
++                    (char_count(&s[..start]), char_count(&s[start..start + len]))
++                }));
++            }
++        }
++        let re = self.compile_re(re_src).map_err(|_| ())?;
++        Ok(re.find(s).map(|m| {
++            // gawk counts characters, not bytes
++            (
++                char_count(&s[..m.start()]),
++                char_count(&s[m.start()..m.end()]),
++            )
++        }))
++    }
++
++    fn apply_span(&mut self, span: Result<Option<(usize, usize)>, ()>) -> bool {
++        match span {
++            Ok(Some((start, len))) => {
++                self.match_start = start;
++                self.match_len = len;
++                true
++            }
++            Ok(None) => {
++                self.match_start = 0;
++                self.match_len = 0;
++                false
++            }
++            Err(()) => false,
++        }
      }
  
      fn exec_main_rules(&mut self) -> Result<Flow, String> {
@@ -427,7 +466,7 @@ index 1f5266f..a62b857 100644
                              continue;
                          }
                      }
-@@ -423,8 +563,10 @@ impl Interp {
+@@ -423,8 +598,10 @@ impl Interp {
                              }
                              self.rng_active.insert(idx, true);
                          }
@@ -440,7 +479,7 @@ index 1f5266f..a62b857 100644
                          let end = self.eval(b)?;
                          if self.truthy(&end) {
                              self.rng_active.insert(idx, false);
-@@ -433,8 +575,11 @@ impl Interp {
+@@ -433,8 +610,11 @@ impl Interp {
                      }
                  }
              }
@@ -454,7 +493,71 @@ index 1f5266f..a62b857 100644
                  Flow::Next => return Ok(Flow::Next),
                  Flow::Exit(c) => {
                      self.exit_code = Some(c);
-@@ -653,15 +798,23 @@ impl Interp {
+@@ -462,44 +642,40 @@ impl Interp {
+     }
+ 
+     /// Compile a regex, honoring IGNORECASE. Patterns are cached because
+-    /// the same source is matched against every record.
+-    fn compile_re(&self, src: &str) -> Result<Regex, String> {
++    /// the same source is matched against every record. The Rc
++    /// keeps one Regex object (and its DFA cache) alive across
++    /// records; returning rx.clone() here made every search
++    /// rebuild the DFA from scratch.
++    fn compile_re(&self, src: &str) -> Result<Rc<Regex>, String> {
++        // cache hit without allocating the key string per record
++        if !self.ignorecase {
++            if let Some(rx) = self.re_cache.borrow().get(src) {
++                return Ok(rx.clone());
++            }
++        }
+         let pat = if self.ignorecase {
+             format!("(?i){}", src)
+         } else {
+             src.to_string()
+         };
+-        if let Some(rx) = self.re_cache.borrow().get(&pat) {
+-            return Ok(rx.clone());
++        if self.ignorecase {
++            if let Some(rx) = self.re_cache.borrow().get(&pat) {
++                return Ok(rx.clone());
++            }
+         }
+-        let rx = Regex::new(&pat).map_err(|e| e.to_string())?;
++        let rx = Rc::new(Regex::new(&pat).map_err(|e| e.to_string())?);
+         let mut cache = self.re_cache.borrow_mut();
+         // bound the cache: dynamic patterns must not grow it forever
+         if cache.len() >= 512 {
+             cache.clear();
+         }
+-        cache.insert(pat, rx.clone());
++        cache.insert(pat, Rc::clone(&rx));
+         Ok(rx)
+     }
+ 
+     fn match_re(&mut self, re_src: &str, s: &str) -> bool {
+-        let re = match self.compile_re(re_src) {
+-            Ok(r) => r,
+-            Err(_) => return false,
+-        };
+-        match re.find(s) {
+-            Some(m) => {
+-                // gawk counts characters, not bytes
+-                self.match_start = s[..m.start()].chars().count();
+-                self.match_len = s[m.start()..m.end()].chars().count();
+-                true
+-            }
+-            None => {
+-                self.match_start = 0;
+-                self.match_len = 0;
+-                false
+-            }
+-        }
++        let span = self.match_span(re_src, s);
++        self.apply_span(span)
+     }
+ 
+     // ----- statements -----
+@@ -653,15 +829,23 @@ impl Interp {
              Stmt::Print(args, redir) => {
                  let mut out = String::new();
                  if args.is_empty() {
@@ -482,7 +585,7 @@ index 1f5266f..a62b857 100644
                      }
                  }
                  out.push_str(&self.ors);
-@@ -759,20 +912,12 @@ impl Interp {
+@@ -759,20 +943,12 @@ impl Interp {
              Expr::Str(s) => Ok(Value::str(s.clone())),
              Expr::Regex(r) => {
                  // a regexp constant used as a value is `$0 ~ /re/`
@@ -506,7 +609,7 @@ index 1f5266f..a62b857 100644
              }
              // multi subscript: parts joined with SUBSEP
              Expr::Sublist(list) => {
-@@ -810,29 +955,58 @@ impl Interp {
+@@ -810,29 +986,58 @@ impl Interp {
                  Ok(v)
              }
              Expr::PlusAssign(t, r) => {
@@ -573,7 +676,7 @@ index 1f5266f..a62b857 100644
                  if rhs == 0.0 {
                      return Err("division by zero attempted".into());
                  }
-@@ -841,8 +1015,8 @@ impl Interp {
+@@ -841,8 +1046,8 @@ impl Interp {
                  Ok(v)
              }
              Expr::ModAssign(t, r) => {
@@ -584,7 +687,7 @@ index 1f5266f..a62b857 100644
                  if rhs == 0.0 {
                      return Err("division by zero attempted in %".into());
                  }
-@@ -851,81 +1025,83 @@ impl Interp {
+@@ -851,81 +1056,83 @@ impl Interp {
                  Ok(v)
              }
              Expr::PowAssign(t, r) => {
@@ -688,23 +791,29 @@ index 1f5266f..a62b857 100644
                  Ok(Value::str(s))
              }
              Expr::Lt(a, b) => self.cmp_op(a, b, |o| o == std::cmp::Ordering::Less),
-@@ -936,13 +1112,13 @@ impl Interp {
+@@ -936,15 +1143,15 @@ impl Interp {
              Expr::Ne(a, b) => self.cmp_op(a, b, |o| o != std::cmp::Ordering::Equal),
              Expr::Match(a, b) => {
                  let x = self.eval(a)?;
 -                let s = self.conv_str(&x);
+-                let re = self.regex_of(b)?;
+-                Ok(Value::num(if self.match_re(&re, &s) { 1.0 } else { 0.0 }))
 +                let s = self.conv_cow(&x);
-                 let re = self.regex_of(b)?;
-                 Ok(Value::num(if self.match_re(&re, &s) { 1.0 } else { 0.0 }))
++                let m = self.match_expr(&s, b)?;
++                Ok(Value::num(if m { 1.0 } else { 0.0 }))
              }
              Expr::NoMatch(a, b) => {
                  let x = self.eval(a)?;
 -                let s = self.conv_str(&x);
+-                let re = self.regex_of(b)?;
+-                Ok(Value::num(if self.match_re(&re, &s) { 0.0 } else { 1.0 }))
 +                let s = self.conv_cow(&x);
-                 let re = self.regex_of(b)?;
-                 Ok(Value::num(if self.match_re(&re, &s) { 0.0 } else { 1.0 }))
++                let m = self.match_expr(&s, b)?;
++                Ok(Value::num(if m { 0.0 } else { 1.0 }))
              }
-@@ -995,31 +1171,53 @@ impl Interp {
+             Expr::And(a, b) => {
+                 let x = self.eval(a)?;
+@@ -995,31 +1202,53 @@ impl Interp {
          sstr(v, &self.convfmt)
      }
  
@@ -771,7 +880,27 @@ index 1f5266f..a62b857 100644
          }
      }
  
-@@ -1069,7 +1267,9 @@ impl Interp {
+@@ -1060,6 +1289,19 @@ impl Interp {
+         }
+     }
+ 
++    /// match_re with the pattern taken from an expression: a
++    /// regex/string constant is borrowed instead of cloned per
++    /// record; anything else evaluates exactly as regex_of did.
++    fn match_expr(&mut self, s: &str, e: &Expr) -> Result<bool, String> {
++        match e {
++            Expr::Regex(r) | Expr::Str(r) => Ok(self.match_re(r, s)),
++            other => {
++                let re = self.regex_of(other)?;
++                Ok(self.match_re(&re, s))
++            }
++        }
++    }
++
+     fn subscript_key(&mut self, e: &Expr) -> Result<String, String> {
+         let v = self.eval(e)?;
+         if v.is_array() {
+@@ -1069,7 +1311,9 @@ impl Interp {
      }
  
      fn ensure_array(&mut self, name: &str) -> ArrayRef {
@@ -782,7 +911,7 @@ index 1f5266f..a62b857 100644
              if name == "ENVIRON" && a.borrow().is_empty() {
                  for (k, v) in std::env::vars() {
                      a.borrow_mut().insert(k, Value::str(v));
-@@ -1100,6 +1300,7 @@ impl Interp {
+@@ -1100,6 +1344,7 @@ impl Interp {
              "FS" => return Ok(Value::str(self.fs.clone())),
              "OFS" => return Ok(Value::str(self.ofs.clone())),
              "ORS" => return Ok(Value::str(self.ors.clone())),
@@ -790,7 +919,7 @@ index 1f5266f..a62b857 100644
              "FILENAME" => return Ok(Value::str(self.filename.clone())),
              "SUBSEP" => return Ok(Value::str(self.subsep.clone())),
              "RSTART" => return Ok(Value::num(self.match_start as f64 + 1.0)),
-@@ -1147,15 +1348,14 @@ impl Interp {
+@@ -1147,15 +1392,14 @@ impl Interp {
                          v.to_num() as usize
                      };
                      self.nf = n as f64;
@@ -808,7 +937,7 @@ index 1f5266f..a62b857 100644
                  "FILENAME" => self.filename = self.conv_str(&v),
                  "SUBSEP" => self.subsep = self.conv_str(&v),
                  "RSTART" => self.match_start = (v.to_num() - 1.0) as usize,
-@@ -1181,8 +1381,14 @@ impl Interp {
+@@ -1181,8 +1425,14 @@ impl Interp {
                              },
                          );
                      } else {
@@ -825,7 +954,7 @@ index 1f5266f..a62b857 100644
                      }
                  }
              },
-@@ -1195,7 +1401,7 @@ impl Interp {
+@@ -1195,7 +1445,7 @@ impl Interp {
                      if v.is_array() {
                          return Err("array in field assign".into());
                      }
@@ -834,7 +963,7 @@ index 1f5266f..a62b857 100644
                      if (i as f64) > self.nf {
                          self.nf = i as f64;
                      }
-@@ -1264,8 +1470,7 @@ impl Interp {
+@@ -1264,8 +1514,7 @@ impl Interp {
          match name {
              "length" => {
                  if args.is_empty() {
@@ -844,7 +973,7 @@ index 1f5266f..a62b857 100644
                  }
                  let v = self.eval(&args[0])?;
                  if let Value::Array(a) = v {
-@@ -1339,10 +1544,8 @@ impl Interp {
+@@ -1339,10 +1588,8 @@ impl Interp {
                  a.borrow_mut().clear();
                  let parts = split_fields(&s, &fs, self.ignorecase);
                  for (i, p) in parts.iter().enumerate() {
@@ -857,7 +986,128 @@ index 1f5266f..a62b857 100644
                  }
                  Ok(Value::num(parts.len() as f64))
              }
-@@ -1958,29 +2161,112 @@ thread_local! {
+@@ -1453,9 +1700,8 @@ impl Interp {
+             }
+             "match" => {
+                 let v = self.eval(&args[0])?;
+-                let s = self.conv_str(&v);
+-                let re = self.regex_of(&args[1])?;
+-                if self.match_re(&re, &s) {
++                let s = self.conv_cow(&v);
++                if self.match_expr(&s, &args[1])? {
+                     Ok(Value::num(self.match_start as f64 + 1.0))
+                 } else {
+                     self.match_start = 0;
+@@ -1856,6 +2102,108 @@ impl Interp {
+     }
+ }
+ 
++/// Character count for RSTART/RLENGTH; ASCII (the common case)
++/// needs no per-char decode.
++fn char_count(s: &str) -> usize {
++    if s.is_ascii() {
++        s.len()
++    } else {
++        s.chars().count()
++    }
++}
++
++/// True when `pat` is a non-empty literal in the regex dialect
++/// compile_re feeds the regex crate: no metacharacter and no
++/// escape, so the pattern matches exactly itself. (`-`, `,`,
++/// `/`, space and non-ASCII are literal outside a class.)
++fn is_plain_literal(pat: &str) -> bool {
++    !pat.is_empty()
++        && !pat.bytes().any(|b| {
++            matches!(
++                b,
++                b'.' | b'['
++                    | b']'
++                    | b'('
++                    | b')'
++                    | b'*'
++                    | b'+'
++                    | b'?'
++                    | b'{'
++                    | b'}'
++                    | b'|'
++                    | b'^'
++                    | b'$'
++                    | b'\\'
++            )
++        })
++}
++
++/// Byte span (start, len) of the leftmost match when `pat` is a
++/// plain literal, a ^- and/or $-anchored literal, or an
++/// alternation of plain literals; outer None when it is none of
++/// those (the regex engine decides), inner None for no match.
++/// Anchors here are the regex crate's default ^/$ (start/end of
++/// the whole string, no multiline), and alternation keeps the
++/// engine's leftmost-first rule: the earliest start wins, ties
++/// go to the earliest alternative. An anchored alternation
++/// (^a|b) is not this shape and falls through.
++fn literal_span(pat: &str, s: &str) -> Option<Option<(usize, usize)>> {
++    let (anchored_start, rest) = match pat.strip_prefix('^') {
++        Some(r) => (true, r),
++        None => (false, pat),
++    };
++    let (anchored_end, lit) = match rest.strip_suffix('$') {
++        Some(r) => (true, r),
++        None => (false, rest),
++    };
++    if anchored_start || anchored_end {
++        if !is_plain_literal(lit) {
++            return None;
++        }
++        return Some(match (anchored_start, anchored_end) {
++            (true, true) => (s == lit).then_some((0, lit.len())),
++            (true, false) => s.starts_with(lit).then_some((0, lit.len())),
++            (false, true) => s
++                .ends_with(lit)
++                .then_some((s.len() - lit.len(), lit.len())),
++            (false, false) => unreachable!(),
++        });
++    }
++    if is_plain_literal(pat) {
++        return Some(s.find(pat).map(|start| (start, pat.len())));
++    }
++    // alternation of plain literals: every alternative must be
++    // one, and there must be at least two (one was handled above)
++    let mut best: Option<(usize, usize)> = None;
++    let mut count = 0;
++    for alt in pat.split('|') {
++        if !is_plain_literal(alt) {
++            return None;
++        }
++        count += 1;
++        if let Some(start) = s.find(alt) {
++            // strictly earlier start replaces; a tie keeps the
++            // earlier alternative, as leftmost-first requires
++            if best.is_none_or(|(b, _)| start < b) {
++                best = Some((start, alt.len()));
++                if start == 0 {
++                    // no alternative can start earlier, and a
++                    // later one cannot win the tie at 0 either;
++                    // but the rest must still be validated as
++                    // literals before this shape is accepted
++                    for rest in pat.split('|').skip(count) {
++                        if !is_plain_literal(rest) {
++                            return None;
++                        }
++                    }
++                    return Some(best);
++                }
++            }
++        }
++    }
++    (count >= 2).then_some(best)
++}
++
+ fn default_print() -> Stmt {
+     Stmt::Print(vec![Expr::Field(Box::new(Expr::Num(0.0)))], None)
+ }
+@@ -1958,29 +2306,112 @@ thread_local! {
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -975,7 +1225,7 @@ index 1f5266f..a62b857 100644
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +2274,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1988,7 +2419,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -984,7 +1234,7 @@ index 1f5266f..a62b857 100644
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +2283,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1997,8 +2428,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
          }
          cache.insert(pat, built.clone());
          match built {
@@ -995,7 +1245,7 @@ index 1f5266f..a62b857 100644
          }
      })
  }
-@@ -2030,33 +2316,37 @@ fn inf_str(n: f64) -> String {
+@@ -2030,33 +2461,37 @@ fn inf_str(n: f64) -> String {
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {

@@ -234,8 +234,17 @@ build_findutils() {
 # and plain-variable `+=` fast paths, exact short-integer
 # input parsing, borrowed numeric field/variable reads in
 # arithmetic (no Scalar clone per read), borrowed `print $n`,
-# and lazy number-to-string (a numeric result's string form is
-# formatted on demand, not allocated per operation). The
+# lazy number-to-string (a numeric result's string form is
+# formatted on demand, not allocated per operation), and
+# pattern-path work: compiled regexes cached in Rc (a cloned
+# Regex does not share the DFA cache pool, so the old cache
+# rebuilt the DFA on every record: `/ox.*on/ {c++}` 10921 ->
+# 388 ms, median of 12 interleaved runs, same corpus/host,
+# gawk ~89 ms, still ~4.4x slower, no parity claim), a
+# substring-search fast path for plain-literal, ^/$-anchored
+# literal, and literal-alternation patterns (`/oxidation/
+# {c++}` 614 -> 319 ms, `/^oxidation/` 3309 -> 317 ms), and
+# borrowed `~`/`!~`/`match()` pattern constants. The
 # globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

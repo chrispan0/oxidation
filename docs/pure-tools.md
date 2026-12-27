@@ -23,9 +23,9 @@ total matches the laptop LTO measurement in
 | `xargs` | uutils findutils | 0.11.0 (crates.io, + local patch below) | 815,864 B | 1,000,000 B |
 | `grep` | uutils grep (`uu_grep`) | 0.2.0 (crates.io, + local patches below) | 1,851,992 B | 2,750,000 B |
 | `sed` | uutils sed | 0.3.0 (crates.io, + local patch below) | 2,827,352 B | 3,500,000 B |
-| `awk` | hakuxyz/awk | 0.1.2 (crates.io, + local patch below) | 2,474,888 B | 3,250,000 B |
+| `awk` | hakuxyz/awk | 0.1.2 (crates.io, + local patch below) | 2,483,080 B | 3,250,000 B |
 | `tar` | uutils tar (`tarapp`) | git `c7d45d2cbb35cacf0efd16e9a746579463bc37ab` (+ local patch below) | 2,085,848 B | 2,500,000 B |
-| **total** | | | **13,599,744 B** | **16,000,000 B** |
+| **total** | | | **13,607,936 B** | **16,000,000 B** |
 
 Budgets are enforced by both rootfs builders
 (`scripts/pure-build-rootfs.sh --tools-dir`, required, and
@@ -355,7 +355,25 @@ Six layers, all recorded, none overstated:
   `{print $1,$2}` improved 1.21x (495 -> 407 ms, gawk ~137 ms)
   and the regex-pattern count 1.26x (846 -> 673 ms, gawk
   ~77 ms, still regex-engine bound); pure BEGIN-loop
-  arithmetic is interpreter-bound and barely moved.
+  arithmetic is interpreter-bound and barely moved. A fourth
+  step attacks the pattern path itself: the compiled-regex
+  cache returned a cloned `Regex` per record, and a clone does
+  not share the DFA cache pool, so every search rebuilt the
+  DFA (mmap-backed) from scratch; caching in `Rc` keeps one
+  engine alive. Plain-literal, `^`/`$`-anchored literal, and
+  literal-alternation patterns also take a substring-search
+  path with the engine's leftmost-first span (IGNORECASE and
+  every other pattern keep the engine), and `~`/`!~`/`match()`
+  borrow pattern constants instead of cloning them. Measured
+  2026-12-27, same corpus/host, median of 12 interleaved runs,
+  output byte-identical, 350-case differential vs the previous
+  build clean: `/oxidation/ {c++}` 614 -> 319 ms (1.92x, gawk
+  ~72 ms, gap 8.5x -> 4.4x), `/^oxidation/` 3309 -> 317 ms
+  (10.4x), `/x y$/` 2600 -> 299 ms (8.7x), and general regex
+  `/ox.*on/` 10921 -> 388 ms (28x, gawk ~89 ms). awk remains
+  slower than gawk on every workload measured; the remaining
+  pattern-count cost is the per-record field split and
+  interpreter, not the match.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
