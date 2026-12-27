@@ -1,0 +1,842 @@
+Speed up find: buffered output, native glob, cached -ls owners
+
+Profiled 2026-12-27 on BITSoc against GNU findutils 4.10 over a
+34,561-entry tree (30,000 files, 60x25x1 directories, warm cache,
+medians of 15 interleaved runs, output to /dev/null). Traversal
+alone was at parity (find tree -false 53 ms vs GNU 48 ms); the
+gaps were per-entry costs on top of it:
+
+- Output: Printer flushed after every entry on the raw
+  line-buffered stdout handle, one write(2) per matched file
+  (576 writes for a 576-entry subtree; GNU needed 5).
+  -fprint/-fprintf/-fls wrote unbuffered per entry too.
+- -name/-path/-iname globs ran through the oniguruma regex
+  engine per entry (~27 ms of an 85 ms -name run).
+- -ls called getpwuid/getgrgid (mutex-serialized in uucore) and
+  chrono strftime per entry: 884 ms vs GNU 235 ms.
+- process_dir cloned a PathBuf parent for every entry.
+
+Fix, semantics-identical (49-case differential vs the unpatched
+binary byte-identical in stdout and exit status, including
+-print/-exec interleaving, -ok prompt order, broken-pipe exit 0
+and /dev/full exit 1 with one message; the one visible change
+is -fprint to a full device now reports once instead of once
+per entry, like GNU):
+
+- Standard output is buffered in 64 KiB blocks when it is a pipe
+  or file and line-buffered at a terminal, like GNU; flushed
+  before -exec/-ok child commands and at the end of the walk,
+  where a failure is reported once with exit 1 (broken pipe
+  keeps the walk's status). -fprint/-fprint0/-fprintf/-fls
+  targets are buffered the same way and flushed in finished();
+  a -printf \c still flushes immediately.
+- Bracket-free globs (* ? \ literals, the -name '*.txt' common
+  case) match natively with star backtracking, anchored, ?
+  matching any one character including newline, exactly as the
+  regex translation behaved. Bracket expressions and caseless
+  non-ASCII patterns keep the oniguruma path; a caseless ASCII
+  pattern against a non-ASCII candidate also falls back to it,
+  preserving Unicode case folding (Kelvin sign folds to k).
+- -ls caches owner/group names by id and formats its date
+  without strftime (byte-identical "%b %e %H:%M").
+- process_dir only allocates the parent path when it changes.
+
+Measured after (same tree/method): default print 85 -> 74 ms
+(GNU 52), -name '*.txt' 82 -> 62 ms (GNU 62), -print0 87 -> 65
+(GNU 51), -printf '%p\n' 96 -> 69 (GNU 56), -fprint 96 -> 53
+(GNU 46), -ls 884 -> 189 ms (GNU 235, faster on this workload).
+Still slower than GNU on plain traversal+print and on
+metadata predicates (-mtime 130 ms vs GNU 92; each entry is
+lstat'ed by full path where GNU stats relative to the directory
+fd, which walkdir does not expose). No general faster-than-GNU
+claim.
+
+Oxidation Pure local patch, applied by
+packaging/tools/build-tools.sh to the pinned crates.io
+findutils 0.11.0 source (sha256-verified), after the newerxy
+and xargs patches. Drop it when a pin bump carries the fixes
+upstream; a FINDUTILS_VERSION bump without updating the patch
+fails the build closed.
+
+diff -ruN a/src/find/matchers/exec.rs b/src/find/matchers/exec.rs
+--- a/src/find/matchers/exec.rs	2026-12-27 17:18:02.487981375 +0000
++++ b/src/find/matchers/exec.rs	2026-12-27 17:18:02.492190846 +0000
+@@ -155,6 +155,8 @@
+                 }
+             }
+         }
++        // Buffered -print output belongs ahead of the child's.
++        matcher_io.flush_output();
+         match command.status() {
+             Ok(status) => status.success(),
+             Err(e) => {
+@@ -206,6 +208,8 @@
+     }
+ 
+     fn run_command(&self, command: &mut argmax::Command, matcher_io: &mut MatcherIO) {
++        // Buffered -print output belongs ahead of the child's.
++        matcher_io.flush_output();
+         match command.status() {
+             Ok(status) => {
+                 if !status.success() {
+diff -ruN a/src/find/matchers/glob.rs b/src/find/matchers/glob.rs
+--- a/src/find/matchers/glob.rs	2026-12-27 17:18:02.488070549 +0000
++++ b/src/find/matchers/glob.rs	2026-12-27 17:18:02.492280161 +0000
+@@ -150,29 +150,190 @@
+     Some(regex)
+ }
+ 
++/// One token of a bracket-free glob, matched natively instead of
++/// through the oniguruma regex below. `-name '*.txt'` is the common
++/// case and the regex engine cost ~0.8 us per directory entry
++/// (measured 2026-12-27, 34.5k-entry tree); the token matcher is a
++/// plain scan with star backtracking and no allocation for ASCII.
++#[derive(Clone, Copy, PartialEq)]
++enum Token {
++    Literal(char),
++    /// `?`: any single character, newline included, as the regex
++    /// `.` it replaces also matches a newline in a file name.
++    AnyChar,
++    /// `*`: any run of characters, possibly empty.
++    Star,
++}
++
++enum FastPattern {
++    Tokens(Vec<Token>),
++    /// A trailing unescaped backslash never matches (fnmatch rule
++    /// glob_to_regex encodes by returning None).
++    Never,
++}
++
++/// Tokenize a glob for the native matcher, or return None when the
++/// pattern needs the regex path: a `[` may start a bracket
++/// expression (or be a literal when malformed, which only
++/// extract_bracket_expr can decide), and a caseless pattern with
++/// non-ASCII literals needs oniguruma's Unicode case folding.
++fn fast_pattern(pattern: &str, caseless: bool) -> Option<FastPattern> {
++    let mut tokens = Vec::new();
++    let mut chars = pattern.chars();
++    while let Some(ch) = chars.next() {
++        match ch {
++            '[' => return None,
++            '*' => {
++                if tokens.last() != Some(&Token::Star) {
++                    tokens.push(Token::Star);
++                }
++            }
++            '?' => tokens.push(Token::AnyChar),
++            '\\' => match chars.next() {
++                Some(literal) => {
++                    if caseless && !literal.is_ascii() {
++                        return None;
++                    }
++                    tokens.push(Token::Literal(literal));
++                }
++                None => return Some(FastPattern::Never),
++            },
++            literal => {
++                if caseless && !literal.is_ascii() {
++                    return None;
++                }
++                tokens.push(Token::Literal(literal));
++            }
++        }
++    }
++    Some(FastPattern::Tokens(tokens))
++}
++
++/// Full-string token match with star backtracking. `chars` is the
++/// candidate as chars; literal comparison is ASCII-caseless when
++/// `caseless` (the caller keeps non-ASCII candidates on the regex
++/// path in that case, where folding is Unicode-aware).
++fn tokens_match<T: Copy>(
++    tokens: &[Token],
++    chars: &[T],
++    caseless: bool,
++    to_char: impl Fn(T) -> char,
++) -> bool {
++    let literal_eq = |a: char, b: char| {
++        if caseless {
++            a.eq_ignore_ascii_case(&b)
++        } else {
++            a == b
++        }
++    };
++    let (mut t, mut s) = (0, 0);
++    // Last star seen and the candidate position it had consumed up
++    // to, for backtracking when the rest of the pattern fails.
++    let mut star: Option<(usize, usize)> = None;
++    while s < chars.len() {
++        match tokens.get(t) {
++            Some(Token::Literal(literal)) if literal_eq(*literal, to_char(chars[s])) => {
++                t += 1;
++                s += 1;
++            }
++            Some(Token::AnyChar) => {
++                t += 1;
++                s += 1;
++            }
++            Some(Token::Star) => {
++                star = Some((t, s));
++                t += 1;
++            }
++            _ => match star {
++                Some((star_t, star_s)) => {
++                    t = star_t + 1;
++                    s = star_s + 1;
++                    star = Some((star_t, s));
++                }
++                None => return false,
++            },
++        }
++    }
++    // Only stars may remain once the candidate is exhausted.
++    tokens[t..].iter().all(|token| *token == Token::Star)
++}
++
+ /// An fnmatch()-style glob matcher.
+ pub struct Pattern {
+     regex: Option<Regex>,
++    fast: Option<FastPattern>,
++    caseless: bool,
+ }
+ 
+ impl Pattern {
+     /// Parse an fnmatch()-style glob.
+     pub fn new(pattern: &str, caseless: bool) -> Self {
+-        let options = if caseless {
+-            RegexOptions::REGEX_OPTION_IGNORECASE
++        let fast = fast_pattern(pattern, caseless);
++        // The regex is only compiled for patterns the native
++        // matcher cannot take.
++        let regex = if fast.is_some() {
++            None
+         } else {
+-            RegexOptions::REGEX_OPTION_NONE
++            let options = if caseless {
++                RegexOptions::REGEX_OPTION_IGNORECASE
++            } else {
++                RegexOptions::REGEX_OPTION_NONE
++            };
++            // As long as glob_to_regex() is correct, this should never fail
++            glob_to_regex(pattern).map(|r| parse_bre(&r, options).unwrap())
+         };
+-
+-        // As long as glob_to_regex() is correct, this should never fail
+-        let regex = glob_to_regex(pattern).map(|r| parse_bre(&r, options).unwrap());
+-        Self { regex }
++        Self {
++            regex,
++            fast,
++            caseless,
++        }
+     }
+ 
+     /// Test if this pattern matches a string.
+     pub fn matches(&self, string: &str) -> bool {
+-        self.regex.as_ref().is_some_and(|r| r.is_match(string))
++        match &self.fast {
++            Some(FastPattern::Never) => false,
++            Some(FastPattern::Tokens(tokens)) => {
++                if self.caseless && !string.is_ascii() {
++                    // Unicode case folding is the regex engine's
++                    // job; compile it on the spot for this rare
++                    // candidate. The pattern itself is bracket-free
++                    // and ASCII-literal, so glob_to_regex succeeds.
++                    let regex = glob_to_regex(&tokens_to_glob(tokens))
++                        .map(|r| parse_bre(&r, RegexOptions::REGEX_OPTION_IGNORECASE).unwrap());
++                    return regex.is_some_and(|r| r.is_match(string));
++                }
++                if string.is_ascii() {
++                    // Bytes are chars here; no collecting needed.
++                    tokens_match(tokens, string.as_bytes(), self.caseless, char::from)
++                } else {
++                    let chars: Vec<char> = string.chars().collect();
++                    tokens_match(tokens, &chars, self.caseless, |c| c)
++                }
++            }
++            None => self.regex.as_ref().is_some_and(|r| r.is_match(string)),
++        }
++    }
++}
++
++/// Rebuild a glob string from native tokens, for the caseless
++/// non-ASCII-candidate fallback above. Literals that glob syntax
++/// would read as operators are escaped.
++fn tokens_to_glob(tokens: &[Token]) -> String {
++    let mut glob = String::new();
++    for token in tokens {
++        match token {
++            Token::Star => glob.push('*'),
++            Token::AnyChar => glob.push('?'),
++            Token::Literal(literal) => {
++                if matches!(literal, '*' | '?' | '[' | '\\') {
++                    glob.push('\\');
++                }
++                glob.push(*literal);
++            }
++        }
+     }
++    glob
+ }
+ 
+ #[cfg(test)]
+@@ -255,4 +416,42 @@
+     fn incomplete_escape_matches() {
+         assert!(!Pattern::new(r"foo\", false).matches("\n"));
+     }
++
++    #[test]
++    fn fast_path_matches() {
++        // Anchored at both ends, like the regex it replaces.
++        assert!(Pattern::new("file", false).matches("file"));
++        assert!(!Pattern::new("file", false).matches("xfilex"));
++        assert!(!Pattern::new("", false).matches("x"));
++        assert!(Pattern::new("", false).matches(""));
++        assert!(Pattern::new("*.txt", false).matches(".txt"));
++        assert!(Pattern::new("*.txt", false).matches("a.b.txt"));
++        assert!(!Pattern::new("*.txt", false).matches("a.txt.bak"));
++        // `?` is one character, newline and multibyte included.
++        assert!(Pattern::new("a?b", false).matches("a\nb"));
++        assert!(Pattern::new("?x", false).matches("éx"));
++        assert!(!Pattern::new("??x", false).matches("éx"));
++        // Escaped operators are literals.
++        assert!(Pattern::new(r"a\*b\?c\\d", false).matches(r"a*b?c\d"));
++        assert!(!Pattern::new(r"a\*b", false).matches("aXXb"));
++        // Star backtracking.
++        assert!(Pattern::new("*a*a*a*b", false).matches("aaab"));
++        assert!(!Pattern::new("*a*a*a*b", false).matches("aaa"));
++        assert!(Pattern::new("**", false).matches("anything"));
++        // Bracket patterns still take the regex path.
++        assert!(Pattern::new("f[io]le", false).matches("file"));
++        assert!(!Pattern::new("f[io]le", false).matches("fale"));
++        assert!(Pattern::new("foo[bar", false).matches("foo[bar"));
++    }
++
++    #[test]
++    fn fast_path_caseless() {
++        assert!(Pattern::new("*.TXT", true).matches("a.txt"));
++        assert!(!Pattern::new("*.TXT", true).matches("a.txx"));
++        // Non-ASCII candidate under a caseless ASCII pattern keeps
++        // the regex engine's Unicode folding: the Kelvin sign
++        // folds to k.
++        assert!(Pattern::new("k", true).matches("\u{212A}"));
++        assert!(!Pattern::new("k", false).matches("\u{212A}"));
++    }
+ }
+diff -ruN a/src/find/matchers/ls.rs b/src/find/matchers/ls.rs
+--- a/src/find/matchers/ls.rs	2026-12-27 17:18:02.488262268 +0000
++++ b/src/find/matchers/ls.rs	2026-12-27 17:18:02.492509646 +0000
+@@ -3,12 +3,31 @@
+ // For the full copyright and license information, please view the LICENSE
+ // file that was distributed with this source code.
+ 
+-use chrono::DateTime;
++use chrono::{DateTime, Datelike, Timelike};
+ use std::{
++    cell::RefCell,
+     fs::File,
+-    io::{stderr, Write},
++    io::{stderr, BufWriter, Write},
+ };
+ 
++/// "%b %e %H:%M" without chrono's strftime machinery, which cost
++/// more than the rest of an -ls line combined (measured
++/// 2026-12-27). Chrono's %b is the English month abbreviation
++/// regardless of locale, and %e is the space-padded day, so this
++/// produces byte-identical output.
++fn format_ls_date(local: DateTime<chrono::Local>) -> String {
++    const MONTHS: [&str; 12] = [
++        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
++    ];
++    format!(
++        "{} {:2} {:02}:{:02}",
++        MONTHS[(local.month() - 1) as usize],
++        local.day(),
++        local.hour(),
++        local.minute()
++    )
++}
++
+ use super::{Matcher, MatcherIO, StdoutErrors, WalkEntry};
+ 
+ #[cfg(windows)]
+@@ -39,15 +58,28 @@
+ }
+ 
+ pub struct Ls {
+-    output_file: Option<File>,
++    /// -fls target, buffered and flushed in finished().
++    output_file: Option<RefCell<BufWriter<File>>>,
+     stdout_errors: StdoutErrors,
++    /// Owner names by id: a tree usually has a handful of owners,
++    /// and uucore::entries serializes getpwuid/getgrgid behind a
++    /// mutex on every call. GNU find caches these too.
++    #[cfg(unix)]
++    users: RefCell<std::collections::HashMap<u32, String>>,
++    #[cfg(unix)]
++    groups: RefCell<std::collections::HashMap<u32, String>>,
+ }
+ 
+ impl Ls {
+     pub fn new(output_file: Option<File>) -> Self {
+         Self {
+-            output_file,
++            output_file: output_file
++                .map(|file| RefCell::new(BufWriter::with_capacity(64 * 1024, file))),
+             stdout_errors: StdoutErrors::default(),
++            #[cfg(unix)]
++            users: RefCell::new(std::collections::HashMap::new()),
++            #[cfg(unix)]
++            groups: RefCell::new(std::collections::HashMap::new()),
+         }
+     }
+ 
+@@ -76,15 +108,29 @@
+         // Fall back to the numeric id when the uid/gid has no passwd/group entry
+         // (unmapped owner) — matching GNU find, which never crashes. uucore::entries
+         // serializes the non-thread-safe getpwuid/getgrgid behind a mutex.
+-        let user =
+-            uucore::entries::uid2usr(metadata.uid()).unwrap_or_else(|_| metadata.uid().to_string());
+-        let group =
+-            uucore::entries::gid2grp(metadata.gid()).unwrap_or_else(|_| metadata.gid().to_string());
++        let user = self
++            .users
++            .borrow_mut()
++            .entry(metadata.uid())
++            .or_insert_with(|| {
++                uucore::entries::uid2usr(metadata.uid())
++                    .unwrap_or_else(|_| metadata.uid().to_string())
++            })
++            .clone();
++        let group = self
++            .groups
++            .borrow_mut()
++            .entry(metadata.gid())
++            .or_insert_with(|| {
++                uucore::entries::gid2grp(metadata.gid())
++                    .unwrap_or_else(|_| metadata.gid().to_string())
++            })
++            .clone();
+         let size = metadata.size();
+         let last_modified = {
+             let system_time = metadata.modified().unwrap();
+             let local: DateTime<chrono::Local> = system_time.into();
+-            local.format("%b %e %H:%M")
++            format_ls_date(local)
+         };
+         let mut path = file_info.path().to_string_lossy().into_owned();
+         if file_info.file_type().is_symlink() {
+@@ -165,7 +211,7 @@
+         let last_modified = {
+             let system_time = metadata.modified().unwrap();
+             let local: DateTime<chrono::Local> = system_time.into();
+-            local.format("%b %e %H:%M")
++            format_ls_date(local)
+         };
+         let path = file_info.path().to_string_lossy();
+ 
+@@ -204,7 +250,7 @@
+ impl Matcher for Ls {
+     fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
+         if let Some(file) = &self.output_file {
+-            self.print(file_info, matcher_io, file, true);
++            self.print(file_info, matcher_io, &mut *file.borrow_mut(), true);
+         } else {
+             self.print(
+                 file_info,
+@@ -216,6 +262,15 @@
+         true
+     }
+ 
++    fn finished(&self, matcher_io: &mut MatcherIO) {
++        if let Some(file) = &self.output_file {
++            if let Err(e) = file.borrow_mut().flush() {
++                let _ = writeln!(&mut stderr(), "Error writing output file: {e}");
++                matcher_io.set_exit_code(1);
++            }
++        }
++    }
++
+     fn has_side_effects(&self) -> bool {
+         true
+     }
+diff -ruN a/src/find/matchers/mod.rs b/src/find/matchers/mod.rs
+--- a/src/find/matchers/mod.rs	2026-12-27 17:18:02.489059186 +0000
++++ b/src/find/matchers/mod.rs	2026-12-27 17:18:02.493483320 +0000
+@@ -199,6 +199,12 @@
+     pub fn confirm(&self, prompt: &str) -> bool {
+         self.deps.confirm(prompt)
+     }
++
++    /// Flush buffered standard output before a child command runs,
++    /// so output already printed stays ahead of the child's.
++    pub fn flush_output(&self) {
++        let _ = self.deps.flush_output();
++    }
+ }
+ 
+ /// Handles failed writes to standard output. A closed pipe ends the walk; any
+@@ -225,6 +231,25 @@
+         }
+         matcher_io.set_exit_code(1);
+     }
++
++    /// The same reporting for the final flush of buffered stdout,
++    /// after the walk: a closed pipe keeps the walk's exit status
++    /// (the pipe closing is not an error), anything else is
++    /// reported once and returns status 1.
++    pub(crate) fn handle_final_flush(&self, error: &std::io::Error) -> i32 {
++        if error.kind() == std::io::ErrorKind::BrokenPipe {
++            return 0;
++        }
++        if !self.reported.replace(true) {
++            let _ = writeln!(
++                &mut stderr(),
++                "{}: 'standard output': {}",
++                crate::find::program_name(),
++                strip_errno(error)
++            );
++        }
++        1
++    }
+ }
+ 
+ /// A basic interface that can be used to determine whether a directory entry
+diff -ruN a/src/find/matchers/printer.rs b/src/find/matchers/printer.rs
+--- a/src/find/matchers/printer.rs	2026-12-27 17:18:02.488494317 +0000
++++ b/src/find/matchers/printer.rs	2026-12-27 17:18:02.492705510 +0000
+@@ -4,8 +4,9 @@
+ // license that can be found in the LICENSE file or at
+ // https://opensource.org/licenses/MIT.
+ 
++use std::cell::RefCell;
+ use std::fs::File;
+-use std::io::{stderr, Write};
++use std::io::{stderr, BufWriter, Write};
+ 
+ use super::{Matcher, MatcherIO, StdoutErrors, WalkEntry};
+ 
+@@ -14,11 +15,11 @@
+     Null,
+ }
+ 
+-impl std::fmt::Display for PrintDelimiter {
+-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++impl PrintDelimiter {
++    fn byte(&self) -> u8 {
+         match self {
+-            Self::Newline => writeln!(f),
+-            Self::Null => write!(f, "\0"),
++            Self::Newline => b'\n',
++            Self::Null => 0,
+         }
+     }
+ }
+@@ -26,7 +27,10 @@
+ /// This matcher just prints the name of the file to stdout.
+ pub struct Printer {
+     delimiter: PrintDelimiter,
+-    output_file: Option<File>,
++    /// -fprint/-fprint0 target, buffered like standard output and
++    /// flushed in finished(); it used to take a write(2) plus a
++    /// flush for every matched entry.
++    output_file: Option<RefCell<BufWriter<File>>>,
+     stdout_errors: StdoutErrors,
+ }
+ 
+@@ -34,7 +38,8 @@
+     pub fn new(delimiter: PrintDelimiter, output_file: Option<File>) -> Self {
+         Self {
+             delimiter,
+-            output_file,
++            output_file: output_file
++                .map(|file| RefCell::new(BufWriter::with_capacity(64 * 1024, file))),
+             stdout_errors: StdoutErrors::default(),
+         }
+     }
+@@ -45,37 +50,35 @@
+     }
+ 
+     fn print(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO, mut out: impl Write) {
+-        let result = write!(
+-            out,
+-            "{}{}",
+-            file_info.path().to_string_lossy(),
+-            self.delimiter
+-        )
+-        .and_then(|()| out.flush());
++        // No flush per entry: standard output is buffered by
++        // StandardDependencies (flushed before -exec/-ok and at
++        // the end of the walk) and an output file is buffered
++        // above (flushed in finished()).
++        let result = out
++            .write_all(file_info.path().to_string_lossy().as_bytes())
++            .and_then(|()| out.write_all(&[self.delimiter.byte()]));
+         if let Err(e) = result {
+-            if self.output_file.is_none() {
+-                self.stdout_errors.handle(&e, matcher_io);
+-                return;
+-            }
+-            if e.kind() == std::io::ErrorKind::BrokenPipe {
+-                std::process::exit(0);
+-            }
+-            writeln!(
+-                &mut stderr(),
+-                "Error writing {:?} for {}",
+-                file_info.path().to_string_lossy(),
+-                e
+-            )
+-            .unwrap();
+-            matcher_io.set_exit_code(1);
++            self.handle_error(&e, matcher_io);
++        }
++    }
++
++    fn handle_error(&self, e: &std::io::Error, matcher_io: &mut MatcherIO) {
++        if self.output_file.is_none() {
++            self.stdout_errors.handle(e, matcher_io);
++            return;
++        }
++        if e.kind() == std::io::ErrorKind::BrokenPipe {
++            std::process::exit(0);
+         }
++        let _ = writeln!(&mut stderr(), "Error writing output file: {e}");
++        matcher_io.set_exit_code(1);
+     }
+ }
+ 
+ impl Matcher for Printer {
+     fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
+         if let Some(file) = &self.output_file {
+-            self.print(file_info, matcher_io, file);
++            self.print(file_info, matcher_io, &mut *file.borrow_mut());
+         } else {
+             self.print(
+                 file_info,
+@@ -86,6 +89,14 @@
+         true
+     }
+ 
++    fn finished(&self, matcher_io: &mut MatcherIO) {
++        if let Some(file) = &self.output_file {
++            if let Err(e) = file.borrow_mut().flush() {
++                self.handle_error(&e, matcher_io);
++            }
++        }
++    }
++
+     fn has_side_effects(&self) -> bool {
+         true
+     }
+@@ -135,5 +146,10 @@
+ 
+         assert!(matcher.matches(&abbbc, &mut deps.new_matcher_io()));
+         assert_eq!(deps.get_output_as_string(), "");
++        // The output file is buffered, so the write failure
++        // surfaces at the finished() flush as exit status 1.
++        let mut matcher_io = deps.new_matcher_io();
++        matcher.finished(&mut matcher_io);
++        assert_eq!(matcher_io.exit_code(), 1);
+     }
+ }
+diff -ruN a/src/find/matchers/printf.rs b/src/find/matchers/printf.rs
+--- a/src/find/matchers/printf.rs	2026-12-27 17:18:02.488551573 +0000
++++ b/src/find/matchers/printf.rs	2026-12-27 17:18:02.492758590 +0000
+@@ -5,9 +5,10 @@
+ // https://opensource.org/licenses/MIT.
+ 
+ use std::borrow::Cow;
++use std::cell::RefCell;
+ use std::error::Error;
+ use std::fs::{self, File};
+-use std::io::{stderr, Write};
++use std::io::{stderr, BufWriter, Write};
+ use std::path::{Path, PathBuf};
+ use std::time::SystemTime;
+ 
+@@ -709,7 +710,9 @@
+ /// find's printf syntax.
+ pub struct Printf {
+     format: FormatString,
+-    output_file: Option<(File, PathBuf)>,
++    /// -fprintf target, buffered and flushed in finished(); a
++    /// format's \c still flushes immediately, as in GNU find.
++    output_file: Option<(RefCell<BufWriter<File>>, PathBuf)>,
+     stdout_errors: StdoutErrors,
+ }
+ 
+@@ -717,7 +720,12 @@
+     pub fn new(format: &str, output_file: Option<(File, PathBuf)>) -> Result<Self, Box<dyn Error>> {
+         Ok(Self {
+             format: FormatString::parse(format)?,
+-            output_file,
++            output_file: output_file.map(|(file, path)| {
++                (
++                    RefCell::new(BufWriter::with_capacity(64 * 1024, file)),
++                    path,
++                )
++            }),
+             stdout_errors: StdoutErrors::default(),
+         })
+     }
+@@ -806,7 +814,7 @@
+ impl Matcher for Printf {
+     fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
+         let result = if let Some((file, _)) = &self.output_file {
+-            self.print(file_info, file)
++            self.print(file_info, &mut *file.borrow_mut())
+         } else {
+             self.print(file_info, &mut *matcher_io.deps.get_output().borrow_mut())
+         };
+@@ -818,6 +826,14 @@
+         true
+     }
+ 
++    fn finished(&self, matcher_io: &mut MatcherIO) {
++        if let Some((file, _)) = &self.output_file {
++            if let Err(error) = file.borrow_mut().flush() {
++                self.handle_output_error(&error, matcher_io);
++            }
++        }
++    }
++
+     fn has_side_effects(&self) -> bool {
+         true
+     }
+diff -ruN a/src/find/mod.rs b/src/find/mod.rs
+--- a/src/find/mod.rs	2026-12-27 17:18:02.489115591 +0000
++++ b/src/find/mod.rs	2026-12-27 17:18:02.493556480 +0000
+@@ -13,7 +13,7 @@
+ use std::error::Error;
+ #[cfg(unix)]
+ use std::io::IsTerminal;
+-use std::io::{self, stderr, stdout, BufRead, BufReader, Write};
++use std::io::{self, stderr, stdout, BufRead, BufReader, BufWriter, LineWriter, Write};
+ use std::path::PathBuf;
+ use std::rc::Rc;
+ use std::time::SystemTime;
+@@ -66,6 +66,13 @@
+ /// might want to fake out for unit tests.
+ pub trait Dependencies {
+     fn get_output(&self) -> &RefCell<dyn Write>;
++    /// Flush buffered standard output. Called before running a
++    /// child command (so -print output stays ahead of the child's,
++    /// as with GNU find) and once at the end of the walk, where a
++    /// failure is reported like any other stdout write failure.
++    fn flush_output(&self) -> io::Result<()> {
++        self.get_output().borrow_mut().flush()
++    }
+     fn now(&self) -> SystemTime;
+     /// Write `prompt` to stderr and return whether the user's response is
+     /// affirmative (starts with 'y' or 'Y').
+@@ -101,8 +108,28 @@
+         #[cfg(not(unix))]
+         let tty = None;
+ 
++        // Buffer standard output in large blocks when it is a pipe
++        // or file: the raw stdout handle is line-buffered and the
++        // printer used to flush after every entry, one write(2) per
++        // matched file (34,561 writes for a 34,561-entry tree,
++        // measured 2026-12-27; GNU find needed ~50). At a terminal
++        // keep line buffering, like GNU, so output appears as the
++        // walk proceeds. The end-of-walk flush in do_find and the
++        // flush before -exec/-ok keep ordering and error reporting
++        // intact; main exits via process::exit, which would
++        // otherwise drop the buffer.
++        #[cfg(unix)]
++        let output: Rc<RefCell<dyn Write>> = if stdout().is_terminal() {
++            Rc::new(RefCell::new(LineWriter::with_capacity(64 * 1024, stdout())))
++        } else {
++            Rc::new(RefCell::new(BufWriter::with_capacity(64 * 1024, stdout())))
++        };
++        #[cfg(not(unix))]
++        let output: Rc<RefCell<dyn Write>> =
++            Rc::new(RefCell::new(BufWriter::with_capacity(64 * 1024, stdout())));
++
+         Self {
+-            output: Rc::new(RefCell::new(stdout())),
++            output,
+             now: SystemTime::now(),
+             tty,
+         }
+@@ -125,6 +152,8 @@
+     }
+ 
+     fn confirm(&self, prompt: &str) -> bool {
++        // Anything already printed belongs ahead of the prompt.
++        let _ = self.flush_output();
+         // POSIX requires the prompt on stderr.
+         eprint!("{}", prompt);
+         let _ = stderr().flush();
+@@ -321,12 +350,15 @@
+             Ok(entry) => {
+                 let mut matcher_io = matchers::MatcherIO::new(deps);
+ 
+-                let new_dir = entry.path().parent().map(std::path::Path::to_path_buf);
+-                if new_dir != current_dir {
++                // Compare against the remembered parent before
++                // allocating: most entries share it with the
++                // previous one, and this used to clone a PathBuf
++                // for every entry in the walk.
++                if entry.path().parent() != current_dir.as_deref() {
+                     if let Some(dir) = current_dir.take() {
+                         matcher.finished_dir(dir.as_path(), &mut matcher_io);
+                     }
+-                    current_dir = new_dir;
++                    current_dir = entry.path().parent().map(std::path::Path::to_path_buf);
+                 }
+ 
+                 matcher.matches(&entry, &mut matcher_io);
+@@ -363,10 +395,12 @@
+     let paths_and_matcher = parse_args(args)?;
+     if paths_and_matcher.config.help_requested {
+         print_help(deps)?;
++        deps.flush_output()?;
+         return Ok(0);
+     }
+     if paths_and_matcher.config.version_requested {
+         print_version(deps)?;
++        deps.flush_output()?;
+         return Ok(0);
+     }
+ 
+@@ -378,8 +412,15 @@
+ 
+     let mut ret = 0;
+     let mut quit = false;
++    let mut walk_error = None;
+     for path in paths {
+-        let path = path?;
++        let path = match path {
++            Ok(path) => path,
++            Err(e) => {
++                walk_error = Some(e);
++                break;
++            }
++        };
+         let dir_ret = process_dir(
+             &path,
+             &paths_and_matcher.config,
+@@ -395,6 +436,21 @@
+         }
+     }
+ 
++    // Standard output is buffered (see StandardDependencies) and
++    // main exits with process::exit, so flush here and report a
++    // failure the same way a failed write during the walk is
++    // reported. This runs even when the walk itself errored, so
++    // output already produced is not lost.
++    if let Err(e) = deps.flush_output() {
++        let code = paths_and_matcher.config.stdout_errors.handle_final_flush(&e);
++        if code != 0 {
++            ret = code;
++        }
++    }
++    if let Some(e) = walk_error {
++        return Err(e);
++    }
++
+     Ok(ret)
+ }
+ 

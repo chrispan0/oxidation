@@ -127,13 +127,19 @@ build_grep() {
         --target "$TARGET" --root "$OUT/root-uu_grep" --bin grep
 }
 
-# find/xargs carry two local patches (patches/): findutils 0.11.0
+# find/xargs carry three local patches (patches/): findutils 0.11.0
 # -newerXY/-anewer/-cnewer compared the wrong pair of timestamps
 # (candidate X and Y both against the reference mtime), silently
-# missing files GNU find reports; and xargs dropped empty
+# missing files GNU find reports; xargs dropped empty
 # -0/-d items, mangled non-UTF-8 items to U+FFFD, consumed the
 # command word for bare -l/-e, rejected -iXX/-d '\\0', and split
-# -L lines over the -s limit instead of erroring, all exit 0.
+# -L lines over the -s limit instead of erroring, all exit 0; and
+# find flushed stdout after every entry, ran -name globs through
+# the oniguruma regex engine per entry, and did uncached
+# getpwuid/getgrgid plus strftime per -ls line (measured
+# 2026-12-27, 34.5k-entry tree: -ls 884 -> 189 ms vs GNU 235 ms,
+# -name '*.txt' 82 -> 62 ms vs GNU 62 ms; still slower than GNU
+# on plain print and metadata predicates, see the patch header).
 # Same pinned-.crate pattern as
 # grep below: fetch the exact .crate, verify its sha256, apply the
 # patch, install from path (--locked). A FINDUTILS_VERSION bump
@@ -152,8 +158,9 @@ build_findutils() {
     script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
     patch_file="$script_dir/patches/findutils-$FINDUTILS_VERSION-newerxy.patch"
     patch_file2="$script_dir/patches/findutils-$FINDUTILS_VERSION-xargs-gnu.patch"
-    if [ ! -f "$patch_file" ] || [ ! -f "$patch_file2" ]; then
-        echo "FAIL: missing findutils patch: $patch_file / $patch_file2" >&2
+    patch_file3="$script_dir/patches/findutils-$FINDUTILS_VERSION-find-speed.patch"
+    if [ ! -f "$patch_file" ] || [ ! -f "$patch_file2" ] || [ ! -f "$patch_file3" ]; then
+        echo "FAIL: missing findutils patch: $patch_file / $patch_file2 / $patch_file3" >&2
         exit 1
     fi
     if ! command -v patch >/dev/null 2>&1; then
@@ -181,7 +188,7 @@ build_findutils() {
     rm -rf "$OUT/src-findutils" "$OUT/findutils-$FINDUTILS_VERSION" "$OUT/root-findutils"
     tar xzf "$crate_file" -C "$OUT"
     mv "$OUT/findutils-$FINDUTILS_VERSION" "$OUT/src-findutils"
-    (cd "$OUT/src-findutils" && patch -p1 < "$patch_file" && patch -p1 < "$patch_file2")
+    (cd "$OUT/src-findutils" && patch -p1 < "$patch_file" && patch -p1 < "$patch_file2" && patch -p1 < "$patch_file3")
     cargo install --path "$OUT/src-findutils" --locked \
         --target "$TARGET" --root "$OUT/root-findutils" --bin find --bin xargs
 }
@@ -320,7 +327,7 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
 # Manifest: pin + hash + size per binary, recorded beside the build
 # so the rootfs builders and SBOM work can cite exact inputs.
 {
-    echo "findutils $FINDUTILS_VERSION (find, xargs, +patches/findutils-$FINDUTILS_VERSION-newerxy.patch +patches/findutils-$FINDUTILS_VERSION-xargs-gnu.patch)"
+    echo "findutils $FINDUTILS_VERSION (find, xargs, +patches/findutils-$FINDUTILS_VERSION-newerxy.patch +patches/findutils-$FINDUTILS_VERSION-xargs-gnu.patch +patches/findutils-$FINDUTILS_VERSION-find-speed.patch)"
     echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch)"
     echo "sed $SED_VERSION (sed, +patches/sed-$SED_VERSION-case-word-boundaries.patch)"
     echo "awk $AWK_VERSION (awk, hakuxyz/awk, +patches/awk-$AWK_VERSION-exit-rs-crlf.patch)"

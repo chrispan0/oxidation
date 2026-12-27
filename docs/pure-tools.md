@@ -408,6 +408,32 @@ Six layers, all recorded, none overstated:
   `-newermm`. A `FINDUTILS_VERSION` bump without updating the
   patch/sha256 pin fails the build closed; drop the patch when
   a pin bump carries the fix upstream.
+- **find output, glob and `-ls` speed (local patch).** Profiled
+  2026-12-27 on BITSoc against GNU findutils 4.10 over a
+  34,561-entry tree (medians of 15 interleaved runs, warm cache,
+  output to /dev/null): traversal alone was at parity
+  (`-false` 53 ms vs GNU 48 ms), but the printer flushed stdout
+  after every entry (one write per matched file), `-name` globs
+  ran through the oniguruma regex engine per entry, and `-ls`
+  did uncached getpwuid/getgrgid plus strftime per line
+  (884 ms vs GNU 235 ms).
+  `packaging/tools/patches/findutils-0.11.0-find-speed.patch`
+  buffers stdout in 64 KiB blocks off-terminal (line-buffered
+  at a terminal, flushed before `-exec`/`-ok` and at the end of
+  the walk; `-fprint`/`-fprintf`/`-fls` likewise), matches
+  bracket-free globs natively (bracket and caseless non-ASCII
+  patterns keep the regex path), and caches `-ls` owner names.
+  After: `-name '*.txt'` 82 -> 62 ms (GNU 62 ms), default print
+  85 -> 74 ms (GNU 52 ms), `-ls` 884 -> 189 ms (GNU 235 ms,
+  faster on this workload), `-fprint` 96 -> 53 ms (GNU 46 ms).
+  Still slower than GNU on plain print and metadata predicates
+  (`-mtime` 130 ms vs GNU 92 ms; entries are lstat'ed by full
+  path where GNU stats relative to the directory fd); no
+  general faster-than-GNU claim. A 49-case differential against
+  the unpatched binary was byte-identical in stdout and exit
+  status; `-fprint` to a full device now reports once instead
+  of once per entry, like GNU. Same drop/fail-closed rule as
+  the patch above.
 - **`grep -c` on a binary file counts matching lines, not GNU's
   count.** Measured 2026-12-26: for a file whose one matching
   line holds two matches around a NUL, GNU `grep -c` prints 2
