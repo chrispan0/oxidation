@@ -28,7 +28,7 @@
 set -u
 T=${1:-/bin}
 FAIL=0
-EXPECTED_GATED=100
+EXPECTED_GATED=108
 EXPECTED_NOTES=15
 OK=0
 FAILED=0
@@ -428,6 +428,69 @@ note "awk match 3-arg fills array" sh -c \
     "\"$T/awk\" 'BEGIN{match(\"abc123\", /([0-9]+)/, m); print m[1]}' | grep -q 123"
 note "sed { } command group" sh -c \
     "echo hello | \"$T/sed\" '1{s/hello/HI/}' | grep -q HI"
+
+# sort is a coreutils applet, not part of the tools set above: in
+# the booted VM /bin/sort is the coreutils symlink, and CI links
+# the pinned coreutils build in as sort before running this gate.
+# A tools dir without sort records skips, never a silent pass
+# (2026-12-27 GNU differential, docs/pure-libc.md: lone +POS is a
+# file operand, --parallel clamps, --random-source is GNU's
+# md5(salt||key) order, write errors exit 2).
+printf '\000\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017' > sort-seed
+if [ -x "$T/sort" ]; then
+    check_pipe "sort -k2,2n numeric key" "c 1
+a 2
+b 2
+a 10" "b 2
+a 10
+a 2
+c 1
+" "$T/sort" -k2,2n
+    check_rc "sort lone +1n is a file operand" 2 \
+        env -u _POSIX2_VERSION "$T/sort" +1n
+    check_pipe "sort +1 -2n legacy pair" "c 1
+a 2
+b 2
+a 10" "b 2
+a 10
+a 2
+c 1
+" env -u _POSIX2_VERSION "$T/sort" +1 -2n
+    check_pipe "sort --parallel=999999 clamps" "a
+b" "b
+a
+" "$T/sort" --parallel=999999
+    check "sort --random-source matches GNU order" "e
+f
+d
+h
+b
+g
+a
+c" sh -c 'printf "a\nb\nc\nd\ne\nf\ng\nh\n" | "$1" -R --random-source=sort-seed' sh "$T/sort"
+    check_rc "sort -o /dev/full exits 2" 2 \
+        sh -c 'printf "b\na\n" | "$1" -o /dev/full' sh "$T/sort"
+    check_pipe "sort -u -k1,1 unique by key" "a x
+b z" "a x
+a y
+b z
+" "$T/sort" -u -k1,1
+    check_pipe "sort -h human numeric" "500
+1K
+2M" "1K
+2M
+500
+" "$T/sort" -h
+else
+    skip "sort -k2,2n numeric key" "no sort in tools dir $T"
+    skip "sort lone +1n is a file operand" "no sort in tools dir $T"
+    skip "sort +1 -2n legacy pair" "no sort in tools dir $T"
+    skip "sort --parallel=999999 clamps" "no sort in tools dir $T"
+    skip "sort --random-source matches GNU order" "no sort in tools dir $T"
+    skip "sort -o /dev/full exits 2" "no sort in tools dir $T"
+    skip "sort -u -k1,1 unique by key" "no sort in tools dir $T"
+    skip "sort -h human numeric" "no sort in tools dir $T"
+fi
 
 GATED=$((OK + FAILED + SKIPPED))
 echo "pure tools conformance: $OK ok, $FAILED fail, $SKIPPED skip, $NOTES note (expected $EXPECTED_GATED gated, $EXPECTED_NOTES note)"

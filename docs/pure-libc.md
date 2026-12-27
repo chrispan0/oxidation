@@ -97,6 +97,38 @@ Build notes that matter for reproducibility:
   `packaging/brush/build-brush.sh`; both builders build them by
   default when no prebuilt binary is supplied, and the CI
   alpha-artifacts workflow does the same.
+- **sort GNU differential (2026-12-27, BITSoc, host GNU sort 9.6
+  vs the pinned 0.13.0 multicall):** 271 cases (keys and key
+  modifiers, numeric/human/general/month/version, `-c`/`-C`,
+  `-m`, `-u`, `-s`, `-z`, `--files0-from`, `-o`, random,
+  `--parallel`, buffer/compress, missing/unreadable/directory
+  operands, binary/CRLF/non-UTF-8, obsolescent keys under every
+  `_POSIX2_VERSION` form), stdout, exit code and resulting files
+  compared exactly. 250/271 identical before the local patch
+  below, 265/271 after it. The silently-wrong results found and
+  fixed (`packaging/coreutils/patches/uu_sort-0.13.0-gnu-legacy-
+  parallel-random.patch`, same pinned-.crate pattern as uu_id):
+  a lone legacy `+POS` was always a key, so `sort +1n` sorted
+  stdin and silently dropped a file named `+1n` where GNU reads
+  it as a file operand in modern mode (unset/`200112`; the
+  `+POS1 -POS2` pair is always a key, and a lone `+POS` is a key
+  only for a set `_POSIX2_VERSION` outside `[200112, 200809)`);
+  `--parallel=999999` hung spawning threads where GNU clamps
+  (now clamped to the machine); `--random-source` gave a
+  foldhash permutation instead of GNU's md5(salt||key) digest
+  order, so a pinned seed did not reproduce GNU's shuffle (now
+  exact, md-5 already in the tree for md5sum); and a write error
+  (`-o /dev/full`) exited 1 instead of GNU's 2. The conformance
+  gate checks each fix. Remaining differences are loud or
+  cosmetic: `--help`/`--version` text, a missing `-k` value
+  exits 1 where GNU exits 2, and `--compress-program` only
+  engages once input actually spills past the buffer floor, so
+  a failing program on small input is never run (output is
+  still correct; on spilling input it errors like GNU). No
+  other silently-wrong sort result remains in this corpus; that
+  is a measured statement about these 271 cases, not a GNU
+  parity claim, and the other 104 applets have not had this
+  differential yet.
 - sudo-rs static-musl link fails: Alpine ships no static libpam.
   The dynamic-musl build above is the proof of the PAM gap: sudo
   is the one base binary that cannot be static today.

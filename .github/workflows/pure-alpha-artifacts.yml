@@ -176,6 +176,11 @@ jobs:
         run: |
           OUT="$RUNNER_TEMP/tools-build" \
             packaging/tools/build-tools.sh
+          # sort is a coreutils applet: link the pinned coreutils
+          # multicall in so the gate's sort cases run the shipped
+          # binary, not a recorded skip.
+          ln -sf "$RUNNER_TEMP/coreutils-build/coreutils" \
+            "$RUNNER_TEMP/tools-build/bin/sort"
           sh scripts/pure-tools-conformance.sh \
             "$RUNNER_TEMP/tools-build/bin"
           # The accounting self-check: a deleted/duplicated case

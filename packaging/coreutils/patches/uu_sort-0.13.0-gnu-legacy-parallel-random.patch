@@ -1,0 +1,217 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -93,6 +93,9 @@
+ [dependencies.itertools]
+ version = "0.15.0"
+ 
++[dependencies.md-5]
++version = "0.11"
++
+ [dependencies.memchr]
+ version = "2.7.2"
+ 
+--- a/Cargo.toml.orig
++++ b/Cargo.toml.orig
+@@ -21,6 +21,7 @@
+ fluent = { workspace = true }
+ foldhash = { workspace = true }
+ itertools = { workspace = true }
++md-5 = { workspace = true }
+ memchr = { workspace = true }
+ rand = { workspace = true }
+ rayon = { workspace = true }
+--- a/src/sort.rs
++++ b/src/sort.rs
+@@ -25,8 +25,8 @@
+ use clap::{Arg, ArgAction, ArgMatches, Command};
+ use custom_str_cmp::custom_str_cmp;
+ use ext_sort::ext_sort;
+-use foldhash::fast::FoldHasher;
+-use foldhash::{HashMap, SharedSeed};
++use foldhash::HashMap;
++use md5::{Digest, Md5};
+ use rand::{RngExt as _, rng};
+ #[cfg(not(target_os = "wasi"))]
+ use rayon::slice::ParallelSliceMut;
+@@ -34,7 +34,6 @@
+ use std::env;
+ use std::ffi::{OsStr, OsString};
+ use std::fs::{File, OpenOptions};
+-use std::hash::{Hash, Hasher};
+ use std::io::{BufRead, BufReader, BufWriter, Read, Write, stdin, stdout};
+ use std::num::IntErrorKind;
+ use std::ops::Range;
+@@ -44,7 +43,7 @@
+ use std::sync::OnceLock;
+ use uucore::diagnostics::OptionValue;
+ use uucore::display::Quotable;
+-use uucore::error::{FromIo, strip_errno};
++use uucore::error::strip_errno;
+ use uucore::error::{UError, UResult, USimpleError, UUsageError};
+ use uucore::extendedbigdecimal::ExtendedBigDecimal;
+ #[cfg(feature = "i18n-collator")]
+@@ -195,6 +194,11 @@
+ 
+     #[error("{}", translate_text!("sort-invalid-zero-length-filename", "file" => .file.maybe_quote(), "line_num" => .line_num))]
+     ZeroLengthFileName { file: PathBuf, line_num: usize },
++
++    // GNU exits 2 on a write error (e.g. -o /dev/full); the generic
++    // IOError path this replaces exited 1.
++    #[error("{}: {}", .context, strip_errno(.error))]
++    WriteFailed { context: String, error: std::io::Error },
+ }
+ 
+ impl UError for SortError {
+@@ -1573,10 +1577,16 @@
+ 
+ const STDIN_FILE: &str = "-";
+ 
+-/// Legacy `+POS1 [-POS2]` syntax is permitted unless `_POSIX2_VERSION` is in
+-/// the [TRADITIONAL, MODERN) range (matches GNU behaviour).
+-fn allows_traditional_usage() -> bool {
+-    !matches!(uucore::posix::posix_version(), Some(ver) if (TRADITIONAL..MODERN).contains(&ver))
++/// A lone legacy `+POS1` (no following `-POS2`) is a key only when
++/// `_POSIX2_VERSION` is set to a value outside the
++/// [TRADITIONAL, MODERN) range; unset or unparseable means modern, so
++/// `+1n` is a file operand, as in GNU. The `+POS1 -POS2` pair is
++/// always a legacy key in GNU, whatever the variable holds. Measured
++/// against GNU sort 9.6: unset/abc/200112 reject a lone `+1n` as a
++/// file (exit 2 if missing) but accept `+1 -2n`; 199209 and 200809
++/// accept both forms.
++fn allows_lone_legacy_key() -> bool {
++    matches!(uucore::posix::posix_version(), Some(ver) if !(TRADITIONAL..MODERN).contains(&ver))
+ }
+ 
+ #[derive(Debug, Clone)]
+@@ -1720,10 +1730,6 @@
+     I: IntoIterator,
+     I::Item: Into<OsString>,
+ {
+-    if !allows_traditional_usage() {
+-        return (args.into_iter().map(Into::into).collect(), Vec::new());
+-    }
+-
+     let mut processed = Vec::new();
+     let mut legacy_warnings = Vec::new();
+     let mut iter = args.into_iter().map(Into::into).peekable();
+@@ -1758,6 +1764,14 @@
+                 }
+             }
+ 
++            if to_part.is_none() && !allows_lone_legacy_key() {
++                // GNU: a lone +POS is a file operand in modern mode,
++                // not a key; sorting stdin instead would silently
++                // drop the named file.
++                processed.push(arg);
++                continue;
++            }
++
+             let keydef = legacy_key_to_k(&from, to_part.as_ref());
+             let arg_index = processed.len();
+             legacy_warnings.push(LegacyKeyWarning {
+@@ -2233,7 +2247,14 @@
+     settings.ignore_case = ignore_case;
+ 
+     let threads = match matches.get_one::<String>(options::PARALLEL) {
+-        Some(value) => parse_parallel(value)?,
++        // GNU clamps an absurd --parallel instead of trying to spawn
++        // that many threads (--parallel=999999 on a 4-line input
++        // finishes instantly); spawning 100k rayon threads here hung
++        // past a 10s timeout. More threads than cores cannot help a
++        // comparison sort, so clamp to the machine.
++        Some(value) => parse_parallel(value)?.min(
++            std::thread::available_parallelism().map_or(1024, |n| n.get() as u64),
++        ),
+         None => std::thread::available_parallelism().map_or(1, |n| n.get() as u64),
+     };
+     // WASI doesn't support threads, so the value is only validated there
+@@ -3170,17 +3191,22 @@
+     Ok(buf)
+ }
+ 
+-fn get_hash<T: Hash>(t: &T) -> u64 {
+-    // Is reproducibility of get_hash itself needed for --random-source ?
+-    let mut s = FoldHasher::with_seed(0, SharedSeed::global_fixed());
+-    t.hash(&mut s);
+-    s.finish()
++/// GNU's random order is the MD5 digest of the 16-byte salt (the
++/// `--random-source` bytes, or a random salt) followed by the key
++/// bytes, compared as a byte string. Matching it makes
++/// `--random-source=FILE` reproduce GNU's permutation exactly, which
++/// scripts pinning a seed rely on; the previous foldhash order was a
++/// different permutation for every seed. Verified against GNU sort
++/// 9.6 with a known seed file.
++fn random_digest(key: &[u8], salt: &[u8]) -> [u8; 16] {
++    let mut hasher = Md5::new();
++    hasher.update(salt);
++    hasher.update(key);
++    hasher.finalize().into()
+ }
+ 
+ fn random_shuffle(a: &[u8], b: &[u8], salt: &[u8]) -> Ordering {
+-    let da = get_hash(&(a, salt));
+-    let db = get_hash(&(b, salt));
+-    da.cmp(&db)
++    random_digest(a, salt).cmp(&random_digest(b, salt))
+ }
+ 
+ #[derive(Eq, Ord, PartialEq, PartialOrd, Clone, Copy)]
+@@ -3300,9 +3326,15 @@
+     let ctx = output.write_failed_context();
+     let mut writer = output.into_write()?;
+     for line in iter {
+-        line.write(&mut writer, settings).map_err_context(&ctx)?;
++        line.write(&mut writer, settings).map_err(|error| SortError::WriteFailed {
++            context: ctx(),
++            error,
++        })?;
+     }
+-    writer.flush().map_err_context(ctx)?;
++    writer.flush().map_err(|error| SortError::WriteFailed {
++        context: ctx(),
++        error,
++    })?;
+     Ok(())
+ }
+ 
+--- a/src/merge.rs
++++ b/src/merge.rs
+@@ -26,7 +26,7 @@
+     thread::{self, JoinHandle},
+ };
+ 
+-use uucore::error::{FromIo, UResult};
++use uucore::error::{UError, UResult};
+ use uucore::fs::FileInformation;
+ 
+ use crate::{
+@@ -354,7 +354,12 @@
+         let ctx = output.write_failed_context();
+         let mut out = output.into_write()?;
+         self.write_all_to(settings, &mut out, &ctx)?;
+-        out.flush().map_err_context(ctx)
++        out.flush().map_err(|error| {
++            Box::new(SortError::WriteFailed {
++                context: ctx(),
++                error,
++            }) as Box<dyn UError>
++        })
+     }
+ 
+     /// Write the merged contents to `out`, reporting write errors with `ctx`.
+@@ -400,7 +405,14 @@
+         let reader_result = reader_join_handle.join().unwrap();
+         // A write failure is what the user needs to hear about; the reader hitting an error
+         // on the way down is secondary.
+-        write_result.map_err_context(ctx).and(reader_result)
++        write_result
++            .map_err(|error| {
++                Box::new(SortError::WriteFailed {
++                    context: ctx(),
++                    error,
++                }) as Box<dyn UError>
++            })
++            .and(reader_result)
+     }
+ 
+     fn write_next(

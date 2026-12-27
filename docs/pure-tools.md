@@ -258,14 +258,16 @@ Six layers, all recorded, none overstated:
    as NOTE cases in the same script: reported every run, not
    gated, and a NOTE turning into a pass says to close the gap
    here. Case accounting is gated too: the summary line reports
-   ok/fail/skip/note against the expected totals (100 gated,
+   ok/fail/skip/note against the expected totals (108 gated,
    15 note) and any drift FAILs the gate, so a case that
    disappears or is skipped without a recorded reason cannot
    pass silently. The one environment-dependent case (grep -r
    into an unreadable directory, which root reads straight
-   through) is a recorded skip as root: 100 ok non-root,
-   99 ok + 1 skip as root, both accounting for all 100 gated
-   cases. `tests/pure-tools-conformance-check.sh` covers the
+   through) is a recorded skip as root: 108 ok non-root,
+   107 ok + 1 skip as root, both accounting for all 108 gated
+   cases. Eight of the gated cases cover `sort` (a coreutils
+   applet, linked into the tools dir in CI and `/bin/sort` in
+   the VM; a tools dir without sort records eight skips). `tests/pure-tools-conformance-check.sh` covers the
    accounting (deleted/duplicated case, skip without reason).
 
 ## Known alpha gaps (named, not hidden)

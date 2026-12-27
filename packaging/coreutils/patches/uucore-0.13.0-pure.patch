@@ -80,8 +80,8 @@
 +    println!("cargo:rerun-if-env-changed=OX_PURE_EXTRA_LOCALES");
 +    // OX_PURE_EXTRA_LOCALES is a ";"-separated list of
 +    // "util=/path/to/locales" for every locally patched applet
-+    // (id, ls, cp as of 2026-12-27); OX_PURE_ID_LOCALES_DIR is the
-+    // original single-applet form and still honoured.
++    // (id, ls, cp, sort as of 2026-12-27); OX_PURE_ID_LOCALES_DIR
++    // is the original single-applet form and still honoured.
 +    let mut extra_locales: Vec<(String, PathBuf)> = Vec::new();
 +    if let Some(id_locales_dir) = env::var_os("OX_PURE_ID_LOCALES_DIR") {
 +        extra_locales.push(("id".to_string(), PathBuf::from(id_locales_dir)));
