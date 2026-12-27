@@ -3884,7 +3884,7 @@ fn format_oxhelp(hostname: &str, address: Option<&str>, user: &str) -> String {
             out.push_str(&format!(" ({addr})\n"));
             out.push_str(&format!("  SSH:    ssh {user}@{addr}\n"));
         }
-        None => out.push_str("\n  Address not assigned yet; run: ip\n"),
+        None => out.push_str("\n  Address not assigned yet; run: ip  (or oxctl net for why)\n"),
     }
     out.push_str("  Web UI: http://127.0.0.1:9091 (loopback by default;\n");
     match address {
@@ -3896,7 +3896,7 @@ fn format_oxhelp(hostname: &str, address: Option<&str>, user: &str) -> String {
         ),
     }
     out.push_str(
-        "Commands that matter here (no systemctl, procps or iproute2 in Pure):\n           services        list Pure services: state, PID, RSS\n           ps aux          processes from /proc\n           ip              interfaces, primary address, default route\n           oxctl help      admin CLI (status, doctor, net, disk, compose)\n           oxpkg help      package manager\n           reboot          ask PID 1 to restart (poweroff stops)\n           oxsh            rescue shell (help lists its builtins)\n         Services are supervised by PID 1 from /etc/oxidation/pure.conf;\n         there is no start/stop command yet -- edit pure.conf and reboot.\n",
+        "Commands that matter here (no systemctl, procps or iproute2 in Pure):\n           services        list Pure services: state, PID, RSS\n           ps aux          processes from /proc\n           ip              interfaces, primary address, default route\n           oxctl doctor    health checks: what is broken, next step\n           oxctl net       network diagnosis (link/address/route/DNS/Wi-Fi)\n           oxctl service   list services (status/logs <name> for one)\n           oxctl help      full admin CLI (status, disk, compose, ...)\n           oxpkg help      package manager\n           reboot          ask PID 1 to restart (poweroff stops)\n           oxsh            rescue shell (help lists its builtins)\n         Services are supervised by PID 1 from /etc/oxidation/pure.conf;\n         there is no start/stop command yet -- edit pure.conf and reboot.\n",
     );
     out
 }
@@ -5338,6 +5338,9 @@ mod tests {
             "services",
             "ps aux",
             "ip",
+            "oxctl doctor",
+            "oxctl net",
+            "oxctl service",
             "oxctl help",
             "oxpkg help",
             "reboot",
@@ -5352,6 +5355,7 @@ mod tests {
     fn oxhelp_without_address_points_at_ip_not_a_guess() {
         let text = format_oxhelp("oxidation", None, "oxidation");
         assert!(text.contains("Address not assigned yet; run: ip"), "{text}");
+        assert!(text.contains("oxctl net"), "{text}");
         assert!(text.contains("http://127.0.0.1:9091"), "{text}");
         assert!(!text.contains("ssh oxidation@"), "{text}");
     }

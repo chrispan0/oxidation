@@ -1608,6 +1608,33 @@ fn flags_ok(args: &[String], allowed: &[&str]) -> bool {
 }
 
 fn run(args: &[String]) -> (String, u8) {
+    // `oxctl <cmd> --help` / `oxctl help <cmd>`: help, exit 0, like
+    // oxhelp/ip/ps. Before this, doctor/net/service --help were
+    // usage errors (exit 2) and `help doctor` silently showed the
+    // top-level help. Unknown help topics are usage errors.
+    match args {
+        [cmd, flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => {
+            if let Some(text) = completions::subcommand_help(cmd) {
+                return (text, 0);
+            }
+        }
+        [cmd, topic] if cmd == "help" => {
+            return match completions::subcommand_help(topic) {
+                Some(text) => (text, 0),
+                None => (
+                    format!(
+                        "oxctl: unknown command {topic:?}\n\n{}",
+                        completions::usage()
+                    ),
+                    2,
+                ),
+            };
+        }
+        [cmd, ..] if cmd == "help" && args.len() > 2 => {
+            return ("usage: oxctl help [command]".into(), 2);
+        }
+        _ => {}
+    }
     let json = args.iter().any(|a| a == "--json");
     let apply = args.iter().any(|a| a == "--apply");
     let rest: Vec<String> = args
@@ -2227,6 +2254,27 @@ mod tests {
                 .collect();
             assert_ne!(run(&args).1, 2, "{extras:?}");
         }
+    }
+
+    #[test]
+    fn subcommand_help_exits_zero_and_unknown_topic_exits_two() {
+        for cmd in ["doctor", "net", "service", "log", "status"] {
+            for args in [
+                vec![cmd.to_string(), "--help".into()],
+                vec!["help".into(), cmd.into()],
+            ] {
+                let (out, code) = run(&args);
+                assert_eq!(code, 0, "{args:?}: {out}");
+                assert!(out.starts_with(&format!("usage: oxctl {cmd}")), "{out}");
+            }
+        }
+        let (out, _code) = run(&["service".into(), "--help".into()]);
+        assert!(out.contains("start/stop/restart"), "{out}");
+        assert_eq!(run(&["help".into(), "nope".into()]).1, 2);
+        assert_eq!(run(&["help".into(), "net".into(), "x".into()]).1, 2);
+        // Help interception must not swallow real usage errors.
+        assert_eq!(run(&["doctor".into(), "--bogus".into()]).1, 2);
+        assert_eq!(run(&["net".into(), "--bogus".into()]).1, 2);
     }
 
     #[test]

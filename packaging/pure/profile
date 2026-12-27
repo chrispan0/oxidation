@@ -47,7 +47,7 @@ case $- in
     printf ' (%s)\n' "$_ox_addr"
     printf '  SSH:    ssh %s@%s\n' "${USER:-oxidation}" "$_ox_addr"
   else
-    printf '\n  Address not assigned yet; run: ip\n'
+    printf '\n  Address not assigned yet; run: ip (or oxctl net for why)\n'
   fi
   # Web UI binds loopback by default (pure.conf); say so and give
   # the tunnel instead of printing a LAN URL that will not answer.
@@ -58,7 +58,8 @@ case $- in
   else
     printf '          ssh -L 9091:127.0.0.1:9091 to this host, then open that URL)\n'
   fi
-  printf '  Help:   oxhelp   Services: services   Processes: ps aux\n\n'
+  printf '  Help:   oxhelp   Health: oxctl doctor   Network: oxctl net\n'
+  printf '  Services: services   Processes: ps aux\n\n'
   unset _ox_host _ox_addr
   ;;
 esac

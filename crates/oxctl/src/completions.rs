@@ -5,12 +5,12 @@ enum Argument {
     None,
     Flag(&'static str),
     Flags(&'static [&'static str]),
-    Unit,
+    Service,
     OptionalUnit,
     Shell,
 }
 
-use Argument::{Flag, Flags, OptionalUnit, Unit};
+use Argument::{Flag, Flags, OptionalUnit, Service};
 
 const COMMANDS: &[(&str, Argument, &str)] = &[
     (
@@ -50,8 +50,8 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
     ),
     (
         "service",
-        Unit,
-        "list/status/logs services (Pure: PID 1 state; systemd: systemctl)",
+        Service,
+        "list, status <name>, logs <name> (read-only; start/stop/restart refused)",
     ),
     (
         "log",
@@ -67,7 +67,7 @@ const COMMANDS: &[(&str, Argument, &str)] = &[
     (
         "net",
         Flag("--json"),
-        "network diagnosis: link, address, route, DNS, Wi-Fi",
+        "network diagnosis: link, address, route, DNS, Wi-Fi; exit 1 if not ok",
     ),
     ("user", Flag("--json"), "human users from /etc/passwd"),
     (
@@ -106,6 +106,44 @@ impl Shell {
     }
 }
 
+fn syntax(name: &str, arg: Argument) -> String {
+    match arg {
+        Argument::None => name.to_string(),
+        Flag(flag) => format!("{name} [{flag}]"),
+        Flags(flags) => format!("{name} [{}]", flags.join("] [")),
+        Service => format!("{name} [list] | {name} [status] <name> | {name} logs <name>"),
+        OptionalUnit => format!("{name} [unit]"),
+        Argument::Shell => format!("{name} <{}>", Shell::names().join("|")),
+    }
+}
+
+/// Per-command help for `oxctl <cmd> --help` and `oxctl help <cmd>`.
+/// Generated from the same COMMANDS table as the top-level help and
+/// the completion scripts, so the three cannot drift apart.
+pub(super) fn subcommand_help(name: &str) -> Option<String> {
+    let &(_, arg, description) = COMMANDS.iter().find(|&&(n, _, _)| n == name)?;
+    let mut out = format!("usage: oxctl {}\n  {description}", syntax(name, arg));
+    match name {
+        "doctor" => out.push_str(
+            "\n  Exit 1 on any FAIL; with --strict also on any WARN.\n  UNKNOWN checks never affect the exit code. On Pure the checks\n  read PID 1 state (ready marker, services, SSH keys, guard).",
+        ),
+        "net" => out.push_str(
+            "\n  Exit 1 unless the configuration is complete; the first\n  broken link and one next step are named. Recorded state\n  only: gateway/nameserver reachability is not probed.",
+        ),
+        "service" => out.push_str(
+            "\n  Bare `oxctl service` lists. Exit is nonzero when anything\n  listed is not running, or the name is unknown. There is no\n  start/stop/restart: those verbs refuse and change nothing;\n  check `oxctl service logs <name>`, fix the cause, then reboot\n  (Pure) or use `sudo systemctl ...` (systemd hosts).",
+        ),
+        "compose" => out.push_str(
+            "\n  usage: oxctl compose [--file FILE] [--project NAME] [--state-dir DIR]\n  [--store DIR] [--youki PATH] <up|down [--volumes]|ps|config>",
+        ),
+        "log" => out.push_str(
+            "\n  Exit 1 when no lines are returned or the log source is\n  unavailable on this host.",
+        ),
+        _ => {}
+    }
+    Some(out)
+}
+
 pub(super) fn usage() -> String {
     let commands = COMMANDS
         .iter()
@@ -116,15 +154,7 @@ pub(super) fn usage() -> String {
         commands.join("|")
     );
     for &(name, arg, description) in COMMANDS {
-        let syntax = match arg {
-            Argument::None => name.to_string(),
-            Flag(flag) => format!("{name} [{flag}]"),
-            Flags(flags) => format!("{name} [{}]", flags.join("] [")),
-            Unit => format!("{name} <unit>"),
-            OptionalUnit => format!("{name} [unit]"),
-            Argument::Shell => format!("{name} <{}>", Shell::names().join("|")),
-        };
-        writeln!(out, "  oxctl {syntax:<28} {description}").unwrap();
+        writeln!(out, "  oxctl {:<28} {description}", syntax(name, arg)).unwrap();
     }
     out.push_str("See docs/oxctl.md.");
     out
@@ -167,6 +197,7 @@ fn script(shell: Shell) -> String {
                         .collect::<Vec<_>>()
                         .join(" "),
                     Argument::Shell => format!("-a '{shells}'"),
+                    Service => "-a 'list status logs'".to_string(),
                     _ => continue,
                 };
                 // Several flags may be combined, so offer them at any position.
@@ -200,6 +231,12 @@ fn script(shell: Shell) -> String {
                     Argument::Shell => {
                         writeln!(out, "                {name}) candidates='{shells}' ;;")
                     }
+                    Service => {
+                        writeln!(
+                            out,
+                            "                {name}) candidates='list status logs' ;;"
+                        )
+                    }
                     _ => continue,
                 }
                 .unwrap();
@@ -230,6 +267,12 @@ fn script(shell: Shell) -> String {
                     }
                     Argument::Shell => {
                         writeln!(out, "                {name}) compadd -- {shells} ;;")
+                    }
+                    Service => {
+                        writeln!(
+                            out,
+                            "                {name}) compadd -- list status logs ;;"
+                        )
                     }
                     _ => continue,
                 }
@@ -294,6 +337,27 @@ mod tests {
             .contains("-n '__fish_seen_subcommand_from doctor' -l json -l strict"));
         assert!(script(Shell::Zsh)
             .contains("*)\n            case $words[2] in\n                doctor) compadd -- --json --strict ;;"));
+    }
+
+    #[test]
+    fn service_syntax_and_verbs_are_discoverable() {
+        let help = usage();
+        assert!(
+            help.contains("oxctl service [list] | service [status] <name> | service logs <name>"),
+            "{help}"
+        );
+        assert!(help.contains("start/stop/restart refused"), "{help}");
+        assert!(help.contains("exit 1 if not ok"), "{help}");
+        for shell in Shell::ALL {
+            let out = script(shell);
+            assert!(out.contains("list status logs"), "{}: {out}", shell.name());
+        }
+        let svc = subcommand_help("service").unwrap();
+        assert!(svc.contains("Bare `oxctl service` lists"), "{svc}");
+        assert!(svc.contains("refuse and change nothing"), "{svc}");
+        assert!(subcommand_help("doctor").unwrap().contains("--strict"));
+        assert!(subcommand_help("net").unwrap().contains("Exit 1"));
+        assert!(subcommand_help("nope").is_none());
     }
 
     #[test]

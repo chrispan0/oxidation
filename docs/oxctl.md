@@ -127,6 +127,17 @@ and opt-in windowed auto-reboot are the `oxpkg auto-update` /
 | swap-usage | `SwapTotal` and `SwapFree` in `/proc/meminfo` | WARN >50% used, PASS if no swap is configured |
 | load-per-cpu | 1-minute load in `/proc/loadavg` divided by Rust's `available_parallelism()` | WARN >1.5×, FAIL >3× |
 | pending-reboot | `/run/reboot-required` and existing `bootc status` output when bootc is installed | WARN if the marker exists or a bootc deployment is staged |
+| pure-ready | `/run/oxidation/ready` marker (Pure only) | FAIL/WARN if PID 1 did not report ready or a listed service is not running |
+| ssh-host-key | configured host key file (Pure only) | FAIL if missing or not `0600` |
+| ssh-authorized-keys | admin `authorized_keys` (Pure only) | FAIL if no usable key is present |
+| guard-config | `/etc/oxidation/guard.conf` (Pure only) | FAIL if the default-deny policy does not parse; WARN/UNKNOWN if absent/unreadable |
+| network-address | address markers / interfaces (Pure only) | FAIL/WARN if no usable primary address is recorded |
+
+On Oxidation Pure the systemd/bootc rows above are replaced by
+native probes: `failed-units`/`sshd`/`firewalld` read PID 1 service
+state and the guard, and bootc/OSTree report PASS as not used
+(A/B slots instead), so a healthy Pure host is not told to run
+`systemctl`. The five Pure-only rows are absent on other hosts.
 
 These five checks report WARN with a reason if required data is unavailable.
 On hosts without bootc, the pending reboot check uses the marker alone.
@@ -157,9 +168,13 @@ Every subcommand rejects unknown or repeated arguments with a usage
 line and exit code 2: `status`/`metrics`/`disk`/`net`/`user` accept only
 `--json`; `update`/`rollback` only `--apply`; `update-check` and
 `rollback-list` take none (so `--json` there is an error, not silently
-text). `service` takes exactly one unit and `log` at most one; a unit
-starting with `-` is rejected. These positional arguments are
-intentional.
+text). `service` takes no argument or `list` (list), a name or
+`status <name>`, or `logs <name>`; `log` takes at most one unit.
+A name starting with `-` is rejected. `start`/`stop`/`restart`
+with a name refuse with exit 1 (above); any other shape is a
+usage error with exit 2. These positional arguments are
+intentional. `oxctl <command> --help` and `oxctl help <command>`
+print that command's usage and exit-code notes and exit 0.
 
 ### JSON stability
 
@@ -212,10 +227,14 @@ Extra arguments produce a usage error with exit code 2.
   `size_gib` rounded to one decimal place. An unreadable or invalid size
   appears as zero. `df` contains the text from a successful
   `df -hP / /var /boot` probe, or `null` if the probe is unavailable or fails.
-- `net` lists `interfaces` from `/sys/class/net` with `name`, `state`, and
-  `mac` strings. Missing state or address values appear as empty strings.
-  `has_default_route` is `true` when `/proc/net/route` lists an IPv4 default
-  route and `false` otherwise.
+- `net` is the diagnosis above, not just a listing: text names the
+  first broken link and one next step, and exit is 1 unless the
+  configuration is complete (this applies to `--json` too). JSON
+  keeps the v1 `interfaces` list (`name`/`state`/`mac` from
+  `/sys/class/net`; missing values are empty strings) and
+  `has_default_route` (an IPv4 default in `/proc/net/route`), and
+  additively carries address, route, nameservers, Wi-Fi and the
+  diagnosis. "Ok" means configured from recorded state, not probed.
 - `user` lists `users` from `/etc/passwd` with `name`, numeric `uid`, `home`,
   and `shell`. It includes UID 0 and UIDs 1000 through 59999.
 

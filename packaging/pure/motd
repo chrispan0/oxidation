@@ -1,4 +1,5 @@
 Oxidation Pure. Run `oxhelp` for the commands that matter here:
-services (list), ps aux, ip, oxctl help, oxpkg help.
+services (list), ps aux, ip, oxctl doctor (health), oxctl net
+(network), oxctl service, oxctl help, oxpkg help.
 Web UI: http://127.0.0.1:9091 (loopback by default; tunnel with
 ssh -L 9091:127.0.0.1:9091 to this host). No systemctl in Pure.
