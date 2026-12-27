@@ -6,7 +6,7 @@
  
 +/// The local time zone for display and for parsing zone-less input.
 +///
-+/// `TimeZone::try_system` already handles IANA names, TZif paths and
++/// `TimeZone::try_system` already handles IANA names, `TZif` paths and
 +/// valid POSIX TZ strings. What it rejects -- and glibc accepts -- is
 +/// a `TZ` value that names no zoneinfo file and is not a complete
 +/// POSIX rule, such as `TZ=Bogus/Zone` or `TZ=Bogus`: glibc then
@@ -19,10 +19,10 @@
 +    if let Ok(tz) = TimeZone::try_system() {
 +        return tz;
 +    }
-+    if let Ok(tz_env) = std::env::var("TZ") {
-+        if let Some(tz) = glibc_tz_fallback(&tz_env) {
-+            return tz;
-+        }
++    if let Ok(tz_env) = std::env::var("TZ")
++        && let Some(tz) = glibc_tz_fallback(&tz_env)
++    {
++        return tz;
 +    }
 +    TimeZone::system()
 +}
@@ -33,7 +33,7 @@
 +/// if there is one (zero otherwise), and ignore the rest. A name
 +/// shorter than three letters is not a name at all to glibc, which
 +/// then uses UTC with an empty abbreviation. Absolute paths that do
-+/// not name a readable TZif file get the same empty-abbreviation
++/// not name a readable `TZif` file get the same empty-abbreviation
 +/// UTC. Returns `None` for an empty value (the caller's default
 +/// applies, as it does for glibc).
 +#[cfg(not(target_env = "ohos"))]
@@ -224,15 +224,16 @@
 +        } else {
 +            abbreviation.clone()
 +        };
-+        if let Some(width) = spec.width {
-+            if width > value.len() && !spec.flags.contains('-') {
-+                let pad = if spec.flags.contains('0') && !spec.flags.contains('_') {
-+                    '0'
-+                } else {
-+                    ' '
-+                };
-+                value = format!("{}{value}", pad.to_string().repeat(width - value.len()));
-+            }
++        if let Some(width) = spec.width
++            && width > value.len()
++            && !spec.flags.contains('-')
++        {
++            let pad = if spec.flags.contains('0') && !spec.flags.contains('_') {
++                '0'
++            } else {
++                ' '
++            };
++            value = format!("{}{value}", pad.to_string().repeat(width - value.len()));
 +        }
 +        Some(value.replace('%', "%%"))
 +    }))
@@ -261,19 +262,18 @@
 +                index += 2;
 +                continue;
 +            }
-+            if let Some(parsed) = format_modifiers::parse_format_spec(&fmt[index..]) {
-+                if matches!(parsed.spec, "z" | ":z" | "::z" | ":::z") {
-+                    if let Some(value) =
-+                        format_tz_offset(offset, parsed.spec, parsed.flags, parsed.width)
-+                    {
-+                        output.push_str(&value);
-+                        index += parsed.len;
-+                        continue;
-+                    }
-+                    // Oversized width: leave the specifier for the
-+                    // modifier path, which reports the bounded-
-+                    // allocation error instead of allocating here.
-+                }
++            // An oversized width makes format_tz_offset return
++            // None, leaving the specifier for the modifier path,
++            // which reports the bounded-allocation error instead
++            // of allocating here.
++            if let Some(parsed) = format_modifiers::parse_format_spec(&fmt[index..])
++                && matches!(parsed.spec, "z" | ":z" | "::z" | ":::z")
++                && let Some(value) =
++                    format_tz_offset(offset, parsed.spec, parsed.flags, parsed.width)
++            {
++                output.push_str(&value);
++                index += parsed.len;
++                continue;
 +            }
 +        }
 +        let ch = fmt[index..].chars().next().unwrap_or_default();

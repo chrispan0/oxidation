@@ -141,7 +141,7 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
                     let _ = child.wait();
                     return Some((false, format!("{prog} timed out after {timeout:?}")));
                 }
-                std::thread::sleep(probe_poll_delay(poll_attempt));
+                std::thread::sleep(poll_delay(poll_attempt, Duration::from_millis(25)));
                 poll_attempt = poll_attempt.saturating_add(1);
             }
             Err(_) => return None,
@@ -173,20 +173,23 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
     Some((status.success(), text.trim().to_string()))
 }
 
-/// How long `run_probe` sleeps between `try_wait` polls on attempt
-/// `attempt` (0-based). Most probes (`df`, `systemctl is-active`,
-/// `timedatectl`) finish in a few milliseconds, so a flat 25ms poll
-/// made 25ms the floor for every probe and `doctor` paid it once per
-/// check (~160ms total on the bench host, 2026-12-27). Backing off
-/// from 100us doubling to the same 25ms cap detects fast probes
-/// promptly while long runs (`bootc upgrade`, 1800s timeout) wake no
-/// more often than before.
-fn probe_poll_delay(attempt: u32) -> Duration {
-    const FIRST: Duration = Duration::from_micros(100);
-    const CAP: Duration = Duration::from_millis(25);
-    FIRST
+/// How long a poll loop sleeps between checks on attempt `attempt`
+/// (0-based), backing off from 100us doubling to `cap` -- the flat
+/// interval the loop used before. Most probes (`df`, `systemctl
+/// is-active`, `timedatectl`) finish in a few milliseconds, so
+/// `run_probe`'s flat 25ms poll made 25ms the floor for every probe
+/// and `doctor` paid it once per check (~160ms total on the bench
+/// host, 2026-12-27); the web-token rotation done-file likewise
+/// usually appears long before its old flat 100ms poll first
+/// re-checked (loop-shape harness, same host: done at 1ms, median
+/// 100.12ms flat -> 1.82ms adaptive; at 20ms, 100.12ms -> 26.26ms,
+/// still bounded by PID 1's tick in production). The cap keeps
+/// long waits (`bootc upgrade`, 1800s timeout; a hung rotation,
+/// 30s) waking no more often than before.
+fn poll_delay(attempt: u32, cap: Duration) -> Duration {
+    Duration::from_micros(100)
         .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
-        .min(CAP)
+        .min(cap)
 }
 
 fn drain(mut pipe: impl Read + Send + 'static, done: mpsc::Sender<()>) -> Arc<Mutex<Vec<u8>>> {
@@ -1860,6 +1863,7 @@ fn web_token_rotate(root: &Path, wait: Duration) -> (String, u8) {
         );
     }
     let deadline = Instant::now() + wait;
+    let mut poll_attempt = 0u32;
     loop {
         if let Ok(result) = std::fs::read_to_string(&done) {
             let _ = std::fs::remove_file(&done);
@@ -1891,7 +1895,11 @@ fn web_token_rotate(root: &Path, wait: Duration) -> (String, u8) {
                 1,
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(
+            poll_delay(poll_attempt, Duration::from_millis(100))
+                .min(deadline.saturating_duration_since(Instant::now())),
+        );
+        poll_attempt = poll_attempt.saturating_add(1);
     }
 }
 
@@ -2082,18 +2090,29 @@ mod tests {
     }
 
     #[test]
-    fn probe_poll_delay_backs_off_to_the_old_flat_poll() {
-        // Fast probes are re-checked sub-millisecond at first...
-        assert_eq!(probe_poll_delay(0), Duration::from_micros(100));
-        assert!(probe_poll_delay(3) < Duration::from_millis(1));
-        // ...the delay only ever grows...
-        for attempt in 0..16 {
-            assert!(probe_poll_delay(attempt) <= probe_poll_delay(attempt + 1));
+    fn poll_delay_backs_off_to_the_old_flat_poll() {
+        // Both callers' caps: run_probe's 25ms, web-token's 100ms.
+        for cap in [Duration::from_millis(25), Duration::from_millis(100)] {
+            // Fast completions are re-checked sub-millisecond...
+            assert_eq!(poll_delay(0, cap), Duration::from_micros(100));
+            assert!(poll_delay(3, cap) < Duration::from_millis(1));
+            // ...the delay only ever grows, never past the cap...
+            for attempt in 0..16 {
+                assert!(poll_delay(attempt, cap) <= poll_delay(attempt + 1, cap));
+                assert!(poll_delay(attempt, cap) <= cap);
+            }
+            // ...and it caps at the previous flat poll, so long
+            // waits wake no more often than they used to.
+            assert_eq!(poll_delay(u32::MAX, cap), cap);
         }
-        // ...and it caps at the previous flat 25ms poll, so long
-        // probes wake no more often than they used to.
-        assert_eq!(probe_poll_delay(8), Duration::from_millis(25));
-        assert_eq!(probe_poll_delay(u32::MAX), Duration::from_millis(25));
+        assert_eq!(
+            poll_delay(8, Duration::from_millis(25)),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            poll_delay(10, Duration::from_millis(100)),
+            Duration::from_millis(100)
+        );
     }
 
     #[test]
