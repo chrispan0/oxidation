@@ -223,6 +223,10 @@ def main() -> int:
         shell_out = run_batch([
             "cat /sys/fs/selinux/enforce",
             "cat /proc/self/attr/current; echo",
+            # id -Z must print the admin context and exit 0 on an
+            # SELinux system (procfs fallback in the shipped
+            # coreutils build; it exited 1 before 2026-12-26).
+            "id -Z; echo IDZ_RC=$?",
             "cat /run/oxidation/ready",
             "cat /proc/net/tcp",
             "oxctl status --json",
@@ -240,6 +244,8 @@ def main() -> int:
                   marker_seen(shell_out, "selinux=enforcing"))
         check("console shell context admin_t",
               marker_seen(shell_out, "admin_t"))
+        check("id -Z exits 0 in admin shell",
+              marker_seen(shell_out, "IDZ_RC=0"))
         if PERMISSIVE:
             check("ready marker selinux=permissive",
                   marker_seen(shell_out, "selinux=permissive"))

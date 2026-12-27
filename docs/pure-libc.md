@@ -324,6 +324,23 @@ enforcing ([pure-selinux-gates.md](pure-selinux-gates.md)).
 The timeline table below is the 2026-12-24 proposal and is
 superseded where it disagrees with [pure.md](pure.md).
 
+One piece of the gap is closed without libselinux (2026-12-26):
+`id -Z` and plain `id`'s `context=` suffix. The shipped
+feat_os_unix_musl coreutils build cannot link the C libselinux
+the upstream `selinux` feature needs, so `id -Z` used to exit 1
+with "--context (-Z) works only on an SELinux/SMACK-enabled
+kernel" even on an enforcing Pure system. A local uu_id patch
+(`packaging/coreutils/patches/uu_id-0.13.0-procfs-context.patch`,
+applied by `packaging/coreutils/build-coreutils.sh`) reads the
+process context from `/proc/self/attr/current` -- which is all
+getcon(3) does -- gated on an selinuxfs/smackfs mount the way
+libselinux's is_selinux_enabled() gates, so LSM-less systems
+keep the honest error. The SELinux gate checks `id -Z` in the
+guest. Still waiting on libselinux/rsguard: `ls -Z`, `cp -Z` /
+`--preserve=context`, `chcon`, `runcon`, restorecon and file
+labeling; those applets/options remain unavailable or
+context-blind in the shipped build, not silently correct.
+
 ## Unsafe audit (2026-12-24)
 
 Method: grep counts of `unsafe` blocks/fns in source (not

@@ -1,0 +1,87 @@
+--- a/build.rs
++++ b/build.rs
+@@ -294,21 +294,70 @@
+         Path::new(&manifest_dir).join(format!("locales/errors/{locale}.ftl"))
+     })?;
+ 
+-    // Collect and sort for deterministic builds
+-    let mut entries: Vec<_> = std::fs::read_dir(registry_dir)?
+-        .filter_map(Result::ok)
+-        .collect();
+-    entries.sort_by_key(std::fs::DirEntry::file_name);
++    // Oxidation Pure local patch (packaging/coreutils/patches/
++    // uucore-0.13.0-id-locales.patch): Pure vendors uucore itself
++    // via [patch.crates-io] (see below), so this manifest is not
++    // inside the cargo registry and scanning only the parent
++    // directory finds no uu_* crates at all -- every applet would
++    // print raw message ids. Scan the parent directory (the
++    // upstream registry layout) plus every
++    // $CARGO_HOME/registry/src/<index>/ directory (the vendored
++    // layout), deduplicating by utility name.
++    let mut scan_dirs: Vec<PathBuf> = vec![registry_dir.to_path_buf()];
++    let cargo_home = env::var_os("CARGO_HOME")
++        .map(PathBuf::from)
++        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
++    if let Some(cargo_home) = cargo_home {
++        if let Ok(index_dirs) = std::fs::read_dir(cargo_home.join("registry/src")) {
++            let mut index_dirs: Vec<_> = index_dirs.filter_map(Result::ok).collect();
++            index_dirs.sort_by_key(std::fs::DirEntry::file_name);
++            scan_dirs.extend(index_dirs.into_iter().map(|entry| entry.path()));
++        }
++    }
+ 
+-    for entry in entries {
+-        let file_name = entry.file_name();
+-        if let Some(dir_name) = file_name.to_str() &&
+-            // Match uu_<util>-<version>
+-            let Some((util_part, _)) = dir_name.split_once('-') &&
+-                let Some(util_name) = util_part.strip_prefix("uu_")
+-        {
+-            embed_component_locales(embedded_file, locales_to_embed, util_name, |locale| {
+-                entry.path().join(format!("locales/{locale}.ftl"))
++    let mut embedded_utils: std::collections::HashSet<String> =
++        std::collections::HashSet::new();
++    for scan_dir in &scan_dirs {
++        // Collect and sort for deterministic builds
++        let Ok(read_dir) = std::fs::read_dir(scan_dir) else {
++            continue;
++        };
++        let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
++        entries.sort_by_key(std::fs::DirEntry::file_name);
++
++        for entry in entries {
++            let file_name = entry.file_name();
++            // Directories only: the vendored layout's parent also
++            // holds uu_id-<version>.crate files, which must not
++            // count as the unpacked uu_id crate.
++            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) &&
++                let Some(dir_name) = file_name.to_str() &&
++                // Match uu_<util>-<version>
++                let Some((util_part, _)) = dir_name.split_once('-') &&
++                    let Some(util_name) = util_part.strip_prefix("uu_") &&
++                        embedded_utils.insert(util_name.to_string())
++            {
++                embed_component_locales(embedded_file, locales_to_embed, util_name, |locale| {
++                    entry.path().join(format!("locales/{locale}.ftl"))
++                })?;
++            }
++        }
++    }
++
++    // Oxidation Pure local patch, continued: Pure builds coreutils
++    // with a locally patched uu_id via [patch.crates-io], so no
++    // uu_id-<version> directory exists in the registry for the scan
++    // above and every id message would print as a raw message id.
++    // The packaging script points OX_PURE_ID_LOCALES_DIR at the
++    // patched uu_id crate's locales/ directory; embed it as the
++    // "id" component unless the scan already found one. Unset (any
++    // other consumer): no-op.
++    println!("cargo:rerun-if-env-changed=OX_PURE_ID_LOCALES_DIR");
++    if !embedded_utils.contains("id") {
++        if let Some(id_locales_dir) = env::var_os("OX_PURE_ID_LOCALES_DIR") {
++            let id_locales_dir = PathBuf::from(id_locales_dir);
++            embed_component_locales(embedded_file, locales_to_embed, "id", |locale| {
++                id_locales_dir.join(format!("{locale}.ftl"))
+             })?;
+         }
+     }

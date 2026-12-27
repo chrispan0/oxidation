@@ -1,0 +1,215 @@
+--- a/src/id.rs
++++ b/src/id.rs
+@@ -49,16 +49,108 @@
+     #[cfg(any(
+         all(feature = "selinux", any(target_os = "android", target_os = "linux")),
+         all(feature = "smack", target_os = "linux"),
++        // Oxidation Pure local patch: the procfs fallback below makes
++        // --context work on Linux without the libselinux-backed
++        // `selinux` feature, so the help text must not claim the
++        // option is "(not enabled)".
++        all(
++            target_os = "linux",
++            not(feature = "selinux"),
++            not(feature = "smack")
++        ),
+     ))]
+     return translate!("id-context-help-enabled");
+ 
+     #[cfg(not(any(
+         all(feature = "selinux", any(target_os = "android", target_os = "linux")),
+         all(feature = "smack", target_os = "linux"),
++        all(
++            target_os = "linux",
++            not(feature = "selinux"),
++            not(feature = "smack")
++        ),
+     )))]
+     return translate!("id-context-help-disabled");
+ }
+ 
++// Oxidation Pure local patch (packaging/coreutils/patches/
++// uu_id-0.13.0-procfs-context.patch): Pure ships the static-musl
++// feat_os_unix_musl build, which cannot link the C libselinux the
++// upstream `selinux` feature needs, so `id -Z` used to fail with
++// "--context (-Z) works only on an SELinux/SMACK-enabled kernel"
++// even on an enforcing Pure system, and plain `id` never printed
++// the `context=` suffix GNU id prints. The process context itself
++// needs no library: getcon(3) is a read of /proc/self/attr/current.
++// This fallback mirrors libselinux's is_selinux_enabled() gate (an
++// selinuxfs/smackfs mount must be present, so AppArmor-only and
++// LSM-less systems keep the honest security-only error instead of
++// printing a foreign label) and then reads the context from procfs.
++// It is compiled only when neither upstream feature is present;
++// feature builds keep the upstream libselinux/SMACK paths untouched.
++#[cfg(any(
++    all(
++        target_os = "linux",
++        not(feature = "selinux"),
++        not(feature = "smack")
++    ),
++    test
++))]
++fn mounts_have_lsm(mounts: &str) -> bool {
++    // /proc/mounts lines: source target fstype options dump pass.
++    mounts.lines().any(|line| {
++        matches!(
++            line.split_whitespace().nth(2),
++            Some("selinuxfs" | "smackfs")
++        )
++    })
++}
++
++#[cfg(any(
++    all(
++        target_os = "linux",
++        not(feature = "selinux"),
++        not(feature = "smack")
++    ),
++    test
++))]
++fn sanitize_context(raw: &[u8]) -> Option<String> {
++    // attr/current is NUL-terminated on some kernels and may carry a
++    // trailing newline; the context itself contains neither.
++    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
++    let text = String::from_utf8_lossy(&raw[..end]);
++    let text = text.trim();
++    if text.is_empty() {
++        None
++    } else {
++        Some(text.to_string())
++    }
++}
++
++/// `None`: no SELinux/SMACK filesystem mounted (LSM not enabled).
++/// `Some(Err(()))`: LSM mounted but the context could not be read.
++/// `Some(Ok(context))`: the current process security context.
++#[cfg(all(
++    target_os = "linux",
++    not(feature = "selinux"),
++    not(feature = "smack")
++))]
++fn procfs_security_context() -> Option<Result<String, ()>> {
++    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
++    // The enforce file exists only when selinuxfs is mounted at the
++    // standard path; it covers a /proc/mounts read failure.
++    let lsm_mounted = mounts_have_lsm(&mounts)
++        || std::path::Path::new("/sys/fs/selinux/enforce").exists();
++    if !lsm_mounted {
++        return None;
++    }
++    Some(
++        std::fs::read("/proc/self/attr/current")
++            .ok()
++            .and_then(|raw| sanitize_context(&raw))
++            .ok_or(()),
++    )
++}
++
+ mod options {
+     pub const OPT_IGNORE: &str = "ignore";
+     pub const OPT_AUDIT: &str = "audit"; // GNU's id does not have this
+@@ -198,6 +290,28 @@
+             }
+         }
+ 
++        // Oxidation Pure local patch: procfs fallback when built
++        // without the libselinux-backed `selinux` feature.
++        #[cfg(all(
++            target_os = "linux",
++            not(feature = "selinux"),
++            not(feature = "smack")
++        ))]
++        if let Some(context) = procfs_security_context() {
++            match context {
++                Ok(context) => {
++                    write!(lock, "{context}{line_ending}")?;
++                    return Ok(());
++                }
++                Err(()) => {
++                    return Err(USimpleError::new(
++                        1,
++                        translate!("id-error-cannot-get-context"),
++                    ));
++                }
++            }
++        }
++
+         // Neither SELinux nor SMACK supported
+         return Err(USimpleError::new(
+             1,
+@@ -719,6 +833,21 @@
+         }
+     }
+ 
++    // Oxidation Pure local patch: GNU id appends context= in the
++    // default format on an SELinux system; do the same via procfs
++    // when built without the libselinux-backed feature. Silent when
++    // no LSM is mounted or the context is unreadable, like GNU.
++    #[cfg(all(
++        target_os = "linux",
++        not(feature = "selinux"),
++        not(feature = "smack")
++    ))]
++    if !state.user_specified && std::env::var_os("POSIXLY_CORRECT").is_none() {
++        if let Some(Ok(context)) = procfs_security_context() {
++            write!(lock, " context={context}")?;
++        }
++    }
++
+     Ok(())
+ }
+ 
+@@ -759,5 +888,52 @@
+ 
+     unsafe extern "C" {
+         pub fn getaudit(auditinfo_addr: *mut c_auditinfo_addr_t) -> c_int;
++    }
++}
++
++// Oxidation Pure local patch: unit tests for the procfs fallback
++// helpers above.
++#[cfg(test)]
++mod procfs_context_tests {
++    use super::{mounts_have_lsm, sanitize_context};
++
++    #[test]
++    fn selinuxfs_mount_is_detected() {
++        let mounts = "proc /proc proc rw,nosuid,nodev,noexec 0 0\n\
++                      selinuxfs /sys/fs/selinux selinuxfs rw,nosuid,noexec 0 0\n";
++        assert!(mounts_have_lsm(mounts));
++    }
++
++    #[test]
++    fn smackfs_mount_is_detected() {
++        let mounts = "smackfs /sys/fs/smackfs smackfs rw,nosuid,nodev,noexec 0 0\n";
++        assert!(mounts_have_lsm(mounts));
++    }
++
++    #[test]
++    fn no_lsm_mount_is_not_detected() {
++        // AppArmor-only / LSM-less shape: proc and sysfs only, and a
++        // mount *target* that merely contains the string must not
++        // count (only the fstype field is matched).
++        let mounts = "proc /proc proc rw 0 0\n\
++                      sysfs /sys sysfs rw 0 0\n\
++                      tmpfs /run/selinuxfs tmpfs rw 0 0\n";
++        assert!(!mounts_have_lsm(mounts));
++        assert!(!mounts_have_lsm(""));
++    }
++
++    #[test]
++    fn context_is_trimmed_and_nul_terminated() {
++        assert_eq!(
++            sanitize_context(b"unconfined_u:unconfined_r:unconfined_t:s0\0"),
++            Some("unconfined_u:unconfined_r:unconfined_t:s0".to_string())
++        );
++        assert_eq!(
++            sanitize_context(b"system_u:system_r:admin_t\n"),
++            Some("system_u:system_r:admin_t".to_string())
++        );
++        assert_eq!(sanitize_context(b""), None);
++        assert_eq!(sanitize_context(b"\0"), None);
++        assert_eq!(sanitize_context(b"  \n"), None);
+     }
+ }
