@@ -131,6 +131,7 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
     let stdout = drain(child.stdout.take()?, done.clone());
     let stderr = drain(child.stderr.take()?, done);
     let start = Instant::now();
+    let mut poll_attempt = 0u32;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -140,7 +141,8 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
                     let _ = child.wait();
                     return Some((false, format!("{prog} timed out after {timeout:?}")));
                 }
-                std::thread::sleep(Duration::from_millis(25));
+                std::thread::sleep(probe_poll_delay(poll_attempt));
+                poll_attempt = poll_attempt.saturating_add(1);
             }
             Err(_) => return None,
         }
@@ -169,6 +171,22 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
         text.push_str(&err);
     }
     Some((status.success(), text.trim().to_string()))
+}
+
+/// How long `run_probe` sleeps between `try_wait` polls on attempt
+/// `attempt` (0-based). Most probes (`df`, `systemctl is-active`,
+/// `timedatectl`) finish in a few milliseconds, so a flat 25ms poll
+/// made 25ms the floor for every probe and `doctor` paid it once per
+/// check (~160ms total on the bench host, 2026-12-27). Backing off
+/// from 100us doubling to the same 25ms cap detects fast probes
+/// promptly while long runs (`bootc upgrade`, 1800s timeout) wake no
+/// more often than before.
+fn probe_poll_delay(attempt: u32) -> Duration {
+    const FIRST: Duration = Duration::from_micros(100);
+    const CAP: Duration = Duration::from_millis(25);
+    FIRST
+        .saturating_mul(1u32.checked_shl(attempt).unwrap_or(u32::MAX))
+        .min(CAP)
 }
 
 fn drain(mut pipe: impl Read + Send + 'static, done: mpsc::Sender<()>) -> Arc<Mutex<Vec<u8>>> {
@@ -1990,6 +2008,21 @@ mod tests {
         let mut user_cmd = Command::new("bootc");
         pin_child_path(&mut user_cmd, false);
         assert_eq!(user_cmd.get_envs().count(), 0, "non-root inherits PATH");
+    }
+
+    #[test]
+    fn probe_poll_delay_backs_off_to_the_old_flat_poll() {
+        // Fast probes are re-checked sub-millisecond at first...
+        assert_eq!(probe_poll_delay(0), Duration::from_micros(100));
+        assert!(probe_poll_delay(3) < Duration::from_millis(1));
+        // ...the delay only ever grows...
+        for attempt in 0..16 {
+            assert!(probe_poll_delay(attempt) <= probe_poll_delay(attempt + 1));
+        }
+        // ...and it caps at the previous flat 25ms poll, so long
+        // probes wake no more often than they used to.
+        assert_eq!(probe_poll_delay(8), Duration::from_millis(25));
+        assert_eq!(probe_poll_delay(u32::MAX), Duration::from_millis(25));
     }
 
     #[test]
