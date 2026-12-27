@@ -428,6 +428,30 @@ Six layers, all recorded, none overstated:
   keeps the regex path. A 2622-case differential against the
   unpatched binary showed zero stdout/exit-code differences.
   Same drop/fail-closed rule as the patches above.
+- **grep case-insensitive literals take the substring fast path
+  (local patch).** `-i` literal patterns still ran one regex
+  search per line, the largest remaining grep gap. Measured
+  2026-12-27 on BITSoc over a 156 MB / 1.5M-line synthetic log
+  (interleaved medians of 5, GNU grep 3.11, output identical
+  before/after/GNU on every row): `-ic error` 1400 ms before,
+  68 ms patched, GNU 308 ms; `-i` print 1382 -> 89 ms (GNU
+  339); `-iEc 'timeout|rollback|canary'` 1947 -> 93 ms (GNU
+  396); `-ric error` over a 2000-file tree 373 -> 32 ms (GNU
+  95). The driver lowercases each all-ASCII chunk and scans it
+  with the lowercased needles; a chunk with any non-ASCII byte
+  is tested line by line with the regex engine, because `-i`
+  folds non-ASCII code points (long s for `s`, Kelvin sign for
+  `k`) a byte search cannot see, so unicode/binary semantics
+  are unchanged. Non-literal shapes are unchanged and still
+  trail GNU on this corpus (anchored `^2026-12-27T03:` 478 vs
+  96 ms, `ERROR.*timeout` 262 vs 138 ms, `-Ec 'ms=[0-9]{3}$'`
+  604 vs 226 ms, `-vc INFO` 362 vs 115 ms, `-wc error` 467 vs
+  185 ms). `packaging/tools/patches/uu_grep-0.2.0-case-insensitive-literal.patch`
+  reuses the alternation patch's literal parser; terminator/NUL
+  needles and any regex syntax keep the regex path. A 7696-case
+  differential against the before binary showed zero
+  stdout/exit-code differences. Same drop/fail-closed rule as
+  the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
