@@ -137,5 +137,52 @@ class SiblingWiringTest(unittest.TestCase):
         self.assertIs(gate.serial_search, markers.serial_search)
 
 
+class SelinuxGateLsZTest(unittest.TestCase):
+    """Pin the gate's ls -Z context leg (2026-12-27 false FAIL).
+
+    The queued patch that relaxed this regex to three-field
+    contexts carried a literal backspace byte (0x08) where the
+    regex word-boundary escape belonged, so the raw-string
+    pattern demanded a backspace after _t and could never match
+    the real contexts the guest printed
+    (system_u:object_r:rootfs_t, LSZ_RC=0), while the same
+    pattern typed correctly elsewhere passed. Pin the source
+    bytes and the match/reject behaviour.
+    """
+
+    PATTERN = r"object_r:[a-z0-9_]+_t\b"
+
+    def test_gate_source_has_no_control_bytes(self):
+        with open(os.path.join(SCRIPTS, "pure-selinux-gate.py"),
+                  "rb") as handle:
+            source = handle.read()
+        self.assertNotIn(b"\x08", source)
+        self.assertIn(self.PATTERN.encode(), source)
+
+    def test_real_context_matches(self):
+        shell_out = ("system_u:object_r:rootfs_t pure.conf\r\n"
+                     "system_u:object_r:etc_t hostname\r\n"
+                     "LSZ_RC=0\r\n")
+        self.assertIsNotNone(
+            markers.serial_search(self.PATTERN, shell_out))
+
+    def test_context_split_by_printk_matches(self):
+        shell_out = (b"system_u:object_r:root" + PRINTK
+                     + b"fs_t pure.conf\nLSZ_RC=0\n")
+        self.assertIsNotNone(
+            markers.serial_search(self.PATTERN, shell_out))
+
+    def test_question_mark_and_fakes_still_fail(self):
+        for shell_out in (
+            "? pure.conf\n? hostname\nLSZ_RC=0\n",
+            "pure.conf hostname\nLSZ_RC=0\n",
+            "system_u:object_r:rootfs pure.conf\nLSZ_RC=0\n",
+            "system_u:object_r:root\nservice log\nfs_t pure.conf\n",
+        ):
+            with self.subTest(shell_out=shell_out):
+                self.assertIsNone(
+                    markers.serial_search(self.PATTERN, shell_out))
+
+
 if __name__ == "__main__":
     unittest.main()

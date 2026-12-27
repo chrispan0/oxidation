@@ -258,8 +258,12 @@ def main() -> int:
               marker_seen(shell_out, "LSZ_RC=0"))
         # Pure contexts are three-field (user:role:type, no MLS
         # level), so do not require a trailing colon after _t.
+        # serial_search, not re.search: a printk record landing
+        # mid-context must not false-fail the leg; the pattern
+        # itself is unchanged and still rejects the "?" column.
         check("ls -Z shows a real file context (not ?)",
-              re.search(r"object_r:[a-z0-9_]+_t", shell_out) is not None)
+              serial_search(r"object_r:[a-z0-9_]+_t\b",
+                            shell_out) is not None)
         check("bare cp -Z fails closed in admin shell",
               marker_seen(shell_out, "CPZ_RC=1"))
         if PERMISSIVE:
