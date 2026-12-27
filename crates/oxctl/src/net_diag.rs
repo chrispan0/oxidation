@@ -25,7 +25,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 
-use crate::doctor_pure::{self, Capped};
+use crate::doctor_pure::{self, join_capped, sanitize_display, Capped};
 use crate::json_escape;
 
 /// Cap for /proc/net tables, same as doctor's.
@@ -128,11 +128,15 @@ pub(crate) fn parse_fib_trie(text: &str) -> Vec<IpAddr> {
 pub(crate) fn parse_if_inet6(text: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for line in text.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() < 6 || fields[3] != "00" || fields[5] == "lo" {
+        // nth() instead of collecting every field: one hostile
+        // megabyte line must not become a huge Vec.
+        let mut fields = line.split_whitespace();
+        let hex = fields.next().unwrap_or_default();
+        let scope = fields.nth(2).unwrap_or_default();
+        let iface = fields.nth(1).unwrap_or_default();
+        if scope != "00" || iface == "lo" || iface.is_empty() {
             continue;
         }
-        let hex = fields[0];
         if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
@@ -165,7 +169,15 @@ pub(crate) fn parse_wifi_ready(text: &str) -> Option<(String, String)> {
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("iface=") {
             let value = value.trim();
-            if !value.is_empty() && value.len() <= 64 {
+            // Kernel interface-name charset only; anything else
+            // (escapes, spaces) means the marker is not trusted
+            // as "joined" (fail closed, never echoed raw).
+            if !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
                 iface = Some(value.to_string());
             }
         } else if let Some(value) = line.strip_prefix("ssid=") {
@@ -183,6 +195,7 @@ pub(crate) fn collect(root: &Path) -> Facts {
 
     if let Ok(entries) = std::fs::read_dir(root.join("sys/class/net")) {
         let mut names: Vec<String> = entries
+            .take(4096)
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
@@ -190,11 +203,14 @@ pub(crate) fn collect(root: &Path) -> Facts {
         names.truncate(MAX_INTERFACES);
         for name in names {
             let base = format!("sys/class/net/{name}");
+            // State/MAC are display-only: sanitize and cap at
+            // collect time so no later join/format can flood
+            // or smuggle escapes (healthy values are short).
             let state = read_small(root, &format!("{base}/operstate"))
-                .map(|s| s.trim().to_string())
+                .map(|s| sanitize_display(s.trim(), 32))
                 .unwrap_or_default();
             let mac = read_small(root, &format!("{base}/address"))
-                .map(|s| s.trim().to_string())
+                .map(|s| sanitize_display(s.trim(), 64))
                 .unwrap_or_default();
             let carrier =
                 read_small(root, &format!("{base}/carrier")).and_then(|s| match s.trim() {
@@ -225,21 +241,29 @@ pub(crate) fn collect(root: &Path) -> Facts {
 
     if let Some(text) = read_small(root, "run/oxidation/address") {
         let addr = text.trim();
-        let (ip, prefix_ok) =
-            match addr.split_once('/') {
-                Some((ip, prefix)) => (
-                    ip,
-                    prefix.parse::<u8>().is_ok_and(|p| {
+        let (ip, prefix_ok) = match addr.split_once('/') {
+            Some((ip, prefix)) => (
+                ip,
+                prefix.len() <= 3
+                    && prefix.parse::<u8>().is_ok_and(|p| {
                         if ip.contains(':') {
                             p <= 128
                         } else {
                             p <= 32
                         }
                     }),
-                ),
-                None => (addr, true),
-            };
-        if prefix_ok && ip.parse::<IpAddr>().is_ok() {
+            ),
+            None => (addr, true),
+        };
+        // A loopback/link-local/unspecified marker is not a
+        // usable primary address; trusting it would pass the
+        // address stage on a dead network.
+        let usable = addr.len() <= 64
+            && prefix_ok
+            && ip
+                .parse::<IpAddr>()
+                .is_ok_and(|parsed| usable_address(&parsed));
+        if usable {
             facts.primary = Some(addr.to_string());
         } else if !addr.is_empty() {
             facts.primary_invalid = true;
@@ -254,8 +278,17 @@ pub(crate) fn collect(root: &Path) -> Facts {
     facts.nameservers = nameservers;
     facts.bad_nameservers = bad;
 
-    facts.wifi_ready =
-        read_small(root, "run/oxidation/wifi-ready").and_then(|text| parse_wifi_ready(&text));
+    facts.wifi_ready = read_small(root, "run/oxidation/wifi-ready")
+        .and_then(|text| parse_wifi_ready(&text))
+        // A marker naming an interface that is not a present
+        // wireless device proves nothing; do not let it demote
+        // the wifi-not-joined verdict.
+        .filter(|(iface, _)| {
+            facts
+                .interfaces
+                .iter()
+                .any(|i| i.wireless && &i.name == iface)
+        });
     facts
 }
 
@@ -297,11 +330,10 @@ pub(crate) fn diagnose(facts: &Facts) -> Diagnosis {
 
     if link_up.is_empty() {
         if wifi_pending && wired.iter().all(|i| !i.usable_link()) {
-            let names = wireless
-                .iter()
-                .map(|i| i.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let names = join_capped(
+                &wireless.iter().map(|i| i.name.clone()).collect::<Vec<_>>(),
+                8,
+            );
             return Diagnosis {
                 code: "wifi-not-joined",
                 ok: false,
@@ -313,21 +345,23 @@ pub(crate) fn diagnose(facts: &Facts) -> Diagnosis {
                 ),
             };
         }
-        let states = real
-            .iter()
-            .map(|i| {
-                format!(
-                    "{} {}",
-                    i.name,
-                    if i.state.is_empty() {
-                        "unknown"
-                    } else {
-                        &i.state
-                    }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        let states = join_capped(
+            &real
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{} {}",
+                        sanitize_display(&i.name, 64),
+                        if i.state.is_empty() {
+                            "unknown"
+                        } else {
+                            &i.state
+                        }
+                    )
+                })
+                .collect::<Vec<_>>(),
+            8,
+        );
         return Diagnosis {
             code: "no-link",
             ok: false,
@@ -354,11 +388,10 @@ pub(crate) fn diagnose(facts: &Facts) -> Diagnosis {
                 ),
             };
         }
-        let names = link_up
-            .iter()
-            .map(|i| i.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let names = join_capped(
+            &link_up.iter().map(|i| i.name.clone()).collect::<Vec<_>>(),
+            8,
+        );
         return Diagnosis {
             code: "no-address",
             ok: false,
@@ -442,9 +475,9 @@ pub(crate) fn format(facts: &Facts, json: bool) -> (String, u8) {
             .map(|iface| {
                 format!(
                     "{{\"name\":\"{}\",\"state\":\"{}\",\"mac\":\"{}\",\"carrier\":{},\"wireless\":{}}}",
-                    json_escape(&iface.name),
-                    json_escape(&iface.state),
-                    json_escape(&iface.mac),
+                    json_escape(&sanitize_display(&iface.name, 64)),
+                    json_escape(&sanitize_display(&iface.state, 32)),
+                    json_escape(&sanitize_display(&iface.mac, 64)),
                     match iface.carrier {
                         Some(true) => "true",
                         Some(false) => "false",
@@ -501,10 +534,10 @@ pub(crate) fn format(facts: &Facts, json: bool) -> (String, u8) {
     }
 
     let mut out = String::new();
-    for iface in &facts.interfaces {
+    for iface in facts.interfaces.iter().take(64) {
         out += &format!(
             "{:<12} {:<8} {}{}{}\n",
-            iface.name,
+            sanitize_display(&iface.name, 64),
             if iface.state.is_empty() {
                 "unknown"
             } else {
@@ -517,6 +550,12 @@ pub(crate) fn format(facts: &Facts, json: bool) -> (String, u8) {
                 None => "",
             },
             if iface.wireless { " wireless" } else { "" },
+        );
+    }
+    if facts.interfaces.len() > 64 {
+        out += &format!(
+            "... and {} more interface(s) not shown\n",
+            facts.interfaces.len() - 64
         );
     }
     if facts.interfaces.is_empty() {
@@ -779,6 +818,83 @@ mod tests {
         let (out, code) = format(&facts, false);
         assert_eq!(code, 0, "real address still counts: {out}");
         assert!(out.contains("not a valid IP"), "{out}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn hostile_wifi_marker_is_not_trusted() {
+        // Escape-bearing iface name: marker rejected outright.
+        assert!(parse_wifi_ready("iface=wlan\u{1b}[31m0\nssid=Net\n").is_none());
+        // Marker naming an absent interface does not count as
+        // joined, so the wifi verdict stays fail-closed.
+        let root = fixture("wifi-absent-iface");
+        iface(&root, "wlan0", "down", "0", true);
+        write(&root, "var/lib/oxidation/wifi.conf", "ssid=HomeNet\n");
+        write(
+            &root,
+            "run/oxidation/wifi-ready",
+            "iface=wlan9\nssid=HomeNet\n",
+        );
+        let facts = collect(&root);
+        assert!(facts.wifi_ready.is_none());
+        assert_eq!(diagnose(&facts).code, "wifi-not-joined");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hostile_primary_and_resolv_are_bounded() {
+        let root = fixture("hostile-primary");
+        healthy_wired(&root);
+        write(&root, "run/oxidation/address", "169.254.1.2\n");
+        let facts = collect(&root);
+        assert!(facts.primary.is_none() && facts.primary_invalid);
+        write(&root, "run/oxidation/address", "192.168.1.50/\u{1b}[31m\n");
+        let facts = collect(&root);
+        assert!(facts.primary.is_none() && facts.primary_invalid);
+        // 100 nameservers: capped list, excess counted malformed.
+        let mut resolv = String::new();
+        for i in 0..100 {
+            resolv.push_str(&format!("nameserver 10.0.0.{}\n", i % 250 + 1));
+        }
+        resolv.push_str("nameserver evil\u{1b}[31m\n");
+        write(&root, "etc/resolv.conf", &resolv);
+        let facts = collect(&root);
+        assert_eq!(facts.nameservers.len(), 16);
+        assert!(facts.bad_nameservers >= 85);
+        let (out, _) = format(&facts, false);
+        assert!(!out.contains('\u{1b}'), "{out}");
+        assert!(out.len() < 2000, "{}", out.len());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hostile_interface_fields_are_capped_and_sanitized() {
+        let root = fixture("hostile-iface");
+        iface(&root, "eth0", "down", "0", false);
+        write(
+            &root,
+            "sys/class/net/eth0/operstate",
+            &format!("down\u{1b}[31m{}\n", "x".repeat(5000)),
+        );
+        write(
+            &root,
+            "sys/class/net/eth0/address",
+            &format!("aa\u{1b}[2J{}\n", "b".repeat(5000)),
+        );
+        // Many interfaces: text listing and diagnosis are capped.
+        for i in 0..100 {
+            iface(&root, &format!("veth{i}"), "down", "0", false);
+        }
+        let facts = collect(&root);
+        let eth0 = facts.interfaces.iter().find(|i| i.name == "eth0").unwrap();
+        assert!(eth0.state.len() <= 40 && !eth0.state.contains('\u{1b}'));
+        assert!(eth0.mac.len() <= 72 && !eth0.mac.contains('\u{1b}'));
+        let (out, code) = format(&facts, false);
+        assert_eq!(code, 1);
+        assert!(!out.contains('\u{1b}'), "{out}");
+        assert!(out.contains("more interface(s) not shown"), "{out}");
+        assert!(out.contains("+93 more"), "diagnosis capped: {out}");
+        // One hostile megabyte if_inet6 line parses to nothing.
+        assert!(parse_if_inet6(&"a ".repeat(500_000)).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

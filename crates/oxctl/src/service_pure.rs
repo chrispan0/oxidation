@@ -25,10 +25,14 @@
 //! Every function takes a filesystem `root` (`/` in production)
 //! so tests run against fixture trees. Zero `unsafe`.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 
-use crate::doctor_pure::{parse_ready, parse_service_executables, read_capped_path, Capped, Ready};
+use crate::doctor_pure::{
+    join_capped, parse_ready, parse_service_executables, read_capped_path, sanitize_display,
+    Capped, Ready, MAX_SERVICES,
+};
 
 /// Cap for the ready marker / pure.conf reads (doctor's bound).
 const SMALL_CAP: u64 = 16 * 1024;
@@ -38,6 +42,12 @@ const LOG_TAIL_CAP: u64 = 256 * 1024;
 const LOG_LINES: usize = 50;
 /// Per-entry display cap so one huge line cannot flood the shell.
 const LOG_ENTRY_CAP: usize = 500;
+/// Log entries retained from the tail scan. Only the last
+/// LOG_LINES are shown; retaining every 2-byte line in a
+/// 256 KiB tail would be ~128k allocations for nothing.
+const MAX_LOG_ENTRIES: usize = 4096;
+/// Service rows shown by `list`; the verdict still counts all.
+const MAX_LIST_ROWS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Row {
@@ -63,7 +73,7 @@ fn proc_snapshot(root: &Path) -> Vec<ProcInfo> {
     let Ok(entries) = std::fs::read_dir(root.join("proc")) else {
         return procs;
     };
-    for entry in entries.flatten().take(4096) {
+    for entry in entries.take(8192).flatten().take(4096) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(pid) = name.parse::<u32>() else {
             continue;
@@ -118,44 +128,74 @@ fn state_word(state: char) -> &'static str {
 /// process is "not running" — stated, never guessed.
 pub(crate) fn rows(ready: &Ready, executables: &[(String, String)], root: &Path) -> Vec<Row> {
     let procs = proc_snapshot(root);
-    let mut claimed: Vec<u32> = Vec::new();
+    // Indexed lookups: names x executables x procs x claimed
+    // scans are quadratic in hostile marker/config sizes.
+    let mut program_by_name: HashMap<&str, &str> = HashMap::new();
+    for (service, exe) in executables {
+        program_by_name
+            .entry(service.as_str())
+            .or_insert(exe.as_str());
+    }
+    let mut by_exe: HashMap<&str, Vec<&ProcInfo>> = HashMap::new();
+    let mut by_comm: HashMap<&str, Vec<&ProcInfo>> = HashMap::new();
+    for proc in &procs {
+        by_exe.entry(proc.exe_base.as_str()).or_default().push(proc);
+        by_comm.entry(proc.comm.as_str()).or_default().push(proc);
+    }
+    let started_names: HashSet<&str> = ready.services.iter().map(String::as_str).collect();
+    let mut claimed: HashSet<u32> = HashSet::new();
     let mut out = Vec::new();
     let mut names: Vec<&String> = ready.services.iter().collect();
+    let mut seen: HashSet<&str> = started_names.clone();
     for (name, _) in executables {
-        if !ready.services.contains(name) && !names.contains(&name) {
+        if seen.insert(name.as_str()) {
             names.push(name);
         }
     }
     for name in names {
-        let started = ready.services.contains(name);
-        let program = executables
-            .iter()
-            .find(|(service, _)| service == name)
-            .map(|(_, exe)| exe.clone())
+        let started = started_names.contains(name.as_str());
+        let program = program_by_name
+            .get(name.as_str())
+            .map(|exe| (*exe).to_owned())
             .unwrap_or_default();
         let found = if started && !program.is_empty() {
-            let matches = |proc: &ProcInfo| {
-                !claimed.contains(&proc.pid)
-                    && (proc.exe_base == program
-                        || proc.comm == program
-                        || (program.len() > 15 && proc.comm == program[..15]))
+            // Kernel comm is truncated to 15 bytes; `get` keeps
+            // a multibyte program name from panicking on a
+            // non-char-boundary slice.
+            let truncated = if program.len() > 15 {
+                program.get(..15)
+            } else {
+                None
             };
-            procs
+            let mut candidates: Vec<&ProcInfo> = Vec::new();
+            if let Some(list) = by_exe.get(program.as_str()) {
+                candidates.extend(list.iter().copied());
+            }
+            if let Some(list) = by_comm.get(program.as_str()) {
+                candidates.extend(list.iter().copied());
+            }
+            if let Some(short) = truncated {
+                if let Some(list) = by_comm.get(short) {
+                    candidates.extend(list.iter().copied());
+                }
+            }
+            candidates
                 .iter()
-                .filter(|proc| proc.ppid == 1 && matches(proc))
+                .filter(|proc| proc.ppid == 1 && !claimed.contains(&proc.pid))
                 .min_by_key(|proc| proc.pid)
                 .or_else(|| {
-                    procs
+                    candidates
                         .iter()
-                        .filter(|proc| matches(proc))
+                        .filter(|proc| !claimed.contains(&proc.pid))
                         .min_by_key(|proc| proc.pid)
                 })
+                .copied()
         } else {
             None
         };
         match found {
             Some(proc) => {
-                claimed.push(proc.pid);
+                claimed.insert(proc.pid);
                 out.push(Row {
                     name: name.clone(),
                     state: state_word(proc.state).to_owned(),
@@ -223,10 +263,8 @@ fn known_names(rows: &[Row]) -> String {
     if rows.is_empty() {
         "none".into()
     } else {
-        rows.iter()
-            .map(|r| r.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
+        let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
+        join_capped(&names, 16)
     }
 }
 
@@ -256,11 +294,26 @@ pub(crate) fn list(root: &Path) -> (String, u8) {
         "{:<24} {:<20} {:>6}  PROGRAM\n",
         "SERVICE", "STATE", "PID"
     ));
-    for row in &rows {
+    for row in rows.iter().take(MAX_LIST_ROWS) {
         let pid = row.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".into());
         out.push_str(&format!(
             "{:<24} {:<20} {:>6}  {}\n",
-            row.name, row.state, pid, row.program
+            sanitize_display(&row.name, 64),
+            row.state,
+            pid,
+            sanitize_display(&row.program, 64)
+        ));
+    }
+    if rows.len() > MAX_LIST_ROWS {
+        out.push_str(&format!(
+            "... and {} more service(s) not shown\n",
+            rows.len() - MAX_LIST_ROWS
+        ));
+    }
+    if ready.services_truncated {
+        out.push_str(&format!(
+            "note: the ready marker lists more than {MAX_SERVICES} services; only the first {} were checked. Next step: `cat /run/oxidation/ready`.\n",
+            ready.services.len()
         ));
     }
     if rows.is_empty() {
@@ -268,18 +321,18 @@ pub(crate) fn list(root: &Path) -> (String, u8) {
             "no services configured or started - SSH/web/agent are not running. Next step: check service= lines in /etc/oxidation/pure.conf, then reboot.\n",
         );
     }
-    let unhealthy: Vec<&str> = rows
+    let unhealthy: Vec<String> = rows
         .iter()
         .filter(|r| r.pid.is_none())
-        .map(|r| r.name.as_str())
+        .map(|r| r.name.clone())
         .collect();
     if !unhealthy.is_empty() {
         out.push_str(&format!(
             "not running: {}. Next step: `oxctl service logs <name>` for the cause; there is no start command yet - fix the cause and reboot.\n",
-            unhealthy.join(", ")
+            join_capped(&unhealthy, 16)
         ));
     }
-    let ok = ready.ready && !rows.is_empty() && unhealthy.is_empty();
+    let ok = ready.ready && !ready.services_truncated && !rows.is_empty() && unhealthy.is_empty();
     (out.trim_end().into(), u8::from(!ok))
 }
 
@@ -292,18 +345,23 @@ pub(crate) fn status(root: &Path, name: &str) -> (String, u8) {
     let Some(row) = resolve(&rows, name) else {
         return (
             format!(
-                "oxctl service: no Pure service named {name:?}. Known services: {}. Next step: `oxctl service list`.",
+                "oxctl service: no Pure service named {:?}. Known services: {}. Next step: `oxctl service list`.",
+                sanitize_display(name, 64),
                 known_names(&rows)
             ),
             1,
         );
     };
-    let mut out = format!("{}: {}\n", row.name, row.state);
+    let display_name = sanitize_display(&row.name, 64);
+    let mut out = format!("{}: {}\n", display_name, row.state);
     if let Some(pid) = row.pid {
         out.push_str(&format!("  pid: {pid}\n"));
     }
     if !row.program.is_empty() {
-        out.push_str(&format!("  program: {}\n", row.program));
+        out.push_str(&format!(
+            "  program: {}\n",
+            sanitize_display(&row.program, 64)
+        ));
     }
     out.push_str(if row.started_at_boot {
         "  started at boot: yes (listed in /run/oxidation/ready)\n"
@@ -313,11 +371,11 @@ pub(crate) fn status(root: &Path, name: &str) -> (String, u8) {
     match row.pid {
         Some(_) => out.push_str(&format!(
             "  logs: `oxctl service logs {}`",
-            row.name
+            display_name
         )),
         None if row.started_at_boot => out.push_str(&format!(
             "  It started at boot but is not running now (crashed, restarting, or stopped). Next step: `oxctl service logs {}` for the cause; PID 1 restarts crashed services on its own, and there is no start command yet - if it stays down, fix the cause and reboot.",
-            row.name
+            display_name
         )),
         None => out.push_str(
             "  Next step: `oxctl log` for why PID 1 withheld it, check its service= line in /etc/oxidation/pure.conf, then reboot.",
@@ -329,6 +387,8 @@ pub(crate) fn status(root: &Path, name: &str) -> (String, u8) {
 /// Start/stop/restart refuse plainly: no fake success, and the
 /// real recovery path instead of a dead end.
 pub(crate) fn mutate_refusal(verb: &str, name: &str) -> (String, u8) {
+    let verb = sanitize_display(verb, 32);
+    let name = sanitize_display(name, 64);
     (
         format!(
             "oxctl service: {verb} is not available on Oxidation Pure yet - nothing was {verb}ed. PID 1 supervises {name:?} from /etc/oxidation/pure.conf and restarts it on its own if it crashes. Next step: `oxctl service {name}` and `oxctl service logs {name}`; to change how it runs, edit /etc/oxidation/pure.conf and reboot."
@@ -354,11 +414,20 @@ struct LogEntry {
 fn parse_init_log(text: &str) -> Vec<LogEntry> {
     let mut entries = Vec::new();
     let mut current: Option<LogEntry> = None;
+    fn push_capped(entries: &mut Vec<LogEntry>, entry: LogEntry) {
+        if entry.message.is_empty() {
+            return;
+        }
+        entries.push(entry);
+        if entries.len() > MAX_LOG_ENTRIES {
+            // Keep the newest half; only the last LOG_LINES
+            // matching entries are ever shown.
+            entries.drain(..MAX_LOG_ENTRIES / 2);
+        }
+    }
     let flush = |current: &mut Option<LogEntry>, entries: &mut Vec<LogEntry>| {
         if let Some(entry) = current.take() {
-            if !entry.message.is_empty() {
-                entries.push(entry);
-            }
+            push_capped(entries, entry);
         }
     };
     for line in text.lines() {
@@ -370,7 +439,7 @@ fn parse_init_log(text: &str) -> Vec<LogEntry> {
             });
         } else if let Some(unit) = line.strip_prefix("OX_UNIT=") {
             if let Some(entry) = &mut current {
-                entry.unit = Some(unit.to_owned());
+                entry.unit = Some(unit.chars().take(128).collect());
             }
         } else if line.starts_with("PRIORITY=") || line.starts_with("SYSLOG_IDENTIFIER=") {
             // Journal-native metadata; not operator-facing.
@@ -380,10 +449,13 @@ fn parse_init_log(text: &str) -> Vec<LogEntry> {
             flush(&mut current, &mut entries);
         } else if !line.trim().is_empty() {
             flush(&mut current, &mut entries);
-            entries.push(LogEntry {
-                unit: None,
-                message: line.to_owned(),
-            });
+            push_capped(
+                &mut entries,
+                LogEntry {
+                    unit: None,
+                    message: line.to_owned(),
+                },
+            );
         }
     }
     flush(&mut current, &mut entries);
@@ -398,6 +470,14 @@ fn mentions(message: &str, name: &str) -> bool {
 
 fn read_log_tail(root: &Path) -> Result<String, String> {
     let path = root.join("var/log/oxidation-init.log");
+    // Refuse FIFOs/devices before opening (a FIFO with no
+    // writer would block forever); symlinks to regular files
+    // still work.
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err("not a regular file".into()),
+        Err(e) => return Err(e.to_string()),
+    }
     let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if len > LOG_TAIL_CAP {
@@ -425,7 +505,8 @@ pub(crate) fn logs(root: &Path, name: Option<&str>) -> (String, u8) {
                 None => {
                     return (
                         format!(
-                            "oxctl log: no Pure service named {name:?}. Known services: {}. Next step: `oxctl service list`, or `oxctl log` for the whole init log.",
+                            "oxctl log: no Pure service named {:?}. Known services: {}. Next step: `oxctl service list`, or `oxctl log` for the whole init log.",
+                            sanitize_display(name, 64),
                             known_names(&rows)
                         ),
                         1,
@@ -459,7 +540,9 @@ pub(crate) fn logs(root: &Path, name: Option<&str>) -> (String, u8) {
         return (
             match &canonical {
                 Some(name) => format!(
-                    "oxctl log: no log entries for {name:?} in /var/log/oxidation-init.log - it may not have logged this boot. Next step: `oxctl log` for the whole init log, or `oxctl service {name}` for its state."
+                    "oxctl log: no log entries for {:?} in /var/log/oxidation-init.log - it may not have logged this boot. Next step: `oxctl log` for the whole init log, or `oxctl service {}` for its state.",
+                    sanitize_display(name, 64),
+                    sanitize_display(name, 64)
                 ),
                 None => "oxctl log: /var/log/oxidation-init.log has no entries yet. Next step: `oxctl doctor`; boot messages are also on the console.".into(),
             },
@@ -469,9 +552,10 @@ pub(crate) fn logs(root: &Path, name: Option<&str>) -> (String, u8) {
     let shown = &filtered[filtered.len().saturating_sub(LOG_LINES)..];
     let mut out = match &canonical {
         Some(name) => format!(
-            "last {} log entr{} for {name} (from /var/log/oxidation-init.log):\n",
+            "last {} log entr{} for {} (from /var/log/oxidation-init.log):\n",
             shown.len(),
-            if shown.len() == 1 { "y" } else { "ies" }
+            if shown.len() == 1 { "y" } else { "ies" },
+            sanitize_display(name, 64)
         ),
         None => format!(
             "last {} init log entr{} (from /var/log/oxidation-init.log):\n",
@@ -480,13 +564,21 @@ pub(crate) fn logs(root: &Path, name: Option<&str>) -> (String, u8) {
         ),
     };
     for entry in shown {
-        let mut message: String = entry.message.chars().take(LOG_ENTRY_CAP).collect();
-        if entry.message.chars().count() > LOG_ENTRY_CAP {
+        // Log lines are file content: neutralize terminal
+        // escapes/control characters (tab kept for columns)
+        // and cap without scanning the whole line first.
+        let mut chars = entry.message.chars();
+        let mut message: String = chars
+            .by_ref()
+            .take(LOG_ENTRY_CAP)
+            .map(|c| if c.is_control() && c != '\t' { '?' } else { c })
+            .collect();
+        if chars.next().is_some() {
             message.push('…');
         }
         match &entry.unit {
             Some(unit) if canonical.is_none() => {
-                out.push_str(&format!("[{unit}] {message}\n"));
+                out.push_str(&format!("[{}] {message}\n", sanitize_display(unit, 64)));
             }
             _ => out.push_str(&format!("{message}\n")),
         }
@@ -650,6 +742,103 @@ mod tests {
             out.contains("could not read /var/log/oxidation-init.log"),
             "{out}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn hostile_log_escapes_and_units_are_sanitized() {
+        let root = healthy("log-escapes");
+        write(
+            &root,
+            "var/log/oxidation-init.log",
+            "MESSAGE=evil\u{1b}[2Jline\nOX_UNIT=ssh\u{1b}[31m\nplain\u{7}bell\n",
+        );
+        let (out, code) = logs(&root, None);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn log_scan_retains_bounded_entries_and_last_wins() {
+        let mut text = String::new();
+        for i in 0..20_000 {
+            text.push_str(&format!("line {i}\n"));
+        }
+        let entries = parse_init_log(&text);
+        assert!(entries.len() <= MAX_LOG_ENTRIES, "{}", entries.len());
+        assert_eq!(entries.last().unwrap().message, "line 19999");
+        // One huge line is display-capped, not flooded.
+        let root = healthy("log-huge");
+        write(
+            &root,
+            "var/log/oxidation-init.log",
+            &format!("{}\n", "x".repeat(100_000)),
+        );
+        let (out, code) = logs(&root, None);
+        assert_eq!(code, 0);
+        assert!(out.len() < 1000, "{}", out.len());
+        // Invalid UTF-8 in the tail does not hide the log.
+        fs::write(
+            root.join("var/log/oxidation-init.log"),
+            b"\xff\xfe broken\nssh ready\n",
+        )
+        .unwrap();
+        let (out, code) = logs(&root, None);
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("ssh ready"), "{out}");
+        // Device symlink instead of a log file: error, no hang.
+        fs::remove_file(root.join("var/log/oxidation-init.log")).unwrap();
+        symlink("/dev/null", root.join("var/log/oxidation-init.log")).unwrap();
+        let (out, code) = logs(&root, None);
+        assert_eq!(code, 1);
+        assert!(out.contains("could not read"), "{out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hostile_service_names_are_capped_and_sanitized() {
+        let root = fixture("many-services");
+        let names: Vec<String> = (0..200).map(|i| format!("svc{i}")).collect();
+        write(
+            &root,
+            "run/oxidation/ready",
+            &format!(
+                "ready services={} var=persistent guard=on slot=a root=persistent\n",
+                names.join(",")
+            ),
+        );
+        write(&root, "etc/oxidation/pure.conf", "hostname=pure\n");
+        let (out, code) = list(&root);
+        assert_eq!(code, 1, "truncated marker must not exit 0: {out}");
+        assert!(out.contains("more than 64 services"), "{out}");
+        assert!(out.lines().count() < 80, "{}", out.lines().count());
+        let _ = fs::remove_dir_all(&root);
+
+        let root = healthy("escape-name");
+        write(
+            &root,
+            "run/oxidation/ready",
+            "ready services=ssh,evil\u{1b}[31m var=persistent guard=on slot=a root=persistent\n",
+        );
+        let (out, _) = list(&root);
+        assert!(!out.contains('\u{1b}'), "{out}");
+        let (out, code) = mutate_refusal("restart", "evil\u{1b}[2J");
+        assert_eq!(code, 1);
+        assert!(!out.contains('\u{1b}'), "{out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multibyte_program_name_does_not_panic_rows() {
+        let root = healthy("multibyte");
+        let program = format!("{}é-long-program", "a".repeat(14));
+        write(
+            &root,
+            "etc/oxidation/pure.conf",
+            &format!("service=ssh:/bin/{program}\n"),
+        );
+        let (out, code) = status(&root, "ssh");
+        assert_eq!(code, 1, "{out}");
         let _ = fs::remove_dir_all(&root);
     }
 }

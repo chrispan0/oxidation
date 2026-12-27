@@ -24,7 +24,7 @@
 //! Every function takes a filesystem `root` (`/` in production)
 //! so tests run against fixture trees. Zero `unsafe`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read as _;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -39,6 +39,46 @@ const SMALL_CAP: u64 = 16 * 1024;
 const KEYS_CAP: u64 = 64 * 1024;
 /// Cap for /proc/net tables (many sockets on a busy host).
 const PROC_NET_CAP: u64 = 1024 * 1024;
+/// Cap for services named in the ready marker. PID 1 starts a
+/// handful; a marker naming more is broken, and the excess is
+/// reported (never silently dropped into a PASS).
+pub(crate) const MAX_SERVICES: usize = 64;
+/// Cap for nameservers kept from resolv.conf. Resolvers use the
+/// first few; excess valid lines count as malformed so the
+/// truncation surfaces as a warning instead of a flood.
+const MAX_NAMESERVERS: usize = 16;
+
+/// File-derived text for the operator's terminal: control
+/// characters (terminal escapes, CR, BEL, DEL, C1) become `?`
+/// and the result is capped, so a planted marker/config/log
+/// line cannot smuggle escapes or flood the console. Healthy
+/// printable text passes through unchanged.
+pub(crate) fn sanitize_display(text: &str, cap: usize) -> String {
+    let mut out: String = text
+        .chars()
+        .take(cap)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if text.chars().nth(cap).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Join at most `max` sanitized items, noting the excess, so a
+/// hostile list cannot flood one diagnostic line.
+pub(crate) fn join_capped(items: &[String], max: usize) -> String {
+    let shown: Vec<String> = items
+        .iter()
+        .take(max)
+        .map(|item| sanitize_display(item, 64))
+        .collect();
+    if items.len() > max {
+        format!("{}, +{} more", shown.join(", "), items.len() - max)
+    } else {
+        shown.join(", ")
+    }
+}
 
 pub(crate) enum Capped {
     Missing,
@@ -50,6 +90,17 @@ pub(crate) enum Capped {
 /// Read at most `cap` bytes of `path` as UTF-8 text. Never reads
 /// an unbounded file into memory.
 pub(crate) fn read_capped_path(path: &Path, cap: u64) -> Capped {
+    // Refuse FIFOs/devices before opening: opening a FIFO with
+    // no writer blocks forever, so a planted symlink could hang
+    // doctor. Symlinks to regular files (resolv.conf) still work.
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Capped::Err("not a regular file".into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Capped::Missing,
+        Err(e) => return Capped::Err(e.to_string()),
+    }
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Capped::Missing,
@@ -93,6 +144,9 @@ pub(crate) fn is_pure(root: &Path) -> bool {
 pub(crate) struct Ready {
     pub ready: bool,
     pub services: Vec<String>,
+    /// Marker named more than MAX_SERVICES services; the excess
+    /// was not checked, so callers must not report a clean PASS.
+    pub services_truncated: bool,
     pub fields: BTreeMap<String, String>,
 }
 
@@ -113,14 +167,24 @@ pub(crate) fn parse_ready(text: &str) -> Option<Ready> {
     for token in tokens {
         if let Some((key, value)) = token.split_once('=') {
             if key == "services" {
-                out.services = value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                out.services.clear();
+                out.services_truncated = false;
+                for name in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if out.services.len() >= MAX_SERVICES {
+                        out.services_truncated = true;
+                        break;
+                    }
+                    out.services.push(name.to_owned());
+                }
             }
-            out.fields.insert(key.to_owned(), value.to_owned());
+            // Bound the field map: PID 1 writes a handful of
+            // short fields; excess keys/values are not kept.
+            if out.fields.len() < 32 || out.fields.contains_key(key) {
+                out.fields.insert(
+                    key.chars().take(64).collect(),
+                    value.chars().take(256).collect(),
+                );
+            }
         }
     }
     Some(out)
@@ -131,7 +195,8 @@ fn ready_check(ready: Option<&Ready>, present: bool) -> (Level, String) {
         Some(r) if r.ready => {
             let var = r.fields.get("var").map(String::as_str).unwrap_or("?");
             let root = r.fields.get("root").map(String::as_str).unwrap_or("?");
-            let slot = r.fields.get("slot").map(String::as_str).unwrap_or("?");
+            let slot = sanitize_display(r.fields.get("slot").map(String::as_str).unwrap_or("?"), 32);
+            let slot = slot.as_str();
             if var == "ephemeral" {
                 (
                     Level::Warn,
@@ -144,6 +209,18 @@ fn ready_check(ready: Option<&Ready>, present: bool) -> (Level, String) {
                     Level::Warn,
                     format!(
                         "boot ready (slot {slot}) but still running from the initramfs, not the installed root. Next step: `tail -n 50 /var/log/oxidation-init.log` and check switch_root"
+                    ),
+                )
+            } else if var != "persistent" || root != "persistent" {
+                // Ready but var/root state is missing or not a
+                // value PID 1 writes: do not PASS on a marker
+                // doctor does not understand.
+                (
+                    Level::Warn,
+                    format!(
+                        "boot ready (slot {slot}) but the marker's var/root state is unrecognized (var={}, root={}), so persistence is unproven. Next step: `cat /run/oxidation/ready`, then `tail -n 50 /var/log/oxidation-init.log`",
+                        sanitize_display(var, 32),
+                        sanitize_display(root, 32),
                     ),
                 )
             } else {
@@ -160,9 +237,9 @@ fn ready_check(ready: Option<&Ready>, present: bool) -> (Level, String) {
             Level::Fail,
             format!(
                 "PID 1 reports NOT ready (var={}, guard={}, root={}): network services were withheld, console is the rescue path. Next step: `tail -n 50 /var/log/oxidation-init.log`, fix the cause, then reboot",
-                r.fields.get("var").map(String::as_str).unwrap_or("?"),
-                r.fields.get("guard").map(String::as_str).unwrap_or("?"),
-                r.fields.get("root").map(String::as_str).unwrap_or("?"),
+                sanitize_display(r.fields.get("var").map(String::as_str).unwrap_or("?"), 32),
+                sanitize_display(r.fields.get("guard").map(String::as_str).unwrap_or("?"), 32),
+                sanitize_display(r.fields.get("root").map(String::as_str).unwrap_or("?"), 32),
             ),
         ),
         None if present => (
@@ -229,7 +306,9 @@ fn proc_snapshot(root: &Path) -> Vec<ProcInfo> {
     let Ok(entries) = std::fs::read_dir(root.join("proc")) else {
         return procs;
     };
-    for entry in entries.flatten().take(4096) {
+    // Bound entries examined, not just kept: a huge /proc
+    // (or fixture) must not make the scan unbounded.
+    for entry in entries.take(8192).flatten().take(4096) {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(pid) = name.parse::<u32>() else {
             continue;
@@ -267,26 +346,54 @@ pub(crate) fn missing_services(
     executables: &[(String, String)],
     procs: &[(u32, u32, String, String)],
 ) -> Vec<String> {
-    let mut claimed: Vec<u32> = Vec::new();
+    // Indexed lookups: the naive names x procs x claimed scan
+    // is quadratic in hostile marker/config sizes.
+    let mut exe_by_name: HashMap<&str, &str> = HashMap::new();
+    for (service, exe) in executables {
+        exe_by_name.entry(service.as_str()).or_insert(exe.as_str());
+    }
+    let mut by_exe: HashMap<&str, Vec<&(u32, u32, String, String)>> = HashMap::new();
+    let mut by_comm: HashMap<&str, Vec<&(u32, u32, String, String)>> = HashMap::new();
+    for proc in procs {
+        by_exe.entry(proc.3.as_str()).or_default().push(proc);
+        by_comm.entry(proc.2.as_str()).or_default().push(proc);
+    }
+    let mut claimed: HashSet<u32> = HashSet::new();
     let mut missing = Vec::new();
     for name in names {
-        let exe = executables
-            .iter()
-            .find(|(service, _)| service == name)
-            .map(|(_, exe)| exe.as_str());
-        let found = exe.and_then(|exe| {
-            let matches = |p: &(u32, u32, String, String)| {
-                !claimed.contains(&p.0)
-                    && (p.3 == exe || p.2 == exe || (exe.len() > 15 && p.2 == exe[..15]))
-            };
-            procs
+        let found = exe_by_name.get(name.as_str()).and_then(|exe| {
+            // Kernel comm is truncated to 15 bytes; `get` keeps
+            // a multibyte program name from panicking on a
+            // non-char-boundary slice.
+            let truncated = if exe.len() > 15 { exe.get(..15) } else { None };
+            let mut candidates: Vec<&(u32, u32, String, String)> = Vec::new();
+            if let Some(list) = by_exe.get(exe) {
+                candidates.extend(list.iter().copied());
+            }
+            if let Some(list) = by_comm.get(exe) {
+                candidates.extend(list.iter().copied());
+            }
+            if let Some(short) = truncated {
+                if let Some(list) = by_comm.get(short) {
+                    candidates.extend(list.iter().copied());
+                }
+            }
+            candidates
                 .iter()
-                .filter(|p| p.1 == 1 && matches(p))
+                .filter(|p| p.1 == 1 && !claimed.contains(&p.0))
                 .min_by_key(|p| p.0)
-                .or_else(|| procs.iter().filter(|p| matches(p)).min_by_key(|p| p.0))
+                .or_else(|| {
+                    candidates
+                        .iter()
+                        .filter(|p| !claimed.contains(&p.0))
+                        .min_by_key(|p| p.0)
+                })
+                .copied()
         });
         match found {
-            Some(p) => claimed.push(p.0),
+            Some(p) => {
+                claimed.insert(p.0);
+            }
             None => missing.push(name.clone()),
         }
     }
@@ -322,21 +429,29 @@ fn services_check(root: &Path, ready: Option<&Ready>) -> (Level, String) {
         .map(|p| (p.pid, p.ppid, p.comm, p.exe_base))
         .collect();
     let missing = missing_services(&ready.services, &executables, &procs);
-    if missing.is_empty() {
+    if !missing.is_empty() {
+        (
+            Level::Fail,
+            format!(
+                "Pure service(s) started at boot but not running now: {}. Next step: `services`, then `tail -n 50 /var/log/oxidation-init.log`; there is no start command yet - fix the cause and reboot",
+                join_capped(&missing, 16)
+            ),
+        )
+    } else if ready.services_truncated {
+        (
+            Level::Fail,
+            format!(
+                "ready marker lists more than {MAX_SERVICES} services; only the first {} were checked, so service state is unproven. Next step: `cat /run/oxidation/ready` and check service= lines in /etc/oxidation/pure.conf",
+                ready.services.len()
+            ),
+        )
+    } else {
         (
             Level::Pass,
             format!(
                 "all {} Pure service(s) running: {}",
                 ready.services.len(),
-                ready.services.join(", ")
-            ),
-        )
-    } else {
-        (
-            Level::Fail,
-            format!(
-                "Pure service(s) started at boot but not running now: {}. Next step: `services`, then `tail -n 50 /var/log/oxidation-init.log`; there is no start command yet - fix the cause and reboot",
-                missing.join(", ")
+                join_capped(&ready.services, 16)
             ),
         )
     }
@@ -364,14 +479,21 @@ fn sshd_check(root: &Path, ready: Option<&Ready>) -> (Level, String) {
     let mut found = 0usize;
     let mut families = Vec::new();
     let mut read_any = false;
+    let mut unreadable = false;
     for (rel, label) in [("proc/net/tcp", "IPv4"), ("proc/net/tcp6", "IPv6")] {
-        if let Capped::Text(text) = read_capped(root, rel, PROC_NET_CAP) {
-            read_any = true;
-            let n = count_listeners(&text, 22);
-            if n > 0 {
-                families.push(label);
-                found += n;
+        match read_capped(root, rel, PROC_NET_CAP) {
+            Capped::Text(text) => {
+                read_any = true;
+                let n = count_listeners(&text, 22);
+                if n > 0 {
+                    families.push(label);
+                    found += n;
+                }
             }
+            // A table too large to read could hide the listener;
+            // that is unknown, not proof nothing listens.
+            Capped::TooBig | Capped::Err(_) => unreadable = true,
+            Capped::Missing => {}
         }
     }
     if !read_any {
@@ -387,6 +509,11 @@ fn sshd_check(root: &Path, ready: Option<&Ready>) -> (Level, String) {
                 "SSH server listening on port 22 ({}) - remote login should reach it if the guard and network allow",
                 families.join("+")
             ),
+        )
+    } else if unreadable {
+        (
+            Level::Unknown,
+            "a /proc/net/tcp table was too large or unreadable, so SSH listening state is unknown. Manual check: `services` (ssh row) or try `ssh <admin>@<host>`".into(),
         )
     } else if ready.is_some_and(|r| r.ready) {
         (
@@ -412,7 +539,13 @@ pub(crate) fn parse_ssh_config(text: &str) -> BTreeMap<String, String> {
             continue;
         }
         if let Some((key, value)) = line.split_once('=') {
-            out.insert(key.trim().to_owned(), value.trim().to_owned());
+            // Only the keys doctor uses are kept, so a hostile
+            // config cannot grow the map without bound; values
+            // are length-capped (real paths are far shorter).
+            let key = key.trim();
+            if matches!(key, "host_key" | "authorized_keys" | "admin_user") {
+                out.insert(key.to_owned(), value.trim().chars().take(1024).collect());
+            }
         }
     }
     out
@@ -425,11 +558,14 @@ fn mode_of(path: &Path) -> Option<u32> {
 }
 
 fn host_key_check(root: &Path, config: &BTreeMap<String, String>) -> (Level, String) {
-    let guest = config
+    let guest_raw = config
         .get("host_key")
         .map(String::as_str)
         .unwrap_or("/var/lib/oxidation/ssh/host_key");
-    let Some(path) = under_root(root, guest) else {
+    // Display form only; the raw path is what gets stat'ed.
+    let guest_owned = sanitize_display(guest_raw, 128);
+    let guest = guest_owned.as_str();
+    let Some(path) = under_root(root, guest_raw) else {
         return (
             Level::Fail,
             format!(
@@ -496,7 +632,7 @@ pub(crate) fn count_authorized_keys(text: &str) -> (usize, usize) {
         let mut fields = line.split_whitespace();
         let ok = fields.next() == Some("ssh-ed25519")
             && fields.next().is_some_and(|blob| {
-                blob.len() >= 40
+                (40..=1024).contains(&blob.len())
                     && blob
                         .chars()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
@@ -536,7 +672,10 @@ fn authorized_keys_check(root: &Path, config: &BTreeMap<String, String>) -> (Lev
             &guest_owned
         }
     };
-    let Some(path) = under_root(root, guest) else {
+    let guest_display = sanitize_display(guest, 128);
+    let guest_raw = guest;
+    let guest = guest_display.as_str();
+    let Some(path) = under_root(root, guest_raw) else {
         return (
             Level::Fail,
             format!(
@@ -728,9 +867,11 @@ pub(crate) fn validate_guard_config(text: &str) -> Result<Vec<u16>, String> {
                 return Err(format!("{key}: port 0 or duplicate port"));
             }
             ports.push(port);
-        }
-        if ports.len() > 64 {
-            return Err(format!("{key}: more than 64 ports"));
+            // Bail during the scan, not after it: the duplicate
+            // check above is only cheap while the list is capped.
+            if ports.len() > 64 {
+                return Err(format!("{key}: more than 64 ports"));
+            }
         }
         Ok(ports)
     };
@@ -748,9 +889,9 @@ pub(crate) fn validate_guard_config(text: &str) -> Result<Vec<u16>, String> {
                 return Err(format!("{key}: duplicate CIDR"));
             }
             sources.push(item.to_owned());
-        }
-        if sources.len() > 64 {
-            return Err(format!("{key}: more than 64 networks"));
+            if sources.len() > 64 {
+                return Err(format!("{key}: more than 64 networks"));
+            }
         }
         Ok(sources)
     };
@@ -771,7 +912,11 @@ pub(crate) fn validate_guard_config(text: &str) -> Result<Vec<u16>, String> {
             .ok_or_else(|| format!("line {}: expected key=value", index + 1))?;
         let key = key.trim();
         if seen.contains(&key) {
-            return Err(format!("line {}: duplicate key {key}", index + 1));
+            return Err(format!(
+                "line {}: duplicate key {}",
+                index + 1,
+                sanitize_display(key, 64)
+            ));
         }
         seen.push(key);
         match key {
@@ -820,7 +965,13 @@ pub(crate) fn validate_guard_config(text: &str) -> Result<Vec<u16>, String> {
                     return Err("web_rate must be in 0..=600".into());
                 }
             }
-            other => return Err(format!("line {}: unknown key {other}", index + 1)),
+            other => {
+                return Err(format!(
+                    "line {}: unknown key {}",
+                    index + 1,
+                    sanitize_display(other, 64)
+                ))
+            }
         }
     }
     if !allow_tcp.contains(&22) && !allow_no_ssh {
@@ -890,7 +1041,9 @@ fn guard_config_check(root: &Path) -> (Level, String) {
 fn guard_live_check(ready: Option<&Ready>, status: Option<&(bool, String)>) -> (Level, String) {
     match status {
         Some((true, text)) => {
-            let first = text.lines().next().unwrap_or("guard table loaded");
+            let first =
+                sanitize_display(text.lines().next().unwrap_or("guard table loaded"), 200);
+            let first = first.as_str();
             (
                 Level::Pass,
                 format!("firewall guard live in the kernel: {first}"),
@@ -900,7 +1053,7 @@ fn guard_live_check(ready: Option<&Ready>, status: Option<&(bool, String)>) -> (
             Level::Fail,
             format!(
                 "firewall guard table is NOT loaded ({}): inbound traffic is not default-deny. Next step: `oxidation-guard status`, check /etc/oxidation/guard.conf with `oxidation-guard check`, then reboot",
-                text.lines().next().unwrap_or("status failed")
+                sanitize_display(text.lines().next().unwrap_or("status failed"), 200)
             ),
         ),
         None => match ready.and_then(|r| r.fields.get("guard")).map(String::as_str) {
@@ -932,8 +1085,11 @@ pub(crate) fn parse_resolv(text: &str) -> (Vec<IpAddr>, usize) {
             continue;
         }
         match fields.next().and_then(|v| v.parse::<IpAddr>().ok()) {
-            Some(ip) => servers.push(ip),
-            None => invalid += 1,
+            // 0.0.0.0/:: is not a resolver; excess valid lines
+            // past the cap count as malformed so truncation
+            // warns instead of flooding the report.
+            Some(ip) if !ip.is_unspecified() && servers.len() < MAX_NAMESERVERS => servers.push(ip),
+            _ => invalid += 1,
         }
     }
     (servers, invalid)
@@ -943,11 +1099,18 @@ pub(crate) fn parse_resolv(text: &str) -> (Vec<IpAddr>, usize) {
 /// /proc/net/route; gateway is little-endian hex there.
 pub(crate) fn parse_default_route_v4(text: &str) -> Option<(String, IpAddr)> {
     for line in text.lines().skip(1) {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() >= 3 && fields[1] == "00000000" {
-            let raw = u32::from_str_radix(fields[2], 16).ok()?;
+        // nth() instead of collecting every field: one hostile
+        // megabyte line must not become a huge Vec.
+        let mut fields = line.split_whitespace();
+        let (Some(iface), Some(dest), Some(gateway)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if dest == "00000000" && gateway.len() <= 8 {
+            let raw = u32::from_str_radix(gateway, 16).ok()?;
             return Some((
-                fields[0].to_owned(),
+                sanitize_display(iface, 64),
                 IpAddr::V4(std::net::Ipv4Addr::from(raw.to_be())),
             ));
         }
@@ -958,8 +1121,15 @@ pub(crate) fn parse_default_route_v4(text: &str) -> Option<(String, IpAddr)> {
 /// True when /proc/net/ipv6_route has a ::/0 entry.
 pub(crate) fn has_default_route_v6(text: &str) -> bool {
     text.lines().any(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        fields.len() >= 2 && fields[0].chars().all(|c| c == '0') && fields[1] == "00"
+        let mut fields = line.split_whitespace();
+        match (fields.next(), fields.next()) {
+            // A real ::/0 line has a 32-char all-zero dest; an
+            // unbounded run of zeros is not a route.
+            (Some(dest), Some(prefix)) => {
+                dest.len() == 32 && dest.chars().all(|c| c == '0') && prefix == "00"
+            }
+            _ => false,
+        }
     })
 }
 
@@ -967,14 +1137,18 @@ fn network_address_check(root: &Path) -> (Level, String) {
     let up: Vec<String> = std::fs::read_dir(root.join("sys/class/net"))
         .map(|entries| {
             entries
+                .take(512)
                 .flatten()
+                .take(64)
                 .filter_map(|entry| {
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if name == "lo" {
                         return None;
                     }
                     match read_capped(root, &format!("sys/class/net/{name}/operstate"), 256) {
-                        Capped::Text(state) if state.trim() == "up" => Some(name),
+                        Capped::Text(state) if state.trim() == "up" => {
+                            Some(sanitize_display(&name, 64))
+                        }
                         _ => None,
                     }
                 })
@@ -984,8 +1158,28 @@ fn network_address_check(root: &Path) -> (Level, String) {
     match read_capped(root, "run/oxidation/address", 1024) {
         Capped::Text(text) => {
             let addr = text.trim();
-            let ip_part = addr.split('/').next().unwrap_or_default();
-            if ip_part.parse::<IpAddr>().is_ok() {
+            // Validate the whole marker, not just the part
+            // before '/': a suffix must not ride into the
+            // report (escapes, flood) behind a valid IP.
+            let (ip_part, prefix_ok) = match addr.split_once('/') {
+                Some((ip, prefix)) => (
+                    ip,
+                    prefix.len() <= 3
+                        && prefix.parse::<u8>().is_ok_and(|p| {
+                            if ip.contains(':') { p <= 128 } else { p <= 32 }
+                        }),
+                ),
+                None => (addr, true),
+            };
+            let usable = addr.len() <= 64
+                && prefix_ok
+                && ip_part.parse::<IpAddr>().is_ok_and(|ip| {
+                    !ip.is_loopback()
+                        && !ip.is_unspecified()
+                        && !matches!(ip, IpAddr::V4(v4) if v4.is_link_local())
+                        && !matches!(ip, IpAddr::V6(v6) if (v6.segments()[0] & 0xffc0) == 0xfe80)
+                });
+            if usable {
                 (
                     Level::Pass,
                     format!(
@@ -993,7 +1187,7 @@ fn network_address_check(root: &Path) -> (Level, String) {
                         if up.is_empty() {
                             String::new()
                         } else {
-                            format!(" (interface up: {})", up.join(", "))
+                            format!(" (interface up: {})", join_capped(&up, 8))
                         }
                     ),
                 )
@@ -1012,7 +1206,7 @@ fn network_address_check(root: &Path) -> (Level, String) {
             Level::Warn,
             format!(
                 "interface(s) up ({}) but no primary address recorded in /run/oxidation/address: DHCP may not have completed. Next step: `ip`, then check DHCP/static config in /etc/oxidation/pure.conf",
-                up.join(", ")
+                join_capped(&up, 8)
             ),
         ),
     }
@@ -1326,5 +1520,148 @@ mod tests {
         // Truncated comm (15 bytes) still matches a long exe name.
         let procs = vec![(5, 1, "oxidation-ssh-b".into(), String::new())];
         assert!(missing_services(&["ssh".into()], &executables, &procs).is_empty());
+    }
+    #[test]
+    fn hostile_marker_fields_are_capped_and_sanitized() {
+        // 200 services: capped at MAX_SERVICES, truncation flagged.
+        let names: Vec<String> = (0..200).map(|i| format!("svc{i}")).collect();
+        let ready = parse_ready(&format!(
+            "ready services={} var=persistent root=persistent slot=a",
+            names.join(",")
+        ))
+        .unwrap();
+        assert_eq!(ready.services.len(), MAX_SERVICES);
+        assert!(ready.services_truncated);
+        // Escape sequences in marker fields never reach output.
+        let ready =
+            parse_ready("ready services=ssh var=evil\u{1b}[31m root=persistent slot=\u{1b}[2Ja")
+                .unwrap();
+        let (level, detail) = ready_check(Some(&ready), true);
+        assert_eq!(level, Level::Warn, "unrecognized var must not PASS");
+        assert!(!detail.contains('\u{1b}'), "{detail}");
+        // Missing var/root is unproven, not PASS.
+        let ready = parse_ready("ready services=ssh").unwrap();
+        assert_eq!(ready_check(Some(&ready), true).0, Level::Warn);
+        assert_eq!(sanitize_display("a\u{1b}[31mb", 64), "a?[31mb");
+        assert_eq!(join_capped(&names, 2), "svc0, svc1, +198 more");
+    }
+
+    #[test]
+    fn hostile_configs_are_bounded() {
+        // Many ports/networks bail during the scan, not after.
+        let ports: Vec<String> = (1..=500).map(|p| p.to_string()).collect();
+        assert!(validate_guard_config(&format!("allow_tcp={}\n", ports.join(","))).is_err());
+        let nets: Vec<String> = (0..500).map(|i| format!("10.{}.0.0/16", i % 250)).collect();
+        assert!(
+            validate_guard_config(&format!("allow_tcp=22\nssh_sources={}\n", nets.join(",")))
+                .is_err()
+        );
+        // Unknown-key error sanitizes and caps the echoed key.
+        let err =
+            validate_guard_config(&format!("evil\u{1b}[31m{}=1\n", "x".repeat(500))).unwrap_err();
+        assert!(!err.contains('\u{1b}'), "{err}");
+        assert!(err.len() < 120, "{err}");
+        // resolv.conf: nameservers capped, 0.0.0.0 is malformed.
+        let mut resolv = String::from("nameserver 0.0.0.0\n");
+        for i in 0..100 {
+            resolv.push_str(&format!("nameserver 10.0.0.{}\n", i % 250 + 1));
+        }
+        let (servers, invalid) = parse_resolv(&resolv);
+        assert_eq!(servers.len(), MAX_NAMESERVERS);
+        assert!(invalid >= 85, "{invalid}");
+        // ssh config: only known keys kept, however many lines.
+        let mut config = String::from("host_key=/var/lib/oxidation/ssh/host_key\n");
+        for i in 0..500 {
+            config.push_str(&format!("bogus{i}={}\n", "y".repeat(20)));
+        }
+        let parsed = parse_ssh_config(&config);
+        assert_eq!(parsed.len(), 1);
+        // Oversized key blob is not a usable key.
+        let (valid, invalid) =
+            count_authorized_keys(&format!("ssh-ed25519 {}\n", "A".repeat(5000)));
+        assert_eq!((valid, invalid), (0, 1));
+    }
+
+    #[test]
+    fn capped_reads_refuse_devices_oversize_and_bad_utf8() {
+        let root = fixture("capped");
+        write(&root, "big", &"x".repeat(20_000));
+        assert!(matches!(
+            read_capped_path(&root.join("big"), SMALL_CAP),
+            Capped::TooBig
+        ));
+        std::fs::write(root.join("bad-utf8"), [0xff, 0xfe, b'a']).unwrap();
+        assert!(matches!(
+            read_capped_path(&root.join("bad-utf8"), SMALL_CAP),
+            Capped::Err(_)
+        ));
+        // A symlink to a device must not be opened (FIFO/device
+        // opens can block); it is an error, never a hang.
+        std::os::unix::fs::symlink("/dev/null", root.join("device")).unwrap();
+        assert!(matches!(
+            read_capped_path(&root.join("device"), SMALL_CAP),
+            Capped::Err(_)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multibyte_program_name_does_not_panic_comm_match() {
+        // 14 ASCII bytes + a 2-byte char straddles byte 15.
+        let program = format!("{}é-long-program", "a".repeat(14));
+        let executables = vec![("svc".to_string(), program)];
+        let procs = vec![(5, 1, "unrelated".to_string(), String::new())];
+        assert_eq!(
+            missing_services(&["svc".into()], &executables, &procs),
+            ["svc"]
+        );
+    }
+
+    #[test]
+    fn hostile_address_marker_and_guest_path_do_not_leak_escapes() {
+        let root = fixture("hostile-addr");
+        healthy_pure(&root);
+        write(&root, "run/oxidation/address", "192.168.1.50/\u{1b}[31m\n");
+        let checks = pure_checks(&root, None);
+        let addr = checks
+            .extra
+            .iter()
+            .find(|c| c.name == "network-address")
+            .unwrap();
+        assert_eq!(addr.level, Level::Warn, "{}", addr.detail);
+        assert!(!addr.detail.contains('\u{1b}'));
+        write(&root, "run/oxidation/address", "127.0.0.1\n");
+        let checks = pure_checks(&root, None);
+        let addr = checks
+            .extra
+            .iter()
+            .find(|c| c.name == "network-address")
+            .unwrap();
+        assert_eq!(addr.level, Level::Warn, "loopback marker: {}", addr.detail);
+        // Hostile host_key path in ssh config: sanitized echo.
+        write(
+            &root,
+            "var/lib/oxidation/ssh/config",
+            "host_key=/var/evil\u{1b}[2Jkey\n",
+        );
+        let checks = pure_checks(&root, None);
+        let key = checks
+            .extra
+            .iter()
+            .find(|c| c.name == "ssh-host-key")
+            .unwrap();
+        assert!(!key.detail.contains('\u{1b}'), "{}", key.detail);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_tcp_table_is_unknown_not_fail() {
+        let root = fixture("bigtcp");
+        write(&root, "proc/net/tcp", &"x".repeat(1024 * 1024 + 1));
+        write(&root, "proc/net/tcp6", "header\n");
+        let ready = parse_ready("ready services=ssh var=persistent root=persistent").unwrap();
+        let (level, _) = sshd_check(&root, Some(&ready));
+        assert_eq!(level, Level::Unknown);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
