@@ -64,8 +64,8 @@ normalize() {
       -e 's/icmpv6 type { 0x1, 0x2, 0x3, 0x4, 0x82, 0x86, 0x87, 0x88 }/icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, mld-listener-query, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert }/' \
       -e 's/icmp type 0x8/icmp type echo-request/' \
       -e 's/icmpv6 type 0x80/icmpv6 type echo-request/' \
-      -e 's/meta nfproto ipv4 add/add/' \
-      -e 's/meta nfproto ipv6 add/add/' \
+      -e 's/meta nfproto ipv4 update/update/' \
+      -e 's/meta nfproto ipv6 update/update/' \
       -e 's/{ @nh,96,32 /{ ip saddr /' \
       -e 's/{ @nh,64,128 /{ ip6 saddr /' \
       "$1"

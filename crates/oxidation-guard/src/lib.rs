@@ -130,6 +130,20 @@ pub fn meter_burst(rate_per_minute: u32) -> u32 {
     rate_per_minute
 }
 
+/// Lifetime of one per-source meter element, shared by the rendered
+/// ruleset and the nfnetlink encoder. Without an element timeout a
+/// meter set accumulates one entry per source address that has ever
+/// connected (spoofed SYNs included) until the set is full, and a
+/// full set can no longer meter -- or admit -- new sources. Two
+/// minutes is twice the one-minute meter window: a drained bucket
+/// has fully refilled long before its element expires, so expiry
+/// never grants a source a faster rate than the meter allows, and
+/// idle sources are forgotten instead of being remembered forever.
+/// Meter state is kernel-only and is rebuilt empty on every boot and
+/// every `apply`; nothing about it is persisted to disk, so no
+/// amount of polling can ban a source across a reboot.
+pub const METER_ELEMENT_TIMEOUT_SECS: u64 = 120;
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -555,7 +569,8 @@ fn render_port_rules(
             }
             for (rule, meter, key) in &meter_rules {
                 out.push_str(&format!(
-                "    {rule} ct state new meter {meter} {{ {key} limit rate over {}/minute burst {} packets }} drop\n",
+                "    {rule} ct state new meter {meter} {{ {key} timeout {}s limit rate over {}/minute burst {} packets }} drop\n",
+                METER_ELEMENT_TIMEOUT_SECS,
                 rate_per_minute,
                 meter_burst(rate_per_minute)
             ));
@@ -960,10 +975,18 @@ mod tests {
         let ruleset = render(&Config::default());
         assert!(ruleset.contains("udp sport 67 udp dport 68 accept"));
         assert!(ruleset.contains("nd-neighbor-solicit"));
-        assert!(ruleset
-            .contains("meter ssh_rate4 { ip saddr limit rate over 60/minute burst 60 packets }"));
-        assert!(ruleset
-            .contains("meter ssh_rate6 { ip6 saddr limit rate over 60/minute burst 60 packets }"));
+        assert!(ruleset.contains(
+            "meter ssh_rate4 { ip saddr timeout 120s limit rate over 60/minute burst 60 packets }"
+        ));
+        assert!(ruleset.contains(
+            "meter ssh_rate6 { ip6 saddr timeout 120s limit rate over 60/minute burst 60 packets }"
+        ));
+        // Meter elements expire: a source is forgotten after the
+        // timeout instead of occupying the set (and its drained
+        // bucket) forever, so polling or spoofed SYNs cannot fill
+        // the set and lock out new sources.
+        assert!(!ruleset.contains("set ssh_rate"));
+        assert_eq!(METER_ELEMENT_TIMEOUT_SECS, 120);
         assert!(ruleset.contains("log prefix \"oxidation-guard drop: \""));
         let quiet = parse_config("dhcp_client=off\nlog_drops=off\nssh_rate=0\n").unwrap();
         let ruleset = render(&quiet);
@@ -1095,7 +1118,7 @@ mod tests {
         assert!(
             ruleset.contains(
                 "ip saddr { 192.168.1.0/24 } tcp dport 9091 ct state new \
-             meter web_rate4 { ip saddr limit rate over 120/minute burst 120 packets } drop"
+             meter web_rate4 { ip saddr timeout 120s limit rate over 120/minute burst 120 packets } drop"
             ),
             "{ruleset}"
         );

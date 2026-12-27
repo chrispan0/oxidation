@@ -59,7 +59,20 @@ Production gates added for Pure:
   hash; deletion/reorder/edit breaks verification).
   `oxidation-ssh-beta verify-audit PATH` checks a log. The daemon
   resumes the chain after restart and **refuses to start on a
-  broken chain**. Command text is never recorded. Limitation,
+  broken chain**. One exception, learned the hard way
+  (2026-12-27: SSH dead across reboots on an installed disk after
+  polling abuse plus VM kills, fresh install fine): appends are
+  not fsynced (an fsync per refused connection is a disk
+  amplifier for a flooder), so a power cut can persist a prefix
+  of the final record. An unterminated final chunk is a torn
+  write, not tampering: startup truncates it loudly
+  (`audit_torn_tail_truncated`) and resumes from the last
+  verified record, instead of bricking SSH until someone
+  hand-edits the log on the console. A broken *complete* record
+  still refuses. The indistinguishable case -- a log-writer
+  truncating the last record mid-line to hide it -- is covered
+  by the off-box shipping duty below, since that writer could
+  delete the file outright. Command text is never recorded. Limitation,
   honestly: a root compromise can rewrite the whole chain —
   shipping the log off-box is an operator duty, same as auditd.
 - **Native SFTP** (`sftp.rs`): protocol v3 server in-process,

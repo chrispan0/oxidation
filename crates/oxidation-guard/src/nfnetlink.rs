@@ -69,6 +69,7 @@ const NF_ACCEPT: u32 = 1;
 const NFT_SET_ANONYMOUS: u32 = 0x01;
 const NFT_SET_CONSTANT: u32 = 0x02;
 const NFT_SET_INTERVAL: u32 = 0x04;
+const NFT_SET_TIMEOUT: u32 = 0x10;
 const NFT_SET_EVAL: u32 = 0x20;
 
 // nftables userspace datatype ids (informational key_type on sets;
@@ -360,7 +361,14 @@ fn split_set_elem_lists(entries: Vec<Vec<u8>>, max_payload: usize) -> Result<Vec
 }
 
 /// Named dynamic meter set (ssh_rate4/6): elements are added by the
-/// dynset expression at packet time, each carrying a limit.
+/// dynset expression at packet time, each carrying a limit. The set
+/// carries NFT_SET_TIMEOUT, and every dynset add carries the
+/// element timeout (crate::METER_ELEMENT_TIMEOUT_SECS):
+/// without it every source that ever connected -- spoofed SYNs
+/// included -- kept an element forever, until the set filled and
+/// new sources could no longer be metered or admitted. Elements
+/// are kernel state only; a reboot or a fresh `apply` starts with
+/// an empty set, so polling can never ban a source across boots.
 fn add_meter_set(
     batch: &mut Batch,
     next_id: &mut u32,
@@ -372,13 +380,18 @@ fn add_meter_set(
     let mut attrs = Vec::new();
     attr_str(&mut attrs, 1, TABLE)?;
     attr_str(&mut attrs, 2, name)?;
-    attr_u32(&mut attrs, 3, NFT_SET_EVAL)?;
+    attr_u32(&mut attrs, 3, NFT_SET_EVAL | NFT_SET_TIMEOUT)?;
     attr_u32(&mut attrs, 4, key_type)?;
     attr_u32(&mut attrs, 5, key_len)?;
     // No NFTA_SET_DESC: a dynamic meter set has no fixed size (the
     // kernel rejects a desc size here); nft list renders size 65535
     // as the dynamic-set default.
     attr_u32(&mut attrs, 10, *next_id)?; // NFTA_SET_ID
+                                         // No NFTA_SET_TIMEOUT: the per-element NFTA_DYNSET_TIMEOUT on
+                                         // every add carries the lifetime, which is also the shape
+                                         // `nft` itself produces for the rendered
+                                         // `meter name { ip saddr timeout 120s limit ... }` spelling,
+                                         // so kernel state diffs clean against the render.
     batch.nft(NFT_MSG_NEWSET, NLM_F_CREATE, &attrs);
     Ok(())
 }
@@ -479,10 +492,21 @@ fn expr_limit(rate: u64, unit_secs: u64, burst: u32) -> Result<Vec<u8>, String> 
 fn expr_dynset_meter(set_name: &str, rate_per_minute: u32) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
     attr_str(&mut data, 1, set_name)?; // NFTA_DYNSET_SET_NAME
-    attr_u32(&mut data, 3, 0)?; // NFTA_DYNSET_OP = ADD
+                                       // NFTA_DYNSET_OP = UPDATE, not ADD: this is what `nft` emits
+                                       // for `meter`, and it refreshes the element timeout on every
+                                       // packet, so an actively polling source keeps its (drained)
+                                       // bucket instead of expiring mid-abuse and regaining a fresh
+                                       // burst every timeout period. ADD and UPDATE were
+                                       // indistinguishable before elements had a timeout.
+    attr_u32(&mut data, 3, 1)?;
     attr_u32(&mut data, 4, REG1)?; // NFTA_DYNSET_SREG_KEY
-                                   // NFTA_DYNSET_EXPR: one nested expression (the per-source limit,
-                                   // inverted: it "matches" when the source is over the rate).
+    attr_u64(
+        &mut data,
+        6, // NFTA_DYNSET_TIMEOUT (milliseconds)
+        crate::METER_ELEMENT_TIMEOUT_SECS * 1000,
+    )?;
+    // NFTA_DYNSET_EXPR: one nested expression (the per-source limit,
+    // inverted: it "matches" when the source is over the rate).
     let inner = expr(
         "limit",
         &limit_data(
@@ -1399,6 +1423,36 @@ mod tests {
     }
 
     #[test]
+    fn meter_sets_encode_element_timeout() {
+        // Every meter element must expire (see
+        // METER_ELEMENT_TIMEOUT_SECS): the batch carries the
+        // NFTA_DYNSET_TIMEOUT value 120_000 ms
+        // and the NFT_SET_TIMEOUT flag bit alongside NFT_SET_EVAL,
+        // so no source is remembered -- or locked out -- forever.
+        let bytes = encode_apply_batch(&Config::default()).unwrap();
+        let dynset_timeout_attr: Vec<u8> = {
+            let mut v = Vec::new();
+            attr_u64(&mut v, 6, 120_000).unwrap();
+            v
+        };
+        assert!(
+            bytes
+                .windows(dynset_timeout_attr.len())
+                .any(|w| w == dynset_timeout_attr),
+            "NFTA_DYNSET_TIMEOUT 120000 missing from default batch"
+        );
+        let flags_attr: Vec<u8> = {
+            let mut v = Vec::new();
+            attr_u32(&mut v, 3, NFT_SET_EVAL | NFT_SET_TIMEOUT).unwrap();
+            v
+        };
+        assert!(
+            bytes.windows(flags_attr.len()).any(|w| w == flags_attr),
+            "meter set flags missing NFT_SET_TIMEOUT"
+        );
+    }
+
+    #[test]
     fn sources_and_ports_encode_as_sets() {
         let config = parse_config(
             "allow_tcp=22,9091,9092\nallow_udp=53,123\nssh_sources=192.0.2.0/24,2001:db8::/32\nweb_sources=192.168.1.0/24\n",
@@ -1705,11 +1759,14 @@ mod tests {
     #[test]
     fn valid_encodings_are_byte_identical() {
         // Golden FNV-1a hashes captured from the pre-fallible
-        // encoders at the base commit.
+        // encoders at the base commit; recaptured 2026-12-27 when
+        // meter sets gained their element timeout (+24 bytes on
+        // both configs: two NFTA_DYNSET_TIMEOUT attributes,
+        // 12 bytes each).
         let default = encode_apply_batch(&Config::default()).unwrap();
         assert_eq!(
             (default.len(), fnv1a(&default)),
-            (5904, 0xcd95_aea9_a3af_903f)
+            (5928, 0x4f79_2746_39cb_064f)
         );
         let config = Config {
             allow_tcp: [22, 80, 443, 8080].into_iter().collect(),
@@ -1719,7 +1776,7 @@ mod tests {
         let sources = encode_apply_batch(&config).unwrap();
         assert_eq!(
             (sources.len(), fnv1a(&sources)),
-            (8244, 0x2f66_466d_241e_44ce)
+            (8268, 0x1413_a4d1_9ce3_cdda)
         );
         let remove = encode_remove_batch().unwrap();
         assert_eq!((remove.len(), fnv1a(&remove)), (136, 0xa71c_b206_0caa_1d96));

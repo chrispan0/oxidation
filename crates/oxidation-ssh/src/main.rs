@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use oxidation_ssh::audit::{verify_chain, AuditChain, AuditEvent};
+use oxidation_ssh::audit::{resume_from_bytes, verify_chain, AuditChain, AuditEvent};
 use oxidation_ssh::authorized::{
     parse_authorized_keys, parse_trusted_ca_keys, AuthorizedKeys, Cidr, Restrictions,
 };
@@ -249,7 +249,15 @@ impl State {
         let line = self.audit.record(&record);
         if let Some(file) = &self.audit_file {
             if let Ok(mut file) = file.lock() {
-                if writeln!(file, "{line}").and_then(|_| file.flush()).is_err() {
+                // One write for record + newline: the torn-tail
+                // recovery at startup assumes a record is either
+                // newline-terminated whole or an unterminated
+                // prefix, never interleaved pieces.
+                if file
+                    .write_all(format!("{line}\n").as_bytes())
+                    .and_then(|_| file.flush())
+                    .is_err()
+                {
                     log("audit_write_failed", &format!("event={event}"));
                 }
             }
@@ -278,25 +286,49 @@ fn open_audit(
     config: &BetaConfig,
 ) -> Result<(Arc<AuditChain>, Option<Mutex<std::fs::File>>), String> {
     // Audit chain: resume from a verified existing log, refuse to
-    // start on a broken one (fail closed — a tampered audit log is
-    // exactly when the daemon must not quietly fork the chain).
+    // start on a broken one (fail closed -- a tampered audit log is
+    // exactly when the daemon must not quietly fork the chain). The
+    // one exception is a torn final record: appends are not fsynced
+    // (see audit::resume_from_bytes), so a power cut can persist a
+    // prefix of the last record, and refusing over that bricks SSH
+    // across every reboot. A torn tail is truncated loudly; a
+    // broken complete record still refuses.
     let result = match &config.audit_log {
         Some(path) => {
             let mut chain = AuditChain::new();
-            if let Ok(existing) = std::fs::read_to_string(path) {
-                let lines: Vec<&str> = existing.lines().collect();
-                if !lines.is_empty() {
-                    let count = verify_chain(lines.iter().copied()).map_err(|line| {
+            match std::fs::read(path) {
+                Ok(existing) if !existing.is_empty() => {
+                    let resume = resume_from_bytes(&existing).map_err(|line| {
                         format!("audit log {path:?} chain broken at line {line}; refusing to start")
                     })?;
-                    let tail = lines[lines.len() - 1];
-                    let hash = tail
-                        .split("\"hash\":\"")
-                        .nth(1)
-                        .and_then(|rest| rest.split('"').next())
-                        .ok_or("audit log tail has no hash")?;
-                    chain = AuditChain::resume(count, hash)
-                        .ok_or("audit log tail hash is malformed")?;
+                    if resume.torn_tail_bytes > 0 {
+                        let file = std::fs::OpenOptions::new().write(true).open(path).map_err(
+                            |error| format!("cannot truncate torn audit tail {path:?}: {error}"),
+                        )?;
+                        file.set_len(resume.valid_len as u64).map_err(|error| {
+                            format!("cannot truncate torn audit tail {path:?}: {error}")
+                        })?;
+                        let _ = file.sync_all();
+                        log(
+                            "audit_torn_tail_truncated",
+                            &format!(
+                                "path={path:?} dropped_bytes={} records={}",
+                                resume.torn_tail_bytes, resume.count
+                            ),
+                        );
+                    }
+                    if let Some(hash) = &resume.tail_hash {
+                        chain = AuditChain::resume(resume.count, hash)
+                            .ok_or("audit log tail hash is malformed")?;
+                    }
+                }
+                Ok(_) => {}
+                // A missing log is a fresh start; any other read
+                // failure refuses rather than silently forking the
+                // chain at seq 1 over an unreadable existing log.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(format!("cannot read audit log {path:?}: {error}"));
                 }
             }
             let file = std::fs::OpenOptions::new()

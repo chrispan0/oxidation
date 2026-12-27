@@ -65,6 +65,20 @@ owns host packet-filter policy with no resident daemon:
   `/128`) for the monitoring host; the daemon's own auth
   penalties and key-only auth still apply to exempt sources.
   Example: `ssh_rate_exempt_sources=198.51.100.10/32`.
+- Meter state cannot brick SSH: it is kernel nftables state only,
+  rebuilt empty on every boot and every `apply`, and nothing about
+  it is persisted to `/var`, so no amount of polling bans a source
+  across a reboot (the daemon's per-source auth penalties are
+  likewise in-process and capped at `penalty_max_ban_secs`, 1 h by
+  default). Meter elements expire after 120 s idle
+  (`METER_ELEMENT_TIMEOUT_SECS`, twice the meter window, so a
+  drained bucket has refilled before its element can expire):
+  without an element timeout every source that ever connected --
+  spoofed SYNs included -- kept a set element forever until the
+  set filled and new sources could no longer be metered or
+  let through. Sustained polling above `ssh_rate` still gets
+  its SYNs dropped while it polls; that is the meter working, and
+  it ends within a minute of the polling stopping.
 - Web UI LAN rule: opening tcp 9091 without `web_sources` is
   refused, and every `web_sources` CIDR must lie wholly inside a
   private/link-local/ULA range (RFC1918, `100.64.0.0/10`,

@@ -338,6 +338,71 @@ pub fn verify_chain<'a>(lines: impl Iterator<Item = &'a str>) -> Result<u64, usi
     Ok(expected_seq)
 }
 
+/// How an existing audit file resumes at daemon startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditResume {
+    /// Complete, verified records in the file.
+    pub count: u64,
+    /// Hash of the last verified record (`None` for an empty log).
+    pub tail_hash: Option<String>,
+    /// Byte length of the verified prefix. Anything past this is a
+    /// torn tail the caller truncates before appending.
+    pub valid_len: usize,
+    /// Bytes of unterminated final record dropped as a torn write
+    /// (0 when the file ends cleanly at a record boundary).
+    pub torn_tail_bytes: usize,
+}
+
+/// Resume state for an existing audit file's raw bytes.
+///
+/// Records are appended as one `line + "\n"` write with no fsync
+/// (an fsync per refused connection would hand a flooder a disk
+/// amplifier), so a power cut -- or a killed VM -- can persist a
+/// prefix of the final record: truncated JSON, zero padding, a
+/// split multi-byte character. That unterminated tail is a torn
+/// write, not tampering, and refusing to start over it bricks SSH
+/// permanently across reboots until someone hand-edits the log on
+/// the console (2026-12-27 QEMU polling-abuse finding: SSH dead on
+/// an installed disk across reboots, fresh install fine). So: the
+/// complete, newline-terminated records must verify as a chain
+/// exactly as before, and a final unterminated chunk is reported
+/// for truncation. A broken *complete* record -- edited, deleted,
+/// reordered, or a complete final record with a bad hash -- still
+/// fails closed with its 1-based line number. The one thing this
+/// cannot distinguish is an attacker with write access to the log
+/// truncating the last record mid-line to hide it; that attacker
+/// could delete the whole file just as easily, which is why the
+/// module docs make shipping the log off-box an operator duty.
+pub fn resume_from_bytes(bytes: &[u8]) -> Result<AuditResume, usize> {
+    let complete_len = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let (complete, torn) = bytes.split_at(complete_len);
+    // Lossy on purpose: invalid UTF-8 inside a complete record
+    // changes its fields, so its hash cannot verify and startup
+    // refuses; invalid UTF-8 in the torn tail never reaches here.
+    let text = String::from_utf8_lossy(complete);
+    let lines: Vec<&str> = text.lines().collect();
+    let count = verify_chain(lines.iter().copied())?;
+    let tail_hash = if count == 0 {
+        None
+    } else {
+        let tail = lines
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .ok_or(lines.len())?;
+        Some(field(tail, "hash").ok_or(lines.len())?.to_string())
+    };
+    Ok(AuditResume {
+        count,
+        tail_hash,
+        valid_len: complete_len,
+        torn_tail_bytes: torn.len(),
+    })
+}
+
 /// Event names the daemon may emit. Verification rejects anything
 /// else, so a forged line with a novel event cannot verify even if
 /// its hash were recomputed by someone without chain continuity.
@@ -426,6 +491,52 @@ mod tests {
 
         let reordered = [lines[1].clone(), lines[0].clone(), lines[2].clone()];
         assert_eq!(verify_chain(reordered.iter().map(String::as_str)), Err(1));
+    }
+
+    #[test]
+    fn torn_final_record_recovers_but_complete_tamper_refuses() {
+        let lines = sample_chain();
+        let whole = format!("{}\n", lines.join("\n"));
+        // Clean file: no torn tail, resume at the last record.
+        let resume = resume_from_bytes(whole.as_bytes()).unwrap();
+        assert_eq!(resume.count, 3);
+        assert_eq!(resume.torn_tail_bytes, 0);
+        assert_eq!(resume.valid_len, whole.len());
+        assert_eq!(resume.tail_hash.as_deref(), field(&lines[2], "hash"));
+        // Power cut mid-append: a prefix of the next record (and
+        // zero padding, and a split multi-byte character) is a torn
+        // tail to truncate, not a reason to brick SSH forever.
+        for torn in [
+            &b"{\"seq\":4,\"ts\":1700"[..],
+            &[0u8; 64][..],
+            &b"{\"seq\":4,\"user\":\"caf\xc3"[..],
+        ] {
+            let mut bytes = whole.clone().into_bytes();
+            bytes.extend_from_slice(torn);
+            let resume = resume_from_bytes(&bytes).unwrap();
+            assert_eq!(resume.count, 3);
+            assert_eq!(resume.valid_len, whole.len());
+            assert_eq!(resume.torn_tail_bytes, torn.len());
+        }
+        // A file that is only a torn first record resumes empty.
+        let resume = resume_from_bytes(b"{\"seq\":1,\"ev").unwrap();
+        assert_eq!(resume.count, 0);
+        assert_eq!(resume.valid_len, 0);
+        assert_eq!(resume.tail_hash, None);
+        // But a complete record with a bad hash -- including a
+        // complete final record -- is tampering, not a torn write:
+        // still fail closed, torn tail or not.
+        let mut edited = lines.clone();
+        edited[2] = edited[2].replace("chris", "mallory");
+        let edited_whole = format!("{}\n", edited.join("\n"));
+        assert_eq!(resume_from_bytes(edited_whole.as_bytes()), Err(3));
+        let mut edited_torn = edited_whole.into_bytes();
+        edited_torn.extend_from_slice(b"{\"seq\":4");
+        assert_eq!(resume_from_bytes(&edited_torn), Err(3));
+        // Empty file resumes empty and clean.
+        let resume = resume_from_bytes(b"").unwrap();
+        assert_eq!(resume.count, 0);
+        assert_eq!(resume.torn_tail_bytes, 0);
     }
 
     #[test]
