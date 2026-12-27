@@ -33,7 +33,7 @@
 //! English treatment when setup then fails, instead of only
 //! the `OXIDATION_SEED_MOUNT_FAIL` log line, and so does a
 //! mounted seed volume whose seed file cannot be checked or
-//! read (an unlabelled ext4 seed under SELinux enforcing):
+//! read (a mislabelled seed volume under SELinux enforcing):
 //! that is a hard failure with the seed recovery message,
 //! never a silent fall-through to the wizard.
 
@@ -790,7 +790,7 @@ fn seed_attempt_label(
 /// Mirror of the library's seed presence probe
 /// (`seed_file_present` in `oxidation_pure::firstboot`): a
 /// seed file that cannot even be checked (EACCES on an
-/// unlabelled ext4 seed root under SELinux enforcing) counts
+/// mislabelled seed root under SELinux enforcing) counts
 /// as an attempted seed, so `main` labels the failure with
 /// the plain-English seed outcome instead of reporting a
 /// bare firstboot failure. Only `NotFound` means no seed.

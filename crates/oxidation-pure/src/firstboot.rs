@@ -887,7 +887,7 @@ impl SeedOptions<'_> {
 /// Whether a seed file is there, distinguishing "absent" from
 /// "present but cannot be checked". `Path::exists` conflates
 /// the two (it returns false on any error), which silently
-/// ignored an unlabelled ext4 OXSEED volume under SELinux
+/// ignored a mislabelled ext4 OXSEED volume under SELinux
 /// enforcing: the mount succeeded, firstboot was denied
 /// `search` on the unlabeled_t seed root, the seed looked
 /// absent, and the wizard was offered with no seed message
@@ -907,9 +907,11 @@ fn seed_file_present(path: &Path, source: &str) -> Result<bool, String> {
         Err(error) => Err(format!(
             "{source} seed volume is present but its seed file {} \
              could not be checked: {error}. This happens when the \
-             volume's files carry no SELinux label first boot may \
-             read (an unlabelled ext4 seed volume under SELinux \
-             enforcing); refusing to ignore the seed. Re-create \
+             volume's files carry an SELinux label first boot may \
+             not read (a mislabelled seed volume under SELinux \
+             enforcing; an unlabelled ext4 volume defaults to \
+             var_t and is readable); refusing to ignore the seed. \
+             Re-create \
              the seed volume as FAT (vfat), or remove it and \
              reboot for console setup.",
             path.display()

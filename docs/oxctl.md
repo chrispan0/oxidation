@@ -109,8 +109,13 @@ otherwise the newer Pure installer image; a failed new slot rolls
 back automatically by bootloader try-count), change nothing, and
 exit 1 so scripts do not read "not checked/not staged" as success.
 `rollback-list` on Pure lists the current and other slot and exits
-0 only when the current slot is known. The TUI update panel says
-the same instead of "bootc not found".
+0 only when the current slot is known. Booted without an A/B slot
+(direct-kernel, live or proof boot; PID 1's ready marker says
+`slot=-`) these verbs say there is no A/B slot in this boot and
+that updates/rollback apply to the installed system, exiting 1;
+a missing ready marker and a present-but-unparsable one are
+reported as their own cases, also exit 1. The TUI update panel
+says the same instead of "bootc not found".
 
 `--apply` is the only mutating path (bootc hosts). It refuses without root and
 without `bootc`, prints the exact command it runs (`bootc upgrade` /

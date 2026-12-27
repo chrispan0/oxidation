@@ -1191,26 +1191,64 @@ fn doctor(json: bool, strict: bool) -> (String, u8) {
 
 // ------------------------------------------------- update / rollback
 
-/// Current A/B slot (`"a"`/`"b"`) from PID 1's ready marker text,
-/// or `None` when the marker is absent, unparsable, or names
-/// anything else — never guessed, never echoed unsanitized.
-fn pure_slot_from_marker(text: &str) -> Option<&'static str> {
-    let ready = doctor_pure::parse_ready(text)?;
+/// What PID 1's ready marker says about the A/B slot. The
+/// cases are kept apart because they need different words and
+/// different next steps: PID 1 writes `slot=-` when the
+/// bootloader passed no `oxidation.slot=` (direct-kernel, live
+/// or proof boot — there is no A/B slot in that boot at all),
+/// which is not a missing or broken marker, and doctor reading
+/// `guard=on` from the same marker proves it parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PureSlot {
+    /// Installed A/B boot: `slot=a` or `slot=b`.
+    Known(&'static str),
+    /// Marker parsed but names no slot (`slot=-`, or no slot
+    /// field): this boot is not running from an A/B slot.
+    NoSlot,
+    /// No ready marker file: boot may not have finished, or
+    /// this is not Pure PID 1.
+    MarkerMissing,
+    /// Marker present but not understood (not a ready line, a
+    /// slot value PID 1 never writes, oversized, unreadable):
+    /// never guessed, never echoed unsanitized.
+    MarkerUnparsable,
+}
+
+fn pure_slot_from_marker(text: &str) -> PureSlot {
+    let Some(ready) = doctor_pure::parse_ready(text) else {
+        return PureSlot::MarkerUnparsable;
+    };
     match ready.fields.get("slot").map(String::as_str) {
-        Some("a") => Some("a"),
-        Some("b") => Some("b"),
-        _ => None,
+        Some("a") => PureSlot::Known("a"),
+        Some("b") => PureSlot::Known("b"),
+        Some("-") | None => PureSlot::NoSlot,
+        Some(_) => PureSlot::MarkerUnparsable,
     }
 }
 
-fn pure_slot(root: &Path) -> Option<&'static str> {
+fn pure_slot(root: &Path) -> PureSlot {
     // Bounded read: the real marker is one short line; anything
     // larger is broken, not parsed.
-    let text = std::fs::read_to_string(root.join("run/oxidation/ready")).ok()?;
-    if text.len() > 16 * 1024 {
-        return None;
+    match std::fs::read_to_string(root.join("run/oxidation/ready")) {
+        Ok(text) if text.len() <= 16 * 1024 => pure_slot_from_marker(&text),
+        Ok(_) => PureSlot::MarkerUnparsable,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => PureSlot::MarkerMissing,
+        Err(_) => PureSlot::MarkerUnparsable,
     }
-    pure_slot_from_marker(&text)
+}
+
+/// One plain-English line naming the slot state, for the
+/// update/rollback verbs. Each case says what is true and
+/// what to do next; no case borrows another case's diagnosis.
+fn pure_slot_line(slot: PureSlot) -> String {
+    match slot {
+        PureSlot::Known(slot) => {
+            format!("current slot: {slot} (from PID 1's ready marker)")
+        }
+        PureSlot::NoSlot => "current slot: none - this boot has no A/B slot (the ready marker says slot=-, a direct-kernel, live or proof boot, not the installed A/B system). A/B updates and rollback apply to the installed system: boot it from its disk entry, then run this again there. Check: `cat /run/oxidation/ready`".into(),
+        PureSlot::MarkerMissing => "current slot: unknown - there is no ready marker /run/oxidation/ready, so boot may not have finished or this is not Pure PID 1. Next step: wait for boot to finish, then `oxctl doctor`; check `cat /run/oxidation/ready`".into(),
+        PureSlot::MarkerUnparsable => "current slot: unknown - the ready marker /run/oxidation/ready is present but could not be understood, so the slot is not guessed. Next step: `cat /run/oxidation/ready`, then `oxctl doctor` and `tail -n 50 /var/log/oxidation-init.log`".into(),
+    }
 }
 
 /// `oxctl update*` / `rollback*` on Oxidation Pure. Pure has no
@@ -1221,12 +1259,12 @@ fn pure_slot(root: &Path) -> Option<&'static str> {
 /// install and names no next step. Fail-closed: check/apply/
 /// rollback-apply still exit 1 and change nothing (a script must
 /// not read "not checked / not staged" as success);
-/// rollback-list exits 0 only when it can name the current slot.
-fn pure_update_message(verb: &str, slot: Option<&str>) -> (String, u8) {
-    let current = match slot {
-        Some(slot) => format!("current slot: {slot} (from PID 1's ready marker)"),
-        None => "current slot: unknown (ready marker missing or unparsable; check `cat /run/oxidation/ready`)".into(),
-    };
+/// rollback-list exits 0 only when it can name the current
+/// slot; with no slot in this boot (or a missing/unparsable
+/// marker) it exits 1 and says which case it is, so a script
+/// never reads "no slots listed" as success.
+fn pure_update_message(verb: &str, slot: PureSlot) -> (String, u8) {
+    let current = pure_slot_line(slot);
     let abupdate = "apply a signed A/B bundle with `oxidation-abupdate apply` if that tool is installed on this image (`command -v oxidation-abupdate`), otherwise boot the newer Pure installer image";
     match verb {
         "update-check" => (
@@ -1238,15 +1276,15 @@ fn pure_update_message(verb: &str, slot: Option<&str>) -> (String, u8) {
             1,
         ),
         "rollback-list" => match slot {
-            Some(slot) => {
+            PureSlot::Known(slot) => {
                 let other = if slot == "a" { "b" } else { "a" };
                 (
                     format!("Pure A/B slots (no bootc deployments here):\n  current slot: {slot}\n  other slot: {other} (kept intact until the next update overwrites it; its contents and any pending state are not readable from the ready marker)\nNext step: `oxctl doctor` for slot and health. A new slot that fails its health checks rolls back to this one automatically (bootloader try-count)."),
                     0,
                 )
             }
-            None => (
-                format!("oxctl rollback-list: this is Oxidation Pure (A/B slots, no bootc deployments), but the {current} - so the slots cannot be listed. Next step: `oxctl doctor`, then `tail -n 50 /var/log/oxidation-init.log`."),
+            _ => (
+                format!("oxctl rollback-list: this is Oxidation Pure (A/B slots, no bootc deployments), but no slots can be listed from this boot.\n{current}. Next step: `oxctl doctor` for slot and health."),
                 1,
             ),
         },
@@ -2371,7 +2409,7 @@ mod tests {
             ("rollback-list", 0),
             ("rollback --apply", 1),
         ] {
-            let (out, got) = pure_update_message(verb, Some("a"));
+            let (out, got) = pure_update_message(verb, PureSlot::Known("a"));
             assert_eq!(got, code, "{verb}: {out}");
             assert!(out.contains("Pure"), "{verb}: {out}");
             assert!(
@@ -2381,41 +2419,97 @@ mod tests {
             assert!(!out.contains("bootc not found"), "{verb}: {out}");
             assert!(!out.contains("via dnf/rpm"), "{verb}: {out}");
         }
-        let (out, _) = pure_update_message("update --apply", Some("b"));
+        let (out, _) = pure_update_message("update --apply", PureSlot::Known("b"));
         assert!(out.contains("Nothing was staged or changed"), "{out}");
         assert!(out.contains("oxidation-abupdate apply"), "{out}");
-        let (out, code) = pure_update_message("rollback-list", Some("b"));
+        let (out, code) = pure_update_message("rollback-list", PureSlot::Known("b"));
         assert_eq!(code, 0);
         assert!(out.contains("other slot: a"), "{out}");
-        // Unknown slot: rollback-list must not claim success.
-        let (out, code) = pure_update_message("rollback-list", None);
-        assert_eq!(code, 1, "{out}");
-        assert!(out.contains("unknown"), "{out}");
-        let (out, code) = pure_update_message("update-check", None);
+        // No slot in this boot (direct-kernel/live/proof,
+        // marker slot=-): say so plainly, never "missing or
+        // unparsable", and rollback-list must not claim success.
+        for verb in ["update-check", "rollback-list"] {
+            let (out, code) = pure_update_message(verb, PureSlot::NoSlot);
+            assert_eq!(code, 1, "{verb}: {out}");
+            assert!(out.contains("no A/B slot"), "{verb}: {out}");
+            assert!(out.contains("installed"), "{verb}: {out}");
+            assert!(!out.contains("missing or unparsable"), "{verb}: {out}");
+            assert!(!out.contains("unknown"), "{verb}: {out}");
+        }
+        let (out, code) = pure_update_message("update-check", PureSlot::NoSlot);
         assert_eq!(code, 1, "{out}");
         assert!(out.contains("Nothing was checked or changed"), "{out}");
+        // Missing and unparsable markers are different cases
+        // with different next steps; both exit 1.
+        let (out, code) = pure_update_message("rollback-list", PureSlot::MarkerMissing);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("no ready marker"), "{out}");
+        assert!(!out.contains("no A/B slot"), "{out}");
+        let (out, code) = pure_update_message("rollback-list", PureSlot::MarkerUnparsable);
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("could not be understood"), "{out}");
+        assert!(!out.contains("no A/B slot"), "{out}");
     }
 
     #[test]
-    fn pure_slot_from_marker_accepts_only_a_or_b() {
+    fn pure_slot_from_marker_distinguishes_each_case() {
         assert_eq!(
             pure_slot_from_marker("ready pid=1 services=ssh slot=a root=persistent"),
-            Some("a")
+            PureSlot::Known("a")
         );
         assert_eq!(
             pure_slot_from_marker("not-ready pid=1 services= slot=b root=initramfs"),
-            Some("b")
+            PureSlot::Known("b")
         );
-        // Planted/hostile values are never echoed or guessed.
+        // What PID 1 actually writes with no oxidation.slot=
+        // (direct-kernel/live/proof boot): slot=-, guard and
+        // all. That is "no slot in this boot", not a broken
+        // marker. A parsed marker with no slot field is the
+        // same case.
+        assert_eq!(
+            pure_slot_from_marker(
+                "ready pid=1 services=ssh var=ephemeral guard=on slot=- root=initramfs selinux=enforcing"
+            ),
+            PureSlot::NoSlot
+        );
+        assert_eq!(
+            pure_slot_from_marker("ready pid=1 services=ssh guard=on"),
+            PureSlot::NoSlot
+        );
+        // Planted/hostile values are never echoed or guessed,
+        // and a non-ready line is genuinely unparsable.
         for text in [
             "ready slot=c",
             "ready slot=\u{1b}[31ma",
-            "ready services=ssh",
             "garbage slot=a",
             "",
         ] {
-            assert_eq!(pure_slot_from_marker(text), None, "{text:?}");
+            assert_eq!(
+                pure_slot_from_marker(text),
+                PureSlot::MarkerUnparsable,
+                "{text:?}"
+            );
         }
+    }
+
+    #[test]
+    fn pure_slot_missing_marker_is_its_own_case() {
+        // No marker file at all under the root: MarkerMissing,
+        // distinct from a present slot=- marker (NoSlot) and
+        // from a present-but-unparsable one.
+        let root = std::env::temp_dir().join(format!("oxctl-slot-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(pure_slot(&root), PureSlot::MarkerMissing);
+        let dir = root.join("run/oxidation");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ready"), "ready pid=1 guard=on slot=-\n").unwrap();
+        assert_eq!(pure_slot(&root), PureSlot::NoSlot);
+        std::fs::write(dir.join("ready"), "nonsense\n").unwrap();
+        assert_eq!(pure_slot(&root), PureSlot::MarkerUnparsable);
+        std::fs::write(dir.join("ready"), "ready pid=1 guard=on slot=b\n").unwrap();
+        assert_eq!(pure_slot(&root), PureSlot::Known("b"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
