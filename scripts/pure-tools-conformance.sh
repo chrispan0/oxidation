@@ -11,9 +11,30 @@
 # not a full GNU test suite and does not claim to be; the GNU
 # differential run behind the pin choices is recorded in
 # docs/pure-tools.md.
+#
+# Case accounting is part of the gate: every gated case must end
+# as exactly one of ok / FAIL / skip (skip needs a recorded
+# reason, see skip below) and the totals must match
+# EXPECTED_GATED / EXPECTED_NOTES, or the gate FAILs even if
+# every case that ran passed. A case that disappears, is
+# duplicated, or is silently not run in some environment (the
+# 2026-12-26 92-vs-91 ok-count drift: the unreadable-directory
+# case below cannot run as root, where permission bits do not
+# block reads, and used to vanish without a line) therefore
+# fails loudly instead of passing with a smaller count. Adding
+# or removing a case means updating the expected total in the
+# same change. tests/pure-tools-conformance-check.sh covers
+# this self-check.
 set -u
 T=${1:-/bin}
 FAIL=0
+EXPECTED_GATED=100
+EXPECTED_NOTES=15
+OK=0
+FAILED=0
+SKIPPED=0
+NOTES=0
+SEEN=
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT INT TERM
 cd "$WORK" || exit 2
@@ -22,15 +43,46 @@ printf 'hello world\nfoo bar\nHELLO again\n' > tree/a.txt
 printf 'foo baz\n123 456\n' > tree/sub/b.log
 echo x > tree/sub/c.txt
 
+record() { # kind desc: count one finished case, reject duplicates
+    case $SEEN in
+        *"
+$2
+"*)
+            echo "FAIL: duplicate case description: $2"
+            FAIL=1
+            ;;
+    esac
+    SEEN="$SEEN
+$2
+"
+    case $1 in
+        ok) OK=$((OK + 1)) ;;
+        fail) FAILED=$((FAILED + 1)) ;;
+        skip) SKIPPED=$((SKIPPED + 1)) ;;
+        note) NOTES=$((NOTES + 1)) ;;
+    esac
+}
+skip() { # desc reason: gated case that cannot run here, on record
+    if [ -z "${2:-}" ]; then
+        echo "FAIL: $1 skipped without a recorded reason"
+        FAIL=1
+        record fail "$1"
+    else
+        echo "skip: $1 ($2)"
+        record skip "$1"
+    fi
+}
 check() { # desc expected command...
     desc=$1; expected=$2; shift 2
     got=$("$@" 2>/dev/null)
     rc=$?
     if [ "$got" = "$expected" ] && [ "$rc" = 0 ]; then
         echo "ok: $desc"
+        record ok "$desc"
     else
         echo "FAIL: $desc (want [$expected] got [$got] rc=$rc)"
         FAIL=1
+        record fail "$desc"
     fi
 }
 check_pipe() { # desc expected input command...
@@ -39,9 +91,11 @@ check_pipe() { # desc expected input command...
     rc=$?
     if [ "$got" = "$expected" ] && [ "$rc" = 0 ]; then
         echo "ok: $desc"
+        record ok "$desc"
     else
         echo "FAIL: $desc (want [$expected] got [$got] rc=$rc)"
         FAIL=1
+        record fail "$desc"
     fi
 }
 check_rc() { # desc expected-rc command...: exit-code contract
@@ -50,9 +104,11 @@ check_rc() { # desc expected-rc command...: exit-code contract
     rc=$?
     if [ "$rc" = "$expected_rc" ]; then
         echo "ok: $desc"
+        record ok "$desc"
     else
         echo "FAIL: $desc (want rc=$expected_rc got rc=$rc)"
         FAIL=1
+        record fail "$desc"
     fi
 }
 note() { # desc command...: known gap, report only
@@ -62,6 +118,7 @@ note() { # desc command...: known gap, report only
     else
         echo "note: $desc still a known alpha gap"
     fi
+    record note "$desc"
 }
 
 # find / xargs (uutils findutils)
@@ -221,6 +278,9 @@ if [ "$(id -u)" != 0 ]; then
     chmod 000 grep-noperm/sub
     check_rc "grep -r unreadable dir exits 2" 2 "$T/grep" -r foo grep-noperm
     chmod 755 grep-noperm/sub
+else
+    skip "grep -r unreadable dir exits 2" \
+        "running as root: permission bits do not block root reads"
 fi
 
 # sed (uutils sed)
@@ -369,6 +429,16 @@ note "awk match 3-arg fills array" sh -c \
 note "sed { } command group" sh -c \
     "echo hello | \"$T/sed\" '1{s/hello/HI/}' | grep -q HI"
 
+GATED=$((OK + FAILED + SKIPPED))
+echo "pure tools conformance: $OK ok, $FAILED fail, $SKIPPED skip, $NOTES note (expected $EXPECTED_GATED gated, $EXPECTED_NOTES note)"
+if [ "$GATED" != "$EXPECTED_GATED" ]; then
+    echo "FAIL: gated case count drift: accounted $GATED, expected $EXPECTED_GATED (a case was added, removed, or not run without skip \"desc\" \"reason\"; update EXPECTED_GATED only with the case change itself)"
+    FAIL=1
+fi
+if [ "$NOTES" != "$EXPECTED_NOTES" ]; then
+    echo "FAIL: note case count drift: accounted $NOTES, expected $EXPECTED_NOTES (a NOTE case was added or removed; update EXPECTED_NOTES only with the case change itself)"
+    FAIL=1
+fi
 if [ "$FAIL" = 0 ]; then
     echo "pure tools conformance: PASS"
 else

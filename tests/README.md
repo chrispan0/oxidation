@@ -21,6 +21,12 @@ Fast, no-VM checks (also run in CI, see docs/testing.md):
 - `tests/docs-check.sh` — fixture tests for `scripts/docs-check.sh`
   (broken links, missing script references, overclaim phrases); it also
   runs the checker on the real tree.
+- `tests/pure-tools-conformance-check.sh [tools-dir]` — fixture
+  tests for the case accounting in
+  `scripts/pure-tools-conformance.sh` (deleted/duplicated case
+  and skip-without-reason must fail the gate). Runs in the
+  pure-alpha workflow against the pinned tools build; default
+  tools dir is `/bin`.
 - `shellcheck scripts/*.sh tests/*.sh` — shell lint gate in CI.
 
 Slow, local-only checks (need a built qcow2, see docs/build.md):

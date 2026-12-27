@@ -178,6 +178,11 @@ jobs:
             packaging/tools/build-tools.sh
           sh scripts/pure-tools-conformance.sh \
             "$RUNNER_TEMP/tools-build/bin"
+          # The accounting self-check: a deleted/duplicated case
+          # or a skip without a recorded reason must fail the
+          # gate, not pass with a smaller ok count.
+          bash tests/pure-tools-conformance-check.sh \
+            "$RUNNER_TEMP/tools-build/bin"
 
       # Containers alpha ships in the rootfs: pinned static-musl
       # youki (static libseccomp, packaging/youki/build-youki.sh)
