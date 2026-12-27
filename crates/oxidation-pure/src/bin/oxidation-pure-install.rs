@@ -77,13 +77,22 @@ fn parse_args() -> Result<Args, String> {
             "--initrd-a" => args.initrd_a = Some(PathBuf::from(value("--initrd-a")?)),
             "--rootfs-a" => args.rootfs_a = Some(PathBuf::from(value("--rootfs-a")?)),
             "--size-mib" => {
-                args.size_mib = value("--size-mib")?.parse().map_err(|_| "bad --size-mib")?
+                let raw = value("--size-mib")?;
+                args.size_mib = raw.parse().map_err(|_| {
+                    format!("bad --size-mib value {raw:?}: expected a whole number of MiB")
+                })?;
             }
             "--esp-mib" => {
-                args.esp_mib = value("--esp-mib")?.parse().map_err(|_| "bad --esp-mib")?
+                let raw = value("--esp-mib")?;
+                args.esp_mib = raw.parse().map_err(|_| {
+                    format!("bad --esp-mib value {raw:?}: expected a whole number of MiB")
+                })?;
             }
             "--root-mib" => {
-                args.root_mib = value("--root-mib")?.parse().map_err(|_| "bad --root-mib")?
+                let raw = value("--root-mib")?;
+                args.root_mib = raw.parse().map_err(|_| {
+                    format!("bad --root-mib value {raw:?}: expected a whole number of MiB")
+                })?;
             }
             "--hostname" => args.hostname = value("--hostname")?,
             "--admin-user" => args.admin_user = value("--admin-user")?,
@@ -109,40 +118,62 @@ fn parse_args() -> Result<Args, String> {
                 );
                 std::process::exit(0);
             }
-            other => return Err(format!("unknown argument {other}")),
+            other => {
+                return Err(format!(
+                    "unknown argument {other}; run with --help for usage"
+                ))
+            }
         }
     }
     Ok(args)
 }
 
-fn prompt(label: &str, default: &str) -> String {
+/// One TUI answer. An empty line takes the default, but EOF is
+/// not an empty line: closed stdin must not silently accept every
+/// default and then report a misleading operator abort at the
+/// INSTALL confirmation. Fail closed, naming the prompt.
+fn prompt_from(
+    input: &mut impl std::io::BufRead,
+    label: &str,
+    default: &str,
+) -> Result<String, String> {
     print!("{label} [{default}]: ");
     std::io::stdout().flush().ok();
     let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() || line.trim().is_empty() {
-        default.to_string()
-    } else {
-        line.trim().to_string()
+    match input.read_line(&mut line) {
+        Ok(0) => Err(format!(
+            "input ended (EOF) at the '{label}' prompt; installation not started. \
+             Re-run --interactive in a terminal, or pass the settings as flags \
+             (see --help)"
+        )),
+        Ok(_) if line.trim().is_empty() => Ok(default.to_string()),
+        Ok(_) => Ok(line.trim().to_string()),
+        Err(e) => Err(format!("read answer at the '{label}' prompt: {e}")),
     }
+}
+
+fn prompt(label: &str, default: &str) -> Result<String, String> {
+    prompt_from(&mut std::io::stdin().lock(), label, default)
 }
 
 fn tui(args: &mut Args) -> Result<(), String> {
     println!("Oxidation Pure installer");
     println!("Layout: ESP + root-a + root-b + var (A/B atomic updates, no bootc)");
-    let out = prompt("Target disk image", "oxidation-pure.img");
+    let out = prompt("Target disk image", "oxidation-pure.img")?;
     args.out = Some(PathBuf::from(out));
-    args.size_mib = prompt("Disk size MiB", "4096")
+    let size = prompt("Disk size MiB", "4096")?;
+    args.size_mib = size
         .parse()
-        .map_err(|_| "bad size")?;
-    args.hostname = prompt("Hostname", "oxidation");
+        .map_err(|_| format!("bad disk size {size:?}: expected a whole number of MiB"))?;
+    args.hostname = prompt("Hostname", "oxidation")?;
     let console_pw = prompt(
         "Console password file for admin (blank = console locked, SSH only)",
         "",
-    );
+    )?;
     if !console_pw.is_empty() {
         args.console_password_file = Some(PathBuf::from(console_pw));
     }
-    let key = prompt("SSH public key file (blank for none)", "");
+    let key = prompt("SSH public key file (blank for none)", "")?;
     if !key.is_empty() {
         args.ssh_key_file = Some(PathBuf::from(key));
     }
@@ -153,26 +184,45 @@ fn tui(args: &mut Args) -> Result<(), String> {
         args.esp_mib,
         args.root_mib
     );
-    let confirm = prompt("Type INSTALL to erase and install", "");
+    let confirm = prompt("Type INSTALL to erase and install", "")?;
     if confirm != "INSTALL" {
-        return Err("installation aborted by operator".to_string());
+        return Err("installation aborted: confirmation was not INSTALL in capitals".to_string());
     }
     Ok(())
 }
 
 fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dst)
+        .map_err(|e| format!("create staging dir {}: {e}", dst.display()))?;
+    for entry in
+        std::fs::read_dir(src).map_err(|e| format!("read rootfs dir {}: {e}", src.display()))?
+    {
+        let entry =
+            entry.map_err(|e| format!("read entry in rootfs dir {}: {e}", src.display()))?;
         let target = dst.join(entry.file_name());
-        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("stat rootfs entry {}: {e}", entry.path().display()))?;
         if file_type.is_symlink() {
-            let link = std::fs::read_link(entry.path()).map_err(|e| e.to_string())?;
-            std::os::unix::fs::symlink(&link, &target).map_err(|e| e.to_string())?;
+            let link = std::fs::read_link(entry.path())
+                .map_err(|e| format!("read symlink {}: {e}", entry.path().display()))?;
+            std::os::unix::fs::symlink(&link, &target).map_err(|e| {
+                format!(
+                    "create symlink {} -> {}: {e}",
+                    target.display(),
+                    link.display()
+                )
+            })?;
         } else if file_type.is_dir() {
             copy_dir(&entry.path(), &target)?;
         } else {
-            std::fs::copy(entry.path(), &target).map_err(|e| e.to_string())?;
+            std::fs::copy(entry.path(), &target).map_err(|e| {
+                format!(
+                    "copy rootfs file {} to {}: {e}",
+                    entry.path().display(),
+                    target.display()
+                )
+            })?;
         }
     }
     if let Ok(meta) = std::fs::metadata(src) {
@@ -186,11 +236,21 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
 /// key would make every install of the image share one identity.
 fn refuse_baked_secrets(root: &Path) -> Result<(), String> {
     fn walk(dir: &Path) -> Result<(), String> {
-        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-            let entry = entry.map_err(|e| e.to_string())?;
+        for entry in std::fs::read_dir(dir).map_err(|e| {
+            format!(
+                "scan staged rootfs dir {} for baked keys: {e}",
+                dir.display()
+            )
+        })? {
+            let entry = entry
+                .map_err(|e| format!("scan entry in staged rootfs dir {}: {e}", dir.display()))?;
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            if entry
+                .file_type()
+                .map_err(|e| format!("stat staged rootfs entry {}: {e}", path.display()))?
+                .is_dir()
+            {
                 walk(&path)?;
             } else if matches!(
                 name.as_str(),
@@ -233,27 +293,46 @@ fn guid_seed(deterministic: bool) -> Result<[u8; 16], String> {
 
 /// Sparse-aware copy of a partition image into the disk image at offset.
 fn write_region(disk: &Path, offset: u64, image: &Path) -> Result<(), String> {
-    let mut src = std::fs::File::open(image).map_err(|e| e.to_string())?;
+    let mut src = std::fs::File::open(image)
+        .map_err(|e| format!("open partition image {}: {e}", image.display()))?;
     let mut dst = std::fs::OpenOptions::new()
         .write(true)
         .open(disk)
-        .map_err(|e| e.to_string())?;
-    dst.seek(SeekFrom::Start(offset))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("open disk image {} for writing: {e}", disk.display()))?;
+    dst.seek(SeekFrom::Start(offset)).map_err(|e| {
+        format!(
+            "seek to offset {offset} in disk image {}: {e}",
+            disk.display()
+        )
+    })?;
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
-        let read = src.read(&mut buf).map_err(|e| e.to_string())?;
+        let read = src
+            .read(&mut buf)
+            .map_err(|e| format!("read partition image {}: {e}", image.display()))?;
         if read == 0 {
             break;
         }
         if buf[..read].iter().all(|b| *b == 0) {
-            dst.seek(SeekFrom::Current(read as i64))
-                .map_err(|e| e.to_string())?;
+            dst.seek(SeekFrom::Current(read as i64)).map_err(|e| {
+                format!(
+                    "seek in disk image {} while writing {}: {e}",
+                    disk.display(),
+                    image.display()
+                )
+            })?;
         } else {
-            dst.write_all(&buf[..read]).map_err(|e| e.to_string())?;
+            dst.write_all(&buf[..read]).map_err(|e| {
+                format!(
+                    "write partition image {} into disk image {}: {e}",
+                    image.display(),
+                    disk.display()
+                )
+            })?;
         }
     }
-    dst.sync_all().map_err(|e| e.to_string())
+    dst.sync_all()
+        .map_err(|e| format!("sync disk image {}: {e}", disk.display()))
 }
 
 /// Directories a root run may take `mke2fs` from, in order — the
@@ -334,8 +413,14 @@ fn make_ext4(
             return Err(format!("populate dir {} is not a directory", dir.display()));
         }
     }
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    file.set_len(size_bytes).map_err(|e| e.to_string())?;
+    let file = std::fs::File::create(path)
+        .map_err(|e| format!("create {label} partition image {}: {e}", path.display()))?;
+    file.set_len(size_bytes).map_err(|e| {
+        format!(
+            "size {label} partition image {} to {size_bytes} bytes: {e}",
+            path.display()
+        )
+    })?;
     drop(file);
     let root = euid_is_root();
     let mut cmd = Command::new(mke2fs_program(root, |candidate| candidate.is_file())?);
@@ -361,7 +446,11 @@ fn make_ext4(
         )
     })?;
     if !status.success() {
-        return Err(format!("mke2fs failed for {label}"));
+        return Err(format!(
+            "mke2fs failed for {label} ({}); check free space on the staging \
+             filesystem and that the rootfs fits the partition size",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -477,8 +566,9 @@ fn run(args: Args) -> Result<(), String> {
         ),
         None => None,
     };
-    if let Some(text) = &admin_keys_text {
-        oxidation_pure::firstboot::validate_authorized_keys(text)?;
+    if let (Some(text), Some(key_file)) = (&admin_keys_text, &args.ssh_key_file) {
+        oxidation_pure::firstboot::validate_authorized_keys(text)
+            .map_err(|e| format!("ssh key file {}: {e}", key_file.display()))?;
     }
     // Console password: hashed here, only the Argon2id hash is
     // staged into var. Plaintext never touches the disk image.
@@ -492,7 +582,8 @@ fn run(args: Args) -> Result<(), String> {
             })?;
             let hash = oxidation_pure::firstboot::hash_console_password(
                 password.trim_end_matches(['\r', '\n']),
-            )?;
+            )
+            .map_err(|e| format!("console password file {}: {e}", password_file.display()))?;
             Some(format!("{}:{hash}\nroot:!\n", args.admin_user))
         }
         None => None,
@@ -503,7 +594,8 @@ fn run(args: Args) -> Result<(), String> {
         .checked_mul(1024 * 1024)
         .ok_or("--size-mib too large")?;
     let seed = guid_seed(args.deterministic_guids)?;
-    let layout = GptLayout::pure_layout(total_bytes, args.esp_mib, args.root_mib, &seed)?;
+    let layout = GptLayout::pure_layout(total_bytes, args.esp_mib, args.root_mib, &seed)
+        .map_err(|e| format!("disk layout (--size-mib/--esp-mib/--root-mib): {e}"))?;
     for part in &layout.partitions {
         println!(
             "partition {}: {} MiB at LBA {}",
@@ -526,30 +618,35 @@ fn run(args: Args) -> Result<(), String> {
     ] {
         let seed_path = staged_root.join(seed);
         if seed_path.exists() {
-            std::fs::remove_file(&seed_path).map_err(|e| e.to_string())?;
+            std::fs::remove_file(&seed_path)
+                .map_err(|e| format!("remove proof seed {}: {e}", seed_path.display()))?;
             println!("stripped proof seed {seed} from installed root");
         }
     }
-    std::fs::create_dir_all(staged_root.join("etc/oxidation")).map_err(|e| e.to_string())?;
+    let staged_etc = staged_root.join("etc/oxidation");
+    std::fs::create_dir_all(&staged_etc)
+        .map_err(|e| format!("create staged dir {}: {e}", staged_etc.display()))?;
+    let staged_hostname = staged_root.join("etc/hostname");
+    std::fs::write(&staged_hostname, format!("{}\n", args.hostname))
+        .map_err(|e| format!("write staged hostname {}: {e}", staged_hostname.display()))?;
+    let staged_install_conf = staged_etc.join("install.conf");
     std::fs::write(
-        staged_root.join("etc/hostname"),
-        format!("{}\n", args.hostname),
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::write(
-        staged_root.join("etc/oxidation/install.conf"),
+        &staged_install_conf,
         format!(
             "admin_user={}\nhostname={}\nlayout=esp+root-a+root-b+var\n",
             args.admin_user, args.hostname
         ),
     )
-    .map_err(|e| e.to_string())?;
-    if let Some(pubkey) = &args.update_pubkey {
-        std::fs::write(
-            staged_root.join("etc/oxidation/update.pub"),
-            format!("{}\n", pubkey.trim()),
+    .map_err(|e| {
+        format!(
+            "write staged install.conf {}: {e}",
+            staged_install_conf.display()
         )
-        .map_err(|e| e.to_string())?;
+    })?;
+    if let Some(pubkey) = &args.update_pubkey {
+        let staged_pub = staged_etc.join("update.pub");
+        std::fs::write(&staged_pub, format!("{}\n", pubkey.trim()))
+            .map_err(|e| format!("write staged update.pub {}: {e}", staged_pub.display()))?;
     }
     // Persistent identity: admin public key + hostname into var.
     // No host key here; first boot generates it on this partition.
@@ -560,25 +657,34 @@ fn run(args: Args) -> Result<(), String> {
         &args.hostname,
         admin_keys_text.as_deref(),
         console_shadow_text.as_deref(),
-    )?;
+    )
+    .map_err(|e| format!("stage admin identity for var partition: {e}"))?;
 
     // Create disk image + GPT.
     {
-        let file = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-        file.set_len(total_bytes).map_err(|e| e.to_string())?;
+        let file = std::fs::File::create(&out)
+            .map_err(|e| format!("create disk image {}: {e}", out.display()))?;
+        file.set_len(total_bytes).map_err(|e| {
+            format!(
+                "size disk image {} to {total_bytes} bytes (check free space): {e}",
+                out.display()
+            )
+        })?;
     }
     {
         let mut disk = std::fs::OpenOptions::new()
             .write(true)
             .open(&out)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("open disk image {} for writing: {e}", out.display()))?;
         disk.write_all(&layout.head_bytes(seed))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("write GPT head to disk image {}: {e}", out.display()))?;
         let (tail_offset, tail) = layout.tail_bytes(seed);
         disk.seek(SeekFrom::Start(tail_offset))
-            .map_err(|e| e.to_string())?;
-        disk.write_all(&tail).map_err(|e| e.to_string())?;
-        disk.sync_all().map_err(|e| e.to_string())?;
+            .map_err(|e| format!("seek to backup GPT in disk image {}: {e}", out.display()))?;
+        disk.write_all(&tail)
+            .map_err(|e| format!("write backup GPT to disk image {}: {e}", out.display()))?;
+        disk.sync_all()
+            .map_err(|e| format!("sync disk image {}: {e}", out.display()))?;
     }
     println!("GPT written (pure Rust)");
 
@@ -586,17 +692,17 @@ fn run(args: Args) -> Result<(), String> {
     let esp = &layout.partitions[0];
     format_esp(
         open_esp_region(&out, esp.offset_bytes(SECTOR), esp.size_bytes(SECTOR))
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| format!("open ESP region in disk image {}: {e}", out.display()))?,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("format ESP (FAT32) in disk image {}: {e}", out.display()))?;
     let esp_write = |path: &str, bytes: &[u8]| -> Result<(), String> {
         write_esp_file(
             open_esp_region(&out, esp.offset_bytes(SECTOR), esp.size_bytes(SECTOR))
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| format!("open ESP region in disk image {}: {e}", out.display()))?,
             path,
             bytes,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| format!("write {path} to ESP in disk image {}: {e}", out.display()))
     };
     if secure_boot {
         esp_write(
@@ -626,11 +732,12 @@ fn run(args: Args) -> Result<(), String> {
     }
     esp_write(
         "EFI/oxidation/slot-a/vmlinuz",
-        &std::fs::read(&kernel).map_err(|e| e.to_string())?,
+        &std::fs::read(&kernel).map_err(|e| format!("read kernel {}: {e}", kernel.display()))?,
     )?;
     esp_write(
         "EFI/oxidation/slot-a/initrd.img",
-        &std::fs::read(&initrd_a).map_err(|e| e.to_string())?,
+        &std::fs::read(&initrd_a)
+            .map_err(|e| format!("read initrd-a {}: {e}", initrd_a.display()))?,
     )?;
     esp_write(
         "EFI/oxidation/slot.conf",
@@ -697,22 +804,40 @@ fn run(args: Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Every failure prints what went wrong plus one plain next step,
+/// worded for the phase it failed in: argument/TUI failures wrote
+/// nothing, while a failed install may have left an incomplete
+/// `--out` image that must not be booted. State claims stay
+/// measured -- a validation failure before the image is created
+/// leaves any pre-existing `--out` untouched, hence "if created".
+fn format_failure(error: &str, next_step: &str) -> String {
+    format!("oxidation-pure-install: {error}\n  next step: {next_step}")
+}
+
+const PARSE_NEXT_STEP: &str =
+    "nothing was written; fix the argument and re-run, or run with --help for usage";
+const TUI_NEXT_STEP: &str = "nothing was written; re-run --interactive in a terminal when ready, \
+                             or pass the settings as flags (see --help)";
+const RUN_NEXT_STEP: &str = "the install did not finish; if the --out image was created it may \
+                             be incomplete, so do not boot it -- fix the cause above and \
+                             re-run (re-running with a regular-file --out overwrites it)";
+
 fn main() {
     let mut args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("oxidation-pure-install: {e}");
+            eprintln!("{}", format_failure(&e, PARSE_NEXT_STEP));
             std::process::exit(2);
         }
     };
     if args.interactive {
         if let Err(e) = tui(&mut args) {
-            eprintln!("oxidation-pure-install: {e}");
+            eprintln!("{}", format_failure(&e, TUI_NEXT_STEP));
             std::process::exit(2);
         }
     }
     if let Err(e) = run(args) {
-        eprintln!("oxidation-pure-install: {e}");
+        eprintln!("{}", format_failure(&e, RUN_NEXT_STEP));
         std::process::exit(1);
     }
 }
@@ -750,5 +875,39 @@ mod tests {
         let mut user_cmd = Command::new("bootc");
         pin_child_path(&mut user_cmd, false);
         assert_eq!(user_cmd.get_envs().count(), 0, "non-root inherits PATH");
+    }
+    #[test]
+    fn tui_prompt_eof_is_not_an_empty_line() {
+        // Empty line takes the default; a value is trimmed.
+        assert_eq!(
+            prompt_from(&mut "\n".as_bytes(), "Hostname", "oxidation").unwrap(),
+            "oxidation"
+        );
+        assert_eq!(
+            prompt_from(&mut " node-01 \n".as_bytes(), "Hostname", "oxidation").unwrap(),
+            "node-01"
+        );
+        // EOF fails closed and names the prompt, instead of
+        // silently defaulting through to the INSTALL gate.
+        let error =
+            prompt_from(&mut "".as_bytes(), "Type INSTALL to erase and install", "").unwrap_err();
+        assert!(error.contains("EOF"), "{error}");
+        assert!(error.contains("INSTALL"), "{error}");
+        assert!(error.contains("not started"), "{error}");
+    }
+
+    #[test]
+    fn failure_wording_gives_a_phase_aware_next_step() {
+        let parse = format_failure("unknown argument --bogus", PARSE_NEXT_STEP);
+        assert!(parse.contains("nothing was written"), "{parse}");
+        assert!(parse.contains("--help"), "{parse}");
+        let tui = format_failure("installation aborted", TUI_NEXT_STEP);
+        assert!(tui.contains("nothing was written"), "{tui}");
+        let run = format_failure("create disk image /x.img: denied", RUN_NEXT_STEP);
+        assert!(run.contains("did not finish"), "{run}");
+        assert!(run.contains("do not boot"), "{run}");
+        assert!(run.contains("re-run"), "{run}");
+        // No persistence/completion promise for the failed image.
+        assert!(!run.contains("safe to boot"), "{run}");
     }
 }

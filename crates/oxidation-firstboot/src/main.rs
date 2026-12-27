@@ -333,6 +333,22 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     Ok(options)
 }
 
+/// EOF is not an empty line: an empty line accepts the default (or
+/// declines at Proceed), but input that simply ends -- closed
+/// stdin, a script that ran out of answers, a dropped console --
+/// must not silently accept every default and then fail with a
+/// bare abort. Fail closed with the recovery step instead.
+fn eof_error(label: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!(
+            "input ended (EOF) at the {label} prompt before setup finished; \
+             nothing staged. Re-run in a terminal, or pass the settings as \
+             flags without --interactive (see --help)"
+        ),
+    )
+}
+
 fn prompt(
     input: &mut impl BufRead,
     output: &mut impl Write,
@@ -346,7 +362,9 @@ fn prompt(
         write!(output, "{label} [{default}]: ")?;
         output.flush()?;
         let mut line = String::new();
-        input.read_line(&mut line)?;
+        if input.read_line(&mut line)? == 0 {
+            return Err(eof_error(label));
+        }
         let line = line
             .strip_suffix("\r\n")
             .or_else(|| line.strip_suffix('\n'))
@@ -465,7 +483,9 @@ fn interactive(
     write!(out, "Proceed? [y/N]: ")?;
     out.flush()?;
     let mut line = String::new();
-    input.read_line(&mut line)?;
+    if input.read_line(&mut line)? == 0 {
+        return Err(eof_error("Proceed?"));
+    }
     Ok(matches!(
         line.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
@@ -749,7 +769,13 @@ fn run(args: Vec<String>) -> Result<u8, (String, u8)> {
         )
         .map_err(|error| (format!("interactive input: {error}"), 1))?;
         if !proceed {
-            return Err(("aborted; nothing staged".into(), 1));
+            return Err((
+                "aborted at the Proceed prompt; nothing staged. \
+                 Re-run --interactive when ready, or pass the settings \
+                 as flags without --interactive (see --help)"
+                    .into(),
+                1,
+            ));
         }
     }
     if let Some(root) = root {

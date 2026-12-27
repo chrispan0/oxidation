@@ -496,7 +496,6 @@ fn interactive_confirm_accepts_yes_and_aborts_otherwise() {
         ("Y\n", true),
         ("n\n", false),
         ("\n", false),
-        ("", false),
     ] {
         let mut config = Config::default();
         let input = answers(&format!("\n\n\n{reply}"));
@@ -673,4 +672,48 @@ fn symlinked_authorized_keys_is_not_read() {
         panic!("symlinked destination was read")
     });
     assert!(result.is_err());
+}
+
+#[test]
+fn interactive_eof_is_not_an_empty_line() {
+    // EOF at the first prompt: no silent defaults, plain recovery.
+    let mut config = Config::default();
+    let mut out = Vec::new();
+    let error = interactive(&mut config, "".as_bytes(), &mut out, "dry-run").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    let message = error.to_string();
+    assert!(
+        message.contains("EOF") && message.contains("Hostname"),
+        "{message}"
+    );
+    assert!(message.contains("nothing staged"), "{message}");
+    assert!(message.contains("--interactive"), "{message}");
+
+    // EOF at the SSH-key prompt must not silently finish the loop.
+    let mut config = Config::default();
+    let mut out = Vec::new();
+    let error = interactive(&mut config, answers("").as_bytes(), &mut out, "dry-run").unwrap_err();
+    assert!(error.to_string().contains("Add SSH public key"), "{error}");
+
+    // EOF at Proceed is an error, unlike an empty line (decline,
+    // covered above) -- and a final "y" with no newline still counts.
+    let mut config = Config::default();
+    let mut out = Vec::new();
+    let error = interactive(
+        &mut config,
+        answers("\n\n\n").as_bytes(),
+        &mut out,
+        "dry-run",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("Proceed?"), "{error}");
+    let mut config = Config::default();
+    let mut out = Vec::new();
+    assert!(interactive(
+        &mut config,
+        answers("\n\n\ny").as_bytes(),
+        &mut out,
+        "dry-run"
+    )
+    .unwrap());
 }
