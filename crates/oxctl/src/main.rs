@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 mod completions;
 mod compose;
+mod doctor_pure;
 mod tui;
 
 // ------------------------------------------------------------- utilities
@@ -625,6 +626,21 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         })
     };
 
+    // Oxidation Pure has no systemd/bootc/OSTree: native probes
+    // (doctor_pure) replace the UNKNOWNs those would produce.
+    let pure_root = Path::new("/");
+    let is_pure = doctor_pure::is_pure(pure_root);
+    let pure = if is_pure && which("systemctl").is_none() {
+        let guard_status = probe("oxidation-guard", &["status"]);
+        Some(doctor_pure::pure_checks(pure_root, guard_status.as_ref()))
+    } else if is_pure {
+        // systemd present (dev/appliance): still surface the
+        // Pure-only checks, keep systemctl for the shared names.
+        Some(doctor_pure::pure_checks(pure_root, None))
+    } else {
+        None
+    };
+
     let osr = os_release();
     let id = osr.get("ID").cloned().unwrap_or_default();
     push(
@@ -676,6 +692,12 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
                 "bootc present but probe failed".into(),
             ),
         }
+    } else if is_pure {
+        push(
+            "bootc",
+            Level::Pass,
+            "bootc not used on Oxidation Pure (A/B slot updates instead)".into(),
+        );
     } else {
         push(
             "bootc",
@@ -683,19 +705,27 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
             "bootc not found: atomic update/rollback unavailable on this host".into(),
         );
     }
-    push(
-        "ostree-booted",
-        if is_ostree_booted() {
-            Level::Pass
-        } else {
-            Level::Warn
-        },
-        if is_ostree_booted() {
-            "/run/ostree-booted present".into()
-        } else {
-            "not booted from an OSTree deployment".into()
-        },
-    );
+    if is_pure {
+        push(
+            "ostree-booted",
+            Level::Pass,
+            "not an OSTree system: Oxidation Pure boots A/B slots (see pure-ready)".into(),
+        );
+    } else {
+        push(
+            "ostree-booted",
+            if is_ostree_booted() {
+                Level::Pass
+            } else {
+                Level::Warn
+            },
+            if is_ostree_booted() {
+                "/run/ostree-booted present".into()
+            } else {
+                "not booted from an OSTree deployment".into()
+            },
+        );
+    }
 
     // SELinux: live enforce flag beats config file.
     match read_trim("/sys/fs/selinux/enforce") {
@@ -749,26 +779,39 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         },
     );
 
-    let failed = probe("systemctl", &["--failed", "--no-legend", "--plain"]);
-    let (level, detail) = failed_units_check(failed.as_ref());
-    push("failed-units", level, detail);
-    for unit in ["sshd", "firewalld"] {
-        match probe("systemctl", &["is-active", unit]) {
-            Some((true, _)) => push(
-                if unit == "sshd" { "sshd" } else { "firewalld" },
-                Level::Pass,
-                format!("{unit} active"),
-            ),
-            Some((false, t)) => push(
-                if unit == "sshd" { "sshd" } else { "firewalld" },
-                Level::Warn,
-                format!("{unit} {}", t.lines().next().unwrap_or("not active")),
-            ),
-            None => push(
-                if unit == "sshd" { "sshd" } else { "firewalld" },
-                Level::Unknown,
-                "systemctl not available".into(),
-            ),
+    if let Some(pure) = &pure {
+        if which("systemctl").is_none() {
+            push(
+                "failed-units",
+                pure.failed_units.0,
+                pure.failed_units.1.clone(),
+            );
+            push("sshd", pure.sshd.0, pure.sshd.1.clone());
+            push("firewalld", pure.firewalld.0, pure.firewalld.1.clone());
+        }
+    }
+    if !(is_pure && which("systemctl").is_none()) {
+        let failed = probe("systemctl", &["--failed", "--no-legend", "--plain"]);
+        let (level, detail) = failed_units_check(failed.as_ref());
+        push("failed-units", level, detail);
+        for unit in ["sshd", "firewalld"] {
+            match probe("systemctl", &["is-active", unit]) {
+                Some((true, _)) => push(
+                    if unit == "sshd" { "sshd" } else { "firewalld" },
+                    Level::Pass,
+                    format!("{unit} active"),
+                ),
+                Some((false, t)) => push(
+                    if unit == "sshd" { "sshd" } else { "firewalld" },
+                    Level::Warn,
+                    format!("{unit} {}", t.lines().next().unwrap_or("not active")),
+                ),
+                None => push(
+                    if unit == "sshd" { "sshd" } else { "firewalld" },
+                    Level::Unknown,
+                    "systemctl not available".into(),
+                ),
+            }
         }
     }
 
@@ -784,36 +827,71 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         _ => push("root-disk", Level::Unknown, "df not available".into()),
     }
 
-    let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
-    let dns = resolv
-        .lines()
-        .filter(|l| l.trim_start().starts_with("nameserver"))
-        .count();
+    let resolv = match doctor_pure::read_capped_path(Path::new("/etc/resolv.conf"), 16 * 1024) {
+        doctor_pure::Capped::Text(text) => text,
+        _ => String::new(),
+    };
+    let (nameservers, bad_nameservers) = doctor_pure::parse_resolv(&resolv);
     push(
         "dns",
-        if dns > 0 { Level::Pass } else { Level::Warn },
-        format!("{dns} nameserver(s) in /etc/resolv.conf"),
-    );
-
-    // Default route: /proc/net/route destination 00000000.
-    let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
-    let has_default = routes
-        .lines()
-        .skip(1)
-        .any(|l| l.split_whitespace().nth(1).is_some_and(|d| d == "00000000"));
-    push(
-        "default-route",
-        if has_default {
+        if !nameservers.is_empty() && bad_nameservers == 0 {
             Level::Pass
         } else {
             Level::Warn
         },
-        if has_default {
-            "IPv4 default route present".into()
+        if nameservers.is_empty() {
+            "no usable nameserver in /etc/resolv.conf: name lookups will fail. Next step: check DHCP/DNS config, then `cat /etc/resolv.conf`".into()
+        } else if bad_nameservers > 0 {
+            format!(
+                "{} nameserver(s) in /etc/resolv.conf ({}), plus {bad_nameservers} malformed nameserver line(s) that will be ignored",
+                nameservers.len(),
+                nameservers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         } else {
-            "no IPv4 default route in /proc/net/route".into()
+            format!(
+                "{} nameserver(s) in /etc/resolv.conf: {}",
+                nameservers.len(),
+                nameservers
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         },
     );
+
+    // Default route from /proc/net/route (gateway decoded), with
+    // an IPv6 ::/0 fallback from /proc/net/ipv6_route.
+    let routes = match doctor_pure::read_capped_path(Path::new("/proc/net/route"), 1024 * 1024) {
+        doctor_pure::Capped::Text(text) => text,
+        _ => String::new(),
+    };
+    let routes6 =
+        match doctor_pure::read_capped_path(Path::new("/proc/net/ipv6_route"), 1024 * 1024) {
+            doctor_pure::Capped::Text(text) => text,
+            _ => String::new(),
+        };
+    match doctor_pure::parse_default_route_v4(&routes) {
+        Some((iface, gateway)) => push(
+            "default-route",
+            Level::Pass,
+            format!("IPv4 default route via {gateway} dev {iface}"),
+        ),
+        None if doctor_pure::has_default_route_v6(&routes6) => push(
+            "default-route",
+            Level::Pass,
+            "IPv6 default route present (no IPv4 default route)".into(),
+        ),
+        None => push(
+            "default-route",
+            Level::Warn,
+            "no default route: this host cannot reach other networks (DHCP lease or gateway missing). Next step: `ip`, then check cabling/DHCP".into(),
+        ),
+    }
 
     match probe("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]) {
         Some((true, t)) if t.trim() == "yes" => {
@@ -823,7 +901,11 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         _ => push(
             "time-sync",
             Level::Unknown,
-            "timedatectl unavailable".into(),
+            if is_pure {
+                "no NTP probe on Pure yet, so clock sync is unknown. Manual check: `date -u` and compare with a known-good clock".into()
+            } else {
+                "timedatectl unavailable".into()
+            },
         ),
     }
     let (level, detail) = match probe("df", &["-P", "/var"]) {
@@ -871,6 +953,9 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
 
     let (level, detail) = pending_reboot(bootc_present, bootc.as_ref());
     push("pending-reboot", level, detail);
+    if let Some(pure) = pure {
+        c.extend(pure.extra);
+    }
     c
 }
 
@@ -1005,9 +1090,9 @@ const HINTS: &[(&str, &str)] = &[
     ("selinux", "Check `getenforce`; to enforce now run `sudo setenforce 1` and set SELINUX=enforcing in /etc/selinux/config. Not applicable in containers."),
     ("secure-boot", "Check `mokutil --sb-state`; enable Secure Boot in firmware setup. Unknown is normal on non-UEFI hosts and VMs."),
     ("tpm", "No TPM device node found; enable the TPM/fTPM in firmware, or ignore on hosts without one."),
-    ("failed-units", "Run `systemctl --failed`, then `journalctl -u <unit> -b` for the cause; after fixing, `sudo systemctl reset-failed`."),
-    ("sshd", "If remote access is expected: `sudo systemctl enable --now sshd`. Ignore on hosts that should not accept SSH."),
-    ("firewalld", "If a firewall is expected: `sudo systemctl enable --now firewalld`."),
+    ("failed-units", "Run `systemctl --failed`, then `journalctl -u <unit> -b` for the cause; after fixing, `sudo systemctl reset-failed`. On Oxidation Pure there is no systemd: run `services` and `tail -n 50 /var/log/oxidation-init.log`, fix the cause, then reboot."),
+    ("sshd", "If remote access is expected: `sudo systemctl enable --now sshd`. Ignore on hosts that should not accept SSH. On Oxidation Pure: `services` (ssh row) and `tail -n 50 /var/log/oxidation-init.log`; fix the cause and reboot."),
+    ("firewalld", "If a firewall is expected: `sudo systemctl enable --now firewalld`. On Oxidation Pure the guard is the firewall: `oxidation-guard status` and `oxidation-guard check`."),
     ("root-disk", "Find what is using space with `du -xh / --max-depth=1`; `sudo journalctl --vacuum-size=200M` frees journal space."),
     ("dns", "Add a nameserver to /etc/resolv.conf or check your resolver service (`resolvectl status`)."),
     ("default-route", "Check link and addressing with `ip -4 route` and `ip addr`; verify DHCP or static gateway configuration."),
@@ -1017,6 +1102,11 @@ const HINTS: &[(&str, &str)] = &[
     ("swap-usage", "High swap use means memory pressure; check `free -h` and `ps aux --sort=-%mem | head`."),
     ("load-per-cpu", "Find busy processes with `top` or `ps aux --sort=-%cpu | head`; sustained load above CPU count needs investigation."),
     ("pending-reboot", "Reboot to finish applying the staged update or reboot-required change; `oxctl rollback-list` shows the fallback."),
+    ("pure-ready", "Pure PID 1 readiness: `cat /run/oxidation/ready` and `tail -n 50 /var/log/oxidation-init.log`. Not-ready means network services were withheld and the console is the rescue path; fix the cause and reboot."),
+    ("ssh-host-key", "Host key lives at /var/lib/oxidation/ssh/host_key (0600, generated on first boot, never baked into the image). Check `ls -l /var/lib/oxidation/ssh/`; do not delete it casually - SSH clients pin this identity."),
+    ("ssh-authorized-keys", "Admin keys live in /var/home/<admin>/.ssh/authorized_keys as plain ssh-ed25519 lines. Add your public key from the console; see docs/pure-installer.md. Never put a private key on the server."),
+    ("guard-config", "Guard policy is /etc/oxidation/guard.conf (default-deny; allow_tcp lists open ports). Verify edits with `oxidation-guard check` before rebooting."),
+    ("network-address", "Check `ip` for interfaces/address/route, then DHCP or the static config in /etc/oxidation/pure.conf and cabling/VM adapter."),
 ];
 
 /// Remediation hint for a non-passing check; `None` for PASS or an
