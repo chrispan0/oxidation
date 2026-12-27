@@ -216,6 +216,40 @@ fn probe(prog: &str, args: &[&str]) -> Option<(bool, String)> {
     run_probe(prog, args, Duration::from_secs(10))
 }
 
+/// A probe running on its own thread. `doctor`'s external probes
+/// (systemctl x3, df x2, timedatectl, bootc) are independent and
+/// read-only, but run serially they summed: ~64ms median on the
+/// bench host (2026-12-27), most of it waiting on subprocesses
+/// that do not depend on each other. Spawning them up front and
+/// joining each at its existing use site keeps the check order,
+/// per-probe 10s timeout, and every detail string identical;
+/// only the wall clock changes (a hung probe now overlaps the
+/// others instead of stacking its timeout behind theirs).
+type ProbeHandle = std::thread::JoinHandle<Option<(bool, String)>>;
+
+fn spawn_probe_with(
+    run: impl FnOnce() -> Option<(bool, String)> + Send + 'static,
+) -> Option<ProbeHandle> {
+    // Thread spawn can fail under resource exhaustion; `None`
+    // makes `join_probe` run the probe inline, serially, exactly
+    // as before parallel probes existed.
+    std::thread::Builder::new().spawn(run).ok()
+}
+
+fn spawn_probe(prog: &'static str, args: &'static [&'static str]) -> Option<ProbeHandle> {
+    spawn_probe_with(move || probe(prog, args))
+}
+
+fn join_probe(handle: Option<ProbeHandle>, prog: &str, args: &[&str]) -> Option<(bool, String)> {
+    match handle {
+        // A panicked probe thread is a probe failure (`None`),
+        // which every call site already words as unavailable /
+        // unknown, never as a pass.
+        Some(handle) => handle.join().unwrap_or_default(),
+        None => probe(prog, args),
+    }
+}
+
 pub fn parse_os_release(text: &str) -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     for line in text.lines() {
@@ -652,8 +686,26 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
     // (doctor_pure) replace the UNKNOWNs those would produce.
     let pure_root = Path::new("/");
     let is_pure = doctor_pure::is_pure(pure_root);
-    let pure = if is_pure && which("systemctl").is_none() {
-        let guard_status = probe("oxidation-guard", &["status"]);
+    let systemctl_present = which("systemctl").is_some();
+    let bootc_present = which("bootc").is_some();
+    // Every external probe this run will need, started now so
+    // they overlap each other and the file reads below. Each is
+    // joined at the same place its serial `probe` call used to
+    // be, so check order and wording are unchanged.
+    let guard_probe =
+        (is_pure && !systemctl_present).then(|| spawn_probe("oxidation-guard", &["status"]));
+    let bootc_probe = bootc_present.then(|| spawn_probe("bootc", &["status"]));
+    let systemd_probes = !(is_pure && !systemctl_present);
+    let failed_probe =
+        systemd_probes.then(|| spawn_probe("systemctl", &["--failed", "--no-legend", "--plain"]));
+    let sshd_probe = systemd_probes.then(|| spawn_probe("systemctl", &["is-active", "sshd"]));
+    let firewalld_probe =
+        systemd_probes.then(|| spawn_probe("systemctl", &["is-active", "firewalld"]));
+    let root_df_probe = spawn_probe("df", &["-P", "/"]);
+    let time_probe = spawn_probe("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]);
+    let var_df_probe = spawn_probe("df", &["-P", "/var"]);
+    let pure = if is_pure && !systemctl_present {
+        let guard_status = join_probe(guard_probe.flatten(), "oxidation-guard", &["status"]);
         Some(doctor_pure::pure_checks(pure_root, guard_status.as_ref()))
     } else if is_pure {
         // systemd present (dev/appliance): still surface the
@@ -698,8 +750,11 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         ),
     }
 
-    let bootc_present = which("bootc").is_some();
-    let bootc = if bootc_present { bootc_status() } else { None };
+    let bootc = if bootc_present {
+        join_probe(bootc_probe.flatten(), "bootc", &["status"])
+    } else {
+        None
+    };
     if bootc_present {
         match &bootc {
             Some((true, _)) => push("bootc", Level::Pass, "bootc status ok".into()),
@@ -802,7 +857,7 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
     );
 
     if let Some(pure) = &pure {
-        if which("systemctl").is_none() {
+        if !systemctl_present {
             push(
                 "failed-units",
                 pure.failed_units.0,
@@ -812,12 +867,16 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
             push("firewalld", pure.firewalld.0, pure.firewalld.1.clone());
         }
     }
-    if !(is_pure && which("systemctl").is_none()) {
-        let failed = probe("systemctl", &["--failed", "--no-legend", "--plain"]);
+    if systemd_probes {
+        let failed = join_probe(
+            failed_probe.flatten(),
+            "systemctl",
+            &["--failed", "--no-legend", "--plain"],
+        );
         let (level, detail) = failed_units_check(failed.as_ref());
         push("failed-units", level, detail);
-        for unit in ["sshd", "firewalld"] {
-            match probe("systemctl", &["is-active", unit]) {
+        for (unit, handle) in [("sshd", sshd_probe), ("firewalld", firewalld_probe)] {
+            match join_probe(handle.flatten(), "systemctl", &["is-active", unit]) {
                 Some((true, _)) => push(
                     if unit == "sshd" { "sshd" } else { "firewalld" },
                     Level::Pass,
@@ -837,7 +896,7 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         }
     }
 
-    match probe("df", &["-P", "/"]) {
+    match join_probe(root_df_probe, "df", &["-P", "/"]) {
         Some((true, t)) => match parse_df_usage(&t) {
             Some(p) => push("root-disk", disk_level(p), format!("/ is {p}% full")),
             None => push(
@@ -915,7 +974,11 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
         ),
     }
 
-    match probe("timedatectl", &["show", "-p", "NTPSynchronized", "--value"]) {
+    match join_probe(
+        time_probe,
+        "timedatectl",
+        &["show", "-p", "NTPSynchronized", "--value"],
+    ) {
         Some((true, t)) if t.trim() == "yes" => {
             push("time-sync", Level::Pass, "NTP synchronized".into())
         }
@@ -930,7 +993,7 @@ pub(crate) fn doctor_checks() -> Vec<Check> {
             },
         ),
     }
-    let (level, detail) = match probe("df", &["-P", "/var"]) {
+    let (level, detail) = match join_probe(var_df_probe, "df", &["-P", "/var"]) {
         Some((true, output)) => match parse_df_usage(&output) {
             Some(percent) => (disk_level(percent), format!("/var is {percent}% full")),
             None => (Level::Warn, "could not parse df output for /var".into()),
@@ -1031,14 +1094,22 @@ fn failed_units_count(probe: Option<&(bool, String)>) -> Option<usize> {
 }
 
 fn collect_doctor_facts() -> DoctorFacts {
+    // Same overlap as `doctor_checks`: both probes start before
+    // the file reads and are joined where their results are used.
+    let failed_probe = spawn_probe("systemctl", &["--failed", "--no-legend", "--plain"]);
+    let root_disk_probe = spawn_probe("df", &["-P", "-k", "/"]);
     let os_id = os_release()
         .get("ID")
         .map(|id| id.trim().to_string())
         .filter(|id| !id.is_empty());
     let enforce = read_trim("/sys/fs/selinux/enforce");
     let config = read_trim("/etc/selinux/config");
-    let failed = probe("systemctl", &["--failed", "--no-legend", "--plain"]);
-    let root_disk = match probe("df", &["-P", "-k", "/"]) {
+    let failed = join_probe(
+        failed_probe,
+        "systemctl",
+        &["--failed", "--no-legend", "--plain"],
+    );
+    let root_disk = match join_probe(root_disk_probe, "df", &["-P", "-k", "/"]) {
         Some((true, text)) => parse_df_kib(&text),
         _ => None,
     };
@@ -2023,6 +2094,33 @@ mod tests {
         // probes wake no more often than they used to.
         assert_eq!(probe_poll_delay(8), Duration::from_millis(25));
         assert_eq!(probe_poll_delay(u32::MAX), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn parallel_probes_join_in_call_order_and_panic_is_probe_failure() {
+        // The slow probe is spawned first and joined first: the
+        // result order is the join order, never completion order,
+        // so doctor's check order cannot shuffle.
+        let slow = spawn_probe_with(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            Some((true, "slow".to_string()))
+        });
+        let fast = spawn_probe_with(|| Some((true, "fast".to_string())));
+        assert_eq!(
+            join_probe(slow, "unused", &[]),
+            Some((true, "slow".to_string()))
+        );
+        assert_eq!(
+            join_probe(fast, "unused", &[]),
+            Some((true, "fast".to_string()))
+        );
+        // A panicked probe thread reports probe failure, the
+        // `None` every doctor call site words as unknown.
+        let panicked = spawn_probe_with(|| panic!("probe blew up"));
+        assert_eq!(join_probe(panicked, "unused", &[]), None);
+        // No handle (spawn refused) falls back to running the
+        // probe inline: a missing program is still `None`.
+        assert_eq!(join_probe(None, "oxidation-no-such-prog", &[]), None);
     }
 
     #[test]
