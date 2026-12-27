@@ -170,7 +170,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                         std::process::exit(42);
                     }
                 }
-                thread::sleep(Duration::from_millis(10));
+                // Long wait on purpose: the signal thread wakes
+                // this the moment a signal lands, so the parity
+                // tests prove wake-on-signal, not a fast poll.
+                catcher.wait_tick(Duration::from_secs(5));
             }
         }
         Some("--orphan-reaper-child") => {
@@ -561,7 +564,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         supervisor.tick(Instant::now());
-        thread::sleep(Duration::from_millis(100));
+        // Same 100 ms tick cadence, but a signal wakes the loop at
+        // once instead of up to 100 ms later.
+        catcher.wait_tick(Duration::from_millis(100));
     }
 }
 

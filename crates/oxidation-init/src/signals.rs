@@ -21,6 +21,8 @@ use std::{
     io,
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -379,8 +381,26 @@ pub fn signal_process_group(pgid: u32, signal: Signal) -> io::Result<()> {
 /// [`SignalCatcher::poll`] each tick. Registration replaces the default
 /// disposition, so a caught SIGTERM no longer kills the supervisor - the
 /// caller must act on it (forward + graceful stop) or it is swallowed.
+///
+/// A dedicated thread blocks in signal-hook's `forever()` iterator and
+/// forwards each signal over an mpsc channel, so the tick loop can
+/// sleep in [`SignalCatcher::wait_tick`] and wake the moment a signal
+/// lands instead of noticing it up to a full tick (50 ms pure /
+/// 100 ms supervisor) later. Tick-bound work (control socket, timers,
+/// shutdown-request file) still runs on the same cadence: `wait_tick`
+/// never sleeps longer than the old flat tick. The channel is
+/// unbounded so a termination signal can never be dropped because
+/// the queue was full of SIGCHLD noise; it only grows while the main
+/// loop is not draining, which takes a privileged signal flood (the
+/// sender could SIGKILL a non-PID-1 supervisor outright) or a long
+/// `stop_all`, whose interrupt closure keeps draining via `poll`.
 pub struct SignalCatcher {
-    signals: signal_hook::iterator::Signals,
+    receiver: mpsc::Receiver<Signal>,
+    /// Signals `wait_tick` already pulled off the channel; returned
+    /// by the next `poll` ahead of anything newer.
+    buffered: Vec<Signal>,
+    handle: Option<signal_hook::iterator::Handle>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl SignalCatcher {
@@ -400,17 +420,106 @@ impl SignalCatcher {
             Signal::Reboot,
         ]
         .map(Signal::number);
+        let mut signals = signal_hook::iterator::Signals::new(numbers)?;
+        let handle = signals.handle();
+        let (sender, receiver) = mpsc::channel();
+        // On spawn failure the closure (and with it the registered
+        // handlers) is dropped, so a failed `new` leaves no handler
+        // swallowing signals nobody will read.
+        let thread = thread::Builder::new()
+            .name("oxidation-signals".to_owned())
+            .spawn(move || {
+                for number in signals.forever() {
+                    if let Some(signal) = Signal::from_number(number) {
+                        if sender.send(signal).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })?;
         Ok(Self {
-            signals: signal_hook::iterator::Signals::new(numbers)?,
+            receiver,
+            buffered: Vec::new(),
+            handle: Some(handle),
+            thread: Some(thread),
         })
     }
 
+    /// Test catcher fed by a plain channel: exercises the
+    /// poll/wait_tick plumbing without registering process-wide
+    /// signal handlers in the test binary.
+    #[cfg(test)]
+    fn from_receiver(receiver: mpsc::Receiver<Signal>) -> Self {
+        Self {
+            receiver,
+            buffered: Vec::new(),
+            handle: None,
+            thread: None,
+        }
+    }
+
     /// Non-blocking drain of signals received since the last poll.
+    /// Duplicates within one drain are collated to a single entry,
+    /// matching signal-hook `pending()` semantics the tick loops
+    /// were written against: two SIGTERMs that both land before a
+    /// drain are one shutdown request, not a shutdown plus an
+    /// instant second-signal escalation. A second termination
+    /// signal that arrives after the drain (during `stop_all`)
+    /// still escalates, exactly as before.
     pub fn poll(&mut self) -> Vec<Signal> {
-        self.signals
-            .pending()
-            .filter_map(Signal::from_number)
-            .collect()
+        let mut drained = std::mem::take(&mut self.buffered);
+        while let Ok(signal) = self.receiver.try_recv() {
+            drained.push(signal);
+        }
+        let mut collated: Vec<Signal> = Vec::with_capacity(drained.len());
+        for signal in drained {
+            if !collated.contains(&signal) {
+                collated.push(signal);
+            }
+        }
+        collated
+    }
+
+    /// Sleep up to `timeout`, waking early the moment a signal
+    /// arrives. The signal is buffered for the next `poll`, so the
+    /// caller's loop shape is unchanged: poll, tick, wait_tick.
+    /// Returns at once if a signal is already buffered. If the
+    /// signal thread ever dies (channel disconnected) this degrades
+    /// to the old flat sleep, capped at 50 ms, rather than spinning
+    /// or hanging PID 1.
+    pub fn wait_tick(&mut self, timeout: Duration) {
+        if !self.buffered.is_empty() {
+            return;
+        }
+        match self.receiver.recv_timeout(timeout) {
+            Ok(signal) => {
+                self.buffered.push(signal);
+                // Collate the rest of the burst into the same drain.
+                while let Ok(signal) = self.receiver.try_recv() {
+                    self.buffered.push(signal);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                thread::sleep(timeout.min(Duration::from_millis(50)));
+            }
+        }
+    }
+}
+
+impl Drop for SignalCatcher {
+    fn drop(&mut self) {
+        // Close wakes the signal thread out of `forever()`; joining
+        // it drops the `Signals` instance, which unregisters the
+        // handlers, so a dropped catcher (tests, early returns)
+        // leaks neither the thread nor a handler that would swallow
+        // signals into a dead channel.
+        if let Some(handle) = &self.handle {
+            handle.close();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -785,5 +894,70 @@ mod tests {
         // Escalating twice or while running is a no-op.
         assert_eq!(phase.escalate_now().1, StopAction::None);
         assert_eq!(StopPhase::Running.escalate_now().1, StopAction::None);
+    }
+
+    #[test]
+    fn catcher_poll_collates_duplicates_within_one_drain() {
+        let (sender, receiver) = mpsc::channel();
+        let mut catcher = SignalCatcher::from_receiver(receiver);
+        // Two SIGTERMs before one drain: one shutdown request, as
+        // signal-hook pending() collated them. Order is first-seen.
+        sender.send(Signal::Term).unwrap();
+        sender.send(Signal::Child).unwrap();
+        sender.send(Signal::Term).unwrap();
+        assert_eq!(catcher.poll(), vec![Signal::Term, Signal::Child]);
+        assert!(catcher.poll().is_empty());
+        // A later SIGTERM is a new drain: the second-signal
+        // escalation during stop_all still sees it.
+        sender.send(Signal::Term).unwrap();
+        assert_eq!(catcher.poll(), vec![Signal::Term]);
+    }
+
+    #[test]
+    fn catcher_wait_tick_wakes_on_signal_and_buffers_it() {
+        let (sender, receiver) = mpsc::channel();
+        let mut catcher = SignalCatcher::from_receiver(receiver);
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            sender.send(Signal::Usr1).unwrap();
+        });
+        let started = Instant::now();
+        catcher.wait_tick(Duration::from_secs(5));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "wait_tick slept through a signal: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(catcher.poll(), vec![Signal::Usr1]);
+        waker.join().unwrap();
+        // Already-buffered signals return at once, never re-sleep.
+        let (sender, receiver) = mpsc::channel();
+        let mut catcher = SignalCatcher::from_receiver(receiver);
+        sender.send(Signal::Hup).unwrap();
+        catcher.wait_tick(Duration::from_secs(5));
+        let started = Instant::now();
+        catcher.wait_tick(Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(catcher.poll(), vec![Signal::Hup]);
+    }
+
+    #[test]
+    fn catcher_wait_tick_times_out_and_survives_disconnect() {
+        let (sender, receiver) = mpsc::channel::<Signal>();
+        let mut catcher = SignalCatcher::from_receiver(receiver);
+        let started = Instant::now();
+        catcher.wait_tick(Duration::from_millis(60));
+        assert!(started.elapsed() >= Duration::from_millis(55));
+        assert!(catcher.poll().is_empty());
+        // Signal thread gone: degrade to a capped flat sleep, never
+        // a busy spin and never a multi-second hang.
+        drop(sender);
+        let started = Instant::now();
+        catcher.wait_tick(Duration::from_secs(5));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(40) && elapsed < Duration::from_secs(1),
+            "disconnected wait_tick elapsed {elapsed:?}"
+        );
     }
 }

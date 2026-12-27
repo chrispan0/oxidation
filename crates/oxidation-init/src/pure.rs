@@ -3322,7 +3322,10 @@ pub fn run_pure() -> io::Result<()> {
                 }
             }
         }
-        thread::sleep(Duration::from_millis(50));
+        // Same 50 ms tick cadence for control/timers/files, but a
+        // signal (shutdown, forward, SIGCHLD reap) wakes PID 1 at
+        // once instead of up to 50 ms later.
+        catcher.wait_tick(Duration::from_millis(50));
     }
 }
 
