@@ -28,7 +28,10 @@
 //! the reboot recovery on an identity-write failure. A seed
 //! (OXSEED/cidata) failure gets the same plain-English treatment
 //! on the consoles and in the log, since no operator need be
-//! watching a console for a seed boot to fail.
+//! watching a console for a seed boot to fail. A seed volume
+//! that is present but cannot be mounted gets the same plain-
+//! English treatment when setup then fails, instead of only
+//! the `OXIDATION_SEED_MOUNT_FAIL` log line.
 
 use oxidation_pure::firstboot::{run_with_options, FirstbootConfig, SeedOptions};
 use oxidation_pure::seed;
@@ -202,20 +205,41 @@ fn by_label(label: &str) -> Option<PathBuf> {
     fs::canonicalize(&link).ok().filter(|p| p.exists())
 }
 
+/// A present seed volume that could not be mounted. Label,
+/// device, and a plain detail only: nothing on the volume was
+/// read, so no seed contents or secrets can appear here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeedMountFailure {
+    label: String,
+    device: PathBuf,
+    detail: String,
+}
+
+/// Record a mount failure once per label. Discovery retries a
+/// failed mount while it waits out the shared enumeration
+/// window for the other label, and the machine-readable log
+/// line repeats with it (unchanged); the plain-English outcome
+/// must not, so the first failure per label wins.
+fn record_mount_failure(failures: &mut Vec<SeedMountFailure>, failure: SeedMountFailure) {
+    if !failures.iter().any(|known| known.label == failure.label) {
+        failures.push(failure);
+    }
+}
+
 /// Wait briefly for a seed volume to enumerate (USB storage can
 /// lag the static module load), then mount it read-only.
-/// Returns `None` when no such volume exists; a present volume
-/// that cannot be mounted is logged loudly and also returns
-/// `None` (the wizard/fail-closed path then decides, with the
-/// operator at the console able to see what happened).
-fn mount_seed_volume(label: &str, wait: Duration) -> Option<MountedSeed> {
+/// `Ok(None)` when no such volume exists; a present volume that
+/// cannot be mounted is logged loudly and returned as `Err`
+/// (the wizard/fail-closed path then decides, and `main` adds
+/// the plain-English outcome if setup then fails).
+fn mount_seed_volume(label: &str, wait: Duration) -> Result<Option<MountedSeed>, SeedMountFailure> {
     let deadline = Instant::now() + wait;
     let device = loop {
         if let Some(device) = by_label(label) {
             break device;
         }
         if Instant::now() >= deadline {
-            return None;
+            return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(200));
     };
@@ -225,7 +249,15 @@ fn mount_seed_volume(label: &str, wait: Duration) -> Option<MountedSeed> {
             "OXIDATION_SEED_MOUNT_FAIL label={label} mkdir {}: {error}",
             dir.display()
         );
-        return None;
+        return Err(SeedMountFailure {
+            label: label.to_string(),
+            device,
+            detail: format!(
+                "its mount directory {} could not be\n\
+                 created: {error}",
+                dir.display()
+            ),
+        });
     }
     // Filesystem type is not known from the label alone; try the
     // seed formats in order. All mounts are ro,nosuid,nodev,noexec:
@@ -242,10 +274,10 @@ fn mount_seed_volume(label: &str, wait: Duration) -> Option<MountedSeed> {
                     device.display(),
                     dir.display()
                 );
-                return Some(MountedSeed {
+                return Ok(Some(MountedSeed {
                     dir,
                     label: label.to_string(),
-                });
+                }));
             }
             Err(_) => continue,
         }
@@ -254,7 +286,13 @@ fn mount_seed_volume(label: &str, wait: Duration) -> Option<MountedSeed> {
         "OXIDATION_SEED_MOUNT_FAIL label={label} device={} (tried ext4,vfat,iso9660)",
         device.display()
     );
-    None
+    Err(SeedMountFailure {
+        label: label.to_string(),
+        device,
+        detail: "no supported filesystem could be\n\
+                 mounted read-only (tried ext4, vfat, iso9660)"
+            .to_string(),
+    })
 }
 
 /// Best-effort wipe of the OXSEED seed file after a successful
@@ -814,6 +852,95 @@ fn format_seed_failure(
     )
 }
 
+/// Seed mount failure outcome, printed only when setup then
+/// fails and neither a confirmed wizard outcome nor the seed
+/// failure above already reported that failure: a mount failure
+/// that another seed source or the wizard then resolved needs
+/// no recovery message, and the machine-readable
+/// `OXIDATION_SEED_MOUNT_FAIL` line stays in the log either way.
+/// `credential_written` and `seed_applied` are the caller's
+/// post-failure re-checks, as in `format_seed_failure`, and
+/// decide the re-apply wording: discovery mounts seed media
+/// whenever no identity exists yet, including when an applied
+/// marker already blocks re-applying it. `wizard_ran` /
+/// `wizard_enabled` are likewise measured, so the message says
+/// whether console setup was offered instead, was not reached,
+/// or is disabled for this boot. Init withholds network
+/// services on any firstboot failure (fail closed).
+fn format_seed_mount_failure(
+    failures: &[SeedMountFailure],
+    credential_written: bool,
+    seed_applied: bool,
+    wizard_ran: bool,
+    wizard_enabled: bool,
+) -> String {
+    let mut what = String::new();
+    for failure in failures {
+        what.push_str(&format!(
+            "What failed: the seed volume labelled {} on\n\
+             {} could not be read: {}. Nothing on it\n\
+             was read, so none of its seed settings were\n\
+             applied.\n",
+            failure.label,
+            failure.device.display(),
+            failure.detail
+        ));
+    }
+    let (state, recovery) = match (credential_written, seed_applied) {
+        (true, _) => (
+            "A login credential is on /var, but setup did not\n\
+             finish.",
+            "Recovery: fix the cause in the boot log, then\n\
+             reboot. The credential already on /var wins, so\n\
+             this seed volume can be removed; fixing it will\n\
+             not re-apply the seed while that credential\n\
+             remains.",
+        ),
+        (false, true) => (
+            "No usable login credential was written, and the\n\
+             seed applied marker is already on /var.",
+            "Recovery: remove the seed volume and reboot for\n\
+             console setup, where a console is attached.\n\
+             Fixing the volume alone will not re-apply the\n\
+             seed while its applied marker remains on /var.",
+        ),
+        (false, false) => (
+            "No usable login credential was written. Some\n\
+             setup files may exist, but they do not let\n\
+             anyone log in.",
+            "Recovery: fix or re-create the seed volume\n\
+             (ext4, vfat, or iso9660, labelled OXSEED or\n\
+             cidata), reattach it, and reboot: no applied\n\
+             marker was written, so the seed is read again.\n\
+             Or remove the seed volume and reboot for\n\
+             console setup instead, where a console is\n\
+             attached.",
+        ),
+    };
+    let wizard = if wizard_ran && !credential_written {
+        "Console setup was tried instead and did not\n\
+         finish.\n"
+    } else if wizard_ran {
+        "Console setup was tried instead.\n"
+    } else if wizard_enabled {
+        "Console setup was not reached this boot.\n"
+    } else {
+        "Console setup is disabled for this boot, so it\n\
+         was not offered instead.\n"
+    };
+    format!(
+        "\nSeed volume could not be read.\n\
+         {what}\
+         {state}\n\
+         {wizard}\
+         Network login stays off; nothing is half-open.\n\
+         {recovery}\n\
+         On live / trial media, rebooting starts setup\n\
+         from scratch either way, so keep a fixed seed\n\
+         volume attached until setup finishes.\n"
+    )
+}
+
 /// Best-effort write to every wizard console (the operator may
 /// be on VGA or serial), falling back to /dev/console when none
 /// of the named paths opens. Console output must never fail
@@ -860,6 +987,10 @@ fn main() {
     let needs_seed = !seed::identity_exists(&args.var_dir, identity_admin);
     let mut mounted_oxseed: Option<MountedSeed> = None;
     let mut mounted_cidata: Option<MountedSeed> = None;
+    // Present-but-unmountable seed volumes, for the plain-
+    // English outcome if setup then fails (see
+    // format_seed_mount_failure).
+    let mut mount_failures: Vec<SeedMountFailure> = Vec::new();
     let mut oxseed_dir = args.oxseed_dir.clone();
     let mut nocloud_dir = args.nocloud_dir.clone();
     if needs_seed && args.seed_discovery {
@@ -869,16 +1000,26 @@ fn main() {
         let deadline = Instant::now() + Duration::from_secs(args.seed_wait_secs);
         loop {
             if oxseed_dir.is_none() && by_label(seed::OXSEED_LABEL).is_some() {
-                mounted_oxseed = mount_seed_volume(seed::OXSEED_LABEL, Duration::ZERO);
-                oxseed_dir = mounted_oxseed.as_ref().map(|m| m.dir.clone());
+                match mount_seed_volume(seed::OXSEED_LABEL, Duration::ZERO) {
+                    Ok(mounted) => {
+                        mounted_oxseed = mounted;
+                        oxseed_dir = mounted_oxseed.as_ref().map(|m| m.dir.clone());
+                    }
+                    Err(failure) => record_mount_failure(&mut mount_failures, failure),
+                }
             }
             if nocloud_dir.is_none() {
                 // cidata is the NoCloud label; some tooling
                 // writes CIDATA.
                 for label in [seed::CIDATA_LABEL, "CIDATA"] {
                     if by_label(label).is_some() {
-                        mounted_cidata = mount_seed_volume(label, Duration::ZERO);
-                        nocloud_dir = mounted_cidata.as_ref().map(|m| m.dir.clone());
+                        match mount_seed_volume(label, Duration::ZERO) {
+                            Ok(mounted) => {
+                                mounted_cidata = mounted;
+                                nocloud_dir = mounted_cidata.as_ref().map(|m| m.dir.clone());
+                            }
+                            Err(failure) => record_mount_failure(&mut mount_failures, failure),
+                        }
                         break;
                     }
                 }
@@ -1018,6 +1159,33 @@ fn main() {
             say_on_consoles(&outcome_consoles, &text);
             eprint!("{}", text.trim_start_matches('\n'));
         }
+    }
+    // A seed volume that could not be mounted gets the same
+    // treatment when setup then failed and nothing above
+    // already reported that failure: a confirmed wizard outcome
+    // or the seed failure message covers its own failure, and a
+    // successful setup (another seed source, image seed, or the
+    // wizard) resolved the mount failure without recovery.
+    let seed_failure_reported = confirmed.is_none()
+        && seed_attempt.is_some()
+        && result.is_err()
+        && !wizard_ran.load(Ordering::Relaxed);
+    if confirmed.is_none()
+        && !seed_failure_reported
+        && !mount_failures.is_empty()
+        && result.is_err()
+    {
+        let credential_written = seed::identity_exists(&args.var_dir, &args.admin_user);
+        let seed_applied = seed::seed_already_applied(&args.var_dir);
+        let text = format_seed_mount_failure(
+            &mount_failures,
+            credential_written,
+            seed_applied,
+            wizard_ran.load(Ordering::Relaxed),
+            args.wizard,
+        );
+        say_on_consoles(&outcome_consoles, &text);
+        eprint!("{}", text.trim_start_matches('\n'));
     }
 
     match result {
@@ -1415,6 +1583,84 @@ mod tests {
             Some("OXSEED")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seed_mount_failure_says_state_wizard_and_recovery() {
+        let fstype = [SeedMountFailure {
+            label: "OXSEED".to_string(),
+            device: PathBuf::from("/dev/sdb1"),
+            detail: "no supported filesystem could be\n\
+                     mounted read-only (tried ext4, vfat, iso9660)"
+                .to_string(),
+        }];
+        // Nothing landed and the wizard was offered instead but
+        // did not finish: name the volume, say nothing was read,
+        // and give the fix/relabel/reattach recovery.
+        let text = format_seed_mount_failure(&fstype, false, false, true, true);
+        assert!(text.contains("Seed volume could not be read"));
+        assert!(text.contains("labelled OXSEED on"));
+        assert!(text.contains("/dev/sdb1 could not be read"));
+        assert!(text.contains("tried ext4, vfat, iso9660"));
+        assert!(text.contains("Nothing on it"));
+        assert!(text.contains("No usable login credential was written"));
+        assert!(text.contains("Console setup was tried instead and did not"));
+        assert!(text.contains("Network login stays off"));
+        assert!(text.contains("labelled OXSEED or"));
+        assert!(text.contains("seed is read again"));
+        assert!(text.contains("remove the"));
+        assert!(text.contains("live / trial media"));
+
+        // Wizard disabled: say it was not offered, never imply a
+        // console fallback that this boot does not have.
+        let mkdir = [SeedMountFailure {
+            label: "cidata".to_string(),
+            device: PathBuf::from("/dev/sdc1"),
+            detail: "its mount directory /run/oxidation/seed-cidata\n\
+                     could not be created: Read-only file system"
+                .to_string(),
+        }];
+        let text = format_seed_mount_failure(&mkdir, false, false, false, false);
+        assert!(text.contains("labelled cidata on"));
+        assert!(text.contains("/dev/sdc1 could not be read"));
+        assert!(text.contains("Read-only file system"));
+        assert!(text.contains("Console setup is disabled for this boot"));
+        assert!(!text.contains("was tried instead"));
+
+        // Marker already on /var: fixing the volume alone does
+        // not re-apply the seed; console setup is the way back.
+        let text = format_seed_mount_failure(&fstype, false, true, true, true);
+        assert!(text.contains("applied marker is already on /var"));
+        assert!(text.contains("will not re-apply the"));
+        assert!(!text.contains("seed is read again"));
+
+        // Credential landed via another path, later step failed:
+        // the volume is moot and can be removed.
+        let text = format_seed_mount_failure(&fstype, true, false, false, true);
+        assert!(text.contains("A login credential is on /var"));
+        assert!(text.contains("seed volume can be removed"));
+        assert!(text.contains("Console setup was not reached"));
+        assert!(!text.contains("No usable login credential"));
+    }
+
+    #[test]
+    fn mount_failures_record_once_per_label() {
+        // Discovery retries a failed mount during the shared
+        // wait window; the plain outcome lists each label once,
+        // first failure wins, distinct labels both appear.
+        let mut failures = Vec::new();
+        let failure = |label: &str, device: &str| SeedMountFailure {
+            label: label.to_string(),
+            device: PathBuf::from(device),
+            detail: "detail".to_string(),
+        };
+        record_mount_failure(&mut failures, failure("OXSEED", "/dev/sdb1"));
+        record_mount_failure(&mut failures, failure("OXSEED", "/dev/sdb1"));
+        record_mount_failure(&mut failures, failure("cidata", "/dev/sdc1"));
+        record_mount_failure(&mut failures, failure("cidata", "/dev/sdc1"));
+        assert_eq!(failures.len(), 2);
+        assert_eq!(failures[0].label, "OXSEED");
+        assert_eq!(failures[1].label, "cidata");
     }
 
     #[test]
