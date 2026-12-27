@@ -237,7 +237,10 @@ pub(super) fn find_binary(name: &str, override_var: &str) -> Option<PathBuf> {
     // A root process must never exec an env-selected binary (sudo env_keep,
     // a privileged wrapper, or a service unit could otherwise inject one);
     // root always resolves bootc/systemctl from a trusted PATH.
-    let root = is_root();
+    // `root_for_exec`, not `is_root`: unreadable status must fail
+    // closed here (env override ignored, trusted candidates only)
+    // even though it must not grant the `--apply` privilege gate.
+    let root = root_for_exec();
     let path = match std::env::var_os(override_var) {
         Some(value) if !root => PathBuf::from(value),
         _ => resolve_in(&std::env::var_os("PATH")?, name, root)?,
@@ -643,13 +646,40 @@ fn apply(
     Ok(())
 }
 
+/// Effective uid from `/proc/self/status` text (`Uid:` is real,
+/// effective, saved, fs); `None` when absent or unparsable.
+fn status_euid_is_root(status: &str) -> Option<bool> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().nth(1))
+        .map(|euid| euid == "0")
+}
+
+/// Confirmed-root check for the `--apply` privilege gate:
+/// unreadable or unparsable status is *not* root, so apply is
+/// refused rather than granted on unknown credentials.
+fn is_root_from(status: Option<&str>) -> bool {
+    status.and_then(status_euid_is_root).unwrap_or(false)
+}
+
+/// Root-for-exec check for helper resolution: unreadable or
+/// unparsable status counts as root, so the env-override guard
+/// and the [`trusted_for_root`] candidate bar in [`find_binary`]
+/// still apply if this process is in fact root (fail closed, as
+/// in oxpkg's `euid_is_root` and oxctl's `root_for_exec`). The
+/// two directions must not be conflated: unknown credentials
+/// refuse privilege but keep exec restrictions.
+fn root_for_exec_from(status: Option<&str>) -> bool {
+    status.and_then(status_euid_is_root).unwrap_or(true)
+}
+
 pub(crate) fn is_root() -> bool {
-    fs::read_to_string("/proc/self/status").is_ok_and(|text| {
-        text.lines()
-            .find_map(|line| line.strip_prefix("Uid:"))
-            .and_then(|uids| uids.split_whitespace().nth(1))
-            == Some("0")
-    })
+    is_root_from(fs::read_to_string("/proc/self/status").ok().as_deref())
+}
+
+fn root_for_exec() -> bool {
+    root_for_exec_from(fs::read_to_string("/proc/self/status").ok().as_deref())
 }
 
 /// Exclusive, non-blocking deployment lock (flock). The kernel drops it

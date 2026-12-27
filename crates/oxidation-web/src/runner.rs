@@ -1,6 +1,8 @@
 //! Bounded subprocess output, multiplexed without blocking reader threads.
+use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -87,6 +89,43 @@ fn resolve_program(
                  refusing to resolve it from PATH as root"
             )
         })
+}
+
+/// Whether `program` would resolve under the same rule [`run`]
+/// execs with: root takes [`TRUSTED_DIRS`] only, unprivileged
+/// takes the inherited `PATH`. Presence probes must use this,
+/// not a raw `PATH` scan, or a root start would report a helper
+/// present from a directory it then refuses to exec from (and
+/// absent when only a trusted directory supplies it).
+pub(crate) fn program_available(program: &str) -> bool {
+    program_available_in(
+        program,
+        euid_is_root(),
+        std::env::var_os("PATH").as_deref(),
+        |candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        },
+    )
+}
+
+fn program_available_in(
+    program: &str,
+    root: bool,
+    path_var: Option<&OsStr>,
+    is_executable: impl Fn(&std::path::Path) -> bool,
+) -> bool {
+    if program.contains('/') {
+        return is_executable(std::path::Path::new(program));
+    }
+    if root {
+        return TRUSTED_DIRS
+            .iter()
+            .any(|dir| is_executable(&std::path::Path::new(dir).join(program)));
+    }
+    let path_var = path_var.unwrap_or_else(|| OsStr::new("/bin:/usr/bin"));
+    std::env::split_paths(path_var).any(|dir| is_executable(&dir.join(program)))
 }
 
 pub(crate) fn run(
@@ -231,6 +270,24 @@ mod tests {
             resolve_program("systemctl", false, |_| false).unwrap(),
             "systemctl"
         );
+    }
+
+    #[test]
+    fn program_available_matches_the_exec_resolution_rule() {
+        let hostile = std::ffi::OsString::from("/tmp/evil:/usr/sbin");
+        let exec = |candidate: &std::path::Path| {
+            candidate == std::path::Path::new("/tmp/evil/bootc")
+                || candidate == std::path::Path::new("/usr/sbin/bootc")
+        };
+        // Root: the trusted copy counts, the hostile PATH copy
+        // alone would not.
+        assert!(program_available_in("bootc", true, Some(&hostile), exec));
+        assert!(!program_available_in("bootc", true, Some(&hostile), |c| {
+            c == std::path::Path::new("/tmp/evil/bootc")
+        }));
+        // Unprivileged: plain PATH presence, as before.
+        assert!(program_available_in("bootc", false, Some(&hostile), exec));
+        assert!(!program_available_in("bootc", false, None, |_| false));
     }
 
     #[test]

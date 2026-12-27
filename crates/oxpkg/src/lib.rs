@@ -42,6 +42,25 @@ use std::process::{Command, Output};
 /// oxidation-web's mutation executor use.
 const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
+/// [`TRUSTED_DIRS`] as a `PATH` value, pinned into root helpers'
+/// environment so their own subprocess lookups (dnf/rpm plugins
+/// and scriptlets, bootc/ostree helpers) cannot resolve through
+/// an inherited, possibly spoofed, search path either.
+pub(crate) const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Pin `command`'s child `PATH` to [`TRUSTED_PATH`] for a root
+/// run; unprivileged runs inherit `PATH` unchanged.
+pub(crate) fn pin_child_path(command: &mut Command, root: bool) {
+    if root {
+        command.env("PATH", TRUSTED_PATH);
+    }
+}
+
+/// [`pin_child_path`] with the live effective-uid check.
+pub(crate) fn pin_root_child_path(command: &mut Command) {
+    pin_child_path(command, euid_is_root());
+}
+
 /// Effective uid is root, from `/proc/self/status`. Unreadable or
 /// unparsable counts as root (fail closed, as in oxidation-fw):
 /// the trusted-directory restriction below then applies.
@@ -193,7 +212,9 @@ fn passthrough(prog: &str, args: &[&str]) -> (String, u8) {
     let Some(resolved) = which(prog) else {
         return (format!("oxpkg: {prog} not found on this host"), 1);
     };
-    match Command::new(&resolved).args(args).status() {
+    let mut command = Command::new(&resolved);
+    pin_root_child_path(&mut command);
+    match command.args(args).status() {
         Ok(st) => (String::new(), st.code().unwrap_or(1) as u8),
         Err(e) => (format!("oxpkg: cannot run {prog}: {e}"), 1),
     }
@@ -208,6 +229,7 @@ fn capture(prog: &str, args: &[&str]) -> Option<(bool, String)> {
 fn capture_output(prog: &str, args: &[&str], c_locale: bool) -> Option<Output> {
     let resolved = which(prog)?;
     let mut command = Command::new(&resolved);
+    pin_root_child_path(&mut command);
     if c_locale {
         command.env("LC_ALL", "C");
     }
@@ -580,6 +602,19 @@ mod tests {
             Some("/tmp/evil/dnf")
         );
         assert_eq!(resolve_program("dnf", false, None, |_| true), None);
+    }
+
+    #[test]
+    fn root_child_path_is_pinned_to_trusted_dirs() {
+        assert_eq!(TRUSTED_PATH, TRUSTED_DIRS.join(":"));
+        let mut root_cmd = Command::new("/usr/bin/bootc");
+        pin_child_path(&mut root_cmd, true);
+        assert!(root_cmd.get_envs().any(|(key, value)| {
+            key == "PATH" && value.is_some_and(|value| value == TRUSTED_PATH)
+        }));
+        let mut user_cmd = Command::new("bootc");
+        pin_child_path(&mut user_cmd, false);
+        assert_eq!(user_cmd.get_envs().count(), 0, "non-root inherits PATH");
     }
 
     #[test]

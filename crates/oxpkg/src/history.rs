@@ -155,7 +155,9 @@ pub fn run(rest: &[String], json: bool) -> (String, u8) {
     let Some(rpm) = crate::which("rpm") else {
         return ("oxpkg history: rpm not found on this host".into(), 2);
     };
-    let out = match Command::new(&rpm)
+    let mut command = Command::new(&rpm);
+    crate::pin_root_child_path(&mut command);
+    let out = match command
         .args(["-q", "--queryformat", QUERYFORMAT, pkg])
         .output()
     {

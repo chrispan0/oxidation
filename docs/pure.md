@@ -321,7 +321,10 @@ Nothing is inherited from PID 1, so a kernel-cmdline token
 cannot set service knobs such as `OXIDATION_WEB_ALLOW_LAN` or
 `OX_AGENT_ADDR`. Documented `OXIDATION_WEB_*`/`OX_AGENT_*`
 operator config remains available through argv flags on the
-service line or an `env_file=` attribute naming an
+service line (a bare program name with no path separator is
+resolved by PID 1 against `/bin` and `/usr/bin` only, never
+through PID 1's own environment; shipped lines use absolute
+paths) or an `env_file=` attribute naming an
 operator-owned file (for example
 `service=agent[env_file=/var/lib/oxidation/agent.env]:/bin/oxidation-agent`;
 a leading `-` in the path makes a missing file non-fatal, and

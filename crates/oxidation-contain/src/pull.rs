@@ -499,13 +499,73 @@ pub trait CommandRunner {
     fn run(&mut self, program: &str, args: &[String]) -> Result<CommandOutput, String>;
 }
 
+/// Directories a root run may take a bare-name verifier
+/// (`cosign`) from, in order — the same fixed list the other
+/// root helper resolvers use.
+const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Effective uid is root, from `/proc/self/status`; unreadable
+/// or unparsable counts as root (fail closed).
+fn euid_is_root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// Resolve `program` to the path that will be exec'd. The
+/// shipped `oxidation-contain-pull` runs this verifier, and a
+/// root pull must never resolve `cosign` through the inherited
+/// `PATH`: a spoofed `PATH` could substitute a fake verifier
+/// that exits 0 and turn a signed pull into an unsigned one.
+/// Root takes the first existing candidate in [`TRUSTED_DIRS`]
+/// only and fails closed when none exists; a program already
+/// carrying a path separator is the caller's explicit choice
+/// and is used as given, and unprivileged runs keep the plain
+/// `PATH` lookup (the donor/dev proof route). `exists` is the
+/// filesystem seam for tests.
+fn resolve_program(
+    program: &str,
+    root: bool,
+    exists: impl Fn(&Path) -> bool,
+) -> Result<String, String> {
+    if program.contains('/') || !root {
+        return Ok(program.to_owned());
+    }
+    TRUSTED_DIRS
+        .iter()
+        .map(|dir| Path::new(dir).join(program))
+        .find(|candidate| exists(candidate))
+        .map(|candidate| candidate.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            format!(
+                "{program} not found in trusted system directories ({}); \
+                 refusing to resolve it from PATH as root",
+                TRUSTED_DIRS.join(", ")
+            )
+        })
+}
+
 /// Real runner: std::process, captured output, no shell (argv
 /// only, so identity regexps and refs are never shell-parsed).
 pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&mut self, program: &str, args: &[String]) -> Result<CommandOutput, String> {
-        let output = std::process::Command::new(program)
+        let root = euid_is_root();
+        let resolved = resolve_program(program, root, |candidate| candidate.is_file())?;
+        let mut command = std::process::Command::new(&resolved);
+        if root {
+            // Pin the child's PATH too: the verifier's own
+            // helper lookups must not inherit a spoofed path.
+            command.env("PATH", TRUSTED_PATH);
+        }
+        let output = command
             .args(args)
             .output()
             .map_err(|e| format!("run {program}: {e}"))?;
@@ -1322,6 +1382,31 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn root_resolves_cosign_from_trusted_dirs_only() {
+        assert_eq!(TRUSTED_PATH, TRUSTED_DIRS.join(":"));
+        assert_eq!(
+            resolve_program("cosign", true, |candidate| {
+                candidate == Path::new("/usr/bin/cosign")
+            })
+            .unwrap(),
+            "/usr/bin/cosign"
+        );
+        // No trusted candidate as root: fail closed, never PATH,
+        // so a fake verifier cannot approve an unsigned pull.
+        assert!(resolve_program("cosign", true, |_| false).is_err());
+        // Explicit path is the caller's choice; unprivileged
+        // bare name keeps the plain PATH lookup (dev proof).
+        assert_eq!(
+            resolve_program("/opt/cosign", true, |_| false).unwrap(),
+            "/opt/cosign"
+        );
+        assert_eq!(
+            resolve_program("cosign", false, |_| false).unwrap(),
+            "cosign"
+        );
     }
 
     fn cosign_policy() -> CosignPolicy {

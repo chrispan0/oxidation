@@ -260,6 +260,17 @@ fn write_region(disk: &Path, offset: u64, image: &Path) -> Result<(), String> {
 /// same fixed list oxidation-fw uses (`/usr/sbin/mke2fs` is the
 /// usual e2fsprogs location).
 const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Pin the child's `PATH` to [`TRUSTED_PATH`] for a root run so
+/// mke2fs's own helper lookups cannot resolve through an
+/// inherited, possibly spoofed, search path. Unprivileged
+/// build-host runs inherit `PATH` unchanged.
+fn pin_child_path(command: &mut Command, root: bool) {
+    if root {
+        command.env("PATH", TRUSTED_PATH);
+    }
+}
 
 /// Effective uid is root, from `/proc/self/status`; unreadable or
 /// unparsable counts as root (fail closed).
@@ -326,9 +337,9 @@ fn make_ext4(
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     file.set_len(size_bytes).map_err(|e| e.to_string())?;
     drop(file);
-    let mut cmd = Command::new(mke2fs_program(euid_is_root(), |candidate| {
-        candidate.is_file()
-    })?);
+    let root = euid_is_root();
+    let mut cmd = Command::new(mke2fs_program(root, |candidate| candidate.is_file())?);
+    pin_child_path(&mut cmd, root);
     cmd.args(["-q", "-t", "ext4", "-F", "-L", label]);
     if populate.is_some() {
         // Never copy host xattrs into the image: a build host with
@@ -726,5 +737,18 @@ mod tests {
             mke2fs_program(false, |_| false).unwrap(),
             PathBuf::from("mke2fs")
         );
+    }
+
+    #[test]
+    fn root_child_path_is_pinned_to_trusted_dirs() {
+        assert_eq!(TRUSTED_PATH, TRUSTED_DIRS.join(":"));
+        let mut root_cmd = Command::new("/usr/bin/bootc");
+        pin_child_path(&mut root_cmd, true);
+        assert!(root_cmd.get_envs().any(|(key, value)| {
+            key == "PATH" && value.is_some_and(|value| value == TRUSTED_PATH)
+        }));
+        let mut user_cmd = Command::new("bootc");
+        pin_child_path(&mut user_cmd, false);
+        assert_eq!(user_cmd.get_envs().count(), 0, "non-root inherits PATH");
     }
 }

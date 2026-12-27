@@ -31,6 +31,25 @@ fn read_trim(p: &str) -> Option<String> {
 /// oxidation-fw and oxidation-web's mutation executor use.
 pub(crate) const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
+/// [`TRUSTED_DIRS`] as a `PATH` value, pinned into root helpers'
+/// environment so their own subprocess lookups (bootc/ostree,
+/// systemctl, youki, stty) cannot resolve through an inherited,
+/// possibly spoofed, search path either.
+pub(crate) const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Pin `command`'s child `PATH` to [`TRUSTED_PATH`] for a root
+/// run; unprivileged runs inherit `PATH` unchanged.
+pub(crate) fn pin_child_path(command: &mut Command, root: bool) {
+    if root {
+        command.env("PATH", TRUSTED_PATH);
+    }
+}
+
+/// [`pin_child_path`] with the live root-for-exec check.
+pub(crate) fn pin_root_child_path(command: &mut Command) {
+    pin_child_path(command, root_for_exec());
+}
+
 /// Effective uid is root for exec-resolution purposes. Unlike
 /// [`euid_root`] (the `--apply` gate, where unreadable status must
 /// refuse), unreadable/unparsable status counts as root here so
@@ -93,7 +112,9 @@ pub(crate) fn run_probe(prog: &str, args: &[&str], timeout: Duration) -> Option<
         resolved = which(prog)?;
         &resolved
     };
-    let mut child = Command::new(prog)
+    let mut command = Command::new(prog);
+    pin_root_child_path(&mut command);
+    let mut child = command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1599,6 +1620,19 @@ mod tests {
             .as_deref(),
             Some("/tmp/evil/bootc")
         );
+    }
+
+    #[test]
+    fn root_child_path_is_pinned_to_trusted_dirs() {
+        assert_eq!(TRUSTED_PATH, TRUSTED_DIRS.join(":"));
+        let mut root_cmd = Command::new("/usr/bin/bootc");
+        pin_child_path(&mut root_cmd, true);
+        assert!(root_cmd.get_envs().any(|(key, value)| {
+            key == "PATH" && value.is_some_and(|value| value == TRUSTED_PATH)
+        }));
+        let mut user_cmd = Command::new("bootc");
+        pin_child_path(&mut user_cmd, false);
+        assert_eq!(user_cmd.get_envs().count(), 0, "non-root inherits PATH");
     }
 
     #[test]

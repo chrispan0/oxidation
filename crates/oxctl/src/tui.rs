@@ -361,7 +361,9 @@ fn stty() -> Option<String> {
 
 fn terminal_size() -> (usize, usize) {
     if let Some(stty) = stty() {
-        if let Ok(out) = Command::new(&stty)
+        let mut command = Command::new(&stty);
+        crate::pin_root_child_path(&mut command);
+        if let Ok(out) = command
             .arg("size")
             .stdin(Stdio::inherit())
             .stderr(Stdio::null())
@@ -386,7 +388,9 @@ struct RawGuard {
 impl RawGuard {
     fn enter() -> Option<Self> {
         let stty = stty()?;
-        let out = Command::new(&stty)
+        let mut command = Command::new(&stty);
+        crate::pin_root_child_path(&mut command);
+        let out = command
             .arg("-g")
             .stdin(Stdio::inherit())
             .stderr(Stdio::null())
@@ -399,7 +403,9 @@ impl RawGuard {
         if saved.is_empty() || !saved.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
             return None;
         }
-        let ok = Command::new(&stty)
+        let mut command = Command::new(&stty);
+        crate::pin_root_child_path(&mut command);
+        let ok = command
             .args(["raw", "-echo"])
             .stdin(Stdio::inherit())
             .stdout(Stdio::null())
@@ -422,7 +428,9 @@ impl Drop for RawGuard {
         let mut stdout = std::io::stdout();
         let _ = write!(stdout, "\x1b[?25h\x1b[?1049l");
         let _ = stdout.flush();
-        let _ = Command::new(&self.stty)
+        let mut command = Command::new(&self.stty);
+        crate::pin_root_child_path(&mut command);
+        let _ = command
             .arg(&self.saved)
             .stdin(Stdio::inherit())
             .stdout(Stdio::null())

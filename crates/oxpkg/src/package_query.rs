@@ -142,11 +142,9 @@ pub fn dnf_info_json(args: &[&str]) -> (String, u8) {
     let Some(dnf) = crate::which("dnf") else {
         return ("oxpkg: dnf not found on this host".into(), 1);
     };
-    match Command::new(&dnf)
-        .args(args)
-        .stderr(Stdio::inherit())
-        .output()
-    {
+    let mut command = Command::new(&dnf);
+    crate::pin_root_child_path(&mut command);
+    match command.args(args).stderr(Stdio::inherit()).output() {
         Ok(out) if out.status.success() => (
             format!(
                 "{{\"source\":\"dnf\",\"output\":{}}}",

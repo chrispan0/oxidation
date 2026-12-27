@@ -2336,6 +2336,34 @@ fn wifi_tick(boot: &mut WifiBoot, config: &PureConfig, selinux: &crate::selinux:
     }
 }
 
+/// Resolve a bare service `argv[0]` (no path separator)
+/// against the pinned service search path (`/bin`, `/usr/bin` —
+/// the `PATH` every Pure service is spawned with) and rewrite
+/// it to the absolute path found, so PID 1 never resolves a
+/// service program through its own inherited environment.
+/// Absolute and relative-with-separator programs are the
+/// root-authored `pure.conf` author's explicit choice and are
+/// left as given; a bare name found nowhere is also left as
+/// given, so the failure stays a per-service spawn error
+/// instead of failing the whole boot. Shipped service lines
+/// already use absolute paths; this only removes the implicit
+/// PATH dependence for bare ones. `exists` is the test seam.
+fn resolve_service_program(argv: &mut [String], exists: impl Fn(&Path) -> bool) {
+    let Some(program) = argv.first_mut() else {
+        return;
+    };
+    if program.contains('/') {
+        return;
+    }
+    if let Some(found) = ["/bin", "/usr/bin"]
+        .iter()
+        .map(|dir| Path::new(dir).join(&*program))
+        .find(|candidate| exists(candidate))
+    {
+        *program = found.to_string_lossy().into_owned();
+    }
+}
+
 fn build_services(
     config: &PureConfig,
     selinux: &crate::selinux::Outcome,
@@ -2394,6 +2422,7 @@ fn build_services(
     // never by forwarding PID 1's environment.
     for service in &mut services {
         service.clear_environment = true;
+        resolve_service_program(&mut service.argv, |candidate| candidate.is_file());
     }
     // The ssh service is the admin's session entry point: it must
     // live inside the delegated user slice, sibling to the
@@ -4835,6 +4864,27 @@ mod tests {
                 service.name
             );
         }
+    }
+
+    #[test]
+    fn bare_service_program_resolves_against_pinned_path_only() {
+        let mut bare = vec!["oxidation-agent".to_string(), "--flag".to_string()];
+        resolve_service_program(&mut bare, |candidate| {
+            candidate == Path::new("/usr/bin/oxidation-agent")
+        });
+        assert_eq!(bare, ["/usr/bin/oxidation-agent", "--flag"]);
+        // Absolute and relative-with-separator programs are the
+        // config author's explicit choice, left as given.
+        for given in ["/bin/oxidation-agent", "./agent"] {
+            let mut argv = vec![given.to_string()];
+            resolve_service_program(&mut argv, |_| true);
+            assert_eq!(argv, [given]);
+        }
+        // Found nowhere: left bare so the spawn fails per
+        // service, not the whole boot.
+        let mut missing = vec!["nope".to_string()];
+        resolve_service_program(&mut missing, |_| false);
+        assert_eq!(missing, ["nope"]);
     }
 
     #[test]

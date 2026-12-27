@@ -18,6 +18,35 @@ const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
 type Captured = Result<Vec<u8>, String>;
 
+/// Directories a root helper's own subprocess lookups may use —
+/// the same fixed list the helper resolvers use.
+const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Effective uid is root, from `/proc/self/status`; unreadable
+/// or unparsable counts as root (fail closed), matching the
+/// helper resolvers whose programs run through here.
+fn root_for_exec() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .map(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("Uid:"))
+                .and_then(|uids| uids.split_whitespace().nth(1))
+                .is_none_or(|euid| euid == "0")
+        })
+        .unwrap_or(true)
+}
+
+/// Pin the child's `PATH` to [`TRUSTED_PATH`] for a root run so
+/// bootc/systemctl's own helper lookups cannot resolve through
+/// an inherited, possibly spoofed, search path. Unprivileged
+/// runs (including the unprivileged test-hook binaries callers
+/// pass in) inherit `PATH` unchanged.
+fn pin_child_path(command: &mut Command, root: bool) {
+    if root {
+        command.env("PATH", TRUSTED_PATH);
+    }
+}
+
 fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<Captured> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -72,8 +101,19 @@ fn label(program: &Path, args: &[&str]) -> String {
 /// compensating rollback. Upgrade this to group-kill if unsafe is ever
 /// permitted for this crate.
 pub fn run_bounded(program: &Path, args: &[&str], timeout: Duration) -> Result<Output, String> {
+    run_bounded_inner(program, args, timeout, root_for_exec())
+}
+
+fn run_bounded_inner(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+    root: bool,
+) -> Result<Output, String> {
     let text = label(program, args);
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    pin_child_path(&mut command, root);
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -109,6 +149,30 @@ mod tests {
     use super::*;
 
     const SH: &str = "/bin/sh";
+
+    #[test]
+    fn root_child_path_is_pinned_to_trusted_dirs() {
+        assert_eq!(TRUSTED_PATH, "/usr/bin:/bin:/usr/sbin:/sbin");
+        let out = run_bounded_inner(
+            Path::new(SH),
+            &["-c", "printf %s \"$PATH\""],
+            Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.stdout, TRUSTED_PATH.as_bytes());
+        // Unprivileged: PATH is inherited, not pinned.
+        if let Ok(inherited) = std::env::var("PATH") {
+            let out = run_bounded_inner(
+                Path::new(SH),
+                &["-c", "printf %s \"$PATH\""],
+                Duration::from_secs(10),
+                false,
+            )
+            .unwrap();
+            assert_eq!(out.stdout, inherited.as_bytes());
+        }
+    }
 
     #[test]
     fn captures_stdout_stderr_and_status() {

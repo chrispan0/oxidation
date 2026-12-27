@@ -1071,3 +1071,19 @@ fn root_binary_resolution_ignores_relative_and_untrusted_entries() {
     assert_eq!(resolve_in(&paths, "systemctl", true), None);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn unknown_euid_refuses_privilege_but_keeps_exec_restrictions() {
+    // Confirmed root / confirmed non-root: both checks agree.
+    assert!(is_root_from(Some("Uid:\t1000\t0\t0\t0\n")));
+    assert!(root_for_exec_from(Some("Uid:\t1000\t0\t0\t0\n")));
+    assert!(!is_root_from(Some("Uid:\t1000\t1000\t1000\t1000\n")));
+    assert!(!root_for_exec_from(Some("Uid:\t1000\t1000\t1000\t1000\n")));
+    // Unreadable or unparsable status: the --apply gate refuses
+    // (not confirmed root) while find_binary keeps the root
+    // restrictions instead of honouring an env-selected binary.
+    for unknown in [None, Some(""), Some("Name:\toxpkg\n"), Some("Uid:\n")] {
+        assert!(!is_root_from(unknown), "{unknown:?}");
+        assert!(root_for_exec_from(unknown), "{unknown:?}");
+    }
+}

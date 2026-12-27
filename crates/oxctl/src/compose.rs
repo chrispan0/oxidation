@@ -504,7 +504,13 @@ fn sub_id_range(file: &str, uid: u32) -> Option<(u32, u32)> {
 }
 
 fn youki(ctx: &Context, args: &[&str]) -> Result<(bool, String), String> {
-    let output = Command::new(&ctx.youki)
+    // Pin youki's own PATH as root: its helper lookups must not
+    // inherit a spoofed search path. The container process env
+    // comes from the OCI spec (explicit PATH default), not from
+    // youki's environment, so this cannot leak into services.
+    let mut command = Command::new(&ctx.youki);
+    crate::pin_root_child_path(&mut command);
+    let output = command
         .arg("--root")
         .arg(ctx.youki_root())
         .args(args)
@@ -887,6 +893,7 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
         );
     }
     let mut create_cmd = Command::new(&ctx.youki);
+    crate::pin_root_child_path(&mut create_cmd);
     create_cmd
         .arg("--root")
         .arg(ctx.youki_root())

@@ -421,6 +421,17 @@ fn journal_args(options: &Options) -> Vec<String> {
 /// Directories a root run may take `journalctl` from, in order —
 /// the same fixed list oxidation-fw uses.
 const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Pin the child's `PATH` to [`TRUSTED_PATH`] for a root run so
+/// journalctl's own helper lookups cannot resolve through an
+/// inherited, possibly spoofed, search path. Unprivileged runs
+/// inherit `PATH` unchanged.
+fn pin_child_path(command: &mut Command, root: bool) {
+    if root {
+        command.env("PATH", TRUSTED_PATH);
+    }
+}
 
 /// Effective uid is root, from `/proc/self/status`; unreadable or
 /// unparsable counts as root (fail closed).
@@ -470,8 +481,10 @@ fn read_journal(
     options: &Options,
     accept: &mut impl FnMut(Entry) -> io::Result<()>,
 ) -> io::Result<usize> {
-    let program = journalctl_program(euid_is_root(), |candidate| candidate.is_file())?;
+    let root = euid_is_root();
+    let program = journalctl_program(root, |candidate| candidate.is_file())?;
     let mut command = Command::new(&program);
+    pin_child_path(&mut command, root);
     command.args(journal_args(options));
     let mut child = command
         .stdin(Stdio::null())
@@ -528,6 +541,19 @@ mod tests {
             journalctl_program(false, |_| false).unwrap(),
             OsString::from("journalctl")
         );
+    }
+
+    #[test]
+    fn root_child_path_is_pinned_to_trusted_dirs() {
+        assert_eq!(TRUSTED_PATH, TRUSTED_DIRS.join(":"));
+        let mut root_cmd = Command::new("/usr/bin/bootc");
+        pin_child_path(&mut root_cmd, true);
+        assert!(root_cmd.get_envs().any(|(key, value)| {
+            key == "PATH" && value.is_some_and(|value| value == TRUSTED_PATH)
+        }));
+        let mut user_cmd = Command::new("bootc");
+        pin_child_path(&mut user_cmd, false);
+        assert_eq!(user_cmd.get_envs().count(), 0, "non-root inherits PATH");
     }
 
     #[test]

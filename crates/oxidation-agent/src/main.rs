@@ -115,6 +115,18 @@ fn read(p: &str) -> String {
 /// manual root start must not resolve helpers through a spoofed
 /// inherited `PATH` either.
 const TRUSTED_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+const TRUSTED_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// Pin the child's `PATH` to [`TRUSTED_PATH`] for a root run so
+/// a probe helper's own subprocess lookups cannot resolve
+/// through an inherited, possibly spoofed, search path.
+/// Unprivileged runs (the shipped DynamicUser unit) inherit
+/// `PATH` unchanged.
+fn pin_child_path(command: &mut Command, root: bool) {
+    if root {
+        command.env("PATH", TRUSTED_PATH);
+    }
+}
 
 /// Effective uid is root, from `/proc/self/status`; unreadable or
 /// unparsable counts as root (fail closed).
@@ -155,8 +167,11 @@ fn cmd(program: &str, args: &[&str]) -> Option<String> {
 }
 fn run_probe(program: &str, args: &[&str]) -> Option<String> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
-    let resolved = helper_program(program, euid_is_root(), |candidate| candidate.is_file());
-    let mut child = Command::new(&resolved)
+    let root = euid_is_root();
+    let resolved = helper_program(program, root, |candidate| candidate.is_file());
+    let mut command = Command::new(&resolved);
+    pin_child_path(&mut command, root);
+    let mut child = command
         .args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -1115,6 +1130,19 @@ mod tests {
             helper_program("bootc", false, |_| false),
             PathBuf::from("bootc")
         );
+    }
+
+    #[test]
+    fn root_child_path_is_pinned_to_trusted_dirs() {
+        assert_eq!(TRUSTED_PATH, TRUSTED_DIRS.join(":"));
+        let mut root_cmd = Command::new("/usr/bin/bootc");
+        pin_child_path(&mut root_cmd, true);
+        assert!(root_cmd.get_envs().any(|(key, value)| {
+            key == "PATH" && value.is_some_and(|value| value == TRUSTED_PATH)
+        }));
+        let mut user_cmd = Command::new("bootc");
+        pin_child_path(&mut user_cmd, false);
+        assert_eq!(user_cmd.get_envs().count(), 0, "non-root inherits PATH");
     }
 
     #[test]

@@ -1,9 +1,8 @@
 use crate::net::collect_interfaces;
-use crate::runner::run;
+use crate::runner::{program_available, run};
 use crate::storage::{parse_df, parse_mounts};
 use crate::{collect_status, parse_deployments, read_trim, Deployments, Interface, Mount, Status};
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,7 +12,7 @@ const LOG_CAP: usize = 256 * 1024;
 const SERVICE_CAP: usize = 500;
 const SUMMARY_CAP: usize = 16 * 1024;
 const BOOTC_STATUS_UNAVAILABLE: &str =
-    "bootc is absent from PATH. Image-mode status is unavailable on this host.";
+    "bootc was not found. Image-mode status is unavailable on this host.";
 /// Explicit format: the runner gives bootc a socket, not a terminal,
 /// and non-terminal `bootc status` defaults to YAML, which
 /// `parse_bootc_status` cannot read (empty image fields, no error).
@@ -158,12 +157,10 @@ impl CheckCache {
 }
 
 fn bootc_present() -> bool {
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
-    std::env::split_paths(&path).any(|dir| {
-        dir.join("bootc")
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-    })
+    // Same resolution rule the runner execs with (trusted dirs
+    // as root, PATH unprivileged), so presence and the actual
+    // bootc probe cannot disagree.
+    program_available("bootc")
 }
 
 impl Probes for SystemProbes {
@@ -298,9 +295,7 @@ impl Probes for SystemProbes {
     fn update_check(&self) -> UpdateCheck {
         self.cache.get(Duration::from_secs(60), || {
             if !bootc_present() {
-                return Err(
-                    "bootc is absent from PATH. Image update checks are unavailable.".into(),
-                );
+                return Err("bootc was not found. Image update checks are unavailable.".into());
             }
             let output = run(
                 "bootc",
