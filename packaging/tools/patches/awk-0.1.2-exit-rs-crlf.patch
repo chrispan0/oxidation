@@ -1,5 +1,5 @@
 diff --git a/src/interp.rs b/src/interp.rs
-index 1f5266f..567c420 100644
+index 1f5266f..1151155 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
 @@ -21,7 +21,7 @@ pub struct Interp {
@@ -358,7 +358,7 @@ index 1f5266f..567c420 100644
      }
  
      /// Join the current fields with OFS into $0 (after a field assignment).
-@@ -377,34 +483,172 @@ impl Interp {
+@@ -377,34 +483,209 @@ impl Interp {
              if i > 1 {
                  out.push_str(&self.ofs);
              }
@@ -367,7 +367,9 @@ index 1f5266f..567c420 100644
 +            if let Some(sc) = self.fields.get(i) {
 +                out.push_str(&scalar_str(sc, &self.convfmt));
 +            }
-+        }
+         }
+-        self.globals
+-            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
 +        self.set_field_str(0, &out);
 +    }
 +
@@ -378,9 +380,7 @@ index 1f5266f..567c420 100644
 +            if let Some(sc) = self.fields.get_mut(i) {
 +                sc.clear_uninit();
 +            }
-         }
--        self.globals
--            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
++        }
 +    }
 +
 +    fn field_slot(&mut self, i: usize) -> &mut Scalar {
@@ -472,6 +472,43 @@ index 1f5266f..567c420 100644
 +        }
 +    }
 +
++    /// `t++`/`t--`/`++t`/`--t`. A plain variable (the counter
++    /// idiom) updates its globals slot in place: one hash lookup
++    /// instead of eval_num's read plus assign's remove+get_mut,
++    /// and set_num keeps the string buffer where assign replaced
++    /// the whole Scalar. The stored scalar and the returned
++    /// value are exactly the general path's: old numeric value
++    /// (uninit 0, string/strnum via its parsed number) for post,
++    /// old+delta for pre, stored as a numval either way. Special
++    /// variables, arrays (an arrays entry shadows any globals
++    /// slot, e.g. a function array parameter), a globals Array
++    /// value, and field/index targets keep the general path, so
++    /// their side effects (field-index re-evaluation, NF/record
++    /// rebuild) and errors are unchanged.
++    fn inc_dec(&mut self, t: &Expr, delta: f64, post: bool) -> Result<Value, String> {
++        if let Expr::Var(name) = t
++            && !is_special_var(name)
++            && (self.arrays.is_empty() || !self.arrays.contains_key(name))
++        {
++            match self.globals.get_mut(name) {
++                Some(Value::Scalar(sc)) => {
++                    let old = sc.num();
++                    sc.set_num(old + delta);
++                    return Ok(Value::num(if post { old } else { old + delta }));
++                }
++                Some(_) => {}
++                None => {
++                    self.globals.insert(name.clone(), Value::num(delta));
++                    return Ok(Value::num(if post { 0.0 } else { delta }));
++                }
++            }
++        }
++        let old = self.eval_num(t)?;
++        let v = Value::num(old + delta);
++        self.assign(t, v.clone())?;
++        Ok(if post { Value::num(old) } else { v })
++    }
++
 +    /// $0 as a borrowed string. Slot 0 is only ever written by
 +    /// set_field_str (input string, never numval), so as_str is
 +    /// exactly to_str/conv_str/out_str for $0, without cloning.
@@ -546,7 +583,7 @@ index 1f5266f..567c420 100644
                              continue;
                          }
                      }
-@@ -423,8 +667,10 @@ impl Interp {
+@@ -423,8 +704,10 @@ impl Interp {
                              }
                              self.rng_active.insert(idx, true);
                          }
@@ -559,7 +596,7 @@ index 1f5266f..567c420 100644
                          let end = self.eval(b)?;
                          if self.truthy(&end) {
                              self.rng_active.insert(idx, false);
-@@ -433,8 +679,11 @@ impl Interp {
+@@ -433,8 +716,11 @@ impl Interp {
                      }
                  }
              }
@@ -573,7 +610,7 @@ index 1f5266f..567c420 100644
                  Flow::Next => return Ok(Flow::Next),
                  Flow::Exit(c) => {
                      self.exit_code = Some(c);
-@@ -462,44 +711,40 @@ impl Interp {
+@@ -462,44 +748,40 @@ impl Interp {
      }
  
      /// Compile a regex, honoring IGNORECASE. Patterns are cached because
@@ -637,7 +674,7 @@ index 1f5266f..567c420 100644
      }
  
      // ----- statements -----
-@@ -653,15 +898,26 @@ impl Interp {
+@@ -653,15 +935,26 @@ impl Interp {
              Stmt::Print(args, redir) => {
                  let mut out = String::new();
                  if args.is_empty() {
@@ -668,7 +705,7 @@ index 1f5266f..567c420 100644
                      }
                  }
                  out.push_str(&self.ors);
-@@ -759,20 +1015,12 @@ impl Interp {
+@@ -759,20 +1052,12 @@ impl Interp {
              Expr::Str(s) => Ok(Value::str(s.clone())),
              Expr::Regex(r) => {
                  // a regexp constant used as a value is `$0 ~ /re/`
@@ -692,7 +729,7 @@ index 1f5266f..567c420 100644
              }
              // multi subscript: parts joined with SUBSEP
              Expr::Sublist(list) => {
-@@ -810,29 +1058,58 @@ impl Interp {
+@@ -810,29 +1095,61 @@ impl Interp {
                  Ok(v)
              }
              Expr::PlusAssign(t, r) => {
@@ -706,9 +743,12 @@ index 1f5266f..567c420 100644
 +                if let Expr::Var(name) = &**t
 +                    && !is_special_var(name)
 +                    && (self.arrays.is_empty() || !self.arrays.contains_key(name))
-+                    && matches!(self.globals.get(name), None | Some(Value::Scalar(_)))
++                    && let Some(cur) = match self.globals.get(name) {
++                        None => Some(0.0),
++                        Some(Value::Scalar(sc)) => Some(sc.num()),
++                        Some(_) => None,
++                    }
 +                {
-+                    let cur = self.globals.get(name).map(|v| v.to_num()).unwrap_or(0.0);
 +                    let rhs = self.eval_num(r)?;
 +                    let total = cur + rhs;
 +                    // The RHS may have turned the variable into an
@@ -759,7 +799,7 @@ index 1f5266f..567c420 100644
                  if rhs == 0.0 {
                      return Err("division by zero attempted".into());
                  }
-@@ -841,8 +1118,8 @@ impl Interp {
+@@ -841,8 +1158,8 @@ impl Interp {
                  Ok(v)
              }
              Expr::ModAssign(t, r) => {
@@ -770,7 +810,7 @@ index 1f5266f..567c420 100644
                  if rhs == 0.0 {
                      return Err("division by zero attempted in %".into());
                  }
-@@ -851,81 +1128,83 @@ impl Interp {
+@@ -851,81 +1168,63 @@ impl Interp {
                  Ok(v)
              }
              Expr::PowAssign(t, r) => {
@@ -782,35 +822,35 @@ index 1f5266f..567c420 100644
                  self.assign(t, v.clone())?;
                  Ok(v)
              }
-             Expr::PostInc(t) => {
+-            Expr::PostInc(t) => {
 -                let old = self.eval(t)?.to_num();
-+                let old = self.eval_num(t)?;
-                 let v = Value::num(old + 1.0);
-                 self.assign(t, v)?;
-                 Ok(Value::num(old))
-             }
-             Expr::PostDec(t) => {
+-                let v = Value::num(old + 1.0);
+-                self.assign(t, v)?;
+-                Ok(Value::num(old))
+-            }
+-            Expr::PostDec(t) => {
 -                let old = self.eval(t)?.to_num();
-+                let old = self.eval_num(t)?;
-                 let v = Value::num(old - 1.0);
-                 self.assign(t, v)?;
-                 Ok(Value::num(old))
-             }
-             Expr::PreInc(t) => {
+-                let v = Value::num(old - 1.0);
+-                self.assign(t, v)?;
+-                Ok(Value::num(old))
+-            }
+-            Expr::PreInc(t) => {
 -                let old = self.eval(t)?.to_num();
-+                let old = self.eval_num(t)?;
-                 let v = Value::num(old + 1.0);
-                 self.assign(t, v.clone())?;
-                 Ok(v)
-             }
-             Expr::PreDec(t) => {
+-                let v = Value::num(old + 1.0);
+-                self.assign(t, v.clone())?;
+-                Ok(v)
+-            }
+-            Expr::PreDec(t) => {
 -                let old = self.eval(t)?.to_num();
-+                let old = self.eval_num(t)?;
-                 let v = Value::num(old - 1.0);
-                 self.assign(t, v.clone())?;
-                 Ok(v)
-             }
+-                let v = Value::num(old - 1.0);
+-                self.assign(t, v.clone())?;
+-                Ok(v)
+-            }
 -            Expr::Neg(a) => Ok(Value::num(-self.eval(a)?.to_num())),
++            Expr::PostInc(t) => self.inc_dec(t, 1.0, true),
++            Expr::PostDec(t) => self.inc_dec(t, -1.0, true),
++            Expr::PreInc(t) => self.inc_dec(t, 1.0, false),
++            Expr::PreDec(t) => self.inc_dec(t, -1.0, false),
 +            Expr::Neg(a) => Ok(Value::num(-self.eval_num(a)?)),
              Expr::Not(a) => {
                  let v = self.eval(a)?;
@@ -874,7 +914,7 @@ index 1f5266f..567c420 100644
                  Ok(Value::str(s))
              }
              Expr::Lt(a, b) => self.cmp_op(a, b, |o| o == std::cmp::Ordering::Less),
-@@ -936,15 +1215,15 @@ impl Interp {
+@@ -936,15 +1235,15 @@ impl Interp {
              Expr::Ne(a, b) => self.cmp_op(a, b, |o| o != std::cmp::Ordering::Equal),
              Expr::Match(a, b) => {
                  let x = self.eval(a)?;
@@ -896,7 +936,7 @@ index 1f5266f..567c420 100644
              }
              Expr::And(a, b) => {
                  let x = self.eval(a)?;
-@@ -995,31 +1274,53 @@ impl Interp {
+@@ -995,31 +1294,53 @@ impl Interp {
          sstr(v, &self.convfmt)
      }
  
@@ -963,7 +1003,7 @@ index 1f5266f..567c420 100644
          }
      }
  
-@@ -1060,6 +1361,19 @@ impl Interp {
+@@ -1060,6 +1381,19 @@ impl Interp {
          }
      }
  
@@ -983,7 +1023,7 @@ index 1f5266f..567c420 100644
      fn subscript_key(&mut self, e: &Expr) -> Result<String, String> {
          let v = self.eval(e)?;
          if v.is_array() {
-@@ -1069,7 +1383,9 @@ impl Interp {
+@@ -1069,7 +1403,9 @@ impl Interp {
      }
  
      fn ensure_array(&mut self, name: &str) -> ArrayRef {
@@ -994,7 +1034,7 @@ index 1f5266f..567c420 100644
              if name == "ENVIRON" && a.borrow().is_empty() {
                  for (k, v) in std::env::vars() {
                      a.borrow_mut().insert(k, Value::str(v));
-@@ -1095,11 +1411,15 @@ impl Interp {
+@@ -1095,11 +1431,15 @@ impl Interp {
          }
          match name {
              "NR" => return Ok(Value::num(self.nr)),
@@ -1011,7 +1051,7 @@ index 1f5266f..567c420 100644
              "FILENAME" => return Ok(Value::str(self.filename.clone())),
              "SUBSEP" => return Ok(Value::str(self.subsep.clone())),
              "RSTART" => return Ok(Value::num(self.match_start as f64 + 1.0)),
-@@ -1140,6 +1460,7 @@ impl Interp {
+@@ -1140,6 +1480,7 @@ impl Interp {
              Expr::Var(name) => match name.as_str() {
                  "NR" => self.nr = v.to_num(),
                  "NF" => {
@@ -1019,7 +1059,7 @@ index 1f5266f..567c420 100644
                      let old = self.nf as usize;
                      let n = if v.to_num() < 0.0 {
                          0
-@@ -1147,15 +1468,18 @@ impl Interp {
+@@ -1147,15 +1488,18 @@ impl Interp {
                          v.to_num() as usize
                      };
                      self.nf = n as f64;
@@ -1042,7 +1082,7 @@ index 1f5266f..567c420 100644
                  "FILENAME" => self.filename = self.conv_str(&v),
                  "SUBSEP" => self.subsep = self.conv_str(&v),
                  "RSTART" => self.match_start = (v.to_num() - 1.0) as usize,
-@@ -1163,6 +1487,8 @@ impl Interp {
+@@ -1163,6 +1507,8 @@ impl Interp {
                  "CONVFMT" => self.convfmt = self.conv_str(&v),
                  "OFMT" => self.ofmt = self.conv_str(&v),
                  "IGNORECASE" => {
@@ -1051,7 +1091,7 @@ index 1f5266f..567c420 100644
                      let s = self.conv_str(&v);
                      let t = s.trim();
                      self.ignorecase =
-@@ -1181,8 +1507,14 @@ impl Interp {
+@@ -1181,8 +1527,14 @@ impl Interp {
                              },
                          );
                      } else {
@@ -1068,7 +1108,7 @@ index 1f5266f..567c420 100644
                      }
                  }
              },
-@@ -1195,7 +1527,8 @@ impl Interp {
+@@ -1195,7 +1547,8 @@ impl Interp {
                      if v.is_array() {
                          return Err("array in field assign".into());
                      }
@@ -1078,7 +1118,7 @@ index 1f5266f..567c420 100644
                      if (i as f64) > self.nf {
                          self.nf = i as f64;
                      }
-@@ -1264,8 +1597,7 @@ impl Interp {
+@@ -1264,8 +1617,7 @@ impl Interp {
          match name {
              "length" => {
                  if args.is_empty() {
@@ -1088,7 +1128,7 @@ index 1f5266f..567c420 100644
                  }
                  let v = self.eval(&args[0])?;
                  if let Value::Array(a) = v {
-@@ -1339,10 +1671,8 @@ impl Interp {
+@@ -1339,10 +1691,8 @@ impl Interp {
                  a.borrow_mut().clear();
                  let parts = split_fields(&s, &fs, self.ignorecase);
                  for (i, p) in parts.iter().enumerate() {
@@ -1101,7 +1141,7 @@ index 1f5266f..567c420 100644
                  }
                  Ok(Value::num(parts.len() as f64))
              }
-@@ -1453,9 +1783,8 @@ impl Interp {
+@@ -1453,9 +1803,8 @@ impl Interp {
              }
              "match" => {
                  let v = self.eval(&args[0])?;
@@ -1113,7 +1153,7 @@ index 1f5266f..567c420 100644
                      Ok(Value::num(self.match_start as f64 + 1.0))
                  } else {
                      self.match_start = 0;
-@@ -1856,6 +2185,108 @@ impl Interp {
+@@ -1856,6 +2205,108 @@ impl Interp {
      }
  }
  
@@ -1222,7 +1262,7 @@ index 1f5266f..567c420 100644
  fn default_print() -> Stmt {
      Stmt::Print(vec![Expr::Field(Box::new(Expr::Num(0.0)))], None)
  }
-@@ -1958,29 +2389,112 @@ thread_local! {
+@@ -1958,29 +2409,112 @@ thread_local! {
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -1340,7 +1380,7 @@ index 1f5266f..567c420 100644
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +2502,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1988,7 +2522,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -1349,7 +1389,7 @@ index 1f5266f..567c420 100644
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +2511,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1997,8 +2531,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
          }
          cache.insert(pat, built.clone());
          match built {
@@ -1360,7 +1400,7 @@ index 1f5266f..567c420 100644
          }
      })
  }
-@@ -2030,33 +2544,37 @@ fn inf_str(n: f64) -> String {
+@@ -2030,33 +2564,37 @@ fn inf_str(n: f64) -> String {
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {

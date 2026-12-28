@@ -388,8 +388,23 @@ Six layers, all recorded, none overstated:
   332 -> 160 ms, `{}` 229 -> 54 ms (gawk ~48 ms). awk remains
   slower than gawk on every workload measured, no parity
   claim; the remaining floor is record reading, $0 storage,
-  and interpreter dispatch (a plain-variable `c++` alone costs
-  ~50 ms per 400k records through the general assign path).
+  and interpreter dispatch. A sixth step updates a
+  plain-variable `c++`/`c--`/`++c`/`--c` in place (one globals
+  lookup and `set_num` on the existing slot, instead of
+  eval_num's read plus assign's remove+get_mut replacing the
+  whole Scalar; special variables, arrays, and field/index
+  targets keep the general path), and drops a duplicate
+  globals lookup from plain-variable `+=`. Measured
+  2026-12-27, same corpus/host under heavy parallel load,
+  median of 15 interleaved runs, output sha256 identical,
+  386-case differential vs the previous build clean (376 of
+  them also byte-identical to gawk; the other 10 are
+  pre-existing divergences, unchanged): `{c++}` 109 -> 84 ms
+  (1.30x, gawk ~56 ms, gap 1.9x -> 1.5x), `/oxidation/ {c++}`
+  154 -> 131 ms (1.18x, gawk ~79 ms, gap 1.65x), `{s+=$2}`
+  229 -> 217 ms, `{}` unchanged ~53 ms (gawk ~47 ms). Binary
+  size unchanged at 2,483,080 B. awk remains slower than gawk
+  on every workload measured, no parity claim.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on

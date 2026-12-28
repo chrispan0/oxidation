@@ -272,6 +272,15 @@ build_findutils() {
 # `{}` 229 -> 54 ms, median of 12 interleaved runs, same
 # corpus/host under heavy parallel load, gawk ~77/113/48 ms,
 # still slower than gawk on every workload, no parity claim.
+# A sixth step updates plain-variable c++/c--/++c/--c in place
+# (one globals lookup, set_num on the existing slot; specials,
+# arrays and field/index targets keep the general path) and
+# drops a duplicate globals lookup from plain-variable +=:
+# {c++} 109 -> 84 ms, /oxidation/ {c++} 154 -> 131 ms,
+# {s+=$2} 229 -> 217 ms, {} unchanged ~53 ms, median of 15
+# interleaved runs, same corpus/host under heavy parallel
+# load, gawk ~56/79/117/47 ms, still slower than gawk on
+# every workload, no parity claim. Binary size unchanged.
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
