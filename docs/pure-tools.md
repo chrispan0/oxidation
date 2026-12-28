@@ -853,8 +853,9 @@ Six layers, all recorded, none overstated:
   maximal run of union bytes at least the minimum match
   length; only those runs reach the NFA) plus an eight-word
   NFA mask (at most 1023 states) decide these shapes
-  exactly; counts over 1023 states keep the ordinary path,
-  as do `-w`/`-x`/`-o`/colour/context; the non-ASCII chunk
+  exactly; counts over 1023 states keep the ordinary path
+  except same-set shapes (next patch), as do
+  `-w`/`-x`/`-o`/colour/context; the non-ASCII chunk
   guards are unchanged. No general faster-than-GNU claim
   beyond these measured workloads.
   `packaging/tools/patches/uu_grep-0.2.0-unanchored-run-prefilter.patch`.
@@ -863,6 +864,41 @@ Six layers, all recorded, none overstated:
   difference against GNU grep 3.11 was already present
   before the patch. Same drop/fail-closed rule as the
   patches above.
+- **grep same-set class shapes are decided by run length
+  (local patch).** Multi-atom variable class shapes whose
+  atoms all carry the identical byte set
+  (`grep -Ec '[0-9]{600,}[0-9]+$'`, `'[0-9]{200,}[0-9]+'`)
+  still ran the NFA step per byte from the anchored edge or
+  over a qualifying run, and counts over 1023 states
+  (`'[0-9]{1100,}[0-9]+$'`) kept one regex search per line.
+  Measured 2026-12-27 on BITSoc over a 149 MB / 1.5M-line
+  synthetic log and a 158 MB / 500k-line match corpus with
+  a 220-digit run ending every line (interleaved medians
+  of 5, GNU grep 3.11, output identical before/after/GNU
+  on every row): `-Ec '[0-9]{600,}[0-9]+$'` 277 ms before,
+  35 ms patched, GNU 263; match-corpus
+  `'[0-9]{200,}[0-9]+'` 967 -> 254 ms, GNU 747;
+  `'[0-9]{1100,}[0-9]+$'` 2819 -> 38 ms, GNU 268. The sum
+  of identical-set atoms' count intervals is contiguous,
+  so a match is exactly a run of set bytes reaching the
+  total minimum at the anchored edge (or anywhere,
+  unanchored), and a capped run-length count decides the
+  line with no NFA at any repetition count; lines shorter
+  than the minimum skip the scan. Sets are compared after
+  `-i` folding and negation. Disjoint,
+  overlapping-but-not-identical and literal-primary shapes
+  keep their existing paths, non-identical counts over
+  1023 states keep the ordinary path, as do
+  `-w`/`-x`/`-o`/colour/context; the non-ASCII chunk
+  guards are unchanged. No general faster-than-GNU claim
+  beyond these measured workloads.
+  `packaging/tools/patches/uu_grep-0.2.0-same-set-run-count.patch`.
+  A 37440-case differential against the before binary
+  showed zero stdout/exit-code differences apart from 12
+  cases where the before binary timed out on the regex
+  path and the patched binary answers as GNU does, and
+  zero new differences against GNU grep 3.11. Same
+  drop/fail-closed rule as the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and

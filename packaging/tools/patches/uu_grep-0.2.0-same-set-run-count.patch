@@ -1,0 +1,421 @@
+Same-set class shapes decided by capped run-length count
+
+Upstream uu_grep 0.2.0 (with the twelve local patches before
+this one, ending in unanchored-run-prefilter) decides
+multi-atom variable class shapes whose atoms all carry the
+identical byte set with the exact NFA subset simulation
+(`[0-9]{600,}[0-9]+$` on an eight-word mask, step cost per
+byte from the anchored edge), scans a qualifying run byte by
+byte with start-state injection for the unanchored form
+(`[0-9]{200,}[0-9]+` on a match corpus), and rejects counts
+over 1023 NFA states (`[0-9]{1100,}[0-9]+$`) to one
+Oniguruma search per line. Measured 2026-12-27 on BITSoc
+over a 149 MB / 1.5M-line synthetic log and a 158 MB /
+500k-line match corpus with a 220-digit run ending every
+line (interleaved medians of 5, GNU grep 3.11, output
+identical before/after/GNU on every row, host load high
+from parallel work): -Ec "[0-9]{600,}[0-9]+$" 277 ms before
+vs GNU 263, "[0-9]{200,}[0-9]+" on the match corpus 967 vs
+747, "[0-9]{1100,}[0-9]+$" 2819 vs 268.
+
+Fix: a no-literal multi-atom variable plan whose atoms all
+carry the identical byte set (compared after `-i` folding
+and negation, so `[A-Z]+[a-z]+$` under `-i` and
+`[^0-9]+[^0-9]+$` qualify as the byte scan sees them)
+carries its total repetition bounds instead of an NFA. The
+sum of the atoms' count intervals is the contiguous
+interval [min, max], so a match is exactly a run of set
+bytes of some length in that interval: under a single
+anchor or none, a run reaching min matches by its first
+(or last) min bytes and a match needs such a run, so
+counting the anchored-edge (or longest) run capped at min
+decides the line; under both anchors the whole line must
+be set bytes with length in the interval. Lines shorter
+than min skip the scan entirely. Such plans build neither
+the NFA nor the union-set run prefilter, at any repetition
+count, over the 1023-state bound included. Disjoint,
+overlapping-but-not-identical and literal-primary shapes
+keep their existing paths, as do `-w`/`-x`/`-o`/colour/
+context; the non-ASCII chunk guards are unchanged.
+
+After: "[0-9]{600,}[0-9]+$" 35 ms, match-corpus
+"[0-9]{200,}[0-9]+" 254 ms, "[0-9]{1100,}[0-9]+$" 38 ms,
+all output identical before/after/GNU. No general
+faster-than-GNU claim beyond these measured workloads. A
+37440-case differential against the before binary showed
+zero stdout/exit-code differences apart from 12 cases
+where the before binary timed out on the regex path and
+the patched binary answers as GNU does, and zero new
+differences against GNU grep 3.11 (441 pre-existing,
+identical before/after). Zero added unsafe.
+
+--- a/src/matcher.rs
++++ b/src/matcher.rs
+@@ -148,6 +148,19 @@
+     /// are too common to pay for the extra pass) and every
+     /// non-NFA plan.
+     pub run_prefilter: Option<Box<RunPrefilter>>,
++    /// Total repetition bounds `(min, max)` for a no-literal
++    /// multi-atom variable plan whose atoms all carry the
++    /// identical byte set (`[0-9]{600,}[0-9]+$`,
++    /// `[0-9]{200,}[0-9]+`): the sum of the atoms' count
++    /// intervals is the contiguous interval `[min, max]`
++    /// (unbounded above when `max` is `None`), so a match is
++    /// exactly a run of set bytes whose length reaches `min`
++    /// at the anchored edge (or anywhere, unanchored), and a
++    /// capped run-length count decides the line with no NFA
++    /// at any repetition count. Such plans build neither
++    /// [`ClassPlan::scan_nfa`] nor [`ClassPlan::run_prefilter`].
++    /// `None` for every other plan shape.
++    pub same_set: Option<(usize, Option<usize>)>,
+     /// Exact NFAs for the atom sequences either side of a
+     /// literal primary (`=[0-9]+[0-9]+$`, `[0-9]+[0-9]+=$`),
+     /// index 0 before the primary (scanned backwards from it),
+@@ -1293,7 +1306,13 @@
+ /// plan with a minimum match length of at least 32 bytes
+ /// additionally carries the union-set run prefilter in
+ /// [`ClassPlan::run_prefilter`], so lines without a long
+-/// enough run of union-set bytes never reach the NFA.
++/// enough run of union-set bytes never reach the NFA. A
++/// multi-atom variable plan whose atoms all carry the
++/// identical byte set (`[0-9]{600,}[0-9]+$`) needs neither:
++/// its total count interval is contiguous, so a capped
++/// run-length count decides it exactly at any repetition
++/// count, over the NFA state bound included (see
++/// [`ClassPlan::same_set`]).
+ fn build_class_plan(pattern: &str, mode: RegexMode, ignore_case: bool) -> Option<ClassPlan> {
+     if pattern.is_empty() || !pattern.is_ascii() || mode == RegexMode::Fixed {
+         return None;
+@@ -1503,6 +1522,36 @@
+     // states; over the bound the plan is rejected and the
+     // regex path keeps the pattern. (With no literal run
+     // every atom is a class atom.)
++    // Identical-set atoms (`[0-9]{600,}[0-9]+$`): the sum of
++    // the count intervals is contiguous, so the driver
++    // decides the line by a capped run-length count and no
++    // NFA is built, whatever the repetition counts. The sets
++    // compared here already carry `-i` folding and negation,
++    // so `[A-Z]+[a-z]+` under `-i` and `[^0-9]+[^0-9]+`
++    // qualify exactly as the byte scan sees them.
++    let same_set = if no_literal && fixed_total.is_none() && atoms.len() > 1 {
++        let first_set = match &atoms[0] {
++            ClassAtom::Class { set, .. } => Some(set),
++            ClassAtom::Lit(_) => None,
++        };
++        let identical = first_set.is_some_and(|first| {
++            atoms.iter().all(|atom| match atom {
++                ClassAtom::Class { set, .. } => set == first,
++                ClassAtom::Lit(_) => false,
++            })
++        });
++        if identical {
++            let max_total = atoms.iter().try_fold(0usize, |total, atom| match atom {
++                ClassAtom::Class { max, .. } => max.map(|max| total + max as usize),
++                ClassAtom::Lit(_) => None,
++            });
++            Some((min_total, max_total))
++        } else {
++            None
++        }
++    } else {
++        None
++    };
+     let mut scan_backward = false;
+     let mut scan_nfa = None;
+     if no_literal && fixed_total.is_none() && atoms.len() > 1 {
+@@ -1517,7 +1566,7 @@
+         // direction decides a both-anchored plan exactly. An
+         // unanchored plan scans forwards with injection.
+         scan_backward = anchor_end;
+-        if !disjoint || (!anchor_start && !anchor_end) {
++        if same_set.is_none() && (!disjoint || (!anchor_start && !anchor_end)) {
+             scan_nfa = Some(build_class_nfa(&atoms, scan_backward)?);
+         }
+     }
+@@ -1592,6 +1641,7 @@
+         scan_backward,
+         scan_nfa,
+         run_prefilter,
++        same_set,
+         side_nfa,
+         scan_range,
+         needs_ascii,
+@@ -2403,10 +2453,8 @@
+             for p in [
+                 "ERROR",               // no class atom
+                 "^ERROR$",             // sequence plan owns it
+-                "[0-9]{1100,}[0-9]+$",  // overlapping, over the NFA state bound
+-                "[0-9]{1,1100}[0-9]+$", // bounded counts over the bound
+-                "[0-9]{1100,}[0-9]+",   // unanchored, over the bound
+-                "[A-Z]{1100,}[0-9]+",   // unanchored disjoint, over the bound
++                "[A-Z]{1100,}[0-9]+",  // unanchored disjoint, over the bound
++                "[0-9]{1100,}[0-8]+$", // overlapping, not identical, over the bound
+                 "ms=[0-9]{3}.$",       // dot
+                 "ms=([0-9]{3})$",      // group
+                 "ms=[0-9]{3}|x",       // alternation (BRE: literal |, checked below)
+@@ -2502,16 +2550,15 @@
+             assert_eq!(plan.scan_backward, backward, "pattern {p:?}");
+         }
+         // Overlapping anchored and every unanchored multi-atom
+-        // variable shape carry an NFA; anchored disjoint ones
+-        // keep greedy run counting.
++        // variable shape carry an NFA, unless every atom
++        // carries the identical set (same-set run counting,
++        // below); anchored disjoint ones keep greedy run
++        // counting.
+         for p in [
+-            "[0-9]+[0-9]+$",
+-            "[0-9]+[0-9]+",
+             "[A-Z]+[0-9]+",
+-            "[0-9]{200,}[0-9]+$",
+-            "[0-9]{300,}[0-9]+$",
+-            "[0-9]{600,}[0-9]+$",
+-            "[0-9]{600,}[0-9]+",
++            "[A-Z]{200,}[0-9]+",
++            "[A-Z]{600,}[0-9]+",
++            "[0-9]+[0-8]+$",
+         ] {
+             assert!(
+                 build_class_plan(p, RegexMode::Extended, false)
+@@ -2527,13 +2574,49 @@
+                 .scan_nfa
+                 .is_none()
+         );
++        // Identical-set atoms carry same-set bounds and build
++        // neither an NFA nor a prefilter, at any count: the
++        // total count interval is contiguous, so a capped
++        // run-length count decides the line. Over the NFA
++        // state bound included.
++        for (p, bounds) in [
++            ("[0-9]+[0-9]+$", (2, None)),
++            ("[0-9]{600,}[0-9]+$", (601, None)),
++            ("[0-9]{200,}[0-9]+", (201, None)),
++            ("[0-9]{1100,}[0-9]+", (1101, None)),
++            ("[0-9]{1,200}[0-9]{1,2}$", (2, Some(202))),
++            ("[^0-9]+[^0-9]+$", (2, None)),
++        ] {
++            let plan = build_class_plan(p, RegexMode::Extended, false)
++                .unwrap_or_else(|| panic!("pattern {p:?} should be a class plan"));
++            assert_eq!(plan.same_set, Some(bounds), "pattern {p:?}");
++            assert!(plan.scan_nfa.is_none(), "pattern {p:?}");
++            assert!(plan.run_prefilter.is_none(), "pattern {p:?}");
++        }
++        // Under `-i` the folded sets decide identity.
++        assert_eq!(
++            build_class_plan("[A-Z]+[a-z]+$", RegexMode::Extended, true)
++                .unwrap()
++                .same_set,
++            Some((2, None))
++        );
++        assert!(
++            build_class_plan("[A-Z]+[0-9]+", RegexMode::Extended, false)
++                .unwrap()
++                .same_set
++                .is_none()
++        );
+         // The union-set run prefilter rides only on unanchored
+         // NFA plans with a minimum match of at least 32 bytes.
+-        let plan = build_class_plan("[0-9]{200,}[0-9]+", RegexMode::Extended, false).unwrap();
++        let plan = build_class_plan("[A-Z]{200,}[0-9]+", RegexMode::Extended, false).unwrap();
+         let prefilter = plan.run_prefilter.expect("prefilter");
+         assert_eq!(prefilter.min_run, 201);
+-        assert!(prefilter.table[b'7' as usize] && !prefilter.table[b'x' as usize]);
+-        for p in ["[0-9]+[0-9]+", "[0-9]{200,}[0-9]+$", "^[0-9]{200,}[0-9]+"] {
++        assert!(
++            prefilter.table[b'A' as usize]
++                && prefilter.table[b'7' as usize]
++                && !prefilter.table[b'x' as usize]
++        );
++        for p in ["[A-Z]+[0-9]+", "[A-Z]{200,}[0-9]+$", "^[A-Z]{200,}[0-9]+"] {
+             assert!(
+                 build_class_plan(p, RegexMode::Extended, false)
+                     .unwrap()
+--- a/src/searcher.rs
++++ b/src/searcher.rs
+@@ -1484,6 +1484,9 @@
+     if let [ClassAtom::Class { set, min, max }] = &plan.atoms[..] {
+         return class_run_matches(set, *min, *max, plan, line);
+     }
++    if let Some((min_total, max_total)) = plan.same_set {
++        return class_same_set_line_matches(plan, min_total, max_total, line);
++    }
+     if let Some(nfa) = &plan.scan_nfa {
+         if !plan.anchor_start && !plan.anchor_end {
+             if let Some(prefilter) = &plan.run_prefilter {
+@@ -1559,6 +1562,82 @@
+     }
+ }
+ 
++/// Whether `line` matches a same-set multi-atom variable
++/// plan (`[0-9]{600,}[0-9]+$`, `[0-9]{200,}[0-9]+`), where
++/// every atom carries the identical byte set. Exact: the sum
++/// of the atoms' count intervals is the contiguous interval
++/// `[min_total, max_total]`, so a match is exactly a run of
++/// set bytes of some length in that interval. Under a single
++/// anchor (or none) a run reaching `min_total` therefore
++/// matches by its first (or last) `min_total` bytes, and a
++/// match needs such a run, so counting the anchored-edge (or
++/// longest) run capped at `min_total` decides the line.
++/// Under both anchors the whole line must be set bytes with
++/// length in the interval. Lines shorter than `min_total`
++/// skip the scan entirely.
++fn class_same_set_line_matches(
++    plan: &ClassPlan,
++    min_total: usize,
++    max_total: Option<usize>,
++    line: &[u8],
++) -> bool {
++    if min_total == 0 && !(plan.anchor_start && plan.anchor_end) {
++        // An empty match exists in every line under a single
++        // anchor or none; both anchors fall through to the
++        // whole-line check below (`^[0-9]*[0-9]*$` matches
++        // any all-digit line, not only the empty one).
++        return true;
++    }
++    if line.len() < min_total {
++        return false;
++    }
++    let ClassAtom::Class { set, .. } = &plan.atoms[0] else {
++        return false; // same-set plans hold only class atoms
++    };
++    if plan.anchor_start && plan.anchor_end {
++        return max_total.map_or(true, |max| line.len() <= max)
++            && line.iter().all(|&b| scan_contains(plan, set, b));
++    }
++    if plan.anchor_end {
++        let mut run = 0usize;
++        for &byte in line.iter().rev() {
++            if !scan_contains(plan, set, byte) {
++                return false;
++            }
++            run += 1;
++            if run >= min_total {
++                return true;
++            }
++        }
++        return false;
++    }
++    if plan.anchor_start {
++        let mut run = 0usize;
++        for &byte in line {
++            if !scan_contains(plan, set, byte) {
++                return false;
++            }
++            run += 1;
++            if run >= min_total {
++                return true;
++            }
++        }
++        return false;
++    }
++    let mut run = 0usize;
++    for &byte in line {
++        if scan_contains(plan, set, byte) {
++            run += 1;
++            if run >= min_total {
++                return true;
++            }
++        } else {
++            run = 0;
++        }
++    }
++    false
++}
++
+ /// Whether `line` matches an overlapping anchored multi-atom
+ /// plan, by exact NFA subset simulation from the anchored edge
+ /// (backwards from the line end when `scan_backward`, so the
+@@ -2233,6 +2312,7 @@
+             scan_backward: anchor_end,
+             scan_nfa: None,
+             run_prefilter: None,
++            same_set: None,
+             side_nfa: [None, None],
+             scan_range: None,
+             needs_ascii: false,
+@@ -2623,4 +2703,85 @@
+         let third = 202 + 252 + 6;
+         assert_eq!(next_class_line(&p, &hay, 0), Some((third, third + 5 + 201 + 5)));
+     }
++
++    #[test]
++    fn class_scan_same_set_shapes() {
++        fn same_set_plan(
++            atoms: Vec<ClassAtom>,
++            anchor_start: bool,
++            anchor_end: bool,
++            bounds: (usize, Option<usize>),
++        ) -> ClassPlan {
++            let mut p = class_plan(atoms, usize::MAX, anchor_start, anchor_end);
++            p.same_set = Some(bounds);
++            p
++        }
++        // [0-9]{600,}[0-9]+$ needs a trailing digit run of at
++        // least 601; 600 digits and a broken run do not match.
++        let p = same_set_plan(
++            vec![digit_class(600, None), digit_class(1, None)],
++            false,
++            true,
++            (601, None),
++        );
++        let mut hay = vec![b'7'; 600];
++        hay.push(b'\n');
++        hay.extend_from_slice(b"junk ");
++        hay.extend_from_slice(&[b'7'; 601]);
++        hay.push(b'\n');
++        hay.extend_from_slice(&[b'7'; 700]);
++        hay.extend_from_slice(b"x\n");
++        assert_eq!(next_class_line(&p, &hay, 0), Some((601, 601 + 5 + 601)));
++        // [0-9]{200,}[0-9]+ unanchored: a qualifying run after
++        // junk matches; broken and short runs do not.
++        let p = same_set_plan(
++            vec![digit_class(200, None), digit_class(1, None)],
++            false,
++            false,
++            (201, None),
++        );
++        let mut hay = vec![b'7'; 200];
++        hay.extend_from_slice(b"x\nshort\njunk ");
++        hay.extend_from_slice(&[b'7'; 201]);
++        hay.extend_from_slice(b" tail\n");
++        assert_eq!(next_class_line(&p, &hay, 0), Some((208, 208 + 5 + 201 + 5)));
++        // ^[0-9]{1,2}[0-9]{1,2}$ both anchors: whole line of
++        // digits, length in [2, 4].
++        let p = same_set_plan(
++            vec![digit_class(1, Some(2)), digit_class(1, Some(2))],
++            true,
++            true,
++            (2, Some(4)),
++        );
++        assert_eq!(
++            next_class_line(&p, b"1\n12345\n12x\n1234\n", 0),
++            Some((12, 16))
++        );
++        // ^[0-9]+[0-9]+ prefix run of at least two.
++        let p = same_set_plan(
++            vec![digit_class(1, None), digit_class(1, None)],
++            true,
++            false,
++            (2, None),
++        );
++        assert_eq!(next_class_line(&p, b"1x\nx12\n12x\n", 0), Some((7, 10)));
++        // [0-9]*[0-9]*$ empty-matchable: every line matches.
++        let p = same_set_plan(
++            vec![digit_class(0, None), digit_class(0, None)],
++            false,
++            true,
++            (0, None),
++        );
++        assert_eq!(next_class_line(&p, b"abc\n", 0), Some((0, 3)));
++        // ^[0-9]*[0-9]*$ both anchors: any all-digit line,
++        // including the empty one, but no other line.
++        let p = same_set_plan(
++            vec![digit_class(0, None), digit_class(0, None)],
++            true,
++            true,
++            (0, None),
++        );
++        assert_eq!(next_class_line(&p, b"abc\n123\n", 0), Some((4, 7)));
++        assert_eq!(next_class_line(&p, b"\n", 0), Some((0, 0)));
++    }
+ }
