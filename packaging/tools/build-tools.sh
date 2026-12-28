@@ -545,6 +545,32 @@ build_findutils() {
 # on every case; the 1 mismatch is pre-existing
 # (typeof of a just-created element). Crate tests 39/39.
 # Binary +4096 B (2,528,136 -> 2,532,232, fat LTO).
+# An eleventh step removes per-call allocation for
+# extra-local parameters: they bind to a still-untyped
+# globals slot (Scalar::untyped) instead of an eagerly
+# allocated deferred-alias cell + callers Vec + alias-map
+# entry + active_params name clone on every call, the
+# alias is created only when an extra local is forwarded
+# still untyped, and parameter-name Strings recycle
+# through a bounded pool (keys recovered with remove_entry
+# on restore) instead of a fresh clone per bind/restore.
+# typeof/scalar-read typing/array materialization/delete/
+# split/shadowing semantics unchanged. 400k-line corpus /
+# 400k-iteration BEGIN loops, BITSoc host at loadavg
+# ~0.7-1.3, median of 7 interleaved runs, output sha256
+# identical to gawk/before/after: two extra locals
+# 1089 -> 634 ms (gawk 220), four extra locals
+# 1569 -> 850 ms (gawk 235), unused extra locals BEGIN
+# loop 843 -> 386 ms (gawk 96), assigned 992 -> 484 ms
+# (gawk 112), extra-local array 1102 -> 751 ms (gawk
+# 219); controls within load noise, still slower than
+# gawk overall, no parity claim. 99-case differential vs
+# gawk 5.3.1 (extra-local typing/forwarding/recursion/
+# shadowing, general grid): 0 regressions, before/after
+# identical on every case, 2 pre-existing gawk mismatches
+# (nested-array element assignment, typeof after match()
+# array argument). Crate tests 39/39. Binary size
+# unchanged (2,532,232 B).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

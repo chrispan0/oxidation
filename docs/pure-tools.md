@@ -577,7 +577,35 @@ Six layers, all recorded, none overstated:
   matching before and after with 0 regressions and
   before/after identical on every case; the 1 mismatch
   is pre-existing (typeof of a just-created element).
-  Crate tests 39/39. Binary +4096 B.
+  Crate tests 39/39. Binary +4096 B. An eleventh step
+  removes per-call allocation for extra-local parameters
+  (the locals-by-convention parameters past the arguments):
+  they bind to a still-untyped globals slot instead of an
+  eagerly allocated deferred-alias cell, callers Vec,
+  alias-map entry and active_params name clone on every
+  call, parameter-name Strings are recycled through a
+  bounded pool instead of cloned per bind/restore, and the
+  alias is created only when an extra local is forwarded
+  to another function still untyped; typeof, scalar-read
+  typing, array materialization, delete, split and
+  shadowing semantics are unchanged. 400,000-line corpus /
+  400,000-iteration `BEGIN` loops, BITSoc host at loadavg
+  ~0.7-1.3, median of 7 interleaved runs, output sha256
+  identical to gawk/before/after: two extra locals
+  1089 -> 634 ms (gawk 220), four extra locals
+  1569 -> 850 ms (gawk 235), unused extra locals in a
+  `BEGIN` loop 843 -> 386 ms (gawk 96), assigned extra
+  locals 992 -> 484 ms (gawk 112), extra-local array
+  1102 -> 751 ms (gawk 219); one/two-parameter, printf,
+  assoc, sum and empty controls within load noise, still
+  slower than gawk overall, no parity claim. A 99-case
+  differential vs gawk 5.3.1 (extra-local typeof/typing/
+  array/delete/split/forwarding/recursion/shadowing,
+  general grid) has 0 regressions and before/after
+  identical on every case; the 2 mismatches vs gawk are
+  pre-existing (nested-array element assignment, typeof
+  after match() array argument). Crate tests 39/39.
+  Binary size unchanged (2,532,232 B).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
