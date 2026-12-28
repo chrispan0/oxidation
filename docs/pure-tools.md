@@ -487,6 +487,21 @@ Six layers, all recorded, none overstated:
   sha256 identical to gawk/before/after: medians within
   load noise of before, still slower than gawk on every
   workload except the empty action, no parity claim.
+  A seventh step borrows the string form in
+  `substr`/`length` instead of cloning the whole string
+  and slices ASCII `substr` input by bytes instead of
+  collecting a `Vec<char>` per call (non-ASCII keeps the
+  char path): a substr/concat/length record workload
+  755 -> 644 ms and a BEGIN substr/concat loop
+  224 -> 161 ms, median of 11 interleaved runs on a
+  400,000-line corpus under heavy parallel load, gawk
+  ~203/44 ms, output sha256 identical on 13 workloads;
+  other workloads within load noise, still slower than
+  gawk overall, no parity claim. A reconstructed
+  493-case differential vs gawk 5.3.1 is 490 matching
+  before and after with 0 regressions (3 pre-existing
+  mismatches: `f(b[1])` nested arrays, `RLENGTH` -1 on
+  no match, `ENVIRON` count).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on

@@ -421,6 +421,25 @@ build_findutils() {
 # within load noise of before, still slower than gawk
 # on every workload except the empty action, no parity
 # claim.
+# A seventh step borrows the string form in substr/length
+# (conv_cow instead of a conv_str clone of the whole string)
+# and slices ASCII substr input by bytes instead of
+# collecting a Vec<char> per call (non-ASCII keeps the char
+# path; the input snapshot still precedes start/len
+# evaluation): `{s=substr($2,1,4) "-" $3; c+=length(s)}`
+# 755 -> 644 ms and a BEGIN substr/concat loop 224 -> 161 ms,
+# median of 11 interleaved runs, 400k-line corpus, BITSoc
+# host under heavy parallel load (loadavg ~26-31), gawk
+# ~203/44 ms, output sha256 identical to gawk/before/after
+# on 13 workloads; other workloads within load noise, still
+# slower than gawk overall, no parity claim. Reconstructed
+# 493-case differential vs gawk 5.3.1 (342 substr grid, 50
+# pow, 49 typing/array/exit families, 30 arithmetic, 22
+# length/general): 490 matching before and after, 0
+# regressions, before/after identical on every case; the 3
+# mismatches are pre-existing (f(b[1]) nested arrays,
+# RLENGTH -1 on no match, ENVIRON count). Binary size
+# unchanged.
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
