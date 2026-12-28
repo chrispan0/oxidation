@@ -461,7 +461,32 @@ Six layers, all recorded, none overstated:
   sha256 identical to gawk/before except the two fixed
   programs: record workloads within load noise, scalar
   user-function calls ~5% slower, still slower than gawk
-  on every workload, no parity claim.
+  on every workload, no parity claim. Further correctness
+  fixes (2026-12-27): a scalar read types a still-untyped
+  variable as an unassigned scalar (`print b; print
+  typeof(b)` prints `unassigned`, and array use after a
+  scalar read is fatal, as in gawk; `typeof`/`isarray` and
+  passing the variable on still do not type it); using an
+  array in a scalar context is fatal (`print b`, `b = 5`,
+  `b = a`, `b++`, `b += 1`, assigning to `ARGV`/`ENVIRON`,
+  an array parameter read as a scalar; previously empty
+  output or a panic; `length(array)` stays the element
+  count); array use of a parameter already read as a
+  scalar in the same or a forwarding frame is fatal;
+  `exit`/`next`/`nextfile` inside a function unwind to
+  the calling rule (`exit` runs `END` with its code,
+  `next` skips the record; `next` from `BEGIN`/`END` is
+  fatal, and direct `next`/`nextfile` in `BEGIN`/`END`
+  is a parse error). Differential vs gawk 5.3.1
+  (stdout+exit code): 294 cases 191 -> 293 matching, no
+  regressions; the 1 remaining case is an unassigned
+  element passed as an array parameter (`f(b[1])`,
+  nested-array semantics, pre-existing). Bench sanity on
+  a 400,000-line corpus, median of 9 interleaved runs
+  under heavy parallel load (loadavg ~25-29), output
+  sha256 identical to gawk/before/after: medians within
+  load noise of before, still slower than gawk on every
+  workload except the empty action, no parity claim.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on

@@ -142,7 +142,17 @@ diff --git a/src/interp.rs b/src/interp.rs
          let mut a = a.borrow_mut();
          a.insert("0".into(), Value::str(base.to_string()));
          for (i, o) in operands.iter().enumerate() {
-@@ -174,17 +231,17 @@
+@@ -165,6 +222,9 @@
+         if e == BROKEN_PIPE {
+             return 0;
+         }
++        if e == EXIT_FLOW {
++            return self.exit_code.unwrap_or(0);
++        }
+         let _ = self.flush_out();
+         let _ = writeln!(self.stderr, "awk: {}", e);
+         2
+@@ -174,17 +234,17 @@
          if let Err(e) = self.run_begin() {
              return self.fail(&e);
          }
@@ -167,7 +177,7 @@ diff --git a/src/interp.rs b/src/interp.rs
          }
  
          if let Err(e) = self.run_end() {
-@@ -196,7 +253,7 @@
+@@ -196,7 +256,7 @@
      /// Walk ARGV[1..ARGC): `name=value` operands assign variables, the rest
      /// are files. Operands apply in order while input is read, so BEGIN sees
      /// them unset. With no file operand the standard input is read.
@@ -176,7 +186,7 @@ diff --git a/src/interp.rs b/src/interp.rs
          let mut read_file = false;
          let mut i = 1i64;
          while (i as f64) < self.argc {
-@@ -232,15 +289,15 @@
+@@ -232,15 +292,15 @@
                          let _ = self.flush_out();
                          let _ = writeln!(self.stderr, "awk: cannot open {}: {}", s, e);
                          self.exit_code = Some(2);
@@ -197,7 +207,7 @@ diff --git a/src/interp.rs b/src/interp.rs
              }
          }
          if !read_file {
-@@ -249,13 +306,10 @@
+@@ -249,13 +309,10 @@
              self.filename = "-".into();
              self.fnr = 0.0;
              if let Err(e) = self.run_input() {
@@ -215,7 +225,7 @@ diff --git a/src/interp.rs b/src/interp.rs
      }
  
      /// Flush and close every file/pipe opened by print redirections.
-@@ -276,10 +330,13 @@
+@@ -276,12 +333,28 @@
      }
  
      fn run_begin(&mut self) -> Result<(), String> {
@@ -224,15 +234,32 @@ diff --git a/src/interp.rs b/src/interp.rs
              if matches!(rule.pattern, Some(Pattern::Begin)) {
 -                let action = rule.action.clone().unwrap_or_else(default_print);
 -                if let Flow::Exit(c) = self.exec_stmt(&action)? {
+-                    self.exit_code = Some(c);
+-                    return Ok(());
 +                let flow = match &rule.action {
-+                    Some(action) => self.exec_stmt(action)?,
-+                    None => self.exec_stmt(&default_print())?,
++                    Some(action) => self.exec_stmt(action),
++                    None => self.exec_stmt(&default_print()),
 +                };
-+                if let Flow::Exit(c) = flow {
-                     self.exit_code = Some(c);
-                     return Ok(());
++                match flow {
++                    Ok(Flow::Exit(c)) => {
++                        self.exit_code = Some(c);
++                        return Ok(());
++                    }
++                    Ok(Flow::Next) => {
++                        return Err("`next' cannot be called from a `BEGIN' rule".into());
++                    }
++                    Err(e) if e == NEXT_FLOW => {
++                        return Err("`next' cannot be called from a `BEGIN' rule".into());
++                    }
++                    // exit inside a function called from BEGIN:
++                    // exit_code is set, END still runs
++                    Err(e) if e == EXIT_FLOW => return Ok(()),
++                    Err(e) => return Err(e),
++                    Ok(_) => {}
                  }
-@@ -289,10 +346,13 @@
+             }
+         }
+@@ -289,12 +362,28 @@
      }
  
      fn run_end(&mut self) -> Result<(), String> {
@@ -241,15 +268,32 @@ diff --git a/src/interp.rs b/src/interp.rs
              if matches!(rule.pattern, Some(Pattern::End)) {
 -                let action = rule.action.unwrap_or_else(default_print);
 -                if let Flow::Exit(c) = self.exec_stmt(&action)? {
+-                    self.exit_code = Some(c);
+-                    return Ok(());
 +                let flow = match &rule.action {
-+                    Some(action) => self.exec_stmt(action)?,
-+                    None => self.exec_stmt(&default_print())?,
++                    Some(action) => self.exec_stmt(action),
++                    None => self.exec_stmt(&default_print()),
 +                };
-+                if let Flow::Exit(c) = flow {
-                     self.exit_code = Some(c);
-                     return Ok(());
++                match flow {
++                    Ok(Flow::Exit(c)) => {
++                        self.exit_code = Some(c);
++                        return Ok(());
++                    }
++                    Ok(Flow::Next) => {
++                        return Err("`next' cannot be called from a `END' rule".into());
++                    }
++                    Err(e) if e == NEXT_FLOW => {
++                        return Err("`next' cannot be called from a `END' rule".into());
++                    }
++                    // exit inside a function called from END:
++                    // its code replaces any earlier exit code
++                    Err(e) if e == EXIT_FLOW => return Ok(()),
++                    Err(e) => return Err(e),
++                    Ok(_) => {}
                  }
-@@ -303,24 +363,26 @@
+             }
+         }
+@@ -303,24 +392,26 @@
  
      /// Read main input from the shared stdin handle (same as getline).
      fn run_input(&mut self) -> Result<(), String> {
@@ -287,7 +331,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  break;
              }
          }
-@@ -329,44 +391,124 @@
+@@ -329,44 +420,124 @@
  
      fn run_stream<R: Read>(&mut self, r: R) -> Result<(), String> {
          let mut reader = BufReader::new(r);
@@ -433,7 +477,7 @@ diff --git a/src/interp.rs b/src/interp.rs
      }
  
      /// Join the current fields with OFS into $0 (after a field assignment).
-@@ -377,34 +519,242 @@
+@@ -377,34 +548,294 @@
              if i > 1 {
                  out.push_str(&self.ofs);
              }
@@ -535,16 +579,45 @@ diff --git a/src/interp.rs b/src/interp.rs
 +                }
 +                Ok(self.fields.get(i).map(|sc| sc.num()).unwrap_or(0.0))
 +            }
-+            Expr::Var(name)
-+                if name != "length"
-+                    && !is_special_var(name)
-+                    && (self.arrays.is_empty() || !self.arrays.contains_key(name)) =>
-+            {
++            Expr::Var(name) if name != "length" && !is_special_var(name) => {
++                if !self.arrays.is_empty() && self.arrays.contains_key(name) {
++                    return Err(format!(
++                        "attempt to use array `{}` in a scalar context",
++                        name
++                    ));
++                }
++                if !self.aliases.is_empty()
++                    && self
++                        .aliases
++                        .get(name)
++                        .is_some_and(|a| a.cell.borrow().array.is_some())
++                {
++                    return Err(format!(
++                        "attempt to use array `{}` in a scalar context",
++                        name
++                    ));
++                }
 +                self.mark_scalar_use(name);
 +                match self.globals.get(name) {
 +                    Some(Value::Scalar(sc)) => Ok(sc.num()),
-+                    Some(_) => Ok(self.eval(e)?.to_num()),
-+                    None => Ok(0.0),
++                    Some(_) => Err(format!(
++                        "attempt to use array `{}` in a scalar context",
++                        name
++                    )),
++                    None => {
++                        // a scalar read types a still-untyped
++                        // variable as an unassigned scalar, as
++                        // in gawk: typeof becomes "unassigned"
++                        // and later array use is fatal. Passing
++                        // the variable on (suppress) does not.
++                        if !self.suppress_scalar_mark
++                            && (self.aliases.is_empty()
++                                || !self.aliases.contains_key(name))
++                        {
++                            self.globals.insert(name.clone(), Value::uninit());
++                        }
++                        Ok(0.0)
++                    }
 +                }
 +            }
 +            _ => Ok(self.eval(e)?.to_num()),
@@ -570,6 +643,16 @@ diff --git a/src/interp.rs b/src/interp.rs
 +            && (self.arrays.is_empty() || !self.arrays.contains_key(name))
 +        {
 +            if !self.aliases.is_empty() {
++                if self
++                    .aliases
++                    .get(name)
++                    .is_some_and(|a| a.cell.borrow().array.is_some())
++                {
++                    return Err(format!(
++                        "attempt to use array `{}` in a scalar context",
++                        name
++                    ));
++                }
 +                self.mark_scalar_use(name);
 +                self.aliases.remove(name);
 +            }
@@ -684,6 +767,19 @@ diff --git a/src/interp.rs b/src/interp.rs
  
      fn exec_main_rules(&mut self) -> Result<Flow, String> {
 -        for (idx, rule) in self.rules.clone().iter().enumerate() {
++        // exit/next inside a function called from a pattern or
++        // action unwinds as a sentinel error; convert it back
++        // to the flow the rule boundary already handles
++        match self.exec_main_rules_inner() {
++            Err(e) if e == EXIT_FLOW => {
++                Ok(Flow::Exit(self.exit_code.unwrap_or(0)))
++            }
++            Err(e) if e == NEXT_FLOW => Ok(Flow::Next),
++            other => other,
++        }
++    }
++
++    fn exec_main_rules_inner(&mut self) -> Result<Flow, String> {
 +        for (idx, rule) in Rc::clone(&self.rules).iter().enumerate() {
              if let Some(p) = &rule.pattern {
                  match p {
@@ -694,7 +790,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                              continue;
                          }
                      }
-@@ -423,8 +773,10 @@
+@@ -423,8 +854,10 @@
                              }
                              self.rng_active.insert(idx, true);
                          }
@@ -707,7 +803,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                          let end = self.eval(b)?;
                          if self.truthy(&end) {
                              self.rng_active.insert(idx, false);
-@@ -433,8 +785,11 @@
+@@ -433,8 +866,11 @@
                      }
                  }
              }
@@ -721,7 +817,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  Flow::Next => return Ok(Flow::Next),
                  Flow::Exit(c) => {
                      self.exit_code = Some(c);
-@@ -462,44 +817,40 @@
+@@ -462,44 +898,40 @@
      }
  
      /// Compile a regex, honoring IGNORECASE. Patterns are cached because
@@ -786,7 +882,7 @@ diff --git a/src/interp.rs b/src/interp.rs
      }
  
      // ----- statements -----
-@@ -590,10 +941,7 @@
+@@ -590,14 +1022,26 @@
                  Ok(Flow::Normal)
              }
              Stmt::ForIn(vars, arr, body) => {
@@ -798,7 +894,26 @@ diff --git a/src/interp.rs b/src/interp.rs
                  let mut keys: Vec<String> = arr.borrow().keys().cloned().collect();
                  keys.sort();
                  for k in keys {
-@@ -636,32 +984,49 @@
+                     for v in vars {
++                        if self.arrays.contains_key(v)
++                            || self
++                                .aliases
++                                .get(v)
++                                .is_some_and(|a| a.cell.borrow().array.is_some())
++                        {
++                            return Err(format!(
++                                "attempt to use array `{}` in a scalar context",
++                                v
++                            ));
++                        }
++                        if !self.aliases.is_empty() {
++                            self.mark_scalar_use(v);
++                            self.aliases.remove(v);
++                        }
+                         self.globals.insert(v.clone(), Value::str(k.clone()));
+                     }
+                     match self.exec_stmt(body)? {
+@@ -636,32 +1080,49 @@
                  Ok(Flow::Return(v))
              }
              Stmt::Delete(name, idx) => {
@@ -857,7 +972,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                      }
                  }
                  out.push_str(&self.ors);
-@@ -759,20 +1124,12 @@
+@@ -759,20 +1220,12 @@
              Expr::Str(s) => Ok(Value::str(s.clone())),
              Expr::Regex(r) => {
                  // a regexp constant used as a value is `$0 ~ /re/`
@@ -881,7 +996,7 @@ diff --git a/src/interp.rs b/src/interp.rs
              }
              // multi subscript: parts joined with SUBSEP
              Expr::Sublist(list) => {
-@@ -795,7 +1152,7 @@
+@@ -795,7 +1248,7 @@
                      }
                  };
                  let k = self.subscript_key(idx)?;
@@ -890,7 +1005,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  // any reference to an element creates it, like gawk does
                  let mut b = a.borrow_mut();
                  if !b.contains_key(&k) {
-@@ -810,122 +1167,131 @@
+@@ -810,122 +1263,141 @@
                  Ok(v)
              }
              Expr::PlusAssign(t, r) => {
@@ -937,6 +1052,16 @@ diff --git a/src/interp.rs b/src/interp.rs
 +                        return Ok(v);
 +                    }
 +                    if !self.aliases.is_empty() {
++                        if self
++                            .aliases
++                            .get(name)
++                            .is_some_and(|a| a.cell.borrow().array.is_some())
++                        {
++                            return Err(format!(
++                                "attempt to use array `{}` in a scalar context",
++                                name
++                            ));
++                        }
 +                        self.mark_scalar_use(name);
 +                        self.aliases.remove(name);
 +                    }
@@ -1098,7 +1223,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  Ok(Value::str(s))
              }
              Expr::Lt(a, b) => self.cmp_op(a, b, |o| o == std::cmp::Ordering::Less),
-@@ -936,15 +1302,15 @@
+@@ -936,15 +1408,15 @@
              Expr::Ne(a, b) => self.cmp_op(a, b, |o| o != std::cmp::Ordering::Equal),
              Expr::Match(a, b) => {
                  let x = self.eval(a)?;
@@ -1120,7 +1245,7 @@ diff --git a/src/interp.rs b/src/interp.rs
              }
              Expr::And(a, b) => {
                  let x = self.eval(a)?;
-@@ -973,7 +1339,7 @@
+@@ -973,7 +1445,7 @@
              Expr::InArray(idx, arr) => {
                  let iv = self.eval(idx)?;
                  let k = self.conv_str(&iv);
@@ -1129,7 +1254,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  Ok(Value::num(if a.borrow().contains_key(&k) {
                      1.0
                  } else {
-@@ -995,31 +1361,53 @@
+@@ -995,31 +1467,53 @@
          sstr(v, &self.convfmt)
      }
  
@@ -1197,7 +1322,7 @@ diff --git a/src/interp.rs b/src/interp.rs
          }
      }
  
-@@ -1060,6 +1448,19 @@
+@@ -1060,6 +1554,19 @@
          }
      }
  
@@ -1217,7 +1342,7 @@ diff --git a/src/interp.rs b/src/interp.rs
      fn subscript_key(&mut self, e: &Expr) -> Result<String, String> {
          let v = self.eval(e)?;
          if v.is_array() {
-@@ -1068,8 +1469,75 @@
+@@ -1068,8 +1575,86 @@
          Ok(self.conv_str(&v))
      }
  
@@ -1242,6 +1367,17 @@ diff --git a/src/interp.rs b/src/interp.rs
 +        if !self.aliases.is_empty()
 +            && let Some(alias) = self.aliases.get(name).cloned()
 +        {
++            if alias.cell.borrow().array.is_none()
++                && alias.cell.borrow().scalar_used
++            {
++                // the parameter was already read/assigned as a
++                // scalar in this frame (or a forwarding frame):
++                // array use now is fatal, as in gawk
++                return Err(format!(
++                    "attempt to use scalar parameter `{}` as an array",
++                    name
++                ));
++            }
 +            let (a, callers) = {
 +                let mut cell = alias.cell.borrow_mut();
 +                let a = match &cell.array {
@@ -1295,7 +1431,7 @@ diff --git a/src/interp.rs b/src/interp.rs
              if name == "ENVIRON" && a.borrow().is_empty() {
                  for (k, v) in std::env::vars() {
                      a.borrow_mut().insert(k, Value::str(v));
-@@ -1088,18 +1556,32 @@
+@@ -1088,18 +1673,32 @@
          a
      }
  
@@ -1329,26 +1465,79 @@ diff --git a/src/interp.rs b/src/interp.rs
              "FILENAME" => return Ok(Value::str(self.filename.clone())),
              "SUBSEP" => return Ok(Value::str(self.subsep.clone())),
              "RSTART" => return Ok(Value::num(self.match_start as f64 + 1.0)),
-@@ -1114,9 +1596,9 @@
+@@ -1114,32 +1713,136 @@
              }
              "ARGIND" => return Ok(Value::num(self.argind)),
              "ARGC" => return Ok(Value::num(self.argc)),
 -            "ARGV" => return Ok(Value::Array(self.ensure_array("ARGV"))),
-+            "ARGV" => return Ok(Value::Array(self.ensure_array_raw("ARGV"))),
-             "ENVIRON" => {
+-            "ENVIRON" => {
 -                let a = self.ensure_array("ENVIRON");
-+                let a = self.ensure_array_raw("ENVIRON");
-                 if a.borrow().is_empty() {
-                     for (k, v) in std::env::vars() {
-                         a.borrow_mut().insert(k, Value::str(v));
-@@ -1133,6 +1615,72 @@
+-                if a.borrow().is_empty() {
+-                    for (k, v) in std::env::vars() {
+-                        a.borrow_mut().insert(k, Value::str(v));
+-                    }
+-                }
++            "ARGV" | "ENVIRON" => {
++                // array-valued specials: only an array context
++                // (passing on, typeof/isarray -- both suppress
++                // the scalar mark) may read them whole
++                if self.suppress_scalar_mark {
++                    return Ok(Value::Array(self.ensure_array_raw(name)));
++                }
++                return Err(format!(
++                    "attempt to use array `{}` in a scalar context",
++                    name
++                ));
++            }
++            _ => {}
++        }
++        if let Some(a) = self.arrays.get(name) {
++            if self.suppress_scalar_mark {
++                return Ok(Value::Array(a.clone()));
++            }
++            return Err(format!(
++                "attempt to use array `{}` in a scalar context",
++                name
++            ));
++        }
++        if !self.aliases.is_empty()
++            && let Some(a) = self
++                .aliases
++                .get(name)
++                .and_then(|alias| alias.cell.borrow().array.clone())
++        {
++            // materialized through another parameter aliasing
++            // the same caller variable
++            if self.suppress_scalar_mark {
+                 return Ok(Value::Array(a));
+             }
+-            _ => {}
+-        }
+-        if let Some(a) = self.arrays.get(name) {
+-            return Ok(Value::Array(a.clone()));
++            return Err(format!(
++                "attempt to use array `{}` in a scalar context",
++                name
++            ));
+         }
+         if let Some(v) = self.globals.get(name) {
              return Ok(v.clone());
          }
++        // a scalar read types a still-untyped variable as an
++        // unassigned scalar, as in gawk (typeof "unassigned",
++        // later array use fatal); passing it on, typeof and
++        // isarray suppress the mark and leave it untyped
++        if !self.suppress_scalar_mark {
++            self.globals.insert(name.to_string(), Value::uninit());
++        }
          Ok(Value::uninit())
-+    }
-+
+     }
+ 
 +    /// Write field `i` (already evaluated), rebuilding $0/NF.
 +    fn assign_field(&mut self, i: usize, v: Value) -> Result<(), String> {
++        if v.is_array() {
++            return Err("attempt to use array in a scalar context".into());
++        }
 +        if i == 0 {
 +            let s = self.conv_str(&v);
 +            self.set_record(&s);
@@ -1411,10 +1600,13 @@ diff --git a/src/interp.rs b/src/interp.rs
 +            }
 +        };
 +        Ok(Value::num(total))
-     }
- 
++    }
++
      fn assign(&mut self, target: &Expr, v: Value) -> Result<(), String> {
-@@ -1140,6 +1688,7 @@
++        if v.is_array() {
++            return Err("attempt to use array in a scalar context".into());
++        }
+         match target {
              Expr::Var(name) => match name.as_str() {
                  "NR" => self.nr = v.to_num(),
                  "NF" => {
@@ -1422,7 +1614,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                      let old = self.nf as usize;
                      let n = if v.to_num() < 0.0 {
                          0
-@@ -1147,15 +1696,18 @@
+@@ -1147,15 +1850,18 @@
                          v.to_num() as usize
                      };
                      self.nf = n as f64;
@@ -1445,7 +1637,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  "FILENAME" => self.filename = self.conv_str(&v),
                  "SUBSEP" => self.subsep = self.conv_str(&v),
                  "RSTART" => self.match_start = (v.to_num() - 1.0) as usize,
-@@ -1163,6 +1715,8 @@
+@@ -1163,6 +1869,8 @@
                  "CONVFMT" => self.convfmt = self.conv_str(&v),
                  "OFMT" => self.ofmt = self.conv_str(&v),
                  "IGNORECASE" => {
@@ -1454,34 +1646,48 @@ diff --git a/src/interp.rs b/src/interp.rs
                      let s = self.conv_str(&v);
                      let t = s.trim();
                      self.ignorecase =
-@@ -1172,6 +1726,13 @@
+@@ -1172,35 +1880,41 @@
                  "ARGIND" => self.argind = v.to_num(),
                  "ARGC" => self.argc = v.to_num(),
                  _ => {
-+                    // scalar (or array) assignment types the
-+                    // variable: an aliased parameter no longer
-+                    // forwards array use to its caller
+-                    if v.is_array() {
+-                        self.arrays.insert(
+-                            name.clone(),
+-                            match v {
+-                                Value::Array(a) => a,
+-                                _ => unreachable!(),
+-                            },
+-                        );
++                    // assigning to an array (including ARGV/
++                    // ENVIRON and a parameter materialized as
++                    // an array through an alias) is fatal, as
++                    // in gawk; it does not replace the array
++                    if name == "ARGV"
++                        || name == "ENVIRON"
++                        || (!self.arrays.is_empty() && self.arrays.contains_key(name))
++                        || (!self.aliases.is_empty()
++                            && self
++                                .aliases
++                                .get(name)
++                                .is_some_and(|a| a.cell.borrow().array.is_some()))
++                    {
++                        return Err(format!(
++                            "attempt to use array `{}` in a scalar context",
++                            name
++                        ));
++                    }
++                    // scalar assignment types the variable: an
++                    // aliased parameter no longer forwards
++                    // array use to its caller
 +                    if !self.aliases.is_empty() {
 +                        self.mark_scalar_use(name);
 +                        self.aliases.remove(name);
 +                    }
-                     if v.is_array() {
-                         self.arrays.insert(
-                             name.clone(),
-@@ -1181,26 +1742,20 @@
-                             },
-                         );
++                    if let Some(slot) = self.globals.get_mut(name) {
++                        *slot = v;
                      } else {
 -                        self.arrays.remove(name);
--                        self.globals.insert(name.clone(), v);
-+                        if !self.arrays.is_empty() {
-+                            self.arrays.remove(name);
-+                        }
-+                        if let Some(slot) = self.globals.get_mut(name) {
-+                            *slot = v;
-+                        } else {
-+                            self.globals.insert(name.clone(), v);
-+                        }
+                         self.globals.insert(name.clone(), v);
                      }
                  }
              },
@@ -1504,7 +1710,7 @@ diff --git a/src/interp.rs b/src/interp.rs
              }
              Expr::Index(arr, sub) => {
                  let arr_name = match &**arr {
-@@ -1208,7 +1763,7 @@
+@@ -1208,7 +1922,7 @@
                      _ => return Err("bad array assign".into()),
                  };
                  let k = self.subscript_key(sub)?;
@@ -1513,7 +1719,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  if v.is_array() {
                      // nested not supported as value - replace element
                      a.borrow_mut().insert(k, Value::uninit());
-@@ -1224,48 +1779,187 @@
+@@ -1224,48 +1938,213 @@
      fn call(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
          // user functions
          if let Some(fd) = self.funcs.get(name).cloned() {
@@ -1676,6 +1882,10 @@ diff --git a/src/interp.rs b/src/interp.rs
              let result = match self.exec_stmt(&fd.body) {
 -                Ok(Flow::Return(v)) => v.unwrap_or_else(Value::uninit),
 +                Ok(Flow::Return(v)) => Ok(v.unwrap_or_else(Value::uninit)),
++                // exit/next inside a function unwinds to the
++                // rule boundary (parameters are restored below
++                // either way); gawk runs END after exit with
++                // the exit code, and next skips the record
                  Ok(Flow::Exit(c)) => {
                      self.exit_code = Some(c);
 -                    return Err("exit".into());
@@ -1685,8 +1895,9 @@ diff --git a/src/interp.rs b/src/interp.rs
 -                    self.restore_locals(&saved);
 -                    return Err(e);
 -                }
-+                    Err("exit".to_string())
++                    Err(EXIT_FLOW.to_string())
 +                }
++                Ok(Flow::Next) => Err(NEXT_FLOW.to_string()),
 +                Ok(_) => Ok(Value::uninit()),
 +                Err(e) => Err(e),
              };
@@ -1723,10 +1934,31 @@ diff --git a/src/interp.rs b/src/interp.rs
 -                    let v = self.get_field(0);
 -                    return Ok(Value::num(self.conv_str(&v).chars().count() as f64));
 +                    return Ok(Value::num(self.record_str().chars().count() as f64));
++                }
++                // length(array) is the element count (gawk
++                // extension), an array context; length of a
++                // still-untyped variable is a scalar read and
++                // types it, as in gawk
++                if let Expr::Var(name) = &args[0] {
++                    if name == "ARGV" || name == "ENVIRON" {
++                        let a = self.ensure_array_raw(name);
++                        return Ok(Value::num(a.borrow().len() as f64));
++                    }
++                    if let Some(a) = self.arrays.get(name) {
++                        return Ok(Value::num(a.borrow().len() as f64));
++                    }
++                    if !self.aliases.is_empty()
++                        && let Some(a) = self
++                            .aliases
++                            .get(name)
++                            .and_then(|alias| alias.cell.borrow().array.clone())
++                    {
++                        return Ok(Value::num(a.borrow().len() as f64));
++                    }
                  }
                  let v = self.eval(&args[0])?;
                  if let Value::Array(a) = v {
-@@ -1335,18 +2029,26 @@
+@@ -1335,18 +2214,26 @@
                  } else {
                      self.fs.clone()
                  };
@@ -1758,7 +1990,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  let re_src = self.regex_of(&args[0])?;
                  let r = self.eval(&args[1])?;
                  let repl = self.conv_str(&r);
-@@ -1371,7 +2073,10 @@
+@@ -1371,7 +2258,10 @@
                      })
                      .into_owned()
                  };
@@ -1770,7 +2002,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  if count > 0 && is_lvalue(&target) {
                      self.assign(&target, Value::str(out))?;
                  }
-@@ -1452,10 +2157,17 @@
+@@ -1452,10 +2342,17 @@
                  Ok(Value::str(self.conv_str(&v).to_uppercase()))
              }
              "match" => {
@@ -1791,7 +2023,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                      Ok(Value::num(self.match_start as f64 + 1.0))
                  } else {
                      self.match_start = 0;
-@@ -1577,12 +2289,30 @@
+@@ -1577,12 +2474,30 @@
                      },
                      _ => false,
                  };
@@ -1823,7 +2055,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                          _ => "untyped",
                      },
                      Value::Scalar(sc) if sc.numval => "number",
-@@ -1595,7 +2325,13 @@
+@@ -1595,7 +2510,13 @@
                  if args.len() != 1 {
                      return Err(format!("isarray: expected 1 argument, got {}", args.len()));
                  }
@@ -1838,7 +2070,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  Ok(Value::num(if v.is_array() { 1.0 } else { 0.0 }))
              }
              "systime" => {
-@@ -1819,7 +2555,7 @@
+@@ -1819,7 +2740,7 @@
          } else {
              src_name.clone()
          };
@@ -1847,7 +2079,7 @@ diff --git a/src/interp.rs b/src/interp.rs
          let mut entries: Vec<(String, Value)> = src
              .borrow()
              .iter()
-@@ -1832,7 +2568,7 @@
+@@ -1832,7 +2753,7 @@
              // asorti: the index strings become the values of the result
              entries.sort_by(|a, b| a.0.cmp(&b.0));
          }
@@ -1856,7 +2088,7 @@ diff --git a/src/interp.rs b/src/interp.rs
          dst.borrow_mut().clear();
          for (i, (k, v)) in entries.into_iter().enumerate() {
              let out = if name == "asort" { v } else { Value::str(k) };
-@@ -1841,9 +2577,12 @@
+@@ -1841,9 +2762,12 @@
          Ok(Value::num(n as f64))
      }
  
@@ -1872,7 +2104,7 @@ diff --git a/src/interp.rs b/src/interp.rs
                  Some(v) => {
                      self.globals.insert(k.clone(), v.clone());
                  }
-@@ -1851,9 +2590,128 @@
+@@ -1851,9 +2775,128 @@
                      self.globals.remove(k);
                  }
              }
@@ -2004,7 +2236,23 @@ diff --git a/src/interp.rs b/src/interp.rs
  }
  
  fn default_print() -> Stmt {
-@@ -1958,29 +2816,112 @@
+@@ -1863,6 +2906,15 @@
+ /// Sentinel error: stdout went away (broken pipe). Reported as a silent
+ /// successful exit, the way every Unix filter behaves when piped into `head`.
+ const BROKEN_PIPE: &str = "\u{1}broken-pipe\u{1}";
++
++/// Sentinel errors: `exit`/`next` executed inside a user
++/// function. They unwind the call stack as errors (restoring
++/// each frame's parameters on the way) and are converted back
++/// to Flow at the rule boundary: exit still runs END with its
++/// code, next skips the record; next from BEGIN/END is fatal
++/// as in gawk. The exit code travels in `exit_code`.
++const EXIT_FLOW: &str = "\u{1}exit-flow\u{1}";
++const NEXT_FLOW: &str = "\u{1}next-flow\u{1}";
+ 
+ /// True when stdout is a terminal, so output must be flushed per record.
+ fn stdout_is_tty() -> bool {
+@@ -1958,29 +3010,112 @@
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -2122,7 +2370,7 @@ diff --git a/src/interp.rs b/src/interp.rs
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +2929,7 @@
+@@ -1988,7 +3123,7 @@
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -2131,7 +2379,7 @@ diff --git a/src/interp.rs b/src/interp.rs
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +2938,8 @@
+@@ -1997,8 +3132,8 @@
          }
          cache.insert(pat, built.clone());
          match built {
@@ -2142,7 +2390,7 @@ diff --git a/src/interp.rs b/src/interp.rs
          }
      })
  }
-@@ -2030,33 +2971,37 @@
+@@ -2030,33 +3165,37 @@
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {
@@ -2508,7 +2756,53 @@ diff --git a/src/parser.rs b/src/parser.rs
              }
              Tok::Getline => {
                  // getline [var] [< file | | cmd]
-@@ -1117,3 +1269,78 @@
+@@ -969,7 +1121,45 @@
+     let (funcs, rest) = split_functions(src)?;
+     let mut p = Parser::new(&rest)?;
+     let prog = p.parse_program()?;
++    // gawk rejects next/nextfile directly in a BEGIN/END
++    // action at parse time (nothing runs, exit 1); inside a
++    // function they are legal and act on the calling rule
++    let Program::Rules(rules) = &prog;
++    {
++        for rule in rules {
++            let where_ = match rule.pattern {
++                Some(Pattern::Begin) => Some("BEGIN"),
++                Some(Pattern::End) => Some("END"),
++                _ => None,
++            };
++            if let (Some(w), Some(action)) = (where_, &rule.action)
++                && let Some(kw) = find_next(action)
++            {
++                return Err(format!("`{}' used in {} action", kw, w));
++            }
++        }
++    }
+     Ok((funcs, prog))
++}
++
++/// First `next`/`nextfile` statement nested in `st`, if any.
++fn find_next(st: &Stmt) -> Option<&'static str> {
++    match st {
++        Stmt::Next => Some("next"),
++        Stmt::Nextfile => Some("nextfile"),
++        Stmt::Block(list) => list.iter().find_map(find_next),
++        Stmt::If(_, t, f) => {
++            find_next(t).or_else(|| f.as_deref().and_then(find_next))
++        }
++        Stmt::While(_, body) | Stmt::DoWhile(body, _) => find_next(body),
++        Stmt::For(init, _, step, body) => init
++            .as_deref()
++            .and_then(find_next)
++            .or_else(|| step.as_deref().and_then(find_next))
++            .or_else(|| find_next(body)),
++        Stmt::ForIn(_, _, body) => find_next(body),
++        _ => None,
++    }
+ }
+ 
+ /// Split out `function name(a,b) { ... }` definitions from program text.
+@@ -1117,3 +1307,78 @@
      // expose pos via a method - add to Lexer
      lx.pos()
  }
