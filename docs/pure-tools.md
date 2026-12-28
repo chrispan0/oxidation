@@ -510,8 +510,8 @@ Six layers, all recorded, none overstated:
   non-ASCII byte keeps the regex path under `-i`/`-w`, where
   folded code points and word-ness are the engine's table;
   plain `-v` needs no fallback. Anchored and `.*`-joined
-  literals are covered by the next patch; class shapes such as
-  `-Ec 'ms=[0-9]{3}$'` (564 vs 221 ms) still trail GNU.
+  literals are covered by the next patch, and literal-plus-class
+  shapes by the one after that.
   `packaging/tools/patches/uu_grep-0.2.0-invert-word-literal.patch`
   reuses the existing literal needles; terminator-bearing
   fixed-string needles and `-x`/`-o`/colour/context keep the
@@ -547,13 +547,54 @@ Six layers, all recorded, none overstated:
   segments are byte-exact on any input. `-w` with a sequence
   plan, alternation, classes, other quantifiers, empty
   segments and `-x`/`-o`/colour/context keep the ordinary
-  path; class shapes still trail GNU (`-Ec 'ms=[0-9]{3}$'`
-  600 vs 302 ms, unchanged).
+  path; class shapes are covered by the next patch.
   `packaging/tools/patches/uu_grep-0.2.0-anchored-dotstar-literal.patch`
   also fixes the non-ASCII fallback print driver dropping the
   line that reaches `-m`. A 44308-case differential against
   the before binary showed zero stdout/exit-code differences.
   Same drop/fail-closed rule as the patches above.
+- **grep literal-plus-class shapes take the substring fast
+  path (local patch).** Class shapes were excluded from the
+  literal fast path, so `grep -Ec 'ms=[0-9]{3}$'` ran one regex
+  search per line. Measured 2026-12-27 on BITSoc over a
+  116 MB / 1.5M-line synthetic log (interleaved medians of 5,
+  GNU grep 3.11, output identical before/after/GNU on every
+  row; the corpus carries an `ms=NNN` suffix and an `errors=`
+  field on every line, so a required-literal prefilter alone
+  would candidate every line): `-Ec 'ms=[0-9]{3}$'` 521 ms
+  before, 118 ms patched, GNU 284; print `ms=1[0-9]{2}$`
+  283 -> 79 ms (GNU 195); `-vEc` 479 -> 119 ms (GNU 316);
+  `-iEc 'MS=[0-9]{3}$'` 825 -> 144 ms (GNU 187);
+  `-Ec 'ms=[0-9]+$'` 548 -> 106 ms (GNU 296);
+  `-Ec 'errors=[0-9]+'` 453 -> 104 ms (GNU 269);
+  `-Ec '^[0-9]{4}-[0-9]{2}-[0-9]{2}'` 436 -> 106 ms
+  (GNU 159); `-Ec 'id=[0-9]{6}'` 536 -> 108 ms (GNU 230);
+  `-Ec 'code=[A-Z]{2}[0-9]{2}'` 447 -> 101 ms (GNU 1814);
+  `-Erc` over a 2000-file tree 47 -> 24 ms (GNU 32). A pattern
+  reducing to printable-ASCII literal runs plus character-class
+  atoms (bracket classes including POSIX names, Perl
+  `\d`/`\s`/`\w`, BRE `\s`/`\S`; `{n}`/`{n,m}`/`{n,}`/`+`/`*`/`?`
+  on class atoms only), with optional `^`/`$` anchors, is
+  scanned by substring search on its longest literal run and
+  each candidate line verified exactly atom by atom; `-v` and
+  `-i` reuse the existing complement/lowering machinery. A
+  chunk with any non-ASCII byte keeps the regex path for
+  classes that can match non-ASCII code points (negated, most
+  POSIX, `\d`/`\s`/`\w`) and under `-i`; positive explicit
+  ASCII sets are byte-exact on any input. `-w` with a class
+  plan, alternation, groups, dot, quantified literals, stacked
+  or lazy quantifiers and `-x`/`-o`/colour/context keep the
+  ordinary path; class shapes with no scanning literal still
+  trail GNU (`-Ec '[0-9]{3}$'` 1719 vs 273 ms, unchanged;
+  `-Ec '[A-Z]{4,5}'` 565 vs GNU 1423, also unchanged). No
+  general faster-than-GNU claim beyond these measured
+  workloads.
+  `packaging/tools/patches/uu_grep-0.2.0-class-shape-literal.patch`.
+  A 28394-case differential against the before binary showed
+  zero stdout/stderr/exit-code differences, and zero
+  stdout/exit-code differences against GNU grep 3.11 on the
+  21382 GNU-compared cases. Same drop/fail-closed rule as the
+  patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
