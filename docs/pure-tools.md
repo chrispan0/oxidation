@@ -646,9 +646,9 @@ Six layers, all recorded, none overstated:
   atom, and anchored multi-atom variable plans with disjoint
   adjacent class sets (greedy run counting from the anchor).
   Unanchored multi-atom variable shapes with no literal
-  (`[A-Z]+[0-9]+`) and anchored ones with overlapping adjacent
-  sets (`[0-9]+[0-9]+$`) keep the ordinary path, as do
-  `-w`/`-x`/`-o`/colour/context. Non-ASCII chunks keep the
+  (`[A-Z]+[0-9]+`) keep the ordinary path, as do
+  `-w`/`-x`/`-o`/colour/context; anchored ones with
+  overlapping adjacent sets are covered by the next patch. Non-ASCII chunks keep the
   regex path for `-i`, for every POSIX class (the engine
   matches Arabic-Indic digits for `[[:digit:]]` and U+00A0
   for `[[:blank:]]`, probed), for negated and Perl classes,
@@ -661,6 +661,41 @@ Six layers, all recorded, none overstated:
   3.11 (843 pre-existing differences, all identical
   before/after, mostly binary/invalid-UTF-8 handling). Same
   drop/fail-closed rule as the patches above.
+- **grep overlapping anchored class shapes take the fast path
+  (local patch).** Anchored multi-atom class shapes whose
+  adjacent sets overlap (`grep -Ec '[0-9]+[0-9]+$'`) still ran
+  one regex search per line, and a literal primary with an
+  overlapping variable side (`grep -Ec '=[0-9]+[0-9]+$'`)
+  verified each candidate with an allocating DP. Measured
+  2026-12-27 on BITSoc over a 149 MB / 1.5M-line synthetic log
+  (interleaved medians under load, GNU grep 3.11, output
+  identical before/after/GNU on every row): `-Ec
+  '[0-9]+[0-9]+$'` 3669 ms before, 96 ms patched, GNU 303;
+  `-vEc '[0-9]+[0-9]+$'` 3566 -> 96 ms (GNU 317); `-Ec
+  '^[0-9]+[0-9]+$'` 1308 -> 69 ms (GNU 160); `-Ec
+  '[0-9]*[0-9]+$'` 6796 -> 89 ms (GNU 330); `-Ec
+  '=[0-9]+[0-9]+$'` 5908 -> 269 ms (GNU 289); `-iEc
+  '[a-z]+[a-z]+$'` 10451 -> 84 ms (GNU 21923). An exact NFA
+  subset simulation over per-atom repetition counts (u128
+  mask, at most 127 states) scans from the anchored edge,
+  stopping at accept under a single anchor or when the mask
+  empties; either side of a literal primary with two or more
+  variable atoms uses the same NFA instead of the DP.
+  Unanchored multi-atom variable shapes (`[0-9]+[0-9]+` 481 ms
+  vs GNU 68, unchanged) and counts over the state bound
+  (`[0-9]{200,}[0-9]+$` 2448 ms vs GNU 287, unchanged) keep
+  the ordinary path, as do `-w`/`-x`/`-o`/colour/context; the
+  non-ASCII chunk guards are unchanged. No general
+  faster-than-GNU claim beyond these measured workloads.
+  `packaging/tools/patches/uu_grep-0.2.0-overlapping-anchored-class.patch`.
+  A 12582-case differential against the before binary plus
+  192 fuzz cases showed zero stdout/stderr/exit-code
+  differences apart from 39 long-line cases where the before
+  binary panicked on the regex retry limit and the patched
+  binary answers as GNU does, and zero new stdout/exit-code
+  differences against GNU grep 3.11 (698 pre-existing
+  differences, identical before/after). Same drop/fail-closed
+  rule as the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
