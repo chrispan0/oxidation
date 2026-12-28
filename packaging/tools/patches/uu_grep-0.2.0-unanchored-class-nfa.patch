@@ -1,0 +1,323 @@
+Route unanchored multi-atom class shapes to the exact NFA scan
+
+Upstream uu_grep 0.2.0 (with the nine local patches before this
+one, ending in overlapping-anchored-class) only takes its
+buffer-at-a-time path for no-literal multi-atom variable class
+shapes when an anchor pins the scan to a line edge. Unanchored
+shapes such as grep -Ec "[0-9]+[0-9]+" and "[A-Z]+[0-9]+" kept
+one Oniguruma search per line and trailed GNU: measured
+2026-12-27 on BITSoc over a 168 MB / 1.5M-line synthetic log
+(interleaved medians of 5, GNU grep 3.11, output identical
+before/after/GNU on every row), -Ec "[0-9]+[0-9]+" 503 ms
+before vs GNU 80, "[A-Z]+[0-9]+" 527 vs 988, and the
+no-match "[a-z]+[0-9]+" 4716 vs 16862.
+
+Fix: the same exact NFA subset simulation over per-atom
+repetition counts as the overlapping-anchored patch (u128
+mask, at most 127 states), scanned forwards with the initial
+state injected before each byte, so the mask holds every
+count state reachable by a match starting at or before the
+current position and the accept bit sets exactly when some
+substring ending there matches. Overlapping and disjoint
+adjacent sets both take it; anchored disjoint shapes keep
+greedy run counting. Shapes whose counts need more than 127
+states (e.g. [0-9]{200,}[0-9]+, [A-Z]{200,}[0-9]+) keep the
+regex path, as do -w/-x/-o/colour/context via the existing
+eligibility gate. The non-ASCII chunk guards are unchanged:
+-i, POSIX, negated and Perl classes and empty-matchable
+plans keep non-ASCII chunks on the regex path; positive
+explicit ASCII sets are byte-exact on any input.
+
+Measured after (same corpus/host): -Ec "[0-9]+[0-9]+"
+503 -> 92 ms (GNU 80, near parity), -vEc 419 -> 81 (GNU 78),
+print 948 -> 499 (GNU 355, still trailing), "[A-Z]+[0-9]+"
+527 -> 167 (GNU 988), "[0-9]+[A-Z]+" 876 -> 133 (GNU 2370),
+no-match "[a-z]+[0-9]+" 4716 -> 804 (GNU 16862), -iEc
+"[a-z]+[a-z]+" 1121 -> 270 (GNU 2364). Anchored controls
+unchanged; "[0-9]{200,}[0-9]+$" stays 2556 ms vs GNU 290
+(over the state bound, unchanged). No general
+faster-than-GNU claim beyond these measured workloads.
+
+An 8910-case differential against the before binary
+(BRE/ERE/Perl, -i/-v/-w/-x/-o/-c/-l/-L/-n/-q/-m/-b/-h/-H/
+-a/-s/colour/context, unicode, CRLF, empty, no trailing
+newline, blank lines, 20 KB long lines, 64 KB chunk-boundary
+lines, binary NUL, invalid UTF-8; regex-path flags and GNU
+skipped on the huge targets) showed zero stdout/stderr/
+exit-code differences apart from 15 cases where the before
+binary timed out past 15 s on -P "\w+\d+" over the
+chunk-boundary target and the patched binary answers as GNU
+does, and zero new stdout/exit-code differences against GNU
+grep 3.11 (417 pre-existing, identical before/after). Plus
+80 fuzz cases and a 136717-check exhaustive oracle (all
+19531 strings over {a,A,1,9,-} up to length 6, 7 unanchored
+shapes, vs Python re), zero differences.
+
+Oxidation Pure local patch, applied by
+packaging/tools/build-tools.sh to the pinned crates.io
+uu_grep 0.2.0 source (sha256-verified), after the
+overlapping-anchored-class patch. Drop it when a pin bump
+carries the fix upstream.
+
+diff --git a/src/matcher.rs b/src/matcher.rs
+--- a/src/matcher.rs
++++ b/src/matcher.rs
+@@ -113,21 +113,27 @@
+     /// or `usize::MAX` when the pattern has no literal run at all
+     /// and the driver verifies every line against the class atoms.
+     pub primary: usize,
+-    /// For a no-literal anchored multi-atom variable plan, whether
+-    /// the exact verification runs backwards from the line end
+-    /// (adjacent class sets are disjoint, so each atom's run
+-    /// boundary is forced, or the overlapping-set NFA in
+-    /// [`ClassPlan::scan_nfa`] scans from the anchored edge);
+-    /// otherwise it runs forwards from the line start. Unused for
++    /// For a no-literal multi-atom variable plan, whether the
++    /// exact verification runs backwards from the line end
++    /// (an end anchor is present: adjacent class sets are
++    /// disjoint, so each atom's run boundary is forced, or
++    /// the overlapping-set NFA in [`ClassPlan::scan_nfa`]
++    /// scans from the anchored edge); otherwise it runs
++    /// forwards from the line start (a start anchor, or no
++    /// anchor with start-state injection). Unused for
+     /// literal-primary, fixed-length and single-atom plans.
+     pub scan_backward: bool,
+-    /// Exact NFA for a no-literal anchored multi-atom variable
+-    /// plan whose adjacent class sets overlap (`[0-9]+[0-9]+$`),
+-    /// where greedy run counting from the anchor is not forced:
+-    /// a subset simulation over per-atom repetition counts,
+-    /// scanned from the anchored edge so a single-anchor plan
+-    /// stops as soon as it accepts or dies. `None` for every
+-    /// other plan shape (disjoint plans keep greedy counting).
++    /// Exact NFA for a no-literal multi-atom variable plan
++    /// where greedy run counting from an anchor cannot decide
++    /// the match: anchored plans whose adjacent class sets
++    /// overlap (`[0-9]+[0-9]+$`), scanned from the anchored
++    /// edge so a single-anchor plan stops as soon as it
++    /// accepts or dies, and unanchored plans (`[0-9]+[0-9]+`,
++    /// `[A-Z]+[0-9]+`), scanned forwards with the initial
++    /// state injected at every position so a match may start
++    /// anywhere. A subset simulation over per-atom repetition
++    /// counts either way. `None` for every other plan shape
++    /// (anchored disjoint plans keep greedy counting).
+     pub scan_nfa: Option<Box<ClassNfa>>,
+     /// Exact NFAs for the atom sequences either side of a
+     /// literal primary (`=[0-9]+[0-9]+$`, `[0-9]+[0-9]+=$`),
+@@ -1182,16 +1188,18 @@
+ /// verifies each line directly, but only for shapes where that
+ /// exact and bounded: fixed-length plans (`[0-9]{3}$`,
+ /// `[A-Z]{2}[0-9]{2}`), a single class atom (`[0-9]+$`,
+-/// `[A-Z]{4,5}`), and anchored multi-atom variable plans. When
++/// `[A-Z]{4,5}`), and multi-atom variable plans. When
+ /// the adjacent class sets are disjoint (`[A-Z]+[0-9]+$`,
+ /// `^[0-9]+[A-Z]+`) greedy run counting from the anchor decides
+ /// the match; when they overlap (`[0-9]+[0-9]+$`,
+ /// `^[0-9]{2}[0-9]+`) an exact NFA subset simulation over the
+ /// per-atom repetition counts decides it, scanned from the
+ /// anchored edge. Unanchored multi-atom variable shapes with no
+-/// literal (`[A-Z]+[0-9]+`) and overlapping anchored ones whose
+-/// counts need more than 127 NFA states (`[0-9]{200,}[0-9]+$`)
+-/// keep the regex path.
++/// literal (`[A-Z]+[0-9]+`) run the same NFA forwards with
++/// the initial state injected at every position. Multi-atom
++/// variable shapes whose counts need more than 127 NFA
++/// states (`[0-9]{200,}[0-9]+$`, `[A-Z]{200,}[0-9]+`) keep
++/// the regex path.
+ fn build_class_plan(pattern: &str, mode: RegexMode, ignore_case: bool) -> Option<ClassPlan> {
+     if pattern.is_empty() || !pattern.is_ascii() || mode == RegexMode::Fixed {
+         return None;
+@@ -1318,9 +1326,6 @@
+     // A one-byte literal is fine: `memmem` on one byte is a
+     // `memchr` scan and every candidate is verified exactly.
+     let no_literal = primary_len == 0;
+-    if no_literal && !all_fixed && raw.len() > 1 && !anchor_start && !anchor_end {
+-        return None;
+-    }
+     if all_fixed {
+         let total: usize = raw
+             .iter()
+@@ -1394,14 +1399,16 @@
+         .iter()
+         .map(ClassAtom::fixed_len)
+         .sum::<Option<usize>>();
+-    // Anchored multi-atom variable plan with no literal: greedy
+-    // run counting from the anchor is exact only when adjacent
++    // Multi-atom variable plan with no literal: greedy run
++    // counting from an anchor is exact only when adjacent
+     // class sets are disjoint, so a maximal run cannot consume
+     // bytes belonging to the neighbouring atom's segment.
+-    // Overlapping sets (`[0-9]+[0-9]+$`) get the exact NFA
+-    // instead, bounded to 127 repetition-count states. (With no
+-    // literal run every atom is a class atom, and the unanchored
+-    // multi-atom variable shape already returned above.)
++    // Overlapping anchored sets (`[0-9]+[0-9]+$`) and every
++    // unanchored shape (`[0-9]+[0-9]+`, `[A-Z]+[0-9]+`) get
++    // the exact NFA instead, bounded to 127 repetition-count
++    // states; over the bound the plan is rejected and the
++    // regex path keeps the pattern. (With no literal run
++    // every atom is a class atom.)
+     let mut scan_backward = false;
+     let mut scan_nfa = None;
+     if no_literal && fixed_total.is_none() && atoms.len() > 1 {
+@@ -1413,12 +1420,10 @@
+             _ => false,
+         });
+         // Prefer the end anchor when both are present; either
+-        // direction decides a both-anchored plan exactly.
++        // direction decides a both-anchored plan exactly. An
++        // unanchored plan scans forwards with injection.
+         scan_backward = anchor_end;
+-        if !disjoint {
+-            if !anchor_start && !anchor_end {
+-                return None;
+-            }
++        if !disjoint || (!anchor_start && !anchor_end) {
+             scan_nfa = Some(Box::new(build_class_nfa(&atoms, scan_backward)?));
+         }
+     }
+@@ -2278,9 +2283,10 @@
+             for p in [
+                 "ERROR",               // no class atom
+                 "^ERROR$",             // sequence plan owns it
+-                "[A-Z]+[0-9]+",        // unanchored multi-atom, no literal
+                 "[0-9]{200,}[0-9]+$",  // overlapping, over the NFA state bound
+                 "[0-9]{1,200}[0-9]+$", // bounded counts over the bound
++                "[0-9]{200,}[0-9]+",   // unanchored, over the bound
++                "[A-Z]{200,}[0-9]+",   // unanchored disjoint, over the bound
+                 "ms=[0-9]{3}.$",       // dot
+                 "ms=([0-9]{3})$",      // group
+                 "ms=[0-9]{3}|x",       // alternation (BRE: literal |, checked below)
+@@ -2348,20 +2354,31 @@
+             ("[0-9]{2}[0-9]+$", true),
+             ("[0-9]+[0-9]{1,2}$", true),
+             ("[0-9]*[0-9]*$", true),
++            // Unanchored multi-atom variable shapes scan with
++            // the NFA and start-state injection, overlapping
++            // or disjoint.
++            ("[0-9]+[0-9]+", false),
++            ("[A-Z]+[0-9]+", false),
++            ("[0-9]*[A-Z]+", false),
++            ("[0-9]{1,2}[0-9]+", false),
+         ] {
+             let plan = build_class_plan(p, RegexMode::Extended, false)
+                 .unwrap_or_else(|| panic!("pattern {p:?} should be a class plan"));
+             assert_eq!(plan.primary, usize::MAX, "pattern {p:?}");
+             assert_eq!(plan.scan_backward, backward, "pattern {p:?}");
+         }
+-        // Only the overlapping anchored shapes carry an NFA;
+-        // disjoint ones keep greedy run counting.
+-        assert!(
+-            build_class_plan("[0-9]+[0-9]+$", RegexMode::Extended, false)
+-                .unwrap()
+-                .scan_nfa
+-                .is_some()
+-        );
++        // Overlapping anchored and every unanchored multi-atom
++        // variable shape carry an NFA; anchored disjoint ones
++        // keep greedy run counting.
++        for p in ["[0-9]+[0-9]+$", "[0-9]+[0-9]+", "[A-Z]+[0-9]+"] {
++            assert!(
++                build_class_plan(p, RegexMode::Extended, false)
++                    .unwrap()
++                    .scan_nfa
++                    .is_some(),
++                "pattern {p:?}"
++            );
++        }
+         assert!(
+             build_class_plan("[A-Z]+[0-9]+$", RegexMode::Extended, false)
+                 .unwrap()
+diff --git a/src/searcher.rs b/src/searcher.rs
+--- a/src/searcher.rs
++++ b/src/searcher.rs
+@@ -1408,9 +1408,9 @@
+ 
+ /// Whether the line `[line_beg, line_end)` matches a no-literal
+ /// class plan. The parser only builds such plans for the shapes
+-/// decided here: fixed-length, a single class atom, and anchored
+-/// multi-atom variable plans (greedy run counting when the
+-/// adjacent sets are disjoint, the exact NFA when they overlap).
++/// decided here: fixed-length, a single class atom, and
++/// multi-atom variable plans (greedy run counting for anchored
++/// disjoint adjacent sets, the exact NFA otherwise).
+ fn class_scan_line_matches(plan: &ClassPlan, hay: &[u8], line_beg: usize, line_end: usize) -> bool {
+     let line = &hay[line_beg..line_end];
+     if let Some(total) = plan.fixed_total {
+@@ -1482,6 +1482,9 @@
+         return class_run_matches(set, *min, *max, plan, line);
+     }
+     if let Some(nfa) = &plan.scan_nfa {
++        if !plan.anchor_start && !plan.anchor_end {
++            return class_nfa_unanchored_line_matches(nfa, line);
++        }
+         return class_nfa_line_matches(plan, nfa, line);
+     }
+     // Anchored multi-atom variable plan, adjacent sets disjoint:
+@@ -1607,6 +1610,36 @@
+         }
+     }
+     must_consume_all && mask & nfa.accept != 0
++}
++
++/// Whether `line` matches an unanchored multi-atom variable
++/// plan (`[0-9]+[0-9]+`, `[A-Z]+[0-9]+`), by exact NFA subset
++/// simulation with the initial state injected before each
++/// byte: the mask then holds every repetition-count state
++/// reachable by a match starting at or before the current
++/// position, so the accept bit sets exactly when some
++/// substring ending at the current byte matches. An
++/// empty-matchable plan accepts before consuming anything.
++/// The accept bit is in neither byte table, so it is checked
++/// immediately after each step, before the next injection.
++fn class_nfa_unanchored_line_matches(nfa: &ClassNfa, line: &[u8]) -> bool {
++    if nfa.initial & nfa.accept != 0 {
++        return true;
++    }
++    let mut mask = 0u128;
++    for &byte in line {
++        mask |= nfa.initial;
++        mask = ((mask & nfa.shift[byte as usize]) << 1) | (mask & nfa.stay[byte as usize]);
++        for &(trigger, entry) in &nfa.closure {
++            if mask & trigger != 0 {
++                mask |= entry;
++            }
++        }
++        if mask & nfa.accept != 0 {
++            return true;
++        }
++    }
++    false
+ }
+ 
+ /// Membership test for a no-literal plan's first atom set, using
+@@ -2366,5 +2399,30 @@
+             next_class_line(&p, b"ms=1\nms=12\nms=123x\n", 0),
+             Some((5, 10))
+         );
++        // Unanchored [0-9]+[0-9]+ needs two consecutive digits
++        // anywhere; separated lone digits do not match, and a
++        // match may start mid-run.
++        let p = nfa_plan(
++            vec![digit_class(1, None), digit_class(1, None)],
++            false,
++            false,
++        );
++        let hay = b"a1b2\na12b\n1\nxy345z\n";
++        assert_eq!(next_class_line(&p, hay, 0), Some((5, 9)));
++        assert_eq!(next_class_line(&p, hay, 10), Some((12, 18)));
++        // Unanchored disjoint [0-9]{1,2}[0-9]+-style handover
++        // and an empty-matchable unanchored plan.
++        let p = nfa_plan(
++            vec![digit_class(1, Some(2)), digit_class(1, None)],
++            false,
++            false,
++        );
++        assert_eq!(next_class_line(&p, b"a1\na123\n", 0), Some((3, 7)));
++        let p = nfa_plan(
++            vec![digit_class(0, None), digit_class(0, None)],
++            false,
++            false,
++        );
++        assert_eq!(next_class_line(&p, b"abc\n\n", 0), Some((0, 3)));
+     }
+ }
