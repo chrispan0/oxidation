@@ -21,7 +21,7 @@ index bb7ebd7..fc3385f 100644
      Sub(Box<Expr>, Box<Expr>),
      Mul(Box<Expr>, Box<Expr>),
 diff --git a/src/interp.rs b/src/interp.rs
-index 1f5266f..eacbd96 100644
+index 1f5266f..bed3494 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
 @@ -17,11 +17,44 @@ pub enum Flow {
@@ -965,6 +965,15 @@ index 1f5266f..eacbd96 100644
                      }
                  }
                  out.push_str(&self.ors);
+@@ -669,7 +1130,7 @@ impl Interp {
+                 Ok(Flow::Normal)
+             }
+             Stmt::Printf(args, redir) => {
+-                let mut vals = Vec::new();
++                let mut vals = Vec::with_capacity(args.len());
+                 for a in args {
+                     vals.push(self.eval(a)?);
+                 }
 @@ -759,20 +1220,12 @@ impl Interp {
              Expr::Str(s) => Ok(Value::str(s.clone())),
              Expr::Regex(r) => {
@@ -2433,7 +2442,7 @@ index 1f5266f..eacbd96 100644
          }
      })
  }
-@@ -2030,33 +3195,37 @@ fn inf_str(n: f64) -> String {
+@@ -2030,33 +3195,46 @@ fn inf_str(n: f64) -> String {
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {
@@ -2461,6 +2470,15 @@ index 1f5266f..eacbd96 100644
 -                }
 +        Value::Scalar(s) => scalar_str(s, convfmt),
 +        Value::Array(_) => String::new(),
++    }
++}
++
++/// sstr without cloning a string-valued scalar (the printf
++/// format string and %s arguments borrow instead).
++fn sstr_cow<'a>(v: &'a Value, convfmt: &str) -> std::borrow::Cow<'a, str> {
++    match v {
++        Value::Scalar(s) if !s.uninit && !s.numval => std::borrow::Cow::Borrowed(&s.s),
++        _ => std::borrow::Cow::Owned(sstr(v, convfmt)),
 +    }
 +}
 +
@@ -2492,6 +2510,379 @@ index 1f5266f..eacbd96 100644
 +            s.s.clone()
          }
 -        Value::Array(_) => String::new(),
+     }
+ }
+ 
+@@ -2066,16 +3244,22 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+     if args.is_empty() {
+         return Ok(String::new());
+     }
+-    let fmt = sstr(&args[0], convfmt);
++    let fmt = sstr_cow(&args[0], convfmt);
+     let fb = fmt.as_bytes();
+-    let mut out = String::new();
++    let mut out = String::with_capacity(fmt.len() + 32);
+     let mut fi = 0;
+     let mut ai = 1;
+     while fi < fb.len() {
+         if fb[fi] != b'%' {
+-            let l = utf8_len(fb[fi]);
+-            out.push_str(std::str::from_utf8(&fb[fi..fi + l]).unwrap_or(""));
+-            fi += l;
++            // literal run up to the next conversion, copied in
++            // one slice instead of char by char (% is ASCII, so
++            // the run ends on a char boundary)
++            let run = fb[fi..]
++                .iter()
++                .position(|&b| b == b'%')
++                .unwrap_or(fb.len() - fi);
++            out.push_str(&fmt[fi..fi + run]);
++            fi += run;
+             continue;
+         }
+         let start = fi;
+@@ -2183,7 +3367,8 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+         }
+         let val = &args[ai];
+         ai += 1;
+-        let piece = format_conv(
++        format_conv(
++            &mut out,
+             conv,
+             val,
+             width as usize,
+@@ -2195,13 +3380,13 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+             prec,
+             convfmt,
+         );
+-        out.push_str(&piece);
+     }
+     Ok(out)
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+ fn format_conv(
++    out: &mut String,
+     conv: u8,
+     val: &Value,
+     width: usize,
+@@ -2212,7 +3397,7 @@ fn format_conv(
+     alt: bool,
+     prec: Option<usize>,
+     convfmt: &str,
+-) -> String {
++) {
+     if matches!(
+         conv,
+         b'd' | b'i'
+@@ -2231,17 +3416,13 @@ fn format_conv(
+     ) {
+         let n = val.to_num();
+         if !n.is_finite() {
+-            return pad_num("", &inf_str(n), width, left, zero);
++            pad_into(out, "", &inf_str(n), width, left, zero);
++            return;
+         }
+     }
+     match conv {
+         b'd' | b'i' => {
+             let v = val.to_num() as i64;
+-            let zero = zero && prec.is_none();
+-            let body = match prec {
+-                Some(p) => pad_prec(&v.unsigned_abs().to_string(), p),
+-                None => v.unsigned_abs().to_string(),
+-            };
+             let sign = if v < 0 {
+                 "-"
+             } else if plus {
+@@ -2251,40 +3432,62 @@ fn format_conv(
+             } else {
+                 ""
+             };
+-            pad_num(sign, &body, width, left, zero)
++            let mut buf = [0u8; 20];
++            let digits = write_u64(&mut buf, v.unsigned_abs(), 10, false);
++            pad_int(out, sign, digits, width, left, zero, prec);
+         }
+         b'u' => {
+             let v = val.to_num() as i64 as u64;
+-            let zero = zero && prec.is_none();
+-            let body = match prec {
+-                Some(p) => pad_prec(&v.to_string(), p),
+-                None => v.to_string(),
+-            };
+-            pad_num("", &body, width, left, zero)
++            let mut buf = [0u8; 20];
++            let digits = write_u64(&mut buf, v, 10, false);
++            pad_int(out, "", digits, width, left, zero, prec);
+         }
+         b'x' | b'X' | b'o' => {
+             let v = val.to_num() as i64 as u64;
+             let zero = zero && prec.is_none();
+-            let mut body = if conv == b'x' {
+-                format!("{:x}", v)
+-            } else if conv == b'X' {
+-                format!("{:X}", v)
++            let mut buf = [0u8; 24];
++            let digits = write_u64(
++                &mut buf,
++                v,
++                if conv == b'o' { 8 } else { 16 },
++                conv == b'X',
++            );
++            // precision zero-padding and the alt prefix rewrite
++            // the body exactly as before (prec first; an alt
++            // prefix is skipped when the padded body already
++            // starts with 0); the plain case appends the stack
++            // digits directly
++            let prec_len = prec.unwrap_or(0).max(digits.len());
++            let alt_prefix = if alt && v != 0 && prec_len == digits.len() && !digits.starts_with('0')
++            {
++                match conv {
++                    b'o' => "0",
++                    b'x' => "0x",
++                    _ => "0X",
++                }
+             } else {
+-                format!("{:o}", v)
++                ""
+             };
+-            if let Some(p) = prec {
+-                body = pad_prec(&body, p);
+-            }
+-            if alt && v != 0 && !body.starts_with('0') {
+-                if conv == b'o' {
+-                    body.insert(0, '0');
+-                } else if conv == b'x' {
+-                    body.insert_str(0, "0x");
+-                } else {
+-                    body.insert_str(0, "0X");
+-                }
++            let total = alt_prefix.len() + prec_len;
++            if total >= width {
++                out.push_str(alt_prefix);
++                push_repeat(out, '0', prec_len - digits.len());
++                out.push_str(digits);
++            } else if left {
++                out.push_str(alt_prefix);
++                push_repeat(out, '0', prec_len - digits.len());
++                out.push_str(digits);
++                push_repeat(out, ' ', width - total);
++            } else if zero {
++                push_repeat(out, '0', width - total);
++                out.push_str(alt_prefix);
++                out.push_str(digits);
++            } else {
++                push_repeat(out, ' ', width - total);
++                out.push_str(alt_prefix);
++                push_repeat(out, '0', prec_len - digits.len());
++                out.push_str(digits);
+             }
+-            pad_num("", &body, width, left, zero)
+         }
+         b'f' | b'F' => {
+             let n = val.to_num();
+@@ -2293,7 +3496,7 @@ fn format_conv(
+             if alt && !body.contains('.') {
+                 body.push('.');
+             }
+-            pad_num(&float_sign(n, plus, space), &body, width, left, zero)
++            pad_into(out, float_sign(n, plus, space), &body, width, left, zero);
+         }
+         b'e' | b'E' => {
+             let n = val.to_num();
+@@ -2302,50 +3505,123 @@ fn format_conv(
+             if alt {
+                 body = force_dot_e(body, conv == b'E');
+             }
+-            pad_num(&float_sign(n, plus, space), &body, width, left, zero)
++            pad_into(out, float_sign(n, plus, space), &body, width, left, zero);
+         }
+         b'g' | b'G' => {
+             let n = val.to_num();
+             let p = prec.unwrap_or(6);
+             let body = fmt_g(n.abs(), p, conv == b'G', alt);
+-            pad_num(&float_sign(n, plus, space), &body, width, left, zero)
++            pad_into(out, float_sign(n, plus, space), &body, width, left, zero);
+         }
+         b'a' | b'A' => {
+             let body = fmt_a(val.to_num(), prec, conv == b'A');
+-            pad_num("", &body, width, left, zero)
++            pad_into(out, "", &body, width, left, zero);
+         }
+         b'c' => {
+             let ch = match val {
+                 Value::Scalar(s) if s.numval => char::from_u32(s.n as u32).unwrap_or('\0'),
+-                _ => sstr(val, convfmt).chars().next().unwrap_or('\0'),
++                _ => sstr_cow(val, convfmt).chars().next().unwrap_or('\0'),
+             };
+-            let body = ch.to_string();
+-            pad_num("", &body, width, left, zero)
++            let mut buf = [0u8; 4];
++            pad_into(out, "", ch.encode_utf8(&mut buf), width, left, zero);
+         }
+         b's' => {
+-            let mut body = sstr(val, convfmt);
+-            if let Some(p) = prec {
+-                let chars: Vec<char> = body.chars().collect();
+-                if chars.len() > p {
+-                    body = chars[..p].iter().collect();
+-                }
+-            }
+-            pad_num("", &body, width, left, false)
++            let body = sstr_cow(val, convfmt);
++            let body: &str = match prec {
++                // precision truncates to that many chars; ASCII
++                // truncates by bytes, otherwise cut at the
++                // p-th char boundary (no Vec<char> either way)
++                Some(p) if body.is_ascii() => &body[..body.len().min(p)],
++                Some(p) => match body.char_indices().nth(p) {
++                    Some((idx, _)) => &body[..idx],
++                    None => &body,
++                },
++                None => &body,
++            };
++            pad_into(out, "", body, width, left, false);
++        }
++        _ => {}
++    }
++}
++
++/// Append `count` copies of `ch` (padding) without a
++/// temporary repeat String.
++fn push_repeat(out: &mut String, ch: char, count: usize) {
++    // one chunked extend: padding widths are user-controlled,
++    // so keep the same allocation shape as " ".repeat(fill)
++    if count > 0 {
++        out.extend(std::iter::repeat_n(ch, count));
++    }
++}
++
++/// Integer conversion appended in place: sign, precision
++/// zero-padding of the digits, then width padding. The zero
++/// flag is ignored when a precision is given, exactly as the
++/// old pad_prec + pad_num composition behaved.
++fn pad_int(
++    out: &mut String,
++    sign: &str,
++    digits: &str,
++    width: usize,
++    left: bool,
++    zero: bool,
++    prec: Option<usize>,
++) {
++    let prec_len = prec.unwrap_or(0).max(digits.len());
++    let total = sign.len() + prec_len;
++    if total >= width {
++        out.push_str(sign);
++        push_repeat(out, '0', prec_len - digits.len());
++        out.push_str(digits);
++    } else if left {
++        out.push_str(sign);
++        push_repeat(out, '0', prec_len - digits.len());
++        out.push_str(digits);
++        push_repeat(out, ' ', width - total);
++    } else if zero && prec.is_none() {
++        out.push_str(sign);
++        push_repeat(out, '0', width - total);
++        out.push_str(digits);
++    } else {
++        push_repeat(out, ' ', width - total);
++        out.push_str(sign);
++        push_repeat(out, '0', prec_len - digits.len());
++        out.push_str(digits);
++    }
++}
++
++/// Write `v` in `radix` into the tail of `buf`, returning the
++/// digit slice (no allocation for %d/%u/%x/%o bodies).
++fn write_u64<'a>(buf: &'a mut [u8], mut v: u64, radix: u64, upper: bool) -> &'a str {
++    let mut i = buf.len();
++    loop {
++        let d = (v % radix) as u8;
++        i -= 1;
++        buf[i] = if d < 10 {
++            b'0' + d
++        } else if upper {
++            b'A' + d - 10
++        } else {
++            b'a' + d - 10
++        };
++        v /= radix;
++        if v == 0 {
++            break;
+         }
+-        _ => String::new(),
+     }
++    std::str::from_utf8(&buf[i..]).unwrap_or("0")
+ }
+ 
+ /// Sign prefix for the floating conversions (handles negative zero).
+-fn float_sign(n: f64, plus: bool, space: bool) -> String {
++fn float_sign(n: f64, plus: bool, space: bool) -> &'static str {
+     if n.is_sign_negative() {
+-        "-".to_string()
++        "-"
+     } else if plus {
+-        "+".to_string()
++        "+"
+     } else if space {
+-        " ".to_string()
++        " "
+     } else {
+-        String::new()
++        ""
+     }
+ }
+ 
+@@ -2536,29 +3812,34 @@ fn fmt_a(n: f64, prec: Option<usize>, upper: bool) -> String {
+     out
+ }
+ 
+-/// Zero-pad a digit string to the printf precision.
+-fn pad_prec(body: &str, p: usize) -> String {
+-    let len = body.chars().count();
+-    if len >= p {
+-        body.to_string()
++/// Pad a finished conversion body with its sign, appended in
++/// place. Width counts chars, as before; an ASCII body (the
++/// common case) needs no char scan.
++fn pad_into(out: &mut String, sign: &str, body: &str, width: usize, left: bool, zero: bool) {
++    let body_chars = if body.is_ascii() {
++        body.len()
+     } else {
+-        format!("{:0>width$}", body, width = p)
+-    }
+-}
+-
+-/// Pad a finished conversion body with its sign.
+-fn pad_num(sign: &str, body: &str, width: usize, left: bool, zero: bool) -> String {
+-    let total = sign.chars().count() + body.chars().count();
++        body.chars().count()
++    };
++    let total = sign.len() + body_chars;
+     if total >= width {
+-        return format!("{}{}", sign, body);
++        out.push_str(sign);
++        out.push_str(body);
++        return;
+     }
+     let fill = width - total;
+     if left {
+-        format!("{}{}{}", sign, body, " ".repeat(fill))
++        out.push_str(sign);
++        out.push_str(body);
++        push_repeat(out, ' ', fill);
+     } else if zero {
+-        format!("{}{}{}", sign, "0".repeat(fill), body)
++        out.push_str(sign);
++        push_repeat(out, '0', fill);
++        out.push_str(body);
+     } else {
+-        format!("{}{}{}", " ".repeat(fill), sign, body)
++        push_repeat(out, ' ', fill);
++        out.push_str(sign);
++        out.push_str(body);
      }
  }
  

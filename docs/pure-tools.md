@@ -501,7 +501,28 @@ Six layers, all recorded, none overstated:
   493-case differential vs gawk 5.3.1 is 490 matching
   before and after with 0 regressions (3 pre-existing
   mismatches: `f(b[1])` nested arrays, `RLENGTH` -1 on
-  no match, `ENVIRON` count).
+  no match, `ENVIRON` count). An eighth step makes
+  `printf`/`sprintf` formatting append in place (borrowed
+  format string and `%s` arguments, literal runs copied in
+  one slice, `%d`/`%u`/`%x`/`%o`/`%c` into stack buffers,
+  padding appended directly instead of a `String` per
+  conversion and per pad), byte-identical semantics
+  including pre-existing divergences (`%.0d` of 0,
+  `%#08x` padding): on the 400,000-line corpus under heavy
+  parallel load, median of 11 interleaved runs, output
+  sha256 identical on 11 workloads, `printf "%s %d %.2f"`
+  945 -> 602 ms (gawk 594), `"%s %s %s"` 844 -> 517
+  (gawk 167, still ~3x slower), `"%d %d %d"` 837 -> 458
+  (gawk 700), `"%.2f %.4f"` 952 -> 768 (gawk 633), a
+  width/precision mix 1310 -> 638 (gawk 786),
+  `sprintf`+`length` 1005 -> 759 (gawk 612); faster than
+  gawk only on the two measured integer/width workloads,
+  no general parity claim. A 1341-case differential vs
+  gawk 5.3.1 (printf grid, star width/prec, substr/length
+  grid, general families) is 1231 matching before and
+  after with 0 regressions and before/after identical on
+  every case; the 110 mismatches are pre-existing
+  (mostly `%a` flag/precision handling). Binary +8192 B.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on

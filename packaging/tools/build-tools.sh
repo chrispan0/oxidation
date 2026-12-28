@@ -455,6 +455,33 @@ build_findutils() {
 # mismatches are pre-existing (f(b[1]) nested arrays,
 # RLENGTH -1 on no match, ENVIRON count). Binary size
 # unchanged.
+# An eighth step makes printf/sprintf formatting append in
+# place: the format string and %s arguments borrow instead of
+# cloning, literal runs copy in one slice instead of char by
+# char, %d/%u/%x/%X/%o/%c convert into stack buffers, and
+# width/precision padding appends directly instead of
+# allocating a String per conversion plus one per pad.
+# Semantics are byte-identical (including pre-existing
+# divergences such as %.0d of 0 printing 0 and %#08x zero
+# padding before the 0x prefix): 400k-line corpus, BITSoc
+# host under heavy parallel load (loadavg ~32-37), median of
+# 11 interleaved runs, output sha256 identical to
+# gawk/before/after on 11 workloads: printf "%s %d %.2f"
+# 945 -> 602 ms (gawk 594), "%s %s %s" 844 -> 517 (gawk
+# 167, still ~3x slower), "%d %d %d" 837 -> 458 (gawk
+# 700), "%.2f %.4f" 952 -> 768 (gawk 633), a width/prec
+# mix 1310 -> 638 (gawk 786), sprintf+length 1005 -> 759
+# (gawk 612); empty/sum/assoc/substr/function medians
+# within load noise. Faster-than-gawk only on the two
+# measured integer/width workloads above, no general
+# parity claim. 1341-case differential vs gawk 5.3.1
+# (printf conversion/flag/width/prec grid, star width/
+# prec, substr/length grid, general families): 1231
+# matching before and after, 0 regressions, before/after
+# identical on every case; the 110 mismatches are
+# pre-existing (mostly %a flag/prec handling, %.0d of 0,
+# %#08x padding, f(b[1]) nested arrays, RLENGTH -1).
+# Binary +8192 B (2,605,960 -> 2,614,152, thin LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
