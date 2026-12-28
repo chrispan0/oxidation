@@ -69,7 +69,7 @@ if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
     fi
 fi
 
-# grep carries seven local patches (patches/): uu_grep 0.2.0 silently
+# grep carries eight local patches (patches/): uu_grep 0.2.0 silently
 # swallows recursive traversal errors (dangling symlink under -R,
 # unreadable directory, symlink loop), exiting 0/1 where GNU grep
 # reports the path and exits 2. cargo install cannot patch a
@@ -111,6 +111,20 @@ fi
 # classes that can match non-ASCII code points and -i keep
 # non-ASCII chunks on the regex path, class shapes with no
 # scanning literal such as -Ec '[0-9]{3}$' still trail GNU).
+# The eighth patch is performance only: no-literal and
+# one-byte-literal class shapes (grep -Ec '[0-9]{3}$',
+# grep -Ec 'x[0-9]+') missed the substring scan and ran one
+# regex search per line (measured 2026-12-27, BITSoc, 143 MB
+# log, interleaved medians of 5 under load, output identical
+# before/after/GNU on every row: -Ec '[0-9]{3}$' 2176 ms vs
+# GNU 344 ms, 79 ms patched; -Ec '[A-Z]{4,5}' 632 -> 114 ms,
+# GNU 1609; -Ec '[0-9]{3}' 426 -> 68 ms, GNU 69; output
+# identical over a 12437-case differential plus 184 fuzz cases,
+# zero new differences against GNU; unanchored multi-atom
+# variable shapes with no literal and anchored ones with
+# overlapping adjacent sets keep the regex path, and every
+# POSIX class plus empty-matchable plans now keep non-ASCII
+# chunks on the regex path).
 GREP_CRATE_SHA256=${GREP_CRATE_SHA256:-a18a870d686d45359362ac917b64941f11dbf2d58a3735fa3c96442460b74b40}
 build_grep() {
     echo "== uu_grep $GREP_VERSION (patched) =="
@@ -129,7 +143,8 @@ build_grep() {
     patch_file5="$script_dir/patches/uu_grep-$GREP_VERSION-invert-word-literal.patch"
     patch_file6="$script_dir/patches/uu_grep-$GREP_VERSION-anchored-dotstar-literal.patch"
     patch_file7="$script_dir/patches/uu_grep-$GREP_VERSION-class-shape-literal.patch"
-    for patch_file_check in "$patch_file" "$patch_file2" "$patch_file3" "$patch_file4" "$patch_file5" "$patch_file6" "$patch_file7"; do
+    patch_file8="$script_dir/patches/uu_grep-$GREP_VERSION-no-literal-class.patch"
+    for patch_file_check in "$patch_file" "$patch_file2" "$patch_file3" "$patch_file4" "$patch_file5" "$patch_file6" "$patch_file7" "$patch_file8"; do
         if [ ! -f "$patch_file_check" ]; then
             echo "FAIL: missing grep patch: $patch_file_check" >&2
             exit 1
@@ -160,7 +175,7 @@ build_grep() {
     rm -rf "$OUT/src-uu_grep" "$OUT/uu_grep-$GREP_VERSION" "$OUT/root-uu_grep"
     tar xzf "$crate_file" -C "$OUT"
     mv "$OUT/uu_grep-$GREP_VERSION" "$OUT/src-uu_grep"
-    (cd "$OUT/src-uu_grep" && patch -p1 < "$patch_file" && patch -p1 < "$patch_file2" && patch -p1 < "$patch_file3" && patch -p1 < "$patch_file4" && patch -p1 < "$patch_file5" && patch -p1 < "$patch_file6" && patch -p1 < "$patch_file7")
+    (cd "$OUT/src-uu_grep" && patch -p1 < "$patch_file" && patch -p1 < "$patch_file2" && patch -p1 < "$patch_file3" && patch -p1 < "$patch_file4" && patch -p1 < "$patch_file5" && patch -p1 < "$patch_file6" && patch -p1 < "$patch_file7" && patch -p1 < "$patch_file8")
     cargo install --path "$OUT/src-uu_grep" --locked \
         --target "$TARGET" --root "$OUT/root-uu_grep" --bin grep
 }
@@ -401,7 +416,7 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
 # so the rootfs builders and SBOM work can cite exact inputs.
 {
     echo "findutils $FINDUTILS_VERSION (find, xargs, +patches/findutils-$FINDUTILS_VERSION-newerxy.patch +patches/findutils-$FINDUTILS_VERSION-xargs-gnu.patch +patches/findutils-$FINDUTILS_VERSION-find-speed.patch)"
-    echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch +patches/uu_grep-$GREP_VERSION-literal-alternation.patch +patches/uu_grep-$GREP_VERSION-case-insensitive-literal.patch +patches/uu_grep-$GREP_VERSION-invert-word-literal.patch +patches/uu_grep-$GREP_VERSION-anchored-dotstar-literal.patch +patches/uu_grep-$GREP_VERSION-class-shape-literal.patch)"
+    echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch +patches/uu_grep-$GREP_VERSION-literal-alternation.patch +patches/uu_grep-$GREP_VERSION-case-insensitive-literal.patch +patches/uu_grep-$GREP_VERSION-invert-word-literal.patch +patches/uu_grep-$GREP_VERSION-anchored-dotstar-literal.patch +patches/uu_grep-$GREP_VERSION-class-shape-literal.patch +patches/uu_grep-$GREP_VERSION-no-literal-class.patch)"
     echo "sed $SED_VERSION (sed, +patches/sed-$SED_VERSION-case-word-boundaries.patch)"
     echo "awk $AWK_VERSION (awk, hakuxyz/awk, +patches/awk-$AWK_VERSION-exit-rs-crlf.patch)"
     echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar, +patches/tar-member-selection.patch)"

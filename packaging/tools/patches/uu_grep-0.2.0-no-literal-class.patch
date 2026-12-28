@@ -1,0 +1,775 @@
+Route no-literal and one-byte-literal class shapes to the fast path
+
+Upstream uu_grep 0.2.0 (with the seven local patches before this
+one, ending in class-shape-literal) only takes its
+buffer-at-a-time path for class shapes whose longest literal run
+is at least two bytes (or one byte in a fixed-length anchored
+plan), so class shapes with no scanning literal such as
+grep -Ec '[0-9]{3}$' ran one Oniguruma search per line and
+trailed GNU badly, and one-byte-literal shapes such as
+grep -Ec 'x[0-9]+' and grep -Ec '[0-9]{4}-[0-9]{2}' did too.
+
+Fix: a one-byte literal run is scanned with memchr (memmem on
+one byte) and each candidate line verified exactly as before.
+With no literal run at all, the driver verifies each line
+directly against the class atoms, but only for shapes where
+that is exact and bounded: fixed-length plans ([0-9]{3}$,
+[A-Z]{2}[0-9]{2}; unanchored multi-atom plans with disjoint
+first/second sets take one candidate start per run of the first
+set), a single class atom ([0-9]+$, [A-Z]{4,5}; run-length
+check at the anchored edge or anywhere in the line), and
+anchored multi-atom variable plans whose adjacent class sets
+are disjoint ([A-Z]+[0-9]+$, ^[0-9]+[A-Z]+; greedy maximal
+runs from the anchor are forced, with a capped run allowed to
+start/end inside the run only when the remaining atoms on the
+free side are all empty-able). Run membership for a first atom
+whose set (or complement) is one contiguous byte range uses a
+single subtraction check. Unanchored multi-atom variable shapes
+with no literal ([A-Z]+[0-9]+) and anchored ones with
+overlapping adjacent sets ([0-9]+[0-9]+$) keep the regex path,
+as do -w/-x/-o/colour/context via the existing eligibility
+gate. -v/-i/-c/-l/-L/-q/print/-n/-b/-m/recursive reuse the
+existing drivers unchanged apart from the matching-line oracle.
+
+Guards: chunks with any non-ASCII byte keep the regex fallback
+for -i and for classes that can match non-ASCII code points.
+This patch also widens that guard in two probed cases the
+class-shape-literal patch got wrong or did not reach: every
+POSIX class now needs the ASCII guard ([[:digit:]] matches
+Arabic-Indic digits and [[:blank:]] matches U+00A0 in the
+before binary, so id=[[:digit:]]{4} could miss a line on a
+non-ASCII chunk), and a plan that can match the empty string
+without both anchors ([0-9]*$) needs it too (the engine finds
+no match on a line holding only a truncated UTF-8 sequence,
+where a byte scan sees the empty match). Positive explicit
+ASCII sets with a non-empty minimum remain byte-exact on any
+input.
+
+Measured 2026-12-27 on BITSoc over a 143 MB / 1.5M-line
+synthetic log (interleaved medians of 5 under load, GNU grep
+3.11, output byte-identical before/after/GNU on every row):
+-Ec '[0-9]{3}$' 2176 ms before, 79 ms patched, GNU 344;
+-vEc '[0-9]{3}$' 2174 -> 70 (GNU 347);
+-Ec '[0-9]+$' 2854 -> 78 (GNU 328);
+-Ec '^[0-9]{4}' 451 -> 71 (GNU 82);
+-Ec '[A-Z]{4,5}' 632 -> 114 (GNU 1609);
+-Ec '[0-9]{3}' 426 -> 68 (GNU 69);
+-Ec '[0-9]{6}' 1757 -> 151 (GNU 264);
+-Ec '[A-Z]{2}[0-9]{2}' 1856 -> 242 (GNU 2586);
+-Ec '[0-9]{4}-[0-9]{2}' 460 -> 92 (GNU 135);
+-Ec 'x[0-9]+' 474 -> 39 (GNU 93);
+-Ec '[[:digit:]]{3}$' 3334 -> 86 (GNU 342);
+-iEc '[a-z]{4,5}' 1182 -> 144 (GNU 2557). Control rows at
+parity within noise. No general faster-than-GNU claim beyond
+these measured workloads.
+
+A 12437-case differential against the before binary (stdout,
+stderr and exit code) plus 184 fuzz cases showed zero
+differences, and zero new stdout/exit-code differences against
+GNU grep 3.11; 843 pre-existing GNU differences (mostly
+binary/invalid-UTF-8 handling) are identical before/after.
+cargo test --release --locked --lib: 29/29, including new
+parser and line-scan tests. Zero added unsafe.
+
+diff --git a/src/matcher.rs b/src/matcher.rs
+index 6a3a339..47b30e5 100644
+--- a/src/matcher.rs
++++ b/src/matcher.rs
+@@ -96,9 +96,11 @@ impl SeqPlan {
+ }
+ 
+ /// One pattern reduced to literal runs and character-class atoms:
+-/// `ms=[0-9]{3}$`, `^[0-9]{4}-[0-9]{2}`, `errors=[0-9]+`. The
+-/// driver scans for the longest literal run and verifies each
+-/// candidate line byte by byte, so no regex search runs per line.
++/// `ms=[0-9]{3}$`, `^[0-9]{4}-[0-9]{2}`, `errors=[0-9]+`,
++/// `[0-9]{3}$`. With a literal run the driver scans for the
++/// longest one and verifies each candidate line byte by byte;
++/// with no literal run it verifies each line directly against
++/// the class atoms. Either way no regex search runs per line.
+ /// Only shapes whose byte-level verification is exact become plans
+ /// (see [`build_class_plan`]); everything else keeps the regex path.
+ #[derive(Clone)]
+@@ -107,8 +109,25 @@ pub struct ClassPlan {
+     pub anchor_start: bool,
+     pub anchor_end: bool,
+     /// Index of the longest literal atom, scanned for first as the
+-    /// candidate anchor (longest is the best available rarity proxy).
++    /// candidate anchor (longest is the best available rarity proxy),
++    /// or `usize::MAX` when the pattern has no literal run at all
++    /// and the driver verifies every line against the class atoms.
+     pub primary: usize,
++    /// For a no-literal anchored multi-atom variable plan, whether
++    /// the exact greedy verification runs backwards from the line
++    /// end (adjacent class sets are disjoint, so each atom's run
++    /// boundary is forced); otherwise it runs forwards from the
++    /// line start. Unused for literal-primary, fixed-length and
++    /// single-atom plans.
++    pub scan_backward: bool,
++    /// For a no-literal plan whose first atom's set (or its
++    /// complement) is one contiguous byte range, that range as
++    /// `(lo, hi, inverted)`: byte `b` is in the set iff
++    /// `(b - lo) <= (hi - lo)` (wrapping), negated when
++    /// `inverted`. Lets the line scan test run membership with
++    /// one subtraction instead of a bitset lookup. `None` for
++    /// literal-primary plans and non-contiguous sets.
++    pub scan_range: Option<(u8, u8, bool)>,
+     /// True when some class can match a non-ASCII code point as one
+     /// unit (negated classes, most POSIX classes, `\d`/`\s`/`\w`),
+     /// so byte verification is exact only on all-ASCII chunks.
+@@ -741,26 +760,29 @@ fn set_union(set: &mut [u64; 4], other: &[u64; 4]) {
+ 
+ /// Positive byte set and ASCII-chunk requirement of a POSIX class
+ /// name (`[:digit:]` and friends), or `None` for an unknown name.
+-/// Only `digit`/`xdigit`/`blank` are byte-exact on non-ASCII input;
+-/// the rest can match non-ASCII code points in the engine's UTF-8
+-/// table, so their plans keep non-ASCII chunks on the regex path.
++/// Every POSIX class needs the ASCII-chunk guard: the engine's
++/// UTF-8 table matches non-ASCII code points for them (probed:
++/// `[[:digit:]]` matches Arabic-Indic digits and `[[:blank:]]`
++/// matches U+00A0 in the before binary), so their plans keep
++/// non-ASCII chunks on the regex path. Only explicit ASCII sets
++/// (`[0-9a-f]`) are byte-exact on any input.
+ fn posix_class_set(name: &[u8]) -> Option<([u64; 4], bool)> {
+     let mut set = [0u64; 4];
+     let needs_ascii = match name {
+         b"digit" => {
+             set_add_range(&mut set, b'0', b'9');
+-            false
++            true
+         }
+         b"xdigit" => {
+             set_add_range(&mut set, b'0', b'9');
+             set_add_range(&mut set, b'a', b'f');
+             set_add_range(&mut set, b'A', b'F');
+-            false
++            true
+         }
+         b"blank" => {
+             set_add(&mut set, b' ');
+             set_add(&mut set, b'\t');
+-            false
++            true
+         }
+         b"alpha" => {
+             set_add_range(&mut set, b'a', b'z');
+@@ -974,6 +996,31 @@ fn quantifier_starts_at(bytes: &[u8], i: usize, mode: RegexMode) -> bool {
+         && !matches!(bytes.get(i + 1), Some(b'+' | b'?' | b'{')))
+ }
+ 
++/// `(lo, hi, inverted)` when `set` or its complement is a single
++/// contiguous byte range, else `None`. See
++/// [`ClassPlan::scan_range`].
++fn contiguous_range(set: &[u64; 4]) -> Option<(u8, u8, bool)> {
++    for inverted in [false, true] {
++        let words: [u64; 4] = if inverted {
++            set.map(|word| !word)
++        } else {
++            *set
++        };
++        let Some(lo) = (0..256u16).find(|&b| class_contains(&words, b as u8)) else {
++            // Empty set: its complement is the full range.
++            return Some((0, 255, true));
++        };
++        let hi = (0..256u16)
++            .rev()
++            .find(|&b| class_contains(&words, b as u8))
++            .expect("lo exists");
++        if (lo..=hi).all(|b| class_contains(&words, b as u8)) {
++            return Some((lo as u8, hi as u8, inverted));
++        }
++    }
++    None
++}
++
+ /// Parse `pattern` as literal runs plus character-class atoms with
+ /// optional `^`/`$` anchors, or `None`. With `ignore_case`, literal
+ /// runs are lowercased and class sets are mapped through ASCII
+@@ -991,11 +1038,19 @@ fn quantifier_starts_at(bytes: &[u8], i: usize, mode: RegexMode) -> bool {
+ /// Conservative rejections (regex path kept): alternation, groups,
+ /// dot, word boundaries, quantified literals, stacked/lazy
+ /// quantifiers, backslash inside a bracket, collating elements,
+-/// non-ASCII or control bytes, no class atom (literal/sequence
+-/// plans own those), and no usable scanning literal — the longest
+-/// literal run must be at least two bytes, or one byte in a
+-/// fixed-length anchored plan where the anchor bounds candidates
+-/// per line (`^[0-9]{4}-[0-9]{2}`).
++/// non-ASCII or control bytes, and no class atom (literal/sequence
++/// plans own those). A one-byte literal run is scanned with
++/// `memchr` and each candidate verified (`x[0-9]+`,
++/// `[0-9]{4}-[0-9]{2}`). With no literal run at all the driver
++/// verifies each line directly, but only for shapes where that
++/// is exact and bounded: fixed-length plans (`[0-9]{3}$`,
++/// `[A-Z]{2}[0-9]{2}`), a single class atom (`[0-9]+$`,
++/// `[A-Z]{4,5}`), and anchored multi-atom variable plans whose
++/// adjacent class sets are disjoint (`[A-Z]+[0-9]+$`,
++/// `^[0-9]+[A-Z]+`), where greedy run counting from the anchor
++/// decides the match. Unanchored multi-atom variable shapes with
++/// no literal (`[A-Z]+[0-9]+`) and anchored ones with overlapping
++/// adjacent sets (`[0-9]+[0-9]+$`) keep the regex path.
+ fn build_class_plan(pattern: &str, mode: RegexMode, ignore_case: bool) -> Option<ClassPlan> {
+     if pattern.is_empty() || !pattern.is_ascii() || mode == RegexMode::Fixed {
+         return None;
+@@ -1117,7 +1172,12 @@ fn build_class_plan(pattern: &str, mode: RegexMode, ignore_case: bool) -> Option
+         RawClassAtom::Lit(_) => true,
+         RawClassAtom::Class { min, max, .. } => *max == Some(*min),
+     });
+-    if primary_len < 2 && !(primary_len == 1 && all_fixed && (anchor_start || anchor_end)) {
++    // No literal run: the driver verifies each line directly, so
++    // only the bounded exact shapes in the doc comment qualify.
++    // A one-byte literal is fine: `memmem` on one byte is a
++    // `memchr` scan and every candidate is verified exactly.
++    let no_literal = primary_len == 0;
++    if no_literal && !all_fixed && raw.len() > 1 && !anchor_start && !anchor_end {
+         return None;
+     }
+     if all_fixed {
+@@ -1132,10 +1192,23 @@ fn build_class_plan(pattern: &str, mode: RegexMode, ignore_case: bool) -> Option
+             return None;
+         }
+     }
++    // A plan that can match the empty string (only possible with
++    // no literal run) also needs the ASCII guard unless both
++    // anchors pin it to a whole empty line: on a line holding
++    // only a truncated UTF-8 sequence the engine finds no match
++    // for `[0-9]*$` where a byte scan sees the empty match at
++    // the line end. ASCII chunks keep the fast path.
++    let min_total: usize = raw
++        .iter()
++        .map(|atom| match atom {
++            RawClassAtom::Lit(run) => run.len(),
++            RawClassAtom::Class { min, .. } => *min as usize,
++        })
++        .sum();
+     let needs_ascii = raw.iter().any(|atom| match atom {
+         RawClassAtom::Class { needs_ascii, .. } => *needs_ascii,
+         RawClassAtom::Lit(_) => false,
+-    });
++    }) || (min_total == 0 && !(anchor_start && anchor_end));
+     let atoms: Vec<ClassAtom> = raw
+         .into_iter()
+         .map(|atom| match atom {
+@@ -1180,15 +1253,53 @@ fn build_class_plan(pattern: &str, mode: RegexMode, ignore_case: bool) -> Option
+         .iter()
+         .map(ClassAtom::fixed_len)
+         .sum::<Option<usize>>();
+-    let primary_offset: usize = atoms[..primary]
+-        .iter()
+-        .map(|atom| atom.fixed_len().unwrap_or(0))
+-        .sum();
++    // Anchored multi-atom variable plan with no literal: greedy
++    // run counting from the anchor is exact only when adjacent
++    // class sets are disjoint, so a maximal run cannot consume
++    // bytes belonging to the neighbouring atom's segment. (With
++    // no literal run every atom is a class atom.)
++    let mut scan_backward = false;
++    if no_literal && fixed_total.is_none() && atoms.len() > 1 {
++        let disjoint = atoms.windows(2).all(|pair| match pair {
++            [
++                ClassAtom::Class { set: a, .. },
++                ClassAtom::Class { set: b, .. },
++            ] => a.iter().zip(b.iter()).all(|(x, y)| x & y == 0),
++            _ => false,
++        });
++        if !disjoint {
++            return None;
++        }
++        // Prefer the end anchor when both are present; either
++        // direction decides a both-anchored plan exactly.
++        scan_backward = anchor_end;
++    }
++    let scan_range = if no_literal {
++        match &atoms[0] {
++            ClassAtom::Class { set, .. } => contiguous_range(set),
++            ClassAtom::Lit(_) => None,
++        }
++    } else {
++        None
++    };
++    let (primary, primary_offset) = if no_literal {
++        (usize::MAX, 0)
++    } else {
++        (
++            primary,
++            atoms[..primary]
++                .iter()
++                .map(|atom| atom.fixed_len().unwrap_or(0))
++                .sum(),
++        )
++    };
+     Some(ClassPlan {
+         atoms,
+         anchor_start,
+         anchor_end,
+         primary,
++        scan_backward,
++        scan_range,
+         needs_ascii,
+         fixed_total,
+         primary_offset,
+@@ -1958,7 +2069,7 @@ mod tests {
+         assert_eq!(plan.fixed_total, None);
+         assert!(!plan.needs_ascii);
+         let plan = build_class_plan("id=[[:digit:]]{4}", RegexMode::Extended, false).unwrap();
+-        assert!(!plan.needs_ascii);
++        assert!(plan.needs_ascii); // engine matches Arabic-Indic digits
+         let plan = build_class_plan("id=[[:alpha:]]{2}", RegexMode::Extended, false).unwrap();
+         assert!(plan.needs_ascii);
+         let plan = build_class_plan("id=[^0-9]{2}", RegexMode::Extended, false).unwrap();
+@@ -1998,8 +2109,8 @@ mod tests {
+             for p in [
+                 "ERROR",          // no class atom
+                 "^ERROR$",        // sequence plan owns it
+-                "[0-9]{3}$",      // no scanning literal
+-                "x[0-9]",         // one-byte literal, unanchored
++                "[A-Z]+[0-9]+",   // unanchored multi-atom, no literal
++                "[0-9]+[0-9]+$",  // overlapping adjacent sets
+                 "ms=[0-9]{3}.$",  // dot
+                 "ms=([0-9]{3})$", // group
+                 "ms=[0-9]{3}|x",  // alternation (BRE: literal |, checked below)
+@@ -2011,7 +2122,7 @@ mod tests {
+                 // group/alternation/interval shapes below are
+                 // legitimate class plans there.
+                 if mode == RegexMode::Basic
+-                    && (p.contains('|') || p.contains('(') || p == "[0-9]{3}$")
++                    && (p.contains('|') || p.contains('(') || p.contains('+'))
+                 {
+                     continue;
+                 }
+@@ -2045,6 +2156,57 @@ mod tests {
+         assert!(build_class_plan("ms=[0-9]{3}$", RegexMode::Fixed, false).is_none());
+     }
+ 
++    #[test]
++    fn class_plans_accept_no_literal_and_one_byte_literal_shapes() {
++        // No literal run: fixed-length, single-atom and anchored
++        // disjoint multi-atom shapes scan line by line.
++        for (p, backward) in [
++            ("[0-9]{3}$", false),
++            ("^[0-9]{3}$", false),
++            ("[A-Z]{2}[0-9]{2}", false),
++            ("[0-9]+$", false),
++            ("[A-Z]{4,5}", false),
++            ("[^0-9]+$", false),
++            ("[A-Z]+[0-9]+$", true),
++            ("^[0-9]+[A-Z]+", false),
++            ("^[A-Z]+[0-9]+$", true),
++            ("[0-9]*[A-Z]+$", true),
++        ] {
++            let plan = build_class_plan(p, RegexMode::Extended, false)
++                .unwrap_or_else(|| panic!("pattern {p:?} should be a class plan"));
++            assert_eq!(plan.primary, usize::MAX, "pattern {p:?}");
++            assert_eq!(plan.scan_backward, backward, "pattern {p:?}");
++        }
++        // Perl escape classes and POSIX classes, no literal.
++        assert!(build_class_plan(r"\d{3}$", RegexMode::Perl, false).is_some());
++        assert!(build_class_plan("[[:digit:]]{3}$", RegexMode::Extended, false).is_some());
++        // Empty-matchable plans keep non-ASCII chunks on the
++        // regex path (truncated UTF-8 line, see build_class_plan).
++        assert!(
++            build_class_plan("[0-9]*$", RegexMode::Extended, false)
++                .unwrap()
++                .needs_ascii
++        );
++        assert!(
++            !build_class_plan("^[0-9]*$", RegexMode::Extended, false)
++                .unwrap()
++                .needs_ascii
++        );
++        // One-byte literal runs scan by memchr, anchored or not,
++        // fixed or variable.
++        for p in [
++            "x[0-9]",
++            "x[0-9]+",
++            "-[0-9]{2}",
++            "[0-9]{4}-[0-9]{2}",
++            "=[0-9]{3}$",
++        ] {
++            let plan = build_class_plan(p, RegexMode::Extended, false)
++                .unwrap_or_else(|| panic!("pattern {p:?} should be a class plan"));
++            assert_ne!(plan.primary, usize::MAX, "pattern {p:?}");
++        }
++    }
++
+     #[test]
+     fn detects_misspelled_character_classes() {
+         for p in [
+diff --git a/src/searcher.rs b/src/searcher.rs
+index 31cb6f1..e3e3421 100644
+--- a/src/searcher.rs
++++ b/src/searcher.rs
+@@ -1339,13 +1339,19 @@ fn verify_seq_line(
+ }
+ 
+ /// Byte range of the next line at or after `from` matched by one
+-/// class plan, or `None`. Candidates are occurrences of the plan's
+-/// longest literal atom; each candidate line is verified exactly
+-/// against the atoms, so a candidate that fails verification never
+-/// selects its line, and a later occurrence in the same line is
+-/// still tried unless the failure proves no occurrence in that
+-/// line can work (fixed-length plan already past its anchor).
++/// class plan, or `None`. With a literal primary, candidates are
++/// occurrences of the plan's longest literal atom; each candidate
++/// line is verified exactly against the atoms, so a candidate
++/// that fails verification never selects its line, and a later
++/// occurrence in the same line is still tried unless the failure
++/// proves no occurrence in that line can work (fixed-length plan
++/// already past its anchor). With no literal atom
++/// (`primary == usize::MAX`) every line from `from` on is
++/// verified directly against the class atoms.
+ fn next_class_line(plan: &ClassPlan, hay: &[u8], from: usize) -> Option<(usize, usize)> {
++    if plan.primary == usize::MAX {
++        return next_class_scan_line(plan, hay, from);
++    }
+     let ClassAtom::Lit(primary) = &plan.atoms[plan.primary] else {
+         return None; // parser guarantees a literal primary
+     };
+@@ -1370,6 +1376,236 @@ fn next_class_line(plan: &ClassPlan, hay: &[u8], from: usize) -> Option<(usize,
+     None
+ }
+ 
++/// Next line matched by a no-literal class plan: walk lines from
++/// the one containing `from` (callers pass a line start, or just
++/// past a terminator) and verify each against the atoms. A final
++/// unterminated line counts; the empty tail after a trailing
++/// terminator does not, matching the literal-primary path, which
++/// finds no occurrence there.
++fn next_class_scan_line(plan: &ClassPlan, hay: &[u8], from: usize) -> Option<(usize, usize)> {
++    if from > hay.len() {
++        return None;
++    }
++    let mut line_beg = if from == 0 || hay[from - 1] == b'\n' {
++        from
++    } else {
++        memrchr(b'\n', &hay[..from]).map_or(0, |i| i + 1)
++    };
++    loop {
++        if line_beg >= hay.len() {
++            return None;
++        }
++        let line_end = memchr(b'\n', &hay[line_beg..]).map_or(hay.len(), |i| line_beg + i);
++        if class_scan_line_matches(plan, hay, line_beg, line_end) {
++            return Some((line_beg, line_end));
++        }
++        if line_end >= hay.len() {
++            return None;
++        }
++        line_beg = line_end + 1;
++    }
++}
++
++/// Whether the line `[line_beg, line_end)` matches a no-literal
++/// class plan. The parser only builds such plans for the shapes
++/// decided here: fixed-length, a single class atom, and anchored
++/// multi-atom variable plans with disjoint adjacent sets.
++fn class_scan_line_matches(plan: &ClassPlan, hay: &[u8], line_beg: usize, line_end: usize) -> bool {
++    let line = &hay[line_beg..line_end];
++    if let Some(total) = plan.fixed_total {
++        if total == 0 {
++            // An empty match exists in every line; both anchors
++            // together additionally require the line to be empty.
++            return !(plan.anchor_start && plan.anchor_end) || line.is_empty();
++        }
++        if line.len() < total {
++            return false;
++        }
++        // A single fixed class atom is a run-length check, which
++        // also decides the unanchored case in one pass.
++        if let [ClassAtom::Class { set, .. }] = &plan.atoms[..] {
++            return class_run_matches(set, total as u32, Some(total as u32), plan, line);
++        }
++        if plan.anchor_start {
++            return (!plan.anchor_end || line.len() == total)
++                && verify_fixed_atoms(&plan.atoms, hay, line_beg, None);
++        }
++        if plan.anchor_end {
++            return verify_fixed_atoms(&plan.atoms, hay, line_end - total, None);
++        }
++        // Unanchored with disjoint first/second atom sets: the
++        // boundary after the first atom is forced to a run end
++        // of the first set, so each run yields at most one
++        // candidate start (`[A-Z]{2}[0-9]{2}`).
++        if let [
++            ClassAtom::Class {
++                set: first,
++                min: first_len,
++                ..
++            },
++            ClassAtom::Class { set: second, .. },
++            ..,
++        ] = &plan.atoms[..]
++            && *first_len >= 1
++            && plan.atoms[1].fixed_len().is_some_and(|len| len >= 1)
++            && first.iter().zip(second.iter()).all(|(x, y)| x & y == 0)
++        {
++            let first_len = *first_len as usize;
++            let mut run = 0usize;
++            for (offset, &b) in line.iter().enumerate() {
++                if scan_contains(plan, first, b) {
++                    run += 1;
++                    continue;
++                }
++                if run >= first_len {
++                    let start = line_beg + offset - first_len;
++                    if start + total <= line_end
++                        && verify_fixed_atoms(&plan.atoms, hay, start, None)
++                    {
++                        return true;
++                    }
++                }
++                run = 0;
++            }
++            // A run reaching the line end has no following byte
++            // for the second atom, so it cannot match.
++            return false;
++        }
++        // Unanchored: try each start; `verify_fixed_atoms` fails
++        // on the first atom, so non-candidate starts cost one
++        // class check.
++        return (line_beg..=line_end - total)
++            .any(|start| verify_fixed_atoms(&plan.atoms, hay, start, None));
++    }
++    if let [ClassAtom::Class { set, min, max }] = &plan.atoms[..] {
++        return class_run_matches(set, *min, *max, plan, line);
++    }
++    // Anchored multi-atom variable plan, adjacent sets disjoint:
++    // greedy maximal runs from the anchor are forced, because a
++    // run cannot consume bytes of the neighbouring segment.
++    if plan.scan_backward {
++        let mut cursor = line_end;
++        for (index, atom) in plan.atoms.iter().enumerate().rev() {
++            let ClassAtom::Class { set, min, max } = atom else {
++                return false; // no-literal plans hold only class atoms
++            };
++            let run = hay[line_beg..cursor]
++                .iter()
++                .rev()
++                .take_while(|&&b| class_contains(set, b))
++                .count();
++            let take = max.map_or(run, |max| run.min(max as usize));
++            if take < *min as usize {
++                return false;
++            }
++            if run > take
++                && (plan.anchor_start
++                    || !plan.atoms[..index]
++                        .iter()
++                        .all(|a| matches!(a, ClassAtom::Class { min: 0, .. })))
++            {
++                // In-class bytes would be left between the previous
++                // segment and this one, which the disjoint previous
++                // atom cannot consume. The exception is a free
++                // start with only empty-able atoms before this one:
++                // the match then starts inside the run.
++                return false;
++            }
++            cursor -= take;
++        }
++        !plan.anchor_start || cursor == line_beg
++    } else {
++        let mut cursor = line_beg;
++        for (index, atom) in plan.atoms.iter().enumerate() {
++            let ClassAtom::Class { set, min, max } = atom else {
++                return false; // no-literal plans hold only class atoms
++            };
++            let run = hay[cursor..line_end]
++                .iter()
++                .take_while(|&&b| class_contains(set, b))
++                .count();
++            let take = max.map_or(run, |max| run.min(max as usize));
++            if take < *min as usize {
++                return false;
++            }
++            if run > take
++                && (plan.anchor_end
++                    || !plan.atoms[index + 1..]
++                        .iter()
++                        .all(|a| matches!(a, ClassAtom::Class { min: 0, .. })))
++            {
++                // Symmetric to the backward case: leftover in-class
++                // bytes cannot be consumed by the disjoint next
++                // atom, unless the match may end inside the run
++                // with only empty-able atoms remaining.
++                return false;
++            }
++            cursor += take;
++        }
++        !plan.anchor_end || cursor == line_end
++    }
++}
++
++/// Membership test for a no-literal plan's first atom set, using
++/// the precomputed contiguous range when there is one.
++fn scan_contains(plan: &ClassPlan, set: &[u64; 4], b: u8) -> bool {
++    match plan.scan_range {
++        Some((lo, hi, inverted)) => (b.wrapping_sub(lo) <= hi.wrapping_sub(lo)) != inverted,
++        None => class_contains(set, b),
++    }
++}
++
++/// Whether `line` matches a single class atom with the plan's
++/// anchors: a run of in-class bytes of length in `[min, max]`
++/// (unbounded above when `max` is `None`) at the anchored edge,
++/// spanning the whole line under both anchors, or anywhere in
++/// the line when unanchored. A `min` of zero matches every line
++/// unless both anchors force the whole line into the class.
++fn class_run_matches(
++    set: &[u64; 4],
++    min: u32,
++    max: Option<u32>,
++    plan: &ClassPlan,
++    line: &[u8],
++) -> bool {
++    let min = min as usize;
++    if plan.anchor_start && plan.anchor_end {
++        return line.len() >= min
++            && max.is_none_or(|max| line.len() <= max as usize)
++            && line.iter().all(|&b| scan_contains(plan, set, b));
++    }
++    if min == 0 {
++        return true; // the empty match
++    }
++    if plan.anchor_start {
++        return line
++            .iter()
++            .take_while(|&&b| scan_contains(plan, set, b))
++            .count()
++            >= min;
++    }
++    if plan.anchor_end {
++        return line
++            .iter()
++            .rev()
++            .take_while(|&&b| scan_contains(plan, set, b))
++            .count()
++            >= min;
++    }
++    let mut run = 0usize;
++    for &b in line {
++        if scan_contains(plan, set, b) {
++            run += 1;
++            if run >= min {
++                return true;
++            }
++        } else {
++            run = 0;
++        }
++    }
++    false
++}
++
+ /// Decide whether the line `[line_beg, line_end)` matches `plan`,
+ /// given one occurrence of the primary literal at `pos`.
+ fn verify_class_line(
+@@ -1780,15 +2016,21 @@ mod tests {
+             .iter()
+             .map(ClassAtom::fixed_len)
+             .sum::<Option<usize>>();
+-        let primary_offset: usize = atoms[..primary]
+-            .iter()
+-            .map(|atom| atom.fixed_len().unwrap_or(0))
+-            .sum();
++        let primary_offset: usize = if primary == usize::MAX {
++            0
++        } else {
++            atoms[..primary]
++                .iter()
++                .map(|atom| atom.fixed_len().unwrap_or(0))
++                .sum()
++        };
+         ClassPlan {
+             atoms,
+             anchor_start,
+             anchor_end,
+             primary,
++            scan_backward: anchor_end,
++            scan_range: None,
+             needs_ascii: false,
+             fixed_total,
+             primary_offset,
+@@ -1879,4 +2121,85 @@ mod tests {
+         let hay = b"id=12-\nid=-34\nid=12-34\n";
+         assert_eq!(next_class_line(&p, hay, 0), Some((14, 22)));
+     }
++
++    fn upper_class(min: u32, max: Option<u32>) -> ClassAtom {
++        let mut set = [0u64; 4];
++        for b in b'A'..=b'Z' {
++            set[(b >> 6) as usize] |= 1 << (b & 63);
++        }
++        ClassAtom::Class {
++            set: Box::new(set),
++            min,
++            max,
++        }
++    }
++
++    #[test]
++    fn class_scan_no_literal_shapes() {
++        // [0-9]{3}$ : fixed suffix, checked per line.
++        let p = class_plan(vec![digit_class(3, Some(3))], usize::MAX, false, true);
++        let hay = b"ms=12x\nms=1234x\nms=123\n456";
++        assert_eq!(next_class_line(&p, hay, 0), Some((16, 22)));
++        assert_eq!(next_class_line(&p, hay, 23), Some((23, 26)));
++        assert_eq!(next_class_line(&p, hay, 27), None);
++        // [A-Z]{4,5} unanchored run; empty tail line never matches.
++        let p = class_plan(vec![upper_class(4, Some(5))], usize::MAX, false, false);
++        let hay = b"abc DEF\nabc DEFG\n";
++        assert_eq!(next_class_line(&p, hay, 0), Some((8, 16)));
++        assert_eq!(next_class_line(&p, hay, 17), None);
++        // [0-9]+$ and ^[0-9]+$ (whole line).
++        let p = class_plan(vec![digit_class(1, None)], usize::MAX, false, true);
++        assert_eq!(next_class_line(&p, b"a1\nb\n", 0), Some((0, 2)));
++        let p = class_plan(vec![digit_class(1, None)], usize::MAX, true, true);
++        assert_eq!(next_class_line(&p, b"12a\n123\n\n", 0), Some((4, 7)));
++        // [0-9]* matches every line, including an empty one, but
++        // not the tail after a trailing terminator.
++        let p = class_plan(vec![digit_class(0, None)], usize::MAX, false, true);
++        assert_eq!(next_class_line(&p, b"\n", 0), Some((0, 0)));
++        assert_eq!(next_class_line(&p, b"a\n", 2), None);
++        // Fixed multi-atom unanchored: [A-Z]{2}[0-9]{2}.
++        let p = class_plan(
++            vec![upper_class(2, Some(2)), digit_class(2, Some(2))],
++            usize::MAX,
++            false,
++            false,
++        );
++        let hay = b"A1B2\nxAB12y\n";
++        assert_eq!(next_class_line(&p, hay, 0), Some((5, 11)));
++        // Anchored disjoint multi-atom: [A-Z]+[0-9]+$ backwards,
++        // ^[0-9]+[A-Z]+ forwards, capped run with a free start
++        // ([0-9]*[A-Z]{1,2}$ may start inside the letter run).
++        let p = class_plan(
++            vec![upper_class(1, None), digit_class(1, None)],
++            usize::MAX,
++            false,
++            true,
++        );
++        let hay = b"ABC\n123\nxABC123\nABC123x\n";
++        assert_eq!(next_class_line(&p, hay, 0), Some((8, 15)));
++        let p = class_plan(
++            vec![digit_class(1, None), upper_class(1, None)],
++            usize::MAX,
++            true,
++            false,
++        );
++        let hay = b"x123ABC\n123ABCx\n123\n";
++        assert_eq!(next_class_line(&p, hay, 0), Some((8, 15)));
++        let p = class_plan(
++            vec![digit_class(0, None), upper_class(1, Some(2))],
++            usize::MAX,
++            false,
++            true,
++        );
++        assert_eq!(next_class_line(&p, b"9ABC\n", 0), Some((0, 4)));
++        // But a capped run before a non-empty-able atom fails:
++        // [A-Z]+[0-9]{1,2}$ does not match ABC123.
++        let p = class_plan(
++            vec![upper_class(1, None), digit_class(1, Some(2))],
++            usize::MAX,
++            false,
++            true,
++        );
++        assert_eq!(next_class_line(&p, b"ABC123\nABC12\n", 0), Some((7, 12)));
++    }
+ }

@@ -599,9 +599,8 @@ Six layers, all recorded, none overstated:
   ASCII sets are byte-exact on any input. `-w` with a class
   plan, alternation, groups, dot, quantified literals, stacked
   or lazy quantifiers and `-x`/`-o`/colour/context keep the
-  ordinary path; class shapes with no scanning literal still
-  trail GNU (`-Ec '[0-9]{3}$'` 1719 vs 273 ms, unchanged;
-  `-Ec '[A-Z]{4,5}'` 565 vs GNU 1423, also unchanged). No
+  ordinary path; class shapes with no scanning literal were
+  unchanged by this patch and are covered by the next one. No
   general faster-than-GNU claim beyond these measured
   workloads.
   `packaging/tools/patches/uu_grep-0.2.0-class-shape-literal.patch`.
@@ -610,6 +609,42 @@ Six layers, all recorded, none overstated:
   stdout/exit-code differences against GNU grep 3.11 on the
   21382 GNU-compared cases. Same drop/fail-closed rule as the
   patches above.
+- **grep no-literal and one-byte-literal class shapes take the
+  fast path (local patch).** Class shapes with no scanning
+  literal (`grep -Ec '[0-9]{3}$'`) or a one-byte literal
+  (`grep -Ec 'x[0-9]+'`, `grep -Ec '[0-9]{4}-[0-9]{2}'`) still
+  ran one regex search per line. Measured 2026-12-27 on BITSoc
+  over a 143 MB / 1.5M-line synthetic log (interleaved medians
+  of 5 under load, GNU grep 3.11, output identical
+  before/after/GNU on every row): `-Ec '[0-9]{3}$'` 2176 ms
+  before, 79 ms patched, GNU 344; `-vEc '[0-9]{3}$'` 2174 ->
+  70 ms (GNU 347); `-Ec '[0-9]+$'` 2854 -> 78 ms (GNU 328);
+  `-Ec '[A-Z]{4,5}'` 632 -> 114 ms (GNU 1609);
+  `-Ec '[0-9]{3}'` 426 -> 68 ms (GNU 69);
+  `-Ec '[A-Z]{2}[0-9]{2}'` 1856 -> 242 ms (GNU 2586);
+  `-Ec '[0-9]{4}-[0-9]{2}'` 460 -> 92 ms (GNU 135);
+  `-Ec 'x[0-9]+'` 474 -> 39 ms (GNU 93). A one-byte literal is
+  scanned with `memchr` and each candidate verified as in the
+  previous patch; with no literal, each line is verified
+  directly, but only for fixed-length plans, a single class
+  atom, and anchored multi-atom variable plans with disjoint
+  adjacent class sets (greedy run counting from the anchor).
+  Unanchored multi-atom variable shapes with no literal
+  (`[A-Z]+[0-9]+`) and anchored ones with overlapping adjacent
+  sets (`[0-9]+[0-9]+$`) keep the ordinary path, as do
+  `-w`/`-x`/`-o`/colour/context. Non-ASCII chunks keep the
+  regex path for `-i`, for every POSIX class (the engine
+  matches Arabic-Indic digits for `[[:digit:]]` and U+00A0
+  for `[[:blank:]]`, probed), for negated and Perl classes,
+  and for empty-matchable plans such as `[0-9]*$`. No general
+  faster-than-GNU claim beyond these measured workloads.
+  `packaging/tools/patches/uu_grep-0.2.0-no-literal-class.patch`.
+  A 12437-case differential against the before binary plus 184
+  fuzz cases showed zero stdout/stderr/exit-code differences
+  and zero new stdout/exit-code differences against GNU grep
+  3.11 (843 pre-existing differences, all identical
+  before/after, mostly binary/invalid-UTF-8 handling). Same
+  drop/fail-closed rule as the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
