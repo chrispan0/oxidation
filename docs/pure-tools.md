@@ -515,9 +515,9 @@ Six layers, all recorded, none overstated:
   (gawk 167, still ~3x slower), `"%d %d %d"` 837 -> 458
   (gawk 700), `"%.2f %.4f"` 952 -> 768 (gawk 633), a
   width/precision mix 1310 -> 638 (gawk 786),
-  `sprintf`+`length` 1005 -> 759 (gawk 612); faster than
-  gawk only on the two measured integer/width workloads,
-  no general parity claim. A 1341-case differential vs
+  `sprintf`+`length` 1005 -> 759 (gawk 612); ahead of gawk
+  only on the two measured integer/width workloads, no
+  general parity claim. A 1341-case differential vs
   gawk 5.3.1 (printf grid, star width/prec, substr/length
   grid, general families) is 1231 matching before and
   after with 0 regressions and before/after identical on
