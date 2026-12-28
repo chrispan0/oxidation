@@ -482,6 +482,33 @@ build_findutils() {
 # pre-existing (mostly %a flag/prec handling, %.0d of 0,
 # %#08x padding, f(b[1]) nested arrays, RLENGTH -1).
 # Binary +8192 B (2,605,960 -> 2,614,152, thin LTO).
+# A ninth step removes per-call allocation from user-function
+# frames: function definitions are held in Rc (a call cloned
+# the name and parameter strings), argument/saved-slot Vecs
+# are reused frame buffers instead of fresh allocations,
+# argument values move into parameters instead of cloning,
+# saved slots name parameters by index instead of a cloned
+# String, and a parameter already in globals swaps its slot
+# in place (old value moved out and back, no key clone).
+# Extra-local alias cells and a parameter absent from
+# globals still allocate, as before. Semantics unchanged
+# (alias/array-parameter/shadowing paths untouched):
+# 400k-line corpus / 400k-call BEGIN loops, BITSoc host
+# under heavy parallel load (loadavg ~29), median of 9
+# interleaved runs, output sha256 identical to
+# gawk/before/after: {s+=f($5)} 621 -> 450 ms (gawk 187),
+# BEGIN f(i) loop 482 -> 303 ms (gawk 73, still ~4x
+# slower), two-parameter 675 -> 402 ms (gawk 88),
+# extra-local 928 -> 730 ms (gawk 85); empty/sum/assoc/
+# printf/substr medians within load noise, still slower
+# than gawk overall, no parity claim. 167-case
+# differential vs gawk 5.3.1 (function bodies/arity/
+# shadowing/extra locals/array parameters/aliasing/
+# recursion/exit-next, general grid): 164 matching before
+# and after, 0 regressions, before/after identical on
+# every case; the 3 mismatches are pre-existing (f(b[1])
+# nested arrays, printf-as-expression exit code). Crate
+# tests 39/39. Binary size unchanged (2,528,136 B, fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

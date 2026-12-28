@@ -523,6 +523,30 @@ Six layers, all recorded, none overstated:
   after with 0 regressions and before/after identical on
   every case; the 110 mismatches are pre-existing
   (mostly `%a` flag/precision handling). Binary +8192 B.
+  A ninth step removes per-call allocation from
+  user-function frames (definitions in `Rc` instead of
+  cloned per call, reused argument/saved-slot buffers,
+  argument values moved not cloned, saved slots by
+  parameter index, in-place globals slot swap for a
+  parameter already present; extra-local alias cells and
+  a parameter absent from globals still allocate):
+  400,000-line corpus / 400,000-call `BEGIN` loops under
+  heavy parallel load (loadavg ~29), median of 9
+  interleaved runs, output sha256 identical to
+  gawk/before/after, `{s+=f($5)}` 621 -> 450 ms (gawk
+  187), `BEGIN` `f(i)` loop 482 -> 303 ms (gawk 73,
+  still ~4x slower), two-parameter 675 -> 402 ms (gawk
+  88), extra-local 928 -> 730 ms (gawk 85);
+  empty/sum/assoc/printf/substr within load noise, still
+  slower than gawk overall, no parity claim. A 167-case
+  differential vs gawk 5.3.1 (function bodies, arity,
+  shadowing, extra locals, array parameters, aliasing,
+  recursion, exit/next, general grid) is 164 matching
+  before and after with 0 regressions and before/after
+  identical on every case; the 3 mismatches are
+  pre-existing (`f(b[1])` nested arrays,
+  printf-as-expression exit code). Crate tests 39/39.
+  Binary size unchanged.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
