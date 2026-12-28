@@ -420,7 +420,25 @@ Six layers, all recorded, none overstated:
   corpus/host under heavy parallel load showed counter and
   `{s+=$2}` medians within load noise of the sixth step,
   output sha256 identical; still slower than gawk, no parity
-  claim.
+  claim. A further correctness fix (2026-12-27) rejects a
+  non-changeable `sub`/`gsub` third argument at parse time, as
+  gawk does (`gsub(/o/, "0", s = "foo")`, `x++`, `(s)`, `+s`,
+  `s "x"`; previously evaluated and silently not written back),
+  while keeping gawk's constant-folded forms (`"foo"`,
+  `"foo" "bar"`, `1 + 2`, `-42`, `!"foo"` return the count and
+  drop the result); parentheses and unary plus now survive
+  parsing (`(s) = 1`/`(s)++` are syntax errors, `+s` is the
+  numeric conversion), assignment/`++`/`--` to a non-lvalue
+  and a subscript of a non-array are parse errors, `-!1`
+  parses, and `match(s, /re/, a = "x")` is a fatal error.
+  Differential vs gawk 5.3.1 (stdout+exit code): 202 targeted
+  sub/gsub cases 85 -> 202 matching, 14 similar-builtin cases
+  4 -> 14, 42 regression cases 37 -> 40 (2 pre-existing
+  divergences unchanged), no regressions. Bench sanity on a
+  400,000-line corpus, median of 15 interleaved runs under
+  heavy parallel load, output sha256 identical: gsub-heavy
+  medians within load noise of before, still slower than
+  gawk on every workload, no parity claim.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on

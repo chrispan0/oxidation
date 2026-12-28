@@ -325,7 +325,22 @@ build_findutils() {
 # sanity same corpus/host under heavy parallel load: counter
 # and `s += $2` medians within load noise of the sixth step,
 # output sha256 identical, still slower than gawk, no parity
-# claim.
+# claim. Further correctness fix (2026-12-27): a
+# non-changeable sub/gsub third argument is a parse error, as
+# in gawk (`gsub(/o/, "0", s = "foo")`, `x++`, `(s)`, `+s`;
+# was evaluated and silently not written back), keeping
+# gawk's constant-folded forms (`"foo"`, `1 + 2`, `!"foo"`
+# return the count, result dropped). Parentheses/unary plus
+# survive parsing (`(s)++` syntax error, `+s` numeric
+# conversion); assignment/inc-dec to a non-lvalue and a
+# subscript of a non-array are parse errors; `-!1` parses;
+# `match(s, /re/, a = "x")` is fatal. Differential vs gawk
+# 5.3.1: 202 targeted sub/gsub cases 85 -> 202 matching, 14
+# similar-builtin 4 -> 14, 42 regression 37 -> 40 (2
+# pre-existing unchanged), no regressions. Bench sanity
+# 400k-line corpus, median of 15 interleaved runs under heavy
+# parallel load, output sha256 identical: gsub medians within
+# load noise, still slower than gawk, no parity claim.
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
