@@ -253,8 +253,17 @@ build_findutils() {
 # substring-search fast path for plain-literal, ^/$-anchored
 # literal, and literal-alternation patterns (`/oxidation/
 # {c++}` 614 -> 319 ms, `/^oxidation/` 3309 -> 317 ms), and
-# borrowed `~`/`!~`/`match()` pattern constants. The
-# globals/user-array hasher is unchanged
+# borrowed `~`/`!~`/`match()` pattern constants. A fifth step
+# makes field splitting lazy ($0 stored unsplit; fields/NF
+# materialize on first field/NF access, and FS/IGNORECASE/NF/
+# field assignment materializes first so mid-record FS changes
+# keep the read-time FS; materialization writes slots directly
+# for default/single-char/empty FS, no Vec of slices):
+# `/oxidation/ {c++}` 326 -> 163 ms, `{s+=$2}` 303 -> 221 ms,
+# `{}` 229 -> 54 ms, median of 12 interleaved runs, same
+# corpus/host under heavy parallel load, gawk ~77/113/48 ms,
+# still slower than gawk on every workload, no parity claim.
+# The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
 SED_CRATE_SHA256=${SED_CRATE_SHA256:-b908cd347ea83fee7c9fdb621e4dccdd6612d9962da2be03a846be2e6d83f758}

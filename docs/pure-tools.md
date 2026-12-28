@@ -370,10 +370,26 @@ Six layers, all recorded, none overstated:
   build clean: `/oxidation/ {c++}` 614 -> 319 ms (1.92x, gawk
   ~72 ms, gap 8.5x -> 4.4x), `/^oxidation/` 3309 -> 317 ms
   (10.4x), `/x y$/` 2600 -> 299 ms (8.7x), and general regex
-  `/ox.*on/` 10921 -> 388 ms (28x, gawk ~89 ms). awk remains
-  slower than gawk on every workload measured; the remaining
-  pattern-count cost is the per-record field split and
-  interpreter, not the match.
+  `/ox.*on/` 10921 -> 388 ms (28x, gawk ~89 ms). A fifth step
+  makes field splitting lazy: $0 is stored unsplit and fields/NF
+  materialize on first field/NF access (FS/IGNORECASE/NF/field
+  assignment materializes first, so a mid-record FS change still
+  splits with the FS in effect when the record was read);
+  materialization writes field slots directly during the scan
+  for default, single-char, and empty FS instead of collecting
+  a Vec of slices (ERE FS keeps the Vec path). Ablation showed
+  the eager split plus field writes were ~170 ms of the ~230 ms
+  empty-action floor on this corpus. Measured 2026-12-27, same
+  corpus/host under heavy parallel load, median of 12
+  interleaved runs, output sha256 identical, 504-case
+  differential vs the previous build clean: `/oxidation/
+  {c++}` 326 -> 163 ms (2.01x, gawk ~77 ms, gap 4.4x -> 2.1x),
+  `{s+=$2}` 303 -> 221 ms (1.37x, gawk ~113 ms), `{print $0}`
+  332 -> 160 ms, `{}` 229 -> 54 ms (gawk ~48 ms). awk remains
+  slower than gawk on every workload measured, no parity
+  claim; the remaining floor is record reading, $0 storage,
+  and interpreter dispatch (a plain-variable `c++` alone costs
+  ~50 ms per 400k records through the general assign path).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
