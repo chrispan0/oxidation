@@ -355,6 +355,24 @@ build_findutils() {
 # 400k-line corpus, median of 15 interleaved runs under heavy
 # parallel load, output sha256 identical: gsub medians within
 # load noise, still slower than gawk, no parity claim.
+# Further correctness fixes (2026-12-27): exponentiation
+# binds tighter than unary minus (`-2^2` is -4, was 4;
+# `2^-2^2` is 2^-4), and an untyped variable passed to a
+# function binds by deferred alias, so array use of the
+# parameter materializes the caller's array (`f(b)` with
+# `a[1]=99` inside sets b[1], was lost; delete/split into
+# the parameter and same-name/shadowed array parameters
+# likewise), while scalar use types the caller scalar and
+# array use of a typed scalar is fatal, as in gawk.
+# Differential vs gawk 5.3.1 (stdout+exit): 266 cases
+# 132 -> 259 matching (pow 35 -> 112/112, array-parameter
+# 11 -> 50/51, typing 7 -> 18/18), no regressions; the 7
+# remaining are pre-existing typing/exit divergences.
+# Bench sanity 400k-line corpus, median of 15 interleaved
+# runs under heavy parallel load, output sha256 identical
+# to gawk/before except the two fixed programs: record
+# workloads within load noise, scalar user-function calls
+# ~5% slower, still slower than gawk, no parity claim.
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

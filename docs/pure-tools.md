@@ -438,7 +438,30 @@ Six layers, all recorded, none overstated:
   400,000-line corpus, median of 15 interleaved runs under
   heavy parallel load, output sha256 identical: gsub-heavy
   medians within load noise of before, still slower than
-  gawk on every workload, no parity claim.
+  gawk on every workload, no parity claim. Two further
+  correctness fixes (2026-12-27): exponentiation binds
+  tighter than unary minus (`-2^2` is -4, previously 4;
+  `2^-2^2` is `2^(-(2^2))`), and an untyped variable passed
+  to a function binds by deferred alias, so array use of
+  the parameter materializes the caller's array
+  (`function f(a){a[1]=99} BEGIN{f(b); print b[1]}` prints
+  99, previously empty; `delete`/`split` into the
+  parameter, forwarding, extra locals, and same-name or
+  shadowed array parameters likewise), while scalar use
+  types the caller as a scalar and array use of a typed
+  scalar (including a scalar parameter) is fatal, as in
+  gawk. Differential vs gawk 5.3.1 (stdout+exit code): 266
+  cases 132 -> 259 matching (pow 35 -> 112/112,
+  array-parameter 11 -> 50/51, typing 7 -> 18/18,
+  regression 79/80 unchanged), no regressions; remaining
+  divergences are pre-existing (scalar-read typing state,
+  array-as-scalar not fatal, `exit` inside a function).
+  Bench sanity on a 400,000-line corpus, median of 15
+  interleaved runs under heavy parallel load, output
+  sha256 identical to gawk/before except the two fixed
+  programs: record workloads within load noise, scalar
+  user-function calls ~5% slower, still slower than gawk
+  on every workload, no parity claim.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
