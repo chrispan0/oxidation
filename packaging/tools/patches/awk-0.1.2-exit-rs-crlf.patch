@@ -21,10 +21,10 @@ index bb7ebd7..fc3385f 100644
      Sub(Box<Expr>, Box<Expr>),
      Mul(Box<Expr>, Box<Expr>),
 diff --git a/src/interp.rs b/src/interp.rs
-index 1f5266f..fbfe605 100644
+index 1f5266f..3dd9719 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
-@@ -17,11 +17,65 @@ pub enum Flow {
+@@ -17,11 +17,74 @@ pub enum Flow {
      Return(Option<Value>),
  }
  
@@ -88,11 +88,20 @@ index 1f5266f..fbfe605 100644
 +    // replacement and returns its own buffer for reuse.
 +    frame_vals: Vec<Value>,
 +    frame_saved: Vec<SavedLocal>,
++    // reusable subscript key buffer: an assoc lookup fills it
++    // in place (field/variable/literal subscripts borrow their
++    // string form, no field clone and no fresh String) and
++    // returns it after the lookup, so steady-state hits
++    // allocate no key at all; only a miss moves the buffer
++    // into the map as the new key. Taken out while filling,
++    // so a nested subscript takes the empty replacement and
++    // returns its own buffer, like the frame buffers above.
++    key_buf: String,
 +    pub rules: Rc<Vec<Rule>>,
      // awk specials
      pub nr: f64,
      pub fnr: f64,
-@@ -29,6 +83,7 @@ pub struct Interp {
+@@ -29,6 +92,7 @@ pub struct Interp {
      pub fs: String,
      pub ofs: String,
      pub ors: String,
@@ -100,7 +109,7 @@ index 1f5266f..fbfe605 100644
      pub filename: String,
      pub subsep: String,
      pub convfmt: String,
-@@ -49,8 +104,25 @@ pub struct Interp {
+@@ -49,8 +113,25 @@ pub struct Interp {
      pub match_len: usize,
      // set by nextfile: drop the current input file after this record
      nextfile: bool,
@@ -128,7 +137,7 @@ index 1f5266f..fbfe605 100644
      // ARGV/ARGC were seeded from the command line
      args_seeded: bool,
      rand_seeded: bool,
-@@ -73,19 +145,25 @@ impl Interp {
+@@ -73,19 +154,26 @@ impl Interp {
      pub fn new(funcs: Vec<FuncDef>, rules: Vec<Rule>) -> Self {
          let mut f = HashMap::new();
          for fd in funcs {
@@ -145,6 +154,7 @@ index 1f5266f..fbfe605 100644
 -            rules,
 +            frame_vals: Vec::new(),
 +            frame_saved: Vec::new(),
++            key_buf: String::new(),
 +            rules: Rc::new(rules),
              nr: 0.0,
              fnr: 0.0,
@@ -156,7 +166,7 @@ index 1f5266f..fbfe605 100644
              filename: String::new(),
              subsep: "\u{1c}".into(),
              convfmt: "%.6g".into(),
-@@ -107,6 +185,8 @@ impl Interp {
+@@ -107,6 +195,8 @@ impl Interp {
              match_start: 0,
              match_len: 0,
              nextfile: false,
@@ -165,7 +175,7 @@ index 1f5266f..fbfe605 100644
              re_cache: RefCell::new(HashMap::new()),
              rand_seeded: false,
              rand_seed: 1.0,
-@@ -141,7 +221,7 @@ impl Interp {
+@@ -141,7 +231,7 @@ impl Interp {
          self.args_seeded = true;
          self.argc = (operands.len() + 1) as f64;
          let base = argv0.rsplit('/').next().unwrap_or(argv0);
@@ -174,7 +184,7 @@ index 1f5266f..fbfe605 100644
          let mut a = a.borrow_mut();
          a.insert("0".into(), Value::str(base.to_string()));
          for (i, o) in operands.iter().enumerate() {
-@@ -165,6 +245,9 @@ impl Interp {
+@@ -165,6 +255,9 @@ impl Interp {
          if e == BROKEN_PIPE {
              return 0;
          }
@@ -184,7 +194,7 @@ index 1f5266f..fbfe605 100644
          let _ = self.flush_out();
          let _ = writeln!(self.stderr, "awk: {}", e);
          2
-@@ -174,17 +257,17 @@ impl Interp {
+@@ -174,17 +267,17 @@ impl Interp {
          if let Err(e) = self.run_begin() {
              return self.fail(&e);
          }
@@ -209,7 +219,7 @@ index 1f5266f..fbfe605 100644
          }
  
          if let Err(e) = self.run_end() {
-@@ -196,7 +279,7 @@ impl Interp {
+@@ -196,7 +289,7 @@ impl Interp {
      /// Walk ARGV[1..ARGC): `name=value` operands assign variables, the rest
      /// are files. Operands apply in order while input is read, so BEGIN sees
      /// them unset. With no file operand the standard input is read.
@@ -218,7 +228,7 @@ index 1f5266f..fbfe605 100644
          let mut read_file = false;
          let mut i = 1i64;
          while (i as f64) < self.argc {
-@@ -232,15 +315,15 @@ impl Interp {
+@@ -232,15 +325,15 @@ impl Interp {
                          let _ = self.flush_out();
                          let _ = writeln!(self.stderr, "awk: cannot open {}: {}", s, e);
                          self.exit_code = Some(2);
@@ -238,7 +248,7 @@ index 1f5266f..fbfe605 100644
              }
          }
          if !read_file {
-@@ -249,13 +332,10 @@ impl Interp {
+@@ -249,13 +342,10 @@ impl Interp {
              self.filename = "-".into();
              self.fnr = 0.0;
              if let Err(e) = self.run_input() {
@@ -254,7 +264,7 @@ index 1f5266f..fbfe605 100644
      }
  
      /// Flush and close every file/pipe opened by print redirections.
-@@ -276,12 +356,28 @@ impl Interp {
+@@ -276,12 +366,28 @@ impl Interp {
      }
  
      fn run_begin(&mut self) -> Result<(), String> {
@@ -288,7 +298,7 @@ index 1f5266f..fbfe605 100644
                  }
              }
          }
-@@ -289,12 +385,28 @@ impl Interp {
+@@ -289,12 +395,28 @@ impl Interp {
      }
  
      fn run_end(&mut self) -> Result<(), String> {
@@ -322,7 +332,7 @@ index 1f5266f..fbfe605 100644
                  }
              }
          }
-@@ -303,24 +415,26 @@ impl Interp {
+@@ -303,24 +425,26 @@ impl Interp {
  
      /// Read main input from the shared stdin handle (same as getline).
      fn run_input(&mut self) -> Result<(), String> {
@@ -360,7 +370,7 @@ index 1f5266f..fbfe605 100644
                  break;
              }
          }
-@@ -329,44 +443,124 @@ impl Interp {
+@@ -329,44 +453,124 @@ impl Interp {
  
      fn run_stream<R: Read>(&mut self, r: R) -> Result<(), String> {
          let mut reader = BufReader::new(r);
@@ -504,7 +514,7 @@ index 1f5266f..fbfe605 100644
      }
  
      /// Join the current fields with OFS into $0 (after a field assignment).
-@@ -377,34 +571,294 @@ impl Interp {
+@@ -377,34 +581,353 @@ impl Interp {
              if i > 1 {
                  out.push_str(&self.ofs);
              }
@@ -524,15 +534,15 @@ index 1f5266f..fbfe605 100644
 +            if let Some(sc) = self.fields.get_mut(i) {
 +                sc.clear_uninit();
 +            }
-+        }
+         }
+-        self.globals
+-            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
 +    }
 +
 +    fn field_slot(&mut self, i: usize) -> &mut Scalar {
 +        if self.fields.len() <= i {
 +            self.fields.resize_with(i + 1, Scalar::empty);
-         }
--        self.globals
--            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
++        }
 +        &mut self.fields[i]
      }
  
@@ -644,6 +654,39 @@ index 1f5266f..fbfe605 100644
 +                    }
 +                }
 +            }
++            // a[i] in a numeric context borrows the element
++            // slot: eval cloned the whole Scalar (string buffer
++            // included) per read. Same subscript evaluation,
++            // array materialization, element creation on first
++            // reference, and errors as eval of Expr::Index.
++            Expr::Index(arr, sub) => {
++                let arr_name = match &**arr {
++                    Expr::Var(n) => n.as_str(),
++                    _ => return Err("subscript of non-array".into()),
++                };
++                let mut k = Some(self.subscript_key_buf(sub, true)?);
++                let a = match self.ensure_array(arr_name) {
++                    Ok(a) => a,
++                    Err(e) => {
++                        self.recycle_key(k.take().unwrap());
++                        return Err(e);
++                    }
++                };
++                let n = {
++                    let mut b = a.borrow_mut();
++                    match b.get_mut(k.as_ref().unwrap()) {
++                        Some(v) => v.to_num(),
++                        None => {
++                            b.insert(k.take().unwrap(), Value::uninit());
++                            0.0
++                        }
++                    }
++                };
++                if let Some(k) = k {
++                    self.recycle_key(k);
++                }
++                Ok(n)
++            }
 +            _ => Ok(self.eval(e)?.to_num()),
 +        }
 +    }
@@ -708,14 +751,40 @@ index 1f5266f..fbfe605 100644
 +            }
 +            Expr::Index(arr, sub) => {
 +                let arr_name = match &**arr {
-+                    Expr::Var(n) => n.clone(),
++                    Expr::Var(n) => n.as_str(),
 +                    _ => return Err("subscript of non-array".into()),
 +                };
-+                let k = self.subscript_key(sub)?;
-+                let a = self.ensure_array(&arr_name)?;
-+                let mut b = a.borrow_mut();
-+                let old = b.get(&k).map(|v| v.to_num()).unwrap_or(0.0);
-+                b.insert(k, Value::num(old + delta));
++                // one hash lookup on a hit (get_mut, updated in
++                // place) instead of get + insert hashing the
++                // subscript twice and dropping the fresh key
++                // String; a miss moves the key buffer into the
++                // map. Stored scalar is the general path's
++                // numval either way (set_num keeps its buffer).
++                let mut k = Some(self.subscript_key_buf(sub, true)?);
++                let a = match self.ensure_array(arr_name) {
++                    Ok(a) => a,
++                    Err(e) => {
++                        self.recycle_key(k.take().unwrap());
++                        return Err(e);
++                    }
++                };
++                let old = {
++                    let mut b = a.borrow_mut();
++                    match b.get_mut(k.as_ref().unwrap()) {
++                        Some(v) => {
++                            let old = v.to_num();
++                            v.as_scalar_mut().set_num(old + delta);
++                            old
++                        }
++                        None => {
++                            b.insert(k.take().unwrap(), Value::num(delta));
++                            0.0
++                        }
++                    }
++                };
++                if let Some(k) = k {
++                    self.recycle_key(k);
++                }
 +                old
 +            }
 +            _ => {
@@ -814,7 +883,7 @@ index 1f5266f..fbfe605 100644
                              continue;
                          }
                      }
-@@ -423,8 +877,10 @@ impl Interp {
+@@ -423,8 +946,10 @@ impl Interp {
                              }
                              self.rng_active.insert(idx, true);
                          }
@@ -827,7 +896,7 @@ index 1f5266f..fbfe605 100644
                          let end = self.eval(b)?;
                          if self.truthy(&end) {
                              self.rng_active.insert(idx, false);
-@@ -433,8 +889,11 @@ impl Interp {
+@@ -433,8 +958,11 @@ impl Interp {
                      }
                  }
              }
@@ -841,7 +910,7 @@ index 1f5266f..fbfe605 100644
                  Flow::Next => return Ok(Flow::Next),
                  Flow::Exit(c) => {
                      self.exit_code = Some(c);
-@@ -462,44 +921,40 @@ impl Interp {
+@@ -462,44 +990,40 @@ impl Interp {
      }
  
      /// Compile a regex, honoring IGNORECASE. Patterns are cached because
@@ -905,7 +974,7 @@ index 1f5266f..fbfe605 100644
      }
  
      // ----- statements -----
-@@ -590,14 +1045,26 @@ impl Interp {
+@@ -590,14 +1114,26 @@ impl Interp {
                  Ok(Flow::Normal)
              }
              Stmt::ForIn(vars, arr, body) => {
@@ -936,7 +1005,7 @@ index 1f5266f..fbfe605 100644
                          self.globals.insert(v.clone(), Value::str(k.clone()));
                      }
                      match self.exec_stmt(body)? {
-@@ -636,32 +1103,49 @@ impl Interp {
+@@ -636,32 +1172,56 @@ impl Interp {
                  Ok(Flow::Return(v))
              }
              Stmt::Delete(name, idx) => {
@@ -952,12 +1021,20 @@ index 1f5266f..fbfe605 100644
                      return Err(format!("attempt to delete scalar variable {}", name));
                  }
                  if let Some(idx) = idx {
-                     let k = self.subscript_key(idx)?;
+-                    let k = self.subscript_key(idx)?;
 -                    let a = self.ensure_array(name);
-+                    let a = self.ensure_array(name)?;
++                    let k = self.subscript_key_buf(idx, true)?;
++                    let a = match self.ensure_array(name) {
++                        Ok(a) => a,
++                        Err(e) => {
++                            self.recycle_key(k);
++                            return Err(e);
++                        }
++                    };
                      a.borrow_mut().remove(&k);
 -                } else if let Some(a) = self.arrays.get(name) {
 -                    a.borrow_mut().clear();
++                    self.recycle_key(k);
                  } else {
 -                    self.ensure_array(name);
 +                    let a = self.ensure_array(name)?;
@@ -995,7 +1072,7 @@ index 1f5266f..fbfe605 100644
                      }
                  }
                  out.push_str(&self.ors);
-@@ -669,7 +1153,7 @@ impl Interp {
+@@ -669,7 +1229,7 @@ impl Interp {
                  Ok(Flow::Normal)
              }
              Stmt::Printf(args, redir) => {
@@ -1004,7 +1081,7 @@ index 1f5266f..fbfe605 100644
                  for a in args {
                      vals.push(self.eval(a)?);
                  }
-@@ -759,20 +1243,12 @@ impl Interp {
+@@ -759,49 +1319,57 @@ impl Interp {
              Expr::Str(s) => Ok(Value::str(s.clone())),
              Expr::Regex(r) => {
                  // a regexp constant used as a value is `$0 ~ /re/`
@@ -1023,21 +1100,79 @@ index 1f5266f..fbfe605 100644
 -                    return Err("negative field".into());
 -                }
 -                Ok(self.get_field(n as usize))
+-            }
+-            // multi subscript: parts joined with SUBSEP
+-            Expr::Sublist(list) => {
+-                let mut out = String::new();
+-                for (i, e) in list.iter().enumerate() {
+-                    if i > 0 {
+-                        out.push_str(&self.subsep);
 +                let i = self.field_index(idx)?;
 +                Ok(self.get_field(i))
++            }
++            // multi subscript: parts joined with SUBSEP, each
++            // part's string form appended in place (a field or
++            // variable part is borrowed, not cloned through a
++            // temporary Value and conv_str String)
++            Expr::Sublist(_) => {
++                let mut out = std::mem::take(&mut self.key_buf);
++                out.clear();
++                match self.push_subscript(&mut out, e, false) {
++                    Ok(()) => Ok(Value::str(out)),
++                    Err(err) => {
++                        self.recycle_key(out);
++                        Err(err)
+                     }
+-                    let v = self.eval(e)?;
+-                    out.push_str(&self.conv_str(&v));
+                 }
+-                Ok(Value::str(out))
              }
-             // multi subscript: parts joined with SUBSEP
-             Expr::Sublist(list) => {
-@@ -795,7 +1271,7 @@ impl Interp {
+             Expr::Index(arr, idx) => {
+                 let arr_name = match &**arr {
+-                    Expr::Var(n) => n.clone(),
+-                    other => {
+-                        let _ = other;
+-                        return Err("subscript of non-array".into());
++                    Expr::Var(n) => n.as_str(),
++                    _ => return Err("subscript of non-array".into()),
++                };
++                let mut k = Some(self.subscript_key_buf(idx, true)?);
++                let a = match self.ensure_array(arr_name) {
++                    Ok(a) => a,
++                    Err(e) => {
++                        self.recycle_key(k.take().unwrap());
++                        return Err(e);
++                    }
++                };
++                // any reference to an element creates it, like
++                // gawk does; one lookup on a hit instead of
++                // contains_key + get hashing the key twice
++                let v = {
++                    let mut b = a.borrow_mut();
++                    match b.get_mut(k.as_ref().unwrap()) {
++                        Some(v) => v.clone(),
++                        None => {
++                            b.insert(k.take().unwrap(), Value::uninit());
++                            Value::uninit()
++                        }
                      }
                  };
-                 let k = self.subscript_key(idx)?;
+-                let k = self.subscript_key(idx)?;
 -                let a = self.ensure_array(&arr_name);
-+                let a = self.ensure_array(&arr_name)?;
-                 // any reference to an element creates it, like gawk does
-                 let mut b = a.borrow_mut();
-                 if !b.contains_key(&k) {
-@@ -810,122 +1286,141 @@ impl Interp {
+-                // any reference to an element creates it, like gawk does
+-                let mut b = a.borrow_mut();
+-                if !b.contains_key(&k) {
+-                    b.insert(k.clone(), Value::uninit());
+-                }
+-                let v = b.get(&k).cloned().unwrap_or_else(Value::uninit);
++                if let Some(k) = k {
++                    self.recycle_key(k);
++                }
+                 Ok(v)
+             }
+             Expr::Assign(t, r) => {
+@@ -810,122 +1378,141 @@ impl Interp {
                  Ok(v)
              }
              Expr::PlusAssign(t, r) => {
@@ -1254,7 +1389,7 @@ index 1f5266f..fbfe605 100644
                  Ok(Value::str(s))
              }
              Expr::Lt(a, b) => self.cmp_op(a, b, |o| o == std::cmp::Ordering::Less),
-@@ -936,15 +1431,15 @@ impl Interp {
+@@ -936,15 +1523,15 @@ impl Interp {
              Expr::Ne(a, b) => self.cmp_op(a, b, |o| o != std::cmp::Ordering::Equal),
              Expr::Match(a, b) => {
                  let x = self.eval(a)?;
@@ -1276,16 +1411,37 @@ index 1f5266f..fbfe605 100644
              }
              Expr::And(a, b) => {
                  let x = self.eval(a)?;
-@@ -973,7 +1468,7 @@ impl Interp {
+@@ -971,14 +1558,21 @@ impl Interp {
+                 }
+             }
              Expr::InArray(idx, arr) => {
-                 let iv = self.eval(idx)?;
-                 let k = self.conv_str(&iv);
+-                let iv = self.eval(idx)?;
+-                let k = self.conv_str(&iv);
 -                let a = self.ensure_array(arr);
-+                let a = self.ensure_array(arr)?;
-                 Ok(Value::num(if a.borrow().contains_key(&k) {
-                     1.0
-                 } else {
-@@ -995,31 +1490,53 @@ impl Interp {
+-                Ok(Value::num(if a.borrow().contains_key(&k) {
+-                    1.0
+-                } else {
+-                    0.0
+-                }))
++                // `in` never creates the element; the key fills
++                // the reusable buffer (top=false keeps the old
++                // behaviour for an array-valued index: its
++                // conv_str is "", so "" is looked up)
++                let k = self.subscript_key_buf(idx, false)?;
++                let a = match self.ensure_array(arr) {
++                    Ok(a) => a,
++                    Err(e) => {
++                        self.recycle_key(k);
++                        return Err(e);
++                    }
++                };
++                let hit = a.borrow().contains_key(&k);
++                self.recycle_key(k);
++                Ok(Value::num(if hit { 1.0 } else { 0.0 }))
+             }
+             Expr::Call(name, args) => self.call(name, args),
+         }
+@@ -995,31 +1589,53 @@ impl Interp {
          sstr(v, &self.convfmt)
      }
  
@@ -1352,10 +1508,17 @@ index 1f5266f..fbfe605 100644
          }
      }
  
-@@ -1060,6 +1577,19 @@ impl Interp {
+@@ -1060,16 +1676,245 @@ impl Interp {
          }
      }
  
+-    fn subscript_key(&mut self, e: &Expr) -> Result<String, String> {
+-        let v = self.eval(e)?;
+-        if v.is_array() {
+-            return Err("array subscript".into());
+-        }
+-        Ok(self.conv_str(&v))
+-    }
 +    /// match_re with the pattern taken from an expression: a
 +    /// regex/string constant is borrowed instead of cloned per
 +    /// record; anything else evaluates exactly as regex_of did.
@@ -1369,15 +1532,152 @@ index 1f5266f..fbfe605 100644
 +        }
 +    }
 +
-     fn subscript_key(&mut self, e: &Expr) -> Result<String, String> {
-         let v = self.eval(e)?;
-         if v.is_array() {
-@@ -1068,8 +1598,86 @@ impl Interp {
-         Ok(self.conv_str(&v))
-     }
- 
--    fn ensure_array(&mut self, name: &str) -> ArrayRef {
--        if let Some(a) = self.arrays.get(name) {
++    /// The subscript key for `e`, in the reusable key buffer
++    /// (see key_buf): the caller returns it with recycle_key
++    /// after the lookup, or moves it into the map on a miss.
++    /// `top` is the direct-subscript position, where an
++    /// array-valued subscript is the "array subscript" error;
++    /// a multi-subscript part or an `in` index keeps the old
++    /// conv_str behaviour (an array converts to "").
++    fn subscript_key_buf(&mut self, e: &Expr, top: bool) -> Result<String, String> {
++        let mut buf = std::mem::take(&mut self.key_buf);
++        buf.clear();
++        match self.push_subscript(&mut buf, e, top) {
++            Ok(()) => Ok(buf),
++            Err(err) => {
++                self.recycle_key(buf);
++                Err(err)
++            }
++        }
++    }
++
++    fn recycle_key(&mut self, k: String) {
++        if k.capacity() > self.key_buf.capacity() {
++            self.key_buf = k;
++        }
++    }
++
++    /// Append e's subscript string form (conv_str of its
++    /// value) to buf. Field, variable, literal and
++    /// multi-subscript forms borrow their string form in
++    /// place: evaluating them cloned the field/variable
++    /// Scalar and then conv_str cloned it again into the key
++    /// String, two allocations per lookup. Everything else
++    /// keeps the general eval path, so side effects,
++    /// evaluation order, typing (an untyped variable
++    /// subscript still types it scalar, via eval) and errors
++    /// are unchanged.
++    fn push_subscript(
++        &mut self,
++        buf: &mut String,
++        e: &Expr,
++        top: bool,
++    ) -> Result<(), String> {
++        match e {
++            Expr::Str(s) => {
++                buf.push_str(s);
++                Ok(())
++            }
++            Expr::Num(n) => {
++                self.push_num_conv(buf, *n);
++                Ok(())
++            }
++            Expr::Field(idx) => {
++                let i = self.field_index(idx)?;
++                if i > 0 {
++                    self.materialize_fields();
++                }
++                if let Some(sc) = self.fields.get(i) {
++                    self.push_scalar_conv(buf, sc);
++                }
++                Ok(())
++            }
++            Expr::Var(name)
++                if name != "length"
++                    && !is_special_var(name)
++                    && (self.arrays.is_empty() || !self.arrays.contains_key(name))
++                    && (self.aliases.is_empty()
++                        || !self
++                            .aliases
++                            .get(name)
++                            .is_some_and(|a| a.cell.borrow().array.is_some())) =>
++            {
++                // one globals lookup, borrowed in place; a
++                // missing or array-valued variable keeps the
++                // general path (scalar typing, errors)
++                let hit = match self.globals.get(name) {
++                    Some(Value::Scalar(sc)) => {
++                        self.push_scalar_conv(buf, sc);
++                        true
++                    }
++                    _ => false,
++                };
++                if hit {
++                    self.mark_scalar_use(name);
++                    return Ok(());
++                }
++                let v = self.eval(e)?;
++                if v.is_array() {
++                    if top {
++                        return Err("array subscript".into());
++                    }
++                    return Ok(());
++                }
++                self.push_conv_str(buf, &v);
++                Ok(())
++            }
++            Expr::Sublist(list) => {
++                for (i, part) in list.iter().enumerate() {
++                    if i > 0 {
++                        buf.push_str(&self.subsep);
++                    }
++                    self.push_subscript(buf, part, false)?;
++                }
++                Ok(())
++            }
++            _ => {
++                let v = self.eval(e)?;
++                if v.is_array() {
++                    if top {
++                        return Err("array subscript".into());
++                    }
++                    return Ok(());
++                }
++                self.push_conv_str(buf, &v);
++                Ok(())
++            }
++        }
++    }
++
++    /// conv_str of a scalar, appended: a string-valued scalar
++    /// is copied straight into buf, a numval formats in place
++    /// (exactly scalar_str's branches).
++    fn push_scalar_conv(&self, buf: &mut String, s: &Scalar) {
++        if s.uninit {
++            return;
++        }
++        if s.numval {
++            self.push_num_conv(buf, s.n);
++        } else {
++            buf.push_str(&s.s);
++        }
++    }
++
++    fn push_num_conv(&self, buf: &mut String, n: f64) {
++        if !n.is_finite() {
++            buf.push_str(&inf_str(n));
++        } else if n == n.trunc() {
++            if n == 0.0 {
++                buf.push('0');
++            } else {
++                use std::fmt::Write as _;
++                let _ = write!(buf, "{:.0}", n);
++            }
++        } else {
++            buf.push_str(&self.conv_str(&Value::num(n)));
++        }
++    }
++
 +    /// The array behind `name`, materializing it if the
 +    /// variable is still untyped. A variable already typed as
 +    /// a scalar (assigned, including an uninitialized scalar
@@ -1454,14 +1754,16 @@ index 1f5266f..fbfe605 100644
 +    }
 +
 +    fn ensure_array_raw(&mut self, name: &str) -> ArrayRef {
-+
+ 
+-    fn ensure_array(&mut self, name: &str) -> ArrayRef {
+-        if let Some(a) = self.arrays.get(name) {
 +        if !self.arrays.is_empty()
 +            && let Some(a) = self.arrays.get(name)
 +        {
              if name == "ENVIRON" && a.borrow().is_empty() {
                  for (k, v) in std::env::vars() {
                      a.borrow_mut().insert(k, Value::str(v));
-@@ -1088,18 +1696,32 @@ impl Interp {
+@@ -1088,18 +1933,32 @@ impl Interp {
          a
      }
  
@@ -1495,7 +1797,7 @@ index 1f5266f..fbfe605 100644
              "FILENAME" => return Ok(Value::str(self.filename.clone())),
              "SUBSEP" => return Ok(Value::str(self.subsep.clone())),
              "RSTART" => return Ok(Value::num(self.match_start as f64 + 1.0)),
-@@ -1114,32 +1736,136 @@ impl Interp {
+@@ -1114,32 +1973,158 @@ impl Interp {
              }
              "ARGIND" => return Ok(Value::num(self.argind)),
              "ARGC" => return Ok(Value::num(self.argc)),
@@ -1608,15 +1910,37 @@ index 1f5266f..fbfe605 100644
 +            }
 +            Expr::Index(arr, sub) => {
 +                let arr_name = match &**arr {
-+                    Expr::Var(n) => n.clone(),
++                    Expr::Var(n) => n.as_str(),
 +                    _ => return Err("subscript of non-array".into()),
 +                };
-+                let k = self.subscript_key(sub)?;
-+                let a = self.ensure_array(&arr_name)?;
-+                let mut b = a.borrow_mut();
-+                let cur = b.get(&k).map(|v| v.to_num()).unwrap_or(0.0);
-+                let total = op(cur, rhs);
-+                b.insert(k, Value::num(total));
++                // one lookup on a hit, updated in place, as in
++                // inc_dec's index arm
++                let mut k = Some(self.subscript_key_buf(sub, true)?);
++                let a = match self.ensure_array(arr_name) {
++                    Ok(a) => a,
++                    Err(e) => {
++                        self.recycle_key(k.take().unwrap());
++                        return Err(e);
++                    }
++                };
++                let total = {
++                    let mut b = a.borrow_mut();
++                    match b.get_mut(k.as_ref().unwrap()) {
++                        Some(v) => {
++                            let total = op(v.to_num(), rhs);
++                            v.as_scalar_mut().set_num(total);
++                            total
++                        }
++                        None => {
++                            let total = op(0.0, rhs);
++                            b.insert(k.take().unwrap(), Value::num(total));
++                            total
++                        }
++                    }
++                };
++                if let Some(k) = k {
++                    self.recycle_key(k);
++                }
 +                total
 +            }
 +            _ => {
@@ -1641,7 +1965,7 @@ index 1f5266f..fbfe605 100644
                      let old = self.nf as usize;
                      let n = if v.to_num() < 0.0 {
                          0
-@@ -1147,15 +1873,18 @@ impl Interp {
+@@ -1147,15 +2132,18 @@ impl Interp {
                          v.to_num() as usize
                      };
                      self.nf = n as f64;
@@ -1664,7 +1988,7 @@ index 1f5266f..fbfe605 100644
                  "FILENAME" => self.filename = self.conv_str(&v),
                  "SUBSEP" => self.subsep = self.conv_str(&v),
                  "RSTART" => self.match_start = (v.to_num() - 1.0) as usize,
-@@ -1163,6 +1892,8 @@ impl Interp {
+@@ -1163,6 +2151,8 @@ impl Interp {
                  "CONVFMT" => self.convfmt = self.conv_str(&v),
                  "OFMT" => self.ofmt = self.conv_str(&v),
                  "IGNORECASE" => {
@@ -1673,7 +1997,7 @@ index 1f5266f..fbfe605 100644
                      let s = self.conv_str(&v);
                      let t = s.trim();
                      self.ignorecase =
-@@ -1172,35 +1903,41 @@ impl Interp {
+@@ -1172,48 +2162,69 @@ impl Interp {
                  "ARGIND" => self.argind = v.to_num(),
                  "ARGC" => self.argc = v.to_num(),
                  _ => {
@@ -1737,16 +2061,43 @@ index 1f5266f..fbfe605 100644
              }
              Expr::Index(arr, sub) => {
                  let arr_name = match &**arr {
-@@ -1208,7 +1945,7 @@ impl Interp {
+-                    Expr::Var(n) => n.clone(),
++                    Expr::Var(n) => n.as_str(),
                      _ => return Err("bad array assign".into()),
                  };
-                 let k = self.subscript_key(sub)?;
+-                let k = self.subscript_key(sub)?;
 -                let a = self.ensure_array(&arr_name);
-+                let a = self.ensure_array(&arr_name)?;
-                 if v.is_array() {
-                     // nested not supported as value - replace element
-                     a.borrow_mut().insert(k, Value::uninit());
-@@ -1224,54 +1961,265 @@ impl Interp {
+-                if v.is_array() {
+-                    // nested not supported as value - replace element
+-                    a.borrow_mut().insert(k, Value::uninit());
+-                } else {
+-                    a.borrow_mut().insert(k, v);
++                // v is never an array here (rejected at the top
++                // of assign); one lookup on a hit instead of
++                // insert hashing the fresh key and dropping it
++                let mut k = Some(self.subscript_key_buf(sub, true)?);
++                let a = match self.ensure_array(arr_name) {
++                    Ok(a) => a,
++                    Err(e) => {
++                        self.recycle_key(k.take().unwrap());
++                        return Err(e);
++                    }
++                };
++                {
++                    let mut b = a.borrow_mut();
++                    match b.get_mut(k.as_ref().unwrap()) {
++                        Some(slot) => *slot = v,
++                        None => {
++                            b.insert(k.take().unwrap(), v);
++                        }
++                    }
++                }
++                if let Some(k) = k {
++                    self.recycle_key(k);
+                 }
+             }
+             other => return Err(format!("cannot assign to {:?}", other)),
+@@ -1224,54 +2235,265 @@ impl Interp {
      fn call(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
          // user functions
          if let Some(fd) = self.funcs.get(name).cloned() {
@@ -1861,14 +2212,14 @@ index 1f5266f..fbfe605 100644
 -                    }
 +                let old_array = if self.arrays.is_empty() {
 +                    None
-+                } else {
+                 } else {
+-                    self.arrays.remove(p);
+-                    self.globals.insert(p.clone(), v);
 +                    self.arrays.get(p).cloned()
 +                };
 +                let old_alias = if self.aliases.is_empty() {
 +                    None
-                 } else {
--                    self.arrays.remove(p);
--                    self.globals.insert(p.clone(), v);
++                } else {
 +                    self.aliases.get(p).cloned()
 +                };
 +                if track_active {
@@ -2040,7 +2391,7 @@ index 1f5266f..fbfe605 100644
              }
              "substr" => {
                  if args.len() < 2 || args.len() > 3 {
-@@ -1281,17 +2229,39 @@ impl Interp {
+@@ -1281,17 +2503,39 @@ impl Interp {
                      ));
                  }
                  let v = self.eval(&args[0])?;
@@ -2085,7 +2436,7 @@ index 1f5266f..fbfe605 100644
                  let to = match len {
                      Some(l) if l >= 0 => (from + l).min(n),
                      Some(_) => from,
-@@ -1335,18 +2305,26 @@ impl Interp {
+@@ -1335,18 +2579,26 @@ impl Interp {
                  } else {
                      self.fs.clone()
                  };
@@ -2117,7 +2468,7 @@ index 1f5266f..fbfe605 100644
                  let re_src = self.regex_of(&args[0])?;
                  let r = self.eval(&args[1])?;
                  let repl = self.conv_str(&r);
-@@ -1371,7 +2349,10 @@ impl Interp {
+@@ -1371,7 +2623,10 @@ impl Interp {
                      })
                      .into_owned()
                  };
@@ -2129,7 +2480,7 @@ index 1f5266f..fbfe605 100644
                  if count > 0 && is_lvalue(&target) {
                      self.assign(&target, Value::str(out))?;
                  }
-@@ -1452,10 +2433,17 @@ impl Interp {
+@@ -1452,10 +2707,17 @@ impl Interp {
                  Ok(Value::str(self.conv_str(&v).to_uppercase()))
              }
              "match" => {
@@ -2150,7 +2501,27 @@ index 1f5266f..fbfe605 100644
                      Ok(Value::num(self.match_start as f64 + 1.0))
                  } else {
                      self.match_start = 0;
-@@ -1577,12 +2565,30 @@ impl Interp {
+@@ -1568,21 +2830,46 @@ impl Interp {
+                 let existed = match &args[0] {
+                     Expr::Index(arr, sub) => match &**arr {
+                         Expr::Var(n) if self.arrays.contains_key(n) => {
+-                            let k = self.subscript_key(sub).unwrap_or_default();
+-                            self.arrays
+-                                .get(n)
+-                                .is_some_and(|a| a.borrow().contains_key(&k))
++                            match self.subscript_key_buf(sub, true) {
++                                Ok(k) => {
++                                    let hit = self
++                                        .arrays
++                                        .get(n)
++                                        .is_some_and(|a| a.borrow().contains_key(&k));
++                                    self.recycle_key(k);
++                                    hit
++                                }
++                                Err(_) => false,
++                            }
+                         }
+                         _ => false,
                      },
                      _ => false,
                  };
@@ -2182,7 +2553,7 @@ index 1f5266f..fbfe605 100644
                          _ => "untyped",
                      },
                      Value::Scalar(sc) if sc.numval => "number",
-@@ -1595,7 +2601,13 @@ impl Interp {
+@@ -1595,7 +2882,13 @@ impl Interp {
                  if args.len() != 1 {
                      return Err(format!("isarray: expected 1 argument, got {}", args.len()));
                  }
@@ -2197,7 +2568,7 @@ index 1f5266f..fbfe605 100644
                  Ok(Value::num(if v.is_array() { 1.0 } else { 0.0 }))
              }
              "systime" => {
-@@ -1819,7 +2831,7 @@ impl Interp {
+@@ -1819,7 +3112,7 @@ impl Interp {
          } else {
              src_name.clone()
          };
@@ -2206,7 +2577,7 @@ index 1f5266f..fbfe605 100644
          let mut entries: Vec<(String, Value)> = src
              .borrow()
              .iter()
-@@ -1832,7 +2844,7 @@ impl Interp {
+@@ -1832,7 +3125,7 @@ impl Interp {
              // asorti: the index strings become the values of the result
              entries.sort_by(|a, b| a.0.cmp(&b.0));
          }
@@ -2215,7 +2586,7 @@ index 1f5266f..fbfe605 100644
          dst.borrow_mut().clear();
          for (i, (k, v)) in entries.into_iter().enumerate() {
              let out = if name == "asort" { v } else { Value::str(k) };
-@@ -1841,21 +2853,152 @@ impl Interp {
+@@ -1841,19 +3134,150 @@ impl Interp {
          Ok(Value::num(n as f64))
      }
  
@@ -2266,10 +2637,10 @@ index 1f5266f..fbfe605 100644
 +                    }
 +                }
 +            }
-         }
-     }
- }
- 
++        }
++    }
++}
++
 +/// Character count for RSTART/RLENGTH; ASCII (the common case)
 +/// needs no per-char decode.
 +fn char_count(s: &str) -> usize {
@@ -2367,15 +2738,13 @@ index 1f5266f..fbfe605 100644
 +                    return Some(best);
 +                }
 +            }
-+        }
-+    }
+         }
+     }
 +    (count >= 2).then_some(best)
-+}
-+
- fn default_print() -> Stmt {
-     Stmt::Print(vec![Expr::Field(Box::new(Expr::Num(0.0)))], None)
  }
-@@ -1864,6 +3007,15 @@ fn default_print() -> Stmt {
+ 
+ fn default_print() -> Stmt {
+@@ -1864,6 +3288,15 @@ fn default_print() -> Stmt {
  /// successful exit, the way every Unix filter behaves when piped into `head`.
  const BROKEN_PIPE: &str = "\u{1}broken-pipe\u{1}";
  
@@ -2391,7 +2760,7 @@ index 1f5266f..fbfe605 100644
  /// True when stdout is a terminal, so output must be flushed per record.
  fn stdout_is_tty() -> bool {
      use std::io::IsTerminal;
-@@ -1958,29 +3110,112 @@ thread_local! {
+@@ -1958,29 +3391,112 @@ thread_local! {
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -2509,7 +2878,7 @@ index 1f5266f..fbfe605 100644
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +3223,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1988,7 +3504,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -2518,7 +2887,7 @@ index 1f5266f..fbfe605 100644
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +3232,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1997,8 +3513,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
          }
          cache.insert(pat, built.clone());
          match built {
@@ -2529,7 +2898,7 @@ index 1f5266f..fbfe605 100644
          }
      })
  }
-@@ -2030,33 +3265,46 @@ fn inf_str(n: f64) -> String {
+@@ -2030,33 +3546,46 @@ fn inf_str(n: f64) -> String {
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {
@@ -2600,7 +2969,7 @@ index 1f5266f..fbfe605 100644
      }
  }
  
-@@ -2066,16 +3314,22 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+@@ -2066,16 +3595,22 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
      if args.is_empty() {
          return Ok(String::new());
      }
@@ -2628,7 +2997,7 @@ index 1f5266f..fbfe605 100644
              continue;
          }
          let start = fi;
-@@ -2183,7 +3437,8 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+@@ -2183,7 +3718,8 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
          }
          let val = &args[ai];
          ai += 1;
@@ -2638,7 +3007,7 @@ index 1f5266f..fbfe605 100644
              conv,
              val,
              width as usize,
-@@ -2195,13 +3450,13 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+@@ -2195,13 +3731,13 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
              prec,
              convfmt,
          );
@@ -2653,7 +3022,7 @@ index 1f5266f..fbfe605 100644
      conv: u8,
      val: &Value,
      width: usize,
-@@ -2212,7 +3467,7 @@ fn format_conv(
+@@ -2212,7 +3748,7 @@ fn format_conv(
      alt: bool,
      prec: Option<usize>,
      convfmt: &str,
@@ -2662,7 +3031,7 @@ index 1f5266f..fbfe605 100644
      if matches!(
          conv,
          b'd' | b'i'
-@@ -2231,17 +3486,13 @@ fn format_conv(
+@@ -2231,17 +3767,13 @@ fn format_conv(
      ) {
          let n = val.to_num();
          if !n.is_finite() {
@@ -2682,7 +3051,7 @@ index 1f5266f..fbfe605 100644
              let sign = if v < 0 {
                  "-"
              } else if plus {
-@@ -2251,40 +3502,62 @@ fn format_conv(
+@@ -2251,40 +3783,62 @@ fn format_conv(
              } else {
                  ""
              };
@@ -2769,7 +3138,7 @@ index 1f5266f..fbfe605 100644
          }
          b'f' | b'F' => {
              let n = val.to_num();
-@@ -2293,7 +3566,7 @@ fn format_conv(
+@@ -2293,7 +3847,7 @@ fn format_conv(
              if alt && !body.contains('.') {
                  body.push('.');
              }
@@ -2778,7 +3147,7 @@ index 1f5266f..fbfe605 100644
          }
          b'e' | b'E' => {
              let n = val.to_num();
-@@ -2302,50 +3575,123 @@ fn format_conv(
+@@ -2302,50 +3856,123 @@ fn format_conv(
              if alt {
                  body = force_dot_e(body, conv == b'E');
              }
@@ -2830,12 +3199,11 @@ index 1f5266f..fbfe605 100644
 +                None => &body,
 +            };
 +            pad_into(out, "", body, width, left, false);
-         }
--        _ => String::new(),
++        }
 +        _ => {}
-     }
- }
- 
++    }
++}
++
 +/// Append `count` copies of `ch` (padding) without a
 +/// temporary repeat String.
 +fn push_repeat(out: &mut String, ch: char, count: usize) {
@@ -2899,11 +3267,12 @@ index 1f5266f..fbfe605 100644
 +        v /= radix;
 +        if v == 0 {
 +            break;
-+        }
-+    }
+         }
+-        _ => String::new(),
+     }
 +    std::str::from_utf8(&buf[i..]).unwrap_or("0")
-+}
-+
+ }
+ 
  /// Sign prefix for the floating conversions (handles negative zero).
 -fn float_sign(n: f64, plus: bool, space: bool) -> String {
 +fn float_sign(n: f64, plus: bool, space: bool) -> &'static str {
@@ -2922,7 +3291,7 @@ index 1f5266f..fbfe605 100644
      }
  }
  
-@@ -2536,29 +3882,34 @@ fn fmt_a(n: f64, prec: Option<usize>, upper: bool) -> String {
+@@ -2536,29 +4163,34 @@ fn fmt_a(n: f64, prec: Option<usize>, upper: bool) -> String {
      out
  }
  

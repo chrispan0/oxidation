@@ -509,6 +509,42 @@ build_findutils() {
 # every case; the 3 mismatches are pre-existing (f(b[1])
 # nested arrays, printf-as-expression exit code). Crate
 # tests 39/39. Binary size unchanged (2,528,136 B, fat LTO).
+# A tenth step removes per-lookup allocation and double
+# hashing from associative-array access: the subscript key
+# fills a reusable buffer in place (field/variable/literal/
+# multi-subscript forms borrow their string form instead of
+# cloning the field Scalar and then conv_str-cloning it into
+# a fresh key String, and the array name is no longer cloned
+# per access), a hit updates/reads through one get_mut
+# lookup instead of get+insert (or contains_key+get)
+# hashing the subscript twice and dropping the fresh key,
+# a miss moves the buffer into the map as the new key, and
+# a[i] in a numeric context borrows the element slot
+# instead of cloning it. Evaluation order, element
+# creation on reference, scalar typing of an untyped
+# subscript variable, and errors are unchanged; the
+# array-name lookup in ensure_array and numeric-subscript
+# formatting still cost what they did. 400k-line corpus /
+# 400k-iteration BEGIN loops, BITSoc host under heavy
+# parallel load (loadavg rising to ~19), median of 7
+# interleaved runs, output sha256 identical to
+# gawk/before/after: {c[$2]++} 325 -> 248 ms (gawk 102,
+# still ~2.4x slower), {c[$2]++; s+=c[$2]} 487 -> 353 ms
+# (gawk 145), BEGIN a["k"]++ loop 215 -> 130 ms (gawk
+# 52), s+=a["k"] 292 -> 165 ms (gawk 54), a[k]++ with a
+# variable subscript 263 -> 165 ms (gawk 55), numeric
+# a[i%997]++ 336 -> 313 ms (gawk 61, formatting-bound);
+# sum/empty controls within load noise, still slower
+# than gawk overall, no parity claim. 159-case
+# differential vs gawk 5.3.1 (assoc insert/update/delete,
+# iteration, SUBSEP/multi-subscript, numeric/string/
+# field/variable subscripts, split/asort/asorti, in,
+# length(array), typeof, array parameters, subscript
+# side effects and errors, general grid): 158 matching
+# before and after, 0 regressions, before/after identical
+# on every case; the 1 mismatch is pre-existing
+# (typeof of a just-created element). Crate tests 39/39.
+# Binary +4096 B (2,528,136 -> 2,532,232, fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

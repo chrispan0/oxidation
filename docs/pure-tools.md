@@ -546,7 +546,38 @@ Six layers, all recorded, none overstated:
   identical on every case; the 3 mismatches are
   pre-existing (`f(b[1])` nested arrays,
   printf-as-expression exit code). Crate tests 39/39.
-  Binary size unchanged.
+  Binary size unchanged. A tenth step removes
+  per-lookup allocation and double hashing from
+  associative-array access (reusable subscript key
+  buffer filled in place, field/variable/literal/
+  multi-subscript forms borrowing their string form
+  instead of two clones per lookup, array name no
+  longer cloned per access, one `get_mut` lookup on a
+  hit instead of get+insert or contains+get, the
+  buffer moved into the map only on a miss, numeric
+  element reads borrowing the slot; evaluation order,
+  element creation, subscript-variable typing and
+  errors unchanged): 400,000-line corpus /
+  400,000-iteration `BEGIN` loops under heavy parallel
+  load (loadavg rising to ~19), median of 7 interleaved
+  runs, output sha256 identical to gawk/before/after,
+  `{c[$2]++}` 325 -> 248 ms (gawk 102, still ~2.4x
+  slower), `{c[$2]++; s+=c[$2]}` 487 -> 353 ms (gawk
+  145), `BEGIN` `a["k"]++` loop 215 -> 130 ms (gawk
+  52), `s+=a["k"]` 292 -> 165 ms (gawk 54), variable
+  subscript `a[k]++` 263 -> 165 ms (gawk 55), numeric
+  `a[i%997]++` 336 -> 313 ms (gawk 61,
+  formatting-bound); sum/empty controls within load
+  noise, still slower than gawk overall, no parity
+  claim. A 159-case differential vs gawk 5.3.1 (assoc
+  insert/update/delete, iteration, SUBSEP, numeric/
+  string/field/variable subscripts, split/asort/asorti,
+  `in`, `length(array)`, typeof, array parameters,
+  subscript side effects/errors, general grid) is 158
+  matching before and after with 0 regressions and
+  before/after identical on every case; the 1 mismatch
+  is pre-existing (typeof of a just-created element).
+  Crate tests 39/39. Binary +4096 B.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
