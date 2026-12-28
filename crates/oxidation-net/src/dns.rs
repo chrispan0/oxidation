@@ -198,7 +198,15 @@ fn decode_name(bytes: &[u8], offset: usize) -> Result<(String, usize), String> {
         if total > MAX_NAME_BYTES {
             return Err("name too long".into());
         }
-        labels.push(String::from_utf8_lossy(label).to_string());
+        // Strict UTF-8, not lossy: from_utf8_lossy expands each
+        // invalid byte to the 3-byte U+FFFD, so a name inside the
+        // 255-byte wire cap could decode to a String far past it
+        // (fuzz crash-e7dc405f: 247 wire bytes, 262-byte name).
+        // Legitimate names are ASCII on the wire (IDNA is
+        // punycode), so rejecting non-UTF-8 labels loses nothing
+        // and keeps the decoded length within the wire cap.
+        let label = std::str::from_utf8(label).map_err(|_| "label is not valid UTF-8")?;
+        labels.push(label.to_string());
         pos = start + len;
     }
     Ok((labels.join("."), next.unwrap_or(pos)))
@@ -793,6 +801,46 @@ mod tests {
         out[rdlen_offset + 1] = 5;
         let parsed = parse_response(&out, 0x1234, "example.com", RecordType::Cname).unwrap();
         assert_eq!(parsed.answers[0].data, RData::Name("www".into()));
+    }
+
+    #[test]
+    fn rejects_non_utf8_labels_that_lossy_decode_would_expand() {
+        // Fuzz crash-e7dc405f shape: labels of invalid-UTF-8 bytes
+        // whose wire total is inside the 255-byte cap but whose
+        // lossy decode (3-byte U+FFFD per invalid byte) blew past
+        // it. The parser must reject, never return a >255 name.
+        let build = |owner_labels: &[&[u8]]| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&0x1234u16.to_be_bytes());
+            out.extend_from_slice(&0x8180u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            out.extend_from_slice(&0u16.to_be_bytes());
+            encode_name(&mut out, "example.com").unwrap();
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            for label in owner_labels {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label);
+            }
+            out.push(0);
+            out.extend_from_slice(&1u16.to_be_bytes()); // A
+            out.extend_from_slice(&1u16.to_be_bytes()); // IN
+            out.extend_from_slice(&60u32.to_be_bytes());
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&[192, 0, 2, 1]);
+            out
+        };
+        let invalid = [0xffu8; 63];
+        let packet = build(&[&invalid, &invalid, &invalid, &[0xff; 50]]);
+        let error = parse_response(&packet, 0x1234, "example.com", RecordType::A).unwrap_err();
+        assert!(error.contains("UTF-8"), "unexpected error: {error}");
+        // A near-cap valid name still parses and stays within 255.
+        let valid = [b'a'; 63];
+        let packet = build(&[&valid, &valid, &valid, &[b'a'; 61]]);
+        let parsed = parse_response(&packet, 0x1234, "example.com", RecordType::A).unwrap();
+        assert_eq!(parsed.answers[0].name.len(), 253);
     }
 
     #[test]
