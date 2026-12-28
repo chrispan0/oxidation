@@ -595,6 +595,38 @@ build_findutils() {
 # gawk mismatches (division-by-zero exit code x2, typeof
 # of a just-created element). Crate tests 39/39. Binary
 # +4096 B (2,532,232 -> 2,536,328, fat LTO).
+# A thirteenth step borrows simple printf/sprintf
+# arguments instead of cloning them: when every argument
+# is a string/number literal, a $n with a literal index,
+# or a plain existing scalar variable, the formatter reads
+# the literal, field slot or variable in place (no Scalar
+# clone per argument), and the argument Vec and output
+# String are reused buffers instead of fresh allocations
+# per call. Anything else (calls, assignments, subscripts,
+# specials, arrays, aliases, untyped extra locals, missing
+# variables, negative fields) keeps the general eval path,
+# so evaluation order, side effects, scalar typing and
+# errors are unchanged; simple arguments cannot mutate
+# anything, so borrowed slots hold exactly the values
+# evaluation would have captured. 400k-line corpus /
+# 400k-iteration BEGIN loops, BITSoc host at loadavg
+# ~3.4, median of 7 interleaved runs, output sha256
+# identical to gawk/before/after: printf "%s %s %s" fields
+# 517 -> 339 ms (gawk 190), "%s" one field 374 -> 303 ms
+# (gawk 114), "%d %d %d" fields 555 -> 384 ms (gawk 763),
+# mixed "%s %d %.2f" 676 -> 550 ms (gawk 642), BEGIN
+# printf "%s %s %s" constants 348 -> 173 ms (gawk 95),
+# BEGIN literal-only printf 288 -> 140 ms (gawk 70),
+# BEGIN printf variables 335 -> 234 ms (gawk 84),
+# sprintf+length 463 -> 327 ms (gawk 116); print/sum/
+# empty controls within load noise, still slower than
+# gawk overall, no parity claim. 1184-case differential
+# vs gawk 5.3.1 (format/argument grid, fields, specials,
+# mutation order, typing, errors, redirection): 0
+# regressions, before/after identical on every case, 61
+# pre-existing gawk mismatches identical before/after.
+# Crate tests 39/39. Binary +20480 B (2,536,328 ->
+# 2,556,808, fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
