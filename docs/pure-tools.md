@@ -404,7 +404,23 @@ Six layers, all recorded, none overstated:
   154 -> 131 ms (1.18x, gawk ~79 ms, gap 1.65x), `{s+=$2}`
   229 -> 217 ms, `{}` unchanged ~53 ms (gawk ~47 ms). Binary
   size unchanged at 2,483,080 B. awk remains slower than gawk
-  on every workload measured, no parity claim.
+  on every workload measured, no parity claim. The same patch
+  also fixes three gawk divergences measured 2026-12-27:
+  `$2++`/`$i++`/`$NF++`/`$a[1]++` increment the field, not its
+  index (previously `$(2++)` errored and `$i++`/`$NF++`
+  incremented i/NF); compound assignment evaluates the RHS
+  before the target subscript/index and value (`c += c++` is
+  11 from c=5, was 10; all of `+= -= *= /= %= ^=`), evaluating
+  the target index/subscript once (`a[i++]++` touches element
+  1 only); and `do stmt; while (...)` parses (previously a
+  parse error). Differential vs gawk 5.3.1: 300 generated
+  inc/dec cases identical before/after/gawk; 86 targeted
+  cases 36 -> 85 matching gawk (remaining: a `gsub` assignment
+  argument, pre-existing). Bench sanity on the same
+  corpus/host under heavy parallel load showed counter and
+  `{s+=$2}` medians within load noise of the sixth step,
+  output sha256 identical; still slower than gawk, no parity
+  claim.
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on

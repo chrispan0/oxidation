@@ -296,6 +296,22 @@ build_findutils() {
 # interleaved runs, same corpus/host under heavy parallel
 # load, gawk ~56/79/117/47 ms, still slower than gawk on
 # every workload, no parity claim. Binary size unchanged.
+# Correctness fixes in the same patch (2026-12-27, differential
+# vs gawk 5.3.1): `$2++`/`$i++`/`$NF++`/`$a[1]++` increment the
+# field, not its index (was `$(2++)`, a runtime error, or
+# NF/a[1]/i incremented); compound assignment evaluates the RHS
+# before the target subscript/index and value (`c += c++` is 11
+# from c=5, was 10; `a[i] += (i = 2)` writes a[2]), with the
+# target index/subscript evaluated once (`a[i++]++`,
+# `a[i++] += 100` touch element 1 only); `do stmt; while (...)`
+# parses (was a parse error; block form already worked).
+# 386-case differential: 300 generated inc/dec cases identical
+# before/after/gawk, targeted 36/86 -> 85/86 matching gawk
+# (remaining: gsub assignment argument, pre-existing). Bench
+# sanity same corpus/host under heavy parallel load: counter
+# and `s += $2` medians within load noise of the sixth step,
+# output sha256 identical, still slower than gawk, no parity
+# claim.
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
