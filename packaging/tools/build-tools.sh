@@ -571,6 +571,30 @@ build_findutils() {
 # (nested-array element assignment, typeof after match()
 # array argument). Crate tests 39/39. Binary size
 # unchanged (2,532,232 B).
+# A twelfth step flattens string concatenation into one
+# buffer with borrowed operands: a concat chain recurses
+# into a single String, field/variable/literal/element
+# operands append in place instead of cloning their
+# Scalar per operand, and intermediate levels no longer
+# allocate + re-parse per level; other operands keep the
+# general eval path (order/side effects/typing/errors
+# unchanged). 400k-line corpus / 400k-iteration BEGIN
+# loops, BITSoc host at loadavg ~2.0-2.5, median of 7
+# interleaved runs, output sha256 identical to
+# gawk/before/after: {x=$1 "-" $3 "-" $4} 705 -> 357 ms
+# (gawk 161), concat+length 634 -> 454 ms (gawk 215),
+# print concat 699 -> 391 ms (gawk 191), element concat
+# 369 -> 253 ms (gawk 135), BEGIN variable concat
+# 402 -> 263 ms (gawk 51), numeric concat 599 -> 440 ms
+# (gawk 101); printf/sum/assoc/function/empty controls
+# within load noise, still slower than gawk overall, no
+# parity claim. 188-case differential vs gawk 5.3.1
+# (concat operands/chains/CONVFMT/typing/array-element/
+# side-effect order, general grid): 0 regressions,
+# before/after identical on every case, 3 pre-existing
+# gawk mismatches (division-by-zero exit code x2, typeof
+# of a just-created element). Crate tests 39/39. Binary
+# +4096 B (2,532,232 -> 2,536,328, fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

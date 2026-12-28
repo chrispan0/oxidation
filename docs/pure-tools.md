@@ -605,7 +605,34 @@ Six layers, all recorded, none overstated:
   identical on every case; the 2 mismatches vs gawk are
   pre-existing (nested-array element assignment, typeof
   after match() array argument). Crate tests 39/39.
-  Binary size unchanged (2,532,232 B).
+  Binary size unchanged (2,532,232 B). A twelfth step
+  flattens string concatenation into one buffer with
+  borrowed operands: a concat chain recurses into a single
+  String, field/variable/literal/array-element operands
+  append their string form in place instead of cloning
+  their Scalar per operand, and intermediate concat levels
+  no longer allocate a fresh String and re-parse its
+  numeric value per level (other operands keep the general
+  eval path, so evaluation order, side effects, scalar
+  typing and errors are unchanged). 400,000-line corpus /
+  400,000-iteration `BEGIN` loops, BITSoc host at loadavg
+  ~2.0-2.5, median of 7 interleaved runs, output sha256
+  identical to gawk/before/after: `{x=$1 "-" $3 "-" $4}`
+  705 -> 357 ms (gawk 161), concat+length 634 -> 454 ms
+  (gawk 215), print concat 699 -> 391 ms (gawk 191),
+  element concat 369 -> 253 ms (gawk 135), `BEGIN`
+  variable concat loop 402 -> 263 ms (gawk 51), numeric
+  concat loop 599 -> 440 ms (gawk 101); printf/sum/assoc/
+  function/empty controls within load noise, still slower
+  than gawk overall, no parity claim. A 188-case
+  differential vs gawk 5.3.1 (concat operand forms,
+  chains, CONVFMT, untyped/extra-local typing, array and
+  element operands, side-effect order, general grid) has
+  0 regressions and before/after identical on every case;
+  the 3 mismatches vs gawk are pre-existing (division by
+  zero exit code x2, typeof of a just-created element).
+  Crate tests 39/39. Binary +4096 B (2,532,232 ->
+  2,536,328 B, fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
