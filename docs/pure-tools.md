@@ -812,8 +812,8 @@ Six layers, all recorded, none overstated:
   `u128` words (at most 127, 255 or 511 states, narrowest
   width that holds the plan), so anchored, unanchored and
   literal-primary-side shapes with large counts take it;
-  counts over 511 states (`[0-9]{600,}[0-9]+$`) keep the
-  ordinary path, as do `-w`/`-x`/`-o`/colour/context; the
+  counts over 511 states are covered by the next patch;
+  `-w`/`-x`/`-o`/colour/context keep the ordinary path; the
   non-ASCII chunk guards are unchanged. No general
   faster-than-GNU claim beyond these measured workloads.
   `packaging/tools/patches/uu_grep-0.2.0-large-count-class-nfa.patch`.
@@ -821,6 +821,33 @@ Six layers, all recorded, none overstated:
   zero stdout/exit-code differences, and every difference
   against GNU grep 3.11 was already present before the patch.
   Same drop/fail-closed rule as the patches above.
+- **grep unanchored large-count class shapes are prefiltered
+  (local patch).** Unanchored multi-atom variable class
+  shapes with a long minimum match
+  (`grep -Ec '[0-9]{200,}[0-9]+'`) scanned every line byte
+  by byte with NFA start-state injection, and counts over
+  511 states (`[0-9]{600,}[0-9]+$`) still ran one regex
+  search per line. Measured 2026-12-27 on BITSoc over a
+  127 MB / 1.5M-line synthetic log (interleaved medians of
+  5, GNU grep 3.11, output identical before/after/GNU on
+  every row): `-Ec '[0-9]{200,}[0-9]+'` 1018 ms before,
+  35 ms patched, GNU 247; `[0-9]{600,}[0-9]+` 2729 -> 36 ms
+  (GNU 248); `[0-9]{600,}[0-9]+$` 2639 -> 369 ms (GNU 249,
+  still trailing). A union-set run prefilter (every match
+  byte belongs to some atom's set, so a match lies inside a
+  maximal run of union bytes at least the minimum match
+  length; only those runs reach the NFA) plus an eight-word
+  NFA mask (at most 1023 states) decide these shapes
+  exactly; counts over 1023 states keep the ordinary path,
+  as do `-w`/`-x`/`-o`/colour/context; the non-ASCII chunk
+  guards are unchanged. No general faster-than-GNU claim
+  beyond these measured workloads.
+  `packaging/tools/patches/uu_grep-0.2.0-unanchored-run-prefilter.patch`.
+  A 35672-case differential against the before binary
+  showed zero stdout/exit-code differences, and every
+  difference against GNU grep 3.11 was already present
+  before the patch. Same drop/fail-closed rule as the
+  patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
