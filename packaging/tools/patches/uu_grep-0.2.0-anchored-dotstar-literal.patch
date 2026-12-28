@@ -1,0 +1,792 @@
+Route anchored and dotstar-joined literals to the substring-scan fast path
+
+Upstream uu_grep 0.2.0 (with the literal-alternation,
+case-insensitive-literal and invert-word-literal local patches)
+only takes its buffer-at-a-time memmem path for pure literal
+selection, so anchored literals and required-literal sequences
+ran one Oniguruma search per line. Measured 2026-12-27 on BITSoc
+over a 126 MB / 1.5M-line synthetic log (interleaved medians of
+5, GNU grep 3.11, output byte-identical before/after/GNU on
+every row): -c '^2026-12-27T03:' 182 ms vs GNU 87, anchored
+print 195 vs 96, -vc anchored 228 vs 90, -ic anchored 462 vs
+259, -c 'ERROR.*timeout' 280 vs 110, dotstar print 303 vs 120,
+-vc dotstar 327 vs 118, -ic 'error.*timeout' 1438 vs 312,
+-c '^2026-12-27T03:.*ERROR' 184 vs 115, -c 'ms=123$' 185 vs
+138. Class shapes still trail GNU and are unchanged
+(-Ec 'ms=[0-9]{3}$' 600 vs 302); recursive dotstar over a
+2000-file tree is 21 vs GNU 19.
+
+Fix: a pattern that reduces to printable-ASCII literal segments
+joined by `.*`, with optional leading `^` and trailing `$`
+anchors (^LIT, LIT$, ^LIT$, LIT.*LIT2, ^LIT.*LIT2$), becomes a
+sequence plan scanned by memmem on its longest segment, with
+each candidate line verified exactly (segments in order,
+non-overlapping, anchors honoured; greedy earliest placement
+decides existence). -v selects the complement and -i lowercases
+needles exactly as the existing literal paths do. Guards: a
+chunk holding any non-ASCII byte keeps the regex fallback for
+multi-segment plans (the engine's `.` cannot consume a
+truncated UTF-8 lead byte) and under -i (folded code points);
+anchored single segments are byte-exact on any input. -w with a
+sequence plan, alternation, classes, quantifiers other than
+the `.*` joins, empty segments, and -x/-o/colour/context keep
+the ordinary path. This also fixes the non-ASCII fallback print
+driver dropping the line that reaches -m (it returned before
+writing it), which sequence plans made reachable for plain
+regex shapes.
+
+A 44308-case differential against the before binary (31
+patterns x BRE/ERE/Perl/Fixed x 32 flag sets incl.
+-i/-v/-w/-x/-o/-c/-l/-L/-n/-q/-m0/-m1/-b/-h/-H/-a/-I/-s/
+--color/-A/-B/-C, over binary-NUL, invalid-UTF-8, unicode-fold,
+empty, no-trailing-newline, CRLF, chunk-boundary and long-line
+targets; multi-pattern, multi-file, missing-file, stdin and
+recursive cases) showed zero stdout/exit-code differences.
+Zero added unsafe. Drop this patch (and its build-tools.sh
+wiring) when upstream uu_grep gains an equivalent anchored /
+required-literal fast path; the pin check in build-tools.sh
+fails closed on a version bump either way.
+
+diff --git a/src/matcher.rs b/src/matcher.rs
+index a2d9184..5fa5fc7 100644
+--- a/src/matcher.rs
++++ b/src/matcher.rs
+@@ -32,6 +32,60 @@ pub struct Matcher<'a> {
+     /// engine instead, because `-i` folds non-ASCII code points (long s
+     /// for `s`, Kelvin sign for `k`) that a byte search cannot see.
+     ci_literal_searchers: Option<Vec<memmem::Finder<'static>>>,
++    /// Anchored / `.*`-joined literal plans (see [`sequence_plan`]),
++    /// present only when the pattern set is not already pure literals
++    /// and every pattern reduces to literal segments with optional
++    /// `^`/`$` anchors. A line matches iff some plan's segments occur
++    /// in order, non-overlapping, inside the line, honouring anchors.
++    seq_plans: Option<Vec<SeqPlan>>,
++    /// Lowercased plans for `-i`, same contract as
++    /// [`Self::ci_literal_searchers`]: ASCII-lowercased haystack only,
++    /// non-ASCII chunks keep the regex engine.
++    ci_seq_plans: Option<Vec<SeqPlan>>,
++}
++
++/// One pattern reduced to literal segments joined by `.*`, with
++/// optional line anchors: `^2026-12-27T03:`, `timeout$`,
++/// `ERROR.*timeout`, `^ERROR.*timeout$`. Segments are non-empty
++/// printable-ASCII needles; a single segment always carries at
++/// least one anchor (unanchored singles are pure literals and take
++/// the substring path instead).
++#[derive(Clone)]
++pub struct SeqPlan {
++    pub segments: Vec<memmem::Finder<'static>>,
++    pub anchor_start: bool,
++    pub anchor_end: bool,
++    /// Index of the longest segment, scanned for first as the
++    /// candidate anchor (longest is the best available rarity proxy).
++    pub primary: usize,
++}
++
++impl SeqPlan {
++    fn from_needles(segments: Vec<Vec<u8>>, anchor_start: bool, anchor_end: bool) -> Self {
++        let primary = segments
++            .iter()
++            .enumerate()
++            .max_by_key(|(_, s)| s.len())
++            .map_or(0, |(i, _)| i);
++        Self {
++            segments: segments
++                .iter()
++                .map(|s| memmem::Finder::new(s).into_owned())
++                .collect(),
++            anchor_start,
++            anchor_end,
++            primary,
++        }
++    }
++
++    /// True when a `.*` join is present. The engine's `.` cannot
++    /// consume a truncated UTF-8 lead byte, so multi-segment plans
++    /// are byte-exact only on all-ASCII chunks; anchored single
++    /// segments are exact on any bytes (an ASCII needle at the very
++    /// start/end of a line is a literal match whatever follows).
++    pub fn needs_ascii_chunk(&self) -> bool {
++        self.segments.len() > 1
++    }
+ }
+ 
+ impl<'a> Matcher<'a> {
+@@ -73,11 +127,46 @@ impl<'a> Matcher<'a> {
+             None
+         };
+ 
++        // Anchored / `.*`-joined literals, only when the pure-literal
++        // paths above did not already claim the pattern set.
++        let (seq_plans, ci_seq_plans) =
++            if literal_searchers.is_none() && ci_literal_searchers.is_none() {
++                if config.ignore_case {
++                    let plans: Option<Vec<SeqPlan>> = config
++                        .patterns
++                        .iter()
++                        .map(|p| {
++                            sequence_plan(p, config.regex_mode).map(|(mut segs, a, b)| {
++                                for seg in &mut segs {
++                                    seg.make_ascii_lowercase();
++                                }
++                                SeqPlan::from_needles(segs, a, b)
++                            })
++                        })
++                        .collect();
++                    (None, plans.filter(|p| !p.is_empty()))
++                } else {
++                    let plans: Option<Vec<SeqPlan>> = config
++                        .patterns
++                        .iter()
++                        .map(|p| {
++                            sequence_plan(p, config.regex_mode)
++                                .map(|(segs, a, b)| SeqPlan::from_needles(segs, a, b))
++                        })
++                        .collect();
++                    (plans.filter(|p| !p.is_empty()), None)
++                }
++            } else {
++                (None, None)
++            };
++
+         Ok(Self {
+             config,
+             patterns,
+             literal_searchers,
+             ci_literal_searchers,
++            seq_plans,
++            ci_seq_plans,
+         })
+     }
+ 
+@@ -95,6 +184,18 @@ impl<'a> Matcher<'a> {
+         self.ci_literal_searchers.as_deref()
+     }
+ 
++    /// Anchored / `.*`-joined literal plans, when every pattern
++    /// reduces to one (see [`SeqPlan`]).
++    pub fn seq_plans(&self) -> Option<&[SeqPlan]> {
++        self.seq_plans.as_deref()
++    }
++
++    /// Lowercased plans for `-i`; same haystack contract as
++    /// [`Self::ci_literal_searchers`].
++    pub fn ci_seq_plans(&self) -> Option<&[SeqPlan]> {
++        self.ci_seq_plans.as_deref()
++    }
++
+     /// Decide whether `line` matches and return the positions to highlight.
+     pub fn match_line(&self, line: &[u8]) -> Option<Vec<(usize, usize)>> {
+         let mut any_seen = false;
+@@ -422,6 +523,88 @@ fn case_insensitive_needles(pattern: &str, mode: RegexMode) -> Option<Vec<Vec<u8
+     Some(needles)
+ }
+ 
++/// Cap on `.*`-joined segments in one plan; beyond this the regex
++/// engine's own required-literal logic is the better tool.
++const MAX_SEQ_SEGMENTS: usize = 8;
++
++/// Parse `pattern` as literal segments joined by `.*` with optional
++/// leading `^` and trailing `$` anchors, or `None`. Returns the
++/// segment needles and the two anchor flags.
++///
++/// Exactness: on a single line (terminator excluded), `L1.*L2.*…`
++/// matches iff the segments occur in order, non-overlapping, inside
++/// the line — `.*` consumes any run of non-terminator characters,
++/// and segments are printable ASCII, so an occurrence can never hide
++/// inside a multi-byte sequence. The one byte-level divergence is
++/// `.` itself on non-ASCII input (it cannot consume a truncated
++/// UTF-8 lead byte), so the driver keeps multi-segment plans on
++/// all-ASCII chunks and falls back to the regex engine otherwise;
++/// anchored single segments need no such guard. `-i` plans are
++/// lowercased by the caller and inherit the `-i` ASCII-chunk guard.
++///
++/// Conservative rejections (regex path kept): empty segments
++/// (`.*ERROR`, `ERROR.*`, `^.*$`), alternation, classes, quantifiers
++/// other than the `.*` joins, groups, word boundaries, non-ASCII or
++/// control bytes, and a trailing `\$` (a literal dollar, parsed as
++/// part of the last segment instead of an anchor). A single
++/// unanchored segment is a pure literal, not a plan.
++fn sequence_plan(pattern: &str, mode: RegexMode) -> Option<(Vec<Vec<u8>>, bool, bool)> {
++    if pattern.is_empty() || !pattern.is_ascii() || mode == RegexMode::Fixed {
++        return None;
++    }
++    let mut body = pattern;
++    let anchor_start = body.starts_with('^');
++    if anchor_start {
++        body = &body[1..];
++    }
++    // A trailing `$` is an anchor unless escaped (`\$` is a literal
++    // dollar for `literal_branch` to unescape). `\\$` (literal
++    // backslash, then anchor) is rejected by `literal_branch`
++    // seeing the bare `$`, which is conservative and exact.
++    let anchor_end = body.ends_with('$') && !body.ends_with("\\$");
++    if anchor_end {
++        body = &body[..body.len() - 1];
++    }
++    if body.is_empty() {
++        return None;
++    }
++    // Split on unescaped `.*` joins. A `.*` whose dot is escaped
++    // (`\.*` is a literal dot, quantified) must not split: scanning
++    // escape pairs intact keeps it inside one segment, where
++    // `literal_branch` then rejects the bare `*`.
++    let bytes = body.as_bytes();
++    let mut parts: Vec<&[u8]> = Vec::new();
++    let mut start = 0;
++    let mut i = 0;
++    while i < bytes.len() {
++        match bytes[i] {
++            b'\\' => i += 2,
++            // Unescaped `|` is alternation in ERE/Perl (a literal in
++            // BRE, where `literal_branch` accepts it). Segments are
++            // not alternation-split here, so reject it outright.
++            b'|' if mode != RegexMode::Basic => return None,
++            b'.' if bytes.get(i + 1) == Some(&b'*') => {
++                parts.push(&bytes[start..i]);
++                i += 2;
++                start = i;
++            }
++            _ => i += 1,
++        }
++    }
++    parts.push(&bytes[start..]);
++    if parts.len() > MAX_SEQ_SEGMENTS {
++        return None;
++    }
++    if parts.len() == 1 && !anchor_start && !anchor_end {
++        return None; // pure literal; the substring path owns it
++    }
++    let segments: Option<Vec<Vec<u8>>> = parts
++        .iter()
++        .map(|part| literal_branch(part, mode))
++        .collect();
++    Some((segments?, anchor_start, anchor_end))
++}
++
+ struct CompiledPattern {
+     /// Default semantics. It's decently fast and used for searching.
+     leftmost: OnigRegex,
+@@ -917,7 +1100,10 @@ fn find_bracket_subexpr_end(pattern: &[u8], start: usize, delimiter: u8) -> Opti
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{case_insensitive_needles, has_confusing_bracket, literal_needles, plain_literal};
++    use super::{
++        case_insensitive_needles, has_confusing_bracket, literal_needles, plain_literal,
++        sequence_plan,
++    };
+     use crate::RegexMode;
+ 
+     fn lit(p: &str, ic: bool, mode: RegexMode) -> Option<Vec<u8>> {
+@@ -1076,6 +1262,85 @@ mod tests {
+         assert_eq!(case_insensitive_needles("a\nb", RegexMode::Fixed), None);
+     }
+ 
++    #[test]
++    fn sequence_plans_parse_anchored_and_dotstar_literals() {
++        for mode in [RegexMode::Basic, RegexMode::Extended, RegexMode::Perl] {
++            assert_eq!(
++                sequence_plan("^2026-12-27T03:", mode),
++                Some((vec![b"2026-12-27T03:".to_vec()], true, false))
++            );
++            assert_eq!(
++                sequence_plan("timeout$", mode),
++                Some((vec![b"timeout".to_vec()], false, true))
++            );
++            assert_eq!(
++                sequence_plan("^ERROR$", mode),
++                Some((vec![b"ERROR".to_vec()], true, true))
++            );
++            assert_eq!(
++                sequence_plan("ERROR.*timeout", mode),
++                Some((vec![b"ERROR".to_vec(), b"timeout".to_vec()], false, false))
++            );
++            assert_eq!(
++                sequence_plan("^ERROR.*timeout$", mode),
++                Some((vec![b"ERROR".to_vec(), b"timeout".to_vec()], true, true))
++            );
++            assert_eq!(
++                sequence_plan(r"error\.log.*timeout", mode),
++                Some((
++                    vec![b"error.log".to_vec(), b"timeout".to_vec()],
++                    false,
++                    false
++                ))
++            );
++        }
++        // BRE: `+` and `|` are literal bytes inside a segment.
++        assert_eq!(
++            sequence_plan("^a+b|c", RegexMode::Basic),
++            Some((vec![b"a+b|c".to_vec()], true, false))
++        );
++    }
++
++    #[test]
++    fn sequence_plans_reject_non_literal_shapes() {
++        for mode in [RegexMode::Basic, RegexMode::Extended, RegexMode::Perl] {
++            for p in [
++                "ERROR",   // pure literal, substring path owns it
++                ".*ERROR", // empty segment
++                "ERROR.*", // empty segment
++                "^.*$",    // no segment at all
++                "^",
++                "$",
++                "^$",
++                "a.c",          // bare dot
++                "a..*b",        // .+ shape, not .*
++                "ms=[0-9]{3}$", // class suffix stays regex
++                "^a|b",         // alternation (ERE/Perl; BRE checked below)
++                "a|b$",
++                "ERROR|WARN.*timeout",
++                "(ERROR).*timeout",
++                "^a+",
++                r"\d.*timeout",
++                "café.*timeout",
++                "",
++            ] {
++                if mode == RegexMode::Basic
++                    && (p.contains('|') || p == "^a+" || p == "(ERROR).*timeout")
++                {
++                    continue; // literal `|`, `+`, `()` in BRE
++                }
++                assert_eq!(sequence_plan(p, mode), None, "pattern {p:?} in {mode:?}");
++            }
++        }
++        assert_eq!(sequence_plan("^ERROR", RegexMode::Fixed), None);
++        // Escaped trailing dollar is a literal, not an anchor: with
++        // a leading anchor it is a plan for the needle `a$`.
++        assert_eq!(
++            sequence_plan(r"^a\$", RegexMode::Extended),
++            Some((vec![b"a$".to_vec()], true, false))
++        );
++    }
++
+     #[test]
+     fn detects_misspelled_character_classes() {
+         for p in [
+diff --git a/src/searcher.rs b/src/searcher.rs
+index cd976bf..548a0de 100644
+--- a/src/searcher.rs
++++ b/src/searcher.rs
+@@ -5,7 +5,7 @@
+ 
+ use crate::context_buffer::{ContextBuffer, LineView};
+ use crate::line_buffer::LineBuffer;
+-use crate::matcher::Matcher;
++use crate::matcher::{Matcher, SeqPlan};
+ use crate::output::OutputWriter;
+ use crate::{BinaryMode, Config, DeviceMode, DirectoryMode};
+ use memchr::memmem::Finder;
+@@ -289,23 +289,31 @@ impl<'a> Searcher<'a> {
+     }
+ 
+     /// Whether the current configuration can use the buffer-at-a-time fast
+-    /// path. It applies only to pure-literal patterns and the simpler output
++    /// path. It applies only to pure-literal patterns (and anchored /
++    /// `.*`-joined literal plans) and the simpler output
+     /// modes — anything needing match positions, context, or special
+     /// binary handling falls back to the line-at-a-time [`Self::session_run`].
+     /// Inversion (`-v`) selects the complement lines and word match (`-w`)
+     /// filters occurrences by their neighbouring bytes; both are exact for
+-    /// literal needles, so they stay on the fast path.
++    /// literal needles, so they stay on the fast path. `-w` with a
++    /// sequence plan is excluded: the match span of `L1.*L2` under
++    /// leftmost-longest is not the segment span, so its word
++    /// neighbours are not decided by the segments alone.
+     fn eligible_for_fast_path(&self) -> bool {
+         // On Windows the line-at-a-time path strips a trailing CR before
+         // matching; the fast path mirrors that only for printed output, so a
+         // literal needle still behaves the same. Nothing else differs.
++        let has_seq = self.matcher.seq_plans().is_some() || self.matcher.ci_seq_plans().is_some();
+         (self.matcher.literal_searchers().is_some()
+-            || self.matcher.ci_literal_searchers().is_some())
++            || self.matcher.ci_literal_searchers().is_some()
++            || has_seq)
++            && !(has_seq && self.config.word_regexp)
+             // A fixed-string needle holding a terminator can never match
+             // a single line; the complement/word logic below assumes
+             // occurrences lie inside one line, so keep those on the
+             // ordinary path when `-v`/`-w` is set.
+             && (!self.config.invert_match && !self.config.word_regexp
++                || has_seq
+                 || self
+                     .matcher
+                     .literal_searchers()
+@@ -356,7 +364,8 @@ impl<'a> Searcher<'a> {
+         path: &Path,
+         reader: &mut File,
+     ) -> io::Result<bool> {
+-        let ci = self.matcher.ci_literal_searchers().is_some();
++        let ci =
++            self.matcher.ci_literal_searchers().is_some() || self.matcher.ci_seq_plans().is_some();
+         let invert = self.config.invert_match;
+         let word = self.config.word_regexp;
+         // Cloned so the non-ASCII fallback can borrow `self` mutably.
+@@ -364,8 +373,15 @@ impl<'a> Searcher<'a> {
+             .matcher
+             .literal_searchers()
+             .or_else(|| self.matcher.ci_literal_searchers())
+-            .expect("eligibility guarantees literal searchers")
+-            .to_vec();
++            .map_or_else(Vec::new, <[Finder<'static>]>::to_vec);
++        let plans: Vec<SeqPlan> = self
++            .matcher
++            .seq_plans()
++            .or_else(|| self.matcher.ci_seq_plans())
++            .map_or_else(Vec::new, <[SeqPlan]>::to_vec);
++        // `.*` cannot consume a truncated UTF-8 lead byte, so a
++        // multi-segment plan is byte-exact only on all-ASCII chunks.
++        let seq_needs_ascii = plans.iter().any(SeqPlan::needs_ascii_chunk);
+         let max = self.config.max_count;
+         // Existence is enough for these three; only `-c` needs the full tally.
+         let stop_at_first =
+@@ -381,7 +397,7 @@ impl<'a> Searcher<'a> {
+             // the engine's UTF-8 table); such chunks go through the
+             // regex engine line by line. Plain `-v` needs no fallback:
+             // an ASCII needle cannot hide inside a multi-byte sequence.
+-            if (ci || word) && !chunk.is_ascii() {
++            if (ci || word || seq_needs_ascii) && !chunk.is_ascii() {
+                 if self.fallback_locate(chunk, chunk_off, max, stop_at_first, &mut count) {
+                     matched = count > 0;
+                     break 'outer;
+@@ -399,7 +415,7 @@ impl<'a> Searcher<'a> {
+             };
+             if !invert {
+                 let mut p = 0;
+-                while let Some((_, line_end)) = next_matching_line(&finders, hay, p, word) {
++                while let Some((_, line_end)) = next_matching_line(&finders, &plans, hay, p, word) {
+                     if max.is_some_and(|mx| count >= mx) {
+                         break 'outer;
+                     }
+@@ -421,7 +437,7 @@ impl<'a> Searcher<'a> {
+             // needs the exact line where selection stopped.
+             let mut cursor = 0;
+             loop {
+-                let next = next_matching_line(&finders, hay, cursor, word);
++                let next = next_matching_line(&finders, &plans, hay, cursor, word);
+                 let gap_end = next.map_or(chunk.len(), |(beg, _)| beg);
+                 if gap_end > cursor {
+                     let gap = &chunk[cursor..gap_end];
+@@ -507,7 +523,8 @@ impl<'a> Searcher<'a> {
+         path: &Path,
+         reader: &mut File,
+     ) -> io::Result<bool> {
+-        let ci = self.matcher.ci_literal_searchers().is_some();
++        let ci =
++            self.matcher.ci_literal_searchers().is_some() || self.matcher.ci_seq_plans().is_some();
+         let invert = self.config.invert_match;
+         let word = self.config.word_regexp;
+         // Cloned so the non-ASCII fallback can borrow `self` mutably.
+@@ -515,8 +532,15 @@ impl<'a> Searcher<'a> {
+             .matcher
+             .literal_searchers()
+             .or_else(|| self.matcher.ci_literal_searchers())
+-            .expect("eligibility guarantees literal searchers")
+-            .to_vec();
++            .map_or_else(Vec::new, <[Finder<'static>]>::to_vec);
++        let plans: Vec<SeqPlan> = self
++            .matcher
++            .seq_plans()
++            .or_else(|| self.matcher.ci_seq_plans())
++            .map_or_else(Vec::new, <[SeqPlan]>::to_vec);
++        // `.*` cannot consume a truncated UTF-8 lead byte, so a
++        // multi-segment plan is byte-exact only on all-ASCII chunks.
++        let seq_needs_ascii = plans.iter().any(SeqPlan::needs_ascii_chunk);
+         let max = self.config.max_count;
+         let want_lineno = self.config.line_number;
+         let detect_binary = self.config.binary_mode != BinaryMode::Text;
+@@ -532,7 +556,7 @@ impl<'a> Searcher<'a> {
+         'outer: while let Some((chunk, chunk_off)) = lb.read_chunk(reader)? {
+             // See `fast_locate`: `-i`/`-w` byte scans are exact only on
+             // all-ASCII chunks; plain `-v` needs no fallback.
+-            if (ci || word) && !chunk.is_ascii() {
++            if (ci || word || seq_needs_ascii) && !chunk.is_ascii() {
+                 let stop = self.fallback_print(
+                     chunk,
+                     chunk_off,
+@@ -572,7 +596,7 @@ impl<'a> Searcher<'a> {
+                 let mut nl_cursor = 0;
+                 let mut nl_before = 0u64;
+                 loop {
+-                    let next = next_matching_line(&finders, hay, cursor, word);
++                    let next = next_matching_line(&finders, &plans, hay, cursor, word);
+                     let gap_end = next.map_or(chunk.len(), |(beg, _)| beg);
+                     let mut beg = cursor;
+                     while beg < gap_end {
+@@ -659,7 +683,9 @@ impl<'a> Searcher<'a> {
+             let mut nl_cursor = 0;
+             let mut nl_before = 0u64;
+ 
+-            while let Some((line_beg, line_end)) = next_matching_line(&finders, hay, p, word) {
++            while let Some((line_beg, line_end)) =
++                next_matching_line(&finders, &plans, hay, p, word)
++            {
+                 if max.is_some_and(|mx| count >= mx) {
+                     break 'outer;
+                 }
+@@ -805,9 +831,6 @@ impl<'a> Searcher<'a> {
+                 if *binary {
+                     return Ok(true);
+                 }
+-                if max.is_some_and(|mx| *count >= mx) {
+-                    return Ok(true);
+-                }
+                 #[cfg(windows)]
+                 let line = if self.config.strip_cr && line.last() == Some(&b'\r') {
+                     &line[..line.len() - 1]
+@@ -828,6 +851,11 @@ impl<'a> Searcher<'a> {
+                     },
+                     path,
+                 )?;
++                // Stop only after printing the line that reaches
++                // `-m`; returning before the write dropped it.
++                if max.is_some_and(|mx| *count >= mx) {
++                    return Ok(true);
++                }
+             }
+             beg = end + 1;
+             line_index += 1;
+@@ -1103,10 +1131,22 @@ fn is_word_byte(b: u8) -> bool {
+ /// terminator on this path, so an occurrence lies inside one line.
+ fn next_matching_line(
+     finders: &[Finder<'static>],
++    plans: &[SeqPlan],
+     hay: &[u8],
+     from: usize,
+     word: bool,
+ ) -> Option<(usize, usize)> {
++    if !plans.is_empty() {
++        // Sequence plans and pure-literal finders never coexist
++        // (the matcher only builds plans when no literal path
++        // claimed the pattern set), and `-w` never reaches here
++        // with plans (eligibility excludes it).
++        debug_assert!(finders.is_empty() && !word);
++        return plans
++            .iter()
++            .filter_map(|plan| next_seq_line(plan, hay, from))
++            .min_by_key(|&(beg, _)| beg);
++    }
+     let mut p = from;
+     let mut bounds: Option<(usize, usize)> = None;
+     while p <= hay.len() {
+@@ -1137,6 +1177,133 @@ fn next_matching_line(
+     None
+ }
+ 
++/// Byte range of the next line at or after `from` matched by one
++/// sequence plan, or `None`. Candidates are occurrences of the
++/// plan's longest segment; each candidate line is verified exactly
++/// (segments in order, non-overlapping, anchors honoured), so a
++/// candidate that fails verification never selects its line, and a
++/// later occurrence in the same line is still tried unless the
++/// failure proves no occurrence in that line can work (anchored
++/// first/last segment absent from its fixed position).
++fn next_seq_line(plan: &SeqPlan, hay: &[u8], from: usize) -> Option<(usize, usize)> {
++    let primary = &plan.segments[plan.primary];
++    let mut p = from;
++    let mut bounds: Option<(usize, usize)> = None;
++    while p <= hay.len() {
++        let pos = p + primary.find(&hay[p..])?;
++        let (line_beg, line_end) = match bounds {
++            Some((beg, end)) if pos >= beg && pos < end => (beg, end),
++            _ => {
++                let b = line_bounds(hay, pos);
++                bounds = Some(b);
++                b
++            }
++        };
++        match verify_seq_line(plan, hay, line_beg, line_end, pos) {
++            SeqVerdict::Match => return Some((line_beg, line_end)),
++            // No occurrence in this line can satisfy the plan.
++            SeqVerdict::SkipLine => p = line_end + 1,
++            // This primary occurrence fails; a later one may work.
++            // `next` is a proven lower bound for any working
++            // occurrence (the fixed suffix position), else pos + 1.
++            SeqVerdict::Advance(next) => p = next.max(pos + 1),
++        }
++    }
++    None
++}
++
++enum SeqVerdict {
++    Match,
++    SkipLine,
++    Advance(usize),
++}
++
++/// Decide whether the line `[line_beg, line_end)` matches `plan`,
++/// given one occurrence of the primary segment at `pos`. Greedy
++/// earliest occurrence for each non-primary segment is optimal: it
++/// leaves maximal room for the segments after it, and the anchored
++/// segments sit at fixed positions, so existence of any ordered
++/// non-overlapping placement is decided exactly.
++fn verify_seq_line(
++    plan: &SeqPlan,
++    hay: &[u8],
++    line_beg: usize,
++    line_end: usize,
++    pos: usize,
++) -> SeqVerdict {
++    let segs = &plan.segments;
++    let last = segs.len() - 1;
++    // Anchored ends are line properties, independent of which
++    // primary occurrence brought us here: if the fixed segment is
++    // absent, no occurrence in this line can match.
++    if plan.anchor_start
++        && plan.primary != 0
++        && !hay[line_beg..line_end].starts_with(segs[0].needle())
++    {
++        return SeqVerdict::SkipLine;
++    }
++    if plan.anchor_end
++        && plan.primary != last
++        && !hay[line_beg..line_end].ends_with(segs[last].needle())
++    {
++        return SeqVerdict::SkipLine;
++    }
++    if plan.primary == 0 && plan.anchor_start && pos != line_beg {
++        // The first occurrence at or after `from` is already past
++        // the line start, so the segment does not occur there.
++        return SeqVerdict::SkipLine;
++    }
++    if plan.primary == last && plan.anchor_end && pos + segs[last].needle().len() != line_end {
++        // Only an occurrence ending exactly at `line_end` can work;
++        // jump straight to its start (still in this line), or skip
++        // the line if that start is already behind us.
++        let want = line_end.saturating_sub(segs[last].needle().len());
++        return if want > pos {
++            SeqVerdict::Advance(want)
++        } else {
++            SeqVerdict::SkipLine
++        };
++    }
++    // Segments before the primary, in order, ending by `pos`.
++    let mut cur = line_beg;
++    for (i, seg) in segs.iter().enumerate().take(plan.primary) {
++        if i == 0 && plan.anchor_start {
++            cur = line_beg + seg.needle().len(); // presence checked above
++            continue;
++        }
++        match seg.find(&hay[cur..line_end]) {
++            Some(off) if cur + off + seg.needle().len() <= pos => {
++                cur += off + seg.needle().len();
++            }
++            _ => return SeqVerdict::Advance(pos + 1),
++        }
++    }
++    if cur > pos {
++        // The anchored first segment (or an earlier placement)
++        // already overlaps this primary occurrence; segments must
++        // be non-overlapping, so this occurrence cannot be used.
++        return SeqVerdict::Advance(pos + 1);
++    }
++    // Segments after the primary, in order, inside the line.
++    cur = pos + segs[plan.primary].needle().len();
++    for (i, seg) in segs.iter().enumerate().skip(plan.primary + 1) {
++        if i == last && plan.anchor_end {
++            // Presence at the fixed suffix position checked above;
++            // it only remains that it starts no earlier than `cur`.
++            return if line_end - seg.needle().len() >= cur {
++                SeqVerdict::Match
++            } else {
++                SeqVerdict::Advance(pos + 1)
++            };
++        }
++        match seg.find(&hay[cur..line_end]) {
++            Some(off) => cur += off + seg.needle().len(),
++            None => return SeqVerdict::Advance(pos + 1),
++        }
++    }
++    SeqVerdict::Match
++}
++
+ /// Offset of the earliest occurrence of any needle in `hay`, or `None`.
+ fn leftmost_match(finders: &[Finder<'static>], hay: &[u8]) -> Option<usize> {
+     let mut best: Option<usize> = None;
+@@ -1167,9 +1334,24 @@ fn line_bounds(buf: &[u8], pos: usize) -> (usize, usize) {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{is_word_byte, next_matching_line};
++    use super::{is_word_byte, next_matching_line, next_seq_line};
++    use crate::matcher::SeqPlan;
+     use memchr::memmem::Finder;
+ 
++    fn plan(segments: &[&[u8]], anchor_start: bool, anchor_end: bool) -> SeqPlan {
++        let primary = segments
++            .iter()
++            .enumerate()
++            .max_by_key(|(_, s)| s.len())
++            .map_or(0, |(i, _)| i);
++        SeqPlan {
++            segments: finders(segments),
++            anchor_start,
++            anchor_end,
++            primary,
++        }
++    }
++
+     fn finders(needles: &[&[u8]]) -> Vec<Finder<'static>> {
+         needles
+             .iter()
+@@ -1192,17 +1374,53 @@ mod tests {
+         let hay = b"errors here\nno match\nan error!\nerror\n";
+         let f = finders(&[b"error"]);
+         // Substring mode takes the first line; word mode skips `errors`.
+-        assert_eq!(next_matching_line(&f, hay, 0, false), Some((0, 11)));
+-        assert_eq!(next_matching_line(&f, hay, 0, true), Some((21, 30)));
+-        assert_eq!(next_matching_line(&f, hay, 31, true), Some((31, 36)));
+-        assert_eq!(next_matching_line(&f, hay, 37, true), None);
++        assert_eq!(next_matching_line(&f, &[], hay, 0, false), Some((0, 11)));
++        assert_eq!(next_matching_line(&f, &[], hay, 0, true), Some((21, 30)));
++        assert_eq!(next_matching_line(&f, &[], hay, 31, true), Some((31, 36)));
++        assert_eq!(next_matching_line(&f, &[], hay, 37, true), None);
+         // A longer needle at the same position can pass where the
+         // shorter fails.
+         let f = finders(&[b"error", b"errors"]);
+-        assert_eq!(next_matching_line(&f, hay, 0, true), Some((0, 11)));
++        assert_eq!(next_matching_line(&f, &[], hay, 0, true), Some((0, 11)));
+         // Underscore and digit neighbours are word bytes.
+         let hay = b"x_error\nerror2\n error \n";
+         let f = finders(&[b"error"]);
+-        assert_eq!(next_matching_line(&f, hay, 0, true), Some((15, 22)));
++        assert_eq!(next_matching_line(&f, &[], hay, 0, true), Some((15, 22)));
++    }
++
++    #[test]
++    fn seq_anchored_prefix_and_suffix() {
++        let hay = b"x2026-12-27\n2026-12-27T03:00\n2026-12-27\n";
++        let p = plan(&[b"2026-12-27"], true, false);
++        assert_eq!(next_seq_line(&p, hay, 0), Some((12, 28)));
++        assert_eq!(next_seq_line(&p, hay, 29), Some((29, 39)));
++        let p = plan(&[b"timeout"], false, true);
++        let hay = b"timeout x\nx timeout\ntimeout\n";
++        assert_eq!(next_seq_line(&p, hay, 0), Some((10, 19)));
++        assert_eq!(next_seq_line(&p, hay, 20), Some((20, 27)));
++        // Both anchors: exact line only.
++        let p = plan(&[b"ERROR"], true, true);
++        let hay = b"ERRORS\n ERROR\nERROR\n";
++        assert_eq!(next_seq_line(&p, hay, 0), Some((14, 19)));
++    }
++
++    #[test]
++    fn seq_dotstar_order_and_overlap() {
++        let p = plan(&[b"ERROR", b"timeout"], false, false);
++        // Wrong order, then right order; adjacent segments match.
++        let hay = b"timeout then ERROR\nERRORtimeout\n";
++        assert_eq!(next_seq_line(&p, hay, 0), Some((19, 31)));
++        // A later primary occurrence in the same line can succeed
++        // where the first fails (timeout before ERROR, then after).
++        let hay = b"timeout ERROR timeout\n";
++        assert_eq!(next_seq_line(&p, hay, 0), Some((0, 21)));
++        // Segments may not overlap: ^abc.*bcd does not match abcd.
++        let p = plan(&[b"abc", b"bcd"], true, false);
++        assert_eq!(next_seq_line(&p, b"abcd\n", 0), None);
++        assert_eq!(next_seq_line(&p, b"abcbcd\n", 0), Some((0, 6)));
++        // Anchored ends with a multi-segment plan.
++        let p = plan(&[b"ERROR", b"timeout"], true, true);
++        let hay = b"xERROR timeout\nERROR x timeout\nERROR timeoutx\n";
++        assert_eq!(next_seq_line(&p, hay, 0), Some((15, 30)));
+     }
+ }

@@ -493,16 +493,51 @@ Six layers, all recorded, none overstated:
   complement lines between matching lines. A chunk with any
   non-ASCII byte keeps the regex path under `-i`/`-w`, where
   folded code points and word-ness are the engine's table;
-  plain `-v` needs no fallback. Non-literal shapes are
-  unchanged and still trail GNU on this corpus (anchored
-  `^2026-12-27T03:` 188 vs 83 ms, `ERROR.*timeout` 302 vs
-  133 ms, `-Ec 'ms=[0-9]{3}$'` 564 vs 221 ms).
+  plain `-v` needs no fallback. Anchored and `.*`-joined
+  literals are covered by the next patch; class shapes such as
+  `-Ec 'ms=[0-9]{3}$'` (564 vs 221 ms) still trail GNU.
   `packaging/tools/patches/uu_grep-0.2.0-invert-word-literal.patch`
   reuses the existing literal needles; terminator-bearing
   fixed-string needles and `-x`/`-o`/colour/context keep the
   ordinary path. A 24769-case differential against the before
   binary showed zero stdout/exit-code differences. Same
   drop/fail-closed rule as the patches above.
+- **grep anchored and dotstar-joined literals take the
+  substring fast path (local patch).** Anchored literals and
+  required-literal sequences were excluded from the literal
+  fast path, so `grep -c '^2026-12-27T03:'` and
+  `grep -c 'ERROR.*timeout'` ran one regex search per line.
+  Measured 2026-12-27 on BITSoc over a 126 MB / 1.5M-line
+  synthetic log (interleaved medians of 5, GNU grep 3.11,
+  output identical before/after/GNU on every row): anchored
+  `-c` 182 ms before, 49 ms patched, GNU 87 ms; anchored print
+  195 -> 70 ms (GNU 96); `-vc` anchored 228 -> 56 ms (GNU 90);
+  `-ic` anchored 462 -> 75 ms (GNU 259); `-c 'ERROR.*timeout'`
+  280 -> 39 ms (GNU 110); dotstar print 303 -> 51 ms (GNU
+  120); `-vc` dotstar 327 -> 44 ms (GNU 118);
+  `-ic 'error.*timeout'` 1438 -> 60 ms (GNU 312);
+  `-c '^2026-12-27T03:.*ERROR'` 184 -> 50 ms (GNU 115);
+  `-c 'ms=123$'` 185 -> 32 ms (GNU 138); `-rc` anchored over a
+  2000-file tree 53 -> 23 ms (GNU 29); `-rc` dotstar 69 ->
+  21 ms (GNU 19, still slightly slower). A pattern reducing to
+  printable-ASCII literal segments joined by `.*`, with
+  optional `^`/`$` anchors, is scanned by substring search on
+  its longest segment and each candidate line verified exactly
+  (segments in order, non-overlapping, anchors honoured); `-v`
+  and `-i` reuse the existing complement/lowering machinery. A
+  chunk with any non-ASCII byte keeps the regex path for
+  multi-segment plans (the engine's `.` cannot consume a
+  truncated UTF-8 lead byte) and under `-i`; anchored single
+  segments are byte-exact on any input. `-w` with a sequence
+  plan, alternation, classes, other quantifiers, empty
+  segments and `-x`/`-o`/colour/context keep the ordinary
+  path; class shapes still trail GNU (`-Ec 'ms=[0-9]{3}$'`
+  600 vs 302 ms, unchanged).
+  `packaging/tools/patches/uu_grep-0.2.0-anchored-dotstar-literal.patch`
+  also fixes the non-ASCII fallback print driver dropping the
+  line that reaches `-m`. A 44308-case differential against
+  the before binary showed zero stdout/exit-code differences.
+  Same drop/fail-closed rule as the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
