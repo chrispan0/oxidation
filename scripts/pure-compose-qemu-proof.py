@@ -16,8 +16,9 @@
   gateway DNS/ICMP both families, no egress, holder ports
   blocked by the nft guard, guard marker + audit ruleset),
   `ps` showing both running, container logs showing the range
-  map, seccomp enforced, and the container cgroups under the
-  delegated `app.slice`;
+  map, seccomp enforced, the container cgroups under the
+  delegated `app.slice`, and web's declared mem_limit/cpus/
+  pids_limit applied in its leaf (memory.max/cpu.max/pids.max);
 - while the project is up: published ports answer on guest
   loopback (127.0.0.1 and [::1]; hostfwd cannot reach loopback
   binds and SSH direct-tcpip is prohibited by design), the web
@@ -124,6 +125,9 @@ services:
       - "127.0.0.1:16379:6379"
   web:
     image: busybox:latest
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
     command: ["sh", "-c", "echo web-ready; echo env:$MODE; cat /srv/site/index.html; cat /proc/self/status; sleep 1; nslookup cache > /data/dns.txt 2>&1; nslookup cache fd10:9977::1 > /data/dns6.txt 2>&1; ping -c1 -W2 cache > /data/ping.txt 2>&1 && echo PING_OK >> /data/ping.txt; ping6 -c1 -W2 cache > /data/ping6.txt 2>&1 && echo PING6_OK >> /data/ping6.txt; nc -w 3 cache 6379 < /dev/null > /data/peer.txt 2>&1; if wget -q -T 3 -O /dev/null http://1.1.1.1/; then echo EGRESS_OPEN > /data/egress.txt; else echo EGRESS_BLOCKED > /data/egress.txt; fi; if ping -c1 -W2 host.containers.internal > /dev/null 2>&1; then echo GATEWAY_OK > /data/gateway.txt; else echo GATEWAY_FAIL > /data/gateway.txt; fi; if ping6 -c1 -W2 fd10:9977::1 > /dev/null 2>&1; then echo GATEWAY6_OK > /data/gateway6.txt; else echo GATEWAY6_FAIL > /data/gateway6.txt; fi; if nc -w 2 host.containers.internal 22 < /dev/null > /dev/null 2>&1; then echo OPEN > /data/gwport.txt; else echo BLOCKED > /data/gwport.txt; fi; if nc -w 2 fd10:9977::1 22 < /dev/null > /dev/null 2>&1; then echo OPEN > /data/gwport6.txt; else echo BLOCKED > /data/gwport6.txt; fi; n=$(cat /data/count.txt 2>/dev/null || echo 0); n=$((n + 1)); echo $n > /data/count.txt; exec httpd -f -p 8080 -h /data"]
     environment:
       MODE: proof
@@ -173,6 +177,12 @@ leaf=/sys/fs/cgroup/oxidation.slice/user-1000.slice/app.slice/oxcompose-proof-we
 web_procs="$(cat "$leaf/cgroup.procs" 2>/dev/null)"
 echo "web cgroup procs: $web_procs"
 if [ -n "$web_procs" ]; then pass "web container cgroup populated"; else bad "web container cgroup empty/missing"; fi
+# Declared resource limits must land in the delegated leaf:
+# mem_limit 256m, cpus 0.5 (quota 50000/period 100000), pids 128.
+echo "web memory.max: $(cat "$leaf/memory.max" 2>/dev/null) cpu.max: $(cat "$leaf/cpu.max" 2>/dev/null) pids.max: $(cat "$leaf/pids.max" 2>/dev/null)"
+if [ "$(cat "$leaf/memory.max" 2>/dev/null)" = "268435456" ]; then pass "web mem_limit applied (memory.max)"; else bad "web memory.max is not 268435456"; fi
+if [ "$(cat "$leaf/cpu.max" 2>/dev/null)" = "50000 100000" ]; then pass "web cpus applied (cpu.max)"; else bad "web cpu.max is not '50000 100000'"; fi
+if [ "$(cat "$leaf/pids.max" 2>/dev/null)" = "128" ]; then pass "web pids_limit applied (pids.max)"; else bad "web pids.max is not 128"; fi
 
 # Networking evidence lands in the named volume; web writes it
 # before exec'ing httpd, so poll briefly instead of racing it.

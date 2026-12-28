@@ -4,7 +4,10 @@
 //!
 //! Alpha subset (docs/pure-containers.md): `services` with
 //! `image`, `command`, `environment`, `ports`, `volumes`
-//! (bind and named), `depends_on` (start order only), plus
+//! (bind and named), `depends_on` (start order only),
+//! `mem_limit`/`cpus`/`pids_limit` (cgroup limits rendered
+//! into the OCI spec; `deploy.resources` stays unsupported
+//! and its error points at these keys), plus
 //! top-level `volumes` declarations for named volumes. Port
 //! publishing, service-name DNS and named volumes are wired
 //! (network plan below; execution in oxctl). Unknown keys are a hard
@@ -62,6 +65,21 @@ pub struct Service {
     pub ports: Vec<Port>,
     pub volumes: Vec<Volume>,
     pub depends_on: Vec<String>,
+    /// `mem_limit` in bytes; rendered as OCI
+    /// linux.resources.memory.limit (cgroup memory.max).
+    pub mem_limit_bytes: Option<u64>,
+    /// `cpus` in thousandths (500 = half a CPU); rendered as
+    /// linux.resources.cpu quota/period (cgroup cpu.max).
+    pub cpus_milli: Option<u32>,
+    /// `pids_limit`; rendered as linux.resources.pids.limit
+    /// (cgroup pids.max).
+    pub pids_limit: Option<i64>,
+}
+
+impl Service {
+    pub fn has_resource_limits(&self) -> bool {
+        self.mem_limit_bytes.is_some() || self.cpus_milli.is_some() || self.pids_limit.is_some()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +185,17 @@ const UNSUPPORTED_SERVICE_KEYS: &[&str] = &[
     "sysctls",
     "tmpfs",
     "ulimits",
+    "cpu_shares",
+    "cpu_quota",
+    "cpu_period",
+    "cpu_count",
+    "cpu_percent",
+    "memswap_limit",
+    "mem_reservation",
+    "kernel_memory",
+    "oom_kill_disable",
+    "cgroup_parent",
+    "runtime",
 ];
 
 /// Most services one alpha compose project may declare. This is
@@ -356,6 +385,9 @@ fn parse_service(name: &str, body: &Node) -> Result<Service, String> {
         ports: Vec::new(),
         volumes: Vec::new(),
         depends_on: Vec::new(),
+        mem_limit_bytes: None,
+        cpus_milli: None,
+        pids_limit: None,
     };
     for (key, value) in body {
         match key.as_str() {
@@ -434,6 +466,20 @@ fn parse_service(name: &str, body: &Node) -> Result<Service, String> {
                     return Err(format!("compose: service {name} depends_on must be a list"));
                 }
             },
+            "mem_limit" => {
+                service.mem_limit_bytes = Some(parse_mem_limit(name, as_scalar(value, "mem_limit")?)?);
+            }
+            "cpus" => {
+                service.cpus_milli = Some(parse_cpus(name, as_scalar(value, "cpus")?)?);
+            }
+            "pids_limit" => {
+                service.pids_limit = Some(parse_pids_limit(name, as_scalar(value, "pids_limit")?)?);
+            }
+            "deploy" => {
+                return Err(format!(
+                    "compose: service {name} key \"deploy\" is unsupported in the alpha subset; for resource limits use mem_limit, cpus and pids_limit on the service instead"
+                ));
+            }
             other if UNSUPPORTED_SERVICE_KEYS.contains(&other) => {
                 return Err(format!(
                     "compose: service {name} key {other:?} is unsupported in the alpha subset; refusing rather than ignoring it"
@@ -441,7 +487,7 @@ fn parse_service(name: &str, body: &Node) -> Result<Service, String> {
             }
             other => {
                 return Err(format!(
-                    "compose: service {name} has unknown key {other:?} (alpha subset: image, command, environment, ports, volumes, depends_on)"
+                    "compose: service {name} has unknown key {other:?} (alpha subset: image, command, environment, ports, volumes, depends_on, mem_limit, cpus, pids_limit)"
                 ));
             }
         }
@@ -506,6 +552,86 @@ fn parse_environment(service: &str, value: &Node) -> Result<Vec<(String, String)
         }
     }
     Ok(env)
+}
+
+/// `mem_limit`: bytes as a plain integer or with a b/k/m/g
+/// suffix (1024-based, compose convention; kb/mb/gb also
+/// accepted). A limit under 4 MiB cannot hold a real service
+/// and the kernel would OOM-kill it at start, so refuse it
+/// plainly instead of rendering a spec that dies mysteriously.
+fn parse_mem_limit(service: &str, text: &str) -> Result<u64, String> {
+    let lower = text.trim().to_ascii_lowercase();
+    let (digits, mult): (&str, u64) = if let Some(d) = lower.strip_suffix("gb").or(lower.strip_suffix('g')) {
+        (d, 1024 * 1024 * 1024)
+    } else if let Some(d) = lower.strip_suffix("mb").or(lower.strip_suffix('m')) {
+        (d, 1024 * 1024)
+    } else if let Some(d) = lower.strip_suffix("kb").or(lower.strip_suffix('k')) {
+        (d, 1024)
+    } else if let Some(d) = lower.strip_suffix('b') {
+        (d, 1)
+    } else {
+        (lower.as_str(), 1)
+    };
+    let value: u64 = digits.trim().parse().map_err(|_| {
+        format!("compose: service {service} mem_limit {text:?} is not a byte count or size like 256m / 1g")
+    })?;
+    let bytes = value.checked_mul(mult).ok_or_else(|| {
+        format!("compose: service {service} mem_limit {text:?} is too large")
+    })?;
+    if bytes < 4 * 1024 * 1024 {
+        return Err(format!(
+            "compose: service {service} mem_limit {text:?} is under 4 MiB; a service cannot start in that little memory (use at least 4m, or omit mem_limit for no limit)"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// `cpus`: decimal CPU count (0.5, 1, 2.25), stored in
+/// thousandths so quota math stays integer. At most three
+/// decimal places; more precision than the cgroup period
+/// can express is refused, not rounded silently.
+fn parse_cpus(service: &str, text: &str) -> Result<u32, String> {
+    let bad = || {
+        format!("compose: service {service} cpus {text:?} is not a CPU count like 0.5, 1 or 2.25")
+    };
+    let (whole, frac) = match text.trim().split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (text.trim(), ""),
+    };
+    if frac.len() > 3 || (whole.is_empty() && frac.is_empty()) {
+        return Err(bad());
+    }
+    let whole: u32 = if whole.is_empty() { 0 } else { whole.parse().map_err(|_| bad())? };
+    let frac_milli: u32 = if frac.is_empty() {
+        0
+    } else {
+        let parsed: u32 = frac.parse().map_err(|_| bad())?;
+        parsed * 10u32.pow(3 - frac.len() as u32)
+    };
+    let milli = whole.checked_mul(1000).and_then(|w| w.checked_add(frac_milli)).ok_or_else(bad)?;
+    if milli == 0 {
+        return Err(format!(
+            "compose: service {service} cpus {text:?} is zero; use a positive count like 0.5, or omit cpus for no limit"
+        ));
+    }
+    if milli > 1024 * 1000 {
+        return Err(format!(
+            "compose: service {service} cpus {text:?} is over 1024 CPUs; refusing a limit no host can honour"
+        ));
+    }
+    Ok(milli)
+}
+
+fn parse_pids_limit(service: &str, text: &str) -> Result<i64, String> {
+    let value: i64 = text.trim().parse().map_err(|_| {
+        format!("compose: service {service} pids_limit {text:?} is not a whole number")
+    })?;
+    if value < 1 {
+        return Err(format!(
+            "compose: service {service} pids_limit {text:?} must be at least 1; omit pids_limit for no limit"
+        ));
+    }
+    Ok(value)
 }
 
 fn parse_port(text: &str) -> Result<Port, String> {
@@ -1045,6 +1171,25 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
         Some(path) => format!(r#","cgroupsPath":"{}""#, json_escape(path)),
         None => String::new(),
     };
+    // Resource limits land in linux.resources; youki writes
+    // them to the container leaf (memory.max/cpu.max/pids.max)
+    // under the delegated cgroupsPath. No limit keys = devices
+    // only, exactly as before.
+    let mut resources = String::from(r#"{"devices":[{"allow":false,"access":"rwm"}]"#);
+    if let Some(limit) = service.mem_limit_bytes {
+        resources.push_str(&format!(r#","memory":{{"limit":{limit}}}"#));
+    }
+    if let Some(milli) = service.cpus_milli {
+        // 100 ms period; quota = milli-CPUs * 100 us.
+        resources.push_str(&format!(
+            r#","cpu":{{"quota":{},"period":100000}}"#,
+            u64::from(milli) * 100
+        ));
+    }
+    if let Some(limit) = service.pids_limit {
+        resources.push_str(&format!(r#","pids":{{"limit":{limit}}}"#));
+    }
+    resources.push('}');
     let ports: Vec<String> = service
         .ports
         .iter()
@@ -1066,7 +1211,7 @@ pub fn oci_spec(params: &SpecParams<'_>) -> Result<String, String> {
 "process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":{args},"env":{env},"cwd":"{cwd}","capabilities":{{"bounding":{caps},"effective":{caps},"permitted":{caps},"inheritable":[],"ambient":[]}},"rlimits":[{{"type":"RLIMIT_NOFILE","hard":1024,"soft":1024}}],"noNewPrivileges":true}},
 "hostname":"{hostname}",
 "annotations":{{"me.oxidation.compose.project":"{project}","me.oxidation.compose.service":"{service}","me.oxidation.compose.ports":"{ports}","me.oxidation.compose.ip":"{ip}","me.oxidation.compose.ip6":"{ip6}"}},
-"linux":{{"resources":{{"devices":[{{"allow":false,"access":"rwm"}}]}},"namespaces":{namespaces}{mappings}{cgroups},
+"linux":{{"resources":{resources},"namespaces":{namespaces}{mappings}{cgroups},
 "maskedPaths":["/proc/acpi","/proc/kcore","/proc/keys","/proc/latency_stats","/proc/timer_list","/proc/timer_stats","/proc/sched_debug","/sys/firmware","/proc/scsi"],
 "readonlyPaths":["/proc/asound","/proc/bus","/proc/fs","/proc/irq","/proc/sys","/proc/sysrq-trigger"],
 "seccomp":{{"defaultAction":"SCMP_ACT_ALLOW","architectures":["SCMP_ARCH_X86_64","SCMP_ARCH_X86","SCMP_ARCH_X32"],"syscalls":[{{"names":{deny},"action":"SCMP_ACT_ERRNO","errnoRet":1}}]}}}}}}"#,
@@ -1457,6 +1602,104 @@ services:
     }
 
     #[test]
+    fn resource_limits_parse_render_and_refuse_plainly() {
+        let file = parse_compose(
+            "services:\n  web:\n    image: busybox\n    mem_limit: 256m\n    cpus: 0.5\n    pids_limit: 128\n",
+        )
+        .unwrap();
+        let web = file.service("web").unwrap();
+        assert_eq!(web.mem_limit_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(web.cpus_milli, Some(500));
+        assert_eq!(web.pids_limit, Some(128));
+        assert!(web.has_resource_limits());
+        let image = ImageConfig {
+            env: vec![],
+            entrypoint: vec![],
+            cmd: vec!["sh".into()],
+            working_dir: String::new(),
+            user: String::new(),
+        };
+        let spec = oci_spec(&SpecParams {
+            project: "demo",
+            service: web,
+            image: &image,
+            rootfs: "/state/web/rootfs",
+            resolved_volumes: &[],
+            uid: 1000,
+            gid: 1000,
+            subuid: None,
+            subgid: None,
+            cgroups_path: Some("/oxidation.slice/user-1000.slice/app.slice/oxcompose-demo-web".into()),
+            network_path: None,
+            user_path: None,
+            hosts_path: None,
+            resolv_path: None,
+            ip: None,
+            ip6: None,
+        })
+        .unwrap();
+        // Round-trips; limits are numbers in linux.resources,
+        // the shape youki writes to memory.max/cpu.max/pids.max.
+        let parsed = crate::json::parse(spec.as_bytes()).unwrap();
+        let resources = parsed.get("linux").unwrap().get("resources").unwrap();
+        assert_eq!(
+            resources.get("memory").unwrap().get("limit").unwrap().as_u64(),
+            Some(256 * 1024 * 1024)
+        );
+        assert_eq!(
+            resources.get("cpu").unwrap().get("quota").unwrap().as_u64(),
+            Some(50_000)
+        );
+        assert_eq!(
+            resources.get("cpu").unwrap().get("period").unwrap().as_u64(),
+            Some(100_000)
+        );
+        assert_eq!(
+            resources.get("pids").unwrap().get("limit").unwrap().as_u64(),
+            Some(128)
+        );
+        // Suffix/decimal variants.
+        for (text, bytes) in [("1g", 1024 * 1024 * 1024), ("512mb", 512 * 1024 * 1024), ("268435456", 268_435_456)] {
+            let f = parse_compose(&format!(
+                "services:\n  a:\n    image: busybox\n    mem_limit: {text}\n"
+            ))
+            .unwrap();
+            assert_eq!(f.service("a").unwrap().mem_limit_bytes, Some(bytes), "{text}");
+        }
+        for (text, milli) in [("2", 2000), ("2.25", 2250), (".5", 500)] {
+            let f = parse_compose(&format!(
+                "services:\n  a:\n    image: busybox\n    cpus: {text}\n"
+            ))
+            .unwrap();
+            assert_eq!(f.service("a").unwrap().cpus_milli, Some(milli), "{text}");
+        }
+        // Refusals name the key and the fix, never silently drop.
+        for (body, needle) in [
+            ("mem_limit: 1m", "under 4 MiB"),
+            ("mem_limit: lots", "mem_limit"),
+            ("cpus: 0", "zero"),
+            ("cpus: 0.0001", "cpus"),
+            ("cpus: -1", "cpus"),
+            ("pids_limit: 0", "at least 1"),
+            ("pids_limit: -1", "at least 1"),
+            ("cpu_shares: 512", "cpu_shares"),
+            ("memswap_limit: 1g", "memswap_limit"),
+        ] {
+            let err = parse_compose(&format!(
+                "services:\n  a:\n    image: busybox\n    {body}\n"
+            ))
+            .unwrap_err();
+            assert!(err.contains(needle), "{body}: {err}");
+        }
+        // deploy still refused, but points at the supported keys.
+        let err = parse_compose(
+            "services:\n  a:\n    image: busybox\n    deploy:\n      resources:\n        limits:\n          memory: 256M\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("mem_limit"), "{err}");
+    }
+
+    #[test]
     fn cycles_and_bad_ports_rejected() {
         let cyclic = "services:\n  a:\n    image: busybox\n    depends_on: [b]\n  b:\n    image: busybox\n    depends_on: [a]\n";
         assert!(parse_compose(cyclic).unwrap_err().contains("cycle"));
@@ -1756,6 +1999,9 @@ services:
             ports: Vec::new(),
             volumes: Vec::new(),
             depends_on: depends_on.iter().map(|dep| dep.to_string()).collect(),
+            mem_limit_bytes: None,
+            cpus_milli: None,
+            pids_limit: None,
         }
     }
 

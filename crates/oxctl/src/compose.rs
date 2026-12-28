@@ -387,6 +387,20 @@ fn config(ctx: &Context) -> String {
                 }
             ));
         }
+        if let Some(limit) = service.mem_limit_bytes {
+            out.push_str(&format!("  mem_limit: {limit} bytes (cgroup memory.max)\n"));
+        }
+        if let Some(milli) = service.cpus_milli {
+            out.push_str(&format!(
+                "  cpus: {}.{:03} (cgroup cpu.max quota {} / period 100000)\n",
+                milli / 1000,
+                milli % 1000,
+                u64::from(milli) * 100
+            ));
+        }
+        if let Some(limit) = service.pids_limit {
+            out.push_str(&format!("  pids_limit: {limit} (cgroup pids.max)\n"));
+        }
         if !service.depends_on.is_empty() {
             out.push_str(&format!(
                 "  depends_on: {}\n",
@@ -588,6 +602,87 @@ fn needs_no_pivot(rootfs: &Path) -> bool {
         mount_fstype(&mounts, &canonical).as_deref(),
         Some("tmpfs" | "ramfs" | "rootfs")
     )
+}
+
+/// When a service declares resource limits, the container
+/// leaf must land in a cgroup subtree this user can write --
+/// otherwise youki create fails with a bare permission tail
+/// and the limit the file promised is unexplained. Check the
+/// parent slice (after the best-effort create in up_service)
+/// is present and owned by this uid; root always passes.
+/// Returns the plain-English error to surface, or None.
+fn limits_delegation_error(
+    service: &Service,
+    cgroups_path: Option<&str>,
+    cgroup_root: &Path,
+    uid: u32,
+) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    if !service.has_resource_limits() || uid == 0 {
+        return None;
+    }
+    let Some(path) = cgroups_path else {
+        // --cgroups-path none: a systemd-manager youki build
+        // creates the scope and applies resources itself.
+        return None;
+    };
+    let parent = cgroup_root.join(path.trim_start_matches('/'));
+    let parent = parent.parent().map(Path::to_path_buf)?;
+    let writable = fs::metadata(&parent).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid);
+    if writable {
+        return None;
+    }
+    Some(format!(
+        "service {}: resource limits (mem_limit/cpus/pids_limit) need a delegated cgroup subtree, but {} is not writable by uid {uid}; on Oxidation Pure PID 1 delegates /oxidation.slice/user-{uid}.slice -- if that slice is missing, reboot or check the PID 1 delegation marker; on a systemd host use a systemd-manager youki build with --cgroups-path none. Refusing to start without the limits the file declares",
+        service.name,
+        parent.display()
+    ))
+}
+
+/// Plain-English recovery hint appended when youki create
+/// fails in a way that smells like missing cgroup delegation.
+/// Other failures keep their bare tail (no misleading hint).
+fn delegation_hint(log_tail: &str, cgroups_path: Option<&str>, uid: u32) -> Option<String> {
+    let path = cgroups_path?;
+    let lower = log_tail.to_ascii_lowercase();
+    if !(lower.contains("cgroup")
+        || lower.contains("permission denied")
+        || lower.contains("eperm")
+        || lower.contains("operation not permitted"))
+    {
+        return None;
+    }
+    Some(format!(
+        "hint: the container cgroup {path} needs a delegated subtree writable by uid {uid} (Oxidation Pure PID 1 delegates /oxidation.slice/user-{uid}.slice; a systemd host needs a systemd-manager youki build with --cgroups-path none)"
+    ))
+}
+
+/// Publish bind failure in plain English: name the exact
+/// address/port/protocol/service, say what is wrong, and
+/// give the recovery. The raw OS error stays at the end.
+fn publish_bind_error(entry: &PublishEntry, bind_ip: IpAddr, error: &std::io::Error) -> String {
+    let addr = match bind_ip {
+        IpAddr::V6(_) => format!("[{bind_ip}]:{}", entry.host_port),
+        IpAddr::V4(_) => format!("{bind_ip}:{}", entry.host_port),
+    };
+    match error.kind() {
+        std::io::ErrorKind::AddrInUse => format!(
+            "publish {addr}/{} (service {}): that host port is already in use; stop the process using it or change the host port in the compose file, then run `oxctl compose up` again ({error})",
+            entry.protocol, entry.service
+        ),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "publish {addr}/{} (service {}): permission denied binding that host port (ports under 1024 need root or CAP_NET_BIND_SERVICE); pick a host port at or above 1024 in the compose file ({error})",
+            entry.protocol, entry.service
+        ),
+        std::io::ErrorKind::AddrNotAvailable => format!(
+            "publish {addr}/{} (service {}): that host address is not assigned to this machine; fix the host IP in the compose file or drop it to publish on all IPv4 interfaces ({error})",
+            entry.protocol, entry.service
+        ),
+        _ => format!(
+            "publish {addr}/{} (service {}): {error}",
+            entry.protocol, entry.service
+        ),
+    }
 }
 
 fn up(ctx: &Context) -> Result<String, String> {
@@ -807,6 +902,15 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
             }
         }
     }
+    if let Some(error) = limits_delegation_error(
+        service,
+        cgroups_path.as_deref(),
+        Path::new("/sys/fs/cgroup"),
+        uid,
+    ) {
+        return Err(error);
+    }
+    let cgroups_path_for_hint = cgroups_path.clone();
     let rootfs_abs = rootfs
         .canonicalize()
         .map_err(|e| format!("rootfs {}: {e}", rootfs.display()))?;
@@ -914,10 +1018,13 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
         // captured there); surface its tail, not an empty string.
         let log_text = fs::read_to_string(service_dir.join("log")).unwrap_or_default();
         let tail: Vec<&str> = log_text.lines().rev().take(3).collect();
+        let tail = tail.into_iter().rev().collect::<Vec<_>>().join(" | ");
+        let hint = delegation_hint(&tail, cgroups_path_for_hint.as_deref(), uid)
+            .map(|hint| format!("; {hint}"))
+            .unwrap_or_default();
         return Err(format!(
-            "service {}: youki create failed: {}",
-            service.name,
-            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            "service {}: youki create failed: {tail}{hint}",
+            service.name
         ));
     }
     let (ok, text) = youki(ctx, &["start", &id])?;
@@ -957,6 +1064,15 @@ fn up_service(ctx: &Context, service: &Service, net: Option<&NetInfo>) -> Result
                 port.protocol
             ));
         }
+    }
+    if let Some(limit) = service.mem_limit_bytes {
+        line.push_str(&format!("; mem_limit {limit} bytes"));
+    }
+    if let Some(milli) = service.cpus_milli {
+        line.push_str(&format!("; cpus {}.{:03}", milli / 1000, milli % 1000));
+    }
+    if let Some(limit) = service.pids_limit {
+        line.push_str(&format!("; pids_limit {limit}"));
     }
     for note in notes {
         line.push_str(&format!("; {note}"));
@@ -1561,21 +1677,13 @@ fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
         let addr = SocketAddr::from((bind_ip, entry.host_port));
         match entry.protocol.as_str() {
             "tcp" => {
-                let listener = bind_tcp_publish(addr).map_err(|e| {
-                    format!(
-                        "publish {}:{} (service {}): {e}",
-                        bind_ip, entry.host_port, entry.service
-                    )
-                })?;
+                let listener = bind_tcp_publish(addr)
+                    .map_err(|e| publish_bind_error(entry, bind_ip, &e))?;
                 tcp_listeners.push((listener, entry.clone()));
             }
             "udp" => {
-                let socket = bind_udp_publish(addr).map_err(|e| {
-                    format!(
-                        "publish {}/udp (service {}): {e}",
-                        entry.host_port, entry.service
-                    )
-                })?;
+                let socket = bind_udp_publish(addr)
+                    .map_err(|e| publish_bind_error(entry, bind_ip, &e))?;
                 udp_sockets.push((socket, entry.clone()));
             }
             other => return Err(format!("plan: publish protocol {other:?} unsupported")),
@@ -2600,6 +2708,77 @@ mod tests {
             &["cache".to_string()]
         ));
         assert!(parse_ready("service web 4243\n").is_none());
+    }
+
+    #[test]
+    fn publish_bind_error_is_plain_english_with_recovery() {
+        // Real conflict: bind once, bind again, format the error.
+        let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let entry = PublishEntry {
+            protocol: "tcp".into(),
+            host_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            host_port: port,
+            service: "web".into(),
+            container_ip: Ipv4Addr::new(10, 99, 77, 2),
+            container_port: 8080,
+        };
+        let error = bind_tcp_publish(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+        let text = publish_bind_error(&entry, IpAddr::V4(Ipv4Addr::LOCALHOST), &error);
+        assert!(text.contains(&format!("127.0.0.1:{port}/tcp")), "{text}");
+        assert!(text.contains("service web"), "{text}");
+        assert!(text.contains("already in use"), "{text}");
+        assert!(text.contains("change the host port"), "{text}");
+        // UDP + IPv6 wording carries the bind address too.
+        let udp_entry = PublishEntry {
+            protocol: "udp".into(),
+            host_port: 5353,
+            ..entry.clone()
+        };
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let text = publish_bind_error(&udp_entry, "::1".parse().unwrap(), &denied);
+        assert!(text.contains("[::1]:5353/udp"), "{text}");
+        assert!(text.contains("1024"), "{text}");
+    }
+
+    #[test]
+    fn limits_need_delegated_subtree_or_plain_error() {
+        let (uid, _) = current_ids();
+        let root = std::env::temp_dir().join(format!("oxctl-limits-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mut service = parse_compose(
+            "services:\n  web:\n    image: busybox\n    mem_limit: 256m\n",
+        )
+        .unwrap()
+        .services
+        .remove(0);
+        let path = format!("/oxidation.slice/user-{uid}.slice/app.slice/oxcompose-p-web");
+        // No delegated parent on disk: plain error naming the fix.
+        if uid != 0 {
+            let error = limits_delegation_error(&service, Some(&path), &root, uid).unwrap();
+            assert!(error.contains("delegated cgroup subtree"), "{error}");
+            assert!(error.contains("Refusing to start without the limits"), "{error}");
+            // Delegated parent present and ours: no error.
+            fs::create_dir_all(
+                root.join("oxidation.slice")
+                    .join(format!("user-{uid}.slice"))
+                    .join("app.slice"),
+            )
+            .unwrap();
+            assert!(limits_delegation_error(&service, Some(&path), &root, uid).is_none());
+        }
+        // No limits declared: never blocks (previous behaviour).
+        service.mem_limit_bytes = None;
+        assert!(limits_delegation_error(&service, Some(&path), &root, uid).is_none());
+        // --cgroups-path none (systemd-manager build): not ours to check.
+        service.mem_limit_bytes = Some(256 * 1024 * 1024);
+        assert!(limits_delegation_error(&service, None, &root, uid).is_none());
+        let _ = fs::remove_dir_all(&root);
+        // Hint only for delegation-shaped create failures.
+        assert!(delegation_hint("cgroup.procs: Permission denied", Some(&path), uid).is_some());
+        assert!(delegation_hint("exec format error", Some(&path), uid).is_none());
+        assert!(delegation_hint("cgroup error", None, uid).is_none());
     }
 
     #[test]

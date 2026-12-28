@@ -98,6 +98,9 @@ nameservers, wifi and diagnosis fields are additive.
 `oxctl compose` drives oxidation-contain + youki. Alpha subset:
 `services` with `image`, `command`, `environment`, `ports`,
 `volumes` (bind and named), `depends_on` (start order only),
+`mem_limit`/`cpus`/`pids_limit` (cgroup limits; `config` and
+`up` show them, and `up` refuses plainly if no delegated
+cgroup subtree is writable for them),
 plus top-level `volumes:` declarations. Unknown or
 unsupported keys (`build`, `healthcheck`, `deploy`, secrets,
 profiles, `extends`, ...) error by name, never silently ignored.

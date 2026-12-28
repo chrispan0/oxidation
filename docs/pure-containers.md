@@ -318,7 +318,9 @@ podman-compose (Python), not Docker Compose (Go), not nerdctl
 (containerd stack). Alpha subset: `services` with `image`, `command`,
 `environment`, `ports` (rootful publish / rootless forward),
 `volumes`, `depends_on` (start order only, no health conditions),
-one bridge network per project with the guard above, service-name DNS
+`mem_limit`/`cpus`/`pids_limit` (cgroup limits rendered into the
+OCI spec; `deploy.resources` errors by name and points at these
+keys), one bridge network per project with the guard above, service-name DNS
 via gateway resolver. Explicitly out of alpha, erroring by name rather
 than ignored: `build`, `healthcheck`, `deploy`, secrets/configs,
 profiles, `extends`. Unknown keys are a hard error — silent ignore is
@@ -525,8 +527,13 @@ with a 256-session cap, no ICMP publish.
   families; the rootful DNAT rendering is family-matched
   (cross-family DNAT refused at render) and deliberately not
   applied (no host bridge).
-- Resource limits (memory/pids/cpu cgroup values) are settable via
-  spec but not yet measured under load; OOM behaviour unproven.
+- Resource limits: `mem_limit`/`cpus`/`pids_limit` parse, render
+  into `linux.resources`, and `oxctl compose up` refuses plainly
+  when limits are declared but no delegated cgroup subtree is
+  writable (never starts unlimited behind the file's back). The
+  QEMU proof checks web's leaf `memory.max`/`cpu.max`/`pids.max`;
+  behaviour under load and OOM-kill behaviour are not yet
+  measured.
 - youki is CNCF sandbox, younger than runc/crun. Checkpoint/restore,
   exec into paused container, and live update are untested here.
 
