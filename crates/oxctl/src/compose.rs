@@ -1677,13 +1677,13 @@ fn net_daemon(state_dir: &Path, _project: &str) -> Result<String, String> {
         let addr = SocketAddr::from((bind_ip, entry.host_port));
         match entry.protocol.as_str() {
             "tcp" => {
-                let listener = bind_tcp_publish(addr)
-                    .map_err(|e| publish_bind_error(entry, bind_ip, &e))?;
+                let listener =
+                    bind_tcp_publish(addr).map_err(|e| publish_bind_error(entry, bind_ip, &e))?;
                 tcp_listeners.push((listener, entry.clone()));
             }
             "udp" => {
-                let socket = bind_udp_publish(addr)
-                    .map_err(|e| publish_bind_error(entry, bind_ip, &e))?;
+                let socket =
+                    bind_udp_publish(addr).map_err(|e| publish_bind_error(entry, bind_ip, &e))?;
                 udp_sockets.push((socket, entry.clone()));
             }
             other => return Err(format!("plan: publish protocol {other:?} unsupported")),
@@ -2747,18 +2747,20 @@ mod tests {
         let (uid, _) = current_ids();
         let root = std::env::temp_dir().join(format!("oxctl-limits-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let mut service = parse_compose(
-            "services:\n  web:\n    image: busybox\n    mem_limit: 256m\n",
-        )
-        .unwrap()
-        .services
-        .remove(0);
+        let mut service =
+            parse_compose("services:\n  web:\n    image: busybox\n    mem_limit: 256m\n")
+                .unwrap()
+                .services
+                .remove(0);
         let path = format!("/oxidation.slice/user-{uid}.slice/app.slice/oxcompose-p-web");
         // No delegated parent on disk: plain error naming the fix.
         if uid != 0 {
             let error = limits_delegation_error(&service, Some(&path), &root, uid).unwrap();
             assert!(error.contains("delegated cgroup subtree"), "{error}");
-            assert!(error.contains("Refusing to start without the limits"), "{error}");
+            assert!(
+                error.contains("Refusing to start without the limits"),
+                "{error}"
+            );
             // Delegated parent present and ours: no error.
             fs::create_dir_all(
                 root.join("oxidation.slice")

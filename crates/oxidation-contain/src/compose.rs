@@ -467,7 +467,8 @@ fn parse_service(name: &str, body: &Node) -> Result<Service, String> {
                 }
             },
             "mem_limit" => {
-                service.mem_limit_bytes = Some(parse_mem_limit(name, as_scalar(value, "mem_limit")?)?);
+                service.mem_limit_bytes =
+                    Some(parse_mem_limit(name, as_scalar(value, "mem_limit")?)?);
             }
             "cpus" => {
                 service.cpus_milli = Some(parse_cpus(name, as_scalar(value, "cpus")?)?);
@@ -561,23 +562,24 @@ fn parse_environment(service: &str, value: &Node) -> Result<Vec<(String, String)
 /// plainly instead of rendering a spec that dies mysteriously.
 fn parse_mem_limit(service: &str, text: &str) -> Result<u64, String> {
     let lower = text.trim().to_ascii_lowercase();
-    let (digits, mult): (&str, u64) = if let Some(d) = lower.strip_suffix("gb").or(lower.strip_suffix('g')) {
-        (d, 1024 * 1024 * 1024)
-    } else if let Some(d) = lower.strip_suffix("mb").or(lower.strip_suffix('m')) {
-        (d, 1024 * 1024)
-    } else if let Some(d) = lower.strip_suffix("kb").or(lower.strip_suffix('k')) {
-        (d, 1024)
-    } else if let Some(d) = lower.strip_suffix('b') {
-        (d, 1)
-    } else {
-        (lower.as_str(), 1)
-    };
+    let (digits, mult): (&str, u64) =
+        if let Some(d) = lower.strip_suffix("gb").or(lower.strip_suffix('g')) {
+            (d, 1024 * 1024 * 1024)
+        } else if let Some(d) = lower.strip_suffix("mb").or(lower.strip_suffix('m')) {
+            (d, 1024 * 1024)
+        } else if let Some(d) = lower.strip_suffix("kb").or(lower.strip_suffix('k')) {
+            (d, 1024)
+        } else if let Some(d) = lower.strip_suffix('b') {
+            (d, 1)
+        } else {
+            (lower.as_str(), 1)
+        };
     let value: u64 = digits.trim().parse().map_err(|_| {
         format!("compose: service {service} mem_limit {text:?} is not a byte count or size like 256m / 1g")
     })?;
-    let bytes = value.checked_mul(mult).ok_or_else(|| {
-        format!("compose: service {service} mem_limit {text:?} is too large")
-    })?;
+    let bytes = value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("compose: service {service} mem_limit {text:?} is too large"))?;
     if bytes < 4 * 1024 * 1024 {
         return Err(format!(
             "compose: service {service} mem_limit {text:?} is under 4 MiB; a service cannot start in that little memory (use at least 4m, or omit mem_limit for no limit)"
@@ -601,14 +603,21 @@ fn parse_cpus(service: &str, text: &str) -> Result<u32, String> {
     if frac.len() > 3 || (whole.is_empty() && frac.is_empty()) {
         return Err(bad());
     }
-    let whole: u32 = if whole.is_empty() { 0 } else { whole.parse().map_err(|_| bad())? };
+    let whole: u32 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().map_err(|_| bad())?
+    };
     let frac_milli: u32 = if frac.is_empty() {
         0
     } else {
         let parsed: u32 = frac.parse().map_err(|_| bad())?;
         parsed * 10u32.pow(3 - frac.len() as u32)
     };
-    let milli = whole.checked_mul(1000).and_then(|w| w.checked_add(frac_milli)).ok_or_else(bad)?;
+    let milli = whole
+        .checked_mul(1000)
+        .and_then(|w| w.checked_add(frac_milli))
+        .ok_or_else(bad)?;
     if milli == 0 {
         return Err(format!(
             "compose: service {service} cpus {text:?} is zero; use a positive count like 0.5, or omit cpus for no limit"
@@ -1629,7 +1638,9 @@ services:
             gid: 1000,
             subuid: None,
             subgid: None,
-            cgroups_path: Some("/oxidation.slice/user-1000.slice/app.slice/oxcompose-demo-web".into()),
+            cgroups_path: Some(
+                "/oxidation.slice/user-1000.slice/app.slice/oxcompose-demo-web".into(),
+            ),
             network_path: None,
             user_path: None,
             hosts_path: None,
@@ -1643,7 +1654,12 @@ services:
         let parsed = crate::json::parse(spec.as_bytes()).unwrap();
         let resources = parsed.get("linux").unwrap().get("resources").unwrap();
         assert_eq!(
-            resources.get("memory").unwrap().get("limit").unwrap().as_u64(),
+            resources
+                .get("memory")
+                .unwrap()
+                .get("limit")
+                .unwrap()
+                .as_u64(),
             Some(256 * 1024 * 1024)
         );
         assert_eq!(
@@ -1651,20 +1667,38 @@ services:
             Some(50_000)
         );
         assert_eq!(
-            resources.get("cpu").unwrap().get("period").unwrap().as_u64(),
+            resources
+                .get("cpu")
+                .unwrap()
+                .get("period")
+                .unwrap()
+                .as_u64(),
             Some(100_000)
         );
         assert_eq!(
-            resources.get("pids").unwrap().get("limit").unwrap().as_u64(),
+            resources
+                .get("pids")
+                .unwrap()
+                .get("limit")
+                .unwrap()
+                .as_u64(),
             Some(128)
         );
         // Suffix/decimal variants.
-        for (text, bytes) in [("1g", 1024 * 1024 * 1024), ("512mb", 512 * 1024 * 1024), ("268435456", 268_435_456)] {
+        for (text, bytes) in [
+            ("1g", 1024 * 1024 * 1024),
+            ("512mb", 512 * 1024 * 1024),
+            ("268435456", 268_435_456),
+        ] {
             let f = parse_compose(&format!(
                 "services:\n  a:\n    image: busybox\n    mem_limit: {text}\n"
             ))
             .unwrap();
-            assert_eq!(f.service("a").unwrap().mem_limit_bytes, Some(bytes), "{text}");
+            assert_eq!(
+                f.service("a").unwrap().mem_limit_bytes,
+                Some(bytes),
+                "{text}"
+            );
         }
         for (text, milli) in [("2", 2000), ("2.25", 2250), (".5", 500)] {
             let f = parse_compose(&format!(
