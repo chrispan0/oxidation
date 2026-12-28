@@ -23,7 +23,7 @@ rustix = { version = "1.1.6", features = ["process", "fs", "net", "event", "moun
 signal-hook = "0.4.6"
 # Console password hashing (Argon2id PHC). Pure Rust; the same
 # crate family the installer uses, so hashes are interoperable.
-argon2 = "0.5"
+argon2 = "0.6"
 
 [lints]
 workspace = true
