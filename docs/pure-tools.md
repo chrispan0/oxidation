@@ -758,8 +758,9 @@ Six layers, all recorded, none overstated:
   anywhere; overlapping and disjoint adjacent sets both take
   it, anchored disjoint shapes keep greedy run counting.
   Counts over the state bound (`[0-9]{200,}[0-9]+$` 2556 ms
-  vs GNU 290, unchanged) keep the ordinary path, as do
-  `-w`/`-x`/`-o`/colour/context; the non-ASCII chunk guards
+  vs GNU 290 at the time) are covered by the next patch;
+  `-w`/`-x`/`-o`/colour/context keep the ordinary path; the
+  non-ASCII chunk guards
   are unchanged. No general faster-than-GNU claim beyond
   these measured workloads.
   `packaging/tools/patches/uu_grep-0.2.0-unanchored-class-nfa.patch`.
@@ -772,6 +773,29 @@ Six layers, all recorded, none overstated:
   against GNU grep 3.11 (417 pre-existing differences,
   identical before/after). Same drop/fail-closed rule as the
   patches above.
+- **grep large-count class shapes take the fast path (local
+  patch).** Multi-atom variable class shapes whose repetition
+  counts need more than 127 NFA states
+  (`grep -Ec '[0-9]{200,}[0-9]+$'`,
+  `grep -Ec '[A-Z]{200,}[0-9]+'`) still ran one regex search
+  per line. Measured 2026-12-27 on BITSoc over a 123 MB /
+  1.5M-line synthetic log (interleaved medians of 5, GNU grep
+  3.11, output identical before/after/GNU on every row):
+  `-Ec '[0-9]{200,}[0-9]+$'` 2207 ms before, 132 ms patched,
+  GNU 235. The same exact NFA subset simulation as the
+  previous patches now runs on a mask of one, two or four
+  `u128` words (at most 127, 255 or 511 states, narrowest
+  width that holds the plan), so anchored, unanchored and
+  literal-primary-side shapes with large counts take it;
+  counts over 511 states (`[0-9]{600,}[0-9]+$`) keep the
+  ordinary path, as do `-w`/`-x`/`-o`/colour/context; the
+  non-ASCII chunk guards are unchanged. No general
+  faster-than-GNU claim beyond these measured workloads.
+  `packaging/tools/patches/uu_grep-0.2.0-large-count-class-nfa.patch`.
+  A 6339-case differential against the before binary showed
+  zero stdout/exit-code differences, and every difference
+  against GNU grep 3.11 was already present before the patch.
+  Same drop/fail-closed rule as the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and

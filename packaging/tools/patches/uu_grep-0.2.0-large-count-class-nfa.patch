@@ -1,0 +1,641 @@
+Route large-count class shapes to the exact NFA scan
+
+Upstream uu_grep 0.2.0 (with the ten local patches before this
+one, ending in unanchored-class-nfa) only takes its exact NFA
+subset simulation for multi-atom variable class shapes when
+the per-atom repetition counts fit in 127 states (a u128 mask
+plus the accept bit). Large-count shapes such as
+grep -Ec "[0-9]{200,}[0-9]+$" and "[A-Z]{200,}[0-9]+" kept one
+Oniguruma search per line and trailed GNU: measured 2026-12-27
+on BITSoc over a 123 MB / 1.5M-line synthetic log (interleaved
+medians of 5, GNU grep 3.11, output identical before/after/GNU
+on every row), -Ec "[0-9]{200,}[0-9]+$" 2207 ms before vs
+GNU 235, "[0-9]{200,}[0-9]+" 2224 vs 241, "[A-Z]{200,}[0-9]+"
+1118 vs 3191.
+
+Fix: the NFA mask becomes one, two or four u128 words (at
+most 127, 255 or 511 repetition-count states), narrowest
+width that holds the plan, with one generic subset-simulation
+step monomorphized per width so narrow shapes keep their
+single-word step. The state layout, byte tables and epsilon
+closure are unchanged; the step shift carries across mask
+words. Anchored, unanchored (start-state injection) and
+literal-primary-side shapes all take it. Counts over 511
+states (e.g. [0-9]{600,}[0-9]+$, still 2170 ms vs GNU 235)
+keep the regex path, as do -w/-x/-o/colour/context via the
+existing eligibility gate. The non-ASCII chunk guards are
+unchanged: -i, POSIX, negated and Perl classes and
+empty-matchable plans keep non-ASCII chunks on the regex
+path; positive explicit ASCII sets are byte-exact on any
+input. Patched: -Ec "[0-9]{200,}[0-9]+$" 132 ms,
+"[0-9]{300,}[0-9]+$" 243 ms (GNU 217), "[A-Z]{200,}[0-9]+"
+929 ms (GNU 3191); unanchored "[0-9]{200,}[0-9]+" 962 ms
+still trails GNU 241 (full per-byte two-word scan, no match
+to stop at). A 6339-case differential against the before
+binary showed zero stdout/exit-code differences, and every
+difference against GNU grep 3.11 was already present before
+the patch. Zero added unsafe.
+
+--- a/src/matcher.rs
++++ b/src/matcher.rs
+@@ -134,7 +134,7 @@
+     /// anywhere. A subset simulation over per-atom repetition
+     /// counts either way. `None` for every other plan shape
+     /// (anchored disjoint plans keep greedy counting).
+-    pub scan_nfa: Option<Box<ClassNfa>>,
++    pub scan_nfa: Option<ClassNfa>,
+     /// Exact NFAs for the atom sequences either side of a
+     /// literal primary (`=[0-9]+[0-9]+$`, `[0-9]+[0-9]+=$`),
+     /// index 0 before the primary (scanned backwards from it),
+@@ -143,7 +143,7 @@
+     /// fixed side and a single variable class atom already have
+     /// direct checks, and a side over the NFA state bound keeps
+     /// the reachable-position DP. `None` for no-literal plans.
+-    pub side_nfa: [Option<Box<ClassNfa>>; 2],
++    pub side_nfa: [Option<ClassNfa>; 2],
+     /// For a no-literal plan whose first atom's set (or its
+     /// complement) is one contiguous byte range, that range as
+     /// `(lo, hi, inverted)`: byte `b` is in the set iff
+@@ -179,14 +179,29 @@
+ /// the next atom at count 0, cascading through empty-able
+ /// atoms, and completing the last atom sets the accept bit.
+ /// The accept bit is in neither byte table, so it survives only
+-/// while the last atom can still end the match.
++/// while the last atom can still end the match. The mask is `W`
++/// little-endian `u128` words (state `i` is bit `i % 128` of
++/// word `i / 128`), so a plan fits when its state count plus
++/// the accept bit fits in `W * 128` bits.
+ #[derive(Clone)]
+-pub struct ClassNfa {
+-    pub initial: u128,
+-    pub accept: u128,
+-    pub shift: Box<[u128; 256]>,
+-    pub stay: Box<[u128; 256]>,
+-    pub closure: Box<[(u128, u128)]>,
++pub struct ClassNfaTables<const W: usize> {
++    pub initial: [u128; W],
++    pub accept: [u128; W],
++    pub shift: Box<[[u128; W]; 256]>,
++    pub stay: Box<[[u128; W]; 256]>,
++    pub closure: Box<[([u128; W], [u128; W])]>,
++}
++
++/// A [`ClassNfaTables`] at the narrowest width that holds the
++/// plan: one word up to 127 states, two up to 255 (large
++/// repetition counts such as `[0-9]{200,}[0-9]+$`), four up
++/// to 511. The scan is one generic function monomorphized per
++/// width, so the narrow shapes keep their single-word step.
++#[derive(Clone)]
++pub enum ClassNfa {
++    Narrow(Box<ClassNfaTables<1>>),
++    Wide(Box<ClassNfaTables<2>>),
++    Wider(Box<ClassNfaTables<4>>),
+ }
+ 
+ #[derive(Clone)]
+@@ -1069,37 +1084,25 @@
+     None
+ }
+ 
+-/// Build the [`ClassNfa`] for an atom sequence (a whole
+-/// no-literal anchored plan, or one side of a literal primary),
+-/// or `None` when the repetition counts and literal lengths
+-/// need more than 127 states plus the accept bit (the regex
+-/// path, or the side DP, keeps those, e.g. `[0-9]{200,}[0-9]+$`).
+-/// `backward` scans from the anchored edge towards the line
+-/// start, so the atoms are laid out in reverse order; the
+-/// language is the reversed sequence's, which matches a line
+-/// suffix exactly when the sequence matches ending at the
+-/// anchored edge.
+-pub(crate) fn build_class_nfa(atoms: &[ClassAtom], backward: bool) -> Option<ClassNfa> {
+-    let ordered: Vec<&ClassAtom> = if backward {
+-        atoms.iter().rev().collect()
+-    } else {
+-        atoms.iter().collect()
+-    };
+-    let mut offsets = Vec::with_capacity(ordered.len());
+-    let mut total = 0u64;
+-    for atom in &ordered {
+-        offsets.push(total);
+-        total += match atom {
+-            ClassAtom::Class { min, max, .. } => u64::from(max.unwrap_or(*min)) + 1,
+-            ClassAtom::Lit(finder) => finder.needle().len() as u64 + 1,
+-        };
+-        if total > 127 {
+-            return None;
+-        }
+-    }
+-    let accept = 1u128 << total;
+-    let mut shift = Box::new([0u128; 256]);
+-    let mut stay = Box::new([0u128; 256]);
++/// One-hot mask with only state `pos` set.
++fn nfa_bit<const W: usize>(pos: u64) -> [u128; W] {
++    let mut mask = [0u128; W];
++    mask[(pos / 128) as usize] = 1u128 << (pos % 128);
++    mask
++}
++
++/// Build the [`ClassNfaTables`] for `ordered` atoms at width
++/// `W`; the caller guarantees the state count plus the accept
++/// bit fits in `W * 128` bits.
++fn build_class_nfa_tables<const W: usize>(
++    ordered: &[&ClassAtom],
++    offsets: &[u64],
++    total: u64,
++    backward: bool,
++) -> ClassNfaTables<W> {
++    let accept = nfa_bit::<W>(total);
++    let mut shift = Box::new([[0u128; W]; 256]);
++    let mut stay = Box::new([[0u128; W]; 256]);
+     let mut closure = Vec::with_capacity(ordered.len());
+     for (index, atom) in ordered.iter().enumerate() {
+         let offset = offsets[index];
+@@ -1107,7 +1110,7 @@
+             ClassAtom::Class { set, min, max } => {
+                 let states = max.unwrap_or(*min) + 1;
+                 for count in 0..states {
+-                    let bit = 1u128 << (offset + u64::from(count));
++                    let bit = nfa_bit::<W>(offset + u64::from(count));
+                     // An unbounded atom's capped `min` state
+                     // consumes in place; a bounded atom's `max`
+                     // state cannot consume.
+@@ -1117,16 +1120,21 @@
+                     }
+                     for byte in 0..=255u8 {
+                         if class_contains(set, byte) {
+-                            if capped {
+-                                stay[byte as usize] |= bit;
+-                            } else {
+-                                shift[byte as usize] |= bit;
++                            let table = if capped { &mut stay } else { &mut shift };
++                            for (word, bit_word) in
++                                table[byte as usize].iter_mut().zip(bit.iter())
++                            {
++                                *word |= bit_word;
+                             }
+                         }
+                     }
+                 }
+-                (*min..states).fold(0u128, |mask, count| {
+-                    mask | (1u128 << (offset + u64::from(count)))
++                (*min..states).fold([0u128; W], |mut mask, count| {
++                    let bit = nfa_bit::<W>(offset + u64::from(count));
++                    for (word, bit_word) in mask.iter_mut().zip(bit.iter()) {
++                        *word |= bit_word;
++                    }
++                    mask
+                 })
+             }
+             ClassAtom::Lit(finder) => {
+@@ -1137,30 +1145,83 @@
+                     } else {
+                         needle[count]
+                     };
+-                    shift[byte as usize] |= 1u128 << (offset + count as u64);
++                    let bit = nfa_bit::<W>(offset + count as u64);
++                    for (word, bit_word) in
++                        shift[byte as usize].iter_mut().zip(bit.iter())
++                    {
++                        *word |= bit_word;
++                    }
+                 }
+-                1u128 << (offset + needle.len() as u64)
++                nfa_bit::<W>(offset + needle.len() as u64)
+             }
+         };
+         let entry = if index + 1 < ordered.len() {
+-            1u128 << offsets[index + 1]
++            nfa_bit::<W>(offsets[index + 1])
+         } else {
+             accept
+         };
+         closure.push((trigger, entry));
+     }
+-    let mut initial = 1u128 << offsets[0];
+-    for &(trigger, entry) in &closure {
+-        if initial & trigger != 0 {
+-            initial |= entry;
++    let mut initial = nfa_bit::<W>(offsets[0]);
++    for (trigger, entry) in &closure {
++        if initial
++            .iter()
++            .zip(trigger.iter())
++            .any(|(word, trigger_word)| word & trigger_word != 0)
++        {
++            for (word, entry_word) in initial.iter_mut().zip(entry.iter()) {
++                *word |= entry_word;
++            }
+         }
+     }
+-    Some(ClassNfa {
++    ClassNfaTables {
+         initial,
+         accept,
+         shift,
+         stay,
+         closure: closure.into_boxed_slice(),
++    }
++}
++
++/// Build the [`ClassNfa`] for an atom sequence (a whole
++/// no-literal anchored plan, or one side of a literal primary),
++/// at the narrowest mask width that holds it, or `None` when
++/// the repetition counts and literal lengths need more than
++/// 511 states plus the accept bit (the regex path, or the
++/// side DP, keeps those, e.g. `[0-9]{600,}[0-9]+$`).
++/// `backward` scans from the anchored edge towards the line
++/// start, so the atoms are laid out in reverse order; the
++/// language is the reversed sequence's, which matches a line
++/// suffix exactly when the sequence matches ending at the
++/// anchored edge.
++pub(crate) fn build_class_nfa(atoms: &[ClassAtom], backward: bool) -> Option<ClassNfa> {
++    let ordered: Vec<&ClassAtom> = if backward {
++        atoms.iter().rev().collect()
++    } else {
++        atoms.iter().collect()
++    };
++    let mut offsets = Vec::with_capacity(ordered.len());
++    let mut total = 0u64;
++    for atom in &ordered {
++        offsets.push(total);
++        total += match atom {
++            ClassAtom::Class { min, max, .. } => u64::from(max.unwrap_or(*min)) + 1,
++            ClassAtom::Lit(finder) => finder.needle().len() as u64 + 1,
++        };
++        if total > 511 {
++            return None;
++        }
++    }
++    Some(match total {
++        0..=127 => ClassNfa::Narrow(Box::new(build_class_nfa_tables::<1>(
++            &ordered, &offsets, total, backward,
++        ))),
++        128..=255 => ClassNfa::Wide(Box::new(build_class_nfa_tables::<2>(
++            &ordered, &offsets, total, backward,
++        ))),
++        _ => ClassNfa::Wider(Box::new(build_class_nfa_tables::<4>(
++            &ordered, &offsets, total, backward,
++        ))),
+     })
+ }
+ 
+@@ -1197,9 +1258,10 @@
+ /// anchored edge. Unanchored multi-atom variable shapes with no
+ /// literal (`[A-Z]+[0-9]+`) run the same NFA forwards with
+ /// the initial state injected at every position. Multi-atom
+-/// variable shapes whose counts need more than 127 NFA
+-/// states (`[0-9]{200,}[0-9]+$`, `[A-Z]{200,}[0-9]+`) keep
+-/// the regex path.
++/// variable shapes whose counts need more than 511 NFA
++/// states (`[0-9]{600,}[0-9]+$`, `[A-Z]{600,}[0-9]+`) keep
++/// the regex path; counts up to 511 states run the same NFA
++/// on a two- or four-word mask.
+ fn build_class_plan(pattern: &str, mode: RegexMode, ignore_case: bool) -> Option<ClassPlan> {
+     if pattern.is_empty() || !pattern.is_ascii() || mode == RegexMode::Fixed {
+         return None;
+@@ -1405,7 +1467,7 @@
+     // bytes belonging to the neighbouring atom's segment.
+     // Overlapping anchored sets (`[0-9]+[0-9]+$`) and every
+     // unanchored shape (`[0-9]+[0-9]+`, `[A-Z]+[0-9]+`) get
+-    // the exact NFA instead, bounded to 127 repetition-count
++    // the exact NFA instead, bounded to 511 repetition-count
+     // states; over the bound the plan is rejected and the
+     // regex path keeps the pattern. (With no literal run
+     // every atom is a class atom.)
+@@ -1424,7 +1486,7 @@
+         // unanchored plan scans forwards with injection.
+         scan_backward = anchor_end;
+         if !disjoint || (!anchor_start && !anchor_end) {
+-            scan_nfa = Some(Box::new(build_class_nfa(&atoms, scan_backward)?));
++            scan_nfa = Some(build_class_nfa(&atoms, scan_backward)?);
+         }
+     }
+     let scan_range = if no_literal {
+@@ -1454,13 +1516,13 @@
+     let side_nfa = if primary == usize::MAX {
+         [None, None]
+     } else {
+-        let mut sides: [Option<Box<ClassNfa>>; 2] = [None, None];
++        let mut sides: [Option<ClassNfa>; 2] = [None, None];
+         for (slot, side, backward) in [
+             (0, &atoms[..primary], true),
+             (1, &atoms[primary + 1..], false),
+         ] {
+             if side.len() >= 2 && side.iter().any(|atom| atom.fixed_len().is_none()) {
+-                sides[slot] = build_class_nfa(side, backward).map(Box::new);
++                sides[slot] = build_class_nfa(side, backward);
+             }
+         }
+         sides
+@@ -2283,10 +2345,10 @@
+             for p in [
+                 "ERROR",               // no class atom
+                 "^ERROR$",             // sequence plan owns it
+-                "[0-9]{200,}[0-9]+$",  // overlapping, over the NFA state bound
+-                "[0-9]{1,200}[0-9]+$", // bounded counts over the bound
+-                "[0-9]{200,}[0-9]+",   // unanchored, over the bound
+-                "[A-Z]{200,}[0-9]+",   // unanchored disjoint, over the bound
++                "[0-9]{600,}[0-9]+$",  // overlapping, over the NFA state bound
++                "[0-9]{1,600}[0-9]+$", // bounded counts over the bound
++                "[0-9]{600,}[0-9]+",   // unanchored, over the bound
++                "[A-Z]{600,}[0-9]+",   // unanchored disjoint, over the bound
+                 "ms=[0-9]{3}.$",       // dot
+                 "ms=([0-9]{3})$",      // group
+                 "ms=[0-9]{3}|x",       // alternation (BRE: literal |, checked below)
+@@ -2361,6 +2423,16 @@
+             ("[A-Z]+[0-9]+", false),
+             ("[0-9]*[A-Z]+", false),
+             ("[0-9]{1,2}[0-9]+", false),
++            // Large repetition counts run the same NFA on a
++            // wider mask (two words to 255 states, four to
++            // 511), anchored, unanchored and disjoint alike.
++            ("[0-9]{200,}[0-9]+$", true),
++            ("[0-9]{1,200}[0-9]+$", true),
++            ("[0-9]{200,}[0-9]+", false),
++            ("[A-Z]{200,}[0-9]+", false),
++            ("^[0-9]{200,}[0-9]+$", true),
++            ("[0-9]{300,}[0-9]+$", true),
++            ("[0-9]{508,}[0-9]+$", true),
+         ] {
+             let plan = build_class_plan(p, RegexMode::Extended, false)
+                 .unwrap_or_else(|| panic!("pattern {p:?} should be a class plan"));
+@@ -2370,7 +2442,13 @@
+         // Overlapping anchored and every unanchored multi-atom
+         // variable shape carry an NFA; anchored disjoint ones
+         // keep greedy run counting.
+-        for p in ["[0-9]+[0-9]+$", "[0-9]+[0-9]+", "[A-Z]+[0-9]+"] {
++        for p in [
++            "[0-9]+[0-9]+$",
++            "[0-9]+[0-9]+",
++            "[A-Z]+[0-9]+",
++            "[0-9]{200,}[0-9]+$",
++            "[0-9]{300,}[0-9]+$",
++        ] {
+             assert!(
+                 build_class_plan(p, RegexMode::Extended, false)
+                     .unwrap()
+@@ -2393,6 +2471,8 @@
+         assert!(plan.side_nfa[0].is_some() && plan.side_nfa[1].is_none());
+         let plan = build_class_plan("ms=[0-9]+$", RegexMode::Extended, false).unwrap();
+         assert!(plan.side_nfa[0].is_none() && plan.side_nfa[1].is_none());
++        let plan = build_class_plan("=[0-9]{200,}[0-9]+$", RegexMode::Extended, false).unwrap();
++        assert!(plan.side_nfa[0].is_none() && plan.side_nfa[1].is_some());
+         // Perl escape classes and POSIX classes, no literal.
+         assert!(build_class_plan(r"\d{3}$", RegexMode::Perl, false).is_some());
+         assert!(build_class_plan("[[:digit:]]{3}$", RegexMode::Extended, false).is_some());
+--- a/src/searcher.rs
++++ b/src/searcher.rs
+@@ -5,7 +5,9 @@
+ 
+ use crate::context_buffer::{ContextBuffer, LineView};
+ use crate::line_buffer::LineBuffer;
+-use crate::matcher::{ClassAtom, ClassNfa, ClassPlan, Matcher, SeqPlan, class_contains};
++use crate::matcher::{
++    ClassAtom, ClassNfa, ClassNfaTables, ClassPlan, Matcher, SeqPlan, class_contains,
++};
+ use crate::output::OutputWriter;
+ use crate::{BinaryMode, Config, DeviceMode, DirectoryMode};
+ use memchr::memmem::Finder;
+@@ -1572,30 +1574,71 @@
+ }
+ 
+ /// Exact NFA subset simulation over `bytes` (reversed when
+-/// `backward`). Without `must_consume_all` the scan stops as
+-/// soon as the accept bit sets, since the consumed part is
+-/// already a match; with it, the whole slice must be consumed
+-/// and accepting. An empty mask can never recover.
++/// `backward`), at whichever mask width the plan was built
++/// with. Without `must_consume_all` the scan stops as soon as
++/// the accept bit sets, since the consumed part is already a
++/// match; with it, the whole slice must be consumed and
++/// accepting. An empty mask can never recover.
+ fn class_nfa_scan(nfa: &ClassNfa, bytes: &[u8], backward: bool, must_consume_all: bool) -> bool {
+-    let mut mask = nfa.initial;
+-    if !must_consume_all && mask & nfa.accept != 0 {
+-        return true;
++    match nfa {
++        ClassNfa::Narrow(tables) => class_nfa_scan_w(tables, bytes, backward, must_consume_all),
++        ClassNfa::Wide(tables) => class_nfa_scan_w(tables, bytes, backward, must_consume_all),
++        ClassNfa::Wider(tables) => class_nfa_scan_w(tables, bytes, backward, must_consume_all),
++    }
++}
++
++/// One subset-simulation step: shift the states that consume
++/// `byte` one state forwards (carrying across mask words),
++/// keep the capped states that consume in place, then apply
++/// the epsilon closure in atom order.
++fn class_nfa_step<const W: usize>(nfa: &ClassNfaTables<W>, mask: &mut [u128; W], byte: u8) {
++    let shift = &nfa.shift[byte as usize];
++    let stay = &nfa.stay[byte as usize];
++    let mut carry = 0u128;
++    for word in 0..W {
++        let shifted = mask[word] & shift[word];
++        mask[word] = (shifted << 1) | carry | (mask[word] & stay[word]);
++        carry = shifted >> 127;
+     }
+-    let step = |mask: &mut u128, byte: u8| {
+-        *mask = ((*mask & nfa.shift[byte as usize]) << 1) | (*mask & nfa.stay[byte as usize]);
+-        for &(trigger, entry) in &nfa.closure {
+-            if *mask & trigger != 0 {
+-                *mask |= entry;
++    for (trigger, entry) in &nfa.closure {
++        if mask
++            .iter()
++            .zip(trigger.iter())
++            .any(|(word, trigger_word)| word & trigger_word != 0)
++        {
++            for (word, entry_word) in mask.iter_mut().zip(entry.iter()) {
++                *word |= entry_word;
+             }
+         }
+-        !must_consume_all && *mask & nfa.accept != 0
++    }
++}
++
++fn class_nfa_accepts<const W: usize>(nfa: &ClassNfaTables<W>, mask: &[u128; W]) -> bool {
++    mask.iter()
++        .zip(nfa.accept.iter())
++        .any(|(word, accept_word)| word & accept_word != 0)
++}
++
++fn class_nfa_scan_w<const W: usize>(
++    nfa: &ClassNfaTables<W>,
++    bytes: &[u8],
++    backward: bool,
++    must_consume_all: bool,
++) -> bool {
++    let mut mask = nfa.initial;
++    if !must_consume_all && class_nfa_accepts(nfa, &mask) {
++        return true;
++    }
++    let step = |mask: &mut [u128; W], byte: u8| {
++        class_nfa_step(nfa, mask, byte);
++        !must_consume_all && class_nfa_accepts(nfa, mask)
+     };
+     if backward {
+         for &byte in bytes.iter().rev() {
+             if step(&mut mask, byte) {
+                 return true;
+             }
+-            if mask == 0 {
++            if mask == [0u128; W] {
+                 return false;
+             }
+         }
+@@ -1604,12 +1647,12 @@
+             if step(&mut mask, byte) {
+                 return true;
+             }
+-            if mask == 0 {
++            if mask == [0u128; W] {
+                 return false;
+             }
+         }
+     }
+-    must_consume_all && mask & nfa.accept != 0
++    must_consume_all && class_nfa_accepts(nfa, &mask)
+ }
+ 
+ /// Whether `line` matches an unanchored multi-atom variable
+@@ -1623,19 +1666,24 @@
+ /// The accept bit is in neither byte table, so it is checked
+ /// immediately after each step, before the next injection.
+ fn class_nfa_unanchored_line_matches(nfa: &ClassNfa, line: &[u8]) -> bool {
+-    if nfa.initial & nfa.accept != 0 {
++    match nfa {
++        ClassNfa::Narrow(tables) => class_nfa_unanchored_w(tables, line),
++        ClassNfa::Wide(tables) => class_nfa_unanchored_w(tables, line),
++        ClassNfa::Wider(tables) => class_nfa_unanchored_w(tables, line),
++    }
++}
++
++fn class_nfa_unanchored_w<const W: usize>(nfa: &ClassNfaTables<W>, line: &[u8]) -> bool {
++    if class_nfa_accepts(nfa, &nfa.initial) {
+         return true;
+     }
+-    let mut mask = 0u128;
++    let mut mask = [0u128; W];
+     for &byte in line {
+-        mask |= nfa.initial;
+-        mask = ((mask & nfa.shift[byte as usize]) << 1) | (mask & nfa.stay[byte as usize]);
+-        for &(trigger, entry) in &nfa.closure {
+-            if mask & trigger != 0 {
+-                mask |= entry;
+-            }
++        for (word, initial_word) in mask.iter_mut().zip(nfa.initial.iter()) {
++            *word |= initial_word;
+         }
+-        if mask & nfa.accept != 0 {
++        class_nfa_step(nfa, &mut mask, byte);
++        if class_nfa_accepts(nfa, &mask) {
+             return true;
+         }
+     }
+@@ -1749,7 +1797,7 @@
+     let suffix_start = pos + primary.needle().len();
+     if !class_side_matches(
+         &plan.atoms[plan.primary + 1..],
+-        plan.side_nfa[1].as_deref(),
++        plan.side_nfa[1].as_ref(),
+         hay,
+         (line_beg, line_end),
+         suffix_start,
+@@ -1760,7 +1808,7 @@
+     }
+     if !class_side_matches(
+         &plan.atoms[..plan.primary],
+-        plan.side_nfa[0].as_deref(),
++        plan.side_nfa[0].as_ref(),
+         hay,
+         (line_beg, line_end),
+         pos,
+@@ -2318,7 +2366,7 @@
+     fn class_scan_overlapping_anchored_shapes() {
+         fn nfa_plan(atoms: Vec<ClassAtom>, anchor_start: bool, anchor_end: bool) -> ClassPlan {
+             let mut p = class_plan(atoms, usize::MAX, anchor_start, anchor_end);
+-            p.scan_nfa = crate::matcher::build_class_nfa(&p.atoms, p.scan_backward).map(Box::new);
++            p.scan_nfa = crate::matcher::build_class_nfa(&p.atoms, p.scan_backward);
+             assert!(p.scan_nfa.is_some());
+             p
+         }
+@@ -2393,7 +2441,7 @@
+             false,
+             true,
+         );
+-        p.side_nfa[1] = crate::matcher::build_class_nfa(&p.atoms[1..], false).map(Box::new);
++        p.side_nfa[1] = crate::matcher::build_class_nfa(&p.atoms[1..], false);
+         assert!(p.side_nfa[1].is_some());
+         assert_eq!(
+             next_class_line(&p, b"ms=1\nms=12\nms=123x\n", 0),
+@@ -2424,5 +2472,71 @@
+             false,
+         );
+         assert_eq!(next_class_line(&p, b"abc\n\n", 0), Some((0, 3)));
++        // Large counts on the two-word mask: [0-9]{200,}[0-9]+$
++        // needs 201 trailing digits; 200 do not match, and a
++        // non-digit inside the run breaks it.
++        let p = nfa_plan(
++            vec![digit_class(200, None), digit_class(1, None)],
++            false,
++            true,
++        );
++        let mut hay = vec![b'7'; 200];
++        hay.push(b'\n');
++        hay.extend_from_slice(&[b'7'; 201]);
++        hay.push(b'\n');
++        hay.extend_from_slice(&[b'7'; 150]);
++        hay.push(b'x');
++        hay.extend_from_slice(&[b'7'; 100]);
++        hay.push(b'\n');
++        assert_eq!(next_class_line(&p, &hay, 0), Some((201, 402)));
++        assert_eq!(next_class_line(&p, &hay, 403), None);
++        // Both anchors on the wide mask consume the whole line.
++        let p = nfa_plan(
++            vec![digit_class(200, None), digit_class(1, None)],
++            true,
++            true,
++        );
++        let mut hay = vec![b'7'; 201];
++        hay.push(b'\n');
++        hay.extend_from_slice(&[b'7'; 202]);
++        hay.push(b'x');
++        hay.push(b'\n');
++        assert_eq!(next_class_line(&p, &hay, 0), Some((0, 201)));
++        assert_eq!(next_class_line(&p, &hay, 202), None);
++        // Unanchored disjoint large counts with injection:
++        // [A-Z]{200,}[0-9]+ needs the full run before a digit.
++        let p = nfa_plan(
++            vec![upper_class(200, None), digit_class(1, None)],
++            false,
++            false,
++        );
++        let mut hay = vec![b'A'; 199];
++        hay.extend_from_slice(b"1\n");
++        hay.extend_from_slice(&[b'A'; 200]);
++        hay.extend_from_slice(b"1\n");
++        assert_eq!(next_class_line(&p, &hay, 0), Some((201, 402)));
++        // Four-word mask: [0-9]{300,}[0-9]+$ needs 301 digits.
++        let p = nfa_plan(
++            vec![digit_class(300, None), digit_class(1, None)],
++            false,
++            true,
++        );
++        let mut hay = vec![b'7'; 300];
++        hay.push(b'\n');
++        hay.extend_from_slice(&[b'7'; 301]);
++        hay.push(b'\n');
++        assert_eq!(next_class_line(&p, &hay, 0), Some((301, 602)));
++        // Bounded large counts: ^[0-9]{1,200}[0-9]+$ still
++        // matches past 200 digits by handing over early, and
++        // rejects a lone digit.
++        let p = nfa_plan(
++            vec![digit_class(1, Some(200)), digit_class(1, None)],
++            true,
++            true,
++        );
++        let mut hay = vec![b'7'; 250];
++        hay.extend_from_slice(b"\n7\n");
++        assert_eq!(next_class_line(&p, &hay, 0), Some((0, 250)));
++        assert_eq!(next_class_line(&p, &hay, 251), None);
+     }
+ }

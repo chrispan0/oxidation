@@ -69,7 +69,7 @@ if ! command -v x86_64-linux-musl-gcc >/dev/null 2>&1; then
     fi
 fi
 
-# grep carries nine local patches (patches/): uu_grep 0.2.0 silently
+# grep carries eleven local patches (patches/): uu_grep 0.2.0 silently
 # swallows recursive traversal errors (dangling symlink under -R,
 # unreadable directory, symlink loop), exiting 0/1 where GNU grep
 # reports the path and exits 2. cargo install cannot patch a
@@ -149,8 +149,17 @@ fi
 # plus 80 fuzz cases and a 136717-check exhaustive oracle,
 # zero new differences against GNU, and 15 chunk-boundary
 # cases where the before binary timed out on the regex path
-# now answer as GNU does; counts over 127 NFA states keep
-# the regex path).
+# now answer as GNU does; counts over 127 NFA states kept
+# the regex path). The eleventh patch is performance only:
+# large repetition counts in multi-atom variable class shapes
+# (grep -Ec '[0-9]{200,}[0-9]+$') needed more than the NFA's
+# 127 states and kept one regex search per line (measured
+# 2026-12-27, BITSoc, 123 MB log, interleaved medians of 5,
+# output identical before/after/GNU on every row: -Ec
+# '[0-9]{200,}[0-9]+$' 2207 ms vs GNU 235 ms, 132 ms patched;
+# output identical over a 6339-case differential, zero
+# differences against the before binary; counts over 511 NFA
+# states keep the regex path).
 GREP_CRATE_SHA256=${GREP_CRATE_SHA256:-a18a870d686d45359362ac917b64941f11dbf2d58a3735fa3c96442460b74b40}
 build_grep() {
     echo "== uu_grep $GREP_VERSION (patched) =="
@@ -172,7 +181,8 @@ build_grep() {
     patch_file8="$script_dir/patches/uu_grep-$GREP_VERSION-no-literal-class.patch"
     patch_file9="$script_dir/patches/uu_grep-$GREP_VERSION-overlapping-anchored-class.patch"
     patch_file10="$script_dir/patches/uu_grep-$GREP_VERSION-unanchored-class-nfa.patch"
-    for patch_file_check in "$patch_file" "$patch_file2" "$patch_file3" "$patch_file4" "$patch_file5" "$patch_file6" "$patch_file7" "$patch_file8" "$patch_file9" "$patch_file10"; do
+    patch_file11="$script_dir/patches/uu_grep-$GREP_VERSION-large-count-class-nfa.patch"
+    for patch_file_check in "$patch_file" "$patch_file2" "$patch_file3" "$patch_file4" "$patch_file5" "$patch_file6" "$patch_file7" "$patch_file8" "$patch_file9" "$patch_file10" "$patch_file11"; do
         if [ ! -f "$patch_file_check" ]; then
             echo "FAIL: missing grep patch: $patch_file_check" >&2
             exit 1
@@ -203,7 +213,7 @@ build_grep() {
     rm -rf "$OUT/src-uu_grep" "$OUT/uu_grep-$GREP_VERSION" "$OUT/root-uu_grep"
     tar xzf "$crate_file" -C "$OUT"
     mv "$OUT/uu_grep-$GREP_VERSION" "$OUT/src-uu_grep"
-    (cd "$OUT/src-uu_grep" && patch -p1 < "$patch_file" && patch -p1 < "$patch_file2" && patch -p1 < "$patch_file3" && patch -p1 < "$patch_file4" && patch -p1 < "$patch_file5" && patch -p1 < "$patch_file6" && patch -p1 < "$patch_file7" && patch -p1 < "$patch_file8" && patch -p1 < "$patch_file9" && patch -p1 < "$patch_file10")
+    (cd "$OUT/src-uu_grep" && patch -p1 < "$patch_file" && patch -p1 < "$patch_file2" && patch -p1 < "$patch_file3" && patch -p1 < "$patch_file4" && patch -p1 < "$patch_file5" && patch -p1 < "$patch_file6" && patch -p1 < "$patch_file7" && patch -p1 < "$patch_file8" && patch -p1 < "$patch_file9" && patch -p1 < "$patch_file10" && patch -p1 < "$patch_file11")
     cargo install --path "$OUT/src-uu_grep" --locked \
         --target "$TARGET" --root "$OUT/root-uu_grep" --bin grep
 }
@@ -493,7 +503,7 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
 # so the rootfs builders and SBOM work can cite exact inputs.
 {
     echo "findutils $FINDUTILS_VERSION (find, xargs, +patches/findutils-$FINDUTILS_VERSION-newerxy.patch +patches/findutils-$FINDUTILS_VERSION-xargs-gnu.patch +patches/findutils-$FINDUTILS_VERSION-find-speed.patch)"
-    echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch +patches/uu_grep-$GREP_VERSION-literal-alternation.patch +patches/uu_grep-$GREP_VERSION-case-insensitive-literal.patch +patches/uu_grep-$GREP_VERSION-invert-word-literal.patch +patches/uu_grep-$GREP_VERSION-anchored-dotstar-literal.patch +patches/uu_grep-$GREP_VERSION-class-shape-literal.patch +patches/uu_grep-$GREP_VERSION-no-literal-class.patch +patches/uu_grep-$GREP_VERSION-overlapping-anchored-class.patch +patches/uu_grep-$GREP_VERSION-unanchored-class-nfa.patch)"
+    echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch +patches/uu_grep-$GREP_VERSION-literal-alternation.patch +patches/uu_grep-$GREP_VERSION-case-insensitive-literal.patch +patches/uu_grep-$GREP_VERSION-invert-word-literal.patch +patches/uu_grep-$GREP_VERSION-anchored-dotstar-literal.patch +patches/uu_grep-$GREP_VERSION-class-shape-literal.patch +patches/uu_grep-$GREP_VERSION-no-literal-class.patch +patches/uu_grep-$GREP_VERSION-overlapping-anchored-class.patch +patches/uu_grep-$GREP_VERSION-unanchored-class-nfa.patch +patches/uu_grep-$GREP_VERSION-large-count-class-nfa.patch)"
     echo "sed $SED_VERSION (sed, +patches/sed-$SED_VERSION-case-word-boundaries.patch)"
     echo "awk $AWK_VERSION (awk, hakuxyz/awk, +patches/awk-$AWK_VERSION-exit-rs-crlf.patch)"
     echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar, +patches/tar-member-selection.patch)"
