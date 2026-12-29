@@ -63,7 +63,7 @@ expect "deleted gated case fails" 1 'gated case count drift' \
     sh "$tmp/deleted-gated.sh" "$tools"
 
 # A deleted NOTE case fails the same way.
-grep -v '^note "tar -C' "$script" >"$tmp/deleted-note.sh"
+grep -v '^note "tar -J' "$script" >"$tmp/deleted-note.sh"
 expect "deleted note case fails" 1 'note case count drift' \
     sh "$tmp/deleted-note.sh" "$tools"
 
