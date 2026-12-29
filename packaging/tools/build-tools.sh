@@ -924,6 +924,39 @@ build_findutils() {
 # statements `print 1 print 2`, and BEGINFILE/ENDFILE
 # not implemented). Crate tests 39/39. Binary
 # 2,560,904 -> 2,569,096 B (fat LTO).
+# A twenty-fourth step closes the three awk gaps the twenty-
+# third step left. Chained comparisons (`1 == 1 == 1`, `1 < 2
+# < 3`) are now a syntax error, exit 1, as in gawk: the
+# relational operators are non-associative and bind tighter
+# than `~`/`!~`/`in`, so `"a" ~ /a/ == 1` is `"a" ~ (/a/ ==
+# 1)`, `1 in a == 1` is `(1 in a) == 1`, a leading `!` is a
+# unary operator (`!NR == 1` is `(!NR) == 1`), and an
+# assignment may be a comparison operand (`1 == x = 2`).
+# Juxtaposed simple statements in a block (`print 1 print 2`,
+# `x = 1 print x`) are a syntax error too; a statement ending
+# in a block, an empty body or a do-while needs no terminator,
+# and `else` needs one before it unless the then-branch ends
+# in a block. The print redirection target is a concatenation,
+# so `print 1 > 2 > 3` is a syntax error, and `getline print`
+# no longer reads `print` as its target. BEGINFILE/ENDFILE are
+# implemented: they run around every input source (files, `-`,
+# and the implicit standard input, whose ARGIND is one past
+# the last operand), with FNR 0 and $0/NF cleared in BEGINFILE
+# and the last record in ENDFILE; an unopenable file runs
+# BEGINFILE with ERRNO set, `nextfile` there skips it with no
+# ENDFILE, a directory is skipped with a warning, and anything
+# else is fatal after BEGINFILE with no ENDFILE or END. `next`
+# in BEGINFILE, `next`/`nextfile` in ENDFILE and a non-
+# redirected `getline` in either are parse errors directly and
+# fatal inside a called function, as in gawk; break/continue
+# outside a loop and return outside a function are parse
+# errors anywhere now. A 224-case differential vs gawk 5.3.1
+# (comparison chaining and precedence, statement termination,
+# BEGINFILE/ENDFILE over files, stdin, missing files and
+# directories, general sample): all 224 cases match gawk on
+# stdout+exit, 116 previously failing cases now match, 0
+# regressions. Crate tests 39/39. Binary 2,569,096 ->
+# 2,573,192 B (fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.
