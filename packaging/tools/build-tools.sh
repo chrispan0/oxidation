@@ -859,6 +859,35 @@ build_findutils() {
 # and a variable assigned inside one function body called
 # in a later rule. Crate tests 39/39. Binary
 # 2,548,616 -> 2,552,712 B (fat LTO).
+# A twenty-second step closes the two symbol-order gaps the
+# twenty-first step left. A `-v x=3` variable called in the
+# program (`x(1)`) exited 2 at runtime; `-v` names now seed
+# the parser as variables defined before the program text,
+# so the call is a parse error, exit 1, as in gawk. Rule and
+# function-body units were parsed separately, so a variable
+# assigned inside an earlier function body and called in a
+# later rule also exited 2; units now parse in textual
+# order sharing one variable list (parameters seed only
+# their body and do not leak, other body names are globals
+# and do), so call-before-assign stays a runtime fatal,
+# exit 2, in either unit order. The same symbol table now
+# rejects defining a function whose name is already a
+# variable, a `-v` name, a built-in or an earlier function,
+# using a defined function as a variable/array, a parameter
+# named after its own function, and duplicate parameters,
+# all parse errors as in gawk; a parameter may still shadow
+# another function or a global. An 81-case differential vs
+# gawk 5.3.1 (`-v` calls/definitions, cross-unit order in
+# both directions, parameter leakage/shadowing, definition
+# collisions, interleaved rules/functions, general sample):
+# 79 cases match gawk on stdout+exit, 30 previously failing
+# cases now match, 0 regressions; the 2 remaining
+# mismatches are pre-existing and unchanged (a last-digit
+# `%.17g` atan2 difference -- the musl libm result is 1 ulp
+# above the correctly rounded value gawk's glibc returns,
+# verified against MPFR -- and a pattern-only rule on the
+# same line before a function definition). Crate tests
+# 39/39. Binary 2,552,712 -> 2,560,904 B (fat LTO).
 # The globals/user-array hasher is unchanged
 # (for (k in a) order is semantic-adjacent).
 # A version bump without updating patch+sha256 fails closed.

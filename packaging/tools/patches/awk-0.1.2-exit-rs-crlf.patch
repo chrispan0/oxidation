@@ -2,7 +2,7 @@ diff --git a/src/ast.rs b/src/ast.rs
 index bb7ebd7..fc3385f 100644
 --- a/src/ast.rs
 +++ b/src/ast.rs
-@@ -89,7 +89,17 @@
+@@ -89,7 +89,17 @@ pub enum Expr {
      PreInc(Box<Expr>),
      PreDec(Box<Expr>),
      Neg(Box<Expr>),
@@ -24,7 +24,7 @@ diff --git a/src/interp.rs b/src/interp.rs
 index 1f5266f..301f129 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
-@@ -8,6 +8,66 @@
+@@ -8,6 +8,66 @@ use std::collections::HashMap;
  use std::io::{BufRead, BufReader, Read, Write};
  use std::rc::Rc;
  
@@ -91,7 +91,7 @@ index 1f5266f..301f129 100644
  pub enum Flow {
      Normal,
      Break,
-@@ -17,11 +77,95 @@
+@@ -17,11 +77,95 @@ pub enum Flow {
      Return(Option<Value>),
  }
  
@@ -191,7 +191,7 @@ index 1f5266f..301f129 100644
      // awk specials
      pub nr: f64,
      pub fnr: f64,
-@@ -29,6 +173,7 @@
+@@ -29,6 +173,7 @@ pub struct Interp {
      pub fs: String,
      pub ofs: String,
      pub ors: String,
@@ -199,7 +199,7 @@ index 1f5266f..301f129 100644
      pub filename: String,
      pub subsep: String,
      pub convfmt: String,
-@@ -49,8 +194,25 @@
+@@ -49,8 +194,25 @@ pub struct Interp {
      pub match_len: usize,
      // set by nextfile: drop the current input file after this record
      nextfile: bool,
@@ -227,7 +227,7 @@ index 1f5266f..301f129 100644
      // ARGV/ARGC were seeded from the command line
      args_seeded: bool,
      rand_seeded: bool,
-@@ -71,21 +233,32 @@
+@@ -71,21 +233,32 @@ pub struct Interp {
  
  impl Interp {
      pub fn new(funcs: Vec<FuncDef>, rules: Vec<Rule>) -> Self {
@@ -265,7 +265,7 @@ index 1f5266f..301f129 100644
              filename: String::new(),
              subsep: "\u{1c}".into(),
              convfmt: "%.6g".into(),
-@@ -107,6 +280,8 @@
+@@ -107,6 +280,8 @@ impl Interp {
              match_start: 0,
              match_len: 0,
              nextfile: false,
@@ -274,7 +274,7 @@ index 1f5266f..301f129 100644
              re_cache: RefCell::new(HashMap::new()),
              rand_seeded: false,
              rand_seed: 1.0,
-@@ -141,7 +316,7 @@
+@@ -141,7 +316,7 @@ impl Interp {
          self.args_seeded = true;
          self.argc = (operands.len() + 1) as f64;
          let base = argv0.rsplit('/').next().unwrap_or(argv0);
@@ -283,7 +283,7 @@ index 1f5266f..301f129 100644
          let mut a = a.borrow_mut();
          a.insert("0".into(), Value::str(base.to_string()));
          for (i, o) in operands.iter().enumerate() {
-@@ -165,6 +340,9 @@
+@@ -165,6 +340,9 @@ impl Interp {
          if e == BROKEN_PIPE {
              return 0;
          }
@@ -293,7 +293,7 @@ index 1f5266f..301f129 100644
          let _ = self.flush_out();
          let _ = writeln!(self.stderr, "awk: {}", e);
          2
-@@ -174,17 +352,17 @@
+@@ -174,17 +352,17 @@ impl Interp {
          if let Err(e) = self.run_begin() {
              return self.fail(&e);
          }
@@ -318,7 +318,7 @@ index 1f5266f..301f129 100644
          }
  
          if let Err(e) = self.run_end() {
-@@ -196,7 +374,7 @@
+@@ -196,7 +374,7 @@ impl Interp {
      /// Walk ARGV[1..ARGC): `name=value` operands assign variables, the rest
      /// are files. Operands apply in order while input is read, so BEGIN sees
      /// them unset. With no file operand the standard input is read.
@@ -327,7 +327,7 @@ index 1f5266f..301f129 100644
          let mut read_file = false;
          let mut i = 1i64;
          while (i as f64) < self.argc {
-@@ -232,15 +410,15 @@
+@@ -232,15 +410,15 @@ impl Interp {
                          let _ = self.flush_out();
                          let _ = writeln!(self.stderr, "awk: cannot open {}: {}", s, e);
                          self.exit_code = Some(2);
@@ -338,17 +338,16 @@ index 1f5266f..301f129 100644
              };
              if let Err(e) = res {
 -                return Some(self.fail(&e));
--            }
++                return Err(self.fail(&e));
+             }
 -            if let Some(c) = self.exit_code {
 -                return Some(c);
-+                return Err(self.fail(&e));
-+            }
 +            if self.exit_code.is_some() {
 +                return Ok(());
              }
          }
          if !read_file {
-@@ -249,13 +427,10 @@
+@@ -249,13 +427,10 @@ impl Interp {
              self.filename = "-".into();
              self.fnr = 0.0;
              if let Err(e) = self.run_input() {
@@ -356,17 +355,15 @@ index 1f5266f..301f129 100644
 -            }
 -            if let Some(c) = self.exit_code {
 -                return Some(c);
--            }
--        }
--        None
 +                return Err(self.fail(&e));
-+            }
-+        }
+             }
+         }
+-        None
 +        Ok(())
      }
  
      /// Flush and close every file/pipe opened by print redirections.
-@@ -276,12 +451,28 @@
+@@ -276,12 +451,28 @@ impl Interp {
      }
  
      fn run_begin(&mut self) -> Result<(), String> {
@@ -400,7 +397,7 @@ index 1f5266f..301f129 100644
                  }
              }
          }
-@@ -289,12 +480,28 @@
+@@ -289,12 +480,28 @@ impl Interp {
      }
  
      fn run_end(&mut self) -> Result<(), String> {
@@ -434,7 +431,7 @@ index 1f5266f..301f129 100644
                  }
              }
          }
-@@ -303,24 +510,26 @@
+@@ -303,24 +510,26 @@ impl Interp {
  
      /// Read main input from the shared stdin handle (same as getline).
      fn run_input(&mut self) -> Result<(), String> {
@@ -472,7 +469,7 @@ index 1f5266f..301f129 100644
                  break;
              }
          }
-@@ -329,44 +538,128 @@
+@@ -329,44 +538,128 @@ impl Interp {
  
      fn run_stream<R: Read>(&mut self, r: R) -> Result<(), String> {
          let mut reader = BufReader::new(r);
@@ -501,10 +498,21 @@ index 1f5266f..301f129 100644
 -            let _ = self.exec_main_rules()?;
 -            if self.exit_code.is_some() {
 -                return Ok(());
--            }
++            if self.process_record(&line)? {
++                break;
+             }
 -            if self.nextfile {
 -                self.nextfile = false;
-+            if self.process_record(&line)? {
++        }
++        Ok(())
++    }
++
++    /// Records split by a non-default RS. The whole remaining input
++    /// is read first, so RS changes mid-stream and getline with a
++    /// custom RS are not honored (documented limit).
++    fn run_records(&mut self, text: &str) -> Result<(), String> {
++        for rec in split_records(text, &self.rs) {
++            if self.process_record(&rec)? {
                  break;
              }
          }
@@ -512,18 +520,6 @@ index 1f5266f..301f129 100644
      }
  
 -    /// Split $0 into fields per FS and set NF.
-+    /// Records split by a non-default RS. The whole remaining input
-+    /// is read first, so RS changes mid-stream and getline with a
-+    /// custom RS are not honored (documented limit).
-+    fn run_records(&mut self, text: &str) -> Result<(), String> {
-+        for rec in split_records(text, &self.rs) {
-+            if self.process_record(&rec)? {
-+                break;
-+            }
-+        }
-+        Ok(())
-+    }
-+
 +    /// Run the main rules for one record; true means stop this input.
 +    fn process_record(&mut self, line: &str) -> Result<bool, String> {
 +        self.nr += 1.0;
@@ -565,7 +561,6 @@ index 1f5266f..301f129 100644
 -        self.nf = fields.len() as f64;
 -        for (i, f) in fields.iter().enumerate() {
 -            self.set_field_str(i + 1, f);
--        }
 +        let rec_rc = self.fields[0].s.take();
 +        let rec: &str = rec_rc
 +            .as_deref()
@@ -611,7 +606,7 @@ index 1f5266f..301f129 100644
 +                    self.set_field_str(n, f);
 +                }
 +            }
-+        }
+         }
 +        self.fields[0].s = rec_rc;
 +        self.nf = n as f64;
          // drop fields that the previous record left behind
@@ -622,15 +617,12 @@ index 1f5266f..301f129 100644
      }
  
      /// Join the current fields with OFS into $0 (after a field assignment).
-@@ -377,34 +670,358 @@
+@@ -377,34 +670,358 @@ impl Interp {
              if i > 1 {
                  out.push_str(&self.ofs);
              }
 -            let f = self.get_field(i);
 -            out.push_str(&self.conv_str(&f));
--        }
--        self.globals
--            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
 +            if let Some(sc) = self.fields.get(i) {
 +                out.push_str(&scalar_str(sc, &self.convfmt));
 +            }
@@ -651,7 +643,9 @@ index 1f5266f..301f129 100644
 +    fn field_slot(&mut self, i: usize) -> &mut Scalar {
 +        if self.fields.len() <= i {
 +            self.fields.resize_with(i + 1, Scalar::empty);
-+        }
+         }
+-        self.globals
+-            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
 +        &mut self.fields[i]
      }
  
@@ -659,14 +653,6 @@ index 1f5266f..301f129 100644
 -        let key = format!("${}", i);
 -        self.globals
 -            .insert(key, Value::Scalar(Scalar::from_input(s)));
--    }
--
--    fn get_field(&self, i: usize) -> Value {
--        let key = format!("${}", i);
--        self.globals
--            .get(&key)
--            .cloned()
--            .unwrap_or_else(Value::uninit)
 +        self.field_slot(i).assign_input(s);
 +    }
 +
@@ -805,8 +791,14 @@ index 1f5266f..301f129 100644
 +            }
 +            _ => Ok(self.eval(e)?.to_num()),
 +        }
-+    }
-+
+     }
+ 
+-    fn get_field(&self, i: usize) -> Value {
+-        let key = format!("${}", i);
+-        self.globals
+-            .get(&key)
+-            .cloned()
+-            .unwrap_or_else(Value::uninit)
 +    /// `t++`/`t--`/`++t`/`--t`. A plain variable (the counter
 +    /// idiom) updates its globals slot in place: one hash lookup
 +    /// instead of eval_num's read plus assign's remove+get_mut,
@@ -999,7 +991,7 @@ index 1f5266f..301f129 100644
                              continue;
                          }
                      }
-@@ -423,8 +1040,10 @@
+@@ -423,8 +1040,10 @@ impl Interp {
                              }
                              self.rng_active.insert(idx, true);
                          }
@@ -1012,7 +1004,7 @@ index 1f5266f..301f129 100644
                          let end = self.eval(b)?;
                          if self.truthy(&end) {
                              self.rng_active.insert(idx, false);
-@@ -433,8 +1052,11 @@
+@@ -433,8 +1052,11 @@ impl Interp {
                      }
                  }
              }
@@ -1026,7 +1018,7 @@ index 1f5266f..301f129 100644
                  Flow::Next => return Ok(Flow::Next),
                  Flow::Exit(c) => {
                      self.exit_code = Some(c);
-@@ -462,44 +1084,40 @@
+@@ -462,44 +1084,40 @@ impl Interp {
      }
  
      /// Compile a regex, honoring IGNORECASE. Patterns are cached because
@@ -1050,13 +1042,12 @@ index 1f5266f..301f129 100644
          };
 -        if let Some(rx) = self.re_cache.borrow().get(&pat) {
 -            return Ok(rx.clone());
--        }
--        let rx = Regex::new(&pat).map_err(|e| e.to_string())?;
 +        if self.ignorecase {
 +            if let Some(rx) = self.re_cache.borrow().get(&pat) {
 +                return Ok(rx.clone());
 +            }
-+        }
+         }
+-        let rx = Regex::new(&pat).map_err(|e| e.to_string())?;
 +        let rx = Rc::new(Regex::new(&pat).map_err(|e| e.to_string())?);
          let mut cache = self.re_cache.borrow_mut();
          // bound the cache: dynamic patterns must not grow it forever
@@ -1091,7 +1082,7 @@ index 1f5266f..301f129 100644
      }
  
      // ----- statements -----
-@@ -590,14 +1208,26 @@
+@@ -590,14 +1208,26 @@ impl Interp {
                  Ok(Flow::Normal)
              }
              Stmt::ForIn(vars, arr, body) => {
@@ -1122,7 +1113,7 @@ index 1f5266f..301f129 100644
                          self.globals.insert(v.clone(), Value::str(k.clone()));
                      }
                      match self.exec_stmt(body)? {
-@@ -636,32 +1266,61 @@
+@@ -636,32 +1266,61 @@ impl Interp {
                  Ok(Flow::Return(v))
              }
              Stmt::Delete(name, idx) => {
@@ -1155,12 +1146,12 @@ index 1f5266f..301f129 100644
 +                    };
                      a.borrow_mut().remove(&k);
 -                } else if let Some(a) = self.arrays.get(name) {
+-                    a.borrow_mut().clear();
 +                    self.recycle_key(k);
-+                } else {
-+                    let a = self.ensure_array(name)?;
-                     a.borrow_mut().clear();
--                } else {
+                 } else {
 -                    self.ensure_array(name);
++                    let a = self.ensure_array(name)?;
++                    a.borrow_mut().clear();
                  }
                  Ok(Flow::Normal)
              }
@@ -1194,7 +1185,7 @@ index 1f5266f..301f129 100644
                      }
                  }
                  out.push_str(&self.ors);
-@@ -669,12 +1328,14 @@
+@@ -669,12 +1328,14 @@ impl Interp {
                  Ok(Flow::Normal)
              }
              Stmt::Printf(args, redir) => {
@@ -1215,7 +1206,7 @@ index 1f5266f..301f129 100644
                  Ok(Flow::Normal)
              }
              Stmt::Getline(_, _) => {
-@@ -684,7 +1345,100 @@
+@@ -684,7 +1345,100 @@ impl Interp {
          }
      }
  
@@ -1316,7 +1307,7 @@ index 1f5266f..301f129 100644
          match redir {
              None => {
                  let res = self.stdout.write_all(s.as_bytes()).and_then(|()| {
-@@ -759,49 +1513,57 @@
+@@ -759,49 +1513,57 @@ impl Interp {
              Expr::Str(s) => Ok(Value::str(s.clone())),
              Expr::Regex(r) => {
                  // a regexp constant used as a value is `$0 ~ /re/`
@@ -1342,11 +1333,6 @@ index 1f5266f..301f129 100644
 -                for (i, e) in list.iter().enumerate() {
 -                    if i > 0 {
 -                        out.push_str(&self.subsep);
--                    }
--                    let v = self.eval(e)?;
--                    out.push_str(&self.conv_str(&v));
--                }
--                Ok(Value::str(out))
 +                let i = self.field_index(idx)?;
 +                Ok(self.get_field(i))
 +            }
@@ -1362,8 +1348,11 @@ index 1f5266f..301f129 100644
 +                    Err(err) => {
 +                        self.recycle_key(out);
 +                        Err(err)
-+                    }
-+                }
+                     }
+-                    let v = self.eval(e)?;
+-                    out.push_str(&self.conv_str(&v));
+                 }
+-                Ok(Value::str(out))
              }
              Expr::Index(arr, idx) => {
                  let arr_name = match &**arr {
@@ -1371,18 +1360,9 @@ index 1f5266f..301f129 100644
 -                    other => {
 -                        let _ = other;
 -                        return Err("subscript of non-array".into());
--                    }
 +                    Expr::Var(n) => n.as_str(),
 +                    _ => return Err("subscript of non-array".into()),
-                 };
--                let k = self.subscript_key(idx)?;
--                let a = self.ensure_array(&arr_name);
--                // any reference to an element creates it, like gawk does
--                let mut b = a.borrow_mut();
--                if !b.contains_key(&k) {
--                    b.insert(k.clone(), Value::uninit());
--                }
--                let v = b.get(&k).cloned().unwrap_or_else(Value::uninit);
++                };
 +                let mut k = Some(self.subscript_key_buf(idx, true)?);
 +                let a = match self.ensure_array(arr_name) {
 +                    Ok(a) => a,
@@ -1402,15 +1382,23 @@ index 1f5266f..301f129 100644
 +                            b.insert(k.take().unwrap(), Value::uninit());
 +                            Value::uninit()
 +                        }
-+                    }
-+                };
+                     }
+                 };
+-                let k = self.subscript_key(idx)?;
+-                let a = self.ensure_array(&arr_name);
+-                // any reference to an element creates it, like gawk does
+-                let mut b = a.borrow_mut();
+-                if !b.contains_key(&k) {
+-                    b.insert(k.clone(), Value::uninit());
+-                }
+-                let v = b.get(&k).cloned().unwrap_or_else(Value::uninit);
 +                if let Some(k) = k {
 +                    self.recycle_key(k);
 +                }
                  Ok(v)
              }
              Expr::Assign(t, r) => {
-@@ -810,122 +1572,149 @@
+@@ -810,122 +1572,149 @@ impl Interp {
                  Ok(v)
              }
              Expr::PlusAssign(t, r) => {
@@ -1433,7 +1421,6 @@ index 1f5266f..301f129 100644
 -                let v = Value::num(cur * rhs);
 -                self.assign(t, v.clone())?;
 -                Ok(v)
--            }
 +                // s += x on a plain variable: same value and same
 +                // stored scalar as the general path, without
 +                // cloning the old value out of globals and the new
@@ -1494,7 +1481,7 @@ index 1f5266f..301f129 100644
 +                    return Ok(Value::num(total));
 +                }
 +                self.compound_assign(t, r, |a, b| a + b)
-+            }
+             }
 +            Expr::MinusAssign(t, r) => self.compound_assign(t, r, |a, b| a - b),
 +            Expr::MulAssign(t, r) => self.compound_assign(t, r, |a, b| a * b),
              Expr::DivAssign(t, r) => {
@@ -1638,7 +1625,7 @@ index 1f5266f..301f129 100644
                  Ok(Value::str(s))
              }
              Expr::Lt(a, b) => self.cmp_op(a, b, |o| o == std::cmp::Ordering::Less),
-@@ -936,15 +1725,15 @@
+@@ -936,15 +1725,15 @@ impl Interp {
              Expr::Ne(a, b) => self.cmp_op(a, b, |o| o != std::cmp::Ordering::Equal),
              Expr::Match(a, b) => {
                  let x = self.eval(a)?;
@@ -1660,7 +1647,7 @@ index 1f5266f..301f129 100644
              }
              Expr::And(a, b) => {
                  let x = self.eval(a)?;
-@@ -971,14 +1760,21 @@
+@@ -971,14 +1760,21 @@ impl Interp {
                  }
              }
              Expr::InArray(idx, arr) => {
@@ -1690,7 +1677,7 @@ index 1f5266f..301f129 100644
              }
              Expr::Call(name, args) => self.call(name, args),
          }
-@@ -995,31 +1791,48 @@
+@@ -995,31 +1791,48 @@ impl Interp {
          sstr(v, &self.convfmt)
      }
  
@@ -1698,14 +1685,13 @@ index 1f5266f..301f129 100644
 -    fn out_str(&self, v: &Value) -> String {
 -        if v.is_array() {
 -            return String::new();
--        }
--        let s = v.as_scalar();
 +    /// String form for print, appended: integers as integers,
 +    /// other numbers with OFMT.
 +    fn push_out_value(&self, out: &mut String, v: &Value) {
 +        if let Value::Scalar(s) = v {
 +            self.push_out_scalar(out, s);
-+        }
+         }
+-        let s = v.as_scalar();
 +    }
 +
 +    /// Print form appended in place: a string-valued scalar is
@@ -1756,7 +1742,7 @@ index 1f5266f..301f129 100644
          }
      }
  
-@@ -1060,16 +1873,392 @@
+@@ -1060,16 +1873,392 @@ impl Interp {
          }
      }
  
@@ -1764,12 +1750,6 @@ index 1f5266f..301f129 100644
 -        let v = self.eval(e)?;
 -        if v.is_array() {
 -            return Err("array subscript".into());
--        }
--        Ok(self.conv_str(&v))
--    }
--
--    fn ensure_array(&mut self, name: &str) -> ArrayRef {
--        if let Some(a) = self.arrays.get(name) {
 +    /// match_re with the pattern taken from an expression: a
 +    /// regex/string constant is borrowed instead of cloned per
 +    /// record; anything else evaluates exactly as regex_of did.
@@ -2148,9 +2128,12 @@ index 1f5266f..301f129 100644
 +                self.arrays.insert(name.to_string(), a.clone());
 +                Ok(a)
 +            }
-+        }
-+    }
-+
+         }
+-        Ok(self.conv_str(&v))
+     }
+ 
+-    fn ensure_array(&mut self, name: &str) -> ArrayRef {
+-        if let Some(a) = self.arrays.get(name) {
 +    fn ensure_array_raw(&mut self, name: &str) -> ArrayRef {
 +
 +        if !self.arrays.is_empty()
@@ -2159,7 +2142,7 @@ index 1f5266f..301f129 100644
              if name == "ENVIRON" && a.borrow().is_empty() {
                  for (k, v) in std::env::vars() {
                      a.borrow_mut().insert(k, Value::str(v));
-@@ -1088,18 +2277,32 @@
+@@ -1088,18 +2277,32 @@ impl Interp {
          a
      }
  
@@ -2193,7 +2176,7 @@ index 1f5266f..301f129 100644
              "FILENAME" => return Ok(Value::str(self.filename.clone())),
              "SUBSEP" => return Ok(Value::str(self.subsep.clone())),
              "RSTART" => return Ok(Value::num(self.match_start as f64 + 1.0)),
-@@ -1114,32 +2317,173 @@
+@@ -1114,32 +2317,173 @@ impl Interp {
              }
              "ARGIND" => return Ok(Value::num(self.argind)),
              "ARGC" => return Ok(Value::num(self.argc)),
@@ -2204,21 +2187,23 @@ index 1f5266f..301f129 100644
 -                    for (k, v) in std::env::vars() {
 -                        a.borrow_mut().insert(k, Value::str(v));
 -                    }
--                }
 +            "ARGV" | "ENVIRON" => {
 +                // array-valued specials: only an array context
 +                // (passing on, typeof/isarray -- both suppress
 +                // the scalar mark) may read them whole
 +                if self.suppress_scalar_mark {
 +                    return Ok(Value::Array(self.ensure_array_raw(name)));
-+                }
+                 }
+-                return Ok(Value::Array(a));
 +                return Err(format!(
 +                    "attempt to use array `{}` in a scalar context",
 +                    name
 +                ));
-+            }
-+            _ => {}
-+        }
+             }
+             _ => {}
+         }
+-        if let Some(a) = self.arrays.get(name) {
+-            return Ok(Value::Array(a.clone()));
 +        if !self.arrays.is_empty()
 +            && let Some(a) = self.arrays.get(name)
 +        {
@@ -2239,15 +2224,8 @@ index 1f5266f..301f129 100644
 +            // materialized through another parameter aliasing
 +            // the same caller variable
 +            if self.suppress_scalar_mark {
-                 return Ok(Value::Array(a));
-             }
--            _ => {}
--        }
--        if let Some(a) = self.arrays.get(name) {
--            return Ok(Value::Array(a.clone()));
--        }
--        if let Some(v) = self.globals.get(name) {
--            return Ok(v.clone());
++                return Ok(Value::Array(a));
++            }
 +            return Err(format!(
 +                "attempt to use array `{}` in a scalar context",
 +                name
@@ -2268,7 +2246,9 @@ index 1f5266f..301f129 100644
 +                }
 +            }
 +            return Ok(out);
-+        }
+         }
+-        if let Some(v) = self.globals.get(name) {
+-            return Ok(v.clone());
 +        // a scalar read types a still-untyped variable as an
 +        // unassigned scalar, as in gawk (typeof "unassigned",
 +        // later array use fatal); passing it on, typeof and
@@ -2382,7 +2362,7 @@ index 1f5266f..301f129 100644
                      let old = self.nf as usize;
                      let n = if v.to_num() < 0.0 {
                          0
-@@ -1147,15 +2491,18 @@
+@@ -1147,15 +2491,18 @@ impl Interp {
                          v.to_num() as usize
                      };
                      self.nf = n as f64;
@@ -2405,7 +2385,7 @@ index 1f5266f..301f129 100644
                  "FILENAME" => self.filename = self.conv_str(&v),
                  "SUBSEP" => self.subsep = self.conv_str(&v),
                  "RSTART" => self.match_start = (v.to_num() - 1.0) as usize,
-@@ -1163,6 +2510,8 @@
+@@ -1163,6 +2510,8 @@ impl Interp {
                  "CONVFMT" => self.convfmt = self.conv_str(&v),
                  "OFMT" => self.ofmt = self.conv_str(&v),
                  "IGNORECASE" => {
@@ -2414,7 +2394,7 @@ index 1f5266f..301f129 100644
                      let s = self.conv_str(&v);
                      let t = s.trim();
                      self.ignorecase =
-@@ -1172,48 +2521,69 @@
+@@ -1172,48 +2521,69 @@ impl Interp {
                  "ARGIND" => self.argind = v.to_num(),
                  "ARGC" => self.argc = v.to_num(),
                  _ => {
@@ -2514,7 +2494,7 @@ index 1f5266f..301f129 100644
                  }
              }
              other => return Err(format!("cannot assign to {:?}", other)),
-@@ -1224,54 +2594,287 @@
+@@ -1224,54 +2594,287 @@ impl Interp {
      fn call(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
          // user functions
          if let Some(fd) = self.funcs.get(name).cloned() {
@@ -2522,9 +2502,6 @@ index 1f5266f..301f129 100644
 -            let mut vals = Vec::new();
 -            for a in args {
 -                vals.push(self.eval(a)?);
--            }
--            // local scope: save globals for params
--            let mut saved: Vec<(String, Option<Value>)> = Vec::new();
 +            // extra arguments are ignored, missing ones are
 +            // untyped extra locals. A plain variable argument
 +            // that is still untyped (never assigned, or itself
@@ -2601,7 +2578,9 @@ index 1f5266f..301f129 100644
 +                if let Some(alias) = alias {
 +                    arg_aliases.push((i, alias));
 +                }
-+            }
+             }
+-            // local scope: save globals for params
+-            let mut saved: Vec<(String, Option<Value>)> = Vec::new();
 +            // local scope: save globals/arrays/alias for params,
 +            // so a parameter shadowing a global array (or the
 +            // caller's own array under the same name) restores
@@ -2628,6 +2607,10 @@ index 1f5266f..301f129 100644
 -                saved.push((p.clone(), self.globals.get(p).cloned()));
 -                // arrays passed by reference: if Value::Array, put in arrays map too
 -                if v.is_array() {
+-                    if let Value::Array(a) = v {
+-                        self.arrays.insert(p.clone(), a);
+-                        self.globals.insert(p.clone(), Value::uninit());
+-                    }
 +                let old_array = if self.arrays.is_empty() {
 +                    None
 +                } else {
@@ -2635,13 +2618,15 @@ index 1f5266f..301f129 100644
 +                };
 +                let old_alias = if self.aliases.is_empty() {
 +                    None
-+                } else {
+                 } else {
+-                    self.arrays.remove(p);
+-                    self.globals.insert(p.clone(), v);
 +                    self.aliases.get(p).cloned()
 +                };
 +                if track_active {
 +                    let n = self.pooled_name(p);
 +                    self.active_params.push(n);
-+                }
+                 }
 +                let had_array = old_array.is_some();
 +                // the globals value this parameter binds to
 +                let bind = if i >= args.len() {
@@ -2666,14 +2651,7 @@ index 1f5266f..301f129 100644
 +                        sc.scalar_used = false;
 +                        sc.resident = false;
 +                    }
-                     if let Value::Array(a) = v {
--                        self.arrays.insert(p.clone(), a);
--                        self.globals.insert(p.clone(), Value::uninit());
--                    }
--                } else {
--                    self.arrays.remove(p);
--                    self.globals.insert(p.clone(), v);
--                }
++                    if let Value::Array(a) = v {
 +                        match self.arrays.get_mut(p) {
 +                            Some(slot) => *slot = a,
 +                            None => {
@@ -2737,9 +2715,8 @@ index 1f5266f..301f129 100644
 -                Err(e) => {
 -                    self.restore_locals(&saved);
 -                    return Err(e);
--                }
 +                    Err(EXIT_FLOW.to_string())
-+                }
+                 }
 +                Ok(Flow::Next) => Err(NEXT_FLOW.to_string()),
 +                Ok(_) => Ok(Value::uninit()),
 +                Err(e) => Err(e),
@@ -2833,7 +2810,7 @@ index 1f5266f..301f129 100644
              }
              "substr" => {
                  if args.len() < 2 || args.len() > 3 {
-@@ -1281,17 +2884,39 @@
+@@ -1281,17 +2884,39 @@ impl Interp {
                      ));
                  }
                  let v = self.eval(&args[0])?;
@@ -2852,8 +2829,10 @@ index 1f5266f..301f129 100644
                  } else {
                      None
                  };
-+                // a start below 1 counts from the beginning
-+                let from = (start - 1).max(0);
+-                let chars: Vec<char> = s.chars().collect();
+-                let n = chars.len() as i64;
+                 // a start below 1 counts from the beginning
+                 let from = (start - 1).max(0);
 +                if s.is_ascii() {
 +                    // byte offsets are char offsets: slice
 +                    // directly instead of collecting a
@@ -2871,14 +2850,12 @@ index 1f5266f..301f129 100644
 +                        s[from as usize..to as usize].to_string(),
 +                    ));
 +                }
-                 let chars: Vec<char> = s.chars().collect();
-                 let n = chars.len() as i64;
--                // a start below 1 counts from the beginning
--                let from = (start - 1).max(0);
++                let chars: Vec<char> = s.chars().collect();
++                let n = chars.len() as i64;
                  let to = match len {
                      Some(l) if l >= 0 => (from + l).min(n),
                      Some(_) => from,
-@@ -1335,53 +2960,33 @@
+@@ -1335,53 +2960,33 @@ impl Interp {
                  } else {
                      self.fs.clone()
                  };
@@ -2951,7 +2928,7 @@ index 1f5266f..301f129 100644
              }
              "sin" | "cos" | "atan2" | "log" | "exp" | "sqrt" | "int" => {
                  let x = self.eval(&args[0])?.to_num();
-@@ -1393,7 +2998,9 @@
+@@ -1393,7 +2998,9 @@ impl Interp {
                  let n = match name {
                      "sin" => x.sin(),
                      "cos" => x.cos(),
@@ -2962,7 +2939,7 @@ index 1f5266f..301f129 100644
                      "log" => x.ln(),
                      "exp" => x.exp(),
                      "sqrt" => x.sqrt(),
-@@ -1452,10 +3059,17 @@
+@@ -1452,10 +3059,17 @@ impl Interp {
                  Ok(Value::str(self.conv_str(&v).to_uppercase()))
              }
              "match" => {
@@ -2983,7 +2960,7 @@ index 1f5266f..301f129 100644
                      Ok(Value::num(self.match_start as f64 + 1.0))
                  } else {
                      self.match_start = 0;
-@@ -1568,21 +3182,52 @@
+@@ -1568,21 +3182,52 @@ impl Interp {
                  let existed = match &args[0] {
                      Expr::Index(arr, sub) => match &**arr {
                          Expr::Var(n) if self.arrays.contains_key(n) => {
@@ -3041,7 +3018,7 @@ index 1f5266f..301f129 100644
                          _ => "untyped",
                      },
                      Value::Scalar(sc) if sc.numval => "number",
-@@ -1595,7 +3240,13 @@
+@@ -1595,7 +3240,13 @@ impl Interp {
                  if args.len() != 1 {
                      return Err(format!("isarray: expected 1 argument, got {}", args.len()));
                  }
@@ -3056,7 +3033,7 @@ index 1f5266f..301f129 100644
                  Ok(Value::num(if v.is_array() { 1.0 } else { 0.0 }))
              }
              "systime" => {
-@@ -1752,7 +3403,212 @@
+@@ -1752,7 +3403,212 @@ impl Interp {
          }
      }
  
@@ -3270,7 +3247,7 @@ index 1f5266f..301f129 100644
      fn builtin_gensub(&mut self, args: &[Expr]) -> Result<Value, String> {
          if args.len() < 3 || args.len() > 4 {
              return Err(format!(
-@@ -1760,41 +3616,147 @@
+@@ -1760,41 +3616,147 @@ impl Interp {
                  args.len()
              ));
          }
@@ -3407,14 +3384,13 @@ index 1f5266f..301f129 100644
 -                    if let Some(m) = caps.get(0) {
 -                        let rep = expand_repl(&repl, &caps, true);
 -                        out.replace_range(m.start()..m.end(), &rep);
--                    }
 +                if global || seen == nth {
 +                    out.push_str(&rest[..pos]);
 +                    push_expand_repl(&mut out, &repl, pat, None, true);
 +                    rest = &rest[pos + pat.len()..];
 +                    if !global {
 +                        break;
-+                    }
+                     }
 +                } else {
 +                    // an earlier match the n-th form keeps
 +                    // verbatim, match included
@@ -3446,7 +3422,7 @@ index 1f5266f..301f129 100644
          Ok(Value::str(out))
      }
  
-@@ -1819,7 +3781,7 @@
+@@ -1819,7 +3781,7 @@ impl Interp {
          } else {
              src_name.clone()
          };
@@ -3455,7 +3431,7 @@ index 1f5266f..301f129 100644
          let mut entries: Vec<(String, Value)> = src
              .borrow()
              .iter()
-@@ -1832,7 +3794,7 @@
+@@ -1832,7 +3794,7 @@ impl Interp {
              // asorti: the index strings become the values of the result
              entries.sort_by(|a, b| a.0.cmp(&b.0));
          }
@@ -3464,7 +3440,7 @@ index 1f5266f..301f129 100644
          dst.borrow_mut().clear();
          for (i, (k, v)) in entries.into_iter().enumerate() {
              let out = if name == "asort" { v } else { Value::str(k) };
-@@ -1841,19 +3803,201 @@
+@@ -1841,21 +3803,203 @@ impl Interp {
          Ok(Value::num(n as f64))
      }
  
@@ -3473,7 +3449,6 @@ index 1f5266f..301f129 100644
 -            match old {
 -                Some(v) => {
 -                    self.globals.insert(k.clone(), v.clone());
--                }
 +    fn pooled_name(&mut self, p: &str) -> String {
 +        match self.name_pool.pop() {
 +            Some(mut s) => {
@@ -3502,13 +3477,7 @@ index 1f5266f..301f129 100644
 +                        self.globals.insert(k.clone(), v);
 +                    }
 +                },
-                 None => {
--                    self.globals.remove(k);
--                }
--            }
--            self.arrays.remove(k);
--        }
--    }
++                None => {
 +                    // Resident parameter slot: instead of
 +                    // removing the entry (and re-inserting it
 +                    // with a pooled key on the next call, the
@@ -3539,7 +3508,7 @@ index 1f5266f..301f129 100644
 +                    } else if let Some(slot) = self.globals.get_mut(k) {
 +                        *slot = Value::uninit_resident();
 +                    }
-+                }
+                 }
 +            }
 +            match entry.array.take() {
 +                Some(a) => match self.arrays.get_mut(k) {
@@ -3563,18 +3532,20 @@ index 1f5266f..301f129 100644
 +                        self.aliases.insert(k.clone(), a);
 +                    }
 +                },
-+                None => {
+                 None => {
+-                    self.globals.remove(k);
 +                    if !self.aliases.is_empty()
 +                        && let Some((key, _)) = self.aliases.remove_entry(k)
 +                    {
 +                        self.recycle_name(key);
 +                    }
-+                }
-+            }
-+        }
-+    }
-+}
-+
+                 }
+             }
+-            self.arrays.remove(k);
+         }
+     }
+ }
+ 
 +/// Character count for RSTART/RLENGTH; ASCII (the common case)
 +/// needs no per-char decode.
 +fn char_count(s: &str) -> usize {
@@ -3675,14 +3646,15 @@ index 1f5266f..301f129 100644
 +        }
 +    }
 +    (count >= 2).then_some(best)
- }
- 
++}
++
  fn default_print() -> Stmt {
-@@ -1863,6 +4007,15 @@
- /// Sentinel error: stdout went away (broken pipe). Reported as a silent
+     Stmt::Print(vec![Expr::Field(Box::new(Expr::Num(0.0)))], None)
+ }
+@@ -1864,18 +4008,36 @@ fn default_print() -> Stmt {
  /// successful exit, the way every Unix filter behaves when piped into `head`.
  const BROKEN_PIPE: &str = "\u{1}broken-pipe\u{1}";
-+
+ 
 +/// Sentinel errors: `exit`/`next` executed inside a user
 +/// function. They unwind the call stack as errors (restoring
 +/// each frame's parameters on the way) and are converted back
@@ -3691,10 +3663,10 @@ index 1f5266f..301f129 100644
 +/// as in gawk. The exit code travels in `exit_code`.
 +const EXIT_FLOW: &str = "\u{1}exit-flow\u{1}";
 +const NEXT_FLOW: &str = "\u{1}next-flow\u{1}";
- 
++
  /// True when stdout is a terminal, so output must be flushed per record.
  fn stdout_is_tty() -> bool {
-@@ -1870,12 +4023,21 @@
+     use std::io::IsTerminal;
      std::io::stdout().is_terminal()
  }
  
@@ -3722,7 +3694,7 @@ index 1f5266f..301f129 100644
      let b = repl.as_bytes();
      let mut i = 0;
      while i < b.len() {
-@@ -1892,8 +4054,10 @@
+@@ -1892,8 +4054,10 @@ fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
                  continue;
              }
              if groups && n.is_ascii_digit() {
@@ -3735,7 +3707,7 @@ index 1f5266f..301f129 100644
                  }
                  i += 2;
                  continue;
-@@ -1912,7 +4076,6 @@
+@@ -1912,7 +4076,6 @@ fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
          out.push_str(std::str::from_utf8(&b[i..i + ch_len]).unwrap_or("?"));
          i += ch_len;
      }
@@ -3743,7 +3715,7 @@ index 1f5266f..301f129 100644
  }
  
  /// Targets that gsub/sub may write back to.
-@@ -1958,29 +4121,112 @@
+@@ -1958,29 +4121,112 @@ thread_local! {
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -3861,7 +3833,7 @@ index 1f5266f..301f129 100644
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +4234,7 @@
+@@ -1988,7 +4234,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -3870,7 +3842,7 @@ index 1f5266f..301f129 100644
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +4243,8 @@
+@@ -1997,8 +4243,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
          }
          cache.insert(pat, built.clone());
          match built {
@@ -3881,7 +3853,7 @@ index 1f5266f..301f129 100644
          }
      })
  }
-@@ -2013,10 +4259,35 @@
+@@ -2013,10 +4259,35 @@ fn int_str(n: f64) -> String {
      if !n.is_finite() {
          return inf_str(n);
      }
@@ -3919,7 +3891,7 @@ index 1f5266f..301f129 100644
      }
  }
  
-@@ -2030,52 +4301,156 @@
+@@ -2030,52 +4301,156 @@ fn inf_str(n: f64) -> String {
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {
@@ -3971,9 +3943,6 @@ index 1f5266f..301f129 100644
 +                int_str(n)
              } else {
 -                s.s.clone()
--            }
--        }
--        Value::Array(_) => String::new(),
 +                FMT_DEPTH.with(|d| {
 +                    let depth = d.get();
 +                    if depth > 2 {
@@ -3985,7 +3954,7 @@ index 1f5266f..301f129 100644
 +                    d.set(depth);
 +                    r
 +                })
-+            }
+             }
 +        } else {
 +            s.as_str().to_string()
 +        }
@@ -4060,7 +4029,8 @@ index 1f5266f..301f129 100644
 +                char::from_u32(sc.n as u32).unwrap_or('\0')
 +            }
 +            _ => self.printf_str(convfmt).chars().next().unwrap_or('\0'),
-+        }
+         }
+-        Value::Array(_) => String::new(),
      }
  }
  
@@ -4081,10 +4051,9 @@ index 1f5266f..301f129 100644
 +    out.clear();
      if args.is_empty() {
 -        return Ok(String::new());
--    }
--    let fmt = sstr(&args[0], convfmt);
 +        return Ok(());
-+    }
+     }
+-    let fmt = sstr(&args[0], convfmt);
 +    let fmt = args[0].printf_str(convfmt);
      let fb = fmt.as_bytes();
 -    let mut out = String::new();
@@ -4110,7 +4079,7 @@ index 1f5266f..301f129 100644
              continue;
          }
          let start = fi;
-@@ -2183,7 +4558,8 @@
+@@ -2183,7 +4558,8 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
          }
          let val = &args[ai];
          ai += 1;
@@ -4120,14 +4089,13 @@ index 1f5266f..301f129 100644
              conv,
              val,
              width as usize,
-@@ -2195,15 +4571,15 @@
+@@ -2195,15 +4571,15 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
              prec,
              convfmt,
          );
 -        out.push_str(&piece);
--    }
+     }
 -    Ok(out)
-+    }
 +    Ok(())
  }
  
@@ -4141,7 +4109,7 @@ index 1f5266f..301f129 100644
      width: usize,
      left: bool,
      zero: bool,
-@@ -2212,7 +4588,7 @@
+@@ -2212,7 +4588,7 @@ fn format_conv(
      alt: bool,
      prec: Option<usize>,
      convfmt: &str,
@@ -4150,7 +4118,7 @@ index 1f5266f..301f129 100644
      if matches!(
          conv,
          b'd' | b'i'
-@@ -2231,17 +4607,13 @@
+@@ -2231,17 +4607,13 @@ fn format_conv(
      ) {
          let n = val.to_num();
          if !n.is_finite() {
@@ -4170,7 +4138,7 @@ index 1f5266f..301f129 100644
              let sign = if v < 0 {
                  "-"
              } else if plus {
-@@ -2251,40 +4623,62 @@
+@@ -2251,40 +4623,62 @@ fn format_conv(
              } else {
                  ""
              };
@@ -4233,8 +4201,6 @@ index 1f5266f..301f129 100644
 -                } else {
 -                    body.insert_str(0, "0X");
 -                }
--            }
--            pad_num("", &body, width, left, zero)
 +            let total = alt_prefix.len() + prec_len;
 +            if total >= width {
 +                out.push_str(alt_prefix);
@@ -4254,11 +4220,12 @@ index 1f5266f..301f129 100644
 +                out.push_str(alt_prefix);
 +                push_repeat(out, '0', prec_len - digits.len());
 +                out.push_str(digits);
-+            }
+             }
+-            pad_num("", &body, width, left, zero)
          }
          b'f' | b'F' => {
              let n = val.to_num();
-@@ -2293,7 +4687,7 @@
+@@ -2293,7 +4687,7 @@ fn format_conv(
              if alt && !body.contains('.') {
                  body.push('.');
              }
@@ -4267,7 +4234,7 @@ index 1f5266f..301f129 100644
          }
          b'e' | b'E' => {
              let n = val.to_num();
-@@ -2302,50 +4696,120 @@
+@@ -2302,50 +4696,120 @@ fn format_conv(
              if alt {
                  body = force_dot_e(body, conv == b'E');
              }
@@ -4290,11 +4257,22 @@ index 1f5266f..301f129 100644
 -            let ch = match val {
 -                Value::Scalar(s) if s.numval => char::from_u32(s.n as u32).unwrap_or('\0'),
 -                _ => sstr(val, convfmt).chars().next().unwrap_or('\0'),
+-            };
+-            let body = ch.to_string();
+-            pad_num("", &body, width, left, zero)
 +            let ch = val.printf_char(convfmt);
 +            let mut buf = [0u8; 4];
 +            pad_into(out, "", ch.encode_utf8(&mut buf), width, left, zero);
-+        }
-+        b's' => {
+         }
+         b's' => {
+-            let mut body = sstr(val, convfmt);
+-            if let Some(p) = prec {
+-                let chars: Vec<char> = body.chars().collect();
+-                if chars.len() > p {
+-                    body = chars[..p].iter().collect();
+-                }
+-            }
+-            pad_num("", &body, width, left, false)
 +            let body = val.printf_str(convfmt);
 +            let body: &str = match prec {
 +                // precision truncates to that many chars; ASCII
@@ -4306,22 +4284,7 @@ index 1f5266f..301f129 100644
 +                    None => &body,
 +                },
 +                None => &body,
-             };
--            let body = ch.to_string();
--            pad_num("", &body, width, left, zero)
--        }
--        b's' => {
--            let mut body = sstr(val, convfmt);
--            if let Some(p) = prec {
--                let chars: Vec<char> = body.chars().collect();
--                if chars.len() > p {
--                    body = chars[..p].iter().collect();
--                }
--            }
--            pad_num("", &body, width, left, false)
--        }
--        _ => String::new(),
--    }
++            };
 +            pad_into(out, "", body, width, left, false);
 +        }
 +        _ => {}
@@ -4391,8 +4354,9 @@ index 1f5266f..301f129 100644
 +        v /= radix;
 +        if v == 0 {
 +            break;
-+        }
-+    }
+         }
+-        _ => String::new(),
+     }
 +    std::str::from_utf8(&buf[i..]).unwrap_or("0")
  }
  
@@ -4414,7 +4378,7 @@ index 1f5266f..301f129 100644
      }
  }
  
-@@ -2536,29 +5000,34 @@
+@@ -2536,29 +5000,34 @@ fn fmt_a(n: f64, prec: Option<usize>, upper: bool) -> String {
      out
  }
  
@@ -4469,7 +4433,7 @@ diff --git a/src/lexer.rs b/src/lexer.rs
 index 2cc29a0..ce9cc64 100644
 --- a/src/lexer.rs
 +++ b/src/lexer.rs
-@@ -74,6 +74,12 @@
+@@ -74,6 +74,12 @@ pub struct Lexer<'a> {
      pending_newline: bool,
      // whether a `/` at the current position starts a regex literal
      prev_regex_ok: bool,
@@ -4482,7 +4446,7 @@ index 2cc29a0..ce9cc64 100644
  }
  
  impl<'a> Lexer<'a> {
-@@ -84,6 +90,7 @@
+@@ -84,6 +90,7 @@ impl<'a> Lexer<'a> {
              line: 1,
              pending_newline: false,
              prev_regex_ok: true,
@@ -4490,20 +4454,20 @@ index 2cc29a0..ce9cc64 100644
          }
      }
  
-@@ -93,6 +100,12 @@
- 
-     pub fn pos(&self) -> usize {
+@@ -95,6 +102,12 @@ impl<'a> Lexer<'a> {
          self.pos
-+    }
-+
+     }
+ 
 +    /// Whether the most recently returned token had whitespace
 +    /// (or a comment / line continuation) before it.
 +    pub fn spaced(&self) -> bool {
 +        self.spaced
-     }
- 
++    }
++
      fn peek(&self) -> Option<u8> {
-@@ -146,9 +159,12 @@
+         self.src.get(self.pos).copied()
+     }
+@@ -146,9 +159,12 @@ impl<'a> Lexer<'a> {
      fn next_tok(&mut self) -> Result<(Tok, usize), String> {
          if self.pending_newline {
              self.pending_newline = false;
@@ -4516,11 +4480,29 @@ index 2cc29a0..ce9cc64 100644
          let start_line = self.line;
          let c = match self.peek() {
              None => return Ok((Tok::Eof, start_line)),
+diff --git a/src/main.rs b/src/main.rs
+index 8f67bdc..0ae1c43 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -134,7 +134,12 @@ fn main() {
+         usage();
+     };
+ 
+-    let (funcs, prog) = match parse_full(&source) {
++    // `-v` names are variables defined before the program
++    // text (gawk): the parser needs them so calling one, or
++    // defining a function with that name, is a parse error.
++    let initial_vars: Vec<String> =
++        assigns.iter().map(|(k, _)| k.clone()).collect();
++    let (funcs, prog) = match parse_full(&source, &initial_vars) {
+         Ok(x) => x,
+         Err(e) => {
+             eprintln!("awk: {}", e);
 diff --git a/src/parser.rs b/src/parser.rs
-index 8d4c63c..b2e7a4d 100644
+index 8d4c63c..f204886 100644
 --- a/src/parser.rs
 +++ b/src/parser.rs
-@@ -11,32 +11,48 @@
+@@ -11,32 +11,58 @@ pub struct Parser<'a> {
      // in print args, bare `>` is redirect not comparison
      no_gt: bool,
      // token already read from the lexer but not yet consumed
@@ -4534,8 +4516,16 @@ index 8d4c63c..b2e7a4d 100644
 +    // parse, in source order: gawk rejects calling one at
 +    // parse time (exit 1, nothing runs), while a name only
 +    // ever called is a runtime fatal (exit 2). Function
-+    // parameters seed the list for their body.
++    // parameters seed the list for their body, `-v` names
++    // seed the whole program, and the list is shared in
++    // textual order across rule and function-body units.
 +    var_names: Vec<String>,
++    // user functions defined so far in textual order: gawk
++    // rejects using one as a variable/array at parse time.
++    // A parameter may shadow another defined function, so
++    // param_names exempts those names in a function body.
++    defined_funcs: Vec<String>,
++    param_names: Vec<String>,
  }
  
  impl<'a> Parser<'a> {
@@ -4552,6 +4542,8 @@ index 8d4c63c..b2e7a4d 100644
 +            cur_spaced,
 +            func_names: Vec::new(),
 +            var_names: Vec::new(),
++            defined_funcs: Vec::new(),
++            param_names: Vec::new(),
          })
      }
  
@@ -4571,7 +4563,7 @@ index 8d4c63c..b2e7a4d 100644
          Ok(())
      }
  
-@@ -46,11 +62,11 @@
+@@ -46,11 +72,11 @@ impl<'a> Parser<'a> {
  
      /// Look one token ahead without consuming it.
      fn peek(&mut self) -> Result<Tok, String> {
@@ -4585,7 +4577,7 @@ index 8d4c63c..b2e7a4d 100644
          Ok(t)
      }
  
-@@ -248,10 +264,26 @@
+@@ -248,11 +274,27 @@ impl<'a> Parser<'a> {
              }
              Tok::Do => {
                  self.bump()?;
@@ -4602,7 +4594,7 @@ index 8d4c63c..b2e7a4d 100644
 +                // nested do-while body.
                  while matches!(self.cur, Tok::Newline) {
                      self.bump()?;
-+                }
+                 }
 +                if self.cur == Tok::Semicolon
 +                    && !matches!(&*body, Stmt::Block(_) | Stmt::Empty | Stmt::DoWhile(..))
 +                {
@@ -4610,18 +4602,19 @@ index 8d4c63c..b2e7a4d 100644
 +                    while matches!(self.cur, Tok::Newline) {
 +                        self.bump()?;
 +                    }
-                 }
++                }
                  self.eat(Tok::While)?;
                  self.eat(Tok::LParen)?;
-@@ -303,6 +335,7 @@
+                 let cond = self.parse_expr()?;
+@@ -303,6 +345,7 @@ impl<'a> Parser<'a> {
                      }
                      _ => return Err(format!("line {}: expected array name", self.line)),
                  };
-+                self.note_var(&name);
++                self.note_var(&name)?;
                  if self.cur == Tok::LBracket {
                      self.bump()?;
                      let mut idx = self.parse_expr()?;
-@@ -336,31 +369,28 @@
+@@ -336,31 +379,28 @@ impl<'a> Parser<'a> {
          // init
          let init = if self.cur == Tok::Semicolon {
              None
@@ -4667,15 +4660,15 @@ index 8d4c63c..b2e7a4d 100644
 +                }
 +                _ => return Err(format!("line {}: expected array", self.line)),
 +            };
-+            self.note_var(&name);
-+            self.note_var(&arr);
++            self.note_var(&name)?;
++            self.note_var(&arr)?;
 +            self.eat(Tok::RParen)?;
 +            let body = Box::new(self.parse_statement()?);
 +            return Ok(Stmt::ForIn(vec![name], arr, body));
          } else {
              let e = self.parse_expr()?;
              Some(Box::new(Stmt::Expr(e)))
-@@ -383,60 +413,6 @@
+@@ -383,60 +423,6 @@ impl<'a> Parser<'a> {
          Ok(Stmt::For(init, cond, step, body))
      }
  
@@ -4736,7 +4729,7 @@ index 8d4c63c..b2e7a4d 100644
      fn parse_print(&mut self, is_printf: bool) -> Result<Stmt, String> {
          self.bump()?; // print / printf
          let mut args = Vec::new();
-@@ -498,6 +474,116 @@
+@@ -498,6 +484,128 @@ impl<'a> Parser<'a> {
          self.parse_assign()
      }
  
@@ -4770,11 +4763,23 @@ index 8d4c63c..b2e7a4d 100644
 +    /// result (`gsub(/o/, "0", "foo")` just returns the count),
 +    /// so the folded forms stay accepted. Arity is checked here
 +    /// too; the interpreter indexed args[1] unchecked.
-+    /// Record a name used as a variable or array.
-+    fn note_var(&mut self, name: &str) {
++    /// Record a name used as a variable or array. Using a
++    /// function defined earlier in the program as a variable
++    /// or array is a parse error in gawk (exit 1, nothing
++    /// runs), unless a parameter shadows that function.
++    fn note_var(&mut self, name: &str) -> Result<(), String> {
++        if self.defined_funcs.iter().any(|f| f == name)
++            && !self.param_names.iter().any(|v| v == name)
++        {
++            return Err(format!(
++                "line {}: function `{}` called with space between name and `(`, or used as a variable or an array",
++                self.line, name
++            ));
++        }
 +        if !self.var_names.iter().any(|v| v == name) {
 +            self.var_names.push(name.to_string());
 +        }
++        Ok(())
 +    }
 +
 +    /// Record the base variable of a finished postfix
@@ -4782,17 +4787,17 @@ index 8d4c63c..b2e7a4d 100644
 +    /// `x(1)` alone stays a runtime unknown-function fatal
 +    /// and a later `x = 3` does not retroactively make the
 +    /// earlier call a parse error, as in gawk.
-+    fn note_postfix_var(&mut self, e: &Expr) {
++    fn note_postfix_var(&mut self, e: &Expr) -> Result<(), String> {
 +        match e {
 +            Expr::Var(name) => {
 +                let name = name.clone();
-+                self.note_var(&name);
++                self.note_var(&name)
 +            }
 +            Expr::Index(inner, _) => self.note_postfix_var(inner),
 +            Expr::PostInc(inner) | Expr::PostDec(inner) => {
 +                self.note_postfix_var(inner)
 +            }
-+            _ => {}
++            _ => Ok(()),
 +        }
 +    }
 +
@@ -4853,7 +4858,7 @@ index 8d4c63c..b2e7a4d 100644
      /// Right-associative assignment below ternary.
      fn parse_assign(&mut self) -> Result<Expr, String> {
          let lhs = self.parse_ternary()?;
-@@ -511,6 +597,9 @@
+@@ -511,6 +619,9 @@ impl<'a> Parser<'a> {
              Tok::PowAssign => 6,
              _ => return Ok(lhs),
          };
@@ -4863,11 +4868,11 @@ index 8d4c63c..b2e7a4d 100644
          self.bump()?;
          let rhs = self.parse_assign()?;
          let e = match op {
-@@ -569,11 +658,12 @@
+@@ -569,11 +680,12 @@ impl<'a> Parser<'a> {
              Tok::Ident(name) => {
                  let n = name.clone();
                  self.bump()?;
-+                self.note_var(&n);
++                self.note_var(&n)?;
                  Ok(Expr::Var(n))
              }
              Tok::Dollar => {
@@ -4877,15 +4882,15 @@ index 8d4c63c..b2e7a4d 100644
                  Ok(Expr::Field(Box::new(f)))
              }
              _ => Ok(Expr::Var("$0".into())),
-@@ -634,6 +724,7 @@
+@@ -634,6 +746,7 @@ impl<'a> Parser<'a> {
                          }
                          _ => return Err(format!("line {}: expected array name", self.line)),
                      };
-+                    self.note_var(&arr);
++                    self.note_var(&arr)?;
                      e = Expr::InArray(Box::new(e), arr);
                  }
                  _ => break,
-@@ -747,6 +838,25 @@
+@@ -747,6 +860,25 @@ impl<'a> Parser<'a> {
      }
  
      fn parse_pow(&mut self) -> Result<Expr, String> {
@@ -4911,7 +4916,7 @@ index 8d4c63c..b2e7a4d 100644
          let e = self.parse_unary()?;
          if self.cur == Tok::Caret || self.cur == Tok::StarStar {
              self.bump()?;
-@@ -759,6 +869,14 @@
+@@ -759,6 +891,14 @@ impl<'a> Parser<'a> {
  
      fn parse_unary(&mut self) -> Result<Expr, String> {
          match self.cur {
@@ -4926,7 +4931,7 @@ index 8d4c63c..b2e7a4d 100644
              Tok::Minus => {
                  self.bump()?;
                  let e = self.parse_unary()?;
-@@ -766,16 +884,23 @@
+@@ -766,16 +906,23 @@ impl<'a> Parser<'a> {
              }
              Tok::Plus => {
                  self.bump()?;
@@ -4951,7 +4956,7 @@ index 8d4c63c..b2e7a4d 100644
                  Ok(Expr::PreDec(Box::new(e)))
              }
              _ => self.parse_postfix(),
-@@ -783,10 +908,20 @@
+@@ -783,10 +930,20 @@ impl<'a> Parser<'a> {
      }
  
      fn parse_postfix(&mut self) -> Result<Expr, String> {
@@ -4973,7 +4978,7 @@ index 8d4c63c..b2e7a4d 100644
                      self.bump()?;
                      let mut idx = self.parse_expr()?;
                      if self.cur == Tok::Comma {
-@@ -802,6 +937,9 @@
+@@ -802,6 +959,9 @@ impl<'a> Parser<'a> {
                  }
                  Tok::LParen => {
                      if let Expr::Var(name) = &e {
@@ -4983,7 +4988,7 @@ index 8d4c63c..b2e7a4d 100644
                          let name = name.clone();
                          self.bump()?;
                          let mut args = Vec::new();
-@@ -816,23 +954,74 @@
+@@ -816,25 +976,76 @@ impl<'a> Parser<'a> {
                              }
                          }
                          self.eat(Tok::RParen)?;
@@ -5012,10 +5017,10 @@ index 8d4c63c..b2e7a4d 100644
                  _ => break,
              }
          }
-+        self.note_postfix_var(&e);
++        self.note_postfix_var(&e)?;
          Ok(e)
-+    }
-+
+     }
+ 
 +    /// The operand of `$`: `$2++`, `$i++`, `$NF++`, `$a[1]++` and
 +    /// `$f()++` increment the field, not the index (gawk), so the
 +    /// operand must not consume a trailing postfix `++`/`--` --
@@ -5057,10 +5062,12 @@ index 8d4c63c..b2e7a4d 100644
 +                self.parse_postfix_tail(e, false)
 +            }
 +        }
-     }
- 
++    }
++
      fn parse_primary(&mut self) -> Result<Expr, String> {
-@@ -868,7 +1057,7 @@
+         match std::mem::replace(&mut self.cur, Tok::Eof) {
+             Tok::Num(n) => {
+@@ -868,7 +1079,7 @@ impl<'a> Parser<'a> {
              }
              Tok::Dollar => {
                  self.bump()?;
@@ -5069,7 +5076,7 @@ index 8d4c63c..b2e7a4d 100644
                  Ok(Expr::Field(Box::new(field)))
              }
              Tok::LParen => {
-@@ -887,7 +1076,7 @@
+@@ -887,7 +1098,7 @@ impl<'a> Parser<'a> {
                  }
                  self.no_gt = saved;
                  self.eat(Tok::RParen)?;
@@ -5078,7 +5085,7 @@ index 8d4c63c..b2e7a4d 100644
              }
              Tok::Getline => {
                  // getline [var] [< file | | cmd]
-@@ -920,44 +1109,6 @@
+@@ -920,66 +1131,33 @@ impl<'a> Parser<'a> {
          }
      }
  
@@ -5123,12 +5130,319 @@ index 8d4c63c..b2e7a4d 100644
  }
  
  fn default_print() -> Stmt {
-@@ -968,8 +1119,47 @@
- pub fn parse_full(src: &str) -> Result<(Vec<FuncDef>, Program), String> {
-     let (funcs, rest) = split_functions(src)?;
-     let mut p = Parser::new(&rest)?;
-+    p.func_names = funcs.iter().map(|f| f.name.clone()).collect();
-     let prog = p.parse_program()?;
+     Stmt::Print(vec![Expr::Field(Box::new(Expr::Num(0.0)))], None)
+ }
+ 
+-/// Parse a program that may contain function definitions first.
+-pub fn parse_full(src: &str) -> Result<(Vec<FuncDef>, Program), String> {
+-    let (funcs, rest) = split_functions(src)?;
+-    let mut p = Parser::new(&rest)?;
+-    let prog = p.parse_program()?;
+-    Ok((funcs, prog))
+-}
+-
+-/// Split out `function name(a,b) { ... }` definitions from program text.
+-fn split_functions(src: &str) -> Result<(Vec<FuncDef>, String), String> {
+-    let mut funcs: Vec<FuncDef> = Vec::new();
+-    let mut out = String::new();
+-    let bytes = src.as_bytes();
+-    let i = 0usize;
+-    // naive but handles strings/comments via full re-parse of function chunks
+-    // Find "function" at top level by tokenizing whole file once
++/// Parse a program that may mix function definitions and
++/// rules in any order. `initial_vars` are the `-v` names:
++/// gawk treats them as variables defined before the program
++/// text, so calling one, or defining a function with that
++/// name, is a parse error (exit 1, nothing runs).
++///
++/// Units are parsed in textual order sharing one variable
++/// list, as gawk's symbol table does: a variable used in an
++/// earlier function body makes a later call a parse error,
++/// and a call textually before any variable use stays a
++/// runtime fatal (exit 2) even if a later unit assigns the
++/// name. Function parameters seed only their own body and
++/// do not leak into the shared list; other names used in a
++/// body are globals and do.
++pub fn parse_full(
++    src: &str,
++    initial_vars: &[String],
++) -> Result<(Vec<FuncDef>, Program), String> {
++    // Tokenize once to find function definitions (strings and
++    // comments are handled by the lexer, so a `function`
++    // inside either is not a definition).
+     let mut lx = Lexer::new(src);
+     let mut tokens: Vec<(Tok, usize, usize, usize)> = Vec::new(); // tok, line, start, end
+     loop {
+@@ -992,128 +1170,393 @@ fn split_functions(src: &str) -> Result<(Vec<FuncDef>, String), String> {
+             break;
+         }
+     }
+-    // Walk tokens; when Function, parse a function from source slice
+-    let out_tokens_kept = String::new();
++    // User function names up front (a body may call a function
++    // defined later); the spaced-call check needs them while
++    // parsing every unit below.
++    let func_names: Vec<String> = tokens
++        .windows(2)
++        .filter_map(|w| match (&w[0].0, &w[1].0) {
++            (Tok::Function, Tok::Ident(s)) => Some(s.clone()),
++            _ => None,
++        })
++        .collect();
++
++    let mut funcs: Vec<FuncDef> = Vec::new();
++    let mut rules: Vec<Rule> = Vec::new();
++    let mut var_names: Vec<String> = Vec::new();
++    for v in initial_vars {
++        if !var_names.iter().any(|x| x == v) {
++            var_names.push(v.clone());
++        }
++    }
++    let mut defined_funcs: Vec<String> = Vec::new();
++    // Rule text between function definitions is parsed as it
++    // is reached, so variable uses and calls keep textual
++    // order. Leading newlines restore true line numbers for
++    // a unit that starts part-way through the source.
++    let mut segment_start = 0usize;
++    let mut segment_line = 1usize;
+     let mut idx = 0usize;
+     while idx < tokens.len() {
+-        if tokens[idx].0 == Tok::Function {
+-            // find matching: function name ( params ) { stmts }
+-            let name = match &tokens[idx + 1].0 {
+-                Tok::Ident(s) => s.clone(),
+-                _ => return Err(format!("line {}: expected function name", tokens[idx].1)),
+-            };
+-            let mut j = idx + 2;
+-            if tokens[j].0 != Tok::LParen {
++        if tokens[idx].0 != Tok::Function {
++            idx += 1;
++            continue;
++        }
++        let segment = &src[segment_start..tokens[idx].2];
++        rules.extend(parse_rule_segment(
++            segment,
++            segment_line,
++            &func_names,
++            &mut var_names,
++            &defined_funcs,
++        )?);
++        // function name ( params ) { stmts }
++        let name = match &tokens[idx + 1].0 {
++            Tok::Ident(s) => s.clone(),
++            _ => {
+                 return Err(format!(
+-                    "line {}: expected ( after {}",
+-                    tokens[idx + 1].1,
+-                    name
++                    "line {}: expected function name",
++                    tokens[idx].1
+                 ));
+             }
+-            j += 1;
+-            let mut params = Vec::new();
+-            while tokens[j].0 != Tok::RParen {
+-                if let Tok::Ident(p) = &tokens[j].0 {
+-                    params.push(p.clone());
+-                } else if tokens[j].0 == Tok::Comma {
+-                    // ok
+-                } else {
+-                    return Err(format!("line {}: bad parameter list", tokens[j].1));
++        };
++        if is_builtin_fn(&name) {
++            return Err(format!(
++                "line {}: `{}' is a built-in function, it cannot be redefined",
++                tokens[idx + 1].1, name
++            ));
++        }
++        if var_names.iter().any(|v| v == &name)
++            || defined_funcs.iter().any(|f| f == &name)
++        {
++            return Err(format!(
++                "line {}: function name `{}' previously defined",
++                tokens[idx + 1].1, name
++            ));
++        }
++        let mut j = idx + 2;
++        if tokens[j].0 != Tok::LParen {
++            return Err(format!(
++                "line {}: expected ( after {}",
++                tokens[idx + 1].1,
++                name
++            ));
++        }
++        j += 1;
++        let mut params: Vec<String> = Vec::new();
++        while tokens[j].0 != Tok::RParen {
++            if let Tok::Ident(p) = &tokens[j].0 {
++                if p == &name {
++                    return Err(format!(
++                        "line {}: function `{}': cannot use function name as parameter name",
++                        tokens[j].1, name
++                    ));
+                 }
+-                j += 1;
+-            }
+-            j += 1; // )
+-            // body must be {
+-            if tokens[j].0 != Tok::LBrace {
++                if let Some(first) = params.iter().position(|x| x == p) {
++                    return Err(format!(
++                        "line {}: function `{}': parameter #{}, `{}', duplicates parameter #{}",
++                        tokens[j].1,
++                        name,
++                        params.len() + 1,
++                        p,
++                        first + 1
++                    ));
++                }
++                params.push(p.clone());
++            } else if tokens[j].0 == Tok::Comma {
++                // ok
++            } else {
+                 return Err(format!(
+-                    "line {}: expected {{ after function {}",
+-                    tokens[j].1, name
++                    "line {}: bad parameter list",
++                    tokens[j].1
+                 ));
+             }
+-            // find matching brace by depth
+-            let mut depth = 0i32;
+-            let body_start_tok = j;
+-            loop {
+-                match tokens[j].0 {
+-                    Tok::LBrace => depth += 1,
+-                    Tok::RBrace => {
+-                        depth -= 1;
+-                        if depth == 0 {
+-                            break;
+-                        }
+-                    }
+-                    Tok::Eof => {
+-                        return Err(format!(
+-                            "line {}: unclosed function {}",
+-                            tokens[body_start_tok].1, name
+-                        ));
++            j += 1;
++        }
++        j += 1; // )
++        if tokens[j].0 != Tok::LBrace {
++            return Err(format!(
++                "line {}: expected {{ after function {}",
++                tokens[j].1, name
++            ));
++        }
++        // find matching brace by depth
++        let mut depth = 0i32;
++        let body_start_tok = j;
++        loop {
++            match tokens[j].0 {
++                Tok::LBrace => depth += 1,
++                Tok::RBrace => {
++                    depth -= 1;
++                    if depth == 0 {
++                        break;
+                     }
+-                    _ => {}
+                 }
+-                j += 1;
++                Tok::Eof => {
++                    return Err(format!(
++                        "line {}: unclosed function {}",
++                        tokens[body_start_tok].1, name
++                    ));
++                }
++                _ => {}
+             }
+-            let body_end_tok = j;
+-            // extract source from body_start to body_end
+-            let start = tokens[body_start_tok].2;
+-            let end = tokens[body_end_tok].3;
+-            let body_src = &src[start..end];
+-            let mut bp = Parser::new(body_src)?;
+-            let body = bp.parse_block_stmt()?;
+-            funcs.push(FuncDef {
+-                name,
+-                params,
+-                body: Rc::new(body),
+-            });
+-            idx = body_end_tok + 1;
+-            out.push(' '); // placeholder: remove function from remaining program
+-            continue;
++            j += 1;
+         }
+-        // copy source for this token range into out (rebuild remaining program)
+-        // Better: mark ranges to skip
+-        idx += 1;
+-    }
+-    // Rebuild program source excluding function spans
+-    let mut skip: Vec<(usize, usize)> = Vec::new();
+-    idx = 0;
+-    while idx < tokens.len() {
+-        if tokens[idx].0 == Tok::Function {
+-            let mut j = idx + 1;
+-            while tokens[j].0 != Tok::LBrace {
+-                j += 1;
++        let body_end_tok = j;
++        let body_src = format!(
++            "{}{}",
++            "\n".repeat(tokens[body_start_tok].1 - 1),
++            &src[tokens[body_start_tok].2..tokens[body_end_tok].3]
++        );
++        let mut bp = Parser::new(&body_src)?;
++        bp.func_names = func_names.clone();
++        bp.var_names = var_names.clone();
++        for p in &params {
++            if !bp.var_names.iter().any(|v| v == p) {
++                bp.var_names.push(p.clone());
+             }
+-            let mut depth = 0i32;
+-            loop {
+-                match tokens[j].0 {
+-                    Tok::LBrace => depth += 1,
+-                    Tok::RBrace => {
+-                        depth -= 1;
+-                        if depth == 0 {
+-                            break;
+-                        }
+-                    }
+-                    _ => {}
+-                }
+-                j += 1;
++        }
++        bp.defined_funcs = defined_funcs.clone();
++        bp.defined_funcs.push(name.clone());
++        bp.param_names = params.clone();
++        let body = bp.parse_block_stmt()?;
++        // Globals used in the body join the shared list;
++        // parameters are local and do not.
++        for v in &bp.var_names {
++            if !params.iter().any(|p| p == v)
++                && !var_names.iter().any(|x| x == v)
++            {
++                var_names.push(v.clone());
++            }
++        }
++        defined_funcs.push(name.clone());
++        funcs.push(FuncDef {
++            name,
++            params,
++            body: Rc::new(body),
++        });
++        segment_start = tokens[body_end_tok].3;
++        segment_line = tokens[body_end_tok].1;
++        idx = body_end_tok + 1;
++    }
++    let segment = &src[segment_start..];
++    rules.extend(parse_rule_segment(
++        segment,
++        segment_line,
++        &func_names,
++        &mut var_names,
++        &defined_funcs,
++    )?);
++    let prog = Program::Rules(rules);
 +    // gawk rejects next/nextfile directly in a BEGIN/END
 +    // action at parse time (nothing runs, exit 1); inside a
 +    // function they are legal and act on the calling rule
@@ -5144,10 +5458,38 @@ index 8d4c63c..b2e7a4d 100644
 +                && let Some(kw) = find_next(action)
 +            {
 +                return Err(format!("`{}' used in {} action", kw, w));
-+            }
-+        }
-+    }
-     Ok((funcs, prog))
+             }
+-            skip.push((tokens[idx].2, tokens[j].3));
+-            idx = j + 1;
+-        } else {
+-            idx += 1;
+         }
+     }
+-    let mut last = 0usize;
+-    for (s, e) in skip {
+-        out.push_str(&src[last..s]);
+-        last = e;
++    Ok((funcs, prog))
++}
++
++/// Parse one run of rule text between function definitions,
++/// sharing the caller's variable list so textual order is
++/// preserved across units.
++fn parse_rule_segment(
++    segment: &str,
++    segment_line: usize,
++    func_names: &[String],
++    var_names: &mut Vec<String>,
++    defined_funcs: &[String],
++) -> Result<Vec<Rule>, String> {
++    let src = format!("{}{}", "\n".repeat(segment_line - 1), segment);
++    let mut p = Parser::new(&src)?;
++    p.func_names = func_names.to_vec();
++    p.var_names = var_names.clone();
++    p.defined_funcs = defined_funcs.to_vec();
++    let Program::Rules(rules) = p.parse_program()?;
++    *var_names = p.var_names;
++    Ok(rules)
 +}
 +
 +/// First `next`/`nextfile` statement nested in `st`, if any.
@@ -5167,37 +5509,15 @@ index 8d4c63c..b2e7a4d 100644
 +            .or_else(|| find_next(body)),
 +        Stmt::ForIn(_, _, body) => find_next(body),
 +        _ => None,
-+    }
+     }
+-    out.push_str(&src[last..]);
+-    let _ = out_tokens_kept;
+-    let _ = i;
+-    let _ = bytes;
+-    Ok((funcs, out))
  }
  
- /// Split out `function name(a,b) { ... }` definitions from program text.
-@@ -992,6 +1182,16 @@
-             break;
-         }
-     }
-+    // User function names up front (a body may call a function
-+    // defined later); the spaced-call check needs them while
-+    // parsing bodies below.
-+    let func_names: Vec<String> = tokens
-+        .windows(2)
-+        .filter_map(|w| match (&w[0].0, &w[1].0) {
-+            (Tok::Function, Tok::Ident(s)) => Some(s.clone()),
-+            _ => None,
-+        })
-+        .collect();
-     // Walk tokens; when Function, parse a function from source slice
-     let out_tokens_kept = String::new();
-     let mut idx = 0usize;
-@@ -1058,6 +1258,8 @@
-             let end = tokens[body_end_tok].3;
-             let body_src = &src[start..end];
-             let mut bp = Parser::new(body_src)?;
-+            bp.func_names = func_names.clone();
-+            bp.var_names = params.clone();
-             let body = bp.parse_block_stmt()?;
-             funcs.push(FuncDef {
-                 name,
-@@ -1117,3 +1319,150 @@
+ fn lx_pos(lx: &Lexer) -> usize {
      // expose pos via a method - add to Lexer
      lx.pos()
  }
@@ -5352,7 +5672,7 @@ diff --git a/src/value.rs b/src/value.rs
 index 3e324db..cd11b9e 100644
 --- a/src/value.rs
 +++ b/src/value.rs
-@@ -5,9 +5,21 @@
+@@ -5,9 +5,21 @@ use std::collections::HashMap;
  use std::rc::Rc;
  
  /// Awk scalar: string and/or number (strnum for input fields).
@@ -5375,7 +5695,7 @@ index 3e324db..cd11b9e 100644
      pub n: f64,
      /// true if value came from input and looks numeric (strnum)
      pub strnum: bool,
-@@ -15,16 +27,35 @@
+@@ -15,16 +27,35 @@ pub struct Scalar {
      pub uninit: bool,
      /// true if the value is a number, string part derived via CONVFMT
      pub numval: bool,
@@ -5412,7 +5732,7 @@ index 3e324db..cd11b9e 100644
          }
      }
  
-@@ -33,35 +64,52 @@
+@@ -33,35 +64,52 @@ impl Scalar {
          let s = s.into();
          let n = parse_num(&s);
          Scalar {
@@ -5470,7 +5790,7 @@ index 3e324db..cd11b9e 100644
          }
      }
  
-@@ -70,43 +118,123 @@
+@@ -70,43 +118,123 @@ impl Scalar {
          if self.uninit { 0.0 } else { self.n }
      }
  
@@ -5602,7 +5922,7 @@ index 3e324db..cd11b9e 100644
      }
  }
  
-@@ -124,6 +252,23 @@
+@@ -124,6 +252,23 @@ impl Value {
          Value::Scalar(Scalar::empty())
      }
  
@@ -5626,21 +5946,20 @@ index 3e324db..cd11b9e 100644
      pub fn num(n: f64) -> Self {
          Value::Scalar(Scalar::from_num(n))
      }
-@@ -155,8 +300,37 @@
+@@ -155,10 +300,39 @@ impl Value {
      }
  
      pub fn to_str(&self) -> String {
 -        self.as_scalar().as_str().to_string()
--    }
 +        let s = self.as_scalar();
 +        if !s.uninit && s.numval {
 +            num_to_str(s.n)
 +        } else {
 +            s.as_str().to_string()
 +        }
-+    }
-+}
-+
+     }
+ }
+ 
 +/// Exact value of a short signed-integer string, or None. At most
 +/// 15 digits keeps every intermediate below 2^53, so the result is
 +/// bit-identical to parsing the same string as f64, and such a
@@ -5663,15 +5982,15 @@ index 3e324db..cd11b9e 100644
 +        v = v * 10.0 + (d - b'0') as f64;
 +    }
 +    Some(sign * v)
- }
- 
- /// Parse awk numeric string: longest valid numeric prefix (POSIX).
-@@ -257,6 +431,20 @@
- /// True when the scalar participates in numeric comparison (number or strnum).
- pub fn is_numlike(s: &Scalar) -> bool {
-     !s.uninit && (s.numval || s.strnum)
 +}
 +
+ /// Parse awk numeric string: longest valid numeric prefix (POSIX).
+ pub(crate) fn parse_num(s: &str) -> f64 {
+     let t = s.trim_start();
+@@ -259,6 +433,20 @@ pub fn is_numlike(s: &Scalar) -> bool {
+     !s.uninit && (s.numval || s.strnum)
+ }
+ 
 +/// Effective string for the string branch of cmp_scalar: a numval
 +/// formats on demand exactly as the eagerly stored string did
 +/// (num_to_str was the from_num/set_num format), so mixed
@@ -5684,10 +6003,12 @@ index 3e324db..cd11b9e 100644
 +    } else {
 +        std::borrow::Cow::Borrowed(s.as_str())
 +    }
- }
- 
++}
++
  /// Compare two scalars per awk rules: uninit equals 0 and "", numbers
-@@ -270,7 +458,7 @@
+ /// compare numerically, everything else compares as string.
+ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
+@@ -270,7 +458,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
                      .partial_cmp(&b.num())
                      .unwrap_or(std::cmp::Ordering::Equal)
              } else {
@@ -5696,7 +6017,7 @@ index 3e324db..cd11b9e 100644
              }
          }
          (false, true) => {
-@@ -279,7 +467,7 @@
+@@ -279,7 +467,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
                      .partial_cmp(&0.0)
                      .unwrap_or(std::cmp::Ordering::Equal)
              } else {
@@ -5705,7 +6026,7 @@ index 3e324db..cd11b9e 100644
              }
          }
          (false, false) => {
-@@ -288,7 +476,7 @@
+@@ -288,7 +476,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
                      .partial_cmp(&b.num())
                      .unwrap_or(std::cmp::Ordering::Equal)
              } else {
