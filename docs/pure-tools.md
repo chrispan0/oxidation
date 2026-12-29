@@ -928,6 +928,42 @@ Six layers, all recorded, none overstated:
   verified against MPFR -- and a pattern-only rule on the
   same line before a function definition). Crate tests
   39/39. Binary 2,552,712 -> 2,560,904 B (fat LTO).
+  A twenty-third step closes the two awk gaps the
+  twenty-second step left. A pattern-only rule on the same
+  line before a function definition (`NR==1 function
+  f(){...}`) was read as a complete rule; it is now a
+  syntax error, exit 1, as in gawk (a newline or `;`
+  before `function` still makes it a rule, a
+  backslash-newline continuation does not). And `-v`
+  names were accepted unchecked: an illegal name
+  (`-v 1x=3`), a keyword or built-in (`-v length=3`,
+  `-v BEGIN=3`, `-v fflush=3`) and an array name
+  (`-v ENVIRON=3`, `-v PROCINFO=3`) are now fatal,
+  exit 2, with gawk's wording, before the program is
+  parsed (a missing `-f` source file is still reported
+  first); operand assignments (`length=3` after the
+  program) are fatal the same way when reached, after
+  BEGIN. `-v ARGV=3` stays silently ignored, as in
+  gawk, while an `ARGV=3` operand is fatal. The same
+  top-level rule-form family: BEGIN/END without an
+  action, a pattern followed by a bare statement
+  (`NR==1 print`; `print`/`printf` no longer continue a
+  concatenation), and stray `;` empty rules are parse
+  errors, while a function body brace or a parameter
+  after a comma may sit on a later line, and a function
+  whose `{` is not on line 1 parses again (the
+  twenty-second step's line-number newlines broke it).
+  Redefining `fflush`/`patsplit` and the gettext
+  built-ins is also rejected now. A 173-case
+  differential vs gawk 5.3.1 (pattern/function layout,
+  rule termination, `-v` and operand name validation,
+  general sample): 170 cases match gawk on stdout+exit,
+  98 previously failing cases now match, 0 regressions;
+  the 3 remaining mismatches are pre-existing and
+  unchanged (chained comparisons `1==1==1`, juxtaposed
+  statements `print 1 print 2`, and BEGINFILE/ENDFILE
+  not implemented). Crate tests 39/39. Binary
+  2,560,904 -> 2,569,096 B (fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
