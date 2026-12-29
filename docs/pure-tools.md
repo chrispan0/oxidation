@@ -1534,6 +1534,36 @@ Six layers, all recorded, none overstated:
   status; `-fprint` to a full device now reports once instead
   of once per entry, like GNU. Same drop/fail-closed rule as
   the patch above.
+- **find time predicates, `-used`, `-warn`, `-printf %S` and
+  `-ls` match GNU (local patch).** Measured 2026-12-29 on BITSoc
+  against GNU findutils 4.10: `-daystart` ages were one day too
+  small (yesterday's files matched `-daystart -mtime 0`, so a
+  cleanup script keyed on it acts a day early), fractional time
+  arguments (`-mtime 0.5`, `-mmin +60.5`) were rejected where GNU
+  accepts them, the minute predicates used the day window instead
+  of GNU's shifted one (a file modified 30 seconds ago matches
+  `-mmin 1`), and `-used`, `-warn`/`-nowarn` and
+  `-ignore_readdir_race`/`-noignore_readdir_race` were unknown
+  predicates. `-printf %S` printed one decimal (`1365.3`) instead
+  of C `%g` (`1365.33`, honouring precision and flags), `-ls` led
+  every line with a space, printed character/block device sizes
+  as `0` instead of major/minor, and left spaces, newlines and
+  non-ASCII bytes in names unescaped where GNU backslash-escapes
+  them; `-files0-from` reported an invalid zero-length name but
+  exited 0. All fixed in
+  `packaging/tools/patches/findutils-0.11.0-time-gnu.patch`,
+  applied last by `build-tools.sh`; `-warn` emits the
+  `-name`-pattern-with-`/` warning and `-ignore_readdir_race`
+  ignores vanished non-starting-point entries. 438-case
+  differential (predicates, actions, operators, symlink modes,
+  errors; stdout and exit code compared, traversal sorted):
+  341 matching before, 418 after, 77 fixed, 0 regressions. The
+  20 remaining differences are `-regextype
+  posix-egrep`/`posix-awk`/`gnu-awk` and `-printf %Z` (SELinux
+  context) failing loudly, `--help`/`--version` text, and
+  fixture inode/ctime columns that differ between the two
+  fixture copies. No parity or speed claim. Same
+  drop/fail-closed rule as the patches above.
 - **`grep -c` on a binary file counts matching lines, not GNU's
   count.** Measured 2026-12-26: for a file whose one matching
   line holds two matches around a NUL, GNU `grep -c` prints 2
@@ -1541,19 +1571,16 @@ Six layers, all recorded, none overstated:
   `grep -a -c` agrees with GNU and is the line count to use in
   scripts. Runs as a NOTE case in the conformance gate.
 - **Some GNU find predicates are not implemented, and fail
-  loudly.** Measured 2026-12-26 against findutils 0.11.0:
-  `-warn`, `-nowarn`, `-ignore_readdir_race`, `-used`, `-context`
-  (SELinux), and `-D` (debug) each exit 1 with
-  `find: unknown predicate`, and `-regextype posix-awk`/`gnu-awk`
-  exit 1 as an invalid regex type (the `emacs`, `posix-basic` and
+  loudly.** Measured 2026-12-26 and 2026-12-29 against
+  findutils 0.11.0: `-context` (SELinux) and `-D` (debug, before
+  the paths) each exit 1 with `find: unknown predicate`,
+  `-printf %Z` prints literally with a warning, and
+  `-regextype posix-egrep`/`posix-awk`/`gnu-awk` exit 1 as an
+  invalid regex type (the `emacs`, `grep`, `posix-basic` and
   `posix-extended` types match GNU) — never silently ignored, so
   a script using one fails visibly rather than searching wrong.
-  `-warn`/`-nowarn`/`-ignore_readdir_race` and the two awk
-  regextypes run as NOTE cases in the
-  conformance gate. Everything in the layer-3 corpus above
-  matched GNU, including `-exec`/`-printf`/`-prune` actions tested
-  there; `--help`/`--version` text is uutils', not
-  GNU's.
+  The two awk regextypes run as NOTE cases in the conformance
+  gate. `--help`/`--version` text is uutils', not GNU's.
 - **No `egrep`/`fgrep` symlinks.** The pinned grep does not honour
   argv0 for them (measured: `fgrep 'f.o'` matched `foo` as a
   regex), so a symlink would silently run the wrong matcher.

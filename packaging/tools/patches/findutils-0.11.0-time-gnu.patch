@@ -1,0 +1,1109 @@
+Fix find time predicates, -used, -warn, -printf %S and -ls
+
+Measured against GNU findutils 4.10 (2026-12-29 differential,
+docs/pure-tools.md): findutils 0.11.0 counted -daystart ages one
+day too small (yesterday's files matched -daystart -mtime 0),
+rejected fractional time arguments (-mtime 0.5, -mmin +60.5),
+used the day window for the minute predicates instead of GNU's
+shifted one, and lacked -used, -warn/-nowarn and
+-ignore_readdir_race/-noignore_readdir_race. -printf %S printed
+one decimal instead of C %g, -ls led with a space, printed
+device sizes as 0 and left special characters in names
+unescaped, and -files0-from exited 0 on an invalid zero-length
+name.
+
+Oxidation Pure local patch, applied by
+packaging/tools/build-tools.sh to the pinned crates.io
+findutils 0.11.0 source (sha256-verified), after the newerxy,
+xargs-gnu and find-speed patches. Drop it when a pin bump
+carries the fixes upstream; the conformance gate
+(scripts/pure-tools-conformance.sh) checks the behaviour.
+
+--- a/src/find/matchers/ls.rs
++++ b/src/find/matchers/ls.rs
+@@ -28,6 +28,34 @@
+     )
+ }
+ 
++/// Escape a path the way GNU find's `-ls` does: spaces, quotes and
++/// backslashes get a backslash, the usual control characters get
++/// their C escapes, and every other non-printable or non-ASCII byte
++/// is written as a three-digit octal escape. Without this a name
++/// containing a newline splits one `-ls` line into two.
++#[cfg(unix)]
++fn escape_ls_path(path: &std::path::Path) -> String {
++    use std::os::unix::ffi::OsStrExt;
++    let mut out = String::new();
++    for &byte in path.as_os_str().as_bytes() {
++        match byte {
++            b'\x07' => out.push_str("\\a"),
++            b'\x08' => out.push_str("\\b"),
++            b'\x0c' => out.push_str("\\f"),
++            b'\n' => out.push_str("\\n"),
++            b'\r' => out.push_str("\\r"),
++            b'\t' => out.push_str("\\t"),
++            b'\x0b' => out.push_str("\\v"),
++            b' ' => out.push_str("\\ "),
++            b'"' => out.push_str("\\\""),
++            b'\\' => out.push_str("\\\\"),
++            0x21..=0x7e => out.push(byte as char),
++            _ => out.push_str(&format!("\\{byte:03o}")),
++        }
++    }
++    out
++}
++
+ use super::{Matcher, MatcherIO, StdoutErrors, WalkEntry};
+ 
+ #[cfg(windows)]
+@@ -126,23 +154,36 @@
+                     .unwrap_or_else(|_| metadata.gid().to_string())
+             })
+             .clone();
+-        let size = metadata.size();
++        // Character and block devices show major, minor in the size
++        // column, as `ls -l` does, not a byte count of zero.
++        let size = {
++            use std::os::unix::fs::FileTypeExt;
++            let file_type = metadata.file_type();
++            if file_type.is_char_device() || file_type.is_block_device() {
++                let rdev = metadata.rdev();
++                let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & 0xffff_f000);
++                let minor = (rdev & 0xff) | ((rdev >> 12) & 0xffff_ff00);
++                format!("{major:>3}, {minor:>3}")
++            } else {
++                metadata.size().to_string()
++            }
++        };
+         let last_modified = {
+             let system_time = metadata.modified().unwrap();
+             let local: DateTime<chrono::Local> = system_time.into();
+             format_ls_date(local)
+         };
+-        let mut path = file_info.path().to_string_lossy().into_owned();
++        let mut path = escape_ls_path(file_info.path());
+         if file_info.file_type().is_symlink() {
+             if let Ok(target) = std::fs::read_link(file_info.path()) {
+                 path.push_str(" -> ");
+-                path.push_str(&target.to_string_lossy());
++                path.push_str(&escape_ls_path(&target));
+             }
+         }
+ 
+         match writeln!(
+             out,
+-            " {:<4} {:>6} {:<10} {:>3} {:<8} {:<8} {:>8} {} {}",
++            "{:>9} {:>6} {:<10} {:>3} {:<8} {:<8} {:>8} {} {}",
+             inode_number,
+             number_of_blocks,
+             permission,
+--- a/src/find/matchers/mod.rs
++++ b/src/find/matchers/mod.rs
+@@ -54,7 +54,7 @@
+ use self::stat::{InodeMatcher, LinksMatcher};
+ use self::time::{
+     FileAgeRangeMatcher, FileTimeMatcher, FileTimeType, NewerMatcher, NewerOptionMatcher,
+-    NewerOptionType, NewerTimeMatcher,
++    NewerOptionType, NewerTimeMatcher, TimeValue, UsedMatcher,
+ };
+ use self::type_matcher::{TypeMatcher, XtypeMatcher};
+ use self::user::{NoUserMatcher, UserMatcher};
+@@ -324,15 +324,6 @@
+             Self::LessThan(limit) => value < limit,
+         }
+     }
+-
+-    /// same as matches, but takes a signed value
+-    fn imatches(&self, value: i64) -> bool {
+-        match *self {
+-            Self::MoreThan(limit) => value >= 0 && (value as u64) > limit,
+-            Self::EqualTo(limit) => value >= 0 && (value as u64) == limit,
+-            Self::LessThan(limit) => value < 0 || (value as u64) < limit,
+-        }
+-    }
+ }
+ 
+ /// Builds a single `AndMatcher` containing the Matcher objects corresponding
+@@ -397,6 +388,98 @@
+     )))
+ }
+ 
++/// Parse a time-predicate argument (`-mtime`, `-amin`, `-used`, ...).
++/// GNU find takes an optional leading `+`/`-` as the comparison, then
++/// a floating-point number of days/minutes via strtod: fractional
++/// values (`0.5`, `1.`, `.5`, `1e2`), a second sign (`+-1` is "more
++/// than -1"), leading whitespace after the comparison sign, hex
++/// floats and `inf` are all accepted; `nan`, trailing junk and
++/// overflow to infinity are errors.
++fn convert_arg_to_time_value(
++    option_name: &str,
++    value_as_string: &str,
++) -> Result<TimeValue, Box<dyn Error>> {
++    let (comparison, rest) = match value_as_string.strip_prefix('+') {
++        Some(rest) => (1, rest),
++        None => match value_as_string.strip_prefix('-') {
++            Some(rest) => (-1, rest),
++            None => (0, value_as_string),
++        },
++    };
++    let number = rest.trim_start();
++    let value = parse_strtod(number).ok_or_else(|| {
++        Box::<dyn Error>::from(format!(
++            "invalid argument `{value_as_string}' to `{option_name}'"
++        ))
++    })?;
++    Ok(match comparison {
++        1 => TimeValue::MoreThan(value),
++        -1 => TimeValue::LessThan(value),
++        _ => TimeValue::EqualTo(value),
++    })
++}
++
++/// strtod, as far as GNU find's time arguments need it. Returns None
++/// for anything strtod would not consume in full, for NaN (which GNU
++/// find rejects by name), and for a finite literal that overflows.
++fn parse_strtod(s: &str) -> Option<f64> {
++    if s.is_empty() {
++        return None;
++    }
++    let lower = s.to_ascii_lowercase();
++    let unsigned = lower.strip_prefix(['+', '-']).unwrap_or(&lower);
++    if unsigned.starts_with("nan") {
++        return None;
++    }
++    if let Some(hex) = unsigned.strip_prefix("0x") {
++        return parse_hex_float(s, hex);
++    }
++    let value: f64 = s.parse().ok()?;
++    if value.is_nan() {
++        return None;
++    }
++    if value.is_infinite() && !unsigned.starts_with("inf") {
++        // A finite literal such as 1e999 overflowed; GNU find errors.
++        return None;
++    }
++    Some(value)
++}
++
++/// Hexadecimal float (`0x10`, `0x1.8p1`), which Rust's parser rejects
++/// but strtod accepts. `hex` is the part after `0x`, lowercased;
++/// `original` carries the sign.
++fn parse_hex_float(original: &str, hex: &str) -> Option<f64> {
++    let (mantissa, exponent) = match hex.split_once('p') {
++        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
++        None => (hex, 0),
++    };
++    let (int_part, frac_part) = match mantissa.split_once('.') {
++        Some((int_part, frac_part)) => (int_part, frac_part),
++        None => (mantissa, ""),
++    };
++    if int_part.is_empty() && frac_part.is_empty() {
++        return None;
++    }
++    let mut value = 0.0f64;
++    for digit in int_part.chars() {
++        value = value * 16.0 + digit.to_digit(16)? as f64;
++    }
++    let mut place = 1.0 / 16.0;
++    for digit in frac_part.chars() {
++        value += digit.to_digit(16)? as f64 * place;
++        place /= 16.0;
++    }
++    let value = value * 2f64.powi(exponent);
++    if !value.is_finite() && value != 0.0 {
++        return None;
++    }
++    Some(if original.starts_with('-') {
++        -value
++    } else {
++        value
++    })
++}
++
+ fn convert_arg_to_comparable_value_and_suffix(
+     option_name: &str,
+     value_as_string: &str,
+@@ -551,6 +634,9 @@
+     Help,
+     Version,
+     Files0From,
++    Used,
++    Warn,
++    IgnoreReaddirRace,
+     /// Not in [`PREDICATES`]: a `-newerXY` form, or an unknown predicate.
+     Other,
+ }
+@@ -636,6 +722,11 @@
+     ("-version", Predicate::Version),
+     ("--version", Predicate::Version),
+     ("-files0-from", Predicate::Files0From),
++    ("-used", Predicate::Used),
++    ("-warn", Predicate::Warn),
++    ("-nowarn", Predicate::Warn),
++    ("-ignore_readdir_race", Predicate::IgnoreReaddirRace),
++    ("-noignore_readdir_race", Predicate::IgnoreReaddirRace),
+ ];
+ 
+ fn lookup_predicate(arg: &str) -> Predicate {
+@@ -785,6 +876,22 @@
+                 if i >= args.len() - 1 {
+                     return Err(missing_argument_error(args, i).into());
+                 }
++                if config.warn && args[i + 1].contains('/') {
++                    // The one GNU -warn diagnostic scripts can trip
++                    // over: -name matches basenames, so a pattern with
++                    // a '/' can never match.
++                    let suggestion = if args[i].starts_with("-i") {
++                        "-iwholename"
++                    } else {
++                        "-wholename"
++                    };
++                    eprintln!(
++                        "find: warning: '{}' matches against basenames only, but the given \
++                         pattern contains a directory separator ('/'), thus the expression \
++                         will evaluate to false all the time. Did you mean '{suggestion}'?",
++                        args[i]
++                    );
++                }
+                 i += 1;
+                 Some(NameMatcher::new(args[i], args[i - 1].starts_with("-i")).into_box())
+             }
+@@ -855,7 +962,7 @@
+                 if i >= args.len() - 1 {
+                     return Err(missing_argument_error(args, i).into());
+                 }
+-                let days = convert_arg_to_comparable_value(args[i], args[i + 1])?;
++                let days = convert_arg_to_time_value(args[i], args[i + 1])?;
+                 i += 1;
+                 Some(FileTimeMatcher::new(file_time_type, days, config.today_start).into_box())
+             }
+@@ -863,7 +970,7 @@
+                 if i >= args.len() - 1 {
+                     return Err(missing_argument_error(args, i).into());
+                 }
+-                let minutes = convert_arg_to_comparable_value(args[i], args[i + 1])?;
++                let minutes = convert_arg_to_time_value(args[i], args[i + 1])?;
+                 i += 1;
+                 Some(
+                     FileAgeRangeMatcher::new(file_time_type, minutes, config.today_start)
+@@ -1199,6 +1306,27 @@
+                 Some(TrueMatcher.into_box())
+             }
+ 
++            Predicate::Used => {
++                if i >= args.len() - 1 {
++                    return Err(missing_argument_error(args, i).into());
++                }
++                let days = convert_arg_to_time_value(args[i], args[i + 1])?;
++                i += 1;
++                Some(UsedMatcher::new(days).into_box())
++            }
++            Predicate::Warn => {
++                // GNU find's -warn/-nowarn only gate its own warnings
++                // (for example a -name pattern containing '/'). This
++                // implementation does not emit those warnings, so both
++                // spellings are accepted and change nothing, rather
++                // than failing scripts that pass them.
++                config.warn = args[i] == "-warn";
++                Some(TrueMatcher.into_box())
++            }
++            Predicate::IgnoreReaddirRace => {
++                config.ignore_readdir_race = args[i] == "-ignore_readdir_race";
++                Some(TrueMatcher.into_box())
++            }
+             Predicate::Other => {
+                 // Match GNU find wording for unknown predicates.
+                 let Some((x_option, y_option)) = parse_str_to_newer_args(args[i]) else {
+@@ -1756,94 +1884,14 @@
+     }
+ 
+     #[test]
+-    fn comparable_value_imatches() {
+-        assert!(
+-            !ComparableValue::LessThan(0).imatches(0),
+-            "0 should not be less than 0"
+-        );
+-        assert!(
+-            ComparableValue::LessThan(u64::MAX).imatches(0),
+-            "0 should be less than max_value"
+-        );
+-        assert!(
+-            !ComparableValue::LessThan(0).imatches(i64::MAX),
+-            "max_value should not be less than 0"
+-        );
+-        assert!(
+-            ComparableValue::LessThan(u64::MAX).imatches(i64::MAX),
+-            "max_value should be less than max_value"
+-        );
+-        assert!(
+-            ComparableValue::LessThan(0).imatches(i64::MIN),
+-            "min_value should be less than 0"
+-        );
+-        assert!(
+-            ComparableValue::LessThan(u64::MAX).imatches(i64::MIN),
+-            "min_value should be less than max_value"
+-        );
+-
+-        assert!(
+-            ComparableValue::EqualTo(0).imatches(0),
+-            "0 should be equal to 0"
+-        );
+-        assert!(
+-            !ComparableValue::EqualTo(u64::MAX).imatches(0),
+-            "0 should not be equal to max_value"
+-        );
+-        assert!(
+-            !ComparableValue::EqualTo(0).imatches(i64::MAX),
+-            "max_value should not be equal to 0"
+-        );
+-        assert!(
+-            !ComparableValue::EqualTo(u64::MAX).imatches(i64::MAX),
+-            "max_value should not be equal to i64::max_value"
+-        );
+-        assert!(
+-            ComparableValue::EqualTo(i64::MAX as u64).imatches(i64::MAX),
+-            "i64::max_value should be equal to i64::max_value"
+-        );
+-        assert!(
+-            !ComparableValue::EqualTo(0).imatches(i64::MIN),
+-            "min_value should not be equal to 0"
+-        );
+-        assert!(
+-            !ComparableValue::EqualTo(u64::MAX).imatches(i64::MIN),
+-            "min_value should not be equal to max_value"
+-        );
+-
+-        assert!(
+-            !ComparableValue::MoreThan(0).imatches(0),
+-            "0 should not be more than 0"
+-        );
+-        assert!(
+-            !ComparableValue::MoreThan(u64::MAX).imatches(0),
+-            "0 should not be more than max_value"
+-        );
+-        assert!(
+-            ComparableValue::MoreThan(0).imatches(i64::MAX),
+-            "max_value should be more than 0"
+-        );
+-        assert!(
+-            !ComparableValue::MoreThan(u64::MAX).imatches(i64::MAX),
+-            "max_value should not be more than max_value"
+-        );
+-        assert!(
+-            !ComparableValue::MoreThan(0).imatches(i64::MIN),
+-            "min_value should not be more than 0"
+-        );
+-        assert!(
+-            !ComparableValue::MoreThan(u64::MAX).imatches(i64::MIN),
+-            "min_value should not be more than max_value"
+-        );
+-    }
+-
+-    #[test]
+     fn build_top_level_matcher_bad_ctime_value() {
+         let mut config = Config::default();
+ 
+-        if let Err(e) = build_top_level_matcher(&["-ctime", "-123."], &mut config) {
++        // Fractional values such as "-123." are valid in GNU find;
++        // NaN and trailing junk are not.
++        if let Err(e) = build_top_level_matcher(&["-ctime", "nan"], &mut config) {
+             assert!(
+-                e.to_string().contains("Expected a decimal integer"),
++                e.to_string().contains("invalid argument"),
+                 "bad description: {e}"
+             );
+         } else {
+--- a/src/find/matchers/printf.rs
++++ b/src/find/matchers/printf.rs
+@@ -29,8 +29,8 @@
+ }
+ 
+ /// The `+`, space, `#` and `0` flags of a directive. Like GNU find, they only
+-/// change the numeric directives `%d` and `%m`.
+-#[derive(Debug, Default, PartialEq, Eq)]
++/// change the numeric directives `%d`, `%m` and `%S`.
++#[derive(Debug, Default, PartialEq, Eq, Clone, Copy)]
+ struct Flags {
+     plus: bool,
+     space: bool,
+@@ -448,9 +448,122 @@
+     }
+ }
+ 
++/// Format `value` the way C's `%g` does (GNU find's `%S`): precision
++/// significant digits (6 by default, 0 counts as 1), trailing zeros
++/// removed unless the alternate flag is set, scientific notation when
++/// the decimal exponent is below -4 or at least the precision, and
++/// the sign/zero-padding flags honoured. Width padding with spaces
++/// is the caller's job, except zero padding, which must come after
++/// the sign.
++fn format_g(
++    value: f64,
++    precision: Option<usize>,
++    flags: &Flags,
++    width: Option<usize>,
++    justify: &Justify,
++) -> String {
++    let precision = match precision {
++        Some(0) => 1,
++        Some(p) => p,
++        None => 6,
++    };
++    let sign = if value.is_sign_negative() && value != 0.0 {
++        "-"
++    } else if flags.plus {
++        "+"
++    } else if flags.space {
++        " "
++    } else {
++        ""
++    };
++    let magnitude = value.abs();
++    let body = if magnitude == 0.0 {
++        if flags.alternate {
++            format!("0.{}", "0".repeat(precision - 1))
++        } else {
++            "0".to_string()
++        }
++    } else {
++        let exponent = magnitude.log10().floor() as i32;
++        if exponent < -4 || exponent >= precision as i32 {
++            // Scientific: one digit, then precision-1 fraction digits.
++            let scaled = magnitude / 10f64.powi(exponent);
++            let mut mantissa = format!("{:.*}", precision - 1, scaled);
++            // Rounding can push 9.99999 up to 10.0000; renormalise.
++            if mantissa.starts_with("10") {
++                mantissa = format!("{:.*}", precision - 1, 1.0);
++                return finish_g(sign, mantissa, exponent + 1, flags, width, justify);
++            }
++            if !flags.alternate {
++                trim_trailing_zeros(&mut mantissa);
++            }
++            format!("{mantissa}e{}{:02}", if exponent < 0 { "-" } else { "+" }, exponent.abs())
++        } else {
++            let decimals = (precision as i32 - 1 - exponent).max(0) as usize;
++            let mut fixed = format!("{magnitude:.decimals$}");
++            if !flags.alternate {
++                trim_trailing_zeros(&mut fixed);
++            } else if !fixed.contains('.') {
++                fixed.push('.');
++            }
++            fixed
++        }
++    };
++    let mut out = format!("{sign}{body}");
++    if flags.zero && *justify == Justify::Right {
++        if let Some(width) = width {
++            if out.len() < width {
++                let zeros = "0".repeat(width - out.len());
++                out = format!("{sign}{zeros}{body}");
++            }
++        }
++    }
++    out
++}
++
++fn finish_g(
++    sign: &str,
++    mut mantissa: String,
++    exponent: i32,
++    flags: &Flags,
++    width: Option<usize>,
++    justify: &Justify,
++) -> String {
++    if !flags.alternate {
++        trim_trailing_zeros(&mut mantissa);
++    }
++    let body = format!(
++        "{mantissa}e{}{:02}",
++        if exponent < 0 { "-" } else { "+" },
++        exponent.abs()
++    );
++    let mut out = format!("{sign}{body}");
++    if flags.zero && *justify == Justify::Right {
++        if let Some(width) = width {
++            if out.len() < width {
++                let zeros = "0".repeat(width - out.len());
++                out = format!("{sign}{zeros}{body}");
++            }
++        }
++    }
++    out
++}
++
++fn trim_trailing_zeros(s: &mut String) {
++    if s.contains('.') {
++        while s.ends_with('0') {
++            s.pop();
++        }
++        if s.ends_with('.') {
++            s.pop();
++        }
++    }
++}
++
+ /// Apply a directive's precision and flags the way GNU find does: `%d` and
+-/// `%m` are printed like a C integer conversion (decimal and octal), `%S` is
+-/// left alone, and every other directive is a string, cut to the precision.
++/// `%m` are printed like a C integer conversion (decimal and octal), `%S`
++/// like a C `%g` conversion, and every other directive is a string, cut
++/// to the precision.
+ fn apply_precision_and_flags<'a>(
+     directive: &FormatDirective,
+     content: Cow<'a, str>,
+@@ -462,7 +575,10 @@
+     let octal = match directive {
+         FormatDirective::Depth => false,
+         FormatDirective::Permissions(PermissionsFormat::Octal) => true,
+-        FormatDirective::Sparseness => return str_bytes(content),
++        FormatDirective::Sparseness => {
++            let value: f64 = content.parse().unwrap_or(1.0);
++            return format_g(value, precision, flags, width, justify).into_bytes().into();
++        }
+         _ => {
+             // Like GNU find, the precision counts bytes, even inside a character.
+             let mut bytes = str_bytes(content);
+@@ -641,21 +757,20 @@
+         FormatDirective::Size => meta()?.len().to_string().into(),
+ 
+         #[cfg(not(unix))]
+-        FormatDirective::Sparseness => "1.0".into(),
++        FormatDirective::Sparseness => "1".into(),
+         #[cfg(unix)]
+         FormatDirective::Sparseness => {
+             let meta = meta()?;
+ 
+             if meta.len() > 0 {
+-                format!(
+-                    "{:.1}",
+-                    // GNU find hardcodes a block size of 512 bytes, regardless
+-                    // of the true filesystem block size.
+-                    (meta.blocks() * STANDARD_BLOCK_SIZE) as f64 / (meta.len() as f64)
+-                )
+-                .into()
++                // GNU find hardcodes a block size of 512 bytes, regardless
++                // of the true filesystem block size. The %g formatting
++                // (precision, flags) happens in apply_precision_and_flags.
++                ((meta.blocks() * STANDARD_BLOCK_SIZE) as f64 / (meta.len() as f64))
++                    .to_string()
++                    .into()
+             } else {
+-                "1.0".into()
++                "1".into()
+             }
+         }
+ 
+@@ -1614,4 +1729,25 @@
+             assert_eq!(expected, deps.get_output_as_string());
+         }
+     }
++
++    #[test]
++    fn format_g_matches_c() {
++        let plain = Flags { plus: false, space: false, alternate: false, zero: false };
++        let alt = Flags { alternate: true, ..plain };
++        let plus = Flags { plus: true, ..plain };
++        let zero = Flags { zero: true, ..plain };
++        let right = Justify::Right;
++        assert_eq!(format_g(1.0, None, &plain, None, &right), "1");
++        assert_eq!(format_g(0.0, None, &plain, None, &right), "0");
++        assert_eq!(format_g(4096.0, None, &plain, None, &right), "4096");
++        assert_eq!(format_g(4096.0 / 3.0, None, &plain, None, &right), "1365.33");
++        assert_eq!(format_g(4096.0 / 1500.0, None, &plain, None, &right), "2.73067");
++        assert_eq!(format_g(4096.0 / 6.0, None, &plain, None, &right), "682.667");
++        assert_eq!(format_g(4096.0 / 3.0, Some(2), &plain, None, &right), "1.4e+03");
++        assert_eq!(format_g(4096.0 / 3.0, Some(0), &plain, None, &right), "1e+03");
++        assert_eq!(format_g(1.0, None, &alt, None, &right), "1.00000");
++        assert_eq!(format_g(1.0, None, &plus, None, &right), "+1");
++        assert_eq!(format_g(4096.0 / 3.0, Some(3), &zero, Some(10), &right), "001.37e+03");
++        assert_eq!(format_g(0.000012345, None, &plain, None, &right), "1.2345e-05");
++    }
+ }
+--- a/src/find/matchers/time.rs
++++ b/src/find/matchers/time.rs
+@@ -14,7 +14,7 @@
+ #[cfg(unix)]
+ use std::os::unix::fs::MetadataExt;
+ 
+-use super::{ComparableValue, Follow, Matcher, MatcherIO, WalkEntry};
++use super::{Follow, Matcher, MatcherIO, WalkEntry};
+ 
+ const SECONDS_PER_DAY: i64 = 60 * 60 * 24;
+ 
+@@ -28,7 +28,13 @@
+         let seconds_since_last_midnight = local_time.num_seconds_from_midnight();
+         let local_midnight_seconds = local_time.timestamp() - seconds_since_last_midnight as i64;
+ 
+-        UNIX_EPOCH + Duration::from_secs(local_midnight_seconds as u64)
++        // GNU find measures -daystart ages from the start of today, but
++        // its day counting makes a file modified today 0 days old and one
++        // modified yesterday 1 day old: the effective reference is the
++        // start of tomorrow. Measuring from today's midnight instead
++        // makes every -daystart age one day too small (yesterday's files
++        // match -mtime 0, today's match -mtime -1's window, and so on).
++        UNIX_EPOCH + Duration::from_secs((local_midnight_seconds + SECONDS_PER_DAY) as u64)
+     } else {
+         matcher_io.now()
+     }
+@@ -261,10 +267,62 @@
+     }
+ }
+ 
++/// A time-predicate argument: an optional comparison sign and a number
++/// of days (or minutes) that may be fractional, as GNU find accepts
++/// (`-mtime 0.5`, `-mmin +60.5`, `-used 1.5`).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum TimeValue {
++    MoreThan(f64),
++    EqualTo(f64),
++    LessThan(f64),
++}
++
++impl TimeValue {
++    /// GNU find's time window for an age in seconds against a value in
++    /// units of `unit_seconds`: exactly `n` means the age is in
++    /// `[n, n+1)` units, `+n` means it is over `n+1` units, and `-n`
++    /// means it is at most `n` units. With integer `n` this is the
++    /// familiar truncation rule; the fractional part shifts the window.
++    fn matches_age(self, age_seconds: f64, unit_seconds: f64) -> bool {
++        match self {
++            Self::MoreThan(n) => age_seconds > (n + 1.0) * unit_seconds,
++            Self::EqualTo(n) => {
++                age_seconds >= n * unit_seconds && age_seconds < (n + 1.0) * unit_seconds
++            }
++            Self::LessThan(n) => age_seconds <= n * unit_seconds,
++        }
++    }
++
++    /// The minute predicates (`-mmin` and friends) and `-used` use a
++    /// window shifted one unit down from the day predicates in GNU
++    /// find: exactly `n` means the age is in `[n-1, n)` units (so a
++    /// file modified 30 seconds ago matches `-mmin 1`, and one
++    /// modified in 30 seconds matches `-mmin 0`), `+n` means over
++    /// `n` units, and `-n` means under `n` units.
++    fn matches_age_shifted(self, age_seconds: f64, unit_seconds: f64) -> bool {
++        match self {
++            Self::MoreThan(n) => age_seconds > n * unit_seconds,
++            Self::EqualTo(n) => {
++                age_seconds >= (n - 1.0) * unit_seconds && age_seconds < n * unit_seconds
++            }
++            Self::LessThan(n) => age_seconds < n * unit_seconds,
++        }
++    }
++}
++
++/// Signed age in seconds of `this_time` relative to `start_time`
++/// (negative when the file time is in the future).
++fn age_seconds(start_time: SystemTime, this_time: SystemTime) -> f64 {
++    match start_time.duration_since(this_time) {
++        Ok(duration) => duration.as_secs_f64(),
++        Err(e) => -e.duration().as_secs_f64(),
++    }
++}
++
+ /// This matcher checks whether a file's accessed|creation|modification time is
+ /// {less than | exactly | more than} N days old.
+ pub struct FileTimeMatcher {
+-    days: ComparableValue,
++    days: TimeValue,
+     file_time_type: FileTimeType,
+     today_start: bool,
+ }
+@@ -290,44 +348,18 @@
+ }
+ 
+ impl FileTimeMatcher {
+-    /// Implementation of matches that returns a result, allowing use to use try!
+-    /// to deal with the errors.
+     fn matches_impl(
+         &self,
+         file_info: &WalkEntry,
+         start_time: SystemTime,
+     ) -> Result<bool, Box<dyn Error>> {
+         let this_time = self.file_time_type.get_file_time(file_info.metadata()?)?;
+-        let mut is_negative = false;
+-        // durations can't be negative. So duration_since returns a duration
+-        // wrapped in an error if now < this_time.
+-        let age = match start_time.duration_since(this_time) {
+-            Ok(duration) => duration,
+-            Err(e) => {
+-                is_negative = true;
+-                e.duration()
+-            }
+-        };
+-        let age_in_seconds: i64 = age.as_secs() as i64 * if is_negative { -1 } else { 1 };
+-
+-        // rust division truncates towards zero (see
+-        // https://github.com/rust-lang/rust/blob/master/src/libcore/ops.rs#L580 )
+-        // so a simple age_in_seconds / SECONDS_PER_DAY gives the wrong answer
+-        // for negative ages: a file whose age is 1 second in the future needs to
+-        // count as -1 day old, not 0.
+-        // If today_start is true, we should count it as 0 days old.
+-        // because today is 00:00:00, so we need to subtract 1 day.
+-        let negative_offset = if is_negative && !self.today_start {
+-            -1
+-        } else {
+-            0
+-        };
+-
+-        let age_in_days = age_in_seconds / SECONDS_PER_DAY + negative_offset;
+-        Ok(self.days.imatches(age_in_days))
++        Ok(self
++            .days
++            .matches_age(age_seconds(start_time, this_time), SECONDS_PER_DAY as f64))
+     }
+ 
+-    pub fn new(file_time_type: FileTimeType, days: ComparableValue, today_start: bool) -> Self {
++    pub fn new(file_time_type: FileTimeType, days: TimeValue, today_start: bool) -> Self {
+         Self {
+             days,
+             file_time_type,
+@@ -337,7 +369,7 @@
+ }
+ 
+ pub struct FileAgeRangeMatcher {
+-    minutes: ComparableValue,
++    minutes: TimeValue,
+     file_time_type: FileTimeType,
+     today_start: bool,
+ }
+@@ -369,20 +401,12 @@
+         start_time: SystemTime,
+     ) -> Result<bool, Box<dyn Error>> {
+         let this_time = self.file_time_type.get_file_time(file_info.metadata()?)?;
+-        let mut is_negative = false;
+-        let age = match start_time.duration_since(this_time) {
+-            Ok(duration) => duration,
+-            Err(e) => {
+-                is_negative = true;
+-                e.duration()
+-            }
+-        };
+-        let age_in_seconds: i64 = age.as_secs() as i64 * if is_negative { -1 } else { 1 };
+-        let age_in_minutes = age_in_seconds / 60 + if is_negative { -1 } else { 0 };
+-        Ok(self.minutes.imatches(age_in_minutes))
++        Ok(self
++            .minutes
++            .matches_age_shifted(age_seconds(start_time, this_time), 60.0))
+     }
+ 
+-    pub fn new(file_time_type: FileTimeType, minutes: ComparableValue, today_start: bool) -> Self {
++    pub fn new(file_time_type: FileTimeType, minutes: TimeValue, today_start: bool) -> Self {
+         Self {
+             minutes,
+             file_time_type,
+@@ -391,6 +415,51 @@
+     }
+ }
+ 
++/// `-used n`: the file was last accessed `n` days after its status was
++/// last changed. GNU find never matches when the access time is before
++/// the change time; otherwise it uses the shifted window of the
++/// minute predicates: exactly `n` means the gap is in `[n-1, n)` days
++/// (a just-created file, gap zero, matches `-used 1`), `+n` a gap over
++/// `n` days, and `-n` a gap under `n` days.
++pub struct UsedMatcher {
++    days: TimeValue,
++}
++
++impl UsedMatcher {
++    pub fn new(days: TimeValue) -> Self {
++        Self { days }
++    }
++
++    fn matches_impl(&self, file_info: &WalkEntry) -> Result<bool, Box<dyn Error>> {
++        let metadata = file_info.metadata()?;
++        let gap_seconds = age_seconds(metadata.accessed()?, metadata.changed()?);
++        if gap_seconds < 0.0 {
++            return Ok(false);
++        }
++        Ok(self
++            .days
++            .matches_age_shifted(gap_seconds, SECONDS_PER_DAY as f64))
++    }
++}
++
++impl Matcher for UsedMatcher {
++    fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
++        match self.matches_impl(file_info) {
++            Err(e) => {
++                writeln!(
++                    &mut stderr(),
++                    "Error getting access/change time for {}: {}",
++                    file_info.path().to_string_lossy(),
++                    e
++                )
++                .unwrap();
++                false
++            }
++            Ok(t) => t,
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use chrono::NaiveTime;
+@@ -449,17 +518,19 @@
+         let files_mtime = file.metadata().unwrap().modified().unwrap();
+ 
+         let exactly_one_day_matcher =
+-            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::EqualTo(1), false);
++            FileTimeMatcher::new(FileTimeType::Modified, TimeValue::EqualTo(1.0), false);
+         let more_than_one_day_matcher =
+-            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::MoreThan(1), false);
++            FileTimeMatcher::new(FileTimeType::Modified, TimeValue::MoreThan(1.0), false);
+         let less_than_one_day_matcher =
+-            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::LessThan(1), false);
++            FileTimeMatcher::new(FileTimeType::Modified, TimeValue::LessThan(1.0), false);
+         let zero_day_matcher =
+-            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::EqualTo(0), false);
++            FileTimeMatcher::new(FileTimeType::Modified, TimeValue::EqualTo(0.0), false);
+ 
+-        // set "now" to 2 days after the file was modified.
++        // Set "now" to just over 2 days after the file was modified.
++        // Exactly 2 days is the boundary: GNU find's +1 window is
++        // ages over 2 days, so the extra second matters.
+         let mut deps = FakeDependencies::new();
+-        deps.set_time(files_mtime + Duration::new(2 * SECONDS_PER_DAY as u64, 0));
++        deps.set_time(files_mtime + Duration::new(2 * SECONDS_PER_DAY as u64 + 1, 0));
+         assert!(
+             !exactly_one_day_matcher.matches(&file, &mut deps.new_matcher_io()),
+             "2 day old file shouldn't match exactly 1 day old"
+@@ -545,13 +616,13 @@
+         let files_mtime = file.metadata().unwrap().modified().unwrap();
+ 
+         let exactly_one_day_matcher =
+-            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::EqualTo(1), true);
++            FileTimeMatcher::new(FileTimeType::Modified, TimeValue::EqualTo(1.0), true);
+         let more_than_one_day_matcher =
+-            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::MoreThan(1), true);
++            FileTimeMatcher::new(FileTimeType::Modified, TimeValue::MoreThan(1.0), true);
+         let less_than_one_day_matcher =
+-            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::LessThan(1), true);
++            FileTimeMatcher::new(FileTimeType::Modified, TimeValue::LessThan(1.0), true);
+         let zero_day_matcher =
+-            FileTimeMatcher::new(FileTimeType::Modified, ComparableValue::EqualTo(0), true);
++            FileTimeMatcher::new(FileTimeType::Modified, TimeValue::EqualTo(0.0), true);
+ 
+         // set "now" to 3 days after the file was modified.
+         // Because daystart affects the time when the calculation starts,
+@@ -692,7 +763,7 @@
+         file_time_type: FileTimeType,
+     ) {
+         {
+-            let matcher = FileTimeMatcher::new(file_time_type, ComparableValue::EqualTo(0), false);
++            let matcher = FileTimeMatcher::new(file_time_type, TimeValue::EqualTo(0.0), false);
+ 
+             let mut deps = FakeDependencies::new();
+             deps.set_time(file_time);
+@@ -874,7 +945,7 @@
+             FileTimeType::Modified,
+         ] {
+             let more_matcher =
+-                FileAgeRangeMatcher::new(*time_type, ComparableValue::MoreThan(1), true);
++                FileAgeRangeMatcher::new(*time_type, TimeValue::MoreThan(1.0), false);
+             assert!(
+                 !more_matcher.matches(&new_file, &mut FakeDependencies::new().new_matcher_io()),
+                 "{}",
+@@ -902,7 +973,7 @@
+             FileTimeType::Modified,
+         ] {
+             let less_matcher =
+-                FileAgeRangeMatcher::new(*time_type, ComparableValue::LessThan(1), true);
++                FileAgeRangeMatcher::new(*time_type, TimeValue::LessThan(1.0), false);
+             assert!(
+                 less_matcher.matches(&new_file, &mut FakeDependencies::new().new_matcher_io()),
+                 "{}",
+@@ -920,10 +991,43 @@
+         // catch file error
+         let _ = fs::remove_file(&*new_file.path().to_string_lossy());
+         let matcher =
+-            FileAgeRangeMatcher::new(FileTimeType::Modified, ComparableValue::MoreThan(1), true);
++            FileAgeRangeMatcher::new(FileTimeType::Modified, TimeValue::MoreThan(1.0), false);
+         assert!(
+             !matcher.matches(&new_file, &mut FakeDependencies::new().new_matcher_io()),
+             "The correct situation is that the file reading here cannot be successful."
+         );
+     }
++
++    #[test]
++    fn time_value_windows() {
++        let day = SECONDS_PER_DAY as f64;
++        // Exactly 0.5 days: age in [12h, 36h).
++        let exact = TimeValue::EqualTo(0.5);
++        assert!(!exact.matches_age(11.0 * 3600.0, day));
++        assert!(exact.matches_age(12.0 * 3600.0, day));
++        assert!(exact.matches_age(35.0 * 3600.0, day));
++        assert!(!exact.matches_age(36.0 * 3600.0, day));
++        // +0.5: age over 36h; -0.5: age at most 12h.
++        assert!(!TimeValue::MoreThan(0.5).matches_age(36.0 * 3600.0, day));
++        assert!(TimeValue::MoreThan(0.5).matches_age(36.0 * 3600.0 + 1.0, day));
++        assert!(TimeValue::LessThan(0.5).matches_age(12.0 * 3600.0, day));
++        assert!(!TimeValue::LessThan(0.5).matches_age(12.0 * 3600.0 + 1.0, day));
++        // Integer values keep the truncation rule, future files included
++        // only in the less-than window.
++        assert!(TimeValue::EqualTo(1.0).matches_age(day, day));
++        assert!(!TimeValue::EqualTo(0.0).matches_age(-1.0, day));
++        assert!(TimeValue::LessThan(1.0).matches_age(-1.0, day));
++        assert!(!TimeValue::MoreThan(0.0).matches_age(day, day));
++        assert!(TimeValue::MoreThan(0.0).matches_age(day + 1.0, day));
++
++        // Shifted window (minutes / -used): exactly 1 minute is an
++        // age in [0, 60) seconds, exactly 0 is [-60, 0).
++        assert!(TimeValue::EqualTo(1.0).matches_age_shifted(30.0, 60.0));
++        assert!(!TimeValue::EqualTo(1.0).matches_age_shifted(60.0, 60.0));
++        assert!(TimeValue::EqualTo(0.0).matches_age_shifted(-30.0, 60.0));
++        assert!(TimeValue::MoreThan(0.0).matches_age_shifted(30.0, 60.0));
++        assert!(!TimeValue::MoreThan(0.0).matches_age_shifted(0.0, 60.0));
++        assert!(TimeValue::LessThan(0.0).matches_age_shifted(-30.0, 60.0));
++        assert!(!TimeValue::LessThan(1.0).matches_age_shifted(60.0, 60.0));
++    }
+ }
+--- a/src/find/mod.rs
++++ b/src/find/mod.rs
+@@ -9,7 +9,7 @@
+ 
+ use error::ParseError;
+ use matchers::{Follow, WalkEntry};
+-use std::cell::RefCell;
++use std::cell::{Cell, RefCell};
+ use std::error::Error;
+ #[cfg(unix)]
+ use std::io::IsTerminal;
+@@ -28,6 +28,8 @@
+     help_requested: bool,
+     version_requested: bool,
+     today_start: bool,
++    warn: bool,
++    ignore_readdir_race: bool,
+     no_leaf_dirs: bool,
+     follow: Follow,
+     files0_argument: Option<String>,
+@@ -50,6 +52,8 @@
+             help_requested: false,
+             version_requested: false,
+             today_start: false,
++            warn: false,
++            ignore_readdir_race: false,
+             // Directory information and traversal are done by walkdir,
+             // and this configuration field will exist as
+             // a compatibility item for GNU findutils.
+@@ -187,6 +191,7 @@
+     /// endless or very large input (e.g. `-files0-from /dev/urandom`) does not
+     /// have to fit in memory.
+     files0_paths: Option<Files0Paths>,
++    files0_had_error: Rc<Cell<bool>>,
+     config: Config,
+ }
+ 
+@@ -195,11 +200,14 @@
+ /// <https://www.gnu.org/software/findutils/manual/html_node/find_html/Starting-points.html>
+ struct Files0Paths {
+     reader: Box<dyn BufRead>,
++    /// Set when an invalid zero-length name was seen; GNU find reports
++    /// it, keeps going with the remaining names, and exits nonzero.
++    had_error: Rc<Cell<bool>>,
+ }
+ 
+ impl Files0Paths {
+     /// Open the source named by `-files0-from`; `-` means standard input.
+-    fn open(name: &str) -> Result<Self, Box<dyn Error>> {
++    fn open(name: &str, had_error: Rc<Cell<bool>>) -> Result<Self, Box<dyn Error>> {
+         let reader: Box<dyn BufRead> = if name == "-" {
+             Box::new(BufReader::new(io::stdin()))
+         } else {
+@@ -207,7 +215,7 @@
+                 .map_err(|e| format!("cannot open '{}' for reading: {}", name, e))?;
+             Box::new(BufReader::new(file))
+         };
+-        Ok(Self { reader })
++        Ok(Self { reader, had_error })
+     }
+ }
+ 
+@@ -228,8 +236,11 @@
+                 buffer.pop();
+             }
+             if buffer.is_empty() {
+-                // Skip it so as to avoid a file not found error.
++                // Skip it so as to avoid a file not found error, but
++                // remember it: the run must exit nonzero, as GNU find
++                // does, while still processing the remaining names.
+                 eprintln!("{}: invalid zero-length file name", program_name());
++                self.had_error.set(true);
+                 continue;
+             }
+             return Some(String::from_utf8(buffer).map_err(Into::into));
+@@ -280,6 +291,7 @@
+     let matcher = matchers::build_top_level_matcher(&args[i..], &mut config)
+         .map_err(|e| ParseError::shift(e, i))?;
+     let mut files0_paths = None;
++    let files0_had_error = Rc::new(Cell::new(false));
+     if let Some(name) = &config.files0_argument {
+         if paths.len() == 1 && paths[0] == "." {
+             // Both would read stdin, so the starting points and the answers to
+@@ -291,7 +303,7 @@
+                      with -ok, -okdir",
+                 ));
+             }
+-            files0_paths = Some(Files0Paths::open(name)?);
++            files0_paths = Some(Files0Paths::open(name, Rc::clone(&files0_had_error))?);
+             paths.clear();
+         } else {
+             return Err(From::from(format!(
+@@ -304,6 +316,7 @@
+         matcher,
+         paths,
+         files0_paths,
++        files0_had_error,
+         config,
+     })
+ }
+@@ -344,8 +357,16 @@
+     while let Some(result) = it.next() {
+         match WalkEntry::from_walkdir(result, config.follow) {
+             Err(err) => {
+-                ret = 1;
+-                writeln!(&mut stderr(), "Error: {err}").unwrap();
++                // -ignore_readdir_race: a file that vanished between
++                // reading its directory and stat-ing it is not an
++                // error. A missing starting point (depth 0) still is.
++                if !(config.ignore_readdir_race
++                    && err.is_not_found()
++                    && err.depth().is_some_and(|depth| depth > 0))
++                {
++                    ret = 1;
++                    writeln!(&mut stderr(), "Error: {err}").unwrap();
++                }
+             }
+             Ok(entry) => {
+                 let mut matcher_io = matchers::MatcherIO::new(deps);
+@@ -447,6 +468,9 @@
+             ret = code;
+         }
+     }
++    if paths_and_matcher.files0_had_error.get() && ret == 0 {
++        ret = 1;
++    }
+     if let Some(e) = walk_error {
+         return Err(e);
+     }
+@@ -485,6 +509,9 @@
+  -sorted                  Sort directory contents by name (non-standard)
+  -regextype type          Set regex syntax (default: emacs)
+  -files0-from file        Read starting points from file, NUL-separated
++ -warn / -nowarn          Enable/disable warnings
++ -ignore_readdir_race     Ignore files that vanish during traversal
++ -noignore_readdir_race   Report files that vanish during traversal
+ 
+ Tests:
+  -name pattern            Base name matches shell pattern
+@@ -512,6 +539,7 @@
+  -cmin [+-]N              Status changed N minutes ago
+  -amin [+-]N              Accessed N minutes ago
+  -mmin [+-]N              Modified N minutes ago
++ -used [+-]N              Accessed N days after status was changed
+  -perm [-/]mode           Permission bits match mode
+  -samefile file           Same inode as file
+  -readable                Readable by current user

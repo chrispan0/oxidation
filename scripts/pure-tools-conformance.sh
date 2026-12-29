@@ -28,8 +28,8 @@
 set -u
 T=${1:-/bin}
 FAIL=0
-EXPECTED_GATED=108
-EXPECTED_NOTES=15
+EXPECTED_GATED=113
+EXPECTED_NOTES=12
 OK=0
 FAILED=0
 SKIPPED=0
@@ -401,12 +401,18 @@ printf 'world\n' > sed-b.txt
 note "sed continues past missing file, exit 2" sh -c \
     "out=\$(\"$T/sed\" 's/hello/HI/' sed-a.txt no-such.txt sed-b.txt 2>/dev/null); rc=\$?; [ \"\$rc\" = 2 ] && [ \"\$out\" = \"HI
 world\" ]"
-# find predicates the pinned findutils does not implement fail
-# loudly (unknown predicate, exit 1) rather than silently ignoring
-# the flag; each note succeeds only when upstream implements it.
-note "find -warn/-nowarn" "$T/find" tree -warn -name a.txt
-note "find -ignore_readdir_race" "$T/find" tree -ignore_readdir_race -name a.txt
-note "find -used" "$T/find" tree -used 0
+# find -warn/-nowarn/-ignore_readdir_race/-used and the time
+# predicates (local patch, docs/pure-tools.md): -daystart counts
+# today as 0 days, fractional arguments are accepted, and -used
+# compares access against status-change time.
+check "find -warn/-nowarn" "tree/a.txt" "$T/find" tree -warn -name a.txt
+check "find -ignore_readdir_race" "tree/a.txt" \
+    "$T/find" tree -ignore_readdir_race -name a.txt
+check "find -used" "tree/a.txt" "$T/find" tree/a.txt -used 1
+check "find -daystart -mtime 0 is today" "tree/a.txt" \
+    "$T/find" tree/a.txt -daystart -mtime 0
+check "find fractional -mtime" "tree/a.txt" \
+    "$T/find" tree/a.txt -mtime -0.5
 note "find -regextype posix-awk" \
     "$T/find" tree -regextype posix-awk -regex '.*/a\.txt'
 note "find -regextype gnu-awk" \
