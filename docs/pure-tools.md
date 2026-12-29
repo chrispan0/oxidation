@@ -828,6 +828,35 @@ Six layers, all recorded, none overstated:
   parameter list, both rejected by gawk at parse time)
   and identical before/after. Crate tests 39/39. Binary
   size unchanged (2,556,808 B, fat LTO).
+  A nineteenth step shares scalar strings: the string part
+  of a Scalar is now an `Rc<String>` (None for the empty
+  form, so numvals still allocate nothing) instead of an
+  owned String, so cloning a string-valued scalar on every
+  variable read, assignment, argument pass and return bumps
+  a refcount instead of allocating and copying the buffer.
+  In-place field rewrites reuse the buffer only when the Rc
+  is uniquely owned, so a shared string is never mutated.
+  Isolation: assigning one string variable to another cost
+  ~132 ms of a 400k loop vs gawk's ~26. 400,000-iteration
+  `BEGIN` loops plus 200k-record inputs, BITSoc host at
+  loadavg ~2.8, median of 7 interleaved runs, output sha256
+  identical to gawk/before/after on 18 workloads: string
+  assign 132 -> 71 ms (gawk 26), concat of two variables
+  150 -> 140 (46), string concat with a number 163 -> 147
+  (96), gensub no-match 152 -> 139 (76), match 130 -> 102
+  (141 for gawk on that workload), record string field
+  176 -> 163 (55); extra-local call, plain call, gsub,
+  sum, empty and record controls within load noise, still
+  slower than gawk on every workload except match and
+  gensub, no parity claim. A 135-case differential vs gawk
+  5.3.1 (shared-string mutation hazards: gsub/sub/concat/
+  inc-dec on copies, string parameters, array elements,
+  field and $0 copies, NF/FS changes, value/typeof matrix):
+  0 regressions, before/after identical (stdout+exit+
+  stderr) on every case; the 1 mismatch vs gawk is
+  pre-existing (rand sequence) and identical before/after.
+  Crate tests 39/39. Binary 2,556,808 -> 2,552,712 B
+  (fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on

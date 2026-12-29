@@ -2,7 +2,7 @@ diff --git a/src/ast.rs b/src/ast.rs
 index bb7ebd7..fc3385f 100644
 --- a/src/ast.rs
 +++ b/src/ast.rs
-@@ -89,7 +89,17 @@ pub enum Expr {
+@@ -89,7 +89,17 @@
      PreInc(Box<Expr>),
      PreDec(Box<Expr>),
      Neg(Box<Expr>),
@@ -21,10 +21,10 @@ index bb7ebd7..fc3385f 100644
      Sub(Box<Expr>, Box<Expr>),
      Mul(Box<Expr>, Box<Expr>),
 diff --git a/src/interp.rs b/src/interp.rs
-index 1f5266f..0597b46 100644
+index 1f5266f..ca7ccd1 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
-@@ -8,6 +8,66 @@ use std::collections::HashMap;
+@@ -8,6 +8,66 @@
  use std::io::{BufRead, BufReader, Read, Write};
  use std::rc::Rc;
  
@@ -91,7 +91,7 @@ index 1f5266f..0597b46 100644
  pub enum Flow {
      Normal,
      Break,
-@@ -17,11 +77,95 @@ pub enum Flow {
+@@ -17,11 +77,95 @@
      Return(Option<Value>),
  }
  
@@ -191,7 +191,7 @@ index 1f5266f..0597b46 100644
      // awk specials
      pub nr: f64,
      pub fnr: f64,
-@@ -29,6 +173,7 @@ pub struct Interp {
+@@ -29,6 +173,7 @@
      pub fs: String,
      pub ofs: String,
      pub ors: String,
@@ -199,7 +199,7 @@ index 1f5266f..0597b46 100644
      pub filename: String,
      pub subsep: String,
      pub convfmt: String,
-@@ -49,8 +194,25 @@ pub struct Interp {
+@@ -49,8 +194,25 @@
      pub match_len: usize,
      // set by nextfile: drop the current input file after this record
      nextfile: bool,
@@ -227,7 +227,7 @@ index 1f5266f..0597b46 100644
      // ARGV/ARGC were seeded from the command line
      args_seeded: bool,
      rand_seeded: bool,
-@@ -71,21 +233,32 @@ pub struct Interp {
+@@ -71,21 +233,32 @@
  
  impl Interp {
      pub fn new(funcs: Vec<FuncDef>, rules: Vec<Rule>) -> Self {
@@ -265,7 +265,7 @@ index 1f5266f..0597b46 100644
              filename: String::new(),
              subsep: "\u{1c}".into(),
              convfmt: "%.6g".into(),
-@@ -107,6 +280,8 @@ impl Interp {
+@@ -107,6 +280,8 @@
              match_start: 0,
              match_len: 0,
              nextfile: false,
@@ -274,7 +274,7 @@ index 1f5266f..0597b46 100644
              re_cache: RefCell::new(HashMap::new()),
              rand_seeded: false,
              rand_seed: 1.0,
-@@ -141,7 +316,7 @@ impl Interp {
+@@ -141,7 +316,7 @@
          self.args_seeded = true;
          self.argc = (operands.len() + 1) as f64;
          let base = argv0.rsplit('/').next().unwrap_or(argv0);
@@ -283,7 +283,7 @@ index 1f5266f..0597b46 100644
          let mut a = a.borrow_mut();
          a.insert("0".into(), Value::str(base.to_string()));
          for (i, o) in operands.iter().enumerate() {
-@@ -165,6 +340,9 @@ impl Interp {
+@@ -165,6 +340,9 @@
          if e == BROKEN_PIPE {
              return 0;
          }
@@ -293,7 +293,7 @@ index 1f5266f..0597b46 100644
          let _ = self.flush_out();
          let _ = writeln!(self.stderr, "awk: {}", e);
          2
-@@ -174,17 +352,17 @@ impl Interp {
+@@ -174,17 +352,17 @@
          if let Err(e) = self.run_begin() {
              return self.fail(&e);
          }
@@ -318,7 +318,7 @@ index 1f5266f..0597b46 100644
          }
  
          if let Err(e) = self.run_end() {
-@@ -196,7 +374,7 @@ impl Interp {
+@@ -196,7 +374,7 @@
      /// Walk ARGV[1..ARGC): `name=value` operands assign variables, the rest
      /// are files. Operands apply in order while input is read, so BEGIN sees
      /// them unset. With no file operand the standard input is read.
@@ -327,7 +327,7 @@ index 1f5266f..0597b46 100644
          let mut read_file = false;
          let mut i = 1i64;
          while (i as f64) < self.argc {
-@@ -232,15 +410,15 @@ impl Interp {
+@@ -232,15 +410,15 @@
                          let _ = self.flush_out();
                          let _ = writeln!(self.stderr, "awk: cannot open {}: {}", s, e);
                          self.exit_code = Some(2);
@@ -338,16 +338,17 @@ index 1f5266f..0597b46 100644
              };
              if let Err(e) = res {
 -                return Some(self.fail(&e));
-+                return Err(self.fail(&e));
-             }
+-            }
 -            if let Some(c) = self.exit_code {
 -                return Some(c);
++                return Err(self.fail(&e));
++            }
 +            if self.exit_code.is_some() {
 +                return Ok(());
              }
          }
          if !read_file {
-@@ -249,13 +427,10 @@ impl Interp {
+@@ -249,13 +427,10 @@
              self.filename = "-".into();
              self.fnr = 0.0;
              if let Err(e) = self.run_input() {
@@ -355,15 +356,17 @@ index 1f5266f..0597b46 100644
 -            }
 -            if let Some(c) = self.exit_code {
 -                return Some(c);
-+                return Err(self.fail(&e));
-             }
-         }
+-            }
+-        }
 -        None
++                return Err(self.fail(&e));
++            }
++        }
 +        Ok(())
      }
  
      /// Flush and close every file/pipe opened by print redirections.
-@@ -276,12 +451,28 @@ impl Interp {
+@@ -276,12 +451,28 @@
      }
  
      fn run_begin(&mut self) -> Result<(), String> {
@@ -397,7 +400,7 @@ index 1f5266f..0597b46 100644
                  }
              }
          }
-@@ -289,12 +480,28 @@ impl Interp {
+@@ -289,12 +480,28 @@
      }
  
      fn run_end(&mut self) -> Result<(), String> {
@@ -431,7 +434,7 @@ index 1f5266f..0597b46 100644
                  }
              }
          }
-@@ -303,24 +510,26 @@ impl Interp {
+@@ -303,24 +510,26 @@
  
      /// Read main input from the shared stdin handle (same as getline).
      fn run_input(&mut self) -> Result<(), String> {
@@ -469,7 +472,7 @@ index 1f5266f..0597b46 100644
                  break;
              }
          }
-@@ -329,44 +538,124 @@ impl Interp {
+@@ -329,44 +538,128 @@
  
      fn run_stream<R: Read>(&mut self, r: R) -> Result<(), String> {
          let mut reader = BufReader::new(r);
@@ -498,21 +501,10 @@ index 1f5266f..0597b46 100644
 -            let _ = self.exec_main_rules()?;
 -            if self.exit_code.is_some() {
 -                return Ok(());
-+            if self.process_record(&line)? {
-+                break;
-             }
+-            }
 -            if self.nextfile {
 -                self.nextfile = false;
-+        }
-+        Ok(())
-+    }
-+
-+    /// Records split by a non-default RS. The whole remaining input
-+    /// is read first, so RS changes mid-stream and getline with a
-+    /// custom RS are not honored (documented limit).
-+    fn run_records(&mut self, text: &str) -> Result<(), String> {
-+        for rec in split_records(text, &self.rs) {
-+            if self.process_record(&rec)? {
++            if self.process_record(&line)? {
                  break;
              }
          }
@@ -520,6 +512,18 @@ index 1f5266f..0597b46 100644
      }
  
 -    /// Split $0 into fields per FS and set NF.
++    /// Records split by a non-default RS. The whole remaining input
++    /// is read first, so RS changes mid-stream and getline with a
++    /// custom RS are not honored (documented limit).
++    fn run_records(&mut self, text: &str) -> Result<(), String> {
++        for rec in split_records(text, &self.rs) {
++            if self.process_record(&rec)? {
++                break;
++            }
++        }
++        Ok(())
++    }
++
 +    /// Run the main rules for one record; true means stop this input.
 +    fn process_record(&mut self, line: &str) -> Result<bool, String> {
 +        self.nr += 1.0;
@@ -561,7 +565,12 @@ index 1f5266f..0597b46 100644
 -        self.nf = fields.len() as f64;
 -        for (i, f) in fields.iter().enumerate() {
 -            self.set_field_str(i + 1, f);
-+        let rec = std::mem::take(&mut self.fields[0].s);
+-        }
++        let rec_rc = self.fields[0].s.take();
++        let rec: &str = rec_rc
++            .as_deref()
++            .map(|s| s.as_str())
++            .unwrap_or("");
 +        let mut n = 0usize;
 +        if !rec.is_empty() {
 +            if self.fs == " " {
@@ -602,8 +611,8 @@ index 1f5266f..0597b46 100644
 +                    self.set_field_str(n, f);
 +                }
 +            }
-         }
-+        self.fields[0].s = rec;
++        }
++        self.fields[0].s = rec_rc;
 +        self.nf = n as f64;
          // drop fields that the previous record left behind
 -        for i in fields.len() + 1..=old_nf.max(fields.len()) {
@@ -613,12 +622,15 @@ index 1f5266f..0597b46 100644
      }
  
      /// Join the current fields with OFS into $0 (after a field assignment).
-@@ -377,34 +666,358 @@ impl Interp {
+@@ -377,34 +670,358 @@
              if i > 1 {
                  out.push_str(&self.ofs);
              }
 -            let f = self.get_field(i);
 -            out.push_str(&self.conv_str(&f));
+-        }
+-        self.globals
+-            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
 +            if let Some(sc) = self.fields.get(i) {
 +                out.push_str(&scalar_str(sc, &self.convfmt));
 +            }
@@ -639,9 +651,7 @@ index 1f5266f..0597b46 100644
 +    fn field_slot(&mut self, i: usize) -> &mut Scalar {
 +        if self.fields.len() <= i {
 +            self.fields.resize_with(i + 1, Scalar::empty);
-         }
--        self.globals
--            .insert("$0".to_string(), Value::Scalar(Scalar::from_input(out)));
++        }
 +        &mut self.fields[i]
      }
  
@@ -649,6 +659,14 @@ index 1f5266f..0597b46 100644
 -        let key = format!("${}", i);
 -        self.globals
 -            .insert(key, Value::Scalar(Scalar::from_input(s)));
+-    }
+-
+-    fn get_field(&self, i: usize) -> Value {
+-        let key = format!("${}", i);
+-        self.globals
+-            .get(&key)
+-            .cloned()
+-            .unwrap_or_else(Value::uninit)
 +        self.field_slot(i).assign_input(s);
 +    }
 +
@@ -787,14 +805,8 @@ index 1f5266f..0597b46 100644
 +            }
 +            _ => Ok(self.eval(e)?.to_num()),
 +        }
-     }
- 
--    fn get_field(&self, i: usize) -> Value {
--        let key = format!("${}", i);
--        self.globals
--            .get(&key)
--            .cloned()
--            .unwrap_or_else(Value::uninit)
++    }
++
 +    /// `t++`/`t--`/`++t`/`--t`. A plain variable (the counter
 +    /// idiom) updates its globals slot in place: one hash lookup
 +    /// instead of eval_num's read plus assign's remove+get_mut,
@@ -987,7 +999,7 @@ index 1f5266f..0597b46 100644
                              continue;
                          }
                      }
-@@ -423,8 +1036,10 @@ impl Interp {
+@@ -423,8 +1040,10 @@
                              }
                              self.rng_active.insert(idx, true);
                          }
@@ -1000,7 +1012,7 @@ index 1f5266f..0597b46 100644
                          let end = self.eval(b)?;
                          if self.truthy(&end) {
                              self.rng_active.insert(idx, false);
-@@ -433,8 +1048,11 @@ impl Interp {
+@@ -433,8 +1052,11 @@
                      }
                  }
              }
@@ -1014,7 +1026,7 @@ index 1f5266f..0597b46 100644
                  Flow::Next => return Ok(Flow::Next),
                  Flow::Exit(c) => {
                      self.exit_code = Some(c);
-@@ -462,44 +1080,40 @@ impl Interp {
+@@ -462,44 +1084,40 @@
      }
  
      /// Compile a regex, honoring IGNORECASE. Patterns are cached because
@@ -1038,12 +1050,13 @@ index 1f5266f..0597b46 100644
          };
 -        if let Some(rx) = self.re_cache.borrow().get(&pat) {
 -            return Ok(rx.clone());
+-        }
+-        let rx = Regex::new(&pat).map_err(|e| e.to_string())?;
 +        if self.ignorecase {
 +            if let Some(rx) = self.re_cache.borrow().get(&pat) {
 +                return Ok(rx.clone());
 +            }
-         }
--        let rx = Regex::new(&pat).map_err(|e| e.to_string())?;
++        }
 +        let rx = Rc::new(Regex::new(&pat).map_err(|e| e.to_string())?);
          let mut cache = self.re_cache.borrow_mut();
          // bound the cache: dynamic patterns must not grow it forever
@@ -1078,7 +1091,7 @@ index 1f5266f..0597b46 100644
      }
  
      // ----- statements -----
-@@ -590,14 +1204,26 @@ impl Interp {
+@@ -590,14 +1208,26 @@
                  Ok(Flow::Normal)
              }
              Stmt::ForIn(vars, arr, body) => {
@@ -1109,7 +1122,7 @@ index 1f5266f..0597b46 100644
                          self.globals.insert(v.clone(), Value::str(k.clone()));
                      }
                      match self.exec_stmt(body)? {
-@@ -636,32 +1262,61 @@ impl Interp {
+@@ -636,32 +1266,61 @@
                  Ok(Flow::Return(v))
              }
              Stmt::Delete(name, idx) => {
@@ -1142,12 +1155,12 @@ index 1f5266f..0597b46 100644
 +                    };
                      a.borrow_mut().remove(&k);
 -                } else if let Some(a) = self.arrays.get(name) {
--                    a.borrow_mut().clear();
 +                    self.recycle_key(k);
-                 } else {
--                    self.ensure_array(name);
++                } else {
 +                    let a = self.ensure_array(name)?;
-+                    a.borrow_mut().clear();
+                     a.borrow_mut().clear();
+-                } else {
+-                    self.ensure_array(name);
                  }
                  Ok(Flow::Normal)
              }
@@ -1181,7 +1194,7 @@ index 1f5266f..0597b46 100644
                      }
                  }
                  out.push_str(&self.ors);
-@@ -669,12 +1324,14 @@ impl Interp {
+@@ -669,12 +1328,14 @@
                  Ok(Flow::Normal)
              }
              Stmt::Printf(args, redir) => {
@@ -1202,7 +1215,7 @@ index 1f5266f..0597b46 100644
                  Ok(Flow::Normal)
              }
              Stmt::Getline(_, _) => {
-@@ -684,7 +1341,100 @@ impl Interp {
+@@ -684,7 +1345,100 @@
          }
      }
  
@@ -1303,7 +1316,7 @@ index 1f5266f..0597b46 100644
          match redir {
              None => {
                  let res = self.stdout.write_all(s.as_bytes()).and_then(|()| {
-@@ -759,49 +1509,57 @@ impl Interp {
+@@ -759,49 +1513,57 @@
              Expr::Str(s) => Ok(Value::str(s.clone())),
              Expr::Regex(r) => {
                  // a regexp constant used as a value is `$0 ~ /re/`
@@ -1329,6 +1342,11 @@ index 1f5266f..0597b46 100644
 -                for (i, e) in list.iter().enumerate() {
 -                    if i > 0 {
 -                        out.push_str(&self.subsep);
+-                    }
+-                    let v = self.eval(e)?;
+-                    out.push_str(&self.conv_str(&v));
+-                }
+-                Ok(Value::str(out))
 +                let i = self.field_index(idx)?;
 +                Ok(self.get_field(i))
 +            }
@@ -1344,11 +1362,8 @@ index 1f5266f..0597b46 100644
 +                    Err(err) => {
 +                        self.recycle_key(out);
 +                        Err(err)
-                     }
--                    let v = self.eval(e)?;
--                    out.push_str(&self.conv_str(&v));
-                 }
--                Ok(Value::str(out))
++                    }
++                }
              }
              Expr::Index(arr, idx) => {
                  let arr_name = match &**arr {
@@ -1356,9 +1371,18 @@ index 1f5266f..0597b46 100644
 -                    other => {
 -                        let _ = other;
 -                        return Err("subscript of non-array".into());
+-                    }
 +                    Expr::Var(n) => n.as_str(),
 +                    _ => return Err("subscript of non-array".into()),
-+                };
+                 };
+-                let k = self.subscript_key(idx)?;
+-                let a = self.ensure_array(&arr_name);
+-                // any reference to an element creates it, like gawk does
+-                let mut b = a.borrow_mut();
+-                if !b.contains_key(&k) {
+-                    b.insert(k.clone(), Value::uninit());
+-                }
+-                let v = b.get(&k).cloned().unwrap_or_else(Value::uninit);
 +                let mut k = Some(self.subscript_key_buf(idx, true)?);
 +                let a = match self.ensure_array(arr_name) {
 +                    Ok(a) => a,
@@ -1378,23 +1402,15 @@ index 1f5266f..0597b46 100644
 +                            b.insert(k.take().unwrap(), Value::uninit());
 +                            Value::uninit()
 +                        }
-                     }
-                 };
--                let k = self.subscript_key(idx)?;
--                let a = self.ensure_array(&arr_name);
--                // any reference to an element creates it, like gawk does
--                let mut b = a.borrow_mut();
--                if !b.contains_key(&k) {
--                    b.insert(k.clone(), Value::uninit());
--                }
--                let v = b.get(&k).cloned().unwrap_or_else(Value::uninit);
++                    }
++                };
 +                if let Some(k) = k {
 +                    self.recycle_key(k);
 +                }
                  Ok(v)
              }
              Expr::Assign(t, r) => {
-@@ -810,122 +1568,149 @@ impl Interp {
+@@ -810,122 +1572,149 @@
                  Ok(v)
              }
              Expr::PlusAssign(t, r) => {
@@ -1417,6 +1433,7 @@ index 1f5266f..0597b46 100644
 -                let v = Value::num(cur * rhs);
 -                self.assign(t, v.clone())?;
 -                Ok(v)
+-            }
 +                // s += x on a plain variable: same value and same
 +                // stored scalar as the general path, without
 +                // cloning the old value out of globals and the new
@@ -1477,7 +1494,7 @@ index 1f5266f..0597b46 100644
 +                    return Ok(Value::num(total));
 +                }
 +                self.compound_assign(t, r, |a, b| a + b)
-             }
++            }
 +            Expr::MinusAssign(t, r) => self.compound_assign(t, r, |a, b| a - b),
 +            Expr::MulAssign(t, r) => self.compound_assign(t, r, |a, b| a * b),
              Expr::DivAssign(t, r) => {
@@ -1621,7 +1638,7 @@ index 1f5266f..0597b46 100644
                  Ok(Value::str(s))
              }
              Expr::Lt(a, b) => self.cmp_op(a, b, |o| o == std::cmp::Ordering::Less),
-@@ -936,15 +1721,15 @@ impl Interp {
+@@ -936,15 +1725,15 @@
              Expr::Ne(a, b) => self.cmp_op(a, b, |o| o != std::cmp::Ordering::Equal),
              Expr::Match(a, b) => {
                  let x = self.eval(a)?;
@@ -1643,7 +1660,7 @@ index 1f5266f..0597b46 100644
              }
              Expr::And(a, b) => {
                  let x = self.eval(a)?;
-@@ -971,14 +1756,21 @@ impl Interp {
+@@ -971,14 +1760,21 @@
                  }
              }
              Expr::InArray(idx, arr) => {
@@ -1673,7 +1690,7 @@ index 1f5266f..0597b46 100644
              }
              Expr::Call(name, args) => self.call(name, args),
          }
-@@ -995,31 +1787,48 @@ impl Interp {
+@@ -995,31 +1791,48 @@
          sstr(v, &self.convfmt)
      }
  
@@ -1681,13 +1698,14 @@ index 1f5266f..0597b46 100644
 -    fn out_str(&self, v: &Value) -> String {
 -        if v.is_array() {
 -            return String::new();
+-        }
+-        let s = v.as_scalar();
 +    /// String form for print, appended: integers as integers,
 +    /// other numbers with OFMT.
 +    fn push_out_value(&self, out: &mut String, v: &Value) {
 +        if let Value::Scalar(s) = v {
 +            self.push_out_scalar(out, s);
-         }
--        let s = v.as_scalar();
++        }
 +    }
 +
 +    /// Print form appended in place: a string-valued scalar is
@@ -1718,14 +1736,14 @@ index 1f5266f..0597b46 100644
              }
          } else {
 -            s.s.clone()
-+            out.push_str(&s.s);
++            out.push_str(s.as_str());
 +        }
 +    }
 +
 +    /// conv_str without cloning a string-valued scalar.
 +    fn conv_cow<'a>(&self, v: &'a Value) -> std::borrow::Cow<'a, str> {
 +        match v {
-+            Value::Scalar(s) if !s.uninit && !s.numval => std::borrow::Cow::Borrowed(&s.s),
++            Value::Scalar(s) if !s.uninit && !s.numval => std::borrow::Cow::Borrowed(s.as_str()),
 +            _ => std::borrow::Cow::Owned(self.conv_str(v)),
 +        }
 +    }
@@ -1733,12 +1751,12 @@ index 1f5266f..0597b46 100644
 +    /// conv_str appended in place (concat path).
 +    fn push_conv_str(&self, out: &mut String, v: &Value) {
 +        match v {
-+            Value::Scalar(s) if !s.uninit && !s.numval => out.push_str(&s.s),
++            Value::Scalar(s) if !s.uninit && !s.numval => out.push_str(s.as_str()),
 +            _ => out.push_str(&self.conv_str(v)),
          }
      }
  
-@@ -1060,16 +1869,392 @@ impl Interp {
+@@ -1060,16 +1873,392 @@
          }
      }
  
@@ -1746,6 +1764,12 @@ index 1f5266f..0597b46 100644
 -        let v = self.eval(e)?;
 -        if v.is_array() {
 -            return Err("array subscript".into());
+-        }
+-        Ok(self.conv_str(&v))
+-    }
+-
+-    fn ensure_array(&mut self, name: &str) -> ArrayRef {
+-        if let Some(a) = self.arrays.get(name) {
 +    /// match_re with the pattern taken from an expression: a
 +    /// regex/string constant is borrowed instead of cloned per
 +    /// record; anything else evaluates exactly as regex_of did.
@@ -1895,7 +1919,7 @@ index 1f5266f..0597b46 100644
 +        if s.numval {
 +            self.push_num_conv(buf, s.n);
 +        } else {
-+            buf.push_str(&s.s);
++            buf.push_str(s.as_str());
 +        }
 +    }
 +
@@ -2124,12 +2148,9 @@ index 1f5266f..0597b46 100644
 +                self.arrays.insert(name.to_string(), a.clone());
 +                Ok(a)
 +            }
-         }
--        Ok(self.conv_str(&v))
-     }
- 
--    fn ensure_array(&mut self, name: &str) -> ArrayRef {
--        if let Some(a) = self.arrays.get(name) {
++        }
++    }
++
 +    fn ensure_array_raw(&mut self, name: &str) -> ArrayRef {
 +
 +        if !self.arrays.is_empty()
@@ -2138,7 +2159,7 @@ index 1f5266f..0597b46 100644
              if name == "ENVIRON" && a.borrow().is_empty() {
                  for (k, v) in std::env::vars() {
                      a.borrow_mut().insert(k, Value::str(v));
-@@ -1088,18 +2273,32 @@ impl Interp {
+@@ -1088,18 +2277,32 @@
          a
      }
  
@@ -2172,7 +2193,7 @@ index 1f5266f..0597b46 100644
              "FILENAME" => return Ok(Value::str(self.filename.clone())),
              "SUBSEP" => return Ok(Value::str(self.subsep.clone())),
              "RSTART" => return Ok(Value::num(self.match_start as f64 + 1.0)),
-@@ -1114,32 +2313,173 @@ impl Interp {
+@@ -1114,32 +2317,173 @@
              }
              "ARGIND" => return Ok(Value::num(self.argind)),
              "ARGC" => return Ok(Value::num(self.argc)),
@@ -2183,23 +2204,21 @@ index 1f5266f..0597b46 100644
 -                    for (k, v) in std::env::vars() {
 -                        a.borrow_mut().insert(k, Value::str(v));
 -                    }
+-                }
 +            "ARGV" | "ENVIRON" => {
 +                // array-valued specials: only an array context
 +                // (passing on, typeof/isarray -- both suppress
 +                // the scalar mark) may read them whole
 +                if self.suppress_scalar_mark {
 +                    return Ok(Value::Array(self.ensure_array_raw(name)));
-                 }
--                return Ok(Value::Array(a));
++                }
 +                return Err(format!(
 +                    "attempt to use array `{}` in a scalar context",
 +                    name
 +                ));
-             }
-             _ => {}
-         }
--        if let Some(a) = self.arrays.get(name) {
--            return Ok(Value::Array(a.clone()));
++            }
++            _ => {}
++        }
 +        if !self.arrays.is_empty()
 +            && let Some(a) = self.arrays.get(name)
 +        {
@@ -2220,8 +2239,15 @@ index 1f5266f..0597b46 100644
 +            // materialized through another parameter aliasing
 +            // the same caller variable
 +            if self.suppress_scalar_mark {
-+                return Ok(Value::Array(a));
-+            }
+                 return Ok(Value::Array(a));
+             }
+-            _ => {}
+-        }
+-        if let Some(a) = self.arrays.get(name) {
+-            return Ok(Value::Array(a.clone()));
+-        }
+-        if let Some(v) = self.globals.get(name) {
+-            return Ok(v.clone());
 +            return Err(format!(
 +                "attempt to use array `{}` in a scalar context",
 +                name
@@ -2242,9 +2268,7 @@ index 1f5266f..0597b46 100644
 +                }
 +            }
 +            return Ok(out);
-         }
--        if let Some(v) = self.globals.get(name) {
--            return Ok(v.clone());
++        }
 +        // a scalar read types a still-untyped variable as an
 +        // unassigned scalar, as in gawk (typeof "unassigned",
 +        // later array use fatal); passing it on, typeof and
@@ -2358,7 +2382,7 @@ index 1f5266f..0597b46 100644
                      let old = self.nf as usize;
                      let n = if v.to_num() < 0.0 {
                          0
-@@ -1147,15 +2487,18 @@ impl Interp {
+@@ -1147,15 +2491,18 @@
                          v.to_num() as usize
                      };
                      self.nf = n as f64;
@@ -2381,7 +2405,7 @@ index 1f5266f..0597b46 100644
                  "FILENAME" => self.filename = self.conv_str(&v),
                  "SUBSEP" => self.subsep = self.conv_str(&v),
                  "RSTART" => self.match_start = (v.to_num() - 1.0) as usize,
-@@ -1163,6 +2506,8 @@ impl Interp {
+@@ -1163,6 +2510,8 @@
                  "CONVFMT" => self.convfmt = self.conv_str(&v),
                  "OFMT" => self.ofmt = self.conv_str(&v),
                  "IGNORECASE" => {
@@ -2390,7 +2414,7 @@ index 1f5266f..0597b46 100644
                      let s = self.conv_str(&v);
                      let t = s.trim();
                      self.ignorecase =
-@@ -1172,48 +2517,69 @@ impl Interp {
+@@ -1172,48 +2521,69 @@
                  "ARGIND" => self.argind = v.to_num(),
                  "ARGC" => self.argc = v.to_num(),
                  _ => {
@@ -2490,7 +2514,7 @@ index 1f5266f..0597b46 100644
                  }
              }
              other => return Err(format!("cannot assign to {:?}", other)),
-@@ -1224,54 +2590,287 @@ impl Interp {
+@@ -1224,54 +2594,287 @@
      fn call(&mut self, name: &str, args: &[Expr]) -> Result<Value, String> {
          // user functions
          if let Some(fd) = self.funcs.get(name).cloned() {
@@ -2498,6 +2522,9 @@ index 1f5266f..0597b46 100644
 -            let mut vals = Vec::new();
 -            for a in args {
 -                vals.push(self.eval(a)?);
+-            }
+-            // local scope: save globals for params
+-            let mut saved: Vec<(String, Option<Value>)> = Vec::new();
 +            // extra arguments are ignored, missing ones are
 +            // untyped extra locals. A plain variable argument
 +            // that is still untyped (never assigned, or itself
@@ -2574,9 +2601,7 @@ index 1f5266f..0597b46 100644
 +                if let Some(alias) = alias {
 +                    arg_aliases.push((i, alias));
 +                }
-             }
--            // local scope: save globals for params
--            let mut saved: Vec<(String, Option<Value>)> = Vec::new();
++            }
 +            // local scope: save globals/arrays/alias for params,
 +            // so a parameter shadowing a global array (or the
 +            // caller's own array under the same name) restores
@@ -2603,10 +2628,6 @@ index 1f5266f..0597b46 100644
 -                saved.push((p.clone(), self.globals.get(p).cloned()));
 -                // arrays passed by reference: if Value::Array, put in arrays map too
 -                if v.is_array() {
--                    if let Value::Array(a) = v {
--                        self.arrays.insert(p.clone(), a);
--                        self.globals.insert(p.clone(), Value::uninit());
--                    }
 +                let old_array = if self.arrays.is_empty() {
 +                    None
 +                } else {
@@ -2614,15 +2635,13 @@ index 1f5266f..0597b46 100644
 +                };
 +                let old_alias = if self.aliases.is_empty() {
 +                    None
-                 } else {
--                    self.arrays.remove(p);
--                    self.globals.insert(p.clone(), v);
++                } else {
 +                    self.aliases.get(p).cloned()
 +                };
 +                if track_active {
 +                    let n = self.pooled_name(p);
 +                    self.active_params.push(n);
-                 }
++                }
 +                let had_array = old_array.is_some();
 +                // the globals value this parameter binds to
 +                let bind = if i >= args.len() {
@@ -2647,7 +2666,14 @@ index 1f5266f..0597b46 100644
 +                        sc.scalar_used = false;
 +                        sc.resident = false;
 +                    }
-+                    if let Value::Array(a) = v {
+                     if let Value::Array(a) = v {
+-                        self.arrays.insert(p.clone(), a);
+-                        self.globals.insert(p.clone(), Value::uninit());
+-                    }
+-                } else {
+-                    self.arrays.remove(p);
+-                    self.globals.insert(p.clone(), v);
+-                }
 +                        match self.arrays.get_mut(p) {
 +                            Some(slot) => *slot = a,
 +                            None => {
@@ -2711,8 +2737,9 @@ index 1f5266f..0597b46 100644
 -                Err(e) => {
 -                    self.restore_locals(&saved);
 -                    return Err(e);
+-                }
 +                    Err(EXIT_FLOW.to_string())
-                 }
++                }
 +                Ok(Flow::Next) => Err(NEXT_FLOW.to_string()),
 +                Ok(_) => Ok(Value::uninit()),
 +                Err(e) => Err(e),
@@ -2806,7 +2833,7 @@ index 1f5266f..0597b46 100644
              }
              "substr" => {
                  if args.len() < 2 || args.len() > 3 {
-@@ -1281,17 +2880,39 @@ impl Interp {
+@@ -1281,17 +2884,39 @@
                      ));
                  }
                  let v = self.eval(&args[0])?;
@@ -2825,10 +2852,8 @@ index 1f5266f..0597b46 100644
                  } else {
                      None
                  };
--                let chars: Vec<char> = s.chars().collect();
--                let n = chars.len() as i64;
-                 // a start below 1 counts from the beginning
-                 let from = (start - 1).max(0);
++                // a start below 1 counts from the beginning
++                let from = (start - 1).max(0);
 +                if s.is_ascii() {
 +                    // byte offsets are char offsets: slice
 +                    // directly instead of collecting a
@@ -2846,12 +2871,14 @@ index 1f5266f..0597b46 100644
 +                        s[from as usize..to as usize].to_string(),
 +                    ));
 +                }
-+                let chars: Vec<char> = s.chars().collect();
-+                let n = chars.len() as i64;
+                 let chars: Vec<char> = s.chars().collect();
+                 let n = chars.len() as i64;
+-                // a start below 1 counts from the beginning
+-                let from = (start - 1).max(0);
                  let to = match len {
                      Some(l) if l >= 0 => (from + l).min(n),
                      Some(_) => from,
-@@ -1335,53 +2956,33 @@ impl Interp {
+@@ -1335,53 +2960,33 @@
                  } else {
                      self.fs.clone()
                  };
@@ -2924,7 +2951,7 @@ index 1f5266f..0597b46 100644
              }
              "sin" | "cos" | "atan2" | "log" | "exp" | "sqrt" | "int" => {
                  let x = self.eval(&args[0])?.to_num();
-@@ -1452,10 +3053,17 @@ impl Interp {
+@@ -1452,10 +3057,17 @@
                  Ok(Value::str(self.conv_str(&v).to_uppercase()))
              }
              "match" => {
@@ -2945,7 +2972,7 @@ index 1f5266f..0597b46 100644
                      Ok(Value::num(self.match_start as f64 + 1.0))
                  } else {
                      self.match_start = 0;
-@@ -1568,21 +3176,52 @@ impl Interp {
+@@ -1568,21 +3180,52 @@
                  let existed = match &args[0] {
                      Expr::Index(arr, sub) => match &**arr {
                          Expr::Var(n) if self.arrays.contains_key(n) => {
@@ -3003,7 +3030,7 @@ index 1f5266f..0597b46 100644
                          _ => "untyped",
                      },
                      Value::Scalar(sc) if sc.numval => "number",
-@@ -1595,7 +3234,13 @@ impl Interp {
+@@ -1595,7 +3238,13 @@
                  if args.len() != 1 {
                      return Err(format!("isarray: expected 1 argument, got {}", args.len()));
                  }
@@ -3018,7 +3045,7 @@ index 1f5266f..0597b46 100644
                  Ok(Value::num(if v.is_array() { 1.0 } else { 0.0 }))
              }
              "systime" => {
-@@ -1752,7 +3397,212 @@ impl Interp {
+@@ -1752,7 +3401,212 @@
          }
      }
  
@@ -3143,7 +3170,7 @@ index 1f5266f..0597b46 100644
 +                    sc.scalar_used = true;
 +                }
 +                match self.globals.get(name) {
-+                    Some(Value::Scalar(sc)) => std::borrow::Cow::Borrowed(sc.s.as_str()),
++                    Some(Value::Scalar(sc)) => std::borrow::Cow::Borrowed(sc.as_str()),
 +                    _ => unreachable!(),
 +                }
 +            }
@@ -3157,7 +3184,7 @@ index 1f5266f..0597b46 100644
 +                }
 +                match self.fields.get(i) {
 +                    Some(sc) if !sc.uninit && !sc.numval => {
-+                        std::borrow::Cow::Borrowed(sc.s.as_str())
++                        std::borrow::Cow::Borrowed(sc.as_str())
 +                    }
 +                    _ => {
 +                        tv = self.eval(target)?;
@@ -3232,7 +3259,7 @@ index 1f5266f..0597b46 100644
      fn builtin_gensub(&mut self, args: &[Expr]) -> Result<Value, String> {
          if args.len() < 3 || args.len() > 4 {
              return Err(format!(
-@@ -1760,41 +3610,147 @@ impl Interp {
+@@ -1760,41 +3614,147 @@
                  args.len()
              ));
          }
@@ -3316,7 +3343,7 @@ index 1f5266f..0597b46 100644
 +                    sc.scalar_used = true;
 +                }
 +                match self.globals.get(name) {
-+                    Some(Value::Scalar(sc)) => std::borrow::Cow::Borrowed(sc.s.as_str()),
++                    Some(Value::Scalar(sc)) => std::borrow::Cow::Borrowed(sc.as_str()),
 +                    _ => unreachable!(),
 +                }
 +            }
@@ -3330,7 +3357,7 @@ index 1f5266f..0597b46 100644
 +                }
 +                match self.fields.get(i) {
 +                    Some(sc) if !sc.uninit && !sc.numval => {
-+                        std::borrow::Cow::Borrowed(sc.s.as_str())
++                        std::borrow::Cow::Borrowed(sc.as_str())
 +                    }
 +                    _ => {
 +                        tv = self.eval(target)?;
@@ -3369,13 +3396,14 @@ index 1f5266f..0597b46 100644
 -                    if let Some(m) = caps.get(0) {
 -                        let rep = expand_repl(&repl, &caps, true);
 -                        out.replace_range(m.start()..m.end(), &rep);
+-                    }
 +                if global || seen == nth {
 +                    out.push_str(&rest[..pos]);
 +                    push_expand_repl(&mut out, &repl, pat, None, true);
 +                    rest = &rest[pos + pat.len()..];
 +                    if !global {
 +                        break;
-                     }
++                    }
 +                } else {
 +                    // an earlier match the n-th form keeps
 +                    // verbatim, match included
@@ -3407,7 +3435,7 @@ index 1f5266f..0597b46 100644
          Ok(Value::str(out))
      }
  
-@@ -1819,7 +3775,7 @@ impl Interp {
+@@ -1819,7 +3779,7 @@
          } else {
              src_name.clone()
          };
@@ -3416,7 +3444,7 @@ index 1f5266f..0597b46 100644
          let mut entries: Vec<(String, Value)> = src
              .borrow()
              .iter()
-@@ -1832,7 +3788,7 @@ impl Interp {
+@@ -1832,7 +3792,7 @@
              // asorti: the index strings become the values of the result
              entries.sort_by(|a, b| a.0.cmp(&b.0));
          }
@@ -3425,7 +3453,7 @@ index 1f5266f..0597b46 100644
          dst.borrow_mut().clear();
          for (i, (k, v)) in entries.into_iter().enumerate() {
              let out = if name == "asort" { v } else { Value::str(k) };
-@@ -1841,19 +3797,201 @@ impl Interp {
+@@ -1841,19 +3801,201 @@
          Ok(Value::num(n as f64))
      }
  
@@ -3434,6 +3462,7 @@ index 1f5266f..0597b46 100644
 -            match old {
 -                Some(v) => {
 -                    self.globals.insert(k.clone(), v.clone());
+-                }
 +    fn pooled_name(&mut self, p: &str) -> String {
 +        match self.name_pool.pop() {
 +            Some(mut s) => {
@@ -3462,7 +3491,13 @@ index 1f5266f..0597b46 100644
 +                        self.globals.insert(k.clone(), v);
 +                    }
 +                },
-+                None => {
+                 None => {
+-                    self.globals.remove(k);
+-                }
+-            }
+-            self.arrays.remove(k);
+-        }
+-    }
 +                    // Resident parameter slot: instead of
 +                    // removing the entry (and re-inserting it
 +                    // with a pooled key on the next call, the
@@ -3508,7 +3543,7 @@ index 1f5266f..0597b46 100644
 +                    {
 +                        self.recycle_name(key);
 +                    }
-                 }
++                }
 +            }
 +            match entry.alias.take() {
 +                Some(a) => match self.aliases.get_mut(k) {
@@ -3517,8 +3552,7 @@ index 1f5266f..0597b46 100644
 +                        self.aliases.insert(k.clone(), a);
 +                    }
 +                },
-                 None => {
--                    self.globals.remove(k);
++                None => {
 +                    if !self.aliases.is_empty()
 +                        && let Some((key, _)) = self.aliases.remove_entry(k)
 +                    {
@@ -3625,19 +3659,19 @@ index 1f5266f..0597b46 100644
 +                        }
 +                    }
 +                    return Some(best);
-                 }
-             }
--            self.arrays.remove(k);
-         }
-     }
++                }
++            }
++        }
++    }
 +    (count >= 2).then_some(best)
  }
  
  fn default_print() -> Stmt {
-@@ -1864,18 +4002,36 @@ fn default_print() -> Stmt {
+@@ -1863,6 +4005,15 @@
+ /// Sentinel error: stdout went away (broken pipe). Reported as a silent
  /// successful exit, the way every Unix filter behaves when piped into `head`.
  const BROKEN_PIPE: &str = "\u{1}broken-pipe\u{1}";
- 
++
 +/// Sentinel errors: `exit`/`next` executed inside a user
 +/// function. They unwind the call stack as errors (restoring
 +/// each frame's parameters on the way) and are converted back
@@ -3646,10 +3680,10 @@ index 1f5266f..0597b46 100644
 +/// as in gawk. The exit code travels in `exit_code`.
 +const EXIT_FLOW: &str = "\u{1}exit-flow\u{1}";
 +const NEXT_FLOW: &str = "\u{1}next-flow\u{1}";
-+
+ 
  /// True when stdout is a terminal, so output must be flushed per record.
  fn stdout_is_tty() -> bool {
-     use std::io::IsTerminal;
+@@ -1870,12 +4021,21 @@
      std::io::stdout().is_terminal()
  }
  
@@ -3677,7 +3711,7 @@ index 1f5266f..0597b46 100644
      let b = repl.as_bytes();
      let mut i = 0;
      while i < b.len() {
-@@ -1892,8 +4048,10 @@ fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
+@@ -1892,8 +4052,10 @@
                  continue;
              }
              if groups && n.is_ascii_digit() {
@@ -3690,7 +3724,7 @@ index 1f5266f..0597b46 100644
                  }
                  i += 2;
                  continue;
-@@ -1912,7 +4070,6 @@ fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
+@@ -1912,7 +4074,6 @@
          out.push_str(std::str::from_utf8(&b[i..i + ch_len]).unwrap_or("?"));
          i += ch_len;
      }
@@ -3698,7 +3732,7 @@ index 1f5266f..0597b46 100644
  }
  
  /// Targets that gsub/sub may write back to.
-@@ -1958,29 +4115,112 @@ thread_local! {
+@@ -1958,29 +4119,112 @@
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -3816,7 +3850,7 @@ index 1f5266f..0597b46 100644
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +4228,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1988,7 +4232,7 @@
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -3825,7 +3859,7 @@ index 1f5266f..0597b46 100644
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +4237,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1997,8 +4241,8 @@
          }
          cache.insert(pat, built.clone());
          match built {
@@ -3836,7 +3870,7 @@ index 1f5266f..0597b46 100644
          }
      })
  }
-@@ -2013,10 +4253,35 @@ fn int_str(n: f64) -> String {
+@@ -2013,10 +4257,35 @@
      if !n.is_finite() {
          return inf_str(n);
      }
@@ -3874,7 +3908,7 @@ index 1f5266f..0597b46 100644
      }
  }
  
-@@ -2030,52 +4295,156 @@ fn inf_str(n: f64) -> String {
+@@ -2030,52 +4299,156 @@
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {
@@ -3909,7 +3943,7 @@ index 1f5266f..0597b46 100644
 +/// format string and %s arguments borrow instead).
 +fn sstr_cow<'a>(v: &'a Value, convfmt: &str) -> std::borrow::Cow<'a, str> {
 +    match v {
-+        Value::Scalar(s) if !s.uninit && !s.numval => std::borrow::Cow::Borrowed(&s.s),
++        Value::Scalar(s) if !s.uninit && !s.numval => std::borrow::Cow::Borrowed(s.as_str()),
 +        _ => std::borrow::Cow::Owned(sstr(v, convfmt)),
 +    }
 +}
@@ -3926,6 +3960,9 @@ index 1f5266f..0597b46 100644
 +                int_str(n)
              } else {
 -                s.s.clone()
+-            }
+-        }
+-        Value::Array(_) => String::new(),
 +                FMT_DEPTH.with(|d| {
 +                    let depth = d.get();
 +                    if depth > 2 {
@@ -3937,9 +3974,9 @@ index 1f5266f..0597b46 100644
 +                    d.set(depth);
 +                    r
 +                })
-             }
++            }
 +        } else {
-+            s.s.clone()
++            s.as_str().to_string()
 +        }
 +    }
 +}
@@ -3998,7 +4035,7 @@ index 1f5266f..0597b46 100644
 +                std::borrow::Cow::Owned(scalar_str(&Scalar::from_num(*n), convfmt))
 +            }
 +            PrintfArg::Scalar(sc) if !sc.uninit && !sc.numval => {
-+                std::borrow::Cow::Borrowed(&sc.s)
++                std::borrow::Cow::Borrowed(sc.as_str())
 +            }
 +            PrintfArg::Scalar(sc) => {
 +                std::borrow::Cow::Owned(scalar_str(sc, convfmt))
@@ -4012,8 +4049,7 @@ index 1f5266f..0597b46 100644
 +                char::from_u32(sc.n as u32).unwrap_or('\0')
 +            }
 +            _ => self.printf_str(convfmt).chars().next().unwrap_or('\0'),
-         }
--        Value::Array(_) => String::new(),
++        }
      }
  }
  
@@ -4034,9 +4070,10 @@ index 1f5266f..0597b46 100644
 +    out.clear();
      if args.is_empty() {
 -        return Ok(String::new());
-+        return Ok(());
-     }
+-    }
 -    let fmt = sstr(&args[0], convfmt);
++        return Ok(());
++    }
 +    let fmt = args[0].printf_str(convfmt);
      let fb = fmt.as_bytes();
 -    let mut out = String::new();
@@ -4062,7 +4099,7 @@ index 1f5266f..0597b46 100644
              continue;
          }
          let start = fi;
-@@ -2183,7 +4552,8 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+@@ -2183,7 +4556,8 @@
          }
          let val = &args[ai];
          ai += 1;
@@ -4072,13 +4109,14 @@ index 1f5266f..0597b46 100644
              conv,
              val,
              width as usize,
-@@ -2195,15 +4565,15 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+@@ -2195,15 +4569,15 @@
              prec,
              convfmt,
          );
 -        out.push_str(&piece);
-     }
+-    }
 -    Ok(out)
++    }
 +    Ok(())
  }
  
@@ -4092,7 +4130,7 @@ index 1f5266f..0597b46 100644
      width: usize,
      left: bool,
      zero: bool,
-@@ -2212,7 +4582,7 @@ fn format_conv(
+@@ -2212,7 +4586,7 @@
      alt: bool,
      prec: Option<usize>,
      convfmt: &str,
@@ -4101,7 +4139,7 @@ index 1f5266f..0597b46 100644
      if matches!(
          conv,
          b'd' | b'i'
-@@ -2231,17 +4601,13 @@ fn format_conv(
+@@ -2231,17 +4605,13 @@
      ) {
          let n = val.to_num();
          if !n.is_finite() {
@@ -4121,7 +4159,7 @@ index 1f5266f..0597b46 100644
              let sign = if v < 0 {
                  "-"
              } else if plus {
-@@ -2251,40 +4617,62 @@ fn format_conv(
+@@ -2251,40 +4621,62 @@
              } else {
                  ""
              };
@@ -4184,6 +4222,8 @@ index 1f5266f..0597b46 100644
 -                } else {
 -                    body.insert_str(0, "0X");
 -                }
+-            }
+-            pad_num("", &body, width, left, zero)
 +            let total = alt_prefix.len() + prec_len;
 +            if total >= width {
 +                out.push_str(alt_prefix);
@@ -4203,12 +4243,11 @@ index 1f5266f..0597b46 100644
 +                out.push_str(alt_prefix);
 +                push_repeat(out, '0', prec_len - digits.len());
 +                out.push_str(digits);
-             }
--            pad_num("", &body, width, left, zero)
++            }
          }
          b'f' | b'F' => {
              let n = val.to_num();
-@@ -2293,7 +4681,7 @@ fn format_conv(
+@@ -2293,7 +4685,7 @@
              if alt && !body.contains('.') {
                  body.push('.');
              }
@@ -4217,7 +4256,7 @@ index 1f5266f..0597b46 100644
          }
          b'e' | b'E' => {
              let n = val.to_num();
-@@ -2302,50 +4690,120 @@ fn format_conv(
+@@ -2302,50 +4694,120 @@
              if alt {
                  body = force_dot_e(body, conv == b'E');
              }
@@ -4240,22 +4279,11 @@ index 1f5266f..0597b46 100644
 -            let ch = match val {
 -                Value::Scalar(s) if s.numval => char::from_u32(s.n as u32).unwrap_or('\0'),
 -                _ => sstr(val, convfmt).chars().next().unwrap_or('\0'),
--            };
--            let body = ch.to_string();
--            pad_num("", &body, width, left, zero)
 +            let ch = val.printf_char(convfmt);
 +            let mut buf = [0u8; 4];
 +            pad_into(out, "", ch.encode_utf8(&mut buf), width, left, zero);
-         }
-         b's' => {
--            let mut body = sstr(val, convfmt);
--            if let Some(p) = prec {
--                let chars: Vec<char> = body.chars().collect();
--                if chars.len() > p {
--                    body = chars[..p].iter().collect();
--                }
--            }
--            pad_num("", &body, width, left, false)
++        }
++        b's' => {
 +            let body = val.printf_str(convfmt);
 +            let body: &str = match prec {
 +                // precision truncates to that many chars; ASCII
@@ -4267,7 +4295,22 @@ index 1f5266f..0597b46 100644
 +                    None => &body,
 +                },
 +                None => &body,
-+            };
+             };
+-            let body = ch.to_string();
+-            pad_num("", &body, width, left, zero)
+-        }
+-        b's' => {
+-            let mut body = sstr(val, convfmt);
+-            if let Some(p) = prec {
+-                let chars: Vec<char> = body.chars().collect();
+-                if chars.len() > p {
+-                    body = chars[..p].iter().collect();
+-                }
+-            }
+-            pad_num("", &body, width, left, false)
+-        }
+-        _ => String::new(),
+-    }
 +            pad_into(out, "", body, width, left, false);
 +        }
 +        _ => {}
@@ -4337,9 +4380,8 @@ index 1f5266f..0597b46 100644
 +        v /= radix;
 +        if v == 0 {
 +            break;
-         }
--        _ => String::new(),
-     }
++        }
++    }
 +    std::str::from_utf8(&buf[i..]).unwrap_or("0")
  }
  
@@ -4361,7 +4403,7 @@ index 1f5266f..0597b46 100644
      }
  }
  
-@@ -2536,29 +4994,34 @@ fn fmt_a(n: f64, prec: Option<usize>, upper: bool) -> String {
+@@ -2536,29 +4998,34 @@
      out
  }
  
@@ -4416,7 +4458,7 @@ diff --git a/src/parser.rs b/src/parser.rs
 index 8d4c63c..d249107 100644
 --- a/src/parser.rs
 +++ b/src/parser.rs
-@@ -248,11 +248,27 @@ impl<'a> Parser<'a> {
+@@ -248,10 +248,26 @@
              }
              Tok::Do => {
                  self.bump()?;
@@ -4433,7 +4475,7 @@ index 8d4c63c..d249107 100644
 +                // nested do-while body.
                  while matches!(self.cur, Tok::Newline) {
                      self.bump()?;
-                 }
++                }
 +                if self.cur == Tok::Semicolon
 +                    && !matches!(&*body, Stmt::Block(_) | Stmt::Empty | Stmt::DoWhile(..))
 +                {
@@ -4441,11 +4483,10 @@ index 8d4c63c..d249107 100644
 +                    while matches!(self.cur, Tok::Newline) {
 +                        self.bump()?;
 +                    }
-+                }
+                 }
                  self.eat(Tok::While)?;
                  self.eat(Tok::LParen)?;
-                 let cond = self.parse_expr()?;
-@@ -388,6 +404,9 @@ impl<'a> Parser<'a> {
+@@ -388,6 +404,9 @@
          loop {
              match &self.cur {
                  Tok::LBracket => {
@@ -4455,7 +4496,7 @@ index 8d4c63c..d249107 100644
                      self.bump()?;
                      let mut idx = self.parse_expr()?;
                      if self.cur == Tok::Comma {
-@@ -418,16 +437,23 @@ impl<'a> Parser<'a> {
+@@ -418,16 +437,23 @@
                              }
                          }
                          self.eat(Tok::RParen)?;
@@ -4479,7 +4520,7 @@ index 8d4c63c..d249107 100644
                      self.bump()?;
                      e = Expr::PostDec(Box::new(e));
                  }
-@@ -498,6 +524,35 @@ impl<'a> Parser<'a> {
+@@ -498,6 +524,35 @@
          self.parse_assign()
      }
  
@@ -4515,7 +4556,7 @@ index 8d4c63c..d249107 100644
      /// Right-associative assignment below ternary.
      fn parse_assign(&mut self) -> Result<Expr, String> {
          let lhs = self.parse_ternary()?;
-@@ -511,6 +566,9 @@ impl<'a> Parser<'a> {
+@@ -511,6 +566,9 @@
              Tok::PowAssign => 6,
              _ => return Ok(lhs),
          };
@@ -4525,7 +4566,7 @@ index 8d4c63c..d249107 100644
          self.bump()?;
          let rhs = self.parse_assign()?;
          let e = match op {
-@@ -573,7 +631,7 @@ impl<'a> Parser<'a> {
+@@ -573,7 +631,7 @@
              }
              Tok::Dollar => {
                  self.bump()?;
@@ -4534,7 +4575,7 @@ index 8d4c63c..d249107 100644
                  Ok(Expr::Field(Box::new(f)))
              }
              _ => Ok(Expr::Var("$0".into())),
-@@ -747,6 +805,25 @@ impl<'a> Parser<'a> {
+@@ -747,6 +805,25 @@
      }
  
      fn parse_pow(&mut self) -> Result<Expr, String> {
@@ -4560,7 +4601,7 @@ index 8d4c63c..d249107 100644
          let e = self.parse_unary()?;
          if self.cur == Tok::Caret || self.cur == Tok::StarStar {
              self.bump()?;
-@@ -759,6 +836,14 @@ impl<'a> Parser<'a> {
+@@ -759,6 +836,14 @@
  
      fn parse_unary(&mut self) -> Result<Expr, String> {
          match self.cur {
@@ -4575,7 +4616,7 @@ index 8d4c63c..d249107 100644
              Tok::Minus => {
                  self.bump()?;
                  let e = self.parse_unary()?;
-@@ -766,16 +851,23 @@ impl<'a> Parser<'a> {
+@@ -766,16 +851,23 @@
              }
              Tok::Plus => {
                  self.bump()?;
@@ -4600,7 +4641,7 @@ index 8d4c63c..d249107 100644
                  Ok(Expr::PreDec(Box::new(e)))
              }
              _ => self.parse_postfix(),
-@@ -783,10 +875,20 @@ impl<'a> Parser<'a> {
+@@ -783,10 +875,20 @@
      }
  
      fn parse_postfix(&mut self) -> Result<Expr, String> {
@@ -4622,7 +4663,7 @@ index 8d4c63c..d249107 100644
                      self.bump()?;
                      let mut idx = self.parse_expr()?;
                      if self.cur == Tok::Comma {
-@@ -816,16 +918,23 @@ impl<'a> Parser<'a> {
+@@ -816,16 +918,23 @@
                              }
                          }
                          self.eat(Tok::RParen)?;
@@ -4648,10 +4689,12 @@ index 8d4c63c..d249107 100644
                      self.bump()?;
                      e = Expr::PostDec(Box::new(e));
                  }
-@@ -835,6 +944,49 @@ impl<'a> Parser<'a> {
+@@ -833,6 +942,49 @@
+             }
+         }
          Ok(e)
-     }
- 
++    }
++
 +    /// The operand of `$`: `$2++`, `$i++`, `$NF++`, `$a[1]++` and
 +    /// `$f()++` increment the field, not the index (gawk), so the
 +    /// operand must not consume a trailing postfix `++`/`--` --
@@ -4693,12 +4736,10 @@ index 8d4c63c..d249107 100644
 +                self.parse_postfix_tail(e, false)
 +            }
 +        }
-+    }
-+
+     }
+ 
      fn parse_primary(&mut self) -> Result<Expr, String> {
-         match std::mem::replace(&mut self.cur, Tok::Eof) {
-             Tok::Num(n) => {
-@@ -868,7 +1020,7 @@ impl<'a> Parser<'a> {
+@@ -868,7 +1020,7 @@
              }
              Tok::Dollar => {
                  self.bump()?;
@@ -4707,7 +4748,7 @@ index 8d4c63c..d249107 100644
                  Ok(Expr::Field(Box::new(field)))
              }
              Tok::LParen => {
-@@ -887,7 +1039,7 @@ impl<'a> Parser<'a> {
+@@ -887,7 +1039,7 @@
                  }
                  self.no_gt = saved;
                  self.eat(Tok::RParen)?;
@@ -4716,7 +4757,7 @@ index 8d4c63c..d249107 100644
              }
              Tok::Getline => {
                  // getline [var] [< file | | cmd]
-@@ -969,9 +1121,47 @@ pub fn parse_full(src: &str) -> Result<(Vec<FuncDef>, Program), String> {
+@@ -969,7 +1121,45 @@
      let (funcs, rest) = split_functions(src)?;
      let mut p = Parser::new(&rest)?;
      let prog = p.parse_program()?;
@@ -4739,8 +4780,8 @@ index 8d4c63c..d249107 100644
 +        }
 +    }
      Ok((funcs, prog))
- }
- 
++}
++
 +/// First `next`/`nextfile` statement nested in `st`, if any.
 +fn find_next(st: &Stmt) -> Option<&'static str> {
 +    match st {
@@ -4759,12 +4800,10 @@ index 8d4c63c..d249107 100644
 +        Stmt::ForIn(_, _, body) => find_next(body),
 +        _ => None,
 +    }
-+}
-+
+ }
+ 
  /// Split out `function name(a,b) { ... }` definitions from program text.
- fn split_functions(src: &str) -> Result<(Vec<FuncDef>, String), String> {
-     let mut funcs: Vec<FuncDef> = Vec::new();
-@@ -1117,3 +1307,78 @@ fn lx_pos(lx: &Lexer) -> usize {
+@@ -1117,3 +1307,78 @@
      // expose pos via a method - add to Lexer
      lx.pos()
  }
@@ -4844,10 +4883,33 @@ index 8d4c63c..d249107 100644
 +    }
 +}
 diff --git a/src/value.rs b/src/value.rs
-index 3e324db..05e9003 100644
+index 3e324db..cd11b9e 100644
 --- a/src/value.rs
 +++ b/src/value.rs
-@@ -15,6 +15,22 @@ pub struct Scalar {
+@@ -5,9 +5,21 @@
+ use std::rc::Rc;
+ 
+ /// Awk scalar: string and/or number (strnum for input fields).
++/// The string part is shared (`Rc`) rather than owned: every
++/// variable read, assignment, argument pass and return clones
++/// the Scalar, and with an owned String each clone of a
++/// string-valued scalar allocated and copied the buffer
++/// (assigning one string variable to another in a 400k loop
++/// cost ~120 ms vs gawk's ~27; string concat ~150 vs ~45).
++/// Cloning now bumps a refcount. `None` is the empty string
++/// form (uninitialized and numval scalars, whose string form
++/// is derived, and an assigned ""), so numeric results still
++/// allocate nothing. In-place rewrites (field slots) reuse
++/// the buffer when the Rc is uniquely owned and replace it
++/// otherwise, so a shared string is never mutated.
+ #[derive(Debug, Clone)]
+ pub struct Scalar {
+-    pub s: String,
++    pub s: Option<Rc<String>>,
+     pub n: f64,
+     /// true if value came from input and looks numeric (strnum)
+     pub strnum: bool,
+@@ -15,16 +27,35 @@
      pub uninit: bool,
      /// true if the value is a number, string part derived via CONVFMT
      pub numval: bool,
@@ -4870,7 +4932,11 @@ index 3e324db..05e9003 100644
  }
  
  impl Scalar {
-@@ -25,6 +41,9 @@ impl Scalar {
+     pub fn empty() -> Self {
+         Scalar {
+-            s: String::new(),
++            s: None,
+             n: 0.0,
              strnum: false,
              uninit: true,
              numval: false,
@@ -4880,7 +4946,13 @@ index 3e324db..05e9003 100644
          }
      }
  
-@@ -38,30 +57,47 @@ impl Scalar {
+@@ -33,35 +64,52 @@
+         let s = s.into();
+         let n = parse_num(&s);
+         Scalar {
+-            s,
++            s: rc_str(s),
+             n,
              strnum: false,
              uninit: false,
              numval: false,
@@ -4895,11 +4967,11 @@ index 3e324db..05e9003 100644
 +        // from `n` on demand (conv_str/out_str/scalar_str format it,
 +        // cmp_scalar/to_str format via num_to_str), so formatting
 +        // and allocating it here was pure waste on every arithmetic
-+        // result. `s` stays empty for numvals; as_str is only for
++        // result. `s` stays None for numvals; as_str is only for
 +        // string-valued scalars (see its doc).
          Scalar {
 -            s: num_to_str(n),
-+            s: String::new(),
++            s: None,
              n,
              strnum: false,
              uninit: false,
@@ -4920,7 +4992,8 @@ index 3e324db..05e9003 100644
 +            None => (parse_num(&s), num_strict(s.trim())),
 +        };
          Scalar {
-             s,
+-            s,
++            s: rc_str(s),
              n,
              strnum: looks,
              uninit: false,
@@ -4931,7 +5004,7 @@ index 3e324db..05e9003 100644
          }
      }
  
-@@ -70,26 +106,70 @@ impl Scalar {
+@@ -70,43 +118,123 @@
          if self.uninit { 0.0 } else { self.n }
      }
  
@@ -4941,7 +5014,12 @@ index 3e324db..05e9003 100644
 +    /// callers that can hold a numval must format from `n` instead
 +    /// (conv_str/out_str in interp, to_str/cmp_scalar here).
      pub fn as_str(&self) -> &str {
-         if self.uninit { "" } else { &self.s }
+-        if self.uninit { "" } else { &self.s }
++        if self.uninit {
++            ""
++        } else {
++            self.s.as_deref().map(|s| s.as_str()).unwrap_or("")
++        }
      }
  
      /// Comparison class per POSIX awk.
@@ -4951,9 +5029,20 @@ index 3e324db..05e9003 100644
      }
  
      fn looks_numeric(&self) -> bool {
-         num_strict(&self.s)
-     }
- 
+-        num_strict(&self.s)
++        num_strict(self.as_str())
++    }
++
++    /// Drop the string form, keeping the buffer's capacity for
++    /// reuse when uniquely owned (field slots); a shared
++    /// string is simply released, never mutated.
++    fn clear_str(&mut self) {
++        match self.s.as_mut().and_then(Rc::get_mut) {
++            Some(buf) => buf.clear(),
++            None => self.s = None,
++        }
++    }
++
 +    /// Overwrite with an input value, exactly as `from_input`, but
 +    /// reusing the existing string buffer (field slots are rewritten
 +    /// for every record).
@@ -4968,8 +5057,13 @@ index 3e324db..05e9003 100644
 +                self.strnum = num_strict(s.trim());
 +            }
 +        }
-+        self.s.clear();
-+        self.s.push_str(s);
++        match self.s.as_mut().and_then(Rc::get_mut) {
++            Some(buf) => {
++                buf.clear();
++                buf.push_str(s);
++            }
++            None => self.s = rc_str(s.to_string()),
++        }
 +        self.uninit = false;
 +        self.numval = false;
 +        self.untyped = false;
@@ -4981,7 +5075,7 @@ index 3e324db..05e9003 100644
 +    /// capacity (field slots above a shrunken NF are cleared this
 +    /// way and rewritten by later records).
 +    pub fn clear_uninit(&mut self) {
-+        self.s.clear();
++        self.clear_str();
 +        self.n = 0.0;
 +        self.strnum = false;
 +        self.uninit = true;
@@ -4989,13 +5083,14 @@ index 3e324db..05e9003 100644
 +        self.untyped = false;
 +        self.scalar_used = false;
 +        self.resident = false;
-+    }
-+
+     }
+ 
      pub fn set_num(&mut self, n: f64) {
          self.n = n;
 -        self.s = num_to_str(n);
 +        // lazy string form, as in from_num; buffer capacity kept
-+        self.s.clear();
++        // when uniquely owned
++        self.clear_str();
          self.strnum = false;
          self.uninit = false;
          self.numval = true;
@@ -5005,7 +5100,11 @@ index 3e324db..05e9003 100644
      }
  
      pub fn set_str(&mut self, s: impl Into<String>) {
-@@ -98,6 +178,9 @@ impl Scalar {
+-        self.s = s.into();
+-        self.n = parse_num(&self.s);
++        let s = s.into();
++        self.n = parse_num(&s);
++        self.s = rc_str(s);
          self.strnum = false;
          self.uninit = false;
          self.numval = false;
@@ -5015,17 +5114,29 @@ index 3e324db..05e9003 100644
      }
  
      pub fn set_input(&mut self, s: impl Into<String>) {
-@@ -107,6 +190,9 @@ impl Scalar {
-         self.s = s;
+         let s = s.into();
+         self.n = parse_num(&s);
+         self.strnum = !s.is_empty() && s.trim() == s && num_strict(&s);
+-        self.s = s;
++        self.s = rc_str(s);
          self.uninit = false;
          self.numval = false;
 +        self.untyped = false;
 +        self.scalar_used = false;
 +        self.resident = false;
++    }
++}
++
++/// Shared string form; the empty string needs no allocation.
++fn rc_str(s: String) -> Option<Rc<String>> {
++    if s.is_empty() {
++        None
++    } else {
++        Some(Rc::new(s))
      }
  }
  
-@@ -124,6 +210,23 @@ impl Value {
+@@ -124,6 +252,23 @@
          Value::Scalar(Scalar::empty())
      }
  
@@ -5049,20 +5160,21 @@ index 3e324db..05e9003 100644
      pub fn num(n: f64) -> Self {
          Value::Scalar(Scalar::from_num(n))
      }
-@@ -155,10 +258,39 @@ impl Value {
+@@ -155,8 +300,37 @@
      }
  
      pub fn to_str(&self) -> String {
 -        self.as_scalar().as_str().to_string()
+-    }
 +        let s = self.as_scalar();
 +        if !s.uninit && s.numval {
 +            num_to_str(s.n)
 +        } else {
 +            s.as_str().to_string()
 +        }
-     }
- }
- 
++    }
++}
++
 +/// Exact value of a short signed-integer string, or None. At most
 +/// 15 digits keeps every intermediate below 2^53, so the result is
 +/// bit-identical to parsing the same string as f64, and such a
@@ -5085,15 +5197,15 @@ index 3e324db..05e9003 100644
 +        v = v * 10.0 + (d - b'0') as f64;
 +    }
 +    Some(sign * v)
-+}
-+
- /// Parse awk numeric string: longest valid numeric prefix (POSIX).
- pub(crate) fn parse_num(s: &str) -> f64 {
-     let t = s.trim_start();
-@@ -259,6 +391,20 @@ pub fn is_numlike(s: &Scalar) -> bool {
-     !s.uninit && (s.numval || s.strnum)
  }
  
+ /// Parse awk numeric string: longest valid numeric prefix (POSIX).
+@@ -257,6 +431,20 @@
+ /// True when the scalar participates in numeric comparison (number or strnum).
+ pub fn is_numlike(s: &Scalar) -> bool {
+     !s.uninit && (s.numval || s.strnum)
++}
++
 +/// Effective string for the string branch of cmp_scalar: a numval
 +/// formats on demand exactly as the eagerly stored string did
 +/// (num_to_str was the from_num/set_num format), so mixed
@@ -5104,14 +5216,12 @@ index 3e324db..05e9003 100644
 +    } else if s.numval {
 +        std::borrow::Cow::Owned(num_to_str(s.n))
 +    } else {
-+        std::borrow::Cow::Borrowed(&s.s)
++        std::borrow::Cow::Borrowed(s.as_str())
 +    }
-+}
-+
+ }
+ 
  /// Compare two scalars per awk rules: uninit equals 0 and "", numbers
- /// compare numerically, everything else compares as string.
- pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
-@@ -270,7 +416,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
+@@ -270,7 +458,7 @@
                      .partial_cmp(&b.num())
                      .unwrap_or(std::cmp::Ordering::Equal)
              } else {
@@ -5120,7 +5230,7 @@ index 3e324db..05e9003 100644
              }
          }
          (false, true) => {
-@@ -279,7 +425,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
+@@ -279,7 +467,7 @@
                      .partial_cmp(&0.0)
                      .unwrap_or(std::cmp::Ordering::Equal)
              } else {
@@ -5129,7 +5239,7 @@ index 3e324db..05e9003 100644
              }
          }
          (false, false) => {
-@@ -288,7 +434,7 @@ pub fn cmp_scalar(a: &Scalar, b: &Scalar) -> std::cmp::Ordering {
+@@ -288,7 +476,7 @@
                      .partial_cmp(&b.num())
                      .unwrap_or(std::cmp::Ordering::Equal)
              } else {
