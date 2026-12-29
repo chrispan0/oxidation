@@ -1,0 +1,478 @@
+Resolve competing grep options by last occurrence; ordered include/exclude
+
+Upstream uu_grep 0.2.0 resolved competing spellings of one setting by
+fixed priority, so `grep -a -I` searched binary files as text,
+`grep -r -d skip` recursed, and `--no-group-separator
+--group-separator=XX` printed no separator, where GNU grep takes the
+last occurrence of `-a`/`-I`/`--binary-files`, `-r`/`-R`/`-d`, and
+`--group-separator`/`--no-group-separator`. It also treated
+`--include`/`--exclude` as two sets applied only during recursive
+traversal: `grep --exclude='*.txt' PATTERN file.txt` searched the
+file, and `--exclude=one.txt --include='*.txt'` could not re-include
+a file. GNU applies an ordered rule list to command-line operands
+too (matching base name or operand path; base name only during
+traversal): the last matching rule decides, a file matching no rule
+is searched only when the first rule is an exclude, and a missing or
+unreadable operand is still an error even if a rule excludes it.
+
+Fix: read clap occurrence indices (command-line values only; clap
+also indexes defaults) to resolve the three settings by last
+occurrence, keeping `-R` dereferencing sticky as in GNU; merge
+`--include`/`--exclude`/`--exclude-from` into one ordered rule list
+and apply it to operands after a successful open. Measured
+2026-12-29 against GNU grep 3.11 on BITSoc: 798-case differential
+(stdout+exit code), 720 matching before, 765 after, 45 fixed, 0
+regressions; crate tests 31 unit + 96 integration pass.
+
+Oxidation Pure local patch, applied by packaging/tools/build-tools.sh
+to the pinned crates.io uu_grep 0.2.0 source (sha256-verified) after
+the thirteen earlier uu_grep patches. Drop it when a pin bump
+carries the fix upstream.
+
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -83,14 +83,23 @@
+     patterns: Vec<glob::Pattern>,
+ }
+ 
++/// One `--include` / `--exclude` / `--exclude-from` rule, in command-line
++/// order. GNU grep treats these as an ordered rule list, not two sets:
++/// the last rule matching a file decides, and a file matching no rule is
++/// searched only when the first rule is an exclude (or there are none).
++#[doc(hidden)]
++pub struct GlobRule {
++    pub include: bool,
++    pub glob: GlobSet,
++}
++
+ #[doc(hidden)]
+ pub struct Config<'a> {
+     // Searcher
+     pub directory_mode: DirectoryMode,
+     pub device_mode: DeviceMode,
+     pub follow_symlinks: bool,
+-    pub include_globs: GlobSet,
+-    pub exclude_globs: GlobSet,
++    pub file_rules: Vec<GlobRule>,
+     pub exclude_dir_globs: GlobSet,
+     pub label: &'a str,
+     #[cfg(windows)]
+@@ -128,6 +137,27 @@
+     pub color_config: ColorConfig<'a>,
+ }
+ 
++impl Config<'_> {
++    /// Decide whether a file is searched under the ordered
++    /// `--include`/`--exclude` rules. `names` are the strings a rule may
++    /// match: the base name alone during recursive traversal, the base
++    /// name and the operand path for a file named on the command line
++    /// (GNU matches `--exclude=tree/*.txt` against the operand
++    /// `tree/one.txt`, but not against that file found by `-r`).
++    pub fn file_included(&self, names: &[&OsStr]) -> bool {
++        let Some(first) = self.file_rules.first() else {
++            return true;
++        };
++        let mut included = !first.include;
++        for rule in &self.file_rules {
++            if names.iter().any(|name| rule.glob.matches(name)) {
++                included = rule.include;
++            }
++        }
++        included
++    }
++}
++
+ /// A file named by `-f` or `--exclude-from` that cannot be read is a usage
+ /// error for GNU grep: it exits 2, unlike the exit 1 of a search that found
+ /// nothing.
+@@ -135,6 +165,19 @@
+     USimpleError::new(2, format!("{label}: {}", strip_errno(err)))
+ }
+ 
++/// Command-line position of the last occurrence of an option, if given.
++/// GNU grep resolves competing spellings of one setting (`-a` vs `-I` vs
++/// `--binary-files`, `-r`/`-R` vs `-d`, `--group-separator` vs
++/// `--no-group-separator`) by last occurrence, not by fixed priority.
++fn last_index(matches: &clap::ArgMatches, id: &str) -> Option<usize> {
++    // clap also assigns indices to default values; only an option
++    // actually given on the command line counts.
++    if matches.value_source(id) != Some(clap::parser::ValueSource::CommandLine) {
++        return None;
++    }
++    matches.indices_of(id).and_then(|mut indices| indices.next_back())
++}
++
+ #[uucore::main(no_signals)]
+ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     let args = expand_num_shorthand(args);
+@@ -203,6 +246,8 @@
+     let color = matches
+         .get_one::<String>("color")
+         .map_or("", |s| s.as_str());
++    // Presence of these is read through last_index() below.
++    let _ = (recursive, text, skip_binary);
+     #[cfg(windows)]
+     let binary = matches.get_flag("binary");
+ 
+@@ -293,26 +338,43 @@
+     } else {
+         RegexMode::Basic
+     };
+-    let directory_mode = if recursive || dereference_recursive {
+-        DirectoryMode::Recurse
+-    } else {
+-        match directories {
+-            Some("skip") => DirectoryMode::Skip,
+-            Some("recurse") => DirectoryMode::Recurse,
+-            _ => DirectoryMode::Read,
+-        }
+-    };
+-    let binary_mode = if text {
+-        BinaryMode::Text
+-    } else if skip_binary {
+-        BinaryMode::WithoutMatch
+-    } else {
+-        match binary_files {
+-            Some("text") => BinaryMode::Text,
+-            Some("without-match") => BinaryMode::WithoutMatch,
+-            _ => BinaryMode::Binary,
+-        }
+-    };
++    // `-R` also sets follow_symlinks, which stays set even when a later
++    // `-r`/`-d` wins the directory mode, as in GNU.
++    let directory_mode = [
++        (last_index(&matches, "recursive"), DirectoryMode::Recurse),
++        (
++            last_index(&matches, "dereference_recursive"),
++            DirectoryMode::Recurse,
++        ),
++        (
++            last_index(&matches, "directories"),
++            match directories {
++                Some("skip") => DirectoryMode::Skip,
++                Some("recurse") => DirectoryMode::Recurse,
++                _ => DirectoryMode::Read,
++            },
++        ),
++    ]
++    .into_iter()
++    .filter_map(|(index, mode)| index.map(|index| (index, mode)))
++    .max_by_key(|(index, _)| *index)
++    .map_or(DirectoryMode::Read, |(_, mode)| mode);
++    let binary_mode = [
++        (last_index(&matches, "text"), BinaryMode::Text),
++        (last_index(&matches, "skip_binary"), BinaryMode::WithoutMatch),
++        (
++            last_index(&matches, "binary_files"),
++            match binary_files {
++                Some("text") => BinaryMode::Text,
++                Some("without-match") => BinaryMode::WithoutMatch,
++                _ => BinaryMode::Binary,
++            },
++        ),
++    ]
++    .into_iter()
++    .filter_map(|(index, mode)| index.map(|index| (index, mode)))
++    .max_by_key(|(index, _)| *index)
++    .map_or(BinaryMode::Binary, |(_, mode)| mode);
+     let device_mode = match devices {
+         Some("read") => DeviceMode::Read,
+         Some("skip") => DeviceMode::Skip,
+@@ -336,28 +398,49 @@
+             (before, after, has)
+         }
+     };
+-    let include_globs = {
+-        let mut patterns = GlobSet::with_capacity(include.len());
+-        for pattern in include {
+-            patterns.add(pattern)?;
+-        }
+-        patterns
+-    };
+-    let exclude_globs = {
+-        let mut patterns = GlobSet::with_capacity(exclude.len());
+-        for pattern in exclude {
+-            patterns.add(pattern)?;
++    let file_rules = {
++        // Merge --include/--exclude/--exclude-from into one ordered rule
++        // list by command-line position; patterns from one
++        // --exclude-from file keep their file order at that position.
++        let mut ordered: Vec<(usize, usize, bool, String)> = Vec::new();
++        let mut seq = 0;
++        for (id, is_include, values) in [
++            ("include", true, include.collect::<Vec<_>>()),
++            ("exclude", false, exclude.collect::<Vec<_>>()),
++        ] {
++            let indices: Vec<usize> = matches
++                .indices_of(id)
++                .map_or_else(Vec::new, |indices| indices.collect());
++            for (value, index) in values.into_iter().zip(indices) {
++                ordered.push((index, seq, is_include, value.clone()));
++                seq += 1;
++            }
+         }
+-        for path in exclude_from {
++        let exclude_from_values: Vec<_> = exclude_from.collect();
++        let exclude_from_indices: Vec<usize> = matches
++            .indices_of("exclude_from")
++            .map_or_else(Vec::new, |indices| indices.collect());
++        for (path, index) in exclude_from_values.into_iter().zip(exclude_from_indices) {
+             let contents = std::fs::read_to_string(path).map_err(|err| read_error(path, &err))?;
+             for line in contents.lines() {
+                 let trimmed = line.trim();
+                 if !trimmed.is_empty() {
+-                    patterns.add(trimmed)?;
++                    ordered.push((index, seq, false, trimmed.to_string()));
++                    seq += 1;
+                 }
+             }
+         }
+-        patterns
++        ordered.sort_by_key(|(index, seq, _, _)| (*index, *seq));
++        let mut rules = Vec::with_capacity(ordered.len());
++        for (_, _, is_include, pattern) in ordered {
++            let mut glob = GlobSet::new();
++            glob.add(&pattern)?;
++            rules.push(GlobRule {
++                include: is_include,
++                glob,
++            });
++        }
++        rules
+     };
+     let exclude_dir_globs = {
+         let mut patterns = GlobSet::with_capacity(exclude_dir.len());
+@@ -380,7 +463,14 @@
+             _ => true,
+         }
+     };
+-    let group_separator = (!no_group_separator).then_some(group_separator);
++    let group_separator = if no_group_separator
++        && last_index(&matches, "no_group_separator")
++            > last_index(&matches, "group_separator")
++    {
++        None
++    } else {
++        Some(group_separator)
++    };
+     let use_color = match color {
+         ColorMode::Always => true,
+         ColorMode::Never => false,
+@@ -398,8 +488,7 @@
+         directory_mode,
+         device_mode,
+         follow_symlinks: dereference_recursive,
+-        include_globs,
+-        exclude_globs,
++        file_rules,
+         exclude_dir_globs,
+         label,
+         #[cfg(windows)]
+@@ -940,10 +1029,6 @@
+         Ok(())
+     }
+ 
+-    fn is_empty(&self) -> bool {
+-        self.patterns.is_empty()
+-    }
+-
+     fn matches(&self, name: &OsStr) -> bool {
+         let Some(name) = name.to_str() else {
+             return false;
+--- a/src/searcher.rs
++++ b/src/searcher.rs
+@@ -72,7 +72,7 @@
+                 DirectoryMode::Skip => ControlFlow::Continue(()),
+                 // Yield the directory path itself; `process_file` will
+                 // report the OS error from trying to open it as a file.
+-                DirectoryMode::Read => self.process_file(lb, path),
++                DirectoryMode::Read => self.process_file(lb, path, false),
+                 DirectoryMode::Recurse => self.process_dir(lb, path, false),
+             }
+         } else {
+@@ -80,7 +80,7 @@
+             if self.config.device_mode == DeviceMode::Skip && Self::is_special_file(path) {
+                 return ControlFlow::Continue(());
+             }
+-            self.process_file(lb, path)
++            self.process_file(lb, path, true)
+         }
+     }
+ 
+@@ -206,11 +206,10 @@
+                 continue;
+             }
+ 
+-            // Handle include/exclude globs.
++            // Ordered --include/--exclude rules match the base name
++            // during traversal.
+             let name = entry.file_name();
+-            if (!self.config.include_globs.is_empty() && !self.config.include_globs.matches(name))
+-                || self.config.exclude_globs.matches(name)
+-            {
++            if !self.config.file_included(&[name]) {
+                 continue;
+             }
+ 
+@@ -219,14 +218,31 @@
+                 path = Self::strip_dot_prefix(path);
+             }
+ 
+-            self.process_file(lb, path)?;
++            self.process_file(lb, path, false)?;
+         }
+ 
+         ControlFlow::Continue(())
+     }
+ 
+-    fn process_file(&mut self, lb: &mut LineBuffer, path: &Path) -> ControlFlow<()> {
++    fn process_file(
++        &mut self,
++        lb: &mut LineBuffer,
++        path: &Path,
++        operand: bool,
++    ) -> ControlFlow<()> {
+         let result = File::open(path).and_then(|mut file| {
++            // --include/--exclude rules also apply to files named on the
++            // command line (matching base name or operand path), but
++            // only after a successful open: GNU still reports a missing
++            // or unreadable operand that a rule would have excluded.
++            if operand
++                && !self.config.file_included(&[
++                    path.file_name().unwrap_or_else(|| path.as_os_str()),
++                    path.as_os_str(),
++                ])
++            {
++                return Ok(false);
++            }
+             if self.writer.wants_padded_line_numbers() {
+                 let file_size = file.metadata().map_or(0, |m| m.len());
+                 self.writer
+--- a/tests/test_grep.rs
++++ b/tests/test_grep.rs
+@@ -1906,3 +1906,125 @@
+         .succeeds()
+         .stdout_only("4:xx\n");
+ }
++
++#[test]
++fn option_order_last_wins() {
++    // Competing spellings of one setting resolve by last occurrence,
++    // as in GNU grep, not by fixed priority.
++    let (scene, _) = ucmd();
++    scene.fixtures.write_bytes("bin", b"hit\0hit\n");
++    scene.fixtures.mkdir_all("tree");
++    scene.fixtures.write("tree/a.txt", "hit\n");
++    scene.fixtures.write("ctx", "hit\nx\ny\nhit\n");
++
++    // -I after -a skips the binary file; -a after -I searches it as text.
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["-a", "-I", "hit", "bin"])
++        .fails_with_code(1)
++        .no_output();
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["-I", "-a", "hit", "bin"]).succeeds();
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["-a", "--binary-files=without-match", "hit", "bin"])
++        .fails_with_code(1)
++        .no_output();
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["-I", "--binary-files=text", "hit", "bin"])
++        .succeeds();
++
++    // -d after -r wins the directory mode, and vice versa.
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["-r", "-d", "skip", "hit", "tree"])
++        .fails_with_code(1)
++        .no_output();
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["-d", "skip", "-r", "hit", "tree"])
++        .succeeds()
++        .stdout_contains("a.txt");
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["-R", "-d", "read", "hit", "tree"])
++        .fails_with_code(2);
++
++    // --group-separator after --no-group-separator re-enables it.
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&[
++        "--no-group-separator",
++        "--group-separator=XX",
++        "-A",
++        "1",
++        "hit",
++        "ctx",
++    ])
++    .succeeds()
++    .stdout_contains("XX");
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&[
++        "--group-separator=XX",
++        "--no-group-separator",
++        "-A",
++        "1",
++        "hit",
++        "ctx",
++    ])
++    .succeeds()
++    .stdout_does_not_contain("XX");
++}
++
++#[test]
++fn include_exclude_apply_to_operands_in_order() {
++    let (scene, _) = ucmd();
++    scene.fixtures.mkdir_all("tree");
++    scene.fixtures.write("tree/one.txt", "hit\n");
++    scene.fixtures.write("a.txt", "hit\n");
++
++    // Rules apply to files named on the command line, matching the
++    // base name or the operand path.
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["--exclude=*.txt", "hit", "a.txt"])
++        .fails_with_code(1)
++        .no_output();
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["--include=*.log", "hit", "a.txt"])
++        .fails_with_code(1)
++        .no_output();
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["--exclude=tree/*.txt", "hit", "tree/one.txt"])
++        .fails_with_code(1)
++        .no_output();
++
++    // Ordered rules: the last matching rule decides.
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&[
++        "--include=*.txt",
++        "--exclude=one.txt",
++        "hit",
++        "tree/one.txt",
++    ])
++    .fails_with_code(1)
++    .no_output();
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&[
++        "--exclude=one.txt",
++        "--include=*.txt",
++        "hit",
++        "tree/one.txt",
++    ])
++    .succeeds()
++    .stdout_only("hit\n");
++
++    // A file matching no rule is searched only when the first rule is
++    // an exclude.
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["--include=*.log", "--exclude=*.md", "hit", "a.txt"])
++        .fails_with_code(1)
++        .no_output();
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["--exclude=*.md", "--include=*.log", "hit", "a.txt"])
++        .succeeds()
++        .stdout_only("hit\n");
++
++    // A missing operand is still an error even if a rule excludes it.
++    let mut c = scene.cmd(env!("CARGO_BIN_EXE_grep"));
++    c.args(&["--exclude=*.txt", "hit", "missing.txt"])
++        .fails_with_code(2);
++}

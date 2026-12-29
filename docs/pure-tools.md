@@ -1459,6 +1459,38 @@ Six layers, all recorded, none overstated:
   path and the patched binary answers as GNU does, and
   zero new differences against GNU grep 3.11. Same
   drop/fail-closed rule as the patches above.
+- **grep option order matches GNU (local patch).** Competing
+  spellings of one setting resolved by fixed priority instead of
+  last occurrence: `grep -a -I` searched binary files as text,
+  `grep -r -d skip` recursed, and `--no-group-separator
+  --group-separator=XX` printed no separator. `--include`/
+  `--exclude` were two sets applied only during recursive
+  traversal, so `grep --exclude='*.txt' PATTERN file.txt` still
+  searched the operand and a later `--include` could not
+  re-include a file. They are now one ordered rule list (last
+  matching rule decides; a file matching no rule is searched
+  only when the first rule is an exclude), applied to
+  command-line operands by base name or operand path and to
+  traversed files by base name, with a missing or unreadable
+  operand still an error; `-R` dereferencing stays set when a
+  later `-r`/`-d` wins the directory mode, as in GNU. Measured
+  2026-12-29 on BITSoc against GNU grep 3.11: 798-case
+  differential (options, patterns, context, binary, `-z`,
+  recursive, stdin, argument errors; stdout and exit code
+  compared), 720 matching before, 765 after, 45 fixed, 0
+  regressions. The 33 remaining differences are the
+  `-P` engine (word-boundary classes, `hello**`, alternation
+  order), BRE/ERE `[[:<:]]` not erroring, `-o` with context
+  omitting the group separator and binary `-c` counting
+  (both named above/below), invalid-UTF-8 files treated as
+  binary, `-z` `$` matching before an embedded newline,
+  long-option abbreviations and `-m -1` rejected, argument
+  errors exiting 1 where GNU exits 2 (named below), and
+  Unicode case folding of `ſ` under `LC_ALL=C`. Crate tests
+  31 unit + 96 integration pass. Binary +20,304 B
+  (2,240,784 -> 2,261,088, fat LTO).
+  `packaging/tools/patches/uu_grep-0.2.0-option-order.patch`.
+  Same drop/fail-closed rule as the patches above.
 - **find `-newerXY`/`-anewer`/`-cnewer` compare the right times
   (local patch).** Upstream findutils 0.11.0 stored only the
   reference file's mtime and required both the candidate's X and
