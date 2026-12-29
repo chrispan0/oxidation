@@ -1,0 +1,341 @@
+diff --git a/src/mv.rs b/src/mv.rs
+index 5e613b7..2e1f400 100644
+--- a/src/mv.rs
++++ b/src/mv.rs
+@@ -507,6 +507,22 @@ fn assert_not_same_file(
+     target: &Path,
+     target_is_dir: bool,
+     opts: &Options,
++) -> UResult<()> {
++    // Canonicalizing reads the source link/directory and bumps
++    // its atime; snapshot and restore so the check is invisible.
++    #[cfg(unix)]
++    let saved = capture_timestamps(&[source.to_path_buf()]);
++    let result = assert_not_same_file_inner(source, target, target_is_dir, opts);
++    #[cfg(unix)]
++    restore_timestamps(&saved);
++    result
++}
++
++fn assert_not_same_file_inner(
++    source: &Path,
++    target: &Path,
++    target_is_dir: bool,
++    opts: &Options,
+ ) -> UResult<()> {
+     // we'll compare canonicalized_source and canonicalized_target for same file detection
+     let canonicalized_source = match canonicalize(
+@@ -703,8 +719,13 @@ fn move_files_into_dir(files: &[PathBuf], target_dir: &Path, options: &Options)
+             verbose: options.verbose || options.debug,
+         };
+ 
+-        // Pre-scan files if needed
++        // Pre-scan files if needed. The scan reads every source
++        // directory, bumping atimes; snapshot and restore so a
++        // later cross-device fallback preserves the original
++        // times and a same-device rename leaves them untouched.
++        let saved = capture_timestamps(files);
+         scanner.scan_files(files, &hardlink_options);
++        restore_timestamps(&saved);
+ 
+         (tracker, scanner)
+     };
+@@ -1028,14 +1049,156 @@ fn rename_with_fallback(
+     })
+ }
+ 
+-/// Replace the destination with a new pipe with the same name as the source.
++
++/// Oxidation Pure local patch (packaging/coreutils/patches/
++/// uu_mv-0.13.0-cross-device-preserve.patch): the cross-device
++/// fallback copied contents, mode, ownership and xattrs but reset
++/// every timestamp to the time of the move, created fifos with a
++/// umask mode, and expanded sparse files to their full size. GNU mv
++/// preserves atime/mtime (and fifo mode, and holes) across devices;
++/// scripts keying on `find -mtime` or backup rotation silently saw
++/// every cross-device-moved file as brand new. The helpers below
++/// restore that preservation with safe rustix wrappers only.
++
++/// Capture a source's atime/mtime before it is read (reading may
++/// update atime) so the destination can be given the same times.
+ #[cfg(unix)]
+-fn rename_fifo_fallback(from: &Path, to: &Path) -> io::Result<()> {
++fn source_timestamps(meta: &fs::Metadata) -> rustix::fs::Timestamps {
++    use std::os::unix::fs::MetadataExt;
++    rustix::fs::Timestamps {
++        last_access: rustix::fs::Timespec {
++            tv_sec: meta.atime(),
++            tv_nsec: meta.atime_nsec() as _,
++        },
++        last_modification: rustix::fs::Timespec {
++            tv_sec: meta.mtime(),
++            tv_nsec: meta.mtime_nsec() as _,
++        },
++    }
++}
++
++/// Give `to` the captured timestamps without following symlinks.
++/// Best effort, like ownership preservation: a filesystem that
++/// cannot store the times must not fail a move whose contents
++/// already arrived.
++#[cfg(unix)]
++fn apply_timestamps(to: &Path, times: &rustix::fs::Timestamps) {
++    let _ = rustix::fs::utimensat(
++        rustix::fs::CWD,
++        to,
++        times,
++        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
++    );
++}
++
++/// Snapshot directory/symlink timestamps under `paths` so the
++/// hardlink pre-scan and same-file canonicalize checks -- which
++/// read directories and links, bumping their atime under relatime
++/// before the move even starts -- can be undone. Without this the
++/// fallback faithfully preserved the already-bumped atime, and a
++/// same-device rename still left the source tree's atimes moved.
++#[cfg(unix)]
++fn capture_timestamps(paths: &[PathBuf]) -> Vec<(PathBuf, rustix::fs::Timestamps)> {
++    fn walk(path: &Path, out: &mut Vec<(PathBuf, rustix::fs::Timestamps)>) {
++        let Ok(meta) = path.symlink_metadata() else {
++            return;
++        };
++        if meta.file_type().is_symlink() {
++            out.push((path.to_path_buf(), source_timestamps(&meta)));
++        } else if meta.is_dir() {
++            out.push((path.to_path_buf(), source_timestamps(&meta)));
++            if let Ok(entries) = fs::read_dir(path) {
++                for entry in entries.flatten() {
++                    walk(&entry.path(), out);
++                }
++            }
++        }
++    }
++    let mut out = Vec::new();
++    for path in paths {
++        walk(path, &mut out);
++    }
++    out
++}
++
++#[cfg(unix)]
++fn restore_timestamps(saved: &[(PathBuf, rustix::fs::Timestamps)]) {
++    for (path, times) in saved {
++        apply_timestamps(path, times);
++    }
++}
++
++/// Create a fifo at `to` with the source fifo's mode (setuid/setgid
++/// stripped unless ownership was preserved, as for regular files)
++/// and timestamps, replacing any existing destination.
++#[cfg(unix)]
++fn copy_fifo(from: &Path, to: &Path) -> io::Result<()> {
++    use std::os::unix::fs::MetadataExt;
++    let meta = from.symlink_metadata()?;
++    let times = source_timestamps(&meta);
+     if to.try_exists()? {
+         fs::remove_file(to)?;
+     }
+-    // rustix::fs::mkfifoat is linux only
+-    nix::unistd::mkfifo(to, nix::sys::stat::Mode::from_bits_truncate(0o666))?;
++    nix::unistd::mkfifo(
++        to,
++        nix::sys::stat::Mode::from_bits_truncate(meta.mode() & 0o777),
++    )?;
++    let ownership_preserved = preserve_ownership(from, to).unwrap_or(false);
++    let mode = preserved_mode(meta.mode(), ownership_preserved);
++    let _ = fs::set_permissions(to, fs::Permissions::from_mode(mode));
++    apply_timestamps(to, &times);
++    Ok(())
++}
++
++/// Copy file contents preserving holes: walk SEEK_DATA/SEEK_HOLE
++/// extents and seek over the gaps instead of writing zeros, so a
++/// sparse source does not expand on the destination filesystem.
++/// Falls back to a plain copy when the source filesystem does not
++/// support extent seeking.
++#[cfg(unix)]
++fn copy_contents_sparse(src: &fs::File, dst: &mut fs::File) -> io::Result<()> {
++    use std::io::{Read, Seek, SeekFrom, Write};
++    let len = src.metadata()?.len();
++    let mut pos: u64 = 0;
++    let mut buf = vec![0u8; 128 * 1024];
++    let mut src = src;
++    while pos < len {
++        let data = match rustix::fs::seek(src, rustix::fs::SeekFrom::Data(pos)) {
++            Ok(data) => data,
++            Err(e) if e == rustix::io::Errno::NXIO => break,
++            Err(_) => {
++                // No extent support: plain copy from the start.
++                src.seek(SeekFrom::Start(0))?;
++                dst.seek(SeekFrom::Start(0))?;
++                dst.set_len(0)?;
++                return uucore::buf_copy::copy_fast(&mut src, dst).map(|_| ());
++            }
++        };
++        let hole = rustix::fs::seek(src, rustix::fs::SeekFrom::Hole(data))
++            .unwrap_or(len)
++            .min(len);
++        src.seek(SeekFrom::Start(data))?;
++        dst.seek(SeekFrom::Start(data))?;
++        let mut remaining = hole - data;
++        while remaining > 0 {
++            let want = remaining.min(buf.len() as u64) as usize;
++            let read = src.read(&mut buf[..want])?;
++            if read == 0 {
++                break;
++            }
++            dst.write_all(&buf[..read])?;
++            remaining -= read as u64;
++        }
++        pos = hole;
++    }
++    dst.set_len(len)?;
++    Ok(())
++}
++
++/// Replace the destination with a new pipe with the same name as the source.
++#[cfg(unix)]
++fn rename_fifo_fallback(from: &Path, to: &Path) -> io::Result<()> {
++    copy_fifo(from, to)?;
+     fs::remove_file(from)
+ }
+ 
+@@ -1052,6 +1215,7 @@ fn rename_fifo_fallback(_from: &Path, _to: &Path) -> io::Result<()> {
+ /// symlinks return an error.
+ #[cfg(unix)]
+ fn rename_symlink_fallback(from: &Path, to: &Path) -> io::Result<()> {
++    let times = from.symlink_metadata().ok().map(|m| source_timestamps(&m));
+     let path_symlink_points_to = fs::read_link(from)?;
+ 
+     // On AlreadyExists, fall through to atomic temp-and-rename so the
+@@ -1082,6 +1246,9 @@ fn rename_symlink_fallback(from: &Path, to: &Path) -> io::Result<()> {
+         }
+     }
+     let _ = preserve_ownership(from, to);
++    if let Some(times) = &times {
++        apply_timestamps(to, times);
++    }
+     fs::remove_file(from)
+ }
+ #[cfg(windows)]
+@@ -1138,6 +1305,12 @@ fn rename_dir_fallback(
+         (_, _) => None,
+     };
+ 
++    // Capture the top directory's times before its contents are
++    // read; they go back on after the copy (creating entries and
++    // reading the source would otherwise move them).
++    #[cfg(unix)]
++    let top_times = from.symlink_metadata().ok().map(|m| source_timestamps(&m));
++
+     // Retrieve xattrs through a file descriptor so a concurrent renamer cannot
+     // redirect the list/get calls to a different inode.
+     #[cfg(any(
+@@ -1193,6 +1366,10 @@ fn rename_dir_fallback(
+     if let (Ok(src), Ok(dst)) = (open_dir_nofollow(from), open_dir_nofollow(to)) {
+         copy_dir_mode(&src, &dst);
+     }
++    #[cfg(unix)]
++    if let Some(times) = &top_times {
++        apply_timestamps(to, times);
++    }
+ 
+     // Remove the source directory after successful copy
+     fs::remove_dir_all(from)?;
+@@ -1335,6 +1512,11 @@ fn copy_dir_contents_recursive(
+ 
+             print_verbose(&from_path, &to_path);
+         } else if from_path.is_dir() {
++            #[cfg(unix)]
++            let sub_times = from_path
++                .symlink_metadata()
++                .ok()
++                .map(|m| source_timestamps(&m));
+             // Recursively copy subdirectory (only real directories, not symlinks)
+             create_dir_fail_closed(&to_path)?;
+ 
+@@ -1358,6 +1540,10 @@ fn copy_dir_contents_recursive(
+ 
+             #[cfg(unix)]
+             copy_subdir_xattrs_and_mode(&from_path, &to_path);
++            #[cfg(unix)]
++            if let Some(times) = &sub_times {
++                apply_timestamps(&to_path, times);
++            }
+         } else {
+             // Copy file with or without hardlink support based on platform
+             #[cfg(unix)]
+@@ -1462,13 +1648,23 @@ fn copy_file_with_hardlinks_helper(
+         // rename_symlink_fallback already preserves ownership and removes the source.
+         rename_symlink_fallback(from, to)?;
+     } else if is_fifo(from.symlink_metadata()?.file_type()) {
+-        // rustix::fs::mkfifoat is linux only
+-        nix::unistd::mkfifo(to, nix::sys::stat::Mode::from_bits_truncate(0o666))?;
+-        // Preserve ownership (uid/gid) from the source
+-        let _ = preserve_ownership(from, to);
++        copy_fifo(from, to)?;
+     } else {
+-        // Copy a regular file.
+-        fs::copy(from, to)?;
++        // Copy a regular file, preserving holes and timestamps.
++        // Capture the times before reading (atime), copy sparsely,
++        // and give the destination the source mode the way
++        // fs::copy did.
++        use std::os::unix::fs::MetadataExt;
++        let src_file = fs::File::open(from)?;
++        let src_meta = src_file.metadata()?;
++        let times = source_timestamps(&src_meta);
++        let mut dst_file = fs::File::create(to)?;
++        copy_contents_sparse(&src_file, &mut dst_file)?;
++        drop(dst_file);
++        let _ = fs::set_permissions(
++            to,
++            fs::Permissions::from_mode(src_meta.mode() & 0o7777),
++        );
+         // Copy xattrs, ignoring ENOTSUP errors (filesystem doesn't support xattrs)
+         #[cfg(any(
+             target_os = "freebsd",
+@@ -1482,8 +1678,11 @@ fn copy_file_with_hardlinks_helper(
+                 show_xattr_failures(None, failed);
+             }
+         }
+-        // Preserve ownership (uid/gid) from the source
++        // Preserve ownership (uid/gid) from the source, then the
++        // timestamps (chown/chmod do not move mtime, but the copy
++        // itself stamped the destination with the move time).
+         let _ = preserve_ownership(from, to);
++        apply_timestamps(to, &times);
+     }
+ 
+     Ok(())
+@@ -1533,13 +1732,14 @@ fn rename_file_fallback(
+         use uucore::safe_copy::{create_dest_restrictive, open_source};
+         let src_file = open_source(from, /* nofollow */ true)
+             .map_err(|err| io::Error::new(err.kind(), translate!("mv-error-permission-denied")))?;
+-        let src_mode = src_file
++        let src_meta = src_file
+             .metadata()
+-            .map_err(|err| io::Error::new(err.kind(), translate!("mv-error-permission-denied")))?
+-            .mode();
++            .map_err(|err| io::Error::new(err.kind(), translate!("mv-error-permission-denied")))?;
++        let src_mode = src_meta.mode();
++        let src_times = source_timestamps(&src_meta);
+         let mut dst_file = create_dest_restrictive(to, /* nofollow */ true)
+             .map_err(|err| io::Error::new(err.kind(), translate!("mv-error-permission-denied")))?;
+-        uucore::buf_copy::copy_fast(&mut &src_file, &mut dst_file)
++        copy_contents_sparse(&src_file, &mut dst_file)
+             .map_err(|err| io::Error::new(err.kind(), translate!("mv-error-permission-denied")))?;
+ 
+         #[cfg(any(
+@@ -1560,6 +1760,10 @@ fn rename_file_fallback(
+         let ownership_preserved = preserve_ownership(from, to).unwrap_or(false);
+         let dest_mode = preserved_mode(src_mode, ownership_preserved);
+         let _ = dst_file.set_permissions(Permissions::from_mode(dest_mode));
++        // Timestamps last, through the fd: the copy stamped the
++        // destination with the move time, and GNU preserves the
++        // source atime/mtime across devices.
++        let _ = rustix::fs::futimens(&dst_file, &src_times);
+     }
+ 
+     #[cfg(not(unix))]

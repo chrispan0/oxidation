@@ -127,8 +127,56 @@ Build notes that matter for reproducibility:
   still correct; on spilling input it errors like GNU). No
   other silently-wrong sort result remains in this corpus; that
   is a measured statement about these 271 cases, not a GNU
-  parity claim, and the other 104 applets have not had this
-  differential yet.
+  parity claim. The other applets got their differential on
+  2026-12-29 (next bullet).
+- **coreutils common-tools GNU differential (2026-12-29,
+  BITSoc, host GNU coreutils 9.6 vs the pinned 0.13.0
+  multicall):** 798 cases across the script-common applets
+  (ls/cp/mv/rm/mkdir/rmdir/cat/head/tail/wc/uniq/cut/tr/date/
+  env/printf/echo/test/touch/ln/chmod/chown/readlink/basename/
+  dirname/seq/tee/install/tac/nl/paste/join/comm/expand/fold/
+  od/base64/expr/dd/truncate/mktemp/numfmt/factor/hashes/split/
+  du/stat/df/id/uname/timeout/nice/link/unlink/mkfifo/fmt/pr/
+  sort/sleep/yes and friends), stdout, stderr, exit code and
+  the resulting tree (mode, old mtimes, contents, link targets,
+  link counts) compared exactly, plus a cross-device probe
+  (tmpfs to disk). 730/798 identical before the local patches
+  below, 733/798 after, 0 regressions; most of the remaining
+  65 are volatile by construction (inode numbers, dd timing,
+  mktemp randomness, birth times, environment contents),
+  help/error wording, the program-name prefix in messages, or
+  applets Pure does not ship (`rev` is util-linux; `runcon`/
+  `chcon`/`stdbuf` are the named exclusions above). The
+  silently-wrong cluster found and fixed was preservation:
+  cross-device `mv` reset every timestamp to the move time
+  (file, directory tree, symlink, fifo -- the known issue
+  below, now fixed by
+  `packaging/coreutils/patches/uu_mv-0.13.0-cross-device-
+  preserve.patch`, same pinned-.crate pattern), created fifos
+  with a umask mode instead of the source mode, and expanded
+  sparse files to full size (a 10 MiB sparse file landed as
+  10 MiB of real blocks; GNU keeps the holes, and now so does
+  the fallback, via SEEK_DATA/SEEK_HOLE extents); and
+  `cp --backup` copied the destination to the backup path
+  (backup mtime reset to the copy time) and overwrote the
+  destination in place, keeping its old mode and inode -- so
+  other hard links to the destination saw the new contents --
+  where GNU renames the destination to the backup and creates
+  the destination fresh with the source mode (backup hunks in
+  the uu_cp patch). The conformance gate checks the cp backup
+  and mv preservation cases. Remaining measured differences
+  worth naming: `--strip-trailing-slashes` on a symlink to a
+  directory (`cp -r` copies the link where GNU copies the
+  contents; `mv` moves the link where GNU errors), `od -w 8`
+  and `pr -s '|'` consume the next argument where GNU treats
+  it as a file operand (short options with optional attached
+  values), `nproc --all` reports the affinity count instead of
+  installed processors, `uname -a` ends `Linux` where GNU
+  prints `GNU/Linux`, `cp -rs` reports only the first
+  relative-symlink error, `cp -v -r` traversal order differs,
+  and `rm -rf linkdir/` exits 1 where GNU exits 0. No parity
+  claim: this is a measured statement about these 798 cases
+  plus the cross-device probe.
 - sudo-rs static-musl link fails: Alpine ships no static libpam.
   The dynamic-musl build above is the proof of the PAM gap: sudo
   is the one base binary that cannot be static today.
@@ -291,9 +339,11 @@ Differences found:
   GNU adds a "Try cp --help" line uutils omits. Cosmetic.
 - **Cross-filesystem `mv` resets mtime** (tmpfs to disk: GNU
   preserves 2020-01-02, uutils stamps now). Reproduced here; this
-  is the known upstream issue class from Ubuntu's rollout and it
-  breaks `find -mtime` cleanup patterns. Workaround until fixed
-  upstream: `cp -a` + `rm`, which preserved mtime in this suite.
+  was the known upstream issue class from Ubuntu's rollout and it
+  breaks `find -mtime` cleanup patterns. Fixed locally
+  2026-12-29 (uu_mv patch above: timestamps, fifo mode and
+  sparse holes preserved across devices); the workaround was
+  `cp -a` + `rm`, which preserved mtime in this suite.
 - `cp -Z` (SELinux context) behaved identically here only because
   neither side could set a context in the test environment. That
   reading was too kind: on an enforcing system the shipped build

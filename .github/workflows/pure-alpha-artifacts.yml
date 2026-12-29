@@ -181,6 +181,12 @@ jobs:
           # binary, not a recorded skip.
           ln -sf "$RUNNER_TEMP/coreutils-build/coreutils" \
             "$RUNNER_TEMP/tools-build/bin/sort"
+          # cp/mv likewise: the gate's backup/cross-device cases
+          # run the shipped applets, not recorded skips.
+          ln -sf "$RUNNER_TEMP/coreutils-build/coreutils" \
+            "$RUNNER_TEMP/tools-build/bin/cp"
+          ln -sf "$RUNNER_TEMP/coreutils-build/coreutils" \
+            "$RUNNER_TEMP/tools-build/bin/mv"
           sh scripts/pure-tools-conformance.sh \
             "$RUNNER_TEMP/tools-build/bin"
           # The accounting self-check: a deleted/duplicated case

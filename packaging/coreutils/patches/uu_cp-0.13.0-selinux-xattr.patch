@@ -1,6 +1,8 @@
+diff --git a/locales/en-US.ftl b/locales/en-US.ftl
+index 2b1b496..28d700f 100644
 --- a/locales/en-US.ftl
 +++ b/locales/en-US.ftl
-@@ -86,6 +86,7 @@
+@@ -86,6 +86,7 @@ cp-error-reflink-not-supported = --reflink is only supported on linux and macOS
  cp-error-sparse-not-supported = --sparse is only supported on linux
  cp-error-not-a-directory = { $path } is not a directory
  cp-error-selinux-not-enabled = SELinux was not enabled during the compile time!
@@ -8,9 +10,11 @@
  cp-error-selinux-set-context = failed to set the security context of { $path }
  cp-error-selinux-get-context = failed to get security context of { $path }
  cp-error-selinux-error = SELinux error: { $error }
+diff --git a/src/copydir.rs b/src/copydir.rs
+index 965f509..b39149a 100644
 --- a/src/copydir.rs
 +++ b/src/copydir.rs
-@@ -28,7 +28,7 @@
+@@ -28,7 +28,7 @@ use uucore::show;
  use uucore::translate;
  use walkdir::{DirEntry, WalkDir};
  
@@ -19,7 +23,7 @@
  use crate::set_selinux_context;
  use crate::{
      CopyMode, CopyResult, CpError, Options, aligned_ancestors, copy_attributes, copy_file,
-@@ -590,7 +590,7 @@
+@@ -590,7 +590,7 @@ pub(crate) fn copy_directory(
                  options.set_selinux_context,
              )?;
  
@@ -28,7 +32,7 @@
              if options.set_selinux_context {
                  set_selinux_context(&dir.dest, options.context.as_ref())?;
              }
-@@ -602,7 +602,7 @@
+@@ -602,7 +602,7 @@ pub(crate) fn copy_directory(
  
      // Even after a failed copy, so that no `--parents` directory stays owner-only.
      let fixed = set_parent_dirs_attributes(&parent_dirs, options);
@@ -37,9 +41,11 @@
      let fixed = fixed.and_then(|()| {
          if !options.set_selinux_context {
              return Ok(());
+diff --git a/src/cp.rs b/src/cp.rs
+index 6bfd8a5..dc80330 100644
 --- a/src/cp.rs
 +++ b/src/cp.rs
-@@ -915,11 +915,15 @@
+@@ -915,11 +915,15 @@ impl Attributes {
          mode: Preserve::Yes { required: true },
          timestamps: Preserve::Yes { required: true },
          context: {
@@ -57,7 +63,7 @@
              {
                  Preserve::No { explicit: false }
              }
-@@ -1213,7 +1217,7 @@
+@@ -1213,7 +1217,7 @@ impl Options {
              }
          }
  
@@ -66,7 +72,7 @@
          if let Preserve::Yes { required } = attributes.context {
              let selinux_disabled_error = CpError::Error(translate!("cp-error-selinux-not-enabled"));
              if required {
-@@ -1229,11 +1233,28 @@
+@@ -1229,11 +1233,28 @@ impl Options {
  
          #[cfg(all(feature = "selinux", any(target_os = "linux", target_os = "android")))]
          let selinux_enabled = uucore::selinux::is_selinux_enabled();
@@ -96,7 +102,7 @@
  
          // -Z/--context conflicts with explicit --preserve=context but overrides implicit (from -a)
          if set_selinux_context {
-@@ -1814,6 +1835,34 @@
+@@ -1814,6 +1835,34 @@ pub(crate) fn set_selinux_context(path: &Path, context: Option<&String>) -> Copy
      }
  }
  
@@ -131,7 +137,7 @@
  /// Copies extended attributes (xattrs) from `source` to `dest`, ensuring that `dest` is temporarily
  /// user-writable if needed and restoring its original permissions afterward. This avoids "Operation
  /// not permitted" errors on read-only files. Returns an error if permission or metadata operations fail,
-@@ -2064,6 +2113,32 @@
+@@ -2064,6 +2113,32 @@ pub(crate) fn copy_attributes(
          Ok(())
      })?;
  
@@ -164,7 +170,64 @@
      handle_preserve(attributes.xattr, || -> CopyResult<()> {
          #[cfg(any(
              target_os = "freebsd",
-@@ -3048,7 +3123,7 @@
+@@ -2133,20 +2208,19 @@ fn context_for(src: &Path, dest: &Path) -> String {
+     format!("{} -> {}", src.quote(), dest.quote())
+ }
+ 
+-/// Implements a simple backup copy for the destination file .
+-/// if `is_dest_symlink` flag is set to true dest will be renamed to `backup_path`
+-/// TODO: for the backup, should this function be replaced by `copy_file(...)`?
+-fn backup_dest(dest: &Path, backup_path: &Path, is_dest_symlink: bool) -> CopyResult<()> {
+-    if is_dest_symlink {
+-        fs::rename(dest, backup_path)?;
+-    } else {
+-        match fs::remove_file(backup_path) {
+-            Ok(()) => {}
+-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+-            Err(err) => return Err(err.into()),
+-        }
+-        fs::copy(dest, backup_path)?;
+-    }
++/// Back up the destination by renaming it to `backup_path`.
++/// Oxidation Pure local patch (packaging/coreutils/patches/
++/// uu_cp-0.13.0-selinux-xattr.patch): upstream copied the
++/// destination to the backup path and then overwrote it in place,
++/// so the backup got the copy time instead of the destination's
++/// mtime, and the new destination kept the old file's mode (and
++/// inode: other hard links to it saw the new contents). GNU cp
++/// renames the destination to the backup, preserving its mode,
++/// timestamps and inode, and creates the destination fresh with
++/// the source mode. Rename for every destination type, as GNU
++/// does; callers must treat the destination as removed.
++fn backup_dest(dest: &Path, backup_path: &Path) -> CopyResult<()> {
++    fs::rename(dest, backup_path)?;
+     Ok(())
+ }
+ 
+@@ -2278,8 +2352,8 @@ fn handle_existing_dest(
+             return Err(translate!("cp-error-backing-up-destroy-source", "dest" => dest.quote(), "source" => source.quote())
+             .into());
+         }
+-        is_dest_removed = dest.is_symlink();
+-        backup_dest(dest, &backup_path, is_dest_removed)?;
++        backup_dest(dest, &backup_path)?;
++        is_dest_removed = true;
+     }
+     if !is_dest_removed {
+         delete_dest_if_needed_and_allowed(
+@@ -2567,8 +2641,9 @@ fn handle_copy_mode(
+                 let backup_path =
+                     backup_control::get_backup_path(options.backup, dest, &options.backup_suffix);
+                 if let Some(backup_path) = backup_path {
+-                    backup_dest(dest, &backup_path, dest.is_symlink())?;
+-                    fs::remove_file(dest)?;
++                    // The backup rename already removed the
++                    // destination; nothing left to unlink.
++                    backup_dest(dest, &backup_path)?;
+                 }
+                 force = options.overwrite == OverwriteMode::Clobber(ClobberMode::Force);
+             }
+@@ -3048,7 +3123,7 @@ fn copy_file(
          }
      })?;
  

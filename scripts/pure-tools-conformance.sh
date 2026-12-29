@@ -28,7 +28,7 @@
 set -u
 T=${1:-/bin}
 FAIL=0
-EXPECTED_GATED=127
+EXPECTED_GATED=131
 EXPECTED_NOTES=10
 OK=0
 FAILED=0
@@ -539,6 +539,49 @@ else
     skip "sort -o /dev/full exits 2" "no sort in tools dir $T"
     skip "sort -u -k1,1 unique by key" "no sort in tools dir $T"
     skip "sort -h human numeric" "no sort in tools dir $T"
+fi
+
+# cp/mv are coreutils applets, same linking arrangement as sort
+# above (CI links them in; /bin/cp and /bin/mv in the VM). The
+# 2026-12-29 GNU differential (docs/pure-libc.md) found cp
+# --backup copied the destination instead of renaming it (backup
+# mtime reset, destination mode/inode kept) and cross-device mv
+# reset every timestamp, made fifos with a umask mode, and
+# expanded sparse files. These cases gate the fixes; a tools dir
+# without cp/mv records skips, never a silent pass.
+if [ -x "$T/cp" ] && [ -x "$T/mv" ]; then
+    mkdir -p bkprobe
+    printf 'new\n' > bkprobe/a
+    printf 'old\n' > bkprobe/b
+    chmod 751 bkprobe/a
+    chmod 600 bkprobe/b
+    touch -d '2020-01-01 UTC' bkprobe/b 2>/dev/null || touch -t 202001010000 bkprobe/b
+    "$T/cp" -b bkprobe/a bkprobe/b
+    check "cp -b backup keeps old mode and mtime" "600 1577836800" \
+        sh -c 'stat -c "%a %Y" bkprobe/b~'
+    check "cp -b destination gets source mode" "751" \
+        sh -c 'stat -c %a bkprobe/b'
+    # Cross-device when /dev/shm is a different filesystem (the
+    # usual case); same-device rename preserves trivially, so the
+    # case is meaningful either way and never a false failure.
+    if mkdir /dev/shm/ox-conformance-$$ 2>/dev/null; then
+        printf 'x\n' > /dev/shm/ox-conformance-$$/f
+        chmod 640 /dev/shm/ox-conformance-$$/f
+        touch -d '2020-01-02 UTC' /dev/shm/ox-conformance-$$/f 2>/dev/null || touch -t 202001020000 /dev/shm/ox-conformance-$$/f
+        "$T/mv" /dev/shm/ox-conformance-$$/f mvprobe-f
+        rmdir /dev/shm/ox-conformance-$$ 2>/dev/null
+        check "mv preserves mtime and mode" "640 1577923200" \
+            sh -c 'stat -c "%a %Y" mvprobe-f'
+    else
+        skip "mv preserves mtime and mode" "no writable /dev/shm for a cross-device source"
+    fi
+    check_rc "cp -b numbered backup" 0 sh -c \
+        "printf 'x\\n' > bkprobe/c && printf 'y\\n' > bkprobe/d && \"$T/cp\" --backup=numbered bkprobe/c bkprobe/d && test -f bkprobe/d.~1~"
+else
+    skip "cp -b backup keeps old mode and mtime" "no cp/mv in tools dir $T"
+    skip "cp -b destination gets source mode" "no cp/mv in tools dir $T"
+    skip "mv preserves mtime and mode" "no cp/mv in tools dir $T"
+    skip "cp -b numbered backup" "no cp/mv in tools dir $T"
 fi
 
 GATED=$((OK + FAILED + SKIPPED))
