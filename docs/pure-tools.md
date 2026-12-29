@@ -997,6 +997,49 @@ Six layers, all recorded, none overstated:
   stdout+exit, 116 previously failing cases now match, 0
   regressions. Crate tests 39/39. Binary 2,569,096 ->
   2,573,192 B (fat LTO).
+  A twenty-fifth step implements the last reserved-only awk
+  built-ins and closes the gaps earlier steps left.
+  `fflush()` flushes standard output, `fflush("")` every
+  open output file and pipe, and `fflush(name)` that file
+  or pipe (`/dev/stdout` and `/dev/stderr` are always
+  flushable), returning 0, or -1 with a warning when the
+  name is not open for output. `patsplit(string, array
+  [, fieldpat [, seps]])` fills array with the successive
+  matches of fieldpat -- FPAT when omitted, a new special
+  variable defaulting to `[^[:space:]]+` -- and seps[0..n]
+  with the text before, between and after them, including
+  gawk's empty-match rules. `dcgettext`, `dcngettext` and
+  `bindtextdomain`, with TEXTDOMAIN (default `messages`),
+  consult no message catalogues: the msgid comes back
+  untranslated, singular or plural by the count, as in
+  gawk when no translation exists; a named locale category
+  is validated and fatal when unknown, and
+  `bindtextdomain` records and queries directory bindings
+  (an unbound domain reports `/usr/share/locale`, an empty
+  domain returns ""). The family's arity is checked at
+  parse time, exit 1, except `dcngettext` with 1-2
+  arguments, which parses and fails at runtime, exit 2. A
+  built-in function name used as a variable, parameter or
+  getline target is a syntax error now (`length` bare
+  excepted). A constant division or modulo by zero
+  (`1/0`, `1/-0`, `1/!1`, `1/0^2`) is a compile-time
+  error, exit 1, even in dead code or an uncalled
+  function, while a computed zero (`1/(2-2)`, `1/(0)`,
+  `1/+0`, `1/"0"`) stays the runtime fatal, exit 2; the
+  two crate tests that asserted exit 2 for the constant
+  form now assert 1. And option ordering matches gawk: an
+  unknown option first reports an earlier missing `-f`
+  file, then an earlier bad `-v` name (both fatal, exit
+  2), before the usage error, exit 1, a bad `-v` after the
+  unknown option is never reached, and `--version` is
+  deferred so a bad `-v` or missing `-f` file is fatal
+  before it prints, in either order. A 231-case
+  differential vs gawk 5.3.1 (fflush/patsplit/gettext,
+  FPAT/TEXTDOMAIN, constant division by zero, `-v`/`-f`/
+  unknown-option ordering, general sample): all 231 cases
+  match gawk on stdout+exit, 136 previously failing cases
+  now match, 0 regressions. Crate tests 39/39. Binary
+  2,573,192 -> 2,593,672 B (fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
