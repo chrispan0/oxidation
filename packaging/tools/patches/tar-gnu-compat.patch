@@ -1,0 +1,3217 @@
+diff --git a/src/uu/tar/src/compression.rs b/src/uu/tar/src/compression.rs
+index 5098c72..5b9ca33 100644
+--- a/src/uu/tar/src/compression.rs
++++ b/src/uu/tar/src/compression.rs
+@@ -10,6 +10,9 @@ use flate2::write::GzEncoder;
+ use std::io::{BufReader, Cursor, Read, Write};
+ 
+ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
++const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
++const BZIP2_MAGIC: [u8; 3] = *b"BZh";
++const XZ_MAGIC: [u8; 6] = [0xfd, b'7', b'z', b'X', b'Z', 0x00];
+ 
+ pub(crate) fn open_archive_reader<'a, R>(
+     input: R,
+@@ -99,7 +102,10 @@ impl<W: Write> Write for ArchiveWriter<W> {
+ }
+ 
+ fn detect_compression(input: &mut Box<dyn Read + '_>) -> Result<CompressionMode, TarError> {
+-    let mut magic = [0u8; 2];
++    // Read enough of a prefix to recognise every supported (and the
++    // common unsupported) compression format by magic bytes, like
++    // GNU tar's auto-detection on list/extract.
++    let mut magic = [0u8; 6];
+     let mut n = 0;
+     while n < magic.len() {
+         match input.read(&mut magic[n..]) {
+@@ -117,6 +123,19 @@ fn detect_compression(input: &mut Box<dyn Read + '_>) -> Result<CompressionMode,
+     if n >= GZIP_MAGIC.len() && magic[..GZIP_MAGIC.len()] == GZIP_MAGIC {
+         return Ok(CompressionMode::Gzip);
+     }
++    if n >= ZSTD_MAGIC.len() && magic[..ZSTD_MAGIC.len()] == ZSTD_MAGIC {
++        return Ok(CompressionMode::Zstd);
++    }
++    if n >= BZIP2_MAGIC.len() && magic[..BZIP2_MAGIC.len()] == BZIP2_MAGIC {
++        return Err(TarError::InvalidArchive(
++            "bzip2-compressed archive: bzip2 support is not included in this build".to_string(),
++        ));
++    }
++    if n >= XZ_MAGIC.len() && magic[..XZ_MAGIC.len()] == XZ_MAGIC {
++        return Err(TarError::InvalidArchive(
++            "xz-compressed archive: xz support is not included in this build".to_string(),
++        ));
++    }
+     Ok(CompressionMode::None)
+ }
+ 
+diff --git a/src/uu/tar/src/errors.rs b/src/uu/tar/src/errors.rs
+index 2abb5e8..c4bff79 100644
+--- a/src/uu/tar/src/errors.rs
++++ b/src/uu/tar/src/errors.rs
+@@ -88,6 +88,31 @@ pub enum TarError {
+     #[error("{path}: Not found in archive")]
+     MemberNotFound { path: PathBuf },
+ 
++    /// A file or directory that cannot be opened (unreadable input,
++    /// missing -C directory, -k keeping an existing file, ...)
++    #[error("{path}: Cannot open: {}", io_error_message(.source))]
++    CannotOpen { path: PathBuf, source: io::Error },
++
++    /// The archive itself cannot be read (it is a directory, ...)
++    #[error("{path}: Cannot read: {}", io_error_message(.source))]
++    CannotRead { path: PathBuf, source: io::Error },
++
++    /// Writing the archive failed
++    #[error("Cannot write archive: {}", io_error_message(.source))]
++    CannotWriteArchive { source: io::Error },
++
++    /// A fifo/device member, which this build cannot create
++    #[error("{path}: Cannot mknod: Operation not permitted")]
++    CannotMknod { path: PathBuf },
++
++    /// A hardlink member whose target could not be linked
++    #[error("{path}: Cannot link: {}", io_error_message(.source))]
++    CannotLink { path: PathBuf, source: io::Error },
++
++    /// A directory loop while dereferencing symlinks on create
++    #[error("{path}: file system loop detected")]
++    FileSystemLoop { path: PathBuf },
++
+     /// Errors that were reported earlier and recovered from
+     #[error("Exiting with failure status due to previous errors")]
+     PreviousErrors,
+@@ -114,6 +139,8 @@ impl TarError {
+ fn io_error_message(err: &io::Error) -> String {
+     match err.kind() {
+         io::ErrorKind::NotFound => "No such file or directory".to_string(),
++        io::ErrorKind::AlreadyExists => "File exists".to_string(),
++        io::ErrorKind::IsADirectory => "Is a directory".to_string(),
+         _ => strip_errno(err),
+     }
+ }
+diff --git a/src/uu/tar/src/operations/create.rs b/src/uu/tar/src/operations/create.rs
+index 26d1b3c..220cf90 100644
+--- a/src/uu/tar/src/operations/create.rs
++++ b/src/uu/tar/src/operations/create.rs
+@@ -6,316 +6,833 @@
+ use crate::compression::ArchiveWriter;
+ use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
+ use crate::CompressionMode;
+-use std::collections::VecDeque;
++use std::collections::{HashMap, HashSet};
+ use std::fs::{self, Metadata};
+-use std::io::{self, BufWriter, Write};
+-use std::path::Component::{self, ParentDir, Prefix, RootDir};
+-use std::path::{self, Path, PathBuf};
+-use tar::{Builder, Header, HeaderMode};
++use std::io::{self, BufWriter, Read, Write};
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::{FileTypeExt, MetadataExt};
++use std::path::{Path, PathBuf};
++use tar::{Builder, EntryType, Header, HeaderMode};
+ use uucore::error::UResult;
+ 
++/// One thing to do while creating: archive a file operand, or change
++/// directory (`-C`) so following operands are relative to it.
++#[derive(Clone, Debug)]
++pub enum CreateItem {
++    File(PathBuf),
++    ChangeDir(PathBuf),
++}
++
++/// How `--mode` overrides the stored mode: an exact octal value, or
++/// symbolic clauses applied to each file's own mode.
++#[derive(Clone, Debug)]
++pub enum ModeSpec {
++    Exact(u32),
++    Symbolic(String),
++}
++
+ #[derive(Clone, Debug)]
+ pub struct CreateOptions {
+     pub allow_absolute: bool,
+-    pub verbose: bool,
++    pub verbose: u8,
+     pub recursive: bool,
+     pub compression: CompressionMode,
++    pub exclude: Vec<Vec<u8>>,
++    pub dereference: bool,
++    pub sort_name: bool,
++    pub sort_inode: bool,
++    pub one_file_system: bool,
++    pub numeric_owner: bool,
++    pub mtime: Option<i64>,
++    pub owner: Option<(u64, String)>,
++    pub group: Option<(u64, String)>,
++    pub mode: Option<ModeSpec>,
++    /// (dev, ino) of the archive file itself, so it is never archived
++    /// into itself. None when the archive is stdout.
++    pub archive_id: Option<(u64, u64)>,
+ }
+ 
+ impl Default for CreateOptions {
+     fn default() -> Self {
+         Self {
+             allow_absolute: false,
+-            verbose: false,
++            verbose: 0,
+             recursive: true,
+             compression: CompressionMode::None,
++            exclude: Vec::new(),
++            dereference: false,
++            sort_name: false,
++            sort_inode: false,
++            one_file_system: false,
++            numeric_owner: false,
++            mtime: None,
++            owner: None,
++            group: None,
++            mode: None,
++            archive_id: None,
+         }
+     }
+ }
+ 
+-/// Create a tar archive from the specified files
+-///
+-/// # Arguments
+-///
+-/// * `output` - Destination where the tar archive should be written
+-/// * `files` - Slice of file paths to add to the archive
+-/// * `options` - How the archive is written
+-///
+-/// # Errors
++struct CountingWriter<W: Write> {
++    inner: W,
++    count: u64,
++}
++
++impl<W: Write> Write for CountingWriter<W> {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        let written = self.inner.write(buf)?;
++        self.count += written as u64;
++        Ok(written)
++    }
++    fn flush(&mut self) -> io::Result<()> {
++        self.inner.flush()
++    }
++}
++
++struct Creator<W: Write> {
++    builder: Builder<W>,
++    options: CreateOptions,
++    /// (dev, ino) -> first member name, for hardlink detection.
++    seen_files: HashMap<(u64, u64), Vec<u8>>,
++    warned_prefixes: HashSet<Vec<u8>>,
++    failed: bool,
++    owner_size_width: usize,
++}
++
++/// Create a tar archive from the specified items.
+ ///
+-/// Returns an error if:
+-/// - The archive file cannot be created
+-/// - Any input file cannot be read (a missing input file is reported and
+-///   skipped, and the archive is still written)
+-/// - Files cannot be added due to I/O or permission errors
++/// A missing or unreadable operand is reported and skipped; the rest
++/// are still archived and the archive is finished, ending with exit
++/// status 2 like GNU tar. Sockets are warned about and ignored.
+ pub fn create_archive(
+     output: impl Write,
+     status_output: impl Write,
+-    files: &[&Path],
++    items: &[CreateItem],
+     options: &CreateOptions,
+ ) -> UResult<()> {
+-    let CreateOptions {
+-        allow_absolute,
+-        verbose,
+-        recursive,
+-        compression,
+-    } = *options;
+     let output = BufWriter::new(output);
+     let mut status_output = BufWriter::new(status_output);
++    let writer = ArchiveWriter::new(output, options.compression)?;
++    let mut builder = Builder::new(CountingWriter {
++        inner: writer,
++        count: 0,
++    });
++    builder.preserve_absolute(options.allow_absolute);
++    let mut creator = Creator {
++        builder,
++        options: options.clone(),
++        seen_files: HashMap::new(),
++        warned_prefixes: HashSet::new(),
++        failed: false,
++        owner_size_width: super::MIN_OWNER_SIZE_WIDTH,
++    };
+ 
+-    // Create Builder instance
+-    let writer = ArchiveWriter::new(output, compression)?;
+-    let mut builder = Builder::new(writer);
+-    builder.preserve_absolute(allow_absolute);
+-
+-    // Set when an operand could not be archived but the rest were, so that tar
+-    // ends with "Exiting with failure status due to previous errors" like GNU tar.
+-    let mut missing_operand = false;
+-
+-    // Add each file or directory to the archive
+-    for &path in files {
+-        // A missing operand is reported and skipped; the other operands are
+-        // still archived, as with GNU tar. `symlink_metadata` does not follow
+-        // symlinks, so a dangling symlink is not treated as missing.
+-        let metadata = match path.symlink_metadata() {
+-            Ok(metadata) => metadata,
+-            Err(source) => {
+-                status_output.flush().map_err(TarError::Io)?;
+-                report_recoverable(&TarError::CannotStat {
+-                    path: path.to_path_buf(),
+-                    source,
+-                })?;
+-                missing_operand = true;
+-                continue;
++    for item in items {
++        match item {
++            CreateItem::ChangeDir(dir) => {
++                if let Err(source) = std::env::set_current_dir(dir) {
++                    status_output.flush().map_err(TarError::Io)?;
++                    return Err(TarError::CannotOpen {
++                        path: dir.clone(),
++                        source,
++                    }
++                    .into());
++                }
+             }
+-        };
+-
+-        if verbose {
+-            print_verbose_tree(&mut status_output, path, recursive)?;
+-        }
+-
+-        let normalized_name = get_normalized_path(path, allow_absolute)?;
+-
+-        if metadata.is_dir() {
+-            if recursive {
+-                // If it's a directory, recursively add all contents
+-                append_tree(&mut builder, path, &normalized_name)
+-            } else {
+-                // --no-recursion: the directory entry only, named with a trailing
+-                // slash like the top directory added by append_tree
+-                append_entry(&mut builder, path, &normalized_name.join(""), &metadata)
++            CreateItem::File(path) => {
++                creator.add_operand(&mut status_output, path)?;
+             }
+-            .map_err(|e| {
+-                with_io_context(e, |source| TarError::CannotAddDirectory {
+-                    path: path.to_path_buf(),
+-                    source,
+-                })
+-            })?;
+-        } else {
+-            // For files and symlinks, add them directly
+-            append_entry(&mut builder, path, &normalized_name, &metadata).map_err(|e| {
+-                with_io_context(e, |source| TarError::CannotAddFile {
+-                    path: path.to_path_buf(),
+-                    source,
+-                })
+-            })?;
+         }
+     }
+ 
+-    builder.finish().map_err(TarError::CannotFinalizeArchive)?;
+-    let writer = builder
++    creator
++        .builder
++        .finish()
++        .map_err(TarError::CannotFinalizeArchive)?;
++    let mut counting = creator
++        .builder
+         .into_inner()
+         .map_err(|e| TarError::TarOperationError(format!("Failed to finalize archive: {e}")))?;
+-    writer.finish()?;
++    // Pad to a whole 10240-byte record, GNU tar's default blocking
++    // factor, so the archive size matches what scripts expect.
++    let padding = (10240 - counting.count % 10240) % 10240;
++    if padding > 0 {
++        counting
++            .inner
++            .write_all(&vec![0u8; padding as usize])
++            .map_err(TarError::Io)?;
++    }
++    counting.inner.finish()?;
+     status_output.flush().map_err(TarError::Io)?;
+ 
+-    if missing_operand {
++    if creator.failed {
+         return finish_after_previous_errors();
+     }
+     Ok(())
+ }
+ 
+-/// Adds `src` and everything below it, `src` itself named `name/`, without
+-/// following symlinks.
+-fn append_tree<W: Write>(
+-    builder: &mut Builder<W>,
+-    src: &Path,
+-    name: &Path,
+-) -> Result<(), TarError> {
+-    let mut stack = vec![src.to_path_buf()];
+-    while let Some(entry) = stack.pop() {
+-        let entry_name = name.join(entry.strip_prefix(src).unwrap_or(&entry));
+-        let metadata = entry.symlink_metadata()?;
+-        if metadata.is_dir() {
+-            for child in fs::read_dir(&entry)? {
+-                stack.push(child?.path());
++impl<W: Write> Creator<W> {
++    fn report(&mut self, status: &mut impl Write, err: &TarError) -> UResult<()> {
++        status.flush().map_err(TarError::Io)?;
++        report_recoverable(err)
++    }
++
++    fn warn_prefix(&mut self, status: &mut impl Write, prefix: &[u8]) -> UResult<()> {
++        if self.warned_prefixes.insert(prefix.to_vec()) {
++            status.flush().map_err(TarError::Io)?;
++            super::warn_removed_prefix(String::from_utf8_lossy(prefix)).map_err(TarError::Io)?;
++        }
++        Ok(())
++    }
++
++    /// The member name for an operand as given on the command line:
++    /// leading `../` and (without `-P`) leading `/` are stripped with
++    /// a warning, everything else — including a leading `./` — is
++    /// kept, as in GNU tar.
++    fn operand_name(&mut self, status: &mut impl Write, path: &Path) -> UResult<Vec<u8>> {
++        let mut name = path.as_os_str().as_bytes().to_vec();
++        // Strip leading ../ components (and a lone trailing ..).
++        let mut stripped = Vec::new();
++        loop {
++            if name.starts_with(b"../") {
++                stripped.extend_from_slice(b"../");
++                name.drain(..3);
++            } else if name == b".." {
++                stripped.extend_from_slice(b"../");
++                name.clear();
++            } else {
++                break;
+             }
+-            // `/` with the leading slash stripped has no name of its own.
+-            if entry_name != Path::new("") {
+-                append_entry(builder, &entry, &entry_name, &metadata)?;
++        }
++        if !stripped.is_empty() {
++            self.warn_prefix(status, &stripped)?;
++        }
++        if !self.options.allow_absolute {
++            let slashes = name.iter().take_while(|&&b| b == b'/').count();
++            if slashes > 0 {
++                self.warn_prefix(status, &vec![b'/'; slashes])?;
++                name.drain(..slashes);
+             }
++        }
++        Ok(name)
++    }
++
++    fn metadata(&self, path: &Path) -> io::Result<Metadata> {
++        if self.options.dereference {
++            fs::metadata(path)
+         } else {
+-            append_entry(builder, &entry, &entry_name, &metadata)?;
++            path.symlink_metadata()
+         }
+     }
+-    Ok(())
+-}
+ 
+-/// Adds one entry under `name`. `metadata` is the entry's own, not its target's.
+-fn append_entry<W: Write>(
+-    builder: &mut Builder<W>,
+-    src: &Path,
+-    name: &Path,
+-    metadata: &Metadata,
+-) -> Result<(), TarError> {
+-    let file_type = metadata.file_type();
+-    if file_type.is_file() {
+-        // Stat the opened file, so the size matches the data read.
+-        let file = fs::File::open(src)?;
+-        let mut header = entry_header(&file.metadata()?);
+-        return Ok(builder.append_data(&mut header, name, file)?);
++    fn add_operand(&mut self, status: &mut impl Write, path: &Path) -> UResult<()> {
++        // A trailing slash on a symlink operand archives the symlink
++        // itself, not its target (GNU tar); on a regular file it is
++        // ignored. lstat() with a trailing slash would follow it.
++        let trimmed = trim_trailing_slashes(path);
++        let metadata = match self.metadata(trimmed) {
++            Ok(metadata) => metadata,
++            Err(source) => {
++                self.report(
++                    status,
++                    &TarError::CannotStat {
++                        path: path.to_path_buf(),
++                        source,
++                    },
++                )?;
++                self.failed = true;
++                return Ok(());
++            }
++        };
++        let mut name = self.operand_name(status, trimmed)?;
++        if name.is_empty() {
++            // Operand was `/` or `../`: members are named relative to
++            // it with no prefix of their own.
++            name = Vec::new();
++        }
++        let operand_dev = metadata.dev();
++        self.add_entry(status, trimmed, &name, &metadata, operand_dev, &[], true)
+     }
+-    let mut header = entry_header(metadata);
+-    if file_type.is_dir() {
+-        builder.append_data(&mut header, name, io::empty())?;
+-    } else if file_type.is_symlink() {
+-        builder.append_link(&mut header, name, fs::read_link(src)?)?;
+-    } else {
+-        append_special(builder, header, src, name, metadata)?;
++
++    /// Adds one entry (and, for a directory, its contents). `name` is
++    /// the member name without a trailing slash; directory members
++    /// get one. Recoverable problems are reported and recorded in
++    /// `self.failed`; only archive write errors are fatal.
++    #[allow(clippy::too_many_arguments)]
++    fn add_entry(
++        &mut self,
++        status: &mut impl Write,
++        src: &Path,
++        name: &[u8],
++        metadata: &Metadata,
++        operand_dev: u64,
++        ancestors: &[(u64, u64)],
++        is_operand: bool,
++    ) -> UResult<()> {
++        if super::is_excluded(name, &self.options.exclude) {
++            return Ok(());
++        }
++        let file_type = metadata.file_type();
++        let is_dir = file_type.is_dir();
++
++        // The archive must not contain itself.
++        if file_type.is_file() && self.options.archive_id == Some((metadata.dev(), metadata.ino()))
++        {
++            status.flush().map_err(TarError::Io)?;
++            // GNU tar prints this warning with no trailing newline.
++            write!(
++                io::stderr(),
++                "tar: {}: archive cannot contain itself; not dumped",
++                String::from_utf8_lossy(name)
++            )
++            .map_err(TarError::Io)?;
++            return Ok(());
++        }
++
++        if is_dir {
++            let entry_name = if name.is_empty() {
++                name.to_vec()
++            } else {
++                let mut n = name.to_vec();
++                n.push(b'/');
++                n
++            };
++            let descend = (self.options.recursive || !is_operand)
++                && !(self.options.one_file_system
++                    && !is_operand
++                    && metadata.dev() != operand_dev);
++            if !descend {
++                if !entry_name.is_empty() {
++                    self.append(status, src, &entry_name, None, metadata, EntryType::Directory)?;
++                }
++                return Ok(());
++            }
++            if self.options.dereference && ancestors.contains(&(metadata.dev(), metadata.ino())) {
++                self.report(
++                    status,
++                    &TarError::FileSystemLoop {
++                        path: src.to_path_buf(),
++                    },
++                )?;
++                self.failed = true;
++                return Ok(());
++            }
++            // Open the directory before archiving it: GNU tar does
++            // not archive a directory it cannot open at all.
++            let children = match fs::read_dir(src) {
++                Ok(read_dir) => {
++                    let mut children: Vec<PathBuf> = Vec::new();
++                    for child in read_dir {
++                        match child {
++                            Ok(child) => children.push(child.path()),
++                            Err(source) => {
++                                self.report(
++                                    status,
++                                    &TarError::CannotOpen {
++                                        path: src.to_path_buf(),
++                                        source,
++                                    },
++                                )?;
++                                self.failed = true;
++                            }
++                        }
++                    }
++                    children
++                }
++                Err(source) => {
++                    self.report(
++                        status,
++                        &TarError::CannotOpen {
++                            path: src.to_path_buf(),
++                            source,
++                        },
++                    )?;
++                    self.failed = true;
++                    return Ok(());
++                }
++            };
++            if !entry_name.is_empty() {
++                self.append(status, src, &entry_name, None, metadata, EntryType::Directory)?;
++            }
++            let mut children = children;
++            if self.options.sort_name {
++                children.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
++            } else if self.options.sort_inode {
++                children.sort_by_key(|p| {
++                    p.symlink_metadata().map(|m| m.ino()).unwrap_or(0)
++                });
++            }
++            let mut child_ancestors = ancestors.to_vec();
++            child_ancestors.push((metadata.dev(), metadata.ino()));
++            for child in children {
++                let Some(file_name) = child.file_name() else {
++                    continue;
++                };
++                let mut child_name = name.to_vec();
++                if !child_name.is_empty() && !child_name.ends_with(b"/") {
++                    child_name.push(b'/');
++                }
++                child_name.extend_from_slice(file_name.as_bytes());
++                match self.metadata(&child) {
++                    Ok(child_metadata) => {
++                        self.add_entry(
++                            status,
++                            &child,
++                            &child_name,
++                            &child_metadata,
++                            operand_dev,
++                            &child_ancestors,
++                            false,
++                        )?;
++                    }
++                    Err(source) => {
++                        self.report(
++                            status,
++                            &TarError::CannotStat {
++                                path: child.clone(),
++                                source,
++                            },
++                        )?;
++                        self.failed = true;
++                    }
++                }
++            }
++            return Ok(());
++        }
++
++        if file_type.is_symlink() {
++            let target = match fs::read_link(src) {
++                Ok(target) => target,
++                Err(source) => {
++                    self.report(
++                        status,
++                        &TarError::CannotOpen {
++                            path: src.to_path_buf(),
++                            source,
++                        },
++                    )?;
++                    self.failed = true;
++                    return Ok(());
++                }
++            };
++            let target_bytes = target.as_os_str().as_bytes().to_vec();
++            return self.append(
++                status,
++                src,
++                name,
++                Some(&target_bytes),
++                metadata,
++                EntryType::Symlink,
++            );
++        }
++
++        if file_type.is_file() {
++            // A file already archived (hardlink, or the same operand
++            // twice) becomes a hardlink member, as in GNU tar.
++            let id = (metadata.dev(), metadata.ino());
++            if let Some(first_name) = self.seen_files.get(&id).cloned() {
++                return self.append(
++                    status,
++                    src,
++                    name,
++                    Some(&first_name),
++                    metadata,
++                    EntryType::Link,
++                );
++            }
++            let file = match fs::File::open(src) {
++                Ok(file) => file,
++                Err(source) => {
++                    self.report(
++                        status,
++                        &TarError::CannotOpen {
++                            path: src.to_path_buf(),
++                            source,
++                        },
++                    )?;
++                    self.failed = true;
++                    return Ok(());
++                }
++            };
++            // Stat the opened file, so the size matches the data read.
++            let opened_metadata = file.metadata().unwrap_or_else(|_| metadata.clone());
++            self.seen_files.insert(id, name.to_vec());
++            return self.append_file(status, name, &opened_metadata, file);
++        }
++
++        if file_type.is_socket() {
++            status.flush().map_err(TarError::Io)?;
++            writeln!(
++                io::stderr(),
++                "tar: {}: socket ignored",
++                String::from_utf8_lossy(name)
++            )
++            .map_err(TarError::Io)?;
++            return Ok(());
++        }
++
++        let entry_type = if file_type.is_fifo() {
++            EntryType::Fifo
++        } else if file_type.is_char_device() {
++            EntryType::Char
++        } else if file_type.is_block_device() {
++            EntryType::Block
++        } else {
++            self.report(
++                status,
++                &TarError::UnknownFileType {
++                    path: src.to_path_buf(),
++                },
++            )?;
++            self.failed = true;
++            return Ok(());
++        };
++        self.append(status, src, name, None, metadata, entry_type)
+     }
+-    Ok(())
+-}
+ 
+-fn entry_header(metadata: &Metadata) -> Header {
+-    let mut header = Header::new_gnu();
+-    header.set_metadata_in_mode(metadata, HeaderMode::Complete);
+-    header
+-}
++    fn entry_header(&self, metadata: &Metadata, entry_type: EntryType, size: u64) -> Header {
++        let mut header = Header::new_gnu();
++        header.set_metadata_in_mode(metadata, HeaderMode::Complete);
++        header.set_entry_type(entry_type);
++        header.set_size(size);
++        header.set_mode(metadata.mode() & 0o7777);
++        // GNU tar stores owner/group names alongside the ids.
++        let _ = header.set_username(&user_name(metadata.uid()));
++        let _ = header.set_groupname(&group_name(metadata.gid()));
++        if let Some(mtime) = self.options.mtime {
++            header.set_mtime(mtime.max(0) as u64);
++        }
++        if let Some((uid, name)) = &self.options.owner {
++            header.set_uid(*uid);
++            let _ = header.set_username(name);
++        }
++        if let Some((gid, name)) = &self.options.group {
++            header.set_gid(*gid);
++            let _ = header.set_groupname(name);
++        }
++        if self.options.numeric_owner {
++            let _ = header.set_username("");
++            let _ = header.set_groupname("");
++        }
++        if entry_type != EntryType::Char && entry_type != EntryType::Block {
++            // GNU tar leaves the device fields zeroed for other types.
++            if let Some(gnu) = header.as_gnu_mut() {
++                gnu.dev_major = [0; 8];
++                gnu.dev_minor = [0; 8];
++            }
++        }
++        if let Some(mode) = &self.options.mode {
++            let mode = match mode {
++                ModeSpec::Exact(mode) => *mode,
++                ModeSpec::Symbolic(spec) => {
++                    apply_symbolic_mode(metadata.mode() & 0o7777, spec, metadata.is_dir())
++                }
++            };
++            header.set_mode(mode);
++        }
++        header
++    }
+ 
+-#[cfg(unix)]
+-fn append_special<W: Write>(
+-    builder: &mut Builder<W>,
+-    mut header: Header,
+-    src: &Path,
+-    name: &Path,
+-    metadata: &Metadata,
+-) -> Result<(), TarError> {
+-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+-
+-    let file_type = metadata.file_type();
+-    if file_type.is_socket() {
+-        return Err(TarError::CannotArchiveSocket {
+-            path: src.to_path_buf(),
+-        });
++    fn verbose_line(
++        &mut self,
++        name: &[u8],
++        link: Option<&[u8]>,
++        metadata: &Metadata,
++        entry_type: EntryType,
++        size: u64,
++    ) -> Option<String> {
++        match self.options.verbose {
++            0 => None,
++            1 => Some(super::quote_name(name)),
++            _ => {
++                let owner = if self.options.numeric_owner {
++                    self.options
++                        .owner
++                        .as_ref()
++                        .map(|(uid, _)| uid.to_string())
++                        .unwrap_or_else(|| metadata.uid().to_string())
++                } else {
++                    self.options
++                        .owner
++                        .as_ref()
++                        .map(|(uid, name)| {
++                            if name.is_empty() {
++                                uid.to_string()
++                            } else {
++                                name.clone()
++                            }
++                        })
++                        .unwrap_or_else(|| user_name(metadata.uid()))
++                };
++                let group = if self.options.numeric_owner {
++                    self.options
++                        .group
++                        .as_ref()
++                        .map(|(gid, _)| gid.to_string())
++                        .unwrap_or_else(|| metadata.gid().to_string())
++                } else {
++                    self.options
++                        .group
++                        .as_ref()
++                        .map(|(gid, name)| {
++                            if name.is_empty() {
++                                gid.to_string()
++                            } else {
++                                name.clone()
++                            }
++                        })
++                        .unwrap_or_else(|| group_name(metadata.gid()))
++                };
++                let device = if entry_type == EntryType::Char || entry_type == EntryType::Block {
++                    let (major, minor) = device_numbers(metadata.rdev());
++                    Some((major, minor))
++                } else {
++                    None
++                };
++                Some(super::format_verbose(
++                    self.options
++                        .mode
++                        .as_ref()
++                        .map(|mode| match mode {
++                            ModeSpec::Exact(mode) => *mode,
++                            ModeSpec::Symbolic(spec) => apply_symbolic_mode(
++                                metadata.mode() & 0o7777,
++                                spec,
++                                metadata.is_dir(),
++                            ),
++                        })
++                        .unwrap_or(metadata.mode() & 0o7777),
++                    entry_type,
++                    &owner,
++                    &group,
++                    size,
++                    self.options.mtime.unwrap_or(metadata.mtime()),
++                    name,
++                    link,
++                    device,
++                    &mut self.owner_size_width,
++                ))
++            }
++        }
+     }
+-    if !(file_type.is_fifo() || file_type.is_char_device() || file_type.is_block_device()) {
+-        return Err(TarError::UnknownFileType {
+-            path: src.to_path_buf(),
+-        });
++
++    /// Appends a non-regular-file entry (directory, link, fifo, device).
++    fn append(
++        &mut self,
++        status: &mut impl Write,
++        src: &Path,
++        name: &[u8],
++        link: Option<&[u8]>,
++        metadata: &Metadata,
++        entry_type: EntryType,
++    ) -> UResult<()> {
++        let mut header = self.entry_header(metadata, entry_type, 0);
++        if entry_type == EntryType::Char || entry_type == EntryType::Block {
++            let (major, minor) = device_numbers(metadata.rdev());
++            header.set_device_major(major).map_err(TarError::Io)?;
++            header.set_device_minor(minor).map_err(TarError::Io)?;
++        }
++        let _ = src;
++        self.write_entry(&mut header, name, link, io::empty())?;
++        if let Some(line) = self.verbose_line(name, link, metadata, entry_type, 0) {
++            writeln!(status, "{line}").map_err(TarError::Io)?;
++        }
++        Ok(())
+     }
+-    // The same major/minor split as the tar crate.
+-    let rdev = metadata.rdev();
+-    let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff);
+-    let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff);
+-    header.set_device_major(major as u32)?;
+-    header.set_device_minor(minor as u32)?;
+-    Ok(builder.append_data(&mut header, name, io::empty())?)
+-}
+ 
+-#[cfg(not(unix))]
+-fn append_special<W: Write>(
+-    _builder: &mut Builder<W>,
+-    _header: Header,
+-    src: &Path,
+-    _name: &Path,
+-    _metadata: &Metadata,
+-) -> Result<(), TarError> {
+-    Err(TarError::UnknownFileType {
+-        path: src.to_path_buf(),
+-    })
+-}
++    fn append_file(
++        &mut self,
++        status: &mut impl Write,
++        name: &[u8],
++        metadata: &Metadata,
++        file: fs::File,
++    ) -> UResult<()> {
++        let size = metadata.len();
++        let mut header = self.entry_header(metadata, EntryType::new(b'0'), size);
++        self.write_entry(&mut header, name, None, file)?;
++        if let Some(line) =
++            self.verbose_line(name, None, metadata, EntryType::new(b'0'), size)
++        {
++            writeln!(status, "{line}").map_err(TarError::Io)?;
++        }
++        Ok(())
++    }
+ 
+-/// Wraps an I/O error with `context`. tar's own errors already name the file.
+-fn with_io_context(err: TarError, context: impl FnOnce(io::Error) -> TarError) -> TarError {
+-    match err {
+-        TarError::Io(source) => context(source),
+-        err => err,
++    /// Writes one entry with the exact member/link name bytes given,
++    /// using GNU longname/longlink (`L`/`K`) entries past 100 bytes.
++    /// (The tar crate's own path handling would strip a leading `./`
++    /// and reject `..`, so names are written raw here.)
++    fn write_entry(
++        &mut self,
++        header: &mut Header,
++        name: &[u8],
++        link: Option<&[u8]>,
++        data: impl io::Read,
++    ) -> UResult<()> {
++        if name.len() > 100 {
++            self.write_long_entry(b'L', name)?;
++        }
++        if let Some(link) = link {
++            if link.len() > 100 {
++                self.write_long_entry(b'K', link)?;
++            }
++        }
++        copy_name_field(&mut header.as_old_mut().name, name);
++        if let Some(link) = link {
++            copy_name_field(&mut header.as_old_mut().linkname, link);
++        }
++        header.set_cksum();
++        self.builder
++            .append(header, data)
++            .map_err(|source| TarError::CannotWriteArchive { source })?;
++        Ok(())
++    }
++
++    fn write_long_entry(&mut self, kind: u8, value: &[u8]) -> UResult<()> {
++        let mut header = Header::new_gnu();
++        header.set_mode(0o644);
++        header.set_uid(0);
++        header.set_gid(0);
++        header.set_mtime(0);
++        header.set_size(value.len() as u64 + 1);
++        header.set_entry_type(EntryType::new(kind));
++        copy_name_field(&mut header.as_old_mut().name, b"././@LongLink");
++        header.set_cksum();
++        let data = io::Cursor::new(value.to_vec()).chain(io::repeat(0).take(1));
++        self.builder
++            .append(&header, data)
++            .map_err(|source| TarError::CannotWriteArchive { source })?;
++        Ok(())
+     }
+ }
+ 
+-fn print_verbose_tree(status_output: &mut impl Write, path: &Path, recursive: bool) -> UResult<()> {
+-    let tree = if recursive {
+-        get_tree(path)?
+-    } else {
+-        vec![path.to_path_buf()]
+-    };
+-    let to_print = tree
+-        .iter()
+-        .map(|p| (is_real_dir(p), p.display().to_string()))
+-        .map(|(is_dir, path)| {
+-            if is_dir {
+-                format!("{}{}", path, path::MAIN_SEPARATOR)
+-            } else {
+-                path
+-            }
+-        })
+-        .collect::<Vec<_>>()
+-        .join("\n");
+-    writeln!(status_output, "{to_print}").map_err(TarError::Io)?;
+-    Ok(())
++fn copy_name_field(field: &mut [u8; 100], value: &[u8]) {
++    field.fill(0);
++    let len = value.len().min(100);
++    field[..len].copy_from_slice(&value[..len]);
+ }
+ 
+-fn get_normalized_path(path: &Path, allow_absolute: bool) -> Result<PathBuf, TarError> {
+-    if let Some(normalized) = normalize_path(path, allow_absolute) {
+-        let original_components: Vec<Component> = path.components().collect();
+-        let normalized_components: Vec<Component> = normalized.components().collect();
+-        if original_components.len() > normalized_components.len() {
+-            let removed: PathBuf = original_components
+-                [..original_components.len() - normalized_components.len()]
+-                .iter()
+-                .collect();
+-            super::warn_removed_prefix(removed.display())?;
+-        }
+-        Ok(normalized)
++fn trim_trailing_slashes(path: &Path) -> &Path {
++    let bytes = path.as_os_str().as_bytes();
++    let mut end = bytes.len();
++    while end > 1 && bytes[end - 1] == b'/' {
++        end -= 1;
++    }
++    if end == bytes.len() {
++        path
+     } else {
+-        Ok(path.to_path_buf())
++        Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]))
+     }
+ }
+ 
+-/// Returns true for a directory, but not for a symlink to a directory, which
+-/// is archived as a symlink.
+-fn is_real_dir(path: &Path) -> bool {
+-    path.symlink_metadata().is_ok_and(|m| m.is_dir())
++/// The same major/minor split as the tar crate.
++fn device_numbers(rdev: u64) -> (u32, u32) {
++    let major = ((rdev >> 32) & 0xffff_f000) | ((rdev >> 8) & 0x0000_0fff);
++    let minor = ((rdev >> 12) & 0xffff_ff00) | (rdev & 0x0000_00ff);
++    (major as u32, minor as u32)
+ }
+ 
+-fn get_tree(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+-    let mut paths = Vec::new();
+-    let mut stack = VecDeque::new();
+-    stack.push_back(path.to_path_buf());
+-
+-    while let Some(current) = stack.pop_back() {
+-        paths.push(current.clone());
+-        if is_real_dir(&current) {
+-            for entry in fs::read_dir(current)? {
+-                let child = entry?.path();
+-                stack.push_back(child);
+-            }
++fn user_name(uid: u32) -> String {
++    lookup_id_name("/etc/passwd", uid).unwrap_or_else(|| uid.to_string())
++}
++
++fn group_name(gid: u32) -> String {
++    lookup_id_name("/etc/group", gid).unwrap_or_else(|| gid.to_string())
++}
++
++fn lookup_id_name(file: &str, id: u32) -> Option<String> {
++    let content = fs::read_to_string(file).ok()?;
++    for line in content.lines() {
++        let mut fields = line.split(':');
++        let name = fields.next()?;
++        let _password = fields.next()?;
++        let field_id: u32 = fields.next()?.parse().ok()?;
++        if field_id == id {
++            return Some(name.to_string());
+         }
+     }
+-
+-    Ok(paths)
++    None
+ }
+ 
+-fn normalize_path(path: &Path, allow_absolute: bool) -> Option<PathBuf> {
+-    if path.is_absolute() && !allow_absolute {
+-        Some(
+-            path.components()
+-                .filter(|c| !matches!(c, RootDir | ParentDir | Prefix(_)))
+-                .collect::<PathBuf>(),
+-        )
+-    } else {
+-        None
++/// Applies symbolic mode clauses (`a+r`, `u=rw,go=r`, `+x`, ...) to a
++/// mode, GNU `--mode` style. `X` is execute-if-directory-or-already-
++/// executable. Unparseable clauses leave the mode unchanged; the
++/// command-line parser rejects them before this is reached.
++pub(crate) fn apply_symbolic_mode(mut mode: u32, spec: &str, is_dir: bool) -> u32 {
++    for clause in spec.split(',') {
++        let clause = clause.trim();
++        if clause.is_empty() {
++            continue;
++        }
++        let mut chars = clause.chars().peekable();
++        let mut who = 0u32; // bitmask: 4=user, 2=group, 1=other
++        while let Some(&c) = chars.peek() {
++            match c {
++                'u' => who |= 4,
++                'g' => who |= 2,
++                'o' => who |= 1,
++                'a' => who |= 7,
++                _ => break,
++            }
++            chars.next();
++        }
++        if who == 0 {
++            who = 7;
++        }
++        while let Some(op) = chars.next() {
++            if !matches!(op, '+' | '-' | '=') {
++                break;
++            }
++            let mut bits = 0u32;
++            let mut special = 0u32;
++            for c in chars.by_ref() {
++                match c {
++                    'r' => bits |= 4,
++                    'w' => bits |= 2,
++                    'x' => bits |= 1,
++                    'X' => {
++                        if is_dir || mode & 0o111 != 0 {
++                            bits |= 1;
++                        }
++                    }
++                    's' => special |= 0o6000,
++                    't' => special |= 0o1000,
++                    _ => break,
++                }
++            }
++            for (who_bit, shift) in [(4, 6), (2, 3), (1, 0)] {
++                if who & who_bit != 0 {
++                    match op {
++                        '+' => mode |= bits << shift,
++                        '-' => mode &= !(bits << shift),
++                        '=' => {
++                            mode &= !(0o7 << shift);
++                            mode |= bits << shift;
++                        }
++                        _ => {}
++                    }
++                }
++            }
++            match op {
++                '+' => mode |= special,
++                '-' => mode &= !special,
++                '=' => {
++                    if who & 4 != 0 {
++                        mode = (mode & !0o4000) | (special & 0o4000);
++                    }
++                    if who & 2 != 0 {
++                        mode = (mode & !0o2000) | (special & 0o2000);
++                    }
++                    if who & 1 != 0 {
++                        mode = (mode & !0o1000) | (special & 0o1000);
++                    }
++                }
++                _ => {}
++            }
++        }
+     }
++    mode & 0o7777
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/uu/tar/src/operations/create_tests.rs b/src/uu/tar/src/operations/create_tests.rs
+index b1ef443..23ed08c 100644
+--- a/src/uu/tar/src/operations/create_tests.rs
++++ b/src/uu/tar/src/operations/create_tests.rs
+@@ -30,7 +30,7 @@ fn test_create_archive_flush_failed() {
+     let res = create_archive(
+         output,
+         status_output,
+-        &[file_path.as_path()],
++        &[CreateItem::File(file_path.clone())],
+         &CreateOptions::default(),
+     );
+     assert!(res.is_err());
+@@ -48,7 +48,7 @@ fn test_create_archive_gzip_flush_failed() {
+     let res = create_archive(
+         output,
+         status_output,
+-        &[file_path.as_path()],
++        &[CreateItem::File(file_path.clone())],
+         &CreateOptions {
+             compression: CompressionMode::Gzip,
+             ..CreateOptions::default()
+@@ -66,7 +66,7 @@ fn test_create_archive_with_zstd() {
+     create_archive(
+         fs::File::create("archive.tar.zst").unwrap(),
+         io::sink(),
+-        &[Path::new("file.txt")],
++        &[CreateItem::File(PathBuf::from("file.txt"))],
+         &CreateOptions {
+             compression: CompressionMode::Zstd,
+             ..CreateOptions::default()
+@@ -94,7 +94,7 @@ fn test_create_archive_sparse_file_is_regular_entry() {
+     create_archive(
+         &mut archive_bytes,
+         io::sink(),
+-        &[Path::new("sparse")],
++        &[CreateItem::File(PathBuf::from("sparse"))],
+         &CreateOptions::default(),
+     )
+     .unwrap();
+diff --git a/src/uu/tar/src/operations/extract.rs b/src/uu/tar/src/operations/extract.rs
+index 1a83f6f..7aa1869 100644
+--- a/src/uu/tar/src/operations/extract.rs
++++ b/src/uu/tar/src/operations/extract.rs
+@@ -9,88 +9,198 @@ use crate::CompressionMode;
+ use std::collections::HashSet;
+ use std::io::Read;
+ use std::io::{self, BufWriter, Write};
++use std::os::unix::ffi::OsStrExt;
+ use std::path::{Component, Path, PathBuf};
+ use tar::{Archive, Entry, EntryType};
+ use uucore::error::UResult;
+ 
+-/// Extract files from a tar archive
+-///
+-/// # Arguments
+-///
+-/// * `verbose` - Whether to print verbose output during extraction
+-///
+-/// # Errors
+-///
+-/// Returns an error if:
+-/// - The archive file cannot be opened
+-/// - The archive format is invalid
+-/// - Files cannot be extracted due to I/O or permission errors
+-pub fn extract_archive(
+-    input: impl Read,
+-    verbose: bool,
+-    compression: CompressionMode,
+-    members: &[PathBuf],
+-) -> UResult<()> {
+-    let reader = open_archive_reader(input, compression)?;
+-    let mut archive = Archive::new(reader);
+-    let mut out = BufWriter::new(io::stdout().lock());
+-
+-    // Members that were refused are reported as they are met; like GNU tar, the
+-    // remaining members are still extracted and the exit status records the failure.
+-    let mut refused_member = false;
++#[derive(Clone, Debug)]
++pub struct ExtractOptions {
++    pub verbose: u8,
++    pub compression: CompressionMode,
++    /// Member operands with the directory each is extracted into
++    /// (the `-C` in effect where the operand was given).
++    pub members: Vec<(PathBuf, PathBuf)>,
++    /// Directory for members when no operand selects them, and for
++    /// whole-archive extraction (last `-C`, or `.`).
++    pub default_dir: PathBuf,
++    pub exclude: Vec<Vec<u8>>,
++    pub wildcards: bool,
++    pub strip_components: usize,
++    pub to_stdout: bool,
++    pub preserve_permissions: bool,
++    pub keep_old_files: bool,
++    pub touch: bool,
++    pub absolute_names: bool,
++    pub same_owner: bool,
++    pub no_same_owner: bool,
++}
+ 
+-    // Like GNU tar, directories get their permissions after their contents
+-    // are extracted, or a read-only directory could not be filled.
+-    let mut directories = Vec::new();
++impl Default for ExtractOptions {
++    fn default() -> Self {
++        Self {
++            verbose: 0,
++            compression: CompressionMode::Auto,
++            members: Vec::new(),
++            default_dir: PathBuf::from("."),
++            exclude: Vec::new(),
++            wildcards: true,
++            strip_components: 0,
++            to_stdout: false,
++            preserve_permissions: false,
++            keep_old_files: false,
++            touch: false,
++            absolute_names: false,
++            same_owner: false,
++            no_same_owner: false,
++        }
++    }
++}
+ 
+-    let mut warned_slashes = HashSet::new();
+-    let mut found = vec![false; members.len()];
++/// Extract files from a tar archive.
++pub fn extract_archive(input: impl Read, options: &ExtractOptions) -> UResult<()> {
++    // Every -C directory must exist before anything is extracted,
++    // like GNU tar.
++    if !options.to_stdout {
++        let mut dirs: Vec<&Path> = vec![options.default_dir.as_path()];
++        dirs.extend(options.members.iter().map(|(_, dir)| dir.as_path()));
++        for dir in dirs {
++            if let Err(source) = std::fs::read_dir(dir) {
++                if dir != Path::new(".") {
++                    return Err(TarError::CannotOpen {
++                        path: dir.to_path_buf(),
++                        source,
++                    }
++                    .into());
++                }
++            }
++        }
++    }
+ 
+-    // Iterate through entries for verbose output and error handling
+-    for entry_result in archive.entries().map_err(TarError::CannotReadEntries)? {
+-        let mut entry = entry_result.map_err(TarError::CannotReadEntry)?;
++    let (reader, bytes_read) = super::counting_reader(input);
++    let reader = open_archive_reader(reader, options.compression)?;
++    let mut archive = Archive::new(reader);
++    let preserve_ownerships =
++        options.same_owner || (super::is_root() && !options.no_same_owner);
++    archive.set_preserve_ownerships(preserve_ownerships);
++    let mut out = BufWriter::new(io::stdout().lock());
+ 
+-        // Get the path before unpacking (clone it so we can use it after borrowing entry mutably)
+-        let path = entry
+-            .path()
+-            .map_err(TarError::CannotReadEntryPath)?
+-            .to_path_buf();
++    let member_names: Vec<Vec<u8>> = options
++        .members
++        .iter()
++        .map(|(member, _)| member.as_os_str().as_bytes().to_vec())
++        .collect();
++    let mut found = vec![false; member_names.len()];
++    let mut refused_member = false;
++    let mut seen_any = false;
++    let mut warned_prefixes: HashSet<Vec<u8>> = HashSet::new();
++    let mut owner_size_width = super::MIN_OWNER_SIZE_WIDTH;
++    // Like GNU tar, directories get their permissions after their
++    // contents are extracted, or a read-only directory could not be
++    // filled. Children are restored before parents.
++    let mut directories: Vec<(PathBuf, PathBuf, Entry<'_, Box<dyn Read>>)> = Vec::new();
+ 
+-        match super::selected_member(&path, members) {
+-            Some(idx) => {
+-                if idx != usize::MAX {
+-                    found[idx] = true;
++    let entries = match archive.entries() {
++        Ok(entries) => entries,
++        Err(source) => {
++            return super::invalid_archive_or_error(bytes_read.get(), source, options.compression);
++        }
++    };
++    for entry_result in entries {
++        let mut entry = match entry_result {
++            Ok(entry) => entry,
++            Err(source) => {
++                if !seen_any {
++                    return super::invalid_archive_or_error(bytes_read.get(), source, options.compression);
+                 }
++                return Err(TarError::CannotReadEntry(source).into());
+             }
+-            None => continue,
++        };
++        seen_any = true;
++        let name = entry.path_bytes().into_owned();
++        let selected = super::selected_member(&name, &member_names, options.wildcards);
++        let Some(idx) = selected else {
++            continue;
++        };
++        if idx != usize::MAX {
++            found[idx] = true;
++        }
++        if super::is_excluded(super::strip_trailing_slash(&name), &options.exclude) {
++            continue;
+         }
+-        warn_leading_slashes(&path, &mut warned_slashes, &mut out)?;
+-        if verbose {
+-            writeln!(out, "{}", path.display()).map_err(TarError::Io)?;
++        let dest_dir = if idx == usize::MAX {
++            options.default_dir.clone()
++        } else {
++            options.members[idx].1.clone()
++        };
++
++        if options.verbose > 0 {
++            let line = if options.verbose == 1 {
++                super::quote_name(&name)
++            } else {
++                super::format_verbose_entry(&entry, false, &mut owner_size_width)
++            };
++            if options.to_stdout {
++                writeln!(io::stderr(), "{line}").map_err(TarError::Io)?;
++            } else {
++                writeln!(out, "{line}").map_err(TarError::Io)?;
++            }
+         }
+ 
+-        // Directories with a `..` component are not deferred, so they are
+-        // refused in archive order
+-        if entry.header().entry_type() == EntryType::Directory
+-            && !path.components().any(|c| c == Component::ParentDir)
+-        {
+-            directories.push((path, entry));
++        if options.to_stdout {
++            if entry.header().entry_type() == EntryType::Regular {
++                io::copy(&mut entry, &mut out).map_err(TarError::Io)?;
++            }
+             continue;
+         }
+-        refused_member |= unpack_entry(&mut entry, path, &mut out)?;
++
++        // Member name to target path: strip leading slashes (unless
++        // -P), refuse `..` (unless -P), drop stripped components.
++        let Some(target) = target_path(
++            &name,
++            &dest_dir,
++            options,
++            &mut warned_prefixes,
++            &mut out,
++        )?
++        else {
++            // Refused (reported by target_path) or stripped away.
++            if name_has_dotdot(&name) && !options.absolute_names {
++                refused_member = true;
++            }
++            continue;
++        };
++
++        configure_entry(&mut entry, options);
++        if entry.header().entry_type() == EntryType::Directory {
++            directories.push((target, dest_dir.clone(), entry));
++            continue;
++        }
++        refused_member |= unpack_entry(&mut entry, &name, &target, &dest_dir, options, preserve_ownerships, &mut out)?;
+     }
+ 
+-    // Children before parents, so a read-only parent is restored last
+-    directories.sort_by(|a, b| b.0.cmp(&a.0));
+-    for (path, mut entry) in directories {
+-        refused_member |= unpack_entry(&mut entry, path, &mut out)?;
++    directories.sort_by(|a, b| b.0.components().count().cmp(&a.0.components().count()));
++    for (target, dest_dir, mut entry) in directories {
++        let name = entry.path_bytes().into_owned();
++        refused_member |= unpack_entry(
++            &mut entry,
++            &name,
++            &target,
++            &dest_dir,
++            options,
++            preserve_ownerships,
++            &mut out,
++        )?;
+     }
+ 
+     out.flush().map_err(TarError::Io)?;
+-    for (member, was_found) in members.iter().zip(&found) {
++    if !seen_any && bytes_read.get() == 0 {
++        return super::empty_archive_error();
++    }
++    for (member, was_found) in options.members.iter().zip(&found) {
+         if !was_found {
+             report_recoverable(&TarError::MemberNotFound {
+-                path: member.clone(),
++                path: member.0.clone(),
+             })?;
+             refused_member = true;
+         }
+@@ -101,44 +211,313 @@ pub fn extract_archive(
+     Ok(())
+ }
+ 
+-/// `unpack_in` drops leading slashes from a member name. Like GNU tar, say so
+-/// once for each different number of them.
+-fn warn_leading_slashes(
+-    path: &Path,
+-    warned: &mut HashSet<usize>,
++fn configure_entry<R: Read>(entry: &mut Entry<'_, R>, options: &ExtractOptions) {
++    let root = super::is_root();
++    let preserve = options.preserve_permissions || root;
++    entry.set_preserve_permissions(preserve);
++    entry.set_mask(if preserve { 0 } else { super::current_umask() });
++    entry.set_preserve_mtime(!options.touch);
++}
++
++fn name_has_dotdot(name: &[u8]) -> bool {
++    Path::new(std::ffi::OsStr::from_bytes(name))
++        .components()
++        .any(|c| c == Component::ParentDir)
++}
++
++/// Computes where a member is extracted, or None when it is refused
++/// (reported here) or `--strip-components` removes it entirely.
++fn target_path(
++    name: &[u8],
++    dest_dir: &Path,
++    options: &ExtractOptions,
++    warned_prefixes: &mut HashSet<Vec<u8>>,
+     out: &mut impl Write,
+-) -> UResult<()> {
+-    let slashes = path
+-        .as_os_str()
+-        .as_encoded_bytes()
+-        .iter()
+-        .take_while(|&&b| b == b'/')
+-        .count();
+-    if slashes > 0 && warned.insert(slashes) {
++) -> UResult<Option<PathBuf>> {
++    let path = Path::new(std::ffi::OsStr::from_bytes(name));
++    if !options.absolute_names {
++        let slashes = name.iter().take_while(|&&b| b == b'/').count();
++        if slashes > 0 && warned_prefixes.insert(vec![b'/'; slashes]) {
++            out.flush().map_err(TarError::Io)?;
++            super::warn_removed_prefix("/".repeat(slashes)).map_err(TarError::Io)?;
++        }
++        if name_has_dotdot(name) {
++            // A leading ../ prefix gets GNU tar's removing-leading
++            // warning before the member is refused.
++            let mut prefix = Vec::new();
++            let mut rest = name;
++            while let Some(stripped) = rest.strip_prefix(b"../") {
++                prefix.extend_from_slice(b"../");
++                rest = stripped;
++            }
++            if !prefix.is_empty() && warned_prefixes.insert(prefix.clone()) {
++                out.flush().map_err(TarError::Io)?;
++                super::warn_removed_prefix(String::from_utf8_lossy(&prefix))
++                    .map_err(TarError::Io)?;
++            }
++            out.flush().map_err(TarError::Io)?;
++            report_recoverable(&TarError::MemberNameContainsDotDot {
++                path: path.to_path_buf(),
++            })?;
++            return Ok(None);
++        }
++    }
++    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
++    for component in path.components() {
++        match component {
++            Component::Normal(part) => components.push(part),
++            Component::CurDir => {
++                if options.strip_components > 0 {
++                    // `./` counts as a component for stripping.
++                    components.push(std::ffi::OsStr::new("."));
++                }
++            }
++            Component::ParentDir => components.push(std::ffi::OsStr::new("..")),
++            Component::RootDir | Component::Prefix(_) => {}
++        }
++    }
++    if components.len() <= options.strip_components {
++        return Ok(None);
++    }
++    let kept = &components[options.strip_components..];
++    if kept.iter().all(|c| *c == ".") {
++        return Ok(None);
++    }
++    let mut target = if options.absolute_names && path.is_absolute() {
++        PathBuf::from("/")
++    } else {
++        dest_dir.to_path_buf()
++    };
++    for part in kept {
++        if *part != "." {
++            target.push(part);
++        }
++    }
++    Ok(Some(target))
++}
++
++/// Unpacks one entry to `target`. Returns true when the entry was
++/// refused or failed recoverably (already reported).
++fn unpack_entry<R: Read>(
++    entry: &mut Entry<'_, R>,
++    name: &[u8],
++    target: &Path,
++    dest_dir: &Path,
++    options: &ExtractOptions,
++    preserve_ownerships: bool,
++    out: &mut impl Write,
++) -> UResult<bool> {
++    let entry_type = entry.header().entry_type();
++    let is_dir = entry_type == EntryType::Directory;
++
++    // Fifo and device members cannot be created without mknod(2),
++    // which has no safe wrapper available here. Refuse loudly
++    // instead of silently creating a regular file in their place.
++    if matches!(
++        entry_type,
++        EntryType::Fifo | EntryType::Char | EntryType::Block
++    ) {
+         out.flush().map_err(TarError::Io)?;
+-        super::warn_removed_prefix("/".repeat(slashes)).map_err(TarError::Io)?;
++        report_recoverable(&TarError::CannotMknod {
++            path: Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
++        })?;
++        return Ok(true);
++    }
++
++    if let Some(parent) = target.parent() {
++        if !parent.as_os_str().is_empty() {
++            if let Err(source) = ensure_parent_dir(parent) {
++                out.flush().map_err(TarError::Io)?;
++                report_recoverable(&TarError::CannotOpen {
++                    path: parent.to_path_buf(),
++                    source,
++                })?;
++                return Ok(true);
++            }
++            // Refuse to extract through a symlinked parent that
++            // escapes the destination directory (unless -P).
++            if !options.absolute_names {
++                if let (Ok(canon_parent), Ok(canon_dest)) = (
++                    std::fs::canonicalize(parent),
++                    std::fs::canonicalize(dest_dir),
++                ) {
++                    if !canon_parent.starts_with(&canon_dest) {
++                        out.flush().map_err(TarError::Io)?;
++                        report_recoverable(&TarError::MemberNameContainsDotDot {
++                            path: Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
++                        })?;
++                        return Ok(true);
++                    }
++                }
++            }
++        }
++    }
++
++    // Existing target handling: -k keeps it, type clashes are
++    // replaced when GNU tar would replace them.
++    if let Ok(existing) = target.symlink_metadata() {
++        if options.keep_old_files && !is_dir {
++            out.flush().map_err(TarError::Io)?;
++            report_recoverable(&TarError::CannotOpen {
++                path: Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
++                source: io::Error::from(io::ErrorKind::AlreadyExists),
++            })?;
++            return Ok(true);
++        }
++        if existing.is_dir() && !is_dir {
++            // A file member over a directory: GNU tar replaces an
++            // empty directory and refuses a non-empty one.
++            if std::fs::remove_dir(target).is_err() {
++                out.flush().map_err(TarError::Io)?;
++                report_recoverable(&TarError::CannotOpen {
++                    path: Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
++                    source: io::Error::from(io::ErrorKind::AlreadyExists),
++                })?;
++                return Ok(true);
++            }
++        } else if !existing.is_dir() && is_dir {
++            let _ = std::fs::remove_file(target);
++        }
++    }
++
++    if entry_type == EntryType::Link {
++        return unpack_hardlink(entry, name, target, dest_dir, options, out);
++    }
++
++    // With ownership preservation on (root, or --same-owner), the
++    // tar crate fails a regular file whose header uid/gid fields are
++    // not numbers; GNU tar extracts it. Unpack those by hand.
++    if preserve_ownerships
++        && entry_type == EntryType::Regular
++        && (entry.header().uid().is_err() || entry.header().gid().is_err())
++    {
++        return unpack_regular_manually(entry, name, target, options, out);
++    }
++
++    match entry.unpack(target) {
++        Ok(_) => Ok(false),
++        Err(source) => {
++            out.flush().map_err(TarError::Io)?;
++            report_recoverable(&TarError::CannotExtract {
++                path: Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
++                source,
++            })?;
++            Ok(true)
++        }
++    }
++}
++
++/// Creates `parent` and any missing ancestors. A non-directory in
++/// the way (a file where the archive has a directory) is replaced,
++/// as GNU tar does; a symlink to a directory is left alone (the
++/// caller's canonical-path check decides whether it may be used).
++fn ensure_parent_dir(parent: &Path) -> io::Result<()> {
++    let mut prefix = PathBuf::new();
++    for component in parent.components() {
++        match component {
++            Component::RootDir => prefix.push("/"),
++            Component::CurDir => {
++                if prefix.as_os_str().is_empty() {
++                    prefix.push(".");
++                }
++            }
++            Component::ParentDir => prefix.push(".."),
++            Component::Normal(part) => prefix.push(part),
++            Component::Prefix(_) => {}
++        }
++        match prefix.symlink_metadata() {
++            Ok(metadata) if metadata.is_dir() => {}
++            Ok(metadata) if metadata.file_type().is_symlink() && prefix.is_dir() => {}
++            Ok(_) => {
++                std::fs::remove_file(&prefix)?;
++                std::fs::create_dir(&prefix)?;
++            }
++            Err(_) => {
++                std::fs::create_dir(&prefix)?;
++            }
++        }
+     }
+     Ok(())
+ }
+ 
+-/// Unpacks one entry into the current directory. Returns true when the entry
+-/// was refused, which has already been reported.
+-fn unpack_entry<R: Read>(
+-    entry: &mut Entry<R>,
+-    path: PathBuf,
++fn unpack_regular_manually<R: Read>(
++    entry: &mut Entry<'_, R>,
++    name: &[u8],
++    target: &Path,
++    options: &ExtractOptions,
++    out: &mut impl Write,
++) -> UResult<bool> {
++    use std::os::unix::fs::PermissionsExt;
++    let mode = entry.header().mode().unwrap_or(0o644);
++    let mtime = entry.header().mtime().unwrap_or(0);
++    let result = (|| -> io::Result<()> {
++        if target.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
++            std::fs::remove_file(target)?;
++        }
++        let mut file = std::fs::File::create(target)?;
++        io::copy(entry, &mut file)?;
++        let preserve = options.preserve_permissions || super::is_root();
++        let mask = if preserve { 0 } else { super::current_umask() };
++        let mut mode = mode & !mask;
++        if !preserve {
++            mode &= 0o777;
++        }
++        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
++        if !options.touch && mtime > 0 {
++            file.set_modified(
++                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(mtime),
++            )?;
++        }
++        Ok(())
++    })();
++    match result {
++        Ok(()) => Ok(false),
++        Err(source) => {
++            out.flush().map_err(TarError::Io)?;
++            report_recoverable(&TarError::CannotExtract {
++                path: Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
++                source,
++            })?;
++            Ok(true)
++        }
++    }
++}
++
++fn unpack_hardlink<R: Read>(
++    entry: &mut Entry<'_, R>,
++    name: &[u8],
++    target: &Path,
++    dest_dir: &Path,
++    options: &ExtractOptions,
+     out: &mut impl Write,
+ ) -> UResult<bool> {
+-    // `unpack_in` skips, and returns false for, a member whose name contains
+-    // a `..` component, as it would escape the target directory.
+-    let unpacked = entry.unpack_in(".").map_err(|e| TarError::CannotExtract {
+-        path: path.clone(),
+-        source: e,
+-    })?;
+-    if !unpacked {
++    let Some(link_name) = entry.link_name_bytes() else {
+         out.flush().map_err(TarError::Io)?;
+-        report_recoverable(&TarError::MemberNameContainsDotDot { path })?;
++        report_recoverable(&TarError::CannotExtract {
++            path: Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
++            source: io::Error::new(io::ErrorKind::InvalidData, "hard link with no link name"),
++        })?;
++        return Ok(true);
++    };
++    // The link target is stripped and rooted like a member name.
++    let mut warned: HashSet<Vec<u8>> = HashSet::new();
++    let Some(link_target) = target_path(&link_name, dest_dir, options, &mut warned, out)? else {
++        return Ok(true);
++    };
++    if target.symlink_metadata().is_ok() {
++        let _ = std::fs::remove_file(target);
++    }
++    match std::fs::hard_link(&link_target, target) {
++        Ok(()) => Ok(false),
++        Err(source) => {
++            out.flush().map_err(TarError::Io)?;
++            report_recoverable(&TarError::CannotLink {
++                path: Path::new(std::ffi::OsStr::from_bytes(name)).to_path_buf(),
++                source,
++            })?;
++            Ok(true)
++        }
+     }
+-    Ok(!unpacked)
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/uu/tar/src/operations/extract_tests.rs b/src/uu/tar/src/operations/extract_tests.rs
+index 80da19a..93e35dc 100644
+--- a/src/uu/tar/src/operations/extract_tests.rs
++++ b/src/uu/tar/src/operations/extract_tests.rs
+@@ -31,7 +31,7 @@ fn test_extract_archive_with_zstd() {
+ 
+     let _guard = crate::operations::TestDirGuard::enter(tempdir.path());
+     let input = fs::File::open(&archive_path).unwrap();
+-    let result = extract_archive(input, true, CompressionMode::Zstd, &[]);
++    let result = extract_archive(input, &ExtractOptions { verbose: 1, compression: CompressionMode::Zstd, ..ExtractOptions::default() });
+ 
+     result.unwrap();
+     assert_eq!(
+diff --git a/src/uu/tar/src/operations/list.rs b/src/uu/tar/src/operations/list.rs
+index c9cc467..807fa00 100644
+--- a/src/uu/tar/src/operations/list.rs
++++ b/src/uu/tar/src/operations/list.rs
+@@ -6,39 +6,73 @@
+ use crate::compression::open_archive_reader;
+ use crate::errors::{finish_after_previous_errors, report_recoverable, TarError};
+ use crate::CompressionMode;
+-use chrono::{Local, TimeZone};
+ use std::io::Read;
+ use std::io::{self, BufWriter, Write};
+-use std::path::{Path, PathBuf};
++use std::path::PathBuf;
+ use tar::Archive;
+ use uucore::error::UResult;
+-use uucore::fs::display_permissions_unix;
+ 
+-/// Starting width of the "owner/group size" column in a verbose listing.
+-const MIN_OWNER_SIZE_WIDTH: usize = 19;
++#[derive(Clone, Debug)]
++pub struct ListOptions {
++    pub verbose: u8,
++    pub compression: CompressionMode,
++    pub members: Vec<PathBuf>,
++    pub exclude: Vec<Vec<u8>>,
++    pub wildcards: bool,
++    pub numeric_owner: bool,
++}
++
++impl Default for ListOptions {
++    fn default() -> Self {
++        Self {
++            verbose: 0,
++            compression: CompressionMode::Auto,
++            members: Vec::new(),
++            exclude: Vec::new(),
++            wildcards: true,
++            numeric_owner: false,
++        }
++    }
++}
+ 
+ /// List the contents of a tar archive, printing one entry per line.
+-pub fn list_archive(
+-    input: impl Read,
+-    archive_path: &Path,
+-    verbose: bool,
+-    compression: CompressionMode,
+-    members: &[PathBuf],
+-) -> UResult<()> {
+-    let reader = open_archive_reader(input, compression)?;
++pub fn list_archive(input: impl Read, options: &ListOptions) -> UResult<()> {
++    let (reader, bytes_read) = super::counting_reader(input);
++    let reader = open_archive_reader(reader, options.compression)?;
+     let mut archive = Archive::new(reader);
+     let mut out = BufWriter::new(io::stdout().lock());
+-    // Width of the "owner/group size" column; it grows for a wider entry and
+-    // stays wide for the rest of the listing, as in GNU tar.
+-    let mut owner_size_width = MIN_OWNER_SIZE_WIDTH;
++    let mut owner_size_width = super::MIN_OWNER_SIZE_WIDTH;
+ 
+-    let mut found = vec![false; members.len()];
++    let member_names: Vec<Vec<u8>> = options
++        .members
++        .iter()
++        .map(|member| {
++            use std::os::unix::ffi::OsStrExt;
++            member.as_os_str().as_bytes().to_vec()
++        })
++        .collect();
++    let mut found = vec![false; member_names.len()];
+     let mut seen_any = false;
+-    for entry_result in archive.entries().map_err(TarError::CannotReadEntries)? {
+-        let entry = entry_result.map_err(TarError::CannotReadEntry)?;
++
++    let entries = match archive.entries() {
++        Ok(entries) => entries,
++        Err(source) => {
++            return super::invalid_archive_or_error(bytes_read.get(), source, options.compression);
++        }
++    };
++    for entry_result in entries {
++        let entry = match entry_result {
++            Ok(entry) => entry,
++            Err(source) => {
++                if !seen_any {
++                    return super::invalid_archive_or_error(bytes_read.get(), source, options.compression);
++                }
++                return Err(TarError::CannotReadEntry(source).into());
++            }
++        };
+         seen_any = true;
+-        let entry_path = entry.path().map_err(TarError::CannotReadEntryPath)?;
+-        match super::selected_member(&entry_path, members) {
++        let name = entry.path_bytes().into_owned();
++        match super::selected_member(&name, &member_names, options.wildcards) {
+             Some(idx) => {
+                 if idx != usize::MAX {
+                     found[idx] = true;
+@@ -46,30 +80,26 @@ pub fn list_archive(
+             }
+             None => continue,
+         }
+-
+-        if verbose {
+-            let formatted = format_verbose_entry(&entry, &mut owner_size_width)?;
++        if super::is_excluded(super::strip_trailing_slash(&name), &options.exclude) {
++            continue;
++        }
++        if options.verbose > 0 {
++            let formatted =
++                super::format_verbose_entry(&entry, options.numeric_owner, &mut owner_size_width);
+             writeln!(out, "{formatted}").map_err(TarError::Io)?;
+         } else {
+-            let path = entry.path().map_err(TarError::CannotReadEntryPath)?;
+-            writeln!(out, "{}", path.display()).map_err(TarError::Io)?;
++            writeln!(out, "{}", super::quote_name(&name)).map_err(TarError::Io)?;
+         }
+     }
+ 
+     out.flush().map_err(TarError::Io)?;
+-    // A zero-byte file is not a tar archive (a valid empty archive
++    // A zero-byte input is not a tar archive (a valid empty archive
+     // still has its zero blocks); GNU tar exits 2 for it.
+-    if !seen_any
+-        && archive_path != Path::new("-")
+-        && std::fs::metadata(archive_path).is_ok_and(|m| m.len() == 0)
+-    {
+-        return Err(TarError::InvalidArchive(
+-            "This does not look like a tar archive".to_string(),
+-        )
+-        .into());
++    if !seen_any && bytes_read.get() == 0 {
++        return super::empty_archive_error();
+     }
+     let mut missing = false;
+-    for (member, was_found) in members.iter().zip(&found) {
++    for (member, was_found) in options.members.iter().zip(&found) {
+         if !was_found {
+             report_recoverable(&TarError::MemberNotFound {
+                 path: member.clone(),
+@@ -83,64 +113,6 @@ pub fn list_archive(
+     Ok(())
+ }
+ 
+-fn format_verbose_entry<R: Read>(
+-    entry: &tar::Entry<'_, R>,
+-    owner_size_width: &mut usize,
+-) -> Result<String, TarError> {
+-    let (mode, entry_type, owner, group, size, mtime) = {
+-        let header = entry.header();
+-        // Without a user or group name GNU tar shows the numeric id.
+-        let name_or_id = |name: Option<&str>, id: Option<u64>| match name {
+-            Some(name) if !name.is_empty() => name.to_owned(),
+-            _ => id.unwrap_or(0).to_string(),
+-        };
+-        (
+-            header.mode().unwrap_or(0),
+-            header.entry_type(),
+-            name_or_id(header.username().ok().flatten(), header.uid().ok()),
+-            name_or_id(header.groupname().ok().flatten(), header.gid().ok()),
+-            header.size().unwrap_or(0),
+-            header.mtime().unwrap_or(0),
+-        )
+-    };
+-
+-    let path = entry.path().map_err(TarError::CannotReadEntryPath)?;
+-
+-    let type_char = match entry_type {
+-        tar::EntryType::Directory => 'd',
+-        tar::EntryType::Symlink => 'l',
+-        tar::EntryType::Link => 'h',
+-        tar::EntryType::Char => 'c',
+-        tar::EntryType::Block => 'b',
+-        tar::EntryType::Fifo => 'p',
+-        _ => '-',
+-    };
+-    let perm_str = display_permissions_unix(mode, false);
+-    let permissions = format!("{type_char}{perm_str}");
+-
+-    // GNU tar shows times in the local time zone
+-    let dt: chrono::DateTime<Local> = Local
+-        .timestamp_opt(mtime as i64, 0)
+-        .single()
+-        .unwrap_or_else(Local::now);
+-    let date_str = dt.format("%Y-%m-%d %H:%M");
+-
+-    let link_str = match (entry_type, entry.link_name().ok().flatten()) {
+-        (tar::EntryType::Symlink, Some(target)) => format!(" -> {}", target.display()),
+-        (tar::EntryType::Link, Some(target)) => format!(" link to {}", target.display()),
+-        _ => String::new(),
+-    };
+-
+-    let owner_group = format!("{owner}/{group}");
+-    let size = size.to_string();
+-    *owner_size_width = (*owner_size_width).max(owner_group.len() + 1 + size.len());
+-    let size_width = *owner_size_width - owner_group.len() - 1;
+-    Ok(format!(
+-        "{permissions} {owner_group} {size:>size_width$} {date_str} {}{link_str}",
+-        path.display()
+-    ))
+-}
+-
+ #[cfg(test)]
+ #[path = "list_tests.rs"]
+ mod tests;
+diff --git a/src/uu/tar/src/operations/list_tests.rs b/src/uu/tar/src/operations/list_tests.rs
+index 0c8495f..52f4ff7 100644
+--- a/src/uu/tar/src/operations/list_tests.rs
++++ b/src/uu/tar/src/operations/list_tests.rs
+@@ -6,6 +6,7 @@
+ use super::*;
+ use crate::CompressionMode;
+ use std::fs;
++use std::path::Path;
+ use tar::Builder;
+ use tempfile::tempdir;
+ 
+@@ -33,7 +34,7 @@ fn test_list_archive_with_zstd_non_verbose() {
+     write_zstd_tar(&archive_path);
+ 
+     let input = fs::File::open(&archive_path).unwrap();
+-    list_archive(input, &archive_path, false, CompressionMode::Zstd, &[]).unwrap();
++    list_archive(input, &ListOptions { compression: CompressionMode::Zstd, ..ListOptions::default() }).unwrap();
+ }
+ 
+ #[test]
+@@ -43,5 +44,5 @@ fn test_list_archive_with_zstd_verbose() {
+     write_zstd_tar(&archive_path);
+ 
+     let input = fs::File::open(&archive_path).unwrap();
+-    list_archive(input, &archive_path, true, CompressionMode::Zstd, &[]).unwrap();
++    list_archive(input, &ListOptions { verbose: 1, compression: CompressionMode::Zstd, ..ListOptions::default() }).unwrap();
+ }
+diff --git a/src/uu/tar/src/operations/mod.rs b/src/uu/tar/src/operations/mod.rs
+index 8730adf..79d106c 100644
+--- a/src/uu/tar/src/operations/mod.rs
++++ b/src/uu/tar/src/operations/mod.rs
+@@ -4,7 +4,6 @@
+ // file that was distributed with this source code.
+ 
+ use std::fmt::Display;
+-use std::path::Path;
+ use std::io::{self, Write};
+ #[cfg(test)]
+ use std::path::{Path, PathBuf};
+@@ -56,22 +55,409 @@ impl Drop for TestDirGuard {
+     }
+ }
+ 
++/// Member name bytes without a trailing slash (directory members carry
++/// one in the archive; selection operands may or may not).
++pub(crate) fn strip_trailing_slash(name: &[u8]) -> &[u8] {
++    let mut end = name.len();
++    while end > 1 && name[end - 1] == b'/' {
++        end -= 1;
++    }
++    &name[..end]
++}
++
++/// fnmatch(3) on bytes, GNU tar style: `*` and `?` match `/` too,
++/// `[...]` is a character class (ranges, `!`/`^` negation, a leading
++/// `]` is literal), and `\` quotes the next byte.
++pub(crate) fn fnmatch(pattern: &[u8], name: &[u8]) -> bool {
++    // Iterative matching with backtracking on the last `*`.
++    let (mut p, mut n) = (0usize, 0usize);
++    let (mut star_p, mut star_n): (Option<usize>, usize) = (None, 0);
++    while n < name.len() {
++        if p < pattern.len() {
++            match pattern[p] {
++                b'*' => {
++                    star_p = Some(p);
++                    star_n = n;
++                    p += 1;
++                    continue;
++                }
++                b'?' => {
++                    p += 1;
++                    n += 1;
++                    continue;
++                }
++                b'[' => {
++                    if let Some((matched, consumed)) = match_class(&pattern[p..], name[n]) {
++                        if matched {
++                            p += consumed;
++                            n += 1;
++                            continue;
++                        }
++                    } else if name[n] == b'[' {
++                        p += 1;
++                        n += 1;
++                        continue;
++                    }
++                }
++                b'\\' if p + 1 < pattern.len() => {
++                    if pattern[p + 1] == name[n] {
++                        p += 2;
++                        n += 1;
++                        continue;
++                    }
++                }
++                c if c == name[n] => {
++                    p += 1;
++                    n += 1;
++                    continue;
++                }
++                _ => {}
++            }
++        }
++        if let Some(sp) = star_p {
++            p = sp + 1;
++            star_n += 1;
++            n = star_n;
++        } else {
++            return false;
++        }
++    }
++    while p < pattern.len() && pattern[p] == b'*' {
++        p += 1;
++    }
++    p == pattern.len()
++}
++
++/// Matches one byte against a `[...]` class at the start of `pattern`.
++/// Returns (matched, pattern bytes consumed), or None if the class is
++/// unterminated (then `[` is a literal, as in fnmatch).
++fn match_class(pattern: &[u8], byte: u8) -> Option<(bool, usize)> {
++    let mut i = 1;
++    let negate = i < pattern.len() && (pattern[i] == b'!' || pattern[i] == b'^');
++    if negate {
++        i += 1;
++    }
++    let mut matched = false;
++    let mut first = true;
++    while i < pattern.len() && (first || pattern[i] != b']') {
++        first = false;
++        if pattern[i] == b'\\' && i + 1 < pattern.len() {
++            if pattern[i + 1] == byte {
++                matched = true;
++            }
++            i += 2;
++        } else if i + 2 < pattern.len() && pattern[i + 1] == b'-' && pattern[i + 2] != b']' {
++            if pattern[i] <= byte && byte <= pattern[i + 2] {
++                matched = true;
++            }
++            i += 3;
++        } else {
++            if pattern[i] == byte {
++                matched = true;
++            }
++            i += 1;
++        }
++    }
++    if i >= pattern.len() {
++        return None;
++    }
++    Some((matched != negate, i + 1))
++}
++
++/// True when `pattern` (a member operand) selects `name`: it matches
++/// the member itself or one of its leading directories, so naming a
++/// directory selects its contents. With `wildcards` the operand is an
++/// fnmatch pattern (GNU tar's default on list/extract); without, it is
++/// a literal name. A leading `./` is significant, as in GNU tar.
++pub(crate) fn operand_selects(pattern: &[u8], name: &[u8], wildcards: bool) -> bool {
++    let pattern = strip_trailing_slash(pattern);
++    let name = strip_trailing_slash(name);
++    let matches = |candidate: &[u8]| {
++        if wildcards {
++            fnmatch(pattern, candidate)
++        } else {
++            pattern == candidate
++        }
++    };
++    if matches(name) {
++        return true;
++    }
++    // Leading directories of the member.
++    let mut end = 0;
++    while let Some(pos) = name[end..].iter().position(|&b| b == b'/') {
++        let dir_end = end + pos;
++        if dir_end > 0 && matches(&name[..dir_end]) {
++            return true;
++        }
++        end = dir_end + 1;
++    }
++    false
++}
++
+ /// Member selection for list/extract: with no member operands every
+-/// member is selected; otherwise a member is selected when it is
+-/// named exactly or lives under a named directory, as in GNU tar.
+-/// Trailing slashes and a leading `./` are ignored on both sides.
+-/// Returns the index of the operand that selected `path`, if any.
+-pub(crate) fn selected_member(path: &Path, members: &[std::path::PathBuf]) -> Option<usize> {
++/// member is selected; otherwise the first operand that selects it.
++/// Returns the operand index, or `usize::MAX` when there are no
++/// operands.
++pub(crate) fn selected_member(
++    name: &[u8],
++    members: &[Vec<u8>],
++    wildcards: bool,
++) -> Option<usize> {
+     if members.is_empty() {
+         return Some(usize::MAX);
+     }
+-    let norm = |p: &Path| {
+-        let s = p.to_string_lossy();
+-        s.trim_start_matches("./").trim_end_matches('/').to_string()
++    members
++        .iter()
++        .position(|m| operand_selects(m, name, wildcards))
++}
++
++/// True when any `--exclude` pattern excludes `name` (a member name
++/// without trailing slash). GNU tar semantics: a pattern without a
++/// slash matches any single path component (so `*.log` and `sub` match
++/// at any depth); a pattern with a slash matches the whole name or a
++/// suffix starting at a component boundary, and matching a leading
++/// directory excludes everything under it. `*` matches `/`.
++pub(crate) fn is_excluded(name: &[u8], patterns: &[Vec<u8>]) -> bool {
++    if patterns.is_empty() {
++        return false;
++    }
++    // Also try without a leading `./`, so `--exclude=tree/sub` works
++    // for archives created from `.` as well as from `tree`.
++    let bare = name.strip_prefix(b"./").unwrap_or(name);
++    for candidate in [name, bare] {
++        for pattern in patterns {
++            if exclude_match(pattern, candidate) {
++                return true;
++            }
++        }
++    }
++    false
++}
++
++fn exclude_match(pattern: &[u8], name: &[u8]) -> bool {
++    let pattern = strip_trailing_slash(pattern);
++    if !pattern.contains(&b'/') {
++        // Match any component.
++        return name
++            .split(|&b| b == b'/')
++            .any(|component| !component.is_empty() && fnmatch(pattern, component));
++    }
++    // Match the name, a leading directory of it, or a suffix of either
++    // starting at a component boundary.
++    let mut starts = vec![0usize];
++    for (i, &b) in name.iter().enumerate() {
++        if b == b'/' {
++            starts.push(i + 1);
++        }
++    }
++    for start in starts {
++        let suffix = &name[start..];
++        if fnmatch(pattern, suffix) {
++            return true;
++        }
++        let mut end = 0;
++        while let Some(pos) = suffix[end..].iter().position(|&b| b == b'/') {
++            let dir_end = end + pos;
++            if dir_end > 0 && fnmatch(pattern, &suffix[..dir_end]) {
++                return true;
++            }
++            end = dir_end + 1;
++        }
++    }
++    false
++}
++
++/// GNU tar's default quoting for member names in listings: printable
++/// ASCII as-is, `\n`/`\t`/`\r`/`\\` escapes, everything else as
++/// `\ooo` octal.
++pub(crate) fn quote_name(name: &[u8]) -> String {
++    let mut out = String::with_capacity(name.len());
++    for &b in name {
++        match b {
++            b'\n' => out.push_str("\\n"),
++            b'\t' => out.push_str("\\t"),
++            b'\r' => out.push_str("\\r"),
++            b'\\' => out.push_str("\\\\"),
++            0x20..=0x7e => out.push(b as char),
++            _ => out.push_str(&format!("\\{b:03o}")),
++        }
++    }
++    out
++}
++
++/// The process umask, read from /proc (Linux) so no raw syscall
++/// wrapper is needed. Falls back to 0o022.
++pub(crate) fn current_umask() -> u32 {
++    proc_status_field("Umask:")
++        .and_then(|v| u32::from_str_radix(v.trim(), 8).ok())
++        .unwrap_or(0o022)
++}
++
++/// True when the effective uid is 0.
++pub(crate) fn is_root() -> bool {
++    proc_status_field("Uid:")
++        .and_then(|v| v.split_whitespace().nth(1).map(str::to_owned))
++        .is_some_and(|euid| euid == "0")
++}
++
++fn proc_status_field(field: &str) -> Option<String> {
++    let status = std::fs::read_to_string("/proc/self/status").ok()?;
++    status
++        .lines()
++        .find_map(|line| line.strip_prefix(field).map(str::to_owned))
++}
++
++/// Starting width of the "owner/group size" column in a verbose listing.
++pub(crate) const MIN_OWNER_SIZE_WIDTH: usize = 19;
++
++/// One verbose-listing line (`-tv`, and `-vv` on create/extract), in
++/// GNU tar's format. `owner_size_width` grows for a wider entry and
++/// stays wide for the rest of the listing, as in GNU tar.
++pub(crate) fn format_verbose(
++    mode: u32,
++    entry_type: tar::EntryType,
++    owner: &str,
++    group: &str,
++    size: u64,
++    mtime: i64,
++    name: &[u8],
++    link_name: Option<&[u8]>,
++    device: Option<(u32, u32)>,
++    owner_size_width: &mut usize,
++) -> String {
++    use chrono::{Local, TimeZone};
++    let type_char = match entry_type {
++        tar::EntryType::Directory => 'd',
++        tar::EntryType::Symlink => 'l',
++        tar::EntryType::Link => 'h',
++        tar::EntryType::Char => 'c',
++        tar::EntryType::Block => 'b',
++        tar::EntryType::Fifo => 'p',
++        _ => '-',
++    };
++    let perm_str = uucore::fs::display_permissions_unix(mode, false);
++    let permissions = format!("{type_char}{perm_str}");
++    let dt: chrono::DateTime<Local> = Local
++        .timestamp_opt(mtime, 0)
++        .single()
++        .unwrap_or_else(Local::now);
++    let date_str = dt.format("%Y-%m-%d %H:%M");
++    let link_str = match (entry_type, link_name) {
++        (tar::EntryType::Symlink, Some(target)) => format!(" -> {}", quote_name(target)),
++        (tar::EntryType::Link, Some(target)) => format!(" link to {}", quote_name(target)),
++        _ => String::new(),
+     };
+-    let path = norm(path);
+-    members.iter().position(|m| {
+-        let m = norm(m);
+-        path == m || path.starts_with(&format!("{m}/"))
+-    })
++    let owner_group = format!("{owner}/{group}");
++    // Device nodes show major,minor where other entries show the size.
++    let size = match device {
++        Some((major, minor)) => format!("{major},{minor}"),
++        None => size.to_string(),
++    };
++    *owner_size_width = (*owner_size_width).max(owner_group.len() + 1 + size.len());
++    let size_width = *owner_size_width - owner_group.len() - 1;
++    format!(
++        "{permissions} {owner_group} {size:>size_width$} {date_str} {}{link_str}",
++        quote_name(name)
++    )
++}
++
++/// Verbose line for an archive entry being listed or extracted.
++pub(crate) fn format_verbose_entry<R: io::Read>(
++    entry: &tar::Entry<'_, R>,
++    numeric_owner: bool,
++    owner_size_width: &mut usize,
++) -> String {
++    let header = entry.header();
++    // Without a user or group name GNU tar shows the numeric id.
++    let name_or_id = |name: Option<&str>, id: Option<u64>| match name {
++        Some(name) if !name.is_empty() && !numeric_owner => name.to_owned(),
++        _ => id.unwrap_or(0).to_string(),
++    };
++    let entry_type = header.entry_type();
++    let device = if entry_type == tar::EntryType::Char || entry_type == tar::EntryType::Block {
++        Some((
++            header.device_major().ok().flatten().unwrap_or(0),
++            header.device_minor().ok().flatten().unwrap_or(0),
++        ))
++    } else {
++        None
++    };
++    format_verbose(
++        header.mode().unwrap_or(0),
++        entry_type,
++        &name_or_id(header.username().ok().flatten(), header.uid().ok()),
++        &name_or_id(header.groupname().ok().flatten(), header.gid().ok()),
++        header.size().unwrap_or(0),
++        header.mtime().unwrap_or(0) as i64,
++        &entry.path_bytes(),
++        entry.link_name_bytes().as_deref(),
++        device,
++        owner_size_width,
++    )
++}
++
++/// Wraps a reader counting the bytes read from it, so an empty
++/// (zero-byte) archive input can be told apart from a valid empty
++/// archive with zero blocks.
++pub(crate) fn counting_reader<R: io::Read>(
++    input: R,
++) -> (CountingReader<R>, std::rc::Rc<std::cell::Cell<u64>>) {
++    let count = std::rc::Rc::new(std::cell::Cell::new(0));
++    (
++        CountingReader {
++            inner: input,
++            count: count.clone(),
++        },
++        count,
++    )
++}
++
++pub(crate) struct CountingReader<R> {
++    inner: R,
++    count: std::rc::Rc<std::cell::Cell<u64>>,
++}
++
++impl<R: io::Read> io::Read for CountingReader<R> {
++    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
++        let read = self.inner.read(buf)?;
++        self.count.set(self.count.get() + read as u64);
++        Ok(read)
++    }
++}
++
++/// GNU tar's verdict on a zero-byte archive input: exit 2.
++pub(crate) fn empty_archive_error() -> uucore::error::UResult<()> {
++    crate::errors::report_recoverable(&crate::errors::TarError::InvalidArchive(
++        "This does not look like a tar archive".to_string(),
++    ))?;
++    crate::errors::finish_after_previous_errors()
++}
++
++/// The first entry of an archive could not be read at all: GNU tar
++/// calls it not-a-tar-archive (with a "Skipping to next header"
++/// line when there were bytes to skip) and exits 2.
++pub(crate) fn invalid_archive_or_error(
++    bytes_read: u64,
++    source: io::Error,
++    compression: crate::CompressionMode,
++) -> uucore::error::UResult<()> {
++    if bytes_read == 0 {
++        return empty_archive_error();
++    }
++    // An explicitly compressed stream that fails to decode is a
++    // compression error, not a not-a-tar-archive error.
++    if matches!(
++        compression,
++        crate::CompressionMode::Gzip | crate::CompressionMode::Zstd
++    ) {
++        return Err(crate::errors::TarError::CannotReadEntry(source).into());
++    }
++    crate::errors::report_recoverable(&crate::errors::TarError::InvalidArchive(
++        "This does not look like a tar archive".to_string(),
++    ))?;
++    crate::errors::report_recoverable(&crate::errors::TarError::InvalidArchive(
++        "Skipping to next header".to_string(),
++    ))?;
++    let _ = source;
++    crate::errors::finish_after_previous_errors()
+ }
+diff --git a/src/uu/tar/src/tar.rs b/src/uu/tar/src/tar.rs
+index 1ac5ddf..ee4782d 100644
+--- a/src/uu/tar/src/tar.rs
++++ b/src/uu/tar/src/tar.rs
+@@ -8,9 +8,14 @@ pub mod errors;
+ pub mod operations;
+ 
+ use crate::errors::TarError;
++use crate::operations::create::{CreateItem, CreateOptions, ModeSpec};
++use crate::operations::extract::ExtractOptions;
++use crate::operations::list::ListOptions;
+ use clap::{arg, crate_version, ArgAction, ArgMatches, Command};
+ use std::fs::{self, File};
+ use std::io::{self, IsTerminal, Read};
++use std::os::unix::ffi::OsStrExt;
++use std::os::unix::fs::MetadataExt;
+ use std::path::{Path, PathBuf};
+ use uucore::error::UResult;
+ use uucore::format_usage;
+@@ -35,11 +40,13 @@ fn is_posix_keystring(s: &str) -> bool {
+     if s.is_empty() || s.starts_with('-') {
+         return false;
+     }
+-    let valid_chars = "cxturvwfblmoz";
++    let valid_chars = "cxturvwfblmozChpkaOl";
+     // function letters: c=create, x=extract, t=list, u=update, r=append
+     // modifier letters: v=verbose, w=interactive, f=file, b=blocking-factor,
+-    //                   l=one-file-system, m=modification-time, o=no-same-owner,
+-    //                   z=gzip
++    //                   l=one-file-system, m=touch, o=no-same-owner,
++    //                   z=gzip, C=directory, h=dereference,
++    //                   p=preserve-permissions, k=keep-old-files,
++    //                   a=auto-compress, O=to-stdout
+     s.chars().all(|c| valid_chars.contains(c)) && s.chars().any(|c| "cxtur".contains(c))
+ }
+ 
+@@ -47,10 +54,11 @@ fn is_posix_keystring(s: &str) -> bool {
+ /// suitable for clap.
+ ///
+ /// Per the POSIX spec the key operand is a function letter optionally
+-/// followed by modifier letters.  Modifier letters `f` and `b` consume
+-/// the leading file operands (in the order they appear in the key).
+-/// GNU tar is more permissive and accepts non-standard ordering (for
+-/// example `fcv`/`vcf`), so we intentionally accept that compatibility mode.
++/// followed by modifier letters.  Modifier letters `f`, `b` and `C`
++/// consume the leading file operands (in the order they appear in the
++/// key).  GNU tar is more permissive and accepts non-standard ordering
++/// (for example `fcv`/`vcf`), so we intentionally accept that
++/// compatibility mode.
+ // Keep argv as `OsString` so non-UTF-8/path-native arguments are preserved.
+ fn expand_posix_keystring(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+     // Only expand when args[1] is valid UTF-8 and looks like a keystring
+@@ -66,9 +74,9 @@ fn expand_posix_keystring(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStri
+ 
+     for c in key.chars() {
+         match c {
+-            'f' => {
+-                // Next file operand is the archive name
+-                result.push(std::ffi::OsString::from("-f"));
++            'f' | 'C' => {
++                // Next file operand is the archive name / directory
++                result.push(std::ffi::OsString::from(format!("-{c}")));
+                 if file_idx < file_operands.len() {
+                     result.push(file_operands[file_idx].clone());
+                     file_idx += 1;
+@@ -96,9 +104,8 @@ fn expand_posix_keystring(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsStri
+ }
+ 
+ /// Returns true when clap rejected a value because it was missing (for example
+-/// `tar -cf` with nothing after `-f`). `--file` is the only option taking a
+-/// value, and explicitly empty values (`-f ""` or an empty file operand) are
+-/// accepted by the parsers, so an empty invalid value can only mean this.
++/// `tar -cf` with nothing after `-f`). Options taking a value accept
++/// explicitly empty values, so an empty invalid value can only mean this.
+ fn is_missing_value(err: &clap::Error) -> bool {
+     use clap::error::{ContextKind, ContextValue};
+     matches!(
+@@ -122,6 +129,95 @@ fn usage_error(code: i32, msg: impl Into<String>) -> Box<dyn uucore::error::UErr
+     uucore::error::USimpleError::new(code, msg)
+ }
+ 
++/// Opens an archive file for reading, with GNU tar's error for a
++/// directory given as the archive.
++fn open_archive(archive: &Path) -> UResult<File> {
++    if archive.is_dir() {
++        return Err(TarError::CannotRead {
++            path: archive.to_path_buf(),
++            source: io::Error::from(io::ErrorKind::IsADirectory),
++        }
++        .into());
++    }
++    File::open(archive).map_err(|e| TarError::from_io_error(e, archive).into())
++}
++
++/// The archive to use: `-f` if given, else `$TAPE`, else stdin/stdout
++/// (`-`), as in GNU tar.
++fn archive_path(matches: &ArgMatches) -> PathBuf {
++    if let Some(path) = matches.get_one::<PathBuf>("file") {
++        return path.clone();
++    }
++    if let Some(tape) = std::env::var_os("TAPE") {
++        if !tape.is_empty() {
++            return PathBuf::from(tape);
++        }
++    }
++    PathBuf::from("-")
++}
++
++/// All `--exclude` patterns, from `--exclude` and `-X`/`--exclude-from`
++/// files (one pattern per line), as raw bytes.
++fn exclude_patterns(matches: &ArgMatches) -> UResult<Vec<Vec<u8>>> {
++    let mut patterns: Vec<Vec<u8>> = Vec::new();
++    if let Some(values) = matches.get_many::<String>("exclude") {
++        patterns.extend(values.map(|v| v.as_bytes().to_vec()));
++    }
++    if let Some(files) = matches.get_many::<PathBuf>("exclude-from") {
++        for file in files {
++            let content = if file == Path::new("-") {
++                let mut content = Vec::new();
++                io::stdin().read_to_end(&mut content).map(|_| content)
++            } else {
++                fs::read(file)
++            }
++            .map_err(|source| TarError::CannotOpen {
++                path: file.clone(),
++                source,
++            })?;
++            patterns.extend(
++                content
++                    .split(|&byte| byte == b'\n')
++                    .filter(|line| !line.is_empty())
++                    .map(|line| line.to_vec()),
++            );
++        }
++    }
++    Ok(patterns)
++}
++
++/// Operands and `-C` directories merged in command-line order.
++fn ordered_operands(matches: &ArgMatches) -> Vec<(usize, Operand)> {
++    let mut items: Vec<(usize, Operand)> = Vec::new();
++    if let (Some(indices), Some(operands)) = (
++        matches.indices_of("files"),
++        matches.get_many::<PathBuf>("files"),
++    ) {
++        items.extend(
++            indices
++                .zip(operands.cloned())
++                .map(|(index, path)| (index, Operand::File(path))),
++        );
++    }
++    if let (Some(indices), Some(dirs)) = (
++        matches.indices_of("directory"),
++        matches.get_many::<PathBuf>("directory"),
++    ) {
++        items.extend(
++            indices
++                .zip(dirs.cloned())
++                .map(|(index, path)| (index, Operand::ChangeDir(path))),
++        );
++    }
++    items.sort_by_key(|(index, _)| *index);
++    items
++}
++
++enum Operand {
++    File(PathBuf),
++    ChangeDir(PathBuf),
++}
++
+ #[uucore::main]
+ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     // Collect args - the test framework may add util_name as args[1], so skip it if present
+@@ -164,7 +260,7 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+                         // "option requires an argument" and exits 64.
+                         clap::error::ErrorKind::InvalidValue if is_missing_value(&err) => 64,
+                         clap::error::ErrorKind::InvalidValue
+-                        | clap::error::ErrorKind::ValueValidation => 2,
++                        | clap::error::ErrorKind::ValueValidation => 64,
+                         _ => 2,
+                     };
+                     return Err(usage_error(code, err.to_string()));
+@@ -173,7 +269,37 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+         }
+     };
+ 
+-    let verbose = matches.get_flag("verbose");
++    // Compression formats this build cannot produce or read: fail
++    // loudly with a clear message instead of a usage error.
++    if matches.get_flag("bzip2") {
++        return Err(usage_error(
++            64,
++            "bzip2 compression is not included in this build",
++        ));
++    }
++    if matches.get_flag("xz") {
++        return Err(usage_error(
++            64,
++            "xz compression is not included in this build",
++        ));
++    }
++    if let Some(format) = matches.get_one::<String>("format") {
++        if format != "gnu" && format != "oldgnu" {
++            return Err(usage_error(
++                64,
++                format!("archive format {format:?} is not included in this build (only gnu)"),
++            ));
++        }
++    }
++    let sort = matches
++        .get_one::<String>("sort")
++        .map(String::as_str)
++        .unwrap_or("none");
++    if !matches!(sort, "none" | "name" | "inode" | "directory") {
++        return Err(usage_error(64, format!("invalid sort type: {sort}")));
++    }
++
++    let verbose = matches.get_count("verbose");
+     let allow_absolute = matches.get_flag("absolute-names");
+     let recursive = !matches.get_flag("no-recursion");
+     let explicit_compression = if matches.get_flag("gzip") {
+@@ -183,87 +309,172 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     } else {
+         None
+     };
++    let archive = archive_path(&matches);
++    let exclude = exclude_patterns(&matches)?;
++    let wildcards = !matches.get_flag("no-wildcards");
+ 
+     // Handle extract operation
+     if matches.get_flag("extract") {
+-        let archive_path = matches.get_one::<PathBuf>("file").ok_or_else(|| {
+-            uucore::error::USimpleError::new(64, "option requires an argument -- 'f'")
+-        })?;
+-
+-        let compression = explicit_compression.unwrap_or(CompressionMode::Auto);
+-        let members: Vec<PathBuf> = matches
+-            .get_many::<PathBuf>("files")
+-            .map(|f| f.cloned().collect())
+-            .unwrap_or_default();
+-        return if archive_path == Path::new("-") {
+-            operations::extract::extract_archive(io::stdin(), verbose, compression, &members)
++        // Each member operand extracts into the -C directory in
++        // effect where it was given; -C directories accumulate
++        // relative to the previous one, as GNU tar chdirs.
++        let mut members: Vec<(PathBuf, PathBuf)> = Vec::new();
++        let mut current_dir = PathBuf::from(".");
++        for (_, operand) in ordered_operands(&matches) {
++            match operand {
++                Operand::ChangeDir(dir) => {
++                    current_dir = if dir.is_absolute() {
++                        dir
++                    } else {
++                        current_dir.join(dir)
++                    };
++                }
++                Operand::File(member) => members.push((member, current_dir.clone())),
++            }
++        }
++        let options = ExtractOptions {
++            verbose,
++            compression: explicit_compression.unwrap_or(CompressionMode::Auto),
++            members,
++            default_dir: current_dir,
++            exclude,
++            wildcards,
++            strip_components: matches
++                .get_one::<u64>("strip-components")
++                .copied()
++                .unwrap_or(0) as usize,
++            to_stdout: matches.get_flag("to-stdout"),
++            preserve_permissions: matches.get_flag("preserve-permissions")
++                && !matches.get_flag("no-same-permissions"),
++            keep_old_files: matches.get_flag("keep-old-files"),
++            touch: matches.get_flag("touch"),
++            absolute_names: allow_absolute,
++            same_owner: matches.get_flag("same-owner"),
++            no_same_owner: matches.get_flag("no-same-owner"),
++        };
++        return if archive == Path::new("-") {
++            operations::extract::extract_archive(io::stdin(), &options)
+         } else {
+-            let file =
+-                File::open(archive_path).map_err(|e| TarError::from_io_error(e, archive_path))?;
+-            operations::extract::extract_archive(file, verbose, compression, &members)
++            let file = open_archive(&archive)?;
++            operations::extract::extract_archive(file, &options)
+         };
+     }
+ 
+     // Handle create operation
+     if matches.get_flag("create") {
+-        let archive_path = matches.get_one::<PathBuf>("file").ok_or_else(|| {
+-            uucore::error::USimpleError::new(64, "option requires an argument -- 'f'")
+-        })?;
+-
+-        let files = files_to_archive(&matches)?;
+-        let files: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+-
++        let items = match create_items(&matches) {
++            Ok(items) => items,
++            Err(err) => {
++                // GNU tar creates the archive file before reading a
++                // -T list, so a bad list leaves an empty file.
++                if archive != Path::new("-") && !archive.exists() {
++                    let _ = File::create(&archive);
++                }
++                return Err(err);
++            }
++        };
++        let has_files = items.iter().any(|item| matches!(item, CreateItem::File(_)));
+         // An empty -T list still makes an (empty) archive, like GNU tar.
+-        if files.is_empty() && !matches.contains_id("files-from") {
++        if !has_files && !matches.contains_id("files-from") {
+             return Err(usage_error(
+                 2,
+                 "Cowardly refusing to create an empty archive",
+             ));
+         }
+-
+-        let options = operations::create::CreateOptions {
++        let compression = match explicit_compression {
++            Some(mode) => mode,
++            None if matches.get_flag("auto-compress") => {
++                auto_compress_mode(&archive)?
++            }
++            None => CompressionMode::None,
++        };
++        let mut options = CreateOptions {
+             allow_absolute,
+             verbose,
+             recursive,
+-            compression: explicit_compression.unwrap_or(CompressionMode::None),
++            compression,
++            exclude,
++            dereference: matches.get_flag("dereference"),
++            sort_name: sort == "name",
++            sort_inode: sort == "inode",
++            one_file_system: matches.get_flag("one-file-system"),
++            numeric_owner: matches.get_flag("numeric-owner"),
++            ..CreateOptions::default()
+         };
+-        let output_is_stdout = archive_path == Path::new("-");
+-        return if output_is_stdout {
++        if let Some(mtime) = matches.get_one::<String>("mtime") {
++            options.mtime = Some(parse_mtime(mtime)?);
++        }
++        if let Some(owner) = matches.get_one::<String>("owner") {
++            options.owner = Some(parse_owner(owner, true)?);
++        }
++        if let Some(group) = matches.get_one::<String>("group") {
++            options.group = Some(parse_owner(group, false)?);
++        }
++        if let Some(mode) = matches.get_one::<String>("mode") {
++            options.mode = Some(parse_mode(mode)?);
++        }
++        if archive == Path::new("-") {
+             if io::stdout().is_terminal() {
+-                Err(TarError::RefuseWriteArchiveToTerminal.into())
+-            } else {
+-                let output = io::stdout().lock();
+-                let status_output = io::stderr();
+-                operations::create::create_archive(output, status_output, &files, &options)
++                return Err(TarError::RefuseWriteArchiveToTerminal.into());
+             }
+-        } else {
+-            let output = File::create(archive_path).map_err(|e| TarError::CannotCreateArchive {
+-                path: archive_path.clone(),
+-                source: e,
+-            })?;
+-            let status_output = io::stdout().lock();
+-            operations::create::create_archive(output, status_output, &files, &options)
+-        };
++            let output = io::stdout().lock();
++            let status_output = io::stderr();
++            return operations::create::create_archive(output, status_output, &items, &options);
++        }
++        let output = File::create(&archive).map_err(|e| TarError::CannotCreateArchive {
++            path: archive.clone(),
++            source: e,
++        })?;
++        if let Ok(metadata) = output.metadata() {
++            options.archive_id = Some((metadata.dev(), metadata.ino()));
++        }
++        let status_output = io::stdout().lock();
++        let result = operations::create::create_archive(output, status_output, &items, &options);
++        if result.is_err() {
++            // A fatal error before anything was archived (a missing
++            // -C directory) leaves an empty file in GNU tar, not a
++            // valid empty archive.
++            if let Ok(content) = fs::read(&archive) {
++                if !content.is_empty() && content.iter().all(|&b| b == 0) {
++                    let _ = File::create(&archive);
++                }
++            }
++        }
++        return result;
+     }
+ 
+     // Handle list operation
+     if matches.get_flag("list") {
+-        let archive_path = matches.get_one::<PathBuf>("file").ok_or_else(|| {
+-            uucore::error::USimpleError::new(64, "option requires an argument -- 'f'")
+-        })?;
+-
+-        let compression = explicit_compression.unwrap_or(CompressionMode::Auto);
+-        let members: Vec<PathBuf> = matches
+-            .get_many::<PathBuf>("files")
+-            .map(|f| f.cloned().collect())
+-            .unwrap_or_default();
+-        return if archive_path == Path::new("-") {
+-            operations::list::list_archive(io::stdin(), archive_path, verbose, compression, &members)
++        let options = ListOptions {
++            verbose,
++            compression: explicit_compression.unwrap_or(CompressionMode::Auto),
++            members: Vec::new(),
++            exclude,
++            wildcards,
++            numeric_owner: matches.get_flag("numeric-owner"),
++        };
++        // Open the archive before any -C takes effect.
++        let input: Box<dyn Read> = if archive == Path::new("-") {
++            Box::new(io::stdin())
+         } else {
+-            let file =
+-                File::open(archive_path).map_err(|e| TarError::from_io_error(e, archive_path))?;
+-            operations::list::list_archive(file, archive_path, verbose, compression, &members)
++            Box::new(open_archive(&archive)?)
+         };
++        // -C directories must exist and are entered in order, even
++        // though listing itself is unaffected, as in GNU tar.
++        let mut members: Vec<PathBuf> = Vec::new();
++        for (_, operand) in ordered_operands(&matches) {
++            match operand {
++                Operand::ChangeDir(dir) => {
++                    std::env::set_current_dir(&dir).map_err(|source| TarError::CannotOpen {
++                        path: dir.clone(),
++                        source,
++                    })?;
++                }
++                Operand::File(member) => members.push(member),
++            }
++        }
++        let options = ListOptions { members, ..options };
++        return operations::list::list_archive(input, &options);
+     }
+ 
+     // If no operation specified, show error
+@@ -273,33 +484,154 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+     ))
+ }
+ 
+-/// The files to archive: the operands, with the names read from each
+-/// -T/--files-from list put where the option was given.
+-fn files_to_archive(matches: &ArgMatches) -> UResult<Vec<PathBuf>> {
+-    let mut files: Vec<(usize, PathBuf)> = Vec::new();
+-    if let (Some(indices), Some(operands)) = (
+-        matches.indices_of("files"),
+-        matches.get_many::<PathBuf>("files"),
+-    ) {
+-        files.extend(indices.zip(operands.cloned()));
++/// `-a` on create: compression from the archive name suffix.
++fn auto_compress_mode(archive: &Path) -> UResult<CompressionMode> {
++    let name = archive.as_os_str().as_bytes();
++    let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
++    let ends = |suffix: &[u8]| lower.ends_with(suffix);
++    if ends(b".gz") || ends(b".tgz") || ends(b".taz") {
++        Ok(CompressionMode::Gzip)
++    } else if ends(b".zst") || ends(b".tzst") {
++        Ok(CompressionMode::Zstd)
++    } else if ends(b".bz2") || ends(b".tbz") || ends(b".tbz2") {
++        Err(usage_error(
++            64,
++            "bzip2 compression is not included in this build",
++        ))
++    } else if ends(b".xz") || ends(b".txz") {
++        Err(usage_error(
++            64,
++            "xz compression is not included in this build",
++        ))
++    } else {
++        Ok(CompressionMode::None)
++    }
++}
++
++/// `--mtime`: `@<epoch>`, a bare epoch with `@`, or
++/// `YYYY-MM-DD[ HH:MM[:SS]]` in local time.
++fn parse_mtime(value: &str) -> UResult<i64> {
++    use chrono::{Local, NaiveDateTime, TimeZone};
++    if let Some(epoch) = value.strip_prefix('@') {
++        return epoch
++            .parse::<i64>()
++            .map_err(|_| usage_error(64, format!("invalid date format: {value}")));
++    }
++    for format in [
++        "%Y-%m-%d %H:%M:%S",
++        "%Y-%m-%d %H:%M",
++        "%Y-%m-%dT%H:%M:%S",
++        "%Y-%m-%d",
++    ] {
++        if let Ok(parsed) = NaiveDateTime::parse_from_str(value, format) {
++            if let Some(local) = Local.from_local_datetime(&parsed).single() {
++                return Ok(local.timestamp());
++            }
++        }
++    }
++    Err(usage_error(64, format!("invalid date format: {value}")))
++}
++
++/// `--owner`/`--group`: a name, a numeric id, or `name:id` / `id:name`.
++/// Returns (id, name); the name is empty when only an id was given.
++fn parse_owner(value: &str, user: bool) -> UResult<(u64, String)> {
++    let lookup_name = |name: &str| -> Option<u64> {
++        let file = if user { "/etc/passwd" } else { "/etc/group" };
++        let content = fs::read_to_string(file).ok()?;
++        for line in content.lines() {
++            let mut fields = line.split(':');
++            if fields.next() == Some(name) {
++                let _password = fields.next()?;
++                return fields.next()?.parse().ok();
++            }
++        }
++        None
++    };
++    if let Some((left, right)) = value.split_once(':') {
++        let id = right
++            .parse::<u64>()
++            .ok()
++            .or_else(|| left.parse::<u64>().ok())
++            .ok_or_else(|| usage_error(64, format!("invalid owner: {value}")))?;
++        let name = if left.parse::<u64>().is_ok() {
++            if right.parse::<u64>().is_ok() {
++                String::new()
++            } else {
++                right.to_string()
++            }
++        } else {
++            left.to_string()
++        };
++        return Ok((id, name));
++    }
++    if let Ok(id) = value.parse::<u64>() {
++        return Ok((id, String::new()));
++    }
++    match lookup_name(value) {
++        Some(id) => Ok((id, value.to_string())),
++        None => Err(usage_error(
++            64,
++            format!(
++                "invalid {}: {value}",
++                if user { "owner" } else { "group" }
++            ),
++        )),
++    }
++}
++
++/// `--mode`: an octal value, or symbolic clauses (`a+r`, `u=rw,go=r`).
++fn parse_mode(value: &str) -> UResult<ModeSpec> {
++    if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit()) {
++        return u32::from_str_radix(value, 8)
++            .ok()
++            .filter(|mode| *mode <= 0o7777)
++            .map(ModeSpec::Exact)
++            .ok_or_else(|| usage_error(64, format!("invalid mode: {value}")));
++    }
++    let valid = value
++        .chars()
++        .all(|c| "ugoa+-=rwxXst, ".contains(c))
++        && value.contains(['+', '-', '=']);
++    if valid {
++        Ok(ModeSpec::Symbolic(value.to_string()))
++    } else {
++        Err(usage_error(64, format!("invalid mode: {value}")))
++    }
++}
++
++/// The create items: file operands, `-C` directories and `-T` lists
++/// merged in command-line order. A `-T` list may itself contain
++/// `-C <dir>` lines, which take effect where they appear.
++fn create_items(matches: &ArgMatches) -> UResult<Vec<CreateItem>> {
++    let mut items: Vec<(usize, CreateItem)> = Vec::new();
++    for (index, operand) in ordered_operands(matches) {
++        items.push((
++            index,
++            match operand {
++                Operand::File(path) => CreateItem::File(path),
++                Operand::ChangeDir(path) => CreateItem::ChangeDir(path),
++            },
++        ));
+     }
+     if let (Some(indices), Some(lists)) = (
+         matches.indices_of("files-from"),
+         matches.get_many::<PathBuf>("files-from"),
+     ) {
+         for (index, list) in indices.zip(lists) {
+-            files.extend(read_file_list(list)?.into_iter().map(|name| (index, name)));
++            for item in read_file_list(list)? {
++                items.push((index, item));
++            }
+         }
+     }
+     // The sort is stable, so the names of a list keep their order.
+-    files.sort_by_key(|(index, _)| *index);
+-    Ok(files.into_iter().map(|(_, name)| name).collect())
++    items.sort_by_key(|(index, _)| *index);
++    Ok(items.into_iter().map(|(_, item)| item).collect())
+ }
+ 
+-/// Reads the file names listed one per line in `list`, or in standard input
+-/// for `-`. Blank lines are skipped, and the other lines are taken as they
+-/// are, spaces included.
+-fn read_file_list(list: &Path) -> UResult<Vec<PathBuf>> {
++/// Reads the file names listed one per line in `list`, or in standard
++/// input for `-`. Blank lines are skipped, `-C <dir>` lines change
++/// directory, and other lines are taken as they are, spaces included.
++fn read_file_list(list: &Path) -> UResult<Vec<CreateItem>> {
+     let content = if list == Path::new("-") {
+         let mut content = Vec::new();
+         io::stdin().read_to_end(&mut content).map(|_| content)
+@@ -313,11 +645,22 @@ fn read_file_list(list: &Path) -> UResult<Vec<PathBuf>> {
+         },
+         _ => TarError::from_io_error(source, list),
+     })?;
+-    content
+-        .split(|&byte| byte == b'\n')
+-        .filter(|line| !line.is_empty())
+-        .map(|line| Ok(PathBuf::from(uucore::os_str_from_bytes(line)?.into_owned())))
+-        .collect()
++    let mut items = Vec::new();
++    for line in content.split(|&byte| byte == b'\n') {
++        if line.is_empty() {
++            continue;
++        }
++        if let Some(dir) = line.strip_prefix(b"-C ") {
++            items.push(CreateItem::ChangeDir(PathBuf::from(
++                uucore::os_str_from_bytes(dir)?.into_owned(),
++            )));
++        } else {
++            items.push(CreateItem::File(PathBuf::from(
++                uucore::os_str_from_bytes(line)?.into_owned(),
++            )));
++        }
++    }
++    Ok(items)
+ }
+ 
+ #[allow(clippy::cognitive_complexity)]
+@@ -331,10 +674,7 @@ pub fn uu_app() -> Command {
+         .args([
+             // Main operation modes
+             arg!(-c --create "Create a new archive").conflicts_with_all(["extract", "list"]),
+-            // arg!(-d --diff "Find differences between archive and file system").alias("compare"),
+-            // arg!(-r --append "Append files to end of archive"),
+             arg!(-t --list "List contents of archive").conflicts_with_all(["create", "extract"]),
+-            // arg!(-u --update "Only append files newer than copy in archive"),
+             arg!(-x --extract "Extract files from archive")
+                 .alias("get")
+                 .conflicts_with_all(["create", "list"]),
+@@ -347,19 +687,48 @@ pub fn uu_app() -> Command {
+             ),
+             // Compression options
+             arg!(-z --gzip "Filter through gzip").conflicts_with("zstd"),
+-            // arg!(-j --bzip2 "Filter through bzip2"),
+-            // arg!(-J --xz "Filter through xz"),
++            arg!(-j --bzip2 "Filter through bzip2"),
++            arg!(-J --xz "Filter through xz"),
+             arg!(--zstd "Filter through zstd").conflicts_with("gzip"),
++            arg!(-a --"auto-compress" "Use archive suffix to determine the compression program"),
+             // Common options
+-            arg!(-v --verbose "Verbosely list files processed"),
++            arg!(-v --verbose "Verbosely list files processed")
++                .action(ArgAction::Count),
+             arg!(--"no-recursion" "Avoid descending automatically in directories"),
++            arg!(-C --directory <DIR> "Change to directory DIR")
++                .action(ArgAction::Append)
++                .value_parser(path_value_parser()),
++            arg!(--exclude <PATTERN> "Exclude files matching PATTERN")
++                .action(ArgAction::Append),
++            arg!(-X --"exclude-from" <FILE> "Exclude patterns listed in FILE")
++                .action(ArgAction::Append)
++                .value_parser(path_value_parser()),
++            arg!(--"strip-components" <NUMBER> "Strip NUMBER leading components from file names on extraction")
++                .value_parser(clap::value_parser!(u64)),
++            arg!(-O --"to-stdout" "Extract files to standard output"),
++            arg!(-h --dereference "Follow symlinks; archive and dump the files they point to"),
++            arg!(-p --"preserve-permissions" "Extract information about file permissions")
++                .alias("same-permissions"),
++            arg!(--"no-same-permissions" "Apply the user's umask when extracting permissions"),
++            arg!(-k --"keep-old-files" "Don't replace existing files when extracting"),
++            arg!(-m --touch "Don't extract file modified time"),
++            arg!(--wildcards "Use wildcards (default for extraction)"),
++            arg!(--"no-wildcards" "Do not use wildcards"),
++            arg!(--"numeric-owner" "Always use numbers for user/group names"),
++            arg!(--"same-owner" "Try extracting files with the same ownership"),
++            arg!(-o --"no-same-owner" "Extract files as yourself (default for ordinary users)"),
++            arg!(-l --"one-file-system" "Stay in local file system when creating archive"),
++            arg!(--sort <ORDER> "Directory sorting order: none, name or inode"),
++            arg!(--format <FORMAT> "Archive format (only gnu is included in this build)"),
++            arg!(--mtime <DATE> "Set mtime for added files"),
++            arg!(--owner <NAME> "Force NAME as owner for added files"),
++            arg!(--group <NAME> "Force NAME as group for added files"),
++            arg!(--mode <CHANGES> "Force (symbolic) mode CHANGES for added files"),
+             // -T names files to archive; member selection for -x/-t uses operands.
+             arg!(-T --"files-from" <FILE> "Get names to archive from FILE, one per line")
+                 .conflicts_with_all(["extract", "list"])
+                 .action(ArgAction::Append)
+                 .value_parser(clap::value_parser!(PathBuf)),
+-            // arg!(-h --dereference "Follow symlinks"),
+-            // arg!(-p --"preserve-permissions" "Extract information about file permissions"),
+             // Help
+             arg!(--help "Print help information").action(ArgAction::Help),
+             // Files to process
+diff --git a/src/uu/tar/tests/test_cli.rs b/src/uu/tar/tests/test_cli.rs
+index d63b846..c48fffb 100644
+--- a/src/uu/tar/tests/test_cli.rs
++++ b/src/uu/tar/tests/test_cli.rs
+@@ -29,7 +29,7 @@ fn test_verbose_flag_parsing() {
+     let result = app.try_get_matches_from(vec!["tar", "-cvf", "archive.tar", "file.txt"]);
+     assert!(result.is_ok());
+     let matches = result.unwrap();
+-    assert!(matches.get_flag("verbose"));
++    assert_eq!(matches.get_count("verbose"), 1);
+     assert!(matches.get_flag("create"));
+ }
+ 

@@ -28,8 +28,8 @@
 set -u
 T=${1:-/bin}
 FAIL=0
-EXPECTED_GATED=113
-EXPECTED_NOTES=12
+EXPECTED_GATED=127
+EXPECTED_NOTES=10
 OK=0
 FAILED=0
 SKIPPED=0
@@ -388,14 +388,57 @@ check_rc "tar member extract missing exits 2" 2 \
 : > zero.tar
 check_rc "tar zero-byte archive exits 2" 2 "$T/tar" -tf zero.tar
 
+# GNU-compatibility patch (docs/pure-tools.md): -C, --exclude,
+# --strip-components, -O, wildcard member selection, hardlink
+# members, directory trailing slashes, ./ member prefix, archive
+# self-exclusion, zstd auto-detection, -h, --mtime/--owner and
+# umask on extract.
+"$T/tar" -cf c.tar -C tree a.txt sub/b.log 2>/dev/null
+check "tar create -C" "a.txt
+sub/b.log" "$T/tar" -tf c.tar
+mkdir -p extract-c && (cd extract-c && "$T/tar" -xf ../out.tar -C . tree/a.txt 2>/dev/null)
+check "tar extract -C member" "hello world
+foo bar
+HELLO again" cat extract-c/tree/a.txt
+"$T/tar" -cf excl.tar --exclude='*.log' tree 2>/dev/null
+check "tar --exclude" "absent" \
+    sh -c "\"$T/tar\" -tf excl.tar | grep -q 'b.log' || echo absent"
+mkdir -p extract-strip && (cd extract-strip && "$T/tar" -xf ../out.tar --strip-components=1 2>/dev/null)
+check "tar --strip-components" "hello world
+foo bar
+HELLO again" cat extract-strip/a.txt
+check "tar -O to stdout" "hello world
+foo bar
+HELLO again" "$T/tar" -xOf out.tar tree/a.txt
+check "tar wildcard member list" "tree/a.txt" "$T/tar" -tf out.tar 'tree/*.txt'
+check_rc "tar --no-wildcards pattern exits 2" 2 \
+    "$T/tar" -tf out.tar --no-wildcards 'tree/*.txt'
+ln tree/a.txt tree/a-hard.txt
+"$T/tar" -cf hard.tar tree/a.txt tree/a-hard.txt 2>/dev/null
+check "tar hardlink member" "link to tree/a.txt" \
+    sh -c "\"$T/tar\" -tvf hard.tar | grep -o 'link to tree/a.txt'"
+"$T/tar" -cf dir.tar tree/sub 2>/dev/null
+check "tar directory trailing slash" "tree/sub/" \
+    sh -c "\"$T/tar\" -tf dir.tar | head -1"
+"$T/tar" -cf dot.tar ./tree/a.txt 2>/dev/null
+check "tar ./ member prefix kept" "./tree/a.txt" "$T/tar" -tf dot.tar
+"$T/tar" -cf tree/self.tar tree 2>/dev/null
+check "tar archive excludes itself" "absent" \
+    sh -c "\"$T/tar\" -tf tree/self.tar | grep -q 'self.tar' || echo absent"
+check "tar zstd auto-detect list" "tree/a.txt" "$T/tar" -tf out.tar.zst
+ln -s a.txt tree/link-a.txt
+"$T/tar" -chf deref.tar tree/link-a.txt 2>/dev/null
+check "tar -h dereference" "hello world
+foo bar
+HELLO again" "$T/tar" -xOf deref.tar tree/link-a.txt
+check_rc "tar empty stdin archive exits 2" 2 sh -c "\"$T/tar\" -tf - < /dev/null"
+
 # Known alpha gaps (docs/pure-tools.md): reported, not gated.
-note "tar -C (change directory)" "$T/tar" -tf out.tar -C tree
 note "tar -J (xz)" "$T/tar" -cJf out.tar.xz tree/a.txt
 
 # Wider-differential gaps (2026-12-25): error-path semantics, not
 # just missing flags. Each note succeeds only when the GNU
 # behaviour is reproduced, so a pin bump that fixes one says so.
-note "tar --exclude" "$T/tar" -cf excl.tar --exclude='*.log' tree
 printf 'hello\n' > sed-a.txt
 printf 'world\n' > sed-b.txt
 note "sed continues past missing file, exit 2" sh -c \

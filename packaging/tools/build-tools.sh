@@ -1131,25 +1131,40 @@ fi
 git -C "$SRC" fetch --quiet origin
 git -C "$SRC" checkout --quiet "$TAR_GIT_REV"
 test "$(git -C "$SRC" rev-parse HEAD)" = "$TAR_GIT_REV"
-# tar carries one local patch (patches/): member selection on
+# tar carries two local patches (patches/): member selection on
 # list/extract was silently ignored (a named member, even a
 # nonexistent one, listed/extracted the whole archive, exit 0),
-# and a zero-byte file listed as an empty archive. The patch is
-# reviewed only against the exact pinned rev; any other rev
-# fails closed until the patch is re-checked in the same change.
+# and a zero-byte file listed as an empty archive; and a wider
+# GNU-compatibility patch (2026-12-29 differential vs GNU tar
+# 1.35, 42/156 -> 118/156 cases matching, docs/pure-tools.md)
+# fixing silently-wrong member names (directory trailing
+# slashes, ./ prefix, archive containing itself, symlink-to-dir
+# operands dereferenced, hardlinks stored as copies), wildcard
+# member selection, umask on extract, fifo members extracted as
+# regular files (now refused loudly), unreadable inputs aborting
+# the whole create, and adding -C/--exclude/--strip-components/
+# -O/-h/-p/-k/-m/--numeric-owner/--sort/--mtime/--owner/
+# --group/--mode/-a/--one-file-system plus zstd auto-detection.
+# The patches are reviewed only against the exact pinned rev;
+# any other rev fails closed until they are re-checked in the
+# same change.
 if [ "$TAR_GIT_REV" != "c7d45d2cbb35cacf0efd16e9a746579463bc37ab" ]; then
     echo "FAIL: TAR_GIT_REV=$TAR_GIT_REV has no reviewed local" >&2
     echo "patch in packaging/tools/build-tools.sh; re-check" >&2
-    echo "patches/tar-member-selection.patch (or drop it if" >&2
+    echo "patches/tar-member-selection.patch and" >&2
+    echo "patches/tar-gnu-compat.patch (or drop them if" >&2
     echo "upstream fixed member selection) in the same change." >&2
     exit 1
 fi
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tar_patch_file="$script_dir/patches/tar-member-selection.patch"
-if [ ! -f "$tar_patch_file" ]; then
-    echo "FAIL: missing tar patch: $tar_patch_file" >&2
-    exit 1
-fi
+tar_patch_file2="$script_dir/patches/tar-gnu-compat.patch"
+for patch_file in "$tar_patch_file" "$tar_patch_file2"; do
+    if [ ! -f "$patch_file" ]; then
+        echo "FAIL: missing tar patch: $patch_file" >&2
+        exit 1
+    fi
+done
 if ! command -v patch >/dev/null 2>&1; then
     echo "FAIL: no patch(1) on PATH (needed to apply the local" >&2
     echo "tar patch; in a rust:alpine builder: apk add patch)." >&2
@@ -1157,7 +1172,7 @@ if ! command -v patch >/dev/null 2>&1; then
 fi
 # The checkout above resets tracked files, so re-applying on a
 # reused source tree is idempotent.
-(cd "$SRC" && patch -p1 < "$tar_patch_file")
+(cd "$SRC" && patch -p1 < "$tar_patch_file" && patch -p1 < "$tar_patch_file2")
 cargo build --release --locked --manifest-path "$SRC/Cargo.toml" \
     --target "$TARGET" --bin tarapp
 
@@ -1176,7 +1191,7 @@ install -m 0755 "${CARGO_TARGET_DIR:-$SRC/target}/$TARGET/release/tarapp" "$OUT/
     echo "uu_grep $GREP_VERSION (grep, +patches/uu_grep-$GREP_VERSION-recursive-errors.patch +patches/uu_grep-$GREP_VERSION-gnu-escapes-intervals.patch +patches/uu_grep-$GREP_VERSION-literal-alternation.patch +patches/uu_grep-$GREP_VERSION-case-insensitive-literal.patch +patches/uu_grep-$GREP_VERSION-invert-word-literal.patch +patches/uu_grep-$GREP_VERSION-anchored-dotstar-literal.patch +patches/uu_grep-$GREP_VERSION-class-shape-literal.patch +patches/uu_grep-$GREP_VERSION-no-literal-class.patch +patches/uu_grep-$GREP_VERSION-overlapping-anchored-class.patch +patches/uu_grep-$GREP_VERSION-unanchored-class-nfa.patch +patches/uu_grep-$GREP_VERSION-large-count-class-nfa.patch +patches/uu_grep-$GREP_VERSION-unanchored-run-prefilter.patch +patches/uu_grep-$GREP_VERSION-same-set-run-count.patch +patches/uu_grep-$GREP_VERSION-option-order.patch)"
     echo "sed $SED_VERSION (sed, +patches/sed-$SED_VERSION-case-word-boundaries.patch)"
     echo "awk $AWK_VERSION (awk, hakuxyz/awk, +patches/awk-$AWK_VERSION-exit-rs-crlf.patch)"
-    echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar, +patches/tar-member-selection.patch)"
+    echo "tar uutils/tar@$TAR_GIT_REV (tarapp as tar, +patches/tar-member-selection.patch +patches/tar-gnu-compat.patch)"
 } > "$OUT/tools.pins"
 : > "$OUT/tools.sizes"
 total=0

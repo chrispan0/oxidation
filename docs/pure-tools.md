@@ -272,36 +272,71 @@ Six layers, all recorded, none overstated:
 
 ## Known alpha gaps (named, not hidden)
 
-- **tar is a subset; member selection works (local patch).**
-  Upstream at the pinned rev silently ignored member operands on
-  list/extract — `tar -tf in.tar tree/a.txt` listed every member
-  and `tar -xf in.tar tree/nope.txt` extracted the whole archive,
-  exit 0, measured 2026-12-25/26 — and listed a zero-byte file as
-  an empty archive. `packaging/tools/patches/
-  tar-member-selection.patch` (applied only at the exact pinned
-  rev; any other `TAR_GIT_REV` fails the build closed until the
-  patch is re-checked) selects named members and named-directory
-  contents on `-t`/`-x`, reports each missing member and exits 2,
-  and exits 2 for a zero-byte archive file. The conformance gate
-  checks list/extract selection and both exit-2 cases. Supported:
-  `-c/-t/-x`, `-f`, `-v`, `-z` gzip, `--zstd`, `-P`, `-T`,
-  `--no-recursion`, old-style `tar cf/tf/xf`, `-` for stdin/stdout,
-  member operands on list/extract. Missing flags, all measured
-  exiting 64 with a usage error (loud, never a silently wrong
-  archive): `-C` (change directory; extract into a directory by
-  `cd` first), `-J` xz, `-j` bzip2, `-a` auto-compress,
-  `--strip-components`, `--exclude`, `-O`, append/update modes
-  (`-r`/`-u`), `--transform`, `--owner`/`--group`/
-  `--numeric-owner`, `--mode`, `--mtime`, `--sort`, `-h`
-  dereference, `--format`, `-S` sparse, `--acls`, `--xattrs`,
-  `--wildcards`, `--totals`, `-k`/`--skip-old-files`, `-m`,
-  `--no-same-owner`, `--no-same-permissions`, `-d`/`--diff`,
-  `--delete`, `--occurrence`. Archives it writes are readable by
+- **tar is a subset; member selection and GNU compatibility
+  (local patches).** Upstream at the pinned rev silently ignored
+  member operands on list/extract — `tar -tf in.tar tree/a.txt`
+  listed every member and `tar -xf in.tar tree/nope.txt` extracted
+  the whole archive, exit 0, measured 2026-12-25/26 — and listed a
+  zero-byte file as an empty archive.
+  `packaging/tools/patches/tar-member-selection.patch` (applied
+  only at the exact pinned rev; any other `TAR_GIT_REV` fails the
+  build closed until the patches are re-checked) selects named
+  members and named-directory contents on `-t`/`-x`, reports each
+  missing member and exits 2, and exits 2 for a zero-byte archive
+  file. A second patch, `tar-gnu-compat.patch`, came from a wider
+  differential against GNU tar 1.35 (2026-12-29, BITSoc, 156 cases
+  covering create/list/extract, ustar/gnu/pax/oldgnu/v7 archives,
+  gzip/zstd/bzip2/xz, member selection, ownership/mode/mtime,
+  sparse, hard/symlinks, fifo/device members, corrupt/truncated/
+  empty archives, stdin/stdout and exit codes; stdout, stderr,
+  exit code and the resulting tree or archive listing compared):
+  42/156 cases matched GNU before, 118/156 after, 0 regressions.
+  The silently-wrong gaps it fixes: directory members stored
+  without the trailing slash; a leading `./` stripped from member
+  names (so `--strip-components` counted differently); the archive
+  archiving itself when it sat inside the tree being archived; a
+  symlink-to-directory operand with a trailing slash dereferenced
+  instead of stored as a symlink; hardlinks (and a repeated
+  operand) stored as full copies; member operands treated as
+  literal names where GNU tar matches them as wildcards by
+  default (and `./tree/a.txt` matching `tree/a.txt`, which GNU
+  reports not found); extract ignoring the umask (files came out
+  wider than GNU) and fifo members extracted as regular empty
+  files; one unreadable file or directory aborting the whole
+  create and leaving a truncated archive; a socket operand
+  failing the create instead of being ignored; owner/group names
+  missing from created headers; zstd archives not auto-detected
+  on list/extract; and an empty stdin archive exiting 0. Fifo
+  and device members are now refused loudly (exit 2, member
+  skipped) rather than extracted as regular files: creating them
+  needs `mknod(2)`, which has no safe wrapper available to this
+  build. Supported: `-c/-t/-x`, `-f` (default `$TAPE`, else
+  stdin/stdout), `-v`/`-vv`, `-z` gzip, `--zstd`, `-a`
+  auto-compress by suffix, `-P`, `-T` (including `-C` lines),
+  `-C` on create (interleaved), extract and list,
+  `--exclude`/`-X`, `--strip-components`, `-O`, `-h`, `-p`/`-o`,
+  `-k`, `-m`, `--wildcards`/`--no-wildcards`, `--numeric-owner`,
+  `--same-owner`/`--no-same-owner` (ownership is also preserved
+  when extracting as root), `--one-file-system`, `--sort=name/
+  inode`, `--format=gnu`, `--mtime`, `--owner`, `--group`,
+  `--mode`, `--no-recursion`, old-style `tar cf/tf/xf`, `-` for
+  stdin/stdout, member operands on list/extract. Archives are
+  padded to GNU tar's 10240-byte record size and are readable by
   GNU tar and vice versa (differential-proven both ways for
-  plain/gzip/zstd); hardlinks are stored as regular files, so
-  link identity is lost on create (contents identical), and
-  verbose listings show numeric owner/group where GNU shows
-  names when the archive carries none.
+  plain/gzip/zstd). Missing, all loud (exit 64 or a clear
+  not-included message, never a silently wrong archive): `-J`
+  xz, `-j` bzip2 (including auto-detected bzip2/xz archives on
+  list/extract), `--format=ustar/pax`, `--transform`, `-S`
+  sparse (sparse files archive as regular files, contents
+  identical), `--acls`, `--xattrs`, `--totals`, append/update/
+  diff/delete modes (`-r`/`-u`/`-d`/`--delete`), `--occurrence`,
+  `--checkpoint`. The remaining differential differences are
+  those missing modes/formats/codecs, fifo/device extraction,
+  truncated-archive exit status, and help/version/error wording.
+  The conformance gate checks selection, `-C`, `--exclude`,
+  `--strip-components`, `-O`, wildcards, hardlink members,
+  trailing slashes, `./` prefix, self-exclusion, zstd
+  auto-detection, `-h` and the empty-stdin exit code.
 - **sed case conversion and word boundaries match GNU (local
   patch).** Upstream 0.3.0 silently mis-converted replacement
   case operators (`s/hello/\U&/` printed `Uhello`;
