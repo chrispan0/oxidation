@@ -795,6 +795,39 @@ Six layers, all recorded, none overstated:
   vs gawk are pre-existing and identical before/after.
   Crate tests 39/39. Binary size unchanged (2,556,808 B,
   fat LTO).
+  An eighteenth step makes function parameters resident:
+  restoring a frame no longer removes each parameter entry
+  from globals (and the next call re-inserts it with a
+  pooled key); it leaves the slot in place as a still-untyped
+  resident value, exactly the state a never-touched variable
+  is in (typeof "untyped", a scalar read types it
+  "unassigned", array use materializes it, delete makes it
+  an empty array, passing it on aliases it, error wording
+  included), so steady-state calls swap each parameter slot
+  in place with one lookup per side. Special variables keep
+  the removal, and one slot per distinct parameter name in
+  the program text is retained. A variable read also skips
+  the arrays-map probe when no array exists. Isolation:
+  binding/restoring 8 unused parameters cost ~293 ms of the
+  400k-call loop over a zero-parameter call. 400,000-iteration
+  `BEGIN` loops, BITSoc host at loadavg ~1.0, median of 7
+  interleaved runs, output sha256 identical to
+  gawk/before/after on 11 workloads: extra-local call
+  `f(1,2,3,4,5)` with three extra locals 545 -> 437 ms
+  (gawk 159, still ~2.7x slower), plain one-parameter call
+  152 -> 141 (65); concat/subscript/gensub/gsub/match/sum/
+  empty controls within load noise, still slower than gawk
+  on every workload except match, no parity claim. A
+  152-case differential vs gawk 5.3.1 (resident-slot
+  lifecycle, typeof/isarray/delete/array materialization
+  after calls, alias forwarding, recursion, special-variable
+  parameters, parameter-count grid, errors): 0 regressions,
+  before/after identical (stdout+exit+stderr) on every
+  case; the 17 mismatches vs gawk are pre-existing
+  (special-variable parameters and a leading-comma
+  parameter list, both rejected by gawk at parse time)
+  and identical before/after. Crate tests 39/39. Binary
+  size unchanged (2,556,808 B, fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
