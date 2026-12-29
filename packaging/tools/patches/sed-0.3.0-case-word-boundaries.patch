@@ -1,9 +1,27 @@
 diff --git a/src/sed/command.rs b/src/sed/command.rs
-index 7083ba3..c4f8f6f 100644
 --- a/src/sed/command.rs
 +++ b/src/sed/command.rs
-@@ -120,6 +120,78 @@ pub enum ReplacementPart {
-     Literal(Vec<u8>), // Normal text
+@@ -34,4 +34,6 @@
+     pub in_place_suffix: Option<String>,
+     pub length: usize,
++    pub length_set: bool,
++    pub copy: bool,
+     pub quiet: bool,
+     pub posix: bool,
+@@ -61,4 +63,6 @@
+     /// Previously compiled RE, saved for reuse when specifying an empty RE
+     pub saved_regex: Option<Regex>,
++    /// True if an input file could not be read (exit code 2)
++    pub input_file_error: bool,
+     /// Modification of input processing action
+     // This is required to avoid doubly borrowing the reader in the 'N'
+@@ -113,4 +117,5 @@
+     StepMatch(usize),  // Lines matching specified step from first
+     StepEnd(usize),    // Range ending at specified step from first
++    StepEndFrom(usize, usize), // Range ending at first~step line
+ }
+ 
+@@ -121,4 +126,76 @@
      WholeMatch,       // &
      Group(u32),       // \1 to \9
 +    Case(CaseOp),     // GNU \U \L \u \l \E
@@ -80,9 +98,7 @@ index 7083ba3..c4f8f6f 100644
 +    }
  }
  
- // The maximum value allowed in regex quantifier
-@@ -184,20 +256,27 @@ impl ReplacementTemplate {
-             );
+@@ -185,18 +262,25 @@
          }
  
 +        let mut case = CaseState::default();
@@ -113,18 +129,17 @@ index 7083ba3..c4f8f6f 100644
 +                ReplacementPart::Case(op) => case.apply_op(*op),
              }
          }
- 
-@@ -208,15 +287,18 @@ impl ReplacementTemplate {
-     pub fn apply_match(&self, m: &Match) -> Vec<u8> {
+@@ -209,13 +293,16 @@
          let mut result = Vec::new();
  
 +        let mut case = CaseState::default();
          for part in &self.parts {
              match part {
 -                ReplacementPart::Literal(s) => result.extend_from_slice(s),
-+                ReplacementPart::Literal(s) => case.push(&mut result, s),
- 
+-
 -                ReplacementPart::WholeMatch => result.extend_from_slice(m.as_bytes()),
++                ReplacementPart::Literal(s) => case.push(&mut result, s),
++
 +                ReplacementPart::WholeMatch => case.push(&mut result, m.as_bytes()),
  
                  ReplacementPart::Group(_) => {
@@ -134,27 +149,197 @@ index 7083ba3..c4f8f6f 100644
 +                ReplacementPart::Case(op) => case.apply_op(*op),
              }
          }
-         result
+@@ -230,4 +317,5 @@
+     pub replacement: ReplacementTemplate,             // Specified broken-down replacement
+     pub occurrence: usize,                            // Which occurrence to substitute
++    pub global: bool,                                 // Also substitute all after occurrence ('g')
+     pub print_flag: bool,                             // True if 'p' flag
+     pub p_before_e: bool,                             // True if 'p' appears before 'e'
+@@ -406,6 +494,7 @@
+     /// Replace the pattern space with the line (`n`)
+     Replace,
+-    /// Append the line, after a newline, to these contents (`N`)
+-    Append(Vec<u8>),
++    /// Append the line, after the record delimiter, to these contents
++    /// (`N`); the bool is the pattern's record termination at `N` time.
++    Append(Vec<u8>, bool),
+ }
+ 
 diff --git a/src/sed/compiler.rs b/src/sed/compiler.rs
-index 65b6c99..4950e4b 100644
 --- a/src/sed/compiler.rs
 +++ b/src/sed/compiler.rs
-@@ -10,7 +10,7 @@
- 
+@@ -11,11 +11,13 @@
  use crate::sed::command::{
      Address, CharacterMode, Command, CommandData, ParsedTransliteration, ProcessingContext,
 -    RegexMode, ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
 +    CaseOp, RegexMode, ReplacementPart, ReplacementTemplate, Substitution, Transliteration,
  };
  use crate::sed::delimited_parser::{
-     os_string_from_bytes, parse_char_escape, parse_regex_for_mode, parse_transliteration_for_mode,
-@@ -769,6 +769,25 @@ pub fn compile_replacement(
-                             line.advance();
+-    os_string_from_bytes, parse_char_escape, parse_regex_for_mode, parse_transliteration_for_mode,
+-    push_script_char,
++    os_string_from_bytes, parse_char_escape, parse_char_escape_ex, parse_regex_for_mode,
++    parse_transliteration_for_mode, push_script_char, push_script_char_ex,
+ };
+-use crate::sed::error_handling::{ScriptLocation, compilation_error, semantic_error};
++use crate::sed::error_handling::{
++    ScriptLocation, compilation_error, semantic_error, semantic_error_code,
++};
+ use crate::sed::fast_regex::Regex;
+ use crate::sed::named_reader::NamedReader;
+@@ -32,5 +34,5 @@
+ use uucore::error::UResult;
+ 
+-const DEFAULT_OUTPUT_WIDTH: usize = 60;
++const DEFAULT_OUTPUT_WIDTH: usize = 70;
+ 
+ const ERR_ADDRESS_0_USAGE: &str =
+@@ -171,7 +173,6 @@
+             && cmd.code == ':'
+         {
+-            if context.label_to_command_map.contains_key(&label) {
+-                return semantic_error(&cmd.location, format!("duplicate label `{label}'"));
+-            }
++            // GNU sed allows a label to be defined more than once;
++            // branches go to the last definition.
+             context.label_to_command_map.insert(label, rc_cmd.clone());
+         }
+@@ -230,7 +231,9 @@
+                         .cloned()
+                         .ok_or_else(|| {
+-                            semantic_error::<()>(
++                            // GNU sed exits 4 for an undefined label.
++                            semantic_error_code::<()>(
+                                 &cmd.location,
+                                 format!("undefined label `{label}'"),
++                                4,
+                             )
+                             .unwrap_err()
+@@ -360,4 +363,11 @@
+     if n_addr == 1 && !line.eol() && matches!(line.current(), ',' | '~') {
+         let is_step_match = line.current() == '~'; // E.g. 0~2: Pick even-numbered lines
++        if is_step_match && !matches!(cmd.addr1, Some(Address::Line(_))) {
++            return compilation_error(
++                lines,
++                line,
++                "~step can only follow a numeric address",
++            );
++        }
+         line.advance();
+         line.eat_spaces();
+@@ -381,9 +391,27 @@
+             return compilation_error(lines, line, "unexpected `,'");
+         }
+-        let addr2 = if has_addr2 {
++        let mut addr2 = if has_addr2 {
+             compile_address(lines, line, context)?
+         } else {
+             Address::Line(0)
+         };
++        // E.g. 1,2~3: the range ends at the first 2~3 line. Only in
++        // the comma form; the step-match form already consumed its ~.
++        if !is_step_match
++            && !is_step_end
++            && matches!(addr2, Address::Line(_))
++            && !line.eol()
++            && line.current() == '~'
++        {
++            if context.posix {
++                return compilation_error(lines, line, "~step is invalid in POSIX mode");
++            }
++            line.advance();
++            line.eat_spaces();
++            let step = parse_number(lines, line, false)?.unwrap_or(0);
++            if let Address::Line(first) = addr2 {
++                addr2 = Address::StepEndFrom(first, step);
++            }
++        }
+         // Set step_n to the number specified in the (required numeric) address.
+         let step_n = if is_step_match || is_step_end {
+@@ -479,5 +507,5 @@
+                 RegexMode::Basic
+             };
+-            let re = parse_regex_for_mode(lines, line, regex_mode, context.character_mode)?;
++            let re = parse_regex_for_mode(lines, line, regex_mode, context.character_mode, context.posix)?;
+             // Skip over delimiter
+             line.advance();
+@@ -499,5 +527,6 @@
+         '+' => {
+             line.advance();
+-            let number = parse_number(lines, line, true)?.unwrap();
++            // GNU sed treats a bare `+` as `+0`.
++            let number = parse_number(lines, line, false)?.unwrap_or(0);
+             Ok(Address::RelLine(number))
+         }
+@@ -554,4 +583,12 @@
+     }
+ 
++    if !line.eol() && line.current() == '#' {
++        // A comment runs to the end of the line.
++        while !line.eol() {
++            line.advance();
++        }
++        return Ok(());
++    }
++
+     if !line.eol() {
+         return compilation_error(
+@@ -570,5 +607,5 @@
+ /// - Escapes ERE-only metacharacters: `+ ? { } | ( )`.
+ /// - Leaves all other bytes as-is.
+-fn bre_to_ere(pattern: &[u8]) -> Vec<u8> {
++fn bre_to_ere(pattern: &[u8], posix: bool) -> Vec<u8> {
+     let mut result = Vec::with_capacity(pattern.len());
+     let mut pos = 0;
+@@ -590,13 +627,13 @@
+                     result.push(b')'); // Group end
+                 }
+-                Some(b'?') => {
++                Some(b'?') if !posix => {
+                     pos += 1;
+                     result.push(b'?'); // Quantifier 0 or 1
+                 }
+-                Some(b'+') => {
++                Some(b'+') if !posix => {
+                     pos += 1;
+                     result.push(b'+'); // Quantifier 1 or more
+                 }
+-                Some(b'|') => {
++                Some(b'|') if !posix => {
+                     pos += 1;
+                     result.push(b'|'); // Alternation operator
+@@ -679,4 +716,6 @@
+     let pattern = pattern.as_ref();
+     if pattern.is_empty() {
++        // An empty regex reuses the last regex employed at runtime;
++        // with none, that is a runtime error, exit 1 (see processor).
+         return Ok(None);
+     }
+@@ -686,5 +725,5 @@
+         pattern.to_vec()
+     } else {
+-        bre_to_ere(pattern)
++        bre_to_ere(pattern, context.posix)
+     };
+ 
+@@ -727,4 +766,5 @@
+     line: &mut ScriptCharProvider,
+     character_mode: CharacterMode,
++    posix: bool,
+ ) -> UResult<ReplacementTemplate> {
+     let mut parts = Vec::new();
+@@ -770,4 +810,30 @@
                          }
  
 +                        // GNU case conversion: \U \L \u \l \E.
 +                        // These win over the \uXXXX/\UXXXXXXXX char
 +                        // escapes in a replacement, as in GNU sed.
++                        c @ ('U' | 'L' | 'u' | 'l' | 'E') if posix => {
++                            // --posix disables the case operators:
++                            // the letter stands for itself.
++                            literal.push(c as u8);
++                            line.advance();
++                        }
++
 +                        c @ ('U' | 'L' | 'u' | 'l' | 'E') => {
 +                            if !literal.is_empty() {
 +                                parts.push(ReplacementPart::Literal(std::mem::take(
@@ -173,21 +358,403 @@ index 65b6c99..4950e4b 100644
 +
                          // Literal \ and &
                          '\\' | '&' => {
-                             literal.push(line.current_byte());
+@@ -784,6 +850,11 @@
+                         // other escape sequences
+                         _ => {
+-                            if let Some(decoded) = parse_char_escape(line) {
+-                                push_script_char(&mut literal, decoded, character_mode);
++                            if let Some((decoded, byte_escape)) = parse_char_escape_ex(line) {
++                                push_script_char_ex(
++                                    &mut literal,
++                                    decoded,
++                                    character_mode,
++                                    byte_escape,
++                                );
+                             } else {
+                                 literal.push(b'\\');
+@@ -862,8 +933,8 @@
+         RegexMode::Basic
+     };
+-    let pattern = parse_regex_for_mode(lines, line, regex_mode, context.character_mode)?;
++    let pattern = parse_regex_for_mode(lines, line, regex_mode, context.character_mode, context.posix)?;
+     let mut subst = Box::new(Substitution::default());
+ 
+-    subst.replacement = compile_replacement(lines, line, context.character_mode)?;
++    subst.replacement = compile_replacement(lines, line, context.character_mode, context.posix)?;
+     compile_subst_flags(lines, line, &mut subst, context.posix, context.sandbox)?;
+ 
+@@ -930,10 +1001,4 @@
+     let target = parse_transliteration_for_mode(lines, line, context.character_mode)?;
+     let transliteration = match (source, target) {
+-        (ParsedTransliteration::Bytes(source), ParsedTransliteration::Bytes(target)) => {
+-            if source.len() != target.len() {
+-                return compilation_error(lines, line, ERR_TRANSLITERATION_LENGTH);
+-            }
+-            Box::new(Transliteration::from_bytes(&source, &target))
+-        }
+         (ParsedTransliteration::Text(source), ParsedTransliteration::Text(target)) => {
+             if source.chars().count() != target.chars().count() {
+@@ -942,5 +1007,20 @@
+             Box::new(Transliteration::from_strings(&source, &target))
+         }
+-        _ => unreachable!("transliteration parser returned mixed modes"),
++        // Either side held a byte escape (e.g. \xff): transliterate
++        // bytes, converting a text side to its UTF-8 bytes.
++        (source, target) => {
++            let source = match source {
++                ParsedTransliteration::Bytes(bytes) => bytes,
++                ParsedTransliteration::Text(text) => text.into_bytes(),
++            };
++            let target = match target {
++                ParsedTransliteration::Bytes(bytes) => bytes,
++                ParsedTransliteration::Text(text) => text.into_bytes(),
++            };
++            if source.len() != target.len() {
++                return compilation_error(lines, line, ERR_TRANSLITERATION_LENGTH);
++            }
++            Box::new(Transliteration::from_bytes(&source, &target))
++        }
+     };
+     cmd.data = CommandData::Transliteration(transliteration);
+@@ -959,7 +1039,9 @@
+     sandbox: bool,
+ ) -> UResult<()> {
+-    let mut seen_g_or_n = false;
++    let mut seen_g = false;
++    let mut seen_n = false;
+ 
+     subst.occurrence = 1; // default
++    subst.global = false;
+     subst.print_flag = false;
+     subst.p_before_e = false;
+@@ -977,17 +1059,24 @@
+         match line.current() {
+             'g' => {
+-                if seen_g_or_n {
++                if seen_g {
+                     return compilation_error(
+                         lines,
+                         line,
+-                        "multiple 'g' or numeric flags in substitute command",
++                        "multiple 'g' flags in substitute command",
+                     );
+                 }
+-                seen_g_or_n = true;
+-                subst.occurrence = 0;
++                seen_g = true;
++                subst.global = true;
+                 line.advance();
+             }
+ 
+             'p' => {
++                if subst.print_flag {
++                    return compilation_error(
++                        lines,
++                        line,
++                        "multiple 'p' flags in substitute command",
++                    );
++                }
+                 subst.print_flag = true;
+                 // 'p' is applied before 'e' iff 'e' has not been seen yet.
+@@ -1025,9 +1114,9 @@
+ 
+             _c @ '1'..='9' => {
+-                if seen_g_or_n {
++                if seen_n {
+                     return compilation_error(
+                         lines,
+                         line,
+-                        "multiple 'g' or numeric flags in substitute command",
++                        "multiple numeric flags in substitute command",
+                     );
+                 }
+@@ -1050,5 +1139,5 @@
+ 
+                 subst.occurrence = number;
+-                seen_g_or_n = true;
++                seen_n = true;
+             }
+ 
+@@ -1063,5 +1152,5 @@
+             }
+ 
+-            ';' | '\n' => break,
++            ';' | '\n' | '}' | '#' => break,
+ 
+             other => {
+@@ -1243,5 +1332,5 @@
+     line: &mut ScriptCharProvider,
+     cmd: &mut Command,
+-    _context: &mut ProcessingContext,
++    context: &mut ProcessingContext,
+ ) -> UResult<CommandHandling> {
+     line.advance(); // Skip the command character
+@@ -1257,5 +1346,9 @@
+             }
+             'l' => {
+-                cmd.data = CommandData::Number(output_width());
++                cmd.data = CommandData::Number(if context.length_set {
++                    context.length
++                } else {
++                    output_width()
++                });
+             }
+             _ => panic!("invalid number-expecting command"),
+@@ -1417,8 +1510,8 @@
+     lines: &mut ScriptLineProvider,
+     line: &mut ScriptCharProvider,
+-    _cmd: &mut Command,
++    cmd: &mut Command,
+     _context: &mut ProcessingContext,
+ ) -> UResult<CommandHandling> {
+-    // Claim version partify with GNU sed 4.9
++    // Claim version parity with GNU sed 4.9
+     const GNU_MAJOR: u8 = 4;
+     const GNU_MINOR: u8 = 9;
+@@ -1434,5 +1527,5 @@
+     let mut ver_semantic = 0;
+ 
+-    while !line.eol() {
++    while !line.eol() && !matches!(line.current(), ';' | '}' | '#' | ' ' | '\t') {
+         if line.current() == '.' {
+             ver_semantic += 1;
+@@ -1443,5 +1536,5 @@
+                 1 => minor.push(line.current()),
+                 2 => patch.push(line.current()),
+-                _ => return compilation_error(lines, line, "invalid version of sed"),
++                _ => return compilation_error(lines, line, "expected newer version of sed"),
+             }
+             line.advance();
+@@ -1462,18 +1555,22 @@
+     }
+ 
+-    match major.parse::<u8>() {
+-        Ok(major_int) => match minor.parse::<u8>() {
+-            Ok(minor_int) => match patch.parse::<u8>() {
++    match major.parse::<u32>() {
++        Ok(major_int) => match minor.parse::<u32>() {
++            Ok(minor_int) => match patch.parse::<u32>() {
+                 Ok(patch_int) => {
+-                    if minor_int <= GNU_MINOR && major_int <= GNU_MAJOR && patch_int == GNU_PATCH {
++                    if (major_int, minor_int, patch_int)
++                        <= (u32::from(GNU_MAJOR), u32::from(GNU_MINOR), u32::from(GNU_PATCH))
++                    {
++                        line.eat_spaces();
++                        parse_command_ending(lines, line, cmd)?;
+                         return Ok(CommandHandling::Continue);
+                     }
+                     compilation_error(lines, line, "expected newer version of sed")
+                 }
+-                Err(_) => compilation_error(lines, line, "invalid version of sed"),
++                Err(_) => compilation_error(lines, line, "expected newer version of sed"),
+             },
+-            Err(_) => compilation_error(lines, line, "invalid version of sed"),
++            Err(_) => compilation_error(lines, line, "expected newer version of sed"),
+         },
+-        Err(_) => compilation_error(lines, line, "invalid version of sed"),
++        Err(_) => compilation_error(lines, line, "expected newer version of sed"),
+     }
+ }
+@@ -1659,5 +1756,5 @@
+         }),
+         'q' => Ok(CommandSpec {
+-            n_addr: if posix { 1 } else { 2 },
++            n_addr: 1,
+             handler: compile_number_command,
+         }),
+@@ -1705,5 +1802,5 @@
+         }),
+         'v' if !posix => Ok(CommandSpec {
+-            n_addr: 0,
++            n_addr: 2,
+             handler: compile_version_command,
+         }),
+@@ -2423,5 +2520,5 @@
+         line: &mut ScriptCharProvider,
+     ) -> UResult<ReplacementTemplate> {
+-        compile_replacement(lines, line, CharacterMode::Utf8)
++        compile_replacement(lines, line, CharacterMode::Utf8, false)
+     }
+ 
+@@ -2506,5 +2603,5 @@
+     fn test_compile_replacement_escape_byte_mode() {
+         let (mut lines, mut chars) = make_providers("/\\xE9/");
+-        let template = compile_replacement(&mut lines, &mut chars, CharacterMode::Byte).unwrap();
++        let template = compile_replacement(&mut lines, &mut chars, CharacterMode::Byte, false).unwrap();
+ 
+         assert_eq!(template.parts.len(), 1);
+@@ -2515,10 +2612,11 @@
+     fn test_compile_replacement_escape_utf8_mode() {
+         let (mut lines, mut chars) = make_providers("/\\xE9/");
+-        let template = compile_replacement(&mut lines, &mut chars, CharacterMode::Utf8).unwrap();
++        let template = compile_replacement(&mut lines, &mut chars, CharacterMode::Utf8, false).unwrap();
+ 
+         assert_eq!(template.parts.len(), 1);
++        // \xE9 is a byte escape: the single byte 0xE9 in any locale.
+         assert!(matches!(
+             &template.parts[0],
+-            ReplacementPart::Literal(s) if s == "é".as_bytes()
++            ReplacementPart::Literal(s) if s == b"\xE9"
+         ));
+     }
+@@ -2602,5 +2700,6 @@
+ 
+         compile_subst_flags(&lines, &mut chars, &mut subst, false, false).unwrap();
+-        assert_eq!(subst.occurrence, 0); // 'g' means all occurrences
++        assert_eq!(subst.occurrence, 1);
++        assert!(subst.global); // 'g' means all occurrences
+     }
+ 
+@@ -2660,25 +2759,21 @@
+ 
+     #[test]
+-    fn test_compile_subst_flag_g_and_number_should_fail() {
++    fn test_compile_subst_flag_g_and_number() {
+         let (lines, mut chars) = make_providers("g3");
+         let mut subst = Substitution::default();
+ 
+-        let err = compile_subst_flags(&lines, &mut chars, &mut subst, false, false).unwrap_err();
+-        assert!(
+-            err.to_string()
+-                .contains("multiple 'g' or numeric flags in substitute command")
+-        );
+-    }
+-
+-    #[test]
+-    fn test_compile_subst_flag_number_and_g_should_fail() {
++        compile_subst_flags(&lines, &mut chars, &mut subst, false, false).unwrap();
++        assert!(subst.global);
++        assert_eq!(subst.occurrence, 3);
++    }
++
++    #[test]
++    fn test_compile_subst_flag_number_and_g() {
+         let (lines, mut chars) = make_providers("2g");
+         let mut subst = Substitution::default();
+ 
+-        let err = compile_subst_flags(&lines, &mut chars, &mut subst, false, false).unwrap_err();
+-        assert!(
+-            err.to_string()
+-                .contains("multiple 'g' or numeric flags in substitute command")
+-        );
++        compile_subst_flags(&lines, &mut chars, &mut subst, false, false).unwrap();
++        assert!(subst.global);
++        assert_eq!(subst.occurrence, 2);
+     }
+ 
+@@ -2863,5 +2958,5 @@
+     // bre_to_ere
+     fn bre_to_ere_string(pattern: &str) -> String {
+-        String::from_utf8(bre_to_ere(pattern.as_bytes())).unwrap()
++        String::from_utf8(bre_to_ere(pattern.as_bytes(), false)).unwrap()
+     }
+ 
+@@ -3223,5 +3318,5 @@
+ 
+     #[test]
+-    fn test_duplicate_label_gives_error() {
++    fn test_duplicate_label_last_definition_wins() {
+         let a1 = command_with_data(CommandData::Label(Some("dup".to_string())));
+         a1.borrow_mut().code = ':';
+@@ -3230,12 +3325,13 @@
+         a2.borrow_mut().code = ':';
+ 
+-        let head = link_commands(vec![a1, a2]);
++        let head = link_commands(vec![a1, a2.clone()]);
+         let mut context = ProcessingContext::default();
+ 
+         let result = populate_label_map(head, &mut context);
+ 
+-        assert!(result.is_err());
+-        let err = result.unwrap_err().to_string();
+-        assert!(err.contains("duplicate label `dup'"));
++        assert!(result.is_ok());
++        // Branches go to the last definition, as in GNU sed.
++        let target = context.label_to_command_map.get("dup").unwrap();
++        assert!(Rc::ptr_eq(target, &a2));
+     }
+ 
 diff --git a/src/sed/delimited_parser.rs b/src/sed/delimited_parser.rs
-index b6a9b2d..11dc18a 100644
 --- a/src/sed/delimited_parser.rs
 +++ b/src/sed/delimited_parser.rs
-@@ -403,6 +403,30 @@ pub fn parse_regex_for_mode(
-                     line.advance();
+@@ -109,5 +109,22 @@
+ }
+ 
++/// Append a parsed escape, honouring byte escapes (`\xHH`, `\oOOO`,
++/// `\dDDD`): GNU sed treats those as byte values in any locale, so
++/// `\xff` is the byte 0xFF, not the UTF-8 encoding of U+00FF.
++pub fn push_script_char_ex(
++    bytes: &mut Vec<u8>,
++    ch: char,
++    character_mode: CharacterMode,
++    byte_escape: bool,
++) {
++    if byte_escape && (ch as u32) <= 0xFF {
++        bytes.push(ch as u8);
++    } else {
++        push_script_char(bytes, ch, character_mode);
++    }
++}
++
+ /// Decode parsed script bytes as UTF-8 for character-mode parsing.
++#[cfg(test)]
+ fn parsed_bytes_to_utf8(
+     lines: &ScriptLineProvider,
+@@ -128,4 +145,15 @@
+ /// Return `None` if an invalid escape has been specified.
+ pub fn parse_char_escape(line: &mut ScriptCharProvider) -> Option<char> {
++    parse_char_escape_ex(line).map(|(ch, _byte_escape)| ch)
++}
++
++/// Like `parse_char_escape`, also reporting whether the escape was a
++/// byte escape (`\x`, `\o` or `\d` with a numeric value).
++pub fn parse_char_escape_ex(line: &mut ScriptCharProvider) -> Option<(char, bool)> {
++    let byte_escape = matches!(line.current(), 'x' | 'o' | 'd');
++    parse_char_escape_inner(line).map(|ch| (ch, byte_escape && (ch as u32) <= 0xFF))
++}
++
++fn parse_char_escape_inner(line: &mut ScriptCharProvider) -> Option<char> {
+     match line.current() {
+         'a' => {
+@@ -319,4 +347,6 @@
+             }
+             if let Some(decoded) = parse_char_escape(line) {
++                // Inside a bracket expression a byte escape stands
++                // for the character, as in GNU sed ([\xff] is U+00FF).
+                 push_script_char(&mut result, decoded, character_mode);
+             } else {
+@@ -360,5 +390,5 @@
+     regex_mode: RegexMode,
+ ) -> UResult<Vec<u8>> {
+-    parse_regex_for_mode(lines, line, regex_mode, CharacterMode::Utf8)
++    parse_regex_for_mode(lines, line, regex_mode, CharacterMode::Utf8, false)
+ }
+ 
+@@ -369,4 +399,5 @@
+     regex_mode: RegexMode,
+     character_mode: CharacterMode,
++    posix: bool,
+ ) -> UResult<Vec<u8>> {
+     let delimiter = scan_delimiter(lines, line)?;
+@@ -404,6 +435,38 @@
                      continue;
                  }
+-                if let Some(decoded) = parse_char_escape(line) {
+-                    push_script_char(&mut result, decoded, character_mode);
 +                // GNU word escapes: \b/\B word boundaries, \</\>
 +                // word start/end, \w/\W/\s/\S character classes.
 +                // parse_char_escape would decode \b as backspace,
 +                // silently never matching; translate to the RE
 +                // engine's equivalents instead. (Inside a bracket
 +                // expression \b stays backspace, as in GNU.)
++                if posix && matches!(line.current(), 'b' | 'B' | 'w' | 'W' | 's' | 'S' | '<' | '>')
++                {
++                    // --posix disables the GNU word escapes: the
++                    // escaped character stands for itself.
++                    result.push(line.current_byte());
++                    line.advance();
++                    continue;
++                }
 +                match line.current() {
 +                    'b' | 'B' | 'w' | 'W' | 's' | 'S' => {
 +                        result.push(b'\\');
@@ -206,6 +773,1122 @@ index b6a9b2d..11dc18a 100644
 +                    }
 +                    _ => {}
 +                }
-                 if let Some(decoded) = parse_char_escape(line) {
-                     push_script_char(&mut result, decoded, character_mode);
++                if let Some((decoded, byte_escape)) = parse_char_escape_ex(line) {
++                    push_script_char_ex(&mut result, decoded, character_mode, byte_escape);
                  } else {
+                     // Pass through \<any> to RE engine for further treatment
+@@ -619,6 +682,6 @@
+                     continue;
+                 }
+-                if let Some(decoded) = parse_char_escape(line) {
+-                    push_script_char(&mut result, decoded, character_mode);
++                if let Some((decoded, byte_escape)) = parse_char_escape_ex(line) {
++                    push_script_char_ex(&mut result, decoded, character_mode, byte_escape);
+                 } else {
+                     // Pass through \<any> to tr for literal use
+@@ -646,6 +709,11 @@
+     match character_mode {
+         CharacterMode::Byte => Ok(ParsedTransliteration::Bytes(bytes)),
+-        CharacterMode::Utf8 => parsed_bytes_to_utf8(lines, line, bytes, "transliteration string")
+-            .map(ParsedTransliteration::Text),
++        // A byte escape such as \xff makes the string invalid UTF-8;
++        // GNU sed still transliterates that byte, so fall back to
++        // byte mode for this command.
++        CharacterMode::Utf8 => Ok(match String::from_utf8(bytes) {
++            Ok(text) => ParsedTransliteration::Text(text),
++            Err(e) => ParsedTransliteration::Bytes(e.into_bytes()),
++        }),
+     }
+ }
+@@ -1462,5 +1530,6 @@
+         let parsed =
+             parse_transliteration_for_mode(&lines, &mut line, CharacterMode::Utf8).unwrap();
+-        assert_eq!(parsed, ParsedTransliteration::Text("aé".to_string()));
++        // \xE9 is a byte escape, so the string is bytes, not text.
++        assert_eq!(parsed, ParsedTransliteration::Bytes(vec![b'a', 0xE9]));
+         assert_eq!(line.current(), '/');
+     }
+diff --git a/src/sed/error_handling.rs b/src/sed/error_handling.rs
+--- a/src/sed/error_handling.rs
++++ b/src/sed/error_handling.rs
+@@ -209,4 +209,14 @@
+ }
+ 
++/// Fail with msg as a semantic error with a specific exit code, as GNU
++/// sed uses 4 for an undefined label.
++pub fn semantic_error_code<T>(
++    location: &ScriptLocation,
++    msg: impl ToString,
++    exit_code: i32,
++) -> UResult<T> {
++    location_error(location, msg, exit_code)
++}
++
+ /// Fail with msg as a runtime error at the command's location.
+ /// The error's exit code is 2 (processing phase).
+diff --git a/src/sed/fast_io.rs b/src/sed/fast_io.rs
+--- a/src/sed/fast_io.rs
++++ b/src/sed/fast_io.rs
+@@ -59,4 +59,5 @@
+     data: &'a [u8],      // Mmapped data
+     pos: usize,          // Position within the data
++    delimiter: u8,       // Record delimiter (newline, or NUL under -z)
+ }
+ 
+@@ -70,5 +71,5 @@
+ #[cfg(unix)]
+ impl<'a> MmapLineCursor<'a> {
+-    fn new(file: File, data: &'a [u8]) -> Self {
++    fn new(file: File, data: &'a [u8], delimiter: u8) -> Self {
+         Self {
+             fast_copy: FastCopy::new(&file),
+@@ -76,4 +77,5 @@
+             data,
+             pos: 0,
++            delimiter,
+         }
+     }
+@@ -87,5 +89,5 @@
+         let start = self.pos;
+ 
+-        let mut end = if let Some(pos) = memchr(b'\n', &self.data[start..]) {
++        let mut end = if let Some(pos) = memchr(self.delimiter, &self.data[start..]) {
+             pos + start
+         } else {
+@@ -94,10 +96,10 @@
+ 
+         if end < self.data.len() {
+-            end += 1; // include \n in full span
++            end += 1; // include the delimiter in the full span
+         }
+ 
+         self.pos = end;
+         let full_span = &self.data[start..end];
+-        let content = if full_span.ends_with(b"\n") {
++        let content = if full_span.last() == Some(&self.delimiter) {
+             &full_span[..full_span.len() - 1]
+         } else {
+@@ -118,13 +120,15 @@
+     reader: Box<dyn BufRead>,
+     buffer: Vec<u8>,
++    delimiter: u8,
+ }
+ 
+ impl ReadLineCursor {
+     /// Construct from anything that implements `Read`.
+-    fn new<R: Read + 'static>(r: R) -> Self {
++    fn new<R: Read + 'static>(r: R, delimiter: u8) -> Self {
+         let buf = BufReader::new(r);
+         Self {
+             reader: Box::new(buf),
+             buffer: Vec::new(),
++            delimiter,
+         }
+     }
+@@ -133,11 +137,10 @@
+     fn get_line(&mut self) -> io::Result<Option<(Vec<u8>, bool)>> {
+         self.buffer.clear();
+-        // read_line *includes* the '\n' if present
+-        let bytes_read = self.reader.read_until(b'\n', &mut self.buffer)?;
++        // read_until *includes* the delimiter if present
++        let bytes_read = self.reader.read_until(self.delimiter, &mut self.buffer)?;
+         if bytes_read == 0 {
+             return Ok(None);
+         }
+-        // O(1) check whether it ended in '\n'
+-        let has_newline = self.buffer.ends_with(b"\n");
++        let has_newline = self.buffer.last() == Some(&self.delimiter);
+         // strip it if you don’t want to expose it to the caller
+         if has_newline {
+@@ -201,11 +204,9 @@
+             IOChunkContent::Owned { has_newline, .. } => *has_newline,
+             #[cfg(unix)]
+-            IOChunkContent::MmapInput { full_span, .. } => {
+-                if let Some(&last) = full_span.last() {
+-                    last == b'\n'
+-                } else {
+-                    false
+-                }
+-            }
++            IOChunkContent::MmapInput {
++                full_span,
++                delimiter,
++                ..
++            } => full_span.last() == Some(delimiter),
+         }
+     }
+@@ -289,7 +290,10 @@
+             #[cfg(unix)]
+             IOChunkContent::MmapInput {
+-                content, full_span, ..
++                content,
++                full_span,
++                delimiter,
++                ..
+             } => {
+-                let has_newline = full_span.last().copied() == Some(b'\n');
++                let has_newline = full_span.last() == Some(delimiter);
+                 self.content = IOChunkContent::new_owned(content.to_vec(), has_newline);
+                 self.utf8_verified.set(false);
+@@ -325,6 +329,7 @@
+         fast_copy: FastCopy, // Data for fast file copy I/O
+         base: *const u8,     // Mmap start address
+-        content: &'a [u8],   // Line without newline
+-        full_span: &'a [u8], // Line including original newline, if any
++        content: &'a [u8],   // Line without the record delimiter
++        full_span: &'a [u8], // Line including the delimiter, if any
++        delimiter: u8,       // Record delimiter (newline, or NUL under -z)
+     },
+     Owned {
+@@ -453,8 +458,10 @@
+ 
+ /// Return a LineReader that uses the ReadInput method fot the specified file.
+-fn line_reader_read_input(file: File) -> io::Result<LineReader<'static>> {
++fn line_reader_read_input(file: File, delimiter: u8) -> io::Result<LineReader<'static>> {
+     let boxed: Box<dyn Read> = Box::new(file);
+     let reader = BufReader::new(boxed);
+-    Ok(LineReader::ReadInput(ReadLineCursor::new(reader)))
++    Ok(LineReader::ReadInput(ReadLineCursor::new(
++        reader, delimiter,
++    )))
+ }
+ 
+@@ -463,9 +470,17 @@
+     // Use "-" to read from the standard input.
+     pub fn open(path: &PathBuf) -> io::Result<Self> {
++        Self::open_with_delimiter(path, b'\n')
++    }
++
++    /// Open the specified file, splitting records on `delimiter`
++    /// (newline normally, NUL under `-z`).
++    pub fn open_with_delimiter(path: &PathBuf, delimiter: u8) -> io::Result<Self> {
+         if path.as_os_str() == "-" {
+             let stdin = io::stdin();
+             let boxed: Box<dyn Read> = Box::new(stdin.lock());
+             let reader = BufReader::new(boxed);
+-            return Ok(LineReader::ReadInput(ReadLineCursor::new(reader)));
++            return Ok(LineReader::ReadInput(ReadLineCursor::new(
++                reader, delimiter,
++            )));
+         }
+ 
+@@ -480,5 +495,5 @@
+                         std::slice::from_raw_parts(mapped_file.as_ptr(), mapped_file.len())
+                     };
+-                    let cursor = MmapLineCursor::new(file, slice);
++                    let cursor = MmapLineCursor::new(file, slice, delimiter);
+                     Ok(LineReader::MmapInput {
+                         mapped_file,
+@@ -487,5 +502,5 @@
+                 }
+                 // Fallback to ReadInput
+-                Err(_) => line_reader_read_input(file),
++                Err(_) => line_reader_read_input(file, delimiter),
+             }
+         }
+@@ -493,5 +508,5 @@
+         #[cfg(not(unix))]
+         {
+-            line_reader_read_input(file)
++            line_reader_read_input(file, delimiter)
+         }
+     }
+@@ -501,5 +516,5 @@
+     pub fn open_stream(path: &PathBuf) -> io::Result<Self> {
+         let file = File::open(path)?;
+-        line_reader_read_input(file)
++        line_reader_read_input(file, b'\n')
+     }
+ 
+@@ -512,4 +527,5 @@
+                 let fast_copy = cursor.fast_copy.clone();
+                 let base = cursor.data.as_ptr();
++                let delimiter = cursor.delimiter;
+                 if let Some(NextMmapLine { content, full_span }) = cursor.get_line()? {
+                     let chunk = IOChunk::from_content(IOChunkContent::MmapInput {
+@@ -518,4 +534,5 @@
+                         content,
+                         full_span,
++                        delimiter,
+                     });
+ 
+@@ -596,4 +613,5 @@
+     // that commands like `p` don't emit a spurious newline under -n.
+     pending_newline: bool,
++    delimiter: u8, // Record delimiter (newline, or NUL under -z)
+     #[cfg(test)]
+     low_level_flushes: usize, // Number of system call flushes
+@@ -629,4 +647,5 @@
+             out: BufWriter::new(w),
+             pending_newline: false,
++            delimiter: b'\n',
+             #[cfg(test)]
+             low_level_flushes: 0,
+@@ -648,7 +667,14 @@
+             mmap_chunk: None,
+             pending_newline: false,
++            delimiter: b'\n',
+             #[cfg(test)]
+             low_level_flushes: 0,
+         }
++    }
++
++    /// Set the record delimiter written after terminated records
++    /// (NUL under `-z`, newline otherwise).
++    pub fn set_delimiter(&mut self, delimiter: u8) {
++        self.delimiter = delimiter;
+     }
+ 
+@@ -729,5 +755,23 @@
+     /// Schedule the specified output chunk for eventual output
+     pub fn write_chunk(&mut self, new_chunk: &IOChunk) -> io::Result<()> {
++        self.write_chunk_inner(new_chunk, false)
++    }
++
++    /// Schedule an explicitly printed chunk (`p`, `s///p`, `n`): an
++    /// empty unterminated pattern still counts as a printed record,
++    /// so its delimiter is deferred to the next output, as in GNU sed.
++    pub fn write_chunk_explicit(&mut self, new_chunk: &IOChunk) -> io::Result<()> {
++        self.write_chunk_inner(new_chunk, true)
++    }
++
++    fn write_chunk_inner(&mut self, new_chunk: &IOChunk, explicit: bool) -> io::Result<()> {
+         if new_chunk.is_empty() && !new_chunk.is_newline_terminated() {
++            if self.pending_newline {
++                self.flush_mmap(WriteRange::Complete)?;
++                self.out.write_all(&[self.delimiter])?;
++                self.pending_newline = true;
++            } else if explicit {
++                self.pending_newline = true;
++            }
+             return Ok(());
+         }
+@@ -735,5 +779,5 @@
+         if self.pending_newline {
+             self.flush_mmap(WriteRange::Complete)?;
+-            self.out.write_all(b"\n")?;
++            self.out.write_all(&[self.delimiter])?;
+             self.pending_newline = false;
+         }
+@@ -795,5 +839,5 @@
+                 self.out.write_all(content)?;
+                 if *has_newline {
+-                    self.out.write_all(b"\n")?;
++                    self.out.write_all(&[self.delimiter])?;
+                 }
+                 self.pending_newline = !has_newline;
+@@ -850,5 +894,5 @@
+         if self.pending_newline {
+             self.flush_mmap(WriteRange::Complete)?;
+-            self.out.write_all(b"\n")?;
++            self.out.write_all(&[self.delimiter])?;
+             self.pending_newline = false;
+         }
+@@ -867,10 +911,25 @@
+     /// Schedule the specified output chunk for eventual output
+     pub fn write_chunk(&mut self, chunk: &IOChunk) -> io::Result<()> {
++        self.write_chunk_inner(chunk, false)
++    }
++
++    /// See the Unix `write_chunk_explicit`.
++    pub fn write_chunk_explicit(&mut self, chunk: &IOChunk) -> io::Result<()> {
++        self.write_chunk_inner(chunk, true)
++    }
++
++    fn write_chunk_inner(&mut self, chunk: &IOChunk, explicit: bool) -> io::Result<()> {
+         if chunk.is_empty() && !chunk.is_newline_terminated() {
++            if self.pending_newline {
++                self.out.write_all(&[self.delimiter])?;
++                self.pending_newline = true;
++            } else if explicit {
++                self.pending_newline = true;
++            }
+             return Ok(());
+         }
+ 
+         if self.pending_newline {
+-            self.out.write_all(b"\n")?;
++            self.out.write_all(&[self.delimiter])?;
+             self.pending_newline = false;
+         }
+@@ -884,5 +943,5 @@
+                 self.out.write_all(content)?;
+                 if *has_newline {
+-                    self.out.write_all(b"\n")?;
++                    self.out.write_all(&[self.delimiter])?;
+                 }
+                 self.pending_newline = !has_newline;
+@@ -895,5 +954,5 @@
+     pub fn flush_pending_newline(&mut self) -> io::Result<()> {
+         if self.pending_newline {
+-            self.out.write_all(b"\n")?;
++            self.out.write_all(&[self.delimiter])?;
+             self.pending_newline = false;
+         }
+@@ -1114,4 +1173,5 @@
+             content,
+             full_span,
++            delimiter: b'\n',
+         }
+     }
+@@ -1879,5 +1939,5 @@
+ 
+     #[test]
+-    #[cfg(target_os = "linux")]
++    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+     fn test_aligned_copy_respects_existing_out_offset() {
+         let mut infile = tempfile().unwrap();
+@@ -1919,5 +1979,5 @@
+ 
+     #[test]
+-    #[cfg(target_os = "linux")]
++    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+     fn test_reliable_copy_file_range_rustix_path() {
+         let mut infile = tempfile().unwrap();
+@@ -1985,4 +2045,5 @@
+             mmap_chunk: None,
+             pending_newline: false,
++            delimiter: b'\n',
+             low_level_flushes: 0,
+         };
+@@ -2003,4 +2064,5 @@
+                 content: bytes,
+                 full_span: bytes,
++                delimiter: b'\n',
+             },
+         }
+diff --git a/src/sed/fast_regex.rs b/src/sed/fast_regex.rs
+--- a/src/sed/fast_regex.rs
++++ b/src/sed/fast_regex.rs
+@@ -245,4 +245,16 @@
+     pub fn new(pattern: impl AsRef<[u8]>, character_mode: CharacterMode) -> UResult<Self> {
+         let pattern = pattern.as_ref();
++        if !NEEDS_FANCY_RE.is_match(pattern) && std::str::from_utf8(pattern).is_err() {
++            // A byte escape (e.g. \xff) made the pattern invalid
++            // UTF-8; match it as bytes, as GNU sed does.
++            let pattern = byte_regex_pattern(pattern);
++            let pattern = &ensure_dotall(&pattern);
++            return Ok(Self::Byte(
++                regex::bytes::RegexBuilder::new(pattern)
++                    .unicode(false)
++                    .build()
++                    .map_err(|e| USimpleError::new(2, e.to_string()))?,
++            ));
++        }
+         if NEEDS_FANCY_RE.is_match(pattern) {
+             if character_mode == CharacterMode::Byte {
+@@ -268,10 +280,19 @@
+                         .map_err(|e| USimpleError::new(2, e.to_string()))?,
+                 ))
+-            } else {
+-                let pattern = std::str::from_utf8(pattern)
+-                    .map_err(|e| USimpleError::new(2, e.to_string()))?;
++            } else if let Ok(pattern) = std::str::from_utf8(pattern) {
+                 let pattern = &ensure_dotall(pattern);
+                 Ok(Self::Byte(
+                     ByteRegex::new(pattern).map_err(|e| USimpleError::new(2, e.to_string()))?,
++                ))
++            } else {
++                // A byte escape (e.g. \xff) made the pattern invalid
++                // UTF-8; match it as bytes, as GNU sed does.
++                let pattern = byte_regex_pattern(pattern);
++                let pattern = &ensure_dotall(&pattern);
++                Ok(Self::Byte(
++                    regex::bytes::RegexBuilder::new(pattern)
++                        .unicode(false)
++                        .build()
++                        .map_err(|e| USimpleError::new(2, e.to_string()))?,
+                 ))
+             }
+diff --git a/src/sed/in_place.rs b/src/sed/in_place.rs
+--- a/src/sed/in_place.rs
++++ b/src/sed/in_place.rs
+@@ -31,4 +31,6 @@
+     pub in_place_suffix: Option<String>,
+     pub follow_symlinks: bool,
++    pub copy: bool,
++    pub delimiter: u8,
+     pub temp_file: Option<NamedTempFile>,
+     pub original_path: Option<PathBuf>,
+@@ -40,9 +42,14 @@
+     /// editing, backup the original file, or follow symlinks.
+     pub fn new(context: ProcessingContext) -> Self {
++        let delimiter = if context.null_data { 0 } else { b'\n' };
++        let mut output = OutputBuffer::new(Box::new(stdout()));
++        output.set_delimiter(delimiter);
+         Self {
+-            output: OutputBuffer::new(Box::new(stdout())),
++            output,
+             in_place: context.in_place,
+             in_place_suffix: context.in_place_suffix,
+             follow_symlinks: context.follow_symlinks,
++            copy: context.copy,
++            delimiter,
+             temp_file: None,
+             original_path: None,
+@@ -69,4 +76,5 @@
+         if !self.in_place {
+             self.output = OutputBuffer::new(Box::new(stdout()));
++            self.output.set_delimiter(self.delimiter);
+             return Ok(&mut self.output);
+         }
+@@ -80,6 +88,7 @@
+ 
+         if !metadata.is_file() {
++            // GNU sed exits 4 when it cannot edit a file in place.
+             return Err(USimpleError::new(
+-                2,
++                4,
+                 format!(
+                     "cannot in-place edit non-regular file {}",
+@@ -103,7 +112,8 @@
+         }
+ 
+-        let output = OutputBuffer::new(Box::new(
++        let mut output = OutputBuffer::new(Box::new(
+             temp_file.reopen().expect("reopening NamedTempFile"),
+         ));
++        output.set_delimiter(self.delimiter);
+         self.output = output;
+         self.temp_file = Some(temp_file);
+@@ -123,4 +133,33 @@
+         let orig = self.original_path.take().expect("original_path unset");
+         let temp = self.temp_file.take().expect("temp_file unset");
++
++        if self.copy {
++            // GNU `-c`: copy the result back into the original file,
++            // preserving its inode (hard links see the change). A
++            // backup, if requested, is a copy of the original.
++            if let Some(ref suffix) = self.in_place_suffix {
++                let mut backup_path = orig.clone();
++                let mut backup_name = backup_path
++                    .file_name()
++                    .expect("Missing file name for backup")
++                    .to_os_string();
++                backup_name.push(suffix);
++                backup_path.set_file_name(backup_name);
++                fs::copy(&orig, &backup_path).map_err_context(|| {
++                    format!(
++                        "error backing up {} to {}",
++                        orig.quote(),
++                        backup_path.quote()
++                    )
++                })?;
++            }
++            let contents = fs::read(temp.path()).map_err_context(|| {
++                format!("error reading temporary file {}", temp.path().quote())
++            })?;
++            fs::write(&orig, contents).map_err_context(|| {
++                format!("error writing back to {}", orig.quote())
++            })?;
++            return Ok(());
++        }
+ 
+         // Backup original if suffix is provided
+diff --git a/src/sed/mod.rs b/src/sed/mod.rs
+--- a/src/sed/mod.rs
++++ b/src/sed/mod.rs
+@@ -196,4 +196,14 @@
+                 .help("Create or truncate all output files before processing.")
+                 .action(clap::ArgAction::SetTrue),
++            Arg::new("binary")
++                .short('b')
++                .long("binary")
++                .help("Open files in binary mode (no-op on this platform).")
++                .action(clap::ArgAction::SetTrue),
++            Arg::new("copy")
++                .short('c')
++                .long("copy")
++                .help("Use copy instead of rename when shuffling files in -i mode.")
++                .action(clap::ArgAction::SetTrue),
+             arg!(--debug "Annotate program execution."),
+             Arg::new("regexp-extended")
+@@ -210,5 +220,6 @@
+             Arg::new("script-file")
+                 .short('f')
+-                .long("script-file")
++                .long("file")
++                .alias("script-file")
+                 .help("Specify script file.")
+                 .value_parser(clap::value_parser!(PathBuf))
+@@ -229,8 +240,29 @@
+                 .require_equals(true)
+                 .default_missing_value(""),
+-            // Access with .get_one::<u32>("line-length")
+-            arg!(-l --length <NUM> "Specify the 'l' command line-wrap length.")
++            // Access with .get_one::<usize>("length"); GNU sed reads
++            // the value with atoi, so non-numeric text means 0.
++            Arg::new("length")
++                .short('l')
++                .long("line-length")
++                .alias("length")
++                .help("Specify the 'l' command line-wrap length.")
++                .value_name("NUM")
+                 .allow_hyphen_values(true)
+-                .value_parser(clap::value_parser!(u32)),
++                .value_parser(|s: &str| -> Result<usize, std::convert::Infallible> {
++                    let mut value: i64 = 0;
++                    let mut sign: i64 = 1;
++                    let mut chars = s.trim_start().chars().peekable();
++                    if chars.peek() == Some(&'-') {
++                        sign = -1;
++                        chars.next();
++                    } else if chars.peek() == Some(&'+') {
++                        chars.next();
++                    }
++                    for c in chars {
++                        let Some(digit) = c.to_digit(10) else { break };
++                        value = value.saturating_mul(10).saturating_add(i64::from(digit));
++                    }
++                    Ok(usize::try_from(sign.saturating_mul(value)).unwrap_or(0))
++                }),
+             arg!(-n --quiet "Suppress automatic printing of pattern space.").aliases(["silent"]),
+             arg!(--posix "Disable non-POSIX extensions."),
+@@ -365,5 +397,7 @@
+             .get_one::<String>("in-place")
+             .and_then(|s| if s.is_empty() { None } else { Some(s.clone()) }),
+-        length: matches.get_one::<u32>("length").map_or(70, |v| *v as usize),
++        length: matches.get_one::<usize>("length").copied().unwrap_or(70),
++        length_set: matches.contains_id("length"),
++        copy: matches.get_flag("copy"),
+         quiet: matches.get_flag("quiet"),
+         posix: matches.get_flag("posix"),
+@@ -386,4 +420,5 @@
+         quit_silently: false,
+         saved_regex: None,
++        input_file_error: false,
+         input_action: None,
+         hold: ByteSpace {
+diff --git a/src/sed/named_writer.rs b/src/sed/named_writer.rs
+--- a/src/sed/named_writer.rs
++++ b/src/sed/named_writer.rs
+@@ -63,9 +63,20 @@
+     /// Write bytes to the file, possibly with a newline, returning errors.
+     pub fn write_line_bytes(&mut self, line: &[u8], newline: bool) -> UResult<()> {
++        self.write_line_bytes_delim(line, newline, b'\n')
++    }
++
++    /// Write bytes to the file, possibly terminated by `delimiter`
++    /// (the record delimiter, NUL under `-z`), returning errors.
++    pub fn write_line_bytes_delim(
++        &mut self,
++        line: &[u8],
++        terminated: bool,
++        delimiter: u8,
++    ) -> UResult<()> {
+         self.writer
+             .write_all(line)
+             .and_then(|()| {
+-                if newline {
+-                    self.writer.write_all(b"\n")
++                if terminated {
++                    self.writer.write_all(&[delimiter])
+                 } else {
+                     Ok(())
+diff --git a/src/sed/processor.rs b/src/sed/processor.rs
+--- a/src/sed/processor.rs
++++ b/src/sed/processor.rs
+@@ -28,5 +28,5 @@
+ use std::rc::Rc;
+ use uucore::display::Quotable;
+-use uucore::error::{FromIo, UResult, set_exit_code};
++use uucore::error::{UResult, set_exit_code};
+ 
+ /// Return the specified command variant or panic.
+@@ -81,4 +81,5 @@
+ ) -> UResult<bool> {
+     let linenum = context.line_number;
++    context.last_address = false;
+ 
+     let result = if command.addr1.is_none() && command.addr2.is_none() {
+@@ -95,4 +96,5 @@
+                         Ok(false)
+                     } else {
++                        context.last_address = linenum - start == *n;
+                         Ok(true)
+                     }
+@@ -104,4 +106,5 @@
+                         Ok(false)
+                     } else {
++                        context.last_address = linenum == *n;
+                         Ok(true)
+                     }
+@@ -112,4 +115,14 @@
+                     if linenum.is_multiple_of(*step) {
+                         command.start_line = None;
++                        context.last_address = true;
++                    }
++                    Ok(true)
++                }
++                Address::StepEndFrom(first, step) => {
++                    if linenum >= *first
++                        && (*step == 0 || (linenum - first).is_multiple_of(*step))
++                    {
++                        command.start_line = None;
++                        context.last_address = true;
+                     }
+                     Ok(true)
+@@ -139,4 +152,10 @@
+                     }
+                     Address::RelLine(0) | Address::StepMatch(0) | Address::StepEnd(0) => {
++                        context.last_address = true;
++                    }
++                    Address::StepEndFrom(first, step)
++                        if linenum >= *first
++                            && (*step == 0 || (linenum - first).is_multiple_of(*step)) =>
++                    {
+                         context.last_address = true;
+                     }
+@@ -173,4 +192,9 @@
+ }
+ 
++/// The record delimiter for this run: NUL under `-z`, newline otherwise.
++fn record_delimiter(context: &ProcessingContext) -> u8 {
++    if context.null_data { 0 } else { b'\n' }
++}
++
+ /// Write the specified chunk to the output for a given processing context.
+ fn write_chunk(
+@@ -180,4 +204,19 @@
+ ) -> std::io::Result<()> {
+     output.write_chunk(chunk)?;
++
++    if context.unbuffered {
++        output.flush()?;
++    }
++
++    Ok(())
++}
++
++/// Write an explicitly printed chunk (`p`, `s///p`, `n`).
++fn write_chunk_explicit(
++    output: &mut OutputBuffer,
++    context: &ProcessingContext,
++    chunk: &IOChunk,
++) -> std::io::Result<()> {
++    output.write_chunk_explicit(chunk)?;
+ 
+     if context.unbuffered {
+@@ -204,5 +243,17 @@
+         Ok(saved_re)
+     } else {
+-        input_runtime_error(location, context, "no previous regular expression")
++        // GNU sed exits 1 when an empty regex is executed with no
++        // previous regular expression.
++        Err(uucore::error::USimpleError::new(
++            1,
++            format!(
++                "{}:{}:{}: {}:{} error: no previous regular expression",
++                location.input_name,
++                location.line_number,
++                location.column_number,
++                context.input_name.quote(),
++                context.line_number
++            ),
++        ))
+     }
+ }
+@@ -306,6 +357,6 @@
+     // called once in all cases, and most importantly, to finish the regex
+     // mutable borrowing of context, so as to reuse context in the error call.
+-    let subst_result = match (sub.occurrence, sub.replacement.max_group_number) {
+-        (1, 0) => {
++    let subst_result = match (sub.occurrence, sub.global, sub.replacement.max_group_number) {
++        (1, false, 0) => {
+             // Example: s/foo/bar/: find() is enough.
+             match regex.find(pattern) {
+@@ -324,5 +375,5 @@
+         }
+ 
+-        (1, _) => {
++        (1, false, _) => {
+             // Example: s/\(.\)\(.\)/\2\1/: captures() is enough.
+             match regex.captures(pattern) {
+@@ -342,5 +393,5 @@
+         }
+ 
+-        (_, _) => {
++        (_, _, _) => {
+             // Example: s/(.)(.)/\2\1/3: captures_iter() is needed.
+             // Iterate over multiple captures of the RE in the pattern.
+@@ -358,5 +409,5 @@
+                     result.extend_from_slice(&text[last_end..m.start()]);
+ 
+-                    if sub.occurrence == 0 || count == sub.occurrence {
++                    if count == sub.occurrence || (sub.global && count > sub.occurrence) {
+                         let replacement = sub.replacement.apply_captures(command, &caps)?;
+                         result.extend_from_slice(&replacement);
+@@ -371,5 +422,5 @@
+                     // Early exit if only a specific occurrence,
+                     // (likely 1) needed replacing.
+-                    if count == sub.occurrence {
++                    if !sub.global && count == sub.occurrence {
+                         break 'captures Ok(());
+                     }
+@@ -395,5 +446,5 @@
+         // then prints the result.
+         if sub.print_flag && sub.p_before_e {
+-            write_chunk(output, context, pattern)?;
++            write_chunk_explicit(output, context, pattern)?;
+         }
+         if sub.execute {
+@@ -401,12 +452,14 @@
+         }
+         if sub.print_flag && !sub.p_before_e {
+-            write_chunk(output, context, pattern)?;
++            write_chunk_explicit(output, context, pattern)?;
+         }
+ 
+         // Write to file if needed.
+         if let Some(ref writer) = sub.write_file {
+-            writer
+-                .borrow_mut()
+-                .write_line_bytes(pattern.as_bytes(), pattern.is_newline_terminated())?;
++            writer.borrow_mut().write_line_bytes_delim(
++                pattern.as_bytes(),
++                pattern.is_newline_terminated(),
++                record_delimiter(context),
++            )?;
+         }
+         context.substitution_made = true;
+@@ -423,5 +476,8 @@
+     context: &ProcessingContext,
+ ) -> UResult<()> {
+-    if context.character_mode == CharacterMode::Byte || trans.is_byte_identity {
++    if context.character_mode == CharacterMode::Byte
++        || trans.is_byte_identity
++        || std::str::from_utf8(pattern.as_bytes()).is_err()
++    {
+         let text = pattern.as_bytes();
+         let mut result = Vec::with_capacity(text.len());
+@@ -495,4 +551,5 @@
+         b'\x0c' => Cow::Borrowed(r"\f"),
+         b'\\' => Cow::Borrowed(r"\\"),
++        b'\n' => Cow::Borrowed(r"\n"),
+         b'\r' => Cow::Borrowed(r"\r"),
+         b'\t' => Cow::Borrowed(r"\t"),
+@@ -580,4 +637,6 @@
+     }
+ 
++    // A width of 0 means no wrapping, as in GNU sed (`l 0`, `-l 0`).
++    let max_width = if max_width == 0 { usize::MAX } else { max_width };
+     let mut list_line = ListLine::new(max_width);
+ 
+@@ -585,5 +644,5 @@
+         // List non-ASCII bytes in octal.
+         for &byte in line.as_bytes() {
+-            if byte == b'\n' {
++            if byte == b'\n' && !context.null_data {
+                 list_line.write_embedded_newline(output)?;
+                 continue;
+@@ -603,5 +662,5 @@
+         })?;
+         for ch in line.chars() {
+-            if ch == '\n' {
++            if ch == '\n' && !context.null_data {
+                 list_line.write_embedded_newline(output)?;
+                 continue;
+@@ -655,5 +714,8 @@
+ 
+     // Loop over the input lines as pattern space.
+-    'lines: while let Some(mut pattern) = reader.get_line()? {
++    'lines: while let Some(mut pattern) = reader.get_line().map_err(|e| {
++        // GNU sed exits 4 on an input read error (e.g. a directory).
++        uucore::error::USimpleError::new(4, format!("read error: {e}"))
++    })? {
+         context.line_number += 1;
+         context.substitution_made = false;
+@@ -662,6 +724,6 @@
+             if let Some(action) = context.input_action.take() {
+                 // Continue processing the `N` or `n` command.
+-                if let NextLine::Append(mut combined_lines) = action.next_line {
+-                    combined_lines.push(b'\n');
++                if let NextLine::Append(mut combined_lines, _) = action.next_line {
++                    combined_lines.push(record_delimiter(context));
+                     combined_lines.extend_from_slice(pattern.as_bytes());
+ 
+@@ -728,6 +790,7 @@
+                 }
+                 'D' => {
+-                    // Delete up to \n and start a new cycle without new input.
+-                    if let Some(pos) = memchr(b'\n', pattern.as_bytes()) {
++                    // Delete up to the record delimiter and start a new
++                    // cycle without new input.
++                    if let Some(pos) = memchr(record_delimiter(context), pattern.as_bytes()) {
+                         let (s, _) = pattern.fields_mut()?;
+                         s.drain(..=pos);
+@@ -760,7 +823,8 @@
+                 }
+                 'G' => {
+-                    // Append to pattern \n followed by hold space contents.
++                    // Append to pattern the record delimiter followed by
++                    // hold space contents.
+                     let (pat_content, pat_has_newline) = pattern.fields_mut()?;
+-                    pat_content.push(b'\n');
++                    pat_content.push(record_delimiter(context));
+                     pat_content.extend_from_slice(&context.hold.content);
+                     *pat_has_newline = context.hold.has_newline;
+@@ -772,6 +836,7 @@
+                 }
+                 'H' => {
+-                    // Append to hold \n followed by pattern space contents.
+-                    context.hold.content.push(b'\n');
++                    // Append to hold the record delimiter followed by
++                    // pattern space contents.
++                    context.hold.content.push(record_delimiter(context));
+                     context.hold.content.extend_from_slice(pattern.as_bytes());
+                     context.hold.has_newline = pattern.is_newline_terminated();
+@@ -790,5 +855,5 @@
+                     // command once the next line is read, as `N` does.
+                     if !context.quiet {
+-                        write_chunk(output, context, &pattern)?;
++                        write_chunk_explicit(output, context, &pattern)?;
+                     }
+                     flush_appends(output, context)?;
+@@ -807,17 +872,20 @@
+                     context.input_action = Some(InputAction {
+                         next_command: command.next.clone(),
+-                        next_line: NextLine::Append(pattern.as_bytes().to_vec()),
++                        next_line: NextLine::Append(
++                            pattern.as_bytes().to_vec(),
++                            pattern.is_newline_terminated(),
++                        ),
+                     });
+                     continue 'lines;
+                 }
+                 'p' => {
+-                    write_chunk(output, context, &pattern)?;
++                    write_chunk_explicit(output, context, &pattern)?;
+                 }
+                 'P' => {
+                     let line = pattern.as_bytes();
+-                    if let Some(pos) = memchr(b'\n', line) {
+-                        output.write_bytes(&line[..=pos])?;
++                    if let Some(pos) = memchr(record_delimiter(context), line) {
++                        output.write_raw(&line[..=pos])?;
+                     } else {
+-                        write_chunk(output, context, &pattern)?;
++                        write_chunk_explicit(output, context, &pattern)?;
+                     }
+                 }
+@@ -895,7 +963,9 @@
+                     // Append the pattern space to the specified file.
+                     let writer = extract_variant!(command, NamedWriter);
+-                    writer
+-                        .borrow_mut()
+-                        .write_line_bytes(pattern.as_bytes(), pattern.is_newline_terminated())?;
++                    writer.borrow_mut().write_line_bytes_delim(
++                        pattern.as_bytes(),
++                        pattern.is_newline_terminated(),
++                        record_delimiter(context),
++                    )?;
+                 }
+                 'W' => {
+@@ -903,13 +973,16 @@
+                     let writer = extract_variant!(command, NamedWriter);
+                     let pattern_bytes = pattern.as_bytes();
+-                    let (first_line, found_newline) =
+-                        match pattern_bytes.iter().position(|&b| b == b'\n') {
++                    let (first_line, found_newline) = match pattern_bytes
++                        .iter()
++                        .position(|&b| b == record_delimiter(context))
++                    {
+                             // A slice including the newline
+                             Some(pos) => (&pattern_bytes[..=pos], true),
+                             None => (pattern_bytes, false),
+                         };
+-                    writer.borrow_mut().write_line_bytes(
++                    writer.borrow_mut().write_line_bytes_delim(
+                         first_line,
+                         !found_newline && pattern.is_newline_terminated(),
++                        record_delimiter(context),
+                     )?;
+                 }
+@@ -934,6 +1007,7 @@
+                     pat_content.clear();
+                 }
+-                ':' => {
+-                    // Branch target; do nothing.
++                ':' | 'v' => {
++                    // Branch target, or the version check already done
++                    // at compile time; do nothing.
+                 }
+                 '=' => {
+@@ -966,9 +1040,11 @@
+     if context.separate
+         && let Some(action) = context.input_action.take()
+-        && let NextLine::Append(mut pending) = action.next_line
++        && let NextLine::Append(mut pending, terminated) = action.next_line
+         && !context.quiet
+     {
+-        pending.push(b'\n');
+-        output.write_bytes(&pending)?;
++        if terminated {
++            pending.push(record_delimiter(context));
++        }
++        output.write_raw(&pending)?;
+         if context.unbuffered {
+             output.flush()?;
+@@ -1004,6 +1080,15 @@
+     for (index, path) in files.into_iter().enumerate() {
+         context.last_file = index == last_file_index;
+-        let mut reader = LineReader::open(&path)
+-            .map_err_context(|| format!("error opening input file {}", path.quote()))?;
++        // GNU sed reports an unreadable input file, carries on with the
++        // remaining files, and exits 2.
++        let mut reader = match LineReader::open_with_delimiter(&path, record_delimiter(context))
++        {
++            Ok(reader) => reader,
++            Err(e) => {
++                eprintln!("sed: error opening input file {}: {e}", path.quote());
++                context.input_file_error = true;
++                continue;
++            }
++        };
+         let output = in_place.begin(&path)?;
+ 
+@@ -1025,8 +1110,10 @@
+             && !context.quiet
+             && let Some(action) = context.input_action.take()
+-            && let NextLine::Append(mut pending) = action.next_line
++            && let NextLine::Append(mut pending, terminated) = action.next_line
+         {
+-            pending.push(b'\n');
+-            output.write_bytes(&pending)?;
++            if terminated {
++                pending.push(record_delimiter(context));
++            }
++            output.write_raw(&pending)?;
+         }
+ 
+@@ -1040,4 +1127,8 @@
+     // Flush all output files
+     named_writer::flush_all()?;
++
++    if context.input_file_error {
++        set_exit_code(2);
++    }
+ 
+     Ok(())
+@@ -1052,5 +1143,5 @@
+     #[test]
+     fn test_readable_ascii_byte_named_escapes() {
+-        assert_eq!(readable_ascii_byte(b'\n'), r"\012");
++        assert_eq!(readable_ascii_byte(b'\n'), r"\n");
+         assert_eq!(readable_ascii_byte(b'\t'), r"\t");
+         assert_eq!(readable_ascii_byte(b'\\'), r"\\");
+diff --git a/src/sed/script_line_provider.rs b/src/sed/script_line_provider.rs
+--- a/src/sed/script_line_provider.rs
++++ b/src/sed/script_line_provider.rs
+@@ -15,5 +15,5 @@
+ 
+ use uucore::display::Quotable;
+-use uucore::error::{FromIo, UResult};
++use uucore::error::{UResult, USimpleError};
+ 
+ #[derive(Debug, PartialEq)]
+@@ -142,6 +142,11 @@
+                     };
+                 } else {
+-                    let file = File::open(p)
+-                        .map_err_context(|| format!("error opening script file {}", p.quote()))?;
++                    // GNU sed exits 4 when a script file cannot be opened.
++                    let file = File::open(p).map_err(|e| {
++                        USimpleError::new(
++                            4,
++                            format!("error opening script file {}: {e}", p.quote()),
++                        )
++                    })?;
+                     self.state = State::Active {
+                         index: next_index,
+diff --git a/tests/by-util/test_sed.rs b/tests/by-util/test_sed.rs
+--- a/tests/by-util/test_sed.rs
++++ b/tests/by-util/test_sed.rs
+@@ -1128,8 +1128,10 @@
+         .pipe_in("é\n")
+         .succeeds()
+-        .stdout_is_bytes(b"Z\n");
+-}
+-
+-/// Reject raw invalid UTF-8 transliteration script bytes in UTF-8 mode.
++        // \xE9 is a byte escape; it does not match the character é.
++        .stdout_is_bytes("é\n".as_bytes());
++}
++
++/// Raw invalid UTF-8 transliteration script bytes transliterate as
++/// bytes in UTF-8 mode, as in GNU sed.
+ #[test]
+ fn trans_raw_invalid_script_byte_rejected_in_c_utf8_locale() {
+@@ -1143,6 +1145,7 @@
+         .env("LC_ALL", "C.UTF-8")
+         .args(&["-f", script_path])
+-        .fails()
+-        .stderr_contains("invalid UTF-8 in transliteration string");
++        .pipe_in(b"\xE9\n".to_vec())
++        .succeeds()
++        .stdout_is_bytes(b"Z\n");
+ }
+ 
+@@ -1261,5 +1264,5 @@
+         .args(&["-e", "p\nb nowhere"])
+         .fails()
+-        .code_is(1)
++        .code_is(4)
+         .stderr_is(concat!(
+             "sed: <script argument 1>:2:1: error: undefined label `nowhere'\n",
+@@ -1467,5 +1470,5 @@
+         .pipe_in("line1\nline2\nline3")
+         .succeeds()
+-        .stdout_is("line3\n");
++        .stdout_is("line3");
+ }
+ 
+@@ -2757,9 +2760,10 @@
+ #[test]
+ fn test_duplicate_label() {
++    // GNU sed allows a label to be defined more than once.
+     new_ucmd!()
+         .args(&[":foo;:foo"])
+-        .fails()
+-        .code_is(1)
+-        .stderr_is("sed: <script argument 1>:1:6: error: duplicate label `foo'\n");
++        .pipe_in("x\n")
++        .succeeds()
++        .stdout_is("x\n");
+ }
+ 
+@@ -2769,5 +2773,5 @@
+         .args(&["b foo"])
+         .fails()
+-        .code_is(1)
++        .code_is(4)
+         .stderr_is("sed: <script argument 1>:1:1: error: undefined label `foo'\n");
+ }
+@@ -3116,5 +3120,5 @@
+         .args(&["l;s//foo/", LINES1])
+         .fails()
+-        .code_is(2)
++        .code_is(1)
+         .stderr_is("sed: <script argument 1>:1:3: 'input/lines1':1 error: no previous regular expression\n");
+ }
+@@ -3125,5 +3129,5 @@
+         .args(&["l\np;//s/foo/bar/", LINES1])
+         .fails()
+-        .code_is(2)
++        .code_is(1)
+         .stderr_is("sed: <script argument 1>:2:3: 'input/lines1':1 error: no previous regular expression\n");
+ }
+@@ -3282,5 +3286,5 @@
+         .args(&["v4.a"])
+         .fails()
+-        .stderr_is("sed: <script argument 1>:1:5: error: invalid version of sed\n");
++        .stderr_is("sed: <script argument 1>:1:5: error: expected newer version of sed\n");
+ }
+ 
+@@ -3302,5 +3306,5 @@
+         .args(&["v999"])
+         .fails()
+-        .stderr_is("sed: <script argument 1>:1:5: error: invalid version of sed\n");
++        .stderr_is("sed: <script argument 1>:1:5: error: expected newer version of sed\n");
+ }
+ 

@@ -320,10 +320,37 @@ Six layers, all recorded, none overstated:
   backspace, as in GNU. The conformance gate checks each
   operator and both boundary forms. A `SED_VERSION` bump without
   updating the patch/sha256 pin fails the build closed; drop the
-  patch when a pin bump carries the fix upstream. Remaining sed
-  gaps are loud: `{ }` command groups and `s///2g` exit 1, the
-  `v` command aborts, and `N` joining a final line with no
-  trailing newline adds one.
+  patch when a pin bump carries the fix upstream. A second step
+  (2026-12-29, same local patch) fixes the gaps a wider
+  differential against GNU sed 4.9 found: `-z` now splits
+  records on NUL and terminates output with NUL (it previously
+  read the whole input as one record); a missing input file no
+  longer stops the run (remaining files are processed, exit 2;
+  a directory or other read error exits 4, as do an unopenable
+  script file and an undefined label); `s///2g` and `s///g2`
+  substitute from the nth occurrence, and a duplicated `p`
+  flag is an error; a range `c` prints its text at the range
+  end; the `v` command no longer aborts (it accepts addresses
+  and compares versions as a tuple); `-b`/`--binary`,
+  `-c`/`--copy` (copy back into the original inode under
+  `-i`), `--file` and `--line-length` are accepted, and `-l`
+  actually sets the `l` wrap width (default 70, 0 means no
+  wrap); trailing `#` comments, duplicate labels (last wins),
+  `1,+`, `1,2~3`, an empty regex with no previous regex
+  (exit 1), and byte escapes (`\xff` is the byte 0xFF in a
+  pattern, replacement and `y`, in any locale) match GNU, as
+  does `--posix` disabling the GNU regex and case-conversion
+  escapes. Differential: 514 cases against GNU sed 4.9
+  (stdout, exit code and output files compared), 354 matching
+  before, 505 after, 0 regressions; the 9 remaining
+  differences are `--help`/`--version` text, `-h`/`-V` and
+  no-argument help, `--debug` annotation, and the `-a`/
+  `--all-output-files` and `--script-file` extensions GNU 4.9
+  does not have. Crate tests 392 unit + 334 integration passed
+  (2 ignored). Binary +21,880 B (3,212,232 -> 3,234,112, fat
+  LTO). Remaining sed gaps are loud: `--debug` is accepted but
+  not annotated, and `-h`/`-V` print help/version where GNU
+  exits 1.
 - **awk record-path speed (same local patch).** Upstream 0.1.2
   deep-cloned the whole rule AST for every record, allocated a
   String per field plus a formatted `"$n"` HashMap key per field
@@ -1060,11 +1087,6 @@ Six layers, all recorded, none overstated:
   `AWK_VERSION` bump without updating the patch/sha256 pin fails
   the build closed; drop the patch when a pin bump carries the
   fix upstream.
-- **sed stops at a missing input file.** `sed s/hello/HI/ a.txt
-  no-such.txt b.txt` prints the first file, then errors and never
-  processes `b.txt`, exit 1. GNU processes both files and exits 2.
-  Scripts feeding sed a file list that may contain a missing path
-  will silently lose the tail of the list — filter first.
 - **grep recursive traversal errors are reported (local patch).**
   Upstream uu_grep 0.2.0 silently swallowed every walkdir error:
   `grep -R` over a dangling symlink, `grep -r` into an unreadable

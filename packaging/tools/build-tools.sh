@@ -318,7 +318,38 @@ build_findutils() {
 # verify its sha256, apply the patch, install from path (--locked).
 # sed 0.3.0 silently mis-converted replacement case operators
 # (\U/\L/\u/\l/\E) and decoded regex \b as backspace so word
-# boundaries never matched; awk 0.1.2 skipped END rules after
+# boundaries never matched.
+# A second step (2026-12-29, same local patch) fixes the gaps a wider
+# differential against GNU sed 4.9 found: `-z` now splits
+# records on NUL and terminates output with NUL (it previously
+# read the whole input as one record); a missing input file no
+# longer stops the run (remaining files are processed, exit 2;
+# a directory or other read error exits 4, as do an unopenable
+# script file and an undefined label); `s///2g` and `s///g2`
+# substitute from the nth occurrence, and a duplicated `p`
+# flag is an error; a range `c` prints its text at the range
+# end; the `v` command no longer aborts (it accepts addresses
+# and compares versions as a tuple); `-b`/`--binary`,
+# `-c`/`--copy` (copy back into the original inode under
+# `-i`), `--file` and `--line-length` are accepted, and `-l`
+# actually sets the `l` wrap width (default 70, 0 means no
+# wrap); trailing `#` comments, duplicate labels (last wins),
+# `1,+`, `1,2~3`, an empty regex with no previous regex
+# (exit 1), and byte escapes (`\xff` is the byte 0xFF in a
+# pattern, replacement and `y`, in any locale) match GNU, as
+# does `--posix` disabling the GNU regex and case-conversion
+# escapes. Differential: 514 cases against GNU sed 4.9
+# (stdout, exit code and output files compared), 354 matching
+# before, 505 after, 0 regressions; the 9 remaining
+# differences are `--help`/`--version` text, `-h`/`-V` and
+# no-argument help, `--debug` annotation, and the `-a`/
+# `--all-output-files` and `--script-file` extensions GNU 4.9
+# does not have. Crate tests 392 unit + 334 integration passed
+# (2 ignored). Binary +21,880 B (3,212,232 -> 3,234,112, fat
+# LTO). Remaining sed gaps are loud: `--debug` is accepted but
+# not annotated, and `-h`/`-V` print help/version where GNU
+# exits 1.
+# awk 0.1.2 skipped END rules after
 # exit, ignored RS, and stripped CR from CRLF records/fields.
 # The awk patch also carries record-path speed work (measured
 # 2026-12-27, BITSoc host, 400k-line corpus, median of 18
