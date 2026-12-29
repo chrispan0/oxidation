@@ -21,7 +21,7 @@ index bb7ebd7..fc3385f 100644
      Sub(Box<Expr>, Box<Expr>),
      Mul(Box<Expr>, Box<Expr>),
 diff --git a/src/interp.rs b/src/interp.rs
-index 1f5266f..d9545de 100644
+index 1f5266f..8348198 100644
 --- a/src/interp.rs
 +++ b/src/interp.rs
 @@ -8,6 +8,66 @@ use std::collections::HashMap;
@@ -650,14 +650,8 @@ index 1f5266f..d9545de 100644
 -        self.globals
 -            .insert(key, Value::Scalar(Scalar::from_input(s)));
 +        self.field_slot(i).assign_input(s);
-     }
- 
--    fn get_field(&self, i: usize) -> Value {
--        let key = format!("${}", i);
--        self.globals
--            .get(&key)
--            .cloned()
--            .unwrap_or_else(Value::uninit)
++    }
++
 +    fn set_field_value(&mut self, i: usize, v: Value) {
 +        // callers reject arrays; a field slot is always a Scalar
 +        if let Value::Scalar(sc) = v {
@@ -793,8 +787,14 @@ index 1f5266f..d9545de 100644
 +            }
 +            _ => Ok(self.eval(e)?.to_num()),
 +        }
-+    }
-+
+     }
+ 
+-    fn get_field(&self, i: usize) -> Value {
+-        let key = format!("${}", i);
+-        self.globals
+-            .get(&key)
+-            .cloned()
+-            .unwrap_or_else(Value::uninit)
 +    /// `t++`/`t--`/`++t`/`--t`. A plain variable (the counter
 +    /// idiom) updates its globals slot in place: one hash lookup
 +    /// instead of eval_num's read plus assign's remove+get_mut,
@@ -2589,6 +2589,10 @@ index 1f5266f..d9545de 100644
 -                saved.push((p.clone(), self.globals.get(p).cloned()));
 -                // arrays passed by reference: if Value::Array, put in arrays map too
 -                if v.is_array() {
+-                    if let Value::Array(a) = v {
+-                        self.arrays.insert(p.clone(), a);
+-                        self.globals.insert(p.clone(), Value::uninit());
+-                    }
 +                let old_array = if self.arrays.is_empty() {
 +                    None
 +                } else {
@@ -2596,13 +2600,15 @@ index 1f5266f..d9545de 100644
 +                };
 +                let old_alias = if self.aliases.is_empty() {
 +                    None
-+                } else {
+                 } else {
+-                    self.arrays.remove(p);
+-                    self.globals.insert(p.clone(), v);
 +                    self.aliases.get(p).cloned()
 +                };
 +                if track_active {
 +                    let n = self.pooled_name(p);
 +                    self.active_params.push(n);
-+                }
+                 }
 +                let had_array = old_array.is_some();
 +                // the globals value this parameter binds to
 +                let bind = if i >= args.len() {
@@ -2626,9 +2632,7 @@ index 1f5266f..d9545de 100644
 +                        sc.untyped = false;
 +                        sc.scalar_used = false;
 +                    }
-                     if let Value::Array(a) = v {
--                        self.arrays.insert(p.clone(), a);
--                        self.globals.insert(p.clone(), Value::uninit());
++                    if let Value::Array(a) = v {
 +                        match self.arrays.get_mut(p) {
 +                            Some(slot) => *slot = a,
 +                            None => {
@@ -2656,11 +2660,7 @@ index 1f5266f..d9545de 100644
 +                            }
 +                        }
 +                        v
-                     }
--                } else {
--                    self.arrays.remove(p);
--                    self.globals.insert(p.clone(), v);
--                }
++                    }
 +                };
 +                let old_global = match self.globals.get_mut(p) {
 +                    Some(slot) => Some(std::mem::replace(slot, bind)),
@@ -3003,10 +3003,11 @@ index 1f5266f..d9545de 100644
                  Ok(Value::num(if v.is_array() { 1.0 } else { 0.0 }))
              }
              "systime" => {
-@@ -1752,6 +3383,185 @@ impl Interp {
+@@ -1752,7 +3383,212 @@ impl Interp {
          }
      }
  
+-    /// gensub(re, repl, how, [target]) returns the substituted string.
 +
 +    /// sub/gsub without per-call allocation: a constant pattern
 +    /// and a literal replacement borrow from the AST, a plain
@@ -3186,10 +3187,212 @@ index 1f5266f..d9545de 100644
 +        Ok(count)
 +    }
 +
-     /// gensub(re, repl, how, [target]) returns the substituted string.
++    /// gensub(re, repl, how, [target]) returns the substituted
++    /// string, allocation-light like sub/gsub: a constant
++    /// pattern, a literal replacement and a literal how borrow
++    /// from the AST, a plain variable or literal field target
++    /// borrows its string form in place, and the result builds
++    /// directly into its one returned String with the
++    /// replacement expanded in place. The old path cloned the
++    /// pattern, the replacement, how, the target expression,
++    /// the target value and its string form, then let
++    /// replace_all allocate its own result plus one String per
++    /// match (the n-th form cloned the target and allocated
++    /// the expansion too), so even a no-match gensub paid
++    /// several allocations. Evaluation order (pattern,
++    /// replacement, how, target, then pattern compile),
++    /// scalar typing and errors are the general path's;
++    /// anything not borrowed above evaluates exactly as
++    /// before, and a borrowed replacement/how is a literal
++    /// (no side effect to skip) while a non-literal one is
++    /// snapshotted in its evaluated value before the next
++    /// argument runs, exactly as the cloned string was. A
++    /// plain-literal pattern (no IGNORECASE) takes the
++    /// substring path literal_span uses for matching, with
++    /// \0 the whole match and \1..\9 empty (a literal has no
++    /// groups), as the regex path gave; every other pattern
++    /// keeps the regex engine, iterated with captures_iter
++    /// exactly as replace_all did internally (empty matches
++    /// included), so the substituted text is byte-identical.
      fn builtin_gensub(&mut self, args: &[Expr]) -> Result<Value, String> {
          if args.len() < 3 || args.len() > 4 {
-@@ -1819,7 +3629,7 @@ impl Interp {
+             return Err(format!(
+@@ -1760,41 +3596,147 @@ impl Interp {
+                 args.len()
+             ));
+         }
+-        let re_src = self.regex_of(&args[0])?;
+-        let rv = self.eval(&args[1])?;
+-        let repl = self.conv_str(&rv);
+-        let hv = self.eval(&args[2])?;
+-        let how = self.conv_str(&hv);
+-        let target = args
+-            .get(3)
+-            .cloned()
+-            .unwrap_or_else(|| Expr::Field(Box::new(Expr::Num(0.0))));
+-        let tv = self.eval(&target)?;
+-        let s = self.conv_str(&tv);
+-        let re = self.compile_re(&re_src)?;
+-        let out = if how == "g" {
+-            re.replace_all(&s, |caps: &regex::Captures| expand_repl(&repl, caps, true))
+-                .into_owned()
++        let pat_owned: String;
++        let pat: &str = match &args[0] {
++            Expr::Regex(r) | Expr::Str(r) => r,
++            other => {
++                pat_owned = self.regex_of(other)?;
++                &pat_owned
++            }
++        };
++        let repl_val: Value;
++        let repl: std::borrow::Cow<str> = match &args[1] {
++            Expr::Str(r) => std::borrow::Cow::Borrowed(r.as_str()),
++            other => {
++                repl_val = self.eval(other)?;
++                self.conv_cow(&repl_val)
++            }
++        };
++        let how_val: Value;
++        let how: std::borrow::Cow<str> = match &args[2] {
++            Expr::Str(r) => std::borrow::Cow::Borrowed(r.as_str()),
++            other => {
++                how_val = self.eval(other)?;
++                self.conv_cow(&how_val)
++            }
++        };
++        let default_target: Expr;
++        let target: &Expr = match args.get(3) {
++            Some(t) => t,
++            None => {
++                default_target = Expr::Field(Box::new(Expr::Num(0.0)));
++                &default_target
++            }
++        };
++        // the target's string form, borrowed when it is a
++        // plain existing string-valued variable or a
++        // literal-index field (the read marks scalar use
++        // exactly as get_var did); everything else (specials,
++        // arrays, aliases holding an array, numeric/uninit/
++        // missing variables, computed field indices,
++        // subscripts, constants, calls) keeps the general
++        // eval, so typing, element creation and errors are
++        // unchanged. No user code runs after this read, so
++        // the borrow cannot observe a later mutation.
++        let tv: Value;
++        let s: std::borrow::Cow<str> = match target {
++            Expr::Var(name)
++                if !self.suppress_scalar_mark
++                    && !is_special_var(name)
++                    && (self.arrays.is_empty() || !self.arrays.contains_key(name))
++                    && (self.aliases.is_empty()
++                        || !self
++                            .aliases
++                            .get(name)
++                            .is_some_and(|a| a.cell.borrow().array.is_some()))
++                    && matches!(
++                        self.globals.get(name),
++                        Some(Value::Scalar(sc)) if !sc.uninit && !sc.numval
++                    ) =>
++            {
++                self.mark_scalar_use(name);
++                if let Some(Value::Scalar(sc)) = self.globals.get_mut(name)
++                    && sc.untyped
++                {
++                    sc.scalar_used = true;
++                }
++                match self.globals.get(name) {
++                    Some(Value::Scalar(sc)) => std::borrow::Cow::Borrowed(sc.s.as_str()),
++                    _ => unreachable!(),
++                }
++            }
++            Expr::Field(idx) if matches!(&**idx, Expr::Num(n) if *n >= 0.0) => {
++                let i = match &**idx {
++                    Expr::Num(n) => *n as usize,
++                    _ => unreachable!(),
++                };
++                if i > 0 {
++                    self.materialize_fields();
++                }
++                match self.fields.get(i) {
++                    Some(sc) if !sc.uninit && !sc.numval => {
++                        std::borrow::Cow::Borrowed(sc.s.as_str())
++                    }
++                    _ => {
++                        tv = self.eval(target)?;
++                        self.conv_cow(&tv)
++                    }
++                }
++            }
++            _ => {
++                tv = self.eval(target)?;
++                self.conv_cow(&tv)
++            }
++        };
++        // anything but "g" is the n-th match, invalid or
++        // < 1 means the first, as before
++        let global = how == "g";
++        let nth: usize = if global {
++            0
+         } else {
+-            // anything else is the n-th match, invalid or < 1 means the first
+-            let n: usize = how
+-                .parse::<f64>()
++            how.parse::<f64>()
+                 .map(|v| if v < 1.0 { 1 } else { v as usize })
+-                .unwrap_or(1);
+-            let mut out = s.clone();
++                .unwrap_or(1)
++        };
++        let mut out = String::with_capacity(s.len() + repl.len().min(64));
++        if !self.ignorecase && is_plain_literal(pat) {
+             let mut seen = 0usize;
+-            for caps in re.captures_iter(&s) {
++            let mut rest: &str = &s;
++            while let Some(pos) = rest.find(pat) {
+                 seen += 1;
+-                if seen == n {
+-                    if let Some(m) = caps.get(0) {
+-                        let rep = expand_repl(&repl, &caps, true);
+-                        out.replace_range(m.start()..m.end(), &rep);
++                if global || seen == nth {
++                    out.push_str(&rest[..pos]);
++                    push_expand_repl(&mut out, &repl, pat, None, true);
++                    rest = &rest[pos + pat.len()..];
++                    if !global {
++                        break;
+                     }
++                } else {
++                    // an earlier match the n-th form keeps
++                    // verbatim, match included
++                    out.push_str(&rest[..pos + pat.len()]);
++                    rest = &rest[pos + pat.len()..];
++                }
++            }
++            out.push_str(rest);
++            return Ok(Value::str(out));
++        }
++        let re = self.compile_re(pat)?;
++        let mut seen = 0usize;
++        let mut last = 0usize;
++        for caps in re.captures_iter(&s) {
++            let m = caps.get(0).unwrap();
++            seen += 1;
++            if global || seen == nth {
++                out.push_str(&s[last..m.start()]);
++                push_expand_repl(&mut out, &repl, m.as_str(), Some(&caps), true);
++                last = m.end();
++                if !global {
+                     break;
+                 }
+             }
+-            out
+-        };
++        }
++        out.push_str(&s[last..]);
+         Ok(Value::str(out))
+     }
+ 
+@@ -1819,7 +3761,7 @@ impl Interp {
          } else {
              src_name.clone()
          };
@@ -3198,7 +3401,7 @@ index 1f5266f..d9545de 100644
          let mut entries: Vec<(String, Value)> = src
              .borrow()
              .iter()
-@@ -1832,7 +3642,7 @@ impl Interp {
+@@ -1832,7 +3774,7 @@ impl Interp {
              // asorti: the index strings become the values of the result
              entries.sort_by(|a, b| a.0.cmp(&b.0));
          }
@@ -3207,7 +3410,7 @@ index 1f5266f..d9545de 100644
          dst.borrow_mut().clear();
          for (i, (k, v)) in entries.into_iter().enumerate() {
              let out = if name == "asort" { v } else { Value::str(k) };
-@@ -1841,19 +3651,174 @@ impl Interp {
+@@ -1841,19 +3783,174 @@ impl Interp {
          Ok(Value::num(n as f64))
      }
  
@@ -3389,7 +3592,7 @@ index 1f5266f..d9545de 100644
  }
  
  fn default_print() -> Stmt {
-@@ -1864,6 +3829,15 @@ fn default_print() -> Stmt {
+@@ -1864,18 +3961,36 @@ fn default_print() -> Stmt {
  /// successful exit, the way every Unix filter behaves when piped into `head`.
  const BROKEN_PIPE: &str = "\u{1}broken-pipe\u{1}";
  
@@ -3405,18 +3608,23 @@ index 1f5266f..d9545de 100644
  /// True when stdout is a terminal, so output must be flushed per record.
  fn stdout_is_tty() -> bool {
      use std::io::IsTerminal;
-@@ -1876,6 +3850,21 @@ fn stdout_is_tty() -> bool {
- fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
-     let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-     let mut out = String::new();
-+    push_expand_repl(&mut out, repl, whole, Some(caps), groups);
-+    out
-+}
-+
-+/// expand_repl appended in place: sub/gsub expand straight
-+/// into the result buffer instead of allocating a String per
-+/// match. `caps` is only consulted for \1..\9 group
-+/// references (gensub); sub/gsub pass None.
+     std::io::stdout().is_terminal()
+ }
+ 
+-/// Expand a replacement string: & is the match, \& a literal ampersand.
+-/// With groups enabled \1..\9 are capture references, otherwise they stay
+-/// literal (sub/gsub keep them, gensub resolves them).
+-fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
+-    let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+-    let mut out = String::new();
++/// Expand a replacement string appended in place: & is the
++/// match, \& a literal ampersand. With groups enabled
++/// \0..\9 are capture references (gensub; \0 is the whole
++/// match, and with no caps -- the plain-literal gensub path,
++/// which has no groups -- \1..\9 expand to nothing),
++/// otherwise they stay literal (sub/gsub keep them, passing
++/// groups=false and no caps). Expanding straight into the
++/// result buffer avoids one allocated String per match.
 +fn push_expand_repl(
 +    out: &mut String,
 +    repl: &str,
@@ -3427,16 +3635,20 @@ index 1f5266f..d9545de 100644
      let b = repl.as_bytes();
      let mut i = 0;
      while i < b.len() {
-@@ -1892,7 +3881,7 @@ fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
+@@ -1892,8 +4007,10 @@ fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
                  continue;
              }
              if groups && n.is_ascii_digit() {
 -                if let Some(m) = caps.get((n - b'0') as usize) {
-+                if let Some(m) = caps.and_then(|c| c.get((n - b'0') as usize)) {
-                     out.push_str(m.as_str());
+-                    out.push_str(m.as_str());
++                match caps.and_then(|c| c.get((n - b'0') as usize)) {
++                    Some(m) => out.push_str(m.as_str()),
++                    None if n == b'0' => out.push_str(whole),
++                    None => {}
                  }
                  i += 2;
-@@ -1912,7 +3901,6 @@ fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
+                 continue;
+@@ -1912,7 +4029,6 @@ fn expand_repl(repl: &str, caps: &regex::Captures, groups: bool) -> String {
          out.push_str(std::str::from_utf8(&b[i..i + ch_len]).unwrap_or("?"));
          i += ch_len;
      }
@@ -3444,7 +3656,7 @@ index 1f5266f..d9545de 100644
  }
  
  /// Targets that gsub/sub may write back to.
-@@ -1958,29 +3946,112 @@ thread_local! {
+@@ -1958,29 +4074,112 @@ thread_local! {
  
  /// Split a record into fields per FS. An empty record yields no fields,
  /// FS="" splits into single characters and FS=" " strips whitespace runs.
@@ -3562,7 +3774,7 @@ index 1f5266f..d9545de 100644
      let pat = if ignorecase {
          format!("(?i){}", src)
      } else {
-@@ -1988,7 +4059,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1988,7 +4187,7 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
      };
      SPLIT_RE_CACHE.with(|c| {
          if let Some(Some(rx)) = c.borrow().get(&pat) {
@@ -3571,7 +3783,7 @@ index 1f5266f..d9545de 100644
          }
          let built = Regex::new(&pat).ok();
          let mut cache = c.borrow_mut();
-@@ -1997,8 +4068,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
+@@ -1997,8 +4196,8 @@ fn split_ere(rec: &str, src: &str, ignorecase: bool) -> Vec<String> {
          }
          cache.insert(pat, built.clone());
          match built {
@@ -3582,7 +3794,7 @@ index 1f5266f..d9545de 100644
          }
      })
  }
-@@ -2013,10 +4084,35 @@ fn int_str(n: f64) -> String {
+@@ -2013,10 +4212,35 @@ fn int_str(n: f64) -> String {
      if !n.is_finite() {
          return inf_str(n);
      }
@@ -3620,7 +3832,7 @@ index 1f5266f..d9545de 100644
      }
  }
  
-@@ -2030,52 +4126,156 @@ fn inf_str(n: f64) -> String {
+@@ -2030,52 +4254,156 @@ fn inf_str(n: f64) -> String {
  /// integers, other numbers convert with CONVFMT.
  fn sstr(v: &Value, convfmt: &str) -> String {
      match v {
@@ -3808,7 +4020,7 @@ index 1f5266f..d9545de 100644
              continue;
          }
          let start = fi;
-@@ -2183,7 +4383,8 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+@@ -2183,7 +4511,8 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
          }
          let val = &args[ai];
          ai += 1;
@@ -3818,7 +4030,7 @@ index 1f5266f..d9545de 100644
              conv,
              val,
              width as usize,
-@@ -2195,15 +4396,15 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
+@@ -2195,15 +4524,15 @@ fn do_printf(args: &[Value], convfmt: &str) -> Result<String, String> {
              prec,
              convfmt,
          );
@@ -3838,7 +4050,7 @@ index 1f5266f..d9545de 100644
      width: usize,
      left: bool,
      zero: bool,
-@@ -2212,7 +4413,7 @@ fn format_conv(
+@@ -2212,7 +4541,7 @@ fn format_conv(
      alt: bool,
      prec: Option<usize>,
      convfmt: &str,
@@ -3847,7 +4059,7 @@ index 1f5266f..d9545de 100644
      if matches!(
          conv,
          b'd' | b'i'
-@@ -2231,17 +4432,13 @@ fn format_conv(
+@@ -2231,17 +4560,13 @@ fn format_conv(
      ) {
          let n = val.to_num();
          if !n.is_finite() {
@@ -3867,7 +4079,7 @@ index 1f5266f..d9545de 100644
              let sign = if v < 0 {
                  "-"
              } else if plus {
-@@ -2251,40 +4448,62 @@ fn format_conv(
+@@ -2251,40 +4576,62 @@ fn format_conv(
              } else {
                  ""
              };
@@ -3954,7 +4166,7 @@ index 1f5266f..d9545de 100644
          }
          b'f' | b'F' => {
              let n = val.to_num();
-@@ -2293,7 +4512,7 @@ fn format_conv(
+@@ -2293,7 +4640,7 @@ fn format_conv(
              if alt && !body.contains('.') {
                  body.push('.');
              }
@@ -3963,7 +4175,7 @@ index 1f5266f..d9545de 100644
          }
          b'e' | b'E' => {
              let n = val.to_num();
-@@ -2302,50 +4521,120 @@ fn format_conv(
+@@ -2302,50 +4649,120 @@ fn format_conv(
              if alt {
                  body = force_dot_e(body, conv == b'E');
              }
@@ -4107,7 +4319,7 @@ index 1f5266f..d9545de 100644
      }
  }
  
-@@ -2536,29 +4825,34 @@ fn fmt_a(n: f64, prec: Option<usize>, upper: bool) -> String {
+@@ -2536,29 +4953,34 @@ fn fmt_a(n: f64, prec: Option<usize>, upper: bool) -> String {
      out
  }
  

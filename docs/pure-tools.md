@@ -754,6 +754,47 @@ Six layers, all recorded, none overstated:
   vs gawk are pre-existing and identical before/after.
   Crate tests 39/39. Binary size unchanged (2,556,808 B,
   fat LTO).
+  A seventeenth step makes `gensub` allocation-light the
+  same way: a constant pattern, a literal replacement and a
+  literal how borrow from the AST, a plain variable or
+  literal field target borrows its string form in place,
+  and the result builds directly into its one returned
+  String with the replacement expanded in place (no String
+  per match, `\0` the whole match and `\1`..`\9` empty on
+  the plain-literal substring path, which has no groups).
+  The old path cloned the pattern, the replacement, how,
+  the target expression, the target value and its string
+  form, then let `replace_all` allocate its own result
+  plus one String per match (the n-th form cloned the
+  target too), so even a no-match `gensub` paid several
+  allocations; evaluation order (pattern, replacement,
+  how, target, then pattern compile), scalar typing and
+  errors are unchanged, and non-literal patterns keep the
+  regex engine iterated exactly as `replace_all` did,
+  empty matches included. 400,000-iteration `BEGIN` loops
+  / 400,000-line corpus, BITSoc host at loadavg ~1.1,
+  median of 7 interleaved runs, output sha256 identical
+  to gawk/before/after on 16 workloads:
+  `gensub(/foo/,"qux","g",t)` 635 -> 306 ms (gawk 284),
+  no-match `gensub` 441 -> 228 (104), n-th `gensub`
+  555 -> 329 (236), regex `gensub(/[0-9]+/,...)` 786 ->
+  516 (gawk 647), group-swap `gensub` 786 -> 531 (gawk
+  1560), `&`-replacement `gensub` 652 -> 332 (303),
+  constant-target `gensub` 583 -> 314 (288), field-target
+  `gensub` 644 -> 348 (290), record `gensub` 615 -> 349
+  (323); gsub/function/concat/subscript/match/sum/empty
+  controls within load noise, still slower than gawk on
+  the literal workloads above, no parity claim. A
+  1048-case differential vs gawk 5.3.1 (pattern/string/
+  replacement/how grids incl. empty matches and
+  `&`/backslash/group forms, dynamic arguments and
+  side-effect order, field/record/subscript/special/
+  alias/extra-local targets, IGNORECASE, errors, sub/gsub
+  spot grid) has 0 regressions and before/after identical
+  (stdout+exit+stderr) on every case; the 50 mismatches
+  vs gawk are pre-existing and identical before/after.
+  Crate tests 39/39. Binary size unchanged (2,556,808 B,
+  fat LTO).
 - **awk `exit`/`RS`/CRLF match GNU (local patch).** Upstream
   0.1.2 silently skipped `END` rules after `exit` (in `BEGIN` or
   a main rule), ignored `RS` entirely (records always split on
